@@ -1,7 +1,8 @@
 import Foundation
 
 /// Surge 风格配置解析器。
-/// 支持段落：[General]、[Proxy]、[Proxy Group]、[Rule]（其它段落忽略并警告）。
+/// 支持段落：[General]、[Proxy]、[Proxy Group]、[Rule]、[MITM]、[URL Rewrite]、
+/// [Header Rewrite]、[Script]（其它段落忽略并警告）。
 /// 注释以 # 或 // 开头。解析不抛错，问题汇总到 issues。
 public enum SurgeParser {
 
@@ -25,7 +26,8 @@ public enum SurgeParser {
             if line.hasPrefix("[") && line.hasSuffix("]") {
                 section = String(line.dropFirst().dropLast())
                     .trimmingCharacters(in: .whitespaces).lowercased()
-                if !["general", "proxy", "proxy group", "rule"].contains(section) {
+                if !["general", "proxy", "proxy group", "rule", "mitm", "url rewrite",
+                         "header rewrite", "script"].contains(section) {
                     issues.append(.init(level: .warning, line: lineNo,
                                         message: "暂不支持的段落 [\(section)]，已忽略"))
                 }
@@ -56,6 +58,20 @@ public enum SurgeParser {
             case "rule":
                 if let r = parseRule(line, lineNo: lineNo, issues: &issues) {
                     profile.rules.append(r)
+                }
+            case "mitm":
+                parseMITM(line, lineNo: lineNo, profile: &profile, issues: &issues)
+            case "url rewrite":
+                if let r = parseURLRewrite(line, lineNo: lineNo, issues: &issues) {
+                    profile.urlRewrites.append(r)
+                }
+            case "header rewrite":
+                if let r = parseHeaderRewrite(line, lineNo: lineNo, issues: &issues) {
+                    profile.headerRewrites.append(r)
+                }
+            case "script":
+                if let r = parseScript(line, lineNo: lineNo, issues: &issues) {
+                    profile.scripts.append(r)
                 }
             default:
                 issues.append(.init(level: .warning, line: lineNo, message: "段落外或未知段落的行已忽略：\(line)"))
@@ -189,6 +205,115 @@ public enum SurgeParser {
             } else { options[p.lowercased()] = "true" }
         }
         return Rule(type: type, value: parts[1], policy: parts[2], raw: line, options: options)
+    }
+
+
+    /// [MITM] 例：
+    ///   enable = true
+    ///   hostname = *.example.com, -api.example.com
+    ///   ca-passphrase = xxx（占位存储，不在此校验）
+    static func parseMITM(_ line: String, lineNo: Int,
+                          profile: inout Profile, issues: inout [ProfileIssue]) {
+        guard let eq = line.firstIndex(of: "=") else {
+            issues.append(.init(level: .warning, line: lineNo, message: "MITM 行缺少 = ：\(line)")); return
+        }
+        let k = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+        let v = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+        switch k {
+        case "enable":
+            profile.mitm.enabled = ["true", "1", "yes"].contains(v.lowercased())
+        case "hostname":
+            profile.mitm.hostnames = splitCSV(v)
+        default:
+            profile.mitm.options[k] = v
+        }
+    }
+
+    /// [URL Rewrite] 例：^https?://example\.com/old https://example.com/new 302
+    ///                 ^https?://ads\.example\.com/ - reject
+    static func parseURLRewrite(_ line: String, lineNo: Int,
+                                issues: inout [ProfileIssue]) -> URLRewriteRule? {
+        let parts = line.split(separator: " ").map(String.init)
+        guard parts.count >= 3 else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "URL Rewrite 格式应为 正则 替换 动作：\(line)")); return nil
+        }
+        let action = parts[2].lowercased()
+        if !["302", "307", "reject", "reject-200", "reject-img", "reject-dict"].contains(action) {
+            issues.append(.init(level: .warning, line: lineNo,
+                                message: "URL Rewrite 未知动作 \(action)，运行时将忽略该行"))
+        }
+        return URLRewriteRule(pattern: parts[0], replacement: parts[1],
+                              action: action, raw: line)
+    }
+
+    /// [Header Rewrite] 例：
+    ///   http-request ^https?://example\.com header-add X-Test value
+    ///   http-response ^https?://example\.com header-del Set-Cookie
+    /// 值可含空格（取 header 名之后全部）。
+    static func parseHeaderRewrite(_ line: String, lineNo: Int,
+                                   issues: inout [ProfileIssue]) -> HeaderRewriteRule? {
+        let parts = line.split(separator: " ", maxSplits: 4).map(String.init)
+        guard parts.count >= 4 else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Header Rewrite 格式应为 阶段 URL正则 操作 头名 [值]：\(line)"))
+            return nil
+        }
+        let phase = parts[0].lowercased(), op = parts[2].lowercased()
+        if !["http-request", "http-response"].contains(phase) {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Header Rewrite 阶段应为 http-request/http-response：\(line)")); return nil
+        }
+        if !["header-add", "header-del", "header-replace"].contains(op) {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Header Rewrite 操作不支持：\(op)")); return nil
+        }
+        if op != "header-del", parts.count < 5 {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Header Rewrite \(op) 需要值：\(line)")); return nil
+        }
+        return HeaderRewriteRule(phase: phase, pattern: parts[1], operation: op,
+                                 headerName: parts[3],
+                                 headerValue: parts.count >= 5 ? parts[4] : nil, raw: line)
+    }
+
+    /// [Script] 例：
+    ///   AdBlock = type=http-request, pattern=^https?://ads\.example\.com, script-path=https://example.com/a.js, requires-body=false
+    ///   Daily = type=cron, cronexp="0 8 * * *", script-path=https://example.com/b.js
+    /// 注意：pattern/cronexp 含逗号或空格时需加引号，splitCSV 不处理引号内逗号，
+    /// 此处先按 ", " 切分再逐项找第一个 =，引号内的逗号仍会误切——已知限制，
+    /// 建议 pattern 中用 \\, 转义或避免字面逗号（README 标注）。
+    static func parseScript(_ line: String, lineNo: Int,
+                            issues: inout [ProfileIssue]) -> ScriptRule? {
+        guard let eq = line.firstIndex(of: "=") else {
+            issues.append(.init(level: .error, line: lineNo, message: "Script 行缺少 = ：\(line)")); return nil
+        }
+        let name = line[..<eq].trimmingCharacters(in: .whitespaces)
+        var options: [String: String] = [:]
+        for p in splitCSV(String(line[line.index(after: eq)...])) {
+            if let e = p.firstIndex(of: "=") {
+                let k = p[..<e].trimmingCharacters(in: .whitespaces).lowercased()
+                var v = String(p[p.index(after: e)...]).trimmingCharacters(in: .whitespaces)
+                if v.hasPrefix("\"") && v.hasSuffix("\"") && v.count >= 2 {
+                    v = String(v.dropFirst().dropLast())
+                }
+                options[k] = v
+            } else {
+                options[p.lowercased()] = "true"
+            }
+        }
+        guard let type = options["type"]?.lowercased() else {
+            issues.append(.init(level: .error, line: lineNo, message: "Script \(name) 缺少 type")); return nil
+        }
+        if !["http-request", "http-response", "cron", "generic"].contains(type) {
+            issues.append(.init(level: .warning, line: lineNo,
+                                message: "Script \(name) 类型 \(type) 未知，运行时将跳过"))
+        }
+        return ScriptRule(name: name, type: type, pattern: options["pattern"],
+                          scriptPath: options["script-path"],
+                          requiresBody: ["true", "1", "yes"].contains((options["requires-body"] ?? "").lowercased()),
+                          cronExpression: options["cronexp"],
+                          options: options, raw: line)
     }
 
     // MARK: - 校验

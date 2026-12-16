@@ -6,13 +6,43 @@ import Network
 /// - 普通 HTTP：请求行是 absolute-form（http://host/path）；http/https 上游
 ///   原样转发，其余节点（direct/socks5/ss/trojan/vless）改写为 origin-form。
 /// - 每条连接结束（或失败）时向 TrafficStore 记一条流量记录。
+/// - 第四期重写/MITM：普通 HTTP 请求先过 URL Rewrite（302/307/reject 系
+///   直接合成响应）与 Header Rewrite（http-request 阶段）；CONNECT 命中
+///   [MITM] hostname 且规则决策为 DIRECT 时走 MITM TLS 终止（见
+///   MITM.swift，含非 DIRECT 无法再加密而回退透传的平台限制）。
+///   非 MITM 的 CONNECT 内部 URL 不可见，不做重写；普通 HTTP 的
+///   http-response 阶段 Header Rewrite 不应用（响应经 Relay 不透明转发，
+///   解析响应需改泵结构；MITM 路径内两阶段都应用）。
 /// 限制：仅 TCP；UDP/QUIC 不经系统 HTTP 代理，不处理（见 README）。
 final class LocalProxyServer {
     private let engine: RuleEngine
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "surgeclone.localproxy", attributes: .concurrent)
     private var relays: [UUID: Relay] = [:]
+    private var terminators: [UUID: MITMTerminator] = [:]
+    private let caStore = MITMCAStore()
+    /// 脚本钩子（协调者接脚本引擎时在 start 前赋值；nil 为不启用）。
+    var scriptHook: (any MITMScriptHook)?
+    /// 重写引擎缓存：profile 未变时复用已编译正则，避免每连接重编译。
+    private var engineCache: (profile: Profile, url: URLRewriteEngine,
+                              header: HeaderRewriteEngine)?
     private let lock = NSLock()
+
+    private func rewriteEngines(for profile: Profile)
+        -> (url: URLRewriteEngine, header: HeaderRewriteEngine) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cache = engineCache, cache.profile == profile {
+            return (cache.url, cache.header)
+        }
+        let url = URLRewriteEngine(rules: profile.urlRewrites)
+        let header = HeaderRewriteEngine(rules: profile.headerRewrites)
+        for raw in url.invalidRules + header.invalidRules {
+            NSLog("[SurgeClone] 重写规则正则无效，已跳过：\(raw)")
+        }
+        engineCache = (profile, url, header)
+        return (url, header)
+    }
 
     init(engine: RuleEngine) { self.engine = engine }
 
@@ -35,8 +65,12 @@ final class LocalProxyServer {
 
     func stop() {
         listener?.cancel(); listener = nil
-        lock.lock(); let all = Array(relays.values); relays.removeAll(); lock.unlock()
+        lock.lock()
+        let all = Array(relays.values); relays.removeAll()
+        let terms = Array(terminators.values); terminators.removeAll()
+        lock.unlock()
         all.forEach { $0.close() }
+        terms.forEach { $0.cancel() }
     }
 
     // MARK: - 单连接处理
@@ -57,12 +91,32 @@ final class LocalProxyServer {
                     try? await Upstream.send(client, Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
                     client.cancel(); return
                 }
+                let profile = engine.profile
+                let engines = rewriteEngines(for: profile)
+                let clientStream = NWConnectionStream(client)
+
+                // 普通 HTTP：URL Rewrite 先于规则决策，命中直接合成响应。
+                // 请求 body 可能未读完，合成响应带 Connection: close 后关连接
+                // （极少数客户端可能因未读 body 的 RST 丢响应，属已知取舍）。
+                if !request.isConnect {
+                    let rewrite = engines.url.decide(url: request.target)
+                    if let synthetic = rewrite.syntheticResponse() {
+                        let payload = synthetic.serialized()
+                        NSLog("[SurgeClone] URL Rewrite 命中 \(request.target)：\(rewrite.matchedRule ?? "")")
+                        try? await clientStream.send(payload)
+                        TrafficStore.append(TrafficRecord(
+                            time: startTime, host: request.host, port: request.port,
+                            rule: rewrite.matchedRule ?? "URL Rewrite",
+                            policy: "REWRITE", download: Int64(payload.count),
+                            failed: false))
+                        client.cancel(); return
+                    }
+                }
+
                 let decision = engine.decision(host: request.host)
                 let node = decision.node
                 recordContext = (request.host, request.port, decision.rule, node.name)
                 NSLog("[SurgeClone] \(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
-
-                let clientStream = NWConnectionStream(client)
                 if node.kind == .reject {
                     try? await clientStream.send(Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
                     TrafficStore.append(TrafficRecord(time: startTime, host: request.host,
@@ -72,7 +126,88 @@ final class LocalProxyServer {
                 }
 
                 let upstream: any ByteStream
-                if request.isConnect {
+                if request.isConnect,
+                   MITMHostnameMatcher.shouldIntercept(host: request.host,
+                                                      config: profile.mitm) {
+                    if node.kind == .direct {
+                        // MITM：先起回环 TLS listener（identity 签发失败在此
+                        // 抛错、尚未回 200，可回退透传），再回 200 并把客户端
+                        // 与拼接端点原始转发；解密会话内部应用重写/脚本并
+                        // 重新加密转发，流量按解密后字节记录。
+                        let terminator = MITMTerminator(
+                            context: MITMContext(host: request.host, port: request.port,
+                                                 profile: profile, scriptHook: scriptHook,
+                                                 urlEngine: engines.url,
+                                                 headerEngine: engines.header),
+                            caStore: caStore, queue: queue)
+                        let terminatorKey = UUID()
+                        var splice: NWConnection?
+                        do {
+                            splice = try await terminator.start { [weak self] result in
+                                if let self {
+                                    self.lock.lock()
+                                    self.terminators.removeValue(forKey: terminatorKey)
+                                    self.lock.unlock()
+                                }
+                                TrafficStore.append(TrafficRecord(
+                                    time: startTime, host: request.host,
+                                    port: request.port, rule: decision.rule,
+                                    policy: node.name, upload: result.upload,
+                                    download: result.download, failed: result.failed))
+                            }
+                        } catch {
+                            NSLog("[SurgeClone] MITM 启动失败（\(request.host)），回退透传：\(error)")
+                        }
+                        if let splice {
+                            lock.lock(); terminators[terminatorKey] = terminator; lock.unlock()
+                            // 流量改由 terminator onFinish 记录，外层 catch 不再重复记。
+                            recordContext = nil
+                            try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+                            sentConnectOK = true
+                            let spliceStream = NWConnectionStream(splice)
+                            upstreamRef = spliceStream
+                            if !rest.isEmpty { try await spliceStream.send(rest) }
+                            let relayKey = UUID()
+                            // 拼接 Relay 只搬运 TLS 密文字节，不计流量
+                            // （MITM 会话按明文字节经 onFinish 记录，避免重复）。
+                            let relay = Relay(client: clientStream, upstream: spliceStream) { [weak self] _, _, _ in
+                                if let self {
+                                    self.lock.lock()
+                                    self.relays.removeValue(forKey: relayKey)
+                                    self.lock.unlock()
+                                }
+                            }
+                            lock.lock(); relays[relayKey] = relay; lock.unlock()
+                            relay.start()
+                            return
+                        }
+                        // MITM 启动失败：落入下方普通 CONNECT 透传。
+                        upstream = try await Upstream.connect(node: node,
+                                                              targetHost: request.host,
+                                                              targetPort: request.port)
+                        upstreamRef = upstream
+                        try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+                        sentConnectOK = true
+                        if !rest.isEmpty {
+                            try await upstream.send(rest)
+                            initialUpload += Int64(rest.count)
+                        }
+                    } else {
+                        // 非 DIRECT 节点之上无公开 API 再套 TLS 客户端，
+                        // MITM 无法重新加密，回退透传（见 MITM.swift 限制 3）。
+                        NSLog("[SurgeClone] \(request.host) 命中 MITM 但节点为 \(node.name)（非 DIRECT），回退透传不解密")
+                        upstream = try await Upstream.connect(node: node,
+                                                              targetHost: request.host,
+                                                              targetPort: request.port)
+                        upstreamRef = upstream
+                        try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+                        sentConnectOK = true
+                        if !rest.isEmpty {
+                            try await upstream.send(rest)
+                            initialUpload += Int64(rest.count)
+                        }
+                    }
+                } else if request.isConnect {
                     upstream = try await Upstream.connect(node: node,
                                                           targetHost: request.host,
                                                           targetPort: request.port)
@@ -84,6 +219,14 @@ final class LocalProxyServer {
                         initialUpload += Int64(rest.count)
                     }
                 } else if node.kind == .http || node.kind == .https {
+                    // Header Rewrite（http-request 阶段）先作用于请求头。
+                    var effectiveHead = request.head
+                    if engines.header.hasRules(phase: .request),
+                       var parsed = HTTPHead.parse(Data(request.head.utf8)) {
+                        parsed.headers = engines.header.apply(
+                            phase: .request, url: request.target, headers: parsed.headers)
+                        effectiveHead = String(decoding: parsed.serialized(), as: UTF8.self)
+                    }
                     // HTTP 上游：原样转发 absolute-form 请求（不走 CONNECT）。
                     guard let h = node.host, let p = node.port else {
                         throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
@@ -94,10 +237,10 @@ final class LocalProxyServer {
                                                              skipCertVerify: node.boolOption("skip-cert-verify"))
                     upstream = NWConnectionStream(conn)
                     upstreamRef = upstream
-                    var raw = head
-                    if let u = node.username, !head.lowercased().contains("proxy-authorization:") {
+                    var raw = effectiveHead
+                    if let u = node.username, !effectiveHead.lowercased().contains("proxy-authorization:") {
                         let cred = Data("\(u):\(node.password ?? "")".utf8).base64EncodedString()
-                        raw = head.replacingOccurrences(of: "\r\n\r\n",
+                        raw = effectiveHead.replacingOccurrences(of: "\r\n\r\n",
                                                         with: "\r\nProxy-Authorization: Basic \(cred)\r\n\r\n")
                     }
                     let payload = Data(raw.utf8) + rest
@@ -109,7 +252,15 @@ final class LocalProxyServer {
                                                           targetHost: request.host,
                                                           targetPort: request.port)
                     upstreamRef = upstream
-                    let payload = Data(request.rewrittenHead().utf8) + rest
+                    // Header Rewrite（http-request 阶段）后改 origin-form。
+                    var effectiveHead = request.head
+                    if engines.header.hasRules(phase: .request),
+                       var parsed = HTTPHead.parse(Data(request.head.utf8)) {
+                        parsed.headers = engines.header.apply(
+                            phase: .request, url: request.target, headers: parsed.headers)
+                        effectiveHead = String(decoding: parsed.serialized(), as: UTF8.self)
+                    }
+                    let payload = Data(request.rewrittenHead(effectiveHead: effectiveHead).utf8) + rest
                     try await upstream.send(payload)
                     initialUpload += Int64(payload.count)
                 }
@@ -190,12 +341,15 @@ struct HTTPProxyRequest {
     }
 
     /// absolute-form → origin-form，并去掉 Proxy-* 头。
-    func rewrittenHead() -> String {
+    func rewrittenHead() -> String { rewrittenHead(effectiveHead: head) }
+
+    /// 同上，但基于 Header Rewrite 后的头文本（请求行仍取自该文本）。
+    func rewrittenHead(effectiveHead: String) -> String {
         let url = URL(string: target)
         var path = url?.path ?? "/"
         if path.isEmpty { path = "/" }
         if let q = url?.query { path += "?" + q }
-        var lines = head.components(separatedBy: "\r\n")
+        var lines = effectiveHead.components(separatedBy: "\r\n")
         guard !lines.isEmpty else { return head }
         let version = lines[0].split(separator: " ").last.map(String.init) ?? "HTTP/1.1"
         lines[0] = "\(method) \(path) \(version)"

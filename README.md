@@ -44,8 +44,9 @@ Shadowsocks / Trojan / VLESS，HTTPS 走 CONNECT 隧道双向转发并记录流�
 - Surge 风格配置解析：`[General]`、`[Proxy]`
   （direct/reject/http/https/socks5/ss/trojan/vless）、
   `[Proxy Group]`（select/url-test/fallback，含 policy-path 订阅）、`[Rule]`
-  （DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 /
-  RULE-SET / DOMAIN-SET / FINAL；GEOIP、PROCESS-NAME 等为占位、永不命中）。
+  （DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / GEOIP /
+  RULE-SET / DOMAIN-SET / FINAL；PROCESS-NAME 等仍为占位）、
+  `[MITM]`、`[URL Rewrite]`、`[Header Rewrite]`、`[Script]`。
   解析问题汇总报告（错误/警告）。
 - RULE-SET / DOMAIN-SET：远程下载、App Group 缓存、按 update-interval 过期刷新、
   规则集文本解析（类型行/纯域名/纯 IP/CIDR/Clash payload 行），引擎匹配时展开；
@@ -63,21 +64,50 @@ Shadowsocks / Trojan / VLESS，HTTPS 走 CONNECT 隧道双向转发并记录流�
   HTTP(S) 上游 CONNECT 与 SOCKS5（含用户名密码）保持原有实现。
 - SwiftUI 界面：连接开关与状态、流量概览、策略组列表/切换/延迟/测速、
   配置导入/编辑与错误提示、规则列表、请求日志、设置。
-- 单元测试覆盖解析、规则顺序、规则集展开、订阅合并、URI 解析、延迟选优等。
+- UDP 转发（第三期）：TUN 包 IPv4/IPv6 UDP 解析与回包封装，按规则分流——
+  DIRECT 直连、SOCKS5 UDP ASSOCIATE、Shadowsocks UDP AEAD（SIP004）、
+  REJECT/不支持协议丢弃；五元组会话复用与超时清理。
+- DNS（第三期）：`dns-server` 多服务器转发、`encrypted-dns-server` DoH
+  （RFC 8484）、DOMAIN 规则 REJECT 返回 NXDOMAIN；Fake-IP 可开关
+  （`fake-ip = true`、`fake-ip-range`，默认关），域名↔假 IP 映射与还原。
+- GEOIP（第三期）：纯 Swift MaxMind DB 读取器（24/28/32-bit record、
+  全数据类型解码、IPv4/IPv6），`geoip-db-url` 下载缓存与过期刷新；
+  无库时不命中并日志提示。只支持未压缩 .mmdb 直链。
+- MITM（第四期）：本地 CA 自签（EC P-256、自写 DER/X.509、Keychain 存储）、
+  按 host 签发叶子证书、CONNECT 命中 hostname 时 TLS 终止与重新加密转发
+  （HTTP/1.1）；CA 需用户手动安装并开启完全信任。
+- URL/Header 重写（第四期）：302/307/reject 系、header-add/del/replace，
+  在普通 HTTP 与 MITM 路径生效。
+- 脚本引擎（第四期）：JavaScriptCore 执行 http-request/http-response/cron/
+  generic 脚本，$request/$response/$done/$httpClient/$notification/
+  $persistentStore/console/$argument/setTimeout，远程脚本下载缓存，
+  cron 五段表达式与 App 侧调度（前台 Timer + BGAppRefresh）。
+- 单元测试覆盖解析、规则、规则集、订阅、URI、延迟选优、IP/UDP/DNS 包、
+  Fake-IP、MMDB 构造与查询、重写、cron、JS 执行等。
 
 ## 未实现 / 限制（不要当成完整 Surge）
 
-- **UDP / QUIC 不转发**；不经系统 HTTP 代理的流量进入 tun 接口后不做包转发。
-  完整 tun 转发需集成 tun2socks 类组件（如 sing-box、hev-socks5-tunnel 等，
-  需自行评估许可证与体积），这是做成可用代理 App 的关键一步。
-  ss UDP relay、Trojan UDP ASSOCIATE、VLESS UDP 同样不支持。
+- **TCP TUN 包不转发**：UDP 已做包级中继，但不经系统 HTTP 代理的 TCP
+  进入 tun 后仍被丢弃（计数+日志）；完整 TCP tun 转发需集成 tun2socks 类
+  组件（如 sing-box、hev-socks5-tunnel 等，需自行评估许可证与体积）。
+  Trojan/VLESS/HTTP(S) 节点无 UDP（QUIC 丢弃后靠应用回退 TCP 代理）；
+  IP 分片不重组；原生 IPv6 未设 ipv6Settings、绕过隧道（已知泄漏面）。
 - **VLESS REALITY 未实现**（配置/URI 中出现会明确报错，不会静默降级）；
   flow/xtls-vision、Trojan over WebSocket、ss 2022 版与旧流加密、
   ss plugin、VMess/Hysteria、Clash YAML 订阅未实现。
 - 测速为节点 TCP 握手延迟，非经代理到 testURL 的 HTTP 延迟：
   端口可达但代理认证失败时仍会显示延迟。
-- GEOIP 无数据库（占位不命中）；无 MITM、无脚本；
-  DNS 为静态设置，未做 Fake-IP / DoH 分流。
+- GEOIP 只对 IP 字面量命中（域名不解析）；整库载入内存，City 级大库慎用；
+  不解压 .gz/.zip 数据库。DNS 上游不经代理节点；Fake-IP 模式下 IP-CIDR
+  规则对被假 IP 域名不生效。
+- MITM 仅 DIRECT 节点解密（代理节点上无法再套 TLS 客户端，命中时回退
+  透传并日志）；仅 HTTP/1.1，h2/QUIC 不解密，证书固定 App 仍拒绝；
+  PKCS#12 未加密 keyBag 能否被 iOS SecPKCS12Import 接受未经真机验证，
+  失败时自动回退透传；ca-p12/ca-passphrase 导入未实现。
+- 脚本：JS 死循环无法强制杀死（JavaScriptCore 无硬中断，看门狗只保证
+  调用方按时放行，脚本来源需可信）；body 仅 UTF-8 文本；$httpClient
+  直连不经代理规则；cron 后台不保证准点/必跑；[Script] pattern 含逗号
+  会被误切（已知解析限制）。
 - Relay 不支持半关闭（一端 EOF 拆两端）；上游建连暂无统一超时。
 - 规则集/订阅手动刷新只更新缓存，运行中的 Tunnel 需重启或等其启动时
   后台刷新才生效；合法但为空的规则集/订阅会被当下载失败保留旧缓存。
@@ -160,11 +190,11 @@ FINAL,Proxy
 
 ## 后续路线（按优先级建议）
 
-1. 集成 tun2socks 类内核，实现完整 tun 转发（含 UDP/QUIC）——可用性的分水岭。
+1. 集成 tun2socks 类内核，实现完整 TCP tun 转发——可用性的分水岭。
 2. VLESS REALITY、Hysteria2 等协议（通常随内核一起引入）。
-3. GeoIP 数据库与 GEOIP 规则；DNS 分流（Fake-IP、DoH）。
+3. MITM 代理节点解密（需内核提供 TLS-over-stream）、HTTP/2 解密。
 4. 经代理的 HTTP 测速（generate_204）、按需连接（On Demand）、小组件。
-5. MITM / 脚本（如确有需求，注意审核与合规风险）。
+5. App 内 CA 证书导出/安装引导界面。
 
 ## 合规提醒
 

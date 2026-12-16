@@ -23,6 +23,8 @@ final class AppState: ObservableObject {
     @Published private(set) var trafficRecords: [TrafficRecord] = []
     /// 累计上行 / 下行字节数。
     @Published private(set) var totals: (upload: Int64, download: Int64) = (0, 0)
+    /// cron / generic 脚本调度器（配置变化时同步）。
+    let scriptScheduler = ScriptScheduler()
 
     init() {
         let saved = SharedConfig.loadProfileText()
@@ -38,6 +40,7 @@ final class AppState: ObservableObject {
         let r = SurgeParser.parse(profileText)
         profile = r.profile
         issues = r.issues
+        scriptScheduler.configure(profile: profile)
         // 给没有记录的 select 组补默认选择
         for g in profile.groups where g.kind == .select && selections[g.name] == nil {
             selections[g.name] = g.selected ?? g.members.first

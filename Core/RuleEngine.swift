@@ -9,6 +9,13 @@ public final class RuleEngine {
     public var ruleSets: [String: [Rule]] = [:]
     /// 节点延迟（毫秒），key 为节点名；url-test / fallback 据此选优（LatencyTester 填充）。
     public var latencies: [String: Int] = [:]
+    /// GeoIP 数据库，GEOIP 规则据此查国家码（GeoIPStore 加载后注入）。
+    /// 为 nil 时 GEOIP 永不命中（域名目标同样不命中，不做 DNS 解析）。
+    public var geoIP: GeoIPDatabase? {
+        didSet { didLogMissingGeoIP = false }
+    }
+    /// 无库提示是否已打过：只提示一次，注入/更换库后重置，避免刷屏。
+    private var didLogMissingGeoIP = false
 
     public init(profile: Profile) {
         self.profile = profile
@@ -58,8 +65,21 @@ public final class RuleEngine {
         case "IP-CIDR": return Self.ipv4(host).map { Self.cidrContains(network: v, ip: $0) } ?? false
         case "IP-CIDR6": return Self.ipv6CIDRContains(network: v, host: host)
         case "FINAL": return true
-        // 以下为占位：MVP 无 GeoIP 数据库 / 进程信息 / URL 路径，永不命中。
-        case "GEOIP", "PROCESS-NAME", "USER-AGENT", "URL-REGEX", "DEST-PORT":
+        case "GEOIP":
+            // 仅 IP 字面量查库比对国家码（大小写不敏感）；域名不解析、不命中。
+            guard GeoIPDatabase.isIPAddress(host) else { return false }
+            guard let geoIP else {
+                if !didLogMissingGeoIP {
+                    didLogMissingGeoIP = true
+                    NSLog("[SurgeClone] GEOIP 规则需要 GeoIP 数据库"
+                          + "（[General] 配置 geoip-db-url），当前无库，GEOIP 不命中")
+                }
+                return false
+            }
+            guard let code = geoIP.countryCode(forIP: host) else { return false }
+            return code.caseInsensitiveCompare(rule.value) == .orderedSame
+        // 以下为占位：无进程信息 / URL 路径，永不命中。
+        case "PROCESS-NAME", "USER-AGENT", "URL-REGEX", "DEST-PORT":
             return false
         default:
             return false

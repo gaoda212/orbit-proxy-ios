@@ -77,12 +77,76 @@ public struct Rule: Codable, Identifiable, Equatable {
     }
 }
 
+/// [MITM] 段：hostname 为需解密的域名模式（支持 *.example.com 与 - 排除项），
+/// 其余键（ca-passphrase / ca-p12 / skip-server-cert-verify 等）原样存 options。
+public struct MITMConfig: Codable, Equatable {
+    public var enabled: Bool = false
+    public var hostnames: [String] = []
+    public var options: [String: String] = [:]
+    public init() {}
+}
+
+/// [URL Rewrite] 一行：pattern replacement action（302/307/reject/reject-200 等）。
+public struct URLRewriteRule: Codable, Identifiable, Equatable {
+    public var id: String { raw }
+    public let pattern: String
+    public let replacement: String
+    public let action: String
+    public let raw: String
+    public init(pattern: String, replacement: String, action: String, raw: String) {
+        self.pattern = pattern; self.replacement = replacement
+        self.action = action; self.raw = raw
+    }
+}
+
+/// [Header Rewrite] 一行：
+/// http-request <url-pattern> header-add|header-del|header-replace <name> [value]
+public struct HeaderRewriteRule: Codable, Identifiable, Equatable {
+    public var id: String { raw }
+    public let phase: String       // http-request / http-response
+    public let pattern: String     // URL 正则
+    public let operation: String   // header-add / header-del / header-replace
+    public let headerName: String
+    public let headerValue: String?
+    public let raw: String
+    public init(phase: String, pattern: String, operation: String,
+                headerName: String, headerValue: String?, raw: String) {
+        self.phase = phase; self.pattern = pattern; self.operation = operation
+        self.headerName = headerName; self.headerValue = headerValue; self.raw = raw
+    }
+}
+
+/// [Script] 一行：name = type=http-request, pattern=..., script-path=..., requires-body=true
+/// cron 类型用 cronexp=...（五段 cron 表达式）。其余参数存 options。
+public struct ScriptRule: Codable, Identifiable, Equatable {
+    public var id: String { name }
+    public let name: String
+    public let type: String        // http-request / http-response / cron / generic
+    public let pattern: String?
+    public let scriptPath: String?
+    public let requiresBody: Bool
+    public let cronExpression: String?
+    public let options: [String: String]
+    public let raw: String
+    public init(name: String, type: String, pattern: String?, scriptPath: String?,
+                requiresBody: Bool, cronExpression: String?,
+                options: [String: String], raw: String) {
+        self.name = name; self.type = type; self.pattern = pattern
+        self.scriptPath = scriptPath; self.requiresBody = requiresBody
+        self.cronExpression = cronExpression; self.options = options; self.raw = raw
+    }
+}
+
 /// 一份完整配置（对应一个 Surge profile）。
 public struct Profile: Codable, Equatable {
     public var general: [String: String] = [:]
     public var proxies: [ProxyNode] = []
     public var groups: [ProxyGroup] = []
     public var rules: [Rule] = []
+    public var mitm = MITMConfig()
+    public var urlRewrites: [URLRewriteRule] = []
+    public var headerRewrites: [HeaderRewriteRule] = []
+    public var scripts: [ScriptRule] = []
 
     public init() {}
 

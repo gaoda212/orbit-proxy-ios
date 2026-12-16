@@ -1,0 +1,977 @@
+import Foundation
+import Network
+import NetworkExtension
+import CryptoKit
+
+// MARK: - TUN UDP 中继 + 包泵（第三期）
+//
+// 数据路径：NEPacketTunnelFlow 读到的 IP 包经 PacketFlowPump 交给
+// UDPRelay，按规则决策分流：
+// - UDP/53 → DNSService（拦截处理，见 DNSService.swift 文件头）；
+// - DIRECT → NWConnection UDP 直连目标，响应封装回 IP/UDP 包写回 TUN；
+// - SOCKS5 → UDP ASSOCIATE（TCP 控制连接保活 + UDP 中继封装 RFC 1928）；
+// - Shadowsocks → UDP AEAD（SIP004：每包随机 salt + 地址头 + 载荷整体
+//   AEAD 加密，nonce 恒 0）；
+// - REJECT / http / https / trojan / vless → 丢弃并限流日志。
+//   http(s) 代理本身无 UDP；trojan/vless 的 UDP（over TLS / XUDP）本期
+//   未实现——这类节点的 UDP（如 QUIC）被丢弃后，应用通常回退到 TCP，
+//   经系统 HTTP 代理路径走通，是可接受的降级。
+// - TCP 包 → 明确不转发（计数 + 限流日志）。TCP 仍走系统 HTTP/HTTPS
+//   代理（NEProxySettings → LocalProxyServer）；绕过系统代理的直连 TCP
+//   进入 TUN 后会被丢弃，这是当前架构的已知限制，完整解决需 tun2socks
+//   类组件，见 README 路线图。ICMP/其它协议同样丢弃（ping 不通）。
+//
+// 会话表按五元组（源/目的地址+端口，协议恒 UDP）+ 节点名复用：
+// 同一流的后续包复用已建立的 NWConnection / SOCKS5 关联；节点变化
+// （切组）则新建会话。空闲 120 秒清理，会话数上限 512。
+// 响应包的源地址恒为客户端原本的目的地址（NAT 式伪装）：即使上游
+// 实际从别的地址回包（域名解析结果、SOCKS5 中继报告的源），客户端
+// 的 UDP socket 也能匹配上。
+//
+// 线程模型：会话表与状态 confined 在串行队列 queue 上；NWConnection
+// 回调也投递到同一队列；DNS 异步处理完成后回队列写包。
+
+/// 限流日志：同一类别 10 秒最多一条，附带被抑制条数，避免刷屏
+/// （TCP 丢弃、REJECT 等高频事件）。
+final class RateLimitedLogger {
+    private let lock = NSLock()
+    private var lastLog: [String: Date] = [:]
+    private var suppressed: [String: Int] = [:]
+    private let interval: TimeInterval
+
+    init(interval: TimeInterval = 10) { self.interval = interval }
+
+    func log(category: String, _ message: @autoclosure () -> String) {
+        let now = Date()
+        lock.lock()
+        if let last = lastLog[category], now.timeIntervalSince(last) < interval {
+            suppressed[category, default: 0] += 1
+            lock.unlock()
+            return
+        }
+        let count = suppressed[category] ?? 0
+        lastLog[category] = now
+        suppressed[category] = 0
+        lock.unlock()
+        let suffix = count > 0 ? "（另抑制 \(count) 条同类日志）" : ""
+        NSLog("[SurgeClone] \(message())\(suffix)")
+    }
+}
+
+/// 中继计数器（stopTunnel 时汇总日志，便于诊断）。
+struct UDPRelayCounters {
+    var udpPackets = 0
+    var udpForwarded = 0
+    var dnsPackets = 0
+    var tcpDropped = 0
+    var otherProtocolDropped = 0
+    var malformedDropped = 0
+    var rejectedDropped = 0
+    var unsupportedDropped = 0
+    var responsePackets = 0
+}
+
+final class UDPRelay {
+
+    /// 响应包回调：(完整 IP 包, 地址族 AF_INET/AF_INET6)。
+    /// 由 PacketFlowPump 设置，转发到 flow.writePackets。
+    var onResponsePacket: ((Data, Int32) -> Void)?
+
+    private let engine: RuleEngine
+    private let dnsService: DNSService
+    private let queue = DispatchQueue(label: "com.example.surgeclone.udp-relay")
+    private let logger = RateLimitedLogger()
+
+    private struct SessionKey: Hashable {
+        let sourceAddress: [UInt8]
+        let sourcePort: UInt16
+        let destinationAddress: [UInt8]
+        let destinationPort: UInt16
+        let nodeName: String
+    }
+
+    // 以下状态只在 queue 上访问。
+    private var sessions: [SessionKey: UDPSessionBase] = [:]
+    private var cleanupTimer: DispatchSourceTimer?
+    private var running = false
+    private var nextIdentification: UInt16 = 0
+
+    private let countersLock = NSLock()
+    private var counters = UDPRelayCounters()
+
+    private let sessionIdleTimeout: TimeInterval = 120
+    private let maxSessions = 512
+
+    init(engine: RuleEngine, dnsService: DNSService) {
+        self.engine = engine
+        self.dnsService = dnsService
+    }
+
+    // MARK: 生命周期
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self, !self.running else { return }
+            self.running = true
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now() + 30, repeating: 30)
+            timer.setEventHandler { [weak self] in self?.cleanupIdleSessions() }
+            timer.resume()
+            self.cleanupTimer = timer
+            NSLog("[SurgeClone] UDP 中继已启动")
+        }
+    }
+
+    func stop() {
+        queue.sync {
+            running = false
+            cleanupTimer?.cancel()
+            cleanupTimer = nil
+            for session in sessions.values { session.cancel() }
+            sessions.removeAll()
+        }
+        NSLog("[SurgeClone] UDP 中继已停止：\(countersSnapshot())")
+    }
+
+    func countersSnapshot() -> UDPRelayCounters {
+        countersLock.lock(); defer { countersLock.unlock() }
+        return counters
+    }
+
+    private func bump(_ mutate: (inout UDPRelayCounters) -> Void) {
+        countersLock.lock()
+        mutate(&counters)
+        countersLock.unlock()
+    }
+
+    // MARK: 入包处理
+
+    /// 处理一个 TUN 读到的 IP 包。可从任意线程调用。
+    func handle(packet: Data) {
+        let parsed: ParsedIPPacket
+        do {
+            parsed = try IPPacket.parse(packet)
+        } catch {
+            bump { $0.malformedDropped += 1 }
+            logger.log(category: "malformed", "IP 包解析失败，丢弃：\(error)")
+            return
+        }
+
+        if parsed.isTCP {
+            // 明确不转发：TCP 走系统 HTTP 代理路径（见文件头）。
+            bump { $0.tcpDropped += 1 }
+            logger.log(category: "tcp-drop",
+                       "TCP TUN 包不转发（走系统代理路径）："
+                       + "\(parsed.sourceString) -> \(parsed.destinationString)")
+            return
+        }
+        guard parsed.isUDP else {
+            bump { $0.otherProtocolDropped += 1 }
+            logger.log(category: "other-proto",
+                       "不支持的 IP 协议 \(parsed.protocolNumber) 包丢弃："
+                       + "\(parsed.sourceString) -> \(parsed.destinationString)")
+            return
+        }
+
+        let segment: UDPSegment
+        do {
+            segment = try IPPacket.parseUDP(parsed, verifyChecksum: true)
+        } catch {
+            bump { $0.malformedDropped += 1 }
+            logger.log(category: "malformed", "UDP 段解析失败，丢弃：\(error)")
+            return
+        }
+        bump { $0.udpPackets += 1 }
+        guard segment.destinationPort != 0 else {
+            bump { $0.malformedDropped += 1 }
+            logger.log(category: "malformed", "UDP 目的端口为 0，丢弃")
+            return
+        }
+
+        // DNS 拦截：所有 UDP/53 交 DNSService（含应用自选的 8.8.8.8 等，
+        // 防止绕过规则/DoH/Fake-IP）。取舍：本想经代理节点发出的 DNS
+        // 查询也会被拦截，改为按 dns-server/DoH 配置解析（见 DNSService）。
+        if segment.destinationPort == 53 {
+            bump { $0.dnsPackets += 1 }
+            handleDNS(parsed: parsed, segment: segment)
+            return
+        }
+
+        queue.async { [weak self] in
+            self?.forwardUDP(parsed: parsed, segment: segment)
+        }
+    }
+
+    private func handleDNS(parsed: ParsedIPPacket, segment: UDPSegment) {
+        let query = segment.payload
+        Task { [weak self] in
+            guard let self, let response = await self.dnsService.handle(query: query)
+            else { return }
+            self.queue.async { [weak self] in
+                guard let self, self.running else { return }
+                self.emitResponse(payload: response,
+                                  fromAddress: parsed.destinationAddress,
+                                  fromPort: segment.destinationPort,
+                                  toAddress: parsed.sourceAddress,
+                                  toPort: segment.sourcePort)
+            }
+        }
+    }
+
+    /// 在 queue 上执行：决策 + 会话查找/创建 + 发送。
+    private func forwardUDP(parsed: ParsedIPPacket, segment: UDPSegment) {
+        guard running else { return }
+
+        // 目的为假 IP 时先还原域名，按域名决策并把域名交给代理端解析；
+        // 映射已被淘汰则无法路由，丢弃（客户端重新查询可恢复）。
+        let targetHost: String
+        if dnsService.isFakeIP(parsed.destinationAddress) {
+            guard let domain = dnsService.domain(forFakeIP: parsed.destinationAddress)
+            else {
+                bump { $0.malformedDropped += 1 }
+                logger.log(category: "fake-ip-unknown",
+                           "假 IP \(parsed.destinationString) 无映射（可能已被淘汰），丢弃")
+                return
+            }
+            targetHost = domain
+        } else {
+            targetHost = parsed.destinationString
+        }
+
+        let decision = engine.decision(host: targetHost)
+        let node = decision.node
+
+        switch node.kind {
+        case .reject:
+            bump { $0.rejectedDropped += 1 }
+            logger.log(category: "reject",
+                       "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
+            return
+        case .http, .https, .trojan, .vless:
+            bump { $0.unsupportedDropped += 1 }
+            logger.log(category: "unsupported-\(node.kind.rawValue)",
+                       "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发，丢弃 "
+                       + "\(targetHost):\(segment.destinationPort)（\(decision.rule)）")
+            return
+        case .direct, .socks5, .ss:
+            break
+        }
+        // Surge 节点参数 udp-relay=false 表示该节点不中继 UDP，尊重配置。
+        if node.kind != .direct,
+           node.option("udp-relay")?.lowercased() == "false" {
+            bump { $0.unsupportedDropped += 1 }
+            logger.log(category: "udp-relay-off",
+                       "节点 \(node.name) 配置 udp-relay=false，UDP 丢弃")
+            return
+        }
+
+        let key = SessionKey(sourceAddress: parsed.sourceAddress,
+                             sourcePort: segment.sourcePort,
+                             destinationAddress: parsed.destinationAddress,
+                             destinationPort: segment.destinationPort,
+                             nodeName: node.name)
+        if let session = sessions[key] {
+            session.lastActivity = Date()
+            session.send(payload: segment.payload)
+            bump { $0.udpForwarded += 1 }
+            return
+        }
+        guard sessions.count < maxSessions else {
+            bump { $0.unsupportedDropped += 1 }
+            logger.log(category: "session-full",
+                       "UDP 会话数达上限 \(maxSessions)，新流丢弃")
+            return
+        }
+
+        let session: UDPSessionBase
+        do {
+            session = try makeSession(key: key, node: node,
+                                      targetHost: targetHost,
+                                      targetPort: segment.destinationPort,
+                                      parsed: parsed, segment: segment)
+        } catch {
+            bump { $0.unsupportedDropped += 1 }
+            logger.log(category: "session-create",
+                       "UDP 会话创建失败 \(node.name) -> \(targetHost):\(segment.destinationPort)：\(error)")
+            return
+        }
+        sessions[key] = session
+        session.start()
+        session.send(payload: segment.payload)
+        bump { $0.udpForwarded += 1 }
+        NSLog("[SurgeClone] UDP 新会话 \(parsed.sourceString):\(segment.sourcePort) -> "
+              + "\(targetHost):\(segment.destinationPort) 经 \(node.name)（\(decision.rule)）")
+    }
+
+    private func makeSession(key: SessionKey, node: ProxyNode,
+                             targetHost: String, targetPort: UInt16,
+                             parsed: ParsedIPPacket,
+                             segment: UDPSegment) throws -> UDPSessionBase {
+        // 响应回调：回 queue 更新活跃时间并封装回包。
+        let onPayload: (Data) -> Void = { [weak self] payload in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, self.running,
+                      let session = self.sessions[key] else { return }
+                session.lastActivity = Date()
+                self.emitResponse(payload: payload,
+                                  fromAddress: parsed.destinationAddress,
+                                  fromPort: segment.destinationPort,
+                                  toAddress: parsed.sourceAddress,
+                                  toPort: segment.sourcePort)
+            }
+        }
+        let onFailure: (String) -> Void = { [weak self] reason in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, let session = self.sessions.removeValue(forKey: key)
+                else { return }
+                session.cancel()
+                self.logger.log(category: "session-failed",
+                                "UDP 会话结束 \(node.name) -> \(targetHost):\(targetPort)：\(reason)")
+            }
+        }
+
+        switch node.kind {
+        case .direct:
+            // targetHost 为域名（假 IP 还原且决策变 DIRECT）时 NWConnection
+            // 在隧道外系统解析后直连；为 IP 时直接连该地址。
+            return DirectUDPSession(targetHost: targetHost, targetPort: targetPort,
+                                    queue: queue, onPayload: onPayload,
+                                    onFailure: onFailure)
+        case .socks5:
+            guard let host = node.host, let port = node.port,
+                  (1...65535).contains(port) else {
+                throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
+            }
+            return Socks5UDPSession(proxyHost: host, proxyPort: port, node: node,
+                                    targetHost: targetHost, targetPort: targetPort,
+                                    queue: queue, logger: logger,
+                                    onPayload: onPayload, onFailure: onFailure)
+        case .ss:
+            return try ShadowsocksUDPSession(node: node, targetHost: targetHost,
+                                             targetPort: targetPort,
+                                             queue: queue, logger: logger,
+                                             onPayload: onPayload,
+                                             onFailure: onFailure)
+        default:
+            throw Upstream.UpstreamError.badNode("UDP 不支持节点类型 \(node.kind.rawValue)")
+        }
+    }
+
+    /// 封装响应 IP/UDP 包并回调写回 TUN。须在 queue 上调用。
+    private func emitResponse(payload: Data, fromAddress: [UInt8], fromPort: UInt16,
+                              toAddress: [UInt8], toPort: UInt16) {
+        nextIdentification &+= 1
+        do {
+            let packet = try IPPacket.buildUDP(
+                sourceAddress: fromAddress, sourcePort: fromPort,
+                destinationAddress: toAddress, destinationPort: toPort,
+                payload: payload, identification: nextIdentification)
+            bump { $0.responsePackets += 1 }
+            onResponsePacket?(packet, fromAddress.count == 4 ? AF_INET : AF_INET6)
+        } catch {
+            bump { $0.malformedDropped += 1 }
+            logger.log(category: "emit", "响应包封装失败，丢弃：\(error)")
+        }
+    }
+
+    private func cleanupIdleSessions() {
+        let deadline = Date().addingTimeInterval(-sessionIdleTimeout)
+        let idle = sessions.filter { $0.value.lastActivity < deadline }
+        for (key, session) in idle {
+            sessions.removeValue(forKey: key)
+            session.cancel()
+        }
+        if !idle.isEmpty {
+            NSLog("[SurgeClone] UDP 会话空闲清理 \(idle.count) 个，剩余 \(sessions.count)")
+        }
+    }
+}
+
+// MARK: - UDP 会话基类
+
+/// 一个 UDP 流的上游会话。send/cancel 可从任意线程调用；
+/// onPayload/onFailure 由子类在收到数据/失败时调用（任意线程）。
+class UDPSessionBase {
+    /// 最后活跃时间，只在 UDPRelay 的 queue 上读写。
+    var lastActivity = Date()
+    let onPayload: (Data) -> Void
+    let onFailure: (String) -> Void
+
+    init(onPayload: @escaping (Data) -> Void,
+         onFailure: @escaping (String) -> Void) {
+        self.onPayload = onPayload
+        self.onFailure = onFailure
+    }
+
+    func start() {}
+    func send(payload: Data) {}
+    func cancel() {}
+}
+
+/// NWConnection UDP 接收循环的共用逻辑：逐个数据报交付，错误即失败。
+/// NWConnection UDP 是「已连接」语义，只收对端报文。
+func receiveUDPLoop(_ connection: NWConnection,
+                    isCancelled: @escaping () -> Bool,
+                    onDatagram: @escaping (Data) -> Void,
+                    onFailure: @escaping (String) -> Void) {
+    connection.receiveMessage { data, _, _, error in
+        if isCancelled() { return }
+        if let error {
+            onFailure("UDP 接收失败：\(error.localizedDescription)")
+            return
+        }
+        if let data, !data.isEmpty {
+            onDatagram(data)
+        }
+        if !isCancelled() {
+            receiveUDPLoop(connection, isCancelled: isCancelled,
+                           onDatagram: onDatagram, onFailure: onFailure)
+        }
+    }
+}
+
+// MARK: DIRECT 会话
+
+final class DirectUDPSession: UDPSessionBase {
+    private let connection: NWConnection
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var cancelled = false
+
+    init(targetHost: String, targetPort: UInt16, queue: DispatchQueue,
+         onPayload: @escaping (Data) -> Void,
+         onFailure: @escaping (String) -> Void) {
+        self.queue = queue
+        // targetPort 非 0 已由 UDPRelay 入口保证；.any 仅作类型兜底。
+        let port = NWEndpoint.Port(rawValue: targetPort) ?? .any
+        self.connection = NWConnection(host: NWEndpoint.Host(targetHost),
+                                       port: port, using: .udp)
+        super.init(onPayload: onPayload, onFailure: onFailure)
+    }
+
+    override func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self, !self.isCancelled else { return }
+            if case .failed(let error) = state {
+                self.onFailure("直连 UDP 失败：\(error.localizedDescription)")
+            }
+        }
+        connection.start(queue: queue)
+        receiveUDPLoop(connection, isCancelled: { [weak self] in
+            self?.isCancelled ?? true
+        }, onDatagram: { [weak self] data in
+            self?.onPayload(data)
+        }, onFailure: { [weak self] reason in
+            self?.onFailure(reason)
+        })
+    }
+
+    override func send(payload: Data) {
+        guard !isCancelled else { return }
+        connection.send(content: payload,
+                        completion: .contentProcessed { [weak self] error in
+            if let error, let self, !self.isCancelled {
+                self.onFailure("直连 UDP 发送失败：\(error.localizedDescription)")
+            }
+        })
+    }
+
+    override func cancel() {
+        lock.lock()
+        let first = !cancelled
+        cancelled = true
+        lock.unlock()
+        if first { connection.cancel() }
+    }
+
+    private var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+}
+
+// MARK: SOCKS5 UDP ASSOCIATE 会话
+
+/// RFC 1928 UDP ASSOCIATE：TCP 控制连接协商得到中继地址（BND），
+/// UDP 数据报经中继封装收发；TCP 控制连接关闭即关联终止。
+/// 限制：部分服务端要求 UDP 源 IP 与 TCP 客户端 IP 一致（同设备满足）；
+/// BND 若为服务端内网地址（NAT 后误报）则不可达，会话超时清理。
+final class Socks5UDPSession: UDPSessionBase {
+    private let proxyHost: String
+    private let proxyPort: Int
+    private let node: ProxyNode
+    private let targetHost: String
+    private let targetPort: UInt16
+    private let queue: DispatchQueue
+    private let logger: RateLimitedLogger
+
+    private let lock = NSLock()
+    private var cancelled = false
+    private var controlConnection: NWConnection?
+    private var udpConnection: NWConnection?
+    /// 关联建立前排队的载荷（上限 64 个，超出丢弃）。
+    private var pending: [Data] = []
+    private var ready = false
+
+    init(proxyHost: String, proxyPort: Int, node: ProxyNode,
+         targetHost: String, targetPort: UInt16,
+         queue: DispatchQueue, logger: RateLimitedLogger,
+         onPayload: @escaping (Data) -> Void,
+         onFailure: @escaping (String) -> Void) {
+        self.proxyHost = proxyHost
+        self.proxyPort = proxyPort
+        self.node = node
+        self.targetHost = targetHost
+        self.targetPort = targetPort
+        self.queue = queue
+        self.logger = logger
+        super.init(onPayload: onPayload, onFailure: onFailure)
+    }
+
+    override func start() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.establish()
+            } catch {
+                if !self.isCancelled {
+                    self.onFailure("SOCKS5 UDP ASSOCIATE 失败：\(error)")
+                }
+            }
+        }
+    }
+
+    private func establish() async throws {
+        // Upstream.socks5Handshake 只做 CONNECT（CMD=0x01 写死），
+        // 故此处自实现协商 + UDP ASSOCIATE（CMD=0x03）。
+        let control = try await Upstream.tcpConnect(host: proxyHost, port: proxyPort)
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            control.cancel()
+            return
+        }
+        controlConnection = control
+        lock.unlock()
+        do {
+            try await negotiate(control)
+            let relay = try await requestAssociate(control)
+            let udp = NWConnection(host: NWEndpoint.Host(relay.host),
+                                   port: relay.port, using: .udp)
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                udp.cancel()
+                control.cancel()
+                return
+            }
+            udpConnection = udp
+            ready = true
+            let queued = pending
+            pending.removeAll()
+            lock.unlock()
+
+            udp.stateUpdateHandler = { [weak self] state in
+                guard let self, !self.isCancelled else { return }
+                if case .failed(let error) = state {
+                    self.onFailure("SOCKS5 UDP 中继连接失败：\(error.localizedDescription)")
+                }
+            }
+            udp.start(queue: queue)
+            receiveUDPLoop(udp, isCancelled: { [weak self] in
+                self?.isCancelled ?? true
+            }, onDatagram: { [weak self] data in
+                guard let self else { return }
+                do {
+                    // 响应源地址不校验与目标一致（域名解析结果可能不同），
+                    // 回包源地址由 UDPRelay 伪装为原目的地址。
+                    let decoded = try Socks5UDPDatagram.decode(data)
+                    self.onPayload(decoded.payload)
+                } catch {
+                    self.logger.log(category: "socks5-udp-decode",
+                                    "SOCKS5 UDP 响应解码失败，丢弃：\(error)")
+                }
+            }, onFailure: { [weak self] reason in
+                self?.onFailure(reason)
+            })
+            monitorControl(control)
+            for payload in queued { send(payload: payload) }
+        } catch {
+            control.cancel()
+            throw error
+        }
+    }
+
+    /// 方法协商 + 用户名密码认证（RFC 1928/1929，与 CONNECT 路径一致）。
+    private func negotiate(_ control: NWConnection) async throws {
+        let methods: [UInt8] = node.username == nil ? [0x00] : [0x00, 0x02]
+        try await Upstream.send(control, Data([0x05, UInt8(methods.count)] + methods))
+        let selection = [UInt8](try await Upstream.receiveExact(control, 2))
+        guard selection[0] == 0x05 else {
+            throw Upstream.UpstreamError.handshakeFailed("SOCKS5 版本不符")
+        }
+        switch selection[1] {
+        case 0x00:
+            break
+        case 0x02:
+            guard let username = node.username else {
+                throw Upstream.UpstreamError.handshakeFailed("上游要求认证但未配置用户名")
+            }
+            let ub = [UInt8](username.utf8)
+            let pb = [UInt8]((node.password ?? "").utf8)
+            guard ub.count <= 255, pb.count <= 255 else {
+                throw Upstream.UpstreamError.badNode("用户名/密码过长")
+            }
+            try await Upstream.send(
+                control, Data([0x01, UInt8(ub.count)] + ub + [UInt8(pb.count)] + pb))
+            let auth = [UInt8](try await Upstream.receiveExact(control, 2))
+            guard auth[1] == 0x00 else {
+                throw Upstream.UpstreamError.handshakeFailed("SOCKS5 用户名密码认证失败")
+            }
+        default:
+            throw Upstream.UpstreamError.handshakeFailed(
+                "SOCKS5 无可接受的认证方法：\(selection[1])")
+        }
+    }
+
+    /// 发送 UDP ASSOCIATE 请求，解析 BND.ADDR/BND.PORT（中继端点）。
+    private func requestAssociate(_ control: NWConnection) async throws
+        -> (host: String, port: NWEndpoint.Port) {
+        // DST 填 0.0.0.0:0 表示客户端 UDP 源地址未知/不限。
+        try await Upstream.send(control,
+                                Data([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+        let head = [UInt8](try await Upstream.receiveExact(control, 4))
+        guard head[0] == 0x05 else {
+            throw Upstream.UpstreamError.handshakeFailed("SOCKS5 响应版本不符")
+        }
+        guard head[1] == 0x00 else {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "SOCKS5 UDP ASSOCIATE 失败，REP=\(head[1])")
+        }
+        let host: String
+        switch head[3] {
+        case 0x01:
+            let bytes = [UInt8](try await Upstream.receiveExact(control, 4))
+            host = IPAddressFormat.string(bytes)
+        case 0x04:
+            let bytes = [UInt8](try await Upstream.receiveExact(control, 16))
+            host = IPAddressFormat.string(bytes)
+        case 0x03:
+            let length = Int([UInt8](try await Upstream.receiveExact(control, 1))[0])
+            let bytes = [UInt8](try await Upstream.receiveExact(control, length))
+            host = String(decoding: bytes, as: UTF8.self)
+        default:
+            throw Upstream.UpstreamError.handshakeFailed(
+                "SOCKS5 响应 ATYP 未知：\(head[3])")
+        }
+        let portBytes = [UInt8](try await Upstream.receiveExact(control, 2))
+        let portValue = UInt16(portBytes[0]) << 8 | UInt16(portBytes[1])
+        guard let port = NWEndpoint.Port(rawValue: portValue) else {
+            throw Upstream.UpstreamError.handshakeFailed("SOCKS5 中继端口无效：\(portValue)")
+        }
+        // BND 为 0.0.0.0/:: 时服务端意为「用代理服务器地址」。
+        let effectiveHost = (host == "0.0.0.0" || host == "::") ? proxyHost : host
+        return (effectiveHost, port)
+    }
+
+    /// 监视 TCP 控制连接：关闭/出错即关联终止，结束会话。
+    private func monitorControl(_ control: NWConnection) {
+        control.receive(minimumIncompleteLength: 1, maximumLength: 4096) {
+            [weak self] _, _, isComplete, error in
+            guard let self, !self.isCancelled else { return }
+            if let error {
+                self.onFailure("SOCKS5 控制连接断开：\(error.localizedDescription)")
+            } else if isComplete {
+                self.onFailure("SOCKS5 控制连接被服务端关闭，UDP 关联终止")
+            } else {
+                // 控制连接不应再有数据；忽略并继续监视。
+                self.monitorControl(control)
+            }
+        }
+    }
+
+    override func send(payload: Data) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        guard ready, let udp = udpConnection else {
+            if pending.count < 64 {
+                pending.append(payload)
+            } else {
+                logger.log(category: "socks5-pending-full",
+                           "SOCKS5 UDP 关联未就绪且排队已满，丢弃数据报")
+            }
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        do {
+            let datagram = try Socks5UDPDatagram.encode(
+                host: targetHost, port: targetPort, payload: payload)
+            udp.send(content: datagram,
+                     completion: .contentProcessed { [weak self] error in
+                if let error, let self, !self.isCancelled {
+                    self.onFailure("SOCKS5 UDP 发送失败：\(error.localizedDescription)")
+                }
+            })
+        } catch {
+            logger.log(category: "socks5-encode",
+                       "SOCKS5 UDP 封装失败，丢弃：\(error)")
+        }
+    }
+
+    override func cancel() {
+        lock.lock()
+        let first = !cancelled
+        cancelled = true
+        let control = controlConnection
+        let udp = udpConnection
+        pending.removeAll()
+        lock.unlock()
+        if first {
+            control?.cancel()
+            udp?.cancel()
+        }
+    }
+
+    private var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+}
+
+// MARK: Shadowsocks UDP AEAD 会话
+
+/// SIP004 UDP：每包独立加密——[salt][AEAD(地址头 || 载荷)]，
+/// 子密钥 = HKDF-SHA1(主密钥, salt, "ss-subkey")，nonce 恒为 12 字节 0
+/// （每包新 salt 保证密钥不重用）。响应同格式，地址头为实际源地址。
+///
+/// 复用说明：Shadowsocks.swift 的 Method.parse / evpBytesToKey / subkey
+/// 为 internal，直接复用；但其 AEAD seal/open 是 ShadowsocksStream 的
+/// private 实例方法且带 TCP 分块计数器 nonce 语义，不便复用，故此处
+/// 基于 CryptoKit 按 UDP 语义（nonce=0）另行实现。
+final class ShadowsocksUDPSession: UDPSessionBase {
+    private let connection: NWConnection
+    private let queue: DispatchQueue
+    private let logger: RateLimitedLogger
+    private let method: Shadowsocks.Method
+    private let masterKey: Data
+    private let addressHeader: Data
+    private let lock = NSLock()
+    private var cancelled = false
+
+    init(node: ProxyNode, targetHost: String, targetPort: UInt16,
+         queue: DispatchQueue, logger: RateLimitedLogger,
+         onPayload: @escaping (Data) -> Void,
+         onFailure: @escaping (String) -> Void) throws {
+        guard let host = node.host, let port = node.port,
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)),
+              (1...65535).contains(port) else {
+            throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
+        }
+        guard let methodRaw = node.option("encrypt-method") else {
+            throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 encrypt-method")
+        }
+        guard let password = node.password ?? node.option("password"),
+              !password.isEmpty else {
+            throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 password")
+        }
+        self.method = try Shadowsocks.Method.parse(methodRaw)
+        self.masterKey = Shadowsocks.evpBytesToKey(password: password,
+                                                   keyLength: method.keyLength)
+        self.addressHeader = try SocksAddress.encode(host: targetHost,
+                                                     port: targetPort)
+        self.queue = queue
+        self.logger = logger
+        self.connection = NWConnection(host: NWEndpoint.Host(host),
+                                       port: nwPort, using: .udp)
+        super.init(onPayload: onPayload, onFailure: onFailure)
+    }
+
+    override func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self, !self.isCancelled else { return }
+            if case .failed(let error) = state {
+                self.onFailure("ss UDP 连接失败：\(error.localizedDescription)")
+            }
+        }
+        connection.start(queue: queue)
+        receiveUDPLoop(connection, isCancelled: { [weak self] in
+            self?.isCancelled ?? true
+        }, onDatagram: { [weak self] data in
+            self?.handleResponse(data)
+        }, onFailure: { [weak self] reason in
+            self?.onFailure(reason)
+        })
+    }
+
+    override func send(payload: Data) {
+        guard !isCancelled else { return }
+        do {
+            let salt = ProxyRandom.bytes(method.saltLength)
+            let subkey = Shadowsocks.subkey(masterKey: masterKey, salt: salt,
+                                            keyLength: method.keyLength)
+            var wire = salt
+            wire += try Self.aeadSeal(addressHeader + payload,
+                                      method: method, key: subkey)
+            connection.send(content: wire,
+                            completion: .contentProcessed { [weak self] error in
+                if let error, let self, !self.isCancelled {
+                    self.onFailure("ss UDP 发送失败：\(error.localizedDescription)")
+                }
+            })
+        } catch {
+            logger.log(category: "ss-udp-encrypt",
+                       "ss UDP 加密失败，丢弃：\(error)")
+        }
+    }
+
+    private func handleResponse(_ data: Data) {
+        do {
+            guard data.count > method.saltLength + 16 else {
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "ss UDP 响应过短：\(data.count) 字节")
+            }
+            let salt = Data(data.prefix(method.saltLength))
+            let sealed = Data(data.dropFirst(method.saltLength))
+            let subkey = Shadowsocks.subkey(masterKey: masterKey, salt: salt,
+                                            keyLength: method.keyLength)
+            let plain = try Self.aeadOpen(sealed, method: method, key: subkey)
+            let (_, consumed) = try SocksAddress.decode(plain)
+            onPayload(Data(plain.dropFirst(consumed)))
+        } catch {
+            // 密码/方法错误时每个响应都会失败，限流日志后丢弃；
+            // 会话靠空闲超时清理，不立即拆除（可能是杂包）。
+            logger.log(category: "ss-udp-decrypt",
+                       "ss UDP 响应解密/解析失败，丢弃：\(error)")
+        }
+    }
+
+    override func cancel() {
+        lock.lock()
+        let first = !cancelled
+        cancelled = true
+        lock.unlock()
+        if first { connection.cancel() }
+    }
+
+    private var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    // MARK: AEAD 原语（nonce 恒 0，见类型注释）
+
+    private static let zeroNonce = Data(repeating: 0, count: 12)
+
+    private static func aeadSeal(_ plaintext: Data, method: Shadowsocks.Method,
+                                 key: Data) throws -> Data {
+        do {
+            if method.isChaCha {
+                let box = try ChaChaPoly.seal(
+                    plaintext, using: SymmetricKey(data: key),
+                    nonce: ChaChaPoly.Nonce(data: zeroNonce))
+                return box.ciphertext + box.tag
+            } else {
+                let box = try AES.GCM.seal(
+                    plaintext, using: SymmetricKey(data: key),
+                    nonce: AES.GCM.Nonce(data: zeroNonce))
+                return box.ciphertext + box.tag
+            }
+        } catch {
+            throw Upstream.UpstreamError.handshakeFailed("ss UDP 加密失败：\(error)")
+        }
+    }
+
+    private static func aeadOpen(_ sealed: Data, method: Shadowsocks.Method,
+                                 key: Data) throws -> Data {
+        guard sealed.count >= 16 else {
+            throw Upstream.UpstreamError.handshakeFailed("ss UDP 密文过短")
+        }
+        let ciphertext = Data(sealed.prefix(sealed.count - 16))
+        let tag = Data(sealed.suffix(16))
+        do {
+            if method.isChaCha {
+                let box = try ChaChaPoly.SealedBox(
+                    nonce: ChaChaPoly.Nonce(data: zeroNonce),
+                    ciphertext: ciphertext, tag: tag)
+                return try ChaChaPoly.open(box, using: SymmetricKey(data: key))
+            } else {
+                let box = try AES.GCM.SealedBox(
+                    nonce: AES.GCM.Nonce(data: zeroNonce),
+                    ciphertext: ciphertext, tag: tag)
+                return try AES.GCM.open(box, using: SymmetricKey(data: key))
+            }
+        } catch {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "ss UDP 解密校验失败（密码或 encrypt-method 可能不正确）")
+        }
+    }
+}
+
+// MARK: - TUN 包泵
+
+/// NEPacketTunnelFlow ↔ UDPRelay 的桥：循环 readPackets 读包交中继，
+/// 中继响应经 writePackets 回写。start/stop 幂等；单实例对应一次
+/// 隧道启动，stop 后不应复用（PacketTunnelProvider 每次新建）。
+final class PacketFlowPump {
+    private let flow: NEPacketTunnelFlow
+    private let relay: UDPRelay
+    private let lock = NSLock()
+    private var running = false
+
+    init(flow: NEPacketTunnelFlow, relay: UDPRelay) {
+        self.flow = flow
+        self.relay = relay
+    }
+
+    func start() {
+        lock.lock()
+        guard !running else { lock.unlock(); return }
+        running = true
+        lock.unlock()
+        relay.onResponsePacket = { [weak self] packet, family in
+            guard let self, self.isRunning else { return }
+            self.flow.writePackets([packet],
+                                   withProtocols: [NSNumber(value: family)])
+        }
+        relay.start()
+        readLoop()
+        NSLog("[SurgeClone] TUN 包泵已启动")
+    }
+
+    func stop() {
+        lock.lock()
+        let wasRunning = running
+        running = false
+        lock.unlock()
+        guard wasRunning else { return }
+        relay.onResponsePacket = nil
+        relay.stop()
+        NSLog("[SurgeClone] TUN 包泵已停止")
+    }
+
+    private var isRunning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return running
+    }
+
+    /// readPackets 是完成回调式 API：每批处理完再发起下一批读取。
+    /// protocols 为每包的地址族（AF_INET/AF_INET6）；本实现以包内
+    /// 版本字段为准解析，不依赖该数组，仅作一致性参考。
+    private func readLoop() {
+        flow.readPackets { [weak self] packets, _ in
+            guard let self, self.isRunning else { return }
+            for packet in packets {
+                self.relay.handle(packet: packet)
+            }
+            if self.isRunning {
+                self.readLoop()
+            }
+        }
+    }
+}

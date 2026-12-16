@@ -3,17 +3,45 @@ import Foundation
 
 /// Packet Tunnel 扩展入口。
 ///
-/// MVP 策略（重要，勿误解为完整 Surge）：
-/// - 通过 NEProxySettings 把系统 HTTP/HTTPS 流量指向扩展内本地代理
-///   （127.0.0.1:6152），由 LocalProxyServer 按规则分流；
-/// - 同时设置虚拟 IP / DNS / 默认路由，使 VPN 通道成立。未经系统代理的
-///   流量（如 UDP/QUIC、部分 App 的直连 TCP）会进入 tun 接口，
-///   MVP 不做 tun 包转发——完整实现需集成 tun2socks 类组件
-///   （如 sing-box / hev-socks5-tunnel 等，需自行评估许可证），见 README 路线图。
+/// 数据路径（重要，勿误解为完整 Surge）：
+/// - TCP：通过 NEProxySettings 把系统 HTTP/HTTPS 流量指向扩展内本地代理
+///   （127.0.0.1:6152），由 LocalProxyServer 按规则分流。绕过系统代理
+///   的直连 TCP 进入 TUN 后不转发（UDPRelay 计数+限流日志后丢弃）——
+///   完整 TCP TUN 转发需 tun2socks 类组件，见 README 路线图。
+/// - UDP：PacketFlowPump 从 TUN 读包，UDPRelay 按规则分流
+///   （DIRECT / SOCKS5 UDP ASSOCIATE / Shadowsocks UDP AEAD，
+///   REJECT 与 http/trojan/vless 丢弃），响应封装回 TUN。
+/// - DNS：UDP/53 被 UDPRelay 拦截交 DNSService（规则 REJECT、
+///   dns-server 明文转发、encrypted-dns-server DoH、fake-ip 假 IP）。
+///
+/// DNS 设置的设计取舍：
+/// - NEDNSSettings 只能填明文 DNS 服务器 IP，无法表达 DoH、Fake-IP
+///   或域名规则。因此配置出现任一 DNS 相关键（dns-server /
+///   encrypted-dns-server / fake-ip / fake-ip-range）时，NEDNSSettings
+///   指向虚拟 DNS 地址 10.0.0.1：系统查询包进入 TUN 后由 DNSService
+///   按配置处理，目的地址确定、不泄漏到 ISP 解析器。
+/// - 完全未配置 DNS 时保留旧行为：NEDNSSettings 填 8.8.8.8。注意该
+///   查询包同样经默认路由进入 TUN、被 UDPRelay 按 53 端口拦截转发
+///   （上游默认 8.8.8.8），所以两条路径最终都由 DNSService 处理；
+///   区别只在 NEDNSSettings 呈现的服务器地址与拦截的确定性。
+/// - 虚拟 DNS 10.0.0.1 落在 excludedRoutes 的 10.0.0.0/8 内，故额外
+///   加一条 /32 includedRoute 把它拉回 TUN（更长前缀优先）。
+/// - Fake-IP 网段同理加 includedRoute，防止与局域网排除段重叠时
+///   假 IP 流量绕过隧道。
+/// - 扩展进程自身的上游连接（DNS 转发、DoH、UDP 中继）天然绕过
+///   自身隧道，不会回环。
+/// - IPv6：本期不设置 NEIPv6Settings。启用 v6 默认路由会让 v6 TCP
+///   进入 TUN 后被丢弃（当前不转发），反而弄坏原本直连可用的 v6；
+///   代价是原生 IPv6 流量绕过隧道（已知泄漏面）。UDPRelay 本身已
+///   支持 IPv6 包，将来启用 v6 设置时无需改中继逻辑。Fake-IP 模式
+///   下 AAAA 返回空应答，也能减少应用走 v6 的机会。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     static let localProxyPort: UInt16 = 6152
     private var proxyServer: LocalProxyServer?
+    /// TUN 包泵 + UDP 中继（stopTunnel 时停止并释放）。
+    private var packetPump: PacketFlowPump?
+    private var dnsService: DNSService?
     /// 周期测速任务（stopTunnel 时取消）。
     private var latencyTask: Task<Void, Never>?
 
@@ -23,6 +51,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 载入上次测速结果，url-test / fallback 启动即可选优，不必等首轮测速。
         engine.latencies = LatencyTester.loadLatencies()
         let server = LocalProxyServer(engine: engine)
+        // 脚本引擎：MITM 解密路径经适配层调用；远程脚本后台预取到缓存，
+        // 热路径只读缓存。无脚本配置时不创建，零开销。
+        if !engine.profile.scripts.isEmpty {
+            let adapter = ScriptHookAdapter(profile: engine.profile)
+            server.scriptHook = adapter
+            Task { _ = await adapter.engine.prefetchScripts() }
+        }
         do {
             try server.start(port: Self.localProxyPort)
         } catch {
@@ -30,12 +65,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         proxyServer = server
 
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.0.0.1")
+        // DNS 服务 + UDP 中继 + 包泵：先建好并持有，网络设置生效后
+        // 再启动包泵读包（见下方回调），失败则一并清理。
+        let dnsService = DNSService(engine: engine)
+        let relay = UDPRelay(engine: engine, dnsService: dnsService)
+        let pump = PacketFlowPump(flow: packetFlow, relay: relay)
+        self.dnsService = dnsService
+        packetPump = pump
+
+        let settings = NEPacketTunnelNetworkSettings(
+            tunnelRemoteAddress: DNSService.virtualDNSAddress)
         settings.mtu = 1500
 
         // 虚拟 IPv4 + 默认路由（占位网段，避免与常见局域网冲突请按需改）。
         let ipv4 = NEIPv4Settings(addresses: ["10.0.0.2"], subnetMasks: ["255.255.255.0"])
-        ipv4.includedRoutes = [NEIPv4Route.default()]
+        var includedRoutes = [NEIPv4Route.default()]
+        if dnsService.shouldUseVirtualDNSAddress {
+            // 虚拟 DNS 的 /32 主机路由：压过下方 10.0.0.0/8 排除段，
+            // 保证发往 10.0.0.1:53 的查询进入 TUN 被拦截。
+            includedRoutes.append(NEIPv4Route(
+                destinationAddress: DNSService.virtualDNSAddress,
+                subnetMask: "255.255.255.255"))
+        }
+        if let pool = dnsService.fakeIPPool {
+            // 假 IP 网段必须进 TUN 才能凭映射还原域名分流。
+            includedRoutes.append(NEIPv4Route(
+                destinationAddress: pool.networkString,
+                subnetMask: pool.subnetMaskString))
+        }
+        ipv4.includedRoutes = includedRoutes
         // 本地代理与局域网直连，避免回环。
         ipv4.excludedRoutes = [
             NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
@@ -44,16 +102,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
         ]
         settings.ipv4Settings = ipv4
+        // 不设置 ipv6Settings，理由见类注释（IPv6 取舍）。
 
-        // DNS：优先用配置 [General] dns-server 的第一个，否则 8.8.8.8。
-        let dnsList = (engine.profile.general["dns-server"] ?? "")
-            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        let dns = NEDNSSettings(servers: dnsList.isEmpty ? ["8.8.8.8"] : dnsList)
+        // DNS：配置了 DNS 相关键时指向虚拟 DNS 地址由 DNSService 处理；
+        // 否则填 8.8.8.8（查询包仍会被 UDPRelay 按 53 端口拦截转发）。
+        let dnsServers = dnsService.shouldUseVirtualDNSAddress
+            ? [DNSService.virtualDNSAddress] : ["8.8.8.8"]
+        let dns = NEDNSSettings(servers: dnsServers)
         dns.matchDomains = [""]   // 匹配所有域名
         settings.dnsSettings = dns
+        NSLog("[SurgeClone] DNS 设置：NEDNSSettings=\(dnsServers)，"
+              + "上游=\(dnsService.config.servers.map { "\($0.host):\($0.port)" })，"
+              + "DoH=\(dnsService.config.dohURL?.absoluteString ?? "无")，"
+              + "Fake-IP=\(dnsService.fakeIPPool != nil ? dnsService.config.fakeIPRange : "关")")
 
-        // 系统 HTTP/HTTPS 代理 → 扩展内本地代理（MVP 的主数据路径）。
+        // 系统 HTTP/HTTPS 代理 → 扩展内本地代理（TCP 的主数据路径）。
         let proxy = NEProxySettings()
         proxy.httpEnabled = true
         proxy.httpServer = NEProxyServer(address: "127.0.0.1", port: Int(Self.localProxyPort))
@@ -67,8 +130,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if let error {
                 NSLog("[SurgeClone] 设置隧道网络失败：\(error)")
                 server.stop()
+                pump.stop()
+                dnsService.invalidate()
+                if self?.packetPump === pump { self?.packetPump = nil }
+                if self?.dnsService === dnsService { self?.dnsService = nil }
+                if self?.proxyServer === server { self?.proxyServer = nil }
             } else {
                 NSLog("[SurgeClone] 隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
+                pump.start()
                 self?.startLatencyLoop(engine: engine)
             }
             completionHandler(error)
@@ -80,6 +149,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         NSLog("[SurgeClone] 隧道停止：\(reason.rawValue)")
         latencyTask?.cancel()
         latencyTask = nil
+        // 先停包泵（停止读包、拆除全部 UDP 会话），再停本地代理。
+        packetPump?.stop()
+        packetPump = nil
+        dnsService?.invalidate()
+        dnsService = nil
         proxyServer?.stop()
         proxyServer = nil
         completionHandler()

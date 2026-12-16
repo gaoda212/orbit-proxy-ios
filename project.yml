@@ -20,6 +20,9 @@ targets:
     dependencies:
       - target: Tunnel
         embed: true
+      - framework: JavaScriptCore.framework
+      - framework: UserNotifications.framework
+      - framework: BackgroundTasks.framework
     entitlements:
       path: App/App.entitlements
       properties:
@@ -27,6 +30,8 @@ targets:
           - packet-tunnel-provider
         com.apple.security.application-groups:
           - group.com.example.surgeclone
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)group.com.example.surgeclone
     info:
       path: App/Info.plist
       properties:
@@ -34,6 +39,10 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.example.surgeclone.script-refresh
+        UIBackgroundModes:
+          - fetch
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.surgeclone
@@ -44,6 +53,9 @@ targets:
     sources:
       - Tunnel
       - Core
+    dependencies:
+      - framework: JavaScriptCore.framework
+      - framework: UserNotifications.framework
     entitlements:
       path: Tunnel/Tunnel.entitlements
       properties:
@@ -51,6 +63,8 @@ targets:
           - packet-tunnel-provider
         com.apple.security.application-groups:
           - group.com.example.surgeclone
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)group.com.example.surgeclone
     info:
       path: Tunnel/Info.plist
       properties:

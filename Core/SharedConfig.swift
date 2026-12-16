@@ -33,6 +33,11 @@ public enum SharedConfig {
         let engine = RuleEngine(profile: result.profile)
         engine.selections.merge(loadSelections()) { _, new in new }
         RemoteResources.applyCached(profile: result.profile, engine: engine)
+        // GEOIP 数据库：同步应用缓存，后台按间隔刷新（无 geoip-db-url 时为空操作）。
+        GeoIPStore.shared.applyCached(profile: result.profile, engine: engine)
+        Task {
+            await GeoIPStore.shared.refresh(profile: result.profile, engine: engine)
+        }
         if !RemoteResources.remoteResourceURLs(profile: result.profile).isEmpty {
             let profile = result.profile
             Task {
