@@ -1,0 +1,83 @@
+# XcodeGen 工程描述：在 Mac 上运行 `xcodegen generate` 生成 SurgeClone.xcodeproj
+# 改 Bundle ID 时同步改：本文件、App/VPNManager.swift、Core/SharedConfig.swift、两个 .entitlements
+name: SurgeClone
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  SurgeClone:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Core
+    dependencies:
+      - target: Tunnel
+        embed: true
+    entitlements:
+      path: App/App.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - packet-tunnel-provider
+        com.apple.security.application-groups:
+          - group.com.example.surgeclone
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: SurgeClone
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.surgeclone
+        TARGETED_DEVICE_FAMILY: "1,2"
+  Tunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Tunnel
+      - Core
+    entitlements:
+      path: Tunnel/Tunnel.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - packet-tunnel-provider
+        com.apple.security.application-groups:
+          - group.com.example.surgeclone
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.surgeclone.tunnel
+        SKIP_INSTALL: YES
+  SurgeCloneTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    dependencies:
+      - target: SurgeClone
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.surgeclone.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  SurgeClone:
+    build:
+      targets:
+        SurgeClone: all
+        SurgeCloneTests: [test]
+    test:
+      targets:
+        - SurgeCloneTests
