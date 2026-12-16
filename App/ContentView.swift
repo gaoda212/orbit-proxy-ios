@@ -14,7 +14,7 @@ struct ContentView: View {
     }
 }
 
-// MARK: - 首页：连接开关 + 当前策略 + 流量概览（占位）
+// MARK: - 首页：连接开关 + 当前策略 + 流量概览
 
 struct HomeView: View {
     @EnvironmentObject var state: AppState
@@ -41,10 +41,9 @@ struct HomeView: View {
                     }
                 }
                 Section("流量概览") {
-                    // TODO: Tunnel 侧通过 App Group 回写计数后在此展示；MVP 为占位。
-                    LabeledContent("上传", value: "—")
-                    LabeledContent("下载", value: "—")
-                    LabeledContent("连接数", value: "—")
+                    LabeledContent("累计上传", value: formatBytes(state.totals.upload))
+                    LabeledContent("累计下载", value: formatBytes(state.totals.download))
+                    LabeledContent("连接记录", value: "\(state.trafficRecords.count)")
                 }
                 Section("配置摘要") {
                     LabeledContent("节点", value: "\(state.profile.proxies.count)")
@@ -57,6 +56,8 @@ struct HomeView: View {
                 }
             }
             .navigationTitle("SurgeClone")
+            .onAppear { state.refreshTraffic(); state.refreshLatencies() }
+            .refreshable { state.refreshTraffic(); state.refreshLatencies() }
         }
     }
 }
@@ -69,7 +70,7 @@ struct ProxyListView: View {
         NavigationStack {
             List {
                 ForEach(state.profile.groups) { group in
-                    Section("\(group.name)（\(group.kind.rawValue)）") {
+                    Section {
                         ForEach(group.members, id: \.self) { member in
                             Button {
                                 if group.kind == .select { state.select(group: group.name, member: member) }
@@ -82,7 +83,25 @@ struct ProxyListView: View {
                                     }
                                     if let node = state.profile.proxy(named: member) {
                                         Text(node.kind.rawValue).font(.caption).foregroundStyle(.secondary)
+                                    } else if state.profile.group(named: member) != nil {
+                                        Text("策略组").font(.caption).foregroundStyle(.secondary)
                                     }
+                                    if state.profile.proxy(named: member) != nil {
+                                        latencyLabel(for: member)
+                                    }
+                                }
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Text("\(group.name)（\(group.kind.rawValue)）")
+                            Spacer()
+                            if group.kind == .urlTest || group.kind == .fallback {
+                                if state.testingGroups.contains(group.name) {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Button("测速") { Task { await state.testGroup(group) } }
+                                        .font(.caption)
                                 }
                             }
                         }
@@ -95,11 +114,40 @@ struct ProxyListView: View {
                             Spacer()
                             Text("\(node.kind.rawValue) \(node.host ?? ""):\(node.port.map(String.init) ?? "")")
                                 .font(.caption).foregroundStyle(.secondary)
+                            latencyLabel(for: node.name)
                         }
+                    }
+                }
+                if let at = state.lastLatencyTestAt {
+                    Section {
+                        Text("上次测速：\(at.formatted(date: .omitted, time: .standard))（TCP 握手延迟）")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
             }
             .navigationTitle("代理")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if state.isTestingLatencies {
+                        ProgressView()
+                    } else {
+                        Button("全部测速") { Task { await state.testAllGroups() } }
+                    }
+                }
+            }
+            .onAppear { state.refreshLatencies() }
+        }
+    }
+
+    /// 延迟标签：<200ms 绿、<500ms 橙、其余红；无数据（未测/不可达）显示 —。
+    @ViewBuilder
+    private func latencyLabel(for name: String) -> some View {
+        if let ms = state.latencies[name] {
+            Text("\(ms) ms")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(ms < 200 ? .green : (ms < 500 ? .orange : .red))
+        } else {
+            Text("—").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -178,19 +226,77 @@ struct RuleListView: View {
 
 struct LogView: View {
     @EnvironmentObject var state: AppState
+    @State private var showClearConfirm = false
+
     var body: some View {
         NavigationStack {
-            List(state.logs, id: \.self) { line in
-                Text(line).font(.system(.footnote, design: .monospaced))
-            }
-            .navigationTitle("日志")
-            .overlay {
-                if state.logs.isEmpty {
-                    Text("暂无日志（Tunnel 日志回写为后续工作）").foregroundStyle(.secondary)
+            List {
+                Section("请求日志（\(state.trafficRecords.count)）") {
+                    if state.trafficRecords.isEmpty {
+                        Text("暂无请求记录（开启 VPN 并产生流量后在此显示）")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(state.trafficRecords.enumerated()), id: \.offset) { _, record in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("\(record.host):\(record.port)")
+                                    .font(.subheadline).lineLimit(1)
+                                Spacer()
+                                if record.failed {
+                                    Text("失败").font(.caption.bold()).foregroundStyle(.red)
+                                }
+                                Text(record.time.formatted(date: .omitted, time: .standard))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text("\(record.policy) · \(record.rule)")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text("↑ \(formatBytes(record.upload))  ↓ \(formatBytes(record.download))")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section("App 日志") {
+                    if state.logs.isEmpty {
+                        Text("暂无日志").foregroundStyle(.secondary)
+                    }
+                    ForEach(state.logs, id: \.self) { line in
+                        Text(line).font(.system(.footnote, design: .monospaced))
+                    }
                 }
             }
+            .navigationTitle("日志")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("清空") { showClearConfirm = true }
+                        .disabled(state.trafficRecords.isEmpty && state.totals.upload == 0 && state.totals.download == 0)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("刷新") { state.refreshTraffic() }
+                }
+            }
+            .confirmationDialog("清空请求日志？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+                Button("清空日志与累计流量", role: .destructive) { state.clearTraffic() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除全部请求记录，首页累计上行/下行流量一并清零。")
+            }
+            .onAppear { state.refreshTraffic() }
+            .refreshable { state.refreshTraffic() }
         }
     }
+}
+
+/// 字节数格式化：B / KB / MB / GB（1024 进制）。
+func formatBytes(_ bytes: Int64) -> String {
+    let units = ["B", "KB", "MB", "GB"]
+    var value = Double(max(0, bytes))
+    var unit = 0
+    while value >= 1024, unit < units.count - 1 {
+        value /= 1024
+        unit += 1
+    }
+    if unit == 0 { return "\(Int64(value)) B" }
+    return String(format: "%.1f %@", value, units[unit])
 }
 
 struct SettingsView: View {

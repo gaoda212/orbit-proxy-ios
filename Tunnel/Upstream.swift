@@ -1,8 +1,10 @@
 import Foundation
 import Network
+import Security
 
-/// 上游连接建立：直连 TCP / HTTP(S) 代理 CONNECT / SOCKS5 握手。
-/// 全部基于 Network.framework 的 NWConnection。
+/// 上游连接建立：直连 TCP / HTTP(S) 代理 CONNECT / SOCKS5 握手 /
+/// Shadowsocks AEAD / Trojan / VLESS（后三者见 Shadowsocks.swift、TrojanVLESS.swift）。
+/// 全部基于 Network.framework 的 NWConnection，对外统一返回 ByteStream。
 enum Upstream {
 
     enum UpstreamError: Error, CustomStringConvertible {
@@ -18,11 +20,39 @@ enum Upstream {
 
     // MARK: - 基础 TCP 连接
 
-    static func tcpConnect(host: String, port: Int, useTLS: Bool = false) async throws -> NWConnection {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+    /// 建立 TCP 连接，可选 TLS。
+    /// - tlsServerName: SNI（同时用作证书校验名）；为 IP 字面量时不发 SNI，
+    ///   校验按连接 host 进行。为 nil 时用系统默认（连接 host）。
+    /// - skipCertVerify: 跳过证书校验（Surge skip-cert-verify），慎用。
+    /// - tlsALPN: ALPN 协议列表（如 ["h2", "http/1.1"]），空为不设置。
+    static func tcpConnect(host: String, port: Int, useTLS: Bool = false,
+                           tlsServerName: String? = nil,
+                           skipCertVerify: Bool = false,
+                           tlsALPN: [String] = []) async throws -> NWConnection {
+        guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             throw UpstreamError.badNode("端口无效：\(port)")
         }
-        let params: NWParameters = useTLS ? .tls : .tcp
+        let params: NWParameters
+        if useTLS {
+            let tlsOptions = NWProtocolTLS.Options()
+            let secOptions = tlsOptions.securityProtocolOptions
+            if let tlsServerName, !tlsServerName.isEmpty,
+               !ProxyAddress.isIPLiteral(tlsServerName) {
+                sec_protocol_options_set_tls_server_name(secOptions, tlsServerName)
+            }
+            for proto in tlsALPN {
+                sec_protocol_options_add_tls_application_protocol(secOptions, proto)
+            }
+            if skipCertVerify {
+                // 校验回调直接放行：等价于不验证书链与主机名。
+                sec_protocol_options_set_verify_block(secOptions, { _, _, complete in
+                    complete(true)
+                }, .global(qos: .userInitiated))
+            }
+            params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        } else {
+            params = .tcp
+        }
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let box = ResumeOnce(cont)
@@ -66,34 +96,40 @@ enum Upstream {
 
     // MARK: - 按节点建立到目标的连接
 
-    /// 返回已连通到 targetHost:targetPort 的连接。
-    /// - plainHTTPRequest: 普通 HTTP 请求（非 CONNECT）时传入原始请求头+已读 body 前缀；
-    ///   直连/SOCKS5 需改写为 origin-form 后发送，HTTP 上游则原样转发。本函数只负责建连，
-    ///   请求转发由调用方处理（见 LocalProxyServer）。
-    static func connect(node: ProxyNode, targetHost: String, targetPort: Int) async throws -> NWConnection {
+    /// 返回已连通到 targetHost:targetPort 的字节流。
+    /// 本函数只负责建连（及协议握手）；普通 HTTP 请求的 origin-form 改写 /
+    /// absolute-form 原样转发由调用方处理（见 LocalProxyServer）。
+    /// 注意：ss/trojan/vless 无握手确认，返回成功不代表服务端已接受，
+    /// 认证失败会在首包收发时暴露。
+    static func connect(node: ProxyNode, targetHost: String, targetPort: Int) async throws -> any ByteStream {
         switch node.kind {
         case .direct:
-            return try await tcpConnect(host: targetHost, port: targetPort)
+            return NWConnectionStream(try await tcpConnect(host: targetHost, port: targetPort))
         case .reject:
             throw UpstreamError.badNode("REJECT")
         case .http, .https:
             guard let host = node.host, let port = node.port else {
                 throw UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
             }
-            let conn = try await tcpConnect(host: host, port: port, useTLS: node.kind == .https)
-            var req = "CONNECT \(targetHost):\(targetPort) HTTP/1.1\r\nHost: \(targetHost):\(targetPort)\r\n"
-            if let u = node.username {
-                let cred = "\(u):\(node.password ?? "")"
-                req += "Proxy-Authorization: Basic \(Data(cred.utf8).base64EncodedString())\r\n"
+            let conn = try await tcpConnect(host: host, port: port, useTLS: node.kind == .https,
+                                            tlsServerName: node.option("sni"),
+                                            skipCertVerify: node.boolOption("skip-cert-verify"))
+            do {
+                var req = "CONNECT \(targetHost):\(targetPort) HTTP/1.1\r\nHost: \(targetHost):\(targetPort)\r\n"
+                if let u = node.username {
+                    let cred = "\(u):\(node.password ?? "")"
+                    req += "Proxy-Authorization: Basic \(Data(cred.utf8).base64EncodedString())\r\n"
+                }
+                req += "\r\n"
+                try await send(conn, Data(req.utf8))
+                let head = try await readHTTPHead(conn)
+                guard head.contains(" 200") else {
+                    throw UpstreamError.handshakeFailed("上游 HTTP 代理 CONNECT 失败：\(head.prefix(80))")
+                }
+            } catch {
+                conn.cancel(); throw error
             }
-            req += "\r\n"
-            try await send(conn, Data(req.utf8))
-            let head = try await readHTTPHead(conn)
-            guard head.contains(" 200") else {
-                conn.cancel()
-                throw UpstreamError.handshakeFailed("上游 HTTP 代理 CONNECT 失败：\(head.prefix(80))")
-            }
-            return conn
+            return NWConnectionStream(conn)
         case .socks5:
             guard let host = node.host, let port = node.port else {
                 throw UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
@@ -104,7 +140,19 @@ enum Upstream {
             } catch {
                 conn.cancel(); throw error
             }
-            return conn
+            return NWConnectionStream(conn)
+        case .ss:
+            return try await Shadowsocks.connect(node: node, targetHost: targetHost, targetPort: targetPort)
+        case .trojan:
+            return try await TrojanVLESS.connectTrojan(node: node, targetHost: targetHost, targetPort: targetPort)
+        case .vless:
+            if node.boolOption("reality") {
+                throw UpstreamError.badNode("VLESS REALITY 未实现（节点 \(node.name)）")
+            }
+            if let flow = node.option("flow"), !flow.isEmpty {
+                throw UpstreamError.badNode("VLESS flow=\(flow) 未实现（节点 \(node.name)）")
+            }
+            return try await TrojanVLESS.connectVLESS(node: node, targetHost: targetHost, targetPort: targetPort)
         }
     }
 

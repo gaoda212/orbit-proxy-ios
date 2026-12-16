@@ -24,12 +24,37 @@ public enum SharedConfig {
     }
 
     /// Tunnel 侧：读配置并构建规则引擎。无配置时返回仅 DIRECT 的空引擎。
+    /// 远程资源（RULE-SET / DOMAIN-SET / policy-path）：先同步应用缓存让引擎
+    /// 立即可用，再后台异步刷新过期/缺失项，刷新后重新应用到同一引擎
+    /// （selections / latencies 保留）。下载失败保留旧缓存，仅记日志。
     public static func makeEngine() -> RuleEngine {
         let text = loadProfileText() ?? ""
         let result = SurgeParser.parse(text)
         let engine = RuleEngine(profile: result.profile)
         engine.selections.merge(loadSelections()) { _, new in new }
+        RemoteResources.applyCached(profile: result.profile, engine: engine)
+        if !RemoteResources.remoteResourceURLs(profile: result.profile).isEmpty {
+            let profile = result.profile
+            Task {
+                let errors = await RemoteResources.refresh(profile: profile,
+                                                           engine: engine)
+                for error in errors {
+                    NSLog("[SurgeClone] 远程资源刷新：\(error)")
+                }
+            }
+        }
         return engine
+    }
+
+    /// App 侧手动刷新远程资源：读当前保存的配置文本，无视 update-interval
+    /// 全部重拉并写缓存，返回错误列表（空数组表示全部成功）。
+    /// 注：只更新缓存；正在运行的 Tunnel 引擎需重启或等其下次启动刷新才生效。
+    public static func refreshRemoteResources() async -> [String] {
+        guard let text = loadProfileText() else {
+            return ["没有已保存的配置，无法刷新远程资源"]
+        }
+        let profile = SurgeParser.parse(text).profile
+        return await RemoteResources.refresh(profile: profile, force: true)
     }
 }
 

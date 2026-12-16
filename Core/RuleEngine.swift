@@ -5,6 +5,10 @@ public final class RuleEngine {
     public private(set) var profile: Profile
     /// select 组的当前选择（App 修改后同步到共享配置；Tunnel 启动时读入）。
     public var selections: [String: String] = [:]
+    /// RULE-SET / DOMAIN-SET 展开后的子规则，key 为规则集 URL（RemoteResources 填充）。
+    public var ruleSets: [String: [Rule]] = [:]
+    /// 节点延迟（毫秒），key 为节点名；url-test / fallback 据此选优（LatencyTester 填充）。
+    public var latencies: [String: Int] = [:]
 
     public init(profile: Profile) {
         self.profile = profile
@@ -24,10 +28,25 @@ public final class RuleEngine {
 
     /// 返回命中的策略名（未命中且无 FINAL 时返回 DIRECT）。
     public func matchPolicy(host: String) -> String {
+        matchedRule(host: host)?.policy ?? "DIRECT"
+    }
+
+    /// 返回命中的规则（RULE-SET/DOMAIN-SET 命中时返回该条本身）；无命中返回 nil。
+    public func matchedRule(host: String) -> Rule? {
+        let h = host.lowercased()
         for rule in profile.rules {
-            if matches(rule, host: host) { return rule.policy }
+            if rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
+                if let subs = ruleSets[rule.value],
+                   subs.contains(where: { matches($0, host: h) }) { return rule }
+            } else if matches(rule, host: h) { return rule }
         }
-        return "DIRECT"
+        return nil
+    }
+
+    /// 完整决策：节点 + 命中规则原文（供日志）。
+    public func decision(host: String) -> (node: ProxyNode, rule: String) {
+        let rule = matchedRule(host: host)
+        return (resolve(policy: rule?.policy ?? "DIRECT", depth: 0), rule?.raw ?? "FINAL,DIRECT")
     }
 
     func matches(_ rule: Rule, host: String) -> Bool {
@@ -48,7 +67,8 @@ public final class RuleEngine {
     }
 
     /// 把策略名解析成具体节点：策略组递归展开（防环，深度上限 8）。
-    /// url-test / fallback：MVP 先选第一个可解析的成员（测速/探活为后续工作）。
+    /// url-test：选延迟最低的成员（无延迟数据时取第一个可解析成员）；
+    /// fallback：选第一个有延迟数据（探活成功）的成员，全无数据时取第一个。
     public func resolve(policy: String, depth: Int) -> ProxyNode {
         guard depth < 8 else { return .reject }
         if let node = profile.proxy(named: policy) { return node }
@@ -57,12 +77,27 @@ public final class RuleEngine {
         case .select:
             let chosen = selections[group.name] ?? group.selected ?? group.members.first ?? "DIRECT"
             return resolve(policy: chosen, depth: depth + 1)
-        case .urlTest, .fallback:
+        case .urlTest:
+            var best: (node: ProxyNode, latency: Int)?
+            var firstUsable: ProxyNode?
             for m in group.members {
                 let n = resolve(policy: m, depth: depth + 1)
-                if n.kind != .reject { return n }
+                guard n.kind != .reject else { continue }
+                if firstUsable == nil { firstUsable = n }
+                if let l = latencies[n.name], best == nil || l < best!.latency {
+                    best = (n, l)
+                }
             }
-            return .reject
+            return best?.node ?? firstUsable ?? .reject
+        case .fallback:
+            var firstUsable: ProxyNode?
+            for m in group.members {
+                let n = resolve(policy: m, depth: depth + 1)
+                guard n.kind != .reject else { continue }
+                if firstUsable == nil { firstUsable = n }
+                if latencies[n.name] != nil { return n }
+            }
+            return firstUsable ?? .reject
         }
     }
 

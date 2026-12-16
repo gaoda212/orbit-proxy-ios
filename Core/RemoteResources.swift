@@ -1,0 +1,647 @@
+import Foundation
+import CryptoKit
+
+/// 远程资源：RULE-SET / DOMAIN-SET 规则集与策略组 policy-path 订阅的
+/// 下载、App Group 容器缓存与合并。App 与 Tunnel 扩展共用同一份缓存。
+///
+/// 缓存布局：<App Group>/RemoteResources/<SHA256(URL)>.txt 存原文，
+/// 同名 .json 存元数据（fetchedAt）。文件名只含哈希，订阅链接（含 token）
+/// 不落盘到缓存目录；错误信息也只带主机名、不带完整 URL。
+///
+/// 用法：
+/// - 启动时同步 `applyCached(profile:engine:)`，先用缓存让引擎立刻可用；
+/// - 后台 `refresh(profile:)` 下载过期/缺失的资源，成功后再 applyCached 一次；
+/// - 下载失败保留旧缓存并返回错误列表，不中断引擎。
+public enum RemoteResources {
+
+    /// 未写 update-interval 时的默认刷新间隔（秒）。
+    public static let defaultUpdateInterval = 86400
+    /// 单个响应大小上限：Tunnel 扩展内存有限，超限直接放弃并保留旧缓存。
+    public static let maxResponseBytes = 8 * 1024 * 1024
+    /// 单次下载超时（秒）。
+    public static let downloadTimeout: TimeInterval = 15
+
+    // MARK: - 缓存读写
+
+    /// 一份缓存资源：原文 + 拉取时间。
+    public struct CachedResource {
+        public let text: String
+        public let fetchedAt: Date
+        public init(text: String, fetchedAt: Date) {
+            self.text = text; self.fetchedAt = fetchedAt
+        }
+    }
+
+    private struct CacheMetadata: Codable {
+        var fetchedAt: TimeInterval   // epoch 秒
+    }
+
+    private static let lock = NSLock()
+
+    /// 缓存文件名（不含扩展名）：URL 字符串 UTF-8 的 SHA256 十六进制。
+    public static func cacheKey(for urlString: String) -> String {
+        let digest = SHA256.hash(data: Data(urlString.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 读缓存；无缓存或原文损坏返回 nil。directory 仅供测试注入临时目录，
+    /// 正常传 nil 走 App Group 容器（取不到容器时退回 Caches 目录）。
+    public static func cachedResource(for urlString: String,
+                                      directory: URL? = nil) -> CachedResource? {
+        lock.lock(); defer { lock.unlock() }
+        guard let dir = resolvedDirectory(directory) else { return nil }
+        let key = cacheKey(for: urlString)
+        let textURL = dir.appendingPathComponent(key + ".txt")
+        guard let text = try? String(contentsOf: textURL, encoding: .utf8) else { return nil }
+        // fetchedAt 优先读元数据，缺失/损坏时退回原文文件修改时间。
+        var fetchedAt: Date?
+        let metaURL = dir.appendingPathComponent(key + ".json")
+        if let data = try? Data(contentsOf: metaURL),
+           let meta = try? JSONDecoder().decode(CacheMetadata.self, from: data) {
+            fetchedAt = Date(timeIntervalSince1970: meta.fetchedAt)
+        } else if let attrs = try? FileManager.default.attributesOfItem(atPath: textURL.path),
+                  let mtime = attrs[.modificationDate] as? Date {
+            fetchedAt = mtime
+        }
+        return CachedResource(text: text, fetchedAt: fetchedAt ?? .distantPast)
+    }
+
+    /// 只取缓存原文。
+    public static func cachedText(for urlString: String, directory: URL? = nil) -> String? {
+        cachedResource(for: urlString, directory: directory)?.text
+    }
+
+    /// 写缓存（原文 + 元数据，均原子写）。成功返回 true。
+    @discardableResult
+    public static func store(text: String, for urlString: String,
+                             fetchedAt: Date = Date(), directory: URL? = nil) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let dir = resolvedDirectory(directory) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let key = cacheKey(for: urlString)
+            // 先写原文再写元数据：元数据写失败时还能靠文件 mtime 判断新鲜度。
+            try Data(text.utf8).write(to: dir.appendingPathComponent(key + ".txt"),
+                                      options: .atomic)
+            let meta = CacheMetadata(fetchedAt: fetchedAt.timeIntervalSince1970)
+            try JSONEncoder().encode(meta)
+                .write(to: dir.appendingPathComponent(key + ".json"), options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 删除某个 URL 的缓存。
+    public static func removeCached(for urlString: String, directory: URL? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        guard let dir = resolvedDirectory(directory) else { return }
+        let key = cacheKey(for: urlString)
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent(key + ".txt"))
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent(key + ".json"))
+    }
+
+    /// 清空全部远程资源缓存。
+    public static func clearCache(directory: URL? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        guard let dir = resolvedDirectory(directory) else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// 是否需要刷新：无缓存，或距上次拉取已超过 interval 秒。
+    /// interval <= 0 视为未配置，用默认值，避免配置写错导致频繁下载。
+    public static func isStale(urlString: String, interval: Int,
+                               now: Date = Date(), directory: URL? = nil) -> Bool {
+        guard let cached = cachedResource(for: urlString, directory: directory) else {
+            return true
+        }
+        let effective = interval > 0 ? interval : defaultUpdateInterval
+        return now.timeIntervalSince(cached.fetchedAt) >= TimeInterval(effective)
+    }
+
+    private static func resolvedDirectory(_ override: URL?) -> URL? {
+        if let override { return override }
+        if let group = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: SharedConfig.appGroup) {
+            return group.appendingPathComponent("RemoteResources", isDirectory: true)
+        }
+        // 无 App Group（未配 entitlement / 单元测试宿主）时退回本进程 Caches，
+        // App 与 Tunnel 各自一份、互不共享，但功能不中断。
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent("RemoteResources", isDirectory: true)
+    }
+
+    // MARK: - 规则集解析
+
+    /// 解析规则集文本为子规则列表。子规则 policy 一律置空字符串，
+    /// 实际策略由引用它的 RULE-SET / DOMAIN-SET 外层规则决定。
+    ///
+    /// 支持的行形态（注释 # / // / ; 与空行跳过）：
+    /// - 类型行：DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6
+    ///   （含 HOST* / IP6-CIDR 别名），可带策略列与 no-resolve，策略列忽略；
+    /// - 纯域名行 example.com：DOMAIN-SET 与 RULE-SET 均按 DOMAIN-SUFFIX 语义；
+    /// - 前缀点 .example.com、+.example.com、*.example.com：DOMAIN-SUFFIX；
+    /// - 纯 IP / CIDR 行：自动识别 v4 / v6，裸 IP 补 /32 或 /128；
+    /// - 域名,策略 形式（无类型列）：按 DOMAIN-SUFFIX，策略忽略；
+    /// - Clash payload 的 "- 'DOMAIN-SUFFIX,example.com'" 形式亦可。
+    /// 无法识别的行（GEOIP 等暂不支持类型、格式错误）跳过；重复子规则去重。
+    public static func parseRuleSet(text: String, isDomainSet: Bool) -> [Rule] {
+        // DOMAIN-SET 与 RULE-SET 当前语义一致（纯域名都按后缀），参数保留供将来区分。
+        _ = isDomainSet
+        var rules: [Rule] = []
+        var seen: Set<String> = []
+
+        func append(type: String, value: String, raw: String,
+                    options: [String: String] = [:]) {
+            let key = type + "|" + value
+            guard seen.insert(key).inserted else { return }
+            rules.append(Rule(type: type, value: value, policy: "", raw: raw,
+                              options: options))
+        }
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//")
+                || line.hasPrefix(";") { continue }
+            // 行内注释：值里不会出现 " #"，可安全剥离。
+            if let r = line.range(of: " #") { line = String(line[..<r.lowerBound]) }
+            // Clash payload 列表项：- '...' / - "..."
+            if line.hasPrefix("- ") {
+                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                if line.count >= 2,
+                   (line.hasPrefix("'") && line.hasSuffix("'"))
+                    || (line.hasPrefix("\"") && line.hasSuffix("\"")) {
+                    line = String(line.dropFirst().dropLast())
+                }
+            }
+            if line.isEmpty { continue }
+
+            let parts = line.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard let first = parts.first else { continue }
+            let head = first.uppercased()
+
+            if parts.count >= 2, let type = normalizedRuleType(head) {
+                // 类型行：第二列为值，其余列（策略 / no-resolve 等）忽略策略、保留标志。
+                let options: [String: String] = parts.dropFirst(2)
+                    .contains(where: { $0.lowercased() == "no-resolve" })
+                    ? ["no-resolve": "true"] : [:]
+                switch type {
+                case "DOMAIN", "DOMAIN-SUFFIX":
+                    if let domain = normalizedDomain(parts[1]) {
+                        append(type: type, value: domain, raw: line, options: options)
+                    }
+                case "DOMAIN-KEYWORD":
+                    append(type: type, value: parts[1].lowercased(), raw: line,
+                           options: options)
+                default:   // IP-CIDR / IP-CIDR6：按实际地址族归一，裸 IP 补前缀长度
+                    if let ip = normalizedIPRule(parts[1]) {
+                        append(type: ip.type, value: ip.value, raw: line, options: options)
+                    }
+                }
+            } else if isUnsupportedTypeToken(first) {
+                // GEOIP,CN,DIRECT / PROCESS-NAME,... 等暂不支持的类型行，跳过，
+                // 不能误当成域名（GEOIP 本身是合法单标签域名形态）。
+                continue
+            } else if parts.count == 1 {
+                // 纯域名 / 纯 IP 行。
+                if let ip = normalizedIPRule(first) {
+                    append(type: ip.type, value: ip.value, raw: line)
+                } else if let domain = normalizedDomain(first) {
+                    append(type: "DOMAIN-SUFFIX", value: domain, raw: line)
+                }
+            } else if let domain = normalizedDomain(first) {
+                // 域名,策略（无类型列）。
+                append(type: "DOMAIN-SUFFIX", value: domain, raw: line)
+            } else if let ip = normalizedIPRule(first) {
+                // IP/CIDR,策略（无类型列）。
+                append(type: ip.type, value: ip.value, raw: line)
+            }
+            // 其余（GEOIP 等不支持类型、垃圾行）跳过。
+        }
+        return rules
+    }
+
+    /// 规则类型归一（含别名）；不支持的类型返回 nil。
+    private static func normalizedRuleType(_ head: String) -> String? {
+        switch head {
+        case "DOMAIN", "HOST": return "DOMAIN"
+        case "DOMAIN-SUFFIX", "HOST-SUFFIX": return "DOMAIN-SUFFIX"
+        case "DOMAIN-KEYWORD", "HOST-KEYWORD": return "DOMAIN-KEYWORD"
+        case "IP-CIDR": return "IP-CIDR"
+        case "IP-CIDR6", "IP6-CIDR": return "IP-CIDR6"
+        default: return nil
+        }
+    }
+
+    /// 是否像不支持的规则类型词（全大写、无点、含字母，如 GEOIP / PROCESS-NAME）。
+    /// 代价：全大写单标签域名带策略列（LOCAL,DIRECT）也会被跳过，
+    /// 这种写法应改用 DOMAIN-SUFFIX,local,DIRECT。
+    private static func isUnsupportedTypeToken(_ first: String) -> Bool {
+        !first.contains(".") && !first.contains(":")
+            && first == first.uppercased()
+            && first.contains(where: { $0.isLetter })
+    }
+
+    /// 域名归一：小写、剥 . / +. / *. 前缀与尾点，并做基本合法性校验。
+    private static func normalizedDomain(_ s: String) -> String? {
+        var d = s.trimmingCharacters(in: .whitespaces).lowercased()
+        for prefix in ["+.", "*.", "."] where d.hasPrefix(prefix) {
+            d = String(d.dropFirst(prefix.count))
+            break
+        }
+        if d.hasSuffix(".") { d = String(d.dropLast()) }
+        guard !d.isEmpty, d.count <= 253, !d.contains("..") else { return nil }
+        let labels = d.split(separator: ".", omittingEmptySubsequences: false)
+        // 四段纯数字是 IP 形态而非域名（合法 IP 已在调用前处理）。
+        if labels.count == 4,
+           labels.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isNumber }) }) {
+            return nil
+        }
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63,
+                  !label.hasPrefix("-"), !label.hasSuffix("-"),
+                  label.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" })
+            else { return nil }
+        }
+        return d
+    }
+
+    /// IP / CIDR 归一：返回规则类型与规范值；裸 IP 补 /32（v4）或 /128（v6）。
+    private static func normalizedIPRule(_ s: String) -> (type: String, value: String)? {
+        let value = s.trimmingCharacters(in: .whitespaces)
+        if let slash = value.firstIndex(of: "/") {
+            let ip = String(value[..<slash])
+            let prefixRaw = String(value[value.index(after: slash)...])
+            guard let prefix = Int(prefixRaw) else { return nil }
+            if isIPv4(ip), (0...32).contains(prefix) {
+                return ("IP-CIDR", "\(ip)/\(prefix)")
+            }
+            if isIPv6(ip), (0...128).contains(prefix) {
+                return ("IP-CIDR6", "\(ip.lowercased())/\(prefix)")
+            }
+            return nil
+        }
+        if isIPv4(value) { return ("IP-CIDR", value + "/32") }
+        if isIPv6(value) { return ("IP-CIDR6", value.lowercased() + "/128") }
+        return nil
+    }
+
+    private static func isIPv4(_ s: String) -> Bool {
+        var addr = in_addr()
+        return inet_pton(AF_INET, s, &addr) == 1
+    }
+
+    private static func isIPv6(_ s: String) -> Bool {
+        guard s.contains(":") else { return false }
+        var addr = in6_addr()
+        return inet_pton(AF_INET6, s, &addr) == 1
+    }
+
+    // MARK: - 合并缓存到 Profile / 引擎
+
+    /// 配置里引用的全部远程资源 URL（规则集 + policy-path），去重保序。
+    public static func remoteResourceURLs(profile: Profile) -> [String] {
+        var seen: Set<String> = []
+        var urls: [String] = []
+        for rule in profile.rules where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
+            if seen.insert(rule.value).inserted { urls.append(rule.value) }
+        }
+        for group in profile.groups {
+            if let path = group.policyPath, seen.insert(path).inserted {
+                urls.append(path)
+            }
+        }
+        return urls
+    }
+
+    /// 从缓存读出各规则集的子规则，key 为规则集 URL（与 RuleEngine.ruleSets 一致）。
+    /// 无缓存的规则集不出现在结果里（引擎匹配时自然跳过）。
+    public static func cachedRuleSets(profile: Profile,
+                                      directory: URL? = nil) -> [String: [Rule]] {
+        var sets: [String: [Rule]] = [:]
+        for rule in profile.rules
+        where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
+            guard sets[rule.value] == nil,
+                  let text = cachedText(for: rule.value, directory: directory)
+            else { continue }
+            sets[rule.value] = parseRuleSet(text: text,
+                                            isDomainSet: rule.type == "DOMAIN-SET")
+        }
+        return sets
+    }
+
+    /// 从缓存读出各 policy-path 的订阅节点，key 为 policy-path URL。
+    public static func cachedNodesByPolicyPath(profile: Profile,
+                                               directory: URL? = nil) -> [String: [ProxyNode]] {
+        var out: [String: [ProxyNode]] = [:]
+        for group in profile.groups {
+            guard let path = group.policyPath, out[path] == nil,
+                  let text = cachedText(for: path, directory: directory)
+            else { continue }
+            out[path] = NodeURI.parseSubscription(text: text)
+        }
+        return out
+    }
+
+    /// 纯函数：把订阅节点合并进 Profile，返回新 Profile（不读缓存、不改引擎，便于测试）。
+    /// - cachedNodes 的 key 为 policy-path URL；
+    /// - 节点并入 proxies：同名同内容复用，同名不同内容自动改名加 " 2" / " 3" 后缀
+    ///   （与策略组名、DIRECT / REJECT 冲突同样改名）；
+    /// - 对应策略组 members 追加订阅节点名（去重）；同一 policy-path 被多个组引用时
+    ///   节点只入一份、各组都追加；
+    /// - select 组 selected 为空或已不在 members 中时，重置为第一个成员。
+    public static func merge(profile: Profile,
+                             withCachedNodes cachedNodes: [String: [ProxyNode]]) -> Profile {
+        var merged = profile
+        let groupNames = Set(profile.groups.map(\.name))
+        // (policyPath, 原节点名) -> 合并后的最终名，保证多组引用同一订阅时映射一致。
+        var finalName: [String: String] = [:]
+
+        var mergedGroups: [ProxyGroup] = []
+        for group in profile.groups {
+            var members = group.members
+            if let path = group.policyPath, let nodes = cachedNodes[path] {
+                for node in nodes {
+                    let mapKey = path + "\u{1}" + node.name
+                    let name: String
+                    if let mapped = finalName[mapKey] {
+                        name = mapped
+                    } else if let existing = merged.proxies.first(where: { $0.name == node.name }),
+                              existing == node {
+                        name = node.name          // 同名同内容：复用已有节点
+                        finalName[mapKey] = name
+                    } else if merged.proxies.contains(where: { $0.name == node.name })
+                                || groupNames.contains(node.name)
+                                || node.name == "DIRECT" || node.name == "REJECT" {
+                        var n = 2
+                        while merged.proxies.contains(where: { $0.name == "\(node.name) \(n)" })
+                                || groupNames.contains("\(node.name) \(n)") { n += 1 }
+                        name = "\(node.name) \(n)"
+                        merged.proxies.append(renamed(node, to: name))
+                        finalName[mapKey] = name
+                    } else {
+                        name = node.name
+                        merged.proxies.append(node)
+                        finalName[mapKey] = name
+                    }
+                    if !members.contains(name) { members.append(name) }
+                }
+            }
+            var selected = group.selected
+            if group.kind == .select,
+               selected == nil || !members.contains(selected!) {
+                selected = members.first
+            }
+            mergedGroups.append(ProxyGroup(
+                name: group.name, kind: group.kind, members: members,
+                selected: selected, testURL: group.testURL,
+                interval: group.interval, policyPath: group.policyPath,
+                timeout: group.timeout, tolerance: group.tolerance))
+        }
+        merged.groups = mergedGroups
+        return merged
+    }
+
+    private static func renamed(_ node: ProxyNode, to name: String) -> ProxyNode {
+        ProxyNode(name: name, kind: node.kind, host: node.host, port: node.port,
+                  username: node.username, password: node.password, options: node.options)
+    }
+
+    /// 同步把缓存应用到引擎：填充 engine.ruleSets，并把 policy-path 缓存节点
+    /// 合并进 profile 后更新 engine.profile。engine 的 selections / latencies 不受影响。
+    /// 返回合并后的 Profile。传入的 profile 应为原始解析结果（重复调用幂等）。
+    @discardableResult
+    public static func applyCached(profile: Profile, engine: RuleEngine,
+                                   directory: URL? = nil) -> Profile {
+        engine.ruleSets = cachedRuleSets(profile: profile, directory: directory)
+        let merged = merge(profile: profile,
+                           withCachedNodes: cachedNodesByPolicyPath(profile: profile,
+                                                                    directory: directory))
+        engine.update(profile: merged)
+        return merged
+    }
+
+    // MARK: - 异步刷新
+
+    /// 一个待刷新的远程资源（同一 URL 被多处引用时合并，间隔取最小）。
+    private struct Target {
+        let urlString: String
+        var interval: Int
+        var isRuleSet = false
+        var isPolicyPath = false
+    }
+
+    private static func targets(profile: Profile) -> [Target] {
+        var order: [String] = []
+        var byURL: [String: Target] = [:]
+        func add(urlString: String, interval: Int?, ruleSet: Bool) {
+            let effective = (interval ?? 0) > 0 ? interval! : defaultUpdateInterval
+            if var existing = byURL[urlString] {
+                existing.interval = min(existing.interval, effective)
+                if ruleSet { existing.isRuleSet = true } else { existing.isPolicyPath = true }
+                byURL[urlString] = existing
+            } else {
+                order.append(urlString)
+                byURL[urlString] = Target(urlString: urlString, interval: effective,
+                                          isRuleSet: ruleSet, isPolicyPath: !ruleSet)
+            }
+        }
+        for rule in profile.rules where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
+            add(urlString: rule.value,
+                interval: rule.options["update-interval"].flatMap(Int.init),
+                ruleSet: true)
+        }
+        for group in profile.groups {
+            if let path = group.policyPath {
+                // 注：group.interval 同时承载 url-test 的 interval 与 policy-path 的
+                // update-interval（解析器合并为一个字段），此处按订阅刷新间隔使用。
+                add(urlString: path, interval: group.interval, ruleSet: false)
+            }
+        }
+        return order.compactMap { byURL[$0] }
+    }
+
+    /// 下载过期（按 update-interval，默认 86400 秒）或无缓存的规则集与 policy-path，
+    /// 成功写缓存；失败保留旧缓存。force=true 时无视间隔全部重拉（手动刷新用）。
+    /// 逐个串行下载以控制 Tunnel 扩展内存；单响应上限 8MB、超时 15 秒。
+    /// 返回错误列表（空数组表示全部成功/无需刷新），错误信息不含完整 URL。
+    public static func refresh(profile: Profile, force: Bool = false,
+                               directory: URL? = nil) async -> [String] {
+        var errors: [String] = []
+        for target in targets(profile: profile) {
+            let label = target.isRuleSet && target.isPolicyPath ? "远程资源"
+                : target.isPolicyPath ? "订阅" : "规则集"
+            guard let url = URL(string: target.urlString),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https", url.host != nil else {
+                errors.append("\(label)地址无效（仅支持 http/https）")
+                continue
+            }
+            if !force, !isStale(urlString: target.urlString, interval: target.interval,
+                                directory: directory) {
+                continue
+            }
+            let host = url.host ?? "未知主机"
+            do {
+                let data = try await download(url: url)
+                guard !data.isEmpty else {
+                    errors.append("\(label)下载失败（\(host)）：响应为空")
+                    continue
+                }
+                guard let text = String(data: data, encoding: .utf8) else {
+                    errors.append("\(label)下载失败（\(host)）：响应不是 UTF-8 文本")
+                    continue
+                }
+                // 内容校验通过才覆盖缓存，避免错误页/空订阅冲掉可用旧缓存。
+                if target.isRuleSet,
+                   parseRuleSet(text: text, isDomainSet: false).isEmpty {
+                    errors.append("\(label)下载失败（\(host)）：未解析出任何规则，保留旧缓存")
+                    continue
+                }
+                if target.isPolicyPath,
+                   NodeURI.parseSubscription(text: text).isEmpty {
+                    errors.append("\(label)下载失败（\(host)）：未解析出任何节点，保留旧缓存")
+                    continue
+                }
+                if !store(text: text, for: target.urlString, directory: directory) {
+                    errors.append("\(label)缓存写入失败（\(host)）")
+                }
+            } catch let error as DownloadError {
+                errors.append("\(label)下载失败（\(host)）：\(error.description)")
+            } catch {
+                errors.append("\(label)下载失败（\(host)）：\(error.localizedDescription)")
+            }
+        }
+        return errors
+    }
+
+    /// refresh + 成功后重新 applyCached 到同一引擎（保留 selections / latencies）。
+    /// profile 应传原始解析结果；返回错误列表。
+    @discardableResult
+    public static func refresh(profile: Profile, engine: RuleEngine, force: Bool = false,
+                               directory: URL? = nil) async -> [String] {
+        let errors = await refresh(profile: profile, force: force, directory: directory)
+        // 即使部分失败，其余成功项也要生效，故无条件重新应用缓存。
+        applyCached(profile: profile, engine: engine, directory: directory)
+        return errors
+    }
+
+    // MARK: - 下载（流式限长）
+
+    private enum DownloadError: Error, CustomStringConvertible {
+        case httpStatus(Int)
+        case tooLarge
+        case transport(String)
+
+        var description: String {
+            switch self {
+            case .httpStatus(let code): return "HTTP \(code)"
+            case .tooLarge: return "响应超过 \(RemoteResources.maxResponseBytes / 1024 / 1024)MB 上限"
+            case .transport(let message): return message
+            }
+        }
+    }
+
+    /// URLSessionDataDelegate 流式接收，累计超过上限立即取消，
+    /// 避免大响应整包进内存（Tunnel 扩展内存配额小）。
+    private final class DownloadDelegate: NSObject, URLSessionDataDelegate {
+        private let limit: Int
+        private var buffer = Data()
+        private var failure: DownloadError?
+        private var continuation: CheckedContinuation<Data, Error>?
+        private var task: URLSessionDataTask?
+        private var cancelRequested = false
+        private let stateLock = NSLock()
+
+        init(limit: Int) { self.limit = limit }
+
+        func start(session: URLSession, request: URLRequest,
+                   continuation: CheckedContinuation<Data, Error>) {
+            stateLock.lock()
+            self.continuation = continuation
+            let task = session.dataTask(with: request)
+            self.task = task
+            let cancelled = cancelRequested
+            stateLock.unlock()
+            if cancelled { task.cancel() } else { task.resume() }
+        }
+
+        func cancel() {
+            stateLock.lock()
+            cancelRequested = true
+            let task = self.task
+            stateLock.unlock()
+            task?.cancel()
+        }
+
+        private func finish(with result: Result<Data, Error>) {
+            stateLock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            stateLock.unlock()
+            continuation?.resume(with: result)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            if let http = response as? HTTPURLResponse,
+               !(200...299).contains(http.statusCode) {
+                failure = .httpStatus(http.statusCode)
+                completionHandler(.cancel)
+                return
+            }
+            if response.expectedContentLength > Int64(limit) {
+                failure = .tooLarge
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            buffer.append(data)
+            if buffer.count > limit {
+                failure = .tooLarge
+                buffer = Data()   // 及时释放已收数据
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            if let failure {
+                finish(with: .failure(failure))
+            } else if let error {
+                finish(with: .failure(DownloadError.transport(error.localizedDescription)))
+            } else {
+                finish(with: .success(buffer))
+            }
+        }
+    }
+
+    private static func download(url: URL) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: downloadTimeout)
+        request.setValue("SurgeClone/0.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("text/plain, */*", forHTTPHeaderField: "Accept")
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = downloadTimeout
+        config.timeoutIntervalForResource = downloadTimeout
+        config.waitsForConnectivity = false
+        let delegate = DownloadDelegate(limit: maxResponseBytes)
+        let session = URLSession(configuration: config, delegate: delegate,
+                                 delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(session: session, request: request,
+                               continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancel()
+        }
+    }
+}

@@ -82,21 +82,49 @@ public enum SurgeParser {
         switch typeStr {
         case "direct": return ProxyNode(name: name, kind: .direct)
         case "reject": return ProxyNode(name: name, kind: .reject)
-        case "http", "https", "socks5":
+        case "http", "https", "socks5", "ss", "trojan", "vless":
             guard parts.count >= 3, let port = Int(parts[2]), (1...65535).contains(port) else {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) 需要 host, port：\(line)")); return nil
             }
             var user: String?, pass: String?
+            var options: [String: String] = [:]
             for p in parts.dropFirst(3) {
                 if p.hasPrefix("username=") { user = String(p.dropFirst("username=".count)) }
                 else if p.hasPrefix("password=") { pass = String(p.dropFirst("password=".count)) }
-                else { issues.append(.init(level: .warning, line: lineNo, message: "\(name) 未知参数已忽略：\(p)")) }
+                else if let eq = p.firstIndex(of: "=") {
+                    // 协议专有参数原样保留：encrypt-method / sni / uuid / ws-path / ws-headers /
+                    // tls / skip-cert-verify / flow / udp-relay 等，键名统一小写。
+                    let k = p[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+                    options[k] = String(p[p.index(after: eq)...])
+                } else {
+                    options[p.lowercased()] = "true"
+                }
+            }
+            // 各协议必填校验
+            if typeStr == "ss" {
+                if options["encrypt-method"] == nil {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) ss 缺少 encrypt-method")); return nil
+                }
+                if pass == nil {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) ss 缺少 password")); return nil
+                }
+            }
+            if typeStr == "trojan", pass == nil {
+                issues.append(.init(level: .error, line: lineNo, message: "\(name) trojan 缺少 password")); return nil
+            }
+            if typeStr == "vless" {
+                // Surge 写法 uuid=...；也兼容 username= 放 UUID
+                if options["uuid"] == nil { options["uuid"] = user }
+                if options["uuid"] == nil {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) vless 缺少 uuid")); return nil
+                }
             }
             return ProxyNode(name: name, kind: ProxyNode.Kind(rawValue: typeStr)!,
-                             host: parts[1], port: port, username: user, password: pass)
+                             host: parts[1], port: port, username: user, password: pass,
+                             options: options)
         default:
             issues.append(.init(level: .error, line: lineNo,
-                                message: "\(name) 协议 \(typeStr) 暂不支持（MVP 仅 direct/reject/http/https/socks5）"))
+                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless）"))
             return nil
         }
     }
@@ -115,18 +143,24 @@ public enum SurgeParser {
                                 message: "\(name) 策略组类型暂不支持（仅 select/url-test/fallback）")); return nil
         }
         var members: [String] = [], testURL: String?, interval: Int?
+        var policyPath: String?, timeout: Int?, tolerance: Int?
         for p in parts.dropFirst() {
             if p.hasPrefix("url=") { testURL = String(p.dropFirst(4)) }
             else if p.hasPrefix("interval=") { interval = Int(p.dropFirst("interval=".count)) }
+            else if p.hasPrefix("policy-path=") { policyPath = String(p.dropFirst("policy-path=".count)) }
+            else if p.hasPrefix("update-interval=") { interval = Int(p.dropFirst("update-interval=".count)) }
+            else if p.hasPrefix("timeout=") { timeout = Int(p.dropFirst("timeout=".count)) }
+            else if p.hasPrefix("tolerance=") { tolerance = Int(p.dropFirst("tolerance=".count)) }
             else if p.contains("=") { issues.append(.init(level: .warning, line: lineNo, message: "\(name) 未知参数已忽略：\(p)")) }
             else { members.append(p) }
         }
-        if members.isEmpty {
+        if members.isEmpty && policyPath == nil {
             issues.append(.init(level: .error, line: lineNo, message: "策略组 \(name) 没有成员")); return nil
         }
         return ProxyGroup(name: name, kind: kind, members: members,
                           selected: kind == .select ? members.first : nil,
-                          testURL: testURL, interval: interval)
+                          testURL: testURL, interval: interval, policyPath: policyPath,
+                          timeout: timeout, tolerance: tolerance)
     }
 
     /// 例：DOMAIN-SUFFIX,google.com,Proxy / IP-CIDR,192.168.0.0/16,DIRECT,no-resolve / FINAL,Proxy
@@ -134,7 +168,8 @@ public enum SurgeParser {
         let parts = splitCSV(line)
         guard let type = parts.first?.uppercased() else { return nil }
         let known = ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6",
-                     "GEOIP", "FINAL", "PROCESS-NAME", "USER-AGENT", "URL-REGEX", "DEST-PORT"]
+                     "GEOIP", "FINAL", "PROCESS-NAME", "USER-AGENT", "URL-REGEX", "DEST-PORT",
+                     "RULE-SET", "DOMAIN-SET"]
         if !known.contains(type) {
             issues.append(.init(level: .warning, line: lineNo, message: "未知规则类型 \(type)，运行时将跳过"))
         }
@@ -147,7 +182,13 @@ public enum SurgeParser {
         guard parts.count >= 3 else {
             issues.append(.init(level: .error, line: lineNo, message: "规则格式应为 类型,值,策略：\(line)")); return nil
         }
-        return Rule(type: type, value: parts[1], policy: parts[2], raw: line)
+        var options: [String: String] = [:]
+        for p in parts.dropFirst(3) {
+            if let eq = p.firstIndex(of: "=") {
+                options[p[..<eq].lowercased()] = String(p[p.index(after: eq)...])
+            } else { options[p.lowercased()] = "true" }
+        }
+        return Rule(type: type, value: parts[1], policy: parts[2], raw: line, options: options)
     }
 
     // MARK: - 校验

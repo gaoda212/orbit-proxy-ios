@@ -2,10 +2,12 @@ import Foundation
 
 // MARK: - 模型层（App 与 Tunnel 扩展共享）
 
-/// 单个代理节点。MVP 支持 direct / reject / http / https / socks5。
+/// 单个代理节点：direct / reject / http / https / socks5 / ss / trojan / vless。
+/// 协议专有参数放 options：ss 的 encrypt-method；trojan 的 sni、skip-cert-verify；
+/// vless 的 uuid、sni、ws、ws-path、ws-headers、tls、flow。
 public struct ProxyNode: Codable, Identifiable, Equatable {
     public enum Kind: String, Codable {
-        case direct, reject, http, https, socks5
+        case direct, reject, http, https, socks5, ss, trojan, vless
     }
     public var id: String { name }
     public let name: String
@@ -14,17 +16,25 @@ public struct ProxyNode: Codable, Identifiable, Equatable {
     public let port: Int?
     public let username: String?
     public let password: String?
+    public let options: [String: String]
 
     public init(name: String, kind: Kind, host: String? = nil, port: Int? = nil,
-                username: String? = nil, password: String? = nil) {
+                username: String? = nil, password: String? = nil,
+                options: [String: String] = [:]) {
         self.name = name; self.kind = kind; self.host = host
         self.port = port; self.username = username; self.password = password
+        self.options = options
+    }
+    public func option(_ key: String) -> String? { options[key] }
+    public func boolOption(_ key: String) -> Bool {
+        ["true", "1", "yes"].contains((options[key] ?? "").lowercased())
     }
     public static let direct = ProxyNode(name: "DIRECT", kind: .direct)
     public static let reject = ProxyNode(name: "REJECT", kind: .reject)
 }
 
-/// 策略组：select（手动）/ url-test（测速选优，MVP 先取第一个可用）/ fallback（故障转移，MVP 同上）。
+/// 策略组：select（手动）/ url-test（测速选优）/ fallback（故障转移）。
+/// policyPath 非空时成员节点由远程订阅拉取（见 RemoteResources）。
 public struct ProxyGroup: Codable, Identifiable, Equatable {
     public enum Kind: String, Codable {
         case select
@@ -38,11 +48,16 @@ public struct ProxyGroup: Codable, Identifiable, Equatable {
     public var selected: String?          // select 组的当前选择
     public let testURL: String?
     public let interval: Int?
+    public let policyPath: String?
+    public let timeout: Int?        // 测速超时（秒）
+    public let tolerance: Int?      // url-test 容差（毫秒）
 
     public init(name: String, kind: Kind, members: [String], selected: String? = nil,
-                testURL: String? = nil, interval: Int? = nil) {
+                testURL: String? = nil, interval: Int? = nil, policyPath: String? = nil,
+                timeout: Int? = nil, tolerance: Int? = nil) {
         self.name = name; self.kind = kind; self.members = members
         self.selected = selected; self.testURL = testURL; self.interval = interval
+        self.policyPath = policyPath; self.timeout = timeout; self.tolerance = tolerance
     }
 }
 
@@ -53,9 +68,12 @@ public struct Rule: Codable, Identifiable, Equatable {
     public let value: String              // FINAL 时为空
     public let policy: String             // 策略名：DIRECT / REJECT / 节点名 / 策略组名
     public let raw: String
+    public let options: [String: String]  // 如 RULE-SET 的 update-interval；标志位存 "true"
 
-    public init(type: String, value: String, policy: String, raw: String) {
+    public init(type: String, value: String, policy: String, raw: String,
+                options: [String: String] = [:]) {
         self.type = type; self.value = value; self.policy = policy; self.raw = raw
+        self.options = options
     }
 }
 

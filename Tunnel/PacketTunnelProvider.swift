@@ -14,10 +14,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     static let localProxyPort: UInt16 = 6152
     private var proxyServer: LocalProxyServer?
+    /// 周期测速任务（stopTunnel 时取消）。
+    private var latencyTask: Task<Void, Never>?
 
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
         let engine = SharedConfig.makeEngine()
+        // 载入上次测速结果，url-test / fallback 启动即可选优，不必等首轮测速。
+        engine.latencies = LatencyTester.loadLatencies()
         let server = LocalProxyServer(engine: engine)
         do {
             try server.start(port: Self.localProxyPort)
@@ -59,12 +63,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxy.matchDomains = [""]
         settings.proxySettings = proxy
 
-        setTunnelNetworkSettings(settings) { error in
+        setTunnelNetworkSettings(settings) { [weak self] error in
             if let error {
                 NSLog("[SurgeClone] 设置隧道网络失败：\(error)")
                 server.stop()
             } else {
                 NSLog("[SurgeClone] 隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
+                self?.startLatencyLoop(engine: engine)
             }
             completionHandler(error)
         }
@@ -73,9 +78,68 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
         NSLog("[SurgeClone] 隧道停止：\(reason.rawValue)")
+        latencyTask?.cancel()
+        latencyTask = nil
         proxyServer?.stop()
         proxyServer = nil
         completionHandler()
+    }
+
+    // MARK: - url-test / fallback 周期测速
+
+    /// 启动周期测速：按各自动组 interval（默认 600s，最小 60s）到期测速，
+    /// 结果写回 engine.latencies 并同步共享存储（App 界面读取展示）。
+    /// 任务只捕获 engine、不强引用 self，stopTunnel 时取消，避免扩展泄漏。
+    private func startLatencyLoop(engine: RuleEngine) {
+        latencyTask?.cancel()
+        let groups = engine.profile.groups.filter { $0.kind == .urlTest || $0.kind == .fallback }
+        guard !groups.isEmpty else { return }
+        latencyTask = Task {
+            await Self.latencyLoop(engine: engine, groups: groups)
+        }
+    }
+
+    /// 测速主循环：每组独立到期时间；数据过期（或从未测过）的组启动即测，
+    /// 否则等满一个 interval。逐组串行测（组内并发），控制扩展内存与连接数。
+    private static func latencyLoop(engine: RuleEngine, groups: [ProxyGroup]) async {
+        func interval(of group: ProxyGroup) -> TimeInterval {
+            TimeInterval(max(60, group.interval ?? 600))
+        }
+        var nextDue: [String: Date] = [:]
+        for group in groups {
+            // 延迟表为空或已过期：立即测；否则按 interval 排期。
+            let stale = engine.latencies.isEmpty || LatencyTester.isStale(maxAge: interval(of: group))
+            nextDue[group.name] = stale ? Date() : Date().addingTimeInterval(interval(of: group))
+        }
+        while !Task.isCancelled {
+            guard let earliest = nextDue.values.min() else { return }
+            let wait = earliest.timeIntervalSinceNow
+            if wait > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                } catch {
+                    return  // 被取消（stopTunnel）
+                }
+            }
+            for group in groups where (nextDue[group.name] ?? .distantPast) <= Date() {
+                if Task.isCancelled { return }
+                let nodes = LatencyTester.expandedNodes(of: group, profile: engine.profile)
+                let results = await LatencyTester.testGroup(group, profile: engine.profile)
+                if Task.isCancelled { return }
+                // 合并：成功更新、失败删除旧值（fallback 据此判定存活）。
+                // 注意：engine.latencies 与代理转发线程并发读写为既有设计，
+                // 此处整表赋值缩短临界窗口；彻底解决需给 RuleEngine 加锁。
+                var merged = engine.latencies
+                for node in nodes where results[node.name] == nil {
+                    merged.removeValue(forKey: node.name)
+                }
+                merged.merge(results) { _, new in new }
+                engine.latencies = merged
+                LatencyTester.updateLatencies(results, testedNames: Set(nodes.map(\.name)))
+                NSLog("[SurgeClone] 测速 \(group.name)：\(results.count)/\(nodes.count) 可达")
+                nextDue[group.name] = Date().addingTimeInterval(interval(of: group))
+            }
+        }
     }
 
     override func handleAppMessage(_ messageData: Data,

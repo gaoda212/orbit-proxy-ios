@@ -1,0 +1,345 @@
+import Foundation
+
+/// 节点 URI 与订阅文本解析：ss:// / trojan:// / vless:// -> ProxyNode。
+///
+/// 协议参数落点（与 Models / SurgeParser 的 options 约定一致）：
+/// - ss：password 存 ProxyNode.password，加密方法存 options["encrypt-method"]；
+///   query 参数（如 plugin / plugin-opts）原样存入 options——插件本身暂不支持执行，
+///   仅保留，带插件的节点上层连接大概率失败，界面可据 options["plugin"] 标注。
+/// - trojan：password 存 ProxyNode.password，options 含 sni / skip-cert-verify 等。
+/// - vless：options 含 uuid / tls / sni / ws / ws-path / ws-headers（形如
+///   "Host:cdn.example.com"）/ flow；security=reality 时另置 options["reality"]="true"
+///   （REALITY 握手暂未实现，上层据此标注/拒绝，不要当普通 TLS 用）。
+///
+/// 节点名取 URI 的 #fragment（百分号解码），无 fragment 时用 "host:port"。
+/// 解析失败返回 nil，不抛错；订阅解析跳过无法识别的行。
+public enum NodeURI {
+
+    // MARK: - 单条 URI
+
+    /// 解析一条 ss:// / trojan:// / vless:// URI，其它 scheme 返回 nil。
+    public static func parse(_ uri: String) -> ProxyNode? {
+        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let schemeEnd = trimmed.range(of: "://") else { return nil }
+        let scheme = trimmed[..<schemeEnd.lowerBound].lowercased()
+        guard ["ss", "trojan", "vless"].contains(scheme) else { return nil }
+        var rest = String(trimmed[schemeEnd.upperBound...])
+
+        // #fragment 为节点名（百分号解码）；fragment 内的 ? 不算 query。
+        var fragmentName: String?
+        if let hash = rest.firstIndex(of: "#") {
+            let raw = String(rest[rest.index(after: hash)...])
+            fragmentName = percentDecode(raw).trimmingCharacters(in: .whitespaces)
+            rest = String(rest[..<hash])
+        }
+        // ?query
+        var query: [String: String] = [:]
+        if let q = rest.firstIndex(of: "?") {
+            query = parseQuery(String(rest[rest.index(after: q)...]))
+            rest = String(rest[..<q])
+        }
+
+        switch scheme {
+        case "ss": return parseSS(authority: rest, query: query, fragmentName: fragmentName)
+        case "trojan": return parseTrojan(authority: rest, query: query, fragmentName: fragmentName)
+        default: return parseVLESS(authority: rest, query: query, fragmentName: fragmentName)
+        }
+    }
+
+    // MARK: - 订阅文本
+
+    /// 解析一份订阅文本，返回节点列表（保持原文顺序，名字冲突自动加 " 2" / " 3" 后缀）。
+    /// 支持三种形态：
+    /// 1. 整段 base64（可含换行、URL-safe 字母表）解码后逐行 URI；
+    /// 2. 逐行 ss:// / trojan:// / vless:// URI；
+    /// 3. Surge 格式行（`HK = ss, example.com, 8388, encrypt-method=..., password=...`），
+    ///    包一层 [Proxy] 段复用 SurgeParser 解析；若文本本身含 [Proxy] 段则按完整配置解析。
+    /// 空行与 # / // 注释行跳过；无法识别的行（vmess:// 等暂不支持协议）跳过。
+    public static func parseSubscription(text: String) -> [ProxyNode] {
+        parseSubscription(text: text, depth: 0)
+    }
+
+    private static func parseSubscription(text: String, depth: Int) -> [ProxyNode] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        // 整段 base64：去掉空白后字符集须纯 base64，且解码结果像订阅内容才采纳，
+        // 避免把普通文本误判。depth 上限防双重编码套娃。
+        if depth < 2, let decoded = decodeWholeBase64(trimmed),
+           decoded.contains("://") || decoded.contains("[Proxy]")
+            || decoded.contains("=") || decoded.contains("\n") {
+            return parseSubscription(text: decoded, depth: depth + 1)
+        }
+
+        let lines = trimmed.components(separatedBy: .newlines)
+        // 文本自带 [Proxy] 段：按完整 Surge 配置解析，只取节点。
+        if lines.contains(where: {
+            $0.trimmingCharacters(in: .whitespaces).lowercased() == "[proxy]"
+        }) {
+            return deduplicated(SurgeParser.parse(trimmed).profile.proxies)
+        }
+
+        var nodes: [ProxyNode] = []
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
+            if line.contains("://") {
+                if let node = parse(line) { nodes.append(node) }
+            } else if line.contains("=") {
+                // Surge 格式行：包一层 [Proxy] 复用 SurgeParser（含必填校验）。
+                let result = SurgeParser.parse("[Proxy]\n" + line)
+                nodes.append(contentsOf: result.profile.proxies)
+            }
+            // 其余行（说明文字、暂不支持格式）静默跳过。
+        }
+        return deduplicated(nodes)
+    }
+
+    /// 名字去重：与已有节点或保留名 DIRECT / REJECT 冲突时加数字后缀。
+    private static func deduplicated(_ nodes: [ProxyNode]) -> [ProxyNode] {
+        var used: Set<String> = ["DIRECT", "REJECT"]
+        var out: [ProxyNode] = []
+        for node in nodes {
+            var name = node.name
+            if used.contains(name) {
+                var n = 2
+                while used.contains("\(node.name) \(n)") { n += 1 }
+                name = "\(node.name) \(n)"
+            }
+            used.insert(name)
+            out.append(name == node.name ? node : ProxyNode(
+                name: name, kind: node.kind, host: node.host, port: node.port,
+                username: node.username, password: node.password, options: node.options))
+        }
+        return out
+    }
+
+    // MARK: - ss
+
+    /// 两种形态：
+    /// - SIP002：ss://base64(method:password)@host:port/?plugin=...#name
+    /// - 明文：  ss://method:password@host:port#name（userinfo 百分号编码）
+    /// 另兼容老式整段 base64：ss://base64(method:password@host:port)#name。
+    private static func parseSS(authority: String, query: [String: String],
+                                fragmentName: String?) -> ProxyNode? {
+        var authority = authority
+        // 老式整段 base64 没有 @，解码后是 method:password@host:port。
+        if !authority.contains("@") {
+            guard let decoded = base64DecodeString(authority),
+                  decoded.contains("@") else { return nil }
+            authority = decoded
+        }
+        guard let auth = parseAuthority(authority) else { return nil }
+
+        let method: String
+        let password: String
+        if auth.userinfo.contains(":") {
+            // 明文形态：第一个冒号分隔 method 与 password（各自百分号解码）。
+            let idx = auth.userinfo.firstIndex(of: ":")!
+            method = percentDecode(String(auth.userinfo[..<idx]))
+            password = percentDecode(String(auth.userinfo[auth.userinfo.index(after: idx)...]))
+        } else {
+            // SIP002：userinfo 是 base64(method:password)。
+            guard let decoded = base64DecodeString(percentDecode(auth.userinfo)),
+                  let idx = decoded.firstIndex(of: ":") else { return nil }
+            method = String(decoded[..<idx])
+            password = String(decoded[decoded.index(after: idx)...])
+        }
+        guard !method.isEmpty, !password.isEmpty else { return nil }
+
+        // query 原样保留（plugin / plugin-opts 等；插件执行暂不支持，仅保留标注）。
+        var options = query
+        options["encrypt-method"] = method.lowercased()
+        return ProxyNode(name: nodeName(fragmentName, host: auth.host, port: auth.port),
+                         kind: .ss, host: auth.host, port: auth.port,
+                         password: password, options: options)
+    }
+
+    // MARK: - trojan
+
+    /// trojan://password@host:port?sni=example.com&allowInsecure=1#name
+    private static func parseTrojan(authority: String, query: [String: String],
+                                    fragmentName: String?) -> ProxyNode? {
+        guard let auth = parseAuthority(authority) else { return nil }
+        let password = percentDecode(auth.userinfo)
+        guard !password.isEmpty else { return nil }
+
+        var options: [String: String] = [:]
+        for (key, value) in query {
+            switch key {
+            case "allowinsecure", "allow-insecure", "insecure":
+                if isTruthy(value) { options["skip-cert-verify"] = "true" }
+            case "peer", "servername":
+                if options["sni"] == nil, !value.isEmpty { options["sni"] = value }
+            default:
+                // sni / type / path / host / alpn 等原样保留（空值不落 options）
+                if !value.isEmpty { options[key] = value }
+            }
+        }
+        applyWebSocketOptions(query: query, to: &options)
+        return ProxyNode(name: nodeName(fragmentName, host: auth.host, port: auth.port),
+                         kind: .trojan, host: auth.host, port: auth.port,
+                         password: password, options: options)
+    }
+
+    // MARK: - vless
+
+    /// vless://uuid@host:port?encryption=none&security=tls&type=ws&sni=&path=&host=&flow=#name
+    private static func parseVLESS(authority: String, query: [String: String],
+                                   fragmentName: String?) -> ProxyNode? {
+        guard let auth = parseAuthority(authority) else { return nil }
+        let uuid = percentDecode(auth.userinfo)
+        guard !uuid.isEmpty else { return nil }
+
+        var options: [String: String] = ["uuid": uuid]
+        for (key, value) in query {
+            switch key {
+            case "security":
+                if value.isEmpty { break }
+                options["security"] = value.lowercased()
+                switch value.lowercased() {
+                case "tls":
+                    options["tls"] = "true"
+                case "reality":
+                    // REALITY 暂未实现：置 reality 标记供上层标注/拒绝；
+                    // tls 一并置 true 表示其传输层仍是 TLS 类握手。
+                    options["tls"] = "true"
+                    options["reality"] = "true"
+                default:
+                    break   // none / 空：明文，不置 tls
+                }
+            case "type":
+                if !value.isEmpty { options["transport"] = value.lowercased() }
+            case "sni", "peer", "servername":
+                if options["sni"] == nil, !value.isEmpty { options["sni"] = value }
+            case "allowinsecure", "allow-insecure", "insecure":
+                if isTruthy(value) { options["skip-cert-verify"] = "true" }
+            case "path", "host":
+                break   // 由 applyWebSocketOptions 按 type 决定落点
+            default:
+                // encryption / flow / alpn / fp / pbk / sid / spx 等原样保留，
+                // reality 公钥等参数不丢弃，将来实现时可直接用。
+                if !value.isEmpty { options[key] = value }
+            }
+        }
+        applyWebSocketOptions(query: query, to: &options)
+        return ProxyNode(name: nodeName(fragmentName, host: auth.host, port: auth.port),
+                         kind: .vless, host: auth.host, port: auth.port,
+                         options: options)
+    }
+
+    /// type=ws 时映射 ws / ws-path / ws-headers；非 ws 时 path / host 原样保留在 options。
+    private static func applyWebSocketOptions(query: [String: String],
+                                              to options: inout [String: String]) {
+        let type = (query["type"] ?? "tcp").lowercased()
+        if type == "ws" {
+            options["ws"] = "true"
+            let path = query["path"] ?? ""
+            options["ws-path"] = path.isEmpty ? "/"
+                : path.hasPrefix("/") ? path : "/" + path
+            if let host = query["host"], !host.isEmpty {
+                options["ws-headers"] = "Host:\(host)"
+            }
+        } else {
+            if let path = query["path"], !path.isEmpty { options["path"] = path }
+            if let host = query["host"], !host.isEmpty { options["host"] = host }
+        }
+    }
+
+    // MARK: - URI 零件
+
+    private struct Authority {
+        let userinfo: String   // 未解码（各协议自行处理百分号/base64）
+        let host: String       // 已解码、小写；IPv6 不带方括号
+        let port: Int
+    }
+
+    /// 解析 userinfo@host:port。userinfo 以最后一个 @ 切分，容忍密码里未编码的 @；
+    /// host:port 后可能跟 "/" 路径（SIP002 的 /?plugin 形态），一并剥掉。
+    private static func parseAuthority(_ s: String) -> Authority? {
+        guard let at = s.lastIndex(of: "@") else { return nil }
+        let userinfo = String(s[..<at])
+        var hostPort = String(s[s.index(after: at)...])
+        if let slash = hostPort.firstIndex(of: "/") {
+            hostPort = String(hostPort[..<slash])
+        }
+        guard !userinfo.isEmpty, !hostPort.isEmpty else { return nil }
+
+        let hostRaw: String
+        let portRaw: String
+        if hostPort.hasPrefix("[") {
+            // IPv6 字面量 [::1]:443
+            guard let close = hostPort.firstIndex(of: "]") else { return nil }
+            hostRaw = String(hostPort[hostPort.index(after: hostPort.startIndex)..<close])
+            let rest = hostPort[hostPort.index(after: close)...]
+            guard rest.hasPrefix(":") else { return nil }
+            portRaw = String(rest.dropFirst())
+        } else {
+            guard let colon = hostPort.lastIndex(of: ":") else { return nil }
+            hostRaw = String(hostPort[..<colon])
+            portRaw = String(hostPort[hostPort.index(after: colon)...])
+            // 未加方括号的 IPv6（含多个冒号）不接受，避免切分歧义。
+            guard !hostRaw.contains(":") else { return nil }
+        }
+        let host = percentDecode(hostRaw).lowercased()
+        guard !host.isEmpty, !host.contains(" "),
+              !portRaw.isEmpty, portRaw.allSatisfy({ $0.isNumber }),
+              let port = Int(portRaw), (1...65535).contains(port) else { return nil }
+        return Authority(userinfo: userinfo, host: host, port: port)
+    }
+
+    /// query 串 -> 字典：键小写，键值百分号解码；无 = 的键值记 "true"。
+    /// 值中可含 =（如 plugin-opts），只切第一个 =。
+    private static func parseQuery(_ s: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for pair in s.split(separator: "&") {
+            if let eq = pair.firstIndex(of: "=") {
+                let key = percentDecode(String(pair[..<eq])).lowercased()
+                let value = percentDecode(String(pair[pair.index(after: eq)...]))
+                if !key.isEmpty { out[key] = value }
+            } else {
+                let key = percentDecode(String(pair)).lowercased()
+                if !key.isEmpty { out[key] = "true" }
+            }
+        }
+        return out
+    }
+
+    private static func nodeName(_ fragmentName: String?, host: String, port: Int) -> String {
+        if let name = fragmentName, !name.isEmpty { return name }
+        // IPv6 主机在名字里加方括号，避免与端口混淆。
+        return host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
+
+    private static func percentDecode(_ s: String) -> String {
+        s.removingPercentEncoding ?? s
+    }
+
+    private static func isTruthy(_ s: String) -> Bool {
+        ["1", "true", "yes"].contains(s.lowercased())
+    }
+
+    // MARK: - base64
+
+    /// 整段订阅 base64 解码：先剥空白并校验字符集，解不出 UTF-8 文本返回 nil。
+    private static func decodeWholeBase64(_ text: String) -> String? {
+        let compact = text.filter { !$0.isWhitespace }
+        guard compact.count >= 16 else { return nil }
+        let allowed = CharacterSet(charactersIn:
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")
+        guard compact.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return base64DecodeString(compact)
+    }
+
+    /// 宽容 base64 解码：兼容 URL-safe 字母表（-/_）与缺失的 = 填充。
+    private static func base64DecodeString(_ s: String) -> String? {
+        var t = s.filter { !$0.isWhitespace }
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = t.count % 4
+        if remainder == 1 { return nil }          // 不可能是合法 base64
+        if remainder > 0 { t += String(repeating: "=", count: 4 - remainder) }
+        guard let data = Data(base64Encoded: t) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}

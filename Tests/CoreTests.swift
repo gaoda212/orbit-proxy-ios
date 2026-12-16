@@ -75,3 +75,122 @@ final class RuleEngineTests: XCTestCase {
         XCTAssertEqual(engine().matchPolicy(host: "www.baidu.com"), "Proxy")
     }
 }
+
+final class ProtocolParserTests: XCTestCase {
+    func testParseSSAndTrojanAndVLESS() {
+        let text = """
+        [Proxy]
+        SS1 = ss, ss.example.com, 8388, encrypt-method=aes-256-gcm, password=placeholder
+        TJ1 = trojan, tj.example.com, 443, password=placeholder, sni=tj.example.com
+        VL1 = vless, vl.example.com, 443, uuid=11111111-2222-3333-4444-555555555555, tls=true, ws=true, ws-path=/ws
+        [Rule]
+        FINAL,SS1
+        """
+        let r = SurgeParser.parse(text)
+        XCTAssertFalse(r.hasErrors, "\(r.issues)")
+        XCTAssertEqual(r.profile.proxy(named: "SS1")?.kind, .ss)
+        XCTAssertEqual(r.profile.proxy(named: "SS1")?.option("encrypt-method"), "aes-256-gcm")
+        XCTAssertEqual(r.profile.proxy(named: "TJ1")?.kind, .trojan)
+        XCTAssertEqual(r.profile.proxy(named: "VL1")?.option("ws-path"), "/ws")
+    }
+
+    func testSSMissingMethodReported() {
+        let r = SurgeParser.parse("[Proxy]\nX = ss, example.com, 8388, password=placeholder\n[Rule]\nFINAL,DIRECT\n")
+        XCTAssertTrue(r.hasErrors)
+        XCTAssertTrue(r.profile.proxies.isEmpty)
+    }
+
+    func testNodeURIs() {
+        let ss = NodeURI.parse("ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@ss.example.com:8388#HK%20SS")
+        XCTAssertEqual(ss?.kind, .ss)
+        XCTAssertEqual(ss?.name, "HK SS")
+        XCTAssertEqual(ss?.option("encrypt-method"), "aes-256-gcm")
+        let tj = NodeURI.parse("trojan://placeholder@tj.example.com:443?sni=tj.example.com#TJ")
+        XCTAssertEqual(tj?.kind, .trojan)
+        XCTAssertEqual(tj?.option("sni"), "tj.example.com")
+        let vl = NodeURI.parse("vless://11111111-2222-3333-4444-555555555555@vl.example.com:443?security=tls&type=ws&path=%2Fws&host=vl.example.com#VL")
+        XCTAssertEqual(vl?.kind, .vless)
+        XCTAssertEqual(vl?.option("ws"), "true")
+        XCTAssertEqual(vl?.option("ws-path"), "/ws")
+    }
+
+    func testSubscriptionBase64() {
+        let plain = "trojan://placeholder@a.example.com:443#A\ntrojan://placeholder@b.example.com:443#B\n"
+        let nodes = NodeURI.parseSubscription(text: Data(plain.utf8).base64EncodedString())
+        XCTAssertEqual(nodes.map(\.name), ["A", "B"])
+    }
+}
+
+final class RemoteResourceTests: XCTestCase {
+    func testParseRuleSet() {
+        let rules = RemoteResources.parseRuleSet(text: """
+        # comment
+        DOMAIN-SUFFIX,google.com
+        .youtube.com
+        example.org
+        IP-CIDR,10.0.0.0/8,no-resolve
+        192.168.1.1
+        """, isDomainSet: false)
+        XCTAssertEqual(rules.count, 5)
+        XCTAssertEqual(rules[0].type, "DOMAIN-SUFFIX")
+        XCTAssertEqual(rules[1].value, "youtube.com")
+        XCTAssertEqual(rules[4].type, "IP-CIDR")
+        XCTAssertEqual(rules[4].value, "192.168.1.1/32")
+    }
+
+    func testRuleSetExpansionInEngine() {
+        let text = """
+        [Proxy]
+        A = http, a.example.com, 8080
+        [Rule]
+        RULE-SET,https://example.com/rules.txt,A,update-interval=3600
+        FINAL,DIRECT
+        """
+        let r = SurgeParser.parse(text)
+        XCTAssertFalse(r.hasErrors, "\(r.issues)")
+        XCTAssertEqual(r.profile.rules.first?.options["update-interval"], "3600")
+        let e = RuleEngine(profile: r.profile)
+        e.ruleSets["https://example.com/rules.txt"] =
+            RemoteResources.parseRuleSet(text: "DOMAIN-SUFFIX,google.com\n", isDomainSet: false)
+        XCTAssertEqual(e.decide(host: "www.google.com").name, "A")
+        XCTAssertEqual(e.decide(host: "www.example.org").kind, .direct)
+    }
+
+    func testPolicyPathMerge() {
+        let text = """
+        [Proxy Group]
+        Sub = select, policy-path=https://example.com/sub.txt, update-interval=3600
+        [Rule]
+        FINAL,Sub
+        """
+        let profile = SurgeParser.parse(text).profile
+        let node = ProxyNode(name: "N1", kind: .trojan, host: "n.example.com", port: 443, password: "x")
+        let merged = RemoteResources.merge(profile: profile,
+                                           withCachedNodes: ["https://example.com/sub.txt": [node]])
+        XCTAssertEqual(merged.group(named: "Sub")?.members, ["N1"])
+        XCTAssertEqual(merged.proxy(named: "N1")?.kind, .trojan)
+    }
+}
+
+final class LatencySelectionTests: XCTestCase {
+    func testURLTestPicksLowestLatency() {
+        let e = RuleEngine(profile: SurgeParser.parse(SampleProfile.text).profile)
+        e.latencies = ["HK": 300, "JP": 80, "US": 150]
+        XCTAssertEqual(e.decide(host: "www.youtube.com").name, "JP") // Auto 组
+    }
+
+    func testFallbackPicksFirstAlive() {
+        let text = """
+        [Proxy]
+        A = http, a.example.com, 8080
+        B = http, b.example.com, 8080
+        [Proxy Group]
+        F = fallback, A, B, url=http://www.gstatic.com/generate_204, interval=600
+        [Rule]
+        FINAL,F
+        """
+        let e = RuleEngine(profile: SurgeParser.parse(text).profile)
+        e.latencies = ["B": 120] // A 探活失败（无延迟数据）
+        XCTAssertEqual(e.decide(host: "example.com").name, "B")
+    }
+}

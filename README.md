@@ -1,10 +1,10 @@
-# SurgeClone（MVP）
+# SurgeClone
 
 参照 Surge 的通用形态自研的 iOS 代理 App 源码：SwiftUI 界面 + Packet Tunnel 扩展 +
 扩展内本地 HTTP 代理 + Surge 风格配置解析与规则引擎。
 未使用 Surge 的商标、图标或专有代码；配置格式为通用形态的自研实现。
 
-> 当前是 **MVP 源码工程**，在 Linux 环境编写、未在 Xcode 编译验证过。
+> 当前是**源码工程**，在 Linux 环境编写、未在 Xcode 编译验证过。
 > 请先按下面「没有 Mac 怎么办」用 GitHub Actions 做无签名编译检查。
 
 ## 架构
@@ -16,47 +16,71 @@ SurgeClone/                  App target（SwiftUI）
   Core/                      App 与扩展共享
     Models.swift             ProxyNode / ProxyGroup / Rule / Profile
     SurgeParser.swift        [General] [Proxy] [Proxy Group] [Rule] 解析 + 校验报告
-    RuleEngine.swift         按序匹配、策略组解析、IP-CIDR / IP-CIDR6
+    RuleEngine.swift         按序匹配、规则集展开、延迟选优、IP-CIDR / IP-CIDR6
+    RemoteResources.swift    RULE-SET/DOMAIN-SET 与 policy-path 下载/缓存/刷新/合并
+    NodeURI.swift            ss:// trojan:// vless:// URI 与订阅文本解析
+    LatencyTester.swift      节点 TCP 延迟测速与共享存储
+    TrafficLog.swift         连接流量记录与累计统计（App Group 共享）
     SharedConfig.swift       App Group 共享配置文本与策略组选择
   Tunnel/                    Packet Tunnel Extension target
     PacketTunnelProvider.swift  虚拟 IP / DNS / 默认路由 + NEProxySettings
-    LocalProxyServer.swift      NWListener 本地 HTTP 代理（CONNECT + 普通 HTTP）
-    Upstream.swift              直连 / HTTP(S) 上游 / SOCKS5 握手（无认证、用户名密码）
+    LocalProxyServer.swift      NWListener 本地 HTTP 代理（CONNECT + 普通 HTTP）+ 流量记录
+    Upstream.swift              直连 / HTTP(S) 上游 / SOCKS5 握手 / 协议分派
+    ProxyStream.swift           ByteStream 流抽象与握手读工具
+    Shadowsocks.swift           SS AEAD（aes-gcm / chacha20-ietf-poly1305）
+    TrojanVLESS.swift           Trojan（TLS+SHA224）/ VLESS（TCP/TLS/WebSocket）
   Tests/CoreTests.swift      解析与规则匹配单元测试
   project.yml                XcodeGen 工程描述
   example.conf               示例配置（占位节点，无真实凭据）
   .github/workflows/ios-build.yml  GitHub Actions 无签名编译检查
 ```
 
-数据路径（MVP）：系统 HTTP/HTTPS 流量经 `NEProxySettings` 进入扩展内本地代理
-（127.0.0.1:6152），本地代理按规则决定 DIRECT / 上游 HTTP(S) 代理 / SOCKS5 / REJECT，
-HTTPS 走 CONNECT 隧道双向转发。
+数据路径：系统 HTTP/HTTPS 流量经 `NEProxySettings` 进入扩展内本地代理
+（127.0.0.1:6152），本地代理按规则决定 DIRECT / REJECT / HTTP(S) / SOCKS5 /
+Shadowsocks / Trojan / VLESS，HTTPS 走 CONNECT 隧道双向转发并记录流量。
 
 ## 已实现
 
-- Surge 风格配置解析：`[General]`、`[Proxy]`（direct/reject/http/https/socks5）、
-  `[Proxy Group]`（select/url-test/fallback）、`[Rule]`
-  （DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / FINAL；
-  GEOIP、PROCESS-NAME 等为占位、永不命中）。解析问题汇总报告（错误/警告）。
-- 规则引擎按序匹配，策略组递归解析到具体节点，select 组可手动切换并同步到扩展。
-- SwiftUI 界面：连接开关与状态、当前策略、策略组列表与切换、配置导入/编辑与错误提示、
-  规则列表、日志、设置。
-- Tunnel 扩展：读 App Group 配置，设置虚拟 IP、DNS、默认路由与系统代理；
-  本地 HTTP 代理处理 CONNECT 与普通 HTTP；SOCKS5 上游握手含用户名密码认证；
-  HTTP 上游支持 Proxy-Authorization，HTTPS 上游为 TLS 到代理再 CONNECT。
-- 单元测试覆盖解析、规则顺序、策略组切换、IP-CIDR6、占位规则等。
+- Surge 风格配置解析：`[General]`、`[Proxy]`
+  （direct/reject/http/https/socks5/ss/trojan/vless）、
+  `[Proxy Group]`（select/url-test/fallback，含 policy-path 订阅）、`[Rule]`
+  （DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 /
+  RULE-SET / DOMAIN-SET / FINAL；GEOIP、PROCESS-NAME 等为占位、永不命中）。
+  解析问题汇总报告（错误/警告）。
+- RULE-SET / DOMAIN-SET：远程下载、App Group 缓存、按 update-interval 过期刷新、
+  规则集文本解析（类型行/纯域名/纯 IP/CIDR/Clash payload 行），引擎匹配时展开；
+  下载失败保留旧缓存，内容无法解析时不覆盖旧缓存。
+- policy-path 策略订阅：拉取 Surge 格式节点行、ss:// trojan:// vless:// URI 列表
+  与 base64 订阅，缓存/刷新/合并进策略组（同名冲突自动改名）。
+- url-test / fallback 真实测速：节点 TCP 连接延迟（可配置 timeout/interval/tolerance），
+  Tunnel 内周期测速、App 内手动测速，延迟显示在代理页；url-test 选最低延迟，
+  fallback 选第一个探活成功的成员。
+- 流量统计与请求日志：每条连接（时间/主机/规则/策略/上下行字节/成败）写入
+  App Group，首页显示累计流量，日志页显示请求列表并可清空。
+- 协议：Shadowsocks AEAD（aes-128/192/256-gcm、chacha20-ietf-poly1305，
+  EVP_BytesToKey + HKDF-SHA1 子密钥、salt、分块加解密）；Trojan（TLS + SNI +
+  SHA224 握手）；VLESS（TCP / TLS / WebSocket 传输，ws-path/ws-headers）；
+  HTTP(S) 上游 CONNECT 与 SOCKS5（含用户名密码）保持原有实现。
+- SwiftUI 界面：连接开关与状态、流量概览、策略组列表/切换/延迟/测速、
+  配置导入/编辑与错误提示、规则列表、请求日志、设置。
+- 单元测试覆盖解析、规则顺序、规则集展开、订阅合并、URI 解析、延迟选优等。
 
 ## 未实现 / 限制（不要当成完整 Surge）
 
-- **UDP / QUIC 不转发**；不经系统 HTTP 代理的流量进入 tun 接口后 MVP 不做包转发。
+- **UDP / QUIC 不转发**；不经系统 HTTP 代理的流量进入 tun 接口后不做包转发。
   完整 tun 转发需集成 tun2socks 类组件（如 sing-box、hev-socks5-tunnel 等，
   需自行评估许可证与体积），这是做成可用代理 App 的关键一步。
-- 协议仅 http/https/socks5。Shadowsocks / VLESS / Trojan / Hysteria 等需另行实现
-  或集成相应内核。
-- url-test / fallback 目前选第一个可用成员，未做真实测速/探活。
-- GEOIP 无数据库（占位不命中）；无规则集订阅（RULE-SET）、无 MITM、无脚本、
-  无流量统计回写（首页为占位）、Tunnel 日志未回写 App。
-- DNS 为静态设置，未做 Fake-IP / DoH 分流。
+  ss UDP relay、Trojan UDP ASSOCIATE、VLESS UDP 同样不支持。
+- **VLESS REALITY 未实现**（配置/URI 中出现会明确报错，不会静默降级）；
+  flow/xtls-vision、Trojan over WebSocket、ss 2022 版与旧流加密、
+  ss plugin、VMess/Hysteria、Clash YAML 订阅未实现。
+- 测速为节点 TCP 握手延迟，非经代理到 testURL 的 HTTP 延迟：
+  端口可达但代理认证失败时仍会显示延迟。
+- GEOIP 无数据库（占位不命中）；无 MITM、无脚本；
+  DNS 为静态设置，未做 Fake-IP / DoH 分流。
+- Relay 不支持半关闭（一端 EOF 拆两端）；上游建连暂无统一超时。
+- 规则集/订阅手动刷新只更新缓存，运行中的 Tunnel 需重启或等其启动时
+  后台刷新才生效；合法但为空的规则集/订阅会被当下载失败保留旧缓存。
 
 ## 没有 Mac 怎么办
 
@@ -137,12 +161,10 @@ FINAL,Proxy
 ## 后续路线（按优先级建议）
 
 1. 集成 tun2socks 类内核，实现完整 tun 转发（含 UDP/QUIC）——可用性的分水岭。
-2. 增加协议：Shadowsocks / Trojan / VLESS（通常随内核一起引入）。
-3. url-test 真测速、fallback 探活；节点延迟显示。
-4. RULE-SET 远程规则集订阅与自动更新；GeoIP 数据库。
-5. 流量统计与连接日志经 App Group / provider message 回写 App。
-6. DNS 分流（Fake-IP、DoH）、按需连接（On Demand）、小组件。
-7. MITM / 脚本（如确有需求，注意审核与合规风险）。
+2. VLESS REALITY、Hysteria2 等协议（通常随内核一起引入）。
+3. GeoIP 数据库与 GEOIP 规则；DNS 分流（Fake-IP、DoH）。
+4. 经代理的 HTTP 测速（generate_204）、按需连接（On Demand）、小组件。
+5. MITM / 脚本（如确有需求，注意审核与合规风险）。
 
 ## 合规提醒
 

@@ -3,13 +3,15 @@ import Network
 
 /// 扩展内本地 HTTP 代理：系统通过 NEProxySettings 把 HTTP/HTTPS 流量送到这里。
 /// - HTTPS / 任意 TCP：客户端发 CONNECT host:port，按规则选节点建连后双向转发。
-/// - 普通 HTTP：请求行是 absolute-form（http://host/path），改写为 origin-form 转发。
-/// 限制：仅 TCP；UDP/QUIC 不经系统 HTTP 代理，MVP 不处理（见 README）。
+/// - 普通 HTTP：请求行是 absolute-form（http://host/path）；http/https 上游
+///   原样转发，其余节点（direct/socks5/ss/trojan/vless）改写为 origin-form。
+/// - 每条连接结束（或失败）时向 TrafficStore 记一条流量记录。
+/// 限制：仅 TCP；UDP/QUIC 不经系统 HTTP 代理，不处理（见 README）。
 final class LocalProxyServer {
     private let engine: RuleEngine
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "surgeclone.localproxy", attributes: .concurrent)
-    private var relays: [ObjectIdentifier: Relay] = [:]
+    private var relays: [UUID: Relay] = [:]
     private let lock = NSLock()
 
     init(engine: RuleEngine) { self.engine = engine }
@@ -42,54 +44,102 @@ final class LocalProxyServer {
     private func handle(client: NWConnection) {
         client.start(queue: queue)
         Task {
+            let startTime = Date()
+            // 流量记录上下文：解析出目标并决策后才有；此前失败（400/客户端
+            // 断开）无 host/rule 可记，不写记录。
+            var recordContext: (host: String, port: Int, rule: String, policy: String)?
+            var initialUpload: Int64 = 0     // Relay 启动前已发往上游的字节
+            var upstreamRef: (any ByteStream)?
+            var sentConnectOK = false
             do {
                 let (head, rest) = try await readHead(client)
                 guard let request = HTTPProxyRequest.parse(head) else {
                     try? await Upstream.send(client, Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
                     client.cancel(); return
                 }
-                let node = engine.decide(host: request.host)
-                NSLog("[SurgeClone] \(request.method) \(request.host):\(request.port) -> \(node.name)")
+                let decision = engine.decision(host: request.host)
+                let node = decision.node
+                recordContext = (request.host, request.port, decision.rule, node.name)
+                NSLog("[SurgeClone] \(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
+
+                let clientStream = NWConnectionStream(client)
                 if node.kind == .reject {
-                    try? await Upstream.send(client, Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
+                    try? await clientStream.send(Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
+                    TrafficStore.append(TrafficRecord(time: startTime, host: request.host,
+                                                      port: request.port, rule: decision.rule,
+                                                      policy: node.name, failed: true))
                     client.cancel(); return
                 }
 
-                let upstream: NWConnection
+                let upstream: any ByteStream
                 if request.isConnect {
                     upstream = try await Upstream.connect(node: node,
                                                           targetHost: request.host,
                                                           targetPort: request.port)
-                    try await Upstream.send(client, Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
-                    if !rest.isEmpty { try await Upstream.send(upstream, rest) }
+                    upstreamRef = upstream
+                    try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+                    sentConnectOK = true
+                    if !rest.isEmpty {
+                        try await upstream.send(rest)
+                        initialUpload += Int64(rest.count)
+                    }
                 } else if node.kind == .http || node.kind == .https {
                     // HTTP 上游：原样转发 absolute-form 请求（不走 CONNECT）。
-                    guard let h = node.host, let p = node.port else { throw Upstream.UpstreamError.badNode(node.name) }
-                    upstream = try await Upstream.tcpConnect(host: h, port: p, useTLS: node.kind == .https)
+                    guard let h = node.host, let p = node.port else {
+                        throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
+                    }
+                    let conn = try await Upstream.tcpConnect(host: h, port: p,
+                                                             useTLS: node.kind == .https,
+                                                             tlsServerName: node.option("sni"),
+                                                             skipCertVerify: node.boolOption("skip-cert-verify"))
+                    upstream = NWConnectionStream(conn)
+                    upstreamRef = upstream
                     var raw = head
                     if let u = node.username, !head.lowercased().contains("proxy-authorization:") {
                         let cred = Data("\(u):\(node.password ?? "")".utf8).base64EncodedString()
                         raw = head.replacingOccurrences(of: "\r\n\r\n",
                                                         with: "\r\nProxy-Authorization: Basic \(cred)\r\n\r\n")
                     }
-                    try await Upstream.send(upstream, Data(raw.utf8) + rest)
+                    let payload = Data(raw.utf8) + rest
+                    try await upstream.send(payload)
+                    initialUpload += Int64(payload.count)
                 } else {
-                    // 直连 / SOCKS5：建连后发送改写过的 origin-form 请求。
+                    // direct/socks5/ss/trojan/vless：建连后发送改写过的 origin-form 请求。
                     upstream = try await Upstream.connect(node: node,
                                                           targetHost: request.host,
                                                           targetPort: request.port)
-                    try await Upstream.send(upstream, Data(request.rewrittenHead().utf8) + rest)
+                    upstreamRef = upstream
+                    let payload = Data(request.rewrittenHead().utf8) + rest
+                    try await upstream.send(payload)
+                    initialUpload += Int64(payload.count)
                 }
 
-                let relay = Relay(a: client, b: upstream) { [weak self] r in
-                    guard let self else { return }
-                    self.lock.lock(); self.relays.removeValue(forKey: ObjectIdentifier(r)); self.lock.unlock()
+                let relayKey = UUID()
+                let relay = Relay(client: clientStream, upstream: upstream,
+                                  initialUpload: initialUpload) { [weak self] upload, download, failed in
+                    if let self {
+                        self.lock.lock(); self.relays.removeValue(forKey: relayKey); self.lock.unlock()
+                    }
+                    TrafficStore.append(TrafficRecord(time: startTime, host: request.host,
+                                                      port: request.port, rule: decision.rule,
+                                                      policy: node.name,
+                                                      upload: upload, download: download,
+                                                      failed: failed))
                 }
-                lock.lock(); relays[ObjectIdentifier(relay)] = relay; lock.unlock()
+                lock.lock(); relays[relayKey] = relay; lock.unlock()
                 relay.start()
             } catch {
                 NSLog("[SurgeClone] 代理连接失败：\(error)")
-                try? await Upstream.send(client, Data("HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8))
+                if let ctx = recordContext {
+                    TrafficStore.append(TrafficRecord(time: startTime, host: ctx.host,
+                                                      port: ctx.port, rule: ctx.rule,
+                                                      policy: ctx.policy,
+                                                      upload: initialUpload, failed: true))
+                }
+                upstreamRef?.cancel()
+                if !sentConnectOK {
+                    try? await Upstream.send(client, Data("HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8))
+                }
                 client.cancel()
             }
         }
@@ -168,39 +218,76 @@ struct HTTPProxyRequest {
     }
 }
 
-// MARK: - 双向转发
+// MARK: - 双向转发（ByteStream 泵 + 流量统计）
 
-final class Relay {
-    private let a: NWConnection
-    private let b: NWConnection
-    private let onClose: (Relay) -> Void
-    private var closed = false
+/// 客户端 <-> 上游双向 async 泵，统计上下行字节。
+/// 任一方向结束（EOF 或出错）即取消两端；两个泵都退出后回调 onFinish 一次。
+/// failed 以先结束的那个泵为准：正常 EOF 不算失败，之后因 cancel 引起的
+/// 另一方向报错不改变结论。限制：不支持半关闭（一端 EOF 后另一方向的
+/// 剩余数据会被截断，与第一期行为一致）。
+final class Relay: @unchecked Sendable {
+    private let client: any ByteStream
+    private let upstream: any ByteStream
+    private let onFinish: (Int64, Int64, Bool) -> Void
     private let lock = NSLock()
+    private var upload: Int64
+    private var download: Int64 = 0
+    private var firstOutcomeFailed: Bool?
+    private var finishedPumps = 0
+    private var started = false
 
-    init(a: NWConnection, b: NWConnection, onClose: @escaping (Relay) -> Void) {
-        self.a = a; self.b = b; self.onClose = onClose
+    init(client: any ByteStream, upstream: any ByteStream, initialUpload: Int64 = 0,
+         onFinish: @escaping (Int64, Int64, Bool) -> Void) {
+        self.client = client
+        self.upstream = upstream
+        self.upload = initialUpload
+        self.onFinish = onFinish
     }
 
-    func start() { pump(from: a, to: b); pump(from: b, to: a) }
+    func start() {
+        lock.lock()
+        guard !started else { lock.unlock(); return }
+        started = true
+        lock.unlock()
+        Task { await pump(from: client, to: upstream, isUpload: true) }
+        Task { await pump(from: upstream, to: client, isUpload: false) }
+    }
 
-    private func pump(from src: NWConnection, to dst: NWConnection) {
-        src.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
-            if let data, !data.isEmpty {
-                dst.send(content: data, completion: .contentProcessed { [weak self] sendError in
-                    guard let self else { return }
-                    if sendError != nil { self.close() } else { self.pump(from: src, to: dst) }
-                })
+    /// 服务端主动关闭（如 stop()）：不记为失败，泵退出后照常回调 onFinish。
+    func close() {
+        lock.lock()
+        if firstOutcomeFailed == nil { firstOutcomeFailed = false }
+        lock.unlock()
+        client.cancel()
+        upstream.cancel()
+    }
+
+    private func pump(from src: any ByteStream, to dst: any ByteStream, isUpload: Bool) async {
+        do {
+            while let data = try await src.receive() {
+                if data.isEmpty { continue }   // 各 ByteStream 实现保证非空，此为兜底
+                try await dst.send(data)
+                lock.lock()
+                if isUpload { upload += Int64(data.count) } else { download += Int64(data.count) }
+                lock.unlock()
             }
-            if isComplete || error != nil { self.close() }
+            pumpFinished(failed: false)
+        } catch {
+            pumpFinished(failed: true)
         }
     }
 
-    func close() {
-        lock.lock(); defer { lock.unlock() }
-        guard !closed else { return }
-        closed = true
-        a.cancel(); b.cancel()
-        onClose(self)
+    private func pumpFinished(failed: Bool) {
+        lock.lock()
+        if firstOutcomeFailed == nil { firstOutcomeFailed = failed }
+        finishedPumps += 1
+        let bothDone = finishedPumps == 2
+        let up = upload, down = download
+        let outcomeFailed = firstOutcomeFailed ?? failed
+        lock.unlock()
+        // 先结束的一方负责拆掉两端，另一泵随即退出。
+        client.cancel()
+        upstream.cancel()
+        if bothDone { onFinish(up, down, outcomeFailed) }
     }
 }
