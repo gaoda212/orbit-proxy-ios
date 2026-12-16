@@ -445,8 +445,8 @@ final class DirectUDPSession: UDPSessionBase {
          onFailure: @escaping (String) -> Void) {
         self.queue = queue
         // targetPort 非 0 已由 UDPRelay 入口保证；.any 仅作类型兜底。
-        let port = NWEndpoint.Port(rawValue: targetPort) ?? .any
-        self.connection = NWConnection(host: NWEndpoint.Host(targetHost),
+        let port = Network.NWEndpoint.Port(rawValue: targetPort) ?? .any
+        self.connection = NWConnection(host: Network.NWEndpoint.Host(targetHost),
                                        port: port, using: .udp)
         super.init(onPayload: onPayload, onFailure: onFailure)
     }
@@ -558,7 +558,7 @@ final class Socks5UDPSession: UDPSessionBase {
         do {
             try await negotiate(control)
             let relay = try await requestAssociate(control)
-            let udp = NWConnection(host: NWEndpoint.Host(relay.host),
+            let udp = NWConnection(host: Network.NWEndpoint.Host(relay.host),
                                    port: relay.port, using: .udp)
             lock.lock()
             if cancelled {
@@ -638,7 +638,7 @@ final class Socks5UDPSession: UDPSessionBase {
 
     /// 发送 UDP ASSOCIATE 请求，解析 BND.ADDR/BND.PORT（中继端点）。
     private func requestAssociate(_ control: NWConnection) async throws
-        -> (host: String, port: NWEndpoint.Port) {
+        -> (host: String, port: Network.NWEndpoint.Port) {
         // DST 填 0.0.0.0:0 表示客户端 UDP 源地址未知/不限。
         try await Upstream.send(control,
                                 Data([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
@@ -668,7 +668,7 @@ final class Socks5UDPSession: UDPSessionBase {
         }
         let portBytes = [UInt8](try await Upstream.receiveExact(control, 2))
         let portValue = UInt16(portBytes[0]) << 8 | UInt16(portBytes[1])
-        guard let port = NWEndpoint.Port(rawValue: portValue) else {
+        guard let port = Network.NWEndpoint.Port(rawValue: portValue) else {
             throw Upstream.UpstreamError.handshakeFailed("SOCKS5 中继端口无效：\(portValue)")
         }
         // BND 为 0.0.0.0/:: 时服务端意为「用代理服务器地址」。
@@ -769,7 +769,7 @@ final class ShadowsocksUDPSession: UDPSessionBase {
          onPayload: @escaping (Data) -> Void,
          onFailure: @escaping (String) -> Void) throws {
         guard let host = node.host, let port = node.port,
-              let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)),
+              let nwPort = Network.NWEndpoint.Port(rawValue: UInt16(clamping: port)),
               (1...65535).contains(port) else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
         }
@@ -787,7 +787,7 @@ final class ShadowsocksUDPSession: UDPSessionBase {
                                                      port: targetPort)
         self.queue = queue
         self.logger = logger
-        self.connection = NWConnection(host: NWEndpoint.Host(host),
+        self.connection = NWConnection(host: Network.NWEndpoint.Host(host),
                                        port: nwPort, using: .udp)
         super.init(onPayload: onPayload, onFailure: onFailure)
     }
