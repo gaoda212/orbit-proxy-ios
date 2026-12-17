@@ -173,9 +173,12 @@ enum Blake3 {
 
     private static func words(from data: Data) -> [UInt32] {
         let bytes = [UInt8](data)
-        return (0..<8).map { i in
-            UInt32(bytes[i * 4]) | (UInt32(bytes[i * 4 + 1]) << 8)
-                | (UInt32(bytes[i * 4 + 2]) << 16) | (UInt32(bytes[i * 4 + 3]) << 24)
+        return (0..<8).map { i -> UInt32 in
+            let b0 = UInt32(bytes[i * 4])
+            let b1 = UInt32(bytes[i * 4 + 1]) << 8
+            let b2 = UInt32(bytes[i * 4 + 2]) << 16
+            let b3 = UInt32(bytes[i * 4 + 3]) << 24
+            return b0 | b1 | b2 | b3
         }
     }
 
@@ -183,9 +186,12 @@ enum Blake3 {
     private static func compress(cv: [UInt32], block: [UInt8],
                                  counter: UInt64, blockLength: UInt32,
                                  flags: UInt32) -> [UInt32] {
-        var message: [UInt32] = (0..<16).map { i in
-            UInt32(block[i * 4]) | (UInt32(block[i * 4 + 1]) << 8)
-                | (UInt32(block[i * 4 + 2]) << 16) | (UInt32(block[i * 4 + 3]) << 24)
+        var message: [UInt32] = (0..<16).map { i -> UInt32 in
+            let b0 = UInt32(block[i * 4])
+            let b1 = UInt32(block[i * 4 + 1]) << 8
+            let b2 = UInt32(block[i * 4 + 2]) << 16
+            let b3 = UInt32(block[i * 4 + 3]) << 24
+            return b0 | b1 | b2 | b3
         }
         var state = cv + [iv[0], iv[1], iv[2], iv[3],
                           UInt32(counter & 0xFFFF_FFFF),
@@ -438,9 +444,12 @@ enum XChaChaPoly {
 
     private static func littleEndianWords(_ data: Data) -> [UInt32] {
         let bytes = [UInt8](data)
-        return stride(from: 0, to: bytes.count, by: 4).map { i in
-            UInt32(bytes[i]) | (UInt32(bytes[i + 1]) << 8)
-                | (UInt32(bytes[i + 2]) << 16) | (UInt32(bytes[i + 3]) << 24)
+        return stride(from: 0, to: bytes.count, by: 4).map { i -> UInt32 in
+            let b0 = UInt32(bytes[i])
+            let b1 = UInt32(bytes[i + 1]) << 8
+            let b2 = UInt32(bytes[i + 2]) << 16
+            let b3 = UInt32(bytes[i + 3]) << 24
+            return b0 | b1 | b2 | b3
         }
     }
 
