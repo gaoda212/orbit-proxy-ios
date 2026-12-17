@@ -69,7 +69,7 @@ final class URLRewriteTests: XCTestCase {
         let rejectImg = engine.decide(url: "https://img.example.com/ad.png")
         XCTAssertEqual(rejectImg.syntheticResponse()?.statusCode, 200)
         XCTAssertEqual(rejectImg.syntheticResponse()?.headers.first?.value, "image/gif")
-        XCTAssertEqual(rejectImg.syntheticResponse()?.body.count, 43)   // 1×1 GIF
+        XCTAssertEqual(rejectImg.syntheticResponse()?.body.count, 42)   // 1×1 GIF
 
         let rejectDict = engine.decide(url: "https://api.example.com/ads/list")
         XCTAssertEqual(rejectDict.syntheticResponse()?.statusCode, 200)

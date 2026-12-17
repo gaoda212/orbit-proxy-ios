@@ -107,7 +107,7 @@ public enum URLRewriteDecision: Equatable {
         }
     }
 
-    /// 1×1 透明 GIF（43 字节，reject-img 用）。
+    /// 1×1 透明 GIF（42 字节，reject-img 用）。
     static let transparentGIF = Data(base64Encoded:
         "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7") ?? Data()
 }
