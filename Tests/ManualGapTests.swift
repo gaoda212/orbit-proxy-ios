@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 /// 手册差距补齐第一批：[Host]、逻辑规则、PROTOCOL/IN-PORT/SRC-IP/
 /// SRC-PORT、DOMAIN-WILDCARD、load-balance/smart/subnet、

@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "用户态 TCP TUN 终结内核：基于 smoltcp any_ip，把 TUN 里的 TCP 连接终结成字节流事件交给宿主（Swift）转发"
 
 # rlib：由 rust/ffi 门面 crate 组装进唯一静态库
-# libsurgeclone_rust.a（workspace 一份 Cargo.lock、统一 profile，
+# liborbit_rust.a（workspace 一份 Cargo.lock、统一 profile，
 # 见 rust/Cargo.toml 与 docs/architecture.md）。
 [lib]
 name = "tun2socks"

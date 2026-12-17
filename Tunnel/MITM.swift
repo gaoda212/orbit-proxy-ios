@@ -300,7 +300,7 @@ enum X509Builder {
                                                DER.utf8String(cn)])]))
         }
         rdns.append(DER.set([DER.sequence([DER.oid([2, 5, 4, 10]),
-                                           DER.utf8String("SurgeClone")])]))
+                                           DER.utf8String("Orbit")])]))
         return DER.sequence(rdns)
     }
 
@@ -608,16 +608,16 @@ enum PKCS12Builder {
 /// 本地 CA：EC P-256 密钥对存 Keychain，自签 CA 证书存 Keychain，
 /// 按 host 签发叶子证书并缓存 identity。线程安全（内部锁）。
 final class MITMCAStore: @unchecked Sendable {
-    static let caCommonName = "SurgeClone MITM CA"
-    private static let keyTag = Data("com.example.surgeclone.mitm.ca.key".utf8)
-    private static let certLabel = "com.example.surgeclone.mitm.ca.cert"
+    static let caCommonName = "Orbit MITM CA"
+    private static let keyTag = Data("com.example.orbit.mitm.ca.key".utf8)
+    private static let certLabel = "com.example.orbit.mitm.ca.cert"
 
     /// 用户手动信任 CA 的说明（App 展示用；证书 DER/PEM 见导出接口）。
     static let installationInstructions = """
         1. 将 CA 证书（DER/PEM）保存到设备并安装描述文件：\
         设置 > 通用 > VPN 与设备管理。
         2. 开启完全信任：设置 > 通用 > 关于本机 > 证书信任设置，\
-        打开 SurgeClone MITM CA 的开关。
+        打开 Orbit MITM CA 的开关。
         3. 未完成第 2 步前，MITM 域名的 HTTPS 连接会被客户端拒绝；\
         证书固定的 App 即使信任 CA 也会拒绝，属预期行为。
         """
@@ -693,7 +693,7 @@ final class MITMCAStore: @unchecked Sendable {
             } catch let MITMError.keychain(status, _) where status == errSecMissingEntitlement
                         && effectiveAccessGroup != nil {
                 // keychain-access-groups entitlement 未声明：回退自身 group 重试一次。
-                NSLog("[SurgeClone] MITM CA 共享 access group 不可用（entitlement 缺失），回退扩展自身 Keychain")
+                NSLog("[Orbit] MITM CA 共享 access group 不可用（entitlement 缺失），回退扩展自身 Keychain")
                 effectiveAccessGroup = nil
                 usedSharedAccessGroup = false
                 result = try ensureCALocked()
@@ -720,10 +720,10 @@ final class MITMCAStore: @unchecked Sendable {
         let key: SecKey
         if let existingKey {
             key = existingKey
-            NSLog("[SurgeClone] MITM CA 证书缺失，以已有密钥重签（需重新安装信任）")
+            NSLog("[Orbit] MITM CA 证书缺失，以已有密钥重签（需重新安装信任）")
         } else {
             if existingCert != nil {
-                NSLog("[SurgeClone] MITM CA 私钥缺失，整套重建（需重新安装信任）")
+                NSLog("[Orbit] MITM CA 私钥缺失，整套重建（需重新安装信任）")
                 try deleteCACert()
             }
             key = try generateCAKey()
@@ -793,12 +793,12 @@ final class MITMCAStore: @unchecked Sendable {
             cachedIssuerNameDER = X509Builder.subjectNameDER(certDER: der)
             cachedCASource = sourceID
             leafCache.removeAll()
-            NSLog("[SurgeClone] MITM 已导入配置 CA（ca-p12），"
+            NSLog("[Orbit] MITM 已导入配置 CA（ca-p12），"
                   + "叶子证书将由该 CA 签发；请确保设备已信任该 CA")
             return (cert, der, ski)
         } catch {
             failedImportSource = sourceID
-            NSLog("[SurgeClone] MITM ca-p12 导入失败，回退本地自签 CA：\(error)")
+            NSLog("[Orbit] MITM ca-p12 导入失败，回退本地自签 CA：\(error)")
             return nil
         }
     }
@@ -1367,7 +1367,7 @@ final class MITMTerminator: @unchecked Sendable {
                 let wasAccepted = self.accepted
                 self.lock.unlock()
                 if !wasAccepted {
-                    NSLog("[SurgeClone] MITM \(self.context.host) 等待 TLS 握手超时，回收")
+                    NSLog("[Orbit] MITM \(self.context.host) 等待 TLS 握手超时，回收")
                     self.finish(MITMResult(upload: 0, download: 0, failed: true))
                     self.cancel()
                 }
@@ -1505,7 +1505,7 @@ final class MITMSession: @unchecked Sendable {
             try await serve()
         } catch {
             failed = true
-            NSLog("[SurgeClone] MITM \(context.host):\(context.port) 会话失败：\(error)")
+            NSLog("[Orbit] MITM \(context.host):\(context.port) 会话失败：\(error)")
         }
         closeUpstream()
         client.cancel()
@@ -1549,19 +1549,19 @@ final class MITMSession: @unchecked Sendable {
                 ? !head.wantsClose
                 : head.wantsKeepAlive
             var url = buildURL(target: target)
-            NSLog("[SurgeClone] MITM \(method) \(url)")
+            NSLog("[Orbit] MITM \(method) \(url)")
 
             // URL Rewrite：命中即合成响应并关连接（请求 body 未读，不保活）。
             let decision = urlEngine.decide(url: url)
             if let synthetic = decision.syntheticResponse() {
-                NSLog("[SurgeClone] MITM URL Rewrite 命中：\(decision.matchedRule ?? "")")
+                NSLog("[Orbit] MITM URL Rewrite 命中：\(decision.matchedRule ?? "")")
                 try await client.send(synthetic.serialized())
                 return
             }
 
             // Map Local：命中直接合成响应并关连接，不发上游。
             if let mapped = mapLocalEngine.decide(url: url) {
-                NSLog("[SurgeClone] MITM Map Local 命中：\(mapped.rule)")
+                NSLog("[Orbit] MITM Map Local 命中：\(mapped.rule)")
                 try await client.send(mapped.response.serialized())
                 return
             }
@@ -1620,7 +1620,7 @@ final class MITMSession: @unchecked Sendable {
                 do {
                     action = try await hook.mitmProcessRequest(message)
                 } catch {
-                    NSLog("[SurgeClone] MITM 请求脚本失败 \(url)：\(error)")
+                    NSLog("[Orbit] MITM 请求脚本失败 \(url)：\(error)")
                     try await sendError(statusCode: 502, reason: "Bad Gateway")
                     return
                 }
@@ -1675,7 +1675,7 @@ final class MITMSession: @unchecked Sendable {
                     bodyConsumed: bodyConsumed, method: method,
                     isFirstRequest: requestCount == 1)
             } catch {
-                NSLog("[SurgeClone] MITM 上游转发失败 \(url)：\(error)")
+                NSLog("[Orbit] MITM 上游转发失败 \(url)：\(error)")
                 try? await sendError(statusCode: 502, reason: "Bad Gateway")
                 return
             }
@@ -1749,7 +1749,7 @@ final class MITMSession: @unchecked Sendable {
             } catch {
                 closeUpstream()
                 if canRetry && attempt == 1 {
-                    NSLog("[SurgeClone] MITM 上游复用连接失效，重连重发 \(method) \(context.host)")
+                    NSLog("[Orbit] MITM 上游复用连接失效，重连重发 \(method) \(context.host)")
                     continue
                 }
                 throw error
@@ -1811,7 +1811,7 @@ final class MITMSession: @unchecked Sendable {
             do {
                 action = try await hook.mitmProcessResponse(message)
             } catch {
-                NSLog("[SurgeClone] MITM 响应脚本失败 \(url)：\(error)")
+                NSLog("[Orbit] MITM 响应脚本失败 \(url)：\(error)")
                 try await sendError(statusCode: 502, reason: "Bad Gateway")
                 return false
             }

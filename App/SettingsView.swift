@@ -255,7 +255,7 @@ struct SettingsView: View {
             LabeledContent("版本", value: appVersion)
             LabeledContent("节点 / 策略组 / 规则",
                            value: "\(state.profile.proxies.count) / \(state.profile.groups.count) / \(state.profile.rules.count)")
-            Text("参照 Surge 通用形态自研的开源式实现，未使用 Surge 的商标、图标或专有代码。")
+            Text("Orbit：Rust 核心 + Swift 薄壳的 iOS 代理，配置兼容 Surge 风格 profile。")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }
@@ -280,7 +280,7 @@ struct SettingsView: View {
     /// 把 DER 写到临时目录供 ShareLink 导出（.cer 为 iOS 可识别的证书扩展名）。
     private static func writeCAFile(_ der: Data) -> URL? {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SurgeClone-MITM-CA.cer")
+            .appendingPathComponent("Orbit-MITM-CA.cer")
         do {
             try der.write(to: url, options: .atomic)
             return url

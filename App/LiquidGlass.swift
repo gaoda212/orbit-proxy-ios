@@ -16,26 +16,26 @@ import SwiftUI
 // glassEffect 等符号只存在于 iOS 26 SDK，#available 只能做运行时兜底，
 // 救不了旧 SDK 的编译期报错。因此本文件用编译条件隔离新 API：
 //
-//   #if !SURGECLONE_DISABLE_LIQUID_GLASS
-//       && (SURGECLONE_LIQUID_GLASS || compiler(>=6.2))
+//   #if !ORBIT_DISABLE_LIQUID_GLASS
+//       && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
 //
 // - compiler(>=6.2)：Xcode 26 起内置 Swift 6.2+ 编译器并自带 iOS 26 SDK，
 //   所以在新 Xcode 上无需任何配置即自动启用真 Liquid Glass；
 //   旧 Xcode（Swift < 6.2、无 iOS 26 SDK）则整段新 API 不参与编译，
 //   默认构建必然可编译——这正是 CI 的 Xcode 版本未知时需要的安全默认。
-// - SURGECLONE_LIQUID_GLASS：手动强制开启的编译标志（默认关）。
+// - ORBIT_LIQUID_GLASS：手动强制开启的编译标志（默认关）。
 //   仅当确认使用 Xcode 26+（含 iOS 26 SDK）时才可开启，例如在
 //   xcodebuild 命令后追加：
-//     SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) SURGECLONE_LIQUID_GLASS'
+//     SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ORBIT_LIQUID_GLASS'
 //   在旧 SDK 上开启它会导致 glassEffect 等符号找不到而编译失败。
-// - SURGECLONE_DISABLE_LIQUID_GLASS：手动强制关闭（优先级最高），
+// - ORBIT_DISABLE_LIQUID_GLASS：手动强制关闭（优先级最高），
 //   即使在 Xcode 26+ 上也只编译材质回退实现，用于排查新 API 问题：
-//     SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) SURGECLONE_DISABLE_LIQUID_GLASS'
+//     SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ORBIT_DISABLE_LIQUID_GLASS'
 //
 // deployment target 保持 iOS 16.0 不变：新 SDK 编译、旧系统运行时走
 // #available(iOS 26, *) 的 else 分支（材质回退）。
 
-#if !SURGECLONE_DISABLE_LIQUID_GLASS && (SURGECLONE_LIQUID_GLASS || compiler(>=6.2))
+#if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
 /// 组装 Glass 值：regular 变体 + 可选着色 + 可选交互形变。
 /// 仅在含 iOS 26 SDK 的工具链下编译，且调用处已做 #available 检查。
 @available(iOS 26, *)
@@ -57,7 +57,7 @@ extension View {
     /// 应在 padding 等布局修饰之后调用，玻璃形状即为当前视图边界。
     @ViewBuilder
     func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = false) -> some View {
-        #if !SURGECLONE_DISABLE_LIQUID_GLASS && (SURGECLONE_LIQUID_GLASS || compiler(>=6.2))
+        #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
         if #available(iOS 26, *) {
             glassEffect(liquidGlassValue(tint: tint, interactive: interactive), in: .capsule)
         } else {
@@ -73,7 +73,7 @@ extension View {
     func liquidGlassRounded(cornerRadius: CGFloat = 14,
                             tint: Color? = nil,
                             interactive: Bool = false) -> some View {
-        #if !SURGECLONE_DISABLE_LIQUID_GLASS && (SURGECLONE_LIQUID_GLASS || compiler(>=6.2))
+        #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
         if #available(iOS 26, *) {
             glassEffect(liquidGlassValue(tint: tint, interactive: interactive),
                         in: .rect(cornerRadius: cornerRadius))
@@ -91,7 +91,7 @@ extension View {
     /// 低版本回退为着色实心圆（tint 较浓，保证白色图标对比度）。
     @ViewBuilder
     func liquidGlassCircle(tint: Color? = nil, interactive: Bool = false) -> some View {
-        #if !SURGECLONE_DISABLE_LIQUID_GLASS && (SURGECLONE_LIQUID_GLASS || compiler(>=6.2))
+        #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
         if #available(iOS 26, *) {
             glassEffect(liquidGlassValue(tint: tint, interactive: interactive), in: .circle)
         } else {
@@ -106,7 +106,7 @@ extension View {
     /// 低版本回退 .bordered / .borderedProminent。只应套在 Button 上。
     @ViewBuilder
     func liquidGlassButtonStyle(prominent: Bool = false) -> some View {
-        #if !SURGECLONE_DISABLE_LIQUID_GLASS && (SURGECLONE_LIQUID_GLASS || compiler(>=6.2))
+        #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
         if #available(iOS 26, *) {
             if prominent {
                 buttonStyle(.glassProminent)
@@ -158,7 +158,7 @@ struct LiquidGlassContainer<Content: View>: View {
     }
 
     var body: some View {
-        #if !SURGECLONE_DISABLE_LIQUID_GLASS && (SURGECLONE_LIQUID_GLASS || compiler(>=6.2))
+        #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
         if #available(iOS 26, *) {
             GlassEffectContainer(spacing: spacing) {
                 content

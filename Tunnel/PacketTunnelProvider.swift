@@ -87,7 +87,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ? Tun2SocksBridge(engine: engine, dnsService: dnsService)
             : nil
         if Tun2SocksBridge.isCompiledIn {
-            NSLog("[SurgeClone] tun2socks 内核已编译进构建，"
+            NSLog("[Orbit] tun2socks 内核已编译进构建，"
                   + (bridge != nil ? "TCP TUN 转发启用" : "配置已关闭 TCP TUN 转发"))
         }
         let pump = PacketFlowPump(flow: packetFlow, relay: relay,
@@ -144,7 +144,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             networkPrefixLength: 7),
             ]
             settings.ipv6Settings = ipv6
-            NSLog("[SurgeClone] IPv6 防泄漏已启用（v6 TCP "
+            NSLog("[Orbit] IPv6 防泄漏已启用（v6 TCP "
                   + (bridge != nil ? "经 tun2socks 内核转发" : "将被丢弃，应用回退 IPv4")
                   + "）")
         }
@@ -156,7 +156,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let dns = NEDNSSettings(servers: dnsServers)
         dns.matchDomains = [""]   // 匹配所有域名
         settings.dnsSettings = dns
-        NSLog("[SurgeClone] DNS 设置：NEDNSSettings=\(dnsServers)，"
+        NSLog("[Orbit] DNS 设置：NEDNSSettings=\(dnsServers)，"
               + "上游=\(dnsService.config.servers.map { "\($0.host):\($0.port)" })，"
               + "DoH=\(dnsService.config.dohURL?.absoluteString ?? "无")，"
               + "Fake-IP=\(dnsService.fakeIPPool != nil ? dnsService.config.fakeIPRange : "关")")
@@ -176,14 +176,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 .filter { !$0.isEmpty }
             if !exceptions.isEmpty {
                 proxy.exceptionList = exceptions
-                NSLog("[SurgeClone] skip-proxy 例外 \(exceptions.count) 项")
+                NSLog("[Orbit] skip-proxy 例外 \(exceptions.count) 项")
             }
         }
         settings.proxySettings = proxy
 
         setTunnelNetworkSettings(settings) { [weak self] error in
             if let error {
-                NSLog("[SurgeClone] 设置隧道网络失败：\(error)")
+                NSLog("[Orbit] 设置隧道网络失败：\(error)")
                 server.stop()
                 pump.stop()
                 dnsService.invalidate()
@@ -192,7 +192,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if self?.dnsService === dnsService { self?.dnsService = nil }
                 if self?.proxyServer === server { self?.proxyServer = nil }
             } else {
-                NSLog("[SurgeClone] 隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
+                NSLog("[Orbit] 隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
                 pump.start()
                 self?.startLatencyLoop(engine: engine)
             }
@@ -202,7 +202,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
-        NSLog("[SurgeClone] 隧道停止：\(reason.rawValue)")
+        NSLog("[Orbit] 隧道停止：\(reason.rawValue)")
         latencyTask?.cancel()
         latencyTask = nil
         // 先停包泵（停止读包、拆除 UDP 会话与 tun2socks 内核），
@@ -265,7 +265,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 engine.mergeLatencies(results: results,
                                       testedNames: Set(nodes.map(\.name)))
                 LatencyTester.updateLatencies(results, testedNames: Set(nodes.map(\.name)))
-                NSLog("[SurgeClone] 测速 \(group.name)：\(results.count)/\(nodes.count) 可达")
+                NSLog("[Orbit] 测速 \(group.name)：\(results.count)/\(nodes.count) 可达")
                 nextDue[group.name] = Date().addingTimeInterval(interval(of: group))
             }
         }

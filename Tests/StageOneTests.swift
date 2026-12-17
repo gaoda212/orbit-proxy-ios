@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 // 阶段一：健壮性缺口 / 占位规则 / ca-p12 配置校验 / 脚本 pattern /
 // 经代理 HTTP 测速模式逻辑 / 订阅导入生成合并 的纯逻辑测试。

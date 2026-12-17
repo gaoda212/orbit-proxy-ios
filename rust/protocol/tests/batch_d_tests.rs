@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use surgeclone_protocol::config::NodeConfig;
-use surgeclone_protocol::quic_client::{Event, Manager};
-use surgeclone_protocol::tailscale::*;
-use surgeclone_protocol::trusttunnel::*;
-use surgeclone_protocol::wireguard::{
+use orbit_protocol::config::NodeConfig;
+use orbit_protocol::quic_client::{Event, Manager};
+use orbit_protocol::tailscale::*;
+use orbit_protocol::trusttunnel::*;
+use orbit_protocol::wireguard::{
     public_from_private, PeerCrypto, StackEvent, WgStack,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -435,7 +435,7 @@ struct Collector {
 }
 
 impl Collector {
-    fn new() -> (Self, surgeclone_protocol::quic_client::EventSink) {
+    fn new() -> (Self, orbit_protocol::quic_client::EventSink) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink_events = events.clone();
         let sink = Arc::new(move |id, event| {
@@ -1313,7 +1313,7 @@ impl Hub {
 
     fn client_factory(
         self: &Arc<Self>,
-    ) -> surgeclone_protocol::quic_client::SocketFactory {
+    ) -> orbit_protocol::quic_client::SocketFactory {
         let hub = self.clone();
         Arc::new(move || {
             let port = 41000

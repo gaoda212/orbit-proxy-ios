@@ -77,7 +77,7 @@ typedef void (*tun2socks_on_closed_fn)(void *ctx, uint64_t id, int32_t reason);
 
 /*
 * 创建内核。on_packet / on_new_connection / on_data 不可为 NULL，
-* 其余可为 NULL。mtu 须与 TUN 设置一致（SurgeClone 为 1500）。
+* 其余可为 NULL。mtu 须与 TUN 设置一致（Orbit 为 1500）。
 * 失败返回 NULL。
 */
 tun2socks_kernel *tun2socks_create(void *ctx, uint32_t mtu,

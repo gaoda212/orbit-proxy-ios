@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 final class ParserTests: XCTestCase {
     func testParseSample() {

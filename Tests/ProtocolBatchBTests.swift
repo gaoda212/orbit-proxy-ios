@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 // 阶段二协议批次 B 测试：VLESS Vision 配置/addon、REALITY 参数
 // 校验与明确报错、Hysteria2/TUIC 配置行与 URI 与订阅合并、

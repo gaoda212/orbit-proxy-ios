@@ -125,7 +125,7 @@ public enum LatencyTester {
         if let query = url.query { path += "?" + query }
         let hostHeader = url.port.map { "\(host):\($0)" } ?? host
         let request = "GET \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\n"
-            + "User-Agent: SurgeClone-LatencyTest\r\n"
+            + "User-Agent: Orbit-LatencyTest\r\n"
             + "Connection: close\r\n\r\n"
         do {
             let status = try await withTimeout(

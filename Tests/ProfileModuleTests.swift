@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 /// 多配置切换与 .sgmodule 模块导入。
 final class ProfileModuleTests: XCTestCase {

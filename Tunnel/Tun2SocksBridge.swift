@@ -39,7 +39,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
     private let engine: RuleEngine
     private let dnsService: DNSService
     private let logger = RateLimitedLogger()
-    private let queue = DispatchQueue(label: "com.example.surgeclone.tun2socks")
+    private let queue = DispatchQueue(label: "com.example.orbit.tun2socks")
 
     #if TUN2SOCKS_ENABLED
     // 以下状态只在 queue 上访问。
@@ -87,12 +87,12 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 tun2socksBridgeOnWritable,
                 tun2socksBridgeOnClosed)
             guard kernel != nil else {
-                NSLog("[SurgeClone] tun2socks 内核创建失败，TCP TUN 转发不可用")
+                NSLog("[Orbit] tun2socks 内核创建失败，TCP TUN 转发不可用")
                 return
             }
             running = true
             setAccepting(true)
-            NSLog("[SurgeClone] tun2socks 内核已启动（TCP TUN 转发）")
+            NSLog("[Orbit] tun2socks 内核已启动（TCP TUN 转发）")
         }
         #endif
     }
@@ -118,7 +118,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
             relays.removeAll()
         }
         relaysToClose.forEach { $0.close() }
-        NSLog("[SurgeClone] tun2socks 内核已停止")
+        NSLog("[Orbit] tun2socks 内核已停止")
         #endif
     }
 
@@ -148,7 +148,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 self.logger.log(category: "tun2socks-full",
                                 "tun2socks 连接数达上限，新 TCP 连接被丢弃（客户端将重传）")
             case -100:
-                NSLog("[SurgeClone] tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
+                NSLog("[Orbit] tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
                 self.running = false
                 self.setAccepting(false)
             default:
@@ -275,7 +275,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
                                       inboundPort: dstPort))
         let node = decision.node
         if node.kind == .reject {
-            NSLog("[SurgeClone] TCP REJECT \(targetHost):\(dstPort)（\(decision.rule)）")
+            NSLog("[Orbit] TCP REJECT \(targetHost):\(dstPort)（\(decision.rule)）")
             TrafficStore.append(TrafficRecord(
                 time: startTime, host: targetHost, port: dstPort,
                 rule: decision.rule, policy: node.name, failed: true))
@@ -294,7 +294,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
                     rule: decision.rule, policy: node.name, failed: true))
                 return
             }
-            NSLog("[SurgeClone] TCP 新连接 \(srcDescription) -> "
+            NSLog("[Orbit] TCP 新连接 \(srcDescription) -> "
                   + "\(targetHost):\(dstPort) 经 \(node.name)（\(decision.rule)）")
             let relay = Relay(client: conn, upstream: upstream) { [weak self] upload, download, failed in
                 TrafficStore.append(TrafficRecord(
@@ -314,7 +314,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 relay.start()
             }
         } catch {
-            NSLog("[SurgeClone] TCP 上游建连失败 \(targetHost):\(dstPort) "
+            NSLog("[Orbit] TCP 上游建连失败 \(targetHost):\(dstPort) "
                   + "经 \(node.name)：\(error)")
             TrafficStore.append(TrafficRecord(
                 time: startTime, host: targetHost, port: dstPort,
@@ -404,7 +404,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
         guard running, let kernel else { return }
         let delayMs = tun2socks_poll(kernel, Self.nowMs())
         if delayMs == -100 {
-            NSLog("[SurgeClone] tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
+            NSLog("[Orbit] tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
             running = false
             setAccepting(false)
             pollTimer?.cancel()

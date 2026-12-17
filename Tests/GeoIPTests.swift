@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 // MARK: - 最小 mmdb 构造器（仅测试用）
 //

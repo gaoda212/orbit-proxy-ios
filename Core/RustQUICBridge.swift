@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Rust QUIC/Vision FFI 桥接实现（仅 RUST_PROTOCOLS_ENABLED）
 //
-// 符号声明与 rust/ffi/include/surgeclone_rust.h 对应，以
+// 符号声明与 rust/ffi/include/orbit_rust.h 对应，以
 // @_silgen_name 直接声明（与 Tun2SocksBridge 同模式，不依赖
 // bridging header）。事件回调在 Rust runtime 线程触发：只拷贝
 // 数据并投递到会话状态，绝不重入 FFI。
@@ -117,7 +117,7 @@ final class RustQUICManager: @unchecked Sendable {
                                 payload: payload)
         }
         if handle == nil {
-            NSLog("[SurgeClone] Rust 协议 Manager 创建失败：%@",
+            NSLog("[Orbit] Rust 协议 Manager 创建失败：%@",
                   rustLastError())
         }
     }

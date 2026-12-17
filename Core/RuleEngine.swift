@@ -255,7 +255,7 @@ public final class RuleEngine: @unchecked Sendable {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
                 if !didLogMissingGeoIP {
                     didLogMissingGeoIP = true
-                    NSLog("[SurgeClone] GEOIP 规则需要 GeoIP 数据库"
+                    NSLog("[Orbit] GEOIP 规则需要 GeoIP 数据库"
                           + "（[General] 配置 geoip-db-url），当前无库，GEOIP 不命中")
                 }
                 return false
@@ -272,7 +272,7 @@ public final class RuleEngine: @unchecked Sendable {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
                 if !didLogMissingASN {
                     didLogMissingASN = true
-                    NSLog("[SurgeClone] IP-ASN 规则需要 ASN 数据库"
+                    NSLog("[Orbit] IP-ASN 规则需要 ASN 数据库"
                           + "（[General] 配置 asn-db-url），当前无库，IP-ASN 不命中")
                 }
                 return false
@@ -302,7 +302,7 @@ public final class RuleEngine: @unchecked Sendable {
             guard let evaluator = _scriptEvaluator else {
                 if !didLogMissingScriptEvaluator {
                     didLogMissingScriptEvaluator = true
-                    NSLog("[SurgeClone] SCRIPT 规则 \(rule.value) 无脚本求值器"
+                    NSLog("[Orbit] SCRIPT 规则 \(rule.value) 无脚本求值器"
                           + "（脚本未预取或类型非 rule），不命中")
                 }
                 return false

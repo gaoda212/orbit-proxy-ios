@@ -41,7 +41,7 @@ use crate::tls_client::{TlsOptions, IO_TIMEOUT};
 pub const UDP_AUTHORITY: &str = "_udp2";
 pub const ICMP_AUTHORITY: &str = "_icmp";
 pub const CHECK_AUTHORITY: &str = "_check";
-const USER_AGENT: &str = "ios SurgeClone";
+const USER_AGENT: &str = "ios Orbit";
 const UDP_USER_AGENT: &str = "ios _udp2";
 #[allow(dead_code)] // ICMP 转发面未接入，见文件头
 const ICMP_USER_AGENT: &str = "ios _icmp";

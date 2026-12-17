@@ -1,6 +1,6 @@
 import XCTest
 import CryptoKit
-@testable import SurgeClone
+@testable import Orbit
 
 // 阶段二协议批次 A 测试：SS2022（BLAKE3/AEAD 帧/UDP/obfs）、
 // VMess AEAD、Trojan WS/gRPC 配置、VLESS gRPC（HPACK/HTTP2/gun）。

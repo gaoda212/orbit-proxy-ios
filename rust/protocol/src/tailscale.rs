@@ -700,7 +700,7 @@ pub fn hostinfo(
     preferred_derp: i64,
 ) -> Value {
     let hostname = if cfg.hostname.is_empty() {
-        "surgeclone-ios".to_string()
+        "orbit-ios".to_string()
     } else {
         cfg.hostname.to_ascii_lowercase()
     };
@@ -2394,7 +2394,7 @@ pub async fn connect_derp(
     let request = format!(
         "GET /derp HTTP/1.1\r\nHost: {host_header}\r\n\
          Upgrade: DERP\r\nConnection: upgrade\r\n\
-         User-Agent: SurgeClone/0.1\r\n\r\n"
+         User-Agent: Orbit/0.1\r\n\r\n"
     );
     let mut stream: Pin<Box<dyn DerpIo>> = if node.force_http {
         let mut tcp =

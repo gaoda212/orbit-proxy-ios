@@ -5,7 +5,7 @@
 ## 划分
 
 **Rust 核心**（单一 workspace `rust/`、最终只链接一个静态库
-`libsurgeclone_rust.a` 进 Tunnel Extension）：全部协议、tun2socks、
+`liborbit_rust.a` 进 Tunnel Extension）：全部协议、tun2socks、
 规则引擎、配置解析、DNS/Fake-IP、GEOIP、重写、流量统计等可移植
 逻辑逐步迁入。统一 rustls + quinn 一套 TLS/QUIC 栈，统一 FFI
 事件模型，控制扩展内存与体积。
@@ -36,9 +36,9 @@ rust/
                       Vision padding、REALITY 认证原语、
                       Hysteria2/TUIC QUIC、Snell v5、WireGuard、
                       Tailscale 子集、TrustTunnel、统一 FFI
-  ffi/                门面 crate：唯一 staticlib libsurgeclone_rust.a，
+  ffi/                门面 crate：唯一 staticlib liborbit_rust.a，
                       按 feature 组装上面两部分
-    include/surgeclone_rust.h   FFI 头（Swift 以 @_silgen_name 声明）
+    include/orbit_rust.h   FFI 头（Swift 以 @_silgen_name 声明）
 ```
 
 冲突规避：

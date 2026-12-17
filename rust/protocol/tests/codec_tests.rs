@@ -1,10 +1,10 @@
 //! 编解码/向量测试：Vision padding、REALITY 原语、Hy2/TUIC
 //! 消息格式、Salamander、配置校验。假数据均为占位值。
 
-use surgeclone_protocol::config::NodeConfig;
-use surgeclone_protocol::quic_client::*;
-use surgeclone_protocol::reality;
-use surgeclone_protocol::vision::*;
+use orbit_protocol::config::NodeConfig;
+use orbit_protocol::quic_client::*;
+use orbit_protocol::reality;
+use orbit_protocol::vision::*;
 
 const UUID: [u8; 16] = [
     0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55,

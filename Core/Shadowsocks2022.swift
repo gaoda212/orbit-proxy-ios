@@ -726,13 +726,13 @@ final class ObfsStream: ByteStream, @unchecked Sendable {
         sni.append(UInt8(hostBytes.count >> 8))
         sni.append(UInt8(hostBytes.count & 0xFF))
         sni += Data(hostBytes)
-        extensions += extension(type: 0x0000, data: sni)
+        extensions += tlsExtension(type: 0x0000, data: sni)
         // session ticket 扩展（0x0023）：承载首包数据
-        extensions += extension(type: 0x0023, data: ticket)
+        extensions += tlsExtension(type: 0x0023, data: ticket)
         // supported groups / ec point formats（拟真，可选）
-        extensions += extension(type: 0x000A,
+        extensions += tlsExtension(type: 0x000A,
                                 data: Data([0x00, 0x06, 0x00, 0x1D, 0x00, 0x17, 0x00, 0x18]))
-        extensions += extension(type: 0x000B, data: Data([0x01, 0x00]))
+        extensions += tlsExtension(type: 0x000B, data: Data([0x01, 0x00]))
 
         body.append(UInt8(extensions.count >> 8))
         body.append(UInt8(extensions.count & 0xFF))
@@ -751,7 +751,7 @@ final class ObfsStream: ByteStream, @unchecked Sendable {
         return record
     }
 
-    private static func extension(type: UInt16, data: Data) -> Data {
+    private static func tlsExtension(type: UInt16, data: Data) -> Data {
         var out = Data([UInt8(type >> 8), UInt8(type & 0xFF),
                         UInt8(data.count >> 8), UInt8(data.count & 0xFF)])
         out += data

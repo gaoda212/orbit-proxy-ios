@@ -64,7 +64,7 @@ struct ContentView: View {
                 Label(section.title, systemImage: section.systemImage)
                     .tag(section)
             }
-            .navigationTitle("SurgeClone")
+            .navigationTitle("Orbit")
         } detail: {
             switch selection ?? .home {
             case .home: HomeView()

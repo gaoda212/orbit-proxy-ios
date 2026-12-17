@@ -650,6 +650,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
+name = "orbit-protocol"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "blake2",
+ "bytes",
+ "chacha20poly1305",
+ "futures",
+ "getrandom 0.3.4",
+ "h2",
+ "h3",
+ "h3-quinn",
+ "hkdf",
+ "hmac",
+ "http",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "salsa20",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smoltcp",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
+ "x25519-dalek",
+ "xsalsa20poly1305",
+]
+
+[[package]]
+name = "orbit-rust"
+version = "0.1.0"
+dependencies = [
+ "orbit-protocol",
+ "tun2socks",
+]
+
+[[package]]
 name = "password-hash"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1015,46 +1055,6 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
-
-[[package]]
-name = "surgeclone-protocol"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "argon2",
- "blake2",
- "bytes",
- "chacha20poly1305",
- "futures",
- "getrandom 0.3.4",
- "h2",
- "h3",
- "h3-quinn",
- "hkdf",
- "hmac",
- "http",
- "quinn",
- "rcgen",
- "rustls",
- "salsa20",
- "serde",
- "serde_json",
- "sha2",
- "smoltcp",
- "tokio",
- "tokio-rustls",
- "webpki-roots 0.26.11",
- "x25519-dalek",
- "xsalsa20poly1305",
-]
-
-[[package]]
-name = "surgeclone-rust"
-version = "0.1.0"
-dependencies = [
- "surgeclone-protocol",
- "tun2socks",
-]
 
 [[package]]
 name = "syn"

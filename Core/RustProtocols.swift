@@ -4,7 +4,7 @@ import Foundation
 //
 // 架构（docs/architecture.md）：新协议实现在 Rust workspace
 // （rust/protocol），与 tun2socks 组装成唯一静态库
-// libsurgeclone_rust.a，只链接进 Tunnel Extension。开关
+// liborbit_rust.a，只链接进 Tunnel Extension。开关
 // RUST_PROTOCOLS_ENABLED=1 时编译进（project.yml），默认关：
 // 默认构建不依赖 Rust 工具链，相关节点连接时明确报错并说明
 // 启用方式，不静默降级。App 进程不链接 Rust 库，故 App 内

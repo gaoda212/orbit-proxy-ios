@@ -6,10 +6,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use surgeclone_protocol::config::NodeConfig;
-use surgeclone_protocol::quic_client::{Event, Manager};
-use surgeclone_protocol::snell::*;
-use surgeclone_protocol::wireguard::*;
+use orbit_protocol::config::NodeConfig;
+use orbit_protocol::quic_client::{Event, Manager};
+use orbit_protocol::snell::*;
+use orbit_protocol::wireguard::*;
 
 // MARK: - Snell 编解码
 
@@ -280,7 +280,7 @@ fn wireguard_primitive_vectors() {
     );
     // 密钥解析 base64/hex 等价。
     let key = [9u8; 32];
-    let b64 = surgeclone_protocol::snell::base64_encode(&key);
+    let b64 = orbit_protocol::snell::base64_encode(&key);
     assert_eq!(parse_key(&b64), Some(key));
     let hexkey: String = key.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(parse_key(&hexkey), Some(key));
@@ -430,8 +430,8 @@ fn wireguard_allowed_ips_longest_prefix() {
 
 #[test]
 fn wireguard_config_validation() {
-    let private = surgeclone_protocol::snell::base64_encode(&[0x11u8; 32]);
-    let public = surgeclone_protocol::snell::base64_encode(
+    let private = orbit_protocol::snell::base64_encode(&[0x11u8; 32]);
+    let public = orbit_protocol::snell::base64_encode(
         &public_from_private(&[0x22u8; 32]),
     );
     let ok = format!(

@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 // 阶段二协议批次 C 测试：Snell v5/v6 与 WireGuard 配置行、
 // [WireGuard] 段、URI 与订阅合并、未知参数明确报错。

@@ -15,7 +15,7 @@ struct HomeView: View {
                 summarySection
                 recentSection
             }
-            .navigationTitle("SurgeClone")
+            .navigationTitle("Orbit")
             .refreshable {
                 state.refreshTraffic()
                 state.refreshLatencies()

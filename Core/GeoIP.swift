@@ -657,7 +657,7 @@ public final class GeoIPDatabase: @unchecked Sendable {
         didLogCorruptRecord = true
         logLock.unlock()
         if shouldLog {
-            NSLog("[SurgeClone] GeoIP 数据库损坏，后续同类错误不再提示：\(message)")
+            NSLog("[Orbit] GeoIP 数据库损坏，后续同类错误不再提示：\(message)")
         }
     }
 
@@ -788,7 +788,7 @@ public final class GeoIPStore {
             SharedConfig.saveGeoIPStatus(status)
         }
         if let status {
-            NSLog("[SurgeClone] \(label) 状态：\(status)")
+            NSLog("[Orbit] \(label) 状态：\(status)")
         }
     }
 
@@ -1182,7 +1182,7 @@ public final class GeoIPStore {
 
     private static func download(url: URL) async throws -> Data {
         var request = URLRequest(url: url, timeoutInterval: downloadTimeout)
-        request.setValue("SurgeClone/0.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("Orbit/0.1", forHTTPHeaderField: "User-Agent")
         request.setValue("application/octet-stream, */*", forHTTPHeaderField: "Accept")
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = downloadTimeout

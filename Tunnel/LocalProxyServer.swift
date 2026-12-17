@@ -17,7 +17,7 @@ import Network
 final class LocalProxyServer {
     private let engine: RuleEngine
     private var listener: NWListener?
-    private let queue = DispatchQueue(label: "surgeclone.localproxy", attributes: .concurrent)
+    private let queue = DispatchQueue(label: "orbit.localproxy", attributes: .concurrent)
     private var relays: [UUID: Relay] = [:]
     private var terminators: [UUID: MITMTerminator] = [:]
     private let caStore = MITMCAStore()
@@ -44,7 +44,7 @@ final class LocalProxyServer {
         let body = BodyRewriteEngine(rules: profile.bodyRewrites)
         for raw in url.invalidRules + header.invalidRules
             + mapLocal.invalidRules + body.invalidRules {
-            NSLog("[SurgeClone] 重写规则正则无效，已跳过：\(raw)")
+            NSLog("[Orbit] 重写规则正则无效，已跳过：\(raw)")
         }
         engineCache = (profile, url, header, mapLocal, body)
         return (url, header, mapLocal, body)
@@ -63,7 +63,7 @@ final class LocalProxyServer {
             do {
                 _ = try caStore.ensureCA()
             } catch {
-                NSLog("[SurgeClone] MITM CA 预生成失败：\(error)")
+                NSLog("[Orbit] MITM CA 预生成失败：\(error)")
             }
         }
     }
@@ -79,7 +79,7 @@ final class LocalProxyServer {
             self?.handle(client: conn)
         }
         listener.stateUpdateHandler = { state in
-            if case .failed(let e) = state { NSLog("[SurgeClone] 本地代理监听失败：\(e)") }
+            if case .failed(let e) = state { NSLog("[Orbit] 本地代理监听失败：\(e)") }
         }
         listener.start(queue: queue)
         self.listener = listener
@@ -124,7 +124,7 @@ final class LocalProxyServer {
                     let rewrite = engines.url.decide(url: request.target)
                     if let synthetic = rewrite.syntheticResponse() {
                         let payload = synthetic.serialized()
-                        NSLog("[SurgeClone] URL Rewrite 命中 \(request.target)：\(rewrite.matchedRule ?? "")")
+                        NSLog("[Orbit] URL Rewrite 命中 \(request.target)：\(rewrite.matchedRule ?? "")")
                         try? await clientStream.send(payload)
                         TrafficStore.append(TrafficRecord(
                             time: startTime, host: request.host, port: request.port,
@@ -139,7 +139,7 @@ final class LocalProxyServer {
                 if !request.isConnect,
                    let mapped = engines.mapLocal.decide(url: request.target) {
                     let payload = mapped.response.serialized()
-                    NSLog("[SurgeClone] Map Local 命中 \(request.target)：\(mapped.rule)")
+                    NSLog("[Orbit] Map Local 命中 \(request.target)：\(mapped.rule)")
                     try? await clientStream.send(payload)
                     TrafficStore.append(TrafficRecord(
                         time: startTime, host: request.host, port: request.port,
@@ -167,7 +167,7 @@ final class LocalProxyServer {
                             body: collected)
                         effectiveRest = Data()
                     } catch {
-                        NSLog("[SurgeClone] 请求体收集失败 \(request.target)：\(error)")
+                        NSLog("[Orbit] 请求体收集失败 \(request.target)：\(error)")
                         try? await clientStream.send(Data(
                             "HTTP/1.1 413 Payload Too Large\r\n\r\n".utf8))
                         client.cancel(); return
@@ -188,7 +188,7 @@ final class LocalProxyServer {
                         sourcePort: Self.clientSourcePort(client)))
                 let node = decision.node
                 recordContext = (request.host, request.port, decision.rule, node.name)
-                NSLog("[SurgeClone] \(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
+                NSLog("[Orbit] \(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
                 if node.kind == .reject {
                     try? await clientStream.send(Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
                     TrafficStore.append(TrafficRecord(time: startTime, host: request.host,
@@ -231,7 +231,7 @@ final class LocalProxyServer {
                                     download: result.download, failed: result.failed))
                             }
                         } catch {
-                            NSLog("[SurgeClone] MITM 启动失败（\(request.host)），回退透传：\(error)")
+                            NSLog("[Orbit] MITM 启动失败（\(request.host)），回退透传：\(error)")
                         }
                         if let splice {
                             lock.lock(); terminators[terminatorKey] = terminator; lock.unlock()
@@ -270,7 +270,7 @@ final class LocalProxyServer {
                     } else {
                         // 非 DIRECT 节点之上无公开 API 再套 TLS 客户端，
                         // MITM 无法重新加密，回退透传（见 MITM.swift 限制 3）。
-                        NSLog("[SurgeClone] \(request.host) 命中 MITM 但节点为 \(node.name)（非 DIRECT），回退透传不解密")
+                        NSLog("[Orbit] \(request.host) 命中 MITM 但节点为 \(node.name)（非 DIRECT），回退透传不解密")
                         upstream = try await Upstream.connect(node: node,
                                                               targetHost: request.host,
                                                               targetPort: request.port)
@@ -365,7 +365,7 @@ final class LocalProxyServer {
                             policy: node.name, upload: initialUpload,
                             download: download, failed: false))
                     } catch {
-                        NSLog("[SurgeClone] 响应体改写转发失败 \(request.target)：\(error)")
+                        NSLog("[Orbit] 响应体改写转发失败 \(request.target)：\(error)")
                         TrafficStore.append(TrafficRecord(
                             time: startTime, host: request.host,
                             port: request.port, rule: decision.rule,
@@ -394,7 +394,7 @@ final class LocalProxyServer {
                 lock.lock(); relays[relayKey] = relay; lock.unlock()
                 relay.start()
             } catch {
-                NSLog("[SurgeClone] 代理连接失败：\(error)")
+                NSLog("[Orbit] 代理连接失败：\(error)")
                 if let ctx = recordContext {
                     TrafficStore.append(TrafficRecord(time: startTime, host: ctx.host,
                                                       port: ctx.port, rule: ctx.rule,

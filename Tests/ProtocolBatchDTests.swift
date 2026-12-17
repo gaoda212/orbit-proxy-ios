@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 // 阶段二协议批次 D 测试：Tailscale 客户端子集与 TrustTunnel
 // 配置行、[Tailscale] 段、tt:// / trusttunnel:// /

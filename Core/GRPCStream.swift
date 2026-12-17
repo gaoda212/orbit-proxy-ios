@@ -211,7 +211,7 @@ enum HPACKEncoder {
         out += literal(nameIndex: 4, value: path)        // :path
         out += literal(nameIndex: 1, value: authority)   // :authority
         out += literal(nameIndex: 31, value: "application/grpc")
-        out += literal(nameIndex: 58, value: "SurgeClone/0.1 grpc")
+        out += literal(nameIndex: 58, value: "Orbit/0.1 grpc")
         out += literal(name: "te", value: "trailers")
         return out
     }

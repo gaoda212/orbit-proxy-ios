@@ -1,13 +1,13 @@
 [package]
-name = "surgeclone-protocol"
+name = "orbit-protocol"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "新协议实现（Rust）：Vision/REALITY 原语、Hysteria2/TUIC QUIC、Snell v5（v6 外层未确认）、WireGuard、Tailscale 客户端子集、TrustTunnel 与统一 C FFI"
 
-# rlib：由 rust/ffi 门面 crate 组装进唯一静态库 libsurgeclone_rust.a。
+# rlib：由 rust/ffi 门面 crate 组装进唯一静态库 liborbit_rust.a。
 [lib]
-name = "surgeclone_protocol"
+name = "orbit_protocol"
 crate-type = ["rlib"]
 
 [dependencies]

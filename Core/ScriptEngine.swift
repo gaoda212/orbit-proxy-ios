@@ -149,13 +149,13 @@ public final class ScriptEngine: @unchecked Sendable {
 
     /// 脚本日志出口（console.log / 引擎警告）。在脚本队列或任意线程调用，
     /// 实现方需自行保证线程安全。默认走 NSLog。
-    public var logHandler: (String) -> Void = { NSLog("[SurgeClone][Script] \($0)") }
+    public var logHandler: (String) -> Void = { NSLog("[Orbit][Script] \($0)") }
 
     /// 关联的规则引擎（$surge.setOutboundMode / setSelectGroupPolicy
     /// 即时生效用；SharedConfig 创建引擎时注入，弱引用防循环）。
     public weak var ruleEngine: RuleEngine?
 
-    private let queue = DispatchQueue(label: "surgeclone.scriptengine")
+    private let queue = DispatchQueue(label: "orbit.scriptengine")
     private let lock = NSLock()
     private var profile: Profile
     private var regexCache: [String: NSRegularExpression?] = [:]
@@ -582,7 +582,7 @@ public final class ScriptEngine: @unchecked Sendable {
         state.jsExecuting = true
         state.lock.unlock()
 
-        context.name = "SurgeClone-\(rule.name)"
+        context.name = "Orbit-\(rule.name)"
         context.exceptionHandler = { [weak state] _, exception in
             let message = exception?.toString() ?? "未知 JS 异常"
             state?.finish(RunOutcome(error: "JS 异常：\(message)，已放行"))
@@ -1009,7 +1009,7 @@ public final class ScriptEngine: @unchecked Sendable {
             content.body = body
             content.sound = .default
             let request = UNNotificationRequest(
-                identifier: "surgeclone.script.\(UUID().uuidString)",
+                identifier: "orbit.script.\(UUID().uuidString)",
                 content: content, trigger: nil)
             UNUserNotificationCenter.current().add(request) { [weak self] error in
                 if let error {
@@ -1080,7 +1080,7 @@ public final class ScriptEngine: @unchecked Sendable {
         #endif
         context.setObject([
             "system": "iOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)",
-            "surge-version": "SurgeClone 0.1.0",
+            "surge-version": "Orbit 0.1.0",
             "surge-build": "1",
             "language": Locale.current.identifier,
             "device-model": machine,

@@ -1,5 +1,5 @@
-# SurgeClone Rust workspace：单一 workspace、一份 Cargo.lock、统一依赖版本。
-# 最终只链接一个静态库（ffi crate 的 libsurgeclone_rust.a）进 Tunnel
+# Orbit Rust workspace：单一 workspace、一份 Cargo.lock、统一依赖版本。
+# 最终只链接一个静态库（ffi crate 的 liborbit_rust.a）进 Tunnel
 # Extension；tun2socks 与 protocol 都是 rlib，由 ffi 门面 crate 按
 # feature 组装，避免每协议一个 .a 的体积与符号冲突。划分与冲突规避
 # 见 docs/architecture.md。

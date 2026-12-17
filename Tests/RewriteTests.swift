@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 // 第四期：URL Rewrite / Header Rewrite / MITM hostname 匹配（Core 纯逻辑）。
 // MITM 证书与 TLS 终止在 Tunnel target，不在此测（需真机验证，见 MITM.swift）。
@@ -145,7 +145,7 @@ final class HeaderRewriteTests: XCTestCase {
             rule("http-request", #"^https://example\.com"#, "header-add", "X-Test", "1"),
             rule("http-request", #"^https://example\.com"#, "header-del", "cookie"),
             rule("http-request", #"^https://example\.com"#, "header-replace",
-                 "user-agent", "SurgeClone"),
+                 "user-agent", "Orbit"),
         ])
         let result = engine.apply(
             phase: .request, url: "https://example.com/",
@@ -155,7 +155,7 @@ final class HeaderRewriteTests: XCTestCase {
                       (name: "user-agent", value: "Duplicate")])
         // Cookie 被删；User-Agent 保留首个写法、值被替换、重复头被删；X-Test 追加。
         XCTAssertEqual(pairs(result),
-                       ["Host: example.com", "User-Agent: SurgeClone", "X-Test: 1"])
+                       ["Host: example.com", "User-Agent: Orbit", "X-Test: 1"])
     }
 
     func testReplaceAddsWhenAbsentAndAddAllowsDuplicate() {

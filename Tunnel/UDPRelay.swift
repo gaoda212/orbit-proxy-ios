@@ -57,7 +57,7 @@ final class RateLimitedLogger: @unchecked Sendable {
         suppressed[category] = 0
         lock.unlock()
         let suffix = count > 0 ? "（另抑制 \(count) 条同类日志）" : ""
-        NSLog("[SurgeClone] \(message())\(suffix)")
+        NSLog("[Orbit] \(message())\(suffix)")
     }
 }
 
@@ -84,7 +84,7 @@ final class UDPRelay {
 
     private let engine: RuleEngine
     private let dnsService: DNSService
-    private let queue = DispatchQueue(label: "com.example.surgeclone.udp-relay")
+    private let queue = DispatchQueue(label: "com.example.orbit.udp-relay")
     private let logger = RateLimitedLogger()
 
     private struct SessionKey: Hashable {
@@ -127,7 +127,7 @@ final class UDPRelay {
             timer.setEventHandler { [weak self] in self?.cleanupIdleSessions() }
             timer.resume()
             self.cleanupTimer = timer
-            NSLog("[SurgeClone] UDP 中继已启动")
+            NSLog("[Orbit] UDP 中继已启动")
         }
     }
 
@@ -139,7 +139,7 @@ final class UDPRelay {
             for session in sessions.values { session.cancel() }
             sessions.removeAll()
         }
-        NSLog("[SurgeClone] UDP 中继已停止：\(countersSnapshot())")
+        NSLog("[Orbit] UDP 中继已停止：\(countersSnapshot())")
     }
 
     func countersSnapshot() -> UDPRelayCounters {
@@ -345,7 +345,7 @@ final class UDPRelay {
         session.start()
         session.send(payload: segment.payload)
         bump { $0.udpForwarded += 1 }
-        NSLog("[SurgeClone] UDP 新会话 \(parsed.sourceString):\(segment.sourcePort) -> "
+        NSLog("[Orbit] UDP 新会话 \(parsed.sourceString):\(segment.sourcePort) -> "
               + "\(targetHost):\(segment.destinationPort) 经 \(node.name)（\(decision.rule)）")
     }
 
@@ -446,7 +446,7 @@ final class UDPRelay {
             session.cancel()
         }
         if !idle.isEmpty {
-            NSLog("[SurgeClone] UDP 会话空闲清理 \(idle.count) 个，剩余 \(sessions.count)")
+            NSLog("[Orbit] UDP 会话空闲清理 \(idle.count) 个，剩余 \(sessions.count)")
         }
     }
 }
@@ -1084,7 +1084,7 @@ final class PacketFlowPump {
         relay.start()
         tcpBridge?.start()
         readLoop()
-        NSLog("[SurgeClone] TUN 包泵已启动")
+        NSLog("[Orbit] TUN 包泵已启动")
     }
 
     func stop() {
@@ -1097,7 +1097,7 @@ final class PacketFlowPump {
         tcpBridge?.onPacket = nil
         tcpBridge?.stop()
         relay.stop()
-        NSLog("[SurgeClone] TUN 包泵已停止")
+        NSLog("[Orbit] TUN 包泵已停止")
     }
 
     private var isRunning: Bool {

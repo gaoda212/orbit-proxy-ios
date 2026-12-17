@@ -91,7 +91,7 @@ final class DNSService {
         }
         gateLock.unlock()
         if shouldLog {
-            NSLog("[SurgeClone] \(message)（累计丢弃 \(suppressed) 个）")
+            NSLog("[Orbit] \(message)（累计丢弃 \(suppressed) 个）")
         }
     }
 
@@ -112,7 +112,7 @@ final class DNSService {
         if config.fakeIPEnabled {
             self.fakeIPPool = FakeIPPool(cidr: config.fakeIPRange)
             if fakeIPPool == nil {
-                NSLog("[SurgeClone] fake-ip-range 非法：\(config.fakeIPRange)，Fake-IP 已禁用")
+                NSLog("[Orbit] fake-ip-range 非法：\(config.fakeIPRange)，Fake-IP 已禁用")
             }
         } else {
             self.fakeIPPool = nil
@@ -124,7 +124,7 @@ final class DNSService {
         sessionConfig.connectionProxyDictionary = [:]
         self.dohSession = URLSession(configuration: sessionConfig)
         for issue in config.issues {
-            NSLog("[SurgeClone] DNS 配置：\(issue)")
+            NSLog("[Orbit] DNS 配置：\(issue)")
         }
     }
 
@@ -157,7 +157,7 @@ final class DNSService {
         do {
             message = try DNSPacket.parse(query)
         } catch {
-            NSLog("[SurgeClone] DNS 查询解析失败，丢弃：\(error)")
+            NSLog("[Orbit] DNS 查询解析失败，丢弃：\(error)")
             return nil
         }
         guard !message.isResponse else { return nil }   // 不处理响应包
@@ -188,7 +188,7 @@ final class DNSService {
                 protocolName: "UDP", inboundPort: inboundPort,
                 sourceIP: sourceIP, sourcePort: sourcePort))
         if decision.node.kind == .reject {
-            NSLog("[SurgeClone] DNS 拒绝 \(domain)（\(decision.rule)）")
+            NSLog("[Orbit] DNS 拒绝 \(domain)（\(decision.rule)）")
             return try? DNSPacket.makeErrorResponse(
                 query: query, responseCode: DNSResponseCode.nameError)
         }
@@ -217,7 +217,7 @@ final class DNSService {
             return try await queryUpstream(query: query,
                                            expectedID: message.id)
         } catch {
-            NSLog("[SurgeClone] DNS 查询 \(domain) 上游全部失败：\(error)")
+            NSLog("[Orbit] DNS 查询 \(domain) 上游全部失败：\(error)")
             // SERVFAIL 让客户端快速失败/重试，好过静默丢弃等超时。
             return try? DNSPacket.makeErrorResponse(
                 query: query, responseCode: DNSResponseCode.serverFailure)
@@ -231,7 +231,7 @@ final class DNSService {
                                     messageID: UInt16) async -> Data? {
         switch resolution {
         case .fixedIP(let ip):
-            NSLog("[SurgeClone] [Host] \(domain) -> \(ip)")
+            NSLog("[Orbit] [Host] \(domain) -> \(ip)")
             return try? DNSPacket.makeAddressResponse(query: query, ip: ip)
         case .alias(let alias, let servers):
             do {
@@ -240,11 +240,11 @@ final class DNSService {
                 let response = try await queryUpstream(
                     query: aliasQuery, expectedID: messageID,
                     serverOverrides: servers.isEmpty ? nil : servers)
-                NSLog("[SurgeClone] [Host] \(domain) 别名 \(alias)")
+                NSLog("[Orbit] [Host] \(domain) 别名 \(alias)")
                 return try DNSPacket.replacingQuestion(in: response,
                                                        withQuery: query)
             } catch {
-                NSLog("[SurgeClone] [Host] 别名解析失败 \(domain) -> \(alias)：\(error)")
+                NSLog("[Orbit] [Host] 别名解析失败 \(domain) -> \(alias)：\(error)")
                 return nil
             }
         case .servers(let servers):
@@ -253,12 +253,12 @@ final class DNSService {
                     query: query, expectedID: messageID,
                     serverOverrides: servers)
             } catch {
-                NSLog("[SurgeClone] [Host] 指定服务器解析失败 \(domain)：\(error)")
+                NSLog("[Orbit] [Host] 指定服务器解析失败 \(domain)：\(error)")
                 return nil
             }
         case .script(let name):
             guard let scriptEngine else {
-                NSLog("[SurgeClone] [Host] DNS 脚本 \(name) 无引擎，落回正常解析")
+                NSLog("[Orbit] [Host] DNS 脚本 \(name) 无引擎，落回正常解析")
                 return nil
             }
             let result = await scriptEngine.runDNSScript(name: name,
@@ -270,7 +270,7 @@ final class DNSService {
                     // 继续找类型匹配的地址。
                     if let parsed = try? DNSPacket.parse(response),
                        !parsed.answers.isEmpty {
-                        NSLog("[SurgeClone] [Host] \(domain) 脚本 \(name) -> \(address)")
+                        NSLog("[Orbit] [Host] \(domain) 脚本 \(name) -> \(address)")
                         return response
                     }
                 }
@@ -281,7 +281,7 @@ final class DNSService {
                         query: query, expectedID: messageID,
                         serverOverrides: result.servers)
                 } catch {
-                    NSLog("[SurgeClone] [Host] 脚本指定服务器解析失败 \(domain)：\(error)")
+                    NSLog("[Orbit] [Host] 脚本指定服务器解析失败 \(domain)：\(error)")
                     return nil
                 }
             }
@@ -289,7 +289,7 @@ final class DNSService {
                 // 脚本给了地址但与查询类型不匹配：NODATA。
                 return try? DNSPacket.makeEmptyResponse(query: query)
             }
-            NSLog("[SurgeClone] [Host] DNS 脚本 \(name) 未给出结果，落回正常解析")
+            NSLog("[Orbit] [Host] DNS 脚本 \(name) 未给出结果，落回正常解析")
             return nil
         }
     }
@@ -331,7 +331,7 @@ final class DNSService {
                                               expectedID: expectedID)
                 } catch {
                     lastError = error
-                    NSLog("[SurgeClone] DoH \(url.host ?? "?") 失败：\(error)，尝试下一个")
+                    NSLog("[Orbit] DoH \(url.host ?? "?") 失败：\(error)，尝试下一个")
                 }
             }
             throw lastError ?? DNSError.noUpstream
@@ -359,7 +359,7 @@ final class DNSService {
                 guard DNSPacket.isTruncated(response) else {
                     return response
                 }
-                NSLog("[SurgeClone] DNS 上游 \(server.host):\(server.port) "
+                NSLog("[Orbit] DNS 上游 \(server.host):\(server.port) "
                       + "响应 TC 截断，改 TCP 重查")
                 truncatedFallback = response
                 do {
@@ -368,13 +368,13 @@ final class DNSService {
                         expectedID: expectedID)
                 } catch {
                     lastError = error
-                    NSLog("[SurgeClone] DNS TCP 重查 "
+                    NSLog("[Orbit] DNS TCP 重查 "
                           + "\(server.host):\(server.port) 失败：\(error)，"
                           + "尝试下一个上游")
                 }
             } catch {
                 lastError = error
-                NSLog("[SurgeClone] DNS 上游 \(server.host):\(server.port) 失败：\(error)")
+                NSLog("[Orbit] DNS 上游 \(server.host):\(server.port) 失败：\(error)")
             }
         }
         if let truncatedFallback { return truncatedFallback }
@@ -422,7 +422,7 @@ final class DNSService {
         let connection = NWConnection(host: NWEndpoint.Host(server.host),
                                       port: port, using: .udp)
         defer { connection.cancel() }
-        let queue = DispatchQueue(label: "com.example.surgeclone.dns-upstream")
+        let queue = DispatchQueue(label: "com.example.orbit.dns-upstream")
         return try await withCheckedThrowingContinuation { continuation in
             let once = OnceContinuation(continuation)
             // 超时兜底：NWConnection UDP 无内置超时，手动计时。
@@ -486,7 +486,7 @@ final class DNSService {
         let connection = NWConnection(host: NWEndpoint.Host(server.host),
                                       port: port, using: .tcp)
         defer { connection.cancel() }
-        let queue = DispatchQueue(label: "com.example.surgeclone.dns-tcp")
+        let queue = DispatchQueue(label: "com.example.orbit.dns-tcp")
         let timeout = upstreamTimeout * 2
         return try await withCheckedThrowingContinuation { continuation in
             let once = OnceContinuation(continuation)

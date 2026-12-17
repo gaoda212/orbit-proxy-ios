@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 // 第三期 UDP+DNS 纯逻辑测试：IP/UDP 包解析与封装、校验和、
 // SOCKS5 UDP 封装、DNS 报文构造/解析、DNS 配置解析、Fake-IP 映射。

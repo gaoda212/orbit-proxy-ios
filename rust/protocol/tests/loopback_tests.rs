@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use surgeclone_protocol::quic_client::*;
+use orbit_protocol::quic_client::*;
 
 // MARK: - 测试基础设施
 

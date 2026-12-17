@@ -213,7 +213,7 @@ public struct CronExpression: Equatable, Sendable {
 ///
 /// 接线（协调者负责）：
 /// 1. project.yml 的 App Info.plist 加
-///    BGTaskSchedulerPermittedIdentifiers: [com.example.surgeclone.script-refresh]
+///    BGTaskSchedulerPermittedIdentifiers: [com.example.orbit.script-refresh]
 ///    与 UIBackgroundModes: [fetch]（改 Bundle ID 时同步改下面常量）；
 /// 2. App 启动最早时机（App.init / application(_:didFinishLaunchingWithOptions:)）
 ///    调 `ScriptScheduler.registerBackgroundTask()`——必须在启动完成前注册，
@@ -225,7 +225,7 @@ final class ScriptScheduler: ObservableObject {
 
     /// BGAppRefreshTask 标识，须与 Info.plist 的
     /// BGTaskSchedulerPermittedIdentifiers 一致。
-    static let backgroundTaskIdentifier = "com.example.surgeclone.script-refresh"
+    static let backgroundTaskIdentifier = "com.example.orbit.script-refresh"
 
     /// 各 cron 脚本下次触发时间（脚本名 -> 时间），界面展示用。
     @Published private(set) var nextFireDates: [String: Date] = [:]
@@ -245,7 +245,7 @@ final class ScriptScheduler: ObservableObject {
     /// 上次运行时间存 App Group（后台唤醒时判断哪些脚本到期）。
     private static let lastRunKeyPrefix = "scriptLastRun."
 
-    init(logHandler: @escaping (String) -> Void = { NSLog("[SurgeClone][Script] \($0)") }) {
+    init(logHandler: @escaping (String) -> Void = { NSLog("[Orbit][Script] \($0)") }) {
         self.logHandler = logHandler
         engine.logHandler = logHandler
     }
@@ -403,7 +403,7 @@ final class ScriptScheduler: ObservableObject {
         } catch {
             // 模拟器/未声明 Info.plist 时 submit 抛错：记日志不中断，
             // 前台 Timer 仍可工作。
-            NSLog("[SurgeClone][Script] 后台刷新请求提交失败：\(error.localizedDescription)"
+            NSLog("[Orbit][Script] 后台刷新请求提交失败：\(error.localizedDescription)"
                   + "（检查 Info.plist 的 BGTaskSchedulerPermittedIdentifiers 与 fetch 后台模式）")
         }
     }

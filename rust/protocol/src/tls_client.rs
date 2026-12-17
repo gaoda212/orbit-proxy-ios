@@ -317,7 +317,7 @@ where
 {
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\n\
-         User-Agent: SurgeClone/0.1\r\nAccept: application/json\r\n\
+         User-Agent: Orbit/0.1\r\nAccept: application/json\r\n\
          Connection: close\r\n\r\n"
     );
     stream

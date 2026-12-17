@@ -16,7 +16,7 @@ final class VPNManager: ObservableObject {
         SharedConfig.onDemandEnabled()
 
     /// TODO: 改成你自己的 Tunnel 扩展 Bundle ID（与 project.yml 一致）。
-    static let tunnelBundleID = "com.example.surgeclone.tunnel"
+    static let tunnelBundleID = "com.example.orbit.tunnel"
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
@@ -76,9 +76,9 @@ final class VPNManager: ObservableObject {
             let m = NETunnelProviderManager()
             let proto = NETunnelProviderProtocol()
             proto.providerBundleIdentifier = Self.tunnelBundleID
-            proto.serverAddress = "SurgeClone"   // 展示用，非真实服务器
+            proto.serverAddress = "Orbit"   // 展示用，非真实服务器
             m.protocolConfiguration = proto
-            m.localizedDescription = "SurgeClone"
+            m.localizedDescription = "Orbit"
             m.isEnabled = true
             manager = m
         }
@@ -117,7 +117,7 @@ final class VPNManager: ObservableObject {
     }
 
     private func logOnDemand(_ enabled: Bool) {
-        NSLog("[SurgeClone] On Demand \(enabled ? "已启用" : "已停用")")
+        NSLog("[Orbit] On Demand \(enabled ? "已启用" : "已停用")")
     }
 
     func toggle() async {

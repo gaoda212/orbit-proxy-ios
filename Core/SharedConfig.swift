@@ -25,7 +25,7 @@ public enum SharedFileCoordinator {
         let base = SharedConfig.containerURL
             ?? FileManager.default.urls(for: .cachesDirectory,
                                         in: .userDomainMask).first
-        return base?.appendingPathComponent(".surgeclone-shared.lock")
+        return base?.appendingPathComponent(".orbit-shared.lock")
     }
 
     /// 在跨进程互斥下执行 body（可嵌套）。
@@ -120,7 +120,7 @@ public enum SharedFileCoordinator {
 /// App 与 Tunnel 扩展通过 App Group 共享配置文本与策略组选择。
 public enum SharedConfig {
     /// TODO: 改成你自己的 App Group（需与 entitlements、Apple Developer 后台一致）。
-    public static let appGroup = "group.com.example.surgeclone"
+    public static let appGroup = "group.com.example.orbit"
 
     private static var defaults: UserDefaults? { UserDefaults(suiteName: appGroup) }
 
@@ -248,12 +248,12 @@ public enum SharedConfig {
             let errors = await GeoIPStore.shared.refresh(
                 profile: result.profile, engine: engine)
             for error in errors {
-                NSLog("[SurgeClone] GeoIP 刷新：\(error)")
+                NSLog("[Orbit] GeoIP 刷新：\(error)")
             }
             let asnErrors = await GeoIPStore.asnShared.refresh(
                 profile: result.profile, engine: engine)
             for error in asnErrors {
-                NSLog("[SurgeClone] ASN 刷新：\(error)")
+                NSLog("[Orbit] ASN 刷新：\(error)")
             }
         }
         if !RemoteResources.remoteResourceURLs(profile: result.profile).isEmpty {
@@ -262,7 +262,7 @@ public enum SharedConfig {
                 let errors = await RemoteResources.refresh(profile: profile,
                                                            engine: engine)
                 for error in errors {
-                    NSLog("[SurgeClone] 远程资源刷新：\(error)")
+                    NSLog("[Orbit] 远程资源刷新：\(error)")
                 }
             }
         }

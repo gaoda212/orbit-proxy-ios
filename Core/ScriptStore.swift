@@ -405,7 +405,7 @@ public enum ScriptStore {
 
     private static func download(url: URL) async throws -> Data {
         var request = URLRequest(url: url, timeoutInterval: downloadTimeout)
-        request.setValue("SurgeClone/0.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("Orbit/0.1", forHTTPHeaderField: "User-Agent")
         request.setValue("text/javascript, text/plain, */*",
                          forHTTPHeaderField: "Accept")
         let config = URLSessionConfiguration.ephemeral

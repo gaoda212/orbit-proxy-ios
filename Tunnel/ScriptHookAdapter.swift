@@ -25,7 +25,7 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
                                         headers: Self.dict(message.headers),
                                         body: message.body)
         let result = await engine.processRequest(request)
-        for e in result.errors { NSLog("[SurgeClone] 脚本：\(e)") }
+        for e in result.errors { NSLog("[Orbit] 脚本：\(e)") }
         if let short = result.shortCircuitResponse {
             return .respond(MITMHTTPMessage(url: message.url,
                                             statusCode: short.status,
@@ -48,7 +48,7 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
                                           headers: Self.dict(message.headers),
                                           body: message.body)
         let result = await engine.processResponse(response, request: request)
-        for e in result.errors { NSLog("[SurgeClone] 脚本：\(e)") }
+        for e in result.errors { NSLog("[Orbit] 脚本：\(e)") }
         var out = message
         out.statusCode = result.response.status
         out.headers = Self.list(result.response.headers)

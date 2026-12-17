@@ -1,5 +1,5 @@
 import XCTest
-@testable import SurgeClone
+@testable import Orbit
 
 // 脚本引擎测试：cron 解析/下次触发、pattern 匹配、ScriptStore 缓存为纯逻辑；
 // JS 执行用例依赖 JavaScriptCore——iOS 模拟器与真机均内置，测试宿主为 App

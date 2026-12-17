@@ -1,6 +1,6 @@
-# XcodeGen 工程描述：在 Mac 上运行 `xcodegen generate` 生成 SurgeClone.xcodeproj
+# XcodeGen 工程描述：在 Mac 上运行 `xcodegen generate` 生成 Orbit.xcodeproj
 # 改 Bundle ID 时同步改：本文件、App/VPNManager.swift、Core/SharedConfig.swift、两个 .entitlements
-name: SurgeClone
+name: Orbit
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
@@ -11,7 +11,7 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
-  SurgeClone:
+  Orbit:
     type: application
     platform: iOS
     sources:
@@ -29,13 +29,13 @@ targets:
         com.apple.developer.networking.networkextension:
           - packet-tunnel-provider
         com.apple.security.application-groups:
-          - group.com.example.surgeclone
+          - group.com.example.orbit
         keychain-access-groups:
-          - $(AppIdentifierPrefix)group.com.example.surgeclone
+          - $(AppIdentifierPrefix)group.com.example.orbit
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: SurgeClone
+        CFBundleDisplayName: Orbit
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -45,12 +45,12 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         BGTaskSchedulerPermittedIdentifiers:
-          - com.example.surgeclone.script-refresh
+          - com.example.orbit.script-refresh
         UIBackgroundModes:
           - fetch
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.surgeclone
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.orbit
         TARGETED_DEVICE_FAMILY: "1,2"
   Tunnel:
     type: app-extension
@@ -75,16 +75,16 @@ targets:
         com.apple.developer.networking.networkextension:
           - packet-tunnel-provider
         com.apple.security.application-groups:
-          - group.com.example.surgeclone
+          - group.com.example.orbit
         keychain-access-groups:
-          - $(AppIdentifierPrefix)group.com.example.surgeclone
+          - $(AppIdentifierPrefix)group.com.example.orbit
     info:
       path: Tunnel/Info.plist
       properties:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
-    # Rust 核心（单一 workspace / 单一静态库 libsurgeclone_rust.a，
+    # Rust 核心（单一 workspace / 单一静态库 liborbit_rust.a，
     # 见 docs/architecture.md）可选集成，默认关：
     # 默认构建不依赖 Rust 工具链。两个开关独立控制编入部分：
     #   TUN2SOCKS_ENABLED=1       smoltcp TCP TUN 内核
@@ -135,20 +135,20 @@ targets:
           for t in $TARGETS; do
             rustup target add "$t" >/dev/null 2>&1 || true
             cargo build --release --locked --manifest-path "$CRATE_DIR/Cargo.toml" --features "$FEATURES" --target "$t"
-            LIBS="$LIBS $SRCROOT/rust/target/$t/release/libsurgeclone_rust.a"
+            LIBS="$LIBS $SRCROOT/rust/target/$t/release/liborbit_rust.a"
           done
           # 单架构直接拷贝，多架构（模拟器 arm64+x86_64）lipo 合并。
           # 注意 OUT_DIR 按平台共用：真机/模拟器构建不要并行跑同一工程。
           set -- $LIBS
           if [ "$#" -eq 1 ]; then
-            cp "$1" "$OUT_DIR/libsurgeclone_rust.a"
+            cp "$1" "$OUT_DIR/liborbit_rust.a"
           else
-            lipo -create $LIBS -output "$OUT_DIR/libsurgeclone_rust.a"
+            lipo -create $LIBS -output "$OUT_DIR/liborbit_rust.a"
           fi
-          echo "rust-core: built $OUT_DIR/libsurgeclone_rust.a features=$FEATURES for $PLATFORM_NAME ($TARGETS)"
+          echo "rust-core: built $OUT_DIR/liborbit_rust.a features=$FEATURES for $PLATFORM_NAME ($TARGETS)"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.surgeclone.tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.orbit.tunnel
         SKIP_INSTALL: YES
         # 脚本需写 rust/target 并访问 ~/.cargo，关用户脚本沙箱。
         ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -162,26 +162,26 @@ targets:
         # 链接器容忍。Security/SystemConfiguration 为 ring/rustls
         # 与系统解析所需。
         RUST_LDFLAGS_0: ""
-        RUST_LDFLAGS_1: "-L$(SRCROOT)/rust/target/ios -lsurgeclone_rust -framework Security -framework SystemConfiguration"
+        RUST_LDFLAGS_1: "-L$(SRCROOT)/rust/target/ios -lorbit_rust -framework Security -framework SystemConfiguration"
         OTHER_SWIFT_FLAGS: "$(inherited) $(TUN2SOCKS_SWIFT_FLAGS_$(TUN2SOCKS_ENABLED)) $(RUST_PROTOCOLS_SWIFT_FLAGS_$(RUST_PROTOCOLS_ENABLED))"
         OTHER_LDFLAGS: "$(inherited) $(RUST_LDFLAGS_$(TUN2SOCKS_ENABLED)) $(RUST_LDFLAGS_$(RUST_PROTOCOLS_ENABLED))"
-  SurgeCloneTests:
+  OrbitTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - Tests
     dependencies:
-      - target: SurgeClone
+      - target: Orbit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.surgeclone.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.orbit.tests
         GENERATE_INFOPLIST_FILE: YES
 schemes:
-  SurgeClone:
+  Orbit:
     build:
       targets:
-        SurgeClone: all
-        SurgeCloneTests: [test]
+        Orbit: all
+        OrbitTests: [test]
     test:
       targets:
-        - SurgeCloneTests
+        - OrbitTests
