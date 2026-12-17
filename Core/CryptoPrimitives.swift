@@ -394,10 +394,18 @@ enum AESBlock {
 /// nonce = 0x00000000 || nonce[16..<24] 完成 AEAD。
 enum XChaChaPoly {
     static func hChaCha20(key: Data, nonce16: Data) -> Data {
-        precondition(key.count == 32 && nonce16.count == 16)
-        var state: [UInt32] = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
-        state += littleEndianWords(key)
-        state += littleEndianWords(nonce16)
+        // 不用 precondition：长度异常时补零/截断到固定尺寸，
+        // 避免测试进程因 trap 崩溃重启（seal/open 已先校验长度抛错）。
+        var state: [UInt32] = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574,
+                               0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let keyBytes = [UInt8](key)
+        let nonceBytes = [UInt8](nonce16)
+        for i in 0..<8 {
+            state[4 + i] = littleEndianWord(keyBytes, offset: i * 4)
+        }
+        for i in 0..<4 {
+            state[12 + i] = littleEndianWord(nonceBytes, offset: i * 4)
+        }
         for _ in 0..<10 {
             quarterRound(&state, 0, 4, 8, 12)
             quarterRound(&state, 1, 5, 9, 13)
@@ -421,6 +429,9 @@ enum XChaChaPoly {
 
     /// 返回 ciphertext || tag（16 字节）。
     static func seal(_ plaintext: Data, key: Data, nonce24: Data) throws -> Data {
+        guard key.count == 32, nonce24.count == 24 else {
+            throw Upstream.UpstreamError.handshakeFailed("XChaCha20-Poly1305 key/nonce 长度错误")
+        }
         let subkey = hChaCha20(key: key, nonce16: Data(nonce24.prefix(16)))
         let nonce = Data([0, 0, 0, 0]) + Data(nonce24.suffix(8))
         let box = try ChaChaPoly.seal(plaintext, using: SymmetricKey(data: subkey),
@@ -430,8 +441,8 @@ enum XChaChaPoly {
 
     /// 解密 ciphertext || tag，校验失败抛错。
     static func open(_ sealed: Data, key: Data, nonce24: Data) throws -> Data {
-        guard sealed.count >= 16 else {
-            throw Upstream.UpstreamError.handshakeFailed("XChaCha20-Poly1305 密文过短")
+        guard sealed.count >= 16, key.count == 32, nonce24.count == 24 else {
+            throw Upstream.UpstreamError.handshakeFailed("XChaCha20-Poly1305 密文过短或 key/nonce 长度错误")
         }
         let subkey = hChaCha20(key: key, nonce16: Data(nonce24.prefix(16)))
         let nonce = Data([0, 0, 0, 0]) + Data(nonce24.suffix(8))
@@ -442,15 +453,12 @@ enum XChaChaPoly {
         return try ChaChaPoly.open(box, using: SymmetricKey(data: subkey))
     }
 
-    private static func littleEndianWords(_ data: Data) -> [UInt32] {
-        let bytes = [UInt8](data)
-        return stride(from: 0, to: bytes.count, by: 4).map { i -> UInt32 in
-            let b0 = UInt32(bytes[i])
-            let b1 = UInt32(bytes[i + 1]) << 8
-            let b2 = UInt32(bytes[i + 2]) << 16
-            let b3 = UInt32(bytes[i + 3]) << 24
-            return b0 | b1 | b2 | b3
+    private static func littleEndianWord(_ bytes: [UInt8], offset: Int) -> UInt32 {
+        func byte(_ index: Int) -> UInt32 {
+            index < bytes.count ? UInt32(bytes[index]) : 0
         }
+        return byte(offset) | (byte(offset + 1) << 8)
+            | (byte(offset + 2) << 16) | (byte(offset + 3) << 24)
     }
 
     private static func quarterRound(_ s: inout [UInt32], _ a: Int, _ b: Int,
