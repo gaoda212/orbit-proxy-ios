@@ -9,7 +9,11 @@ import CryptoKit
 //
 // 实现 SIP004 AEAD 模式：
 // - 支持 aes-128-gcm / aes-192-gcm / aes-256-gcm / chacha20-ietf-poly1305
-//   （CryptoKit AES.GCM / ChaChaPoly），不支持旧流加密与 2022 版（blake3）方法。
+//   （CryptoKit AES.GCM / ChaChaPoly），不支持旧流加密。
+// - 2022 版方法（2022-blake3-*，SIP022）见 Shadowsocks2022.swift，
+//   本文件 Method.parse 一并识别、connect 按 is2022 分派。
+// - simple-obfs plugin（http/tls）在传输层包装，见 Shadowsocks2022.swift
+//   的 ShadowsocksPlugin；其余插件明确报错。
 // - 主密钥由密码经 EVP_BytesToKey(MD5) 派生；每方向随机 salt（长度=密钥长度），
 //   子密钥 = HKDF-SHA1(主密钥, salt, info="ss-subkey")。
 // - 线格式：[salt][AEAD(len)][AEAD(payload)]...，len 为 2 字节大端、
@@ -24,7 +28,15 @@ enum Shadowsocks {
         let name: String
         let keyLength: Int
         let isChaCha: Bool
-        var saltLength: Int { keyLength }   // SIP004：salt 长度 = 密钥长度
+        let is2022: Bool
+        var saltLength: Int { keyLength }   // SIP004/SIP022：salt 长度 = 密钥长度
+
+        init(name: String, keyLength: Int, isChaCha: Bool, is2022: Bool = false) {
+            self.name = name
+            self.keyLength = keyLength
+            self.isChaCha = isChaCha
+            self.is2022 = is2022
+        }
 
         static func parse(_ raw: String) throws -> Method {
             switch raw.lowercased().trimmingCharacters(in: .whitespaces) {
@@ -33,9 +45,21 @@ enum Shadowsocks {
             case "aes-256-gcm": return Method(name: "aes-256-gcm", keyLength: 32, isChaCha: false)
             case "chacha20-ietf-poly1305", "chacha20-poly1305":
                 return Method(name: "chacha20-ietf-poly1305", keyLength: 32, isChaCha: true)
+            case "2022-blake3-aes-128-gcm":
+                return Method(name: "2022-blake3-aes-128-gcm", keyLength: 16,
+                              isChaCha: false, is2022: true)
+            case "2022-blake3-aes-256-gcm":
+                return Method(name: "2022-blake3-aes-256-gcm", keyLength: 32,
+                              isChaCha: false, is2022: true)
+            case "2022-blake3-chacha20-poly1305",
+                 "2022-blake3-chacha20-ietf-poly1305":
+                return Method(name: "2022-blake3-chacha20-poly1305", keyLength: 32,
+                              isChaCha: true, is2022: true)
             default:
                 throw Upstream.UpstreamError.badNode(
-                    "ss encrypt-method 不支持：\(raw)（支持 aes-128/192/256-gcm、chacha20-ietf-poly1305）")
+                    "ss encrypt-method 不支持：\(raw)（支持 aes-128/192/256-gcm、"
+                    + "chacha20-ietf-poly1305、2022-blake3-aes-128/256-gcm、"
+                    + "2022-blake3-chacha20-poly1305）")
             }
         }
     }
@@ -55,11 +79,30 @@ enum Shadowsocks {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 password")
         }
         let method = try Method.parse(methodRaw)
-        let masterKey = evpBytesToKey(password: password, keyLength: method.keyLength)
         let addressHeader = try ProxyAddress.encode(host: targetHost, port: targetPort, style: .socks)
+        // plugin 与 2022 PSK 先解析校验，配置错误在建连前明确报错。
+        let plugin = try ShadowsocksPlugin.parse(node: node)
+        let psk2022 = method.is2022
+            ? try Shadowsocks2022.parsePSK(password, keyLength: method.keyLength)
+            : nil
 
         let conn = try await Upstream.tcpConnect(host: host, port: port, timeout: timeout)
-        let stream = ShadowsocksStream(connection: NWConnectionStream(conn),
+        var transport: any ByteStream = NWConnectionStream(conn)
+        if let plugin { transport = plugin.wrap(transport) }
+
+        if method.is2022, let psk = psk2022 {
+            let stream = Shadowsocks2022Stream(base: transport, method: method, psk: psk)
+            do {
+                try await stream.sendInitial(addressHeader: addressHeader)
+            } catch {
+                stream.cancel()
+                throw error
+            }
+            return stream
+        }
+
+        let masterKey = evpBytesToKey(password: password, keyLength: method.keyLength)
+        let stream = ShadowsocksStream(connection: transport,
                                        method: method, masterKey: masterKey)
         do {
             // 首包：salt + 加密的地址头（作为第一个 payload 块）。
@@ -127,7 +170,7 @@ final class ShadowsocksStream: ByteStream, @unchecked Sendable {
     private static let maxChunk = 0x3FFF
     private static let tagLength = 16
 
-    private let connection: NWConnectionStream
+    private let connection: any ByteStream
     private let method: Shadowsocks.Method
     private let masterKey: Data
 
@@ -146,7 +189,7 @@ final class ShadowsocksStream: ByteStream, @unchecked Sendable {
     private var pendingPayloadLength: Int?    // 已解出 len、等待 payload 块
     private var sawEOF = false
 
-    init(connection: NWConnectionStream, method: Shadowsocks.Method, masterKey: Data) {
+    init(connection: any ByteStream, method: Shadowsocks.Method, masterKey: Data) {
         self.connection = connection
         self.method = method
         self.masterKey = masterKey

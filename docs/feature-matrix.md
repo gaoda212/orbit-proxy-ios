@@ -50,10 +50,14 @@
 | --- | --- | --- |
 | direct / reject（含 reject-tinygif/dict/200 别名） | 本次补齐 | 别名解析为 REJECT；合成响应语义仅 HTTP 路径 |
 | http / https / socks5（含 UDP ASSOCIATE） | 已实现 | |
-| Shadowsocks AEAD + UDP | 已实现 | 2022/旧流加密/plugin 暂缓（协议阶段） |
-| Trojan（TLS） | 已实现 | over WS 暂缓（协议阶段） |
-| VLESS（TCP/TLS/WS） | 已实现 | REALITY/flow 暂缓（协议阶段） |
-| VMess / Hysteria / Snell / WireGuard / Tailscale / TUIC 等 | 暂缓 | 协议阶段排期；配置出现明确报错 |
+| Shadowsocks AEAD + UDP | 已实现 | 旧流加密暂缓 |
+| Shadowsocks 2022（SIP022）TCP+UDP | 本次补齐 | 三方法；自研 BLAKE3；多用户 iPSK 暂缓明确报错 |
+| ss plugin（simple-obfs http/tls） | 本次补齐 | v2ray-plugin 等明确报错；obfs 仅 TCP；未与真实 obfs-server 实测 |
+| Trojan（TLS / WS / gRPC） | 本次补齐 | WS/gRPC 本次新增 |
+| VLESS（TCP/TLS/WS/gRPC） | 本次补齐 | gRPC 本次新增；REALITY/flow 暂缓（后续阶段） |
+| VMess AEAD（alterId=0，TCP/TLS/WS/gRPC） | 本次补齐 | aes-128-gcm/chacha20-poly1305/none；alterId!=0 明确报错；UDP 未实现 |
+| gRPC gun 传输 | 本次补齐 | 手写 HTTP/2+HPACK；multiMode/压缩明确报错；未与真实服务端实测 |
+| Hysteria / Snell / WireGuard / Tailscale / TUIC 等 | 暂缓 | 协议阶段排期；配置出现明确报错 |
 | 节点参数 test-url / underlying-proxy / interface 等 | 暂缓 | 参数原样保留不丢弃；underlying-proxy 链式代理未实现 |
 | policy-path 订阅（节点行/URI/base64） | 已实现 | Clash YAML 暂缓 |
 | 订阅链接一键导入 UI | 本次补齐 | 生成新配置或合并，链接不进日志 |

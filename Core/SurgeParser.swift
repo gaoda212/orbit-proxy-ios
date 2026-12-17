@@ -124,7 +124,7 @@ public enum SurgeParser {
         case "reject", "reject-tinygif", "reject-dict", "reject-200":
             return ProxyNode(name: name, kind: .reject,
                              options: ["reject-variant": typeStr])
-        case "http", "https", "socks5", "ss", "trojan", "vless":
+        case "http", "https", "socks5", "ss", "trojan", "vless", "vmess":
             guard parts.count >= 3, let port = Int(parts[2]), (1...65535).contains(port) else {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) 需要 host, port：\(line)")); return nil
             }
@@ -154,11 +154,12 @@ public enum SurgeParser {
             if typeStr == "trojan", pass == nil {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) trojan 缺少 password")); return nil
             }
-            if typeStr == "vless" {
+            if typeStr == "vless" || typeStr == "vmess" {
                 // Surge 写法 uuid=...；也兼容 username= 放 UUID
+                // （vmess 的 Surge 写法即 username=<uuid>）。
                 if options["uuid"] == nil { options["uuid"] = user }
                 if options["uuid"] == nil {
-                    issues.append(.init(level: .error, line: lineNo, message: "\(name) vless 缺少 uuid")); return nil
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) \(typeStr) 缺少 uuid")); return nil
                 }
             }
             return ProxyNode(name: name, kind: ProxyNode.Kind(rawValue: typeStr)!,
@@ -166,7 +167,7 @@ public enum SurgeParser {
                              options: options)
         default:
             issues.append(.init(level: .error, line: lineNo,
-                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless）"))
+                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless/vmess）"))
             return nil
         }
     }
@@ -908,6 +909,42 @@ public enum SurgeParser {
                 onPath.remove(name)
             }
             dfs(g.name)
+        }
+
+        // 协议选项校验：未实现/不安全组合明确警告，不静默。
+        for node in p.proxies {
+            if node.kind == .vmess {
+                let method = (node.option("encrypt-method") ?? "").lowercased()
+                if method == "none" {
+                    issues.append(.init(level: .warning, line: 0,
+                        message: "vmess 节点 \(node.name) encrypt-method=none 无加密，仅建议在 TLS 传输内使用"))
+                }
+                for key in ["alter-id", "alterid", "aid"] {
+                    if let raw = node.option(key), !raw.isEmpty, raw != "0" {
+                        issues.append(.init(level: .error, line: 0,
+                            message: "vmess 节点 \(node.name) alterId=\(raw) 旧 MD5 认证未实现，仅支持 alterId=0"))
+                    }
+                }
+            }
+            if node.kind == .ss,
+               let method = node.option("encrypt-method")?.lowercased(),
+               method.hasPrefix("2022-"),
+               let password = node.password {
+                let keyLength = method.contains("aes-128") ? 16 : 32
+                if (try? Shadowsocks2022.parsePSK(password, keyLength: keyLength)) == nil {
+                    issues.append(.init(level: .error, line: 0,
+                        message: "ss 节点 \(node.name) 2022 PSK 应为 \(keyLength) 字节密钥的 base64 编码"))
+                }
+            }
+            if [.trojan, .vless, .vmess].contains(node.kind) {
+                let transport = (node.option("transport")
+                                 ?? node.option("type") ?? "").lowercased()
+                if !transport.isEmpty,
+                   !["tcp", "ws", "websocket", "grpc", "gun"].contains(transport) {
+                    issues.append(.init(level: .error, line: 0,
+                        message: "节点 \(node.name) 传输 type=\(transport) 未实现（支持 tcp/ws/grpc）"))
+                }
+            }
         }
 
         for r in p.rules where !names.contains(r.policy) {

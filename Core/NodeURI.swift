@@ -1,6 +1,6 @@
 import Foundation
 
-/// 节点 URI 与订阅文本解析：ss:// / trojan:// / vless:// -> ProxyNode。
+/// 节点 URI 与订阅文本解析：ss:// / trojan:// / vless:// / vmess:// -> ProxyNode。
 ///
 /// 协议参数落点（与 Models / SurgeParser 的 options 约定一致）：
 /// - ss：password 存 ProxyNode.password，加密方法存 options["encrypt-method"]；
@@ -22,7 +22,7 @@ public enum NodeURI {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let schemeEnd = trimmed.range(of: "://") else { return nil }
         let scheme = trimmed[..<schemeEnd.lowerBound].lowercased()
-        guard ["ss", "trojan", "vless"].contains(scheme) else { return nil }
+        guard ["ss", "trojan", "vless", "vmess"].contains(scheme) else { return nil }
         var rest = String(trimmed[schemeEnd.upperBound...])
 
         // #fragment 为节点名（百分号解码）；fragment 内的 ? 不算 query。
@@ -42,6 +42,15 @@ public enum NodeURI {
         switch scheme {
         case "ss": return parseSS(authority: rest, query: query, fragmentName: fragmentName)
         case "trojan": return parseTrojan(authority: rest, query: query, fragmentName: fragmentName)
+        case "vmess":
+            // vmess 主流形态是 vmess://base64(JSON)，无 authority/query；
+            // 此时 rest 已被 fragment/query 切分逻辑处理过，JSON 的
+            // base64 不含 #/?，安全。少数客户端用 vless 式 authority 形态。
+            if rest.contains("@") {
+                return parseVMessAuthority(authority: rest, query: query,
+                                           fragmentName: fragmentName)
+            }
+            return parseVMessJSON(base64: rest, fragmentName: fragmentName)
         default: return parseVLESS(authority: rest, query: query, fragmentName: fragmentName)
         }
     }
@@ -51,10 +60,10 @@ public enum NodeURI {
     /// 解析一份订阅文本，返回节点列表（保持原文顺序，名字冲突自动加 " 2" / " 3" 后缀）。
     /// 支持三种形态：
     /// 1. 整段 base64（可含换行、URL-safe 字母表）解码后逐行 URI；
-    /// 2. 逐行 ss:// / trojan:// / vless:// URI；
+    /// 2. 逐行 ss:// / trojan:// / vless:// / vmess:// URI；
     /// 3. Surge 格式行（`HK = ss, example.com, 8388, encrypt-method=..., password=...`），
     ///    包一层 [Proxy] 段复用 SurgeParser 解析；若文本本身含 [Proxy] 段则按完整配置解析。
-    /// 空行与 # / // 注释行跳过；无法识别的行（vmess:// 等暂不支持协议）跳过。
+    /// 空行与 # / // 注释行跳过；无法识别的行（暂不支持协议）跳过。
     public static func parseSubscription(text: String) -> [ProxyNode] {
         parseSubscription(text: text, depth: 0)
     }
@@ -226,6 +235,108 @@ public enum NodeURI {
         return ProxyNode(name: nodeName(fragmentName, host: auth.host, port: auth.port),
                          kind: .vless, host: auth.host, port: auth.port,
                          options: options)
+    }
+
+    // MARK: - vmess
+
+    /// vmess://base64(JSON)：字段 v/ps/add/port/id/aid/scy/net/type/
+    /// host/path/tls/sni/alpn。net=tcp/ws/grpc 映射传输；net 为
+    /// h2/quic/kcp 等原样存 transport，连接时明确报错。
+    /// type 为 TCP header 伪装类型（none/http），http 存 header-type，
+    /// 连接时明确报错（未实现）。
+    private static func parseVMessJSON(base64: String,
+                                       fragmentName: String?) -> ProxyNode? {
+        guard let jsonText = base64DecodeString(base64),
+              let obj = try? JSONSerialization.jsonObject(
+                with: Data(jsonText.utf8)) as? [String: Any] else {
+            return nil
+        }
+        func field(_ key: String) -> String? {
+            if let value = obj[key] as? String {
+                return value.isEmpty ? nil : value
+            }
+            if let value = obj[key] as? NSNumber {
+                return value.stringValue
+            }
+            return nil
+        }
+        guard let host = field("add"), let portRaw = field("port"),
+              let port = Int(portRaw), (1...65535).contains(port),
+              let uuid = field("id") else { return nil }
+
+        var options: [String: String] = ["uuid": uuid]
+        options["alter-id"] = field("aid") ?? "0"
+        options["encrypt-method"] = (field("scy") ?? "auto").lowercased()
+        let net = (field("net") ?? "tcp").lowercased()
+        options["transport"] = net
+        if let headerType = field("type"), headerType.lowercased() != "none" {
+            options["header-type"] = headerType.lowercased()
+        }
+        if let hostHeader = field("host") { options["host"] = hostHeader }
+        if let path = field("path") { options["path"] = path }
+        if net == "ws" {
+            options["ws"] = "true"
+            let path = field("path") ?? "/"
+            options["ws-path"] = path.hasPrefix("/") ? path : "/" + path
+            if let hostHeader = field("host") {
+                options["ws-headers"] = "Host:\(hostHeader)"
+            }
+        }
+        if (field("tls") ?? "").lowercased() == "tls" {
+            options["tls"] = "true"
+            options["security"] = "tls"
+        }
+        if let sni = field("sni") { options["sni"] = sni }
+        if let alpn = field("alpn") { options["alpn"] = alpn }
+        if let allowInsecure = field("allowInsecure"),
+           isTruthy(allowInsecure) {
+            options["skip-cert-verify"] = "true"
+        }
+        let name = fragmentName ?? field("ps")
+        return ProxyNode(name: nodeName(name, host: host.lowercased(), port: port),
+                         kind: .vmess, host: host.lowercased(), port: port,
+                         username: uuid, options: options)
+    }
+
+    /// vmess://uuid@host:port?encryption=&security=&type=&path=&host=&sni=#name
+    /// （少数客户端的 authority 形态，参数语义同 vless）。
+    private static func parseVMessAuthority(authority: String,
+                                            query: [String: String],
+                                            fragmentName: String?) -> ProxyNode? {
+        guard let auth = parseAuthority(authority) else { return nil }
+        let uuid = percentDecode(auth.userinfo)
+        guard !uuid.isEmpty else { return nil }
+        var options: [String: String] = ["uuid": uuid, "alter-id": "0"]
+        for (key, value) in query {
+            switch key {
+            case "encryption", "cipher", "scy":
+                if !value.isEmpty { options["encrypt-method"] = value.lowercased() }
+            case "security":
+                if !value.isEmpty {
+                    options["security"] = value.lowercased()
+                    if value.lowercased() == "tls" { options["tls"] = "true" }
+                }
+            case "type":
+                if !value.isEmpty { options["transport"] = value.lowercased() }
+            case "sni", "peer", "servername":
+                if options["sni"] == nil, !value.isEmpty { options["sni"] = value }
+            case "allowinsecure", "allow-insecure", "insecure":
+                if isTruthy(value) { options["skip-cert-verify"] = "true" }
+            case "aid", "alterid", "alter-id":
+                if !value.isEmpty { options["alter-id"] = value }
+            case "path", "host":
+                break
+            default:
+                if !value.isEmpty { options[key] = value }
+            }
+        }
+        if options["encrypt-method"] == nil {
+            options["encrypt-method"] = "auto"
+        }
+        applyWebSocketOptions(query: query, to: &options)
+        return ProxyNode(name: nodeName(fragmentName, host: auth.host, port: auth.port),
+                         kind: .vmess, host: auth.host, port: auth.port,
+                         username: uuid, options: options)
     }
 
     /// type=ws 时映射 ws / ws-path / ws-headers；非 ws 时 path / host 原样保留在 options。

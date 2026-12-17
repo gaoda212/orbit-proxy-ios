@@ -5,7 +5,7 @@
 import Foundation
 import CryptoKit
 
-// MARK: - Trojan / VLESS（TCP，可选 TLS / WebSocket）
+// MARK: - Trojan / VLESS（TCP，可选 TLS / WebSocket / gRPC）
 //
 // Trojan：TLS 之上发送 hex(SHA224(password)) + CRLF + 0x01(CONNECT)
 //         + 地址头（SOCKS 风格 ATYP）+ CRLF，之后即裸字节流。
@@ -14,10 +14,9 @@ import CryptoKit
 // VLESS：请求头 version(0) + UUID(16) + addonLen(0) + cmd(1=TCP)
 //        + 端口(大端) + 地址头（VLESS 风格 ATYP：域名=0x02、IPv6=0x03）；
 //        响应头 version + addonLen + addon 需在接收流中先剥离。
-//        传输层支持裸 TCP、可选 TLS、可选 WebSocket（ws=true）。
+//        传输层支持裸 TCP、可选 TLS、WebSocket、gRPC（gun）。
 // 限制：UDP 不支持（Trojan UDP ASSOCIATE / VLESS cmd=2 均未实现）；
-//       VLESS REALITY、flow（xtls-rprx-vision 等）在 Upstream 分派处明确报错；
-//       Trojan over WebSocket 未实现。
+//       VLESS REALITY、flow（xtls-rprx-vision 等）在 Upstream 分派处明确报错。
 
 enum TrojanVLESS {
 
@@ -31,27 +30,33 @@ enum TrojanVLESS {
         guard let password = node.password ?? node.option("password"), !password.isEmpty else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 password")
         }
-        let sni = node.option("sni") ?? host
-        let conn = try await Upstream.tcpConnect(host: host, port: port, useTLS: true,
-                                                 tlsServerName: sni,
-                                                 skipCertVerify: node.boolOption("skip-cert-verify"),
-                                                 tlsALPN: alpnList(node),
-                                                 timeout: timeout)
-        let stream = NWConnectionStream(conn)
+        var header = Data()
+        header += Data(hexString(SHA224.hash(Data(password.utf8))).utf8)
+        header += Data("\r\n".utf8)
+        header.append(0x01)   // CMD = CONNECT
+        header += try ProxyAddress.encode(host: targetHost, port: targetPort, style: .socks)
+        header += Data("\r\n".utf8)
+
+        // Trojan 默认 TLS（协议本身要求）；security=none 或 tls=false
+        // 时才明文（WS/gRPC 明文部署场景）。
+        let base = try await ProxyTransport.connectBase(
+            node: node, host: host, port: port, defaultTLS: true,
+            timeout: timeout)
         do {
-            var header = Data()
-            header += Data(hexString(SHA224.hash(Data(password.utf8))).utf8)
-            header += Data("\r\n".utf8)
-            header.append(0x01)   // CMD = CONNECT
-            header += try ProxyAddress.encode(host: targetHost, port: targetPort, style: .socks)
-            header += Data("\r\n".utf8)
-            try await stream.send(header)
+            let transport = try ProxyTransport.kind(node: node)
+            if transport == .tcp {
+                // 裸 TCP/TLS：立即发出请求头。
+                let stream = PrefixStream(base: base, prefix: header)
+                try await stream.flushPrefix()
+                return stream
+            }
+            // WS/gRPC：请求头拼到首个发送前面（首帧/首消息前缀，
+            // 部分服务端按首帧解析请求头）。
+            return PrefixStream(base: base, prefix: header)
         } catch {
-            stream.cancel()
+            base.cancel()
             throw error
         }
-        // Trojan 无响应头，之后即目标字节流。
-        return stream
     }
 
     // MARK: VLESS
@@ -80,31 +85,17 @@ enum TrojanVLESS {
         let addrWithPort = try ProxyAddress.encode(host: targetHost, port: targetPort, style: .vless)
         header += Data(addrWithPort.dropLast(2))
 
-        let sni = node.option("sni")
-        let useTLS = node.boolOption("tls") || (sni?.isEmpty == false)
-        let conn = try await Upstream.tcpConnect(host: host, port: port, useTLS: useTLS,
-                                                 tlsServerName: useTLS ? (sni ?? host) : nil,
-                                                 skipCertVerify: node.boolOption("skip-cert-verify"),
-                                                 tlsALPN: useTLS ? alpnList(node) : [],
-                                                 timeout: timeout)
-        let base = NWConnectionStream(conn)
+        let base = try await ProxyTransport.connectBase(
+            node: node, host: host, port: port, defaultTLS: false,
+            timeout: timeout)
         do {
-            if node.boolOption("ws") {
-                let ws = try await Upstream.withHandshakeDeadline(
-                    timeout, onTimeout: { base.cancel() }) {
-                    try await WebSocketStream.handshake(
-                        over: base,
-                        path: node.option("ws-path") ?? "/",
-                        headers: parseWSHeaders(node.option("ws-headers")),
-                        defaultHost: sni ?? host)
-                }
-                // WS：VLESS 头作为首个 binary frame 的 payload 前缀随首包发出，
-                // 不单独成帧（部分服务端按首帧解析请求头）。
-                return VLESSStream(base: ws, requestHeader: header)
-            }
+            let transport = try ProxyTransport.kind(node: node)
             let stream = VLESSStream(base: base, requestHeader: header)
-            // 裸 TCP/TLS：立即发出请求头，服务端先说话（banner 类协议）也能通。
-            try await stream.flushRequestHeader()
+            if transport == .tcp {
+                // 裸 TCP/TLS：立即发出请求头，服务端先说话（banner 类协议）也能通。
+                try await stream.flushRequestHeader()
+            }
+            // WS/gRPC：请求头作为首帧/首消息前缀随首包发出。
             return stream
         } catch {
             base.cancel()
@@ -113,7 +104,7 @@ enum TrojanVLESS {
     }
 
     /// options alpn：逗号分隔，如 "h2,http/1.1"。
-    private static func alpnList(_ node: ProxyNode) -> [String] {
+    static func alpnList(_ node: ProxyNode) -> [String] {
         (node.option("alpn") ?? "")
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -628,5 +619,155 @@ enum SHA224 {
 
     private static func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 {
         (x >> n) | (x << (32 - n))
+    }
+}
+
+// MARK: - 公共传输层（Trojan / VLESS / VMess 共用）
+
+/// 传输类型：tcp（裸 TCP，可选 TLS）/ ws（WebSocket，可选 TLS）/
+/// grpc（HTTP/2 gun，可选 TLS）。未知传输（h2/http/quic/kcp/
+/// splithttp/xhttp 等）明确报错，不静默降级。
+enum ProxyTransport {
+    case tcp, ws, grpc
+
+    static func kind(node: ProxyNode) throws -> ProxyTransport {
+        let raw = (node.option("transport") ?? node.option("type") ?? "")
+            .lowercased().trimmingCharacters(in: .whitespaces)
+        switch raw {
+        case "", "tcp":
+            if node.boolOption("ws") { return .ws }
+            if node.boolOption("grpc") { return .grpc }
+            return .tcp
+        case "ws", "websocket":
+            return .ws
+        case "grpc", "gun":
+            return .grpc
+        default:
+            throw Upstream.UpstreamError.badNode(
+                "传输 type=\(raw) 未实现（节点 \(node.name)，支持 tcp/ws/grpc）")
+        }
+    }
+
+    /// 是否启用 TLS：security=tls 强制开、security=none 强制关；
+    /// 其次 tls 选项显式值；再次 sni 非空视为开（VLESS/VMess 习惯）；
+    /// 最后用 defaultTLS（Trojan 为 true，其余 false）。
+    static func useTLS(node: ProxyNode, defaultTLS: Bool) -> Bool {
+        switch node.option("security")?.lowercased() {
+        case "tls", "reality":
+            return true
+        case "none":
+            return false
+        default:
+            break
+        }
+        if let tls = node.option("tls")?.lowercased(), !tls.isEmpty {
+            return ["true", "1", "yes"].contains(tls)
+        }
+        if let sni = node.option("sni"), !sni.isEmpty {
+            return true
+        }
+        return defaultTLS
+    }
+
+    /// 建立传输层字节流（TCP 连接 + 可选 TLS + 可选 WS/gRPC 握手）。
+    static func connectBase(node: ProxyNode, host: String, port: Int,
+                            defaultTLS: Bool,
+                            timeout: TimeInterval) async throws -> any ByteStream {
+        let transport = try kind(node: node)
+        let tls = useTLS(node: node, defaultTLS: defaultTLS)
+        let sni = node.option("sni")
+        var alpn = TrojanVLESS.alpnList(node)
+        if transport == .grpc, tls, alpn.isEmpty {
+            alpn = ["h2"]
+        }
+        let conn = try await Upstream.tcpConnect(
+            host: host, port: port, useTLS: tls,
+            tlsServerName: tls ? (sni ?? host) : nil,
+            skipCertVerify: node.boolOption("skip-cert-verify"),
+            tlsALPN: tls ? alpn : [],
+            timeout: timeout)
+        let base = NWConnectionStream(conn)
+        do {
+            switch transport {
+            case .tcp:
+                return base
+            case .ws:
+                return try await Upstream.withHandshakeDeadline(
+                    timeout, onTimeout: { base.cancel() }) {
+                    try await WebSocketStream.handshake(
+                        over: base,
+                        path: node.option("ws-path") ?? node.option("path") ?? "/",
+                        headers: TrojanVLESS.parseWSHeaders(
+                            node.option("ws-headers")),
+                        defaultHost: sni ?? host)
+                }
+            case .grpc:
+                let serviceName = try GRPCConfig.serviceName(node: node)
+                // :authority 取 sni 或 host 头选项，缺省 host:port。
+                let authority = sni
+                    ?? node.option("host")
+                    ?? (port == (tls ? 443 : 80) ? host : "\(host):\(port)")
+                return try await Upstream.withHandshakeDeadline(
+                    timeout, onTimeout: { base.cancel() }) {
+                    try await GRPCStream.connect(
+                        base: base, authority: authority,
+                        serviceName: serviceName, useTLS: tls)
+                }
+            }
+        } catch {
+            base.cancel()
+            throw error
+        }
+    }
+}
+
+// MARK: - 前缀流（Trojan 请求头）
+
+/// 发送时把 prefix 拼到首个 send 前面（WS/gRPC 首帧语义），
+/// 或 flushPrefix 立即单独发出（裸 TCP/TLS）。接收直通。
+final class PrefixStream: ByteStream, @unchecked Sendable {
+    private let base: any ByteStream
+    private let sendMutex = AsyncMutex()
+    private let lock = NSLock()
+    private var pendingPrefix: Data?
+
+    init(base: any ByteStream, prefix: Data) {
+        self.base = base
+        self.pendingPrefix = prefix
+    }
+
+    func flushPrefix() async throws {
+        try await sendMutex.withLock { [self] in
+            lock.lock()
+            let prefix = pendingPrefix
+            pendingPrefix = nil
+            lock.unlock()
+            if let prefix { try await base.send(prefix) }
+        }
+    }
+
+    func send(_ data: Data) async throws {
+        try await sendMutex.withLock { [self] in
+            lock.lock()
+            let prefix = pendingPrefix
+            pendingPrefix = nil
+            lock.unlock()
+            if let prefix {
+                try await base.send(prefix + data)
+            } else if !data.isEmpty {
+                try await base.send(data)
+            }
+        }
+    }
+
+    func receive() async throws -> Data? {
+        try await base.receive()
+    }
+
+    func cancel() { base.cancel() }
+
+    func closeWrite() async {
+        try? await flushPrefix()
+        await base.closeWrite()
     }
 }

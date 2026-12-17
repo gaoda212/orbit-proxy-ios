@@ -2,12 +2,12 @@ import Foundation
 
 // MARK: - 模型层（App 与 Tunnel 扩展共享）
 
-/// 单个代理节点：direct / reject / http / https / socks5 / ss / trojan / vless。
+/// 单个代理节点：direct / reject / http / https / socks5 / ss / trojan / vless / vmess。
 /// 协议专有参数放 options：ss 的 encrypt-method；trojan 的 sni、skip-cert-verify；
 /// vless 的 uuid、sni、ws、ws-path、ws-headers、tls、flow。
 public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
-        case direct, reject, http, https, socks5, ss, trojan, vless
+        case direct, reject, http, https, socks5, ss, trojan, vless, vmess
     }
     public var id: String { name }
     public let name: String

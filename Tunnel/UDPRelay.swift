@@ -291,7 +291,7 @@ final class UDPRelay {
             logger.log(category: "reject",
                        "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .http, .https, .trojan, .vless:
+        case .http, .https, .trojan, .vless, .vmess:
             bump { $0.unsupportedDropped += 1 }
             logger.log(category: "unsupported-\(node.kind.rawValue)",
                        "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发，丢弃 "
@@ -836,6 +836,7 @@ final class Socks5UDPSession: UDPSessionBase {
 /// SIP004 UDP：每包独立加密——[salt][AEAD(地址头 || 载荷)]，
 /// 子密钥 = HKDF-SHA1(主密钥, salt, "ss-subkey")，nonce 恒为 12 字节 0
 /// （每包新 salt 保证密钥不重用）。响应同格式，地址头为实际源地址。
+/// SIP022（2022 方法）走 Shadowsocks2022UDPCodec 会话化编解码。
 ///
 /// 复用说明：Shadowsocks.swift 的 Method.parse / evpBytesToKey / subkey
 /// 为 internal，直接复用；但其 AEAD seal/open 是 ShadowsocksStream 的
@@ -847,6 +848,8 @@ final class ShadowsocksUDPSession: UDPSessionBase {
     private let logger: RateLimitedLogger
     private let method: Shadowsocks.Method
     private let masterKey: Data
+    /// 2022 方法的会话编解码器；legacy AEAD 为 nil。
+    private let codec2022: Shadowsocks2022UDPCodec?
     private let addressHeader: Data
     private let lock = NSLock()
     private var cancelled = false
@@ -868,8 +871,22 @@ final class ShadowsocksUDPSession: UDPSessionBase {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 password")
         }
         self.method = try Shadowsocks.Method.parse(methodRaw)
-        self.masterKey = Shadowsocks.evpBytesToKey(password: password,
+        // obfs plugin 是 TCP 传输包装，UDP 无对应语义：明确失败，
+        // 不静默裸发（会与服务端预期不符且暴露特征）。
+        if try ShadowsocksPlugin.parse(node: node) != nil {
+            throw Upstream.UpstreamError.badNode(
+                "ss plugin 节点 \(node.name) 不支持 UDP 中继（obfs 仅 TCP）")
+        }
+        if method.is2022 {
+            let psk = try Shadowsocks2022.parsePSK(password,
                                                    keyLength: method.keyLength)
+            self.codec2022 = Shadowsocks2022UDPCodec(method: method, psk: psk)
+            self.masterKey = psk
+        } else {
+            self.codec2022 = nil
+            self.masterKey = Shadowsocks.evpBytesToKey(password: password,
+                                                       keyLength: method.keyLength)
+        }
         self.addressHeader = try SocksAddress.encode(host: targetHost,
                                                      port: targetPort)
         self.queue = queue
@@ -904,12 +921,19 @@ final class ShadowsocksUDPSession: UDPSessionBase {
             return
         }
         do {
-            let salt = ProxyRandom.bytes(method.saltLength)
-            let subkey = Shadowsocks.subkey(masterKey: masterKey, salt: salt,
-                                            keyLength: method.keyLength)
-            var wire = salt
-            wire += try Self.aeadSeal(addressHeader + payload,
-                                      method: method, key: subkey)
+            let wire: Data
+            if let codec2022 {
+                wire = try codec2022.encode(addressHeader: addressHeader,
+                                            payload: payload)
+            } else {
+                let salt = ProxyRandom.bytes(method.saltLength)
+                let subkey = Shadowsocks.subkey(masterKey: masterKey, salt: salt,
+                                                keyLength: method.keyLength)
+                var legacyWire = salt
+                legacyWire += try Self.aeadSeal(addressHeader + payload,
+                                                method: method, key: subkey)
+                wire = legacyWire
+            }
             connection.send(content: wire,
                             completion: .contentProcessed { [weak self] error in
                 self?.releaseSendSlot()
@@ -926,6 +950,11 @@ final class ShadowsocksUDPSession: UDPSessionBase {
 
     private func handleResponse(_ data: Data) {
         do {
+            if let codec2022 {
+                let decoded = try codec2022.decode(data)
+                onPayload(decoded.payload)
+                return
+            }
             guard data.count > method.saltLength + 16 else {
                 throw Upstream.UpstreamError.handshakeFailed(
                     "ss UDP 响应过短：\(data.count) 字节")

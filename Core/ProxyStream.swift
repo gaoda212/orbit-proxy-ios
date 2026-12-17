@@ -239,6 +239,27 @@ enum ProxyAddress {
         return out
     }
 
+    /// SOCKS 风格地址头（ATYP+地址+端口）在 data 开头的字节数。
+    /// 数据不足或 ATYP 未知抛错（SS2022 UDP 响应解析用）。
+    static func encodedLength(_ data: Data) throws -> Int {
+        let bytes = [UInt8](data)
+        guard let atyp = bytes.first else {
+            throw Upstream.UpstreamError.handshakeFailed("地址头为空")
+        }
+        switch atyp {
+        case 0x01: return 1 + 4 + 2
+        case 0x04: return 1 + 16 + 2
+        case 0x03:
+            guard bytes.count >= 2 else {
+                throw Upstream.UpstreamError.handshakeFailed("地址头截断")
+            }
+            return 1 + 1 + Int(bytes[1]) + 2
+        default:
+            throw Upstream.UpstreamError.handshakeFailed(
+                "地址头 ATYP 未知：\(atyp)")
+        }
+    }
+
     /// 是否为 IP 字面量（决定 SNI 是否该发：SNI 不应填 IP）。
     static func isIPLiteral(_ host: String) -> Bool {
         var h = host

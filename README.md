@@ -42,7 +42,11 @@ SurgeClone/
     SurgeParser.swift     配置解析 + 校验报告（错误/警告汇总）
     RuleEngine.swift      按序匹配、规则集展开、延迟选优（并发锁保护）
     RemoteResources.swift RULE-SET/DOMAIN-SET 与 policy-path 下载/缓存/刷新
-    NodeURI.swift         ss:// trojan:// vless:// URI 与订阅文本解析
+    NodeURI.swift         ss:// trojan:// vless:// vmess:// URI 与订阅文本解析
+    CryptoPrimitives.swift BLAKE3 / AES 单块 / XChaCha20-Poly1305 / CRC32
+    Shadowsocks2022.swift SS2022（SIP022）TCP/UDP + simple-obfs plugin
+    VMess.swift           VMess AEAD（alterId=0）
+    GRPCStream.swift      HTTP/2 + HPACK + gRPC gun 传输
     LatencyTester.swift   节点 TCP / 经代理 HTTP 延迟测速
     TrafficLog.swift      连接流量记录与累计统计（App Group 共享）
     SharedConfig.swift    App Group 共享配置与策略组选择
@@ -88,7 +92,7 @@ SurgeClone/
 ### 配置与规则
 
 - Surge 风格配置：`[General]`、`[Proxy]`
-  （direct/reject 系/http/https/socks5/ss/trojan/vless）、
+  （direct/reject 系/http/https/socks5/ss/trojan/vless/vmess）、
   `[Proxy Group]`（select/url-test/fallback/load-balance/smart 近似/
   subnet，含 policy-path 订阅）、`[Rule]`（DOMAIN 系含 WILDCARD、
   IP-CIDR/6、GEOIP/GEOIP,UNKNOWN、IP-ASN、DEST/SRC/IN-PORT、SRC-IP、
@@ -107,8 +111,9 @@ SurgeClone/
 - RULE-SET / DOMAIN-SET：远程下载、App Group 缓存、过期刷新、
   规则集文本解析（类型行/纯域名/纯 IP/CIDR/Clash payload 行），
   匹配时展开；下载或解析失败保留旧缓存。
-- policy-path 策略订阅：Surge 节点行、ss:// trojan:// vless:// URI
-  列表与 base64 订阅，缓存/刷新/合并进策略组（同名冲突自动改名）。
+- policy-path 策略订阅：Surge 节点行、ss:// trojan:// vless://
+  vmess:// URI 列表与 base64 订阅，缓存/刷新/合并进策略组
+  （同名冲突自动改名）。
 - url-test / fallback / load-balance / smart 真实测速：TCP 握手或
   经代理 HTTP（generate_204 类，设置页可选模式）延迟，
   timeout/interval/tolerance 可配，测试 URL 解析顺序为组 url/test-url
@@ -119,12 +124,33 @@ SurgeClone/
 
 - Shadowsocks AEAD（aes-128/192/256-gcm、chacha20-ietf-poly1305，
   EVP_BytesToKey + 手工 HKDF-SHA1 子密钥），含 UDP AEAD（SIP004）。
-- Trojan（TLS + SNI + SHA224 握手）；VLESS（TCP / TLS / WebSocket）。
+- Shadowsocks 2022（SIP022）：2022-blake3-aes-128-gcm /
+  2022-blake3-aes-256-gcm / 2022-blake3-chacha20-poly1305，
+  TCP + UDP 会话化中继；BLAKE3 自研（CryptoKit 无 BLAKE3，
+  derive_key 子密钥、时间戳 ±30 秒与 salt 回显防重放、UDP
+  滑动窗口防重放）。PSK 须为固定长度密钥的 base64；多用户
+  iPSK（SIP023）未实现，明确报错。
+- ss plugin：simple-obfs http/tls 模式（Surge 写法 obfs=/
+  obfs-host= 与 SIP003 plugin=/plugin-opts= 均可）；v2ray-plugin
+  等其余插件明确报错。obfs 仅 TCP，UDP 经 obfs 节点丢弃并日志。
+  obfs tls 帧格式按 simple-obfs 公开行为实现，未与真实
+  obfs-server 互通实测。
+- Trojan（TLS + SNI + SHA224 握手，TCP / WebSocket / gRPC）；
+  VLESS（TCP / TLS / WebSocket / gRPC）。
+- VMess AEAD（alterId=0）：TCP / TLS / WebSocket / gRPC，
+  aes-128-gcm / chacha20-poly1305 / none（none 无加密，
+  配置校验警告，仅建议 TLS 内使用）；配置行与 vmess://
+  （base64 JSON 及 authority 形态）解析、订阅合并。
+  alterId != 0 旧 MD5 认证、header type 伪装明确报错。
+- gRPC 传输（gun）：手写 HTTP/2 客户端 + HPACK（含 Huffman/
+  动态表）+ Hunk 消息帧，流控窗口管理；serviceName 可配
+  （默认 GunService），multiMode 与 gRPC 压缩未实现、明确报错。
+  未与真实 Xray/V2Ray gRPC 服务端互通实测。
 - HTTP(S) 上游 CONNECT、SOCKS5（含用户名密码、UDP ASSOCIATE）。
-- 未知协议参数（VLESS 未知 security/transport、Trojan over WS、
-  ss plugin 等）连接时明确报错，不静默降级。
+- 未知协议参数（未知 security/transport、ss 未知 plugin 等）
+  连接时明确报错，不静默降级。
 - Relay 支持半关闭；上游建连/握手统一 15 秒超时。
-- UDP 转发：DIRECT / SOCKS5 UDP / SS UDP / REJECT 分流，
+- UDP 转发：DIRECT / SOCKS5 UDP / SS UDP（含 2022 会话化）/ REJECT 分流，
   五元组会话复用与超时清理。
 - DNS：多服务器转发、DoH（RFC 8484，多 DoH 逐个尝试）、
   `[Host]` 本地映射（固定 IP/别名/server: 指定上游/script: DNS 脚本，
@@ -203,11 +229,11 @@ CI 的 rust-kernel job（Ubuntu）通过。iOS 构建集成（`enable_tun2socks=
 
 - **真机未验证**：以上均为 CI 编译 + 单元测试 + 内核 host 测试结论；
   隧道实际转发、MITM 信任链、扩展内存等需真机实测。
-- **协议缺口**（按「先完善功能」排期，暂缓）：VLESS REALITY、
-  flow/xtls-vision、Trojan over WebSocket、ss 2022 与旧流加密、
-  ss plugin、VMess、Hysteria、Clash YAML 订阅均未实现，
+- **协议缺口**（后续阶段）：VLESS REALITY、flow/xtls-vision、
+  ss 旧流加密与多用户 iPSK、v2ray-plugin 等非 obfs 插件、
+  VMess alterId != 0、Hysteria、Clash YAML 订阅均未实现，
   配置中出现会明确报错或跳过，不静默降级。
-- Trojan/VLESS/HTTP(S) 节点无 UDP（QUIC 丢弃后靠应用回退 TCP）；
+- Trojan/VLESS/VMess/HTTP(S) 节点无 UDP（QUIC 丢弃后靠应用回退 TCP）；
   IP 分片不重组；ICMP 不转发。
 - 原生 IPv6 默认绕过隧道（已知泄漏面）；`[General] ipv6 = true`
   启用 v6 默认路由防泄漏（v6 UDP/DNS 中继、v6 TCP 丢弃回退 IPv4，
@@ -295,9 +321,16 @@ FINAL,Proxy
 
 1. 真机实测（内存/电量/弱网）→ Rust 内核默认启用评估。
 2. 补全协议：Snell v5/v6、Tailscale、TrustTunnel、WireGuard、
-   VLESS REALITY、Hysteria2、VMess。
+   VLESS REALITY、Hysteria2。
 3. MITM 代理节点解密、HTTP/2 解密；Widget 小组件。
 4. 模块独立开关/订阅更新、smart 组算法、普通 HTTP 脚本钩子。
+
+## 第三方依赖
+
+零第三方依赖：BLAKE3、AES 单块、HChaCha20、HPACK/Huffman、
+HTTP/2 均为按公开规范（BLAKE3 论文、FIPS 197、RFC 7540/7541、
+SIP022、V2Fly VMess 文档）自研实现；AEAD/哈希用系统 CryptoKit。
+Rust 内核用 smoltcp（0BSD，见「Rust 内核」）。
 
 ## 合规提醒
 

@@ -187,16 +187,26 @@ enum Upstream {
             }
             return NWConnectionStream(conn)
         case .ss:
-            if let plugin = node.option("plugin"), !plugin.isEmpty {
-                throw UpstreamError.badNode("ss plugin 未实现（节点 \(node.name)：\(plugin)）")
-            }
+            // plugin（simple-obfs http/tls 支持，其余明确报错）与
+            // 2022 方法分派都在 Shadowsocks.connect 内处理。
             return try await Shadowsocks.connect(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
         case .trojan:
-            if node.boolOption("ws") || (node.option("type") ?? "tcp").lowercased() != "tcp" {
+            if let security = node.option("security")?.lowercased(),
+               !["", "none", "tls"].contains(security) {
                 throw UpstreamError.badNode(
-                    "Trojan 传输 \(node.option("type") ?? "ws") 未实现（节点 \(node.name)）")
+                    "Trojan security=\(security) 未实现（节点 \(node.name)）")
             }
+            // 传输 tcp/ws/grpc 由 ProxyTransport 校验，未知明确报错。
+            _ = try ProxyTransport.kind(node: node)
             return try await TrojanVLESS.connectTrojan(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
+        case .vmess:
+            if let security = node.option("security")?.lowercased(),
+               !["", "none", "tls"].contains(security) {
+                throw UpstreamError.badNode(
+                    "VMess security=\(security) 未实现（节点 \(node.name)）")
+            }
+            _ = try ProxyTransport.kind(node: node)
+            return try await VMess.connect(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
         case .vless:
             // 未知 security/transport/encryption 明确报错，禁止静默降级明文。
             if let security = node.option("security")?.lowercased(),
@@ -204,11 +214,7 @@ enum Upstream {
                 throw UpstreamError.badNode(
                     "VLESS security=\(security) 未实现（节点 \(node.name)）")
             }
-            if let transport = node.option("transport")?.lowercased(),
-               !["", "tcp", "ws"].contains(transport) {
-                throw UpstreamError.badNode(
-                    "VLESS 传输 type=\(transport) 未实现（节点 \(node.name)）")
-            }
+            _ = try ProxyTransport.kind(node: node)
             if let encryption = node.option("encryption")?.lowercased(),
                !["", "none"].contains(encryption) {
                 throw UpstreamError.badNode(
