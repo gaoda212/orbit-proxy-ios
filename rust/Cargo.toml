@@ -1,0 +1,63 @@
+# SurgeClone Rust workspace：单一 workspace、一份 Cargo.lock、统一依赖版本。
+# 最终只链接一个静态库（ffi crate 的 libsurgeclone_rust.a）进 Tunnel
+# Extension；tun2socks 与 protocol 都是 rlib，由 ffi 门面 crate 按
+# feature 组装，避免每协议一个 .a 的体积与符号冲突。划分与冲突规避
+# 见 docs/architecture.md。
+[workspace]
+resolver = "2"
+members = ["tun2socks", "protocol", "ffi"]
+
+# 统一依赖版本：TLS/QUIC 只选 rustls + quinn 一套（ring 加密后端），
+# 不引入第二套 TLS/QUIC 实现。许可证见 README「第三方依赖」。
+[workspace.dependencies]
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std",
+    "alloc",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+] }
+quinn = { version = "0.11", default-features = false, features = [
+    "rustls-ring",
+    "runtime-tokio",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+tokio = { version = "1", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+    "sync",
+    "macros",
+] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+bytes = "1"
+http = "1"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+blake2 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes-gcm = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+getrandom = "0.3"
+webpki-roots = "0.26"
+
+# iOS 扩展内存/体积取向：opt-level=s + fat LTO + 单 codegen-unit +
+# strip 符号，压静态库体积。panic 保持 unwind：FFI 边界用
+# catch_unwind 兜底，panic=abort 会让任何 Rust panic 直接杀死扩展
+# 进程，不采用（体积收益不抵风险，见 docs/architecture.md）。
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+debug = false
+panic = "unwind"

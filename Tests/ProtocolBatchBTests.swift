@@ -1,0 +1,243 @@
+import XCTest
+@testable import SurgeClone
+
+// 阶段二协议批次 B 测试：VLESS Vision 配置/addon、REALITY 参数
+// 校验与明确报错、Hysteria2/TUIC 配置行与 URI 与订阅合并、
+// 未知参数明确报错。协议线格式与回环假服务器在 Rust 侧
+// cargo test（rust/protocol/tests），此处测 Swift 配置面。
+
+final class VisionConfigTests: XCTestCase {
+    private func vlessNode(options: [String: String]) -> ProxyNode {
+        ProxyNode(name: "VL", kind: .vless, host: "vl.example.com",
+                  port: 443, options: options)
+    }
+
+    func testAddonEncoding() {
+        let addon = RustProtocols.vlessAddon(flow: "xtls-rprx-vision")
+        XCTAssertEqual(addon.count, 18)
+        XCTAssertEqual(addon[0], 0x0A)
+        XCTAssertEqual(addon[1], 16)
+        XCTAssertEqual(String(decoding: addon.dropFirst(2), as: UTF8.self),
+                       "xtls-rprx-vision")
+        XCTAssertTrue(RustProtocols.vlessAddon(flow: "").isEmpty)
+    }
+
+    func testVisionRequiresTLSAndTCP() {
+        let noTLS = vlessNode(options: [
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "flow": "xtls-rprx-vision",
+        ])
+        XCTAssertThrowsError(try RustProtocols.validateVLESS(node: noTLS)) {
+            XCTAssertTrue("\($0)".contains("必须配合 TLS"))
+        }
+        let ws = vlessNode(options: [
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "flow": "xtls-rprx-vision", "security": "tls",
+            "transport": "ws",
+        ])
+        XCTAssertThrowsError(try RustProtocols.validateVLESS(node: ws)) {
+            XCTAssertTrue("\($0)".contains("仅支持 TCP"))
+        }
+    }
+
+    func testUnknownFlowRejected() {
+        let node = vlessNode(options: [
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "flow": "xtls-rprx-direct", "security": "tls",
+        ])
+        XCTAssertThrowsError(try RustProtocols.validateVLESS(node: node)) {
+            XCTAssertTrue("\($0)".contains("未实现"))
+        }
+    }
+
+    func testVisionConfigLineAndURI() {
+        let profile = """
+        [Proxy]
+        VL = vless, vl.example.com, 443, uuid=11111111-2222-3333-4444-555555555555, security=tls, sni=vl.example.com, flow=xtls-rprx-vision
+        [Rule]
+        FINAL,VL
+        """
+        let result = SurgeParser.parse(profile)
+        let node = result.profile.proxy(named: "VL")
+        XCTAssertEqual(node?.option("flow"), "xtls-rprx-vision")
+        // 未编译 Rust 库时校验给出警告（非静默）；已编译则无此警告。
+        if !RustProtocols.isCompiledIn {
+            XCTAssertTrue(result.issues.contains {
+                $0.message.contains("RUST_PROTOCOLS_ENABLED")
+            })
+        }
+
+        let uri = "vless://11111111-2222-3333-4444-555555555555"
+            + "@vl.example.com:443?security=tls&sni=vl.example.com"
+            + "&flow=xtls-rprx-vision#VL"
+        let parsed = NodeURI.parse(uri)
+        XCTAssertEqual(parsed?.option("flow"), "xtls-rprx-vision")
+        XCTAssertEqual(parsed?.option("security"), "tls")
+    }
+
+    func testRealityParamsValidatedThenExplicitError() {
+        // pbk 为 32 字节全零的 base64url（43 个 A）。
+        let node = vlessNode(options: [
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "security": "reality", "sni": "www.example.com",
+            "pbk": String(repeating: "A", count: 43),
+            "sid": "a1b2", "fp": "chrome",
+            "flow": "xtls-rprx-vision",
+        ])
+        XCTAssertThrowsError(try RustProtocols.validateVLESS(node: node)) {
+            XCTAssertTrue("\($0)".contains("REALITY 完整握手未实现"))
+        }
+        // pbk 无效先报参数错误。
+        let badPBK = vlessNode(options: [
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "security": "reality", "sni": "www.example.com",
+            "pbk": "short",
+        ])
+        XCTAssertThrowsError(
+            try RustProtocols.validateVLESS(node: badPBK)) {
+            XCTAssertTrue("\($0)".contains("pbk"))
+        }
+        // sid 奇数长度报错。
+        let badSID = vlessNode(options: [
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "security": "reality", "sni": "www.example.com",
+            "pbk": String(repeating: "A", count: 43), "sid": "abc",
+        ])
+        XCTAssertThrowsError(
+            try RustProtocols.validateVLESS(node: badSID)) {
+            XCTAssertTrue("\($0)".contains("sid"))
+        }
+        // URI 形态参数保留。
+        let uri = "vless://11111111-2222-3333-4444-555555555555"
+            + "@vl.example.com:443?security=reality&sni=www.example.com"
+            + "&pbk=" + String(repeating: "A", count: 43)
+            + "&sid=a1b2&fp=chrome&flow=xtls-rprx-vision#VL"
+        let parsed = NodeURI.parse(uri)
+        XCTAssertEqual(parsed?.option("pbk"),
+                       String(repeating: "A", count: 43))
+        XCTAssertEqual(parsed?.option("sid"), "a1b2")
+        XCTAssertEqual(parsed?.option("reality"), "true")
+    }
+}
+
+final class Hysteria2ConfigTests: XCTestCase {
+    func testConfigLine() {
+        let profile = """
+        [Proxy]
+        HY = hysteria2, hy.example.com, 443, password=secret, sni=hy.example.com, download-bandwidth=100, obfs=salamander, obfs-password=obfs-secret
+        [Rule]
+        FINAL,HY
+        """
+        let result = SurgeParser.parse(profile)
+        let node = result.profile.proxy(named: "HY")
+        XCTAssertEqual(node?.kind, .hysteria2)
+        XCTAssertEqual(node?.password, "secret")
+        let json = try! RustProtocols.configJSON(node: node!)
+        XCTAssertTrue(json.contains("\"protocol\":\"hysteria2\""))
+        XCTAssertTrue(json.contains("\"obfs\":\"salamander\""))
+        // 100 Mbps -> 12_500_000 bytes/s
+        XCTAssertTrue(json.contains("12500000"))
+    }
+
+    func testURIAndPortHopping() {
+        let uri = "hysteria2://secret@hy.example.com:20000-50000/"
+            + "?obfs=salamander&obfs-password=obfs-secret"
+            + "&sni=hy.example.com&insecure=1#HY"
+        let node = NodeURI.parse(uri)
+        XCTAssertEqual(node?.kind, .hysteria2)
+        XCTAssertEqual(node?.port, 20000)
+        XCTAssertEqual(node?.option("port-range"), "20000-50000")
+        XCTAssertEqual(node?.option("skip-cert-verify"), "true")
+        let json = try! RustProtocols.configJSON(node: node!)
+        XCTAssertTrue(json.contains("\"port_range\":[20000,50000]"))
+
+        let alias = NodeURI.parse("hy2://secret@hy.example.com:443#HY2")
+        XCTAssertEqual(alias?.kind, .hysteria2)
+    }
+
+    func testUnknownParamRejected() {
+        let node = ProxyNode(
+            name: "HY", kind: .hysteria2, host: "hy.example.com",
+            port: 443, password: "secret",
+            options: ["ech": "AAAA"])
+        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
+            XCTAssertTrue("\($0)".contains("ech"))
+            XCTAssertTrue("\($0)".contains("未实现"))
+        }
+    }
+
+    func testSubscriptionMerge() {
+        let text = """
+        hysteria2://secret@hy.example.com:443?sni=hy.example.com#HY
+        tuic://11111111-2222-3333-4444-555555555555:secret@tu.example.com:443?sni=tu.example.com#TU
+        """
+        let nodes = NodeURI.parseSubscription(text: text)
+        XCTAssertEqual(nodes.count, 2)
+        XCTAssertEqual(nodes[0].kind, .hysteria2)
+        XCTAssertEqual(nodes[1].kind, .tuic)
+        // 序列化回 Surge 行再解析，协议与凭据不丢。
+        for node in nodes {
+            let line = SubscriptionImport.surgeLine(for: node)
+            let reparsed = SurgeParser.parse("[Proxy]\n" + line)
+            XCTAssertEqual(reparsed.profile.proxies.first?.kind, node.kind)
+            XCTAssertEqual(reparsed.profile.proxies.first?.password,
+                           "secret")
+        }
+    }
+}
+
+final class TUICConfigTests: XCTestCase {
+    func testConfigLine() {
+        let profile = """
+        [Proxy]
+        TU = tuic, tu.example.com, 443, uuid=11111111-2222-3333-4444-555555555555, password=secret, sni=tu.example.com, udp-relay-mode=quic, congestion-controller=bbr
+        [Rule]
+        FINAL,TU
+        """
+        let result = SurgeParser.parse(profile)
+        let node = result.profile.proxy(named: "TU")
+        XCTAssertEqual(node?.kind, .tuic)
+        let json = try! RustProtocols.configJSON(node: node!)
+        XCTAssertTrue(json.contains("\"protocol\":\"tuic\""))
+        XCTAssertTrue(json.contains("\"udp_relay_mode\":\"quic\""))
+        XCTAssertTrue(json.contains("\"cc\":\"bbr\""))
+    }
+
+    func testURI() {
+        let uri = "tuic://11111111-2222-3333-4444-555555555555:secret"
+            + "@tu.example.com:443?congestion_control=bbr"
+            + "&udp_relay_mode=native&alpn=h3&sni=tu.example.com"
+            + "&allow_insecure=1#TU"
+        let node = NodeURI.parse(uri)
+        XCTAssertEqual(node?.kind, .tuic)
+        XCTAssertEqual(node?.username,
+                       "11111111-2222-3333-4444-555555555555")
+        XCTAssertEqual(node?.password, "secret")
+        XCTAssertEqual(node?.option("cc"), "bbr")
+        XCTAssertEqual(node?.option("udp-relay-mode"), "native")
+        XCTAssertEqual(node?.option("skip-cert-verify"), "true")
+    }
+
+    func testReduceRTTExplicitError() {
+        let node = NodeURI.parse(
+            "tuic://11111111-2222-3333-4444-555555555555:secret"
+            + "@tu.example.com:443?reduce_rtt=1#TU")!
+        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
+            XCTAssertTrue("\($0)".contains("0-RTT"))
+        }
+    }
+
+    func testMissingPasswordRejected() {
+        let profile = """
+        [Proxy]
+        TU = tuic, tu.example.com, 443, uuid=11111111-2222-3333-4444-555555555555
+        [Rule]
+        FINAL,TU
+        """
+        let result = SurgeParser.parse(profile)
+        XCTAssertNil(result.profile.proxy(named: "TU"))
+        XCTAssertTrue(result.issues.contains {
+            $0.message.contains("tuic 缺少 password")
+        })
+    }
+}

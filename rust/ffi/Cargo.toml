@@ -1,0 +1,24 @@
+[package]
+name = "surgeclone-rust"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Rust 门面 crate：把 tun2socks 内核与 protocol 协议库组装成唯一静态库 libsurgeclone_rust.a 供 iOS Tunnel Extension 链接"
+
+# 唯一静态库。feature 决定编入哪些部分：
+# - tun2socks：smoltcp TCP TUN 内核（原 TUN2SOCKS_ENABLED 开关）
+# - protocols：Vision/REALITY 原语 + Hysteria2/TUIC QUIC
+#   （RUST_PROTOCOLS_ENABLED 开关）
+# 两者都关时只剩 ABI 版本符号，默认构建不链接本库。
+[lib]
+name = "surgeclone_rust"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+tun2socks = ["dep:tun2socks"]
+protocols = ["dep:surgeclone-protocol"]
+
+[dependencies]
+tun2socks = { path = "../tun2socks", optional = true }
+surgeclone-protocol = { path = "../protocol", optional = true }

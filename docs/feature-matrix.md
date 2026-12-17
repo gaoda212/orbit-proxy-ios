@@ -29,7 +29,7 @@
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | dns-server（多服务器、IP:port、IPv6） | 已实现 | system 项忽略并日志（扩展内无系统解析器入口） |
-| encrypted-dns-server（DoH） | 本次补齐 | 多个 https DoH 逐个尝试；DoQ/DoT/DoH3 暂缓（无 QUIC 栈） |
+| encrypted-dns-server（DoH） | 本次补齐 | 多个 https DoH 逐个尝试；DoQ/DoT/DoH3 暂缓（QUIC 栈已入 Rust 协议库，DNS 接入待迁移阶段） |
 | fake-ip / fake-ip-range | 已实现 | 默认关 |
 | always-real-ip | 本次补齐 | Fake-IP 下命中域名真实解析 |
 | hijack-dns | 本次补齐 | UDP/53 恒拦截，该键作显式声明 |
@@ -39,6 +39,7 @@
 | skip-proxy | 本次补齐 | NEProxySettings exceptionList |
 | loglevel | 已实现 | 解析保留；日志分级过滤未做（NSLog 全量） |
 | tun2socks 开关（本实现特有） | 已实现 | Rust 内核默认关 |
+| RUST_PROTOCOLS_ENABLED 开关（本实现特有） | 本次补齐 | Vision/Hy2/TUIC Rust 协议默认关，与 tun2socks 共用单一静态库，见 architecture.md |
 | geoip-db-url / asn-db-url（本实现特有） | 本次补齐 | Surge 内置库；本实现需用户提供 MMDB |
 | SSID Setting 段 | 暂缓 | SSID 判定受平台限制，见 subnet |
 | Ponte / Port Forwarding / DHCP / Snell Server / MTProto | 平台限制/暂缓 | iOS 扩展无法监听局域网服务/做 DHCP；服务端类功能不在代理客户端范围 |
@@ -54,10 +55,14 @@
 | Shadowsocks 2022（SIP022）TCP+UDP | 本次补齐 | 三方法；自研 BLAKE3；多用户 iPSK 暂缓明确报错 |
 | ss plugin（simple-obfs http/tls） | 本次补齐 | v2ray-plugin 等明确报错；obfs 仅 TCP；未与真实 obfs-server 实测 |
 | Trojan（TLS / WS / gRPC） | 本次补齐 | WS/gRPC 本次新增 |
-| VLESS（TCP/TLS/WS/gRPC） | 本次补齐 | gRPC 本次新增；REALITY/flow 暂缓（后续阶段） |
+| VLESS（TCP/TLS/WS/gRPC） | 本次补齐 | gRPC 批次 A 新增 |
+| VLESS flow=xtls-rprx-vision | 本次补齐 | padding 编解码 Rust 实现（批次 B），需 RUST_PROTOCOLS_ENABLED=1 编入（默认关）；仅 TCP+TLS；未与真实 Xray 实测 |
+| VLESS REALITY | 暂缓 | pbk/sid/sni/fp 校验 + Rust 认证原语已实现；完整握手需自研 TLS 1.3 栈，配置出现明确报错不静默降级，卡点见 architecture.md |
+| Hysteria2 | 本次补齐 | Rust QUIC（批次 B，需开关编入）：HTTP/3 认证/TCP/UDP 分片重组/Salamander/端口跳跃/带宽广告+BBR 近似/pinSHA256；Brutal/Gecko/ECH 未实现明确报错；未与真实服务端实测 |
+| TUIC v5 | 本次补齐 | Rust QUIC（批次 B，需开关编入）：exporter 认证/TCP/UDP native+quic 双模式/分片重组/Heartbeat；0-RTT 未启用明确标注 |
 | VMess AEAD（alterId=0，TCP/TLS/WS/gRPC） | 本次补齐 | aes-128-gcm/chacha20-poly1305/none；alterId!=0 明确报错；UDP 未实现 |
 | gRPC gun 传输 | 本次补齐 | 手写 HTTP/2+HPACK；multiMode/压缩明确报错；未与真实服务端实测 |
-| Hysteria / Snell / WireGuard / Tailscale / TUIC 等 | 暂缓 | 协议阶段排期；配置出现明确报错 |
+| Snell / WireGuard / Tailscale / TrustTunnel 等 | 暂缓 | 协议阶段排期；配置出现明确报错 |
 | 节点参数 test-url / underlying-proxy / interface 等 | 暂缓 | 参数原样保留不丢弃；underlying-proxy 链式代理未实现 |
 | policy-path 订阅（节点行/URI/base64） | 已实现 | Clash YAML 暂缓 |
 | 订阅链接一键导入 UI | 本次补齐 | 生成新配置或合并，链接不进日志 |

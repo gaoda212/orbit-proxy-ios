@@ -84,28 +84,34 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
-    # Rust tun2socks 内核（TCP TUN 转发）可选集成，默认关：
-    # 默认构建不依赖 Rust 工具链，TCP 维持系统 HTTP 代理路径。
-    # 启用方式（需本机/CI 已装 Rust，见 rust/tun2socks）：
-    #   xcodebuild TUN2SOCKS_ENABLED=1 ...
-    # 或在 Xcode 里把 Tunnel target 的 TUN2SOCKS_ENABLED 改为 1。
-    # 开关同时控制：构建脚本编译静态库、Swift 条件 TUN2SOCKS_ENABLED、
-    # 链接 libtun2socks.a。运行时还可用配置 [General] tun2socks=false 关闭。
+    # Rust 核心（单一 workspace / 单一静态库 libsurgeclone_rust.a，
+    # 见 docs/architecture.md）可选集成，默认关：
+    # 默认构建不依赖 Rust 工具链。两个开关独立控制编入部分：
+    #   TUN2SOCKS_ENABLED=1       smoltcp TCP TUN 内核
+    #   RUST_PROTOCOLS_ENABLED=1  Vision/Hysteria2/TUIC 协议
+    # 任一开启时构建脚本以对应 cargo features 编译门面 crate
+    # rust/ffi 并链接同一静态库。启用示例：
+    #   xcodebuild TUN2SOCKS_ENABLED=1 RUST_PROTOCOLS_ENABLED=1 ...
+    # 运行时还可用配置 [General] tun2socks=false 关闭内核。
     preBuildScripts:
-      - name: Build Rust tun2socks kernel (optional)
+      - name: Build Rust core static library (optional)
         basedOnDependencyAnalysis: false
         script: |
-          if [ "$TUN2SOCKS_ENABLED" != "1" ]; then
-            echo "tun2socks: TUN2SOCKS_ENABLED != 1, skipping Rust kernel build"
+          if [ "$TUN2SOCKS_ENABLED" != "1" ] && [ "$RUST_PROTOCOLS_ENABLED" != "1" ]; then
+            echo "rust-core: both switches off, skipping Rust build"
             exit 0
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
           if ! command -v cargo >/dev/null 2>&1; then
-            echo "error: TUN2SOCKS_ENABLED=1 but cargo not found; install Rust via https://rustup.rs" >&2
+            echo "error: Rust switch on but cargo not found; install Rust via https://rustup.rs" >&2
             exit 1
           fi
-          CRATE_DIR="$SRCROOT/rust/tun2socks"
-          OUT_DIR="$CRATE_DIR/target/ios"
+          FEATURES=""
+          if [ "$TUN2SOCKS_ENABLED" = "1" ]; then FEATURES="$FEATURES tun2socks"; fi
+          if [ "$RUST_PROTOCOLS_ENABLED" = "1" ]; then FEATURES="$FEATURES protocols"; fi
+          FEATURES=$(echo "$FEATURES" | sed 's/^ //;s/ /,/g')
+          CRATE_DIR="$SRCROOT/rust/ffi"
+          OUT_DIR="$SRCROOT/rust/target/ios"
           mkdir -p "$OUT_DIR"
           TARGETS=""
           case "$PLATFORM_NAME" in
@@ -128,31 +134,37 @@ targets:
           LIBS=""
           for t in $TARGETS; do
             rustup target add "$t" >/dev/null 2>&1 || true
-            cargo build --release --locked --manifest-path "$CRATE_DIR/Cargo.toml" --target "$t"
-            LIBS="$LIBS $CRATE_DIR/target/$t/release/libtun2socks.a"
+            cargo build --release --locked --manifest-path "$CRATE_DIR/Cargo.toml" --features "$FEATURES" --target "$t"
+            LIBS="$LIBS $SRCROOT/rust/target/$t/release/libsurgeclone_rust.a"
           done
           # 单架构直接拷贝，多架构（模拟器 arm64+x86_64）lipo 合并。
           # 注意 OUT_DIR 按平台共用：真机/模拟器构建不要并行跑同一工程。
           set -- $LIBS
           if [ "$#" -eq 1 ]; then
-            cp "$1" "$OUT_DIR/libtun2socks.a"
+            cp "$1" "$OUT_DIR/libsurgeclone_rust.a"
           else
-            lipo -create $LIBS -output "$OUT_DIR/libtun2socks.a"
+            lipo -create $LIBS -output "$OUT_DIR/libsurgeclone_rust.a"
           fi
-          echo "tun2socks: built $OUT_DIR/libtun2socks.a for $PLATFORM_NAME ($TARGETS)"
+          echo "rust-core: built $OUT_DIR/libsurgeclone_rust.a features=$FEATURES for $PLATFORM_NAME ($TARGETS)"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.surgeclone.tunnel
         SKIP_INSTALL: YES
-        # 脚本需写 rust/.../target 并访问 ~/.cargo，关用户脚本沙箱。
+        # 脚本需写 rust/target 并访问 ~/.cargo，关用户脚本沙箱。
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         TUN2SOCKS_ENABLED: "0"
+        RUST_PROTOCOLS_ENABLED: "0"
         TUN2SOCKS_SWIFT_FLAGS_0: ""
         TUN2SOCKS_SWIFT_FLAGS_1: "-DTUN2SOCKS_ENABLED"
-        TUN2SOCKS_LDFLAGS_0: ""
-        TUN2SOCKS_LDFLAGS_1: "-L$(SRCROOT)/rust/tun2socks/target/ios -ltun2socks -framework Security -framework SystemConfiguration"
-        OTHER_SWIFT_FLAGS: "$(inherited) $(TUN2SOCKS_SWIFT_FLAGS_$(TUN2SOCKS_ENABLED))"
-        OTHER_LDFLAGS: "$(inherited) $(TUN2SOCKS_LDFLAGS_$(TUN2SOCKS_ENABLED))"
+        RUST_PROTOCOLS_SWIFT_FLAGS_0: ""
+        RUST_PROTOCOLS_SWIFT_FLAGS_1: "-DRUST_PROTOCOLS_ENABLED"
+        # 两开关任一开启都链接同一静态库；都开启时 -l 重复出现，
+        # 链接器容忍。Security/SystemConfiguration 为 ring/rustls
+        # 与系统解析所需。
+        RUST_LDFLAGS_0: ""
+        RUST_LDFLAGS_1: "-L$(SRCROOT)/rust/target/ios -lsurgeclone_rust -framework Security -framework SystemConfiguration"
+        OTHER_SWIFT_FLAGS: "$(inherited) $(TUN2SOCKS_SWIFT_FLAGS_$(TUN2SOCKS_ENABLED)) $(RUST_PROTOCOLS_SWIFT_FLAGS_$(RUST_PROTOCOLS_ENABLED))"
+        OTHER_LDFLAGS: "$(inherited) $(RUST_LDFLAGS_$(TUN2SOCKS_ENABLED)) $(RUST_LDFLAGS_$(RUST_PROTOCOLS_ENABLED))"
   SurgeCloneTests:
     type: bundle.unit-test
     platform: iOS

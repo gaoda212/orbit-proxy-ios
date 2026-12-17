@@ -1,0 +1,35 @@
+[package]
+name = "surgeclone-protocol"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "新协议实现（Rust）：XTLS Vision padding、REALITY 认证原语、Hysteria2 / TUIC v5（quinn + rustls QUIC 客户端）与统一 C FFI"
+
+# rlib：由 rust/ffi 门面 crate 组装进唯一静态库 libsurgeclone_rust.a。
+[lib]
+name = "surgeclone_protocol"
+crate-type = ["rlib"]
+
+[dependencies]
+quinn.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+bytes.workspace = true
+http.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake2.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+aes-gcm.workspace = true
+x25519-dalek.workspace = true
+getrandom.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+# 回环假服务器测试用自签证书（仅测试，不进静态库）。
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }

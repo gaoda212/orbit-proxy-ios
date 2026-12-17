@@ -1,0 +1,26 @@
+//! SurgeClone 新协议 Rust 实现：Vision padding、REALITY 认证
+//! 原语、Hysteria2 / TUIC v5 QUIC 客户端、统一 C FFI。
+//! 架构划分见 docs/architecture.md。
+
+// ring 加密后端：iOS 交叉编译简单、无 aws-lc 的 C 构建链；
+// 代价是无 ML-KEM 后量子混合密钥交换（rustls 已标记 ring
+// provider deprecated，后续评估 aws-lc-rs 的 iOS 构建可行性）。
+#![allow(deprecated)]
+
+pub mod config;
+pub mod ffi;
+pub mod quic_client;
+pub mod reality;
+pub mod vision;
+
+/// 系统 CSPRNG 随机字节（getrandom）。
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    getrandom::fill(&mut buf).expect("system CSPRNG unavailable");
+    buf
+}
+
+pub fn random_u32() -> u32 {
+    let b = random_bytes(4);
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}

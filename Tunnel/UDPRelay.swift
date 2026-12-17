@@ -12,7 +12,9 @@ import CryptoKit
 // - SOCKS5 → UDP ASSOCIATE（TCP 控制连接保活 + UDP 中继封装 RFC 1928）；
 // - Shadowsocks → UDP AEAD（SIP004：每包随机 salt + 地址头 + 载荷整体
 //   AEAD 加密，nonce 恒 0）；
-// - REJECT / http / https / trojan / vless → 丢弃并限流日志。
+// - Hysteria2 / TUIC → Rust QUIC 客户端 UDP（datagram/单向流，
+//   见 Core/RustProtocols.swift；未编译 Rust 库时会话创建明确失败）；
+// - REJECT / http / https / trojan / vless / vmess → 丢弃并限流日志。
 //   http(s) 代理本身无 UDP；trojan/vless 的 UDP（over TLS / XUDP）本期
 //   未实现——这类节点的 UDP（如 QUIC）被丢弃后，应用通常回退到 TCP，
 //   经系统 HTTP 代理路径走通，是可接受的降级。
@@ -297,7 +299,7 @@ final class UDPRelay {
                        "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发，丢弃 "
                        + "\(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .direct, .socks5, .ss:
+        case .direct, .socks5, .ss, .hysteria2, .tuic:
             break
         }
         // Surge 节点参数 udp-relay=false 表示该节点不中继 UDP，尊重配置。
@@ -406,6 +408,12 @@ final class UDPRelay {
                                                 queue: queue, logger: logger,
                                                 onPayload: onPayload,
                                                 onFailure: onFailure)
+        case .hysteria2, .tuic:
+            session = try RustQUICUDPSession(node: node,
+                                             targetHost: targetHost,
+                                             targetPort: targetPort,
+                                             onPayload: onPayload,
+                                             onFailure: onFailure)
         default:
             throw Upstream.UpstreamError.badNode("UDP 不支持节点类型 \(node.kind.rawValue)")
         }
@@ -1116,5 +1124,46 @@ final class PacketFlowPump {
                 self.readLoop()
             }
         }
+    }
+}
+
+
+// MARK: - Hysteria2 / TUIC UDP 会话（Rust QUIC）
+
+/// 经 Rust 协议库的 UDP 会话：QUIC 连接按节点缓存复用，
+/// 本会话对应 Hy2 session id / TUIC assoc id。连接/认证异步
+/// 完成，首包在 Rust 桥接层排队，失败经 onFailure 上报后
+/// UDPRelay 移除会话（后续包重建）。
+final class RustQUICUDPSession: UDPSessionBase {
+    private var rustSession: RustUDPSession?
+    private let lock = NSLock()
+    private var cancelled = false
+
+    init(node: ProxyNode, targetHost: String, targetPort: UInt16,
+         onPayload: @escaping (Data) -> Void,
+         onFailure: @escaping (String) -> Void) throws {
+        super.init(onPayload: onPayload, onFailure: onFailure)
+        rustSession = try RustProtocols.openUDP(
+            node: node, targetHost: targetHost,
+            targetPort: Int(targetPort),
+            onPayload: onPayload, onFailure: onFailure)
+    }
+
+    override func send(payload: Data) {
+        lock.lock()
+        let cancelled = self.cancelled
+        lock.unlock()
+        guard !cancelled else { return }
+        guard acquireSendSlot() else { return }
+        rustSession?.send(payload: payload)
+        releaseSendSlot()
+    }
+
+    override func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+        rustSession?.cancel()
+        rustSession = nil
     }
 }

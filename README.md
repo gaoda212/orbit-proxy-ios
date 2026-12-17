@@ -1,17 +1,22 @@
 # SurgeClone
 
-参照 Surge 的通用形态自研的 iOS 代理 App：SwiftUI 界面（原生适配 iOS 26
-Liquid Glass）+ Packet Tunnel 扩展 + Surge 风格配置解析与规则引擎 +
-Rust tun2socks 内核（TCP TUN 转发）。未使用 Surge 的商标、图标或专有代码；
+参照 Surge 的通用形态自研的 iOS 代理 App。长期架构定版为
+**Rust 核心 + Swift 薄壳**（见 [docs/architecture.md](docs/architecture.md)）：
+可移植逻辑（协议/tun2socks/规则/配置/DNS 等）逐步迁入单一 Rust
+workspace、单一静态库；SwiftUI 液态玻璃 UI、PacketTunnelProvider/NE、
+Keychain/证书、JavaScriptCore、通知/Widget 保留 Swift（平台必须）。
+分阶段迁移、不大爆炸重写。未使用 Surge 的商标、图标或专有代码；
 配置格式为通用形态的自研实现。仅供学习与自用研究。
 
 ## 当前状态（2026-12-17）
 
 - **CI 状态**：此前运行 #15/#16 全绿（无签名编译 + 106 个单元测试 +
-  Rust 内核集成）。2026-12-17 阶段一完善与手册差距补齐分批推送，
-  每批以 GitHub Actions 结果为准，见提交历史。阶段二协议批次 A
-  （SS2022/obfs、VMess AEAD、Trojan WS/gRPC、VLESS gRPC，含 31 个
-  新单元测试）已推送，CI 结果以最新运行为准。
+  Rust 内核集成）。2026-12-17 阶段一完善与手册差距补齐分批推送；
+  阶段二协议批次 A（SS2022/obfs、VMess AEAD、Trojan WS/gRPC、
+  VLESS gRPC）已推送。**2026-12-17 19:40 起 GitHub Actions
+  基础设施故障**（build 与 rust job 同时秒失败、代码未跑），
+  批次 A 与批次 B 的 CI 结果待基础设施恢复后以最新运行为准；
+  本地 Rust `cargo test` 已真跑（见下）。
 - **功能差距矩阵**：对照 Surge 公开手册的逐项核对见
   [docs/feature-matrix.md](docs/feature-matrix.md)
   （已实现 / 本次补齐 / 平台限制 / 暂缓）。
@@ -23,6 +28,10 @@ Rust tun2socks 内核（TCP TUN 转发）。未使用 Surge 的商标、图标�
   以及一台 Mac（自己的、租的或借的）做签名与调试。免费 Apple ID
   侧载无法使用 Packet Tunnel。
 - 开发优先级（已定）：**先完善未实现功能并对照 Surge 手册补齐，再补全协议**（含 Snell v5/v6、Tailscale、TrustTunnel、WireGuard，后续阶段）。
+- **阶段二批次 B**：VLESS Vision（Rust padding）、REALITY 认证原语
+  （完整握手未实现、明确报错）、Hysteria2 / TUIC v5（Rust
+  quinn+rustls QUIC 客户端）已落地，开关 `RUST_PROTOCOLS_ENABLED=1`
+  编入（默认关，与 tun2socks 共用同一静态库）。
 
 ## 架构
 
@@ -72,9 +81,15 @@ SurgeClone/
     MITM.swift                  本地 CA、叶子证书、TLS 终止（HTTP/1.1）
     ScriptHookAdapter.swift     脚本钩子接入代理路径
     Tun2SocksBridge.swift       Rust 内核 Swift 桥接（开关控制编译）
-  rust/tun2socks/       Rust 内核 crate（smoltcp 用户态 TCP 栈，staticlib + C FFI）
+  Core/RustProtocols.swift  Vision/REALITY 校验 + Hy2/TUIC 配置面
+  Core/RustQUICBridge.swift Rust FFI 桥接（仅开关开启时编译）
+  rust/                 Rust workspace（单一静态库，见 docs/architecture.md）
+    tun2socks/          smoltcp TCP TUN 内核（rlib）
+    protocol/           Vision/REALITY 原语/Hy2/TUIC QUIC（rlib）
+    ffi/                门面 crate，唯一 staticlib libsurgeclone_rust.a
   Tests/                单元测试（持续补充）
   docs/feature-matrix.md  对照 Surge 手册的功能差距矩阵
+  docs/architecture.md    Rust 核心 + Swift 薄壳定版与迁移进度
   project.yml           XcodeGen 工程描述（deployment target iOS 16）
   example.conf          示例配置（占位节点，无真实凭据）
   .github/workflows/ios-build.yml  GitHub Actions 编译检查
@@ -94,7 +109,8 @@ SurgeClone/
 ### 配置与规则
 
 - Surge 风格配置：`[General]`、`[Proxy]`
-  （direct/reject 系/http/https/socks5/ss/trojan/vless/vmess）、
+  （direct/reject 系/http/https/socks5/ss/trojan/vless/vmess/
+  hysteria2/tuic）、
   `[Proxy Group]`（select/url-test/fallback/load-balance/smart 近似/
   subnet，含 policy-path 订阅）、`[Rule]`（DOMAIN 系含 WILDCARD、
   IP-CIDR/6、GEOIP/GEOIP,UNKNOWN、IP-ASN、DEST/SRC/IN-PORT、SRC-IP、
@@ -114,8 +130,8 @@ SurgeClone/
   规则集文本解析（类型行/纯域名/纯 IP/CIDR/Clash payload 行），
   匹配时展开；下载或解析失败保留旧缓存。
 - policy-path 策略订阅：Surge 节点行、ss:// trojan:// vless://
-  vmess:// URI 列表与 base64 订阅，缓存/刷新/合并进策略组
-  （同名冲突自动改名）。
+  vmess:// hysteria2:// hy2:// tuic:// URI 列表与 base64 订阅，
+  缓存/刷新/合并进策略组（同名冲突自动改名）。
 - url-test / fallback / load-balance / smart 真实测速：TCP 握手或
   经代理 HTTP（generate_204 类，设置页可选模式）延迟，
   timeout/interval/tolerance 可配，测试 URL 解析顺序为组 url/test-url
@@ -138,7 +154,8 @@ SurgeClone/
   obfs tls 帧格式按 simple-obfs 公开行为实现，未与真实
   obfs-server 互通实测。
 - Trojan（TLS + SNI + SHA224 握手，TCP / WebSocket / gRPC）；
-  VLESS（TCP / TLS / WebSocket / gRPC）。
+  VLESS（TCP / TLS / WebSocket / gRPC，flow=xtls-rprx-vision
+  padding 在 Rust 实现、需开关编入，见「Rust 核心」）。
 - VMess AEAD（alterId=0）：TCP / TLS / WebSocket / gRPC，
   aes-128-gcm / chacha20-poly1305 / none（none 无加密，
   配置校验警告，仅建议 TLS 内使用）；配置行与 vmess://
@@ -149,10 +166,25 @@ SurgeClone/
   （默认 GunService），multiMode 与 gRPC 压缩未实现、明确报错。
   未与真实 Xray/V2Ray gRPC 服务端互通实测。
 - HTTP(S) 上游 CONNECT、SOCKS5（含用户名密码、UDP ASSOCIATE）。
-- 未知协议参数（未知 security/transport、ss 未知 plugin 等）
-  连接时明确报错，不静默降级。
+- Hysteria2（Rust QUIC，需开关编入）：HTTP/3 认证、TCP stream、
+  UDP datagram（含分片/重组）、Salamander obfs、端口跳跃建连
+  选端口、download/upload-bandwidth 广告 + BBR 近似（Brutal
+  固定速率未实现）、pinSHA256、skip-cert-verify；Gecko obfs /
+  ECH 明确报错。配置行 `hysteria2`（别名 hy2）与
+  hysteria2:// hy2:// URI、订阅合并。
+- TUIC v5（Rust QUIC，需开关编入）：TLS exporter token 认证、
+  TCP Connect、UDP Packet native（datagram）/quic（单向流）
+  双模式（含分片/重组）、Dissociate、Heartbeat；0-RTT 未启用
+  （reduce-rtt 明确报错）。配置行 `tuic` 与 tuic:// URI、订阅合并。
+- VLESS REALITY：pbk/sid/sni/fp 参数校验 + Rust 认证原语
+  （X25519/HKDF/session_id 密封/证书 HMAC，含测试）已实现；
+  **完整握手未实现**，配置出现时明确报错不静默降级，卡点见
+  docs/architecture.md 与 rust/protocol/src/reality.rs。
+- 未知协议参数（未知 security/transport/flow、ss 未知 plugin、
+  Hy2/TUIC 未知参数等）连接时明确报错，不静默降级。
 - Relay 支持半关闭；上游建连/握手统一 15 秒超时。
-- UDP 转发：DIRECT / SOCKS5 UDP / SS UDP（含 2022 会话化）/ REJECT 分流，
+- UDP 转发：DIRECT / SOCKS5 UDP / SS UDP（含 2022 会话化）/
+  Hysteria2 / TUIC UDP（Rust QUIC，需开关编入）/ REJECT 分流，
   五元组会话复用与超时清理。
 - DNS：多服务器转发、DoH（RFC 8484，多 DoH 逐个尝试）、
   `[Host]` 本地映射（固定 IP/别名/server: 指定上游/script: DNS 脚本，
@@ -205,36 +237,55 @@ SurgeClone/
   `App/LiquidGlass.swift`。编译条件隔离使旧 Xcode 不编译新 API，
   运行时 `#available(iOS 26)` 兜底，iOS 16–25 回退普通材质。
 
-### Rust 内核（tun2socks，默认关）
+### Rust 核心（单一静态库，开关默认关）
 
-`rust/tun2socks/` 基于 smoltcp 0.14（0BSD）用户态 TCP 栈，any_ip 模式
-透明终结任意目的 IP 的 IPv4/IPv6 TCP（拦截 SYN 按目的端口动态建
-listen socket），事件回调（新连接/数据/半关闭/背压/关闭）+ C FFI，
-Swift 桥接复用 RuleEngine（含 Fake-IP 还原）+ Upstream + Relay；
-UDP 不进内核。连接上限 256，keep-alive/半开回收，FFI 线程与内存
-所有权约定见 `rust/tun2socks/include/tun2socks.h`。
+架构定版与迁移进度见 [docs/architecture.md](docs/architecture.md)。
+`rust/` 单一 workspace、一份 Cargo.lock，门面 crate `rust/ffi`
+按 feature 组装唯一静态库 `libsurgeclone_rust.a` 只链接进 Tunnel：
 
-验证：host `cargo test` 19 项全过（握手/双向数据/半关闭/RST/
-乱序重组/背压/上限/畸形输入），三个 iOS target `cargo check` 通过，
-CI 的 rust-kernel job（Ubuntu）通过。iOS 构建集成（`enable_tun2socks=1`，运行 #16）已验证通过；
-真机内存/电量/弱网未实测。
+- `TUN2SOCKS_ENABLED=1`：smoltcp 0.14（0BSD）用户态 TCP 栈，
+  any_ip 透明终结 IPv4/IPv6 TCP，事件回调 + C FFI，Swift 桥接
+  复用 RuleEngine + Upstream + Relay；UDP 不进内核。连接上限
+  256，FFI 约定见 `rust/tun2socks/include/tun2socks.h`。
+  此前手动触发构建（运行 #16）已验证编入 iOS 构建并链接。
+- `RUST_PROTOCOLS_ENABLED=1`：Vision padding、REALITY 原语、
+  Hysteria2/TUIC QUIC 客户端（quinn + rustls 唯一 TLS/QUIC 栈，
+  ring 后端；h3 做 Hy2 HTTP/3 认证）。统一 FFI 事件模型
+  （conn_id + Connected/Data/UdpData/Closed/Error/Writable
+  背压），单一 tokio runtime（2 worker 线程），QUIC 连接按
+  节点缓存复用、空闲 120 秒回收。FFI 头
+  `rust/ffi/include/surgeclone_rust.h`。
+- 两开关都关时默认构建不依赖 Rust 工具链；相关节点连接时
+  明确报错并说明启用方式。App 进程不链接 Rust 库，App 内
+  经代理 HTTP 测速对 Hy2/TUIC 节点会明确失败（Tunnel 内正常）。
+- 体积：release profile opt-level=s + fat LTO + 单 codegen-unit
+  + strip；panic=unwind（FFI catch_unwind）。host 静态库
+  archive 约 57–58 MB（含 std/依赖对象，≠ 链接后二进制增量，
+  待 CI/真机链接后测），故开关式集成、默认关。
+- 验证：host `cargo test --workspace --all-features` 全过
+  （tun2socks 19 + protocol 编解码 10 + Hy2/TUIC 回环假服务器
+  3；沙箱禁止 UDP sendto，回环用内存 UDP socket 跑完整
+  QUIC/TLS/协议握手）。真实服务端互通与真机内存/电量未实测。
 
 启用：
 
 - 本地 Mac：先 `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios`，
-  构建时传 `TUN2SOCKS_ENABLED=1`（project.yml 单开关同时控制 cargo
-  构建静态库、Swift 条件与链接）。已编译进内核时可用
-  `[General] tun2socks = false` 运行时关闭。
-- GitHub Actions：手动触发 workflow 并勾选 `enable_tun2socks`。
+  构建时传 `TUN2SOCKS_ENABLED=1` 和/或 `RUST_PROTOCOLS_ENABLED=1`
+  （project.yml 开关同时控制 cargo features、Swift 条件与链接）。
+  已编译进内核时可用 `[General] tun2socks = false` 运行时关闭。
+- GitHub Actions：手动触发 workflow 并勾选对应开关
+  （workflow 侧支持以仓库现状为准）。
 
 ## 未实现 / 限制（不要当成完整 Surge）
 
 - **真机未验证**：以上均为 CI 编译 + 单元测试 + 内核 host 测试结论；
   隧道实际转发、MITM 信任链、扩展内存等需真机实测。
-- **协议缺口**（后续阶段）：VLESS REALITY、flow/xtls-vision、
+- **协议缺口**（后续阶段）：VLESS REALITY 完整握手（原语已实现）、
   ss 旧流加密与多用户 iPSK、v2ray-plugin 等非 obfs 插件、
-  VMess alterId != 0、Hysteria、Clash YAML 订阅均未实现，
-  配置中出现会明确报错或跳过，不静默降级。
+  VMess alterId != 0、Hy2 Gecko obfs/ECH、TUIC 0-RTT、
+  Clash YAML 订阅均未实现，配置中出现会明确报错，不静默降级。
+- Vision/Hysteria2/TUIC 需 `RUST_PROTOCOLS_ENABLED=1` 构建才可
+  连接（默认关）；未与真实 Xray/Hysteria2/TUIC 服务端互通实测。
 - Trojan/VLESS/VMess/HTTP(S) 节点无 UDP（QUIC 丢弃后靠应用回退 TCP）；
   IP 分片不重组；ICMP 不转发。
 - 原生 IPv6 默认绕过隧道（已知泄漏面）；`[General] ipv6 = true`
@@ -266,13 +317,13 @@ CI 的 rust-kernel job（Ubuntu）通过。iOS 构建集成（`enable_tun2socks=
 
 ## 构建与 CI
 
-GitHub Actions（`.github/workflows/ios-build.yml`）：
-
-- `rust-kernel` job（Ubuntu）：`cargo test` 跑内核测试。
-- `build` job（macos-15-intel）：XcodeGen 生成工程 → 无签名编译
-  （`CODE_SIGNING_ALLOWED=NO`）→ iPhone 17 模拟器单元测试。
-  手动触发可勾选 `enable_tun2socks` 把 Rust 内核编进构建。
-- CI 只验证能编译、测试能过；产物无签名、无 entitlement，不能装机。
+GitHub Actions（`.github/workflows/ios-build.yml`，以仓库内
+workflow 文件为准）：XcodeGen 生成工程 → 无签名编译
+（`CODE_SIGNING_ALLOWED=NO`）→ 模拟器单元测试。默认构建两
+Rust 开关都关，不依赖 Rust 工具链。CI 只验证能编译、测试能过；
+产物无签名、无 entitlement，不能装机。2026-12-17 19:40 起
+CI 基础设施故障（job 秒失败、代码未跑），恢复前以本地
+`cargo test` 与代码审查为准，恢复后以最新运行结果为准。
 
 本地 Mac：
 
@@ -323,16 +374,35 @@ FINAL,Proxy
 
 1. 真机实测（内存/电量/弱网）→ Rust 内核默认启用评估。
 2. 补全协议：Snell v5/v6、Tailscale、TrustTunnel、WireGuard、
-   VLESS REALITY、Hysteria2。
+   VLESS REALITY 完整握手；Swift 核心模块逐个迁 Rust
+   （见 docs/architecture.md 迁移表）。
 3. MITM 代理节点解密、HTTP/2 解密；Widget 小组件。
 4. 模块独立开关/订阅更新、smart 组算法、普通 HTTP 脚本钩子。
 
 ## 第三方依赖
 
-零第三方依赖：BLAKE3、AES 单块、HChaCha20、HPACK/Huffman、
+Swift 侧零第三方依赖：BLAKE3、AES 单块、HChaCha20、HPACK/Huffman、
 HTTP/2 均为按公开规范（BLAKE3 论文、FIPS 197、RFC 7540/7541、
 SIP022、V2Fly VMess 文档）自研实现；AEAD/哈希用系统 CryptoKit。
-Rust 内核用 smoltcp（0BSD，见「Rust 内核」）。
+
+Rust 侧（workspace 统一版本，见 rust/Cargo.toml）：
+
+- smoltcp 0.14（0BSD）tun2socks 内核；
+- quinn 0.11 + quinn-proto（MIT OR Apache-2.0）QUIC；
+- rustls 0.23（Apache-2.0 OR ISC OR MIT）+ ring 0.17
+  （Apache-2.0 AND ISC）TLS；
+- h3 0.0.8 + h3-quinn 0.0.10（MIT OR Apache-2.0）HTTP/3；
+- tokio 1（MIT）异步运行时；bytes/http/futures/serde/serde_json
+  （MIT OR Apache-2.0）；
+- blake2/sha2/hmac/hkdf/aes-gcm（MIT OR Apache-2.0）密码原语；
+- x25519-dalek 2（BSD-3-Clause）REALITY X25519；
+- getrandom 0.3（MIT OR Apache-2.0）系统随机；
+- webpki-roots 0.26（MPL-2.0）Mozilla 根证书集；
+- rcgen 0.13（MIT OR Apache-2.0）仅测试自签证书，不进静态库。
+
+协议实现按公开规范自研（Hysteria2 官方协议文档、TUIC v5
+SPEC、XTLS Vision/REALITY 公开资料），未复制 Surge 或其他
+客户端专有代码。
 
 ## 合规提醒
 

@@ -1,0 +1,118 @@
+# 架构定版：Rust 核心 + Swift 薄壳
+
+更新：2026-12-17（阶段二协议批次 B 落地时定版）。
+
+## 划分
+
+**Rust 核心**（单一 workspace `rust/`、最终只链接一个静态库
+`libsurgeclone_rust.a` 进 Tunnel Extension）：全部协议、tun2socks、
+规则引擎、配置解析、DNS/Fake-IP、GEOIP、重写、流量统计等可移植
+逻辑逐步迁入。统一 rustls + quinn 一套 TLS/QUIC 栈，统一 FFI
+事件模型，控制扩展内存与体积。
+
+**Swift 薄壳**：SwiftUI 液态玻璃 UI、PacketTunnelProvider /
+NetworkExtension 入口、Keychain / 证书信任、JavaScriptCore、
+通知 / Widget / On Demand。这部分无法全 Rust：NE 扩展入口类与
+SwiftUI 必须 Swift/ObjC，Rust 经 C FFI 被 Swift 调用。
+
+迁移分阶段、不要大爆炸重写：
+
+1. 先 CI 修绿（当前 CI 基础设施故障，见 README）；
+2. 新协议全 Rust（批次 B 已按此落地：Vision/Hysteria2/TUIC
+   实现在 Rust，Swift 只做配置面与 ByteStream 包装）；
+3. 逐个迁 Swift 核心模块：每迁一个，Rust 版与 Swift 版测试
+   等价 + CI 全绿，旧实现保留到 Rust 版验证后才删除。
+   批次 A 已验证的 Swift 协议（SS2022/VMess/Trojan/VLESS gRPC）
+   不为全 Rust 立即重写，排入逐个迁移队列。
+
+## Rust workspace 结构
+
+```
+rust/
+  Cargo.toml          workspace：一份 Cargo.lock、统一依赖版本、
+                      统一 release profile
+  tun2socks/          smoltcp TCP TUN 内核（rlib，feature tun2socks）
+  protocol/           新协议（rlib，feature protocols）：
+                      Vision padding、REALITY 认证原语、
+                      Hysteria2/TUIC v5 QUIC 客户端、统一 FFI
+  ffi/                门面 crate：唯一 staticlib libsurgeclone_rust.a，
+                      按 feature 组装上面两部分
+    include/surgeclone_rust.h   FFI 头（Swift 以 @_silgen_name 声明）
+```
+
+冲突规避：
+
+- **单静态库**：tun2socks 与 protocol 都是 rlib，由 ffi 门面
+  按 feature 拉入同一 `.a`，不每协议一个 `.a`，避免体积叠加
+  与符号冲突（各 crate 只导出带前缀的 FFI 符号：
+  `tun2socks_*` / `sc_proto_*` / `sc_vision_*`）。
+- **单 TLS/QUIC 栈**：rustls（ring 后端）+ quinn + h3。
+  ring 选型理由是 iOS 交叉编译简单；代价是无 ML-KEM 后量子
+  混合密钥交换（rustls 已标记 ring provider deprecated，
+  后续评估 aws-lc-rs 的 iOS 构建可行性）。REALITY 若自研
+  ClientHello，与该栈的关系：认证原语已在 protocol crate
+  （X25519/HKDF/AES-GCM/HMAC），完整握手需自研 TLS 1.3
+  record/key-schedule 层，与 rustls 并存但不共享状态，
+  卡点见 `rust/protocol/src/reality.rs` 文件头。
+- **单异步运行时**：protocol 的 Manager 持有一个 tokio
+  runtime（2 个 worker 线程）。tun2socks 内核无运行时
+  （同步事件回调模型），两者不叠加多套 runtime。2 线程取向：
+  扩展内存上限下避免按核数开线程，QUIC 任务以 I/O 等待为主；
+  每连接状态为流缓冲 + 队列（发送队列 64 块有界），
+  QUIC 连接按节点缓存复用、空闲 120 秒回收。
+- **统一 FFI 事件模型**：所有新协议共用 conn_id 注册 +
+  单一事件回调（Connected/Data/UdpData/Closed/Error/
+  Writable 背压），与 Tun2SocksBridge 的回调模式一致，
+  不每协议一套回调签名。Vision 是同步变换，单独句柄
+  encode/decode。所有 FFI 入口 catch_unwind。
+- **体积/内存 profile**（workspace `Cargo.toml`）：
+  `opt-level=s`、fat LTO、`codegen-units=1`、strip symbols。
+  `panic=unwind` 保留（FFI catch_unwind 兜底；panic=abort
+  会让任何 panic 杀死扩展进程，体积收益不抵风险）。
+  host 实测静态库 archive 体积：protocols+tun2socks 约
+  58 MB、仅 protocols 约 57 MB、仅 tun2socks 约 24 MB
+  （archive 含 std 与全部依赖对象，≠ 最终链接二进制增量；
+  链接时 dead-strip 后显著更小，真实增量待 CI/真机链接后测）。
+  因此 QUIC 集成与 tun2socks 相同开关式、默认关：
+  `RUST_PROTOCOLS_ENABLED=1` / `TUN2SOCKS_ENABLED=1`
+  任一开启才构建并链接同一静态库，默认构建不依赖 Rust。
+
+## 模块归属与迁移进度
+
+| 模块 | 当前归属 | 状态 |
+| --- | --- | --- |
+| tun2socks TCP TUN 内核 | Rust | 已 Rust（开关默认关） |
+| XTLS Vision padding | Rust | 已 Rust（批次 B，开关默认关） |
+| REALITY 认证原语 | Rust | 原语已 Rust；完整握手未实现（明确报错） |
+| Hysteria2 / TUIC v5 | Rust | 已 Rust（批次 B，开关默认关） |
+| SS2022 / VMess / Trojan / VLESS gRPC | Swift | 已验证保留，待逐个迁移 |
+| SS AEAD / SOCKS5 / HTTP(S) 上游 | Swift | 待迁移 |
+| 配置解析 SurgeParser / NodeURI | Swift | 待迁移（新协议配置面先行 Swift） |
+| 规则引擎 RuleEngine | Swift | 待迁移 |
+| DNS / Fake-IP / GEOIP | Swift | 待迁移 |
+| 重写 / Map Local | Swift | 待迁移 |
+| 流量统计 TrafficLog | Swift | 待迁移 |
+| MITM（CA/叶子证书/TLS 终止） | Swift | 证书/Keychain 强耦合，保留 Swift 评估 |
+| 脚本引擎 JavaScriptCore | Swift | 平台保留（JavaScriptCore 必须 Swift 调用） |
+| SwiftUI 五页 / 液态玻璃 | Swift | 平台保留 |
+| PacketTunnelProvider / NE / On Demand | Swift | 平台保留 |
+| 通知 / Widget | Swift | 平台保留 |
+
+## 批次 B 落地说明
+
+- Vision：padding 编解码在 Rust（`vision.rs`，向量/分片/
+  回环测试）；Swift VLESS 只做 addon 头与 ByteStream 包装
+  （紧耦合取舍：VLESS 本体仍 Swift，Vision 变换不重复实现）。
+- REALITY：参数校验 Swift + 认证原语 Rust；完整连接明确
+  报错不静默降级，卡点见 reality.rs。
+- Hysteria2：HTTP/3 认证（h3 crate）、TCP stream、UDP
+  datagram 分片/重组、Salamander obfs（自定义 AsyncUdpSocket
+  包裹 quinn）、端口跳跃建连选端口、带宽广告 + BBR 近似
+  （Brutal 未实现）、pinSHA256。Gecko obfs / ECH 明确报错。
+- TUIC v5：exporter token 认证、Connect、Packet
+  native（datagram）/quic（单向流）双模式、分片/重组、
+  Dissociate、Heartbeat。0-RTT 未启用并明确标注
+  （reduce-rtt 配置明确报错）。
+- 回环测试：沙箱禁止 UDP sendto，测试用内存 UDP socket 对
+  跑完整 QUIC/TLS/协议握手（假服务器按公开规范脚本化）；
+  真实服务端互通与真机均未验证。

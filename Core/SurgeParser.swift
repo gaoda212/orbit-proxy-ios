@@ -124,7 +124,8 @@ public enum SurgeParser {
         case "reject", "reject-tinygif", "reject-dict", "reject-200":
             return ProxyNode(name: name, kind: .reject,
                              options: ["reject-variant": typeStr])
-        case "http", "https", "socks5", "ss", "trojan", "vless", "vmess":
+        case "http", "https", "socks5", "ss", "trojan", "vless", "vmess",
+             "hysteria2", "hy2", "tuic":
             guard parts.count >= 3, let port = Int(parts[2]), (1...65535).contains(port) else {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) 需要 host, port：\(line)")); return nil
             }
@@ -154,6 +155,22 @@ public enum SurgeParser {
             if typeStr == "trojan", pass == nil {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) trojan 缺少 password")); return nil
             }
+            if typeStr == "hysteria2" || typeStr == "hy2" {
+                if pass == nil { pass = options["password"] }
+                if pass == nil {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) hysteria2 缺少 password")); return nil
+                }
+            }
+            if typeStr == "tuic" {
+                if options["uuid"] == nil { options["uuid"] = user }
+                if options["uuid"] == nil {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) tuic 缺少 uuid")); return nil
+                }
+                if pass == nil { pass = options["password"] }
+                if pass == nil {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) tuic 缺少 password")); return nil
+                }
+            }
             if typeStr == "vless" || typeStr == "vmess" {
                 // Surge 写法 uuid=...；也兼容 username= 放 UUID
                 // （vmess 的 Surge 写法即 username=<uuid>）。
@@ -162,12 +179,15 @@ public enum SurgeParser {
                     issues.append(.init(level: .error, line: lineNo, message: "\(name) \(typeStr) 缺少 uuid")); return nil
                 }
             }
-            return ProxyNode(name: name, kind: ProxyNode.Kind(rawValue: typeStr)!,
+            // hy2 为 hysteria2 别名，kind 统一 hysteria2。
+            let kind = ProxyNode.Kind(
+                rawValue: typeStr == "hy2" ? "hysteria2" : typeStr)!
+            return ProxyNode(name: name, kind: kind,
                              host: parts[1], port: port, username: user, password: pass,
                              options: options)
         default:
             issues.append(.init(level: .error, line: lineNo,
-                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless/vmess）"))
+                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless/vmess/hysteria2/tuic）"))
             return nil
         }
     }
@@ -943,6 +963,20 @@ public enum SurgeParser {
                    !["tcp", "ws", "websocket", "grpc", "gun"].contains(transport) {
                     issues.append(.init(level: .error, line: 0,
                         message: "节点 \(node.name) 传输 type=\(transport) 未实现（支持 tcp/ws/grpc）"))
+                }
+            }
+            // Vision/REALITY/Hysteria2/TUIC 参数校验（未知参数、
+            // 未编译 Rust 库、REALITY 未实现均明确提示不静默）。
+            if [.vless, .hysteria2, .tuic].contains(node.kind) {
+                for message in RustProtocols.validationIssues(node: node) {
+                    let isRealityUnimplemented =
+                        message.contains("REALITY 完整握手未实现")
+                    let isNotCompiled = message.contains("未编译进本构建")
+                        || message.contains("需 RUST_PROTOCOLS_ENABLED")
+                    issues.append(.init(
+                        level: (isRealityUnimplemented || isNotCompiled)
+                            ? .warning : .error,
+                        line: 0, message: message))
                 }
             }
         }

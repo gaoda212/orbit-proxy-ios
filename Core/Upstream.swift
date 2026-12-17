@@ -220,13 +220,15 @@ enum Upstream {
                 throw UpstreamError.badNode(
                     "VLESS encryption=\(encryption) 未实现（节点 \(node.name)）")
             }
-            if node.boolOption("reality") {
-                throw UpstreamError.badNode("VLESS REALITY 未实现（节点 \(node.name)）")
-            }
-            if let flow = node.option("flow"), !flow.isEmpty {
-                throw UpstreamError.badNode("VLESS flow=\(flow) 未实现（节点 \(node.name)）")
-            }
+            // flow/REALITY 组合校验（Vision 支持、REALITY 明确
+            // 报错未实现、未知 flow 报错）在 RustProtocols。
+            _ = try RustProtocols.validateVLESS(node: node)
             return try await TrojanVLESS.connectVLESS(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
+        case .hysteria2, .tuic:
+            // Rust QUIC 客户端（quinn+rustls，统一 FFI 事件模型）。
+            return try await RustProtocols.connectTCP(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
         }
     }
 

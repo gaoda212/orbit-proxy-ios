@@ -5,26 +5,15 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "用户态 TCP TUN 终结内核：基于 smoltcp any_ip，把 TUN 里的 TCP 连接终结成字节流事件交给宿主（Swift）转发"
 
-# staticlib 供 iOS Tunnel Extension 链接；rlib 供 host 上 cargo test。
+# rlib：由 rust/ffi 门面 crate 组装进唯一静态库
+# libsurgeclone_rust.a（workspace 一份 Cargo.lock、统一 profile，
+# 见 rust/Cargo.toml 与 docs/architecture.md）。
 [lib]
 name = "tun2socks"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 # 只启用需要的子集：IP medium（无以太网/ARP）、IPv4+IPv6、TCP socket。
 # 不启用 UDP/DNS/DHCP/ICMP——UDP 继续走 Swift 侧 UDPRelay，内核只终结 TCP。
-smoltcp = { version = "0.14", default-features = false, features = [
-    "std",
-    "alloc",
-    "medium-ip",
-    "proto-ipv4",
-    "proto-ipv6",
-    "socket-tcp",
-] }
-
-[profile.release]
-opt-level = "s"
-lto = "fat"
-codegen-units = 1
-# panic 保持 unwind：FFI 边界用 catch_unwind 兜底，避免 panic 穿越 C ABI（UB）。
-panic = "unwind"
+# 版本与 features 在 workspace.dependencies 统一声明。
+smoltcp.workspace = true

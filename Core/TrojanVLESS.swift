@@ -15,8 +15,10 @@ import CryptoKit
 //        + 端口(大端) + 地址头（VLESS 风格 ATYP：域名=0x02、IPv6=0x03）；
 //        响应头 version + addonLen + addon 需在接收流中先剥离。
 //        传输层支持裸 TCP、可选 TLS、WebSocket、gRPC（gun）。
-// 限制：UDP 不支持（Trojan UDP ASSOCIATE / VLESS cmd=2 均未实现）；
-//       VLESS REALITY、flow（xtls-rprx-vision 等）在 Upstream 分派处明确报错。
+//        flow=xtls-rprx-vision：addon protobuf 带 flow，payload 经
+//        Rust Vision padding 编解码（Core/RustQUICBridge.swift）；
+//        REALITY 在 Upstream 分派处明确报错（见 RustProtocols）。
+// 限制：UDP 不支持（Trojan UDP ASSOCIATE / VLESS cmd=2 均未实现）。
 
 enum TrojanVLESS {
 
@@ -70,10 +72,15 @@ enum TrojanVLESS {
               let uuid = parseUUID(uuidRaw) else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少有效 uuid")
         }
-        // 请求头：version + UUID + addonLen + cmd + 端口 + 地址（注意端口在地址前）。
+        // flow 校验（Vision 组合/REALITY 未实现等明确报错）。
+        let flow = try RustProtocols.validateVLESS(node: node)
+        // 请求头：version + UUID + addonLen + addon + cmd + 端口 + 地址
+        //（注意端口在地址前）。addon 为 protobuf（field 1 = flow）。
         var header = Data([0x00])
         header += uuid
-        header.append(0x00)   // addon 长度
+        let addon = RustProtocols.vlessAddon(flow: flow)
+        header.append(UInt8(addon.count))
+        header += addon
         header.append(0x01)   // cmd = TCP
         guard (0...65535).contains(targetPort) else {
             throw Upstream.UpstreamError.badNode("目标端口无效：\(targetPort)")
@@ -96,6 +103,15 @@ enum TrojanVLESS {
                 try await stream.flushRequestHeader()
             }
             // WS/gRPC：请求头作为首帧/首消息前缀随首包发出。
+            if flow == "xtls-rprx-vision" {
+                #if RUST_PROTOCOLS_ENABLED
+                // Vision padding 只作用于 payload：VLESS 头/响应头
+                // 明文由内层 VLESSStream 处理，padding 帧在外层。
+                return try VisionStream(base: stream, uuid: uuid)
+                #else
+                throw RustProtocols.notCompiledError
+                #endif
+            }
             return stream
         } catch {
             base.cancel()

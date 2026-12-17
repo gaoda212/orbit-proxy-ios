@@ -1,6 +1,7 @@
 import Foundation
 
-/// 节点 URI 与订阅文本解析：ss:// / trojan:// / vless:// / vmess:// -> ProxyNode。
+/// 节点 URI 与订阅文本解析：ss:// / trojan:// / vless:// / vmess:// /
+/// hysteria2://（hy2://）/ tuic:// -> ProxyNode。
 ///
 /// 协议参数落点（与 Models / SurgeParser 的 options 约定一致）：
 /// - ss：password 存 ProxyNode.password，加密方法存 options["encrypt-method"]；
@@ -22,7 +23,8 @@ public enum NodeURI {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let schemeEnd = trimmed.range(of: "://") else { return nil }
         let scheme = trimmed[..<schemeEnd.lowerBound].lowercased()
-        guard ["ss", "trojan", "vless", "vmess"].contains(scheme) else { return nil }
+        guard ["ss", "trojan", "vless", "vmess", "hysteria2", "hy2", "tuic"]
+            .contains(scheme) else { return nil }
         var rest = String(trimmed[schemeEnd.upperBound...])
 
         // #fragment 为节点名（百分号解码）；fragment 内的 ? 不算 query。
@@ -40,6 +42,12 @@ public enum NodeURI {
         }
 
         switch scheme {
+        case "hysteria2", "hy2":
+            return parseHysteria2(authority: rest, query: query,
+                                  fragmentName: fragmentName)
+        case "tuic":
+            return parseTUIC(authority: rest, query: query,
+                             fragmentName: fragmentName)
         case "ss": return parseSS(authority: rest, query: query, fragmentName: fragmentName)
         case "trojan": return parseTrojan(authority: rest, query: query, fragmentName: fragmentName)
         case "vmess":
@@ -60,7 +68,7 @@ public enum NodeURI {
     /// 解析一份订阅文本，返回节点列表（保持原文顺序，名字冲突自动加 " 2" / " 3" 后缀）。
     /// 支持三种形态：
     /// 1. 整段 base64（可含换行、URL-safe 字母表）解码后逐行 URI；
-    /// 2. 逐行 ss:// / trojan:// / vless:// / vmess:// URI；
+    /// 2. 逐行 ss:// / trojan:// / vless:// / vmess:// / hysteria2:// / tuic:// URI；
     /// 3. Surge 格式行（`HK = ss, example.com, 8388, encrypt-method=..., password=...`），
     ///    包一层 [Proxy] 段复用 SurgeParser 解析；若文本本身含 [Proxy] 段则按完整配置解析。
     /// 空行与 # / // 注释行跳过；无法识别的行（暂不支持协议）跳过。
@@ -357,17 +365,98 @@ public enum NodeURI {
         }
     }
 
+
+    // MARK: - hysteria2
+
+    /// hysteria2://password@host:port/?obfs=salamander&obfs-password=&sni=&insecure=1&pinSHA256=#name
+    /// hy2:// 为别名；端口可为跳跃范围 host:20000-50000；
+    /// userinfo 可为 user:password 形态（整体作 auth 密码）。
+    /// ech 等未知参数原样保留，连接时明确报错不静默忽略。
+    private static func parseHysteria2(authority: String,
+                                       query: [String: String],
+                                       fragmentName: String?) -> ProxyNode? {
+        guard let auth = parseAuthority(authority, allowPortRange: true)
+        else { return nil }
+        let password = percentDecode(auth.userinfo)
+        guard !password.isEmpty else { return nil }
+        var options: [String: String] = [:]
+        for (key, value) in query {
+            switch key {
+            case "insecure", "allowinsecure", "allow-insecure":
+                if isTruthy(value) { options["skip-cert-verify"] = "true" }
+            case "peer", "servername":
+                if options["sni"] == nil, !value.isEmpty {
+                    options["sni"] = value
+                }
+            case "pinsha256":
+                if !value.isEmpty { options["pinsha256"] = value }
+            default:
+                if !value.isEmpty { options[key] = value }
+            }
+        }
+        if let end = auth.portRangeEnd {
+            options["port-range"] = "\(auth.port)-\(end)"
+        }
+        return ProxyNode(
+            name: nodeName(fragmentName, host: auth.host, port: auth.port),
+            kind: .hysteria2, host: auth.host, port: auth.port,
+            password: password, options: options)
+    }
+
+    // MARK: - tuic
+
+    /// tuic://uuid:password@host:port?congestion_control=bbr&
+    /// udp_relay_mode=native&alpn=h3&sni=&allow_insecure=1#name
+    /// 下划线参数名归一为连字符 options；未知参数保留待连接报错。
+    private static func parseTUIC(authority: String,
+                                  query: [String: String],
+                                  fragmentName: String?) -> ProxyNode? {
+        guard let auth = parseAuthority(authority) else { return nil }
+        guard let colon = auth.userinfo.firstIndex(of: ":") else {
+            return nil
+        }
+        let uuid = percentDecode(String(auth.userinfo[..<colon]))
+        let password = percentDecode(
+            String(auth.userinfo[auth.userinfo.index(after: colon)...]))
+        guard !uuid.isEmpty, !password.isEmpty else { return nil }
+        var options: [String: String] = ["uuid": uuid]
+        for (key, value) in query {
+            let normalized = key.replacingOccurrences(of: "_", with: "-")
+            switch normalized {
+            case "allow-insecure", "insecure":
+                if isTruthy(value) { options["skip-cert-verify"] = "true" }
+            case "peer", "servername":
+                if options["sni"] == nil, !value.isEmpty {
+                    options["sni"] = value
+                }
+            case "congestion-controller":
+                if !value.isEmpty { options["cc"] = value.lowercased() }
+            case "disable-sni", "reduce-rtt":
+                if isTruthy(value) { options[normalized] = "true" }
+            default:
+                if !value.isEmpty { options[normalized] = value }
+            }
+        }
+        return ProxyNode(
+            name: nodeName(fragmentName, host: auth.host, port: auth.port),
+            kind: .tuic, host: auth.host, port: auth.port,
+            username: uuid, password: password, options: options)
+    }
+
     // MARK: - URI 零件
 
     private struct Authority {
         let userinfo: String   // 未解码（各协议自行处理百分号/base64）
         let host: String       // 已解码、小写；IPv6 不带方括号
         let port: Int
+        /// 端口跳跃范围上界（hysteria2 host:20000-50000），其余协议为 nil。
+        var portRangeEnd: Int? = nil
     }
 
     /// 解析 userinfo@host:port。userinfo 以最后一个 @ 切分，容忍密码里未编码的 @；
     /// host:port 后可能跟 "/" 路径（SIP002 的 /?plugin 形态），一并剥掉。
-    private static func parseAuthority(_ s: String) -> Authority? {
+    private static func parseAuthority(_ s: String,
+                                       allowPortRange: Bool = false) -> Authority? {
         guard let at = s.lastIndex(of: "@") else { return nil }
         let userinfo = String(s[..<at])
         var hostPort = String(s[s.index(after: at)...])
@@ -393,8 +482,18 @@ public enum NodeURI {
             guard !hostRaw.contains(":") else { return nil }
         }
         let host = percentDecode(hostRaw).lowercased()
-        guard !host.isEmpty, !host.contains(" "),
-              !portRaw.isEmpty, portRaw.allSatisfy({ $0.isNumber }),
+        guard !host.isEmpty, !host.contains(" ") else { return nil }
+        // 端口跳跃范围 host:20000-50000（仅 hysteria2）。
+        if allowPortRange, portRaw.contains("-") {
+            let bounds = portRaw.split(separator: "-")
+            guard bounds.count == 2,
+                  let start = Int(bounds[0]), let end = Int(bounds[1]),
+                  (1...65535).contains(start), (1...65535).contains(end),
+                  end >= start else { return nil }
+            return Authority(userinfo: userinfo, host: host, port: start,
+                             portRangeEnd: end)
+        }
+        guard !portRaw.isEmpty, portRaw.allSatisfy({ $0.isNumber }),
               let port = Int(portRaw), (1...65535).contains(port) else { return nil }
         return Authority(userinfo: userinfo, host: host, port: port)
     }
