@@ -88,7 +88,7 @@ targets:
     # 见 docs/architecture.md）可选集成，默认关：
     # 默认构建不依赖 Rust 工具链。两个开关独立控制编入部分：
     #   TUN2SOCKS_ENABLED=1       smoltcp TCP TUN 内核
-    #   RUST_PROTOCOLS_ENABLED=1  Vision/Hy2/TUIC/Snell/WireGuard 协议
+    #   RUST_PROTOCOLS_ENABLED=1  Vision/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel 协议
     # 任一开启时构建脚本以对应 cargo features 编译门面 crate
     # rust/ffi 并链接同一静态库。启用示例：
     #   xcodebuild TUN2SOCKS_ENABLED=1 RUST_PROTOCOLS_ENABLED=1 ...

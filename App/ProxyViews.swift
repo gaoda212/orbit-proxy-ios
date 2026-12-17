@@ -269,7 +269,11 @@ struct NodeDetailView: View {
     private var visibleOptions: [(key: String, value: String)] {
         let sensitive = ["password", "uuid", "psk", "token",
                          "private-key", "preshared-key",
-                         "wg-private-key", "wg-peers"]
+                         "wg-private-key", "wg-peers",
+                         "ts-auth-key", "ts-machine-key",
+                         "ts-node-key", "ts-disco-key",
+                         "certificate", "subscription-url",
+                         "client-random-auth-key"]
         return node.options
             .filter { !sensitive.contains($0.key.lowercased()) }
             .sorted { $0.key < $1.key }

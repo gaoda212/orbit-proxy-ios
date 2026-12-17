@@ -15,7 +15,7 @@ Keychain/证书、JavaScriptCore、通知/Widget 保留 Swift（平台必须）�
   阶段二协议批次 A（SS2022/obfs、VMess AEAD、Trojan WS/gRPC、
   VLESS gRPC）已推送。**2026-12-17 19:40 起 GitHub Actions
   基础设施故障**（build 与 rust job 同时秒失败、代码未跑），
-  批次 A 与批次 B 的 CI 结果待基础设施恢复后以最新运行为准；
+  批次 A–D 的 CI 结果待基础设施恢复后以最新运行为准；
   本地 Rust `cargo test` 已真跑（见下）。
 - **功能差距矩阵**：对照 Surge 公开手册的逐项核对见
   [docs/feature-matrix.md](docs/feature-matrix.md)
@@ -27,7 +27,7 @@ Keychain/证书、JavaScriptCore、通知/Widget 保留 Swift（平台必须）�
   Developer 账号（99 美元/年）+ NetworkExtension entitlement 申请批准，
   以及一台 Mac（自己的、租的或借的）做签名与调试。免费 Apple ID
   侧载无法使用 Packet Tunnel。
-- 开发优先级（已定）：**先完善未实现功能并对照 Surge 手册补齐，再补全协议**（Snell v5/WireGuard 已落地，Snell v6/Tailscale/TrustTunnel 后续）。
+- 开发优先级（已定）：**先完善未实现功能并对照 Surge 手册补齐，再补全协议**（Snell v5/WireGuard/Tailscale 子集/TrustTunnel 已落地，Snell v6 待公开规范）。
 - **阶段二批次 B**：VLESS Vision（Rust padding）、REALITY 认证原语
   （完整握手未实现、明确报错）、Hysteria2 / TUIC v5（Rust
   quinn+rustls QUIC 客户端）已落地，开关 `RUST_PROTOCOLS_ENABLED=1`
@@ -35,6 +35,13 @@ Keychain/证书、JavaScriptCore、通知/Widget 保留 Swift（平台必须）�
 - **阶段二批次 C**：Snell v5（Rust，v4 同线格式；v6 外层整形
   公开资料未确认、实验性明确报错）与 WireGuard（Rust Noise
   IKpsk2 + smoltcp 客户端栈）已落地，同一开关编入。
+- **阶段二批次 D**：Tailscale 客户端子集（Rust，优先兼容
+  Headscale：auth-key 注册、netmap 增量、DERP 中继、disco/STUN
+  直连尝试、MagicDNS、出口节点/子网路由；非完整客户端，
+  限制见下）与 TrustTunnel（Rust，AdGuard 开源协议
+  Apache-2.0：HTTP/2 优先 + HTTP/3、Basic 认证、TCP/UDP
+  转发、tt:// 深链）已落地，同一开关编入。均未与真实
+  Tailscale/Headscale/TrustTunnel 服务端互通实测。
 
 ## 架构
 
@@ -84,11 +91,11 @@ SurgeClone/
     MITM.swift                  本地 CA、叶子证书、TLS 终止（HTTP/1.1）
     ScriptHookAdapter.swift     脚本钩子接入代理路径
     Tun2SocksBridge.swift       Rust 内核 Swift 桥接（开关控制编译）
-  Core/RustProtocols.swift  Vision/REALITY 校验 + Hy2/TUIC/Snell/WG 配置面
+  Core/RustProtocols.swift  Vision/REALITY 校验 + Hy2/TUIC/Snell/WG/TS/TT 配置面
   Core/RustQUICBridge.swift Rust FFI 桥接（仅开关开启时编译）
   rust/                 Rust workspace（单一静态库，见 docs/architecture.md）
     tun2socks/          smoltcp TCP TUN 内核（rlib）
-    protocol/           Vision/REALITY/Hy2/TUIC/Snell/WireGuard（rlib）
+    protocol/           Vision/REALITY/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel（rlib）
     ffi/                门面 crate，唯一 staticlib libsurgeclone_rust.a
   Tests/                单元测试（持续补充）
   docs/feature-matrix.md  对照 Surge 手册的功能差距矩阵
@@ -113,7 +120,8 @@ SurgeClone/
 
 - Surge 风格配置：`[General]`、`[Proxy]`
   （direct/reject 系/http/https/socks5/ss/trojan/vless/vmess/
-  hysteria2/tuic/snell/wireguard + [WireGuard <name>] 段）、
+  hysteria2/tuic/snell/wireguard/tailscale/trusttunnel
+  + [WireGuard <name>] / [Tailscale <name>] 段）、
   `[Proxy Group]`（select/url-test/fallback/load-balance/smart 近似/
   subnet，含 policy-path 订阅）、`[Rule]`（DOMAIN 系含 WILDCARD、
   IP-CIDR/6、GEOIP/GEOIP,UNKNOWN、IP-ASN、DEST/SRC/IN-PORT、SRC-IP、
@@ -133,7 +141,8 @@ SurgeClone/
   规则集文本解析（类型行/纯域名/纯 IP/CIDR/Clash payload 行），
   匹配时展开；下载或解析失败保留旧缓存。
 - policy-path 策略订阅：Surge 节点行、ss:// trojan:// vless://
-  vmess:// hysteria2:// hy2:// tuic:// URI 列表与 base64 订阅，
+  vmess:// hysteria2:// hy2:// tuic:// snell:// wireguard://
+  trusttunnel:// tt:// tailscale:// URI 列表与 base64 订阅，
   缓存/刷新/合并进策略组（同名冲突自动改名）。
 - url-test / fallback / load-balance / smart 真实测速：TCP 握手或
   经代理 HTTP（generate_204 类，设置页可选模式）延迟，
@@ -211,6 +220,57 @@ SurgeClone/
   allow-peer-access/listen-port、prefer-ipv6、Keystore
   私钥未实现明确报错；ICMP 不转发。未与真实 WireGuard
   peer 互通实测（假 peer 状态机 + 双栈回环验证）。
+- Tailscale 客户端子集（Rust，需开关编入；开源协议自研，
+  优先兼容 Headscale，未复制商标素材）：控制面 ts2021
+  （Noise IK + early payload + h2-over-Noise）、auth-key
+  注册（machine/node/disco 密钥）、netmap 全量/增量
+  （Peers/Removed/Changed/OnlineChange/Patch）与 DERPMap/
+  DNSConfig 解析；数据面复用批次 C WireGuard（零 PSK）+
+  smoltcp 栈；DERP 中继（帧编解码、ClientInfo NaCl box、
+  NotePreferred、Ping/Pong、多 region 回退）；直连尝试：
+  disco ping/pong/call-me-maybe + STUN 端点发现 +
+  endpoint 学习（magicsock 子集）；MagicDNS 基础
+  （100.64.0.0/10 与 fd7a:115c:a1e0::/48 寻址、*.ts.net
+  全名/短名/ExtraRecords 解析、隧道内 DNS）；出口节点
+  （none/auto 单候选/显式选择器）与子网路由
+  （accept-routes）参数与选路。配置行
+  `tailscale, section-name=` + `[Tailscale <name>]` 段
+  （auth-key/control-url/hostname/accept-routes/exit-node/
+  derp-only/dns-server/mtu/prefer-ipv6/listen-port 等）
+  与内联形态、tailscale:// URI、订阅合并（附带段落可回读）。
+  **限制**：interactive-login、allow-peer-access、
+  advertise-routes/exit-node、auto-add-magic-dns-rule、
+  underlying-proxy 未实现明确报错；身份持久化仅靠配置
+  machine/node/disco-key，未配置时每次引擎启动生成新身份
+  重新注册（auth-key 须可复用）；magicsock 不完整（无
+  birthday probing、UPnP/NAT-PMP、peer relay、路径质量
+  评分）；无 Tailnet Lock、本地 ACL 过滤、App Connector、
+  Serve/Funnel、SSH、文件传输；非 MagicDNS 域名无隧道
+  resolver 时本地解析（可能泄漏）；control-url 用 http
+  时 /key 未认证（强烈建议 https，Headscale 请用 https）。
+  未与真实 Tailscale/Headscale 服务端互通实测（假控制面
+  + 假 DERP 中继 + 假 peer 引擎端到端回环验证）。
+- TrustTunnel（Rust，需开关编入；AdGuard 开源协议
+  Apache-2.0，按公开 PROTOCOL.md/DEEP_LINK.md 自研）：
+  HTTP/2 over TLS 隧道优先（ALPN h2、初始流窗口
+  131072），HTTP/3 over QUIC 可选（protocol=http3，
+  复用 quinn/h3；无自动 H3→H2 回退，显式选择）；
+  Basic 认证（proxy-authorization，407 明确报错并失效
+  会话）、_check 健康/认证探测、每 TCP 连接一个 CONNECT
+  流、UDP 经 _udp2 单流多路复用（合成源地址
+  10.255.0.1/fd00::1 + 分配端口作四元组键；目标域名
+  本地解析、可能泄漏本地 DNS）；ICMP 仅编解码与 _icmp
+  会话原语，转发面未接入（FFI/TUN 无 ICMP 入口）。
+  配置行 `trusttunnel,host,port,username=,password=,
+  protocol=http2/http3`（别名 trust-tunnel，sni/
+  skip-cert-verify/pinsha256/certificate/udp 等）、
+  trusttunnel:// URI、官方 tt:// 深链（TLV v2，未知 tag
+  按规范忽略）、订阅合并。anti-dpi、client-random、
+  TLS 指纹模拟（tls-profile 非 boringssl）、tt
+  subscription-url 拉取、dns-upstreams、多 endpoint
+  故障转移未实现明确报错；certificate DER 链仅取链首
+  做叶子 pin（完整链校验未实现）。未与真实 TrustTunnel
+  endpoint 互通实测（假 H2/H3 endpoint 回环验证）。
 - VLESS REALITY：pbk/sid/sni/fp 参数校验 + Rust 认证原语
   （X25519/HKDF/session_id 密封/证书 HMAC，含测试）已实现；
   **完整握手未实现**，配置出现时明确报错不静默降级，卡点见
@@ -219,8 +279,8 @@ SurgeClone/
   Hy2/TUIC 未知参数等）连接时明确报错，不静默降级。
 - Relay 支持半关闭；上游建连/握手统一 15 秒超时。
 - UDP 转发：DIRECT / SOCKS5 UDP / SS UDP（含 2022 会话化）/
-  Hysteria2 / TUIC / Snell UDP-over-TCP / WireGuard UDP
-  （Rust，需开关编入）/ REJECT 分流，
+  Hysteria2 / TUIC / Snell UDP-over-TCP / WireGuard /
+  Tailscale / TrustTunnel UDP（Rust，需开关编入）/ REJECT 分流，
   五元组会话复用与超时清理。
 - DNS：多服务器转发、DoH（RFC 8484，多 DoH 逐个尝试）、
   `[Host]` 本地映射（固定 IP/别名/server: 指定上游/script: DNS 脚本，
@@ -287,7 +347,9 @@ SurgeClone/
 - `RUST_PROTOCOLS_ENABLED=1`：Vision padding、REALITY 原语、
   Hysteria2/TUIC QUIC 客户端（quinn + rustls 唯一 TLS/QUIC 栈，
   ring 后端；h3 做 Hy2 HTTP/3 认证）、Snell v5、WireGuard
-  （smoltcp 客户端栈与 tun2socks 共用同一依赖）。统一 FFI 事件模型
+  （smoltcp 客户端栈与 tun2socks 共用同一依赖）、Tailscale
+  客户端子集（h2 做控制面 h2-over-Noise）、TrustTunnel
+  （h2/h3 CONNECT 隧道）。统一 FFI 事件模型
   （conn_id + Connected/Data/UdpData/Closed/Error/Writable
   背压），单一 tokio runtime（2 worker 线程），QUIC 连接按
   节点缓存复用、空闲 120 秒回收。FFI 头
@@ -300,9 +362,11 @@ SurgeClone/
   archive 约 57–58 MB（含 std/依赖对象，≠ 链接后二进制增量，
   待 CI/真机链接后测），故开关式集成、默认关。
 - 验证：host `cargo test --workspace --all-features` 全过
-  （tun2socks 19 + protocol 编解码 10 + Hy2/TUIC 回环假服务器
-  3 + 批次 C 15：Snell 帧/假服务器 TCP+UDP、v6 报错、WG
-  向量/假 peer 握手数据面/cookie/allowed-ips/双栈回环；
+  （共 56：tun2socks 19 + protocol 编解码 10 + Hy2/TUIC
+  回环假服务器 3 + 批次 C 15 + 批次 D 9：Noise/DERP/disco/
+  STUN/netmap 增量/MagicDNS/出口选路、假控制面注册+map、
+  假 DERP 中继引擎端到端 TCP echo、TrustTunnel 帧编解码、
+  假 H2 endpoint TCP+UDP+407、假 H3 endpoint TCP；
   沙箱禁止 UDP sendto，QUIC 回环用内存 UDP socket）。
   真实服务端互通与真机内存/电量未实测。
 
@@ -325,9 +389,12 @@ SurgeClone/
   ss 旧流加密与多用户 iPSK、v2ray-plugin 等非 obfs 插件、
   VMess alterId != 0、Hy2 Gecko obfs/ECH、TUIC 0-RTT、
   Clash YAML 订阅均未实现，配置中出现会明确报错，不静默降级。
-- Vision/Hysteria2/TUIC/Snell/WireGuard 需
+- Vision/Hysteria2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel 需
   `RUST_PROTOCOLS_ENABLED=1` 构建才可连接（默认关）；未与真实
-  Xray/Hysteria2/TUIC/snell-server/WireGuard peer 互通实测。
+  Xray/Hysteria2/TUIC/snell-server/WireGuard peer/
+  Tailscale/Headscale/TrustTunnel endpoint 互通实测。
+  Tailscale 为客户端子集、TrustTunnel ICMP 转发未接入，
+  限制见「已实现」对应条目。
 - Trojan/VLESS/VMess/HTTP(S) 节点无 UDP（QUIC 丢弃后靠应用回退 TCP）；
   IP 分片不重组；ICMP 不转发。
 - 原生 IPv6 默认绕过隧道（已知泄漏面）；`[General] ipv6 = true`
@@ -415,8 +482,10 @@ FINAL,Proxy
 ## 后续路线（按优先级）
 
 1. 真机实测（内存/电量/弱网）→ Rust 内核默认启用评估。
-2. 补全协议：Snell v6（待公开规范）、Tailscale、TrustTunnel、
-   VLESS REALITY 完整握手；Swift 核心模块逐个迁 Rust
+2. 补全协议：Snell v6（待公开规范）、VLESS REALITY 完整握手、
+   Tailscale 子集补全（身份持久化/interactive login/
+   magicsock）、TrustTunnel ICMP 转发/anti-dpi；Swift
+   核心模块逐个迁 Rust
    （见 docs/architecture.md 迁移表）。
 3. MITM 代理节点解密、HTTP/2 解密；Widget 小组件。
 4. 模块独立开关/订阅更新、smart 组算法、普通 HTTP 脚本钩子。
@@ -434,6 +503,11 @@ Rust 侧（workspace 统一版本，见 rust/Cargo.toml）：
 - rustls 0.23（Apache-2.0 OR ISC OR MIT）+ ring 0.17
   （Apache-2.0 AND ISC）TLS；
 - h3 0.0.8 + h3-quinn 0.0.10（MIT OR Apache-2.0）HTTP/3；
+- h2 0.4（MIT）HTTP/2 客户端（TrustTunnel 隧道、Tailscale
+  控制面 h2-over-Noise）；tokio-rustls 0.26
+  （MIT OR Apache-2.0）rustls 与 tokio 的桥接（非第二套 TLS）；
+- xsalsa20poly1305 0.9 + salsa20 0.10（MIT OR Apache-2.0）
+  DERP/disco NaCl box 原语；
 - tokio 1（MIT）异步运行时；bytes/http/futures/serde/serde_json
   （MIT OR Apache-2.0）；
 - blake2/sha2/hmac/hkdf/aes-gcm（MIT OR Apache-2.0）密码原语；
@@ -446,8 +520,10 @@ Rust 侧（workspace 统一版本，见 rust/Cargo.toml）：
 
 协议实现按公开规范自研（Hysteria2 官方协议文档、TUIC v5
 SPEC、XTLS Vision/REALITY 公开资料、Surge 公开手册与社区
-Snell 协议分析、WireGuard 公开协议文档/白皮书），未复制
-Surge 或其他客户端专有代码。
+Snell 协议分析、WireGuard 公开协议文档/白皮书、Tailscale/
+Headscale 开源协议行为、TrustTunnel 开源 PROTOCOL.md/
+DEEP_LINK.md（Apache-2.0）），未复制 Surge、Tailscale、
+AdGuard 或其他客户端专有代码与商标素材。
 
 ## 合规提醒
 

@@ -1,6 +1,6 @@
 # 架构定版：Rust 核心 + Swift 薄壳
 
-更新：2026-12-17（批次 B 定版，批次 C Snell/WireGuard 落地同步）。
+更新：2026-12-17（批次 B 定版，批次 C Snell/WireGuard、批次 D Tailscale 子集/TrustTunnel 落地同步）。
 
 ## 划分
 
@@ -34,7 +34,8 @@ rust/
   tun2socks/          smoltcp TCP TUN 内核（rlib，feature tun2socks）
   protocol/           新协议（rlib，feature protocols）：
                       Vision padding、REALITY 认证原语、
-                      Hysteria2/TUIC QUIC、Snell v5、WireGuard、统一 FFI
+                      Hysteria2/TUIC QUIC、Snell v5、WireGuard、
+                      Tailscale 子集、TrustTunnel、统一 FFI
   ffi/                门面 crate：唯一 staticlib libsurgeclone_rust.a，
                       按 feature 组装上面两部分
     include/surgeclone_rust.h   FFI 头（Swift 以 @_silgen_name 声明）
@@ -46,7 +47,9 @@ rust/
   按 feature 拉入同一 `.a`，不每协议一个 `.a`，避免体积叠加
   与符号冲突（各 crate 只导出带前缀的 FFI 符号：
   `tun2socks_*` / `sc_proto_*` / `sc_vision_*`）。
-- **单 TLS/QUIC 栈**：rustls（ring 后端）+ quinn + h3。
+- **单 TLS/QUIC 栈**：rustls（ring 后端）+ quinn + h3；
+  HTTP/2 用 h2 crate、tokio 桥接用 tokio-rustls（同一
+  rustls，非第二套 TLS）。
   ring 选型理由是 iOS 交叉编译简单；代价是无 ML-KEM 后量子
   混合密钥交换（rustls 已标记 ring provider deprecated，
   后续评估 aws-lc-rs 的 iOS 构建可行性）。REALITY 若自研
@@ -88,6 +91,8 @@ rust/
 | Snell v5（v4 同线格式） | Rust | 已 Rust（批次 C，开关默认关） |
 | Snell v6 | Rust 配置面 | 外层整形未确认，连接明确报错（见 snell.rs） |
 | WireGuard | Rust | 已 Rust（批次 C，开关默认关；smoltcp 客户端栈） |
+| Tailscale 客户端子集 | Rust | 已 Rust 子集（批次 D，开关默认关；控制面/DERP/disco/STUN/MagicDNS，限制见 README） |
+| TrustTunnel | Rust | 已 Rust（批次 D，开关默认关；H2 优先/H3、TCP/UDP，ICMP 仅编解码） |
 | SS2022 / VMess / Trojan / VLESS gRPC | Swift | 已验证保留，待逐个迁移 |
 | SS AEAD / SOCKS5 / HTTP(S) 上游 | Swift | 待迁移 |
 | 配置解析 SurgeParser / NodeURI | Swift | 待迁移（新协议配置面先行 Swift） |
@@ -137,3 +142,32 @@ rust/
 - 新增依赖 argon2、chacha20poly1305（MIT OR Apache-2.0），
   smoltcp 增加 socket-udp feature；仍单一 workspace/
   Cargo.lock/静态库，开关默认关。
+
+## 批次 D 落地说明
+
+- Tailscale 子集：控制面 ts2021（Noise IK、early payload、
+  h2-over-Noise register/map 流）、netmap 增量、DERP 中继、
+  disco/STUN 直连尝试、MagicDNS、出口节点/子网路由全 Rust
+  （`tailscale.rs`）；数据面复用批次 C WireGuard PeerCrypto
+  与 smoltcp WgStack，不重复实现。引擎单 tokio 任务（与
+  QUIC 共用 Manager 唯一 runtime），按节点配置缓存。
+  Swift 只做 [Tailscale] 段/内联/URI/订阅配置面。
+  身份持久化、interactive login、allow-peer-access、
+  advertise-*、完整 magicsock 未实现并明确报错/标注。
+- TrustTunnel：按 AdGuard 开源 PROTOCOL.md/DEEP_LINK.md
+  （Apache-2.0）自研（`trusttunnel.rs`）；H2 CONNECT 优先、
+  H3 可选（复用 quinn/h3），会话按节点缓存复用、_check
+  探测、_udp2 多路复用；ICMP 仅编解码与 _icmp 原语，
+  转发面未接入。tt:// TLV 深链解析在 Swift 配置面。
+  anti-dpi/client-random/TLS 指纹模拟/subscription 拉取
+  未实现明确报错。
+- 新增依赖 h2（MIT）、tokio-rustls（MIT OR Apache-2.0）、
+  xsalsa20poly1305/salsa20（MIT OR Apache-2.0，DERP/disco
+  NaCl box）；仍单一 workspace/Cargo.lock/静态库/运行时/
+  FFI 事件模型，开关默认关。FFI ABI 无变化（config JSON
+  protocol 字段扩值）。
+- 回环测试：假控制面（ts2021+early payload+h2 register/
+  map）+ 假 DERP 中继 + 假 peer 引擎端到端；TrustTunnel
+  假 H2 endpoint（TCP/UDP/407）与假 H3 endpoint（内存
+  UDP）。真实 Tailscale/Headscale/TrustTunnel 服务端互通
+  与真机均未验证。

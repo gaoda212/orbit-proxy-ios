@@ -64,10 +64,12 @@ pub type SocketFactory =
     Arc<dyn Fn() -> Arc<dyn quinn::AsyncUdpSocket> + Send + Sync>;
 
 enum GenericUdpSender {
-    /// Snell UDP-over-TCP：数据报通道，drop 即取消。
+    /// Snell/TrustTunnel UDP：数据报通道，drop 即取消。
     Channel(mpsc::Sender<Vec<u8>>),
     /// WireGuard：引擎命令通道。
     Wireguard(mpsc::Sender<crate::wireguard::WgCmd>),
+    /// Tailscale：引擎命令通道。
+    Tailscale(mpsc::Sender<crate::tailscale::TsCmd>),
 }
 
 struct ManagerInner {
@@ -81,6 +83,11 @@ struct ManagerInner {
     /// WireGuard 引擎按节点配置缓存（同节点共享会话/栈）。
     wg_engines:
         Mutex<HashMap<String, mpsc::Sender<crate::wireguard::WgCmd>>>,
+    /// Tailscale 引擎按节点配置缓存（同节点共享控制面/netmap）。
+    ts_engines:
+        Mutex<HashMap<String, mpsc::Sender<crate::tailscale::TsCmd>>>,
+    /// TrustTunnel 会话缓存（同节点复用一条 H2/H3 会话）。
+    tt_sessions: Arc<crate::trusttunnel::SessionCache>,
 }
 
 struct SharedConn {
@@ -121,6 +128,10 @@ impl Manager {
                 udp_sessions: Mutex::new(HashMap::new()),
                 generic_udp: Mutex::new(HashMap::new()),
                 wg_engines: Mutex::new(HashMap::new()),
+                ts_engines: Mutex::new(HashMap::new()),
+                tt_sessions: Arc::new(
+                    crate::trusttunnel::SessionCache::new(),
+                ),
             }),
         })
     }
@@ -128,6 +139,9 @@ impl Manager {
     /// 测试专用：注入内存 UDP socket 工厂替代 OS UDP。
     #[doc(hidden)]
     pub fn set_socket_factory(&self, factory: SocketFactory) {
+        self.inner
+            .tt_sessions
+            .set_socket_factory(factory.clone());
         *self.inner.socket_factory.lock().unwrap() = Some(factory);
     }
 
@@ -166,6 +180,32 @@ impl Manager {
         self.runtime.as_ref().unwrap().spawn(engine.run(rx));
         self.inner
             .wg_engines
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), tx.clone());
+        Ok(tx)
+    }
+
+    /// 取得（或创建）Tailscale 引擎命令通道。
+    fn ts_engine(
+        &self,
+        cfg: NodeConfig,
+        key: &str,
+    ) -> Result<mpsc::Sender<crate::tailscale::TsCmd>, String> {
+        if let Some(tx) =
+            self.inner.ts_engines.lock().unwrap().get(key).cloned()
+        {
+            if !tx.is_closed() {
+                return Ok(tx);
+            }
+            self.inner.ts_engines.lock().unwrap().remove(key);
+        }
+        let engine =
+            crate::tailscale::TsEngine::new(cfg, self.inner.sink.clone())?;
+        let (tx, rx) = mpsc::channel::<crate::tailscale::TsCmd>(256);
+        self.runtime.as_ref().unwrap().spawn(engine.run(rx));
+        self.inner
+            .ts_engines
             .lock()
             .unwrap()
             .insert(key.to_string(), tx.clone());
@@ -256,6 +296,79 @@ impl Manager {
                 });
                 return Ok(());
             }
+            ProtocolKind::Tailscale => {
+                let engine_tx = match self.ts_engine(cfg, cfg_json) {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        self.inner.streams.lock().unwrap().remove(&conn_id);
+                        return Err(e);
+                    }
+                };
+                let fwd_tx = engine_tx.clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    let mut rx = rx;
+                    while let Some(cmd) = rx.recv().await {
+                        let ts_cmd = match cmd {
+                            StreamCmd::Data(data) => {
+                                crate::tailscale::TsCmd::TcpData {
+                                    conn_id,
+                                    data,
+                                }
+                            }
+                            StreamCmd::CloseWrite => {
+                                crate::tailscale::TsCmd::TcpCloseWrite {
+                                    conn_id,
+                                }
+                            }
+                            StreamCmd::Cancel => {
+                                crate::tailscale::TsCmd::TcpCancel {
+                                    conn_id,
+                                }
+                            }
+                        };
+                        if fwd_tx.send(ts_cmd).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let sink = self.inner.sink.clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    if engine_tx
+                        .send(crate::tailscale::TsCmd::ConnectTcp {
+                            conn_id,
+                            target_host: target_host_owned,
+                            target_port,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        sink(
+                            conn_id,
+                            Event::Error("tailscale 引擎已退出".into()),
+                        );
+                    }
+                });
+                return Ok(());
+            }
+            ProtocolKind::Trusttunnel => {
+                let cache = self.inner.tt_sessions.clone();
+                let sink = self.inner.sink.clone();
+                let cfg_key = cfg_json.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::trusttunnel::run_tcp(
+                        cache,
+                        sink,
+                        conn_id,
+                        cfg,
+                        cfg_key,
+                        target_host_owned,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
             ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
         }
         let shared = self.shared_conn(cfg, cfg_json.to_string());
@@ -339,6 +452,57 @@ impl Manager {
                             Event::Error("wireguard 引擎已退出".into()),
                         );
                     }
+                });
+                return Ok(());
+            }
+            ProtocolKind::Tailscale => {
+                let engine_tx = self.ts_engine(cfg, cfg_json)?;
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Tailscale(engine_tx.clone()),
+                );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    if engine_tx
+                        .send(crate::tailscale::TsCmd::OpenUdp {
+                            conn_id,
+                            target_host,
+                            target_port,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        sink(
+                            conn_id,
+                            Event::Error("tailscale 引擎已退出".into()),
+                        );
+                    }
+                });
+                return Ok(());
+            }
+            ProtocolKind::Trusttunnel => {
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Channel(tx),
+                );
+                let cache = self.inner.tt_sessions.clone();
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                let cfg_key = cfg_json.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::trusttunnel::run_udp(
+                        cache,
+                        sink,
+                        conn_id,
+                        cfg,
+                        cfg_key,
+                        target_host,
+                        target_port,
+                        rx,
+                    )
+                    .await;
                 });
                 return Ok(());
             }
@@ -429,12 +593,22 @@ impl Manager {
         if let Some(sender) =
             self.inner.generic_udp.lock().unwrap().remove(&conn_id)
         {
-            if let GenericUdpSender::Wireguard(tx) = sender {
-                let _ = tx.try_send(crate::wireguard::WgCmd::UdpCancel {
-                    conn_id,
-                });
+            match sender {
+                GenericUdpSender::Wireguard(tx) => {
+                    let _ =
+                        tx.try_send(crate::wireguard::WgCmd::UdpCancel {
+                            conn_id,
+                        });
+                }
+                GenericUdpSender::Tailscale(tx) => {
+                    let _ =
+                        tx.try_send(crate::tailscale::TsCmd::UdpCancel {
+                            conn_id,
+                        });
+                }
+                GenericUdpSender::Channel(_) => {}
             }
-            // Channel drop 即结束 Snell UDP 任务。
+            // Channel drop 即结束 Snell/TrustTunnel UDP 任务。
         }
         if let Some(session) = self.inner.udp_sessions.lock().unwrap().remove(&conn_id) {
             let inner = self.inner.clone();
@@ -463,6 +637,12 @@ impl Manager {
                         .map_err(|_| "UDP 发送队列满或会话已关闭".to_string()),
                     GenericUdpSender::Wireguard(tx) => tx
                         .try_send(crate::wireguard::WgCmd::UdpData {
+                            conn_id,
+                            data: payload,
+                        })
+                        .map_err(|_| "UDP 发送队列满或会话已关闭".to_string()),
+                    GenericUdpSender::Tailscale(tx) => tx
+                        .try_send(crate::tailscale::TsCmd::UdpData {
                             conn_id,
                             data: payload,
                         })
@@ -677,8 +857,11 @@ async fn dial_addr(
                 });
             }
         }
-        ProtocolKind::Snell | ProtocolKind::Wireguard => {
-            unreachable!("snell/wireguard 不走 QUIC dial")
+        ProtocolKind::Snell
+        | ProtocolKind::Wireguard
+        | ProtocolKind::Tailscale
+        | ProtocolKind::Trusttunnel => {
+            unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC dial")
         }
     }
 
@@ -997,8 +1180,11 @@ async fn open_tcp_stream(
             // TUIC 无服务端响应，立即开始转发（认证失败表现为流重置）。
             Ok((send, recv, Vec::new()))
         }
-        ProtocolKind::Snell | ProtocolKind::Wireguard => {
-            unreachable!("snell/wireguard 不走 QUIC 流")
+        ProtocolKind::Snell
+        | ProtocolKind::Wireguard
+        | ProtocolKind::Tailscale
+        | ProtocolKind::Trusttunnel => {
+            unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC 流")
         }
     }
 }
@@ -1497,8 +1683,11 @@ async fn send_udp_datagram(
                 Ok(())
             }
         }
-        ProtocolKind::Snell | ProtocolKind::Wireguard => {
-            unreachable!("snell/wireguard 不走 QUIC datagram")
+        ProtocolKind::Snell
+        | ProtocolKind::Wireguard
+        | ProtocolKind::Tailscale
+        | ProtocolKind::Trusttunnel => {
+            unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC datagram")
         }
     }
 }
@@ -1592,7 +1781,10 @@ fn dispatch_udp(
             );
             (pkt.assoc_id as u32, payload)
         }
-        ProtocolKind::Snell | ProtocolKind::Wireguard => return,
+        ProtocolKind::Snell
+        | ProtocolKind::Wireguard
+        | ProtocolKind::Tailscale
+        | ProtocolKind::Trusttunnel => return,
     };
     if let Some(payload) = payload {
         if let Some(conn_id) = state.udp_routes.lock().unwrap().get(&session_id) {

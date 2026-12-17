@@ -1,0 +1,1021 @@
+//! TrustTunnel 客户端（批次 D，Rust）。
+//!
+//! 依据 AdGuard 开源 TrustTunnel 协议规范 PROTOCOL.md v1.0
+//! （Apache-2.0，https://github.com/TrustTunnel/TrustTunnel）
+//! 自研互操作实现，未复制其代码：
+//! - 传输：HTTP/2 over TLS（ALPN h2，初始流窗口 131072）优先，
+//!   HTTP/3 over QUIC（ALPN h3，复用 quinn+h3 同一栈）可选；
+//!   两者都是「一条会话连接、多条 CONNECT 流」模型，会话按
+//!   节点配置缓存复用。
+//! - TCP：每连接一条 CONNECT host:port 流，
+//!   proxy-authorization: Basic base64(user:pass)，
+//!   user-agent: <platform> <app>；200 后为双向字节流。
+//! - UDP：单条 CONNECT _udp2 流多路复用全部数据报，帧格式
+//!   见下方编解码（出站含 app name 字段，入站不含）。
+//! - ICMP：CONNECT _icmp 帧编解码已实现（echo request/reply
+//!   格式按规范）；本 App 的 FFI/转发面没有 ICMP 入口
+//!   （TUN 路径不转发 ICMP），故只提供编解码与会话打开函数，
+//!   不假装已接入转发。
+//! - 健康检查：会话建立后 CONNECT _check 探活（规范 §8），
+//!   407 视为认证失败并丢弃会话。
+//! - anti-DPI / client-random / TLS 指纹伪装（Chrome mimicry）
+//!   未实现：tt:// 链接带 anti_dpi/client_random 时 Swift
+//!   配置面明确报错，不静默忽略。
+//!
+//! 未与真实 TrustTunnel endpoint 互通实测；回环假服务器
+//! 测试覆盖 H2/H3 CONNECT、UDP 帧、407、_check。
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::{Buf, Bytes};
+use tokio::sync::mpsc;
+
+use crate::config::{parse_pin_sha256, NodeConfig};
+use crate::quic_client::{Event, EventSink, StreamCmd};
+use crate::tls_client::{TlsOptions, IO_TIMEOUT};
+
+pub const UDP_AUTHORITY: &str = "_udp2";
+pub const ICMP_AUTHORITY: &str = "_icmp";
+pub const CHECK_AUTHORITY: &str = "_check";
+const USER_AGENT: &str = "ios SurgeClone";
+const UDP_USER_AGENT: &str = "ios _udp2";
+#[allow(dead_code)] // ICMP 转发面未接入，见文件头
+const ICMP_USER_AGENT: &str = "ios _icmp";
+/// 规范 §3.1：HTTP/2 初始流窗口 131072（Chrome 默认）。
+const H2_INITIAL_WINDOW: u32 = 131_072;
+
+pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
+    if cfg.username.is_empty() {
+        return Err("trusttunnel 节点缺少 username".into());
+    }
+    if cfg.password.is_empty() {
+        return Err("trusttunnel 节点缺少 password".into());
+    }
+    match cfg.tt_protocol.to_ascii_lowercase().as_str() {
+        "" | "http2" | "h2" | "http3" | "h3" => {}
+        other => {
+            return Err(format!(
+                "trusttunnel protocol={other} 未知（支持 http2/http3）"
+            ))
+        }
+    }
+    if !cfg.pin_sha256.is_empty()
+        && parse_pin_sha256(&cfg.pin_sha256).is_none()
+    {
+        return Err("trusttunnel pinSHA256 应为 32 字节证书哈希的 hex".into());
+    }
+    if !cfg.cert_der_b64.is_empty() {
+        let der = crate::snell::base64_decode(&cfg.cert_der_b64)
+            .ok_or("trusttunnel certificate 不是有效 base64 DER")?;
+        if der.len() < 16 {
+            return Err("trusttunnel certificate DER 过短".into());
+        }
+    }
+    // ALPN 若显式配置必须与传输一致，不静默改写。
+    let expect = if is_http3(cfg) { "h3" } else { "h2" };
+    for alpn in &cfg.alpn {
+        if !alpn.eq_ignore_ascii_case(expect) {
+            return Err(format!(
+                "trusttunnel alpn={alpn} 与 protocol 不符（应为 {expect}）"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn is_http3(cfg: &NodeConfig) -> bool {
+    matches!(
+        cfg.tt_protocol.to_ascii_lowercase().as_str(),
+        "http3" | "h3"
+    )
+}
+
+pub fn basic_auth_header(username: &str, password: &str) -> String {
+    format!(
+        "Basic {}",
+        crate::snell::base64_encode(
+            format!("{username}:{password}").as_bytes()
+        )
+    )
+}
+
+/// CONNECT authority：host:port（IPv6 加方括号）。
+pub fn authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+// MARK: - UDP / ICMP 帧编解码（规范 §6 / §7）
+
+fn pad_ip(ip: IpAddr) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    match ip {
+        IpAddr::V4(v4) => out[12..].copy_from_slice(&v4.octets()),
+        IpAddr::V6(v6) => out.copy_from_slice(&v6.octets()),
+    }
+    out
+}
+
+fn unpad_ip(bytes: &[u8], v6: bool) -> IpAddr {
+    if v6 {
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&bytes[..16]);
+        IpAddr::V6(Ipv6Addr::from(octets))
+    } else {
+        IpAddr::V4(Ipv4Addr::new(
+            bytes[12], bytes[13], bytes[14], bytes[15],
+        ))
+    }
+}
+
+/// 出站 UDP 帧（客户端 -> endpoint，含 app name）：
+/// len u32BE（不含 len 本身）|| src 16B || src_port u16BE ||
+/// dst 16B || dst_port u16BE || app_len u8 || app || payload。
+/// IPv4 地址 12 字节零填充在前。
+pub fn encode_udp_outgoing(
+    src: IpAddr,
+    src_port: u16,
+    dst: IpAddr,
+    dst_port: u16,
+    app_name: &str,
+    payload: &[u8],
+) -> Vec<u8> {
+    let app = app_name.as_bytes();
+    let app_len = app.len().min(255);
+    let body_len = 16 + 2 + 16 + 2 + 1 + app_len + payload.len();
+    let mut out = Vec::with_capacity(4 + body_len);
+    out.extend_from_slice(&(body_len as u32).to_be_bytes());
+    out.extend_from_slice(&pad_ip(src));
+    out.extend_from_slice(&src_port.to_be_bytes());
+    out.extend_from_slice(&pad_ip(dst));
+    out.extend_from_slice(&dst_port.to_be_bytes());
+    out.push(app_len as u8);
+    out.extend_from_slice(&app[..app_len]);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingUdp {
+    pub src: IpAddr,
+    pub src_port: u16,
+    pub dst: IpAddr,
+    pub dst_port: u16,
+    pub payload: Vec<u8>,
+}
+
+/// 入站 UDP 帧增量解码器（endpoint -> 客户端，无 app name）：
+/// len u32BE || src 16B || src_port || dst 16B || dst_port ||
+/// payload。v6 判定：地址前 12 字节不全零或路由期望 v6 时
+/// 由调用方按 dst_port 路由后自行解释；此处以「前 12 字节
+/// 全零且第 13 字节起为 IPv4」启发式区分，::ffff:a.b.c.d
+/// 形态会按 v4 返回（与出站填充一致，转发语义等价）。
+#[derive(Default)]
+pub struct UdpFrameDecoder {
+    buf: Vec<u8>,
+}
+
+impl UdpFrameDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+
+    pub fn push(
+        &mut self,
+        data: &[u8],
+    ) -> Result<Vec<IncomingUdp>, String> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        loop {
+            if self.buf.len() < 4 {
+                break;
+            }
+            let body_len = u32::from_be_bytes(
+                self.buf[..4].try_into().unwrap(),
+            ) as usize;
+            if body_len < 36 || body_len > 65535 + 36 {
+                return Err(format!(
+                    "trusttunnel UDP 帧长度无效：{body_len}"
+                ));
+            }
+            if self.buf.len() < 4 + body_len {
+                break;
+            }
+            let frame: Vec<u8> = self.buf.drain(..4 + body_len).collect();
+            let body = &frame[4..];
+            let src_v6 = body[..12].iter().any(|b| *b != 0);
+            let dst_v6 = body[18..30].iter().any(|b| *b != 0);
+            out.push(IncomingUdp {
+                src: unpad_ip(&body[0..16], src_v6),
+                src_port: u16::from_be_bytes(
+                    body[16..18].try_into().unwrap(),
+                ),
+                dst: unpad_ip(&body[18..34], dst_v6),
+                dst_port: u16::from_be_bytes(
+                    body[34..36].try_into().unwrap(),
+                ),
+                payload: body[36..].to_vec(),
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// ICMP echo request 帧（客户端 -> endpoint，规范 §7.3）：
+/// id u16BE || dst 16B || seq u16BE || ttl u8 || data_size u16BE
+/// （data 本身不传输）。
+pub fn encode_icmp_request(
+    id: u16,
+    dst: IpAddr,
+    seq: u16,
+    ttl: u8,
+    data_size: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(23);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&pad_ip(dst));
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.push(ttl);
+    out.extend_from_slice(&data_size.to_be_bytes());
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcmpReply {
+    pub id: u16,
+    pub src: IpAddr,
+    pub icmp_type: u8,
+    pub code: u8,
+    pub seq: u16,
+}
+
+/// ICMP echo reply 帧（endpoint -> 客户端，规范 §7.4，22B）。
+pub fn decode_icmp_reply(data: &[u8]) -> Option<IcmpReply> {
+    if data.len() < 22 {
+        return None;
+    }
+    let v6 = data[2..14].iter().any(|b| *b != 0);
+    Some(IcmpReply {
+        id: u16::from_be_bytes(data[0..2].try_into().unwrap()),
+        src: unpad_ip(&data[2..18], v6),
+        icmp_type: data[18],
+        code: data[19],
+        seq: u16::from_be_bytes(data[20..22].try_into().unwrap()),
+    })
+}
+
+// MARK: - 会话（一条 H2/H3 连接，多条 CONNECT 流）
+
+pub(crate) enum SendHalf {
+    H2(h2::SendStream<Bytes>),
+    H3(h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
+}
+
+pub(crate) enum RecvHalf {
+    H2(h2::RecvStream),
+    H3(h3::client::RequestStream<h3_quinn::RecvStream, Bytes>),
+}
+
+impl SendHalf {
+    async fn send_data(
+        &mut self,
+        data: Bytes,
+        end: bool,
+    ) -> Result<(), String> {
+        match self {
+            SendHalf::H2(send) => {
+                // 流控：分块 reserve + 等容量，避免无界缓冲。
+                let mut rest = data;
+                loop {
+                    if rest.is_empty() {
+                        if end {
+                            send.send_data(Bytes::new(), true)
+                                .map_err(|e| {
+                                    format!("trusttunnel H2 发送失败：{e}")
+                                })?;
+                        }
+                        return Ok(());
+                    }
+                    let want = rest.len().min(64 * 1024);
+                    send.reserve_capacity(want);
+                    let capacity = futures::future::poll_fn(|cx| {
+                        send.poll_capacity(cx)
+                    })
+                    .await
+                    .ok_or("trusttunnel H2 流已关闭")?
+                    .map_err(|e| {
+                        format!("trusttunnel H2 流控失败：{e}")
+                    })?;
+                    let take = capacity.min(rest.len());
+                    if take == 0 {
+                        continue;
+                    }
+                    let chunk = rest.split_to(take);
+                    let last = end && rest.is_empty();
+                    send.send_data(chunk, last).map_err(|e| {
+                        format!("trusttunnel H2 发送失败：{e}")
+                    })?;
+                    if last {
+                        return Ok(());
+                    }
+                }
+            }
+            SendHalf::H3(send) => {
+                if !data.is_empty() {
+                    send.send_data(data).await.map_err(|e| {
+                        format!("trusttunnel H3 发送失败：{e}")
+                    })?;
+                }
+                if end {
+                    send.finish().await.map_err(|e| {
+                        format!("trusttunnel H3 结束流失败：{e}")
+                    })?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            SendHalf::H2(send) => {
+                send.send_reset(h2::Reason::CANCEL);
+            }
+            SendHalf::H3(send) => {
+                send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            }
+        }
+    }
+}
+
+impl RecvHalf {
+    async fn recv_data(&mut self) -> Result<Option<Bytes>, String> {
+        match self {
+            RecvHalf::H2(recv) => match recv.data().await {
+                Some(Ok(data)) => {
+                    let len = data.len();
+                    let _ = recv.flow_control().release_capacity(len);
+                    Ok(Some(data))
+                }
+                Some(Err(e)) => {
+                    Err(format!("trusttunnel H2 接收失败：{e}"))
+                }
+                None => Ok(None),
+            },
+            RecvHalf::H3(recv) => match recv.recv_data().await {
+                Ok(Some(mut data)) => {
+                    let bytes = data.copy_to_bytes(data.remaining());
+                    Ok(Some(bytes))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    Err(format!("trusttunnel H3 接收失败：{e}"))
+                }
+            },
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            RecvHalf::H2(recv) => {
+                recv.flow_control()
+                    .release_capacity(0)
+                    .unwrap_or(());
+            }
+            RecvHalf::H3(recv) => {
+                recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            }
+        }
+    }
+}
+
+struct UdpRoute {
+    conn_id: u64,
+    dst: IpAddr,
+    dst_port: u16,
+    sink: EventSink,
+}
+
+struct UdpMux {
+    send: tokio::sync::Mutex<SendHalf>,
+    routes: Mutex<HashMap<u16, UdpRoute>>,
+    next_port: Mutex<u16>,
+}
+
+pub struct Session {
+    cfg: NodeConfig,
+    kind: SessionKind,
+    closed: AtomicBool,
+    udp_mux: tokio::sync::Mutex<Option<Arc<UdpMux>>>,
+}
+
+enum SessionKind {
+    H2 {
+        send_request: Mutex<h2::client::SendRequest<Bytes>>,
+    },
+    H3 {
+        send_request: Mutex<
+            h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+        >,
+        // driver + QUIC 连接保活，drop 即断开会话。
+        _driver: tokio::task::JoinHandle<()>,
+        _conn: quinn::Connection,
+        _endpoint: quinn::Endpoint,
+    },
+}
+
+/// 会话缓存：同节点配置复用一条 H2/H3 会话（规范的 session
+/// 模型），407/断开后自动失效重拨。
+#[derive(Default)]
+pub struct SessionCache {
+    slots: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Arc<Session>>>>>>,
+    /// 测试注入：内存 UDP socket 工厂（H3 回环）。
+    socket_factory:
+        Mutex<Option<crate::quic_client::SocketFactory>>,
+}
+
+impl SessionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[doc(hidden)]
+    pub fn set_socket_factory(
+        &self,
+        factory: crate::quic_client::SocketFactory,
+    ) {
+        *self.socket_factory.lock().unwrap() = Some(factory);
+    }
+
+    pub async fn get(
+        &self,
+        cfg: NodeConfig,
+        key: &str,
+    ) -> Result<Arc<Session>, String> {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap();
+            slots
+                .entry(key.to_string())
+                .or_insert_with(|| {
+                    Arc::new(tokio::sync::Mutex::new(None))
+                })
+                .clone()
+        };
+        let mut guard = slot.lock().await;
+        if let Some(session) = guard.as_ref() {
+            if !session.closed.load(Ordering::SeqCst) {
+                return Ok(session.clone());
+            }
+            *guard = None;
+        }
+        let factory = self.socket_factory.lock().unwrap().clone();
+        let session = Arc::new(dial_session(cfg, factory).await?);
+        // 规范 §8 健康检查：顺带验证凭据（407 在此暴露）。
+        if let Err(e) = session.health_check().await {
+            session.closed.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
+        *guard = Some(session.clone());
+        Ok(session)
+    }
+}
+
+/// 取拼接 DER 链的首个证书（ASN.1 SEQUENCE 长度解析）。
+pub fn first_der(chain: &[u8]) -> Option<&[u8]> {
+    if chain.len() < 2 || chain[0] != 0x30 {
+        return None;
+    }
+    let first = chain[1];
+    let (len, header) = if first < 0x80 {
+        (first as usize, 2)
+    } else {
+        let count = (first & 0x7F) as usize;
+        if count == 0 || count > 4 || chain.len() < 2 + count {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..count {
+            len = (len << 8) | chain[2 + i] as usize;
+        }
+        (len, 2 + count)
+    };
+    chain.get(..header + len)
+}
+
+fn tls_options(cfg: &NodeConfig) -> TlsOptions {
+    TlsOptions {
+        skip_cert_verify: cfg.skip_cert_verify,
+        pin_sha256: if cfg.pin_sha256.is_empty() {
+            None
+        } else {
+            parse_pin_sha256(&cfg.pin_sha256)
+        },
+        // tt:// certificate 标签是拼接 DER 链；叶子 pin
+        // 只取链首证书（完整链校验未实现，见文件头限制）。
+        cert_der: if cfg.cert_der_b64.is_empty() {
+            None
+        } else {
+            crate::snell::base64_decode(&cfg.cert_der_b64)
+                .and_then(|der| first_der(&der).map(|d| d.to_vec()))
+        },
+        alpn: vec![if is_http3(cfg) {
+            b"h3".to_vec()
+        } else {
+            b"h2".to_vec()
+        }],
+    }
+}
+
+async fn dial_session(
+    cfg: NodeConfig,
+    factory: Option<crate::quic_client::SocketFactory>,
+) -> Result<Session, String> {
+    if is_http3(&cfg) {
+        dial_h3(cfg, factory).await
+    } else {
+        dial_h2(cfg).await
+    }
+}
+
+async fn dial_h2(cfg: NodeConfig) -> Result<Session, String> {
+    let opts = tls_options(&cfg);
+    let stream = crate::tls_client::tls_connect(
+        &cfg.host,
+        cfg.port,
+        cfg.server_name(),
+        &opts,
+    )
+    .await?;
+    if let Some(alpn) = stream.get_ref().1.alpn_protocol() {
+        if alpn != b"h2" {
+            return Err(format!(
+                "trusttunnel 服务端 ALPN 不是 h2（{}）",
+                String::from_utf8_lossy(alpn)
+            ));
+        }
+    }
+    let (send_request, connection) =
+        tokio::time::timeout(IO_TIMEOUT, async {
+            let mut builder = h2::client::Builder::new();
+            builder.initial_window_size(H2_INITIAL_WINDOW);
+            builder.handshake(stream).await
+        })
+        .await
+        .map_err(|_| "trusttunnel HTTP/2 握手超时".to_string())?
+        .map_err(|e| format!("trusttunnel HTTP/2 握手失败：{e}"))?;
+    tokio::spawn(async move {
+        // 连接驱动：GOAWAY/错误后结束；会话失效由流错误感知。
+        let _ = connection.await;
+    });
+    Ok(Session {
+        cfg,
+        kind: SessionKind::H2 {
+            send_request: Mutex::new(send_request),
+        },
+        closed: AtomicBool::new(false),
+        udp_mux: tokio::sync::Mutex::new(None),
+    })
+}
+
+async fn dial_h3(
+    cfg: NodeConfig,
+    factory: Option<crate::quic_client::SocketFactory>,
+) -> Result<Session, String> {
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((cfg.host.as_str(), cfg.port))
+            .await
+            .map_err(|e| format!("解析 {} 失败：{e}", cfg.host))?
+            .collect();
+    let addr = addrs
+        .first()
+        .copied()
+        .ok_or_else(|| format!("解析 {} 无结果", cfg.host))?;
+    let opts = tls_options(&cfg);
+    let tls = crate::tls_client::build_rustls_config(&opts);
+    let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(
+        (*tls).clone(),
+    )
+    .map_err(|e| format!("trusttunnel TLS 配置失败：{e}"))?;
+    let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(Duration::from_secs(60)).unwrap(),
+    ));
+    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    client.transport_config(Arc::new(transport));
+    let bind: std::net::SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let endpoint = match &factory {
+        Some(factory) => {
+            let runtime = quinn::default_runtime()
+                .ok_or_else(|| "quinn runtime 不可用".to_string())?;
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                factory(),
+                runtime,
+            )
+            .map_err(|e| {
+                format!("trusttunnel QUIC endpoint 失败：{e}")
+            })?
+        }
+        None => quinn::Endpoint::client(bind).map_err(|e| {
+            format!("trusttunnel QUIC endpoint 失败：{e}")
+        })?,
+    };
+    let conn = tokio::time::timeout(
+        IO_TIMEOUT,
+        endpoint
+            .connect_with(client, addr, cfg.server_name())
+            .map_err(|e| format!("trusttunnel QUIC 连接发起失败：{e}"))?,
+    )
+    .await
+    .map_err(|_| "trusttunnel QUIC 握手超时".to_string())?
+    .map_err(|e| format!("trusttunnel QUIC 握手失败：{e}"))?;
+    let h3_conn = h3_quinn::Connection::new(conn.clone());
+    let (mut driver, send_request) =
+        tokio::time::timeout(IO_TIMEOUT, h3::client::new(h3_conn))
+            .await
+            .map_err(|_| "trusttunnel HTTP/3 初始化超时".to_string())?
+            .map_err(|e| format!("trusttunnel HTTP/3 初始化失败：{e}"))?;
+    let driver_task = tokio::spawn(async move {
+        let _ = futures::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    Ok(Session {
+        cfg,
+        kind: SessionKind::H3 {
+            send_request: Mutex::new(send_request),
+            _driver: driver_task,
+            _conn: conn,
+            _endpoint: endpoint,
+        },
+        closed: AtomicBool::new(false),
+        udp_mux: tokio::sync::Mutex::new(None),
+    })
+}
+
+impl Session {
+    fn connect_request(
+        &self,
+        authority_value: &str,
+        user_agent: &str,
+    ) -> Result<http::Request<()>, String> {
+        // HTTP/2 CONNECT：:method CONNECT + :authority，
+        // 不带 :scheme/:path（RFC 9113 §8.5）。http crate 以
+        // uri authority 表达，h2/h3 负责伪头编码。
+        http::Request::builder()
+            .method("CONNECT")
+            .uri(format!("https://{authority_value}"))
+            .header("user-agent", user_agent)
+            .header(
+                "proxy-authorization",
+                basic_auth_header(&self.cfg.username, &self.cfg.password),
+            )
+            .body(())
+            .map_err(|e| format!("构造 CONNECT 请求失败：{e}"))
+    }
+
+    /// 打开一条 CONNECT 流并校验 200；407 标记会话失效。
+    async fn open_connect(
+        &self,
+        authority_value: &str,
+        user_agent: &str,
+    ) -> Result<(SendHalf, RecvHalf), String> {
+        let request = self.connect_request(authority_value, user_agent)?;
+        let (status, send, recv) = match &self.kind {
+            SessionKind::H2 { send_request } => {
+                let sr = send_request.lock().unwrap().clone();
+                let mut sr =
+                    tokio::time::timeout(IO_TIMEOUT, sr.ready())
+                        .await
+                        .map_err(|_| {
+                            "trusttunnel H2 会话就绪超时".to_string()
+                        })?
+                        .map_err(|e| {
+                            self.closed.store(true, Ordering::SeqCst);
+                            format!("trusttunnel H2 会话已断开：{e}")
+                        })?;
+                let (response, send) = sr
+                    .send_request(request, false)
+                    .map_err(|e| format!("trusttunnel 发送 CONNECT 失败：{e}"))?;
+                let response = tokio::time::timeout(IO_TIMEOUT, response)
+                    .await
+                    .map_err(|_| "trusttunnel CONNECT 响应超时".to_string())?
+                    .map_err(|e| {
+                        format!("trusttunnel CONNECT 响应失败：{e}")
+                    })?;
+                let (parts, recv) = response.into_parts();
+                (parts.status.as_u16(), SendHalf::H2(send), RecvHalf::H2(recv))
+            }
+            SessionKind::H3 { send_request, .. } => {
+                let mut sr = send_request.lock().unwrap().clone();
+                let mut stream = tokio::time::timeout(
+                    IO_TIMEOUT,
+                    sr.send_request(request),
+                )
+                .await
+                .map_err(|_| "trusttunnel 发送 CONNECT 超时".to_string())?
+                .map_err(|e| {
+                    self.closed.store(true, Ordering::SeqCst);
+                    format!("trusttunnel 发送 CONNECT 失败：{e}")
+                })?;
+                let response = tokio::time::timeout(
+                    IO_TIMEOUT,
+                    stream.recv_response(),
+                )
+                .await
+                .map_err(|_| "trusttunnel CONNECT 响应超时".to_string())?
+                .map_err(|e| {
+                    format!("trusttunnel CONNECT 响应失败：{e}")
+                })?;
+                let status = response.status().as_u16();
+                let (send, recv) = stream.split();
+                (status, SendHalf::H3(send), RecvHalf::H3(recv))
+            }
+        };
+        if status == 407 {
+            // 规范 §9.2：407 必须关会话重新认证。
+            self.closed.store(true, Ordering::SeqCst);
+            return Err(
+                "trusttunnel 认证失败（407，用户名/密码错误或凭据过期）"
+                    .into(),
+            );
+        }
+        if status != 200 {
+            return Err(format!(
+                "trusttunnel CONNECT {authority_value} 被拒（HTTP {status}）"
+            ));
+        }
+        Ok((send, recv))
+    }
+
+    pub async fn health_check(&self) -> Result<(), String> {
+        let (mut send, _recv) =
+            self.open_connect(CHECK_AUTHORITY, USER_AGENT).await?;
+        let _ = send.send_data(Bytes::new(), true).await;
+        Ok(())
+    }
+
+    async fn udp_mux(
+        self: &Arc<Self>,
+    ) -> Result<Arc<UdpMux>, String> {
+        let mut guard = self.udp_mux.lock().await;
+        if let Some(mux) = guard.as_ref() {
+            return Ok(mux.clone());
+        }
+        let (send, mut recv) = self
+            .open_connect(UDP_AUTHORITY, UDP_USER_AGENT)
+            .await?;
+        let mux = Arc::new(UdpMux {
+            send: tokio::sync::Mutex::new(send),
+            routes: Mutex::new(HashMap::new()),
+            next_port: Mutex::new(49152),
+        });
+        let mux2 = mux.clone();
+        let session = self.clone();
+        tokio::spawn(async move {
+            let mut decoder = UdpFrameDecoder::new();
+            loop {
+                match recv.recv_data().await {
+                    Ok(Some(data)) => match decoder.push(&data) {
+                        Ok(frames) => {
+                            for frame in frames {
+                                let route = {
+                                    let routes =
+                                        mux2.routes.lock().unwrap();
+                                    routes
+                                        .get(&frame.dst_port)
+                                        .map(|r| {
+                                            (
+                                                r.conn_id,
+                                                r.dst,
+                                                r.dst_port,
+                                                r.sink.clone(),
+                                            )
+                                        })
+                                };
+                                if let Some((
+                                    conn_id,
+                                    dst,
+                                    dst_port,
+                                    sink,
+                                )) = route
+                                {
+                                    if frame.src == dst
+                                        && frame.src_port == dst_port
+                                    {
+                                        sink(
+                                            conn_id,
+                                            Event::UdpData(frame.payload),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    _ => break,
+                }
+            }
+            // _udp2 流结束：通知全部路由并允许重建。
+            let routes: Vec<UdpRoute> = mux2
+                .routes
+                .lock()
+                .unwrap()
+                .drain()
+                .map(|(_, r)| r)
+                .collect();
+            for route in routes {
+                (route.sink)(
+                    route.conn_id,
+                    Event::Error("trusttunnel UDP 流已断开".into()),
+                );
+            }
+            *session.udp_mux.lock().await = None;
+        });
+        *guard = Some(mux.clone());
+        Ok(mux)
+    }
+
+    /// 打开 ICMP 流（编解码见文件头；转发面未接入，见 README）。
+    #[allow(dead_code)] // ICMP 转发面未接入，见文件头
+    pub(crate) async fn open_icmp(
+        &self,
+    ) -> Result<(SendHalf, RecvHalf), String> {
+        self.open_connect(ICMP_AUTHORITY, ICMP_USER_AGENT).await
+    }
+}
+
+// MARK: - Manager 入口（TCP / UDP）
+
+pub async fn run_tcp(
+    cache: Arc<SessionCache>,
+    sink: EventSink,
+    conn_id: u64,
+    cfg: NodeConfig,
+    cfg_key: String,
+    target_host: String,
+    target_port: u16,
+    mut rx: mpsc::Receiver<StreamCmd>,
+) {
+    let result = async {
+        let session = cache.get(cfg, &cfg_key).await?;
+        session
+            .open_connect(
+                &authority(&target_host, target_port),
+                USER_AGENT,
+            )
+            .await
+    }
+    .await;
+    let (mut send, mut recv) = match result {
+        Ok(pair) => pair,
+        Err(e) => {
+            sink(conn_id, Event::Error(e));
+            return;
+        }
+    };
+    sink(conn_id, Event::Connected);
+    let mut write_open = true;
+    let mut was_full = false;
+    loop {
+        tokio::select! {
+            cmd = rx.recv(), if write_open => {
+                match cmd {
+                    Some(StreamCmd::Data(data)) => {
+                        if send.send_data(Bytes::from(data), false).await.is_err() {
+                            break;
+                        }
+                        if was_full && rx.len() < 32 {
+                            was_full = false;
+                            sink(conn_id, Event::Writable);
+                        }
+                    }
+                    Some(StreamCmd::CloseWrite) => {
+                        let _ = send.send_data(Bytes::new(), true).await;
+                        write_open = false;
+                    }
+                    Some(StreamCmd::Cancel) | None => {
+                        send.reset();
+                        recv.stop();
+                        break;
+                    }
+                }
+            }
+            data = recv.recv_data() => {
+                match data {
+                    Ok(Some(bytes)) if !bytes.is_empty() => {
+                        sink(conn_id, Event::Data(bytes.to_vec()));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if rx.len() >= 64 {
+            was_full = true;
+        }
+    }
+    sink(conn_id, Event::Closed);
+}
+
+/// UDP 会话：payload 经 _udp2 多路复用。目标域名在此本地
+/// 解析为 IP（帧格式只有 IP 地址；域名会泄漏到本地 DNS，
+/// README 注明——与 WireGuard 无 dns-server 时同类限制）。
+pub async fn run_udp(
+    cache: Arc<SessionCache>,
+    sink: EventSink,
+    conn_id: u64,
+    cfg: NodeConfig,
+    cfg_key: String,
+    target_host: String,
+    target_port: u16,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
+    if !cfg.tt_udp {
+        sink(
+            conn_id,
+            Event::Error(
+                "trusttunnel 节点 udp=false，UDP 转发已禁用".into(),
+            ),
+        );
+        return;
+    }
+    let setup = async {
+        let dst: IpAddr = match target_host.parse() {
+            Ok(ip) => ip,
+            Err(_) => tokio::net::lookup_host((
+                target_host.as_str(),
+                target_port,
+            ))
+            .await
+            .map_err(|e| format!("解析 UDP 目标 {target_host} 失败：{e}"))?
+            .next()
+            .map(|a| a.ip())
+            .ok_or_else(|| format!("解析 UDP 目标 {target_host} 无结果"))?,
+        };
+        let session = cache.get(cfg, &cfg_key).await?;
+        let mux = session.udp_mux().await?;
+        let src_port = {
+            let mut next = mux.next_port.lock().unwrap();
+            let port = *next;
+            *next = if port >= 65535 { 49152 } else { port + 1 };
+            port
+        };
+        // 合成源地址：FFI UDP 会话无原始源地址，用固定
+        // 私有地址 + 分配端口作 4 元组键（endpoint 据此回程）。
+        let src: IpAddr = if dst.is_ipv6() {
+            IpAddr::V6("fd00::1".parse().unwrap())
+        } else {
+            IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1))
+        };
+        mux.routes.lock().unwrap().insert(
+            src_port,
+            UdpRoute {
+                conn_id,
+                dst,
+                dst_port: target_port,
+                sink: sink.clone(),
+            },
+        );
+        Ok::<_, String>((mux, src, src_port, dst))
+    }
+    .await;
+    let (mux, src, src_port, dst) = match setup {
+        Ok(v) => v,
+        Err(e) => {
+            sink(conn_id, Event::Error(e));
+            return;
+        }
+    };
+    sink(conn_id, Event::Connected);
+    while let Some(payload) = rx.recv().await {
+        let frame = encode_udp_outgoing(
+            src,
+            src_port,
+            dst,
+            target_port,
+            "",
+            &payload,
+        );
+        let mut send = mux.send.lock().await;
+        if send.send_data(Bytes::from(frame), false).await.is_err() {
+            sink(
+                conn_id,
+                Event::Error("trusttunnel UDP 发送失败（会话已断开）".into()),
+            );
+            break;
+        }
+    }
+    mux.routes.lock().unwrap().remove(&src_port);
+}

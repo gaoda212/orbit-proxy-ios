@@ -299,7 +299,7 @@ final class UDPRelay {
                        "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发，丢弃 "
                        + "\(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .direct, .socks5, .ss, .hysteria2, .tuic, .snell, .wireguard:
+        case .direct, .socks5, .ss, .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
             break
         }
         // Surge 节点参数 udp-relay=false 表示该节点不中继 UDP，尊重配置。
@@ -408,7 +408,7 @@ final class UDPRelay {
                                                 queue: queue, logger: logger,
                                                 onPayload: onPayload,
                                                 onFailure: onFailure)
-        case .hysteria2, .tuic, .snell, .wireguard:
+        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
             session = try RustQUICUDPSession(node: node,
                                              targetHost: targetHost,
                                              targetPort: targetPort,

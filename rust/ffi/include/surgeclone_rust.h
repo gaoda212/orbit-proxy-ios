@@ -1,6 +1,8 @@
 // SurgeClone Rust 静态库统一 FFI 头（libsurgeclone_rust.a）。
 // tun2socks 内核符号见 rust/tun2socks/include/tun2socks.h；
-// 本头声明 protocols 部分（Vision / Hysteria2 / TUIC）。
+// 本头声明 protocols 部分（Vision / Hysteria2 / TUIC / Snell /
+// WireGuard / Tailscale 子集 / TrustTunnel；ABI 不随协议增减变化，
+// 节点配置经 JSON 的 protocol 字段区分）。
 // Swift 侧以 @_silgen_name 直接声明，不依赖 bridging header。
 #ifndef SURGECLONE_RUST_H
 #define SURGECLONE_RUST_H

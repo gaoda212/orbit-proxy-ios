@@ -3,7 +3,8 @@ import Foundation
 /// Surge 风格配置解析器。
 /// 支持段落：[General]、[Proxy]、[Proxy Group]、[Rule]、[Host]、[MITM]、
 /// [URL Rewrite]、[Header Rewrite]、[Body Rewrite]、[Map Local]、
-/// [Script]、[Panel]、[WireGuard <name>]（其它段落忽略并警告，
+/// [Script]、[Panel]、[WireGuard <name>]、[Tailscale <name>]
+/// （其它段落忽略并警告，
 /// 见 docs/feature-matrix.md）。
 /// 注释以 #、; 或 // 开头。解析不抛错，问题汇总到 issues。
 public enum SurgeParser {
@@ -31,23 +32,40 @@ public enum SurgeParser {
                 let rawSection = String(line.dropFirst().dropLast())
                     .trimmingCharacters(in: .whitespaces)
                 section = rawSection.lowercased()
-                if section.hasPrefix("wireguard ") {
-                    // [WireGuard <name>]：段名大小写敏感保留。
-                    let name = String(rawSection.dropFirst("wireguard ".count))
+                if section.hasPrefix("wireguard ")
+                    || section.hasPrefix("tailscale ") {
+                    // [WireGuard <name>] / [Tailscale <name>]：
+                    // 段名大小写敏感保留。
+                    let isTailscale = section.hasPrefix("tailscale ")
+                    let prefix = isTailscale
+                        ? "tailscale " : "wireguard "
+                    let label = isTailscale
+                        ? "Tailscale" : "WireGuard"
+                    let name = String(
+                        rawSection.dropFirst(prefix.count))
                         .trimmingCharacters(in: .whitespaces)
+                    let duplicate = isTailscale
+                        ? profile.tailscaleSections.contains(
+                            where: { $0.name == name })
+                        : profile.wireguardSections.contains(
+                            where: { $0.name == name })
                     if name.isEmpty {
                         issues.append(.init(level: .error, line: lineNo,
-                                            message: "[WireGuard] 段缺少名称"))
+                                            message: "[\(label)] 段缺少名称"))
                         section = ""
-                    } else if profile.wireguardSections.contains(
-                        where: { $0.name == name }) {
+                    } else if duplicate {
                         issues.append(.init(level: .error, line: lineNo,
-                                            message: "WireGuard 段重复：\(name)"))
-                        section = "wireguard " + name
+                                            message: "\(label) 段重复：\(name)"))
+                        section = prefix + name
                     } else {
-                        profile.wireguardSections.append(
-                            WireGuardSection(name: name))
-                        section = "wireguard " + name
+                        if isTailscale {
+                            profile.tailscaleSections.append(
+                                TailscaleSection(name: name))
+                        } else {
+                            profile.wireguardSections.append(
+                                WireGuardSection(name: name))
+                        }
+                        section = prefix + name
                     }
                 } else if !["general", "proxy", "proxy group", "rule", "mitm", "url rewrite",
                          "header rewrite", "script", "host", "map local",
@@ -121,11 +139,16 @@ public enum SurgeParser {
                 parseWireGuardSectionLine(
                     line, sectionName: String(sec.dropFirst("wireguard ".count)),
                     lineNo: lineNo, profile: &profile, issues: &issues)
+            case let sec where sec.hasPrefix("tailscale "):
+                parseTailscaleSectionLine(
+                    line, sectionName: String(sec.dropFirst("tailscale ".count)),
+                    lineNo: lineNo, profile: &profile, issues: &issues)
             default:
                 issues.append(.init(level: .warning, line: lineNo, message: "段落外或未知段落的行已忽略：\(line)"))
             }
         }
         mergeWireGuardSections(profile: &profile, issues: &issues)
+        mergeTailscaleSections(profile: &profile, issues: &issues)
         issues += validate(profile)
         return Result(profile: profile, issues: issues)
     }
@@ -140,7 +163,15 @@ public enum SurgeParser {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy 行缺少 = ：\(line)")); return nil
         }
         let name = line[..<eq].trimmingCharacters(in: .whitespaces)
-        let parts = splitCSV(String(line[line.index(after: eq)...]))
+        // trusttunnel 参数值可含逗号（addresses/dns-upstreams
+        // 引号包裹），引号感知切分；其余协议保持原切分。
+        let rawParts = splitCSV(String(line[line.index(after: eq)...]))
+        let isTrustTunnel = ["trusttunnel", "trust-tunnel"]
+            .contains(rawParts.first?.lowercased() ?? "")
+        let parts = isTrustTunnel
+            ? splitCSVRespectingQuotes(
+                String(line[line.index(after: eq)...]))
+            : rawParts
         guard let typeStr = parts.first?.lowercased() else {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy 缺少类型：\(line)")); return nil
         }
@@ -152,21 +183,26 @@ public enum SurgeParser {
         case "wireguard":
             return parseWireGuardProxy(name: name, line: line,
                                        lineNo: lineNo, issues: &issues)
+        case "tailscale":
+            return parseTailscaleProxy(name: name, line: line,
+                                       lineNo: lineNo, issues: &issues)
         case "http", "https", "socks5", "ss", "trojan", "vless", "vmess",
-             "hysteria2", "hy2", "tuic", "snell":
+             "hysteria2", "hy2", "tuic", "snell",
+             "trusttunnel", "trust-tunnel":
             guard parts.count >= 3, let port = Int(parts[2]), (1...65535).contains(port) else {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) 需要 host, port：\(line)")); return nil
             }
             var user: String?, pass: String?
             var options: [String: String] = [:]
             for p in parts.dropFirst(3) {
-                if p.hasPrefix("username=") { user = String(p.dropFirst("username=".count)) }
-                else if p.hasPrefix("password=") { pass = String(p.dropFirst("password=".count)) }
+                if p.hasPrefix("username=") { user = unquote(String(p.dropFirst("username=".count))) }
+                else if p.hasPrefix("password=") { pass = unquote(String(p.dropFirst("password=".count))) }
                 else if let eq = p.firstIndex(of: "=") {
                     // 协议专有参数原样保留：encrypt-method / sni / uuid / ws-path / ws-headers /
                     // tls / skip-cert-verify / flow / udp-relay 等，键名统一小写。
                     let k = p[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
-                    options[k] = String(p[p.index(after: eq)...])
+                    let v = String(p[p.index(after: eq)...])
+                    options[k] = isTrustTunnel ? unquote(v) : v
                 } else {
                     options[p.lowercased()] = "true"
                 }
@@ -222,15 +258,25 @@ public enum SurgeParser {
                         message: "\(name) snell 未声明 version（Surge 缺省 v1，本实现需显式 version=4/5，v6 实验性）"))
                 }
             }
-            // hy2 为 hysteria2 别名，kind 统一 hysteria2。
+            if typeStr == "trusttunnel" || typeStr == "trust-tunnel" {
+                if (user ?? "").isEmpty {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) trusttunnel 缺少 username")); return nil
+                }
+                if (pass ?? "").isEmpty {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) trusttunnel 缺少 password")); return nil
+                }
+            }
+            // hy2/trust-tunnel 为别名，kind 统一。
             let kind = ProxyNode.Kind(
-                rawValue: typeStr == "hy2" ? "hysteria2" : typeStr)!
+                rawValue: typeStr == "hy2" ? "hysteria2"
+                    : typeStr == "trust-tunnel" ? "trusttunnel"
+                    : typeStr)!
             return ProxyNode(name: name, kind: kind,
                              host: parts[1], port: port, username: user, password: pass,
                              options: options)
         default:
             issues.append(.init(level: .error, line: lineNo,
-                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless/vmess/hysteria2/tuic/snell/wireguard）"))
+                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless/vmess/hysteria2/tuic/snell/wireguard/tailscale/trusttunnel）"))
             return nil
         }
     }
@@ -416,6 +462,109 @@ public enum SurgeParser {
             options["wg-peers"] = encodePeersJSON(section.peers)
             profile.proxies[i] = ProxyNode(
                 name: node.name, kind: .wireguard, host: node.host,
+                port: node.port, username: node.username,
+                password: node.password, options: options)
+        }
+    }
+
+// MARK: - Tailscale（[Proxy] 行 + [Tailscale <name>] 段）
+
+    /// 例：TS = tailscale, section-name=my-tailnet
+    ///     TS2 = tailscale, auth-key=tskey-auth-example,
+    ///           control-url=https://headscale.example.com,
+    ///           hostname=surge-ios, accept-routes=true,
+    ///           exit-node=auto
+    /// 内联形态直接并入节点 options（ts-* 前缀）；段形态在
+    /// 解析结束后由 mergeTailscaleSections 并入。未知参数保留
+    /// ts-* 前缀，由 RustProtocols 校验明确报错，不静默丢弃。
+    static func parseTailscaleProxy(name: String, line: String,
+                                    lineNo: Int,
+                                    issues: inout [ProfileIssue]) -> ProxyNode? {
+        guard let eq = line.firstIndex(of: "=") else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Proxy 行缺少 = ：\(line)"))
+            return nil
+        }
+        let parts = splitCSVRespectingQuotes(
+            String(line[line.index(after: eq)...]))
+        var options: [String: String] = [:]
+        for part in parts.dropFirst() {
+            let p = unquote(part)
+            if let e = p.firstIndex(of: "=") {
+                let k = p[..<e].trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                options[k] = unquote(String(p[p.index(after: e)...])
+                    .trimmingCharacters(in: .whitespaces))
+            } else if !p.isEmpty {
+                issues.append(.init(level: .error, line: lineNo,
+                    message: "\(name) tailscale 位置参数无法识别：\(p)"))
+                return nil
+            }
+        }
+        if options["section-name"] != nil {
+            let inlineKeys = ["auth-key", "control-url", "hostname",
+                              "accept-routes", "exit-node",
+                              "interactive-login"]
+            if inlineKeys.contains(where: { options[$0] != nil }) {
+                issues.append(.init(level: .error, line: lineNo,
+                    message: "\(name) tailscale 同时使用 section-name 与内联参数，请只用一种"))
+                return nil
+            }
+            return ProxyNode(name: name, kind: .tailscale,
+                             options: options)
+        }
+        var nodeOptions: [String: String] = [:]
+        let commonKeys: Set<String> = [
+            "test-url", "test-timeout", "underlying-proxy",
+            "interface", "udp-relay",
+        ]
+        for (k, v) in options {
+            nodeOptions[commonKeys.contains(k) ? k : "ts-" + k] = v
+        }
+        return ProxyNode(name: name, kind: .tailscale,
+                         options: nodeOptions)
+    }
+
+    /// [Tailscale <name>] 段一行：key = value。
+    static func parseTailscaleSectionLine(
+        _ line: String, sectionName: String, lineNo: Int,
+        profile: inout Profile, issues: inout [ProfileIssue]) {
+        guard let idx = profile.tailscaleSections.firstIndex(
+            where: { $0.name == sectionName }) else { return }
+        guard let eq = line.firstIndex(of: "=") else {
+            issues.append(.init(level: .warning, line: lineNo,
+                message: "Tailscale 段行缺少 = ：\(line)"))
+            return
+        }
+        let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        let value = line[line.index(after: eq)...]
+            .trimmingCharacters(in: .whitespaces)
+        profile.tailscaleSections[idx].options[key] = unquote(value)
+    }
+
+    /// 把 [Tailscale] 段并入引用它的节点 options（ts-* 前缀）；
+    /// 段缺失明确报错。段内未知键保留 ts-* 供校验报错。
+    static func mergeTailscaleSections(profile: inout Profile,
+                                       issues: inout [ProfileIssue]) {
+        for i in profile.proxies.indices
+        where profile.proxies[i].kind == .tailscale {
+            let node = profile.proxies[i]
+            guard let sectionName = node.option("section-name") else {
+                continue
+            }
+            guard let section = profile.tailscaleSections.first(
+                where: { $0.name == sectionName }) else {
+                issues.append(.init(level: .error, line: 0,
+                    message: "tailscale 节点 \(node.name) 引用的 [Tailscale \(sectionName)] 段不存在"))
+                continue
+            }
+            var options = node.options
+            for (k, v) in section.options {
+                options["ts-" + k] = v
+            }
+            profile.proxies[i] = ProxyNode(
+                name: node.name, kind: .tailscale, host: node.host,
                 port: node.port, username: node.username,
                 password: node.password, options: options)
         }
@@ -1194,11 +1343,12 @@ public enum SurgeParser {
                         message: "节点 \(node.name) 传输 type=\(transport) 未实现（支持 tcp/ws/grpc）"))
                 }
             }
-            // Vision/REALITY/Hysteria2/TUIC/Snell/WireGuard 参数
+            // Vision/REALITY/Hysteria2/TUIC/Snell/WireGuard/
+            // Tailscale/TrustTunnel 参数
             // 校验（未知参数、未编译 Rust 库、REALITY/v6 未实现
             // 均明确提示不静默）。
-            if [.vless, .hysteria2, .tuic, .snell, .wireguard]
-                .contains(node.kind) {
+            if [.vless, .hysteria2, .tuic, .snell, .wireguard,
+                .tailscale, .trusttunnel].contains(node.kind) {
                 for message in RustProtocols.validationIssues(node: node) {
                     let isRealityUnimplemented =
                         message.contains("REALITY 完整握手未实现")

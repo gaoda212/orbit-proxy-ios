@@ -34,6 +34,7 @@ tokio = { version = "1", default-features = false, features = [
     "time",
     "sync",
     "macros",
+    "io-util",
 ] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -53,6 +54,14 @@ webpki-roots = "0.26"
 # 批次 C：Snell Argon2id KDF；WireGuard ChaCha20-Poly1305/XChaCha。
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
+# 批次 D：h2 做 HTTP/2 客户端（TrustTunnel + Tailscale 控制面
+# h2-over-Noise），tokio-rustls 把同一 rustls 栈接到 tokio TCP
+# （不引入第二套 TLS）；xsalsa20poly1305 做 DERP/disco 的
+# NaCl box（X25519 + XSalsa20-Poly1305）。许可证见 README。
+h2 = "0.4"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+xsalsa20poly1305 = "0.9"
+salsa20 = "0.10"
 
 # iOS 扩展内存/体积取向：opt-level=s + fat LTO + 单 codegen-unit +
 # strip 符号，压静态库体积。panic 保持 unwind：FFI 边界用

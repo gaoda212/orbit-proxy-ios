@@ -3,13 +3,13 @@ import Foundation
 // MARK: - 模型层（App 与 Tunnel 扩展共享）
 
 /// 单个代理节点：direct / reject / http / https / socks5 / ss / trojan /
-/// vless / vmess / hysteria2 / tuic / snell / wireguard
-/// （后四者为 Rust 协议，见 RustProtocols）。
+/// vless / vmess / hysteria2 / tuic / snell / wireguard /
+/// tailscale / trusttunnel（后六者为 Rust 协议，见 RustProtocols）。
 /// 协议专有参数放 options：ss 的 encrypt-method；trojan 的 sni、skip-cert-verify；
 /// vless 的 uuid、sni、ws、ws-path、ws-headers、tls、flow。
 public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
-        case direct, reject, http, https, socks5, ss, trojan, vless, vmess, hysteria2, tuic, snell, wireguard
+        case direct, reject, http, https, socks5, ss, trojan, vless, vmess, hysteria2, tuic, snell, wireguard, tailscale, trusttunnel
     }
     public var id: String { name }
     public let name: String
@@ -259,6 +259,18 @@ public struct WireGuardSection: Codable, Equatable, Sendable {
     }
 }
 
+/// [Tailscale <name>] 段：auth-key/control-url/hostname/
+/// accept-routes/exit-node 等存 options（键小写）。解析后由
+/// SurgeParser 把段内容并入引用它的 tailscale 节点 options
+/// （ts-* 前缀），运行时不依赖本结构。
+public struct TailscaleSection: Codable, Equatable, Sendable {
+    public let name: String
+    public var options: [String: String]
+    public init(name: String, options: [String: String] = [:]) {
+        self.name = name; self.options = options
+    }
+}
+
 /// 一份完整配置（对应一个 Surge profile）。
 public struct Profile: Codable, Equatable, Sendable {
     public var general: [String: String] = [:]
@@ -274,6 +286,7 @@ public struct Profile: Codable, Equatable, Sendable {
     public var bodyRewrites: [BodyRewriteRule] = []
     public var panels: [PanelRule] = []
     public var wireguardSections: [WireGuardSection] = []
+    public var tailscaleSections: [TailscaleSection] = []
 
     public init() {}
 

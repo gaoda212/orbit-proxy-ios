@@ -1,7 +1,8 @@
 import Foundation
 
 /// 节点 URI 与订阅文本解析：ss:// / trojan:// / vless:// / vmess:// /
-/// hysteria2://（hy2://）/ tuic:// / snell:// / wireguard://
+/// hysteria2://（hy2://）/ tuic:// / snell:// / wireguard:// /
+/// trusttunnel:// / tt://（官方深链）/ tailscale://
 /// -> ProxyNode。
 ///
 /// 协议参数落点（与 Models / SurgeParser 的 options 约定一致）：
@@ -25,7 +26,8 @@ public enum NodeURI {
         guard let schemeEnd = trimmed.range(of: "://") else { return nil }
         let scheme = trimmed[..<schemeEnd.lowerBound].lowercased()
         guard ["ss", "trojan", "vless", "vmess", "hysteria2", "hy2", "tuic",
-               "snell", "wireguard", "wg"]
+               "snell", "wireguard", "wg", "trusttunnel", "tt",
+               "tailscale"]
             .contains(scheme) else { return nil }
         var rest = String(trimmed[schemeEnd.upperBound...])
 
@@ -35,6 +37,14 @@ public enum NodeURI {
             let raw = String(rest[rest.index(after: hash)...])
             fragmentName = percentDecode(raw).trimmingCharacters(in: .whitespaces)
             rest = String(rest[..<hash])
+        }
+        // tt:// 官方深链：payload 在 ? 后（base64url TLV），
+        // 不能走通用 query 切分。
+        if scheme == "tt" {
+            let payload = rest.hasPrefix("?")
+                ? String(rest.dropFirst()) : rest
+            return parseTTLink(payload: payload,
+                               fragmentName: fragmentName)
         }
         // ?query
         var query: [String: String] = [:]
@@ -55,6 +65,12 @@ public enum NodeURI {
                               fragmentName: fragmentName)
         case "wireguard", "wg":
             return parseWireGuard(authority: rest, query: query,
+                                  fragmentName: fragmentName)
+        case "trusttunnel":
+            return parseTrustTunnel(authority: rest, query: query,
+                                    fragmentName: fragmentName)
+        case "tailscale":
+            return parseTailscale(query: query,
                                   fragmentName: fragmentName)
         case "ss": return parseSS(authority: rest, query: query, fragmentName: fragmentName)
         case "trojan": return parseTrojan(authority: rest, query: query, fragmentName: fragmentName)
@@ -77,7 +93,8 @@ public enum NodeURI {
     /// 支持三种形态：
     /// 1. 整段 base64（可含换行、URL-safe 字母表）解码后逐行 URI；
     /// 2. 逐行 ss:// / trojan:// / vless:// / vmess:// / hysteria2:// /
-    ///    tuic:// / snell:// / wireguard:// URI；
+    ///    tuic:// / snell:// / wireguard:// / trusttunnel:// /
+    ///    tt:// / tailscale:// URI；
     /// 3. Surge 格式行（`HK = ss, example.com, 8388, encrypt-method=..., password=...`），
     ///    包一层 [Proxy] 段复用 SurgeParser 解析；若文本本身含 [Proxy] 段则按完整配置解析。
     /// 空行与 # / // 注释行跳过；无法识别的行（暂不支持协议）跳过。
@@ -102,6 +119,7 @@ public enum NodeURI {
         if lines.contains(where: {
             let t = $0.trimmingCharacters(in: .whitespaces).lowercased()
             return t == "[proxy]" || t.hasPrefix("[wireguard ")
+                || t.hasPrefix("[tailscale ")
         }) {
             return deduplicated(SurgeParser.parse(trimmed).profile.proxies)
         }
@@ -566,6 +584,288 @@ public enum NodeURI {
             kind: .wireguard, options: options)
     }
 
+// MARK: - trusttunnel / tt / tailscale
+
+    /// trusttunnel://username:password@host[:port]
+    /// ?protocol=http3&sni=&skip-cert-verify=1#name
+    /// （本地便利形态；官方形态为 tt:// TLV，见 parseTTLink。
+    /// 未知 query 参数保留，连接校验明确报错。）
+    private static func parseTrustTunnel(
+        authority: String, query: [String: String],
+        fragmentName: String?) -> ProxyNode? {
+        let auth = parseAuthority(authority)
+            ?? parseAuthority(authority + ":443")
+        guard let auth,
+              let colon = auth.userinfo.firstIndex(of: ":") else {
+            return nil
+        }
+        let username = percentDecode(
+            String(auth.userinfo[..<colon]))
+        let password = percentDecode(String(
+            auth.userinfo[auth.userinfo.index(after: colon)...]))
+        guard !username.isEmpty, !password.isEmpty else {
+            return nil
+        }
+        var options: [String: String] = [:]
+        for (key, value) in query {
+            let normalized = key.replacingOccurrences(
+                of: "_", with: "-")
+            switch normalized {
+            case "allow-insecure", "insecure":
+                if isTruthy(value) {
+                    options["skip-cert-verify"] = "true"
+                }
+            case "peer", "servername":
+                if options["sni"] == nil, !value.isEmpty {
+                    options["sni"] = value
+                }
+            default:
+                if !value.isEmpty { options[normalized] = value }
+            }
+        }
+        return ProxyNode(
+            name: nodeName(fragmentName, host: auth.host,
+                           port: auth.port),
+            kind: .trusttunnel, host: auth.host, port: auth.port,
+            username: username, password: password,
+            options: options)
+    }
+
+    /// tailscale://?auth-key=...&control-url=https%3A%2F%2F...
+    /// &hostname=&accept-routes=true&exit-node=auto#name
+    /// （本地便利形态，非官方标准；参数名与 [Tailscale] 段一致，
+    /// 落 options 时加 ts- 前缀。未知参数保留待校验报错。）
+    private static func parseTailscale(
+        query: [String: String],
+        fragmentName: String?) -> ProxyNode? {
+        var options: [String: String] = [:]
+        for (key, value) in query {
+            let normalized = key.replacingOccurrences(
+                of: "_", with: "-")
+            if ["test-url", "underlying-proxy", "interface",
+                "udp-relay"].contains(normalized) {
+                options[normalized] = value
+            } else if !value.isEmpty {
+                options["ts-" + normalized] = value
+            }
+        }
+        let hasAuth = !(options["ts-auth-key"] ?? "").isEmpty
+        let hasIdentity = !(options["ts-machine-key"] ?? "").isEmpty
+            && !(options["ts-node-key"] ?? "").isEmpty
+        guard hasAuth || hasIdentity else { return nil }
+        let name = fragmentName.flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? options["ts-hostname"] ?? "Tailscale"
+        return ProxyNode(name: name, kind: .tailscale,
+                         options: options)
+    }
+
+    /// 官方 tt:// 深链（TrustTunnel DEEP_LINK.md v2）：
+    /// tt://?<base64url TLV>，tag/length 为 QUIC varint，
+    /// 未知 tag 按规范忽略，重复 tag 后者胜（addresses 累加）。
+    /// anti-dpi/client-random/tls-profile/subscription 等
+    /// 未实现特性落 options，由 RustProtocols 明确报错。
+    private static func parseTTLink(
+        payload: String, fragmentName: String?) -> ProxyNode? {
+        guard let data = base64URLDecodeData(payload) else {
+            return nil
+        }
+        let bytes = [UInt8](data)
+        var offset = 0
+        func readVarint() -> UInt64? {
+            guard offset < bytes.count else { return nil }
+            let prefix = bytes[offset] >> 6
+            let length = 1 << Int(prefix)
+            guard offset + length <= bytes.count else { return nil }
+            var value = UInt64(bytes[offset] & 0x3F)
+            for i in 1..<length {
+                value = (value << 8) | UInt64(bytes[offset + i])
+            }
+            offset += length
+            return value
+        }
+        var version: UInt64 = 0
+        var hostname = ""
+        var addresses: [String] = []
+        var customSNI = ""
+        var username = ""
+        var password = ""
+        var name = ""
+        var options: [String: String] = [:]
+        while offset < bytes.count {
+            guard let tag = readVarint(),
+                  let length = readVarint(),
+                  offset + Int(length) <= bytes.count else {
+                return nil
+            }
+            let value = Array(bytes[offset..<(offset + Int(length))])
+            offset += Int(length)
+            let text = String(decoding: value, as: UTF8.self)
+            switch tag {
+            case 0x00:
+                // version 值本身是 varint 编码。
+                var sub = 0
+                guard !value.isEmpty else { return nil }
+                let subLength = 1 << Int(value[0] >> 6)
+                guard value.count >= subLength else { return nil }
+                var v = UInt64(value[0] & 0x3F)
+                for i in 1..<subLength {
+                    v = (v << 8) | UInt64(value[i])
+                }
+                sub = Int(v)
+                version = UInt64(sub)
+            case 0x01: hostname = text
+            case 0x02: addresses.append(text)
+            case 0x03: customSNI = text
+            case 0x04:
+                if value.first == 0 {
+                    options["has-ipv6"] = "false"
+                } else {
+                    options.removeValue(forKey: "has-ipv6")
+                }
+            case 0x05: username = text
+            case 0x06: password = text
+            case 0x07:
+                if value.first != 0 {
+                    options["skip-cert-verify"] = "true"
+                } else {
+                    options.removeValue(forKey: "skip-cert-verify")
+                }
+            case 0x08:
+                options["certificate"] =
+                    Data(value).base64EncodedString()
+            case 0x09:
+                switch value.first {
+                case 0x01: options["protocol"] = "http2"
+                case 0x02: options["protocol"] = "http3"
+                default: return nil
+                }
+            case 0x0A:
+                if value.first != 0 {
+                    options["anti-dpi"] = "true"
+                } else {
+                    options.removeValue(forKey: "anti-dpi")
+                }
+            case 0x0B: options["client-random-prefix"] = text
+            case 0x0C: name = text
+            case 0x0D:
+                // 字符串列表：varint 长度 + UTF-8 逐个。
+                var items: [String] = []
+                var pos = 0
+                while pos < value.count {
+                    let lenPrefix = value[pos] >> 6
+                    let lenBytes = 1 << Int(lenPrefix)
+                    guard pos + lenBytes <= value.count else {
+                        return nil
+                    }
+                    var itemLength = Int(value[pos] & 0x3F)
+                    for i in 1..<lenBytes {
+                        itemLength = (itemLength << 8)
+                            | Int(value[pos + i])
+                    }
+                    pos += lenBytes
+                    guard pos + itemLength <= value.count else {
+                        return nil
+                    }
+                    items.append(String(
+                        decoding: value[pos..<(pos + itemLength)],
+                        as: UTF8.self))
+                    pos += itemLength
+                }
+                options["dns-upstreams"] =
+                    items.joined(separator: ",")
+            case 0x0E:
+                guard text.hasPrefix("https://") else { return nil }
+                options["subscription-url"] = text
+            case 0x0F: options["client-random-auth-key"] = text
+            case 0x10:
+                let profiles = [
+                    "chrome", "chrome-canary", "safari", "firefox",
+                    "okhttp", "openssl", "boringssl",
+                ]
+                guard let raw = value.first,
+                      Int(raw) < profiles.count else { return nil }
+                options["tls-profile"] = profiles[Int(raw)]
+            default:
+                // 规范要求忽略未知 tag（前向兼容）。
+                continue
+            }
+        }
+        guard version <= 2 else { return nil }
+        let displayName = fragmentName.flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? (name.isEmpty ? nil : name)
+        // subscription-only：保留节点，连接/校验时明确报错
+        // tt subscription 拉取未实现，不静默丢弃。
+        if hostname.isEmpty || addresses.isEmpty
+            || username.isEmpty || password.isEmpty {
+            guard options["subscription-url"] != nil else {
+                return nil
+            }
+            return ProxyNode(
+                name: displayName ?? "TrustTunnel",
+                kind: .trusttunnel, options: options)
+        }
+        // addresses 首个作 endpoint；多个时保留全表，
+        // 故障转移未实现由校验明确报错。
+        if addresses.count > 1 {
+            options["addresses"] = addresses.joined(separator: ",")
+        }
+        guard let endpoint = parseHostPort(addresses[0]) else {
+            return nil
+        }
+        if !customSNI.isEmpty {
+            options["sni"] = customSNI
+        } else if hostname != endpoint.host {
+            options["sni"] = hostname
+        }
+        return ProxyNode(
+            name: displayName ?? hostname,
+            kind: .trusttunnel, host: endpoint.host,
+            port: endpoint.port, username: username,
+            password: password, options: options)
+    }
+
+    /// "host:port" / "[v6]:port" -> (host, port)。
+    private static func parseHostPort(
+        _ raw: String) -> (host: String, port: Int)? {
+        let hostRaw: String
+        let portRaw: String
+        if raw.hasPrefix("[") {
+            guard let close = raw.firstIndex(of: "]") else {
+                return nil
+            }
+            hostRaw = String(
+                raw[raw.index(after: raw.startIndex)..<close])
+            let rest = raw[raw.index(after: close)...]
+            guard rest.hasPrefix(":") else { return nil }
+            portRaw = String(rest.dropFirst())
+        } else {
+            guard let colon = raw.lastIndex(of: ":") else {
+                return nil
+            }
+            hostRaw = String(raw[..<colon])
+            portRaw = String(raw[raw.index(after: colon)...])
+            guard !hostRaw.contains(":") else { return nil }
+        }
+        guard !hostRaw.isEmpty, let port = Int(portRaw),
+              (1...65535).contains(port) else { return nil }
+        return (hostRaw.lowercased(), port)
+    }
+
+    private static func base64URLDecodeData(
+        _ s: String) -> Data? {
+        var t = s.filter { !$0.isWhitespace }
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = t.count % 4
+        if remainder == 1 { return nil }
+        if remainder > 0 {
+            t += String(repeating: "=", count: 4 - remainder)
+        }
+        return Data(base64Encoded: t)
+    }
+
     // MARK: - URI 零件
 
     private struct Authority {
@@ -690,10 +990,14 @@ public enum SubscriptionImport {
     /// 值含逗号时原样写出（Surge 格式无转义，极少数密码含逗号的
     /// 节点解析回读可能错位，属格式本身限制）。
     public static func surgeLine(for node: ProxyNode) -> String {
-        if node.kind == .wireguard {
-            // 段内容由 wireguardSectionText 另行输出；行内只引用。
-            var line = "\(node.name) = wireguard, "
-                + "section-name=\(wireguardSectionName(for: node))"
+        if node.kind == .wireguard || node.kind == .tailscale {
+            // 段内容由 *SectionText 另行输出；行内只引用。
+            let isTailscale = node.kind == .tailscale
+            var line = "\(node.name) = "
+                + (isTailscale ? "tailscale" : "wireguard")
+                + ", section-name="
+                + (isTailscale ? tailscaleSectionName(for: node)
+                               : wireguardSectionName(for: node))
             if let testURL = node.option("test-url") {
                 line += ", test-url=\(testURL)"
             }
@@ -713,7 +1017,11 @@ public enum SubscriptionImport {
         for key in node.options.keys.sorted() {
             // uuid 已可能同时在 username 里，避免重复写。
             if key == "uuid", node.username == node.options[key] { continue }
-            parts.append("\(key)=\(node.options[key] ?? "")")
+            let value = node.options[key] ?? ""
+            // 含逗号值加引号（trusttunnel addresses 等；
+            // 解析侧对 trusttunnel 行引号感知切分）。
+            parts.append(value.contains(",")
+                ? "\(key)=\"\(value)\"" : "\(key)=\(value)")
         }
         return "\(node.name) = " + parts.joined(separator: ", ")
     }
@@ -768,6 +1076,37 @@ public enum SubscriptionImport {
         return lines.joined(separator: "\n")
     }
 
+static func tailscaleSectionName(for node: ProxyNode) -> String {
+        if let existing = node.option("section-name"),
+           !existing.isEmpty {
+            return existing
+        }
+        let sanitized = node.name.map {
+            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
+                ? $0 : "-"
+        }
+        return String(sanitized) + "-ts"
+    }
+
+    /// Tailscale 节点 -> [Tailscale <name>] 段文本（无 ts-*
+    /// 内容时返回 nil）。makeProfileText/merge 负责附带输出，
+    /// 保证 surgeLine 的 section-name 引用可回读。
+    public static func tailscaleSectionText(
+        for node: ProxyNode) -> String? {
+        guard node.kind == .tailscale,
+              node.options.keys.contains(
+                where: { $0.hasPrefix("ts-") }) else { return nil }
+        var lines = ["[Tailscale \(tailscaleSectionName(for: node))]"]
+        for key in node.options.keys.sorted()
+        where key.hasPrefix("ts-") {
+            let value = node.options[key] ?? ""
+            if !value.isEmpty {
+                lines.append("\(key.dropFirst(3)) = \(value)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// 生成一份完整新配置（占位规则：局域网直连、其余走订阅组）。
     public static func makeProfileText(nodes: [ProxyNode],
                                        subscriptionURL: String,
@@ -783,7 +1122,8 @@ public enum SubscriptionImport {
         ]
         lines += nodes.map { surgeLine(for: $0) }
         for node in nodes {
-            if let section = wireguardSectionText(for: node) {
+            if let section = wireguardSectionText(for: node)
+                ?? tailscaleSectionText(for: node) {
                 lines += ["", section]
             }
         }
@@ -848,8 +1188,12 @@ public enum SubscriptionImport {
         text = insert(lines: [groupLine], intoSection: "Proxy Group",
                       of: text)
         for node in renamed {
-            if let section = wireguardSectionText(for: node),
-               !text.contains("[WireGuard \(wireguardSectionName(for: node))]") {
+            let section = wireguardSectionText(for: node)
+                ?? tailscaleSectionText(for: node)
+            let header = node.kind == .tailscale
+                ? "[Tailscale \(tailscaleSectionName(for: node))]"
+                : "[WireGuard \(wireguardSectionName(for: node))]"
+            if let section, !text.contains(header) {
                 if !text.hasSuffix("\n") { text += "\n" }
                 text += "\n" + section + "\n"
             }

@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Rust 协议库桥接（Vision/Hysteria2/TUIC/Snell/WireGuard）
+// MARK: - Rust 协议库桥接（Vision/Hysteria2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel）
 //
 // 架构（docs/architecture.md）：新协议实现在 Rust workspace
 // （rust/protocol），与 tun2socks 组装成唯一静态库
@@ -24,7 +24,8 @@ enum RustProtocols {
 
     static var notCompiledError: Upstream.UpstreamError {
         .badNode("Rust 协议库未编译进本构建（Vision/Hysteria2/TUIC/"
-            + "Snell/WireGuard 需以 RUST_PROTOCOLS_ENABLED=1 构建，"
+            + "Snell/WireGuard/Tailscale/TrustTunnel 需以 "
+            + "RUST_PROTOCOLS_ENABLED=1 构建，"
             + "见 README「Rust 核心」）")
     }
 
@@ -126,10 +127,20 @@ enum RustProtocols {
 
     /// 把节点 options 转成 Rust NodeConfig JSON；未知参数明确报错。
     static func configJSON(node: ProxyNode) throws -> String {
-        // WireGuard 无 host/port（endpoint 在 peers 内）。
+        // tt:// subscription-only 节点无 host/port，先明确
+        // 报拉取未实现，而不是含糊的缺少 host/port。
+        if node.kind == .trusttunnel,
+           let subscription = node.option("subscription-url"),
+           !subscription.isEmpty, node.host == nil {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) tt:// subscription-url "
+                + "拉取未实现，请用静态 hostname/addresses 链接")
+        }
+        // WireGuard/Tailscale 无 host/port。
         let host = node.host ?? ""
         let port = node.port ?? 0
-        if node.kind != .wireguard, node.host == nil || node.port == nil {
+        if node.kind != .wireguard, node.kind != .tailscale,
+           node.host == nil || node.port == nil {
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 缺少 host/port")
         }
@@ -309,6 +320,13 @@ enum RustProtocols {
         case .wireguard:
             dict["protocol"] = "wireguard"
             try fillWireGuardConfig(node: node, dict: &dict)
+        case .tailscale:
+            dict["protocol"] = "tailscale"
+            try fillTailscaleConfig(node: node, dict: &dict)
+        case .trusttunnel:
+            dict["protocol"] = "trusttunnel"
+            try fillTrustTunnelConfig(node: node, dict: &dict,
+                                      commonAllowed: commonAllowed)
         default:
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 类型 \(node.kind.rawValue) 不是 Rust 协议")
@@ -435,6 +453,240 @@ enum RustProtocols {
         dict["peers"] = peers
     }
 
+/// Tailscale 节点 options（ts-* 前缀，段合并/内联/URI 同形）
+    /// -> Rust NodeConfig。未知参数与未实现功能（interactive
+    /// login、allow-peer-access、advertise-*、underlying-proxy
+    /// 等）明确报错，不静默忽略。子集范围见 README。
+    private static func fillTailscaleConfig(
+        node: ProxyNode, dict: inout [String: Any]) throws {
+        let allowed: Set<String> = [
+            "section-name", "test-url", "test-timeout", "udp-relay",
+            "underlying-proxy", "interface",
+            "ts-auth-key", "ts-control-url", "ts-hostname",
+            "ts-accept-routes", "ts-exit-node", "ts-derp-only",
+            "ts-dns-server", "ts-mtu", "ts-prefer-ipv6",
+            "ts-listen-port", "ts-ephemeral", "ts-tags",
+            "ts-machine-key", "ts-node-key", "ts-disco-key",
+            // 已知但未实现，单独报错说明。
+            "ts-interactive-login", "ts-allow-peer-access",
+            "ts-accept-incoming", "ts-advertise-exit-node",
+            "ts-advertise-routes", "ts-auto-add-magic-dns-rule",
+            "ts-magic-dns-short-name", "ts-idle-keepalive",
+            "ts-peer-passthrough-ports",
+        ]
+        try rejectUnknownOptions(node: node, allowed: allowed)
+        if let underlying = node.option("underlying-proxy"),
+           !underlying.isEmpty,
+           underlying.uppercased() != "DIRECT" {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) underlying-proxy=\(underlying) "
+                + "未实现（控制面/DERP 暂只能直连）")
+        }
+        if let interface = node.option("interface"),
+           !interface.isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) interface 未实现")
+        }
+        if node.boolOption("ts-interactive-login") {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) interactive-login 未实现，"
+                + "请用 auth-key（Headscale/Tailscale 预授权密钥）")
+        }
+        for key in ["ts-allow-peer-access", "ts-accept-incoming"]
+        where node.boolOption(key) {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) allow-peer-access 未实现"
+                + "（入站连接不支持）")
+        }
+        if node.boolOption("ts-advertise-exit-node") {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) advertise-exit-node 未实现")
+        }
+        if let routes = node.option("ts-advertise-routes"),
+           !routes.isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) advertise-routes 未实现")
+        }
+        if node.boolOption("ts-auto-add-magic-dns-rule") {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) auto-add-magic-dns-rule "
+                + "未实现（请手动加规则把 *.ts.net 路由到本节点）")
+        }
+        if let keepalive = node.option("ts-idle-keepalive"),
+           !keepalive.isEmpty, keepalive != "0", keepalive != "-1" {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) idle-keepalive 未实现")
+        }
+        if let ports = node.option("ts-peer-passthrough-ports"),
+           !ports.isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) peer-passthrough-ports "
+                + "未实现（随 allow-peer-access）")
+        }
+        // magic-dns-short-name：短名解析已实现（恒开）；
+        // 显式 false 的语义差异如实报错而非静默。
+        if let short = node.option("ts-magic-dns-short-name"),
+           ["false", "0", "no"].contains(short.lowercased()) {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) magic-dns-short-name=false "
+                + "未实现（短名解析恒开）")
+        }
+        let authKey = node.option("ts-auth-key") ?? ""
+        let machineKey = node.option("ts-machine-key") ?? ""
+        let nodeKey = node.option("ts-node-key") ?? ""
+        if authKey.isEmpty, machineKey.isEmpty || nodeKey.isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) 缺少 auth-key"
+                + "（或已注册身份的 machine-key+node-key）")
+        }
+        dict["auth_key"] = authKey
+        dict["control_url"] = node.option("ts-control-url") ?? ""
+        dict["hostname"] = node.option("ts-hostname") ?? ""
+        dict["accept_routes"] = node.boolOption("ts-accept-routes")
+        dict["exit_node"] = node.option("ts-exit-node") ?? ""
+        dict["derp_only"] = node.boolOption("ts-derp-only")
+        dict["ephemeral"] = node.boolOption("ts-ephemeral")
+        dict["prefer_ipv6"] = node.boolOption("ts-prefer-ipv6")
+        dict["machine_key"] = machineKey
+        dict["node_key"] = nodeKey
+        dict["disco_key"] = node.option("ts-disco-key") ?? ""
+        if let dns = node.option("ts-dns-server"), !dns.isEmpty {
+            dict["dns_servers"] = dns.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && $0.lowercased() != "system" }
+        }
+        if let tags = node.option("ts-tags"), !tags.isEmpty {
+            dict["tags"] = tags.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+        if let mtu = node.option("ts-mtu"), !mtu.isEmpty {
+            guard let value = Int(mtu), (576...1420).contains(value)
+            else {
+                throw Upstream.UpstreamError.badNode(
+                    "tailscale 节点 \(node.name) mtu 无效（576-1420）")
+            }
+            dict["mtu"] = value
+        }
+        if let listen = node.option("ts-listen-port"),
+           !listen.isEmpty {
+            guard let value = Int(listen),
+                  (0...65535).contains(value) else {
+                throw Upstream.UpstreamError.badNode(
+                    "tailscale 节点 \(node.name) listen-port 无效")
+            }
+            dict["listen_port"] = value
+        }
+    }
+
+    /// TrustTunnel 节点 options -> Rust NodeConfig。tt://
+    /// 的 anti-dpi/client-random/tls-profile/subscription 等
+    /// 未实现特性明确报错；未知参数明确报错。
+    private static func fillTrustTunnelConfig(
+        node: ProxyNode, dict: inout [String: Any],
+        commonAllowed: Set<String>) throws {
+        let allowed = commonAllowed.union([
+            "protocol", "upstream-protocol", "h3", "udp",
+            "pinsha256", "pin-sha256", "certificate", "cert-der",
+            "addresses", "has-ipv6", "dns-upstreams",
+            "anti-dpi", "client-random-prefix",
+            "client-random-auth-key", "tls-profile",
+            "subscription-url",
+        ])
+        try rejectUnknownOptions(node: node, allowed: allowed)
+        guard let username = node.username
+                ?? node.option("username"), !username.isEmpty else {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) 缺少 username")
+        }
+        guard let password = node.password
+                ?? node.option("password"), !password.isEmpty else {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) 缺少 password")
+        }
+        dict["username"] = username
+        dict["password"] = password
+        var proto = (node.option("protocol")
+            ?? node.option("upstream-protocol") ?? "").lowercased()
+        if let h3 = node.option("h3"), !h3.isEmpty {
+            let wantH3 = ["true", "1", "yes"].contains(h3.lowercased())
+            let implied = wantH3 ? "http3" : "http2"
+            if !proto.isEmpty, proto != implied,
+               !(proto == "h3" && wantH3),
+               !(proto == "h2" && !wantH3) {
+                throw Upstream.UpstreamError.badNode(
+                    "trusttunnel 节点 \(node.name) protocol 与 h3 参数冲突")
+            }
+            proto = implied
+        }
+        if !proto.isEmpty {
+            guard ["http2", "h2", "http3", "h3"].contains(proto) else {
+                throw Upstream.UpstreamError.badNode(
+                    "trusttunnel 节点 \(node.name) protocol=\(proto) "
+                    + "未实现（支持 http2/http3）")
+            }
+            dict["tt_protocol"] = proto
+        }
+        var udp = true
+        if let raw = node.option("udp"), !raw.isEmpty {
+            udp = ["true", "1", "yes"].contains(raw.lowercased())
+        }
+        if let raw = node.option("udp-relay"), !raw.isEmpty {
+            let relay = ["true", "1", "yes"].contains(raw.lowercased())
+            if node.option("udp") != nil, relay != udp {
+                throw Upstream.UpstreamError.badNode(
+                    "trusttunnel 节点 \(node.name) udp 与 udp-relay 冲突")
+            }
+            udp = relay
+        }
+        dict["tt_udp"] = udp
+        if let pin = node.option("pinsha256")
+            ?? node.option("pin-sha256"), !pin.isEmpty {
+            dict["pin_sha256"] = pin
+        }
+        if let cert = node.option("certificate")
+            ?? node.option("cert-der"), !cert.isEmpty {
+            dict["cert_der_b64"] = cert
+        }
+        if let addresses = node.option("addresses"),
+           addresses.split(separator: ",").count > 1 {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) 多 endpoint 地址故障转移"
+                + "未实现（tt:// addresses 仅用首个时请删其余）")
+        }
+        if node.boolOption("anti-dpi") {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) anti-dpi 未实现")
+        }
+        for key in ["client-random-prefix", "client-random-auth-key"]
+        where !(node.option(key) ?? "").isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) \(key) 未实现")
+        }
+        if let profile = node.option("tls-profile"),
+           !profile.isEmpty,
+           !["boringssl", "none"].contains(profile.lowercased()) {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) tls-profile=\(profile) "
+                + "指纹模拟未实现")
+        }
+        if let subscription = node.option("subscription-url"),
+           !subscription.isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) tt:// subscription-url "
+                + "拉取未实现，请用静态 hostname/addresses 链接")
+        }
+        if let dns = node.option("dns-upstreams"), !dns.isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) dns-upstreams 未实现")
+        }
+        if let hasIPv6 = node.option("has-ipv6"),
+           ["false", "0", "no"].contains(hasIPv6.lowercased()) {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) has-ipv6=false 未实现")
+        }
+    }
+
     /// client-id 三种形态 -> 6 hex：83/12/235、六位 hex、
     /// 四字符 base64（3 字节）。
     private static func normalizeClientID(
@@ -493,7 +745,7 @@ enum RustProtocols {
                 // 连接时明确报错）；参数本身无效作错误由调用方区分。
                 issues.append("\(error)")
             }
-        case .hysteria2, .tuic, .snell, .wireguard:
+        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
             do { _ = try configJSON(node: node) }
             catch { issues.append("\(error)") }
             if !isCompiledIn {

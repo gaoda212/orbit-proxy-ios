@@ -10,6 +10,8 @@ pub enum ProtocolKind {
     Tuic,
     Snell,
     Wireguard,
+    Tailscale,
+    Trusttunnel,
 }
 
 /// WireGuard peer（Surge [WireGuard] 段 peer=(...) 或内联参数）。
@@ -116,6 +118,69 @@ pub struct NodeConfig {
     pub mtu: u32,
     #[serde(default)]
     pub peers: Vec<WgPeerConfig>,
+    // MARK: TrustTunnel（批次 D）
+    /// TrustTunnel Basic 认证用户名（password 复用上方字段）。
+    #[serde(default)]
+    pub username: String,
+    /// TrustTunnel 传输："http2"（默认）或 "http3"。
+    #[serde(default)]
+    pub tt_protocol: String,
+    /// TrustTunnel UDP 多路复用开关（默认开；关时 UDP 明确报错）。
+    #[serde(default = "default_true")]
+    pub tt_udp: bool,
+    /// tt:// certificate 标签的 DER 链（base64）；非空时叶子证书
+    /// 须与链首 DER 完全一致（pinning），见 trusttunnel.rs。
+    #[serde(default)]
+    pub cert_der_b64: String,
+    // MARK: Tailscale（批次 D，客户端子集）
+    #[serde(default)]
+    pub auth_key: String,
+    /// 控制面 URL；空 = https://controlplane.tailscale.com。
+    /// Headscale 等兼容服务填其 https URL。
+    #[serde(default)]
+    pub control_url: String,
+    #[serde(default)]
+    pub hostname: String,
+    /// 接受子网路由（AllowedIPs 非默认路由部分）。
+    #[serde(default)]
+    pub accept_routes: bool,
+    /// 出口节点选择器："" / "none" / "auto" / 名称 / IP / StableID。
+    #[serde(default)]
+    pub exit_node: String,
+    /// 强制只走 DERP 中继（不做直连 UDP/STUN/disco）。
+    #[serde(default)]
+    pub derp_only: bool,
+    /// 通告子网路由 / 出口节点 / 入站访问：本子集未实现，
+    /// 配置出现时明确报错（见 tailscale::validate_config）。
+    #[serde(default)]
+    pub advertise_routes: Vec<String>,
+    #[serde(default)]
+    pub advertise_exit_node: bool,
+    #[serde(default)]
+    pub allow_peer_access: bool,
+    /// 稳定身份私钥（machine/node/disco，base64 或 64 hex，
+    /// 可带 privkey: 前缀）；全空则每次引擎启动生成新身份
+    /// 重新注册（auth key 须可复用，见 README 限制）。
+    #[serde(default)]
+    pub machine_key: String,
+    #[serde(default)]
+    pub node_key: String,
+    #[serde(default)]
+    pub disco_key: String,
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// 注册时请求标签（tag:...），需 auth key/ACL 允许。
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub prefer_ipv6: bool,
+    /// 直连 UDP 本地端口，0=随机。
+    #[serde(default)]
+    pub listen_port: u16,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl NodeConfig {
@@ -127,7 +192,10 @@ impl NodeConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.protocol != ProtocolKind::Wireguard {
+        if !matches!(
+            self.protocol,
+            ProtocolKind::Wireguard | ProtocolKind::Tailscale
+        ) {
             if self.host.is_empty() {
                 return Err("节点缺少 host".into());
             }
@@ -255,6 +323,12 @@ impl NodeConfig {
             }
             ProtocolKind::Wireguard => {
                 crate::wireguard::validate_config(self)?;
+            }
+            ProtocolKind::Tailscale => {
+                crate::tailscale::validate_config(self)?;
+            }
+            ProtocolKind::Trusttunnel => {
+                crate::trusttunnel::validate_config(self)?;
             }
         }
         Ok(())
