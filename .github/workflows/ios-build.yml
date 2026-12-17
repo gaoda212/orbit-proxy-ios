@@ -78,7 +78,7 @@ jobs:
           xcodebuild test \
             -project SurgeClone.xcodeproj \
             -scheme SurgeClone \
-            -destination 'platform=iOS Simulator,name=iPhone 15' \
+            -destination 'platform=iOS Simulator,name=iPhone 17' \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED"
