@@ -1,12 +1,13 @@
-# SurgeClone
+# Orbit
 
-参照 Surge 的通用形态自研的 iOS 代理 App。长期架构定版为
+Orbit 是一款 iOS 代理 App：原生液态玻璃界面、全协议出站、
+规则分流、DNS/Fake-IP、MITM 重写与脚本。架构为
 **Rust 核心 + Swift 薄壳**（见 [docs/architecture.md](docs/architecture.md)）：
-可移植逻辑（协议/tun2socks/规则/配置/DNS 等）逐步迁入单一 Rust
-workspace、单一静态库；SwiftUI 液态玻璃 UI、PacketTunnelProvider/NE、
-Keychain/证书、JavaScriptCore、通知/Widget 保留 Swift（平台必须）。
-分阶段迁移、不大爆炸重写。未使用 Surge 的商标、图标或专有代码；
-配置格式为通用形态的自研实现。仅供学习与自用研究。
+协议、tun2socks 内核等可移植逻辑在单一 Rust workspace、单一
+静态库 `liborbit_rust.a` 中；SwiftUI 液态玻璃 UI、
+PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
+保留 Swift（平台必须）。配置语法兼容 Surge 风格 profile，
+已有配置可直接迁移。仅供学习与自用研究。
 
 ## 当前状态（2026-12-17）
 
@@ -17,7 +18,7 @@ Keychain/证书、JavaScriptCore、通知/Widget 保留 Swift（平台必须）�
   基础设施故障**（build 与 rust job 同时秒失败、代码未跑），
   批次 A–D 的 CI 结果待基础设施恢复后以最新运行为准；
   本地 Rust `cargo test` 已真跑（见下）。
-- **功能差距矩阵**：对照 Surge 公开手册的逐项核对见
+- **功能矩阵**：逐项功能状态见
   [docs/feature-matrix.md](docs/feature-matrix.md)
   （已实现 / 本次补齐 / 平台限制 / 暂缓）。
 - **Rust 内核集成已验证**：手动触发 `enable_tun2socks=1` 的构建
@@ -27,7 +28,7 @@ Keychain/证书、JavaScriptCore、通知/Widget 保留 Swift（平台必须）�
   Developer 账号（99 美元/年）+ NetworkExtension entitlement 申请批准，
   以及一台 Mac（自己的、租的或借的）做签名与调试。免费 Apple ID
   侧载无法使用 Packet Tunnel。
-- 开发优先级（已定）：**先完善未实现功能并对照 Surge 手册补齐，再补全协议**（Snell v5/WireGuard/Tailscale 子集/TrustTunnel 已落地，Snell v6 待公开规范）。
+- 开发优先级：**先完善功能，再补全协议**（Snell v5/WireGuard/Tailscale 子集/TrustTunnel 已落地，Snell v6 待公开规范）。
 - **阶段二批次 B**：VLESS Vision（Rust padding）、REALITY 认证原语
   （完整握手未实现、明确报错）、Hysteria2 / TUIC v5（Rust
   quinn+rustls QUIC 客户端）已落地，开关 `RUST_PROTOCOLS_ENABLED=1`
@@ -46,7 +47,7 @@ Keychain/证书、JavaScriptCore、通知/Widget 保留 Swift（平台必须）�
 ## 架构
 
 ```
-SurgeClone/
+Orbit/
   App/                  SwiftUI 五页：首页 / 策略 / 请求 / 配置 / 设置
                         （规则明细从配置页进入）
     HomeView.swift        电源开关、连接时长、当前策略/出口节点、流量与速率曲线
@@ -96,9 +97,9 @@ SurgeClone/
   rust/                 Rust workspace（单一静态库，见 docs/architecture.md）
     tun2socks/          smoltcp TCP TUN 内核（rlib）
     protocol/           Vision/REALITY/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel（rlib）
-    ffi/                门面 crate，唯一 staticlib libsurgeclone_rust.a
+    ffi/                门面 crate，唯一 staticlib liborbit_rust.a
   Tests/                单元测试（持续补充）
-  docs/feature-matrix.md  对照 Surge 手册的功能差距矩阵
+  docs/feature-matrix.md  功能矩阵（已实现/平台限制/暂缓）
   docs/architecture.md    Rust 核心 + Swift 薄壳定版与迁移进度
   project.yml           XcodeGen 工程描述（deployment target iOS 16）
   example.conf          示例配置（占位节点，无真实凭据）
@@ -337,7 +338,7 @@ SurgeClone/
 
 架构定版与迁移进度见 [docs/architecture.md](docs/architecture.md)。
 `rust/` 单一 workspace、一份 Cargo.lock，门面 crate `rust/ffi`
-按 feature 组装唯一静态库 `libsurgeclone_rust.a` 只链接进 Tunnel：
+按 feature 组装唯一静态库 `liborbit_rust.a` 只链接进 Tunnel：
 
 - `TUN2SOCKS_ENABLED=1`：smoltcp 0.14（0BSD）用户态 TCP 栈，
   any_ip 透明终结 IPv4/IPv6 TCP，事件回调 + C FFI，Swift 桥接
@@ -353,7 +354,7 @@ SurgeClone/
   （conn_id + Connected/Data/UdpData/Closed/Error/Writable
   背压），单一 tokio runtime（2 worker 线程），QUIC 连接按
   节点缓存复用、空闲 120 秒回收。FFI 头
-  `rust/ffi/include/surgeclone_rust.h`。
+  `rust/ffi/include/orbit_rust.h`。
 - 两开关都关时默认构建不依赖 Rust 工具链；相关节点连接时
   明确报错并说明启用方式。App 进程不链接 Rust 库，App 内
   经代理 HTTP 测速对 Hy2/TUIC 节点会明确失败（Tunnel 内正常）。
@@ -379,7 +380,7 @@ SurgeClone/
 - GitHub Actions：手动触发 workflow 并勾选对应开关
   （workflow 侧支持以仓库现状为准）。
 
-## 未实现 / 限制（不要当成完整 Surge）
+## 未实现 / 限制
 
 - **真机未验证**：以上均为 CI 编译 + 单元测试 + 内核 host 测试结论；
   隧道实际转发、MITM 信任链、扩展内存等需真机实测。
@@ -438,13 +439,13 @@ CI 基础设施故障（job 秒失败、代码未跑），恢复前以本地
 
 ```bash
 brew install xcodegen
-cd SurgeClone
+cd Orbit
 xcodegen generate
-open SurgeClone.xcodeproj
+open Orbit.xcodeproj
 ```
 
 真机运行前置：付费开发者账号；把占位 Bundle ID / App Group
-（`com.example.surgeclone`、`.tunnel`、`group.com.example.surgeclone`）
+（`com.example.orbit`、`.tunnel`、`group.com.example.orbit`）
 换成自己的，四处保持一致（`project.yml`、`App/VPNManager.swift`、
 `Core/SharedConfig.swift`，entitlements 由 XcodeGen 生成）；
 开发者后台注册 App ID 与 App Group，Xcode 里选 Team 并勾选
