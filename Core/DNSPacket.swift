@@ -328,6 +328,122 @@ public enum DNSPacket {
         return out
     }
 
+    /// [Host] 固定 IP 应答：A 查询配 IPv4、AAAA 配 IPv6 时返回一条
+    /// 地址记录；类型不匹配返回 NODATA（NOERROR 空应答）。
+    public static func makeAddressResponse(query: Data, ip: String,
+                                           ttl: UInt32 = 60) throws -> Data {
+        let message = try parse(query)
+        guard let question = message.questions.first else {
+            throw DNSPacketError.tooShort("查询无问题段")
+        }
+        guard let bytes = IPAddressFormat.bytes(ip) else {
+            throw DNSPacketError.badLabel("固定 IP 无效：\(ip)")
+        }
+        let matches = (question.type == DNSRecordType.a && bytes.count == 4)
+            || (question.type == DNSRecordType.aaaa && bytes.count == 16)
+        guard matches else {
+            return try makeResponse(query: query, message: message,
+                                    responseCode: DNSResponseCode.noError,
+                                    answers: [])
+        }
+        let answer = DNSRecord(name: question.name, type: question.type,
+                               recordClass: question.queryClass, ttl: ttl,
+                               rdata: Data(bytes))
+        return try makeResponse(query: query, message: message,
+                                responseCode: DNSResponseCode.noError,
+                                answers: [answer])
+    }
+
+    /// 以原查询为模板换问题名（[Host] 别名解析用）：保留 ID、flags、
+    /// 问题类型/类与附加段（EDNS），只替换第一个问题名。
+    public static func makeQueryLike(_ query: Data, name: String) throws -> Data {
+        let message = try parse(query)
+        guard let question = message.questions.first else {
+            throw DNSPacketError.tooShort("查询无问题段")
+        }
+        let b = [UInt8](query)
+        let (_, afterName) = try decodeName(b, at: 12)
+        let tailStart = afterName + 4
+        guard tailStart <= b.count else {
+            throw DNSPacketError.truncated("问题段越界")
+        }
+        var out = Data(b[0..<12])
+        out += try encodeName(name)
+        out += u16Bytes(question.type)
+        out += u16Bytes(question.queryClass)
+        out += Data(b[tailStart...])
+        return out
+    }
+
+    /// 把上游响应（别名查询结果）的问题段换回原查询问题段，
+    /// 使客户端看到的问题名与自己发出的一致。应答名压缩指针仍指
+    /// 偏移 12（问题名位置不变），RDATA 不受影响。
+    public static func replacingQuestion(in response: Data,
+                                         withQuery query: Data) throws -> Data {
+        let responseMessage = try parse(response)
+        let queryMessage = try parse(query)
+        guard !responseMessage.questions.isEmpty,
+              !queryMessage.questions.isEmpty else {
+            throw DNSPacketError.tooShort("报文无问题段")
+        }
+        func questionRange(_ data: Data, count: Int) throws -> Range<Int> {
+            let b = [UInt8](data)
+            var offset = 12
+            for _ in 0..<count {
+                let (_, next) = try decodeName(b, at: offset)
+                offset = next + 4
+                guard offset <= b.count else {
+                    throw DNSPacketError.truncated("问题段越界")
+                }
+            }
+            return 12..<offset
+        }
+        let responseRange = try questionRange(
+            response, count: responseMessage.questions.count)
+        let queryRange = try questionRange(
+            query, count: queryMessage.questions.count)
+        let r = [UInt8](response)
+        let q = [UInt8](query)
+        var out = Data(r[0..<12])
+        // QDCOUNT 以原查询为准（通常同为 1）。
+        out[4] = q[4]
+        out[5] = q[5]
+        out += Data(q[queryRange])
+        out += Data(r[responseRange.upperBound...])
+        return out
+    }
+
+    // MARK: TCP 传输（TC 截断回退，RFC 1035 §4.2.2）
+
+    /// 报文 TC（truncated）位是否为 1：UDP 响应被截断，需 TCP 重查。
+    public static func isTruncated(_ data: Data) -> Bool {
+        let b = [UInt8](data.prefix(4))
+        guard b.count >= 4 else { return false }
+        return b[2] & 0x02 != 0
+    }
+
+    /// DNS over TCP 帧：2 字节大端长度前缀 + 报文。
+    public static func tcpFramed(_ message: Data) -> Data {
+        var out = u16Bytes(UInt16(min(message.count, 0xFFFF)))
+        out += message.prefix(0xFFFF)
+        return out
+    }
+
+    /// 从 TCP 字节流缓冲中提取一条完整报文；不足返回 nil（继续收），
+    /// 长度字段为 0 视为畸形返回空 Data（调用方应断开）。
+    public static func extractTCPMessage(
+        from buffer: Data) -> (message: Data, consumed: Int)? {
+        guard buffer.count >= 2 else { return nil }
+        let b = [UInt8](buffer.prefix(2))
+        let length = Int(b[0]) << 8 | Int(b[1])
+        if length == 0 { return (Data(), 2) }
+        guard buffer.count >= 2 + length else { return nil }
+        let start = buffer.startIndex
+        let message = Data(buffer[buffer.index(start, offsetBy: 2)
+                                  ..< buffer.index(start, offsetBy: 2 + length)])
+        return (message, 2 + length)
+    }
+
     private static func u16Bytes(_ value: UInt16) -> Data {
         Data([UInt8(value >> 8), UInt8(value & 0xFF)])
     }
@@ -358,6 +474,14 @@ public struct DNSServerEndpoint: Equatable {
 public struct DNSConfig: Equatable {
     public var servers: [DNSServerEndpoint] = []
     public var dohURL: URL?
+    /// encrypted-dns-server 可写多个 https DoH（逗号分隔），逐个尝试；
+    /// dohURL 为第一个（兼容旧调用方）。quic/tls 形式暂不支持并记 issue。
+    public var dohURLs: [URL] = []
+    /// always-real-ip 域名模式：Fake-IP 开启时这些域名仍真实解析。
+    public var alwaysRealIPPatterns: [String] = []
+    /// hijack-dns：true 或服务器列表；本实现 UDP/53 恒拦截，
+    /// 该键仅作显式声明与 NEDNSSettings 触发，不改变拦截范围。
+    public var hijackDNS: Bool = false
     public var fakeIPEnabled: Bool = false
     public var fakeIPRange: String = "198.18.0.1/16"
     /// 配置里是否显式出现了任一 DNS 相关键（决定 NEDNSSettings 是否
@@ -400,13 +524,31 @@ public struct DNSConfig: Equatable {
             .trimmingCharacters(in: .whitespaces), !raw.isEmpty {
             config.hasExplicitDNSSettings = true
             config.upstreamConfigured = true
-            if let url = URL(string: raw),
-               url.scheme?.lowercased() == "https", url.host != nil {
-                config.dohURL = url
-            } else {
-                config.issues.append(
-                    "encrypted-dns-server 不是合法的 https URL：\(raw)（已忽略）")
+            for item in raw.split(separator: ",") {
+                let token = item.trimmingCharacters(in: .whitespaces)
+                if token.isEmpty { continue }
+                if let url = URL(string: token),
+                   url.scheme?.lowercased() == "https", url.host != nil {
+                    config.dohURLs.append(url)
+                } else {
+                    config.issues.append(
+                        "encrypted-dns-server 项不是合法的 https DoH URL"
+                        + "（quic/tls 加密 DNS 暂不支持）：\(token)（已忽略）")
+                }
             }
+            config.dohURL = config.dohURLs.first
+        }
+        if let raw = lowered["always-real-ip"] {
+            config.hasExplicitDNSSettings = true
+            config.alwaysRealIPPatterns = raw.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { !$0.isEmpty }
+        }
+        if let raw = lowered["hijack-dns"]?
+            .trimmingCharacters(in: .whitespaces), !raw.isEmpty {
+            config.hasExplicitDNSSettings = true
+            config.hijackDNS = !["false", "0", "no"]
+                .contains(raw.lowercased())
         }
         if let raw = lowered["fake-ip"] {
             config.hasExplicitDNSSettings = true
@@ -422,7 +564,7 @@ public struct DNSConfig: Equatable {
     }
 
     /// 解析 `host` / `host:port` / `[ipv6]` / `[ipv6]:port`。
-    static func parseEndpoint(_ token: String) -> DNSServerEndpoint? {
+    public static func parseEndpoint(_ token: String) -> DNSServerEndpoint? {
         if token.hasPrefix("[") {
             guard let close = token.firstIndex(of: "]") else { return nil }
             let host = String(token[token.index(after: token.startIndex)..<close])

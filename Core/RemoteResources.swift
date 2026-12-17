@@ -48,15 +48,17 @@ public enum RemoteResources {
     /// 正常传 nil 走 App Group 容器（取不到容器时退回 Caches 目录）。
     public static func cachedResource(for urlString: String,
                                       directory: URL? = nil) -> CachedResource? {
+        return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return nil }
         let key = cacheKey(for: urlString)
         let textURL = dir.appendingPathComponent(key + ".txt")
-        guard let text = try? String(contentsOf: textURL, encoding: .utf8) else { return nil }
+        guard let data = SharedFileCoordinator.read(textURL),
+              let text = String(data: data, encoding: .utf8) else { return nil }
         // fetchedAt 优先读元数据，缺失/损坏时退回原文文件修改时间。
         var fetchedAt: Date?
         let metaURL = dir.appendingPathComponent(key + ".json")
-        if let data = try? Data(contentsOf: metaURL),
+        if let data = SharedFileCoordinator.read(metaURL),
            let meta = try? JSONDecoder().decode(CacheMetadata.self, from: data) {
             fetchedAt = Date(timeIntervalSince1970: meta.fetchedAt)
         } else if let attrs = try? FileManager.default.attributesOfItem(atPath: textURL.path),
@@ -64,6 +66,8 @@ public enum RemoteResources {
             fetchedAt = mtime
         }
         return CachedResource(text: text, fetchedAt: fetchedAt ?? .distantPast)
+    
+        }
     }
 
     /// 只取缓存原文。
@@ -75,37 +79,44 @@ public enum RemoteResources {
     @discardableResult
     public static func store(text: String, for urlString: String,
                              fetchedAt: Date = Date(), directory: URL? = nil) -> Bool {
+        return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return false }
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let key = cacheKey(for: urlString)
             // 先写原文再写元数据：元数据写失败时还能靠文件 mtime 判断新鲜度。
-            try Data(text.utf8).write(to: dir.appendingPathComponent(key + ".txt"),
-                                      options: .atomic)
+            guard SharedFileCoordinator.write(Data(text.utf8), to: dir.appendingPathComponent(key + ".txt")) else { return false }
             let meta = CacheMetadata(fetchedAt: fetchedAt.timeIntervalSince1970)
-            try JSONEncoder().encode(meta)
-                .write(to: dir.appendingPathComponent(key + ".json"), options: .atomic)
+            guard SharedFileCoordinator.write(try JSONEncoder().encode(meta), to: dir.appendingPathComponent(key + ".json")) else { return false }
             return true
         } catch {
             return false
+        }
+    
         }
     }
 
     /// 删除某个 URL 的缓存。
     public static func removeCached(for urlString: String, directory: URL? = nil) {
+        return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return }
         let key = cacheKey(for: urlString)
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent(key + ".txt"))
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent(key + ".json"))
+        SharedFileCoordinator.remove(dir.appendingPathComponent(key + ".txt"))
+        SharedFileCoordinator.remove(dir.appendingPathComponent(key + ".json"))
+    
+        }
     }
 
     /// 清空全部远程资源缓存。
     public static func clearCache(directory: URL? = nil) {
+        return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return }
-        try? FileManager.default.removeItem(at: dir)
+        SharedFileCoordinator.remove(dir)
+    
+        }
     }
 
     /// 是否需要刷新：无缓存，或距上次拉取已超过 interval 秒。
@@ -170,7 +181,7 @@ public enum RemoteResources {
                 line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
                 if line.count >= 2,
                    (line.hasPrefix("'") && line.hasSuffix("'"))
-                    || (line.hasPrefix("\"") && line.hasSuffix("\"")) {
+                    || (line.hasPrefix(""") && line.hasSuffix(""")) {
                     line = String(line.dropFirst().dropLast())
                 }
             }
@@ -527,9 +538,36 @@ public enum RemoteResources {
         return errors
     }
 
+    /// 拉取一份订阅/资源文本（订阅一键导入用）：流式限长、超时同刷新，
+    /// 错误只带主机名不带完整链接。成功后同时写缓存（policy-path
+    /// 后续刷新可复用）。
+    public static func downloadText(urlString: String) async throws -> String {
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host != nil else {
+            throw DownloadError.transport("链接无效（仅支持 http/https）")
+        }
+        let host = url.host ?? "未知主机"
+        do {
+            let data = try await download(url: url)
+            guard !data.isEmpty,
+                  let text = String(data: data, encoding: .utf8) else {
+                throw DownloadError.transport("响应为空或不是 UTF-8 文本（\(host)）")
+            }
+            store(text: text, for: urlString)
+            return text
+        } catch let error as DownloadError {
+            throw DownloadError.transport("\(error.description)（\(host)）")
+        } catch {
+            throw DownloadError.transport(
+                "\(error.localizedDescription)（\(host)）")
+        }
+    }
+
     // MARK: - 下载（流式限长）
 
-    private enum DownloadError: Error, CustomStringConvertible {
+    enum DownloadError: Error, CustomStringConvertible, LocalizedError {
+        var errorDescription: String? { description }
         case httpStatus(Int)
         case tooLarge
         case transport(String)

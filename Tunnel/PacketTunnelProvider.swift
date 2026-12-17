@@ -214,7 +214,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 任务只捕获 engine、不强引用 self，stopTunnel 时取消，避免扩展泄漏。
     private func startLatencyLoop(engine: RuleEngine) {
         latencyTask?.cancel()
-        let groups = engine.profile.groups.filter { $0.kind == .urlTest || $0.kind == .fallback }
+        let groups = engine.profile.groups.filter {
+            [.urlTest, .fallback, .loadBalance, .smart].contains($0.kind)
+        }
         guard !groups.isEmpty else { return }
         latencyTask = Task {
             await Self.latencyLoop(engine: engine, groups: groups)

@@ -109,6 +109,8 @@ struct MITMContext {
     /// 已编译的重写引擎（LocalProxyServer 缓存传入，避免每会话重编译正则）。
     let urlEngine: URLRewriteEngine
     let headerEngine: HeaderRewriteEngine
+    let mapLocalEngine: MapLocalEngine
+    let bodyEngine: BodyRewriteEngine
 }
 
 struct MITMResult {
@@ -309,6 +311,56 @@ enum X509Builder {
         return DER.sequence(parts)
     }
 
+    /// 从证书 DER 提取 subject Name 的完整 TLV（导入 CA 签叶子时
+    /// 作 issuer 用，保证与 CA subject 逐字节一致）。
+    /// Certificate ::= SEQ { tbs SEQ { [0] version?, serial, signature,
+    /// issuer, validity, subject, ... }, ... }
+    static func subjectNameDER(certDER: Data) -> Data? {
+        let bytes = [UInt8](certDER)
+        func readTLV(at offset: Int) -> (tag: UInt8, contentStart: Int,
+                                          end: Int)? {
+            guard offset + 2 <= bytes.count else { return nil }
+            let tag = bytes[offset]
+            var i = offset + 1
+            // 多字节 tag 不出现在证书顶层结构，遇到即放弃。
+            guard tag & 0x1F != 0x1F else { return nil }
+            let firstLength = bytes[i]
+            i += 1
+            let length: Int
+            if firstLength & 0x80 == 0 {
+                length = Int(firstLength)
+            } else {
+                let count = Int(firstLength & 0x7F)
+                guard count >= 1, count <= 4, i + count <= bytes.count
+                else { return nil }
+                var value = 0
+                for _ in 0..<count {
+                    value = value << 8 | Int(bytes[i])
+                    i += 1
+                }
+                length = value
+            }
+            guard i + length <= bytes.count else { return nil }
+            return (tag, i, i + length)
+        }
+        guard let outer = readTLV(at: 0), outer.tag == 0x30,
+              let tbs = readTLV(at: outer.contentStart), tbs.tag == 0x30
+        else { return nil }
+        var offset = tbs.contentStart
+        var fields: [(start: Int, end: Int)] = []
+        while offset < tbs.end, fields.count < 8 {
+            guard let field = readTLV(at: offset) else { return nil }
+            fields.append((offset, field.end))
+            offset = field.end
+        }
+        // 有 [0] version 时 subject 是第 6 个字段（下标 5），否则第 5 个。
+        let hasVersion = fields.first.map { bytes[$0.start] == 0xA0 } ?? false
+        let subjectIndex = hasVersion ? 5 : 4
+        guard fields.count > subjectIndex else { return nil }
+        let subject = fields[subjectIndex]
+        return Data(bytes[subject.start..<subject.end])
+    }
+
     /// 构造并签发证书，返回 DER。
     /// - issuerPrivateKey: 签名私钥（CA 自签时即自身私钥；叶子为 CA 私钥）。
     /// - dnsNames / ipAddresses: SAN（叶子必填其一；CA 传空）。
@@ -316,7 +368,8 @@ enum X509Builder {
                                  subjectPublicKey: SecKey, issuerPrivateKey: SecKey,
                                  isCA: Bool, dnsNames: [String],
                                  ipAddresses: [Data], authorityKeyID: Data?,
-                                 notBefore: Date, notAfter: Date) throws -> Data {
+                                 notBefore: Date, notAfter: Date,
+                                 issuerNameDER: Data? = nil) throws -> Data {
         let (spki, rawPublic) = try subjectPublicKeyInfo(subjectPublicKey)
         let ski = subjectKeyID(publicKeyRaw: rawPublic)
         let issuerKind = keyType(issuerPrivateKey)
@@ -371,7 +424,9 @@ enum X509Builder {
             DER.explicit(0, DER.integer(2)),                    // version v3
             DER.integer(unsignedBytes: serial),
             sigAlgId,
-            name(commonName: issuerCN),
+            // 导入 CA 时 issuer 必须与 CA 证书 subject 逐字节一致，
+            // 否则链校验失败；自签 CA 用 name(CN) 构造。
+            issuerNameDER ?? name(commonName: issuerCN),
             DER.sequence([DER.time(notBefore), DER.time(notAfter)]),
             name(commonName: subjectCN),
             spki,
@@ -573,7 +628,43 @@ final class MITMCAStore: @unchecked Sendable {
     /// App 与 Tunnel 读不到同一把 CA 密钥，协调者需补 entitlement）。
     private(set) var usedSharedAccessGroup: Bool
     private var cachedCA: (key: SecKey, cert: SecCertificate, der: Data, ski: Data)?
+    /// cachedCA 的 issuer Name DER（导入 CA 为其 subject 原文；
+    /// 本地自签 CA 为 nil，签发时按 CN 构造）。
+    private var cachedIssuerNameDER: Data?
+    /// cachedCA 来源标识：local，或导入 p12 的内容哈希（配置变更检测）。
+    private var cachedCASource = ""
+    /// [MITM] ca-p12 / ca-passphrase 配置（configure 注入）。
+    private var configuredP12: String?
+    private var configuredPassphrase: String?
+    /// 已失败过的导入来源哈希，避免每连接重试+刷日志。
+    private var failedImportSource: String?
     private var leafCache: [String: (identity: sec_identity_t, expiry: Date)] = [:]
+
+    /// 注入 [MITM] 配置（LocalProxyServer 在预生成/首个连接前调用）。
+    /// ca-p12 变化时清缓存，下次 ensureCA 重新导入；ca-p12 为空
+    /// 表示用本地自签 CA。口令不落日志。
+    func configure(mitm: MITMConfig) {
+        let p12 = mitm.options["ca-p12"]?.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let passphrase = mitm.options["ca-passphrase"]
+        lock.lock()
+        defer { lock.unlock() }
+        if configuredP12 != p12 || configuredPassphrase != passphrase {
+            configuredP12 = (p12?.isEmpty == true) ? nil : p12
+            configuredPassphrase = passphrase
+            cachedCA = nil
+            cachedIssuerNameDER = nil
+            cachedCASource = ""
+            failedImportSource = nil
+            leafCache.removeAll()
+        }
+    }
+
+    /// 是否配置了导入 CA（设置页/日志展示用，不含口令）。
+    var usesImportedCA: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return configuredP12 != nil
+    }
 
     /// - Parameter accessGroup: 默认 App Group ID（需 keychain-access-groups
     ///   entitlement 包含该 ID 才能与 App 共享；缺失时自动回退并记录）。
@@ -594,6 +685,8 @@ final class MITMCAStore: @unchecked Sendable {
         let result: (cert: SecCertificate, der: Data, ski: Data)
         if let cachedCA {
             result = (cachedCA.cert, cachedCA.der, cachedCA.ski)
+        } else if let imported = tryImportConfiguredCA() {
+            result = imported
         } else {
             do {
                 result = try ensureCALocked()
@@ -620,6 +713,8 @@ final class MITMCAStore: @unchecked Sendable {
         if let key = existingKey, let (cert, der) = existingCert {
             let ski = try ski(of: key)
             cachedCA = (key, cert, der, ski)
+            cachedIssuerNameDER = nil
+            cachedCASource = "local"
             return (cert, der, ski)
         }
         let key: SecKey
@@ -649,7 +744,116 @@ final class MITMCAStore: @unchecked Sendable {
         try storeCACert(cert)
         let ski = try ski(of: key)
         cachedCA = (key, cert, der, ski)
+        cachedIssuerNameDER = nil
+        cachedCASource = "local"
         return (cert, der, ski)
+    }
+
+    /// 尝试导入 [MITM] ca-p12 作为 CA identity。成功返回 CA 三元组
+    /// 并缓存（私钥只在内存，不写 Keychain——配置本身已含私钥材料，
+    /// 避免再复制一份）；未配置返回 nil；导入失败明确日志后返回 nil，
+    /// 调用方回退本地自签 CA（同一来源只失败一次，不反复重试刷屏）。
+    /// ca-p12 形态：base64 文本（Surge 写法，可含换行），或本地
+    /// 绝对路径 / file://（App Group 容器内文件）。
+    /// 须在 lock 内调用（ensureCA 已持锁）。
+    private func tryImportConfiguredCA()
+        -> (cert: SecCertificate, der: Data, ski: Data)? {
+        guard let p12Text = configuredP12, !p12Text.isEmpty else {
+            return nil
+        }
+        let sourceID = SHA256.hash(data: Data(p12Text.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        if failedImportSource == sourceID { return nil }
+        do {
+            let p12Data = try Self.decodeP12(p12Text)
+            let identity = try Self.importP12Identity(
+                data: p12Data, passphrase: configuredPassphrase)
+            var certRef: SecCertificate?
+            guard SecIdentityCopyCertificate(identity, &certRef)
+                    == errSecSuccess, let cert = certRef else {
+                throw MITMError.identity("ca-p12 中无证书")
+            }
+            var keyRef: SecKey?
+            guard SecIdentityCopyPrivateKey(identity, &keyRef)
+                    == errSecSuccess, let key = keyRef else {
+                throw MITMError.identity("ca-p12 中无私钥")
+            }
+            // 签名能力预检：EC/RSA 且支持 SHA256 签名才可用作 CA。
+            let algorithm: SecKeyAlgorithm =
+                X509Builder.keyType(key) == .rsa
+                ? .rsaSignatureMessagePKCS1v15SHA256
+                : .ecdsaSignatureMessageX962SHA256
+            guard SecKeyIsAlgorithmSupported(key, .sign, algorithm) else {
+                throw MITMError.identity(
+                    "ca-p12 私钥不支持 SHA256 签名（仅 EC/RSA CA 可用）")
+            }
+            let der = SecCertificateCopyData(cert) as Data
+            let ski = try ski(of: key)
+            cachedCA = (key, cert, der, ski)
+            cachedIssuerNameDER = X509Builder.subjectNameDER(certDER: der)
+            cachedCASource = sourceID
+            leafCache.removeAll()
+            NSLog("[SurgeClone] MITM 已导入配置 CA（ca-p12），"
+                  + "叶子证书将由该 CA 签发；请确保设备已信任该 CA")
+            return (cert, der, ski)
+        } catch {
+            failedImportSource = sourceID
+            NSLog("[SurgeClone] MITM ca-p12 导入失败，回退本地自签 CA：\(error)")
+            return nil
+        }
+    }
+
+    /// ca-p12 文本 -> PKCS#12 字节：base64（去空白）或本地文件。
+    private static func decodeP12(_ text: String) throws -> Data {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("file://") {
+            let url = trimmed.hasPrefix("file://")
+                ? URL(string: trimmed) : URL(fileURLWithPath: trimmed)
+            guard let url, let data = try? Data(contentsOf: url),
+                  !data.isEmpty else {
+                throw MITMError.identity("ca-p12 文件不可读：\(trimmed)")
+            }
+            return data
+        }
+        let compact = trimmed.filter { !$0.isWhitespace }
+        guard let data = Data(base64Encoded: compact), !data.isEmpty else {
+            throw MITMError.identity("ca-p12 不是合法 base64")
+        }
+        return data
+    }
+
+    /// SecPKCS12Import 导入 identity：依次尝试配置口令、空口令、
+    /// 无口令参数（不同工具导出的 p12 对空口令处理不一致）。
+    private static func importP12Identity(data: Data,
+                                          passphrase: String?) throws
+        -> SecIdentity {
+        var attempts: [String?] = []
+        if let passphrase { attempts.append(passphrase) }
+        attempts.append("")
+        attempts.append(nil)
+        var lastStatus: OSStatus = errSecParam
+        for attempt in attempts {
+            var items: CFArray?
+            let options: CFDictionary
+            if let attempt {
+                options = [kSecImportExportPassphrase as String: attempt]
+                    as CFDictionary
+            } else {
+                options = [:] as CFDictionary
+            }
+            let status = SecPKCS12Import(data as CFData, options, &items)
+            lastStatus = status
+            guard status == errSecSuccess,
+                  let dicts = items as? [[String: Any]] else { continue }
+            for dict in dicts {
+                if let identity = dict[kSecImportItemIdentity as String] {
+                    return identity as! SecIdentity
+                }
+            }
+        }
+        throw MITMError.identity(
+            "SecPKCS12Import 失败（status=\(lastStatus)），"
+            + "请核对 ca-p12 内容与 ca-passphrase")
     }
 
     /// 删除 CA 密钥与证书并清缓存（下次 ensureCA 生成全新 CA，
@@ -658,6 +862,9 @@ final class MITMCAStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         cachedCA = nil
+        cachedIssuerNameDER = nil
+        cachedCASource = ""
+        failedImportSource = nil
         leafCache.removeAll()
         var query: [String: Any] = [
             kSecClass as String: kSecClassKey,
@@ -712,6 +919,7 @@ final class MITMCAStore: @unchecked Sendable {
         let ca = try ensureCA()
         lock.lock()
         let caKey = cachedCA?.key
+        let issuerNameDER = cachedIssuerNameDER
         lock.unlock()
         guard let caKey else { throw MITMError.certificate("CA 私钥不可用") }
 
@@ -730,11 +938,14 @@ final class MITMCAStore: @unchecked Sendable {
         let now = Date()
         let expiry = now.addingTimeInterval(396 * 86_400)
         let leafDER = try X509Builder.buildCertificate(
-            subjectCN: normalized, issuerCN: Self.caCommonName,
+            subjectCN: normalized,
+            issuerCN: (SecCertificateCopySubjectSummary(ca.cert)
+                       as String?) ?? Self.caCommonName,
             subjectPublicKey: leafPublic, issuerPrivateKey: caKey,
             isCA: false, dnsNames: dnsNames, ipAddresses: ipAddresses,
             authorityKeyID: ca.ski,
-            notBefore: now.addingTimeInterval(-86_400), notAfter: expiry)
+            notBefore: now.addingTimeInterval(-86_400), notAfter: expiry,
+            issuerNameDER: issuerNameDER)
         guard SecCertificateCreateWithData(nil, leafDER as CFData) != nil else {
             throw MITMError.certificate("叶子证书 DER 不被系统接受（\(normalized)）")
         }
@@ -1262,6 +1473,8 @@ final class MITMSession: @unchecked Sendable {
     private let clientReader: StreamReader
     private let urlEngine: URLRewriteEngine
     private let headerEngine: HeaderRewriteEngine
+    private let mapLocalEngine: MapLocalEngine
+    private let bodyEngine: BodyRewriteEngine
     private let skipServerCertVerify: Bool
     private var upstreamStream: NWConnectionStream?
     private var upstreamReader: StreamReader?
@@ -1280,6 +1493,8 @@ final class MITMSession: @unchecked Sendable {
         self.clientReader = StreamReader(counting)
         self.urlEngine = context.urlEngine
         self.headerEngine = context.headerEngine
+        self.mapLocalEngine = context.mapLocalEngine
+        self.bodyEngine = context.bodyEngine
         let opt = context.profile.mitm.options["skip-server-cert-verify"] ?? ""
         self.skipServerCertVerify = ["true", "1", "yes"].contains(opt.lowercased())
     }
@@ -1344,6 +1559,13 @@ final class MITMSession: @unchecked Sendable {
                 return
             }
 
+            // Map Local：命中直接合成响应并关连接，不发上游。
+            if let mapped = mapLocalEngine.decide(url: url) {
+                NSLog("[SurgeClone] MITM Map Local 命中：\(mapped.rule)")
+                try await client.send(mapped.response.serialized())
+                return
+            }
+
             let framing: HTTPBodyFraming
             do {
                 framing = try HTTPFraming.requestFraming(head)
@@ -1354,11 +1576,29 @@ final class MITMSession: @unchecked Sendable {
             head.headers = headerEngine.apply(phase: .request, url: url,
                                               headers: head.headers)
 
-            // 脚本钩子（请求阶段）。
+            // 脚本钩子（请求阶段）与 Body Rewrite 共用 body 收集：
+            // 任一需要即整段收集；Body Rewrite 先于脚本应用。
             var collectedBody: Data?
             var bodyConsumed = false
+            let bodyRewriteRequest = bodyEngine.matches(
+                phase: "http-request", url: url)
+            if bodyRewriteRequest, context.scriptHook == nil {
+                do {
+                    let collected = try await collectBody(
+                        reader: clientReader, stream: client,
+                        framing: framing, cap: Self.requestBodyCap)
+                    collectedBody = bodyEngine.apply(
+                        phase: "http-request", url: url, body: collected)
+                    bodyConsumed = true
+                } catch {
+                    try await sendError(statusCode: 413,
+                                        reason: "Payload Too Large")
+                    return
+                }
+            }
             if let hook = context.scriptHook {
                 let wantsBody = hook.mitmWantsRequestBody(url: url)
+                    || bodyRewriteRequest
                 if wantsBody {
                     do {
                         collectedBody = try await collectBody(
@@ -1369,6 +1609,10 @@ final class MITMSession: @unchecked Sendable {
                         return
                     }
                     bodyConsumed = true
+                    if bodyRewriteRequest, let collected = collectedBody {
+                        collectedBody = bodyEngine.apply(
+                            phase: "http-request", url: url, body: collected)
+                    }
                 }
                 let message = MITMHTTPMessage(method: method, url: url,
                                               headers: head.headers, body: collectedBody)
@@ -1528,8 +1772,24 @@ final class MITMSession: @unchecked Sendable {
 
         var collectedBody: Data?
         var bodyConsumed = false
+        let bodyRewriteResponse = bodyEngine.matches(
+            phase: "http-response", url: url)
+        if bodyRewriteResponse, context.scriptHook == nil {
+            do {
+                let collected = try await collectBody(
+                    reader: reader, stream: upstream,
+                    framing: framing, cap: Self.responseBodyCap)
+                collectedBody = bodyEngine.apply(
+                    phase: "http-response", url: url, body: collected)
+                bodyConsumed = true
+            } catch {
+                try await sendError(statusCode: 502, reason: "Bad Gateway")
+                return false
+            }
+        }
         if let hook = context.scriptHook {
             let wantsBody = hook.mitmWantsResponseBody(url: url, statusCode: statusCode)
+                || bodyRewriteResponse
             if wantsBody {
                 do {
                     collectedBody = try await collectBody(
@@ -1540,6 +1800,10 @@ final class MITMSession: @unchecked Sendable {
                     return false
                 }
                 bodyConsumed = true
+                if bodyRewriteResponse, let collected = collectedBody {
+                    collectedBody = bodyEngine.apply(
+                        phase: "http-response", url: url, body: collected)
+                }
             }
             let message = MITMHTTPMessage(url: url, statusCode: statusCode,
                                           headers: head.headers, body: collectedBody)

@@ -70,6 +70,8 @@ struct UDPRelayCounters {
     var rejectedDropped = 0
     var unsupportedDropped = 0
     var responsePackets = 0
+    var dnsOverLimitDropped = 0
+    var sendOverLimitDropped = 0
 }
 
 final class UDPRelay {
@@ -102,6 +104,10 @@ final class UDPRelay {
 
     private let sessionIdleTimeout: TimeInterval = 120
     private let maxSessions = 512
+    /// DNS 在途查询上限（Task  spawn 前拦截，与 DNSService 内部
+    /// 并发上限双层背压）：超限丢弃，客户端自行重试。
+    private let maxInFlightDNS = 128
+    private var inFlightDNS = 0   // 只在 queue 上访问
 
     init(engine: RuleEngine, dnsService: DNSService) {
         self.engine = engine
@@ -205,16 +211,33 @@ final class UDPRelay {
 
     private func handleDNS(parsed: ParsedIPPacket, segment: UDPSegment) {
         let query = segment.payload
-        Task { [weak self] in
-            guard let self, let response = await self.dnsService.handle(query: query)
-            else { return }
-            self.queue.async { [weak self] in
-                guard let self, self.running else { return }
-                self.emitResponse(payload: response,
-                                  fromAddress: parsed.destinationAddress,
-                                  fromPort: segment.destinationPort,
-                                  toAddress: parsed.sourceAddress,
-                                  toPort: segment.sourcePort)
+        // 在 queue 上做在途计数，超限不 spawn Task 直接丢弃。
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            guard self.inFlightDNS < self.maxInFlightDNS else {
+                self.bump { $0.dnsOverLimitDropped += 1 }
+                self.logger.log(
+                    category: "dns-over-limit",
+                    "DNS 在途查询达上限 \(self.maxInFlightDNS)，新查询丢弃")
+                return
+            }
+            self.inFlightDNS += 1
+            Task { [weak self] in
+                let response = await self?.dnsService.handle(
+                    query: query, sourceIP: parsed.sourceString,
+                    sourcePort: Int(segment.sourcePort),
+                    inboundPort: Int(segment.destinationPort))
+                guard let self else { return }
+                self.queue.async { [weak self] in
+                    guard let self else { return }
+                    self.inFlightDNS = max(0, self.inFlightDNS - 1)
+                    guard self.running, let response else { return }
+                    self.emitResponse(payload: response,
+                                      fromAddress: parsed.destinationAddress,
+                                      fromPort: segment.destinationPort,
+                                      toAddress: parsed.sourceAddress,
+                                      toPort: segment.sourcePort)
+                }
             }
         }
     }
@@ -239,8 +262,28 @@ final class UDPRelay {
             targetHost = parsed.destinationString
         }
 
-        let decision = engine.decision(host: targetHost, port: Int(segment.destinationPort))
+        let decision = engine.decision(
+            host: targetHost, port: Int(segment.destinationPort),
+            context: RuleMatchContext(
+                protocolName: "UDP",
+                inboundPort: Int(segment.destinationPort),
+                sourceIP: parsed.sourceString,
+                sourcePort: Int(segment.sourcePort)))
         let node = decision.node
+        // block-quic：UDP/443（QUIC）按配置丢弃，迫使应用回退 TCP。
+        // all=全部、all-proxy=走代理的、per-policy 近似为非 DIRECT。
+        if segment.destinationPort == 443 {
+            let blockQUIC = (engine.profile.general["block-quic"] ?? "")
+                .lowercased()
+            if blockQUIC == "all"
+                || ((blockQUIC == "all-proxy" || blockQUIC == "per-policy")
+                    && node.kind != .direct) {
+                bump { $0.rejectedDropped += 1 }
+                logger.log(category: "block-quic",
+                           "block-quic=\(blockQUIC) 丢弃 QUIC \(targetHost):443")
+                return
+            }
+        }
 
         switch node.kind {
         case .reject:
@@ -410,6 +453,25 @@ class UDPSessionBase {
     let onPayload: (Data) -> Void
     let onFailure: (String) -> Void
 
+    /// 单会话在途发送上限（背压）：NWConnection send 队列无界，
+    /// 上游黑洞时数据报会无限堆积占内存；超限丢弃新数据报
+    /// （UDP 本身允许丢包，应用层会重传/降速）。
+    static let maxPendingSends = 128
+    private let sendGateLock = NSLock()
+    private var pendingSends = 0
+
+    /// 占一个发送槽；满返回 false（调用方丢弃并限流日志）。
+    func acquireSendSlot() -> Bool {
+        sendGateLock.lock(); defer { sendGateLock.unlock() }
+        guard pendingSends < Self.maxPendingSends else { return false }
+        pendingSends += 1
+        return true
+    }
+    func releaseSendSlot() {
+        sendGateLock.lock(); defer { sendGateLock.unlock() }
+        pendingSends = max(0, pendingSends - 1)
+    }
+
     init(onPayload: @escaping (Data) -> Void,
          onFailure: @escaping (String) -> Void) {
         self.onPayload = onPayload
@@ -481,8 +543,10 @@ final class DirectUDPSession: UDPSessionBase {
 
     override func send(payload: Data) {
         guard !isCancelled else { return }
+        guard acquireSendSlot() else { return }   // 背压丢弃，见基类说明
         connection.send(content: payload,
                         completion: .contentProcessed { [weak self] error in
+            self?.releaseSendSlot()
             if let error, let self, !self.isCancelled {
                 self.onFailure("直连 UDP 发送失败：\(error.localizedDescription)")
             }
@@ -725,16 +789,23 @@ final class Socks5UDPSession: UDPSessionBase {
             return
         }
         lock.unlock()
+        guard acquireSendSlot() else {
+            logger.log(category: "socks5-send-full",
+                       "SOCKS5 UDP 在途发送达上限，丢弃数据报")
+            return
+        }
         do {
             let datagram = try Socks5UDPDatagram.encode(
                 host: targetHost, port: targetPort, payload: payload)
             udp.send(content: datagram,
                      completion: .contentProcessed { [weak self] error in
+                self?.releaseSendSlot()
                 if let error, let self, !self.isCancelled {
                     self.onFailure("SOCKS5 UDP 发送失败：\(error.localizedDescription)")
                 }
             })
         } catch {
+            releaseSendSlot()
             logger.log(category: "socks5-encode",
                        "SOCKS5 UDP 封装失败，丢弃：\(error)")
         }
@@ -827,6 +898,11 @@ final class ShadowsocksUDPSession: UDPSessionBase {
 
     override func send(payload: Data) {
         guard !isCancelled else { return }
+        guard acquireSendSlot() else {
+            logger.log(category: "ss-send-full",
+                       "ss UDP 在途发送达上限，丢弃数据报")
+            return
+        }
         do {
             let salt = ProxyRandom.bytes(method.saltLength)
             let subkey = Shadowsocks.subkey(masterKey: masterKey, salt: salt,
@@ -836,11 +912,13 @@ final class ShadowsocksUDPSession: UDPSessionBase {
                                       method: method, key: subkey)
             connection.send(content: wire,
                             completion: .contentProcessed { [weak self] error in
+                self?.releaseSendSlot()
                 if let error, let self, !self.isCancelled {
                     self.onFailure("ss UDP 发送失败：\(error.localizedDescription)")
                 }
             })
         } catch {
+            releaseSendSlot()
             logger.log(category: "ss-udp-encrypt",
                        "ss UDP 加密失败，丢弃：\(error)")
         }

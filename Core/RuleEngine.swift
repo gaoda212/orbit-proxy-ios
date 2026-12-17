@@ -1,5 +1,53 @@
 import Foundation
 
+/// 规则匹配上下文：host/port 之外，各数据路径还能提供的事实。
+/// - HTTP 代理：User-Agent、完整 URL（普通 HTTP）、PROTOCOL=HTTP/HTTPS、
+///   IN-PORT=本地代理端口、SRC-IP/SRC-PORT=回环客户端地址；
+/// - UDP/DNS：PROTOCOL=UDP（DNS 查询另标 DOH 仅当走 DoH 上游时由
+///   调用方标注）、SRC-IP/SRC-PORT=TUN 包源地址；
+/// - tun2socks TCP：PROTOCOL=TCP、SRC-IP/SRC-PORT（桥接提供时）。
+/// 上下文缺失时对应规则不命中，不假装。
+public struct RuleMatchContext: Equatable, Sendable {
+    public var userAgent: String?
+    public var url: String?
+    /// HTTP / HTTPS / TCP / UDP / DOH（大小写不敏感比较）。
+    public var protocolName: String?
+    /// 入站端口（本地代理监听端口等），供 IN-PORT。
+    public var inboundPort: Int?
+    public var sourceIP: String?
+    public var sourcePort: Int?
+    /// 网络类型 WIFI / CELLULAR / WIRED，供 subnet 组 TYPE 条件。
+    public var networkType: String?
+    public init(userAgent: String? = nil, url: String? = nil,
+                protocolName: String? = nil, inboundPort: Int? = nil,
+                sourceIP: String? = nil, sourcePort: Int? = nil,
+                networkType: String? = nil) {
+        self.userAgent = userAgent
+        self.url = url
+        self.protocolName = protocolName
+        self.inboundPort = inboundPort
+        self.sourceIP = sourceIP
+        self.sourcePort = sourcePort
+        self.networkType = networkType
+    }
+    public static let none = RuleMatchContext()
+}
+
+/// SCRIPT 规则求值请求（传给 type=rule 脚本的 $request 子集）。
+public struct RuleScriptRequest: Equatable, Sendable {
+    public let scriptName: String
+    public let host: String
+    public let port: Int?
+    public let context: RuleMatchContext
+    public init(scriptName: String, host: String, port: Int?,
+                context: RuleMatchContext) {
+        self.scriptName = scriptName
+        self.host = host
+        self.port = port
+        self.context = context
+    }
+}
+
 /// 规则引擎：按配置顺序逐条匹配，返回策略名，再把策略组解析到具体节点。
 public final class RuleEngine: @unchecked Sendable {
     // 线程安全：代理转发（多队列）、UDP/DNS、测速任务、远程资源刷新会
@@ -11,8 +59,23 @@ public final class RuleEngine: @unchecked Sendable {
     private var _ruleSets: [String: [Rule]] = [:]
     private var _latencies: [String: Int] = [:]
     private var _geoIP: GeoIPDatabase?
+    private var _asnDatabase: GeoIPDatabase?
+    /// load-balance 轮询计数（组名 -> 下一个序号）。
+    private var loadBalanceCounters: [String: Int] = [:]
+    /// load-balance persistent=true 时同目标固定成员（组|host -> 成员名）。
+    private var loadBalanceSticky: [String: String] = [:]
+    /// SCRIPT 规则同步求值器（SharedConfig 注入脚本引擎实现）；
+    /// nil 时 SCRIPT 规则不命中并只提示一次。
+    private var _scriptEvaluator: ((RuleScriptRequest) -> Bool)?
+    private var didLogMissingScriptEvaluator = false
+    /// 出站模式：rule（按规则，默认）/ direct（全部直连）/
+    /// global-proxy（全部走主策略组）。$surge.setOutboundMode 设置。
+    private var _outboundMode = "rule"
+    private var didLogMissingASN = false
     /// 无库提示是否已打过：只提示一次，注入/更换库后重置，避免刷屏。
     private var didLogMissingGeoIP = false
+    /// URL-REGEX 编译缓存（pattern -> 正则，nil 为不安全/无效）。
+    private var regexCache: [String: NSRegularExpression?] = [:]
 
     public private(set) var profile: Profile {
         get { lock.lock(); defer { lock.unlock() }; return _profile }
@@ -44,6 +107,36 @@ public final class RuleEngine: @unchecked Sendable {
         }
     }
 
+    /// ASN 数据库（[General] asn-db-url），IP-ASN 规则据此查 ASN 号。
+    /// 为 nil 时 IP-ASN 永不命中（Surge 内置库，本实现需用户提供）。
+    public var asnDatabase: GeoIPDatabase? {
+        get { lock.lock(); defer { lock.unlock() }; return _asnDatabase }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _asnDatabase = newValue
+            didLogMissingASN = false
+        }
+    }
+
+    public var scriptEvaluator: ((RuleScriptRequest) -> Bool)? {
+        get { lock.lock(); defer { lock.unlock() }; return _scriptEvaluator }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _scriptEvaluator = newValue
+            didLogMissingScriptEvaluator = false
+        }
+    }
+
+    public var outboundMode: String {
+        get { lock.lock(); defer { lock.unlock() }; return _outboundMode }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _outboundMode = ["rule", "direct", "global-proxy"]
+                .contains(newValue.lowercased())
+                ? newValue.lowercased() : "rule"
+        }
+    }
+
     public init(profile: Profile) {
         self._profile = profile
         for g in profile.groups where g.kind == .select {
@@ -65,50 +158,101 @@ public final class RuleEngine: @unchecked Sendable {
 
     /// 对一个目标主机（域名或 IP 字面量）做决策，返回最终节点。
     /// - Parameter host: 目标主机名或 IP 字符串（不含端口）。
-    public func decide(host: String, port: Int? = nil) -> ProxyNode {
-        let policy = matchPolicy(host: host.lowercased(), port: port)
-        return resolve(policy: policy, depth: 0)
+    public func decide(host: String, port: Int? = nil,
+                       context: RuleMatchContext = .none) -> ProxyNode {
+        let policy = matchPolicy(host: host.lowercased(), port: port,
+                                 context: context)
+        return resolve(policy: policy, depth: 0, targetHost: host.lowercased())
     }
 
     /// 返回命中的策略名（未命中且无 FINAL 时返回 DIRECT）。
-    public func matchPolicy(host: String, port: Int? = nil) -> String {
-        matchedRule(host: host, port: port)?.policy ?? "DIRECT"
+    public func matchPolicy(host: String, port: Int? = nil,
+                            context: RuleMatchContext = .none) -> String {
+        matchedRule(host: host, port: port, context: context)?.policy ?? "DIRECT"
     }
 
     /// 返回命中的规则（RULE-SET/DOMAIN-SET 命中时返回该条本身）；无命中返回 nil。
-    /// port 供 DEST-PORT 规则匹配，nil 时该类规则不命中。
-    public func matchedRule(host: String, port: Int? = nil) -> Rule? {
+    /// port 供 DEST-PORT 规则匹配，nil 时该类规则不命中；
+    /// context 供 USER-AGENT / URL-REGEX 匹配，缺失时该类规则不命中。
+    public func matchedRule(host: String, port: Int? = nil,
+                            context: RuleMatchContext = .none) -> Rule? {
         lock.lock(); defer { lock.unlock() }
         let h = host.lowercased()
         for rule in _profile.rules {
             if rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
                 if let subs = _ruleSets[rule.value],
-                   subs.contains(where: { matches($0, host: h, port: port) }) { return rule }
-            } else if matches(rule, host: h, port: port) { return rule }
+                   subs.contains(where: {
+                       matches($0, host: h, port: port, context: context)
+                   }) { return rule }
+            } else if matches(rule, host: h, port: port, context: context) {
+                return rule
+            }
         }
         return nil
     }
 
     /// 完整决策：节点 + 命中规则原文（供日志）。
-    public func decision(host: String, port: Int? = nil) -> (node: ProxyNode, rule: String) {
+    public func decision(host: String, port: Int? = nil,
+                         context: RuleMatchContext = .none)
+        -> (node: ProxyNode, rule: String) {
         lock.lock(); defer { lock.unlock() }
-        let rule = matchedRule(host: host, port: port)
-        return (resolve(policy: rule?.policy ?? "DIRECT", depth: 0), rule?.raw ?? "FINAL,DIRECT")
+        if _outboundMode == "direct" {
+            return (.direct, "OUTBOUND-DIRECT")
+        }
+        if _outboundMode == "global-proxy" {
+            let policy = _profile.groups.first { $0.kind == .select }?.name
+                ?? _profile.rules.last { $0.type == "FINAL" }?.policy
+                ?? "DIRECT"
+            return (resolve(policy: policy, depth: 0,
+                            targetHost: host.lowercased(), context: context),
+                    "OUTBOUND-GLOBAL-PROXY")
+        }
+        let rule = matchedRule(host: host, port: port, context: context)
+        return (resolve(policy: rule?.policy ?? "DIRECT", depth: 0,
+                        targetHost: host.lowercased(),
+                        context: context),
+                rule?.raw ?? "FINAL,DIRECT")
     }
 
-    func matches(_ rule: Rule, host: String, port: Int? = nil) -> Bool {
+    func matches(_ rule: Rule, host: String, port: Int? = nil,
+                 context: RuleMatchContext = .none) -> Bool {
         let v = rule.value.lowercased()
         switch rule.type {
+        case "AND":
+            return !rule.subrules.isEmpty && rule.subrules.allSatisfy {
+                matches($0, host: host, port: port, context: context)
+            }
+        case "OR":
+            return rule.subrules.contains {
+                matches($0, host: host, port: port, context: context)
+            }
+        case "NOT":
+            guard rule.subrules.count == 1 else { return false }
+            return !matches(rule.subrules[0], host: host, port: port,
+                            context: context)
+        case "RULE-SET", "DOMAIN-SET":
+            // 顶层由 matchedRule 展开；作为逻辑子规则时在此展开。
+            guard let subs = _ruleSets[rule.value] else { return false }
+            return subs.contains {
+                matches($0, host: host, port: port, context: context)
+            }
         case "DOMAIN": return host == v
         case "DOMAIN-SUFFIX": return host == v || host.hasSuffix("." + v)
         case "DOMAIN-KEYWORD": return host.contains(v)
+        case "DOMAIN-WILDCARD":
+            // * 跨点匹配任意串、? 单字符、[abc]/[!abc] 字符类。
+            return Self.domainWildcardMatch(pattern: rule.value, host: host)
         case "IP-CIDR": return Self.ipv4(host).map { Self.cidrContains(network: v, ip: $0) } ?? false
         case "IP-CIDR6": return Self.ipv6CIDRContains(network: v, host: host)
         case "FINAL": return true
         case "GEOIP":
             // 仅 IP 字面量查库比对国家码（大小写不敏感）；域名不解析、不命中。
-            guard GeoIPDatabase.isIPAddress(host) else { return false }
+            // GEOIP,UNKNOWN：无库或查不到时命中（Surge 新版语义）。
+            guard GeoIPDatabase.isIPAddress(host) else {
+                return rule.value.uppercased() == "UNKNOWN"
+            }
             guard let geoIP = _geoIP else {
+                if rule.value.uppercased() == "UNKNOWN" { return true }
                 if !didLogMissingGeoIP {
                     didLogMissingGeoIP = true
                     NSLog("[SurgeClone] GEOIP 规则需要 GeoIP 数据库"
@@ -116,42 +260,258 @@ public final class RuleEngine: @unchecked Sendable {
                 }
                 return false
             }
-            guard let code = geoIP.countryCode(forIP: host) else { return false }
-            return code.caseInsensitiveCompare(rule.value) == .orderedSame
-        case "DEST-PORT":
-            // 单端口（443）或范围（8000-9000）；无端口上下文不命中。
-            guard let port else { return false }
-            let seg = v.split(separator: "-")
-            if seg.count == 1, let p = Int(seg[0]) { return port == p }
-            if seg.count == 2, let lo = Int(seg[0]), let hi = Int(seg[1]) {
-                return (min(lo, hi)...max(lo, hi)).contains(port)
+            guard let code = geoIP.countryCode(forIP: host) else {
+                return rule.value.uppercased() == "UNKNOWN"
             }
-            return false
-        // 以下为占位：无进程信息 / URL 路径，永不命中。
-        case "PROCESS-NAME", "USER-AGENT", "URL-REGEX":
+            return code.caseInsensitiveCompare(rule.value) == .orderedSame
+        case "IP-ASN":
+            guard GeoIPDatabase.isIPAddress(host) else {
+                return rule.value.uppercased() == "UNKNOWN"
+            }
+            guard let asnDatabase = _asnDatabase else {
+                if rule.value.uppercased() == "UNKNOWN" { return true }
+                if !didLogMissingASN {
+                    didLogMissingASN = true
+                    NSLog("[SurgeClone] IP-ASN 规则需要 ASN 数据库"
+                          + "（[General] 配置 asn-db-url），当前无库，IP-ASN 不命中")
+                }
+                return false
+            }
+            guard let info = asnDatabase.asnInfo(forIP: host) else {
+                return rule.value.uppercased() == "UNKNOWN"
+            }
+            let wanted = rule.value.uppercased()
+                .replacingOccurrences(of: "AS", with: "")
+            return UInt64(wanted) == info.number
+        case "DEST-PORT":
+            guard let port else { return false }
+            return Self.portExpressionMatches(rule.value, port: port)
+        case "SRC-PORT":
+            guard let sourcePort = context.sourcePort else { return false }
+            return Self.portExpressionMatches(rule.value, port: sourcePort)
+        case "IN-PORT":
+            guard let inboundPort = context.inboundPort else { return false }
+            return Self.portExpressionMatches(rule.value, port: inboundPort)
+        case "SRC-IP":
+            guard let sourceIP = context.sourceIP else { return false }
+            return Self.ipOrCIDRContains(network: rule.value, ip: sourceIP)
+        case "PROTOCOL":
+            guard let protocolName = context.protocolName else { return false }
+            return protocolName.uppercased() == rule.value.uppercased()
+        case "SCRIPT":
+            guard let evaluator = _scriptEvaluator else {
+                if !didLogMissingScriptEvaluator {
+                    didLogMissingScriptEvaluator = true
+                    NSLog("[SurgeClone] SCRIPT 规则 \(rule.value) 无脚本求值器"
+                          + "（脚本未预取或类型非 rule），不命中")
+                }
+                return false
+            }
+            return evaluator(RuleScriptRequest(
+                scriptName: rule.value, host: host, port: port,
+                context: context))
+        case "USER-AGENT":
+            // Surge 语义：* / ? 通配、大小写不敏感、全串匹配
+            // （如 *MicroMessenger*）。无 UA 上下文不命中。
+            guard let ua = context.userAgent, !ua.isEmpty else { return false }
+            return Self.wildcardMatch(pattern: rule.value, value: ua)
+        case "URL-REGEX":
+            // 完整 URL 上正则搜索；仅普通 HTTP 请求有 URL。
+            guard let url = context.url, !url.isEmpty,
+                  let regex = compiledRegex(rule.value) else { return false }
+            return RegexSafety.matches(regex, in: url) != nil
+        case "PROCESS-NAME", "DEVICE-NAME", "MAC-ADDRESS":
+            // iOS 无公开 API 取得进程名/设备名/MAC，永不命中；
+            // 配置校验会明确警告，不假装实现。
             return false
         default:
             return false
         }
     }
 
+    /// 端口表达式：单端口、范围 8000-9000、> < >= <= 比较。
+    public static func portExpressionMatches(_ expression: String,
+                                             port: Int) -> Bool {
+        let text = expression.trimmingCharacters(in: .whitespaces)
+        for (prefix, compare) in [(">=", { (a: Int, b: Int) in a >= b }),
+                                  ("<=", { (a: Int, b: Int) in a <= b }),
+                                  (">", { (a: Int, b: Int) in a > b }),
+                                  ("<", { (a: Int, b: Int) in a < b })] {
+            if text.hasPrefix(prefix) {
+                guard let value = Int(text.dropFirst(prefix.count)),
+                      (0...65535).contains(value) else { return false }
+                return compare(port, value)
+            }
+        }
+        let seg = text.split(separator: "-")
+        if seg.count == 1, let p = Int(seg[0]) {
+            return (0...65535).contains(p) && port == p
+        }
+        if seg.count == 2, let lo = Int(seg[0]), let hi = Int(seg[1]) {
+            return (min(lo, hi)...max(lo, hi)).contains(port)
+        }
+        return false
+    }
+
+    public static func isValidPortExpression(_ expression: String) -> Bool {
+        let text = expression.trimmingCharacters(in: .whitespaces)
+        for prefix in [">=", "<=", ">", "<"] where text.hasPrefix(prefix) {
+            guard let value = Int(text.dropFirst(prefix.count)) else {
+                return false
+            }
+            return (0...65535).contains(value)
+        }
+        let seg = text.split(separator: "-")
+        if seg.count == 1, let p = Int(seg[0]) {
+            return (0...65535).contains(p)
+        }
+        if seg.count == 2, let lo = Int(seg[0]), let hi = Int(seg[1]) {
+            return (0...65535).contains(lo) && (0...65535).contains(hi)
+        }
+        return false
+    }
+
+    /// IP 或 CIDR（v4/v6）是否包含目标 IP；无 / 时按单地址精确匹配。
+    public static func ipOrCIDRContains(network: String, ip: String) -> Bool {
+        let text = network.trimmingCharacters(in: .whitespaces)
+        if !text.contains("/") {
+            return text.lowercased() == ip.lowercased()
+        }
+        if let value = ipv4(ip) {
+            return cidrContains(network: text, ip: value)
+        }
+        return ipv6CIDRContains(network: text, host: ip)
+    }
+
+    public static func isValidIPOrCIDR(_ value: String) -> Bool {
+        let text = value.trimmingCharacters(in: .whitespaces)
+        if !text.contains("/") {
+            return GeoIPDatabase.isIPAddress(text)
+        }
+        let seg = text.split(separator: "/")
+        guard seg.count == 2, let bits = Int(seg[1]) else { return false }
+        if ipv4(String(seg[0])) != nil { return (0...32).contains(bits) }
+        if ipv6Bytes(String(seg[0])) != nil { return (0...128).contains(bits) }
+        return false
+    }
+
+    /// DOMAIN-WILDCARD：* 任意串（含点）、? 单字符、
+    /// [abc] / [!abc] / [a-z] 字符类，大小写不敏感、全串锚定。
+    /// 动态规划匹配，无回溯爆炸；长度上限防滥用。
+    public static func domainWildcardMatch(pattern: String,
+                                           host: String) -> Bool {
+        guard pattern.count <= 512, host.count <= 1024 else { return false }
+        let p = Array(pattern.lowercased())
+        let h = Array(host.lowercased())
+        // 把 pattern 切成 token：星号 / 单字符匹配器。
+        enum Token { case star; case any; case literal(Character)
+                     case charClass(Set<Character>, negated: Bool) }
+        var tokens: [Token] = []
+        var i = 0
+        while i < p.count {
+            switch p[i] {
+            case "*": tokens.append(.star); i += 1
+            case "?": tokens.append(.any); i += 1
+            case "[":
+                var j = i + 1
+                var negated = false
+                if j < p.count, p[j] == "!" || p[j] == "^" {
+                    negated = true; j += 1
+                }
+                var set = Set<Character>()
+                var closed = false
+                while j < p.count {
+                    if p[j] == "]", !set.isEmpty {
+                        closed = true; j += 1; break
+                    }
+                    if j + 2 < p.count, p[j + 1] == "-",
+                       p[j + 2] != "]" {
+                        let lo = p[j].unicodeScalars.first?.value ?? 0
+                        let hi = p[j + 2].unicodeScalars.first?.value ?? 0
+                        if lo <= hi, hi - lo <= 256 {
+                            for value in lo...hi {
+                                if let scalar = UnicodeScalar(value) {
+                                    set.insert(Character(scalar))
+                                }
+                            }
+                        }
+                        j += 3
+                    } else {
+                        set.insert(p[j]); j += 1
+                    }
+                }
+                if closed {
+                    tokens.append(.charClass(set, negated: negated))
+                    i = j
+                } else {
+                    tokens.append(.literal("["))
+                    i += 1
+                }
+            default:
+                tokens.append(.literal(p[i])); i += 1
+            }
+        }
+        // DP：dp[t][s] = 前 t 个 token 匹配前 s 个字符。
+        var dp = [Bool](repeating: false, count: h.count + 1)
+        dp[0] = true
+        for token in tokens {
+            var next = [Bool](repeating: false, count: h.count + 1)
+            switch token {
+            case .star:
+                var reachable = false
+                for s in 0...h.count {
+                    reachable = reachable || dp[s]
+                    next[s] = reachable
+                }
+            case .any:
+                for s in 1...max(1, h.count) where s <= h.count {
+                    next[s] = dp[s - 1]
+                }
+            case .literal(let ch):
+                if h.count > 0 {
+                    for s in 1...h.count where dp[s - 1] && h[s - 1] == ch {
+                        next[s] = true
+                    }
+                }
+            case .charClass(let set, let negated):
+                if h.count > 0 {
+                    for s in 1...h.count where dp[s - 1] {
+                        next[s] = set.contains(h[s - 1]) != negated
+                    }
+                }
+            }
+            dp = next
+        }
+        return dp[h.count]
+    }
+
     /// 把策略名解析成具体节点：策略组递归展开（防环，深度上限 8）。
-    /// url-test：选延迟最低的成员（无延迟数据时取第一个可解析成员）；
-    /// fallback：选第一个有延迟数据（探活成功）的成员，全无数据时取第一个。
-    public func resolve(policy: String, depth: Int) -> ProxyNode {
+    /// url-test：延迟最低；fallback：第一个探活成功；
+    /// load-balance：在可用成员（有延迟数据者优先）间轮询，
+    /// persistent=true 时同目标主机固定同一成员；
+    /// smart：延迟加权近似（最低延迟优先，容差内按延迟倒数加权轮询）；
+    /// subnet：按 TYPE 条件/default 选成员（SSID 等条件 iOS 不可判定）。
+    public func resolve(policy: String, depth: Int,
+                        targetHost: String? = nil,
+                        context: RuleMatchContext = .none) -> ProxyNode {
         lock.lock(); defer { lock.unlock() }
         guard depth < 8 else { return .reject }
+        if ["REJECT-TINYGIF", "REJECT-DICT", "REJECT-200"].contains(policy) {
+            return .reject
+        }
         if let node = _profile.proxy(named: policy) { return node }
         guard let group = _profile.group(named: policy) else { return .direct }
         switch group.kind {
         case .select:
             let chosen = _selections[group.name] ?? group.selected ?? group.members.first ?? "DIRECT"
-            return resolve(policy: chosen, depth: depth + 1)
+            return resolve(policy: chosen, depth: depth + 1,
+                           targetHost: targetHost, context: context)
         case .urlTest:
             var best: (node: ProxyNode, latency: Int)?
             var firstUsable: ProxyNode?
             for m in group.members {
-                let n = resolve(policy: m, depth: depth + 1)
+                let n = resolve(policy: m, depth: depth + 1,
+                                targetHost: targetHost, context: context)
                 guard n.kind != .reject else { continue }
                 if firstUsable == nil { firstUsable = n }
                 if let l = _latencies[n.name], best == nil || l < best!.latency {
@@ -162,13 +522,124 @@ public final class RuleEngine: @unchecked Sendable {
         case .fallback:
             var firstUsable: ProxyNode?
             for m in group.members {
-                let n = resolve(policy: m, depth: depth + 1)
+                let n = resolve(policy: m, depth: depth + 1,
+                                targetHost: targetHost, context: context)
                 guard n.kind != .reject else { continue }
                 if firstUsable == nil { firstUsable = n }
                 if _latencies[n.name] != nil { return n }
             }
             return firstUsable ?? .reject
+        case .loadBalance:
+            // 可用成员：解析非 REJECT；有延迟数据时只在探活成功者间分发，
+            // 全部无数据时在全部成员间轮询（不假装已探活）。
+            var usable: [(member: String, node: ProxyNode)] = []
+            for m in group.members {
+                let n = resolve(policy: m, depth: depth + 1,
+                                targetHost: targetHost, context: context)
+                if n.kind != .reject { usable.append((m, n)) }
+            }
+            guard !usable.isEmpty else { return .reject }
+            let alive = usable.filter { _latencies[$0.node.name] != nil }
+            let pool = alive.isEmpty ? usable : alive
+            if group.boolOption("persistent"), let targetHost {
+                let key = group.name + "|" + targetHost.lowercased()
+                if let sticky = loadBalanceSticky[key],
+                   let hit = pool.first(where: { $0.member == sticky }) {
+                    return hit.node
+                }
+                let picked = nextLoadBalanceMember(group: group.name, pool: pool)
+                if loadBalanceSticky.count > 4096 { loadBalanceSticky.removeAll() }
+                loadBalanceSticky[key] = picked.member
+                return picked.node
+            }
+            return nextLoadBalanceMember(group: group.name, pool: pool).node
+        case .smart:
+            var candidates: [(node: ProxyNode, latency: Int)] = []
+            var firstUsable: ProxyNode?
+            for m in group.members {
+                let n = resolve(policy: m, depth: depth + 1,
+                                targetHost: targetHost, context: context)
+                guard n.kind != .reject else { continue }
+                if firstUsable == nil { firstUsable = n }
+                if let l = _latencies[n.name] { candidates.append((n, l)) }
+            }
+            guard let best = candidates.min(by: { $0.latency < $1.latency })
+            else { return firstUsable ?? .reject }
+            // 容差（默认 50ms）内视为同档，按延迟倒数加权轮询，
+            // 避免全部流量压到单一最低延迟节点。
+            let tolerance = group.tolerance ?? 50
+            let tier = candidates.filter { $0.latency <= best.latency + tolerance }
+            if tier.count == 1 { return tier[0].node }
+            let counter = loadBalanceCounters[group.name, default: 0]
+            loadBalanceCounters[group.name] = counter + 1
+            let weights = tier.map { 1.0 / Double(max(1, $0.latency)) }
+            let total = weights.reduce(0, +)
+            var slot = Double(counter % 1000) / 1000.0 * total
+            for (index, weight) in weights.enumerated() {
+                slot -= weight
+                if slot <= 0 { return tier[index].node }
+            }
+            return tier[tier.count - 1].node
+        case .subnet:
+            var chosen: String?
+            if let networkType = context.networkType?.uppercased() {
+                for (condition, member) in group.conditions
+                where condition.uppercased() == "TYPE:" + networkType {
+                    chosen = member
+                    break
+                }
+            }
+            if chosen == nil {
+                for (condition, member) in group.conditions
+                where condition.lowercased() == "default" {
+                    chosen = member
+                    break
+                }
+            }
+            let member = chosen ?? group.members.first ?? "DIRECT"
+            return resolve(policy: member, depth: depth + 1,
+                           targetHost: targetHost, context: context)
         }
+    }
+
+    private func nextLoadBalanceMember(
+        group: String,
+        pool: [(member: String, node: ProxyNode)]
+    ) -> (member: String, node: ProxyNode) {
+        let counter = loadBalanceCounters[group, default: 0]
+        loadBalanceCounters[group] = counter + 1
+        return pool[counter % pool.count]
+    }
+
+    /// URL-REGEX 编译缓存（调用方已持锁）。
+    private func compiledRegex(_ pattern: String) -> NSRegularExpression? {
+        if let cached = regexCache[pattern] { return cached }
+        let compiled = RegexSafety.compile(pattern)
+        regexCache[pattern] = compiled
+        return compiled
+    }
+
+    /// 通配匹配：* 匹配任意串、? 匹配单字符，大小写不敏感、全串锚定。
+    /// 迭代双指针（星号回溯），无正则回溯风险；pattern/值均有长度上限。
+    static func wildcardMatch(pattern: String, value: String) -> Bool {
+        guard pattern.count <= 512, value.count <= 4096 else { return false }
+        let p = Array(pattern.lowercased())
+        let v = Array(value.lowercased())
+        var pi = 0, vi = 0
+        var starP = -1, starV = -1
+        while vi < v.count {
+            if pi < p.count, p[pi] == "?" || p[pi] == v[vi] {
+                pi += 1; vi += 1
+            } else if pi < p.count, p[pi] == "*" {
+                starP = pi; starV = vi; pi += 1
+            } else if starP >= 0 {
+                pi = starP + 1; starV += 1; vi = starV
+            } else {
+                return false
+            }
+        }
+        while pi < p.count, p[pi] == "*" { pi += 1 }
+        return pi == p.count
     }
 
     // MARK: - IP 工具

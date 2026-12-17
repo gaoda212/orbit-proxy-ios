@@ -51,15 +51,64 @@ final class DNSService {
     let fakeIPPool: FakeIPPool?
 
     private let engine: RuleEngine
+    private let hostMatcher: HostMatcher
+    private let scriptEngine: ScriptEngine?
     private let dohSession: URLSession
     /// 单个上游 UDP 服务器的查询超时（秒）。列表逐个尝试，
     /// 总耗时上限 ≈ 服务器数 × 该值，配置多个服务器时注意。
     private let upstreamTimeout: TimeInterval = 2.5
     private let dohTimeout: TimeInterval = 5
+    /// 并发查询上限：超限直接丢弃（客户端会重试），防止 DNS 洪泛
+    /// 把扩展内存/连接数打满。丢弃日志限频（10 秒一条，附抑制数）。
+    static let maxConcurrentQueries = 64
+    /// 单个查询报文上限（EDNS 查询通常 < 1232 字节）。
+    static let maxQueryBytes = 4096
+    private let gateLock = NSLock()
+    private var inFlight = 0
+    private var droppedOverLimit = 0
+    private var lastDropLog = Date.distantPast
+
+    /// 尝试占一个并发槽；满返回 false。
+    private func acquireSlot() -> Bool {
+        gateLock.lock(); defer { gateLock.unlock() }
+        guard inFlight < Self.maxConcurrentQueries else { return false }
+        inFlight += 1
+        return true
+    }
+    private func releaseSlot() {
+        gateLock.lock(); defer { gateLock.unlock() }
+        inFlight = max(0, inFlight - 1)
+    }
+    private func logDropRateLimited(_ message: String) {
+        gateLock.lock()
+        droppedOverLimit += 1
+        let now = Date()
+        let shouldLog = now.timeIntervalSince(lastDropLog) >= 10
+        let suppressed = droppedOverLimit
+        if shouldLog {
+            lastDropLog = now
+            droppedOverLimit = 0
+        }
+        gateLock.unlock()
+        if shouldLog {
+            NSLog("[SurgeClone] \(message)（累计丢弃 \(suppressed) 个）")
+        }
+    }
 
     init(engine: RuleEngine, config: DNSConfig) {
         self.engine = engine
         self.config = config
+        self.hostMatcher = HostMatcher(mappings: engine.profile.hosts)
+        if engine.profile.scripts.contains(where: {
+            $0.type.lowercased() == "dns"
+        }) {
+            let scriptEngine = ScriptEngine(profile: engine.profile)
+            scriptEngine.ruleEngine = engine
+            self.scriptEngine = scriptEngine
+            Task { _ = await scriptEngine.prefetchScripts() }
+        } else {
+            self.scriptEngine = nil
+        }
         if config.fakeIPEnabled {
             self.fakeIPPool = FakeIPPool(cidr: config.fakeIPRange)
             if fakeIPPool == nil {
@@ -91,7 +140,19 @@ final class DNSService {
     // MARK: 查询处理
 
     /// 处理一个 DNS 查询报文，返回响应报文；返回 nil 表示丢弃（畸形包）。
-    func handle(query: Data) async -> Data? {
+    func handle(query: Data, sourceIP: String? = nil,
+                sourcePort: Int? = nil,
+                inboundPort: Int? = 53) async -> Data? {
+        guard query.count <= Self.maxQueryBytes else {
+            logDropRateLimited("DNS 查询过大（\(query.count) 字节），丢弃")
+            return nil
+        }
+        guard acquireSlot() else {
+            logDropRateLimited(
+                "DNS 并发达上限 \(Self.maxConcurrentQueries)，新查询丢弃")
+            return nil
+        }
+        defer { releaseSlot() }
         let message: DNSMessage
         do {
             message = try DNSPacket.parse(query)
@@ -108,17 +169,37 @@ final class DNSService {
         // 但规则/Fake-IP 只看第一个问题（下方逻辑天然如此）。
         let domain = question.name.lowercased()
 
+        // [Host] 本地映射优先于规则/Fake-IP：固定 IP 直接应答，
+        // 别名/指定服务器/DNS 脚本走各自解析路径。
+        if let hostResolution = hostMatcher.resolve(host: domain) {
+            if let response = await resolveHostMapping(
+                hostResolution, query: query, domain: domain,
+                questionType: question.type, messageID: message.id) {
+                return response
+            }
+            // 映射解析失败已在内部记日志，落回正常规则路径不静默。
+        }
+
         // 规则决策：REJECT 域名直接 NXDOMAIN，不发上游查询。
         // 注：IP-CIDR 类规则对域名不命中；无 FINAL 时默认 DIRECT。
-        let decision = engine.decision(host: domain, port: 53)
+        let decision = engine.decision(
+            host: domain, port: 53,
+            context: RuleMatchContext(
+                protocolName: "UDP", inboundPort: inboundPort,
+                sourceIP: sourceIP, sourcePort: sourcePort))
         if decision.node.kind == .reject {
             NSLog("[SurgeClone] DNS 拒绝 \(domain)（\(decision.rule)）")
             return try? DNSPacket.makeErrorResponse(
                 query: query, responseCode: DNSResponseCode.nameError)
         }
 
-        // Fake-IP：仅对非 DIRECT 决策发假 IP（见文件头说明）。
-        if let pool = fakeIPPool, decision.node.kind != .direct {
+        // Fake-IP：仅对非 DIRECT 决策发假 IP（见文件头说明）；
+        // always-real-ip 命中的域名始终真实解析。
+        let alwaysRealIP = config.alwaysRealIPPatterns.contains {
+            RuleEngine.wildcardMatch(pattern: $0, value: domain)
+        }
+        if let pool = fakeIPPool, decision.node.kind != .direct,
+           !alwaysRealIP {
             switch question.type {
             case DNSRecordType.a:
                 let fakeIP = pool.fakeIP(forDomain: domain)
@@ -133,33 +214,171 @@ final class DNSService {
 
         // 上游转发：DoH 优先且不降级；否则明文 UDP 逐个尝试。
         do {
-            if let dohURL = config.dohURL {
-                return try await queryDoH(url: dohURL, query: query,
-                                          expectedID: message.id)
-            }
-            // 显式配了上游却全部无效：SERVFAIL，不静默降级明文 8.8.8.8。
-            if config.upstreamConfigured, config.servers.isEmpty {
-                throw DNSError.noUpstream
-            }
-            let servers = config.servers.isEmpty
-                ? [DNSServerEndpoint(host: "8.8.8.8")] : config.servers
-            var lastError: Error?
-            for server in servers {
-                do {
-                    return try await queryUDP(server: server, query: query,
-                                              expectedID: message.id)
-                } catch {
-                    lastError = error
-                    NSLog("[SurgeClone] DNS 上游 \(server.host):\(server.port) 失败：\(error)")
-                }
-            }
-            throw lastError ?? DNSError.noUpstream
+            return try await queryUpstream(query: query,
+                                           expectedID: message.id)
         } catch {
             NSLog("[SurgeClone] DNS 查询 \(domain) 上游全部失败：\(error)")
             // SERVFAIL 让客户端快速失败/重试，好过静默丢弃等超时。
             return try? DNSPacket.makeErrorResponse(
                 query: query, responseCode: DNSResponseCode.serverFailure)
         }
+    }
+
+    /// [Host] 映射解析；成功返回响应，失败返回 nil 落回正常路径。
+    private func resolveHostMapping(_ resolution: HostResolution,
+                                    query: Data, domain: String,
+                                    questionType: UInt16,
+                                    messageID: UInt16) async -> Data? {
+        switch resolution {
+        case .fixedIP(let ip):
+            NSLog("[SurgeClone] [Host] \(domain) -> \(ip)")
+            return try? DNSPacket.makeAddressResponse(query: query, ip: ip)
+        case .alias(let alias, let servers):
+            do {
+                let aliasQuery = try DNSPacket.makeQueryLike(query,
+                                                             name: alias)
+                let response = try await queryUpstream(
+                    query: aliasQuery, expectedID: messageID,
+                    serverOverrides: servers.isEmpty ? nil : servers)
+                NSLog("[SurgeClone] [Host] \(domain) 别名 \(alias)")
+                return try DNSPacket.replacingQuestion(in: response,
+                                                       withQuery: query)
+            } catch {
+                NSLog("[SurgeClone] [Host] 别名解析失败 \(domain) -> \(alias)：\(error)")
+                return nil
+            }
+        case .servers(let servers):
+            do {
+                return try await queryUpstream(
+                    query: query, expectedID: messageID,
+                    serverOverrides: servers)
+            } catch {
+                NSLog("[SurgeClone] [Host] 指定服务器解析失败 \(domain)：\(error)")
+                return nil
+            }
+        case .script(let name):
+            guard let scriptEngine else {
+                NSLog("[SurgeClone] [Host] DNS 脚本 \(name) 无引擎，落回正常解析")
+                return nil
+            }
+            let result = await scriptEngine.runDNSScript(name: name,
+                                                         domain: domain)
+            for address in result.addresses {
+                if let response = try? DNSPacket.makeAddressResponse(
+                    query: query, ip: address) {
+                    // 类型不匹配时 makeAddressResponse 给 NODATA；
+                    // 继续找类型匹配的地址。
+                    if let parsed = try? DNSPacket.parse(response),
+                       !parsed.answers.isEmpty {
+                        NSLog("[SurgeClone] [Host] \(domain) 脚本 \(name) -> \(address)")
+                        return response
+                    }
+                }
+            }
+            if !result.servers.isEmpty {
+                do {
+                    return try await queryUpstream(
+                        query: query, expectedID: messageID,
+                        serverOverrides: result.servers)
+                } catch {
+                    NSLog("[SurgeClone] [Host] 脚本指定服务器解析失败 \(domain)：\(error)")
+                    return nil
+                }
+            }
+            if !result.addresses.isEmpty {
+                // 脚本给了地址但与查询类型不匹配：NODATA。
+                return try? DNSPacket.makeEmptyResponse(query: query)
+            }
+            NSLog("[SurgeClone] [Host] DNS 脚本 \(name) 未给出结果，落回正常解析")
+            return nil
+        }
+    }
+
+    /// 上游查询统一入口：serverOverrides 非空时只用指定服务器
+    /// （https DoH 或明文端点混合，逐个尝试）；否则按配置
+    /// DoH 列表 / 明文列表。显式上游全部无效时抛错不降级。
+    private func queryUpstream(query: Data, expectedID: UInt16,
+                               serverOverrides: [String]? = nil)
+        async throws -> Data {
+        if let overrides = serverOverrides {
+            var lastError: Error?
+            for server in overrides {
+                do {
+                    if server.lowercased().hasPrefix("https://"),
+                       let url = URL(string: server) {
+                        return try await queryDoH(url: url, query: query,
+                                                  expectedID: expectedID)
+                    }
+                    if server.lowercased() == "system" {
+                        throw DNSError.noUpstream
+                    }
+                    guard let endpoint = DNSConfig.parseEndpoint(server)
+                    else { throw DNSError.badResponse("服务器无效：\(server)") }
+                    return try await queryPlainWithTCFallback(
+                        servers: [endpoint], query: query,
+                        expectedID: expectedID)
+                } catch {
+                    lastError = error
+                }
+            }
+            throw lastError ?? DNSError.noUpstream
+        }
+        if !config.dohURLs.isEmpty {
+            var lastError: Error?
+            for url in config.dohURLs {
+                do {
+                    return try await queryDoH(url: url, query: query,
+                                              expectedID: expectedID)
+                } catch {
+                    lastError = error
+                    NSLog("[SurgeClone] DoH \(url.host ?? "?") 失败：\(error)，尝试下一个")
+                }
+            }
+            throw lastError ?? DNSError.noUpstream
+        }
+        if config.upstreamConfigured, config.servers.isEmpty {
+            throw DNSError.noUpstream
+        }
+        let servers = config.servers.isEmpty
+            ? [DNSServerEndpoint(host: "8.8.8.8")] : config.servers
+        return try await queryPlainWithTCFallback(
+            servers: servers, query: query, expectedID: expectedID)
+    }
+
+    /// 明文 UDP 逐个尝试，TC 截断时同服务器 TCP 重查；
+    /// 全部 TCP 失败但有截断响应时把截断响应交回客户端。
+    private func queryPlainWithTCFallback(servers: [DNSServerEndpoint],
+                                          query: Data,
+                                          expectedID: UInt16) async throws -> Data {
+        var lastError: Error?
+        var truncatedFallback: Data?
+        for server in servers {
+            do {
+                let response = try await queryUDP(
+                    server: server, query: query, expectedID: expectedID)
+                guard DNSPacket.isTruncated(response) else {
+                    return response
+                }
+                NSLog("[SurgeClone] DNS 上游 \(server.host):\(server.port) "
+                      + "响应 TC 截断，改 TCP 重查")
+                truncatedFallback = response
+                do {
+                    return try await queryTCP(
+                        server: server, query: query,
+                        expectedID: expectedID)
+                } catch {
+                    lastError = error
+                    NSLog("[SurgeClone] DNS TCP 重查 "
+                          + "\(server.host):\(server.port) 失败：\(error)，"
+                          + "尝试下一个上游")
+                }
+            } catch {
+                lastError = error
+                NSLog("[SurgeClone] DNS 上游 \(server.host):\(server.port) 失败：\(error)")
+            }
+        }
+        if let truncatedFallback { return truncatedFallback }
+        throw lastError ?? DNSError.noUpstream
     }
 
     /// 凭假 IP 还原域名（UDPRelay 连接还原接口的转发）。
@@ -254,6 +473,83 @@ final class DNSService {
                 return
             }
             once.resume(returning: data)
+        }
+    }
+
+    /// 明文 TCP 查询单个上游（TC 截断回退）：2 字节长度前缀帧，
+    /// 读满一条完整报文并校验 ID/QR。超时与 UDP 相同量级（略宽）。
+    private func queryTCP(server: DNSServerEndpoint, query: Data,
+                          expectedID: UInt16) async throws -> Data {
+        guard let port = NWEndpoint.Port(rawValue: server.port) else {
+            throw DNSError.badResponse("端口无效：\(server.port)")
+        }
+        let connection = NWConnection(host: NWEndpoint.Host(server.host),
+                                      port: port, using: .tcp)
+        defer { connection.cancel() }
+        let queue = DispatchQueue(label: "com.example.surgeclone.dns-tcp")
+        let timeout = upstreamTimeout * 2
+        return try await withCheckedThrowingContinuation { continuation in
+            let once = OnceContinuation(continuation)
+            queue.asyncAfter(deadline: .now() + timeout) {
+                once.resume(throwing: DNSError.timeout(
+                    "\(server.host):\(server.port)（TCP）"))
+                connection.cancel()
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    connection.send(
+                        content: DNSPacket.tcpFramed(query),
+                        completion: .contentProcessed { error in
+                            if let error { once.resume(throwing: error) }
+                        })
+                    Self.receiveTCPMessage(connection: connection,
+                                           buffer: Data(),
+                                           expectedID: expectedID,
+                                           once: once)
+                case .failed(let error):
+                    once.resume(throwing: error)
+                case .cancelled:
+                    once.resume(throwing: DNSError.timeout(
+                        "\(server.host):\(server.port)（TCP 连接取消）"))
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+        }
+    }
+
+    /// 循环收 TCP 字节直到凑满一条 DNS 报文（长度前缀帧）。
+    private static func receiveTCPMessage(connection: NWConnection,
+                                          buffer: Data,
+                                          expectedID: UInt16,
+                                          once: OnceContinuation<Data>) {
+        if let extracted = DNSPacket.extractTCPMessage(from: buffer) {
+            guard !extracted.message.isEmpty,
+                  let response = try? DNSPacket.parse(extracted.message),
+                  response.isResponse, response.id == expectedID else {
+                once.resume(throwing: DNSError.badResponse(
+                    "TCP DNS 响应 ID/QR 不符或畸形"))
+                return
+            }
+            once.resume(returning: extracted.message)
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1,
+                           maximumLength: 64 * 1024) { data, _, isComplete, error in
+            if let error {
+                once.resume(throwing: error)
+                return
+            }
+            guard let data, !data.isEmpty else {
+                once.resume(throwing: DNSError.badResponse(
+                    "TCP DNS 连接提前关闭（complete=\(isComplete)）"))
+                return
+            }
+            receiveTCPMessage(connection: connection,
+                              buffer: buffer + data,
+                              expectedID: expectedID, once: once)
         }
     }
 

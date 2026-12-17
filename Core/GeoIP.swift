@@ -517,6 +517,39 @@ public final class GeoIPDatabase: @unchecked Sendable {
         return nil
     }
 
+    /// 查 IP 的 ASN 信息（GeoLite2-ASN 记录：
+    /// {"autonomous_system_number": 13335,
+    ///  "autonomous_system_organization": "..."}，兼容 asn/org 变体）。
+    public func asnInfo(forIP ip: String)
+        -> (number: UInt64, organization: String?)? {
+        guard let record = lookup(ip: ip) else { return nil }
+        return Self.asnInfo(from: record)
+    }
+
+    static func asnInfo(from record: GeoIPValue)
+        -> (number: UInt64, organization: String?)? {
+        func number(_ value: GeoIPValue?) -> UInt64? {
+            guard let value else { return nil }
+            if let n = value.uintValue { return n }
+            if case .int(let n) = value, n >= 0 { return UInt64(n) }
+            if let text = value.stringValue {
+                return UInt64(text.trimmingCharacters(in: .whitespaces))
+            }
+            return nil
+        }
+        for key in ["autonomous_system_number", "asn", "as_number",
+                    "autonomousSystemNumber"] {
+            if let n = number(record[key]) {
+                let org = ["autonomous_system_organization", "organization",
+                           "org", "as_name", "name"]
+                    .compactMap { record[$0]?.stringValue }.first
+                return (n, org)
+            }
+        }
+        if let n = number(record) { return (n, nil) }
+        return nil
+    }
+
     // MARK: 搜索树遍历
 
     private enum Traversal {
@@ -687,6 +720,13 @@ public final class GeoIPDatabase: @unchecked Sendable {
 /// 下载内容先完整解析校验通过才覆盖缓存与当前库，失败保留旧库。
 public final class GeoIPStore {
     public static let shared = GeoIPStore()
+    /// ASN 库（[General] asn-db-url）：与 GeoIP 共用 MMDB 读取/缓存，
+    /// Surge 内置 ASN 库；本实现需用户提供 ASN MMDB，未配置时
+    /// IP-ASN / $utils.ipasn 不命中并明确提示，不假装内置。
+    public static let asnShared = GeoIPStore(configKey: "asn-db-url",
+                                             label: "ASN")
+    private let configKey: String
+    private let label: String
 
     /// 未写 geoip-db-update-interval 时的默认刷新间隔（秒）。
     public static let defaultUpdateInterval = RemoteResources.defaultUpdateInterval
@@ -698,8 +738,16 @@ public final class GeoIPStore {
 
     private let lock = NSLock()
     private var _current: GeoIPDatabase?
+    /// 当前库的来源标识（geoip-db-url 原文，仅内存比对用，不落日志/状态）。
+    private var _currentSource: String?
+    /// 最近一次加载/刷新状态（失败保留旧库等），同步持久化到 App Group
+    /// 供设置页展示，避免换源失败静默继续用旧库却无任何提示。
+    private var _lastStatus: String?
 
-    public init() {}
+    public init(configKey: String = "geoip-db-url", label: String = "GeoIP") {
+        self.configKey = configKey
+        self.label = label
+    }
 
     /// 当前已加载的库；未加载为 nil。线程安全。
     public var current: GeoIPDatabase? {
@@ -710,6 +758,44 @@ public final class GeoIPStore {
     public func setCurrent(_ database: GeoIPDatabase?) {
         lock.lock(); defer { lock.unlock() }
         _current = database
+        if database == nil { _currentSource = nil }
+    }
+
+    /// 当前库来源（与配置 geoip-db-url 比对用）；未加载为 nil。
+    public var currentSource: String? {
+        lock.lock(); defer { lock.unlock() }
+        return _currentSource
+    }
+
+    /// 最近状态说明；nil 表示无异常（或从未加载）。
+    public var lastStatus: String? {
+        lock.lock(); defer { lock.unlock() }
+        return _lastStatus
+    }
+
+    private func setCurrent(_ database: GeoIPDatabase, source: String) {
+        lock.lock(); defer { lock.unlock() }
+        _current = database
+        _currentSource = source
+    }
+
+    /// 记录状态：内存 + App Group 持久化 + 日志，三处一致不静默。
+    private func recordStatus(_ status: String?) {
+        lock.lock()
+        _lastStatus = status
+        lock.unlock()
+        if configKey == "geoip-db-url" {
+            SharedConfig.saveGeoIPStatus(status)
+        }
+        if let status {
+            NSLog("[SurgeClone] \(label) 状态：\(status)")
+        }
+    }
+
+    /// 来源主机名（状态/日志只带主机，不带完整 URL 防 token 泄漏）。
+    private static func sourceHost(_ urlString: String) -> String {
+        if urlString.hasPrefix("/") { return "本地文件" }
+        return URL(string: urlString)?.host ?? "未知主机"
     }
 
     // MARK: 配置读取
@@ -717,8 +803,12 @@ public final class GeoIPStore {
     /// [General] geoip-db-url（键名大小写不敏感）；未配置/为空返回 nil。
     /// 支持 http(s) 直链、file:// URL 与本地绝对路径。
     public static func configuredURL(profile: Profile) -> String? {
+        configuredURL(profile: profile, key: "geoip-db-url")
+    }
+
+    static func configuredURL(profile: Profile, key wanted: String) -> String? {
         for (key, value) in profile.general
-        where key.lowercased() == "geoip-db-url" {
+        where key.lowercased() == wanted {
             let trimmed = value.trimmingCharacters(in: .whitespaces)
             return trimmed.isEmpty ? nil : trimmed
         }
@@ -769,12 +859,13 @@ public final class GeoIPStore {
     /// 读缓存原文与拉取时间；无缓存返回 nil。directory 仅供测试注入。
     public static func cachedData(for urlString: String,
                                   directory: URL? = nil) -> (data: Data, fetchedAt: Date)? {
+        return SharedFileCoordinator.withLock {
         guard let urls = cacheURLs(for: urlString, directory: directory),
-              let data = try? Data(contentsOf: urls.db), !data.isEmpty else {
+              let data = SharedFileCoordinator.read(urls.db), !data.isEmpty else {
             return nil
         }
         var fetchedAt: Date?
-        if let metaData = try? Data(contentsOf: urls.meta),
+        if let metaData = SharedFileCoordinator.read(urls.meta),
            let meta = try? JSONDecoder().decode(CacheMetadata.self, from: metaData) {
             fetchedAt = Date(timeIntervalSince1970: meta.fetchedAt)
         } else if let attrs = try? FileManager.default
@@ -783,6 +874,8 @@ public final class GeoIPStore {
             fetchedAt = mtime
         }
         return (data, fetchedAt ?? .distantPast)
+    
+        }
     }
 
     /// 写缓存（原文 + 元数据，均原子写）。成功返回 true。
@@ -790,6 +883,7 @@ public final class GeoIPStore {
     public static func storeCached(data: Data, for urlString: String,
                                    fetchedAt: Date = Date(),
                                    directory: URL? = nil) -> Bool {
+        return SharedFileCoordinator.withLock {
         guard let urls = cacheURLs(for: urlString, directory: directory) else {
             return false
         }
@@ -797,20 +891,26 @@ public final class GeoIPStore {
             try FileManager.default.createDirectory(
                 at: urls.db.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
-            try data.write(to: urls.db, options: .atomic)
+            guard SharedFileCoordinator.write(data, to: urls.db) else {
+                return false
+            }
             let meta = CacheMetadata(fetchedAt: fetchedAt.timeIntervalSince1970)
-            try JSONEncoder().encode(meta).write(to: urls.meta, options: .atomic)
-            return true
+            return SharedFileCoordinator.write(
+                try JSONEncoder().encode(meta), to: urls.meta)
         } catch {
             return false
+        }
+    
         }
     }
 
     /// 删除某个 URL 的缓存。
     public static func removeCached(for urlString: String, directory: URL? = nil) {
         guard let urls = cacheURLs(for: urlString, directory: directory) else { return }
-        try? FileManager.default.removeItem(at: urls.db)
-        try? FileManager.default.removeItem(at: urls.meta)
+        SharedFileCoordinator.withLock {
+            SharedFileCoordinator.remove(urls.db)
+            SharedFileCoordinator.remove(urls.meta)
+        }
     }
 
     /// 是否需要刷新：无缓存，或距上次拉取已超过 interval 秒。
@@ -830,19 +930,46 @@ public final class GeoIPStore {
     /// - 缓存缺失/损坏/本地文件读失败：保留已有旧库，返回当前库（可能为 nil）。
     @discardableResult
     public func loadCached(profile: Profile, directory: URL? = nil) -> GeoIPDatabase? {
-        guard let urlString = Self.configuredURL(profile: profile) else {
+        guard let urlString = Self.configuredURL(profile: profile, key: configKey) else {
             setCurrent(nil)
+            recordStatus(nil)
             return nil
         }
+        let host = Self.sourceHost(urlString)
+        let sourceChanged = currentSource != nil && currentSource != urlString
         if let localURL = Self.localFileURL(urlString) {
-            if let db = try? GeoIPDatabase(contentsOf: localURL) {
-                setCurrent(db)
+            do {
+                setCurrent(try GeoIPDatabase(contentsOf: localURL),
+                           source: urlString)
+                recordStatus(nil)
+            } catch {
+                // 换源/本地文件失败：保留旧库，但明确记录状态，不静默。
+                recordStatus(current == nil
+                    ? "GeoIP 本地文件加载失败（\(host)），当前无可用库：\(error)"
+                    : "GeoIP 换源失败（\(host)），保留旧库继续使用：\(error)")
             }
             return current
         }
-        if let cached = Self.cachedData(for: urlString, directory: directory),
-           let db = try? GeoIPDatabase(data: cached.data) {
-            setCurrent(db)
+        if let cached = Self.cachedData(for: urlString, directory: directory) {
+            do {
+                setCurrent(try GeoIPDatabase(data: cached.data),
+                           source: urlString)
+                recordStatus(nil)
+                return current
+            } catch {
+                recordStatus(current == nil
+                    ? "GeoIP 缓存损坏（\(host)），当前无可用库，等待刷新下载"
+                    : "GeoIP 新源缓存损坏（\(host)），保留旧库继续使用，等待刷新下载")
+                return current
+            }
+        }
+        // 新源无缓存：旧库（若有）暂保留，状态明确标注来源不一致。
+        if current != nil {
+            recordStatus(sourceChanged
+                ? "GeoIP 已换源（\(host)）但新源尚无缓存，暂保留旧库，刷新成功后切换"
+                : "GeoIP 缓存缺失（\(host)），暂保留内存中的旧库，刷新成功后更新")
+        } else {
+            recordStatus("GeoIP 尚无缓存（\(host)），刷新下载成功后 GEOIP 规则才命中")
         }
         return current
     }
@@ -852,7 +979,8 @@ public final class GeoIPStore {
     public func applyCached(profile: Profile, engine: RuleEngine,
                             directory: URL? = nil) -> GeoIPDatabase? {
         let db = loadCached(profile: profile, directory: directory)
-        engine.geoIP = db
+        if configKey == "asn-db-url" { engine.asnDatabase = db }
+        else { engine.geoIP = db }
         return db
     }
 
@@ -861,45 +989,63 @@ public final class GeoIPStore {
     /// 返回错误列表（空表示成功/无需刷新/未配置），错误不含完整 URL。
     public func refresh(profile: Profile, force: Bool = false,
                         directory: URL? = nil) async -> [String] {
-        guard let urlString = Self.configuredURL(profile: profile) else {
+        guard let urlString = Self.configuredURL(profile: profile, key: configKey) else {
+            recordStatus(nil)
             return []
         }
         if let localURL = Self.localFileURL(urlString) {
             // 本地文件不走缓存；未强制且已有库时不重复读。
-            if !force, current != nil { return [] }
+            if !force, current != nil, currentSource == urlString { return [] }
             do {
-                setCurrent(try GeoIPDatabase(contentsOf: localURL))
+                setCurrent(try GeoIPDatabase(contentsOf: localURL),
+                           source: urlString)
+                recordStatus(nil)
                 return []
             } catch {
-                return ["GeoIP 数据库本地文件加载失败：\(error)"]
+                let message = current == nil
+                    ? "GeoIP 数据库本地文件加载失败，当前无可用库：\(error)"
+                    : "GeoIP 数据库本地文件加载失败，保留旧库：\(error)"
+                recordStatus(message)
+                return [message]
             }
         }
         guard let url = URL(string: urlString),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", url.host != nil else {
-            return ["GeoIP 数据库地址无效（仅支持 http/https 直链或本地文件）"]
+            let message = current == nil
+                ? "GeoIP 数据库地址无效（仅支持 http/https 直链或本地文件），当前无可用库"
+                : "GeoIP 数据库地址无效（仅支持 http/https 直链或本地文件），保留旧库"
+            recordStatus(message)
+            return [message]
         }
         let host = url.host ?? "未知主机"
+        // 失败统一记录状态（保留旧库/无库如实标注），不静默。
+        func fail(_ message: String) -> [String] {
+            recordStatus(message)
+            return [message]
+        }
         if !force,
            !Self.isStale(urlString: urlString,
                          interval: Self.updateInterval(profile: profile),
                          directory: directory) {
-            // 缓存还新鲜：确保当前库已从缓存加载即可，不下载。
-            if current == nil { _ = loadCached(profile: profile, directory: directory) }
+            // 缓存还新鲜：确保当前库已从该源缓存加载即可，不下载。
+            if current == nil || currentSource != urlString {
+                _ = loadCached(profile: profile, directory: directory)
+            }
             return []
         }
         do {
             let data = try await Self.download(url: url)
             guard !data.isEmpty else {
-                return ["GeoIP 数据库下载失败（\(host)）：响应为空，保留旧库"]
+                return fail("GeoIP 数据库下载失败（\(host)）：响应为空，\(current == nil ? "当前无可用库" : "保留旧库")")
             }
             if data.starts(with: [0x1F, 0x8B]) {
-                return ["GeoIP 数据库下载失败（\(host)）：响应是 gzip 压缩包，"
-                        + "请改用未压缩 .mmdb 直链，保留旧库"]
+                return fail("GeoIP 数据库下载失败（\(host)）：响应是 gzip 压缩包，"
+                        + "请改用未压缩 .mmdb 直链，\(current == nil ? "当前无可用库" : "保留旧库")")
             }
             if data.starts(with: [0x50, 0x4B]) {   // "PK" zip
-                return ["GeoIP 数据库下载失败（\(host)）：响应是 zip 压缩包，"
-                        + "请改用未压缩 .mmdb 直链，保留旧库"]
+                return fail("GeoIP 数据库下载失败（\(host)）：响应是 zip 压缩包，"
+                        + "请改用未压缩 .mmdb 直链，\(current == nil ? "当前无可用库" : "保留旧库")")
             }
             // 校验通过才覆盖缓存/当前库，避免错误页冲掉可用旧库。
             let db = try GeoIPDatabase(data: data)
@@ -907,14 +1053,15 @@ public final class GeoIPStore {
             if !Self.storeCached(data: data, for: urlString, directory: directory) {
                 errors.append("GeoIP 数据库缓存写入失败（\(host)），本次运行仍使用新库")
             }
-            setCurrent(db)
+            setCurrent(db, source: urlString)
+            recordStatus(errors.isEmpty ? nil : errors.joined(separator: "；"))
             return errors
         } catch let error as GeoIPError {
-            return ["GeoIP 数据库下载失败（\(host)）：\(error.description)，保留旧库"]
+            return fail("GeoIP 数据库下载失败（\(host)）：\(error.description)，\(current == nil ? "当前无可用库" : "保留旧库")")
         } catch let error as DownloadError {
-            return ["GeoIP 数据库下载失败（\(host)）：\(error.description)，保留旧库"]
+            return fail("GeoIP 数据库下载失败（\(host)）：\(error.description)，\(current == nil ? "当前无可用库" : "保留旧库")")
         } catch {
-            return ["GeoIP 数据库下载失败（\(host)）：\(error.localizedDescription)，保留旧库"]
+            return fail("GeoIP 数据库下载失败（\(host)）：\(error.localizedDescription)，\(current == nil ? "当前无可用库" : "保留旧库")")
         }
     }
 
@@ -923,7 +1070,8 @@ public final class GeoIPStore {
     public func refresh(profile: Profile, engine: RuleEngine, force: Bool = false,
                         directory: URL? = nil) async -> [String] {
         let errors = await refresh(profile: profile, force: force, directory: directory)
-        engine.geoIP = current
+        if configKey == "asn-db-url" { engine.asnDatabase = current }
+        else { engine.geoIP = current }
         return errors
     }
 

@@ -4,6 +4,9 @@ import CryptoKit
 /// 设置页：MITM CA 导出（原有功能）、数据管理、远程资源、关于与限制说明。
 struct SettingsView: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var vpn: VPNManager
+    @State private var latencyMode: LatencyMode = SharedConfig.latencyMode()
+    @State private var geoIPStatus: String? = SharedConfig.geoIPStatus()
     /// Tunnel 已发布的 MITM CA 证书（DER）；nil 表示尚未生成。
     @State private var caDER: Data?
     @State private var showClearTrafficConfirm = false
@@ -18,6 +21,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                connectionSection
                 mitmSection
                 dataSection
                 resourcesSection
@@ -25,7 +29,11 @@ struct SettingsView: View {
                 limitsSection
             }
             .navigationTitle("设置")
-            .onAppear { caDER = SharedConfig.loadMITMCACertificateDER() }
+            .onAppear {
+                caDER = SharedConfig.loadMITMCACertificateDER()
+                latencyMode = SharedConfig.latencyMode()
+                geoIPStatus = SharedConfig.geoIPStatus()
+            }
             .confirmationDialog("清空请求日志与累计流量？",
                                 isPresented: $showClearTrafficConfirm,
                                 titleVisibility: .visible) {
@@ -38,6 +46,45 @@ struct SettingsView: View {
                 Button("清空", role: .destructive) { state.clearLatencies() }
                 Button("取消", role: .cancel) {}
             }
+        }
+    }
+
+    // MARK: - 连接与测速
+
+    private var connectionSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { vpn.onDemandEnabled },
+                set: { enabled in
+                    Task { await vpn.setOnDemandEnabled(enabled) }
+                })) {
+                Label("按需连接（On Demand）", systemImage: "bolt.horizontal")
+            }
+            Picker(selection: $latencyMode) {
+                ForEach(LatencyMode.allCases, id: \.self) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            } label: {
+                Label("测速模式", systemImage: "speedometer")
+            }
+            .onChange(of: latencyMode) { mode in
+                SharedConfig.saveLatencyMode(mode)
+                state.log("测速模式切换为\(mode.displayName)")
+            }
+            if let geoIPStatus {
+                Label(geoIPStatus, systemImage: "globe")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+        } header: {
+            Text("连接与测速")
+        } footer: {
+            Text("按需连接开启后，系统会在网络变化时按规则自动拉起隧道，"
+                 + "手动断开后也可能被重新拉起，关闭开关即可停用。"
+                 + "测速模式：TCP 握手快但测不出代理认证故障；"
+                 + "经代理 HTTP 向策略组 url=（默认 generate_204）发请求测全程，"
+                 + "url-test/fallback 与手动测速共用此选择，"
+                 + "https 测试地址经代理无法测速请用 http 地址。")
         }
     }
 
@@ -60,6 +107,12 @@ struct SettingsView: View {
                         .font(.footnote.monospaced())
                         .foregroundStyle(.secondary)
                 }
+            }
+            if state.profile.mitm.options["ca-p12"] != nil {
+                LabeledContent("CA 来源", value: "配置导入（ca-p12）")
+                Text("导入失败时自动回退本地自签 CA 并记日志；"
+                     + "请确保设备已安装并信任导入的 CA。")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             if let caDER {
                 LabeledContent("CA 状态", value: "已生成")
@@ -165,7 +218,7 @@ struct SettingsView: View {
             Text("TCP 以系统 HTTP/HTTPS 代理路径为主，UDP 已做 TUN 包级中继；"
                  + "不经系统代理的 TCP 与原生 IPv6 仍绕过/被丢弃，完整转发需 tun2socks 类内核。")
                 .font(.footnote).foregroundStyle(.secondary)
-            Text("测速为到节点的 TCP 握手延迟，非经代理到测试地址的 HTTP 延迟。")
+            Text("测速默认 TCP 握手延迟，可在上方切换为经代理 HTTP（generate_204）全程延迟。")
                 .font(.footnote).foregroundStyle(.secondary)
             Text("MITM 目前仅对直连节点解密，代理节点命中时回退透传。")
                 .font(.footnote).foregroundStyle(.secondary)

@@ -33,13 +33,18 @@ public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
     public static let reject = ProxyNode(name: "REJECT", kind: .reject)
 }
 
-/// 策略组：select（手动）/ url-test（测速选优）/ fallback（故障转移）。
+/// 策略组：select（手动）/ url-test（测速选优）/ fallback（故障转移）/
+/// load-balance（在可用成员间轮询分发）/ smart（按延迟加权近似 Surge
+/// Smart 的选优语义）/ subnet（按网络条件选成员，ssid 为旧别名）。
 /// policyPath 非空时成员节点由远程订阅拉取（见 RemoteResources）。
 public struct ProxyGroup: Codable, Identifiable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case select
         case urlTest = "url-test"
         case fallback
+        case loadBalance = "load-balance"
+        case smart
+        case subnet
     }
     public var id: String { name }
     public let name: String
@@ -52,15 +57,30 @@ public struct ProxyGroup: Codable, Identifiable, Equatable, Sendable {
     public let timeout: Int?        // 测速超时（秒）
     public let tolerance: Int?      // url-test 容差（毫秒）
     public let updateInterval: Int? // policy-path 订阅刷新间隔（秒），与测速 interval 独立
+    /// 组级其它参数原样保留：load-balance 的 persistent、smart 的
+    /// policy-regex-filter 等；未知键不丢弃，校验时按需提示。
+    public let options: [String: String]
+    /// subnet 组的条件 -> 策略名，如 default / TYPE:CELLULAR /
+    /// SSID:Home。iOS 无法可靠取得 SSID/BSSID（需定位与 entitlement），
+    /// 运行时仅 TYPE 与 default 可判定，其余条件不命中并在校验中警告。
+    public let conditions: [String: String]
 
     public init(name: String, kind: Kind, members: [String], selected: String? = nil,
                 testURL: String? = nil, interval: Int? = nil, policyPath: String? = nil,
                 timeout: Int? = nil, tolerance: Int? = nil,
-                updateInterval: Int? = nil) {
+                updateInterval: Int? = nil,
+                options: [String: String] = [:],
+                conditions: [String: String] = [:]) {
         self.name = name; self.kind = kind; self.members = members
         self.selected = selected; self.testURL = testURL; self.interval = interval
         self.policyPath = policyPath; self.timeout = timeout; self.tolerance = tolerance
         self.updateInterval = updateInterval
+        self.options = options
+        self.conditions = conditions
+    }
+
+    public func boolOption(_ key: String) -> Bool {
+        ["true", "1", "yes"].contains((options[key] ?? "").lowercased())
     }
 }
 
@@ -72,11 +92,15 @@ public struct Rule: Codable, Identifiable, Equatable, Sendable {
     public let policy: String             // 策略名：DIRECT / REJECT / 节点名 / 策略组名
     public let raw: String
     public let options: [String: String]  // 如 RULE-SET 的 update-interval；标志位存 "true"
+    /// AND / OR / NOT 逻辑规则的子规则（无 policy，policy 字段为空）。
+    /// 普通规则为空数组。嵌套深度由解析器限制（最多 10 层）。
+    public let subrules: [Rule]
 
     public init(type: String, value: String, policy: String, raw: String,
-                options: [String: String] = [:]) {
+                options: [String: String] = [:], subrules: [Rule] = []) {
         self.type = type; self.value = value; self.policy = policy; self.raw = raw
         self.options = options
+        self.subrules = subrules
     }
 }
 
@@ -140,6 +164,84 @@ public struct ScriptRule: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// [Host] 本地 DNS 映射一行：pattern = value。
+/// value 可为固定 IP、别名域名、server:<dns>（指定上游）、
+/// script:<name>（DNS 脚本）。pattern 支持 * / ? 通配全串匹配。
+public struct HostMapping: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { raw }
+    public let pattern: String
+    public let value: String
+    public let raw: String
+    public init(pattern: String, value: String, raw: String) {
+        self.pattern = pattern; self.value = value; self.raw = raw
+    }
+}
+
+/// [Map Local] 一行：URL 正则 + data-type/data/status-code/headers。
+/// 命中后不发上游，直接以本地数据合成响应（普通 HTTP 与 MITM 路径）。
+public struct MapLocalRule: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { raw }
+    public let pattern: String
+    public let dataType: String       // text / tiny-gif / base64 / file
+    public let data: String?
+    public let statusCode: Int
+    public let headers: [String: String]
+    public let raw: String
+    public init(pattern: String, dataType: String, data: String?,
+                statusCode: Int, headers: [String: String], raw: String) {
+        self.pattern = pattern; self.dataType = dataType; self.data = data
+        self.statusCode = statusCode; self.headers = headers; self.raw = raw
+    }
+}
+
+/// [Body Rewrite] 一行：阶段 + URL 正则 + 一组或多组
+/// 「查找正则 替换文本」（替换支持 $1 捕获引用）。
+/// jq 变体（http-request-jq / http-response-jq）phase 原样保留，
+/// 引擎仅实现常用 jq 子集，见 Rewrite.swift 说明。
+public struct BodyRewriteRule: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { raw }
+    public let phase: String          // http-request / http-response / *-jq
+    public let pattern: String
+    public let replacements: [BodyReplacement]
+    public let raw: String
+    public init(phase: String, pattern: String,
+                replacements: [BodyReplacement], raw: String) {
+        self.phase = phase; self.pattern = pattern
+        self.replacements = replacements; self.raw = raw
+    }
+}
+
+public struct BodyReplacement: Codable, Equatable, Sendable {
+    public let find: String
+    public let replace: String
+    public init(find: String, replace: String) {
+        self.find = find; self.replace = replace
+    }
+}
+
+/// [Panel] 信息面板一行：静态 title/content/style，或 script-name
+/// 指向 type=generic 脚本动态生成；update-interval 为自动刷新秒数。
+public struct PanelRule: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { name }
+    public let name: String
+    public let title: String?
+    public let content: String?
+    public let style: String?
+    public let scriptName: String?
+    public let updateInterval: Int?
+    public let options: [String: String]
+    public let raw: String
+    public init(name: String, title: String?, content: String?,
+                style: String?, scriptName: String?,
+                updateInterval: Int?, options: [String: String],
+                raw: String) {
+        self.name = name; self.title = title; self.content = content
+        self.style = style; self.scriptName = scriptName
+        self.updateInterval = updateInterval; self.options = options
+        self.raw = raw
+    }
+}
+
 /// 一份完整配置（对应一个 Surge profile）。
 public struct Profile: Codable, Equatable, Sendable {
     public var general: [String: String] = [:]
@@ -150,6 +252,10 @@ public struct Profile: Codable, Equatable, Sendable {
     public var urlRewrites: [URLRewriteRule] = []
     public var headerRewrites: [HeaderRewriteRule] = []
     public var scripts: [ScriptRule] = []
+    public var hosts: [HostMapping] = []
+    public var mapLocals: [MapLocalRule] = []
+    public var bodyRewrites: [BodyRewriteRule] = []
+    public var panels: [PanelRule] = []
 
     public init() {}
 

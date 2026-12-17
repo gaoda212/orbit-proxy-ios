@@ -56,6 +56,143 @@ public struct SyntheticHTTPResponse: Equatable {
     }
 }
 
+
+// MARK: - 正则安全（防灾难回溯）
+//
+// NSRegularExpression（ICU）无匹配超时 API，恶意/误写 pattern 如
+// (a+)+$ 对长输入可指数级回溯、卡死代理线程。无超时可用时用三层
+// 静态防护（重写、脚本 pattern、URL-REGEX 规则共用）：
+// 1. pattern 长度上限；2. 被匹配文本（URL）长度上限，超限跳过匹配；
+// 3. 静态检查拒绝「嵌套量词」——组内已有量词、组外再加量词
+//    （(a+)+、(.*)*、([a-z]+)* 等经典灾难形态）。
+// 这不是完备证明（(a|aa)+ 等仍可能慢），但配合输入长度上限，
+// 单次匹配的最坏耗时被约束在可接受范围；被拒 pattern 记入
+// invalidRules / 校验警告，不静默。
+
+public enum RegexSafety {
+    /// pattern 长度上限（字符）。
+    public static let maxPatternLength = 512
+    /// 被匹配文本长度上限（字符）；超限不做正则匹配。
+    public static let maxInputLength = 8192
+
+    /// pattern 是否安全可用：长度合规、无嵌套量词、能编译。
+    public static func isSafe(pattern: String) -> Bool {
+        rejectionReason(pattern: pattern) == nil
+    }
+
+    /// 不安全原因（供校验报告/日志）；安全返回 nil。
+    public static func rejectionReason(pattern: String) -> String? {
+        if pattern.count > maxPatternLength {
+            return "正则过长（\(pattern.count) > \(maxPatternLength) 字符）"
+        }
+        if hasNestedQuantifier(pattern) {
+            return "正则含嵌套量词（如 (a+)+），有灾难回溯风险"
+        }
+        if (try? NSRegularExpression(pattern: pattern)) == nil {
+            return "正则语法无效"
+        }
+        return nil
+    }
+
+    /// 编译安全 pattern；不安全/无效返回 nil。
+    public static func compile(_ pattern: String) -> NSRegularExpression? {
+        guard isSafe(pattern: pattern) else { return nil }
+        return try? NSRegularExpression(pattern: pattern)
+    }
+
+    /// 在文本中搜索；文本超长直接不匹配（防长 URL 放大回溯）。
+    public static func matches(_ regex: NSRegularExpression, in text: String) -> NSTextCheckingResult? {
+        guard text.count <= maxInputLength else { return nil }
+        return regex.firstMatch(in: text,
+                                range: NSRange(text.startIndex..., in: text))
+    }
+
+    /// 嵌套量词检测：扫描 pattern，维护组栈；组内出现量词（+ * {m,n}，
+    /// 非贪婪 ? 修饰不算）且该组闭合后紧跟量词，即判定嵌套。
+    /// 转义与字符类 [] 内的字符不参与判断；(?: (?= (?! (?< 等组前缀
+    /// 的 ? 不算量词。
+    static func hasNestedQuantifier(_ pattern: String) -> Bool {
+        let chars = Array(pattern)
+        var stack: [Bool] = []          // 每层组内是否已出现量词
+        var i = 0
+        var inClass = false
+        func markQuantifier() {
+            if !stack.isEmpty { stack[stack.count - 1] = true }
+        }
+        while i < chars.count {
+            let c = chars[i]
+            if c == "\\" { i += 2; continue }
+            if inClass {
+                if c == "]" { inClass = false }
+                i += 1
+                continue
+            }
+            switch c {
+            case "[":
+                inClass = true
+                i += 1
+                // []...] 首字符 ] 是字面量，跳过避免误判类结束。
+                if i < chars.count, chars[i] == "^" { i += 1 }
+                if i < chars.count, chars[i] == "]" { i += 1 }
+            case "(":
+                stack.append(false)
+                i += 1
+                // 组前缀 ?: ?= ?! ?<= ?<! ?<name> ?P<name> 等：跳过 ? 与其后标记，
+                // 其中的 ? 不是量词。
+                if i < chars.count, chars[i] == "?" {
+                    i += 1
+                    while i < chars.count,
+                          ":!<>PabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+                            .contains(chars[i]) {
+                        if chars[i] == ">" { i += 1; break }
+                        i += 1
+                    }
+                }
+            case ")":
+                let innerHadQuantifier = stack.popLast() ?? false
+                i += 1
+                if i < chars.count,
+                   chars[i] == "+" || chars[i] == "*"
+                    || (chars[i] == "{" && isQuantifierBrace(chars, at: i)) {
+                    if innerHadQuantifier { return true }
+                    markQuantifier()   // 本组带量词，对外层组而言是内层量词
+                    i += 1
+                    if i < chars.count, chars[i] == "?" { i += 1 }  // 非贪婪
+                }
+            case "+", "*":
+                markQuantifier()
+                i += 1
+                if i < chars.count, chars[i] == "?" { i += 1 }
+            case "{":
+                if isQuantifierBrace(chars, at: i) {
+                    markQuantifier()
+                    while i < chars.count, chars[i] != "}" { i += 1 }
+                    i += 1
+                    if i < chars.count, chars[i] == "?" { i += 1 }
+                } else {
+                    i += 1
+                }
+            default:
+                i += 1
+            }
+        }
+        return false
+    }
+
+    /// {m} / {m,} / {m,n} 形态才是量词，{abc} 是字面量。
+    private static func isQuantifierBrace(_ chars: [Character], at start: Int) -> Bool {
+        var i = start + 1
+        var sawDigit = false
+        while i < chars.count, chars[i].isNumber { sawDigit = true; i += 1 }
+        guard sawDigit else { return false }
+        if i < chars.count, chars[i] == "," {
+            i += 1
+            while i < chars.count, chars[i].isNumber { i += 1 }
+        }
+        return i < chars.count && chars[i] == "}"
+    }
+}
+
 // MARK: - URL Rewrite
 
 /// URL 重写决策。rule 为命中规则原文，供日志 / 流量记录。
@@ -127,10 +264,9 @@ public struct URLRewriteEngine {
         let knownActions = ["302", "307", "reject", "reject-200", "reject-img", "reject-dict"]
         for rule in rules {
             guard knownActions.contains(rule.action.lowercased()) else { continue }
-            do {
-                ok.append(Compiled(rule: rule,
-                                   regex: try NSRegularExpression(pattern: rule.pattern)))
-            } catch {
+            if let regex = RegexSafety.compile(rule.pattern) {
+                ok.append(Compiled(rule: rule, regex: regex))
+            } else {
                 bad.append(rule.raw)
             }
         }
@@ -140,6 +276,7 @@ public struct URLRewriteEngine {
 
     /// 对完整 URL（如 https://example.com/path?q=1）做决策，首个命中生效。
     public func decide(url: String) -> URLRewriteDecision {
+        guard url.count <= RegexSafety.maxInputLength else { return .noMatch }
         let nsURL = url as NSString
         let full = NSRange(location: 0, length: nsURL.length)
         for c in compiled {
@@ -245,10 +382,9 @@ public struct HeaderRewriteEngine {
             guard let phase = HeaderRewritePhase(rawValue: rule.phase.lowercased()),
                   ["header-add", "header-del", "header-replace"]
                     .contains(rule.operation.lowercased()) else { continue }
-            do {
-                ok.append(Compiled(rule: rule, phase: phase,
-                                   regex: try NSRegularExpression(pattern: rule.pattern)))
-            } catch {
+            if let regex = RegexSafety.compile(rule.pattern) {
+                ok.append(Compiled(rule: rule, phase: phase, regex: regex))
+            } else {
                 bad.append(rule.raw)
             }
         }
@@ -268,6 +404,7 @@ public struct HeaderRewriteEngine {
                       headers: [(name: String, value: String)])
         -> [(name: String, value: String)] {
         var result = headers
+        guard url.count <= RegexSafety.maxInputLength else { return result }
         let full = NSRange(location: 0, length: (url as NSString).length)
         for c in compiled where c.phase == phase {
             guard c.regex.firstMatch(in: url, range: full) != nil else { continue }
@@ -361,5 +498,396 @@ public enum MITMHostnameMatcher {
         }
         if h.hasSuffix(".") { h = String(h.dropLast()) }
         return h
+    }
+}
+
+// MARK: - Map Local
+
+/// [Map Local] 引擎：URL 正则首个命中即合成响应，不发上游。
+/// data-type：text（UTF-8 文本）、tiny-gif（1x1 透明 GIF）、
+/// base64（解码字节）、file（读本地文件，上限 8 MiB；文件不存在
+/// 或过大时该行不命中并记入 invalidRules 供上层日志）。
+/// 默认 Content-Type：text -> text/plain，base64/file ->
+/// application/octet-stream，tiny-gif -> image/gif；headers 可覆盖。
+public struct MapLocalEngine {
+    private struct Compiled {
+        let rule: MapLocalRule
+        let regex: NSRegularExpression
+    }
+    private let compiled: [Compiled]
+    public let invalidRules: [String]
+    public static let maxFileBytes = 8 * 1024 * 1024
+
+    public init(rules: [MapLocalRule]) {
+        var ok: [Compiled] = []
+        var bad: [String] = []
+        for rule in rules {
+            if let regex = RegexSafety.compile(rule.pattern) {
+                ok.append(Compiled(rule: rule, regex: regex))
+            } else {
+                bad.append(rule.raw)
+            }
+        }
+        compiled = ok
+        invalidRules = bad
+    }
+
+    public var isEmpty: Bool { compiled.isEmpty }
+
+    /// 命中返回 (合成响应, 规则原文)，未命中 nil。
+    public func decide(url: String)
+        -> (response: SyntheticHTTPResponse, rule: String)? {
+        guard url.count <= RegexSafety.maxInputLength else { return nil }
+        let full = NSRange(location: 0, length: (url as NSString).length)
+        for c in compiled {
+            guard c.regex.firstMatch(in: url, range: full) != nil else {
+                continue
+            }
+            guard let body = Self.body(for: c.rule) else { continue }
+            var headers: [HTTPHeaderField] = []
+            var hasContentType = false
+            for (name, value) in c.rule.headers.sorted(by: { $0.key < $1.key }) {
+                if name.lowercased() == "content-type" { hasContentType = true }
+                if name.lowercased() == "content-length"
+                    || name.lowercased() == "connection" { continue }
+                headers.append(HTTPHeaderField(name: name, value: value))
+            }
+            if !hasContentType {
+                let type: String
+                switch c.rule.dataType {
+                case "text": type = "text/plain; charset=utf-8"
+                case "tiny-gif": type = "image/gif"
+                default: type = "application/octet-stream"
+                }
+                headers.insert(HTTPHeaderField(name: "Content-Type",
+                                               value: type), at: 0)
+            }
+            let reasons = [200: "OK", 201: "Created", 204: "No Content",
+                           301: "Moved Permanently", 302: "Found",
+                           400: "Bad Request", 401: "Unauthorized",
+                           403: "Forbidden", 404: "Not Found",
+                           500: "Internal Server Error",
+                           502: "Bad Gateway", 503: "Service Unavailable"]
+            return (SyntheticHTTPResponse(
+                statusCode: c.rule.statusCode,
+                reason: reasons[c.rule.statusCode] ?? "Map Local",
+                headers: headers, body: body), c.rule.raw)
+        }
+        return nil
+    }
+
+    static func body(for rule: MapLocalRule) -> Data? {
+        switch rule.dataType {
+        case "tiny-gif":
+            return URLRewriteDecision.transparentGIF
+        case "text":
+            return Data((rule.data ?? "").utf8)
+        case "base64":
+            guard let data = rule.data else { return nil }
+            return Data(base64Encoded: data)
+        case "file":
+            guard let path = rule.data, !path.isEmpty else { return nil }
+            let url = path.hasPrefix("file://")
+                ? URL(string: path) : URL(fileURLWithPath: path)
+            guard let url,
+                  let attrs = try? FileManager.default
+                    .attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? NSNumber,
+                  size.intValue <= maxFileBytes else { return nil }
+            return try? Data(contentsOf: url)
+        default:
+            return nil
+        }
+    }
+}
+
+// MARK: - Body Rewrite
+
+/// [Body Rewrite] 引擎：对已缓冲的 UTF-8 body 做正则替换
+/// （替换支持 $1 捕获引用，全部命中处替换），按配置顺序逐条应用。
+/// jq 阶段实现常用子集：`.path.to.field = <JSON字面量>`、
+/// `del(.path.to.field)`、`.path |= <字面量>`；超出子集的表达式
+/// 不生效并记入 invalidRules，不假装完整 jq。
+/// body 上限 4 MiB、非 UTF-8 不改写（原样返回）。
+public struct BodyRewriteEngine {
+    private struct Compiled {
+        let rule: BodyRewriteRule
+        let regex: NSRegularExpression
+        let finds: [NSRegularExpression?]
+    }
+    private let compiled: [Compiled]
+    public let invalidRules: [String]
+    public static let maxBodyBytes = 4 * 1024 * 1024
+
+    public init(rules: [BodyRewriteRule]) {
+        var ok: [Compiled] = []
+        var bad: [String] = []
+        for rule in rules {
+            guard let regex = RegexSafety.compile(rule.pattern) else {
+                bad.append(rule.raw)
+                continue
+            }
+            var finds: [NSRegularExpression?] = []
+            if rule.phase.hasSuffix("-jq") {
+                finds = rule.replacements.map { _ in nil }
+            } else {
+                for replacement in rule.replacements {
+                    let compiledFind = RegexSafety.compile(replacement.find)
+                    if compiledFind == nil { bad.append(rule.raw) }
+                    finds.append(compiledFind)
+                }
+            }
+            ok.append(Compiled(rule: rule, regex: regex, finds: finds))
+        }
+        compiled = ok
+        invalidRules = bad
+    }
+
+    public func hasRules(phase: String) -> Bool {
+        compiled.contains {
+            $0.rule.phase == phase || $0.rule.phase == phase + "-jq"
+        }
+    }
+
+    /// 指定阶段是否有 URL 命中的规则（上层据此决定是否缓冲 body）。
+    public func matches(phase: String, url: String) -> Bool {
+        guard url.count <= RegexSafety.maxInputLength else { return false }
+        let full = NSRange(location: 0, length: (url as NSString).length)
+        return compiled.contains {
+            ($0.rule.phase == phase || $0.rule.phase == phase + "-jq")
+                && $0.regex.firstMatch(in: url, range: full) != nil
+        }
+    }
+
+    /// 对 body 应用指定阶段（http-request/http-response，含其 jq
+    /// 变体）、URL 命中的全部规则。返回改写后 body（未命中原样）。
+    public func apply(phase: String, url: String, body: Data) -> Data {
+        guard body.count <= Self.maxBodyBytes,
+              url.count <= RegexSafety.maxInputLength,
+              var text = String(data: body, encoding: .utf8) else {
+            return body
+        }
+        let full = NSRange(location: 0, length: (url as NSString).length)
+        var changed = false
+        for c in compiled
+        where c.rule.phase == phase || c.rule.phase == phase + "-jq" {
+            guard c.regex.firstMatch(in: url, range: full) != nil else {
+                continue
+            }
+            if c.rule.phase.hasSuffix("-jq") {
+                for replacement in c.rule.replacements {
+                    if let result = JQSubset.apply(
+                        expression: replacement.find, toJSONText: text) {
+                        text = result
+                        changed = true
+                    }
+                }
+            } else {
+                for (index, replacement) in c.rule.replacements.enumerated() {
+                    guard index < c.finds.count,
+                          let find = c.finds[index],
+                          text.count <= RegexSafety.maxInputLength * 64
+                    else { continue }
+                    let range = NSRange(location: 0,
+                                        length: (text as NSString).length)
+                    let replaced = find.stringByReplacingMatches(
+                        in: text, range: range,
+                        withTemplate: replacement.replace)
+                    if replaced != text {
+                        text = replaced
+                        changed = true
+                    }
+                }
+            }
+        }
+        return changed ? Data(text.utf8) : body
+    }
+}
+
+/// jq 常用子集：路径赋值 / 删除。路径形如 .a.b[0].c；
+/// 值是 JSON 字面量（true/false/null/数字/"字符串"/对象/数组）。
+public enum JQSubset {
+    public static func apply(expression: String,
+                             toJSONText text: String) -> String? {
+        let expr = expression.trimmingCharacters(in: .whitespaces)
+        guard let data = text.data(using: .utf8),
+              var root = try? JSONSerialization.jsonObject(with: data)
+        else { return nil }
+        if expr.hasPrefix("del("), expr.hasSuffix(")") {
+            let pathText = String(expr.dropFirst(4).dropLast())
+            guard let path = parsePath(pathText),
+                  delete(path: path, in: &root) else { return nil }
+        } else if let range = expr.range(of: "|=") {
+            let pathText = String(expr[..<range.lowerBound])
+            let valueText = String(expr[range.upperBound...])
+                .trimmingCharacters(in: .whitespaces)
+            guard let path = parsePath(pathText),
+                  let value = parseJSONLiteral(valueText),
+                  assign(path: path, value: value, in: &root) else {
+                return nil
+            }
+        } else if let eq = topLevelEquals(in: expr) {
+            let pathText = String(expr[..<eq])
+            let valueText = String(expr[expr.index(after: eq)...])
+                .trimmingCharacters(in: .whitespaces)
+            guard let path = parsePath(pathText),
+                  let value = parseJSONLiteral(valueText),
+                  assign(path: path, value: value, in: &root) else {
+                return nil
+            }
+        } else {
+            return nil
+        }
+        guard let out = try? JSONSerialization.data(
+            withJSONObject: root, options: [.sortedKeys]) else { return nil }
+        return String(data: out, encoding: .utf8)
+    }
+
+    enum PathComponent: Equatable {
+        case key(String)
+        case index(Int)
+    }
+
+    static func parsePath(_ text: String) -> [PathComponent]? {
+        var rest = text.trimmingCharacters(in: .whitespaces)
+        guard rest.hasPrefix(".") else { return nil }
+        var components: [PathComponent] = []
+        while !rest.isEmpty {
+            if rest.hasPrefix(".") {
+                rest = String(rest.dropFirst())
+                if rest.isEmpty { break }
+                if rest.hasPrefix("[") { continue }
+                var name = ""
+                while let ch = rest.first,
+                      ch.isLetter || ch.isNumber || ch == "_" || ch == "-" {
+                    name.append(ch)
+                    rest = String(rest.dropFirst())
+                }
+                guard !name.isEmpty else { return nil }
+                components.append(.key(name))
+            } else if rest.hasPrefix("[") {
+                guard let close = rest.firstIndex(of: "]") else { return nil }
+                let inside = String(rest[rest.index(after: rest.startIndex)..<close])
+                    .trimmingCharacters(in: .whitespaces)
+                if let index = Int(inside) {
+                    components.append(.index(index))
+                } else if inside.hasPrefix("\""), inside.hasSuffix("\""),
+                          inside.count >= 2 {
+                    components.append(.key(String(inside.dropFirst().dropLast())))
+                } else {
+                    return nil
+                }
+                rest = String(rest[rest.index(after: close)...])
+            } else {
+                return nil
+            }
+        }
+        return components
+    }
+
+    private static func topLevelEquals(in expr: String) -> String.Index? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = expr.startIndex
+        while index < expr.endIndex {
+            let ch = expr[index]
+            if escaped {
+                escaped = false
+            } else if ch == "\\", inString {
+                escaped = true
+            } else if ch == "\"" {
+                inString.toggle()
+            } else if !inString {
+                if ch == "{" || ch == "[" || ch == "(" { depth += 1 }
+                if ch == "}" || ch == "]" || ch == ")" { depth -= 1 }
+                if ch == "=", depth == 0 {
+                    let next = expr.index(after: index)
+                    if next < expr.endIndex, expr[next] == "=" {
+                        return nil   // == 比较不支持
+                    }
+                    return index
+                }
+            }
+            index = expr.index(after: index)
+        }
+        return nil
+    }
+
+    private static func parseJSONLiteral(_ text: String) -> Any? {
+        if text == "null" { return NSNull() }
+        if let data = text.data(using: .utf8),
+           let value = try? JSONSerialization.jsonObject(
+               with: data, options: [.allowFragments]) {
+            return value
+        }
+        return nil
+    }
+
+    private static func assign(path: [PathComponent], value: Any,
+                               in root: inout Any) -> Bool {
+        guard let first = path.first else {
+            root = value
+            return true
+        }
+        switch first {
+        case .key(let key):
+            var dict = (root as? [String: Any]) ?? [:]
+            if path.count == 1 {
+                dict[key] = value
+            } else {
+                var child: Any = dict[key] ?? [String: Any]()
+                guard assign(path: Array(path.dropFirst()), value: value,
+                             in: &child) else { return false }
+                dict[key] = child
+            }
+            root = dict
+            return true
+        case .index(let index):
+            guard var array = root as? [Any],
+                  index >= 0, index < array.count else { return false }
+            if path.count == 1 {
+                array[index] = value
+            } else {
+                var child = array[index]
+                guard assign(path: Array(path.dropFirst()), value: value,
+                             in: &child) else { return false }
+                array[index] = child
+            }
+            root = array
+            return true
+        }
+    }
+
+    private static func delete(path: [PathComponent],
+                               in root: inout Any) -> Bool {
+        guard let first = path.first else { return false }
+        switch first {
+        case .key(let key):
+            guard var dict = root as? [String: Any] else { return false }
+            if path.count == 1 {
+                dict.removeValue(forKey: key)
+            } else {
+                guard var child = dict[key],
+                      delete(path: Array(path.dropFirst()), in: &child)
+                else { return false }
+                dict[key] = child
+            }
+            root = dict
+            return true
+        case .index(let index):
+            guard var array = root as? [Any],
+                  index >= 0, index < array.count else { return false }
+            if path.count == 1 {
+                array.remove(at: index)
+            } else {
+                var child = array[index]
+                guard delete(path: Array(path.dropFirst()), in: &child)
+                else { return false }
+                array[index] = child
+            }
+            root = array
+            return true
+        }
     }
 }

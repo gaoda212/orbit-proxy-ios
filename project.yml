@@ -39,6 +39,11 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         BGTaskSchedulerPermittedIdentifiers:
           - com.example.surgeclone.script-refresh
         UIBackgroundModes:
@@ -51,7 +56,15 @@ targets:
     type: app-extension
     platform: iOS
     sources:
-      - Tunnel
+      # 协议实现（Upstream/ProxyStream/Shadowsocks/TrojanVLESS）已迁到
+      # Core 供 App/Tunnel 共享；Tunnel/ 下同名旧文件排除编译，
+      # 待手动删除（改协议只改 Core/）。
+      - path: Tunnel
+        excludes:
+          - Upstream.swift
+          - ProxyStream.swift
+          - Shadowsocks.swift
+          - TrojanVLESS.swift
       - Core
     dependencies:
       - sdk: JavaScriptCore.framework

@@ -9,6 +9,7 @@ struct ProfileView: View {
     @State private var showImporter = false
     @State private var showRestoreConfirm = false
     @State private var importMessage: String?
+    @State private var showSubscriptionImport = false
 
     private var errorCount: Int { state.issues.filter { $0.level == .error }.count }
     private var warningCount: Int { state.issues.filter { $0.level == .warning }.count }
@@ -35,6 +36,10 @@ struct ProfileView: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("当前配置将被内置示例（占位节点）覆盖，此操作不可撤销。")
+            }
+            .sheet(isPresented: $showSubscriptionImport) {
+                SubscriptionImportView()
+                    .environmentObject(state)
             }
             .alert("导入", isPresented: Binding(
                 get: { importMessage != nil },
@@ -115,6 +120,11 @@ struct ProfileView: View {
                 ProfileEditView()
             } label: {
                 Label("编辑配置文本", systemImage: "square.and.pencil")
+            }
+            Button {
+                showSubscriptionImport = true
+            } label: {
+                Label("订阅链接一键导入", systemImage: "link.badge.plus")
             }
             Button {
                 showImporter = true
@@ -442,5 +452,78 @@ struct GeneralSettingsView: View {
             }
         }
         .navigationTitle("通用设置")
+    }
+}
+
+
+/// 订阅链接一键导入：粘贴链接 -> 拉取 -> 解析节点 ->
+/// 生成新配置或合并进当前配置。链接不进日志。
+struct SubscriptionImportView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var urlText = ""
+    @State private var merge = false
+    @State private var resultMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://…（订阅链接）", text: $urlText)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        if let text = UIPasteboard.general.string {
+                            urlText = text.trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                        }
+                    } label: {
+                        Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                    }
+                } header: {
+                    Text("订阅链接")
+                } footer: {
+                    Text("支持 ss/trojan/vless URI 列表、base64 订阅与 Surge 节点行；"
+                         + "Clash YAML 暂不支持。链接只保存在你自己的配置中。")
+                }
+                Section {
+                    Toggle("合并到当前配置", isOn: $merge)
+                } footer: {
+                    Text(merge
+                         ? "节点与新策略组插入当前配置，现有规则不改动。"
+                         : "生成一份新配置并覆盖当前配置（节点组 Subscription / Auto）。")
+                }
+                if let resultMessage {
+                    Section {
+                        Text(resultMessage).font(.footnote)
+                    }
+                }
+                Section {
+                    Button {
+                        Task {
+                            resultMessage = await state.importSubscription(
+                                urlString: urlText, merge: merge)
+                        }
+                    } label: {
+                        HStack {
+                            Label("拉取并导入", systemImage: "square.and.arrow.down.on.square")
+                            Spacer()
+                            if state.isImportingSubscription { ProgressView() }
+                        }
+                    }
+                    .disabled(state.isImportingSubscription
+                              || urlText.trimmingCharacters(
+                                    in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .navigationTitle("订阅导入")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
     }
 }

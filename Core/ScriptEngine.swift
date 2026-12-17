@@ -1,6 +1,12 @@
 import Foundation
 import JavaScriptCore
 import UserNotifications
+#if canImport(Darwin)
+import Darwin
+#endif
+#if canImport(Compression)
+import Compression
+#endif
 
 // MARK: - 与 LocalProxyServer / MITM 对接的数据结构
 //
@@ -87,6 +93,18 @@ public struct ScriptRunResult: Sendable {
     /// 失败原因（无源码、JS 异常、未调用 $done 等）；成功为 nil。
     public var error: String?
     public var timedOut: Bool
+    /// type=rule 脚本 $done({matched: true/false}) 的结果。
+    public var matched: Bool?
+    /// type=dns 脚本 $done({addresses: [...]}) 的结果。
+    public var addresses: [String] = []
+    /// type=dns 脚本 $done({servers: [...]}) 的结果。
+    public var servers: [String] = []
+    /// Panel 脚本 $done({title, content, style, icon, icon-color})。
+    public var panelTitle: String?
+    public var panelContent: String?
+    public var panelStyle: String?
+    public var panelIcon: String?
+    public var panelIconColor: String?
 
     public init(scriptName: String, logs: [String] = [],
                 doneValue: String? = nil, error: String? = nil,
@@ -106,8 +124,12 @@ public struct ScriptRunResult: Sendable {
 /// 执行模型与限制（重要）：
 /// - 所有脚本在一条串行队列上执行（JSContext 非线程安全，且保证
 ///   $persistentStore 等共享状态不并发）；每次运行新建 JSContext，互不污染。
-/// - 超时保护是「看门狗 + 回调超时」：超过时限（脚本选项 timeout 秒，
-///   默认 defaultTimeout）调用方立即拿到放行结果。但 JavaScriptCore 公开
+/// - 超时保护是「看门狗 + 回调超时」：时限（脚本选项 timeout 秒，
+///   默认 defaultTimeout）从脚本真正开始执行时起算，不含在串行队列
+///   里的排队时间——排在慢脚本后面不该被误杀。代价：若前一个脚本
+///   死循环占住队列，后续脚本会一直排队等待（调用方不超时放行），
+///   这是「不含排队」的明确取舍，脚本来源需可信。超过时限调用方
+///   立即拿到放行结果。但 JavaScriptCore 公开
 ///   API 没有硬中断：若脚本陷入死循环（while(true){}），evaluateScript
 ///   无法被强制杀死，会一直占用串行队列与 CPU，后续脚本只能逐个超时放行，
 ///   直至扩展被系统因资源超限杀掉。脚本来源需可信。
@@ -128,6 +150,10 @@ public final class ScriptEngine: @unchecked Sendable {
     /// 脚本日志出口（console.log / 引擎警告）。在脚本队列或任意线程调用，
     /// 实现方需自行保证线程安全。默认走 NSLog。
     public var logHandler: (String) -> Void = { NSLog("[SurgeClone][Script] \($0)") }
+
+    /// 关联的规则引擎（$surge.setOutboundMode / setSelectGroupPolicy
+    /// 即时生效用；SharedConfig 创建引擎时注入，弱引用防循环）。
+    public weak var ruleEngine: RuleEngine?
 
     private let queue = DispatchQueue(label: "surgeclone.scriptengine")
     private let lock = NSLock()
@@ -160,17 +186,18 @@ public final class ScriptEngine: @unchecked Sendable {
     /// pattern 是否命中 URL：pattern 为正则，在完整 URL 字符串上搜索
     /// （与 Surge 一致，不要求全串匹配）。正则非法返回 false。
     public static func patternMatches(pattern: String, url: String) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+        // RegexSafety：长度上限 + 嵌套量词拒绝 + 输入长度上限，
+        // 防灾难回溯卡死脚本队列（NSRegularExpression 无超时 API）。
+        guard let regex = RegexSafety.compile(pattern) else {
             return false
         }
-        let range = NSRange(url.startIndex..., in: url)
-        return regex.firstMatch(in: url, range: range) != nil
+        return RegexSafety.matches(regex, in: url) != nil
     }
 
     private func compiledRegex(_ pattern: String) -> NSRegularExpression? {
         lock.lock(); defer { lock.unlock() }
         if let cached = regexCache[pattern] { return cached }
-        let compiled = try? NSRegularExpression(pattern: pattern)
+        let compiled = RegexSafety.compile(pattern)
         regexCache[pattern] = compiled
         return compiled
     }
@@ -182,8 +209,7 @@ public final class ScriptEngine: @unchecked Sendable {
             guard rule.type.lowercased() == type else { return false }
             guard let pattern = rule.pattern, !pattern.isEmpty,
                   let regex = compiledRegex(pattern) else { return false }
-            return regex.firstMatch(in: url,
-                                    range: NSRange(url.startIndex..., in: url)) != nil
+            return RegexSafety.matches(regex, in: url) != nil
         }
     }
 
@@ -272,16 +298,139 @@ public final class ScriptEngine: @unchecked Sendable {
     /// 运行一个 cron 或 generic 脚本：先 ensureSource（远程过期则下载），
     /// 无 $request/$response 注入。手动运行 generic 与定时 cron 共用此入口。
     public func runStandalone(rule: ScriptRule) async -> ScriptRunResult {
+        await runStandalone(rule: rule, trigger: nil, input: nil)
+    }
+
+    /// 带 $trigger / $input 的独立运行（Panel、event、手动触发）。
+    public func runStandalone(rule: ScriptRule, trigger: String?,
+                              input: [String: Any]?) async -> ScriptRunResult {
         guard let source = await ScriptStore.ensureSource(for: rule) else {
             return ScriptRunResult(
                 scriptName: rule.name,
                 error: "无可用源码（远程下载失败且无缓存，或本地文件不存在）")
         }
+        var globals: [String: Any] = [:]
+        if let trigger { globals["$trigger"] = trigger }
+        if let input { globals["$input"] = input }
+        if rule.type.lowercased() == "cron",
+           let cron = rule.cronExpression {
+            globals["$cronexp"] = cron
+        }
+        if rule.type.lowercased() == "event" {
+            globals["$event"] = [
+                "name": rule.options["event-name"] ?? rule.name,
+            ]
+        }
         let outcome = await run(rule: rule, source: source,
-                                request: nil, response: nil)
-        return ScriptRunResult(scriptName: rule.name, logs: outcome.logs,
-                               doneValue: outcome.payload?.rawDescription,
-                               error: outcome.error, timedOut: outcome.timedOut)
+                                request: nil, response: nil,
+                                globals: globals)
+        return makeRunResult(rule: rule, outcome: outcome)
+    }
+
+    /// Panel 脚本运行：$input = {purpose: "panel", panelName}，
+    /// $done({title, content, style, icon, icon-color})。
+    public func runPanel(rule: ScriptRule, panelName: String,
+                         trigger: String = "button") async -> ScriptRunResult {
+        await runStandalone(
+            rule: rule, trigger: trigger,
+            input: ["purpose": "panel", "panelName": panelName])
+    }
+
+    /// type=rule 脚本求值：$request 含 host/port/protocol/source 等，
+    /// $done({matched: true/false})；也兼容 $done(true/false)。
+    /// 失败/超时/无源码一律不命中（放行到下一条规则）。
+    public func runRuleScript(name: String,
+                              request: RuleScriptRequest) async -> Bool {
+        guard let rule = currentProfile().scripts.first(where: {
+            $0.name == name && $0.type.lowercased() == "rule"
+        }), let source = ScriptStore.source(for: rule) else {
+            return false
+        }
+        var dict: [String: Any] = [
+            "host": request.host,
+            "hostname": request.host,
+            "url": request.context.url ?? "",
+            "userAgent": request.context.userAgent ?? "",
+            "protocol": request.context.protocolName ?? "",
+            "sourceIP": request.context.sourceIP ?? "",
+        ]
+        if let port = request.port { dict["port"] = port }
+        if let sourcePort = request.context.sourcePort {
+            dict["sourcePort"] = sourcePort
+        }
+        if let inboundPort = request.context.inboundPort {
+            dict["inPort"] = inboundPort
+        }
+        let outcome = await run(rule: rule, source: source,
+                                request: nil, response: nil,
+                                globals: ["$request": dict])
+        if outcome.error != nil { return false }
+        return outcome.payload?.matched ?? false
+    }
+
+    /// SCRIPT 规则同步求值（RuleEngine 同步接口用）：阻塞调用线程
+    /// 等脚本完成，上限取脚本 timeout 与 5 秒较小者。脚本在串行
+    /// 队列执行；调用方不得是脚本队列本身（规则路径不是）。
+    public func evaluateRuleScriptSync(name: String,
+                                       request: RuleScriptRequest) -> Bool {
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = BoolBox()
+        Task {
+            box.value = await runRuleScript(name: name, request: request)
+            semaphore.signal()
+        }
+        let rule = currentProfile().scripts.first { $0.name == name }
+        let limit = min(rule.map { timeout(for: $0) } ?? 5, 5) + 1
+        if semaphore.wait(timeout: .now() + limit) == .timedOut {
+            logHandler("[\(name)] rule 脚本同步求值超时，按不命中处理")
+            return false
+        }
+        return box.value
+    }
+
+    private final class BoolBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored = false
+        var value: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return stored }
+            set { lock.lock(); defer { lock.unlock() }; stored = newValue }
+        }
+    }
+
+    /// type=dns 脚本求值：$domain 为待解析域名，
+    /// $done({addresses: ["1.2.3.4"]}) 直接给地址，或
+    /// $done({servers: ["8.8.8.8"]}) 指定上游。失败返回空结果。
+    public func runDNSScript(name: String, domain: String) async
+        -> (addresses: [String], servers: [String]) {
+        guard let rule = currentProfile().scripts.first(where: {
+            $0.name == name && $0.type.lowercased() == "dns"
+        }), let source = await ScriptStore.ensureSource(for: rule) else {
+            return ([], [])
+        }
+        let outcome = await run(rule: rule, source: source,
+                                request: nil, response: nil,
+                                globals: ["$domain": domain])
+        guard outcome.error == nil, let payload = outcome.payload else {
+            return ([], [])
+        }
+        return (payload.addresses, payload.servers)
+    }
+
+    private func makeRunResult(rule: ScriptRule,
+                               outcome: RunOutcome) -> ScriptRunResult {
+        var result = ScriptRunResult(
+            scriptName: rule.name, logs: outcome.logs,
+            doneValue: outcome.payload?.rawDescription,
+            error: outcome.error, timedOut: outcome.timedOut)
+        result.matched = outcome.payload?.matched
+        result.addresses = outcome.payload?.addresses ?? []
+        result.servers = outcome.payload?.servers ?? []
+        result.panelTitle = outcome.payload?.panelTitle
+        result.panelContent = outcome.payload?.panelContent
+        result.panelStyle = outcome.payload?.panelStyle
+        result.panelIcon = outcome.payload?.panelIcon
+        result.panelIconColor = outcome.payload?.panelIconColor
+        return result
     }
 
     // MARK: - 单次运行
@@ -295,6 +444,14 @@ public final class ScriptEngine: @unchecked Sendable {
         var status: Int?
         var response: ScriptHTTPResponse?
         var rawDescription: String?
+        var matched: Bool?
+        var addresses: [String] = []
+        var servers: [String] = []
+        var panelTitle: String?
+        var panelContent: String?
+        var panelStyle: String?
+        var panelIcon: String?
+        var panelIconColor: String?
     }
 
     private struct RunOutcome {
@@ -317,6 +474,7 @@ public final class ScriptEngine: @unchecked Sendable {
         var pendingCallbacks: [Int: JSValue] = [:]
         var nextCallbackID = 0
         var watchdog: DispatchWorkItem?
+        var timeoutLimit: TimeInterval = ScriptEngine.defaultTimeout
 
         /// 结束运行并恢复调用方。JS 尚在执行且非强制时先挂起，
         /// 等 evaluateScript/回调返回后由 finishAfterJSExecution 落地，
@@ -374,31 +532,24 @@ public final class ScriptEngine: @unchecked Sendable {
 
     private func run(rule: ScriptRule, source: String,
                      request: ScriptHTTPRequest?,
-                     response: ScriptHTTPResponse?) async -> RunOutcome {
+                     response: ScriptHTTPResponse?,
+                     globals: [String: Any] = [:]) async -> RunOutcome {
         let state = RunState()
-        let limit = timeout(for: rule)
+        state.timeoutLimit = timeout(for: rule)
         return await withCheckedContinuation { continuation in
             state.lock.lock()
             state.continuation = continuation
             state.lock.unlock()
-            // 看门狗在独立队列：JS 死循环占住串行队列时也能按时放行调用方。
-            // 但它杀不掉 JS 本身（见类注释限制）。
-            let watchdog = DispatchWorkItem { [weak state] in
-                state?.finish(RunOutcome(error: "脚本超时（\(limit)s），已放行",
-                                         timedOut: true), force: true)
-            }
-            state.lock.lock()
-            state.watchdog = watchdog
-            state.lock.unlock()
-            DispatchQueue.global(qos: .utility)
-                .asyncAfter(deadline: .now() + limit, execute: watchdog)
+            // 看门狗不在入队时启动：排队时间不计入 timeout，
+            // execute 真正开始执行时才计时（见类注释取舍）。
             queue.async { [weak self] in
                 guard let self else {
                     state.finish(RunOutcome(error: "引擎已释放，已放行"), force: true)
                     return
                 }
                 self.execute(rule: rule, source: source, request: request,
-                             response: response, state: state)
+                             response: response, globals: globals,
+                             state: state)
             }
         }
     }
@@ -407,8 +558,21 @@ public final class ScriptEngine: @unchecked Sendable {
     private func execute(rule: ScriptRule, source: String,
                          request: ScriptHTTPRequest?,
                          response: ScriptHTTPResponse?,
+                         globals: [String: Any] = [:],
                          state: RunState) {
         guard !state.isFinished else { return }
+        // 执行开始才启动看门狗（独立队列：JS 死循环占住串行队列时
+        // 也能按时放行调用方；但杀不掉 JS 本身，见类注释限制）。
+        let limit = state.timeoutLimit
+        let watchdog = DispatchWorkItem { [weak state] in
+            state?.finish(RunOutcome(error: "脚本超时（\(limit)s），已放行",
+                                     timedOut: true), force: true)
+        }
+        state.lock.lock()
+        state.watchdog = watchdog
+        state.lock.unlock()
+        DispatchQueue.global(qos: .utility)
+            .asyncAfter(deadline: .now() + limit, execute: watchdog)
         guard let context = JSContext() else {
             state.finish(RunOutcome(error: "JSContext 创建失败，已放行"), force: true)
             return
@@ -424,7 +588,7 @@ public final class ScriptEngine: @unchecked Sendable {
             state?.finish(RunOutcome(error: "JS 异常：\(message)，已放行"))
         }
         injectAPI(into: context, rule: rule, request: request,
-                  response: response, state: state)
+                  response: response, globals: globals, state: state)
         context.evaluateScript(source, withSourceURL: URL(string: "script://\(rule.name)"))
         state.finishAfterJSExecution()
     }
@@ -434,6 +598,7 @@ public final class ScriptEngine: @unchecked Sendable {
     private func injectAPI(into context: JSContext, rule: ScriptRule,
                            request: ScriptHTTPRequest?,
                            response: ScriptHTTPResponse?,
+                           globals: [String: Any] = [:],
                            state: RunState) {
         // $argument：配置 argument=... 原样字符串，未写为空串（与 Surge 一致）。
         context.setObject(rule.options["argument"] ?? "",
@@ -441,6 +606,23 @@ public final class ScriptEngine: @unchecked Sendable {
         // $script：脚本元信息（Surge 有同名对象，字段取常用子集）。
         context.setObject(["name": rule.name, "type": rule.type],
                           forKeyedSubscript: "$script" as NSString)
+        // $trigger / $input / $cronexp / $event / $domain / rule 的
+        // $request 等由调用方经 globals 注入；未提供时 $trigger/$input
+        // 为 null（脚本可判空），$intent 本实现无快捷指令入口，恒 null。
+        for (key, value) in globals {
+            context.setObject(value, forKeyedSubscript: key as NSString)
+        }
+        if globals["$trigger"] == nil {
+            context.setObject(NSNull(), forKeyedSubscript: "$trigger" as NSString)
+        }
+        if globals["$input"] == nil {
+            context.setObject(NSNull(), forKeyedSubscript: "$input" as NSString)
+        }
+        context.setObject(NSNull(), forKeyedSubscript: "$intent" as NSString)
+        injectEnvironment(into: context)
+        injectNetwork(into: context)
+        injectUtils(into: context)
+        injectSurge(into: context, rule: rule, state: state)
 
         if let request {
             context.setObject(requestDictionary(request, rule: rule, state: state),
@@ -529,6 +711,10 @@ public final class ScriptEngine: @unchecked Sendable {
         var payload = DonePayload()
         guard let value, !value.isUndefined, !value.isNull else { return payload }
         payload.rawDescription = value.toString()
+        if value.isBoolean {
+            payload.matched = value.toBool()
+            return payload
+        }
         guard value.isObject,
               let dict = value.toDictionary() as? [String: Any] else {
             return payload
@@ -546,6 +732,21 @@ public final class ScriptEngine: @unchecked Sendable {
         }
         payload.body = dict["body"] as? String
         payload.status = intValue(dict["status"])
+        if let matched = dict["matched"] as? Bool {
+            payload.matched = matched
+        } else if let matched = dict["matched"] as? NSNumber {
+            payload.matched = matched.boolValue
+        }
+        payload.addresses = (dict["addresses"] as? [Any])?
+            .compactMap { $0 as? String } ?? []
+        payload.servers = (dict["servers"] as? [Any])?
+            .compactMap { $0 as? String } ?? []
+        payload.panelTitle = dict["title"] as? String
+        payload.panelContent = dict["content"] as? String
+        payload.panelStyle = dict["style"] as? String
+        payload.panelIcon = dict["icon"] as? String
+        payload.panelIconColor = (dict["icon-color"] as? String)
+            ?? (dict["iconColor"] as? String)
         return payload
     }
 
@@ -575,7 +776,7 @@ public final class ScriptEngine: @unchecked Sendable {
     private func injectHTTPClient(into context: JSContext, rule: ScriptRule,
                                   state: RunState) {
         guard let client = JSValue(newObjectIn: context) else { return }
-        for method in ["get", "post", "put", "delete", "head"] {
+        for method in ["get", "post", "put", "delete", "head", "patch", "options"] {
             let block: @convention(block) (JSValue?, JSValue?) -> Void = {
                 [weak self, weak state] options, callback in
                 guard let self, let state, let callback, callback.isObject else {
@@ -596,6 +797,9 @@ public final class ScriptEngine: @unchecked Sendable {
         var headers: [String: String] = [:]
         var body: String?
         var timeout: TimeInterval = 30
+        var insecure = false
+        var autoRedirect = true
+        var binaryMode = false
         if let options, options.isString {
             urlString = options.toString()
         } else if let dict = options?.toDictionary() as? [String: Any] {
@@ -605,6 +809,11 @@ public final class ScriptEngine: @unchecked Sendable {
             if let t = (dict["timeout"] as? NSNumber)?.doubleValue, t > 0 {
                 timeout = min(t, 120)
             }
+            insecure = (dict["insecure"] as? Bool) ?? false
+            if let redirect = dict["auto-redirect"] as? Bool {
+                autoRedirect = redirect
+            }
+            binaryMode = (dict["binary-mode"] as? Bool) ?? false
         }
 
         state.lock.lock()
@@ -648,32 +857,125 @@ public final class ScriptEngine: @unchecked Sendable {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout
-        let session = URLSession(configuration: config)
-        let task = session.dataTask(with: request) { data, response, error in
-            defer { session.finishTasksAndInvalidate() }
+        // 流式接收 + 累计限长：超限立即取消，不把大响应全量进内存
+        // （旧实现 dataTask completion 先整包下载再判大小）。
+        let delegate = HTTPClientDelegate(
+            limit: Self.maxHTTPClientBytes, insecure: insecure,
+            autoRedirect: autoRedirect, binaryMode: binaryMode) {
+            error, response, data in
+            deliver(error, response, data)
+        }
+        let session = URLSession(configuration: config, delegate: delegate,
+                                 delegateQueue: nil)
+        delegate.session = session
+        session.dataTask(with: request).resume()
+    }
+
+    /// $httpClient 流式下载代理：累计字节超上限即取消并回调 error。
+    private final class HTTPClientDelegate: NSObject, URLSessionDataDelegate {
+        private let limit: Int
+        private let completion: (String?, [String: Any]?, String?) -> Void
+        private var buffer = Data()
+        private var httpResponse: HTTPURLResponse?
+        private var finished = false
+        private let lock = NSLock()
+        private let insecure: Bool
+        private let autoRedirect: Bool
+        private let binaryMode: Bool
+        weak var session: URLSession?
+
+        init(limit: Int, insecure: Bool = false,
+             autoRedirect: Bool = true, binaryMode: Bool = false,
+             completion: @escaping (String?, [String: Any]?, String?) -> Void) {
+            self.limit = limit
+            self.insecure = insecure
+            self.autoRedirect = autoRedirect
+            self.binaryMode = binaryMode
+            self.completion = completion
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(autoRedirect ? request : nil)
+        }
+
+        func urlSession(_ session: URLSession,
+                        didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (
+                            URLSession.AuthChallengeDisposition,
+                            URLCredential?) -> Void) {
+            if insecure,
+               challenge.protectionSpace.authenticationMethod
+                   == NSURLAuthenticationMethodServerTrust,
+               let trust = challenge.protectionSpace.serverTrust {
+                completionHandler(.useCredential,
+                                  URLCredential(trust: trust))
+            } else {
+                completionHandler(.performDefaultHandling, nil)
+            }
+        }
+
+        private func finish(error: String?,
+                            response: [String: Any]?,
+                            data: String?) {
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            finished = true
+            lock.unlock()
+            session?.finishTasksAndInvalidate()
+            completion(error, response, data)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            httpResponse = response as? HTTPURLResponse
+            if response.expectedContentLength > Int64(limit) {
+                completionHandler(.cancel)
+                finish(error: "响应超过 \(limit / 1024 / 1024)MB 上限",
+                       response: nil, data: nil)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            buffer.append(data)
+            if buffer.count > limit {
+                buffer = Data()   // 及时释放
+                dataTask.cancel()
+                finish(error: "响应超过 \(limit / 1024 / 1024)MB 上限",
+                       response: nil, data: nil)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
             if let error {
-                deliver(error.localizedDescription, nil, nil)
+                // 超限取消时 finish 已回调，这里被 finished 挡住。
+                finish(error: error.localizedDescription,
+                       response: nil, data: nil)
                 return
             }
-            guard let http = response as? HTTPURLResponse else {
-                deliver("无 HTTP 响应", nil, nil)
-                return
-            }
-            let data = data ?? Data()
-            guard data.count <= Self.maxHTTPClientBytes else {
-                deliver("响应超过 \(Self.maxHTTPClientBytes / 1024 / 1024)MB 上限",
-                        nil, nil)
+            guard let http = httpResponse else {
+                finish(error: "无 HTTP 响应", response: nil, data: nil)
                 return
             }
             var responseHeaders: [String: String] = [:]
             for (key, value) in http.allHeaderFields {
-                responseHeaders[String(describing: key)] = String(describing: value)
+                responseHeaders[String(describing: key)] =
+                    String(describing: value)
             }
-            deliver(nil,
-                    ["status": http.statusCode, "headers": responseHeaders],
-                    String(decoding: data, as: UTF8.self))
+            finish(error: nil,
+                   response: ["status": http.statusCode,
+                              "headers": responseHeaders],
+                   data: binaryMode
+                       ? buffer.base64EncodedString()
+                       : String(decoding: buffer, as: UTF8.self))
         }
-        task.resume()
     }
 
     // MARK: $notification
@@ -757,6 +1059,255 @@ public final class ScriptEngine: @unchecked Sendable {
         store.setObject(readBlock, forKeyedSubscript: "read" as NSString)
         store.setObject(writeBlock, forKeyedSubscript: "write" as NSString)
         context.setObject(store, forKeyedSubscript: "$persistentStore" as NSString)
+    }
+
+    // MARK: $environment / $network / $utils / $surge / $httpAPI
+
+    /// $environment：system / language / device-model 等。
+    /// surge-version/build 如实标本实现，不冒充 Surge 版本。
+    private func injectEnvironment(into context: JSContext) {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        var machine = "unknown"
+        #if canImport(Darwin)
+        var uts = utsname()
+        if uname(&uts) == 0 {
+            machine = withUnsafePointer(to: &uts.machine) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: 1) {
+                    String(cString: $0)
+                }
+            }
+        }
+        #endif
+        context.setObject([
+            "system": "iOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)",
+            "surge-version": "SurgeClone 0.1.0",
+            "surge-build": "1",
+            "language": Locale.current.identifier,
+            "device-model": machine,
+        ], forKeyedSubscript: "$environment" as NSString)
+    }
+
+    /// $network：接口地址经 getifaddrs 取得；SSID/BSSID/运营商在
+    /// iOS 无公开 API（需定位权限与 entitlement），如实给 null。
+    private func injectNetwork(into context: JSContext) {
+        var wifiAddress: String?
+        var cellularAddress: String?
+        var primaryAddress: String?
+        var primaryInterface: String?
+        var v6Address: String?
+        var v6Interface: String?
+        #if canImport(Darwin)
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&interfaces) == 0, let first = interfaces {
+            defer { freeifaddrs(interfaces) }
+            var cursor: UnsafeMutablePointer<ifaddrs>? = first
+            while let current = cursor {
+                defer { cursor = current.pointee.ifa_next }
+                guard let addr = current.pointee.ifa_addr else { continue }
+                let name = String(cString: current.pointee.ifa_name)
+                if name == "lo0" { continue }
+                let family = addr.pointee.sa_family
+                if family == sa_family_t(AF_INET) {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
+                                   &host, socklen_t(host.count),
+                                   nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: host)
+                        if name.hasPrefix("en") { wifiAddress = ip }
+                        if name.hasPrefix("pdp_ip") { cellularAddress = ip }
+                        if primaryAddress == nil {
+                            primaryAddress = ip
+                            primaryInterface = name
+                        }
+                    }
+                } else if family == sa_family_t(AF_INET6), v6Address == nil {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len),
+                                   &host, socklen_t(host.count),
+                                   nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: host)
+                        if !ip.hasPrefix("fe80") {
+                            v6Address = ip
+                            v6Interface = name
+                        }
+                    }
+                }
+            }
+        }
+        #endif
+        let dnsServers = (currentProfile().general["dns-server"] ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && $0.lowercased() != "system" }
+        let network: [String: Any] = [
+            "wifi": [
+                "ssid": NSNull(),
+                "bssid": NSNull(),
+                "primaryAddress": wifiAddress ?? NSNull(),
+            ] as [String: Any],
+            "v4": [
+                "primaryAddress": primaryAddress ?? NSNull(),
+                "primaryInterface": primaryInterface ?? NSNull(),
+                "primaryRouter": NSNull(),
+            ] as [String: Any],
+            "v6": [
+                "primaryAddress": v6Address ?? NSNull(),
+                "primaryInterface": v6Interface ?? NSNull(),
+            ] as [String: Any],
+            "dns": dnsServers,
+            "cellular-data": [
+                "carrier": NSNull(),
+                "radio": NSNull(),
+                "primaryAddress": cellularAddress ?? NSNull(),
+            ] as [String: Any],
+        ]
+        context.setObject(network, forKeyedSubscript: "$network" as NSString)
+    }
+
+    /// $utils.geoip / ipasn / ipaso / ungzip。
+    /// geoip 需 geoip-db-url 库、ipasn/ipaso 需 asn-db-url 库，
+    /// 无库返回 null（不假装内置）；ungzip 输入 base64 gzip 文本，
+    /// 返回解压后的 UTF-8 文本，失败 null。
+    private func injectUtils(into context: JSContext) {
+        guard let utils = JSValue(newObjectIn: context) else { return }
+        let geoipBlock: @convention(block) (String?) -> Any? = { ip in
+            guard let ip,
+                  let code = GeoIPStore.shared.current?
+                    .countryCode(forIP: ip) else { return NSNull() }
+            return code
+        }
+        let ipasnBlock: @convention(block) (String?) -> Any? = { ip in
+            guard let ip,
+                  let info = GeoIPStore.asnShared.current?
+                    .asnInfo(forIP: ip) else { return NSNull() }
+            return NSNumber(value: info.number)
+        }
+        let ipasoBlock: @convention(block) (String?) -> Any? = { ip in
+            guard let ip,
+                  let info = GeoIPStore.asnShared.current?
+                    .asnInfo(forIP: ip),
+                  let org = info.organization else { return NSNull() }
+            return org
+        }
+        let ungzipBlock: @convention(block) (String?) -> Any? = { text in
+            guard let text, let data = Data(base64Encoded: text),
+                  let out = Self.gunzip(data),
+                  let string = String(data: out, encoding: .utf8)
+            else { return NSNull() }
+            return string
+        }
+        utils.setObject(geoipBlock, forKeyedSubscript: "geoip" as NSString)
+        utils.setObject(ipasnBlock, forKeyedSubscript: "ipasn" as NSString)
+        utils.setObject(ipasoBlock, forKeyedSubscript: "ipaso" as NSString)
+        utils.setObject(ungzipBlock, forKeyedSubscript: "ungzip" as NSString)
+        context.setObject(utils, forKeyedSubscript: "$utils" as NSString)
+    }
+
+    /// gzip 解压：剥 gzip 头/尾后用 Compression 框架解 raw deflate。
+    static func gunzip(_ data: Data) -> Data? {
+        let bytes = [UInt8](data)
+        guard bytes.count > 18, bytes[0] == 0x1F, bytes[1] == 0x8B,
+              bytes[2] == 8 else { return nil }
+        let flags = bytes[3]
+        var offset = 10
+        if flags & 0x04 != 0 {          // FEXTRA
+            guard offset + 2 <= bytes.count else { return nil }
+            let xlen = Int(bytes[offset]) | Int(bytes[offset + 1]) << 8
+            offset += 2 + xlen
+        }
+        if flags & 0x08 != 0 {          // FNAME
+            while offset < bytes.count, bytes[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if flags & 0x10 != 0 {          // FCOMMENT
+            while offset < bytes.count, bytes[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if flags & 0x02 != 0 { offset += 2 }   // FHCRC
+        guard offset < bytes.count - 8 else { return nil }
+        let deflate = Data(bytes[offset..<(bytes.count - 8)])
+        let isize = Int(bytes[bytes.count - 4])
+            | Int(bytes[bytes.count - 3]) << 8
+            | Int(bytes[bytes.count - 2]) << 16
+            | Int(bytes[bytes.count - 1]) << 24
+        guard isize > 0, isize <= 64 * 1024 * 1024 else { return nil }
+        #if canImport(Compression)
+        var output = Data(count: isize)
+        let decoded = output.withUnsafeMutableBytes { dst -> Int in
+            guard let dstBase = dst.baseAddress else { return 0 }
+            return deflate.withUnsafeBytes { src -> Int in
+                guard let srcBase = src.baseAddress else { return 0 }
+                return compression_decode_buffer(
+                    dstBase.assumingMemoryBound(to: UInt8.self), isize,
+                    srcBase.assumingMemoryBound(to: UInt8.self),
+                    deflate.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard decoded == isize else { return nil }
+        return output
+        #else
+        return nil
+        #endif
+    }
+
+    /// $surge.setSelectGroupPolicy / setOutboundMode / logbook；
+    /// $httpAPI 无本地 HTTP API 服务，回调明确报错不假装。
+    private func injectSurge(into context: JSContext, rule: ScriptRule,
+                             state: RunState) {
+        guard let surge = JSValue(newObjectIn: context) else { return }
+        let setPolicy: @convention(block) (String?, String?) -> Bool = {
+            [weak self] groupName, policyName in
+            guard let self, let groupName, let policyName,
+                  let group = self.currentProfile().group(named: groupName),
+                  group.members.contains(policyName)
+                    || self.currentProfile().proxy(named: policyName) != nil
+            else { return false }
+            var selections = SharedConfig.loadSelections()
+            selections[groupName] = policyName
+            SharedConfig.saveSelections(selections)
+            self.ruleEngine?.selections = selections
+            self.logHandler("[\(rule.name)] 策略组 \(groupName) -> \(policyName)")
+            return true
+        }
+        let setMode: @convention(block) (String?) -> Bool = { [weak self] mode in
+            guard let self, let mode,
+                  ["rule", "direct", "global-proxy"]
+                    .contains(mode.lowercased()) else { return false }
+            SharedConfig.saveOutboundMode(mode.lowercased())
+            self.ruleEngine?.outboundMode = mode.lowercased()
+            self.logHandler("[\(rule.name)] 出站模式 -> \(mode.lowercased())")
+            return true
+        }
+        let logbook: @convention(block) () -> [[String: Any]] = {
+            TrafficStore.loadRecords().suffix(100).map { record in
+                [
+                    "host": record.host,
+                    "port": record.port,
+                    "rule": record.rule,
+                    "policy": record.policy,
+                    "upload": NSNumber(value: record.upload),
+                    "download": NSNumber(value: record.download),
+                    "failed": record.failed,
+                ]
+            }
+        }
+        surge.setObject(setPolicy,
+                        forKeyedSubscript: "setSelectGroupPolicy" as NSString)
+        surge.setObject(setMode,
+                        forKeyedSubscript: "setOutboundMode" as NSString)
+        surge.setObject(logbook, forKeyedSubscript: "logbook" as NSString)
+        context.setObject(surge, forKeyedSubscript: "$surge" as NSString)
+
+        let httpAPI: @convention(block) () -> Void = { [weak self, weak state] in
+            let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+            let message = "$httpAPI 不可用：本实现未提供本地 HTTP API 服务"
+            state?.appendLog(message)
+            self?.logHandler("[\(rule.name)] \(message)")
+            if let callback = args.last, callback.isObject {
+                callback.call(withArguments: [message, NSNull(), NSNull()])
+            }
+        }
+        context.setObject(httpAPI, forKeyedSubscript: "$httpAPI" as NSString)
     }
 
     // MARK: setTimeout / clearTimeout

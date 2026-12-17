@@ -343,3 +343,145 @@ public enum NodeURI {
         return String(data: data, encoding: .utf8)
     }
 }
+
+// MARK: - 订阅一键导入（节点序列化与配置生成/合并，纯逻辑）
+
+/// 把订阅节点生成新配置、或合并进现有配置文本。
+/// 生成的策略组带 policy-path=<订阅链接>，后续远程资源刷新可
+/// 更新节点（同名同内容复用，见 RemoteResources.merge）；
+/// 节点同时内嵌写入 [Proxy]，导入后立即可用、不依赖刷新。
+/// 链接只写入用户自己的配置文本，不进日志/错误信息。
+public enum SubscriptionImport {
+
+    /// 节点 -> Surge [Proxy] 行。direct/reject 无 host 时只写类型。
+    /// 值含逗号时原样写出（Surge 格式无转义，极少数密码含逗号的
+    /// 节点解析回读可能错位，属格式本身限制）。
+    public static func surgeLine(for node: ProxyNode) -> String {
+        var parts = [node.kind.rawValue]
+        if let host = node.host, let port = node.port {
+            parts.append(host)
+            parts.append(String(port))
+        }
+        if let username = node.username, !username.isEmpty {
+            parts.append("username=\(username)")
+        }
+        if let password = node.password, !password.isEmpty {
+            parts.append("password=\(password)")
+        }
+        for key in node.options.keys.sorted() {
+            // uuid 已可能同时在 username 里，避免重复写。
+            if key == "uuid", node.username == node.options[key] { continue }
+            parts.append("\(key)=\(node.options[key] ?? "")")
+        }
+        return "\(node.name) = " + parts.joined(separator: ", ")
+    }
+
+    /// 生成一份完整新配置（占位规则：局域网直连、其余走订阅组）。
+    public static func makeProfileText(nodes: [ProxyNode],
+                                       subscriptionURL: String,
+                                       groupName: String = "Subscription")
+        -> String {
+        let names = nodes.map(\.name)
+        var lines: [String] = [
+            "[General]",
+            "loglevel = notify",
+            "dns-server = 223.5.5.5, 8.8.8.8",
+            "",
+            "[Proxy]",
+        ]
+        lines += nodes.map { surgeLine(for: $0) }
+        lines += [
+            "",
+            "[Proxy Group]",
+            "\(groupName) = select, \(names.joined(separator: ", ")), DIRECT, "
+                + "policy-path=\(subscriptionURL)",
+            "Auto = url-test, \(names.joined(separator: ", ")), "
+                + "url=\(LatencyTester.defaultTestURL), interval=600, "
+                + "policy-path=\(subscriptionURL)",
+            "",
+            "[Rule]",
+            "DOMAIN-SUFFIX,local,DIRECT",
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "FINAL,\(groupName)",
+            "",
+        ]
+        return lines.joined(separator: "\n")
+    }
+
+    /// 合并进现有配置文本：节点行插入 [Proxy] 段（无段则新建），
+    /// 策略组插入 [Proxy Group] 段；与现有节点/组重名时自动改名
+    /// 加后缀。规则不改动——用户自行把 FINAL/规则指向新组，
+    /// 避免导入悄悄改掉现有分流。
+    /// 返回新文本与实际组名。
+    public static func mergeProfileText(existing: String,
+                                        nodes: [ProxyNode],
+                                        subscriptionURL: String,
+                                        groupName: String = "Subscription")
+        -> (text: String, groupName: String) {
+        let profile = SurgeParser.parse(existing).profile
+        var used = Set(profile.proxies.map(\.name)
+                       + profile.groups.map(\.name) + ["DIRECT", "REJECT"])
+        var renamed: [ProxyNode] = []
+        for node in nodes {
+            var name = node.name
+            if used.contains(name) {
+                var n = 2
+                while used.contains("\(node.name) \(n)") { n += 1 }
+                name = "\(node.name) \(n)"
+            }
+            used.insert(name)
+            renamed.append(name == node.name ? node : ProxyNode(
+                name: name, kind: node.kind, host: node.host,
+                port: node.port, username: node.username,
+                password: node.password, options: node.options))
+        }
+        var finalGroup = groupName
+        if used.contains(finalGroup) {
+            var n = 2
+            while used.contains("\(groupName) \(n)") { n += 1 }
+            finalGroup = "\(groupName) \(n)"
+        }
+        let nodeLines = renamed.map { surgeLine(for: $0) }
+        let groupLine = "\(finalGroup) = select, "
+            + renamed.map(\.name).joined(separator: ", ")
+            + ", DIRECT, policy-path=\(subscriptionURL)"
+        var text = insert(lines: nodeLines, intoSection: "Proxy",
+                          of: existing)
+        text = insert(lines: [groupLine], intoSection: "Proxy Group",
+                      of: text)
+        return (text, finalGroup)
+    }
+
+    /// 把行插入指定段落末尾（下一个段头之前）；段不存在则在文末新建。
+    static func insert(lines: [String], intoSection section: String,
+                       of text: String) -> String {
+        var all = text.components(separatedBy: .newlines)
+        let header = "[\(section)]"
+        guard let start = all.firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespaces).lowercased()
+                == header.lowercased()
+        }) else {
+            if let last = all.last, !last.isEmpty { all.append("") }
+            all.append(header)
+            all += lines
+            all.append("")
+            return all.joined(separator: "\n")
+        }
+        var insertAt = all.count
+        for i in (start + 1)..<all.count {
+            let t = all[i].trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("[") && t.hasSuffix("]") {
+                insertAt = i
+                break
+            }
+        }
+        // 段尾空行之前插入，保持段落分隔。
+        while insertAt > start + 1,
+              all[insertAt - 1].trimmingCharacters(in: .whitespaces).isEmpty {
+            insertAt -= 1
+        }
+        all.insert(contentsOf: lines, at: insertAt)
+        return all.joined(separator: "\n")
+    }
+}

@@ -7,9 +7,12 @@ Rust tun2socks 内核（TCP TUN 转发）。未使用 Surge 的商标、图标�
 
 ## 当前状态（2026-12-17）
 
-- **CI 全绿**：GitHub Actions 运行 #15 通过——无签名编译成功、
-  106 个单元测试 0 失败、Rust 内核 `cargo test` 通过
-  （macos-15-intel runner，模拟器 iPhone 17 / iOS 26.2）。
+- **CI 状态**：此前运行 #15/#16 全绿（无签名编译 + 106 个单元测试 +
+  Rust 内核集成）。2026-12-17 阶段一完善与手册差距补齐分批推送，
+  每批以 GitHub Actions 结果为准，见提交历史。
+- **功能差距矩阵**：对照 Surge 公开手册的逐项核对见
+  [docs/feature-matrix.md](docs/feature-matrix.md)
+  （已实现 / 本次补齐 / 平台限制 / 暂缓）。
 - **Rust 内核集成已验证**：手动触发 `enable_tun2socks=1` 的构建
   （运行 #16）成功，内核已编进 iOS 构建并链接、单元测试通过；
   内核仍默认关，是否默认启用待真机实测后决定。
@@ -62,7 +65,8 @@ SurgeClone/
     ScriptHookAdapter.swift     脚本钩子接入代理路径
     Tun2SocksBridge.swift       Rust 内核 Swift 桥接（开关控制编译）
   rust/tun2socks/       Rust 内核 crate（smoltcp 用户态 TCP 栈，staticlib + C FFI）
-  Tests/                单元测试（106 项）
+  Tests/                单元测试（持续补充）
+  docs/feature-matrix.md  对照 Surge 手册的功能差距矩阵
   project.yml           XcodeGen 工程描述（deployment target iOS 16）
   example.conf          示例配置（占位节点，无真实凭据）
   .github/workflows/ios-build.yml  GitHub Actions 编译检查

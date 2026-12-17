@@ -108,6 +108,12 @@ struct ProxyListView: View {
             Text("自动选择延迟最低的成员；当前预计出口：\(resolved)")
         case .fallback:
             Text("自动选择第一个可达的成员；当前预计出口：\(resolved)")
+        case .loadBalance:
+            Text("在可用成员间轮询分发流量")
+        case .smart:
+            Text("按延迟加权选优（近似实现）；当前预计出口：\(resolved)")
+        case .subnet:
+            Text("按网络条件选择成员；当前预计出口：\(resolved)")
         }
     }
 

@@ -269,7 +269,10 @@ final class Tun2SocksBridge: @unchecked Sendable {
             targetHost = dstString
         }
 
-        let decision = engine.decision(host: targetHost, port: dstPort)
+        let decision = engine.decision(
+            host: targetHost, port: dstPort,
+            context: RuleMatchContext(protocolName: "TCP",
+                                      inboundPort: dstPort))
         let node = decision.node
         if node.kind == .reject {
             NSLog("[SurgeClone] TCP REJECT \(targetHost):\(dstPort)（\(decision.rule)）")

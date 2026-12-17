@@ -5,7 +5,7 @@ import NetworkExtension
 /// 配置摘要与最近请求。页面可见时每 2 秒刷新流量与延迟（速率由此估算）。
 struct HomeView: View {
     @EnvironmentObject var state: AppState
-    @StateObject private var vpn = VPNManager()
+    @EnvironmentObject var vpn: VPNManager
 
     var body: some View {
         NavigationStack {

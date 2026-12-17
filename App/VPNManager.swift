@@ -9,6 +9,11 @@ final class VPNManager: ObservableObject {
     @Published var lastError: String?
     /// 本次连接建立时间（状态变为 connected 时记录，断开清空）；首页显示连接时长。
     @Published private(set) var connectedSince: Date?
+    /// 按需连接（On Demand）是否启用：系统在网络变化/应用请求时
+    /// 按规则自动拉起隧道。期望值持久化在 App Group，实际规则
+    /// 写入 NEVPNManager 并保存到系统偏好。
+    @Published private(set) var onDemandEnabled: Bool =
+        SharedConfig.onDemandEnabled()
 
     /// TODO: 改成你自己的 Tunnel 扩展 Bundle ID（与 project.yml 一致）。
     static let tunnelBundleID = "com.example.surgeclone.tunnel"
@@ -56,6 +61,8 @@ final class VPNManager: ObservableObject {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
             }) {
                 manager = existing
+                onDemandEnabled = existing.isOnDemandEnabled
+                SharedConfig.saveOnDemandEnabled(onDemandEnabled)
                 updateStatus(existing.connection.status)
             }
         } catch {
@@ -75,8 +82,42 @@ final class VPNManager: ObservableObject {
             m.isEnabled = true
             manager = m
         }
+        applyOnDemandRules(to: manager)
         try await manager?.saveToPreferences()
         try await manager?.loadFromPreferences()
+    }
+
+    /// 把当前期望的 On Demand 状态写入 manager（不保存）。
+    private func applyOnDemandRules(to manager: NETunnelProviderManager?) {
+        guard let manager else { return }
+        manager.isOnDemandEnabled = onDemandEnabled
+        if onDemandEnabled {
+            // 任意接口（Wi-Fi/蜂窝）都自动连接；更细的 SSID/域名
+            // 规则后续按需扩展。注意：开启后系统可能立即拉起隧道，
+            // 手动断开后也可能被规则重新拉起，关闭开关即可停用。
+            let rule = NEOnDemandRuleConnect()
+            rule.interfaceTypeMatch = .any
+            manager.onDemandRules = [rule]
+        } else {
+            manager.onDemandRules = []
+        }
+    }
+
+    /// 设置按需连接开关：安装/更新系统 VPN 配置并保存。
+    func setOnDemandEnabled(_ enabled: Bool) async {
+        onDemandEnabled = enabled
+        SharedConfig.saveOnDemandEnabled(enabled)
+        do {
+            try await installIfNeeded()
+            lastError = nil
+            logOnDemand(enabled)
+        } catch {
+            lastError = "按需连接设置失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func logOnDemand(_ enabled: Bool) {
+        NSLog("[SurgeClone] On Demand \(enabled ? "已启用" : "已停用")")
     }
 
     func toggle() async {

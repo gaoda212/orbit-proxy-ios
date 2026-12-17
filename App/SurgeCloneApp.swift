@@ -4,6 +4,7 @@ import UserNotifications
 @main
 struct SurgeCloneApp: App {
     @StateObject private var state = AppState()
+    @StateObject private var vpn = VPNManager()
 
     init() {
         // cron 脚本后台任务必须在启动完成前注册。
@@ -15,7 +16,9 @@ struct SurgeCloneApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView().environmentObject(state)
+            ContentView()
+                .environmentObject(state)
+                .environmentObject(vpn)
         }
     }
 }

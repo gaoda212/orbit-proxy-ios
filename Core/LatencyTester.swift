@@ -1,14 +1,30 @@
 import Foundation
 import Network
 
+/// 测速模式（设置页可选，App/Tunnel 经 App Group 共享同一选择）。
+public enum LatencyMode: String, CaseIterable, Sendable {
+    /// 到节点 host:port 的 TCP 握手延迟：快、轻，但端口可达而
+    /// 代理认证失败时仍显示成功。
+    case tcp
+    /// 经代理向测试 URL 发 HTTP 请求（generate_204 类）测全程延迟：
+    /// 能发现认证/转发故障，代价是更慢、更耗流量与连接。
+    case http
+
+    public var displayName: String {
+        switch self {
+        case .tcp: return "TCP 握手"
+        case .http: return "经代理 HTTP"
+        }
+    }
+}
+
 /// 节点延迟测速（App 与 Tunnel 扩展共用），供 url-test / fallback 选优。
-///
-/// 重要说明：这里测的是到节点 host:port 的 **TCP 握手延迟**（建连耗时），
-/// 不是经代理转发到 testURL 的 HTTP 延迟。原因：各协议（ss/trojan/vless 等）
-/// 的完整握手 + 转发测速成本高、且扩展内存有限；TCP 握手延迟足以反映节点
-/// 可达性与大致快慢，足够 url-test 选优与 fallback 探活。代价是：节点端口
-/// 可达但代理服务本身异常（密码错误、上游故障）时测速仍会显示成功。
-/// 后续若要更准，可对 http/socks5 节点做经代理的 generate_204 请求。
+/// 两种模式见 LatencyMode；模式由 SharedConfig.latencyMode() 决定，
+/// url-test/fallback 周期测速与 App 手动测速共用同一选择。
+/// HTTP 模式测试 URL 取策略组 url=（未写用 defaultTestURL）；
+/// 仅支持 http:// 测试地址——经代理字节流之上无公开 API 再套 TLS，
+/// https 测试地址在 HTTP 模式下测速失败（配置校验会警告），
+/// DIRECT 节点除外（可直连 TLS）。
 public enum LatencyTester {
 
     // MARK: - 单节点测速
@@ -37,15 +53,157 @@ public enum LatencyTester {
         }
     }
 
+    /// HTTP 模式默认测试地址（generate_204，无 body、响应快）。
+    public static let defaultTestURL = "http://www.gstatic.com/generate_204"
+
+    /// 解析实际测试 URL：组配置优先，空/非法回退默认。
+    public static func resolveTestURL(groupURL: String?) -> String {
+        guard let groupURL,
+              !groupURL.trimmingCharacters(in: .whitespaces).isEmpty,
+              let url = URL(string: groupURL), url.host != nil,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return defaultTestURL
+        }
+        return groupURL
+    }
+
+    /// 并发批量大小：HTTP 模式每节点全程建连+请求，并发更保守。
+    public static func batchSize(mode: LatencyMode) -> Int {
+        mode == .http ? 8 : 16
+    }
+
+    /// 按模式测单个节点。http 模式经代理发 GET 测试 URL，
+    /// 状态码 200...399 视为成功，返回全程耗时毫秒。
+    public static func test(node: ProxyNode, timeout: TimeInterval = 5,
+                            mode: LatencyMode,
+                            testURL: String? = nil) async -> Int? {
+        switch mode {
+        case .tcp:
+            return await test(node: node, timeout: timeout)
+        case .http:
+            return await testHTTP(node: node, timeout: timeout,
+                                  testURL: resolveTestURL(groupURL: testURL))
+        }
+    }
+
+    /// 经代理 HTTP 测速实现：Upstream.connect 建连到测试主机，
+    /// 发 origin-form GET，读响应头判状态码。整体超时封顶：
+    /// 到期取消字节流使在途收发以错误结束。
+    static func testHTTP(node: ProxyNode, timeout: TimeInterval,
+                         testURL: String) async -> Int? {
+        if node.kind == .reject { return nil }
+        guard let url = URL(string: testURL), let host = url.host,
+              let scheme = url.scheme?.lowercased() else { return nil }
+        let isHTTPS = scheme == "https"
+        // https 测试地址经代理无法再套 TLS（字节流无 TLS 升级 API）；
+        // DIRECT 可直连 TLS，其余明确失败而非假装测了。
+        if isHTTPS, node.kind != .direct { return nil }
+        let port = url.port ?? (isHTTPS ? 443 : 80)
+        let clamped = min(max(timeout, 0.5), 30)
+        let start = Date()
+        let stream: any ByteStream
+        do {
+            if isHTTPS {
+                let conn = try await Upstream.tcpConnect(
+                    host: host, port: port, useTLS: true,
+                    timeout: clamped)
+                stream = NWConnectionStream(conn)
+            } else {
+                stream = try await withTimeout(clamped) {
+                    try await Upstream.connect(node: node,
+                                               targetHost: host,
+                                               targetPort: port,
+                                               timeout: clamped)
+                }
+            }
+        } catch {
+            return nil
+        }
+        defer { stream.cancel() }
+        var path = url.path.isEmpty ? "/" : url.path
+        if let query = url.query { path += "?" + query }
+        let hostHeader = url.port.map { "\(host):\($0)" } ?? host
+        let request = "GET \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\n"
+            + "User-Agent: SurgeClone-LatencyTest\r\n"
+            + "Connection: close\r\n\r\n"
+        do {
+            let status = try await withTimeout(
+                max(0.5, clamped - Date().timeIntervalSince(start)),
+                onTimeout: { stream.cancel() }) {
+                try await stream.send(Data(request.utf8))
+                return try await readHTTPStatus(stream: stream)
+            }
+            guard (200...399).contains(status) else { return nil }
+            return max(1, Int(Date().timeIntervalSince(start) * 1000))
+        } catch {
+            return nil
+        }
+    }
+
+    /// 读响应头并解析状态码（上限 64KiB，超限/畸形抛错）。
+    static func readHTTPStatus(stream: any ByteStream) async throws -> Int {
+        var buffer = Data()
+        let separator = Data("\r\n\r\n".utf8)
+        while buffer.range(of: separator) == nil {
+            if buffer.count > 64 * 1024 {
+                throw Upstream.UpstreamError.handshakeFailed("测速响应头过大")
+            }
+            guard let chunk = try await stream.receive() else { break }
+            buffer += chunk
+        }
+        guard let status = parseHTTPStatus(head: buffer) else {
+            throw Upstream.UpstreamError.handshakeFailed("测速响应无状态行")
+        }
+        return status
+    }
+
+    /// 从响应头字节解析状态码（纯逻辑，供测试）。
+    public static func parseHTTPStatus(head: Data) -> Int? {
+        guard let text = String(data: head, encoding: .utf8),
+              let firstLine = text.components(separatedBy: "\r\n").first
+        else { return nil }
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2, parts[0].hasPrefix("HTTP/") else { return nil }
+        return Int(parts[1])
+    }
+
+    /// 异步超时竞速：到期抛错（调用方负责取消底层流；
+    /// 建连阶段的 NWConnection 由 Upstream 自身超时兜底回收）。
+    private static func withTimeout<T: Sendable>(
+        _ seconds: TimeInterval,
+        onTimeout: @escaping @Sendable () -> Void = {},
+        _ body: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await body() }
+            group.addTask {
+                try await Task.sleep(
+                    nanoseconds: UInt64(seconds * 1_000_000_000))
+                // 取消底层流，使在途 receive 以错误结束，
+                // 否则任务组会等 body 任务自然结束、超时形同虚设。
+                onTimeout()
+                throw Upstream.UpstreamError.connectFailed("测速超时")
+            }
+            guard let result = try await group.next() else {
+                throw Upstream.UpstreamError.connectFailed("测速无结果")
+            }
+            group.cancelAll()
+            return result
+        }
+    }
+
     /// 并发测一批节点，只保留成功者（节点名 -> 毫秒）。
     /// 并发上限 16：订阅节点可能很多，避免同时开几百条连接耗尽
     /// 文件描述符 / 扩展内存；分批执行，批内并发。
-    public static func testNodes(_ nodes: [ProxyNode], timeout: TimeInterval = 5) async -> [String: Int] {
+    public static func testNodes(_ nodes: [ProxyNode], timeout: TimeInterval = 5,
+                                 mode: LatencyMode? = nil,
+                                 testURL: String? = nil) async -> [String: Int] {
+        let mode = mode ?? SharedConfig.latencyMode()
         // 按名去重（同名节点只测一次），保持原顺序。
         var seen = Set<String>()
         let unique = nodes.filter { seen.insert($0.name).inserted }
         var results: [String: Int] = [:]
-        let batchSize = 16
+        let batchSize = batchSize(mode: mode)
         var index = 0
         while index < unique.count {
             if Task.isCancelled { break }
@@ -53,7 +211,10 @@ public enum LatencyTester {
             index += batch.count
             await withTaskGroup(of: (String, Int?).self) { group in
                 for node in batch {
-                    group.addTask { (node.name, await test(node: node, timeout: timeout)) }
+                    group.addTask {
+                        (node.name, await test(node: node, timeout: timeout,
+                                               mode: mode, testURL: testURL))
+                    }
                 }
                 for await (name, latency) in group {
                     if let latency { results[name] = latency }
@@ -91,7 +252,8 @@ public enum LatencyTester {
     /// 超时取组配置 timeout（秒），未配置默认 5 秒。
     public static func testGroup(_ group: ProxyGroup, profile: Profile) async -> [String: Int] {
         let timeout = TimeInterval(group.timeout ?? 5)
-        return await testNodes(expandedNodes(of: group, profile: profile), timeout: timeout)
+        return await testNodes(expandedNodes(of: group, profile: profile),
+                               timeout: timeout, testURL: group.testURL)
     }
 
     // MARK: - 共享存储（App Group UserDefaults，App 与 Tunnel 互通）
@@ -105,12 +267,21 @@ public enum LatencyTester {
 
     /// 全量保存延迟表（覆盖旧值）并更新时间戳。
     public static func saveLatencies(_ latencies: [String: Int]) {
-        write(latencies)
+        SharedFileCoordinator.withLock { write(latencies) }
     }
 
     /// 合并一轮测速结果：成功者写入新值；本轮测过但失败的节点删除旧值
     /// （否则 fallback 会把已挂掉的节点误判为存活）。未测的节点保持不变。
     public static func updateLatencies(_ results: [String: Int], testedNames: Set<String>) {
+        // 跨进程读-改-写在同一把锁内（App 手动测速与 Tunnel 周期
+        // 测速并发时不互相覆盖）。
+        SharedFileCoordinator.withLock {
+            updateLatenciesLocked(results, testedNames: testedNames)
+        }
+    }
+
+    private static func updateLatenciesLocked(_ results: [String: Int],
+                                              testedNames: Set<String>) {
         var current = loadLatencies()
         for name in testedNames where results[name] == nil {
             current.removeValue(forKey: name)
@@ -142,8 +313,10 @@ public enum LatencyTester {
 
     /// 清空共享延迟表与时间戳。
     public static func clearLatencies() {
-        defaults?.removeObject(forKey: latenciesKey)
-        defaults?.removeObject(forKey: updatedAtKey)
+        SharedFileCoordinator.withLock {
+            defaults?.removeObject(forKey: latenciesKey)
+            defaults?.removeObject(forKey: updatedAtKey)
+        }
     }
 
     private static func write(_ latencies: [String: Int]) {

@@ -123,7 +123,9 @@ final class AppState: ObservableObject {
 
     /// 测全部 url-test / fallback 组：跨组去重后只测一遍，结果合并保存到共享存储。
     func testAllGroups() async {
-        let groups = profile.groups.filter { $0.kind == .urlTest || $0.kind == .fallback }
+        let groups = profile.groups.filter {
+            [.urlTest, .fallback, .loadBalance, .smart].contains($0.kind)
+        }
         guard !groups.isEmpty else { log("没有 url-test / fallback 组，无需测速"); return }
         guard testingGroups.isEmpty else { return }
         var seen = Set<String>()
@@ -132,7 +134,8 @@ final class AppState: ObservableObject {
         // 多组超时不一致时取最大值，避免短超时误杀慢节点。
         let timeout = TimeInterval(groups.compactMap(\.timeout).max() ?? 5)
         testingGroups = Set(groups.map(\.name))
-        await performTest(nodes: nodes, timeout: timeout, label: "全部自动组")
+        await performTest(nodes: nodes, timeout: timeout, label: "全部自动组",
+                          testURL: groups.first?.testURL)
         testingGroups = []
     }
 
@@ -141,14 +144,18 @@ final class AppState: ObservableObject {
         guard !testingGroups.contains(group.name) else { return }
         testingGroups.insert(group.name)
         let nodes = LatencyTester.expandedNodes(of: group, profile: profile)
-        await performTest(nodes: nodes, timeout: TimeInterval(group.timeout ?? 5), label: group.name)
+        await performTest(nodes: nodes, timeout: TimeInterval(group.timeout ?? 5),
+                          label: group.name, testURL: group.testURL)
         testingGroups.remove(group.name)
     }
 
     /// 执行一轮测速并合并结果：成功写入新延迟，失败删除旧延迟（视为不可达）。
-    private func performTest(nodes: [ProxyNode], timeout: TimeInterval, label: String) async {
+    /// 模式取设置（TCP/经代理 HTTP），testURL 取策略组 url=。
+    private func performTest(nodes: [ProxyNode], timeout: TimeInterval,
+                             label: String, testURL: String? = nil) async {
         guard !nodes.isEmpty else { log("\(label)：没有可测节点"); return }
-        let results = await LatencyTester.testNodes(nodes, timeout: timeout)
+        let results = await LatencyTester.testNodes(nodes, timeout: timeout,
+                                                    testURL: testURL)
         let tested = Set(nodes.map(\.name))
         for name in tested where results[name] == nil { latencies.removeValue(forKey: name) }
         latencies.merge(results) { _, new in new }
@@ -178,6 +185,46 @@ final class AppState: ObservableObject {
             log("远程资源刷新完成")
         } else {
             log("远程资源刷新有 \(resourceRefreshErrors.count) 个错误")
+        }
+    }
+
+    /// 订阅一键导入：拉取链接 -> 解析节点 -> 生成新配置或合并进
+    /// 当前配置。返回给用户看的结果说明；链接不进日志。
+    @Published private(set) var isImportingSubscription = false
+
+    func importSubscription(urlString: String, merge: Bool) async -> String {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "请先粘贴订阅链接。" }
+        guard !isImportingSubscription else { return "正在导入，请稍候。" }
+        isImportingSubscription = true
+        defer { isImportingSubscription = false }
+        do {
+            let text = try await RemoteResources.downloadText(
+                urlString: trimmed)
+            let nodes = NodeURI.parseSubscription(text: text)
+            guard !nodes.isEmpty else {
+                return "导入失败：链接内容里没有解析出节点"
+                    + "（支持 ss/trojan/vless URI、base64 订阅与 Surge 节点行；"
+                    + "Clash YAML 暂不支持）。"
+            }
+            if merge {
+                let result = SubscriptionImport.mergeProfileText(
+                    existing: profileText, nodes: nodes,
+                    subscriptionURL: trimmed)
+                profileText = result.text
+                log("订阅导入（合并）：\(nodes.count) 个节点，组 \(result.groupName)")
+                return "已合并 \(nodes.count) 个节点到当前配置，"
+                    + "新策略组「\(result.groupName)」；规则未改动，"
+                    + "需要时把 FINAL 指向该组。"
+            } else {
+                profileText = SubscriptionImport.makeProfileText(
+                    nodes: nodes, subscriptionURL: trimmed)
+                log("订阅导入（新配置）：\(nodes.count) 个节点")
+                return "已生成新配置：\(nodes.count) 个节点，"
+                    + "策略组 Subscription / Auto，FINAL 走 Subscription。"
+            }
+        } catch {
+            return "导入失败：\(error.localizedDescription)"
         }
     }
 
@@ -218,6 +265,22 @@ final class AppState: ObservableObject {
             let nodes = LatencyTester.expandedNodes(of: group, profile: profile)
             if let first = nodes.first(where: { latencies[$0.name] != nil }) { return first.name }
             return group.members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
+        case .loadBalance:
+            return group.members.first.map {
+                resolvedNodeName(policy: $0, visited: visited)
+            } ?? "DIRECT"
+        case .smart:
+            let nodes = LatencyTester.expandedNodes(of: group, profile: profile)
+            if let best = nodes.filter({ latencies[$0.name] != nil })
+                .min(by: { (latencies[$0.name] ?? .max) < (latencies[$1.name] ?? .max) }) {
+                return best.name
+            }
+            return group.members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
+        case .subnet:
+            let member = group.conditions.first {
+                $0.key.lowercased() == "default"
+            }?.value ?? group.members.first ?? "DIRECT"
+            return resolvedNodeName(policy: member, visited: visited)
         }
     }
 

@@ -116,16 +116,18 @@ public enum ScriptStore {
     /// 读远程脚本缓存；无缓存或源码损坏返回 nil。
     public static func cachedSource(for urlString: String,
                                     directory: URL? = nil) -> CachedScript? {
+        return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return nil }
         let key = cacheKey(for: urlString)
         let textURL = dir.appendingPathComponent(key + ".js")
-        guard let text = try? String(contentsOf: textURL, encoding: .utf8) else {
+        guard let data = SharedFileCoordinator.read(textURL),
+              let text = String(data: data, encoding: .utf8) else {
             return nil
         }
         var fetchedAt: Date?
         let metaURL = dir.appendingPathComponent(key + ".json")
-        if let data = try? Data(contentsOf: metaURL),
+        if let data = SharedFileCoordinator.read(metaURL),
            let meta = try? JSONDecoder().decode(CacheMetadata.self, from: data) {
             fetchedAt = Date(timeIntervalSince1970: meta.fetchedAt)
         } else if let attrs = try? FileManager.default.attributesOfItem(atPath: textURL.path),
@@ -133,43 +135,52 @@ public enum ScriptStore {
             fetchedAt = mtime
         }
         return CachedScript(text: text, fetchedAt: fetchedAt ?? .distantPast)
+    
+        }
     }
 
     /// 写远程脚本缓存（源码 + 元数据，均原子写）。成功返回 true。
     @discardableResult
     public static func store(text: String, for urlString: String,
                              fetchedAt: Date = Date(), directory: URL? = nil) -> Bool {
+        return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return false }
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let key = cacheKey(for: urlString)
             // 先写源码再写元数据：元数据写失败时还能靠文件 mtime 判断新鲜度。
-            try Data(text.utf8).write(to: dir.appendingPathComponent(key + ".js"),
-                                      options: .atomic)
+            guard SharedFileCoordinator.write(Data(text.utf8), to: dir.appendingPathComponent(key + ".js")) else { return false }
             let meta = CacheMetadata(fetchedAt: fetchedAt.timeIntervalSince1970)
-            try JSONEncoder().encode(meta)
-                .write(to: dir.appendingPathComponent(key + ".json"), options: .atomic)
+            guard SharedFileCoordinator.write(try JSONEncoder().encode(meta), to: dir.appendingPathComponent(key + ".json")) else { return false }
             return true
         } catch {
             return false
+        }
+    
         }
     }
 
     /// 删除某个远程脚本的缓存。
     public static func removeCached(for urlString: String, directory: URL? = nil) {
+        return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return }
         let key = cacheKey(for: urlString)
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent(key + ".js"))
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent(key + ".json"))
+        SharedFileCoordinator.remove(dir.appendingPathComponent(key + ".js"))
+        SharedFileCoordinator.remove(dir.appendingPathComponent(key + ".json"))
+    
+        }
     }
 
     /// 清空全部脚本缓存。
     public static func clearCache(directory: URL? = nil) {
+        return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return }
-        try? FileManager.default.removeItem(at: dir)
+        SharedFileCoordinator.remove(dir)
+    
+        }
     }
 
     /// 远程脚本是否需要刷新：无缓存，或距上次拉取已超过 interval 秒。

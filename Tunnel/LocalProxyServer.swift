@@ -25,23 +25,29 @@ final class LocalProxyServer {
     var scriptHook: (any MITMScriptHook)?
     /// 重写引擎缓存：profile 未变时复用已编译正则，避免每连接重编译。
     private var engineCache: (profile: Profile, url: URLRewriteEngine,
-                              header: HeaderRewriteEngine)?
+                              header: HeaderRewriteEngine,
+                              mapLocal: MapLocalEngine,
+                              body: BodyRewriteEngine)?
     private let lock = NSLock()
 
     private func rewriteEngines(for profile: Profile)
-        -> (url: URLRewriteEngine, header: HeaderRewriteEngine) {
+        -> (url: URLRewriteEngine, header: HeaderRewriteEngine,
+            mapLocal: MapLocalEngine, body: BodyRewriteEngine) {
         lock.lock()
         defer { lock.unlock() }
         if let cache = engineCache, cache.profile == profile {
-            return (cache.url, cache.header)
+            return (cache.url, cache.header, cache.mapLocal, cache.body)
         }
         let url = URLRewriteEngine(rules: profile.urlRewrites)
         let header = HeaderRewriteEngine(rules: profile.headerRewrites)
-        for raw in url.invalidRules + header.invalidRules {
+        let mapLocal = MapLocalEngine(rules: profile.mapLocals)
+        let body = BodyRewriteEngine(rules: profile.bodyRewrites)
+        for raw in url.invalidRules + header.invalidRules
+            + mapLocal.invalidRules + body.invalidRules {
             NSLog("[SurgeClone] 重写规则正则无效，已跳过：\(raw)")
         }
-        engineCache = (profile, url, header)
-        return (url, header)
+        engineCache = (profile, url, header, mapLocal, body)
+        return (url, header, mapLocal, body)
     }
 
     init(engine: RuleEngine) { self.engine = engine }
@@ -50,6 +56,8 @@ final class LocalProxyServer {
     /// 让用户能在 App 设置页导出安装（不必等首个 MITM 连接）。
     func prepareMITMCAIfNeeded() {
         let mitm = engine.profile.mitm
+        // ca-p12/ca-passphrase 注入（导入失败回退本地 CA 并日志）。
+        caStore.configure(mitm: mitm)
         guard mitm.enabled, !mitm.hostnames.isEmpty else { return }
         DispatchQueue.global(qos: .utility).async { [caStore] in
             do {
@@ -127,7 +135,57 @@ final class LocalProxyServer {
                     }
                 }
 
-                let decision = engine.decision(host: request.host, port: request.port)
+                // Map Local：命中直接合成响应，不发上游。
+                if !request.isConnect,
+                   let mapped = engines.mapLocal.decide(url: request.target) {
+                    let payload = mapped.response.serialized()
+                    NSLog("[SurgeClone] Map Local 命中 \(request.target)：\(mapped.rule)")
+                    try? await clientStream.send(payload)
+                    TrafficStore.append(TrafficRecord(
+                        time: startTime, host: request.host, port: request.port,
+                        rule: mapped.rule, policy: "MAP-LOCAL",
+                        download: Int64(payload.count), failed: false))
+                    client.cancel(); return
+                }
+
+                // Body Rewrite（请求阶段）：命中时整段收集请求体改写；
+                // 未命中维持流式 Relay 不缓冲。超上限/组帧失败回 413/400。
+                var collectedRequestBody: Data?
+                var effectiveRest = rest
+                if !request.isConnect,
+                   engines.body.matches(phase: "http-request",
+                                        url: request.target),
+                   let head = HTTPHead.parse(Data(request.head.utf8)) {
+                    do {
+                        let framing = try HTTPFraming.requestFraming(head)
+                        let collected = try await Self.collectBody(
+                            initial: rest, stream: clientStream,
+                            framing: framing,
+                            cap: BodyRewriteEngine.maxBodyBytes)
+                        collectedRequestBody = engines.body.apply(
+                            phase: "http-request", url: request.target,
+                            body: collected)
+                        effectiveRest = Data()
+                    } catch {
+                        NSLog("[SurgeClone] 请求体收集失败 \(request.target)：\(error)")
+                        try? await clientStream.send(Data(
+                            "HTTP/1.1 413 Payload Too Large\r\n\r\n".utf8))
+                        client.cancel(); return
+                    }
+                }
+
+                // USER-AGENT / URL-REGEX 上下文：普通 HTTP 有完整 URL 与
+                // UA 头；CONNECT 只有 host:port（UA 头若带了仍可匹配，
+                // URL 路径在 TLS 内不可见，URL-REGEX 不命中）。
+                let decision = engine.decision(
+                    host: request.host, port: request.port,
+                    context: RuleMatchContext(
+                        userAgent: request.userAgent,
+                        url: request.isConnect ? nil : request.target,
+                        protocolName: request.isConnect ? "HTTPS" : "HTTP",
+                        inboundPort: Int(PacketTunnelProvider.localProxyPort),
+                        sourceIP: "127.0.0.1",
+                        sourcePort: Self.clientSourcePort(client)))
                 let node = decision.node
                 recordContext = (request.host, request.port, decision.rule, node.name)
                 NSLog("[SurgeClone] \(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
@@ -143,6 +201,7 @@ final class LocalProxyServer {
                 if request.isConnect,
                    MITMHostnameMatcher.shouldIntercept(host: request.host,
                                                       config: profile.mitm) {
+                    caStore.configure(mitm: profile.mitm)
                     if node.kind == .direct {
                         // MITM：先起回环 TLS listener（identity 签发失败在此
                         // 抛错、尚未回 200，可回退透传），再回 200 并把客户端
@@ -152,7 +211,9 @@ final class LocalProxyServer {
                             context: MITMContext(host: request.host, port: request.port,
                                                  profile: profile, scriptHook: scriptHook,
                                                  urlEngine: engines.url,
-                                                 headerEngine: engines.header),
+                                                 headerEngine: engines.header,
+                                                 mapLocalEngine: engines.mapLocal,
+                                                 bodyEngine: engines.body),
                             caStore: caStore, queue: queue)
                         let terminatorKey = UUID()
                         var splice: NWConnection?
@@ -241,6 +302,10 @@ final class LocalProxyServer {
                             phase: .request, url: request.target, headers: parsed.headers)
                         effectiveHead = String(decoding: parsed.serialized(), as: UTF8.self)
                     }
+                    if let collectedRequestBody {
+                        effectiveHead = Self.headWithContentLength(
+                            effectiveHead, length: collectedRequestBody.count)
+                    }
                     // HTTP 上游：原样转发 absolute-form 请求（不走 CONNECT）。
                     guard let h = node.host, let p = node.port else {
                         throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
@@ -257,7 +322,7 @@ final class LocalProxyServer {
                         raw = effectiveHead.replacingOccurrences(of: "\r\n\r\n",
                                                         with: "\r\nProxy-Authorization: Basic \(cred)\r\n\r\n")
                     }
-                    let payload = Data(raw.utf8) + rest
+                    let payload = Data(raw.utf8) + (collectedRequestBody ?? effectiveRest)
                     try await upstream.send(payload)
                     initialUpload += Int64(payload.count)
                 } else {
@@ -274,9 +339,44 @@ final class LocalProxyServer {
                             phase: .request, url: request.target, headers: parsed.headers)
                         effectiveHead = String(decoding: parsed.serialized(), as: UTF8.self)
                     }
-                    let payload = Data(request.rewrittenHead(effectiveHead: effectiveHead).utf8) + rest
+                    if let collectedRequestBody {
+                        effectiveHead = Self.headWithContentLength(
+                            effectiveHead, length: collectedRequestBody.count)
+                    }
+                    let payload = Data(request.rewrittenHead(effectiveHead: effectiveHead).utf8) + (collectedRequestBody ?? effectiveRest)
                     try await upstream.send(payload)
                     initialUpload += Int64(payload.count)
+                }
+
+                // Body Rewrite（响应阶段，普通 HTTP）：命中时缓冲响应
+                // 改写后回客户端并关连接；未命中走流式 Relay。
+                if !request.isConnect,
+                   engines.body.matches(phase: "http-response",
+                                        url: request.target) {
+                    do {
+                        let download = try await Self.forwardBufferedResponse(
+                            upstream: upstream, client: clientStream,
+                            method: request.method, url: request.target,
+                            bodyEngine: engines.body,
+                            headerEngine: engines.header)
+                        TrafficStore.append(TrafficRecord(
+                            time: startTime, host: request.host,
+                            port: request.port, rule: decision.rule,
+                            policy: node.name, upload: initialUpload,
+                            download: download, failed: false))
+                    } catch {
+                        NSLog("[SurgeClone] 响应体改写转发失败 \(request.target)：\(error)")
+                        TrafficStore.append(TrafficRecord(
+                            time: startTime, host: request.host,
+                            port: request.port, rule: decision.rule,
+                            policy: node.name, upload: initialUpload,
+                            failed: true))
+                        try? await clientStream.send(Data(
+                            "HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8))
+                    }
+                    upstream.cancel()
+                    client.cancel()
+                    return
                 }
 
                 let relayKey = UUID()
@@ -310,6 +410,136 @@ final class LocalProxyServer {
         }
     }
 
+    /// 客户端源端口（IN-PORT/SRC-PORT 规则用）；取不到 nil。
+    private static func clientSourcePort(_ client: NWConnection) -> Int? {
+        if case .hostPort(_, let port) = client.currentPath?.remoteEndpoint {
+            return Int(port.rawValue)
+        }
+        return nil
+    }
+
+    /// 把请求头 Content-Length 改为收集后 body 长度并去掉 TE。
+    private static func headWithContentLength(_ headText: String,
+                                              length: Int) -> String {
+        guard var head = HTTPHead.parse(Data(headText.utf8)) else {
+            return headText
+        }
+        head.remove("Transfer-Encoding")
+        head.set("Content-Length", String(length))
+        return String(decoding: head.serialized(), as: UTF8.self)
+    }
+
+    /// 按组帧收集 body（initial 为同包已读字节）。
+    static func collectBody(initial: Data, stream: any ByteStream,
+                            framing: HTTPBodyFraming, cap: Int) async throws -> Data {
+        var buffer = initial
+        func fill() async throws -> Bool {
+            guard let chunk = try await stream.receive() else { return false }
+            buffer += chunk
+            return true
+        }
+        switch framing {
+        case .none:
+            return Data()
+        case .length(let count):
+            guard count <= cap else {
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "body \(count) 字节超过上限 \(cap)")
+            }
+            while buffer.count < count {
+                guard try await fill() else {
+                    throw Upstream.UpstreamError.handshakeFailed("body 未读完对端关闭")
+                }
+            }
+            return Data(buffer.prefix(count))
+        case .chunked:
+            var body = Data()
+            while true {
+                while buffer.range(of: Data("\r\n".utf8)) == nil {
+                    guard try await fill() else {
+                        throw Upstream.UpstreamError.handshakeFailed("chunked body 未读完")
+                    }
+                    guard buffer.count <= cap + 64 * 1024 else {
+                        throw Upstream.UpstreamError.handshakeFailed("chunked body 超上限")
+                    }
+                }
+                let lineEnd = buffer.range(of: Data("\r\n".utf8))!.lowerBound
+                let sizeText = String(decoding: buffer[..<lineEnd], as: UTF8.self)
+                    .split(separator: ";").first.map(String.init) ?? ""
+                guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces),
+                                     radix: 16) else {
+                    throw Upstream.UpstreamError.handshakeFailed("chunk 大小无效")
+                }
+                buffer = Data(buffer[buffer.index(lineEnd, offsetBy: 2)...])
+                if size == 0 {
+                    // 消费 trailers 直到空行（尽力而为，连接随后关闭）。
+                    return body
+                }
+                guard body.count + size <= cap else {
+                    throw Upstream.UpstreamError.handshakeFailed("body 超上限")
+                }
+                while buffer.count < size + 2 {
+                    guard try await fill() else {
+                        throw Upstream.UpstreamError.handshakeFailed("chunk 数据未读完")
+                    }
+                }
+                body += buffer.prefix(size)
+                buffer = Data(buffer.dropFirst(size + 2))
+            }
+        case .untilClose:
+            var body = buffer
+            while let chunk = try await stream.receive() {
+                body += chunk
+                guard body.count <= cap else {
+                    throw Upstream.UpstreamError.handshakeFailed("body 超上限")
+                }
+            }
+            return body
+        }
+    }
+
+    /// 缓冲式响应转发：读响应头、应用 Header/Body Rewrite、回客户端。
+    /// 返回下载字节数。1xx 跳过；连接随后由调用方关闭。
+    private static func forwardBufferedResponse(
+        upstream: any ByteStream, client: any ByteStream,
+        method: String, url: String,
+        bodyEngine: BodyRewriteEngine,
+        headerEngine: HeaderRewriteEngine) async throws -> Int64 {
+        let reader = StreamReader(upstream)
+        while true {
+            let headData = try await reader.readUntil(
+                Data("\r\n\r\n".utf8), limit: 64 * 1024)
+            guard var head = HTTPHead.parse(headData) else {
+                throw Upstream.UpstreamError.handshakeFailed("响应头无法解析")
+            }
+            let parts = head.startLine.split(separator: " ", maxSplits: 2)
+            guard parts.count >= 2, let status = Int(parts[1]) else {
+                throw Upstream.UpstreamError.handshakeFailed("状态行无效")
+            }
+            if (100..<200).contains(status), status != 101 {
+                try await client.send(head.serialized())
+                continue
+            }
+            head.headers = headerEngine.apply(phase: .response, url: url,
+                                              headers: head.headers)
+            let framing = try HTTPFraming.responseFraming(
+                head, requestMethod: method, statusCode: status)
+            let initial = reader.takeBuffered()
+            var body = try await collectBody(
+                initial: initial, stream: upstream, framing: framing,
+                cap: BodyRewriteEngine.maxBodyBytes)
+            body = bodyEngine.apply(phase: "http-response", url: url,
+                                    body: body)
+            head.remove("Transfer-Encoding")
+            head.set("Content-Length", String(body.count))
+            head.set("Connection", "close")
+            let headBytes = head.serialized()
+            try await client.send(headBytes)
+            if !body.isEmpty { try await client.send(body) }
+            return Int64(headBytes.count + body.count)
+        }
+    }
+
     /// 读到请求头结束（\r\n\r\n），返回头文本与同包多余字节。
     private func readHead(_ conn: NWConnection) async throws -> (String, Data) {
         var buf = Data()
@@ -339,6 +569,21 @@ struct HTTPProxyRequest {
     let port: Int
     let head: String
     var isConnect: Bool { method.uppercased() == "CONNECT" }
+
+    /// User-Agent 头（大小写不敏感，取第一个）；无则 nil。
+    /// 供 USER-AGENT 规则匹配（普通 HTTP 与带 UA 的 CONNECT 均可）。
+    var userAgent: String? {
+        for line in head.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces)
+            if name.lowercased() == "user-agent" {
+                let value = line[line.index(after: colon)...]
+                    .trimmingCharacters(in: .whitespaces)
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
+    }
 
     static func parse(_ head: String) -> HTTPProxyRequest? {
         guard let firstLine = head.components(separatedBy: "\r\n").first else { return nil }

@@ -1,9 +1,10 @@
 import Foundation
 
 /// Surge 风格配置解析器。
-/// 支持段落：[General]、[Proxy]、[Proxy Group]、[Rule]、[MITM]、[URL Rewrite]、
-/// [Header Rewrite]、[Script]（其它段落忽略并警告）。
-/// 注释以 # 或 // 开头。解析不抛错，问题汇总到 issues。
+/// 支持段落：[General]、[Proxy]、[Proxy Group]、[Rule]、[Host]、[MITM]、
+/// [URL Rewrite]、[Header Rewrite]、[Body Rewrite]、[Map Local]、
+/// [Script]、[Panel]（其它段落忽略并警告，见 docs/feature-matrix.md）。
+/// 注释以 #、; 或 // 开头。解析不抛错，问题汇总到 issues。
 public enum SurgeParser {
 
     public struct Result {
@@ -29,7 +30,8 @@ public enum SurgeParser {
                 section = String(line.dropFirst().dropLast())
                     .trimmingCharacters(in: .whitespaces).lowercased()
                 if !["general", "proxy", "proxy group", "rule", "mitm", "url rewrite",
-                         "header rewrite", "script"].contains(section) {
+                         "header rewrite", "script", "host", "map local",
+                         "body rewrite", "panel"].contains(section) {
                     issues.append(.init(level: .warning, line: lineNo,
                                         message: "暂不支持的段落 [\(section)]，已忽略"))
                 }
@@ -40,7 +42,11 @@ public enum SurgeParser {
             case "general":
                 if let eq = line.firstIndex(of: "=") {
                     let k = line[..<eq].trimmingCharacters(in: .whitespaces)
-                    let v = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                        .lowercased()
+                    var v = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                    if v.count >= 2, v.hasPrefix("\""), v.hasSuffix("\"") {
+                        v = String(v.dropFirst().dropLast())
+                    }
                     profile.general[k] = v
                 } else {
                     issues.append(.init(level: .warning, line: lineNo, message: "General 行缺少 = ：\(line)"))
@@ -75,6 +81,22 @@ public enum SurgeParser {
                 if let r = parseScript(line, lineNo: lineNo, issues: &issues) {
                     profile.scripts.append(r)
                 }
+            case "host":
+                if let r = parseHost(line, lineNo: lineNo, issues: &issues) {
+                    profile.hosts.append(r)
+                }
+            case "map local":
+                if let r = parseMapLocal(line, lineNo: lineNo, issues: &issues) {
+                    profile.mapLocals.append(r)
+                }
+            case "body rewrite":
+                if let r = parseBodyRewrite(line, lineNo: lineNo, issues: &issues) {
+                    profile.bodyRewrites.append(r)
+                }
+            case "panel":
+                if let r = parsePanel(line, lineNo: lineNo, issues: &issues) {
+                    profile.panels.append(r)
+                }
             default:
                 issues.append(.init(level: .warning, line: lineNo, message: "段落外或未知段落的行已忽略：\(line)"))
             }
@@ -99,7 +121,9 @@ public enum SurgeParser {
         }
         switch typeStr {
         case "direct": return ProxyNode(name: name, kind: .direct)
-        case "reject": return ProxyNode(name: name, kind: .reject)
+        case "reject", "reject-tinygif", "reject-dict", "reject-200":
+            return ProxyNode(name: name, kind: .reject,
+                             options: ["reject-variant": typeStr])
         case "http", "https", "socks5", "ss", "trojan", "vless":
             guard parts.count >= 3, let port = Int(parts[2]), (1...65535).contains(port) else {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) 需要 host, port：\(line)")); return nil
@@ -149,46 +173,101 @@ public enum SurgeParser {
 
     /// 例：Proxy = select, HK, JP, DIRECT
     ///     Auto = url-test, HK, JP, url=http://www.gstatic.com/generate_204, interval=600
+    ///     Balance = load-balance, HK, JP, persistent=true
+    ///     Net = subnet, default=Proxy, TYPE:CELLULAR=DIRECT, SSID:Home=DIRECT
+    /// ssid 为 subnet 的旧别名。未知 k=v 参数原样存 options，不丢弃。
     static func parseGroup(_ line: String, lineNo: Int, issues: inout [ProfileIssue]) -> ProxyGroup? {
         guard let eq = line.firstIndex(of: "=") else {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy Group 行缺少 = ：\(line)")); return nil
         }
         let name = line[..<eq].trimmingCharacters(in: .whitespaces)
-        let parts = splitCSV(String(line[line.index(after: eq)...]))
-        guard let typeStr = parts.first?.lowercased(),
-              let kind = ProxyGroup.Kind(rawValue: typeStr) else {
+        let parts = splitCSVRespectingQuotes(String(line[line.index(after: eq)...]))
+        guard var typeStr = parts.first?.lowercased() else {
             issues.append(.init(level: .error, line: lineNo,
-                                message: "\(name) 策略组类型暂不支持（仅 select/url-test/fallback）")); return nil
+                                message: "\(name) 策略组缺少类型")); return nil
+        }
+        if typeStr == "ssid" { typeStr = "subnet" }
+        guard let kind = ProxyGroup.Kind(rawValue: typeStr) else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "\(name) 策略组类型暂不支持：\(typeStr)")); return nil
         }
         var members: [String] = [], testURL: String?, interval: Int?
         var policyPath: String?, timeout: Int?, tolerance: Int?, updateInterval: Int?
-        for p in parts.dropFirst() {
-            if p.hasPrefix("url=") { testURL = String(p.dropFirst(4)) }
-            else if p.hasPrefix("interval=") { interval = Int(p.dropFirst("interval=".count)) }
-            else if p.hasPrefix("policy-path=") { policyPath = String(p.dropFirst("policy-path=".count)) }
-            else if p.hasPrefix("update-interval=") { updateInterval = Int(p.dropFirst("update-interval=".count)) }
-            else if p.hasPrefix("timeout=") { timeout = Int(p.dropFirst("timeout=".count)) }
-            else if p.hasPrefix("tolerance=") { tolerance = Int(p.dropFirst("tolerance=".count)) }
-            else if p.contains("=") { issues.append(.init(level: .warning, line: lineNo, message: "\(name) 未知参数已忽略：\(p)")) }
-            else { members.append(p) }
+        var options: [String: String] = [:]
+        var conditions: [String: String] = [:]
+        let parameterKeys: Set<String> = [
+            "url", "test-url", "interval", "policy-path", "update-interval",
+            "timeout", "tolerance", "persistent", "policy-regex-filter",
+            "evaluate-before-use", "hidden", "icon-url", "no-alert",
+        ]
+        for part in parts.dropFirst() {
+            let p = unquote(part)
+            if let e = p.firstIndex(of: "=") {
+                let key = p[..<e].trimmingCharacters(in: .whitespaces)
+                let lowerKey = key.lowercased()
+                let value = unquote(String(p[p.index(after: e)...])
+                    .trimmingCharacters(in: .whitespaces))
+                if kind == .subnet, !parameterKeys.contains(lowerKey) {
+                    // subnet 条件：default / TYPE:WIFI / SSID:x / BSSID:x /
+                    // ROUTER:x / MCCMNC:x，值是策略名。
+                    conditions[key] = value
+                    if !members.contains(value) { members.append(value) }
+                    continue
+                }
+                switch lowerKey {
+                case "url", "test-url": testURL = value
+                case "interval": interval = Int(value)
+                case "policy-path": policyPath = value
+                case "update-interval": updateInterval = Int(value)
+                case "timeout": timeout = Int(value)
+                case "tolerance": tolerance = Int(value)
+                default: options[lowerKey] = value
+                }
+            } else if kind == .subnet {
+                // 无条件成员视为 default。
+                conditions["default"] = p
+                if !members.contains(p) { members.append(p) }
+            } else {
+                members.append(p)
+            }
         }
         if members.isEmpty && policyPath == nil {
             issues.append(.init(level: .error, line: lineNo, message: "策略组 \(name) 没有成员")); return nil
+        }
+        if kind == .subnet, conditions["default"] == nil, policyPath == nil {
+            issues.append(.init(level: .warning, line: lineNo,
+                                message: "subnet 组 \(name) 没有 default 条件，未命中时取第一个成员"))
         }
         return ProxyGroup(name: name, kind: kind, members: members,
                           selected: kind == .select ? members.first : nil,
                           testURL: testURL, interval: interval, policyPath: policyPath,
                           timeout: timeout, tolerance: tolerance,
-                          updateInterval: updateInterval)
+                          updateInterval: updateInterval,
+                          options: options, conditions: conditions)
     }
 
     /// 例：DOMAIN-SUFFIX,google.com,Proxy / IP-CIDR,192.168.0.0/16,DIRECT,no-resolve / FINAL,Proxy
+    /// 逻辑规则：AND,((DOMAIN-SUFFIX,example.com),(DEST-PORT,443)),Proxy
+    /// 子规则不写策略，可嵌套 AND/OR/NOT 与 RULE-SET（深度上限 10）。
     static func parseRule(_ line: String, lineNo: Int, issues: inout [ProfileIssue]) -> Rule? {
-        let parts = splitCSV(line)
-        guard let type = parts.first?.uppercased() else { return nil }
-        let known = ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6",
-                     "GEOIP", "FINAL", "PROCESS-NAME", "USER-AGENT", "URL-REGEX", "DEST-PORT",
-                     "RULE-SET", "DOMAIN-SET"]
+        let firstComma = line.firstIndex(of: ",")
+        let type = (firstComma.map { String(line[..<$0]) } ?? line)
+            .trimmingCharacters(in: .whitespaces).uppercased()
+        if ["AND", "OR", "NOT"].contains(type) {
+            return parseLogicalRule(line, type: type, lineNo: lineNo,
+                                    issues: &issues)
+        }
+        // 引号感知切分：URL-REGEX 的 pattern 含逗号（如 {1,3}）时
+        // 可写 URL-REGEX,"^https://x/{1,3}",Proxy。
+        let parts = splitCSVRespectingQuotes(line)
+        guard parts.first != nil else { return nil }
+        let known = ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
+                     "DOMAIN-WILDCARD", "IP-CIDR", "IP-CIDR6",
+                     "GEOIP", "IP-ASN", "FINAL", "PROCESS-NAME",
+                     "USER-AGENT", "URL-REGEX", "DEST-PORT", "SRC-PORT",
+                     "IN-PORT", "SRC-IP", "PROTOCOL", "DEVICE-NAME",
+                     "MAC-ADDRESS", "SCRIPT", "RULE-SET", "DOMAIN-SET",
+                     "AND", "OR", "NOT"]
         if !known.contains(type) {
             issues.append(.init(level: .warning, line: lineNo, message: "未知规则类型 \(type)，运行时将跳过"))
         }
@@ -196,7 +275,14 @@ public enum SurgeParser {
             guard parts.count >= 2 else {
                 issues.append(.init(level: .error, line: lineNo, message: "FINAL 缺少策略：\(line)")); return nil
             }
-            return Rule(type: type, value: "", policy: parts[1], raw: line)
+            var options: [String: String] = [:]
+            for p in parts.dropFirst(2) {
+                if let eq = p.firstIndex(of: "=") {
+                    options[p[..<eq].lowercased()] = String(p[p.index(after: eq)...])
+                } else { options[p.lowercased()] = "true" }
+            }
+            return Rule(type: type, value: "", policy: unquote(parts[1]),
+                        raw: line, options: options)
         }
         guard parts.count >= 3 else {
             issues.append(.init(level: .error, line: lineNo, message: "规则格式应为 类型,值,策略：\(line)")); return nil
@@ -207,7 +293,208 @@ public enum SurgeParser {
                 options[p[..<eq].lowercased()] = String(p[p.index(after: eq)...])
             } else { options[p.lowercased()] = "true" }
         }
-        return Rule(type: type, value: parts[1], policy: parts[2], raw: line, options: options)
+        return Rule(type: type, value: unquote(parts[1]),
+                    policy: unquote(parts[2]), raw: line, options: options)
+    }
+
+    /// 解析顶层逻辑规则。表达式以平衡括号界定，括号后是策略与参数，
+    /// 因此子规则里的逗号不会被误切成策略。
+    static func parseLogicalRule(_ line: String, type: String, lineNo: Int,
+                                 issues: inout [ProfileIssue]) -> Rule? {
+        guard let firstComma = line.firstIndex(of: ",") else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "逻辑规则格式应为 \(type),((子规则)),策略：\(line)"))
+            return nil
+        }
+        let rest = String(line[line.index(after: firstComma)...])
+            .trimmingCharacters(in: .whitespaces)
+        guard rest.hasPrefix("("),
+              let close = matchingParenthesis(in: rest, from: rest.startIndex)
+        else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "逻辑规则表达式括号不平衡：\(line)"))
+            return nil
+        }
+        let expression = String(rest[...close])
+        let tail = String(rest[rest.index(after: close)...])
+            .trimmingCharacters(in: .whitespaces)
+        guard tail.hasPrefix(",") else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "逻辑规则缺少策略：\(line)"))
+            return nil
+        }
+        let tailParts = splitCSVRespectingQuotes(String(tail.dropFirst()))
+        guard let policy = tailParts.first, !policy.isEmpty else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "逻辑规则缺少策略：\(line)"))
+            return nil
+        }
+        guard let subrules = parseLogicalExpression(
+            expression, depth: 1, lineNo: lineNo, issues: &issues) else {
+            return nil
+        }
+        if type == "NOT", subrules.count != 1 {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "NOT 逻辑规则只能包含一个子规则：\(line)"))
+            return nil
+        }
+        var options: [String: String] = [:]
+        for p in tailParts.dropFirst() {
+            if let eq = p.firstIndex(of: "=") {
+                options[p[..<eq].lowercased()] = String(p[p.index(after: eq)...])
+            } else { options[p.lowercased()] = "true" }
+        }
+        return Rule(type: type, value: expression, policy: unquote(policy),
+                    raw: line, options: options, subrules: subrules)
+    }
+
+    /// 解析 ((子规则),(子规则)) 形式的表达式，返回子规则数组。
+    static func parseLogicalExpression(_ expression: String, depth: Int,
+                                       lineNo: Int,
+                                       issues: inout [ProfileIssue]) -> [Rule]? {
+        guard depth <= 10 else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "逻辑规则嵌套超过 10 层"))
+            return nil
+        }
+        let trimmed = expression.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("("), trimmed.hasSuffix(")"),
+              matchingParenthesis(in: trimmed, from: trimmed.startIndex)
+                == trimmed.index(before: trimmed.endIndex) else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "逻辑规则表达式无效：\(expression)"))
+            return nil
+        }
+        let inner = String(trimmed.dropFirst().dropLast())
+            .trimmingCharacters(in: .whitespaces)
+        var contents: [String] = []
+        var index = inner.startIndex
+        while index < inner.endIndex {
+            while index < inner.endIndex,
+                  inner[index] == " " || inner[index] == "\t" {
+                index = inner.index(after: index)
+            }
+            guard index < inner.endIndex else { break }
+            guard inner[index] == "(",
+                  let close = matchingParenthesis(in: inner, from: index) else {
+                issues.append(.init(level: .error, line: lineNo,
+                                    message: "逻辑子规则必须用括号包裹：\(expression)"))
+                return nil
+            }
+            contents.append(String(inner[inner.index(after: index)..<close]))
+            index = inner.index(after: close)
+            while index < inner.endIndex,
+                  inner[index] == " " || inner[index] == "\t" {
+                index = inner.index(after: index)
+            }
+            if index < inner.endIndex {
+                guard inner[index] == "," else {
+                    issues.append(.init(level: .error, line: lineNo,
+                                        message: "逻辑子规则之间缺少逗号：\(expression)"))
+                    return nil
+                }
+                index = inner.index(after: index)
+            }
+        }
+        guard !contents.isEmpty else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "逻辑规则没有子规则：\(expression)"))
+            return nil
+        }
+        var rules: [Rule] = []
+        for content in contents {
+            guard let rule = parseSubrule(content, depth: depth,
+                                          lineNo: lineNo, issues: &issues)
+            else { return nil }
+            rules.append(rule)
+        }
+        return rules
+    }
+
+    /// 解析单个逻辑子规则：普通 TYPE,value[,参数] 或嵌套
+    /// AND,((...),(...))。子规则不带策略。
+    static func parseSubrule(_ content: String, depth: Int, lineNo: Int,
+                             issues: inout [ProfileIssue]) -> Rule? {
+        let text = content.trimmingCharacters(in: .whitespaces)
+        let firstComma = text.firstIndex(of: ",")
+        let type = (firstComma.map { String(text[..<$0]) } ?? text)
+            .trimmingCharacters(in: .whitespaces).uppercased()
+        if ["AND", "OR", "NOT"].contains(type) {
+            guard let firstComma else {
+                issues.append(.init(level: .error, line: lineNo,
+                                    message: "嵌套逻辑子规则无效：\(content)"))
+                return nil
+            }
+            let expression = String(text[text.index(after: firstComma)...])
+                .trimmingCharacters(in: .whitespaces)
+            guard let subrules = parseLogicalExpression(
+                expression, depth: depth + 1, lineNo: lineNo,
+                issues: &issues) else { return nil }
+            if type == "NOT", subrules.count != 1 {
+                issues.append(.init(level: .error, line: lineNo,
+                                    message: "NOT 子规则只能包含一个子规则：\(content)"))
+                return nil
+            }
+            return Rule(type: type, value: expression, policy: "",
+                        raw: text, subrules: subrules)
+        }
+        if type == "FINAL" {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "FINAL 不能作为逻辑子规则：\(content)"))
+            return nil
+        }
+        let parts = splitCSVRespectingQuotes(text)
+        guard parts.count >= 2 else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "逻辑子规则格式应为 类型,值：\(content)"))
+            return nil
+        }
+        var options: [String: String] = [:]
+        for p in parts.dropFirst(2) {
+            if let eq = p.firstIndex(of: "=") {
+                options[p[..<eq].lowercased()] = String(p[p.index(after: eq)...])
+            } else { options[p.lowercased()] = "true" }
+        }
+        return Rule(type: type, value: unquote(parts[1]), policy: "",
+                    raw: text, options: options)
+    }
+
+    /// 找与 from 处左括号匹配的右括号（引号内括号不计）。
+    static func matchingParenthesis(in text: String,
+                                    from start: String.Index) -> String.Index? {
+        var depth = 0
+        var quote: Character?
+        var escaped = false
+        var index = start
+        while index < text.endIndex {
+            let ch = text[index]
+            if escaped {
+                escaped = false
+            } else if ch == "\\", quote != nil {
+                escaped = true
+            } else if let q = quote {
+                if ch == q { quote = nil }
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+            } else if ch == "(" {
+                depth += 1
+            } else if ch == ")" {
+                depth -= 1
+                if depth == 0 { return index }
+                if depth < 0 { return nil }
+            }
+            index = text.index(after: index)
+        }
+        return nil
+    }
+
+    static func unquote(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 2,
+              (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
+                || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'"))
+        else { return trimmed }
+        return String(trimmed.dropFirst().dropLast())
     }
 
 
@@ -281,34 +568,60 @@ public enum SurgeParser {
     }
 
     /// [Script] 例：
-    ///   AdBlock = type=http-request, pattern=^https?://ads\.example\.com, script-path=https://example.com/a.js, requires-body=false
+    ///   AdBlock = type=http-request, pattern=^https?://ads\\.example\\.com, script-path=https://example.com/a.js, requires-body=false
     ///   Daily = type=cron, cronexp="0 8 * * *", script-path=https://example.com/b.js
-    /// 注意：pattern/cronexp 含逗号或空格时需加引号，splitCSV 不处理引号内逗号，
-    /// 此处先按 ", " 切分再逐项找第一个 =，引号内的逗号仍会误切——已知限制，
-    /// 建议 pattern 中用 \\, 转义或避免字面逗号（README 标注）。
+    /// pattern/cronexp/script-path/argument 含逗号时两种写法都支持：
+    /// 1. 引号包裹：pattern="^https://x/{1,3}"（推荐）；
+    /// 2. 不加引号：后续不像已知 key= 的片段自动并回前一个值
+    ///    （如 pattern=^https://x?a=1,b=2 中 b=2 不是已知键，并回 pattern）。
+    /// 已知键之外的自定义选项若紧跟上述四键且形如 k=v，可能被并入——
+    /// 自定义选项请写在其它位置或给 pattern 加引号。
     static func parseScript(_ line: String, lineNo: Int,
                             issues: inout [ProfileIssue]) -> ScriptRule? {
         guard let eq = line.firstIndex(of: "=") else {
             issues.append(.init(level: .error, line: lineNo, message: "Script 行缺少 = ：\(line)")); return nil
         }
         let name = line[..<eq].trimmingCharacters(in: .whitespaces)
+        let knownKeys: Set<String> = [
+            "type", "pattern", "script-path", "requires-body", "cronexp",
+            "timeout", "argument", "max-body-size", "max-size",
+            "update-interval", "script-update-interval", "event-name",
+            "binary-body-mode", "enable", "debug", "engine",
+        ]
+        let commaProneKeys: Set<String> = [
+            "pattern", "cronexp", "script-path", "argument",
+        ]
         var options: [String: String] = [:]
-        for p in splitCSV(String(line[line.index(after: eq)...])) {
+        var lastKey: String?
+        for p in splitCSVRespectingQuotes(String(line[line.index(after: eq)...])) {
             if let e = p.firstIndex(of: "=") {
                 let k = p[..<e].trimmingCharacters(in: .whitespaces).lowercased()
+                if !knownKeys.contains(k), let last = lastKey,
+                   commaProneKeys.contains(last) {
+                    // 不是已知键：视为前一个值里被逗号切开的片段，并回。
+                    options[last] = (options[last] ?? "") + "," + p
+                    continue
+                }
                 var v = String(p[p.index(after: e)...]).trimmingCharacters(in: .whitespaces)
-                if v.hasPrefix("\"") && v.hasSuffix("\"") && v.count >= 2 {
+                if v.count >= 2,
+                   (v.hasPrefix("\"") && v.hasSuffix("\""))
+                    || (v.hasPrefix("'") && v.hasSuffix("'")) {
                     v = String(v.dropFirst().dropLast())
                 }
                 options[k] = v
+                lastKey = k
+            } else if let last = lastKey, commaProneKeys.contains(last) {
+                options[last] = (options[last] ?? "") + "," + p
             } else {
                 options[p.lowercased()] = "true"
+                lastKey = p.lowercased()
             }
         }
         guard let type = options["type"]?.lowercased() else {
             issues.append(.init(level: .error, line: lineNo, message: "Script \(name) 缺少 type")); return nil
         }
-        if !["http-request", "http-response", "cron", "generic"].contains(type) {
+        if !["http-request", "http-response", "cron", "generic",
+             "rule", "dns", "event"].contains(type) {
             issues.append(.init(level: .warning, line: lineNo,
                                 message: "Script \(name) 类型 \(type) 未知，运行时将跳过"))
         }
@@ -319,22 +632,499 @@ public enum SurgeParser {
                           options: options, raw: line)
     }
 
+    /// [Host] 例：
+    ///   example.com = 1.2.3.4
+    ///   *.dev = 6.7.8.9
+    ///   foo.com = bar.com
+    ///   example.com = server:8.8.8.8
+    ///   example.com = script:MyDNS
+    static func parseHost(_ line: String, lineNo: Int,
+                          issues: inout [ProfileIssue]) -> HostMapping? {
+        guard let eq = line.firstIndex(of: "=") else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Host 行缺少 = ：\(line)"))
+            return nil
+        }
+        let pattern = unquote(String(line[..<eq]))
+        let value = unquote(String(line[line.index(after: eq)...]))
+        guard !pattern.isEmpty, !value.isEmpty else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Host 行 pattern/value 不能为空：\(line)"))
+            return nil
+        }
+        return HostMapping(pattern: pattern, value: value, raw: line)
+    }
+
+    /// [Map Local] 例：
+    ///   ^http://example\.com/json data-type=text data="{}" status-code=500
+    ///   ^https://example\.com/ad data-type=tiny-gif
+    ///   ^http://example\.com/file data-type=file data="/path/to/file"
+    /// headers 写 headers="X-A: 1|X-B: 2"（竖线分隔多个头）。
+    static func parseMapLocal(_ line: String, lineNo: Int,
+                              issues: inout [ProfileIssue]) -> MapLocalRule? {
+        let tokens = splitWhitespaceRespectingQuotes(line)
+        guard let pattern = tokens.first else { return nil }
+        var dataType = "file"
+        var data: String?
+        var statusCode = 200
+        var headers: [String: String] = [:]
+        for token in tokens.dropFirst() {
+            guard let eq = token.firstIndex(of: "=") else {
+                issues.append(.init(level: .warning, line: lineNo,
+                                    message: "Map Local 未知参数已忽略：\(token)"))
+                continue
+            }
+            let key = token[..<eq].lowercased()
+            let value = unquote(String(token[token.index(after: eq)...]))
+            switch key {
+            case "data-type": dataType = value.lowercased()
+            case "data": data = value
+            case "status-code":
+                if let code = Int(value), (200...999).contains(code) {
+                    statusCode = code
+                } else {
+                    issues.append(.init(level: .error, line: lineNo,
+                                        message: "Map Local status-code 应为 200...999：\(line)"))
+                    return nil
+                }
+            case "headers", "header":
+                for item in value.split(separator: "|") {
+                    let pair = item.split(separator: ":", maxSplits: 1)
+                    if pair.count == 2 {
+                        headers[String(pair[0]).trimmingCharacters(in: .whitespaces)] =
+                            String(pair[1]).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+            default:
+                issues.append(.init(level: .warning, line: lineNo,
+                                    message: "Map Local 未知参数 \(key) 已忽略"))
+            }
+        }
+        if !["text", "tiny-gif", "base64", "file"].contains(dataType) {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Map Local data-type 不支持：\(dataType)"))
+            return nil
+        }
+        if dataType != "tiny-gif", data == nil {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Map Local data-type=\(dataType) 需要 data=：\(line)"))
+            return nil
+        }
+        return MapLocalRule(pattern: pattern, dataType: dataType, data: data,
+                            statusCode: statusCode, headers: headers,
+                            raw: line)
+    }
+
+    /// [Body Rewrite] 例：
+    ///   http-response ^https://example\.com value abc
+    ///   http-request ^https://example\.com "a b" "c d"
+    ///   http-response-jq ^https://example\.com .data.enabled = true
+    /// 普通阶段后跟一组或多组「查找正则 替换文本」；jq 阶段其余
+    /// 全部文本视为一个 jq 表达式（引擎实现常用子集）。
+    static func parseBodyRewrite(_ line: String, lineNo: Int,
+                                 issues: inout [ProfileIssue]) -> BodyRewriteRule? {
+        let tokens = splitWhitespaceRespectingQuotes(line)
+        guard tokens.count >= 3 else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Body Rewrite 格式应为 阶段 URL正则 查找 替换：\(line)"))
+            return nil
+        }
+        let phase = tokens[0].lowercased()
+        let phases = ["http-request", "http-response",
+                      "http-request-jq", "http-response-jq"]
+        guard phases.contains(phase) else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Body Rewrite 阶段不支持：\(phase)"))
+            return nil
+        }
+        let pattern = tokens[1]
+        var replacements: [BodyReplacement] = []
+        if phase.hasSuffix("-jq") {
+            // jq 表达式可含空格：从原文中截取 pattern 之后全部。
+            // tokens 已足够定位：拼回剩余 token 并去首尾引号。
+            let expression = unquote(tokens.dropFirst(2).joined(separator: " "))
+            replacements.append(BodyReplacement(find: expression, replace: ""))
+        } else {
+            let rest = Array(tokens.dropFirst(2))
+            guard rest.count % 2 == 0 else {
+                issues.append(.init(level: .error, line: lineNo,
+                                    message: "Body Rewrite 查找/替换必须成对出现：\(line)"))
+                return nil
+            }
+            for index in stride(from: 0, to: rest.count, by: 2) {
+                replacements.append(BodyReplacement(
+                    find: unquote(rest[index]),
+                    replace: unquote(rest[index + 1])))
+            }
+        }
+        return BodyRewriteRule(phase: phase, pattern: pattern,
+                               replacements: replacements, raw: line)
+    }
+
+    /// [Panel] 例：
+    ///   PanelA = title="Panel Title", content="Line1\nLine2", style=info
+    ///   PanelB = title="T", script-name=panel, update-interval=60
+    static func parsePanel(_ line: String, lineNo: Int,
+                           issues: inout [ProfileIssue]) -> PanelRule? {
+        guard let eq = line.firstIndex(of: "=") else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Panel 行缺少 = ：\(line)"))
+            return nil
+        }
+        let name = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+        var options: [String: String] = [:]
+        for part in splitCSVRespectingQuotes(String(line[line.index(after: eq)...])) {
+            guard let e = part.firstIndex(of: "=") else {
+                options[part.lowercased()] = "true"
+                continue
+            }
+            let key = part[..<e].trimmingCharacters(in: .whitespaces).lowercased()
+            var value = unquote(String(part[part.index(after: e)...]))
+            value = value.replacingOccurrences(of: "\\n", with: "\n")
+            options[key] = value
+        }
+        return PanelRule(name: name, title: options["title"],
+                         content: options["content"], style: options["style"],
+                         scriptName: options["script-name"],
+                         updateInterval: options["update-interval"].flatMap(Int.init),
+                         options: options, raw: line)
+    }
+
+    /// 按空白切分，引号内空白不切（引号保留，调用方 unquote）。
+    static func splitWhitespaceRespectingQuotes(_ line: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var quote: Character?
+        var escaped = false
+        for ch in line {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\", quote != nil {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if let q = quote {
+                current.append(ch)
+                if ch == q { quote = nil }
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                quote = ch
+                current.append(ch)
+                continue
+            }
+            if ch == " " || ch == "\t" {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+                continue
+            }
+            current.append(ch)
+        }
+        if !current.isEmpty { tokens.append(current) }
+        return tokens
+    }
+
     // MARK: - 校验
 
     static func validate(_ p: Profile) -> [ProfileIssue] {
         var issues: [ProfileIssue] = []
-        let names = Set(p.proxies.map(\.name) + p.groups.map(\.name) + ["DIRECT", "REJECT"])
+        let names = Set(p.proxies.map(\.name) + p.groups.map(\.name)
+                        + ["DIRECT", "REJECT", "REJECT-TINYGIF",
+                           "REJECT-DICT", "REJECT-200"])
+
+        // 重名：节点/组各自重复已在解析时报错并丢弃后者；此处补
+        // 跨类冲突（节点名=组名，解析顺序决定谁生效、极易误配）与
+        // 保留名占用（DIRECT/REJECT 被重定义会被内置策略遮蔽）。
+        let proxyNames = Set(p.proxies.map(\.name))
+        for g in p.groups where proxyNames.contains(g.name) {
+            issues.append(.init(level: .error, line: 0,
+                                message: "策略组名与节点名冲突：\(g.name)（请改名其一）"))
+        }
+        for node in p.proxies where node.name == "DIRECT" || node.name == "REJECT" {
+            issues.append(.init(level: .error, line: 0,
+                                message: "节点名 \(node.name) 是保留策略名，不能重定义"))
+        }
+        for g in p.groups where g.name == "DIRECT" || g.name == "REJECT" {
+            issues.append(.init(level: .error, line: 0,
+                                message: "策略组名 \(g.name) 是保留策略名，不能重定义"))
+        }
+        var scriptNames = Set<String>()
+        for script in p.scripts where !scriptNames.insert(script.name).inserted {
+            issues.append(.init(level: .error, line: 0,
+                                message: "脚本名重复：\(script.name)"))
+        }
+        for g in p.groups {
+            var seen = Set<String>()
+            for m in g.members where !seen.insert(m).inserted {
+                issues.append(.init(level: .warning, line: 0,
+                                    message: "策略组 \(g.name) 成员重复：\(m)"))
+            }
+        }
+
         for g in p.groups {
             for m in g.members where !names.contains(m) {
                 issues.append(.init(level: .error, line: 0, message: "策略组 \(g.name) 引用了不存在的成员 \(m)"))
             }
         }
+
+        // 策略组环引用：A -> B -> A（含自引用）。运行时 resolve 有
+        // 深度上限兜底（超限 REJECT），但配置期就应明确报错。
+        let groupByName = Dictionary(p.groups.map { ($0.name, $0) },
+                                     uniquingKeysWith: { first, _ in first })
+        var reportedCycles = Set<String>()
+        for g in p.groups {
+            var path: [String] = []
+            var onPath = Set<String>()
+            func dfs(_ name: String) {
+                if onPath.contains(name) {
+                    let cycle = (path.drop(while: { $0 != name }) + [name])
+                        .joined(separator: " -> ")
+                    if reportedCycles.insert(cycle).inserted {
+                        issues.append(.init(
+                            level: .error, line: 0,
+                            message: "策略组环引用：\(cycle)"))
+                    }
+                    return
+                }
+                guard let group = groupByName[name] else { return }
+                path.append(name)
+                onPath.insert(name)
+                for m in group.members where groupByName[m] != nil {
+                    dfs(m)
+                }
+                path.removeLast()
+                onPath.remove(name)
+            }
+            dfs(g.name)
+        }
+
         for r in p.rules where !names.contains(r.policy) {
             issues.append(.init(level: .error, line: 0, message: "规则引用了不存在的策略 \(r.policy)：\(r.raw)"))
         }
         if !p.rules.contains(where: { $0.type == "FINAL" }) {
             issues.append(.init(level: .warning, line: 0, message: "没有 FINAL 规则，未命中流量将默认 DIRECT"))
         }
+        if let finalIndex = p.rules.firstIndex(where: { $0.type == "FINAL" }),
+           finalIndex != p.rules.count - 1 {
+            issues.append(.init(level: .warning, line: 0,
+                                message: "FINAL 规则不在最后，其后的规则永远不会命中"))
+        }
+
+        // 占位/受限规则与正则安全：明确警告，不静默。
+        // 逻辑规则递归校验子规则（SCRIPT 引用、端口表达式等）。
+        func validateRule(_ r: Rule) {
+            switch r.type {
+            case "AND", "OR", "NOT":
+                for sub in r.subrules { validateRule(sub) }
+            case "PROCESS-NAME":
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "PROCESS-NAME 在 iOS 无系统 API 取得进程名，永不命中：\(r.raw)"))
+            case "DEVICE-NAME", "MAC-ADDRESS":
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "\(r.type) 在 iOS 无公开 API 取得设备标识，永不命中：\(r.raw)"))
+            case "USER-AGENT":
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "USER-AGENT 仅在 HTTP 代理路径（客户端带 UA 头时）生效，UDP/DNS/TUN 路径不命中：\(r.raw)"))
+            case "URL-REGEX":
+                if let reason = RegexSafety.rejectionReason(pattern: r.value) {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "URL-REGEX \(reason)，该规则永不命中：\(r.raw)"))
+                } else {
+                    issues.append(.init(
+                        level: .warning, line: 0,
+                        message: "URL-REGEX 仅普通 HTTP 请求有完整 URL，CONNECT/UDP/DNS/TUN 路径不命中：\(r.raw)"))
+                }
+            case "PROTOCOL":
+                let supported = ["HTTP", "HTTPS", "TCP", "UDP", "DOH"]
+                if !supported.contains(r.value.uppercased()) {
+                    issues.append(.init(
+                        level: .warning, line: 0,
+                        message: "PROTOCOL,\(r.value) 当前路径无法判定（支持 HTTP/HTTPS/TCP/UDP/DOH），永不命中：\(r.raw)"))
+                }
+            case "DEST-PORT", "SRC-PORT", "IN-PORT":
+                if !RuleEngine.isValidPortExpression(r.value) {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "\(r.type) 端口表达式无效（单端口/范围/>/</>=/<=）：\(r.raw)"))
+                }
+            case "SRC-IP":
+                if !RuleEngine.isValidIPOrCIDR(r.value) {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "SRC-IP 值不是合法 IP/CIDR：\(r.raw)"))
+                }
+            case "IP-ASN":
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "IP-ASN 需要 [General] asn-db-url 提供 ASN MMDB，未配置时永不命中：\(r.raw)"))
+            case "SCRIPT":
+                if let script = p.scripts.first(where: { $0.name == r.value }) {
+                    if script.type.lowercased() != "rule" {
+                        issues.append(.init(
+                            level: .error, line: 0,
+                            message: "SCRIPT 规则引用的脚本 \(r.value) 类型应为 rule，实际为 \(script.type)"))
+                    }
+                } else {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "SCRIPT 规则引用的脚本不存在：\(r.value)"))
+                }
+            default:
+                break
+            }
+        }
+        for r in p.rules { validateRule(r) }
+
+        for rule in p.urlRewrites {
+            if let reason = RegexSafety.rejectionReason(pattern: rule.pattern) {
+                issues.append(.init(level: .error, line: 0,
+                                    message: "URL Rewrite \(reason)，该行将被跳过：\(rule.raw)"))
+            }
+        }
+        for rule in p.headerRewrites {
+            if let reason = RegexSafety.rejectionReason(pattern: rule.pattern) {
+                issues.append(.init(level: .error, line: 0,
+                                    message: "Header Rewrite \(reason)，该行将被跳过：\(rule.raw)"))
+            }
+        }
+        for script in p.scripts {
+            if let pattern = script.pattern,
+               let reason = RegexSafety.rejectionReason(pattern: pattern) {
+                issues.append(.init(level: .error, line: 0,
+                                    message: "脚本 \(script.name) pattern \(reason)，永不命中"))
+            }
+        }
+
+        // MITM ca-p12 / ca-passphrase 配对检查（值本身不在此校验/展示）。
+        let hasP12 = !(p.mitm.options["ca-p12"] ?? "").isEmpty
+        let hasPassphrase = p.mitm.options["ca-passphrase"] != nil
+        if hasPassphrase, !hasP12 {
+            issues.append(.init(level: .warning, line: 0,
+                                message: "[MITM] 写了 ca-passphrase 但没有 ca-p12，口令不会生效"))
+        }
+        if hasP12, !hasPassphrase {
+            issues.append(.init(level: .warning, line: 0,
+                                message: "[MITM] ca-p12 未写 ca-passphrase，将按空口令尝试导入"))
+        }
+
+        // url-test/fallback 的 https 测试 URL：经代理无法再套 TLS，
+        // HTTP 测速模式下该组测速会失败（TCP 模式不受影响）。
+        for g in p.groups where g.kind != .select {
+            if let url = g.testURL,
+               url.lowercased().hasPrefix("https://") {
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "策略组 \(g.name) 的测试 URL 为 https，HTTP 测速模式经代理无法再套 TLS，请改用 http generate_204 地址"))
+            }
+        }
+        // 新组类型与段落的校验提示。
+        for g in p.groups {
+            switch g.kind {
+            case .smart:
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "smart 组 \(g.name) 为延迟加权近似实现，不等同 Surge Smart 的完整算法"))
+            case .subnet:
+                for condition in g.conditions.keys {
+                    let upper = condition.uppercased()
+                    if upper.hasPrefix("SSID:") || upper.hasPrefix("BSSID:")
+                        || upper.hasPrefix("ROUTER:")
+                        || upper.hasPrefix("MCCMNC:") {
+                        issues.append(.init(
+                            level: .warning, line: 0,
+                            message: "subnet 组 \(g.name) 条件 \(condition) 在 iOS 无公开 API 可靠判定，运行时不命中（TYPE/default 可用）"))
+                    }
+                }
+            case .loadBalance:
+                if g.boolOption("persistent") {
+                    issues.append(.init(
+                        level: .warning, line: 0,
+                        message: "load-balance 组 \(g.name) persistent=true：同目标主机固定同一成员（进程内记忆，重启后重新分配）"))
+                }
+            default:
+                break
+            }
+        }
+        var panelNames = Set<String>()
+        for panel in p.panels {
+            if !panelNames.insert(panel.name).inserted {
+                issues.append(.init(level: .error, line: 0,
+                                    message: "Panel 名重复：\(panel.name)"))
+            }
+            if let style = panel.style,
+               !["good", "info", "alert", "error"].contains(style.lowercased()) {
+                issues.append(.init(level: .warning, line: 0,
+                                    message: "Panel \(panel.name) style 应为 good/info/alert/error，实际为 \(style)"))
+            }
+            if let scriptName = panel.scriptName {
+                if let script = p.scripts.first(where: { $0.name == scriptName }) {
+                    if script.type.lowercased() != "generic" {
+                        issues.append(.init(
+                            level: .error, line: 0,
+                            message: "Panel \(panel.name) 引用的脚本 \(scriptName) 类型应为 generic，实际为 \(script.type)"))
+                    }
+                } else {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "Panel \(panel.name) 引用的脚本不存在：\(scriptName)"))
+                }
+            }
+        }
+        for host in p.hosts {
+            let value = host.value
+            if value.lowercased().hasPrefix("script:") {
+                let name = String(value.dropFirst("script:".count))
+                if let script = p.scripts.first(where: { $0.name == name }) {
+                    if script.type.lowercased() != "dns" {
+                        issues.append(.init(
+                            level: .error, line: 0,
+                            message: "[Host] \(host.pattern) 引用的脚本 \(name) 类型应为 dns，实际为 \(script.type)"))
+                    }
+                } else {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "[Host] \(host.pattern) 引用的 DNS 脚本不存在：\(name)"))
+                }
+            }
+        }
+        for rule in p.mapLocals {
+            if let reason = RegexSafety.rejectionReason(pattern: rule.pattern) {
+                issues.append(.init(level: .error, line: 0,
+                                    message: "Map Local \(reason)，该行将被跳过：\(rule.raw)"))
+            }
+            if rule.dataType == "base64", let data = rule.data,
+               Data(base64Encoded: data) == nil {
+                issues.append(.init(level: .error, line: 0,
+                                    message: "Map Local base64 data 无效，该行将被跳过：\(rule.raw)"))
+            }
+        }
+        for rule in p.bodyRewrites {
+            if let reason = RegexSafety.rejectionReason(pattern: rule.pattern) {
+                issues.append(.init(level: .error, line: 0,
+                                    message: "Body Rewrite \(reason)，该行将被跳过：\(rule.raw)"))
+            }
+            if !rule.phase.hasSuffix("-jq") {
+                for replacement in rule.replacements {
+                    if let reason = RegexSafety.rejectionReason(
+                        pattern: replacement.find) {
+                        issues.append(.init(
+                            level: .error, line: 0,
+                            message: "Body Rewrite 查找正则 \(reason)，该组替换将被跳过：\(rule.raw)"))
+                    }
+                }
+            }
+        }
+
         return issues
     }
 
@@ -344,12 +1134,57 @@ public enum SurgeParser {
         // 注意：URL 里可能含 //，仅当行首（去空格后）为 # 或 // 时视为整行注释；
         // 行内 # 注释仅在前面有空格时剥离，避免误伤密码等。
         let t = s.trimmingCharacters(in: .whitespaces)
-        if t.hasPrefix("#") || t.hasPrefix("//") { return "" }
+        if t.hasPrefix("#") || t.hasPrefix("//") || t.hasPrefix(";") { return "" }
         if let r = s.range(of: " #") { return String(s[..<r.lowerBound]) }
         return s
     }
 
     static func splitCSV(_ s: String) -> [String] {
         s.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// 引号感知切分：双引号/单引号内的逗号不切分，引号本身保留
+    /// （由调用方按需剥离）。引号内 \" / \' 转义不结束引号。
+    /// 用于 [Script] 与 URL-REGEX 规则（pattern 可含逗号）。
+    static func splitCSVRespectingQuotes(_ s: String) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var quote: Character?
+        var escaped = false
+        for ch in s {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\", quote != nil {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if let q = quote {
+                current.append(ch)
+                if ch == q { quote = nil }
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                // 仅当引号出现在值开头（= 之后或片段开头）才进入引号态，
+                // 避免 pattern 里的撇号（如 don't）误吞后续逗号。
+                let trimmed = current.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasSuffix("=") {
+                    quote = ch
+                }
+                current.append(ch)
+                continue
+            }
+            if ch == "," {
+                parts.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+                continue
+            }
+            current.append(ch)
+        }
+        parts.append(current.trimmingCharacters(in: .whitespaces))
+        return parts.filter { !$0.isEmpty }
     }
 }
