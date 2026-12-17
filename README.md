@@ -9,7 +9,9 @@ Rust tun2socks 内核（TCP TUN 转发）。未使用 Surge 的商标、图标�
 
 - **CI 状态**：此前运行 #15/#16 全绿（无签名编译 + 106 个单元测试 +
   Rust 内核集成）。2026-12-17 阶段一完善与手册差距补齐分批推送，
-  每批以 GitHub Actions 结果为准，见提交历史。
+  每批以 GitHub Actions 结果为准，见提交历史。阶段二协议批次 A
+  （SS2022/obfs、VMess AEAD、Trojan WS/gRPC、VLESS gRPC，含 31 个
+  新单元测试）已推送，CI 结果以最新运行为准。
 - **功能差距矩阵**：对照 Surge 公开手册的逐项核对见
   [docs/feature-matrix.md](docs/feature-matrix.md)
   （已实现 / 本次补齐 / 平台限制 / 暂缓）。
