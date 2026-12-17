@@ -82,12 +82,35 @@ enum Shadowsocks {
     }
 
     /// 子密钥 = HKDF-SHA1(主密钥, salt, info="ss-subkey", 输出=密钥长度)。
+    /// CryptoKit 没有顶层 SHA1 类型（只有 Insecure.SHA1），HKDF<SHA1>
+    /// 无法编译，故按 RFC 5869 手工实现 HKDF，HMAC-SHA1 基于
+    /// Insecure.SHA1.hash 构造。
     static func subkey(masterKey: Data, salt: Data, keyLength: Int) -> Data {
-        let key = HKDF<SHA1>.deriveKey(inputKeyMaterial: SymmetricKey(data: masterKey),
-                                       salt: salt,
-                                       info: Data("ss-subkey".utf8),
-                                       outputByteCount: keyLength)
-        return key.withUnsafeBytes { Data($0) }
+        let info = Data("ss-subkey".utf8)
+        // Extract：PRK = HMAC-SHA1(salt, 主密钥)
+        let prk = hmacSHA1(key: salt, message: masterKey)
+        // Expand：T(i) = HMAC-SHA1(PRK, T(i-1) || info || i)
+        var output = Data()
+        var previous = Data()
+        var counter: UInt8 = 1
+        while output.count < keyLength {
+            previous = hmacSHA1(key: prk, message: previous + info + Data([counter]))
+            output += previous
+            counter += 1
+        }
+        return Data(output.prefix(keyLength))
+    }
+
+    /// HMAC-SHA1（RFC 2104，SHA1 分组长度 64 字节）。
+    private static func hmacSHA1(key: Data, message: Data) -> Data {
+        var keyBlock = key.count > 64 ? Data(Insecure.SHA1.hash(data: key)) : key
+        if keyBlock.count < 64 {
+            keyBlock += Data(count: 64 - keyBlock.count)
+        }
+        let innerPad = Data(keyBlock.map { $0 ^ 0x36 })
+        let outerPad = Data(keyBlock.map { $0 ^ 0x5c })
+        let innerHash = Data(Insecure.SHA1.hash(data: innerPad + message))
+        return Data(Insecure.SHA1.hash(data: outerPad + innerHash))
     }
 }
 
