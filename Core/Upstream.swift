@@ -220,9 +220,14 @@ enum Upstream {
                 throw UpstreamError.badNode(
                     "VLESS encryption=\(encryption) 未实现（节点 \(node.name)）")
             }
-            // flow/REALITY 组合校验（Vision 支持、REALITY 明确
-            // 报错未实现、未知 flow 报错）在 RustProtocols。
+            // flow/REALITY 组合校验在 RustProtocols；REALITY
+            // 完整握手走 Rust 协议库，其余 VLESS 走 Swift。
             _ = try RustProtocols.validateVLESS(node: node)
+            if RustProtocols.isReality(node: node) {
+                return try await RustProtocols.connectTCP(
+                    node: node, targetHost: targetHost,
+                    targetPort: targetPort, timeout: timeout)
+            }
             return try await TrojanVLESS.connectVLESS(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
         case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
             // Rust 协议客户端（统一 FFI 事件模型）。

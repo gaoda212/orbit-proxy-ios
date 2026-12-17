@@ -29,8 +29,8 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
   以及一台 Mac（自己的、租的或借的）做签名与调试。免费 Apple ID
   侧载无法使用 Packet Tunnel。
 - 开发优先级：**先完善功能，再补全协议**（Snell v5/WireGuard/Tailscale 子集/TrustTunnel 已落地，Snell v6 待公开规范）。
-- **阶段二批次 B**：VLESS Vision（Rust padding）、REALITY 认证原语
-  （完整握手未实现、明确报错）、Hysteria2 / TUIC v5（Rust
+- **阶段二批次 B**：VLESS Vision（Rust padding）、REALITY
+  （自研 TLS 1.3 完整握手，见下）、Hysteria2 / TUIC v5（Rust
   quinn+rustls QUIC 客户端）已落地，开关 `RUST_PROTOCOLS_ENABLED=1`
   编入（默认关，与 tun2socks 共用同一静态库）。
 - **阶段二批次 C**：Snell v5（Rust，v4 同线格式；v6 外层整形
@@ -272,10 +272,16 @@ Orbit/
   故障转移未实现明确报错；certificate DER 链仅取链首
   做叶子 pin（完整链校验未实现）。未与真实 TrustTunnel
   endpoint 互通实测（假 H2/H3 endpoint 回环验证）。
-- VLESS REALITY：pbk/sid/sni/fp 参数校验 + Rust 认证原语
-  （X25519/HKDF/session_id 密封/证书 HMAC，含测试）已实现；
-  **完整握手未实现**，配置出现时明确报错不静默降级，卡点见
-  docs/architecture.md 与 rust/protocol/src/reality.rs。
+- VLESS REALITY 完整握手：Rust 自研 TLS 1.3 客户端
+  （rust/protocol/src/reality_tls.rs，需 RUST_PROTOCOLS_ENABLED=1）：
+  X25519MLKEM768 + X25519 双 key_share、session_id 密封
+  （authKey=HKDF(X25519(eph,pbk))）、Ed25519 临时证书
+  HMAC-SHA512 校验 + CertificateVerify + Finished、三密码套件
+  record 层、KeyUpdate、pbk/sid/spx/fp 接线（fp 为扩展集/顺序
+  近似，非 uTLS 逐字节复刻；spx 认证失败时简化 spider 后报错）、
+  与 VLESS（含 Vision）对接。回环假 REALITY 服务端验证
+  （双组×三套件+认证失败）；未与真实 Xray 服务端互通实测。
+  不支持 HelloRetryRequest 与 REALITY+gRPC/xHTTP 组合（明确报错）。
 - 未知协议参数（未知 security/transport/flow、ss 未知 plugin、
   Hy2/TUIC 未知参数等）连接时明确报错，不静默降级。
 - Relay 支持半关闭；上游建连/握手统一 15 秒超时。
@@ -345,7 +351,7 @@ Orbit/
   复用 RuleEngine + Upstream + Relay；UDP 不进内核。连接上限
   256，FFI 约定见 `rust/tun2socks/include/tun2socks.h`。
   此前手动触发构建（运行 #16）已验证编入 iOS 构建并链接。
-- `RUST_PROTOCOLS_ENABLED=1`：Vision padding、REALITY 原语、
+- `RUST_PROTOCOLS_ENABLED=1`：Vision padding、REALITY 完整握手、
   Hysteria2/TUIC QUIC 客户端（quinn + rustls 唯一 TLS/QUIC 栈，
   ring 后端；h3 做 Hy2 HTTP/3 认证）、Snell v5、WireGuard
   （smoltcp 客户端栈与 tun2socks 共用同一依赖）、Tailscale
@@ -385,8 +391,7 @@ Orbit/
 - **真机未验证**：以上均为 CI 编译 + 单元测试 + 内核 host 测试结论；
   隧道实际转发、MITM 信任链、扩展内存等需真机实测。
 - **协议缺口**（后续阶段）：Snell v6 整形外层（未确认明确
-  报错）、Snell v5 QUIC Proxy Mode、VLESS REALITY 完整握手
-  （原语已实现）、
+  报错）、Snell v5 QUIC Proxy Mode、
   ss 旧流加密与多用户 iPSK、v2ray-plugin 等非 obfs 插件、
   VMess alterId != 0、Hy2 Gecko obfs/ECH、TUIC 0-RTT、
   Clash YAML 订阅均未实现，配置中出现会明确报错，不静默降级。
@@ -483,7 +488,7 @@ FINAL,Proxy
 ## 后续路线（按优先级）
 
 1. 真机实测（内存/电量/弱网）→ Rust 内核默认启用评估。
-2. 补全协议：Snell v6（待公开规范）、VLESS REALITY 完整握手、
+2. 补全协议：Snell v6（待公开规范）、各协议 UDP 补齐、
    Tailscale 子集补全（身份持久化/interactive login/
    magicsock）、TrustTunnel ICMP 转发/anti-dpi；Swift
    核心模块逐个迁 Rust
@@ -515,6 +520,9 @@ Rust 侧（workspace 统一版本，见 rust/Cargo.toml）：
 - argon2 0.5（MIT OR Apache-2.0）Snell KDF；
   chacha20poly1305 0.10（MIT OR Apache-2.0）WireGuard AEAD；
 - x25519-dalek 2（BSD-3-Clause）REALITY/WireGuard X25519；
+- ed25519-dalek 2（BSD-3-Clause）REALITY 证书/CertificateVerify；
+- ml-kem 0.2 + kem 0.3.0-pre（MIT OR Apache-2.0）X25519MLKEM768
+  混合 key_share；rand_core 0.6（MIT OR Apache-2.0）OsRng；
 - getrandom 0.3（MIT OR Apache-2.0）系统随机；
 - webpki-roots 0.26（MPL-2.0）Mozilla 根证书集；
 - rcgen 0.13（MIT OR Apache-2.0）仅测试自签证书，不进静态库。

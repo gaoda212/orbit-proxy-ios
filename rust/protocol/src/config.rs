@@ -12,6 +12,7 @@ pub enum ProtocolKind {
     Wireguard,
     Tailscale,
     Trusttunnel,
+    Vless,
 }
 
 /// WireGuard peer（Surge [WireGuard] 段 peer=(...) 或内联参数）。
@@ -177,6 +178,23 @@ pub struct NodeConfig {
     /// 直连 UDP 本地端口，0=随机。
     #[serde(default)]
     pub listen_port: u16,
+    // MARK: VLESS REALITY（完整握手，reality_tls.rs）
+    /// REALITY 服务端静态公钥 pbk（base64url 32 字节）。
+    #[serde(default)]
+    pub reality_pbk: String,
+    /// REALITY shortId sid（偶数 hex ≤16，可空）。
+    #[serde(default)]
+    pub reality_sid: String,
+    /// REALITY spiderX spx（认证失败时爬虫路径，可空）。
+    #[serde(default)]
+    pub reality_spx: String,
+    /// REALITY 指纹 fp（chrome/firefox/safari/ios/android/
+    /// edge/360/qq/random/randomized，空=chrome）。
+    #[serde(default)]
+    pub reality_fp: String,
+    /// VLESS flow："" 或 "xtls-rprx-vision"。
+    #[serde(default)]
+    pub flow: String,
 }
 
 fn default_true() -> bool {
@@ -329,6 +347,41 @@ impl NodeConfig {
             }
             ProtocolKind::Trusttunnel => {
                 crate::trusttunnel::validate_config(self)?;
+            }
+            ProtocolKind::Vless => {
+                // 仅 REALITY 安全层走 Rust（普通 TLS/明文 VLESS
+                // 由 Swift 实现，不经此配置）。
+                if parse_uuid(&self.uuid).is_none() {
+                    return Err("vless 节点缺少有效 uuid".into());
+                }
+                crate::reality::parse_public_key(&self.reality_pbk)
+                    .map_err(|e| e.to_string())?;
+                crate::reality::parse_short_id(&self.reality_sid)
+                    .map_err(|e| e.to_string())?;
+                if self.sni.is_empty() {
+                    return Err("vless REALITY 节点缺少 sni（借用站点域名）".into());
+                }
+                match self.reality_fp.to_ascii_lowercase().as_str() {
+                    "" | "chrome" | "firefox" | "safari" | "ios"
+                    | "android" | "edge" | "360" | "qq" | "random"
+                    | "randomized" => {}
+                    other => {
+                        return Err(format!("vless REALITY fp={other} 未知指纹"))
+                    }
+                }
+                match self.flow.to_ascii_lowercase().as_str() {
+                    "" | "xtls-rprx-vision" => {}
+                    other => {
+                        return Err(format!(
+                            "vless flow={other} 未实现（仅 xtls-rprx-vision）"
+                        ))
+                    }
+                }
+                if !self.reality_spx.is_empty()
+                    && !self.reality_spx.starts_with('/')
+                {
+                    return Err("vless REALITY spx 应为以 / 开头的路径".into());
+                }
             }
         }
         Ok(())

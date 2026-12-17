@@ -369,6 +369,21 @@ impl Manager {
                 });
                 return Ok(());
             }
+            ProtocolKind::Vless => {
+                let sink = self.inner.sink.clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::reality_tls::run_tcp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host_owned,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
             ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
         }
         let shared = self.shared_conn(cfg, cfg_json.to_string());
@@ -505,6 +520,11 @@ impl Manager {
                     .await;
                 });
                 return Ok(());
+            }
+            ProtocolKind::Vless => {
+                return Err(
+                    "vless REALITY UDP 未实现（cmd=2 未接线）".into(),
+                );
             }
             ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
         }
@@ -860,7 +880,8 @@ async fn dial_addr(
         ProtocolKind::Snell
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
-        | ProtocolKind::Trusttunnel => {
+        | ProtocolKind::Trusttunnel
+        | ProtocolKind::Vless => {
             unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC dial")
         }
     }
@@ -1183,7 +1204,8 @@ async fn open_tcp_stream(
         ProtocolKind::Snell
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
-        | ProtocolKind::Trusttunnel => {
+        | ProtocolKind::Trusttunnel
+        | ProtocolKind::Vless => {
             unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC 流")
         }
     }
@@ -1686,7 +1708,8 @@ async fn send_udp_datagram(
         ProtocolKind::Snell
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
-        | ProtocolKind::Trusttunnel => {
+        | ProtocolKind::Trusttunnel
+        | ProtocolKind::Vless => {
             unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC datagram")
         }
     }
@@ -1784,7 +1807,8 @@ fn dispatch_udp(
         ProtocolKind::Snell
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
-        | ProtocolKind::Trusttunnel => return,
+        | ProtocolKind::Trusttunnel
+        | ProtocolKind::Vless => return,
     };
     if let Some(payload) = payload {
         if let Some(conn_id) = state.udp_routes.lock().unwrap().get(&session_id) {

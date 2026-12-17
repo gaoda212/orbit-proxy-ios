@@ -75,7 +75,7 @@ final class VisionConfigTests: XCTestCase {
         XCTAssertEqual(parsed?.option("security"), "tls")
     }
 
-    func testRealityParamsValidatedThenExplicitError() {
+    func testRealityParamsValidatedAndConfigJSON() {
         // pbk 为 32 字节全零的 base64url（43 个 A）。
         let node = vlessNode(options: [
             "uuid": "11111111-2222-3333-4444-555555555555",
@@ -84,9 +84,22 @@ final class VisionConfigTests: XCTestCase {
             "sid": "a1b2", "fp": "chrome",
             "flow": "xtls-rprx-vision",
         ])
-        XCTAssertThrowsError(try RustProtocols.validateVLESS(node: node)) {
-            XCTAssertTrue("\($0)".contains("REALITY 完整握手未实现"))
+        // 参数合法：已编译 Rust 库时校验通过并返回 flow；
+        // 未编译时明确报未编译（不静默降级）。
+        if RustProtocols.isCompiledIn {
+            XCTAssertEqual(try! RustProtocols.validateVLESS(node: node),
+                           "xtls-rprx-vision")
+        } else {
+            XCTAssertThrowsError(
+                try RustProtocols.validateVLESS(node: node)) {
+                XCTAssertTrue("\($0)".contains("RUST_PROTOCOLS_ENABLED"))
+            }
         }
+        let json = try! RustProtocols.configJSON(node: node)
+        XCTAssertTrue(json.contains("\"protocol\":\"vless\""))
+        XCTAssertTrue(json.contains("\"reality_pbk\""))
+        XCTAssertTrue(json.contains("\"reality_fp\":\"chrome\""))
+        XCTAssertTrue(RustProtocols.isReality(node: node))
         // pbk 无效先报参数错误。
         let badPBK = vlessNode(options: [
             "uuid": "11111111-2222-3333-4444-555555555555",

@@ -57,7 +57,7 @@
 | Trojan（TLS / WS / gRPC） | 本次补齐 | WS/gRPC 本次新增 |
 | VLESS（TCP/TLS/WS/gRPC） | 本次补齐 | gRPC 批次 A 新增 |
 | VLESS flow=xtls-rprx-vision | 本次补齐 | padding 编解码 Rust 实现（批次 B），需 RUST_PROTOCOLS_ENABLED=1 编入（默认关）；仅 TCP+TLS；未与真实 Xray 实测 |
-| VLESS REALITY | 暂缓 | pbk/sid/sni/fp 校验 + Rust 认证原语已实现；完整握手需自研 TLS 1.3 栈，配置出现明确报错不静默降级，卡点见 architecture.md |
+| VLESS REALITY | 本次补齐 | Rust 自研 TLS 1.3 完整握手（X25519MLKEM768+X25519 双份额、session_id 密封、Ed25519 证书 HMAC+CertificateVerify+Finished、三套件 record、pbk/sid/spx/fp、Vision 对接），需开关编入；fp 近似非 uTLS 复刻；无 HRR/gRPC 组合；回环假服务端验证，未与真实 Xray 实测 |
 | Hysteria2 | 本次补齐 | Rust QUIC（批次 B，需开关编入）：HTTP/3 认证/TCP/UDP 分片重组/Salamander/端口跳跃/带宽广告+BBR 近似/pinSHA256；Brutal/Gecko/ECH 未实现明确报错；未与真实服务端实测 |
 | TUIC v5 | 本次补齐 | Rust QUIC（批次 B，需开关编入）：exporter 认证/TCP/UDP native+quic 双模式/分片重组/Heartbeat；0-RTT 未启用明确标注 |
 | VMess AEAD（alterId=0，TCP/TLS/WS/gRPC） | 本次补齐 | aes-128-gcm/chacha20-poly1305/none；alterId!=0 明确报错；UDP 未实现 |

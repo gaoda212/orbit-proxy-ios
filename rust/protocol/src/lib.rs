@@ -1,5 +1,4 @@
-//! Orbit 新协议 Rust 实现：Vision padding、REALITY 认证
-//! 原语、Hysteria2 / TUIC v5 QUIC 客户端、Snell v5（v6 外层
+//! Orbit 新协议 Rust 实现：Vision padding、REALITY 完整握手、Hysteria2 / TUIC v5 QUIC 客户端、Snell v5（v6 外层
 //! 未确认明确报错）、WireGuard、Tailscale 客户端子集、
 //! TrustTunnel、统一 C FFI。
 //! 架构划分见 docs/architecture.md。
@@ -13,6 +12,7 @@ pub mod config;
 pub mod ffi;
 pub mod quic_client;
 pub mod reality;
+pub mod reality_tls;
 pub mod snell;
 pub mod tailscale;
 pub mod tls_client;

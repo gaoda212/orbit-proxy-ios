@@ -12,7 +12,7 @@ import Foundation
 /// - trojan：password 存 ProxyNode.password，options 含 sni / skip-cert-verify 等。
 /// - vless：options 含 uuid / tls / sni / ws / ws-path / ws-headers（形如
 ///   "Host:cdn.example.com"）/ flow；security=reality 时另置 options["reality"]="true"
-///   （REALITY 握手暂未实现，上层据此标注/拒绝，不要当普通 TLS 用）。
+///   （REALITY 握手在 Rust 实现，不要当普通 TLS 用）。
 ///
 /// 节点名取 URI 的 #fragment（百分号解码），无 fragment 时用 "host:port"。
 /// 解析失败返回 nil，不抛错；订阅解析跳过无法识别的行。
@@ -246,7 +246,7 @@ public enum NodeURI {
                 case "tls":
                     options["tls"] = "true"
                 case "reality":
-                    // REALITY 暂未实现：置 reality 标记供上层标注/拒绝；
+                    // REALITY：置 reality 标记供上层分派到 Rust 握手；
                     // tls 一并置 true 表示其传输层仍是 TLS 类握手。
                     options["tls"] = "true"
                     options["reality"] = "true"

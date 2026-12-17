@@ -1,4 +1,4 @@
-//! VLESS REALITY 认证原语（公开规范互操作实现）与可行性结论。
+//! VLESS REALITY 认证原语（公开规范互操作实现）。
 //!
 //! REALITY 线上机制（公开资料）：客户端发 TLS 1.3 ClientHello，
 //! SNI 为借用站点域名；legacy session_id 32 字节中前 16 字节是
@@ -6,30 +6,14 @@
 //! AES-256-GCM 密封：密钥 = HKDF-SHA256(IKM=X25519(客户端临时
 //! 私钥, 服务端静态公钥 pbk), salt=ClientHello.random[0..20],
 //! info="REALITY")，nonce = random[20..32]，AAD = session_id
-//! 置零后的整个 ClientHello 报文，密文+tag 恰好填满 32 字节
-//! session_id。服务端验通后以临时 Ed25519 证书完成握手，证书
-//! signature 字段是 HMAC-SHA512(authKey, 证书公钥)，客户端据此
-//! 验证服务端身份（而非 CA 链）。
+//! 置零后的整个 ClientHello 握手消息，密文+tag 恰好填满 32
+//! 字节 session_id。服务端验通后以临时 Ed25519 证书完成握手，
+//! 证书 signature 字段是 HMAC-SHA512(authKey, 证书公钥)，
+//! 客户端据此验证服务端身份（而非 CA 链）。
 //!
-//! 本模块实现并测试上述认证原语（pbk/shortId 解析、X25519、
-//! HKDF、session_id 密封/开启、证书 HMAC 校验）。
-//!
-//! **完整连接未实现，配置出现时明确报错**，卡点：
-//! 1. 系统 TLS（NWConnection/sec_protocol）与 rustls 都不暴露
-//!    「自选 X25519 key_share 私钥 + 指定 session_id + 自定义
-//!    证书校验」三件套，无法在既有 TLS 栈上拼出 REALITY 握手；
-//! 2. 完整实现需自研 TLS 1.3 客户端 record/key-schedule 层
-//!    （ClientHello 构造、ServerHello 解析、握手密钥派生、
-//!    EncryptedExtensions/Certificate/CertificateVerify/Finished
-//!    解密校验、应用数据 AEAD），且 uTLS 指纹（fp=chrome 等）
-//!    需复刻浏览器 ClientHello 扩展集与顺序；
-//! 3. 新版服务端可能要求 X25519MLKEM768 混合 key_share，
-//!    自研栈还需 ML-KEM；
-//! 4. 无真实 REALITY 服务端可互通实测，自研 TLS 栈未经互通
-//!    验证就上线有安全与可用性风险。
-//! 后续方向：在本 crate 内以 rustls 的底层密码原语（ring）为
-//! 基础补自研 TLS 1.3 客户端，或等 rustls 暴露 key_share/session
-//! 定制 API。Swift 侧见 Upstream 的 REALITY 明确报错。
+//! 本模块实现认证原语（pbk/shortId 解析、X25519、HKDF、
+//! session_id 密封/开启、证书 HMAC 校验）；完整 TLS 1.3
+//! 握手与 VLESS 对接见 reality_tls.rs。
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};

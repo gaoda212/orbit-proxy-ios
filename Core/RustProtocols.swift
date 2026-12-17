@@ -41,16 +41,22 @@ enum RustProtocols {
             ?? node.option("type") ?? "tcp").lowercased()
 
         if security == "reality" || node.boolOption("reality") {
-            // REALITY 参数先校验（pbk/sid/sni），再明确报错未实现，
-            // 不当普通 TLS 静默降级。原语已在 Rust 实现并测试，
-            // 完整握手卡点见 rust/protocol/src/reality.rs。
+            // REALITY 完整握手在 Rust 自研 TLS 1.3 客户端实现
+            // （rust/protocol/src/reality_tls.rs），连接走 Rust
+            // 协议库；不当普通 TLS 静默降级。
             try validateRealityParams(node: node)
-            throw Upstream.UpstreamError.badNode(
-                "VLESS REALITY 完整握手未实现（节点 \(node.name)）："
-                + "系统 TLS 与 rustls 均不暴露自选 X25519 key_share + "
-                + "session_id 密封 + 自定义证书校验，需自研 TLS 1.3 "
-                + "客户端栈，未经真实服务端互通验证前不启用；"
-                + "认证原语已在 Rust 实现（见 docs/architecture.md）")
+            guard transport == "tcp" || transport.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "VLESS REALITY 仅支持 TCP 传输（节点 \(node.name)，"
+                    + "当前 type=\(transport)；gRPC/xHTTP 组合未接线）")
+            }
+            if !flow.isEmpty, flow != "xtls-rprx-vision" {
+                throw Upstream.UpstreamError.badNode(
+                    "VLESS flow=\(flow) 未实现（节点 \(node.name)，"
+                    + "仅支持 xtls-rprx-vision）")
+            }
+            guard isCompiledIn else { throw notCompiledError }
+            return flow
         }
         if !flow.isEmpty {
             guard flow == "xtls-rprx-vision" else {
@@ -75,8 +81,7 @@ enum RustProtocols {
     }
 
     /// REALITY 参数校验：pbk 须 32 字节 base64url、sid 偶数 hex
-    /// ≤16、sni 必填、fp 已知指纹名。校验通过后仍由调用方报
-    /// 未实现（见 validateVLESS）。
+    /// ≤16、sni 必填、fp 已知指纹名、spx 路径形态。
     static func validateRealityParams(node: ProxyNode) throws {
         guard let pbk = node.option("pbk"), !pbk.isEmpty else {
             throw Upstream.UpstreamError.badNode(
@@ -112,6 +117,17 @@ enum RustProtocols {
             throw Upstream.UpstreamError.badNode(
                 "VLESS REALITY 节点 \(node.name) fp=\(fp) 未知指纹")
         }
+        if let spx = node.option("spx"), !spx.isEmpty,
+           !spx.hasPrefix("/") {
+            throw Upstream.UpstreamError.badNode(
+                "VLESS REALITY 节点 \(node.name) spx 应为以 / 开头的路径")
+        }
+    }
+
+    /// 是否为 REALITY 节点（连接分派用）。
+    static func isReality(node: ProxyNode) -> Bool {
+        (node.option("security") ?? "").lowercased() == "reality"
+            || node.boolOption("reality")
     }
 
     /// VLESS addon protobuf（field 1 = flow）。与 Rust
@@ -330,6 +346,38 @@ enum RustProtocols {
             dict["protocol"] = "trusttunnel"
             try fillTrustTunnelConfig(node: node, dict: &dict,
                                       commonAllowed: commonAllowed)
+        case .vless:
+            // 仅 REALITY 走 Rust；普通 VLESS 由 Swift 实现。
+            guard isReality(node: node) else {
+                throw Upstream.UpstreamError.badNode(
+                    "节点 \(node.name) 非 REALITY VLESS 不走 Rust 协议库")
+            }
+            // 参数校验（不要求已编译 Rust 库，配置面可先行生成；
+            // 连接入口 connectTCP 再查 isCompiledIn）。
+            try validateRealityParams(node: node)
+            let flow = (node.option("flow") ?? "")
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            guard flow.isEmpty || flow == "xtls-rprx-vision" else {
+                throw Upstream.UpstreamError.badNode(
+                    "VLESS flow=\(flow) 未实现（节点 \(node.name)）")
+            }
+            dict["protocol"] = "vless"
+            guard let uuid = node.option("uuid") ?? node.username,
+                  TrojanVLESS.parseUUID(uuid) != nil else {
+                throw Upstream.UpstreamError.badNode(
+                    "vless 节点 \(node.name) 缺少有效 uuid")
+            }
+            dict["uuid"] = uuid
+            dict["reality_pbk"] = node.option("pbk") ?? ""
+            dict["reality_sid"] = node.option("sid") ?? ""
+            dict["reality_spx"] = node.option("spx") ?? ""
+            dict["reality_fp"] = (node.option("fp") ?? "").lowercased()
+            dict["flow"] = flow
+            let allowed = commonAllowed.union([
+                "uuid", "security", "reality", "pbk", "sid", "spx",
+                "fp", "flow", "transport", "type", "encryption",
+            ])
+            try rejectUnknownOptions(node: node, allowed: allowed)
         default:
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 类型 \(node.kind.rawValue) 不是 Rust 协议")
@@ -748,8 +796,7 @@ enum RustProtocols {
         case .vless:
             do { _ = try validateVLESS(node: node) }
             catch {
-                // REALITY 未实现在校验期作警告（配置可保存，
-                // 连接时明确报错）；参数本身无效作错误由调用方区分。
+                // REALITY 参数无效/未编译 Rust 库时作警告。
                 issues.append("\(error)")
             }
         case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:

@@ -17,7 +17,7 @@ import CryptoKit
 //        传输层支持裸 TCP、可选 TLS、WebSocket、gRPC（gun）。
 //        flow=xtls-rprx-vision：addon protobuf 带 flow，payload 经
 //        Rust Vision padding 编解码（Core/RustQUICBridge.swift）；
-//        REALITY 在 Upstream 分派处明确报错（见 RustProtocols）。
+//        REALITY 在 Upstream 分派到 Rust 完整握手。
 // 限制：UDP 不支持（Trojan UDP ASSOCIATE / VLESS cmd=2 均未实现）。
 
 enum TrojanVLESS {
@@ -72,7 +72,7 @@ enum TrojanVLESS {
               let uuid = parseUUID(uuidRaw) else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少有效 uuid")
         }
-        // flow 校验（Vision 组合/REALITY 未实现等明确报错）。
+        // flow 校验（Vision/REALITY 组合等明确报错）。
         let flow = try RustProtocols.validateVLESS(node: node)
         // 请求头：version + UUID + addonLen + addon + cmd + 端口 + 地址
         //（注意端口在地址前）。addon 为 protobuf（field 1 = flow）。

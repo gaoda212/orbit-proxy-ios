@@ -1354,7 +1354,7 @@ fn nacl_shared_key(
     let nonce16 = [0u8; 16];
     let subkey = salsa20::hsalsa::<salsa20::cipher::consts::U10>(
         key,
-        nonce16.as_ref().into(),
+        salsa20::cipher::generic_array::GenericArray::from_slice(&nonce16),
     );
     let mut out = [0u8; 32];
     out.copy_from_slice(&subkey);

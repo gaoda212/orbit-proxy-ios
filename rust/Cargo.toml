@@ -62,6 +62,12 @@ h2 = "0.4"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 xsalsa20poly1305 = "0.9"
 salsa20 = "0.10"
+# REALITY 完整握手：Ed25519 证书/CertificateVerify 校验、
+# X25519MLKEM768 混合 key_share（ML-KEM-768）。许可证见 README。
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ml-kem = "0.2"
+kem = "=0.3.0-pre.0"
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 # iOS 扩展内存/体积取向：opt-level=s + fat LTO + 单 codegen-unit +
 # strip 符号，压静态库体积。panic 保持 unwind：FFI 边界用

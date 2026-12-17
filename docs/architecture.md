@@ -33,7 +33,7 @@ rust/
                       统一 release profile
   tun2socks/          smoltcp TCP TUN 内核（rlib，feature tun2socks）
   protocol/           新协议（rlib，feature protocols）：
-                      Vision padding、REALITY 认证原语、
+                      Vision padding、REALITY 完整握手、
                       Hysteria2/TUIC QUIC、Snell v5、WireGuard、
                       Tailscale 子集、TrustTunnel、统一 FFI
   ffi/                门面 crate：唯一 staticlib liborbit_rust.a，
@@ -52,11 +52,11 @@ rust/
   rustls，非第二套 TLS）。
   ring 选型理由是 iOS 交叉编译简单；代价是无 ML-KEM 后量子
   混合密钥交换（rustls 已标记 ring provider deprecated，
-  后续评估 aws-lc-rs 的 iOS 构建可行性）。REALITY 若自研
-  ClientHello，与该栈的关系：认证原语已在 protocol crate
-  （X25519/HKDF/AES-GCM/HMAC），完整握手需自研 TLS 1.3
-  record/key-schedule 层，与 rustls 并存但不共享状态，
-  卡点见 `rust/protocol/src/reality.rs` 文件头。
+  后续评估 aws-lc-rs 的 iOS 构建可行性）。REALITY 自研
+  TLS 1.3 客户端在 protocol crate（reality_tls.rs：双
+  key_share 含 ML-KEM-768、密钥调度、record 层、Ed25519
+  证书 HMAC 校验），与 rustls 并存但不共享状态；仅 REALITY
+  连接走自研栈，其余 TLS 仍 rustls 一套。
 - **单异步运行时**：protocol 的 Manager 持有一个 tokio
   runtime（2 个 worker 线程）。tun2socks 内核无运行时
   （同步事件回调模型），两者不叠加多套 runtime。2 线程取向：
@@ -86,7 +86,7 @@ rust/
 | --- | --- | --- |
 | tun2socks TCP TUN 内核 | Rust | 已 Rust（开关默认关） |
 | XTLS Vision padding | Rust | 已 Rust（批次 B，开关默认关） |
-| REALITY 认证原语 | Rust | 原语已 Rust；完整握手未实现（明确报错） |
+| REALITY 完整握手 | Rust | 已 Rust（自研 TLS 1.3，开关默认关；回环假服务端验证） |
 | Hysteria2 / TUIC v5 | Rust | 已 Rust（批次 B，开关默认关） |
 | Snell v5（v4 同线格式） | Rust | 已 Rust（批次 C，开关默认关） |
 | Snell v6 | Rust 配置面 | 外层整形未确认，连接明确报错（见 snell.rs） |
@@ -111,8 +111,8 @@ rust/
 - Vision：padding 编解码在 Rust（`vision.rs`，向量/分片/
   回环测试）；Swift VLESS 只做 addon 头与 ByteStream 包装
   （紧耦合取舍：VLESS 本体仍 Swift，Vision 变换不重复实现）。
-- REALITY：参数校验 Swift + 认证原语 Rust；完整连接明确
-  报错不静默降级，卡点见 reality.rs。
+- REALITY：参数校验 Swift + 完整握手 Rust 自研 TLS 1.3
+  （reality_tls.rs），连接经统一 FFI 事件模型走 Rust。
 - Hysteria2：HTTP/3 认证（h3 crate）、TCP stream、UDP
   datagram 分片/重组、Salamander obfs（自定义 AsyncUdpSocket
   包裹 quinn）、端口跳跃建连选端口、带宽广告 + BBR 近似

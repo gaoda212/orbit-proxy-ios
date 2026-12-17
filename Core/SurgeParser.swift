@@ -1345,14 +1345,13 @@ public enum SurgeParser {
             }
             // Vision/REALITY/Hysteria2/TUIC/Snell/WireGuard/
             // Tailscale/TrustTunnel 参数
-            // 校验（未知参数、未编译 Rust 库、REALITY/v6 未实现
+            // 校验（未知参数、未编译 Rust 库、Snell v6 未实现
             // 均明确提示不静默）。
             if [.vless, .hysteria2, .tuic, .snell, .wireguard,
                 .tailscale, .trusttunnel].contains(node.kind) {
                 for message in RustProtocols.validationIssues(node: node) {
                     let isRealityUnimplemented =
-                        message.contains("REALITY 完整握手未实现")
-                        || message.contains("snell v6")
+                        message.contains("snell v6")
                     let isNotCompiled = message.contains("未编译进本构建")
                         || message.contains("需 RUST_PROTOCOLS_ENABLED")
                     issues.append(.init(
