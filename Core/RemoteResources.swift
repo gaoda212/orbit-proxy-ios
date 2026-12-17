@@ -181,7 +181,7 @@ public enum RemoteResources {
                 line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
                 if line.count >= 2,
                    (line.hasPrefix("'") && line.hasSuffix("'"))
-                    || (line.hasPrefix(""") && line.hasSuffix(""")) {
+                    || (line.hasPrefix("\"") && line.hasSuffix("\"")) {
                     line = String(line.dropFirst().dropLast())
                 }
             }
