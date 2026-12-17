@@ -11,7 +11,9 @@
 
 ```
 SurgeClone/                  App target（SwiftUI）
-  App/                       首页 / 代理 / 配置 / 规则 / 日志 / 设置（TabView）
+  App/                       首页 / 策略 / 请求 / 配置 / 设置（五页 TabView，规则从配置页进入）
+                             HomeView/ProxyViews/RuleViews/LogViews/ProfileViews/SettingsView
+                             LiquidGlass.swift：iOS 26 液态玻璃封装（旧 SDK/旧系统自动回退材质）
                              VPNManager：NETunnelProviderManager 安装与启停
   Core/                      App 与扩展共享
     Models.swift             ProxyNode / ProxyGroup / Rule / Profile
@@ -29,6 +31,8 @@ SurgeClone/                  App target（SwiftUI）
     ProxyStream.swift           ByteStream 流抽象与握手读工具
     Shadowsocks.swift           SS AEAD（aes-gcm / chacha20-ietf-poly1305）
     TrojanVLESS.swift           Trojan（TLS+SHA224）/ VLESS（TCP/TLS/WebSocket）
+    Tun2SocksBridge.swift       Rust tun2socks 内核 Swift 桥接（默认不编译启用，见下）
+  rust/tun2socks/           Rust 内核 crate（smoltcp 用户态 TCP 栈，staticlib + C FFI）
   Tests/CoreTests.swift      解析与规则匹配单元测试
   project.yml                XcodeGen 工程描述
   example.conf               示例配置（占位节点，无真实凭据）
@@ -63,8 +67,25 @@ Shadowsocks / Trojan / VLESS，HTTPS 走 CONNECT 隧道双向转发并记录流�
   EVP_BytesToKey + HKDF-SHA1 子密钥、salt、分块加解密）；Trojan（TLS + SNI +
   SHA224 握手）；VLESS（TCP / TLS / WebSocket 传输，ws-path/ws-headers）；
   HTTP(S) 上游 CONNECT 与 SOCKS5（含用户名密码）保持原有实现。
-- SwiftUI 界面：连接开关与状态、流量概览、策略组列表/切换/延迟/测速、
-  配置导入/编辑与错误提示、规则列表、请求日志、设置。
+- SwiftUI 界面（五页）：首页（电源开关、连接时长、当前策略/预计出口节点与延迟、
+  上下行累计流量与速率估算、速率曲线、最近请求）、策略页（分组、点选切换、
+  延迟着色胶囊、搜索/排序、单组与全部测速、节点详情不展示密码/uuid）、
+  请求页（成功/失败过滤、搜索、详情、App 日志）、配置页（校验报告、编辑器实时校验、
+  文件/剪贴板导入、导出、恢复示例、规则/脚本/重写/General 明细、远程资源刷新）、
+  设置页（MITM CA 导出、数据管理、关于、已知限制）。速率由累计流量差估算，
+  连接结束才入账，呈突发式非逐包实时。
+- iOS 26 Liquid Glass 原生适配：TabView/NavigationStack/List/toolbar/sheet/searchable
+  保持原生组件，用 iOS 26 SDK 编译时由系统自动套液态玻璃；电源按钮、流量卡
+  （GlassEffectContainer）、延迟胶囊、测速按钮使用原生 glassEffect/glass 按钮样式，
+  封装在 App/LiquidGlass.swift。编译条件隔离：Xcode 26（Swift 6.2+）自动启用，
+  旧 Xcode 整段新 API 不参与编译（默认 CI 不会因 SDK 版本挂），运行时
+  #available(iOS 26) 兜底，iOS 16–25 回退 ultraThinMaterial 等材质；
+  deployment target 仍为 iOS 16。强制开/关可用编译条件
+  SURGECLONE_LIQUID_GLASS / SURGECLONE_DISABLE_LIQUID_GLASS（见文件头注释）。
+- Rust tun2socks 内核（默认关，见「TCP TUN 转发」）：rust/tun2socks 基于
+  smoltcp 0.14（any_ip 透明终结 IPv4/IPv6 TCP），事件回调 + C FFI，
+  Swift 桥接复用 RuleEngine/Upstream/Relay。host 上 cargo test 19 项全过，
+  三个 iOS target cargo check 通过；未在 Xcode 链接、未真机验证。
 - UDP 转发（第三期）：TUN 包 IPv4/IPv6 UDP 解析与回包封装，按规则分流——
   DIRECT 直连、SOCKS5 UDP ASSOCIATE、Shadowsocks UDP AEAD（SIP004）、
   REJECT/不支持协议丢弃；五元组会话复用与超时清理。
@@ -90,9 +111,9 @@ Shadowsocks / Trojan / VLESS，HTTPS 走 CONNECT 隧道双向转发并记录流�
 
 ## 未实现 / 限制（不要当成完整 Surge）
 
-- **TCP TUN 包不转发**：UDP 已做包级中继，但不经系统 HTTP 代理的 TCP
-  进入 tun 后仍被丢弃（计数+日志）；完整 TCP tun 转发需集成 tun2socks 类
-  组件，方案评估见下「TCP TUN 转发方案」。
+- **TCP TUN 转发默认关**：Rust 内核已写好但默认不编译启用（默认构建零 Rust
+  依赖），默认仍靠系统 HTTP 代理、不经代理的 TCP 进 tun 被丢弃；
+  启用方式与限制见下「TCP TUN 转发」。
   Trojan/VLESS/HTTP(S) 节点无 UDP（QUIC 丢弃后靠应用回退 TCP 代理）；
   IP 分片不重组；原生 IPv6 默认绕过隧道（已知泄漏面），配置
   `[General] ipv6 = true` 可启用 v6 默认路由防泄漏（v6 UDP/DNS 中继、
@@ -203,37 +224,45 @@ GEOIP,CN,DIRECT
 FINAL,Proxy
 ```
 
-## TCP TUN 转发方案（评估，未实现）
+## TCP TUN 转发（Rust 内核已实现，默认关）
 
-现状：`PacketFlowPump` 读包后交 `UDPRelay.handle`，TCP 包计数+日志后
-丢弃；TCP 靠 `NEProxySettings` 系统 HTTP/HTTPS 代理进 `LocalProxyServer`。
-绕过系统代理的 App（自带网络栈、非 HTTP 协议）TCP 不通，这是与完整
-Surge 的最大差距。
+现状：UDP/DNS 走 Swift `UDPRelay` 包级中继；HTTP/HTTPS 走
+`NEProxySettings` 系统代理进 `LocalProxyServer`（重写/MITM/脚本只在这条路径）。
+不经系统代理的 TCP（自带网络栈、非 HTTP 协议）默认仍被丢弃——
+因为 Rust 内核**默认不编译启用**，先保证默认构建与 CI 不受影响。
 
-为什么不能「顺手写一个」：TCP TUN 转发需要用户态 TCP/IP 协议栈——
-三次握手、序列号/确认、重传、拥塞窗口、乱序重组、MSS/窗口缩放、
-FIN/RST 半关闭、ICMP 不可达等，正确实现是数千行且必须真机抓包验证；
-在无 Xcode/无真机环境写半成品只会得到看似转发、实际丢数据/死锁的
-实现，故本轮不写，方案如下：
+内核实现（`rust/tun2socks/`，Rust + smoltcp 0.14，0BSD）：
+any_ip 模式透明终结任意目的 IP 的 IPv4/IPv6 TCP 连接（拦截 SYN 按目的端口
+动态建 listen socket，无需 NAT 表），以事件回调把新连接/数据/半关闭/背压/
+关闭交给 Swift 桥接 `Tunnel/Tun2SocksBridge.swift`，桥接复用现有
+`RuleEngine.decision`（含 Fake-IP 还原）+ `Upstream.connect` + `Relay`，
+规则/节点/流量日志全部沿用；UDP 不进内核。连接上限 256、keep-alive 与
+半开回收、TIME-WAIT 处理、FFI 线程/内存所有权约定见
+`rust/tun2socks/include/tun2socks.h`。验证状态：host 上 `cargo test`
+19 项全过（握手/双向数据/半关闭/RST/乱序重组/背压/上限/畸形输入等），
+`cargo check` 三个 iOS target 通过，Swift 桥接在开关开/关两种模式下
+typecheck 通过并做过 Swift+FFI+Rust 静态库端到端冒烟；**未在 Xcode
+实际链接、未真机验证**，扩展内存/电量/静态库体积需实测。
 
-1. **集成现成 tun2socks 内核（推荐）**：如 hev-socks5-tunnel（C，
-   lwIP 协议栈）或 sing-box libbox（Go）。接入点：`PacketFlowPump`
-   把 TCP 包喂给内核（其余 UDP/DNS 仍走现有 UDPRelay，或整体交内核）；
-   内核以 SOCKS5 客户端连回扩展内新建的本地 SOCKS5 服务端，该服务端
-   复用现有 `RuleEngine.decision`（含 Fake-IP 还原域名）+
-   `Upstream.connect` + `Relay`，规则/节点/日志全部沿用。
-   工作量：内核 XCFramework 构建脚本 + C/Go 桥接 + SOCKS5 服务端
-   （约 300 行）+ 内存/电量调优；主要风险是扩展内存上限、内核体积
-   与许可证（集成前必须逐项核对，如 GPL 传染性），且必须真机验证。
-2. **自研最小 TCP 栈（不推荐）**：只做单连接状态机看似可行，但重传/
-   拥塞/乱序处理不当会在弱网下大面积断流，维护成本高于集成内核。
-3. **维持现状**：系统代理路径覆盖绝大多数 HTTP/HTTPS App；UDP/QUIC
-   已中继。代价是非 HTTP TCP 与绕代理 App 不通、原生 IPv6 需靠
-   `ipv6 = true` 防泄漏（且 v6 TCP 被丢弃）。
+启用方式：
+1. 本地 Mac：构建时传 `TUN2SOCKS_ENABLED=1`（project.yml 单开关同时控制
+   cargo 构建静态库、Swift 条件 `-DTUN2SOCKS_ENABLED` 与链接），
+   需先 `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios`。
+   已编译进内核时可用配置 `[General] tun2socks = false` 运行时关闭。
+2. GitHub Actions：需把更新版 workflow（仓库外 `files/ios-build.yml`，
+   含 Ubuntu 上 `cargo test` 的 rust-kernel job 与手动触发开关
+   `enable_tun2socks`）替换到仓库 `.github/workflows/ios-build.yml`
+   （GitHub App 无 workflow 权限，须手动替换）。建议先等默认构建跑绿，
+   再手动触发开启开关验证集成。
+
+已知限制：ICMP 不转发（ping 不通）；IP 分片丢弃不重组；TCP Fast Open
+不支持（回退普通握手）；smoltcp 无 SACK；发往虚拟 DNS 的 TCP/53 直接
+RST 回退 UDP 拦截；启用后 HTTP(S) 仍走系统代理（保重写/MITM），
+无「关系统代理全部走 TUN」模式；连接上限/缓冲为编译期常量。
 
 ## 后续路线（按优先级建议）
 
-1. 集成 tun2socks 类内核，实现完整 TCP tun 转发——可用性的分水岭。
+1. CI 开开关验证 Rust 内核集成 + 真机实测（内存/电量/弱网），再考虑默认启用。
 2. VLESS REALITY、Hysteria2 等协议（通常随内核一起引入）。
 3. MITM 代理节点解密（需内核提供 TLS-over-stream）、HTTP/2 解密。
 4. 经代理的 HTTP 测速（generate_204）、按需连接（On Demand）、小组件。

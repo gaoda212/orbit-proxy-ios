@@ -1,6 +1,13 @@
 import Foundation
 import Combine
 
+/// 一次流量速率采样（首页速率曲线用）。
+struct TrafficSample: Identifiable {
+    let id: Date
+    let uploadRate: Double    // 字节/秒
+    let downloadRate: Double  // 字节/秒
+}
+
 /// App 全局状态：配置文本、解析结果、策略组选择、日志。
 @MainActor
 final class AppState: ObservableObject {
@@ -23,6 +30,18 @@ final class AppState: ObservableObject {
     @Published private(set) var trafficRecords: [TrafficRecord] = []
     /// 累计上行 / 下行字节数。
     @Published private(set) var totals: (upload: Int64, download: Int64) = (0, 0)
+    /// 当前上行 / 下行速率（字节/秒），由相邻两次 refreshTraffic 的总量差估算。
+    @Published private(set) var uploadRate: Double = 0
+    @Published private(set) var downloadRate: Double = 0
+    /// 最近的速率采样（最多 40 个），首页迷你曲线用。
+    @Published private(set) var trafficHistory: [TrafficSample] = []
+    /// 是否正在测全部节点（与按组测速互斥展示）。
+    @Published private(set) var isTestingAllNodes = false
+    /// 远程资源（规则集/订阅）手动刷新状态。
+    @Published private(set) var isRefreshingResources = false
+    @Published private(set) var resourceRefreshErrors: [String] = []
+    @Published private(set) var lastResourceRefreshAt: Date?
+    private var lastTotalsSample: (upload: Int64, download: Int64, at: Date)?
     /// cron / generic 脚本调度器（配置变化时同步）。
     let scriptScheduler = ScriptScheduler()
 
@@ -64,11 +83,29 @@ final class AppState: ObservableObject {
     func refreshTraffic() {
         trafficRecords = Array(TrafficStore.loadRecords().reversed())
         totals = TrafficStore.totals()
+        let now = Date()
+        if let last = lastTotalsSample {
+            let dt = now.timeIntervalSince(last.at)
+            if dt >= 0.5 {
+                uploadRate = Double(max(0, totals.upload - last.upload)) / dt
+                downloadRate = Double(max(0, totals.download - last.download)) / dt
+                trafficHistory.append(TrafficSample(id: now, uploadRate: uploadRate,
+                                                    downloadRate: downloadRate))
+                if trafficHistory.count > 40 {
+                    trafficHistory.removeFirst(trafficHistory.count - 40)
+                }
+                lastTotalsSample = (totals.upload, totals.download, now)
+            }
+        } else {
+            lastTotalsSample = (totals.upload, totals.download, now)
+        }
     }
 
     /// 清空请求日志与累计流量。
     func clearTraffic() {
         TrafficStore.clear()
+        uploadRate = 0; downloadRate = 0; trafficHistory = []
+        lastTotalsSample = nil
         refreshTraffic()
         log("已清空请求日志与累计流量")
     }
@@ -82,7 +119,7 @@ final class AppState: ObservableObject {
     }
 
     /// 是否有任意组正在测速（全页测速按钮禁用判断）。
-    var isTestingLatencies: Bool { !testingGroups.isEmpty }
+    var isTestingLatencies: Bool { !testingGroups.isEmpty || isTestingAllNodes }
 
     /// 测全部 url-test / fallback 组：跨组去重后只测一遍，结果合并保存到共享存储。
     func testAllGroups() async {
@@ -99,9 +136,8 @@ final class AppState: ObservableObject {
         testingGroups = []
     }
 
-    /// 测单个 url-test / fallback 组。
+    /// 测单个策略组的全部成员（select 组也可测，方便手动选优）。
     func testGroup(_ group: ProxyGroup) async {
-        guard group.kind == .urlTest || group.kind == .fallback else { return }
         guard !testingGroups.contains(group.name) else { return }
         testingGroups.insert(group.name)
         let nodes = LatencyTester.expandedNodes(of: group, profile: profile)
@@ -120,6 +156,84 @@ final class AppState: ObservableObject {
         lastLatencyTestAt = Date()
         log("测速完成（\(label)）：\(results.count)/\(nodes.count) 个节点可达")
     }
+
+    /// 测配置里的全部节点（代理页「全部测速」）。
+    func testAllNodes() async {
+        guard !isTestingAllNodes, testingGroups.isEmpty else { return }
+        let nodes = profile.proxies.filter { $0.kind != .direct && $0.kind != .reject }
+        guard !nodes.isEmpty else { log("没有可测节点"); return }
+        isTestingAllNodes = true
+        await performTest(nodes: nodes, timeout: 5, label: "全部节点")
+        isTestingAllNodes = false
+    }
+
+    /// 手动刷新远程资源缓存（规则集/订阅），结果写入 resourceRefreshErrors。
+    func refreshResources() async {
+        guard !isRefreshingResources else { return }
+        isRefreshingResources = true
+        resourceRefreshErrors = await SharedConfig.refreshRemoteResources()
+        lastResourceRefreshAt = Date()
+        isRefreshingResources = false
+        if resourceRefreshErrors.isEmpty {
+            log("远程资源刷新完成")
+        } else {
+            log("远程资源刷新有 \(resourceRefreshErrors.count) 个错误")
+        }
+    }
+
+    /// 恢复内置示例配置。
+    func restoreSampleProfile() {
+        profileText = SampleProfile.text
+        log("已恢复示例配置")
+    }
+
+    /// 清空共享延迟表。
+    func clearLatencies() {
+        LatencyTester.clearLatencies()
+        latencies = [:]
+        lastLatencyTestAt = nil
+        log("已清空延迟数据")
+    }
+
+    /// 把策略名递归解析到最终节点名（select 取选择，url-test 取最低延迟，
+    /// fallback 取第一个可达；无测速数据时取第一个成员）。首页展示预计出口用。
+    func resolvedNodeName(policy: String, visited: Set<String> = []) -> String {
+        if profile.proxy(named: policy) != nil { return policy }
+        guard let group = profile.group(named: policy), !visited.contains(group.name) else {
+            return policy
+        }
+        var visited = visited; visited.insert(group.name)
+        switch group.kind {
+        case .select:
+            let member = selections[group.name] ?? group.selected ?? group.members.first ?? "DIRECT"
+            return resolvedNodeName(policy: member, visited: visited)
+        case .urlTest:
+            let nodes = LatencyTester.expandedNodes(of: group, profile: profile)
+            if let best = nodes.filter({ latencies[$0.name] != nil })
+                .min(by: { (latencies[$0.name] ?? .max) < (latencies[$1.name] ?? .max) }) {
+                return best.name
+            }
+            return group.members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
+        case .fallback:
+            let nodes = LatencyTester.expandedNodes(of: group, profile: profile)
+            if let first = nodes.first(where: { latencies[$0.name] != nil }) { return first.name }
+            return group.members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
+        }
+    }
+
+    /// 当前主策略组名（第一个 select 组），无则 nil。
+    var currentGroupName: String? {
+        profile.groups.first(where: { $0.kind == .select })?.name
+    }
+
+    /// 当前预计出口节点名（主策略组解析结果）。
+    var currentNodeName: String {
+        guard let name = currentGroupName else { return "DIRECT" }
+        return resolvedNodeName(policy: name)
+    }
+
+    /// 当前预计出口节点的延迟（毫秒），未测为 nil。
+    var currentLatency: Int? { latencies[currentNodeName] }
 
     /// 当前主策略组（第一个 select 组）选中的节点名，首页展示用。
     var currentPolicyName: String {

@@ -7,6 +7,8 @@ import Combine
 final class VPNManager: ObservableObject {
     @Published private(set) var status: NEVPNStatus = .invalid
     @Published var lastError: String?
+    /// 本次连接建立时间（状态变为 connected 时记录，断开清空）；首页显示连接时长。
+    @Published private(set) var connectedSince: Date?
 
     /// TODO: 改成你自己的 Tunnel 扩展 Bundle ID（与 project.yml 一致）。
     static let tunnelBundleID = "com.example.surgeclone.tunnel"
@@ -19,9 +21,18 @@ final class VPNManager: ObservableObject {
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
         ) { [weak self] note in
             guard let conn = note.object as? NEVPNConnection else { return }
-            Task { @MainActor in self?.status = conn.status }
+            Task { @MainActor in self?.updateStatus(conn.status) }
         }
         Task { await load() }
+    }
+
+    private func updateStatus(_ newStatus: NEVPNStatus) {
+        if newStatus == .connected, status != .connected {
+            connectedSince = Date()
+        } else if newStatus == .disconnected || newStatus == .invalid {
+            connectedSince = nil
+        }
+        status = newStatus
     }
 
     var isOn: Bool { status == .connected || status == .connecting || status == .reasserting }
@@ -45,7 +56,7 @@ final class VPNManager: ObservableObject {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
             }) {
                 manager = existing
-                status = existing.connection.status
+                updateStatus(existing.connection.status)
             }
         } catch {
             lastError = "加载 VPN 配置失败：\(error.localizedDescription)"

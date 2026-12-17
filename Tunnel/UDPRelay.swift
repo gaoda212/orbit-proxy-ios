@@ -16,10 +16,11 @@ import CryptoKit
 //   http(s) 代理本身无 UDP；trojan/vless 的 UDP（over TLS / XUDP）本期
 //   未实现——这类节点的 UDP（如 QUIC）被丢弃后，应用通常回退到 TCP，
 //   经系统 HTTP 代理路径走通，是可接受的降级。
-// - TCP 包 → 明确不转发（计数 + 限流日志）。TCP 仍走系统 HTTP/HTTPS
-//   代理（NEProxySettings → LocalProxyServer）；绕过系统代理的直连 TCP
-//   进入 TUN 后会被丢弃，这是当前架构的已知限制，完整解决需 tun2socks
-//   类组件，见 README 路线图。ICMP/其它协议同样丢弃（ping 不通）。
+// - TCP 包 → 本类仍不转发（计数 + 限流日志）。TCP 主路径是系统
+//   HTTP/HTTPS 代理（NEProxySettings → LocalProxyServer）；编译启用
+//   Rust tun2socks 内核时，PacketFlowPump 先把 TCP 包交
+//   Tun2SocksBridge 终结转发，不再进入本类（见 Tun2SocksBridge.swift）。
+//   ICMP/其它协议丢弃（ping 不通）。
 //
 // 会话表按五元组（源/目的地址+端口，协议恒 UDP）+ 节点名复用：
 // 同一流的后续包复用已建立的 NWConnection / SOCKS5 关联；节点变化
@@ -930,18 +931,24 @@ final class ShadowsocksUDPSession: UDPSessionBase {
 
 // MARK: - TUN 包泵
 
-/// NEPacketTunnelFlow ↔ UDPRelay 的桥：循环 readPackets 读包交中继，
-/// 中继响应经 writePackets 回写。start/stop 幂等；单实例对应一次
-/// 隧道启动，stop 后不应复用（PacketTunnelProvider 每次新建）。
+/// NEPacketTunnelFlow ↔ UDPRelay / Tun2SocksBridge 的桥：循环
+/// readPackets 读包，TCP 包先交 tun2socks 桥接（启用时），其余交
+/// UDP 中继；两者响应均经 writePackets 回写。start/stop 幂等；
+/// 单实例对应一次隧道启动，stop 后不应复用（Provider 每次新建）。
 final class PacketFlowPump {
     private let flow: NEPacketTunnelFlow
     private let relay: UDPRelay
+    /// TCP TUN 转发桥接（Rust 内核）；nil 表示未启用，TCP 包仍由
+    /// UDPRelay 计数丢弃、靠系统 HTTP 代理路径。
+    private let tcpBridge: Tun2SocksBridge?
     private let lock = NSLock()
     private var running = false
 
-    init(flow: NEPacketTunnelFlow, relay: UDPRelay) {
+    init(flow: NEPacketTunnelFlow, relay: UDPRelay,
+         tcpBridge: Tun2SocksBridge? = nil) {
         self.flow = flow
         self.relay = relay
+        self.tcpBridge = tcpBridge
     }
 
     func start() {
@@ -954,7 +961,13 @@ final class PacketFlowPump {
             self.flow.writePackets([packet],
                                    withProtocols: [NSNumber(value: family)])
         }
+        tcpBridge?.onPacket = { [weak self] packet, family in
+            guard let self, self.isRunning else { return }
+            self.flow.writePackets([packet],
+                                   withProtocols: [NSNumber(value: family)])
+        }
         relay.start()
+        tcpBridge?.start()
         readLoop()
         NSLog("[SurgeClone] TUN 包泵已启动")
     }
@@ -966,6 +979,8 @@ final class PacketFlowPump {
         lock.unlock()
         guard wasRunning else { return }
         relay.onResponsePacket = nil
+        tcpBridge?.onPacket = nil
+        tcpBridge?.stop()
         relay.stop()
         NSLog("[SurgeClone] TUN 包泵已停止")
     }
@@ -982,6 +997,12 @@ final class PacketFlowPump {
         flow.readPackets { [weak self] packets, _ in
             guard let self, self.isRunning else { return }
             for packet in packets {
+                // TCP 包先交 tun2socks 内核终结（启用时）；桥接返回
+                // false（非 TCP/未运行）才走 UDP 中继原路径。
+                if let tcpBridge = self.tcpBridge,
+                   tcpBridge.handleTCPPacket(packet) {
+                    continue
+                }
                 self.relay.handle(packet: packet)
             }
             if self.isRunning {

@@ -71,10 +71,75 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    # Rust tun2socks 内核（TCP TUN 转发）可选集成，默认关：
+    # 默认构建不依赖 Rust 工具链，TCP 维持系统 HTTP 代理路径。
+    # 启用方式（需本机/CI 已装 Rust，见 rust/tun2socks）：
+    #   xcodebuild TUN2SOCKS_ENABLED=1 ...
+    # 或在 Xcode 里把 Tunnel target 的 TUN2SOCKS_ENABLED 改为 1。
+    # 开关同时控制：构建脚本编译静态库、Swift 条件 TUN2SOCKS_ENABLED、
+    # 链接 libtun2socks.a。运行时还可用配置 [General] tun2socks=false 关闭。
+    preBuildScripts:
+      - name: Build Rust tun2socks kernel (optional)
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "$TUN2SOCKS_ENABLED" != "1" ]; then
+            echo "tun2socks: TUN2SOCKS_ENABLED != 1, skipping Rust kernel build"
+            exit 0
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "error: TUN2SOCKS_ENABLED=1 but cargo not found; install Rust via https://rustup.rs" >&2
+            exit 1
+          fi
+          CRATE_DIR="$SRCROOT/rust/tun2socks"
+          OUT_DIR="$CRATE_DIR/target/ios"
+          mkdir -p "$OUT_DIR"
+          TARGETS=""
+          case "$PLATFORM_NAME" in
+            iphoneos)
+              TARGETS="aarch64-apple-ios"
+              ;;
+            iphonesimulator)
+              case " $ARCHS " in *" arm64 "*) TARGETS="$TARGETS aarch64-apple-ios-sim" ;; esac
+              case " $ARCHS " in *" x86_64 "*) TARGETS="$TARGETS x86_64-apple-ios" ;; esac
+              ;;
+            *)
+              echo "error: unsupported PLATFORM_NAME=$PLATFORM_NAME" >&2
+              exit 1
+              ;;
+          esac
+          if [ -z "$TARGETS" ]; then
+            echo "error: no Rust target for PLATFORM_NAME=$PLATFORM_NAME ARCHS=$ARCHS" >&2
+            exit 1
+          fi
+          LIBS=""
+          for t in $TARGETS; do
+            rustup target add "$t" >/dev/null 2>&1 || true
+            cargo build --release --locked --manifest-path "$CRATE_DIR/Cargo.toml" --target "$t"
+            LIBS="$LIBS $CRATE_DIR/target/$t/release/libtun2socks.a"
+          done
+          # 单架构直接拷贝，多架构（模拟器 arm64+x86_64）lipo 合并。
+          # 注意 OUT_DIR 按平台共用：真机/模拟器构建不要并行跑同一工程。
+          set -- $LIBS
+          if [ "$#" -eq 1 ]; then
+            cp "$1" "$OUT_DIR/libtun2socks.a"
+          else
+            lipo -create $LIBS -output "$OUT_DIR/libtun2socks.a"
+          fi
+          echo "tun2socks: built $OUT_DIR/libtun2socks.a for $PLATFORM_NAME ($TARGETS)"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.surgeclone.tunnel
         SKIP_INSTALL: YES
+        # 脚本需写 rust/.../target 并访问 ~/.cargo，关用户脚本沙箱。
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        TUN2SOCKS_ENABLED: "0"
+        TUN2SOCKS_SWIFT_FLAGS_0: ""
+        TUN2SOCKS_SWIFT_FLAGS_1: "-DTUN2SOCKS_ENABLED"
+        TUN2SOCKS_LDFLAGS_0: ""
+        TUN2SOCKS_LDFLAGS_1: "-L$(SRCROOT)/rust/tun2socks/target/ios -ltun2socks -framework Security -framework SystemConfiguration"
+        OTHER_SWIFT_FLAGS: "$(inherited) $(TUN2SOCKS_SWIFT_FLAGS_$(TUN2SOCKS_ENABLED))"
+        OTHER_LDFLAGS: "$(inherited) $(TUN2SOCKS_LDFLAGS_$(TUN2SOCKS_ENABLED))"
   SurgeCloneTests:
     type: bundle.unit-test
     platform: iOS

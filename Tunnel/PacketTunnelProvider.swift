@@ -5,9 +5,12 @@ import Foundation
 ///
 /// 数据路径（重要，勿误解为完整 Surge）：
 /// - TCP：通过 NEProxySettings 把系统 HTTP/HTTPS 流量指向扩展内本地代理
-///   （127.0.0.1:6152），由 LocalProxyServer 按规则分流。绕过系统代理
-///   的直连 TCP 进入 TUN 后不转发（UDPRelay 计数+限流日志后丢弃）——
-///   完整 TCP TUN 转发需 tun2socks 类组件，见 README 路线图。
+///   （127.0.0.1:6152），由 LocalProxyServer 按规则分流（重写/MITM/
+///   脚本只在这条路径生效）。编译启用 Rust tun2socks 内核
+///   （TUN2SOCKS_ENABLED，默认关）时，绕过系统代理进入 TUN 的 TCP
+///   由 Tun2SocksBridge 终结并复用同一规则/上游转发；未启用时仍被
+///   UDPRelay 计数+限流日志后丢弃。两条路径并存不冲突：系统代理
+///   流量走回环、不进 TUN。
 /// - UDP：PacketFlowPump 从 TUN 读包，UDPRelay 按规则分流
 ///   （DIRECT / SOCKS5 UDP ASSOCIATE / Shadowsocks UDP AEAD，
 ///   REJECT 与 http/trojan/vless 丢弃），响应封装回 TUN。
@@ -32,9 +35,10 @@ import Foundation
 ///   自身隧道，不会回环。
 /// - IPv6：默认不设置 NEIPv6Settings，原生 IPv6 绕过隧道（已知
 ///   泄漏面），但不弄坏直连 v6。配置 [General] ipv6 = true 时
-///   启用 v6 默认路由防泄漏：v6 UDP/DNS 经 UDPRelay 中继，v6 TCP
-///   进入 TUN 后被丢弃（无 TCP TUN 转发），应用通常回退 IPv4，
-///   纯 v6 目标将不可达——这是防泄漏与可用性的明确取舍，默认关。
+///   启用 v6 默认路由防泄漏：v6 UDP/DNS 经 UDPRelay 中继；v6 TCP
+///   在 tun2socks 内核启用时经内核转发，未启用时进入 TUN 后被丢弃、
+///   应用通常回退 IPv4，纯 v6 目标不可达——防泄漏与可用性的取舍，
+///   默认关。
 ///   Fake-IP 模式下 AAAA 返回空应答，也能减少应用走 v6 的机会。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
 
@@ -43,6 +47,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// TUN 包泵 + UDP 中继（stopTunnel 时停止并释放）。
     private var packetPump: PacketFlowPump?
     private var dnsService: DNSService?
+    /// TCP TUN 转发桥接（Rust 内核编译启用且配置未关时创建）。
+    private var tcpBridge: Tun2SocksBridge?
     /// 周期测速任务（stopTunnel 时取消）。
     private var latencyTask: Task<Void, Never>?
 
@@ -71,8 +77,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 再启动包泵读包（见下方回调），失败则一并清理。
         let dnsService = DNSService(engine: engine)
         let relay = UDPRelay(engine: engine, dnsService: dnsService)
-        let pump = PacketFlowPump(flow: packetFlow, relay: relay)
+        // TCP TUN 转发：内核编译启用（TUN2SOCKS_ENABLED）且配置
+        // [General] tun2socks 未设为 false 时创建桥接；否则为 nil，
+        // TCP 维持系统代理 + TUN 丢弃的原行为。
+        let tun2socksDisabled = ["false", "0", "no"].contains(
+            (engine.profile.general["tun2socks"] ?? "")
+                .trimmingCharacters(in: .whitespaces).lowercased())
+        let bridge = (Tun2SocksBridge.isCompiledIn && !tun2socksDisabled)
+            ? Tun2SocksBridge(engine: engine, dnsService: dnsService)
+            : nil
+        if Tun2SocksBridge.isCompiledIn {
+            NSLog("[SurgeClone] tun2socks 内核已编译进构建，"
+                  + (bridge != nil ? "TCP TUN 转发启用" : "配置已关闭 TCP TUN 转发"))
+        }
+        let pump = PacketFlowPump(flow: packetFlow, relay: relay,
+                                  tcpBridge: bridge)
         self.dnsService = dnsService
+        self.tcpBridge = bridge
         packetPump = pump
 
         let settings = NEPacketTunnelNetworkSettings(
@@ -106,7 +127,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         settings.ipv4Settings = ipv4
 
         // IPv6 防泄漏（可选，[General] ipv6 = true）：v6 默认路由进
-        // TUN，UDP/DNS 中继、TCP 丢弃（取舍见类注释）。默认不启用。
+        // TUN，UDP/DNS 中继；TCP 经 tun2socks 内核转发（启用时）或
+        // 丢弃（未启用时，取舍见类注释）。默认不启用。
         let ipv6Enabled = ["true", "1", "yes"].contains(
             (engine.profile.general["ipv6"] ?? "")
                 .trimmingCharacters(in: .whitespaces).lowercased())
@@ -122,7 +144,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             networkPrefixLength: 7),
             ]
             settings.ipv6Settings = ipv6
-            NSLog("[SurgeClone] IPv6 防泄漏已启用（v6 TCP 将被丢弃，应用回退 IPv4）")
+            NSLog("[SurgeClone] IPv6 防泄漏已启用（v6 TCP "
+                  + (bridge != nil ? "经 tun2socks 内核转发" : "将被丢弃，应用回退 IPv4")
+                  + "）")
         }
 
         // DNS：配置了 DNS 相关键时指向虚拟 DNS 地址由 DNSService 处理；
@@ -154,6 +178,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 pump.stop()
                 dnsService.invalidate()
                 if self?.packetPump === pump { self?.packetPump = nil }
+                if self?.tcpBridge === bridge { self?.tcpBridge = nil }
                 if self?.dnsService === dnsService { self?.dnsService = nil }
                 if self?.proxyServer === server { self?.proxyServer = nil }
             } else {
@@ -170,9 +195,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         NSLog("[SurgeClone] 隧道停止：\(reason.rawValue)")
         latencyTask?.cancel()
         latencyTask = nil
-        // 先停包泵（停止读包、拆除全部 UDP 会话），再停本地代理。
+        // 先停包泵（停止读包、拆除 UDP 会话与 tun2socks 内核），
+        // 再停本地代理。
         packetPump?.stop()
         packetPump = nil
+        tcpBridge = nil
         dnsService?.invalidate()
         dnsService = nil
         proxyServer?.stop()

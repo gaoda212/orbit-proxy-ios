@@ -1,0 +1,296 @@
+//! C FFI 边界。接口契约见 include/tun2socks.h（线程模型、内存所有权、
+//! 回调重入限制都在头文件注释里，Swift 桥接层按该契约实现）。
+//!
+//! 所有入口用 catch_unwind 兜底：panic 不穿越 C ABI，改为返回错误码
+//! （-100）。收到 -100 后宿主应销毁并重建内核，状态可能已不一致。
+
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use smoltcp::wire::IpAddress;
+
+use crate::kernel::{CloseReason, Event, InputResult, Kernel, KernelConfig};
+
+pub type OnPacketFn =
+    Option<extern "C" fn(ctx: *mut c_void, packet: *const u8, len: usize, ip_version: i32)>;
+pub type OnNewConnectionFn = Option<
+    extern "C" fn(
+        ctx: *mut c_void,
+        id: u64,
+        dst_addr: *const u8,
+        dst_len: usize,
+        dst_port: u16,
+        src_addr: *const u8,
+        src_len: usize,
+        src_port: u16,
+    ),
+>;
+pub type OnDataFn = Option<extern "C" fn(ctx: *mut c_void, id: u64, data: *const u8, len: usize)>;
+pub type OnReadClosedFn = Option<extern "C" fn(ctx: *mut c_void, id: u64)>;
+pub type OnWritableFn = Option<extern "C" fn(ctx: *mut c_void, id: u64)>;
+pub type OnClosedFn = Option<extern "C" fn(ctx: *mut c_void, id: u64, reason: i32)>;
+
+const ERR_PANIC: i32 = -100;
+const ERR_BAD_ARG: i32 = -1;
+
+/// ctx 指针只在回调时原样传回，内核不解引用、不持有所有权；
+/// 宿主须保证 ctx 指向的对象活到 tun2socks_destroy 之后。
+struct CallbackCtx(*mut c_void);
+// SAFETY: 内核本身只在宿主串行队列上使用，ctx 的线程安全性由宿主保证。
+unsafe impl Send for CallbackCtx {}
+
+fn addr_bytes(addr: IpAddress) -> ([u8; 16], usize) {
+    let mut buf = [0u8; 16];
+    match addr {
+        IpAddress::Ipv4(a) => {
+            buf[..4].copy_from_slice(&a.octets());
+            (buf, 4)
+        }
+        IpAddress::Ipv6(a) => {
+            buf.copy_from_slice(&a.octets());
+            (buf, 16)
+        }
+    }
+}
+
+fn random_seed() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    // 混入 pid 与地址，避免同秒重启时 ISN 序列重复。
+    nanos ^ ((std::process::id() as u64) << 32) ^ (random_seed as *const () as usize as u64)
+}
+
+/// 创建内核。on_packet / on_new_connection / on_data 不可为 NULL，
+/// 其余回调可为 NULL。失败返回 NULL。mtu 须与 TUN 设置一致。
+#[no_mangle]
+pub extern "C" fn tun2socks_create(
+    ctx: *mut c_void,
+    mtu: u32,
+    on_packet: OnPacketFn,
+    on_new_connection: OnNewConnectionFn,
+    on_data: OnDataFn,
+    on_read_closed: OnReadClosedFn,
+    on_writable: OnWritableFn,
+    on_closed: OnClosedFn,
+) -> *mut Kernel {
+    let (Some(on_packet), Some(on_new_connection), Some(on_data)) =
+        (on_packet, on_new_connection, on_data)
+    else {
+        return std::ptr::null_mut();
+    };
+    let result = catch_unwind(|| {
+        let ctx_packet = CallbackCtx(ctx);
+        let ctx_event = CallbackCtx(ctx);
+        let config = KernelConfig {
+            mtu: mtu as usize,
+            random_seed: random_seed(),
+            ..KernelConfig::default()
+        };
+        let kernel = Kernel::new(
+            config,
+            Box::new(move |event: Event| {
+                let ctx = ctx_event.0;
+                match event {
+                    Event::NewConnection {
+                        id,
+                        dst_addr,
+                        dst_port,
+                        src_addr,
+                        src_port,
+                    } => {
+                        let (dst, dst_len) = addr_bytes(dst_addr);
+                        let (src, src_len) = addr_bytes(src_addr);
+                        on_new_connection(
+                            ctx,
+                            id,
+                            dst.as_ptr(),
+                            dst_len,
+                            dst_port,
+                            src.as_ptr(),
+                            src_len,
+                            src_port,
+                        );
+                    }
+                    Event::Data { id, data } => {
+                        on_data(ctx, id, data.as_ptr(), data.len());
+                    }
+                    Event::ReadClosed { id } => {
+                        if let Some(f) = on_read_closed {
+                            f(ctx, id);
+                        }
+                    }
+                    Event::Writable { id } => {
+                        if let Some(f) = on_writable {
+                            f(ctx, id);
+                        }
+                    }
+                    Event::Closed { id, reason } => {
+                        if let Some(f) = on_closed {
+                            let code = match reason {
+                                CloseReason::Normal => 0,
+                                CloseReason::Reset => 1,
+                                CloseReason::Aborted => 2,
+                            };
+                            f(ctx, id, code);
+                        }
+                    }
+                }
+            }),
+            Box::new(move |packet: &[u8], ip_version: u8| {
+                on_packet(
+                    ctx_packet.0,
+                    packet.as_ptr(),
+                    packet.len(),
+                    ip_version as i32,
+                );
+            }),
+        );
+        Box::into_raw(Box::new(kernel))
+    });
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+/// 销毁内核。之后不得再调用任何函数；进行中的连接直接消失，
+/// 不发 RST（宿主应在 stopTunnel 时先停包泵再销毁）。
+#[no_mangle]
+pub extern "C" fn tun2socks_destroy(kernel: *mut Kernel) {
+    if kernel.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(kernel));
+    }));
+}
+
+/// 喂入一个 TUN IP 包（仅 TCP）。
+/// 返回 0=已接受，1=非 TCP，2=格式非法，3=连接数达上限丢弃，
+/// -1=参数错误，-100=内部 panic（应销毁重建）。
+#[no_mangle]
+pub extern "C" fn tun2socks_input_packet(
+    kernel: *mut Kernel,
+    packet: *const u8,
+    len: usize,
+    now_ms: i64,
+) -> i32 {
+    if kernel.is_null() || (packet.is_null() && len > 0) {
+        return ERR_BAD_ARG;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kernel = unsafe { &mut *kernel };
+        let packet = unsafe { std::slice::from_raw_parts(packet, len) };
+        match kernel.input_packet(packet, now_ms) {
+            InputResult::Accepted => 0,
+            InputResult::NotTcp => 1,
+            InputResult::Malformed => 2,
+            InputResult::DroppedFull => 3,
+        }
+    }));
+    result.unwrap_or(ERR_PANIC)
+}
+
+/// 驱动定时器。返回下一次 poll 的建议延迟毫秒数，
+/// -1 表示无需定时器，-100 表示内部 panic。
+#[no_mangle]
+pub extern "C" fn tun2socks_poll(kernel: *mut Kernel, now_ms: i64) -> i64 {
+    if kernel.is_null() {
+        return ERR_BAD_ARG as i64;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kernel = unsafe { &mut *kernel };
+        kernel.poll(now_ms).unwrap_or(-1)
+    }));
+    result.unwrap_or(ERR_PANIC as i64)
+}
+
+/// 回送数据。返回被接受的字节数（>=0，可能小于 len，剩余等
+/// on_writable 后重试）；-1=连接不存在/已不可写，-100=内部 panic。
+#[no_mangle]
+pub extern "C" fn tun2socks_send(
+    kernel: *mut Kernel,
+    id: u64,
+    data: *const u8,
+    len: usize,
+    now_ms: i64,
+) -> i64 {
+    if kernel.is_null() || (data.is_null() && len > 0) {
+        return ERR_BAD_ARG as i64;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kernel = unsafe { &mut *kernel };
+        let data = unsafe { std::slice::from_raw_parts(data, len) };
+        kernel.send(id, data, now_ms).map(|n| n as i64).unwrap_or(-1)
+    }));
+    result.unwrap_or(ERR_PANIC as i64)
+}
+
+/// 半关闭写方向（数据发完后 FIN）。返回 0 成功，-1 连接不存在。
+#[no_mangle]
+pub extern "C" fn tun2socks_close_write(kernel: *mut Kernel, id: u64, now_ms: i64) -> i32 {
+    if kernel.is_null() {
+        return ERR_BAD_ARG;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kernel = unsafe { &mut *kernel };
+        if kernel.close_write(id, now_ms) {
+            0
+        } else {
+            ERR_BAD_ARG
+        }
+    }));
+    result.unwrap_or(ERR_PANIC)
+}
+
+/// 立即拆除连接并发 RST。返回 0 成功，-1 连接不存在。
+#[no_mangle]
+pub extern "C" fn tun2socks_abort(kernel: *mut Kernel, id: u64, now_ms: i64) -> i32 {
+    if kernel.is_null() {
+        return ERR_BAD_ARG;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kernel = unsafe { &mut *kernel };
+        if kernel.abort(id, now_ms) {
+            0
+        } else {
+            ERR_BAD_ARG
+        }
+    }));
+    result.unwrap_or(ERR_PANIC)
+}
+
+/// 背压开关：paused 非 0 时暂停交付该连接的 on_data。
+#[no_mangle]
+pub extern "C" fn tun2socks_set_read_paused(
+    kernel: *mut Kernel,
+    id: u64,
+    paused: i32,
+    now_ms: i64,
+) -> i32 {
+    if kernel.is_null() {
+        return ERR_BAD_ARG;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kernel = unsafe { &mut *kernel };
+        if kernel.set_read_paused(id, paused != 0, now_ms) {
+            0
+        } else {
+            ERR_BAD_ARG
+        }
+    }));
+    result.unwrap_or(ERR_PANIC)
+}
+
+/// 当前活跃连接数（诊断用）。
+#[no_mangle]
+pub extern "C" fn tun2socks_connection_count(kernel: *const Kernel) -> usize {
+    if kernel.is_null() {
+        return 0;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kernel = unsafe { &*kernel };
+        kernel.connection_count()
+    }));
+    result.unwrap_or(0)
+}
