@@ -18,6 +18,14 @@ protocol ByteStream: AnyObject, Sendable {
     func send(_ data: Data) async throws
     func receive() async throws -> Data?
     func cancel()
+    /// 半关闭写方向：告知对端不再发送，但仍可接收（TCP FIN 语义）。
+    /// Relay 在一端 EOF 时调用，让另一方向把剩余数据发完。
+    func closeWrite() async
+}
+
+extension ByteStream {
+    /// 默认实现：无半关闭语义的流直接取消（保守兜底）。
+    func closeWrite() async { cancel() }
 }
 
 /// 保证 CheckedContinuation 只 resume 一次（NWConnection 回调与 cancel 竞态兜底）。
@@ -123,6 +131,14 @@ final class NWConnectionStream: ByteStream, @unchecked Sendable {
         cancelled = true
         lock.unlock()
         if first { connection.cancel() }
+    }
+
+    /// TCP 半关闭：发空的 finalMessage（FIN），接收方向保持打开。
+    /// 已 cancel 时 no-op；重复调用由 NWConnection 自身容忍。
+    func closeWrite() async {
+        if isCancelled { return }
+        connection.send(content: nil, contentContext: .finalMessage,
+                        isComplete: true, completion: .idempotent)
     }
 
     private var isCancelled: Bool {

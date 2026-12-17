@@ -45,7 +45,8 @@ Shadowsocks / Trojan / VLESS，HTTPS 走 CONNECT 隧道双向转发并记录流�
   （direct/reject/http/https/socks5/ss/trojan/vless）、
   `[Proxy Group]`（select/url-test/fallback，含 policy-path 订阅）、`[Rule]`
   （DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / GEOIP /
-  RULE-SET / DOMAIN-SET / FINAL；PROCESS-NAME 等仍为占位）、
+  DEST-PORT（单端口/范围）/ RULE-SET / DOMAIN-SET / FINAL；
+  PROCESS-NAME / USER-AGENT / URL-REGEX 仍为占位）、
   `[MITM]`、`[URL Rewrite]`、`[Header Rewrite]`、`[Script]`。
   解析问题汇总报告（错误/警告）。
 - RULE-SET / DOMAIN-SET：远程下载、App Group 缓存、按 update-interval 过期刷新、
@@ -75,7 +76,9 @@ Shadowsocks / Trojan / VLESS，HTTPS 走 CONNECT 隧道双向转发并记录流�
   无库时不命中并日志提示。只支持未压缩 .mmdb 直链。
 - MITM（第四期）：本地 CA 自签（EC P-256、自写 DER/X.509、Keychain 存储）、
   按 host 签发叶子证书、CONNECT 命中 hostname 时 TLS 终止与重新加密转发
-  （HTTP/1.1）；CA 需用户手动安装并开启完全信任。
+  （HTTP/1.1）；CA 需用户手动安装并开启完全信任。App「设置」页有
+  CA 导出（.cer 分享 + SHA-256 指纹核对 + 安装引导）：Tunnel 启用
+  MITM 时预生成 CA 并经 App Group 发布公开证书，私钥不出 Keychain。
 - URL/Header 重写（第四期）：302/307/reject 系、header-add/del/replace，
   在普通 HTTP 与 MITM 路径生效。
 - 脚本引擎（第四期）：JavaScriptCore 执行 http-request/http-response/cron/
@@ -89,9 +92,11 @@ Shadowsocks / Trojan / VLESS，HTTPS 走 CONNECT 隧道双向转发并记录流�
 
 - **TCP TUN 包不转发**：UDP 已做包级中继，但不经系统 HTTP 代理的 TCP
   进入 tun 后仍被丢弃（计数+日志）；完整 TCP tun 转发需集成 tun2socks 类
-  组件（如 sing-box、hev-socks5-tunnel 等，需自行评估许可证与体积）。
+  组件，方案评估见下「TCP TUN 转发方案」。
   Trojan/VLESS/HTTP(S) 节点无 UDP（QUIC 丢弃后靠应用回退 TCP 代理）；
-  IP 分片不重组；原生 IPv6 未设 ipv6Settings、绕过隧道（已知泄漏面）。
+  IP 分片不重组；原生 IPv6 默认绕过隧道（已知泄漏面），配置
+  `[General] ipv6 = true` 可启用 v6 默认路由防泄漏（v6 UDP/DNS 中继、
+  v6 TCP 丢弃、应用回退 IPv4，纯 v6 目标不可达，默认关）。
 - **VLESS REALITY 未实现**（配置/URI 中出现会明确报错，不会静默降级）；
   flow/xtls-vision、Trojan over WebSocket、ss 2022 版与旧流加密、
   ss plugin、VMess/Hysteria、Clash YAML 订阅未实现。
@@ -108,9 +113,19 @@ Shadowsocks / Trojan / VLESS，HTTPS 走 CONNECT 隧道双向转发并记录流�
   调用方按时放行，脚本来源需可信）；body 仅 UTF-8 文本；$httpClient
   直连不经代理规则；cron 后台不保证准点/必跑；[Script] pattern 含逗号
   会被误切（已知解析限制）。
-- Relay 不支持半关闭（一端 EOF 拆两端）；上游建连暂无统一超时。
+- Relay 已支持半关闭（一端 EOF 只关对端写方向，另一方向发完剩余
+  数据，30 秒宽限防悬挂）；MITM 的 WebSocket Upgrade 原始转发仍为
+  任一端结束即拆两端（长连接无会话超时，防悬挂取舍）。
+  上游建连/握手统一 15 秒超时（TCP 连接、HTTP CONNECT、SOCKS5、
+  VLESS WebSocket 握手）。
 - 规则集/订阅手动刷新只更新缓存，运行中的 Tunnel 需重启或等其启动时
   后台刷新才生效；合法但为空的规则集/订阅会被当下载失败保留旧缓存。
+- 已知健壮性缺口（审查记录，未修）：App 与 Tunnel 跨进程并发写共享
+  文件无文件协调（流量日志清空/测速/订阅缓存可能互相覆盖）；DNS 无
+  TCP 回退（上游 TC 截断的大应答可能解析失败）；UDP 发包与 DNS 查询
+  无背压/并发上限（洪泛时扩展内存承压）；脚本串行队列看门狗含排队
+  时间、$httpClient 大响应先全量进内存；GeoIP 换源失败时可能继续用
+  旧库；重写正则无执行超时；配置重名/组环引用等校验不全。
 
 ## 没有 Mac 怎么办
 
@@ -188,13 +203,41 @@ GEOIP,CN,DIRECT
 FINAL,Proxy
 ```
 
+## TCP TUN 转发方案（评估，未实现）
+
+现状：`PacketFlowPump` 读包后交 `UDPRelay.handle`，TCP 包计数+日志后
+丢弃；TCP 靠 `NEProxySettings` 系统 HTTP/HTTPS 代理进 `LocalProxyServer`。
+绕过系统代理的 App（自带网络栈、非 HTTP 协议）TCP 不通，这是与完整
+Surge 的最大差距。
+
+为什么不能「顺手写一个」：TCP TUN 转发需要用户态 TCP/IP 协议栈——
+三次握手、序列号/确认、重传、拥塞窗口、乱序重组、MSS/窗口缩放、
+FIN/RST 半关闭、ICMP 不可达等，正确实现是数千行且必须真机抓包验证；
+在无 Xcode/无真机环境写半成品只会得到看似转发、实际丢数据/死锁的
+实现，故本轮不写，方案如下：
+
+1. **集成现成 tun2socks 内核（推荐）**：如 hev-socks5-tunnel（C，
+   lwIP 协议栈）或 sing-box libbox（Go）。接入点：`PacketFlowPump`
+   把 TCP 包喂给内核（其余 UDP/DNS 仍走现有 UDPRelay，或整体交内核）；
+   内核以 SOCKS5 客户端连回扩展内新建的本地 SOCKS5 服务端，该服务端
+   复用现有 `RuleEngine.decision`（含 Fake-IP 还原域名）+
+   `Upstream.connect` + `Relay`，规则/节点/日志全部沿用。
+   工作量：内核 XCFramework 构建脚本 + C/Go 桥接 + SOCKS5 服务端
+   （约 300 行）+ 内存/电量调优；主要风险是扩展内存上限、内核体积
+   与许可证（集成前必须逐项核对，如 GPL 传染性），且必须真机验证。
+2. **自研最小 TCP 栈（不推荐）**：只做单连接状态机看似可行，但重传/
+   拥塞/乱序处理不当会在弱网下大面积断流，维护成本高于集成内核。
+3. **维持现状**：系统代理路径覆盖绝大多数 HTTP/HTTPS App；UDP/QUIC
+   已中继。代价是非 HTTP TCP 与绕代理 App 不通、原生 IPv6 需靠
+   `ipv6 = true` 防泄漏（且 v6 TCP 被丢弃）。
+
 ## 后续路线（按优先级建议）
 
 1. 集成 tun2socks 类内核，实现完整 TCP tun 转发——可用性的分水岭。
 2. VLESS REALITY、Hysteria2 等协议（通常随内核一起引入）。
 3. MITM 代理节点解密（需内核提供 TLS-over-stream）、HTTP/2 解密。
 4. 经代理的 HTTP 测速（generate_204）、按需连接（On Demand）、小组件。
-5. App 内 CA 证书导出/安装引导界面。
+5. ~~App 内 CA 证书导出/安装引导界面~~（已完成：设置页导出 .cer）。
 
 ## 合规提醒
 

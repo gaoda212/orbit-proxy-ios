@@ -70,6 +70,30 @@ final class RuleEngineTests: XCTestCase {
         XCTAssertEqual(e.decide(host: "2001:db8::1").kind, .direct)
     }
 
+    func testDestPortRule() {
+        let text = """
+        [Proxy]
+        A = http, a.example.com, 8080
+        [Rule]
+        DEST-PORT,853,REJECT
+        DEST-PORT,8000-9000,DIRECT
+        FINAL,A
+        """
+        let e = RuleEngine(profile: SurgeParser.parse(text).profile)
+        XCTAssertEqual(e.decide(host: "dns.example.com", port: 853).kind, .reject)
+        XCTAssertEqual(e.decide(host: "example.com", port: 8443).kind, .direct)
+        XCTAssertEqual(e.decide(host: "example.com", port: 443).name, "A")
+        // 无端口上下文时 DEST-PORT 不命中，落 FINAL。
+        XCTAssertEqual(e.decide(host: "example.com").name, "A")
+    }
+
+    func testMergeLatencies() {
+        let e = engine()
+        e.latencies = ["HK": 100, "JP": 200]
+        e.mergeLatencies(results: ["HK": 50], testedNames: ["HK", "JP"])
+        XCTAssertEqual(e.latencies, ["HK": 50])   // JP 失败被删除
+    }
+
     func testGeoIPPlaceholderNeverMatches() {
         // MVP 无 GeoIP 数据库，GEOIP 规则不命中，落到 FINAL。
         XCTAssertEqual(engine().matchPolicy(host: "www.baidu.com"), "Proxy")

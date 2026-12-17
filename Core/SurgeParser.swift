@@ -17,6 +17,8 @@ public enum SurgeParser {
         var issues: [ProfileIssue] = []
         var section = ""
 
+        // 剥 UTF-8 BOM，否则首行段头不被识别、整段丢失。
+        let text = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
         let lines = text.components(separatedBy: .newlines)
         for (idx, rawLine) in lines.enumerated() {
             let lineNo = idx + 1
@@ -159,12 +161,12 @@ public enum SurgeParser {
                                 message: "\(name) 策略组类型暂不支持（仅 select/url-test/fallback）")); return nil
         }
         var members: [String] = [], testURL: String?, interval: Int?
-        var policyPath: String?, timeout: Int?, tolerance: Int?
+        var policyPath: String?, timeout: Int?, tolerance: Int?, updateInterval: Int?
         for p in parts.dropFirst() {
             if p.hasPrefix("url=") { testURL = String(p.dropFirst(4)) }
             else if p.hasPrefix("interval=") { interval = Int(p.dropFirst("interval=".count)) }
             else if p.hasPrefix("policy-path=") { policyPath = String(p.dropFirst("policy-path=".count)) }
-            else if p.hasPrefix("update-interval=") { interval = Int(p.dropFirst("update-interval=".count)) }
+            else if p.hasPrefix("update-interval=") { updateInterval = Int(p.dropFirst("update-interval=".count)) }
             else if p.hasPrefix("timeout=") { timeout = Int(p.dropFirst("timeout=".count)) }
             else if p.hasPrefix("tolerance=") { tolerance = Int(p.dropFirst("tolerance=".count)) }
             else if p.contains("=") { issues.append(.init(level: .warning, line: lineNo, message: "\(name) 未知参数已忽略：\(p)")) }
@@ -176,7 +178,8 @@ public enum SurgeParser {
         return ProxyGroup(name: name, kind: kind, members: members,
                           selected: kind == .select ? members.first : nil,
                           testURL: testURL, interval: interval, policyPath: policyPath,
-                          timeout: timeout, tolerance: tolerance)
+                          timeout: timeout, tolerance: tolerance,
+                          updateInterval: updateInterval)
     }
 
     /// 例：DOMAIN-SUFFIX,google.com,Proxy / IP-CIDR,192.168.0.0/16,DIRECT,no-resolve / FINAL,Proxy

@@ -25,10 +25,15 @@ enum Upstream {
     ///   校验按连接 host 进行。为 nil 时用系统默认（连接 host）。
     /// - skipCertVerify: 跳过证书校验（Surge skip-cert-verify），慎用。
     /// - tlsALPN: ALPN 协议列表（如 ["h2", "http/1.1"]），空为不设置。
+    /// 上游建连/握手统一超时（秒）。NWConnection 自身无连接超时，
+    /// 黑洞地址会让 connect 悬挂到系统 TCP 超时（分钟级），必须自加。
+    static let connectTimeout: TimeInterval = 15
+
     static func tcpConnect(host: String, port: Int, useTLS: Bool = false,
                            tlsServerName: String? = nil,
                            skipCertVerify: Bool = false,
-                           tlsALPN: [String] = []) async throws -> NWConnection {
+                           tlsALPN: [String] = [],
+                           timeout: TimeInterval = connectTimeout) async throws -> NWConnection {
         guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             throw UpstreamError.badNode("端口无效：\(port)")
         }
@@ -54,20 +59,49 @@ enum Upstream {
             params = .tcp
         }
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let box = ResumeOnce(cont)
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready: box.resume(.success(()))
-                case .failed(let e): box.resume(.failure(UpstreamError.connectFailed(e.localizedDescription)))
-                case .cancelled: box.resume(.failure(UpstreamError.connectFailed("连接被取消")))
-                default: break
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let box = ResumeOnce(cont)
+                conn.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready: box.resume(.success(()))
+                    case .failed(let e): box.resume(.failure(UpstreamError.connectFailed(e.localizedDescription)))
+                    case .cancelled: box.resume(.failure(UpstreamError.connectFailed("连接被取消")))
+                    default: break
+                    }
+                }
+                conn.start(queue: .global(qos: .userInitiated))
+                // 超时兜底：先以超时错误 resume（ResumeOnce 保证只生效一次），
+                // 再 cancel 连接回收资源；ready 后到期的定时器 resume 无效，
+                // 但 cancel 会误杀已就绪连接，故用 box.isResumed 判断。
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + timeout) {
+                    if box.resumeIfPending(.failure(UpstreamError.connectFailed(
+                        "连接超时（\(Int(timeout))s）：\(host):\(port)"))) {
+                        conn.cancel()
+                    }
                 }
             }
-            conn.start(queue: .global(qos: .userInitiated))
+        } catch {
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+            throw error
         }
         conn.stateUpdateHandler = nil
         return conn
+    }
+
+    /// 握手阶段超时看门狗：到期执行 onTimeout（通常 cancel 底层连接，
+    /// 使在途 receive/send 以错误结束）；body 正常完成则取消定时器。
+    static func withHandshakeDeadline<T>(
+        _ seconds: TimeInterval = connectTimeout,
+        onTimeout: @escaping @Sendable () -> Void,
+        _ body: () async throws -> T) async throws -> T {
+        let work = DispatchWorkItem { onTimeout() }
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + seconds, execute: work)
+        defer { work.cancel() }
+        return try await body()
     }
 
     static func send(_ conn: NWConnection, _ data: Data) async throws {
@@ -115,6 +149,7 @@ enum Upstream {
                                             tlsServerName: node.option("sni"),
                                             skipCertVerify: node.boolOption("skip-cert-verify"))
             do {
+              try await withHandshakeDeadline(onTimeout: { conn.cancel() }) {
                 var req = "CONNECT \(targetHost):\(targetPort) HTTP/1.1\r\nHost: \(targetHost):\(targetPort)\r\n"
                 if let u = node.username {
                     let cred = "\(u):\(node.password ?? "")"
@@ -126,6 +161,7 @@ enum Upstream {
                 guard head.contains(" 200") else {
                     throw UpstreamError.handshakeFailed("上游 HTTP 代理 CONNECT 失败：\(head.prefix(80))")
                 }
+              }
             } catch {
                 conn.cancel(); throw error
             }
@@ -136,16 +172,42 @@ enum Upstream {
             }
             let conn = try await tcpConnect(host: host, port: port)
             do {
-                try await socks5Handshake(conn, node: node, targetHost: targetHost, targetPort: targetPort)
+                try await withHandshakeDeadline(onTimeout: { conn.cancel() }) {
+                    try await socks5Handshake(conn, node: node,
+                                              targetHost: targetHost, targetPort: targetPort)
+                }
             } catch {
                 conn.cancel(); throw error
             }
             return NWConnectionStream(conn)
         case .ss:
+            if let plugin = node.option("plugin"), !plugin.isEmpty {
+                throw UpstreamError.badNode("ss plugin 未实现（节点 \(node.name)：\(plugin)）")
+            }
             return try await Shadowsocks.connect(node: node, targetHost: targetHost, targetPort: targetPort)
         case .trojan:
+            if node.boolOption("ws") || (node.option("type") ?? "tcp").lowercased() != "tcp" {
+                throw UpstreamError.badNode(
+                    "Trojan 传输 \(node.option("type") ?? "ws") 未实现（节点 \(node.name)）")
+            }
             return try await TrojanVLESS.connectTrojan(node: node, targetHost: targetHost, targetPort: targetPort)
         case .vless:
+            // 未知 security/transport/encryption 明确报错，禁止静默降级明文。
+            if let security = node.option("security")?.lowercased(),
+               !["", "none", "tls", "reality"].contains(security) {
+                throw UpstreamError.badNode(
+                    "VLESS security=\(security) 未实现（节点 \(node.name)）")
+            }
+            if let transport = node.option("transport")?.lowercased(),
+               !["", "tcp", "ws"].contains(transport) {
+                throw UpstreamError.badNode(
+                    "VLESS 传输 type=\(transport) 未实现（节点 \(node.name)）")
+            }
+            if let encryption = node.option("encryption")?.lowercased(),
+               !["", "none"].contains(encryption) {
+                throw UpstreamError.badNode(
+                    "VLESS encryption=\(encryption) 未实现（节点 \(node.name)）")
+            }
             if node.boolOption("reality") {
                 throw UpstreamError.badNode("VLESS REALITY 未实现（节点 \(node.name)）")
             }
@@ -219,17 +281,25 @@ enum Upstream {
 }
 
 /// 保证 continuation 只 resume 一次。
-final class ResumeOnce {
+final class ResumeOnce: @unchecked Sendable {
     private var cont: CheckedContinuation<Void, Error>?
     private let lock = NSLock()
     init(_ cont: CheckedContinuation<Void, Error>) { self.cont = cont }
     func resume(_ result: Result<Void, Error>) {
+        _ = resumeIfPending(result)
+    }
+
+    /// 仅当尚未 resume 时生效，返回是否生效（超时定时器据此决定
+    /// 是否 cancel 连接，避免误杀已就绪的连接）。
+    @discardableResult
+    func resumeIfPending(_ result: Result<Void, Error>) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let c = cont else { return }
+        guard let c = cont else { return false }
         cont = nil
         switch result {
         case .success: c.resume()
         case .failure(let e): c.resume(throwing: e)
         }
+        return true
     }
 }

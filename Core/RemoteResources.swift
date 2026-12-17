@@ -398,7 +398,8 @@ public enum RemoteResources {
                 name: group.name, kind: group.kind, members: members,
                 selected: selected, testURL: group.testURL,
                 interval: group.interval, policyPath: group.policyPath,
-                timeout: group.timeout, tolerance: group.tolerance))
+                timeout: group.timeout, tolerance: group.tolerance,
+                updateInterval: group.updateInterval))
         }
         merged.groups = mergedGroups
         return merged
@@ -455,9 +456,7 @@ public enum RemoteResources {
         }
         for group in profile.groups {
             if let path = group.policyPath {
-                // 注：group.interval 同时承载 url-test 的 interval 与 policy-path 的
-                // update-interval（解析器合并为一个字段），此处按订阅刷新间隔使用。
-                add(urlString: path, interval: group.interval, ruleSet: false)
+                add(urlString: path, interval: group.updateInterval, ruleSet: false)
             }
         }
         return order.compactMap { byURL[$0] }

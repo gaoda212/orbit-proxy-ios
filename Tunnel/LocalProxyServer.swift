@@ -46,6 +46,20 @@ final class LocalProxyServer {
 
     init(engine: RuleEngine) { self.engine = engine }
 
+    /// 配置启用 MITM 时预生成 CA 并发布证书到 App Group，
+    /// 让用户能在 App 设置页导出安装（不必等首个 MITM 连接）。
+    func prepareMITMCAIfNeeded() {
+        let mitm = engine.profile.mitm
+        guard mitm.enabled, !mitm.hostnames.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async { [caStore] in
+            do {
+                _ = try caStore.ensureCA()
+            } catch {
+                NSLog("[SurgeClone] MITM CA 预生成失败：\(error)")
+            }
+        }
+    }
+
     func start(port: UInt16) throws {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
@@ -113,7 +127,7 @@ final class LocalProxyServer {
                     }
                 }
 
-                let decision = engine.decision(host: request.host)
+                let decision = engine.decision(host: request.host, port: request.port)
                 let node = decision.node
                 recordContext = (request.host, request.port, decision.rule, node.name)
                 NSLog("[SurgeClone] \(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
@@ -375,10 +389,10 @@ struct HTTPProxyRequest {
 // MARK: - 双向转发（ByteStream 泵 + 流量统计）
 
 /// 客户端 <-> 上游双向 async 泵，统计上下行字节。
-/// 任一方向结束（EOF 或出错）即取消两端；两个泵都退出后回调 onFinish 一次。
-/// failed 以先结束的那个泵为准：正常 EOF 不算失败，之后因 cancel 引起的
-/// 另一方向报错不改变结论。限制：不支持半关闭（一端 EOF 后另一方向的
-/// 剩余数据会被截断，与第一期行为一致）。
+/// 半关闭：一方向 EOF 时只半关闭对端写方向（closeWrite），另一方向
+/// 继续把剩余数据发完；出错则取消两端。两个泵都退出后回调 onFinish
+/// 一次。failed 以先结束的那个泵为准：正常 EOF 不算失败。
+/// 防悬挂：一方向 EOF 后另一方向超过宽限期仍无结束，强制取消两端。
 final class Relay: @unchecked Sendable {
     private let client: any ByteStream
     private let upstream: any ByteStream
@@ -389,6 +403,8 @@ final class Relay: @unchecked Sendable {
     private var firstOutcomeFailed: Bool?
     private var finishedPumps = 0
     private var started = false
+    /// 半关闭宽限期（秒）：一端 EOF 后等另一方向发完剩余数据的上限。
+    private static let halfCloseGraceSeconds: UInt64 = 30
 
     init(client: any ByteStream, upstream: any ByteStream, initialUpload: Int64 = 0,
          onFinish: @escaping (Int64, Int64, Bool) -> Void) {
@@ -425,6 +441,9 @@ final class Relay: @unchecked Sendable {
                 if isUpload { upload += Int64(data.count) } else { download += Int64(data.count) }
                 lock.unlock()
             }
+            // 正常 EOF：半关闭对端写方向，让另一方向发完剩余数据，
+            // 不立即拆连接（旧行为会截断响应尾部）。
+            await dst.closeWrite()
             pumpFinished(failed: false)
         } catch {
             pumpFinished(failed: true)
@@ -439,9 +458,28 @@ final class Relay: @unchecked Sendable {
         let up = upload, down = download
         let outcomeFailed = firstOutcomeFailed ?? failed
         lock.unlock()
-        // 先结束的一方负责拆掉两端，另一泵随即退出。
-        client.cancel()
-        upstream.cancel()
-        if bothDone { onFinish(up, down, outcomeFailed) }
+        if bothDone {
+            client.cancel()
+            upstream.cancel()
+            onFinish(up, down, outcomeFailed)
+        } else if failed {
+            // 出错：立即拆两端，另一泵随即退出。
+            client.cancel()
+            upstream.cancel()
+        } else {
+            // 半关闭等待：宽限期后另一方向仍未结束则强制拆除，防悬挂。
+            Task { [weak self] in
+                try? await Task.sleep(
+                    nanoseconds: Self.halfCloseGraceSeconds * 1_000_000_000)
+                guard let self else { return }
+                self.lock.lock()
+                let done = self.finishedPumps == 2
+                self.lock.unlock()
+                if !done {
+                    self.client.cancel()
+                    self.upstream.cancel()
+                }
+            }
+        }
     }
 }

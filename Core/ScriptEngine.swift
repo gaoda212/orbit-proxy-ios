@@ -769,7 +769,8 @@ public final class ScriptEngine: @unchecked Sendable {
             guard let self, let state, let callback, callback.isObject else {
                 return 0
             }
-            let delayMS = delayValue?.toDouble() ?? 0
+            let rawDelay = delayValue?.toDouble() ?? 0
+            let delayMS = rawDelay.isFinite ? rawDelay : 0
             let delay = min(max(delayMS, 0), 3_600_000) / 1000
             state.lock.lock()
             state.pendingAsync += 1

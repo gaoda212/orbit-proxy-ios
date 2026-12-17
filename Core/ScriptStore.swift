@@ -278,6 +278,12 @@ public enum ScriptStore {
             guard let text = String(data: data, encoding: .utf8) else {
                 return "下载失败（\(host)）：响应不是 UTF-8 文本，保留旧缓存"
             }
+            // 内容校验：200 的 HTML 错误页不得冲掉可用旧脚本。
+            let head = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if head.hasPrefix("<!doctype") || head.hasPrefix("<html") {
+                return "下载失败（\(host)）：响应是 HTML 页面而非脚本，保留旧缓存"
+            }
             // 内容校验通过才覆盖缓存，避免错误页冲掉可用旧脚本。
             if !store(text: text, for: path, directory: directory) {
                 return "缓存写入失败（\(host)）"

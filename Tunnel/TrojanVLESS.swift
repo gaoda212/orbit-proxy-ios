@@ -82,11 +82,14 @@ enum TrojanVLESS {
         let base = NWConnectionStream(conn)
         do {
             if node.boolOption("ws") {
-                let ws = try await WebSocketStream.handshake(
-                    over: base,
-                    path: node.option("ws-path") ?? "/",
-                    headers: parseWSHeaders(node.option("ws-headers")),
-                    defaultHost: sni ?? host)
+                let ws = try await Upstream.withHandshakeDeadline(
+                    onTimeout: { base.cancel() }) {
+                    try await WebSocketStream.handshake(
+                        over: base,
+                        path: node.option("ws-path") ?? "/",
+                        headers: parseWSHeaders(node.option("ws-headers")),
+                        defaultHost: sni ?? host)
+                }
                 // WS：VLESS 头作为首个 binary frame 的 payload 前缀随首包发出，
                 // 不单独成帧（部分服务端按首帧解析请求头）。
                 return VLESSStream(base: ws, requestHeader: header)
@@ -245,6 +248,12 @@ final class VLESSStream: ByteStream, @unchecked Sendable {
     }
 
     func cancel() { base.cancel() }
+
+    /// 半关闭：先把未发的请求头补发，再半关闭传输层写方向。
+    func closeWrite() async {
+        try? await flushRequestHeader()
+        await base.closeWrite()
+    }
 }
 
 // MARK: - WebSocket 客户端流（RFC 6455）
@@ -503,6 +512,18 @@ final class WebSocketStream: ByteStream, @unchecked Sendable {
     func cancel() {
         lock.lock(); closed = true; lock.unlock()
         base.cancel()
+    }
+
+    /// 半关闭：WS 无半关闭语义，发 close 帧告知对端发送结束，
+    /// 再半关闭底层写方向；接收侧等对端 close/EOF 自然结束。
+    func closeWrite() async {
+        lock.lock()
+        let alreadyClosed = closed
+        lock.unlock()
+        if !alreadyClosed {
+            try? await sendFrame(opcode: 0x8, payload: [])
+        }
+        await base.closeWrite()
     }
 }
 

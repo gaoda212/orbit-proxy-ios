@@ -363,6 +363,9 @@ public struct DNSConfig: Equatable {
     /// 配置里是否显式出现了任一 DNS 相关键（决定 NEDNSSettings 是否
     /// 指向虚拟 DNS 地址，见 PacketTunnelProvider 的设计说明）。
     public var hasExplicitDNSSettings: Bool = false
+    /// 是否显式配置了上游（dns-server / encrypted-dns-server 任一出现）。
+    /// 显式配置却无可用上游时应 SERVFAIL，不静默降级到明文 8.8.8.8。
+    public var upstreamConfigured: Bool = false
     /// 解析中遇到的问题（不中断，调用方记日志）。
     public var issues: [String] = []
 
@@ -376,6 +379,7 @@ public struct DNSConfig: Equatable {
         var config = DNSConfig()
         if let raw = lowered["dns-server"] {
             config.hasExplicitDNSSettings = true
+            config.upstreamConfigured = true
             for item in raw.split(separator: ",") {
                 let token = item.trimmingCharacters(in: .whitespaces)
                 if token.isEmpty { continue }
@@ -395,6 +399,7 @@ public struct DNSConfig: Equatable {
         if let raw = lowered["encrypted-dns-server"]?
             .trimmingCharacters(in: .whitespaces), !raw.isEmpty {
             config.hasExplicitDNSSettings = true
+            config.upstreamConfigured = true
             if let url = URL(string: raw),
                url.scheme?.lowercased() == "https", url.host != nil {
                 config.dohURL = url
@@ -459,7 +464,7 @@ public struct DNSConfig: Equatable {
 ///   被淘汰域名的旧假 IP 若仍被客户端缓存使用，还原会失败——上层
 ///   （UDPRelay）对此丢弃并日志；客户端重新查询即可拿到新映射。
 /// - 线程安全：内部 NSLock，DNS 查询与包转发可并发调用。
-public final class FakeIPPool {
+public final class FakeIPPool: @unchecked Sendable {
     public let networkAddress: [UInt8]   // 网段网络地址（4 字节）
     public let prefixLength: Int
     public let capacity: Int

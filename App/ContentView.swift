@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import CryptoKit
 
 struct ContentView: View {
     var body: some View {
@@ -300,20 +301,65 @@ func formatBytes(_ bytes: Int64) -> String {
 }
 
 struct SettingsView: View {
+    /// Tunnel 已发布的 MITM CA 证书（DER）；nil 表示尚未生成。
+    @State private var caDER: Data?
+
     var body: some View {
         NavigationStack {
             List {
+                Section("MITM CA 证书") {
+                    if let caDER {
+                        LabeledContent("状态", value: "已生成")
+                        Text("SHA-256 指纹：\(Self.fingerprint(caDER))")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if let fileURL = Self.writeCAFile(caDER) {
+                            ShareLink(item: fileURL) {
+                                Label("导出 CA 证书（.cer）", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                        Text("导出后在「文件」中点开证书安装描述文件（设置 > 通用 > VPN 与设备管理），"
+                             + "再到「设置 > 通用 > 关于本机 > 证书信任设置」开启完全信任。"
+                             + "未开启信任前 MITM 域名的 HTTPS 会被拒绝；证书固定的 App 仍会拒绝，属预期。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        LabeledContent("状态", value: "尚未生成")
+                        Text("在配置中启用 [MITM] 并开启一次连接后，CA 证书会在这里出现，"
+                             + "届时可导出安装。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Button("刷新状态") { caDER = SharedConfig.loadMITMCACertificateDER() }
+                }
                 Section("关于") {
                     LabeledContent("版本", value: "0.1.0 MVP")
                     Text("参照 Surge 通用形态自研的开源式实现，未使用 Surge 的商标、图标或专有代码。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("限制") {
-                    Text("MVP 以系统 HTTP/HTTPS 代理路径为主；UDP/QUIC 与完整 tun 转发需另行集成 tun2socks 类组件。")
+                    Text("TCP 以系统 HTTP/HTTPS 代理路径为主，UDP 已做 TUN 包级中继；不经系统代理的 TCP 与原生 IPv6 仍绕过/被丢弃，完整转发需 tun2socks 类内核。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("设置")
+            .onAppear { caDER = SharedConfig.loadMITMCACertificateDER() }
+        }
+    }
+
+    private static func fingerprint(_ der: Data) -> String {
+        SHA256.hash(data: der)
+            .map { String(format: "%02X", $0) }.joined(separator: ":")
+    }
+
+    /// 把 DER 写到临时目录供 ShareLink 导出（.cer 为 iOS 可识别的证书扩展名）。
+    private static func writeCAFile(_ der: Data) -> URL? {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SurgeClone-MITM-CA.cer")
+        do {
+            try der.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
         }
     }
 }

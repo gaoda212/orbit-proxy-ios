@@ -110,7 +110,7 @@ final class DNSService {
 
         // 规则决策：REJECT 域名直接 NXDOMAIN，不发上游查询。
         // 注：IP-CIDR 类规则对域名不命中；无 FINAL 时默认 DIRECT。
-        let decision = engine.decision(host: domain)
+        let decision = engine.decision(host: domain, port: 53)
         if decision.node.kind == .reject {
             NSLog("[SurgeClone] DNS 拒绝 \(domain)（\(decision.rule)）")
             return try? DNSPacket.makeErrorResponse(
@@ -136,6 +136,10 @@ final class DNSService {
             if let dohURL = config.dohURL {
                 return try await queryDoH(url: dohURL, query: query,
                                           expectedID: message.id)
+            }
+            // 显式配了上游却全部无效：SERVFAIL，不静默降级明文 8.8.8.8。
+            if config.upstreamConfigured, config.servers.isEmpty {
+                throw DNSError.noUpstream
             }
             let servers = config.servers.isEmpty
                 ? [DNSServerEndpoint(host: "8.8.8.8")] : config.servers
@@ -217,27 +221,8 @@ final class DNSService {
                             once.resume(throwing: error)
                         }
                     })
-                    connection.receiveMessage { data, _, _, error in
-                        if let error {
-                            once.resume(throwing: error)
-                            return
-                        }
-                        guard let data, !data.isEmpty else {
-                            once.resume(throwing: DNSError.badResponse("空响应"))
-                            return
-                        }
-                        do {
-                            let response = try DNSPacket.parse(data)
-                            guard response.isResponse, response.id == expectedID else {
-                                once.resume(throwing: DNSError.badResponse(
-                                    "ID/QR 不符（id=\(response.id)）"))
-                                return
-                            }
-                            once.resume(returning: data)
-                        } catch {
-                            once.resume(throwing: DNSError.badResponse("\(error)"))
-                        }
-                    }
+                    Self.receiveMatching(connection: connection,
+                                         expectedID: expectedID, once: once)
                 case .failed(let error):
                     once.resume(throwing: error)
                 case .cancelled:
@@ -251,13 +236,41 @@ final class DNSService {
         }
     }
 
+    /// 循环收包直到 ID/QR 匹配（杂包/迟到响应不判服务器失败，
+    /// 等到 queryUDP 的超时兜底为止）。
+    private static func receiveMatching(connection: NWConnection,
+                                        expectedID: UInt16,
+                                        once: OnceContinuation<Data>) {
+        connection.receiveMessage { data, _, _, error in
+            if let error {
+                once.resume(throwing: error)
+                return
+            }
+            guard let data, !data.isEmpty,
+                  let response = try? DNSPacket.parse(data),
+                  response.isResponse, response.id == expectedID else {
+                receiveMatching(connection: connection,
+                                expectedID: expectedID, once: once)
+                return
+            }
+            once.resume(returning: data)
+        }
+    }
+
     /// DoH 查询（RFC 8484）：POST application/dns-message。
     /// 不做 GET + ?dns= 形式（POST 无长度限制且不进日志/缓存键）。
     private func queryDoH(url: URL, query: Data,
                           expectedID: UInt16) async throws -> Data {
+        // RFC 8484 建议 DoH 请求 ID 置 0 以利缓存，许多服务端回 ID=0；
+        // 发出前清零、收到后回填客户端 ID，避免严格校验误杀。
+        var dohQuery = query
+        if dohQuery.count >= 2 {
+            dohQuery[dohQuery.startIndex] = 0
+            dohQuery[dohQuery.index(after: dohQuery.startIndex)] = 0
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.httpBody = query
+        request.httpBody = dohQuery
         request.setValue("application/dns-message",
                          forHTTPHeaderField: "Content-Type")
         request.setValue("application/dns-message",
@@ -274,9 +287,16 @@ final class DNSService {
             throw DNSError.badResponse("DoH Content-Type 非预期：\(mime)")
         }
         let message = try DNSPacket.parse(data)
-        guard message.isResponse, message.id == expectedID else {
+        guard message.isResponse,
+              message.id == expectedID || message.id == 0 else {
             throw DNSError.badResponse("DoH 响应 ID/QR 不符（id=\(message.id)）")
         }
-        return data
+        var result = data
+        if result.count >= 2 {
+            result[result.startIndex] = UInt8(expectedID >> 8)
+            result[result.index(after: result.startIndex)] =
+                UInt8(expectedID & 0xFF)
+        }
+        return result
     }
 }

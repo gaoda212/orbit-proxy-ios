@@ -206,30 +206,40 @@ final class ShadowsocksStream: ByteStream, @unchecked Sendable {
 
     // MARK: 接收
 
+    /// 同步临界区 helper：NSLock.lock() 在 async 上下文不可用（Swift 6
+    /// 警告），把加锁收进同步函数，receive 只调用它。
+    private func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
     func receive() async throws -> Data? {
         while true {
-            // 1) 有已解密明文先交付。
-            lock.lock()
-            if !plainBuffer.isEmpty {
-                let out = plainBuffer
-                plainBuffer = Data()
-                lock.unlock()
-                return out
+            // 1) 有已解密明文先交付；2) 尝试从 wireBuffer 解出下一块。
+            let step = try withStateLock { () -> (plain: Data?, progressed: Bool,
+                                                  hasPlain: Bool, eof: Bool,
+                                                  buffered: Int,
+                                                  awaitingPayload: Bool,
+                                                  awaitingSalt: Bool) in
+                if !plainBuffer.isEmpty {
+                    let out = plainBuffer
+                    plainBuffer = Data()
+                    return (out, false, false, sawEOF, wireBuffer.count,
+                            pendingPayloadLength != nil, recvKey == nil)
+                }
+                let progressed = try decryptStepLocked()
+                return (nil, progressed, !plainBuffer.isEmpty, sawEOF,
+                        wireBuffer.count, pendingPayloadLength != nil,
+                        recvKey == nil)
             }
-            // 2) 尝试从 wireBuffer 解出下一块（可能需要更多字节）。
-            let progressed: Bool
-            do {
-                progressed = try decryptStepLocked()
-            } catch {
-                lock.unlock()
-                throw error
-            }
-            let hasPlain = !plainBuffer.isEmpty
-            let eof = sawEOF
-            let buffered = wireBuffer.count
-            let awaitingPayload = pendingPayloadLength != nil
-            let awaitingSalt = recvKey == nil
-            lock.unlock()
+            if let plain = step.plain { return plain }
+            let progressed = step.progressed
+            let hasPlain = step.hasPlain
+            let eof = step.eof
+            let buffered = step.buffered
+            let awaitingPayload = step.awaitingPayload
+            let awaitingSalt = step.awaitingSalt
 
             if hasPlain { continue }
             if progressed { continue }   // 解出了 len，继续尝试解 payload
@@ -248,9 +258,9 @@ final class ShadowsocksStream: ByteStream, @unchecked Sendable {
 
             // 3) 需要更多密文。
             if let chunk = try await connection.receive() {
-                lock.lock(); wireBuffer += [UInt8](chunk); lock.unlock()
+                withStateLock { wireBuffer += [UInt8](chunk) }
             } else {
-                lock.lock(); sawEOF = true; lock.unlock()
+                withStateLock { sawEOF = true }
             }
         }
     }
@@ -312,6 +322,14 @@ final class ShadowsocksStream: ByteStream, @unchecked Sendable {
     }
 
     func cancel() { connection.cancel() }
+
+    /// 半关闭：等在途加密发送完成（sendMutex 串行）后对底层 TCP 发 FIN；
+    /// ss 协议本身无结束帧，服务端凭 TCP EOF 知道请求发完，仍可回数据。
+    func closeWrite() async {
+        try? await sendMutex.withLock { [self] in
+            await connection.closeWrite()
+        }
+    }
 
     // MARK: AEAD 原语
 

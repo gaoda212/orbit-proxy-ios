@@ -356,7 +356,7 @@ struct MMDBDecoder {
 // MARK: - 数据库
 
 /// 一份已载入内存的 mmdb。不可变，任意线程可并发查询。
-public final class GeoIPDatabase {
+public final class GeoIPDatabase: @unchecked Sendable {
     public let metadata: GeoIPMetadata
     private let bytes: [UInt8]
     /// metadata 标记偏移；数据段为 [searchTreeSize+16, markerOffset)。

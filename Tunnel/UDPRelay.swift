@@ -33,7 +33,7 @@ import CryptoKit
 
 /// 限流日志：同一类别 10 秒最多一条，附带被抑制条数，避免刷屏
 /// （TCP 丢弃、REJECT 等高频事件）。
-final class RateLimitedLogger {
+final class RateLimitedLogger: @unchecked Sendable {
     private let lock = NSLock()
     private var lastLog: [String: Date] = [:]
     private var suppressed: [String: Int] = [:]
@@ -238,7 +238,7 @@ final class UDPRelay {
             targetHost = parsed.destinationString
         }
 
-        let decision = engine.decision(host: targetHost)
+        let decision = engine.decision(host: targetHost, port: Int(segment.destinationPort))
         let node = decision.node
 
         switch node.kind {
@@ -308,11 +308,16 @@ final class UDPRelay {
                              parsed: ParsedIPPacket,
                              segment: UDPSegment) throws -> UDPSessionBase {
         // 响应回调：回 queue 更新活跃时间并封装回包。
+        // 身份校验：回调只认自己这个会话实例，旧会话的迟到回调
+        // 不得误杀/冒充同 key 的新会话（holder 在建会话后回填）。
+        final class SessionHolder { weak var session: UDPSessionBase? }
+        let holder = SessionHolder()
         let onPayload: (Data) -> Void = { [weak self] payload in
             guard let self else { return }
             self.queue.async { [weak self] in
                 guard let self, self.running,
-                      let session = self.sessions[key] else { return }
+                      let session = self.sessions[key],
+                      session === holder.session else { return }
                 session.lastActivity = Date()
                 self.emitResponse(payload: payload,
                                   fromAddress: parsed.destinationAddress,
@@ -324,39 +329,44 @@ final class UDPRelay {
         let onFailure: (String) -> Void = { [weak self] reason in
             guard let self else { return }
             self.queue.async { [weak self] in
-                guard let self, let session = self.sessions.removeValue(forKey: key)
-                else { return }
+                guard let self,
+                      let session = self.sessions[key],
+                      session === holder.session else { return }
+                self.sessions.removeValue(forKey: key)
                 session.cancel()
                 self.logger.log(category: "session-failed",
                                 "UDP 会话结束 \(node.name) -> \(targetHost):\(targetPort)：\(reason)")
             }
         }
 
+        let session: UDPSessionBase
         switch node.kind {
         case .direct:
             // targetHost 为域名（假 IP 还原且决策变 DIRECT）时 NWConnection
             // 在隧道外系统解析后直连；为 IP 时直接连该地址。
-            return DirectUDPSession(targetHost: targetHost, targetPort: targetPort,
-                                    queue: queue, onPayload: onPayload,
-                                    onFailure: onFailure)
+            session = DirectUDPSession(targetHost: targetHost, targetPort: targetPort,
+                                       queue: queue, onPayload: onPayload,
+                                       onFailure: onFailure)
         case .socks5:
             guard let host = node.host, let port = node.port,
                   (1...65535).contains(port) else {
                 throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
             }
-            return Socks5UDPSession(proxyHost: host, proxyPort: port, node: node,
-                                    targetHost: targetHost, targetPort: targetPort,
-                                    queue: queue, logger: logger,
-                                    onPayload: onPayload, onFailure: onFailure)
+            session = Socks5UDPSession(proxyHost: host, proxyPort: port, node: node,
+                                       targetHost: targetHost, targetPort: targetPort,
+                                       queue: queue, logger: logger,
+                                       onPayload: onPayload, onFailure: onFailure)
         case .ss:
-            return try ShadowsocksUDPSession(node: node, targetHost: targetHost,
-                                             targetPort: targetPort,
-                                             queue: queue, logger: logger,
-                                             onPayload: onPayload,
-                                             onFailure: onFailure)
+            session = try ShadowsocksUDPSession(node: node, targetHost: targetHost,
+                                                targetPort: targetPort,
+                                                queue: queue, logger: logger,
+                                                onPayload: onPayload,
+                                                onFailure: onFailure)
         default:
             throw Upstream.UpstreamError.badNode("UDP 不支持节点类型 \(node.kind.rawValue)")
         }
+        holder.session = session
+        return session
     }
 
     /// 封装响应 IP/UDP 包并回调写回 TUN。须在 queue 上调用。
@@ -556,8 +566,13 @@ final class Socks5UDPSession: UDPSessionBase {
         controlConnection = control
         lock.unlock()
         do {
-            try await negotiate(control)
-            let relay = try await requestAssociate(control)
+            // 协商+ASSOCIATE 统一超时：服务端不回话时 cancel 控制连接
+            // 使 receiveExact 以错误结束，避免会话永久卡死。
+            let relay = try await Upstream.withHandshakeDeadline(
+                onTimeout: { control.cancel() }) {
+                try await negotiate(control)
+                return try await requestAssociate(control)
+            }
             let udp = NWConnection(host: Network.NWEndpoint.Host(relay.host),
                                    port: relay.port, using: .udp)
             lock.lock()

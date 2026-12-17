@@ -591,17 +591,27 @@ final class MITMCAStore: @unchecked Sendable {
     func ensureCA() throws -> (cert: SecCertificate, der: Data, ski: Data) {
         lock.lock()
         defer { lock.unlock() }
-        if let cachedCA { return (cachedCA.cert, cachedCA.der, cachedCA.ski) }
-        do {
-            return try ensureCALocked()
-        } catch let MITMError.keychain(status, _) where status == errSecMissingEntitlement
-                    && effectiveAccessGroup != nil {
-            // keychain-access-groups entitlement 未声明：回退自身 group 重试一次。
-            NSLog("[SurgeClone] MITM CA 共享 access group 不可用（entitlement 缺失），回退扩展自身 Keychain")
-            effectiveAccessGroup = nil
-            usedSharedAccessGroup = false
-            return try ensureCALocked()
+        let result: (cert: SecCertificate, der: Data, ski: Data)
+        if let cachedCA {
+            result = (cachedCA.cert, cachedCA.der, cachedCA.ski)
+        } else {
+            do {
+                result = try ensureCALocked()
+            } catch let MITMError.keychain(status, _) where status == errSecMissingEntitlement
+                        && effectiveAccessGroup != nil {
+                // keychain-access-groups entitlement 未声明：回退自身 group 重试一次。
+                NSLog("[SurgeClone] MITM CA 共享 access group 不可用（entitlement 缺失），回退扩展自身 Keychain")
+                effectiveAccessGroup = nil
+                usedSharedAccessGroup = false
+                result = try ensureCALocked()
+            }
         }
+        // 发布公开 CA 证书到 App Group，供 App 设置页导出安装。
+        // 仅在变化时写，避免每次连接都写 UserDefaults。
+        if SharedConfig.loadMITMCACertificateDER() != result.der {
+            SharedConfig.saveMITMCACertificateDER(result.der)
+        }
+        return result
     }
 
     private func ensureCALocked() throws -> (cert: SecCertificate, der: Data, ski: Data) {
@@ -1064,6 +1074,8 @@ final class CountingStream: ByteStream, @unchecked Sendable {
     }
 
     func cancel() { inner.cancel() }
+
+    func closeWrite() async { await inner.closeWrite() }
 }
 
 // MARK: - TLS 终止器（每连接一个回环 listener）

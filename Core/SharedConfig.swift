@@ -9,6 +9,7 @@ public enum SharedConfig {
 
     private static let profileKey = "profileText"
     private static let selectionsKey = "groupSelections"
+    private static let mitmCAKey = "mitmCACertificateDER"
 
     public static func saveProfileText(_ text: String) {
         defaults?.set(text, forKey: profileKey)
@@ -21,6 +22,18 @@ public enum SharedConfig {
     }
     public static func loadSelections() -> [String: String] {
         defaults?.dictionary(forKey: selectionsKey) as? [String: String] ?? [:]
+    }
+
+    // MARK: - MITM CA 证书共享（Tunnel 生成 → App 导出）
+    // CA 证书是公开信息（私钥仍只在 Keychain），经 App Group 共享 DER，
+    // App 设置页据此提供导出/安装引导。CA 重建后 Tunnel 会覆盖更新，
+    // 用户需重新安装信任（指纹变化可核对）。
+
+    public static func saveMITMCACertificateDER(_ der: Data) {
+        defaults?.set(der, forKey: mitmCAKey)
+    }
+    public static func loadMITMCACertificateDER() -> Data? {
+        defaults?.data(forKey: mitmCAKey)
     }
 
     /// Tunnel 侧：读配置并构建规则引擎。无配置时返回仅 DIRECT 的空引擎。

@@ -5,8 +5,8 @@ import Foundation
 /// 单个代理节点：direct / reject / http / https / socks5 / ss / trojan / vless。
 /// 协议专有参数放 options：ss 的 encrypt-method；trojan 的 sni、skip-cert-verify；
 /// vless 的 uuid、sni、ws、ws-path、ws-headers、tls、flow。
-public struct ProxyNode: Codable, Identifiable, Equatable {
-    public enum Kind: String, Codable {
+public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable {
         case direct, reject, http, https, socks5, ss, trojan, vless
     }
     public var id: String { name }
@@ -35,8 +35,8 @@ public struct ProxyNode: Codable, Identifiable, Equatable {
 
 /// 策略组：select（手动）/ url-test（测速选优）/ fallback（故障转移）。
 /// policyPath 非空时成员节点由远程订阅拉取（见 RemoteResources）。
-public struct ProxyGroup: Codable, Identifiable, Equatable {
-    public enum Kind: String, Codable {
+public struct ProxyGroup: Codable, Identifiable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable {
         case select
         case urlTest = "url-test"
         case fallback
@@ -51,18 +51,21 @@ public struct ProxyGroup: Codable, Identifiable, Equatable {
     public let policyPath: String?
     public let timeout: Int?        // 测速超时（秒）
     public let tolerance: Int?      // url-test 容差（毫秒）
+    public let updateInterval: Int? // policy-path 订阅刷新间隔（秒），与测速 interval 独立
 
     public init(name: String, kind: Kind, members: [String], selected: String? = nil,
                 testURL: String? = nil, interval: Int? = nil, policyPath: String? = nil,
-                timeout: Int? = nil, tolerance: Int? = nil) {
+                timeout: Int? = nil, tolerance: Int? = nil,
+                updateInterval: Int? = nil) {
         self.name = name; self.kind = kind; self.members = members
         self.selected = selected; self.testURL = testURL; self.interval = interval
         self.policyPath = policyPath; self.timeout = timeout; self.tolerance = tolerance
+        self.updateInterval = updateInterval
     }
 }
 
 /// 一条规则。type 例如 DOMAIN / DOMAIN-SUFFIX / IP-CIDR / FINAL。
-public struct Rule: Codable, Identifiable, Equatable {
+public struct Rule: Codable, Identifiable, Equatable, Sendable {
     public var id: String { raw }
     public let type: String
     public let value: String              // FINAL 时为空
@@ -79,7 +82,7 @@ public struct Rule: Codable, Identifiable, Equatable {
 
 /// [MITM] 段：hostname 为需解密的域名模式（支持 *.example.com 与 - 排除项），
 /// 其余键（ca-passphrase / ca-p12 / skip-server-cert-verify 等）原样存 options。
-public struct MITMConfig: Codable, Equatable {
+public struct MITMConfig: Codable, Equatable, Sendable {
     public var enabled: Bool = false
     public var hostnames: [String] = []
     public var options: [String: String] = [:]
@@ -87,7 +90,7 @@ public struct MITMConfig: Codable, Equatable {
 }
 
 /// [URL Rewrite] 一行：pattern replacement action（302/307/reject/reject-200 等）。
-public struct URLRewriteRule: Codable, Identifiable, Equatable {
+public struct URLRewriteRule: Codable, Identifiable, Equatable, Sendable {
     public var id: String { raw }
     public let pattern: String
     public let replacement: String
@@ -101,7 +104,7 @@ public struct URLRewriteRule: Codable, Identifiable, Equatable {
 
 /// [Header Rewrite] 一行：
 /// http-request <url-pattern> header-add|header-del|header-replace <name> [value]
-public struct HeaderRewriteRule: Codable, Identifiable, Equatable {
+public struct HeaderRewriteRule: Codable, Identifiable, Equatable, Sendable {
     public var id: String { raw }
     public let phase: String       // http-request / http-response
     public let pattern: String     // URL 正则
@@ -118,7 +121,7 @@ public struct HeaderRewriteRule: Codable, Identifiable, Equatable {
 
 /// [Script] 一行：name = type=http-request, pattern=..., script-path=..., requires-body=true
 /// cron 类型用 cronexp=...（五段 cron 表达式）。其余参数存 options。
-public struct ScriptRule: Codable, Identifiable, Equatable {
+public struct ScriptRule: Codable, Identifiable, Equatable, Sendable {
     public var id: String { name }
     public let name: String
     public let type: String        // http-request / http-response / cron / generic
@@ -138,7 +141,7 @@ public struct ScriptRule: Codable, Identifiable, Equatable {
 }
 
 /// 一份完整配置（对应一个 Surge profile）。
-public struct Profile: Codable, Equatable {
+public struct Profile: Codable, Equatable, Sendable {
     public var general: [String: String] = [:]
     public var proxies: [ProxyNode] = []
     public var groups: [ProxyGroup] = []
@@ -161,8 +164,8 @@ public struct Profile: Codable, Equatable {
 }
 
 /// 解析/校验时收集的问题（不中断解析，汇总报告）。
-public struct ProfileIssue: Equatable {
-    public enum Level { case warning, error }
+public struct ProfileIssue: Equatable, Sendable {
+    public enum Level: Sendable { case warning, error }
     public let level: Level
     public let line: Int
     public let message: String

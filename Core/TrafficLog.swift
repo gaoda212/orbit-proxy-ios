@@ -2,7 +2,11 @@ import Foundation
 
 /// 一条连接的流量记录（Tunnel 写入，App 读取）。
 public struct TrafficRecord: Codable, Identifiable, Equatable {
-    public var id: String { "\(time.timeIntervalSince1970)-\(host)-\(port)" }
+    /// 唯一 ID（旧记录无此字段时回退 time-host-port，Codable 兼容）。
+    public var recordID: String? = UUID().uuidString
+    public var id: String {
+        recordID ?? "\(time.timeIntervalSince1970)-\(host)-\(port)"
+    }
     public let time: Date
     public let host: String
     public let port: Int

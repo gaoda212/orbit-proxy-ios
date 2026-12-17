@@ -30,11 +30,12 @@ import Foundation
 ///   假 IP 流量绕过隧道。
 /// - 扩展进程自身的上游连接（DNS 转发、DoH、UDP 中继）天然绕过
 ///   自身隧道，不会回环。
-/// - IPv6：本期不设置 NEIPv6Settings。启用 v6 默认路由会让 v6 TCP
-///   进入 TUN 后被丢弃（当前不转发），反而弄坏原本直连可用的 v6；
-///   代价是原生 IPv6 流量绕过隧道（已知泄漏面）。UDPRelay 本身已
-///   支持 IPv6 包，将来启用 v6 设置时无需改中继逻辑。Fake-IP 模式
-///   下 AAAA 返回空应答，也能减少应用走 v6 的机会。
+/// - IPv6：默认不设置 NEIPv6Settings，原生 IPv6 绕过隧道（已知
+///   泄漏面），但不弄坏直连 v6。配置 [General] ipv6 = true 时
+///   启用 v6 默认路由防泄漏：v6 UDP/DNS 经 UDPRelay 中继，v6 TCP
+///   进入 TUN 后被丢弃（无 TCP TUN 转发），应用通常回退 IPv4，
+///   纯 v6 目标将不可达——这是防泄漏与可用性的明确取舍，默认关。
+///   Fake-IP 模式下 AAAA 返回空应答，也能减少应用走 v6 的机会。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     static let localProxyPort: UInt16 = 6152
@@ -64,6 +65,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler(error); return
         }
         proxyServer = server
+        server.prepareMITMCAIfNeeded()
 
         // DNS 服务 + UDP 中继 + 包泵：先建好并持有，网络设置生效后
         // 再启动包泵读包（见下方回调），失败则一并清理。
@@ -102,7 +104,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
         ]
         settings.ipv4Settings = ipv4
-        // 不设置 ipv6Settings，理由见类注释（IPv6 取舍）。
+
+        // IPv6 防泄漏（可选，[General] ipv6 = true）：v6 默认路由进
+        // TUN，UDP/DNS 中继、TCP 丢弃（取舍见类注释）。默认不启用。
+        let ipv6Enabled = ["true", "1", "yes"].contains(
+            (engine.profile.general["ipv6"] ?? "")
+                .trimmingCharacters(in: .whitespaces).lowercased())
+        if ipv6Enabled {
+            let ipv6 = NEIPv6Settings(addresses: ["fd00::2"],
+                                      networkPrefixLengths: [64])
+            ipv6.includedRoutes = [NEIPv6Route.default()]
+            ipv6.excludedRoutes = [
+                // 链路本地与 ULA 直连，避免弄坏局域网 v6。
+                NEIPv6Route(destinationAddress: "fe80::",
+                            networkPrefixLength: 10),
+                NEIPv6Route(destinationAddress: "fc00::",
+                            networkPrefixLength: 7),
+            ]
+            settings.ipv6Settings = ipv6
+            NSLog("[SurgeClone] IPv6 防泄漏已启用（v6 TCP 将被丢弃，应用回退 IPv4）")
+        }
 
         // DNS：配置了 DNS 相关键时指向虚拟 DNS 地址由 DNSService 处理；
         // 否则填 8.8.8.8（查询包仍会被 UDPRelay 按 53 端口拦截转发）。
@@ -201,14 +222,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let results = await LatencyTester.testGroup(group, profile: engine.profile)
                 if Task.isCancelled { return }
                 // 合并：成功更新、失败删除旧值（fallback 据此判定存活）。
-                // 注意：engine.latencies 与代理转发线程并发读写为既有设计，
-                // 此处整表赋值缩短临界窗口；彻底解决需给 RuleEngine 加锁。
-                var merged = engine.latencies
-                for node in nodes where results[node.name] == nil {
-                    merged.removeValue(forKey: node.name)
-                }
-                merged.merge(results) { _, new in new }
-                engine.latencies = merged
+                // RuleEngine 内部加锁，此处原子合并，不与转发线程互相覆盖。
+                engine.mergeLatencies(results: results,
+                                      testedNames: Set(nodes.map(\.name)))
                 LatencyTester.updateLatencies(results, testedNames: Set(nodes.map(\.name)))
                 NSLog("[SurgeClone] 测速 \(group.name)：\(results.count)/\(nodes.count) 可达")
                 nextDue[group.name] = Date().addingTimeInterval(interval(of: group))
