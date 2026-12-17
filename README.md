@@ -10,9 +10,9 @@ Rust tun2socks 内核（TCP TUN 转发）。未使用 Surge 的商标、图标�
 - **CI 全绿**：GitHub Actions 运行 #15 通过——无签名编译成功、
   106 个单元测试 0 失败、Rust 内核 `cargo test` 通过
   （macos-15-intel runner，模拟器 iPhone 17 / iOS 26.2）。
-- **Rust 内核集成验证中**：内核默认不编译启用；已手动触发
-  `enable_tun2socks=1` 的构建（运行 #16），验证内核编进 iOS 构建并链接，
-  结果以 Actions 为准，本文不预先宣称通过。
+- **Rust 内核集成已验证**：手动触发 `enable_tun2socks=1` 的构建
+  （运行 #16）成功，内核已编进 iOS 构建并链接、单元测试通过；
+  内核仍默认关，是否默认启用待真机实测后决定。
 - **未真机验证**：无签名 CI 产物不能装机。真机运行需要付费 Apple
   Developer 账号（99 美元/年）+ NetworkExtension entitlement 申请批准，
   以及一台 Mac（自己的、租的或借的）做签名与调试。免费 Apple ID
@@ -153,8 +153,8 @@ UDP 不进内核。连接上限 256，keep-alive/半开回收，FFI 线程与内
 
 验证：host `cargo test` 19 项全过（握手/双向数据/半关闭/RST/
 乱序重组/背压/上限/畸形输入），三个 iOS target `cargo check` 通过，
-CI 的 rust-kernel job（Ubuntu）通过。iOS 构建集成
-（`enable_tun2socks=1`）验证中；真机内存/电量/弱网未实测。
+CI 的 rust-kernel job（Ubuntu）通过。iOS 构建集成（`enable_tun2socks=1`，运行 #16）已验证通过；
+真机内存/电量/弱网未实测。
 
 启用：
 
