@@ -24,7 +24,10 @@ final class ManualGapTests: XCTestCase {
         """)
         let engine = RuleEngine(profile: p)
         XCTAssertEqual(engine.decide(host: "www.example.com", port: 443).name, "HK")
-        XCTAssertEqual(engine.decide(host: "www.example.com", port: 80).name, "DIRECT")
+        // www.example.com:80 不满足 AND，但满足 NOT（非 internal.com），故仍走 HK；
+        // 用 a.com 验证 OR 命中优先于 NOT。
+        XCTAssertEqual(engine.decide(host: "www.example.com", port: 80).name, "HK")
+        XCTAssertEqual(engine.decide(host: "a.com", port: 80).name, "DIRECT")
         XCTAssertEqual(engine.decide(host: "b.com", port: 80).name, "DIRECT")
         XCTAssertEqual(engine.decide(host: "other.com", port: 80).name, "HK")
         XCTAssertEqual(engine.decide(host: "x.internal.com", port: 80).name, "DIRECT")

@@ -494,7 +494,13 @@ public enum SurgeParser {
               (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
                 || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'"))
         else { return trimmed }
-        return String(trimmed.dropFirst().dropLast())
+        let inner = String(trimmed.dropFirst().dropLast())
+        // 双引号内 \" 是转义的引号（如 Map Local data="{\"ok\":true}"），
+        // 还原为字面引号；其余反斜杠序列（如正则 \.）保持原样。
+        if trimmed.hasPrefix("\"") {
+            return inner.replacingOccurrences(of: "\\\"", with: "\"")
+        }
+        return inner
     }
 
 
