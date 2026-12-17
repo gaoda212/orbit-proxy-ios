@@ -774,7 +774,8 @@ final class MITMCAStore: @unchecked Sendable {
             throw MITMError.identity("sec_identity_create 返回 nil")
         }
         // 附上 CA 证书链；失败则退回仅叶子（根已由用户信任时足够）。
-        return sec_identity_create_with_certificates(base, [caCert] as CFArray) ?? base
+        // 注意：该 API 首参是 SecIdentity，不是 sec_identity_t。
+        return sec_identity_create_with_certificates(secIdentity, [caCert] as CFArray) ?? base
     }
 
     // MARK: Keychain 细节
