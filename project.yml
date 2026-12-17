@@ -20,9 +20,9 @@ targets:
     dependencies:
       - target: Tunnel
         embed: true
-      - framework: JavaScriptCore.framework
-      - framework: UserNotifications.framework
-      - framework: BackgroundTasks.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: UserNotifications.framework
+      - sdk: BackgroundTasks.framework
     entitlements:
       path: App/App.entitlements
       properties:
@@ -54,8 +54,8 @@ targets:
       - Tunnel
       - Core
     dependencies:
-      - framework: JavaScriptCore.framework
-      - framework: UserNotifications.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: UserNotifications.framework
     entitlements:
       path: Tunnel/Tunnel.entitlements
       properties:
