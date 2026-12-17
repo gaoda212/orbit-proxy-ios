@@ -233,6 +233,8 @@ final class ScriptScheduler: ObservableObject {
     @Published private(set) var lastResults: [String: String] = [:]
     /// 正在运行的脚本名集合。
     @Published private(set) var runningScripts: Set<String> = []
+    /// Panel 动态结果缓存（面板名 -> 结果），界面展示用。
+    @Published private(set) var panelResults: [String: ScriptRunResult] = [:]
 
     private var engine = ScriptEngine(profile: Profile())
     private var cronRules: [ScriptRule] = []
@@ -271,6 +273,36 @@ final class ScriptScheduler: ObservableObject {
     @discardableResult
     func runGeneric(rule: ScriptRule) async -> ScriptRunResult {
         await run(rule: rule)
+    }
+
+    /// 运行 Panel 动态脚本并缓存结果。
+    @discardableResult
+    func runPanel(panel: PanelRule, profile: Profile,
+                  trigger: String = "button") async -> ScriptRunResult? {
+        guard let scriptName = panel.scriptName,
+              let rule = profile.scripts.first(where: {
+                  $0.name == scriptName
+                      && $0.type.lowercased() == "generic"
+              }) else { return nil }
+        runningScripts.insert(rule.name)
+        defer { runningScripts.remove(rule.name) }
+        let result = await engine.runPanel(rule: rule,
+                                           panelName: panel.name,
+                                           trigger: trigger)
+        panelResults[panel.name] = result
+        if let error = result.error {
+            lastResults[rule.name] = "失败：\(error)"
+        }
+        return result
+    }
+
+    /// 手动触发 event 脚本（系统事件源有限，界面/调度入口）。
+    @discardableResult
+    func runEvent(rule: ScriptRule) async -> ScriptRunResult {
+        runningScripts.insert(rule.name)
+        defer { runningScripts.remove(rule.name) }
+        return await engine.runStandalone(rule: rule, trigger: "event",
+                                          input: nil)
     }
 
     private func run(rule: ScriptRule) async -> ScriptRunResult {

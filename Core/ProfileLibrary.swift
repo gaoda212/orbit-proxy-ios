@@ -1,0 +1,117 @@
+import Foundation
+
+/// 多配置库中的一份配置。
+public struct StoredProfile: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var text: String
+    public var updatedAt: Date
+
+    public init(id: String = UUID().uuidString, name: String,
+                text: String, updatedAt: Date = Date()) {
+        self.id = id
+        self.name = name
+        self.text = text
+        self.updatedAt = updatedAt
+    }
+}
+
+/// 多配置切换的纯逻辑模型：配置列表 + 当前激活 id。
+/// 激活配置文本同步到 SharedConfig.profileText 供 Tunnel 读取；
+/// 本模型整体 JSON 存 App Group（见 SharedConfig.saveProfileLibrary）。
+public struct ProfileLibrary: Codable, Equatable, Sendable {
+    public var profiles: [StoredProfile]
+    public var activeID: String
+
+    public init(profiles: [StoredProfile], activeID: String) {
+        self.profiles = profiles
+        self.activeID = activeID
+        normalize()
+    }
+
+    public init(singleName: String, text: String) {
+        let profile = StoredProfile(name: singleName, text: text)
+        self.profiles = [profile]
+        self.activeID = profile.id
+    }
+
+    public var active: StoredProfile? {
+        profiles.first { $0.id == activeID } ?? profiles.first
+    }
+
+    /// 保证至少一份配置且 activeID 有效；重名自动加后缀。
+    public mutating func normalize() {
+        if profiles.isEmpty {
+            let profile = StoredProfile(name: "默认配置",
+                                        text: SampleProfile.text)
+            profiles = [profile]
+            activeID = profile.id
+        }
+        if !profiles.contains(where: { $0.id == activeID }) {
+            activeID = profiles[0].id
+        }
+        var seen = Set<String>()
+        for index in profiles.indices {
+            var name = profiles[index].name
+                .trimmingCharacters(in: .whitespaces)
+            if name.isEmpty { name = "未命名配置" }
+            if seen.contains(name) {
+                var suffix = 2
+                while seen.contains("\(name) \(suffix)") { suffix += 1 }
+                name = "\(name) \(suffix)"
+            }
+            profiles[index].name = name
+            seen.insert(name)
+        }
+    }
+
+    @discardableResult
+    public mutating func add(name: String, text: String,
+                             activate: Bool = true) -> StoredProfile {
+        let profile = StoredProfile(name: name, text: text)
+        profiles.append(profile)
+        if activate { activeID = profile.id }
+        normalize()
+        return profiles.first { $0.id == profile.id } ?? profile
+    }
+
+    @discardableResult
+    public mutating func duplicate(id: String) -> StoredProfile? {
+        guard let source = profiles.first(where: { $0.id == id })
+        else { return nil }
+        return add(name: source.name + " 副本", text: source.text,
+                   activate: false)
+    }
+
+    public mutating func rename(id: String, to name: String) {
+        guard let index = profiles.firstIndex(where: { $0.id == id })
+        else { return }
+        profiles[index].name = name
+        profiles[index].updatedAt = Date()
+        normalize()
+    }
+
+    /// 删除配置；最后一份不删。删激活项时激活第一份。
+    @discardableResult
+    public mutating func delete(id: String) -> Bool {
+        guard profiles.count > 1,
+              profiles.contains(where: { $0.id == id }) else { return false }
+        profiles.removeAll { $0.id == id }
+        normalize()
+        return true
+    }
+
+    @discardableResult
+    public mutating func activate(id: String) -> StoredProfile? {
+        guard profiles.contains(where: { $0.id == id }) else { return nil }
+        activeID = id
+        return active
+    }
+
+    public mutating func updateActiveText(_ text: String) {
+        guard let index = profiles.firstIndex(where: { $0.id == activeID })
+        else { return }
+        profiles[index].text = text
+        profiles[index].updatedAt = Date()
+    }
+}

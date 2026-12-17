@@ -12,8 +12,18 @@ struct TrafficSample: Identifiable {
 @MainActor
 final class AppState: ObservableObject {
     @Published var profileText: String {
-        didSet { reparse(); SharedConfig.saveProfileText(profileText) }
+        didSet {
+            reparse()
+            SharedConfig.saveProfileText(profileText)
+            library.updateActiveText(profileText)
+            profiles = library.profiles
+            SharedConfig.saveProfileLibrary(library)
+        }
     }
+    /// 多配置库与当前激活配置 id（配置页切换）。
+    @Published private(set) var profiles: [StoredProfile] = []
+    @Published private(set) var activeProfileID: String = ""
+    private var library = ProfileLibrary(singleName: "默认配置", text: "")
     @Published private(set) var profile = Profile()
     @Published private(set) var issues: [ProfileIssue] = []
     @Published var selections: [String: String] = [:] {
@@ -46,13 +56,106 @@ final class AppState: ObservableObject {
     let scriptScheduler = ScriptScheduler()
 
     init() {
-        let saved = SharedConfig.loadProfileText()
-        profileText = saved ?? SampleProfile.text
+        // 多配置迁移：已有库用激活配置；否则把旧单配置文本迁入新库。
+        if let existing = SharedConfig.loadProfileLibrary(),
+           let active = existing.active {
+            library = existing
+            profileText = active.text
+        } else {
+            let saved = SharedConfig.loadProfileText() ?? SampleProfile.text
+            library = ProfileLibrary(singleName: "默认配置", text: saved)
+            profileText = saved
+            SharedConfig.saveProfileLibrary(library)
+            SharedConfig.saveProfileText(saved)
+        }
+        profiles = library.profiles
+        activeProfileID = library.activeID
         selections = SharedConfig.loadSelections()
         reparse()
-        if saved == nil { SharedConfig.saveProfileText(profileText) }
         refreshLatencies()
         refreshTraffic()
+    }
+
+    // MARK: - 多配置切换
+
+    func switchProfile(id: String) {
+        guard id != activeProfileID,
+              let target = library.activate(id: id) else { return }
+        activeProfileID = library.activeID
+        profiles = library.profiles
+        SharedConfig.saveProfileLibrary(library)
+        profileText = target.text
+        log("已切换配置：\(target.name)（运行中的隧道需重启连接生效）")
+    }
+
+    func createProfile(name: String) {
+        let created = library.add(name: name, text: SampleProfile.text)
+        activeProfileID = library.activeID
+        profiles = library.profiles
+        SharedConfig.saveProfileLibrary(library)
+        profileText = created.text
+        log("已新建配置：\(created.name)")
+    }
+
+    func duplicateProfile(id: String) {
+        guard let copy = library.duplicate(id: id) else { return }
+        profiles = library.profiles
+        SharedConfig.saveProfileLibrary(library)
+        log("已复制配置：\(copy.name)")
+    }
+
+    func renameProfile(id: String, to name: String) {
+        library.rename(id: id, to: name)
+        profiles = library.profiles
+        SharedConfig.saveProfileLibrary(library)
+    }
+
+    func deleteProfile(id: String) {
+        let wasActive = id == activeProfileID
+        guard library.delete(id: id) else {
+            log("至少保留一份配置，不能删除最后一份")
+            return
+        }
+        activeProfileID = library.activeID
+        profiles = library.profiles
+        SharedConfig.saveProfileLibrary(library)
+        if wasActive, let active = library.active {
+            profileText = active.text
+        }
+        log("已删除配置")
+    }
+
+    /// .sgmodule 模块导入：合并进当前配置文本，返回结果说明。
+    func importModule(text: String,
+                      arguments: [String: String] = [:]) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "请先粘贴模块内容或拉取模块链接。" }
+        let result = ModuleImporter.importModule(
+            trimmed, into: profileText, arguments: arguments)
+        profileText = result.profileText
+        let name = result.metadata.name ?? "未命名模块"
+        log("模块导入：\(name)，段落 \(result.appliedSections.joined(separator: "/"))")
+        var message = "已导入模块「\(name)」"
+        if !result.appliedSections.isEmpty {
+            message += "，应用段落：\(result.appliedSections.joined(separator: "、"))"
+        }
+        if !result.warnings.isEmpty {
+            message += "\n提示：\n" + result.warnings.joined(separator: "\n")
+        }
+        message += "\n模块内容已写入当前配置文本，可在编辑器中查看/撤销（独立开关未实现）。"
+        return message
+    }
+
+    func importModule(urlString: String,
+                      arguments: [String: String] = [:]) async -> String {
+        do {
+            let text = try await RemoteResources.downloadText(
+                urlString: urlString.trimmingCharacters(
+                    in: .whitespacesAndNewlines))
+            return importModule(text: text, arguments: arguments)
+        } catch {
+            return "模块拉取失败：\(error.localizedDescription)"
+        }
     }
 
     private func reparse() {
@@ -135,7 +238,9 @@ final class AppState: ObservableObject {
         let timeout = TimeInterval(groups.compactMap(\.timeout).max() ?? 5)
         testingGroups = Set(groups.map(\.name))
         await performTest(nodes: nodes, timeout: timeout, label: "全部自动组",
-                          testURL: groups.first?.testURL)
+                          testURL: groups.first?.testURL
+                              ?? profile.general["proxy-test-url"]
+                              ?? profile.general["internet-test-url"])
         testingGroups = []
     }
 
@@ -145,7 +250,10 @@ final class AppState: ObservableObject {
         testingGroups.insert(group.name)
         let nodes = LatencyTester.expandedNodes(of: group, profile: profile)
         await performTest(nodes: nodes, timeout: TimeInterval(group.timeout ?? 5),
-                          label: group.name, testURL: group.testURL)
+                          label: group.name,
+                          testURL: group.testURL
+                              ?? profile.general["proxy-test-url"]
+                              ?? profile.general["internet-test-url"])
         testingGroups.remove(group.name)
     }
 

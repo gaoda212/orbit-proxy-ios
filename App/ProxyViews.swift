@@ -16,6 +16,13 @@ struct ProxyListView: View {
                                    title: "没有节点或策略组",
                                    message: "到「配置」页导入或编辑配置后，这里会显示策略组与节点。")
                 }
+                if !state.profile.panels.isEmpty {
+                    Section("信息面板") {
+                        ForEach(state.profile.panels) { panel in
+                            panelRow(panel)
+                        }
+                    }
+                }
                 ForEach(filteredGroups) { group in
                     groupSection(group)
                 }
@@ -28,7 +35,7 @@ struct ProxyListView: View {
                 }
                 if let at = state.lastLatencyTestAt {
                     Section {
-                        Text("上次测速：\(at.formatted(date: .omitted, time: .standard))（到节点的 TCP 握手延迟，非经代理的 HTTP 延迟）")
+                        Text("上次测速：\(at.formatted(date: .omitted, time: .standard))（模式：\(SharedConfig.latencyMode().displayName)）")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -60,6 +67,33 @@ struct ProxyListView: View {
                 NodeDetailView(node: node)
             }
         }
+    }
+
+    @ViewBuilder
+    private func panelRow(_ panel: PanelRule) -> some View {
+        let result = state.scriptScheduler.panelResults[panel.name]
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(result?.panelTitle ?? panel.title ?? panel.name)
+                    .font(.subheadline.weight(.medium))
+                Spacer()
+                if panel.scriptName != nil {
+                    Button {
+                        Task {
+                            _ = await state.scriptScheduler.runPanel(
+                                panel: panel, profile: state.profile)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            if let content = result?.panelContent ?? panel.content {
+                Text(content).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     // MARK: - 策略组

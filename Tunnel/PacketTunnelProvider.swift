@@ -169,6 +169,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxy.httpsServer = NEProxyServer(address: "127.0.0.1", port: Int(Self.localProxyPort))
         proxy.excludeSimpleHostnames = true
         proxy.matchDomains = [""]
+        // [General] skip-proxy：系统代理例外列表（域名/IP/CIDR 原样传）。
+        if let skip = engine.profile.general["skip-proxy"] {
+            let exceptions = skip.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if !exceptions.isEmpty {
+                proxy.exceptionList = exceptions
+                NSLog("[SurgeClone] skip-proxy 例外 \(exceptions.count) 项")
+            }
+        }
         settings.proxySettings = proxy
 
         setTunnelNetworkSettings(settings) { [weak self] error in

@@ -20,7 +20,7 @@ Rust tun2socks 内核（TCP TUN 转发）。未使用 Surge 的商标、图标�
   Developer 账号（99 美元/年）+ NetworkExtension entitlement 申请批准，
   以及一台 Mac（自己的、租的或借的）做签名与调试。免费 Apple ID
   侧载无法使用 Packet Tunnel。
-- 开发优先级（已定）：**先完善已有功能，再补新协议**。
+- 开发优先级（已定）：**先完善未实现功能并对照 Surge 手册补齐，再补全协议**（含 Snell v5/v6、Tailscale、TrustTunnel、WireGuard，后续阶段）。
 
 ## 架构
 
@@ -31,9 +31,9 @@ SurgeClone/
     HomeView.swift        电源开关、连接时长、当前策略/出口节点、流量与速率曲线
     ProxyViews.swift      策略组点选、延迟着色、搜索/排序、测速、节点详情
     LogViews.swift        请求日志（过滤/搜索/详情）、App 日志
-    ProfileViews.swift    配置校验、编辑器实时校验、导入/导出、远程资源刷新
+    ProfileViews.swift    多配置切换、校验、编辑器、订阅/模块导入、Panel
     RuleViews.swift       规则 / 脚本 / 重写明细
-    SettingsView.swift    MITM CA 导出、数据管理、关于
+    SettingsView.swift    On Demand/测速模式/出站模式、MITM CA、外部资源、关于
     LiquidGlass.swift     iOS 26 液态玻璃封装（旧 SDK/旧系统自动回退材质）
     VPNManager.swift      NETunnelProviderManager 安装与启停
     ScriptScheduler.swift cron 脚本调度（前台 Timer + BGAppRefresh）
@@ -43,22 +43,24 @@ SurgeClone/
     RuleEngine.swift      按序匹配、规则集展开、延迟选优（并发锁保护）
     RemoteResources.swift RULE-SET/DOMAIN-SET 与 policy-path 下载/缓存/刷新
     NodeURI.swift         ss:// trojan:// vless:// URI 与订阅文本解析
-    LatencyTester.swift   节点 TCP 延迟测速
+    LatencyTester.swift   节点 TCP / 经代理 HTTP 延迟测速
     TrafficLog.swift      连接流量记录与累计统计（App Group 共享）
     SharedConfig.swift    App Group 共享配置与策略组选择
     DNSPacket.swift       DNS 报文编解码
     IPPacket.swift        IP/UDP 包解析与回包封装
     GeoIP.swift           纯 Swift MaxMind DB 读取器
-    Rewrite.swift         URL/Header 重写
+    Rewrite.swift         URL/Header/Body 重写、Map Local、正则安全检查
+    HostMapping.swift     [Host] 本地 DNS 映射匹配
+    ProfileLibrary.swift  多配置库模型
+    ModuleImport.swift    .sgmodule 模块解析与合并
     ScriptEngine.swift    JavaScriptCore 脚本引擎
     ScriptStore.swift     远程脚本下载与缓存
   Tunnel/               Packet Tunnel Extension
     PacketTunnelProvider.swift  虚拟 IP / DNS / 路由 + NEProxySettings
     LocalProxyServer.swift      本地 HTTP 代理（CONNECT + 普通 HTTP）
-    Upstream.swift              直连 / HTTP(S) / SOCKS5 / 协议分派（15s 超时）
-    ProxyStream.swift           ByteStream 流抽象、Relay（支持半关闭）
-    Shadowsocks.swift           SS AEAD + UDP AEAD
-    TrojanVLESS.swift           Trojan / VLESS
+    （协议实现已迁 Core/Upstream.swift、ProxyStream.swift、Shadowsocks.swift、
+      TrojanVLESS.swift，App 测速与 Tunnel 共用；Tunnel 下同名旧文件已排除
+      编译，待仓库手动删除）
     UDPRelay.swift              TUN UDP/DNS 包级中继
     DNSService.swift            DNS 转发 / DoH / Fake-IP
     MITM.swift                  本地 CA、叶子证书、TLS 终止（HTTP/1.1）
@@ -86,20 +88,32 @@ SurgeClone/
 ### 配置与规则
 
 - Surge 风格配置：`[General]`、`[Proxy]`
-  （direct/reject/http/https/socks5/ss/trojan/vless）、
-  `[Proxy Group]`（select/url-test/fallback，含 policy-path 订阅）、
-  `[Rule]`（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR /
-  IP-CIDR6 / GEOIP / DEST-PORT / RULE-SET / DOMAIN-SET / FINAL；
-  PROCESS-NAME / USER-AGENT / URL-REGEX 仍为占位）、
-  `[MITM]`、`[URL Rewrite]`、`[Header Rewrite]`、`[Script]`。
-  解析问题汇总为校验报告（错误/警告），配置页可实时校验。
+  （direct/reject 系/http/https/socks5/ss/trojan/vless）、
+  `[Proxy Group]`（select/url-test/fallback/load-balance/smart 近似/
+  subnet，含 policy-path 订阅）、`[Rule]`（DOMAIN 系含 WILDCARD、
+  IP-CIDR/6、GEOIP/GEOIP,UNKNOWN、IP-ASN、DEST/SRC/IN-PORT、SRC-IP、
+  PROTOCOL、USER-AGENT、URL-REGEX、RULE-SET、DOMAIN-SET、SCRIPT、
+  AND/OR/NOT 逻辑组合、FINAL；PROCESS-NAME/DEVICE-NAME/MAC-ADDRESS
+  在 iOS 无 API，校验警告且永不命中）、`[Host]`、`[MITM]`、
+  `[URL Rewrite]`、`[Header Rewrite]`、`[Body Rewrite]`、`[Map Local]`、
+  `[Script]`、`[Panel]`。校验含重名（节点/组/脚本/面板）、组环引用、
+  逻辑子规则、正则安全、端口/IP 表达式等，配置页可实时校验。
+- 多配置切换（新建/复制/重命名/删除/切换，切换后运行中隧道需重启
+  生效）；.sgmodule 模块导入（元数据/参数、段落合并、General/MITM
+  覆盖与 %APPEND%/%INSERT%；独立开关与订阅更新未实现，导入为一次性
+  合并进配置文本）。
+- 订阅链接一键导入 UI（粘贴/剪贴板拉取、解析节点、生成新配置或
+  合并进现有配置）；出站模式（按规则/全部直连/全局代理，设置页切换）。
 - RULE-SET / DOMAIN-SET：远程下载、App Group 缓存、过期刷新、
   规则集文本解析（类型行/纯域名/纯 IP/CIDR/Clash payload 行），
   匹配时展开；下载或解析失败保留旧缓存。
 - policy-path 策略订阅：Surge 节点行、ss:// trojan:// vless:// URI
   列表与 base64 订阅，缓存/刷新/合并进策略组（同名冲突自动改名）。
-- url-test / fallback 真实测速：节点 TCP 连接延迟（timeout/interval/
-  tolerance 可配），Tunnel 周期测速 + App 手动测速，延迟显示在策略页。
+- url-test / fallback / load-balance / smart 真实测速：TCP 握手或
+  经代理 HTTP（generate_204 类，设置页可选模式）延迟，
+  timeout/interval/tolerance 可配，测试 URL 解析顺序为组 url/test-url
+  > proxy-test-url > internet-test-url；https 测试地址经代理无法测速
+  会明确失败。Tunnel 周期测速 + App 手动测速，延迟显示在策略页。
 
 ### 协议与转发
 
@@ -112,24 +126,39 @@ SurgeClone/
 - Relay 支持半关闭；上游建连/握手统一 15 秒超时。
 - UDP 转发：DIRECT / SOCKS5 UDP / SS UDP / REJECT 分流，
   五元组会话复用与超时清理。
-- DNS：多服务器转发、DoH（RFC 8484）、DOMAIN REJECT 返回 NXDOMAIN、
-  Fake-IP 可开关（默认关）；显式上游全部无效时 SERVFAIL，
-  不静默降级明文 DNS。
-- GEOIP：纯 Swift MMDB 读取（24/28/32-bit record、全数据类型），
-  `geoip-db-url` 下载缓存；仅未压缩 .mmdb 直链、仅 IP 字面量命中。
+- DNS：多服务器转发、DoH（RFC 8484，多 DoH 逐个尝试）、
+  `[Host]` 本地映射（固定 IP/别名/server: 指定上游/script: DNS 脚本，
+  优先于规则与 Fake-IP）、always-real-ip、hijack-dns、block-quic、
+  TC 截断时 TCP 重查上游、并发上限与背压丢弃（限频日志）；
+  DOMAIN REJECT 返回 NXDOMAIN、Fake-IP 可开关（默认关）；
+  显式上游全部无效时 SERVFAIL，不静默降级明文 DNS。
+- GEOIP / IP-ASN：纯 Swift MMDB 读取（24/28/32-bit record、
+  全数据类型），`geoip-db-url` / `asn-db-url` 下载缓存，换源失败
+  保留旧库并记录状态（设置页可见）；ASN 库需自备（Surge 内置，
+  本实现不内置）；仅未压缩 .mmdb 直链、仅 IP 字面量命中。
 
 ### MITM、重写、脚本
 
-- MITM：本地 CA 自签（EC P-256、自写 DER/X.509、Keychain 存储）、
-  按 host 签发叶子证书、CONNECT 命中时 TLS 终止（HTTP/1.1）。
-  设置页可导出 CA（.cer 分享 + SHA-256 指纹 + 安装/信任引导），
-  私钥不出 Keychain。
-- URL/Header 重写：302/307/reject 系、header-add/del/replace，
-  在普通 HTTP 与 MITM 路径生效。
-- 脚本：JavaScriptCore 执行 http-request/http-response/cron/generic，
-  `$request`/`$response`/`$done`/`$httpClient`/`$notification`/
-  `$persistentStore`/`console`/`$argument`/`setTimeout`，
-  远程脚本下载缓存，cron 五段表达式调度。
+- MITM：本地 CA 自签（EC P-256、自写 DER/X.509、Keychain 存储）或
+  `ca-p12`/`ca-passphrase` 导入 PKCS#12 作为 CA（失败明确日志并
+  回退本地 CA，导入私钥只存内存）；按 host 签发叶子证书、CONNECT
+  命中时 TLS 终止（HTTP/1.1）。设置页可导出 CA（.cer 分享 +
+  SHA-256 指纹 + 安装/信任引导），本地私钥不出 Keychain。
+- URL/Header/Body 重写与 Map Local：302/307/reject 系、
+  header-add/del/replace、body 正则替换（$1 引用）与 jq 子集
+  （赋值/del）、Map Local（text/tiny-gif/base64/file、状态码/头），
+  在普通 HTTP 与 MITM 路径生效；正则有长度/输入上限与嵌套量词
+  安全检查（非完备证明）。
+- 脚本：JavaScriptCore 执行 http-request/http-response/cron/generic/
+  rule/dns/event，`$request`/`$response`/`$done`/`$httpClient`
+  （流式 8MB 上限）/`$notification`/`$persistentStore`/`console`/
+  `$argument`/`$trigger`/`$input`/`$environment`/`$network`/
+  `$utils`（geoip/ipasn/ipaso/ungzip）/`$surge`
+  （setSelectGroupPolicy/setOutboundMode/logbook）/`setTimeout`，
+  远程脚本下载缓存，cron 五段表达式调度，[Panel] 静态/动态面板
+  在策略页与配置页展示；`$httpAPI` 未提供本地服务，调用明确报错；
+  SSID/BSSID/路由器/运营商在 iOS 无公开 API，`$network` 对应字段
+  为 null。看门狗从脚本实际执行开始计时（不含排队）。
 
 ### 界面
 
@@ -137,7 +166,9 @@ SurgeClone/
   累计流量与速率估算、速率曲线、最近请求）、策略页（点选切换、延迟着色、
   搜索/排序、单组与全部测速、节点详情不展示密码/uuid）、请求页
   （过滤/搜索/详情）、配置页（校验、导入/导出、恢复示例、远程资源刷新）、
-  设置页（CA 导出、数据管理、关于）。速率由累计流量差估算，
+  设置页（On Demand 开关、测速模式、出站模式、CA 导出、外部资源
+  清单、数据管理、关于）。iPad 宽屏自动分栏（NavigationSplitView），
+  iPhone 保持 TabView。速率由累计流量差估算，
   连接结束才入账，非逐包实时。
 - iOS 26 Liquid Glass 原生适配：原生组件（TabView/NavigationStack/
   List/toolbar/sheet/searchable）用 iOS 26 SDK 编译时由系统自动套
@@ -181,24 +212,29 @@ CI 的 rust-kernel job（Ubuntu）通过。iOS 构建集成（`enable_tun2socks=
 - 原生 IPv6 默认绕过隧道（已知泄漏面）；`[General] ipv6 = true`
   启用 v6 默认路由防泄漏（v6 UDP/DNS 中继、v6 TCP 丢弃回退 IPv4，
   纯 v6 目标不可达），默认关。
-- 测速为节点 TCP 握手延迟，非经代理的 HTTP 延迟；端口可达但
-  代理认证失败时仍显示延迟。
+- 测速可选 TCP 握手或经代理 HTTP；HTTP 模式 https 测试地址经代理
+  无法测速（无公开 API 在代理流上叠 TLS），请用 http 地址。
 - DNS 上游不经代理节点；Fake-IP 模式下 IP-CIDR 规则对被假 IP
   域名不生效；GEOIP 整库载入内存，City 级大库慎用。
 - MITM 仅 DIRECT 节点解密（代理节点命中回退透传并日志）；
   仅 HTTP/1.1，h2/QUIC 不解密，证书固定 App 仍拒绝；
-  PKCS#12 未加密 keyBag 能否被 iOS 接受未经真机验证，失败自动
-  回退透传；ca-p12/ca-passphrase 导入未实现。
-- 脚本：JS 死循环无法强制杀死（看门狗只放行调用方，脚本来源
-  需可信）；body 仅 UTF-8；`$httpClient` 直连不经规则；
-  cron 后台不保证准点；`[Script]` pattern 含逗号会被误切。
+- ca-p12 导入未经真机验证，失败自动回退本地 CA 并记日志。
+- 脚本：JS 死循环无法强制杀死（看门狗只放行调用方，且排队脚本会
+  等待，来源需可信）；body 仅 UTF-8；`$httpClient` 直连不经规则；
+  cron 后台不保证准点；普通 HTTP 路径脚本钩子未接线（仅 MITM）；
+  smart 组为延迟加权近似、subnet 的 SSID 类条件在 iOS 不命中；
+  Body Rewrite jq 为子集；模块独立开关/更新未实现。
+- 桌面小组件（Widget）：评估结论暂缓——需新增 WidgetKit target 与
+  App Group 数据共享，未真机验证前签名/entitlement 风险大，
+  真机跑通后再做。
 - 规则集/订阅手动刷新只更新缓存，运行中的 Tunnel 需重启或等
   启动时后台刷新才生效。
-- 已知健壮性缺口（审查记录，待逐项修）：App/Tunnel 跨进程并发写
-  共享文件无文件协调；DNS 无 TCP 回退（TC 截断）；UDP/DNS 无
-  背压与并发上限；脚本队列看门狗含排队时间、`$httpClient` 大响应
-  全量进内存；GeoIP 换源失败可能继续用旧库；重写正则无超时；
-  配置重名/组环校验不全。
+- 健壮性：跨进程共享文件已用 flock + NSFileCoordinator 协调；
+  DNS TC 回退、UDP/DNS 背压上限、脚本看门狗不含排队、
+  `$httpClient` 流式上限、GeoIP 换源失败保留旧库并报状态、
+  正则安全检查、配置重名/组环校验均已补齐（见功能矩阵）。
+  仍存：正则检查非完备（NSRegularExpression 无超时 API）；
+  SCRIPT 规则同步求值会阻塞规则判定（上限约 6 秒）。
 
 ## 构建与 CI
 
@@ -257,11 +293,11 @@ FINAL,Proxy
 
 ## 后续路线（按优先级）
 
-1. Rust 内核集成构建验证 → 默认启用评估 → 真机实测（内存/电量/弱网）。
-2. 已有功能健壮性缺口逐项修（文件协调、DNS TCP 回退、背压等）。
-3. 经代理的 HTTP 测速、按需连接（On Demand）、小组件、订阅一键导入。
-4. 补协议：VLESS REALITY、Hysteria2、VMess（功能完善后再做）。
-5. MITM 代理节点解密、HTTP/2 解密。
+1. 真机实测（内存/电量/弱网）→ Rust 内核默认启用评估。
+2. 补全协议：Snell v5/v6、Tailscale、TrustTunnel、WireGuard、
+   VLESS REALITY、Hysteria2、VMess。
+3. MITM 代理节点解密、HTTP/2 解密；Widget 小组件。
+4. 模块独立开关/订阅更新、smart 组算法、普通 HTTP 脚本钩子。
 
 ## 合规提醒
 

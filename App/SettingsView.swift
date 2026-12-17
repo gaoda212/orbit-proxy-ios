@@ -7,6 +7,7 @@ struct SettingsView: View {
     @EnvironmentObject var vpn: VPNManager
     @State private var latencyMode: LatencyMode = SharedConfig.latencyMode()
     @State private var geoIPStatus: String? = SharedConfig.geoIPStatus()
+    @State private var outboundMode: String = SharedConfig.outboundMode()
     /// Tunnel 已发布的 MITM CA 证书（DER）；nil 表示尚未生成。
     @State private var caDER: Data?
     @State private var showClearTrafficConfirm = false
@@ -33,6 +34,7 @@ struct SettingsView: View {
                 caDER = SharedConfig.loadMITMCACertificateDER()
                 latencyMode = SharedConfig.latencyMode()
                 geoIPStatus = SharedConfig.geoIPStatus()
+                outboundMode = SharedConfig.outboundMode()
             }
             .confirmationDialog("清空请求日志与累计流量？",
                                 isPresented: $showClearTrafficConfirm,
@@ -70,6 +72,17 @@ struct SettingsView: View {
             .onChange(of: latencyMode) { mode in
                 SharedConfig.saveLatencyMode(mode)
                 state.log("测速模式切换为\(mode.displayName)")
+            }
+            Picker(selection: $outboundMode) {
+                Text("按规则").tag("rule")
+                Text("全部直连").tag("direct")
+                Text("全局代理").tag("global-proxy")
+            } label: {
+                Label("出站模式", systemImage: "arrow.triangle.branch")
+            }
+            .onChange(of: outboundMode) { mode in
+                SharedConfig.saveOutboundMode(mode)
+                state.log("出站模式切换为 \(mode)（运行中的隧道需重启连接生效）")
             }
             if let geoIPStatus {
                 Label(geoIPStatus, systemImage: "globe")
@@ -175,6 +188,11 @@ struct SettingsView: View {
 
     private var resourcesSection: some View {
         Section {
+            ForEach(externalResources, id: \.self) { resource in
+                Label(resource, systemImage: "link")
+                    .font(.footnote)
+                    .lineLimit(1)
+            }
             Button {
                 Task { await state.refreshResources() }
             } label: {
@@ -199,6 +217,35 @@ struct SettingsView: View {
         } footer: {
             Text("规则集、域名集与策略订阅的手动刷新只更新缓存，运行中的隧道需重启连接后生效。")
         }
+    }
+
+    /// 外部资源清单（只显示主机与文件名，不展示完整链接防泄漏）。
+    private var externalResources: [String] {
+        var items: [String] = []
+        for url in RemoteResources.remoteResourceURLs(profile: state.profile) {
+            items.append(Self.resourceLabel(url))
+        }
+        for script in state.profile.scripts {
+            if let path = script.scriptPath,
+               path.hasPrefix("http://") || path.hasPrefix("https://") {
+                items.append("脚本 \(script.name)：\(Self.resourceLabel(path))")
+            }
+        }
+        if let geo = state.profile.general["geoip-db-url"] {
+            items.append("GeoIP 库：\(Self.resourceLabel(geo))")
+        }
+        if let asn = state.profile.general["asn-db-url"] {
+            items.append("ASN 库：\(Self.resourceLabel(asn))")
+        }
+        return items
+    }
+
+    private static func resourceLabel(_ urlString: String) -> String {
+        guard let url = URL(string: urlString), let host = url.host else {
+            return "本地文件"
+        }
+        let file = url.lastPathComponent
+        return file.isEmpty ? host : "\(host)/…/\(file)"
     }
 
     // MARK: - 关于与限制

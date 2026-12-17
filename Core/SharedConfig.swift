@@ -137,6 +137,7 @@ public enum SharedConfig {
     private static let onDemandKey = "onDemandEnabled"
     private static let geoIPStatusKey = "geoIPStatus"
     private static let outboundModeKey = "outboundMode"
+    private static let profileLibraryKey = "profileLibrary"
 
     public static func saveProfileText(_ text: String) {
         defaults?.set(text, forKey: profileKey)
@@ -144,6 +145,20 @@ public enum SharedConfig {
     public static func loadProfileText() -> String? {
         defaults?.string(forKey: profileKey)
     }
+    /// 多配置库（JSON）；激活配置文本同时经 saveProfileText 同步。
+    public static func saveProfileLibrary(_ library: ProfileLibrary) {
+        if let data = try? JSONEncoder().encode(library) {
+            defaults?.set(data, forKey: profileLibraryKey)
+        }
+    }
+    public static func loadProfileLibrary() -> ProfileLibrary? {
+        guard let data = defaults?.data(forKey: profileLibraryKey),
+              var library = try? JSONDecoder().decode(
+                  ProfileLibrary.self, from: data) else { return nil }
+        library.normalize()
+        return library
+    }
+
     public static func saveSelections(_ selections: [String: String]) {
         defaults?.set(selections, forKey: selectionsKey)
     }

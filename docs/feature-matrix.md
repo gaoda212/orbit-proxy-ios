@@ -20,8 +20,8 @@
 | INI 段落、# / ; / // 注释、引号值 | 本次补齐 | ; 整行注释与引号剥离补齐；行内注释仅空格+# |
 | `#!include` 分离段落 | 暂缓 | 需多文件 Profile 存储模型，待多配置切换后评估 |
 | Managed / Team Profile（远程托管配置） | 暂缓 | 无服务端与签名校验设计 |
-| 多配置切换（新建/复制/重命名/删除/切换） | 暂缓 | 本阶段后续批次 |
-| 模块 .sgmodule 导入解析 | 暂缓 | 本阶段后续批次（元数据/参数/段落合并） |
+| 多配置切换（新建/复制/重命名/删除/切换） | 本次补齐 | App Group JSON 库，激活文本同步 Tunnel |
+| 模块 .sgmodule 导入解析 | 本次补齐 | 元数据/参数/段落合并；独立开关与订阅更新暂缓 |
 | 配置校验报告（重名/环引用/引用缺失） | 本次补齐 | 跨类重名、保留名、组环、脚本/Panel/Host 引用校验 |
 
 ## [General]
@@ -35,8 +35,8 @@
 | hijack-dns | 本次补齐 | UDP/53 恒拦截，该键作显式声明 |
 | ipv6 防泄漏开关 | 已实现 | 默认关 |
 | block-quic | 本次补齐 | all / all-proxy / per-policy（近似非 DIRECT）丢弃 UDP/443 |
-| proxy-test-url / internet-test-url / test-timeout | 暂缓 | 本阶段后续批次接入测速 URL 解析 |
-| skip-proxy | 暂缓 | 需 NEProxySettings exceptions 接线 |
+| proxy-test-url / internet-test-url / test-timeout | 本次补齐 | 测速 URL/超时解析顺序接入 |
+| skip-proxy | 本次补齐 | NEProxySettings exceptionList |
 | loglevel | 已实现 | 解析保留；日志分级过滤未做（NSLog 全量） |
 | tun2socks 开关（本实现特有） | 已实现 | Rust 内核默认关 |
 | geoip-db-url / asn-db-url（本实现特有） | 本次补齐 | Surge 内置库；本实现需用户提供 MMDB |
@@ -151,8 +151,8 @@
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
-| [Panel] 静态面板 | 本次补齐 | 解析 + 校验；App 展示本阶段后续批次 |
-| [Panel] 动态脚本面板 | 本次补齐 | runPanel + $input/$done 契约；App 展示后续批次 |
+| [Panel] 静态面板 | 本次补齐 | 策略页 + 配置页展示 |
+| [Panel] 动态脚本面板 | 本次补齐 | 手动刷新 + update-interval 进入页面刷新 |
 | 本地通知（脚本） | 已实现 | 需主 App 授权 |
 | 规则命中通知 | 暂缓 | |
 | On Demand 按需连接 | 本次补齐 | any-interface 规则；SSID/域名细则暂缓 |

@@ -251,9 +251,18 @@ public enum LatencyTester {
     /// 测一个策略组的全部成员节点，只保留成功者。
     /// 超时取组配置 timeout（秒），未配置默认 5 秒。
     public static func testGroup(_ group: ProxyGroup, profile: Profile) async -> [String: Int] {
-        let timeout = TimeInterval(group.timeout ?? 5)
+        // 测试 URL 解析顺序：组 url/test-url > [General] proxy-test-url
+        // > internet-test-url > 内置 generate_204。
+        let testURL = group.testURL
+            ?? profile.general["proxy-test-url"]
+            ?? profile.general["internet-test-url"]
+        let generalTimeout = profile.general["test-timeout"]
+            .flatMap { TimeInterval($0) }
+        let timeout = TimeInterval(group.timeout ?? 0) > 0
+            ? TimeInterval(group.timeout ?? 5)
+            : (generalTimeout ?? 5)
         return await testNodes(expandedNodes(of: group, profile: profile),
-                               timeout: timeout, testURL: group.testURL)
+                               timeout: timeout, testURL: testURL)
     }
 
     // MARK: - 共享存储（App Group UserDefaults，App 与 Tunnel 互通）

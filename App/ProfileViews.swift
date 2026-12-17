@@ -10,6 +10,11 @@ struct ProfileView: View {
     @State private var showRestoreConfirm = false
     @State private var importMessage: String?
     @State private var showSubscriptionImport = false
+    @State private var showModuleImport = false
+    @State private var newProfileName = ""
+    @State private var showNewProfile = false
+    @State private var renamingProfile: StoredProfile?
+    @State private var renameText = ""
 
     private var errorCount: Int { state.issues.filter { $0.level == .error }.count }
     private var warningCount: Int { state.issues.filter { $0.level == .warning }.count }
@@ -17,6 +22,7 @@ struct ProfileView: View {
     var body: some View {
         NavigationStack {
             List {
+                profilesSection
                 summarySection
                 if !state.issues.isEmpty {
                     issuesSection
@@ -40,6 +46,31 @@ struct ProfileView: View {
             .sheet(isPresented: $showSubscriptionImport) {
                 SubscriptionImportView()
                     .environmentObject(state)
+            }
+            .sheet(isPresented: $showModuleImport) {
+                ModuleImportView()
+                    .environmentObject(state)
+            }
+            .alert("新建配置", isPresented: $showNewProfile) {
+                TextField("配置名称", text: $newProfileName)
+                Button("创建") {
+                    state.createProfile(
+                        name: newProfileName.isEmpty ? "新配置" : newProfileName)
+                    newProfileName = ""
+                }
+                Button("取消", role: .cancel) { newProfileName = "" }
+            }
+            .alert("重命名配置", isPresented: Binding(
+                get: { renamingProfile != nil },
+                set: { if !$0 { renamingProfile = nil } })) {
+                TextField("配置名称", text: $renameText)
+                Button("保存") {
+                    if let profile = renamingProfile {
+                        state.renameProfile(id: profile.id, to: renameText)
+                    }
+                    renamingProfile = nil
+                }
+                Button("取消", role: .cancel) { renamingProfile = nil }
             }
             .alert("导入", isPresented: Binding(
                 get: { importMessage != nil },
@@ -71,6 +102,67 @@ struct ProfileView: View {
             }
         case .failure(let error):
             importMessage = "导入失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - 多配置
+
+    private var profilesSection: some View {
+        Section {
+            ForEach(state.profiles) { profile in
+                Button {
+                    state.switchProfile(id: profile.id)
+                } label: {
+                    HStack {
+                        Image(systemName: profile.id == state.activeProfileID
+                              ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(profile.id == state.activeProfileID
+                                             ? Color.accentColor
+                                             : Color.secondary.opacity(0.4))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(profile.name).foregroundStyle(.primary)
+                            Text(profile.updatedAt.formatted(
+                                date: .abbreviated, time: .shortened))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if profile.id == state.activeProfileID {
+                            Text("当前").font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        state.deleteProfile(id: profile.id)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                    Button {
+                        renamingProfile = profile
+                        renameText = profile.name
+                    } label: {
+                        Label("重命名", systemImage: "pencil")
+                    }
+                    Button {
+                        state.duplicateProfile(id: profile.id)
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }
+                }
+            }
+            Button {
+                showNewProfile = true
+            } label: {
+                Label("新建配置", systemImage: "plus.circle")
+            }
+        } header: {
+            Text("配置列表（\(state.profiles.count)）")
+        } footer: {
+            Text("切换配置后，运行中的隧道需重启连接才应用新配置。")
         }
     }
 
@@ -127,6 +219,11 @@ struct ProfileView: View {
                 Label("订阅链接一键导入", systemImage: "link.badge.plus")
             }
             Button {
+                showModuleImport = true
+            } label: {
+                Label("导入模块 .sgmodule", systemImage: "puzzlepiece.extension")
+            }
+            Button {
                 showImporter = true
             } label: {
                 Label("从文件导入", systemImage: "square.and.arrow.down")
@@ -174,7 +271,27 @@ struct ProfileView: View {
             } label: {
                 detailLabel("重写", systemImage: "arrow.triangle.2.circlepath",
                             count: state.profile.urlRewrites.count
-                                + state.profile.headerRewrites.count)
+                                + state.profile.headerRewrites.count
+                                + state.profile.bodyRewrites.count
+                                + state.profile.mapLocals.count)
+            }
+            NavigationLink {
+                PanelListView()
+            } label: {
+                detailLabel("信息面板 [Panel]", systemImage: "rectangle.on.rectangle",
+                            count: state.profile.panels.count)
+            }
+            HStack {
+                Label("本地映射 [Host]", systemImage: "network")
+                Spacer()
+                Text("\(state.profile.hosts.count)")
+                    .foregroundStyle(.secondary).monospacedDigit()
+            }
+            HStack {
+                Label("Map Local / Body Rewrite", systemImage: "doc.badge.gearshape")
+                Spacer()
+                Text("\(state.profile.mapLocals.count + state.profile.bodyRewrites.count)")
+                    .foregroundStyle(.secondary).monospacedDigit()
             }
             NavigationLink {
                 GeneralSettingsView()
@@ -524,6 +641,196 @@ struct SubscriptionImportView: View {
                     Button("完成") { dismiss() }
                 }
             }
+        }
+    }
+}
+
+/// [Panel] 信息面板列表：静态内容直接展示，动态脚本点刷新运行。
+struct PanelListView: View {
+    @EnvironmentObject var state: AppState
+
+    var body: some View {
+        List {
+            if state.profile.panels.isEmpty {
+                EmptyStateView(systemImage: "rectangle.on.rectangle",
+                               title: "没有信息面板",
+                               message: "在配置 [Panel] 段添加后显示在这里。")
+            } else {
+                ForEach(state.profile.panels) { panel in
+                    panelRow(panel)
+                }
+            }
+        }
+        .navigationTitle("信息面板")
+        .task {
+            // 进入页面时自动刷新带 update-interval 的动态面板。
+            for panel in state.profile.panels
+            where panel.scriptName != nil
+                && (panel.updateInterval ?? 0) > 0 {
+                _ = await state.scriptScheduler.runPanel(
+                    panel: panel, profile: state.profile,
+                    trigger: "auto-interval")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func panelRow(_ panel: PanelRule) -> some View {
+        let result = state.scriptScheduler.panelResults[panel.name]
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(result?.panelTitle ?? panel.title ?? panel.name)
+                    .font(.headline)
+                Spacer()
+                if let style = result?.panelStyle ?? panel.style {
+                    KindBadge(text: style)
+                }
+                if panel.scriptName != nil {
+                    Button {
+                        Task {
+                            _ = await state.scriptScheduler.runPanel(
+                                panel: panel, profile: state.profile)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            if let content = result?.panelContent ?? panel.content {
+                Text(content)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            if let error = result?.error {
+                Text("脚本失败：\(error)")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            if let scriptName = panel.scriptName {
+                Text("脚本：\(scriptName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// .sgmodule 模块导入：粘贴内容或拉取链接，参数可填，
+/// 合并进当前配置文本（独立开关未实现，导入后可见可改）。
+struct ModuleImportView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var moduleText = ""
+    @State private var urlText = ""
+    @State private var argumentValues: [String: String] = [:]
+    @State private var resultMessage: String?
+    @State private var isFetching = false
+
+    private var metadata: ModuleMetadata {
+        ModuleImporter.parseMetadata(moduleText)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://…（模块链接）", text: $urlText)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        Task { await fetchModule() }
+                    } label: {
+                        HStack {
+                            Label("拉取模块", systemImage: "square.and.arrow.down")
+                            Spacer()
+                            if isFetching { ProgressView() }
+                        }
+                    }
+                    .disabled(isFetching || urlText.isEmpty)
+                } header: {
+                    Text("模块链接")
+                }
+                Section {
+                    TextEditor(text: $moduleText)
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 160)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        if let text = UIPasteboard.general.string {
+                            moduleText = text
+                        }
+                    } label: {
+                        Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                    }
+                } header: {
+                    Text("模块内容")
+                } footer: {
+                    if let name = metadata.name {
+                        Text("模块：\(name)"
+                             + (metadata.description.map { " — \($0)" } ?? ""))
+                    }
+                }
+                if !metadata.arguments.isEmpty {
+                    Section("模块参数") {
+                        ForEach(metadata.arguments.keys.sorted(), id: \.self) { key in
+                            HStack {
+                                Text(key)
+                                Spacer()
+                                TextField(metadata.arguments[key] ?? "",
+                                          text: Binding(
+                                            get: { argumentValues[key] ?? "" },
+                                            set: { argumentValues[key] = $0 }))
+                                    .multilineTextAlignment(.trailing)
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                            }
+                        }
+                    }
+                }
+                if let resultMessage {
+                    Section {
+                        Text(resultMessage).font(.footnote)
+                    }
+                }
+                Section {
+                    Button {
+                        resultMessage = state.importModule(
+                            text: moduleText, arguments: argumentValues)
+                    } label: {
+                        Label("合并到当前配置", systemImage: "puzzlepiece.extension")
+                    }
+                    .disabled(moduleText.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+                } footer: {
+                    Text("Rule/Script/重写/Map Local/Host/Panel 插入对应段落顶部；"
+                         + "General/MITM 按覆盖/%APPEND%/%INSERT% 合并；"
+                         + "Proxy/Proxy Group 不允许模块调整。")
+                }
+            }
+            .navigationTitle("导入模块")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func fetchModule() async {
+        isFetching = true
+        defer { isFetching = false }
+        do {
+            moduleText = try await RemoteResources.downloadText(
+                urlString: urlText.trimmingCharacters(
+                    in: .whitespacesAndNewlines))
+            resultMessage = nil
+        } catch {
+            resultMessage = "拉取失败：\(error.localizedDescription)"
         }
     }
 }
