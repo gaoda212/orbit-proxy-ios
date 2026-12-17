@@ -173,7 +173,7 @@ enum RustProtocols {
                 "obfs", "obfs-password", "download-bandwidth",
                 "upload-bandwidth", "up", "down", "pinsha256",
                 "pin-sha256", "port-range", "port-hopping", "cc",
-                "congestion-controller",
+                "congestion-controller", "congestion-control",
             ])
             try rejectUnknownOptions(node: node, allowed: allowed)
             if let obfs = node.option("obfs"), !obfs.isEmpty {
@@ -207,7 +207,8 @@ enum RustProtocols {
                 dict["port_range"] = [start, end]
             }
             if let cc = node.option("cc")
-                ?? node.option("congestion-controller"), !cc.isEmpty {
+                ?? node.option("congestion-controller")
+                ?? node.option("congestion-control"), !cc.isEmpty {
                 dict["cc"] = cc.lowercased()
             }
         case .tuic:
@@ -227,6 +228,7 @@ enum RustProtocols {
             let allowed = commonAllowed.union([
                 "uuid", "udp-relay-mode", "heartbeat-interval",
                 "heartbeat", "cc", "congestion-controller",
+                "congestion-control",
                 "disable-sni", "reduce-rtt",
             ])
             try rejectUnknownOptions(node: node, allowed: allowed)
@@ -258,7 +260,8 @@ enum RustProtocols {
                 dict["heartbeat_secs"] = secs
             }
             if let cc = node.option("cc")
-                ?? node.option("congestion-controller"), !cc.isEmpty {
+                ?? node.option("congestion-controller")
+                ?? node.option("congestion-control"), !cc.isEmpty {
                 dict["cc"] = cc.lowercased()
             }
         case .snell:
@@ -331,7 +334,11 @@ enum RustProtocols {
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 类型 \(node.kind.rawValue) 不是 Rust 协议")
         }
-        let data = try JSONSerialization.data(withJSONObject: dict)
+        // withoutEscapingSlashes：默认会把 CIDR/路径里的 / 转义
+        // 成 \/（JSON 合法但可读性差，且与 Rust 侧日志/测试的
+        // 原文匹配不一致）。
+        let data = try JSONSerialization.data(
+            withJSONObject: dict, options: [.withoutEscapingSlashes])
         return String(decoding: data, as: UTF8.self)
     }
 

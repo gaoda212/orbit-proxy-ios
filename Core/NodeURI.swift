@@ -457,7 +457,10 @@ public enum NodeURI {
                 if options["sni"] == nil, !value.isEmpty {
                     options["sni"] = value
                 }
-            case "congestion-controller":
+            case "congestion-control", "congestion-controller":
+                // URI 规范参数名 congestion_control 归一后为
+                // congestion-control；congestion-controller 为
+                // 配置行写法别名，两者都映射到 cc。
                 if !value.isEmpty { options["cc"] = value.lowercased() }
             case "disable-sni", "reduce-rtt":
                 if isTruthy(value) { options[normalized] = "true" }
