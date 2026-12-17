@@ -1,15 +1,10 @@
 name: iOS Build Check (unsigned)
 
-# 无 Mac 时用 GitHub Actions 的 macOS runner 验证代码能编译。
-# 注意：CODE_SIGNING_ALLOWED=NO 的产物没有签名、没有 NetworkExtension
-# entitlement，不能安装到真机运行——它只证明“代码能编译过”。
-#
-# Rust tun2socks 内核（TCP TUN 转发，rust/tun2socks）：
-# - rust-kernel job 在 Ubuntu 上跑 cargo test，验证内核逻辑；
-# - iOS 构建默认不启用内核（TUN2SOCKS_ENABLED=0，TCP 走系统代理
-#   原路径），手动触发 workflow 并勾选 enable_tun2socks 时才安装
-#   Rust iOS target 并以 TUN2SOCKS_ENABLED=1 编译链接内核。
-#   先确保默认构建跑绿，再开这个开关验证内核集成。
+# Orbit 无签名编译检查：CODE_SIGNING_ALLOWED=NO 的产物没有签名、
+# 没有 NetworkExtension entitlement，不能安装到真机——只证明能编译。
+# Rust 核心（单一 workspace / liborbit_rust.a）默认关，手动触发时
+# 可勾选 enable_tun2socks（TCP TUN 内核）与 enable_rust_protocols
+# （Vision/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel）验证集成。
 
 on:
   push:
@@ -18,67 +13,62 @@ on:
   workflow_dispatch:
     inputs:
       enable_tun2socks:
-        description: "启用 Rust tun2socks 内核（TCP TUN 转发）编译"
+        description: "启用 Rust tun2socks 内核编译"
+        type: boolean
+        default: false
+      enable_rust_protocols:
+        description: "启用 Rust 协议库编译"
         type: boolean
         default: false
 
 jobs:
   rust-kernel:
-    name: Rust tun2socks kernel tests
+    name: Rust core tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - name: Show Rust toolchain
         run: |
           rustc --version
           cargo --version
-
-      - name: Run kernel unit tests
-        working-directory: rust/tun2socks
-        run: cargo test --locked
+      - name: Run Rust workspace tests
+        working-directory: rust
+        run: cargo test --workspace --all-features --locked
 
   build:
     runs-on: macos-15-intel
     env:
-      # push / PR 时 inputs 为空，表达式结果为 "0"（默认不启用内核）。
       TUN2SOCKS_ENABLED: ${{ inputs.enable_tun2socks && '1' || '0' }}
+      RUST_PROTOCOLS_ENABLED: ${{ inputs.enable_rust_protocols && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
-
       - name: Install XcodeGen
         run: brew install xcodegen
-
       - name: Generate Xcode project
         run: xcodegen generate
-
-      # 仅启用内核时需要：macOS runner 镜像预装 rustup，
-      # 这里补 iOS 三个 target（真机 arm64 + 模拟器 arm64/x86_64）。
-      # Tunnel target 的构建脚本也会尝试 rustup target add，
-      # 提前装好可让失败更早、日志更清楚。
-      - name: Install Rust iOS targets (tun2socks)
-        if: env.TUN2SOCKS_ENABLED == '1'
+      - name: Install Rust iOS targets
+        if: env.TUN2SOCKS_ENABLED == '1' || env.RUST_PROTOCOLS_ENABLED == '1'
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           rustc --version
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-
       - name: Build (no signing)
         run: |
           xcodebuild build \
-            -project SurgeClone.xcodeproj \
-            -scheme SurgeClone \
+            -project Orbit.xcodeproj \
+            -scheme Orbit \
             -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED"
-
+            TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
+            RUST_PROTOCOLS_ENABLED="$RUST_PROTOCOLS_ENABLED"
       - name: Run unit tests (simulator, no signing)
         run: |
           xcodebuild test \
-            -project SurgeClone.xcodeproj \
-            -scheme SurgeClone \
+            -project Orbit.xcodeproj \
+            -scheme Orbit \
             -destination 'platform=iOS Simulator,name=iPhone 17' \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED"
+            TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
+            RUST_PROTOCOLS_ENABLED="$RUST_PROTOCOLS_ENABLED"
