@@ -9,7 +9,6 @@
 // 均按公开规范（BLAKE3 论文、FIPS 197、draft-irtf-cfrg-xchacha）
 // 独立实现，测试向量见 Tests/ProtocolBatchATests.swift。
 import Foundation
-import CryptoKit
 
 // MARK: - BLAKE3
 
@@ -390,8 +389,14 @@ enum AESBlock {
 // MARK: - HChaCha20 / XChaCha20-Poly1305
 
 /// XChaCha20-Poly1305（24 字节 nonce）：HChaCha20 从 key 与 nonce
-/// 前 16 字节派生子密钥，再用 CryptoKit ChaChaPoly 以
-/// nonce = 0x00000000 || nonce[16..<24] 完成 AEAD。
+/// 前 16 字节派生子密钥，再以 nonce = 0x00000000 || nonce[16..<24]
+/// 做 ChaCha20-Poly1305 AEAD（RFC 8439）。
+/// AEAD 本体自研纯 Swift 实现，不走 CryptoKit ChaChaPoly：
+/// CI 的 x86_64 模拟器上该路径曾反复使测试进程 unexpected exit
+/// 并挂起重启（200 测试 0 断言失败但步骤耗时 15 分钟），
+/// 纯实现同时让本文件零 CryptoKit 依赖、行为跨平台一致。
+/// 正确性由 RFC 8439 向量与 draft-irtf-cfrg-xchacha 向量锁定
+/// （Tests/ProtocolBatchATests.swift CryptoPrimitiveTests）。
 enum XChaChaPoly {
     static func hChaCha20(key: Data, nonce16: Data) -> Data {
         // 不用 precondition：长度异常时补零/截断到固定尺寸，
@@ -434,9 +439,7 @@ enum XChaChaPoly {
         }
         let subkey = hChaCha20(key: key, nonce16: Data(nonce24.prefix(16)))
         let nonce = Data([0, 0, 0, 0]) + Data(nonce24.suffix(8))
-        let box = try ChaChaPoly.seal(plaintext, using: SymmetricKey(data: subkey),
-                                      nonce: ChaChaPoly.Nonce(data: nonce))
-        return box.ciphertext + box.tag
+        return ChaChaPoly1305.seal(plaintext, key: subkey, nonce12: nonce)
     }
 
     /// 解密 ciphertext || tag，校验失败抛错。
@@ -446,11 +449,11 @@ enum XChaChaPoly {
         }
         let subkey = hChaCha20(key: key, nonce16: Data(nonce24.prefix(16)))
         let nonce = Data([0, 0, 0, 0]) + Data(nonce24.suffix(8))
-        let box = try ChaChaPoly.SealedBox(
-            nonce: ChaChaPoly.Nonce(data: nonce),
-            ciphertext: Data(sealed.prefix(sealed.count - 16)),
-            tag: Data(sealed.suffix(16)))
-        return try ChaChaPoly.open(box, using: SymmetricKey(data: subkey))
+        guard let plaintext = ChaChaPoly1305.open(sealed, key: subkey,
+                                                  nonce12: nonce) else {
+            throw Upstream.UpstreamError.handshakeFailed("XChaCha20-Poly1305 认证失败")
+        }
+        return plaintext
     }
 
     private static func littleEndianWord(_ bytes: [UInt8], offset: Int) -> UInt32 {
@@ -467,6 +470,251 @@ enum XChaChaPoly {
         s[c] = s[c] &+ s[d]; s[b] ^= s[c]; s[b] = (s[b] << 12) | (s[b] >> 20)
         s[a] = s[a] &+ s[b]; s[d] ^= s[a]; s[d] = (s[d] << 8) | (s[d] >> 24)
         s[c] = s[c] &+ s[d]; s[b] ^= s[c]; s[b] = (s[b] << 7) | (s[b] >> 25)
+    }
+}
+
+
+// MARK: - ChaCha20-Poly1305（RFC 8439，纯 Swift）
+
+/// ChaCha20-Poly1305 AEAD（12 字节 nonce、无 AAD 场景；
+/// 内部保留 AAD 参数供向量测试）。Poly1305 用 26-bit limb
+/// 实现（乘积 52-bit、5 项求和不溢出 UInt64）。
+enum ChaChaPoly1305 {
+    /// 返回 ciphertext || tag（16 字节）。key 32 字节、nonce12 12 字节，
+    /// 调用方已校验长度；长度异常时按补零处理不 trap。
+    static func seal(_ plaintext: Data, key: Data, nonce12: Data,
+                     aad: Data = Data()) -> Data {
+        let polyKey = Data(chachaBlock(key: key, counter: 0,
+                                       nonce12: nonce12).prefix(32))
+        let ciphertext = chachaXOR(plaintext, key: key, counter: 1,
+                                   nonce12: nonce12)
+        let tag = poly1305(macData(aad: aad, ciphertext: ciphertext),
+                           key: polyKey)
+        return ciphertext + tag
+    }
+
+    /// 解密 ciphertext || tag；认证失败返回 nil。
+    static func open(_ sealed: Data, key: Data, nonce12: Data,
+                     aad: Data = Data()) -> Data? {
+        guard sealed.count >= 16 else { return nil }
+        let ciphertext = Data(sealed.prefix(sealed.count - 16))
+        let tag = Data(sealed.suffix(16))
+        let polyKey = Data(chachaBlock(key: key, counter: 0,
+                                       nonce12: nonce12).prefix(32))
+        let expected = poly1305(macData(aad: aad, ciphertext: ciphertext),
+                                key: polyKey)
+        var diff: UInt8 = 0
+        for i in 0..<16 { diff |= expected[expected.startIndex + i] ^ tag[tag.startIndex + i] }
+        guard diff == 0 else { return nil }
+        return chachaXOR(ciphertext, key: key, counter: 1, nonce12: nonce12)
+    }
+
+    private static func macData(aad: Data, ciphertext: Data) -> Data {
+        var out = Data()
+        out += aad
+        out += Data(repeating: 0, count: (16 - aad.count % 16) % 16)
+        out += ciphertext
+        out += Data(repeating: 0, count: (16 - ciphertext.count % 16) % 16)
+        for length in [aad.count, ciphertext.count] {
+            var value = UInt64(length)
+            for _ in 0..<8 {
+                out.append(UInt8(value & 0xFF))
+                value >>= 8
+            }
+        }
+        return out
+    }
+
+    // MARK: ChaCha20
+
+    private static func chachaBlock(key: Data, counter: UInt32,
+                                    nonce12: Data) -> Data {
+        let keyBytes = [UInt8](key)
+        let nonceBytes = [UInt8](nonce12)
+        var state: [UInt32] = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574,
+                               0, 0, 0, 0, 0, 0, 0, 0, counter, 0, 0, 0]
+        for i in 0..<8 {
+            state[4 + i] = word(keyBytes, offset: i * 4)
+        }
+        for i in 0..<3 {
+            state[13 + i] = word(nonceBytes, offset: i * 4)
+        }
+        var working = state
+        for _ in 0..<10 {
+            quarterRound(&working, 0, 4, 8, 12)
+            quarterRound(&working, 1, 5, 9, 13)
+            quarterRound(&working, 2, 6, 10, 14)
+            quarterRound(&working, 3, 7, 11, 15)
+            quarterRound(&working, 0, 5, 10, 15)
+            quarterRound(&working, 1, 6, 11, 12)
+            quarterRound(&working, 2, 7, 8, 13)
+            quarterRound(&working, 3, 4, 9, 14)
+        }
+        var out = Data()
+        for i in 0..<16 {
+            let value = working[i] &+ state[i]
+            out.append(UInt8(value & 0xFF))
+            out.append(UInt8((value >> 8) & 0xFF))
+            out.append(UInt8((value >> 16) & 0xFF))
+            out.append(UInt8((value >> 24) & 0xFF))
+        }
+        return out
+    }
+
+    private static func chachaXOR(_ data: Data, key: Data, counter: UInt32,
+                                  nonce12: Data) -> Data {
+        var out = Data()
+        out.reserveCapacity(data.count)
+        var blockCounter = counter
+        var offset = data.startIndex
+        while offset < data.endIndex {
+            let keystream = chachaBlock(key: key, counter: blockCounter,
+                                        nonce12: nonce12)
+            blockCounter &+= 1
+            let chunk = data[offset..<min(offset + 64, data.endIndex)]
+            for (index, byte) in chunk.enumerated() {
+                out.append(byte ^ keystream[keystream.startIndex + index])
+            }
+            offset += chunk.count
+        }
+        return out
+    }
+
+    private static func word(_ bytes: [UInt8], offset: Int) -> UInt32 {
+        func byte(_ index: Int) -> UInt32 {
+            index < bytes.count ? UInt32(bytes[index]) : 0
+        }
+        return byte(offset) | (byte(offset + 1) << 8)
+            | (byte(offset + 2) << 16) | (byte(offset + 3) << 24)
+    }
+
+    private static func quarterRound(_ s: inout [UInt32], _ a: Int, _ b: Int,
+                                     _ c: Int, _ d: Int) {
+        s[a] = s[a] &+ s[b]; s[d] ^= s[a]; s[d] = (s[d] << 16) | (s[d] >> 16)
+        s[c] = s[c] &+ s[d]; s[b] ^= s[c]; s[b] = (s[b] << 12) | (s[b] >> 20)
+        s[a] = s[a] &+ s[b]; s[d] ^= s[a]; s[d] = (s[d] << 8) | (s[d] >> 24)
+        s[c] = s[c] &+ s[d]; s[b] ^= s[c]; s[b] = (s[b] << 7) | (s[b] >> 25)
+    }
+
+    // MARK: Poly1305（26-bit limb）
+
+    private static let limbMask: UInt64 = 0x3FF_FFFF
+
+    private static func poly1305(_ message: Data, key: Data) -> Data {
+        let keyBytes = [UInt8](key)
+        var rBytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<16 where i < keyBytes.count { rBytes[i] = keyBytes[i] }
+        // clamp
+        rBytes[3] &= 15; rBytes[7] &= 15; rBytes[11] &= 15; rBytes[15] &= 15
+        rBytes[4] &= 252; rBytes[8] &= 252; rBytes[12] &= 252
+        let r = limbs(from: rBytes)
+        let s = r.map { $0 * 5 }
+        var h: [UInt64] = [0, 0, 0, 0, 0]
+
+        let messageBytes = [UInt8](message)
+        var offset = 0
+        while offset < messageBytes.count {
+            let blockLength = min(16, messageBytes.count - offset)
+            var block = [UInt8](messageBytes[offset..<offset + blockLength])
+            block.append(1)   // 2^(8*blockLength) 项
+            let blockLimbs = limbs(from: block)
+            for i in 0..<5 { h[i] += blockLimbs[i] }
+            // h = h * r mod (2^130 - 5)
+            var d: [UInt64] = [0, 0, 0, 0, 0]
+            for i in 0..<5 {
+                var acc: UInt64 = 0
+                for j in 0..<5 {
+                    if j <= i {
+                        acc += h[j] * r[i - j]
+                    } else {
+                        acc += h[j] * s[i - j + 5]
+                    }
+                }
+                d[i] = acc
+            }
+            var carry: UInt64 = 0
+            for i in 0..<5 {
+                d[i] += carry
+                carry = d[i] >> 26
+                h[i] = d[i] & limbMask
+            }
+            h[0] += carry * 5
+            carry = h[0] >> 26
+            h[0] &= limbMask
+            h[1] += carry
+            offset += blockLength
+        }
+
+        // 全进位传播（两遍保证每 limb < 2^26）
+        for _ in 0..<2 {
+            var carry: UInt64 = 0
+            for i in 0..<5 {
+                h[i] += carry
+                carry = h[i] >> 26
+                h[i] &= limbMask
+            }
+            h[0] += carry * 5
+            carry = h[0] >> 26
+            h[0] &= limbMask
+            h[1] += carry
+        }
+
+        // g = h + 5 - 2^130；h >= p 时选 g，否则选 h
+        var g: [Int64] = [0, 0, 0, 0, 0]
+        var carry: Int64 = 5
+        for i in 0..<5 {
+            g[i] = Int64(h[i]) + carry
+            carry = g[i] >> 26
+            g[i] &= Int64(limbMask)
+        }
+        g[4] -= Int64(1) << 26
+        let selected: [UInt64] = g[4] < 0 ? h : g.map { UInt64($0) }
+
+        // 序列化 selected（mod 2^128）并加 pad（key 后 16 字节）
+        var out = bytes(fromLimbs: selected)
+        var addCarry: UInt32 = 0
+        for i in 0..<16 {
+            let padByte: UInt32 = 16 + i < keyBytes.count
+                ? UInt32(keyBytes[16 + i]) : 0
+            let sum = UInt32(out[i]) + padByte + addCarry
+            out[i] = UInt8(sum & 0xFF)
+            addCarry = sum >> 8
+        }
+        return Data(out)
+    }
+
+    /// 小端字节串 → 5 个 26-bit limb（不足补零）。
+    private static func limbs(from bytes: [UInt8]) -> [UInt64] {
+        (0..<5).map { limb in
+            var value: UInt64 = 0
+            for bit in 0..<26 {
+                let position = limb * 26 + bit
+                let byteIndex = position / 8
+                if byteIndex < bytes.count,
+                   (bytes[byteIndex] >> UInt8(position % 8)) & 1 == 1 {
+                    value |= UInt64(1) << UInt64(bit)
+                }
+            }
+            return value
+        }
+    }
+
+    /// 5 个 26-bit limb → 16 字节小端（截断到 128 bit）。
+    private static func bytes(fromLimbs limbs: [UInt64]) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: 16)
+        for byteIndex in 0..<16 {
+            var value: UInt8 = 0
+            for bit in 0..<8 {
+                let position = byteIndex * 8 + bit
+                let limb = position / 26
+                if limb < limbs.count,
+                   (limbs[limb] >> UInt64(position % 26)) & 1 == 1 {
+                    value |= UInt8(1) << UInt8(bit)
+                }
+            }
+            out[byteIndex] = value
+        }
+        return out
     }
 }
 

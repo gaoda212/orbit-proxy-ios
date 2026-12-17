@@ -133,23 +133,75 @@ final class CryptoPrimitiveTests: XCTestCase {
             key: key, block: AESBlock.encrypt(key: key, block: plain)), plain)
     }
 
-    func testHChaChaAndXChaCha() throws {
+    // 以下三项原为单个 testHChaChaAndXChaCha，CI x86_64 模拟器上
+    // 该测试曾两次 unexpected exit 后重启判失败（断言本身全过）。
+    // 拆开并加阶段打印，崩溃时可从日志定位段落；AEAD 本体已改
+    // 纯 Swift 实现（ChaChaPoly1305），不再走 CryptoKit ChaChaPoly。
+    func testHChaCha20Vector() {
+        print("[CryptoPrimitiveTests] hChaCha20 vector start")
         // draft-irtf-cfrg-xchacha HChaCha20 向量
         let subkey = XChaChaPoly.hChaCha20(
             key: Data((0..<32).map(UInt8.init)),
             nonce16: hexData("000000090000004a0000000031415927"))
         XCTAssertEqual(hexString(subkey),
                        "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc")
+        print("[CryptoPrimitiveTests] hChaCha20 vector done")
+    }
+
+    func testChaChaPoly1305RFC8439Vector() {
+        print("[CryptoPrimitiveTests] RFC8439 AEAD vector start")
+        // RFC 8439 A.5 ChaCha20-Poly1305 AEAD 向量（含 AAD）
+        let key = hexData("808182838485868788898a8b8c8d8e8f"
+                          + "909192939495969798999a9b9c9d9e9f")
+        let nonce = hexData("070000004041424344454647")
+        let aad = hexData("50515253c0c1c2c3c4c5c6c7")
+        let plaintext = Data(("Ladies and Gentlemen of the class of '99: "
+            + "If I could offer you only one tip for the future, "
+            + "sunscreen would be it.").utf8)
+        let sealed = ChaChaPoly1305.seal(plaintext, key: key,
+                                         nonce12: nonce, aad: aad)
+        XCTAssertEqual(hexString(Data(sealed.suffix(16))),
+                       "1ae10b594f09e26a7e902ecbd0600691")
+        XCTAssertEqual(hexString(Data(sealed.prefix(16))),
+                       "d31a8d34648e60db7b86afbc53ef7ec2")
+        XCTAssertEqual(ChaChaPoly1305.open(sealed, key: key,
+                                           nonce12: nonce, aad: aad),
+                       plaintext)
+        print("[CryptoPrimitiveTests] RFC8439 AEAD vector done")
+    }
+
+    func testXChaChaSealOpen() throws {
+        print("[CryptoPrimitiveTests] XChaCha seal/open start")
         let key = Data(repeating: 7, count: 32)
         let nonce = Data(repeating: 3, count: 24)
         let sealed = try XChaChaPoly.seal(Data("hello".utf8), key: key,
                                           nonce24: nonce)
+        // 精确密文+tag 向量（独立实现交叉验证），防回归
+        XCTAssertEqual(hexString(sealed),
+                       "ec6327771a73462fdee636aaf289c305ac6521b35b")
+        print("[CryptoPrimitiveTests] XChaCha seal done")
         XCTAssertEqual(try XChaChaPoly.open(sealed, key: key, nonce24: nonce),
                        Data("hello".utf8))
-        var tampered = sealed
-        tampered[0] ^= 1
-        XCTAssertThrowsError(try XChaChaPoly.open(tampered, key: key,
-                                                  nonce24: nonce))
+        print("[CryptoPrimitiveTests] XChaCha open done")
+    }
+
+    func testXChaChaTamperRejected() throws {
+        print("[CryptoPrimitiveTests] XChaCha tamper start")
+        let key = Data(repeating: 7, count: 32)
+        let nonce = Data(repeating: 3, count: 24)
+        let sealed = try XChaChaPoly.seal(Data("hello".utf8), key: key,
+                                          nonce24: nonce)
+        var tamperedCiphertext = sealed
+        tamperedCiphertext[tamperedCiphertext.startIndex] ^= 1
+        XCTAssertThrowsError(try XChaChaPoly.open(
+            tamperedCiphertext, key: key, nonce24: nonce))
+        var tamperedTag = sealed
+        tamperedTag[tamperedTag.endIndex - 1] ^= 1
+        XCTAssertThrowsError(try XChaChaPoly.open(
+            tamperedTag, key: key, nonce24: nonce))
+        XCTAssertThrowsError(try XChaChaPoly.open(
+            Data(sealed.prefix(8)), key: key, nonce24: nonce))
+        print("[CryptoPrimitiveTests] XChaCha tamper done")
     }
 
     func testCRC32() {
