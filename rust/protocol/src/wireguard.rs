@@ -1,0 +1,2220 @@
+//! WireGuard 客户端（Rust）：Noise IKpsk2 握手、ChaCha20-Poly1305
+//! 数据面、allowed-ips 最长前缀路由、persistent-keepalive、
+//! rekey/握手重试、cookie reply（mac2）、重放窗口。
+//!
+//! 依据 WireGuard 公开协议文档（wireguard.com/protocol）与
+//! 白皮书公式自研，未复制内核/wireguard-go 代码：
+//! - Construction "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"，
+//!   Identifier "WireGuard v1 zx2c4 Jason@zx2c4.com"；
+//! - Kdf1/2/3 为 BLAKE2s HMAC 链；AEAD nonce = 0^32 ||
+//!   counter_le64；mac1 key = Hash("mac1----" || 接收方静态
+//!   公钥)，mac 为 keyed BLAKE2s 截断 16B；cookie 用
+//!   XChaCha20-Poly1305，key = Hash("cookie--" || 公钥)，
+//!   AAD 为触发它的 initiation 的 mac1；
+//! - initiation 148B / response 92B / cookie 64B / transport
+//!   头 16B，内层 IP 包填充到 16B 倍数，空包即 keepalive；
+//! - 定时器：握手重试 5s+jitter、REKEY_AFTER_TIME 120s、
+//!   REJECT_AFTER_TIME 180s、被动 keepalive 10s。
+//!
+//! TCP 经隧道需用户态 IP 栈：复用 workspace 同一 smoltcp
+//! （与 tun2socks 内核同版本同静态库），但方向相反——
+//! tun2socks 是 any_ip 终结入站 SYN，本模块是客户端栈
+//! （self-ip 为源、主动 connect、UDP socket 发数据报）。
+//! 限制：每节点一个栈实例、连接上限 128、每连接缓冲
+//! 64KiB；域名目标优先经隧道内 dns-server 解析（A/AAAA），
+//! 未配置 dns-server 时本地解析（可能泄漏域名到本地 DNS，
+//! 与 Surge 无 dns-server 的 peer-to-peer 定位一致地在
+//! README 注明）；ICMP 不转发；入站连接（allow-peer-access /
+//! listen-port）未实现，配置出现明确报错。
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use blake2::digest::{Digest as _, FixedOutput, KeyInit as BlakeKeyInit};
+use blake2::{Blake2s256, Blake2sMac};
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
+use tokio::sync::mpsc;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use crate::config::NodeConfig;
+use crate::quic_client::{Event, EventSink};
+
+const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
+const LABEL_MAC1: &[u8] = b"mac1----";
+const LABEL_COOKIE: &[u8] = b"cookie--";
+
+pub const MSG_INITIATION: u8 = 1;
+pub const MSG_RESPONSE: u8 = 2;
+pub const MSG_COOKIE: u8 = 3;
+pub const MSG_TRANSPORT: u8 = 4;
+
+const REKEY_AFTER_SECS: u64 = 120;
+const REJECT_AFTER_SECS: u64 = 180;
+const HANDSHAKE_RETRY_SECS: u64 = 5;
+const HANDSHAKE_ATTEMPT_LIMIT_SECS: u64 = 90;
+const PASSIVE_KEEPALIVE_SECS: u64 = 10;
+const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
+
+// MARK: - 基础密码学（BLAKE2s / HMAC / KDF / AEAD / X25519）
+
+pub fn hash(data: &[u8]) -> [u8; 32] {
+    Blake2s256::digest(data).into()
+}
+
+fn hash2(a: &[u8], b: &[u8]) -> [u8; 32] {
+    Blake2s256::new()
+        .chain_update(a)
+        .chain_update(b)
+        .finalize()
+        .into()
+}
+
+/// BLAKE2s keyed MAC，输出 out_len 字节（16 或 32）。
+fn mac(key: &[u8], data: &[u8], out_len: usize) -> Vec<u8> {
+    // blake2 crate 的 Mac 类型以输出长度为类型参数；16/32 分别走
+    // Blake2sMac<U16>/Blake2s256 的 keyed 构造。
+    if out_len == 16 {
+        let mut m = <Blake2sMac<blake2::digest::consts::U16> as BlakeKeyInit>::new_from_slice(key)
+            .expect("mac key");
+        blake2::digest::Update::update(&mut m, data);
+        m.finalize_fixed().to_vec()
+    } else {
+        // HMAC-BLAKE2s（RFC 2104 构造，块长 64）。
+        hmac_blake2s(key, data).to_vec()
+    }
+}
+
+fn hmac_blake2s(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..32].copy_from_slice(&hash(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = key_block[i] ^ 0x36;
+        opad[i] = key_block[i] ^ 0x5c;
+    }
+    let inner_hash = Blake2s256::new()
+        .chain_update(ipad)
+        .chain_update(data)
+        .finalize();
+    Blake2s256::new()
+        .chain_update(opad)
+        .chain_update(inner_hash)
+        .finalize()
+        .into()
+}
+
+fn kdf1(chain: &[u8; 32], input: &[u8]) -> [u8; 32] {
+    let t = hmac_blake2s(chain, input);
+    hmac_blake2s(&t, &[0x01])
+}
+
+fn kdf2(chain: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let t = hmac_blake2s(chain, input);
+    let out1 = hmac_blake2s(&t, &[0x01]);
+    let mut buf = out1.to_vec();
+    buf.push(0x02);
+    let out2 = hmac_blake2s(&t, &buf);
+    (out1, out2)
+}
+
+fn kdf3(chain: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let t = hmac_blake2s(chain, input);
+    let out1 = hmac_blake2s(&t, &[0x01]);
+    let mut buf = out1.to_vec();
+    buf.push(0x02);
+    let out2 = hmac_blake2s(&t, &buf);
+    let mut buf = out2.to_vec();
+    buf.push(0x03);
+    let out3 = hmac_blake2s(&t, &buf);
+    (out1, out2, out3)
+}
+
+fn aead_seal(key: &[u8; 32], counter: u64, plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload { msg: plaintext, aad },
+        )
+        .expect("chacha seal")
+}
+
+fn aead_open(
+    key: &[u8; 32],
+    counter: u64,
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, String> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    cipher
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            Payload { msg: ciphertext, aad },
+        )
+        .map_err(|_| "wireguard AEAD 解密失败".to_string())
+}
+
+fn dh(private: &[u8; 32], public: &[u8; 32]) -> [u8; 32] {
+    let secret = StaticSecret::from(*private);
+    *secret
+        .diffie_hellman(&PublicKey::from(*public))
+        .as_bytes()
+}
+
+pub fn public_from_private(private: &[u8; 32]) -> [u8; 32] {
+    *PublicKey::from(&StaticSecret::from(*private)).as_bytes()
+}
+
+fn random_key() -> [u8; 32] {
+    let v = crate::random_bytes(32);
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&v);
+    k
+}
+
+/// TAI64N 时间戳（12B）：秒 = unix + 2^62 + 10，纳秒 BE。
+pub fn tai64n_now() -> [u8; 12] {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    tai64n(now.as_secs(), now.subsec_nanos())
+}
+
+pub fn tai64n(unix_secs: u64, nanos: u32) -> [u8; 12] {
+    let secs = unix_secs + (1u64 << 62) + 10;
+    let mut out = [0u8; 12];
+    out[..8].copy_from_slice(&secs.to_be_bytes());
+    out[8..].copy_from_slice(&nanos.to_be_bytes());
+    out
+}
+
+/// 密钥解析：base64（44 字符）或 64 hex。
+pub fn parse_key(raw: &str) -> Option<[u8; 32]> {
+    let raw = raw.trim();
+    if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        return Some(out);
+    }
+    let decoded = crate::snell::base64_decode(raw)?;
+    if decoded.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    Some(out)
+}
+
+// MARK: - allowed-ips
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNet {
+    pub addr: IpAddr,
+    pub prefix: u8,
+}
+
+impl IpNet {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        let (addr_str, prefix_str) = match raw.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (raw, None),
+        };
+        let addr: IpAddr = addr_str.trim().parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix_str {
+            Some(p) => p.trim().parse::<u8>().ok()?,
+            None => max,
+        };
+        if prefix > max {
+            return None;
+        }
+        Some(Self { addr, prefix })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.prefix)
+                };
+                u32::from(net) & mask == u32::from(ip) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.prefix)
+                };
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 最长前缀匹配选 peer 下标。
+pub fn route_peer(peers_allowed: &[Vec<IpNet>], dst: IpAddr) -> Option<usize> {
+    let mut best: Option<(u8, usize)> = None;
+    for (i, nets) in peers_allowed.iter().enumerate() {
+        for net in nets {
+            if net.contains(dst)
+                && best.map(|(p, _)| net.prefix > p).unwrap_or(true)
+            {
+                best = Some((net.prefix, i));
+            }
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+// MARK: - 配置校验
+
+pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
+    if parse_key(&cfg.private_key).is_none() {
+        return Err(
+            "wireguard private-key 应为 32 字节密钥的 base64 或 64 hex".into(),
+        );
+    }
+    if cfg.self_ip.is_empty() && cfg.self_ip_v6.is_empty() {
+        return Err("wireguard 缺少 self-ip/self-ip-v6".into());
+    }
+    if !cfg.self_ip.is_empty()
+        && cfg.self_ip.parse::<Ipv4Addr>().is_err()
+    {
+        return Err(format!("wireguard self-ip 无效：{}", cfg.self_ip));
+    }
+    if !cfg.self_ip_v6.is_empty()
+        && cfg.self_ip_v6.parse::<Ipv6Addr>().is_err()
+    {
+        return Err(format!(
+            "wireguard self-ip-v6 无效：{}",
+            cfg.self_ip_v6
+        ));
+    }
+    if cfg.mtu != 0 && !(576..=1420).contains(&cfg.mtu) {
+        return Err(format!(
+            "wireguard mtu={} 超出 576-1420（Surge 手册范围）",
+            cfg.mtu
+        ));
+    }
+    for dns in &cfg.dns_servers {
+        if dns.parse::<IpAddr>().is_err() {
+            return Err(format!(
+                "wireguard dns-server 应为 IP 字面量：{dns}"
+            ));
+        }
+    }
+    if cfg.peers.is_empty() {
+        return Err("wireguard 缺少 peer".into());
+    }
+    for peer in &cfg.peers {
+        if parse_key(&peer.public_key).is_none() {
+            return Err(
+                "wireguard peer public-key 应为 32 字节密钥的 base64 或 64 hex"
+                    .into(),
+            );
+        }
+        if !peer.preshared_key.is_empty()
+            && parse_key(&peer.preshared_key).is_none()
+        {
+            return Err(
+                "wireguard peer preshared-key 应为 32 字节密钥的 base64 或 64 hex"
+                    .into(),
+            );
+        }
+        if peer.allowed_ips.is_empty() {
+            return Err("wireguard peer 缺少 allowed-ips".into());
+        }
+        for net in &peer.allowed_ips {
+            if IpNet::parse(net).is_none() {
+                return Err(format!(
+                    "wireguard allowed-ips 无效：{net}"
+                ));
+            }
+        }
+        if peer.endpoint.is_empty() {
+            return Err(
+                "wireguard peer 缺少 endpoint（listen-port 入站模式未实现）"
+                    .into(),
+            );
+        }
+        parse_endpoint(&peer.endpoint)?;
+        if peer.keepalive > 65535 {
+            return Err("wireguard keepalive 超出 0-65535".into());
+        }
+        if !peer.client_id.is_empty()
+            && !(peer.client_id.len() == 6
+                && peer.client_id.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err("wireguard client-id 应为 3 字节 hex".into());
+        }
+    }
+    Ok(())
+}
+
+/// endpoint host:port（IPv6 须 [..]:port）。
+pub fn parse_endpoint(raw: &str) -> Result<(String, u16), String> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return Err(format!("wireguard endpoint 无效：{raw}"));
+        };
+        let host = &rest[..close];
+        let port_str = rest[close + 1..]
+            .strip_prefix(':')
+            .ok_or_else(|| format!("wireguard endpoint 缺少端口：{raw}"))?;
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("wireguard endpoint 端口无效：{raw}"))?;
+        if port == 0 {
+            return Err(format!("wireguard endpoint 端口无效：{raw}"));
+        }
+        return Ok((host.to_string(), port));
+    }
+    let Some(colon) = raw.rfind(':') else {
+        return Err(format!("wireguard endpoint 缺少端口：{raw}"));
+    };
+    let host = &raw[..colon];
+    if host.is_empty() || host.contains(':') {
+        return Err(format!(
+            "wireguard endpoint 无效（IPv6 须加方括号）：{raw}"
+        ));
+    }
+    let port: u16 = raw[colon + 1..]
+        .parse()
+        .map_err(|_| format!("wireguard endpoint 端口无效：{raw}"))?;
+    if port == 0 {
+        return Err(format!("wireguard endpoint 端口无效：{raw}"));
+    }
+    Ok((host.to_string(), port))
+}
+
+// MARK: - Peer 密码学状态机
+
+struct Session {
+    send_key: [u8; 32],
+    recv_key: [u8; 32],
+    send_counter: u64,
+    /// 我们选的索引（peer 发给我们时填 receiver）。
+    our_index: u32,
+    /// peer 选的索引（我们发送时填 receiver）。
+    remote_index: u32,
+    created: Instant,
+    is_initiator: bool,
+    /// responder 侧新会话须等首个 transport 包确认后才可发送。
+    confirmed: bool,
+    replay: ReplayWindow,
+}
+
+struct ReplayWindow {
+    highest: Option<u64>,
+    bitmap: [u64; 32], // 2048 位
+}
+
+impl ReplayWindow {
+    fn new() -> Self {
+        Self { highest: None, bitmap: [0; 32] }
+    }
+
+    /// 检查并记录 counter；重放/过旧返回 false。
+    fn check(&mut self, counter: u64) -> bool {
+        match self.highest {
+            None => {
+                self.highest = Some(counter);
+                self.bitmap[0] = 1;
+                true
+            }
+            Some(highest) => {
+                if counter > highest {
+                    let shift = counter - highest;
+                    if shift >= 2048 {
+                        self.bitmap = [0; 32];
+                    } else {
+                        // bitmap 左移 shift 位（bit0 = highest）。
+                        let word_shift = (shift / 64) as usize;
+                        let bit_shift = (shift % 64) as u32;
+                        let mut next = [0u64; 32];
+                        for i in (0..32).rev() {
+                            let mut v = 0u64;
+                            if i >= word_shift {
+                                v = self.bitmap[i - word_shift] << bit_shift;
+                                if bit_shift > 0 && i > word_shift {
+                                    v |= self.bitmap[i - word_shift - 1]
+                                        >> (64 - bit_shift);
+                                }
+                            }
+                            next[i] = v;
+                        }
+                        self.bitmap = next;
+                    }
+                    self.bitmap[0] |= 1;
+                    self.highest = Some(counter);
+                    true
+                } else {
+                    let diff = highest - counter;
+                    if diff >= 2048 {
+                        return false;
+                    }
+                    let word = (diff / 64) as usize;
+                    let bit = 1u64 << (diff % 64);
+                    if self.bitmap[word] & bit != 0 {
+                        return false;
+                    }
+                    self.bitmap[word] |= bit;
+                    true
+                }
+            }
+        }
+    }
+}
+
+struct PendingHandshake {
+    chain: [u8; 32],
+    hash: [u8; 32],
+    ephemeral_private: [u8; 32],
+    our_index: u32,
+    sent_at: Instant,
+    first_sent_at: Instant,
+    mac1: [u8; 16],
+}
+
+/// 单 peer 密码学状态机（传输无关，假 peer 测试直接驱动）。
+pub struct PeerCrypto {
+    static_private: [u8; 32],
+    static_public: [u8; 32],
+    peer_public: [u8; 32],
+    preshared: [u8; 32],
+    client_id: Option<[u8; 3]>,
+    session: Option<Session>,
+    /// 上一会话（仅接收，rekey 过渡期）。
+    prev_session: Option<Session>,
+    pending: Option<PendingHandshake>,
+    last_timestamp: [u8; 12],
+    cookie: Option<([u8; 16], Instant)>,
+    pub last_send: Option<Instant>,
+    pub last_recv: Option<Instant>,
+    pub last_handshake: Option<Instant>,
+}
+
+impl PeerCrypto {
+    pub fn new(
+        static_private: [u8; 32],
+        peer_public: [u8; 32],
+        preshared: [u8; 32],
+        client_id: Option<[u8; 3]>,
+    ) -> Self {
+        Self {
+            static_public: public_from_private(&static_private),
+            static_private,
+            peer_public,
+            preshared,
+            client_id,
+            session: None,
+            prev_session: None,
+            pending: None,
+            last_timestamp: [0; 12],
+            cookie: None,
+            last_send: None,
+            last_recv: None,
+            last_handshake: None,
+        }
+    }
+
+    pub fn has_session(&self) -> bool {
+        self.session
+            .as_ref()
+            .map(|s| s.created.elapsed().as_secs() < REJECT_AFTER_SECS)
+            .unwrap_or(false)
+    }
+
+    pub fn session_age_secs(&self) -> Option<u64> {
+        self.session
+            .as_ref()
+            .map(|s| s.created.elapsed().as_secs())
+    }
+
+    pub fn is_initiator_session(&self) -> bool {
+        self.session.as_ref().map(|s| s.is_initiator).unwrap_or(false)
+    }
+
+    fn apply_client_id(&self, msg: &mut [u8]) {
+        if let Some(id) = self.client_id {
+            if msg.len() >= 4 {
+                msg[1..4].copy_from_slice(&id);
+            }
+        }
+    }
+
+    fn mac1_key(&self, receiver_public: &[u8; 32]) -> [u8; 32] {
+        hash2(LABEL_MAC1, receiver_public)
+    }
+
+    fn add_macs(&self, msg: &mut [u8], receiver_public: &[u8; 32]) {
+        // msg 末尾 32B 预留 mac1||mac2；mac1 覆盖其之前全部。
+        let len = msg.len();
+        let key = self.mac1_key(receiver_public);
+        let m1 = mac(&key, &msg[..len - 32], 16);
+        msg[len - 32..len - 16].copy_from_slice(&m1);
+        if let Some((cookie, at)) = &self.cookie {
+            if at.elapsed().as_secs() < 120 {
+                let m2 = mac(cookie, &msg[..len - 16], 16);
+                msg[len - 16..].copy_from_slice(&m2);
+                return;
+            }
+        }
+        msg[len - 16..].fill(0);
+    }
+
+    fn verify_mac1(&self, msg: &[u8]) -> bool {
+        if msg.len() < 32 {
+            return false;
+        }
+        let key = self.mac1_key(&self.static_public);
+        let expected = mac(&key, &msg[..msg.len() - 32], 16);
+        expected == msg[msg.len() - 32..msg.len() - 16]
+    }
+
+    /// 发起握手（新 ephemeral）。返回 148B initiation。
+    pub fn create_initiation(&mut self) -> Vec<u8> {
+        self.create_initiation_with_ephemeral(random_key(), tai64n_now())
+    }
+
+    /// 固定 ephemeral/时间戳（向量测试）。
+    pub fn create_initiation_with_ephemeral(
+        &mut self,
+        ephemeral_private: [u8; 32],
+        timestamp: [u8; 12],
+    ) -> Vec<u8> {
+        let ephemeral_public = public_from_private(&ephemeral_private);
+        let mut chain = hash(CONSTRUCTION);
+        let mut hash_state = hash2(&chain, IDENTIFIER);
+        hash_state = hash2(&hash_state, &self.peer_public);
+        chain = kdf1(&chain, &ephemeral_public);
+        hash_state = hash2(&hash_state, &ephemeral_public);
+        let (c, key) = kdf2(&chain, &dh(&ephemeral_private, &self.peer_public));
+        chain = c;
+        let static_enc = aead_seal(&key, 0, &self.static_public, &hash_state);
+        hash_state = hash2(&hash_state, &static_enc);
+        let (c, key) =
+            kdf2(&chain, &dh(&self.static_private, &self.peer_public));
+        chain = c;
+        let ts_enc = aead_seal(&key, 0, &timestamp, &hash_state);
+        hash_state = hash2(&hash_state, &ts_enc);
+
+        let our_index = crate::random_u32();
+        let mut msg = Vec::with_capacity(148);
+        msg.push(MSG_INITIATION);
+        msg.extend_from_slice(&[0, 0, 0]);
+        msg.extend_from_slice(&our_index.to_le_bytes());
+        msg.extend_from_slice(&ephemeral_public);
+        msg.extend_from_slice(&static_enc);
+        msg.extend_from_slice(&ts_enc);
+        msg.extend_from_slice(&[0u8; 32]);
+        self.apply_client_id(&mut msg);
+        self.add_macs(&mut msg, &self.peer_public);
+        let mut mac1 = [0u8; 16];
+        mac1.copy_from_slice(&msg[116..132]);
+        let now = Instant::now();
+        let first_sent_at = self
+            .pending
+            .as_ref()
+            .map(|p| p.first_sent_at)
+            .unwrap_or(now);
+        self.pending = Some(PendingHandshake {
+            chain,
+            hash: hash_state,
+            ephemeral_private,
+            our_index,
+            sent_at: now,
+            first_sent_at,
+            mac1,
+        });
+        self.last_send = Some(now);
+        msg
+    }
+
+    /// 处理 response（92B），成功建立 initiator 会话。
+    pub fn handle_response(&mut self, msg: &[u8]) -> Result<(), String> {
+        if msg.len() != 92 || msg[0] != MSG_RESPONSE {
+            return Err("wireguard response 长度/类型不符".into());
+        }
+        if !self.verify_mac1(msg) {
+            return Err("wireguard response mac1 校验失败".into());
+        }
+        let remote_index =
+            u32::from_le_bytes(msg[4..8].try_into().unwrap());
+        let receiver_index =
+            u32::from_le_bytes(msg[8..12].try_into().unwrap());
+        let pending = self
+            .pending
+            .take()
+            .ok_or("wireguard 收到无对应 initiation 的 response")?;
+        if receiver_index != pending.our_index {
+            self.pending = Some(pending);
+            return Err("wireguard response receiver index 不符".into());
+        }
+        let ephemeral_public: [u8; 32] = msg[12..44].try_into().unwrap();
+        let mut chain = kdf1(&pending.chain, &ephemeral_public);
+        let mut hash_state = hash2(&pending.hash, &ephemeral_public);
+        chain = kdf1(
+            &chain,
+            &dh(&pending.ephemeral_private, &ephemeral_public),
+        );
+        chain = kdf1(
+            &chain,
+            &dh(&self.static_private, &ephemeral_public),
+        );
+        let (c, tau, key) = kdf3(&chain, &self.preshared);
+        chain = c;
+        hash_state = hash2(&hash_state, &tau);
+        let empty = aead_open(&key, 0, &msg[44..60], &hash_state)?;
+        if !empty.is_empty() {
+            return Err("wireguard response 空载荷不符".into());
+        }
+        let (send_key, recv_key) = kdf2(&chain, &[]);
+        self.prev_session = self.session.take();
+        self.session = Some(Session {
+            send_key,
+            recv_key,
+            send_counter: 0,
+            our_index: pending.our_index,
+            remote_index,
+            created: Instant::now(),
+            is_initiator: true,
+            confirmed: true,
+            replay: ReplayWindow::new(),
+        });
+        self.last_handshake = Some(Instant::now());
+        self.last_recv = Some(Instant::now());
+        Ok(())
+    }
+
+    /// 处理 initiation（responder 侧，peer 主动 rekey/连接）。
+    /// 成功返回 92B response；静态公钥不匹配本 peer 返回 Err。
+    pub fn handle_initiation(&mut self, msg: &[u8]) -> Result<Vec<u8>, String> {
+        if msg.len() != 148 || msg[0] != MSG_INITIATION {
+            return Err("wireguard initiation 长度/类型不符".into());
+        }
+        if !self.verify_mac1(msg) {
+            return Err("wireguard initiation mac1 校验失败".into());
+        }
+        let remote_index =
+            u32::from_le_bytes(msg[4..8].try_into().unwrap());
+        let ephemeral_public: [u8; 32] = msg[8..40].try_into().unwrap();
+        let mut chain = hash(CONSTRUCTION);
+        let mut hash_state = hash2(&chain, IDENTIFIER);
+        hash_state = hash2(&hash_state, &self.static_public);
+        chain = kdf1(&chain, &ephemeral_public);
+        hash_state = hash2(&hash_state, &ephemeral_public);
+        let (c, key) =
+            kdf2(&chain, &dh(&self.static_private, &ephemeral_public));
+        chain = c;
+        let static_plain = aead_open(&key, 0, &msg[40..88], &hash_state)?;
+        if static_plain != self.peer_public {
+            return Err("wireguard initiation 静态公钥不匹配配置 peer".into());
+        }
+        hash_state = hash2(&hash_state, &msg[40..88]);
+        let (c, key) =
+            kdf2(&chain, &dh(&self.static_private, &self.peer_public));
+        chain = c;
+        let timestamp = aead_open(&key, 0, &msg[88..116], &hash_state)?;
+        if timestamp.len() != 12
+            || timestamp.as_slice() <= self.last_timestamp.as_slice()
+        {
+            return Err("wireguard initiation 时间戳重放".into());
+        }
+        self.last_timestamp.copy_from_slice(&timestamp);
+        hash_state = hash2(&hash_state, &msg[88..116]);
+
+        // 构造 response。
+        let ephemeral_private = random_key();
+        let ephemeral_public_r = public_from_private(&ephemeral_private);
+        chain = kdf1(&chain, &ephemeral_public_r);
+        hash_state = hash2(&hash_state, &ephemeral_public_r);
+        chain = kdf1(
+            &chain,
+            &dh(&ephemeral_private, &ephemeral_public),
+        );
+        chain = kdf1(
+            &chain,
+            &dh(&ephemeral_private, &self.peer_public),
+        );
+        let (c, tau, key) = kdf3(&chain, &self.preshared);
+        chain = c;
+        hash_state = hash2(&hash_state, &tau);
+        let empty_enc = aead_seal(&key, 0, &[], &hash_state);
+        let (recv_key, send_key) = kdf2(&chain, &[]);
+        let our_index = crate::random_u32();
+        self.prev_session = self.session.take();
+        self.session = Some(Session {
+            send_key,
+            recv_key,
+            send_counter: 0,
+            our_index,
+            remote_index,
+            created: Instant::now(),
+            is_initiator: false,
+            confirmed: false,
+            replay: ReplayWindow::new(),
+        });
+        self.pending = None;
+        self.last_handshake = Some(Instant::now());
+        self.last_recv = Some(Instant::now());
+
+        let mut resp = Vec::with_capacity(92);
+        resp.push(MSG_RESPONSE);
+        resp.extend_from_slice(&[0, 0, 0]);
+        resp.extend_from_slice(&our_index.to_le_bytes());
+        resp.extend_from_slice(&remote_index.to_le_bytes());
+        resp.extend_from_slice(&ephemeral_public_r);
+        resp.extend_from_slice(&empty_enc);
+        resp.extend_from_slice(&[0u8; 32]);
+        self.apply_client_id(&mut resp);
+        self.add_macs(&mut resp, &self.peer_public);
+        self.last_send = Some(Instant::now());
+        Ok(resp)
+    }
+
+    /// 处理 cookie reply（64B），保存 cookie 供下次 mac2。
+    pub fn handle_cookie(&mut self, msg: &[u8]) -> Result<(), String> {
+        if msg.len() != 64 || msg[0] != MSG_COOKIE {
+            return Err("wireguard cookie reply 长度/类型不符".into());
+        }
+        let receiver_index =
+            u32::from_le_bytes(msg[4..8].try_into().unwrap());
+        let pending = self
+            .pending
+            .as_ref()
+            .ok_or("wireguard cookie 无对应 initiation")?;
+        if receiver_index != pending.our_index {
+            return Err("wireguard cookie receiver index 不符".into());
+        }
+        let nonce: [u8; 24] = msg[8..32].try_into().unwrap();
+        let key = hash2(LABEL_COOKIE, &self.peer_public);
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(&key));
+        let cookie = cipher
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload { msg: &msg[32..64], aad: &pending.mac1 },
+            )
+            .map_err(|_| "wireguard cookie 解密失败".to_string())?;
+        if cookie.len() != 16 {
+            return Err("wireguard cookie 长度不符".into());
+        }
+        let mut c = [0u8; 16];
+        c.copy_from_slice(&cookie);
+        self.cookie = Some((c, Instant::now()));
+        Ok(())
+    }
+
+    /// 构造 cookie reply（假 peer/测试用；生产客户端只接收）。
+    pub fn make_cookie_reply(
+        &self,
+        receiver_index: u32,
+        mac1: &[u8; 16],
+        cookie: [u8; 16],
+    ) -> Vec<u8> {
+        let nonce_vec = crate::random_bytes(24);
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&nonce_vec);
+        let key = hash2(LABEL_COOKIE, &self.static_public);
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(&key));
+        let sealed = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload { msg: &cookie, aad: mac1 },
+            )
+            .expect("cookie seal");
+        let mut msg = Vec::with_capacity(64);
+        msg.push(MSG_COOKIE);
+        msg.extend_from_slice(&[0, 0, 0]);
+        msg.extend_from_slice(&receiver_index.to_le_bytes());
+        msg.extend_from_slice(&nonce);
+        msg.extend_from_slice(&sealed);
+        msg
+    }
+
+    /// 加密内层 IP 包（空 slice = keepalive）。
+    pub fn encrypt_transport(
+        &mut self,
+        ip_packet: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let session = self
+            .session
+            .as_mut()
+            .ok_or("wireguard 会话未建立")?;
+        if session.created.elapsed().as_secs() >= REJECT_AFTER_SECS {
+            return Err("wireguard 会话已过期，需重新握手".into());
+        }
+        if !session.confirmed {
+            return Err("wireguard responder 会话待 key confirmation".into());
+        }
+        let padded_len = ip_packet.len().div_ceil(16) * 16;
+        let mut padded = ip_packet.to_vec();
+        padded.resize(padded_len, 0);
+        let counter = session.send_counter;
+        session.send_counter += 1;
+        let sealed = aead_seal(&session.send_key, counter, &padded, &[]);
+        let mut msg = Vec::with_capacity(16 + sealed.len());
+        msg.push(MSG_TRANSPORT);
+        msg.extend_from_slice(&[0, 0, 0]);
+        msg.extend_from_slice(&session.remote_index.to_le_bytes());
+        msg.extend_from_slice(&counter.to_le_bytes());
+        msg.extend_from_slice(&sealed);
+        self.apply_client_id(&mut msg);
+        self.last_send = Some(Instant::now());
+        Ok(msg)
+    }
+
+    /// 解密 transport 包，返回内层 IP 包（keepalive 为空 Vec）。
+    pub fn decrypt_transport(
+        &mut self,
+        msg: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if msg.len() < 32 || msg[0] != MSG_TRANSPORT {
+            return Err("wireguard transport 包不符".into());
+        }
+        let receiver_index =
+            u32::from_le_bytes(msg[4..8].try_into().unwrap());
+        let counter = u64::from_le_bytes(msg[8..16].try_into().unwrap());
+        // 先试当前会话，再试上一会话（rekey 过渡）。
+        let mut try_session = |session: &mut Session| -> Option<Vec<u8>> {
+            if session.our_index != receiver_index {
+                return None;
+            }
+            let plain =
+                aead_open(&session.recv_key, counter, &msg[16..], &[]).ok()?;
+            if !session.replay.check(counter) {
+                return None;
+            }
+            session.confirmed = true;
+            Some(plain)
+        };
+        let plain = match self.session.as_mut().and_then(&mut try_session) {
+            Some(p) => p,
+            None => match self.prev_session.as_mut().and_then(&mut try_session)
+            {
+                Some(p) => p,
+                None => {
+                    return Err(
+                        "wireguard transport 解密/重放校验失败".into()
+                    )
+                }
+            },
+        };
+        self.last_recv = Some(Instant::now());
+        // 按 IP 头总长截断填充。
+        Ok(truncate_ip_packet(plain))
+    }
+
+    pub fn pending_age_secs(&self) -> Option<u64> {
+        self.pending
+            .as_ref()
+            .map(|p| p.sent_at.elapsed().as_secs())
+    }
+
+    pub fn pending_total_secs(&self) -> Option<u64> {
+        self.pending
+            .as_ref()
+            .map(|p| p.first_sent_at.elapsed().as_secs())
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn send_counter(&self) -> u64 {
+        self.session.as_ref().map(|s| s.send_counter).unwrap_or(0)
+    }
+}
+
+fn truncate_ip_packet(mut packet: Vec<u8>) -> Vec<u8> {
+    if packet.is_empty() {
+        return packet;
+    }
+    match packet[0] >> 4 {
+        4 if packet.len() >= 4 => {
+            let total =
+                u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            if total >= 20 && total <= packet.len() {
+                packet.truncate(total);
+            }
+        }
+        6 if packet.len() >= 6 => {
+            let payload =
+                u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            let total = 40 + payload;
+            if total <= packet.len() {
+                packet.truncate(total);
+            }
+        }
+        _ => {}
+    }
+    packet
+}
+
+// MARK: - 用户态 IP 栈（smoltcp 客户端方向）
+
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{
+    Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium,
+    RxToken, TxToken,
+};
+use smoltcp::socket::{tcp, udp};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{
+    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint,
+};
+
+struct StackDevice {
+    rx: VecDeque<Vec<u8>>,
+    tx: Vec<Vec<u8>>,
+    mtu: usize,
+}
+
+struct StackRxToken(Vec<u8>);
+impl RxToken for StackRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+struct StackTxToken<'a>(&'a mut Vec<Vec<u8>>);
+impl TxToken for StackTxToken<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let result = f(&mut buf);
+        self.0.push(buf);
+        result
+    }
+}
+
+impl Device for StackDevice {
+    type RxToken<'a> = StackRxToken;
+    type TxToken<'a> = StackTxToken<'a>;
+
+    fn receive(
+        &mut self,
+        _timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let packet = self.rx.pop_front()?;
+        Some((StackRxToken(packet), StackTxToken(&mut self.tx)))
+    }
+
+    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(StackTxToken(&mut self.tx))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = self.mtu;
+        caps.max_burst_size = Some(64);
+        let mut checksum = ChecksumCapabilities::default();
+        checksum.ipv4 = Checksum::Tx;
+        checksum.tcp = Checksum::Tx;
+        checksum.udp = Checksum::Tx;
+        caps.checksum = checksum;
+        caps
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StackEvent {
+    TcpConnected { id: u64 },
+    TcpData { id: u64, data: Vec<u8> },
+    TcpClosed { id: u64 },
+    TcpWritable { id: u64 },
+    UdpData { id: u64, data: Vec<u8> },
+}
+
+struct TcpConn {
+    handle: SocketHandle,
+    connected: bool,
+    closed_emitted: bool,
+    pending_send: VecDeque<u8>,
+    close_write_when_drained: bool,
+    created: Instant,
+    dst: IpAddr,
+}
+
+struct UdpConn {
+    handle: SocketHandle,
+    dst: IpAddr,
+    dst_port: u16,
+}
+
+const MAX_STACK_CONNS: usize = 128;
+const TCP_BUFFER: usize = 64 * 1024;
+
+/// 每 WireGuard 节点一个客户端 IP 栈。poll 产出待加密的
+/// 内层 IP 包与连接事件；input_packet 喂解密后的内层包。
+pub struct WgStack {
+    iface: Interface,
+    device: StackDevice,
+    sockets: SocketSet<'static>,
+    tcp_conns: HashMap<u64, TcpConn>,
+    udp_conns: HashMap<u64, UdpConn>,
+    /// listen socket（peer 入站/测试用；引擎默认不启用，
+    /// allow-peer-access 未实现，见文件头）。
+    listen_sockets: Vec<(SocketHandle, u16)>,
+    next_accept_id: u64,
+    next_local_port: u16,
+    start: Instant,
+}
+
+impl WgStack {
+    pub fn new(
+        self_ip: Option<Ipv4Addr>,
+        self_ip_v6: Option<Ipv6Addr>,
+        mtu: usize,
+    ) -> Self {
+        let mut device = StackDevice {
+            rx: VecDeque::new(),
+            tx: Vec::new(),
+            mtu,
+        };
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = crate::random_u32() as u64
+            | ((crate::random_u32() as u64) << 32);
+        let mut iface =
+            Interface::new(config, &mut device, SmolInstant::from_millis(0));
+        // 点对点隧道：self 地址以 /0 挂载，使任意目的都视为
+        // 链路直达（实际选 peer 由 allowed-ips 决定，见引擎）。
+        iface.update_ip_addrs(|addrs| {
+            if let Some(ip) = self_ip {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(ip), 0));
+            }
+            if let Some(ip) = self_ip_v6 {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(ip), 0));
+            }
+        });
+        Self {
+            iface,
+            device,
+            sockets: SocketSet::new(Vec::new()),
+            tcp_conns: HashMap::new(),
+            udp_conns: HashMap::new(),
+            listen_sockets: Vec::new(),
+            next_accept_id: 1 << 40,
+            next_local_port: 49152,
+            start: Instant::now(),
+        }
+    }
+
+    fn now(&self) -> SmolInstant {
+        SmolInstant::from_millis(self.start.elapsed().as_millis() as i64)
+    }
+
+    fn alloc_port(&mut self) -> u16 {
+        let port = self.next_local_port;
+        self.next_local_port = if port >= 65535 { 49152 } else { port + 1 };
+        port
+    }
+
+    pub fn connect_tcp(
+        &mut self,
+        id: u64,
+        dst: IpAddr,
+        dst_port: u16,
+    ) -> Result<(), String> {
+        if self.tcp_conns.len() + self.udp_conns.len() >= MAX_STACK_CONNS {
+            return Err("wireguard 栈连接数达上限".into());
+        }
+        let socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER]),
+        );
+        let handle = self.sockets.add(socket);
+        let local_port = self.alloc_port();
+        let remote = IpEndpoint::new(to_smol_ip(dst), dst_port);
+        let result = self
+            .sockets
+            .get_mut::<tcp::Socket>(handle)
+            .connect(self.iface.context(), remote, local_port);
+        if let Err(e) = result {
+            self.sockets.remove(handle);
+            return Err(format!("wireguard TCP connect 发起失败：{e}"));
+        }
+        self.tcp_conns.insert(
+            id,
+            TcpConn {
+                handle,
+                connected: false,
+                closed_emitted: false,
+                pending_send: VecDeque::new(),
+                close_write_when_drained: false,
+                created: Instant::now(),
+                dst,
+            },
+        );
+        Ok(())
+    }
+
+    /// 在栈内监听 TCP 端口（入站连接以 >=2^40 的 id 上报
+    /// TcpConnected）。引擎当前不调用（allow-peer-access
+    /// 未实现）；供栈回环测试与后续入站功能使用。
+    #[doc(hidden)]
+    pub fn listen_tcp(&mut self, port: u16) -> Result<(), String> {
+        let socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER]),
+        );
+        let handle = self.sockets.add(socket);
+        self.sockets
+            .get_mut::<tcp::Socket>(handle)
+            .listen(port)
+            .map_err(|e| format!("wireguard TCP listen 失败：{e}"))?;
+        self.listen_sockets.push((handle, port));
+        Ok(())
+    }
+
+    pub fn open_udp(
+        &mut self,
+        id: u64,
+        dst: IpAddr,
+        dst_port: u16,
+    ) -> Result<(), String> {
+        if self.tcp_conns.len() + self.udp_conns.len() >= MAX_STACK_CONNS {
+            return Err("wireguard 栈连接数达上限".into());
+        }
+        let socket = udp::Socket::new(
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; 64],
+                vec![0u8; 64 * 1024],
+            ),
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; 64],
+                vec![0u8; 64 * 1024],
+            ),
+        );
+        let handle = self.sockets.add(socket);
+        let local_port = self.alloc_port();
+        let listen = IpListenEndpoint {
+            addr: None,
+            port: local_port,
+        };
+        if let Err(e) = self.sockets.get_mut::<udp::Socket>(handle).bind(listen)
+        {
+            self.sockets.remove(handle);
+            return Err(format!("wireguard UDP bind 失败：{e}"));
+        }
+        self.udp_conns.insert(
+            id,
+            UdpConn { handle, dst, dst_port },
+        );
+        Ok(())
+    }
+
+    pub fn send_tcp(&mut self, id: u64, data: &[u8]) {
+        if let Some(conn) = self.tcp_conns.get_mut(&id) {
+            conn.pending_send.extend(data.iter().copied());
+        }
+    }
+
+    pub fn close_write_tcp(&mut self, id: u64) {
+        if let Some(conn) = self.tcp_conns.get_mut(&id) {
+            conn.close_write_when_drained = true;
+        }
+    }
+
+    pub fn cancel(&mut self, id: u64) {
+        if let Some(conn) = self.tcp_conns.remove(&id) {
+            self.sockets.get_mut::<tcp::Socket>(conn.handle).abort();
+            self.sockets.remove(conn.handle);
+        }
+        if let Some(conn) = self.udp_conns.remove(&id) {
+            self.sockets.remove(conn.handle);
+        }
+    }
+
+    pub fn send_udp(&mut self, id: u64, data: &[u8]) -> Result<(), String> {
+        let conn = self
+            .udp_conns
+            .get(&id)
+            .ok_or("wireguard UDP 会话不存在")?;
+        let remote = IpEndpoint::new(to_smol_ip(conn.dst), conn.dst_port);
+        self.sockets
+            .get_mut::<udp::Socket>(conn.handle)
+            .send_slice(data, remote)
+            .map_err(|e| format!("wireguard UDP 发送失败：{e}"))
+    }
+
+    pub fn input_packet(&mut self, packet: Vec<u8>) {
+        self.device.rx.push_back(packet);
+    }
+
+    pub fn tcp_dst(&self, id: u64) -> Option<IpAddr> {
+        self.tcp_conns.get(&id).map(|c| c.dst)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tcp_conns.is_empty() && self.udp_conns.is_empty()
+    }
+
+    /// 推进栈：返回 (待加密内层包, 事件)。
+    pub fn poll(&mut self) -> (Vec<Vec<u8>>, Vec<StackEvent>) {
+        let mut events = Vec::new();
+        // 先把 pending_send 灌入 socket 发送缓冲。
+        let ids: Vec<u64> = self.tcp_conns.keys().copied().collect();
+        for id in &ids {
+            let (handle, had_pending) = {
+                let conn = &self.tcp_conns[id];
+                (conn.handle, !conn.pending_send.is_empty())
+            };
+            if had_pending {
+                let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+                if socket.can_send() {
+                    let conn = self.tcp_conns.get_mut(id).unwrap();
+                    let data: Vec<u8> =
+                        conn.pending_send.iter().copied().collect();
+                    match socket.send_slice(&data) {
+                        Ok(sent) => {
+                            conn.pending_send.drain(..sent);
+                            if conn.pending_send.is_empty() {
+                                events.push(StackEvent::TcpWritable { id: *id });
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            let conn = self.tcp_conns.get_mut(id).unwrap();
+            if conn.close_write_when_drained && conn.pending_send.is_empty() {
+                conn.close_write_when_drained = false;
+                self.sockets.get_mut::<tcp::Socket>(handle).close();
+            }
+        }
+
+        let now = self.now();
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
+
+        // listen accept：socket 离开 Listen 态即一条入站连接，
+        // 移入 tcp_conns 并补一个新的 listen socket。
+        let mut accepted: Vec<(SocketHandle, u16)> = Vec::new();
+        self.listen_sockets.retain(|(handle, port)| {
+            let socket = self.sockets.get_mut::<tcp::Socket>(*handle);
+            if socket.state() != tcp::State::Listen && socket.is_active() {
+                accepted.push((*handle, *port));
+                false
+            } else {
+                true
+            }
+        });
+        for (handle, port) in accepted {
+            let id = self.next_accept_id;
+            self.next_accept_id += 1;
+            let dst = self
+                .sockets
+                .get_mut::<tcp::Socket>(handle)
+                .remote_endpoint()
+                .map(|e| from_smol_ip(e.addr))
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            self.tcp_conns.insert(
+                id,
+                TcpConn {
+                    handle,
+                    connected: false,
+                    closed_emitted: false,
+                    pending_send: VecDeque::new(),
+                    close_write_when_drained: false,
+                    created: Instant::now(),
+                    dst,
+                },
+            );
+            let _ = self.listen_tcp(port);
+        }
+
+        // TCP 状态/数据收集。
+        let ids: Vec<u64> = self.tcp_conns.keys().copied().collect();
+        let mut finished = Vec::new();
+        for id in &ids {
+            let Some(conn) = self.tcp_conns.get(id) else {
+                continue;
+            };
+            let handle = conn.handle;
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            if !conn.connected
+                && matches!(
+                    socket.state(),
+                    tcp::State::Established
+                        | tcp::State::FinWait1
+                        | tcp::State::FinWait2
+                        | tcp::State::CloseWait
+                )
+            {
+                self.tcp_conns.get_mut(id).unwrap().connected = true;
+                events.push(StackEvent::TcpConnected { id: *id });
+            }
+            if socket.can_recv() {
+                let mut buf = vec![0u8; 32 * 1024];
+                if let Ok(n) = socket.recv_slice(&mut buf) {
+                    if n > 0 {
+                        buf.truncate(n);
+                        events.push(StackEvent::TcpData { id: *id, data: buf });
+                    }
+                }
+            }
+            let conn = &self.tcp_conns[id];
+            let timed_out = !conn.connected
+                && conn.created.elapsed() > Duration::from_secs(15);
+            if timed_out {
+                socket.abort();
+            }
+            if !socket.is_active() && !conn.closed_emitted {
+                // 未连接成功即关闭也报 Closed，引擎据 connected
+                // 状态转 Error（连接失败/超时）。
+                finished.push(*id);
+                events.push(StackEvent::TcpClosed { id: *id });
+            }
+        }
+        for id in finished {
+            if let Some(conn) = self.tcp_conns.remove(&id) {
+                self.sockets.remove(conn.handle);
+            }
+        }
+
+        // UDP 数据收集（只交付来自目标地址的包）。
+        let udp_ids: Vec<u64> = self.udp_conns.keys().copied().collect();
+        for id in udp_ids {
+            let (handle, dst, dst_port) = {
+                let c = &self.udp_conns[&id];
+                (c.handle, c.dst, c.dst_port)
+            };
+            let socket = self.sockets.get_mut::<udp::Socket>(handle);
+            let mut buf = vec![0u8; 65535];
+            while socket.can_recv() {
+                match socket.recv_slice(&mut buf) {
+                    Ok((n, meta)) => {
+                        if from_smol_ip(meta.endpoint.addr) == dst
+                            && meta.endpoint.port == dst_port
+                        {
+                            events.push(StackEvent::UdpData {
+                                id,
+                                data: buf[..n].to_vec(),
+                            });
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // 再 poll 一次把刚灌入/ACK 包吐出。
+        let now = self.now();
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
+        (std::mem::take(&mut self.device.tx), events)
+    }
+}
+
+fn to_smol_ip(ip: IpAddr) -> IpAddress {
+    match ip {
+        IpAddr::V4(v4) => IpAddress::Ipv4(v4),
+        IpAddr::V6(v6) => IpAddress::Ipv6(v6),
+    }
+}
+
+fn from_smol_ip(ip: IpAddress) -> IpAddr {
+    match ip {
+        IpAddress::Ipv4(v4) => IpAddr::V4(v4),
+        IpAddress::Ipv6(v6) => IpAddr::V6(v6),
+    }
+}
+
+// MARK: - 引擎（UDP 传输 + 栈 + 定时器，单 tokio 任务）
+
+pub enum WgCmd {
+    ConnectTcp {
+        conn_id: u64,
+        target_host: String,
+        target_port: u16,
+    },
+    OpenUdp {
+        conn_id: u64,
+        target_host: String,
+        target_port: u16,
+    },
+    TcpData { conn_id: u64, data: Vec<u8> },
+    TcpCloseWrite { conn_id: u64 },
+    TcpCancel { conn_id: u64 },
+    UdpData { conn_id: u64, data: Vec<u8> },
+    UdpCancel { conn_id: u64 },
+}
+
+struct PeerEngine {
+    crypto: PeerCrypto,
+    allowed: Vec<IpNet>,
+    endpoint_host: String,
+    endpoint_port: u16,
+    endpoint_addr: Option<SocketAddr>,
+    socket: Option<Arc<tokio::net::UdpSocket>>,
+    keepalive: u64,
+    /// 会话未建立时排队的内层包（上限 64，超限丢弃）。
+    queued: VecDeque<Vec<u8>>,
+    passive_keepalive_due: Option<Instant>,
+}
+
+struct PendingDns {
+    conn_id: u64,
+    target_host: String,
+    target_port: u16,
+    is_tcp: bool,
+    deadline: Instant,
+    query_id: u16,
+}
+
+const DNS_ID_BASE: u64 = u64::MAX - 1024;
+
+pub struct WgEngine {
+    cfg: NodeConfig,
+    sink: EventSink,
+    stack: WgStack,
+    peers: Vec<PeerEngine>,
+    tcp_connected: HashMap<u64, bool>,
+    dns_pending: HashMap<u64, PendingDns>,
+    next_dns: u64,
+}
+
+impl WgEngine {
+    pub fn new(cfg: NodeConfig, sink: EventSink) -> Result<Self, String> {
+        validate_config(&cfg)?;
+        let private = parse_key(&cfg.private_key).unwrap();
+        let mtu = if cfg.mtu == 0 { 1280 } else { cfg.mtu as usize };
+        let stack = WgStack::new(
+            cfg.self_ip.parse().ok(),
+            cfg.self_ip_v6.parse().ok(),
+            mtu,
+        );
+        let mut peers = Vec::new();
+        for peer in &cfg.peers {
+            let (host, port) = parse_endpoint(&peer.endpoint)?;
+            let client_id = if peer.client_id.is_empty() {
+                None
+            } else {
+                let mut id = [0u8; 3];
+                for i in 0..3 {
+                    id[i] = u8::from_str_radix(
+                        &peer.client_id[i * 2..i * 2 + 2],
+                        16,
+                    )
+                    .unwrap_or(0);
+                }
+                Some(id)
+            };
+            peers.push(PeerEngine {
+                crypto: PeerCrypto::new(
+                    private,
+                    parse_key(&peer.public_key).unwrap(),
+                    if peer.preshared_key.is_empty() {
+                        [0u8; 32]
+                    } else {
+                        parse_key(&peer.preshared_key).unwrap()
+                    },
+                    client_id,
+                ),
+                allowed: peer
+                    .allowed_ips
+                    .iter()
+                    .filter_map(|n| IpNet::parse(n))
+                    .collect(),
+                endpoint_host: host,
+                endpoint_port: port,
+                endpoint_addr: None,
+                socket: None,
+                keepalive: peer.keepalive,
+                queued: VecDeque::new(),
+                passive_keepalive_due: None,
+            });
+        }
+        Ok(Self {
+            cfg,
+            sink,
+            stack,
+            peers,
+            tcp_connected: HashMap::new(),
+            dns_pending: HashMap::new(),
+            next_dns: 0,
+        })
+    }
+
+    fn allowed_lists(&self) -> Vec<Vec<IpNet>> {
+        self.peers.iter().map(|p| p.allowed.clone()).collect()
+    }
+
+    async fn ensure_socket(
+        &mut self,
+        peer_idx: usize,
+    ) -> Result<Arc<tokio::net::UdpSocket>, String> {
+        if let Some(sock) = &self.peers[peer_idx].socket {
+            return Ok(sock.clone());
+        }
+        let (host, port) = {
+            let p = &self.peers[peer_idx];
+            (p.endpoint_host.clone(), p.endpoint_port)
+        };
+        let addr = resolve_host(&host, port).await?;
+        let bind: SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
+        let socket = tokio::net::UdpSocket::bind(bind)
+            .await
+            .map_err(|e| format!("wireguard UDP socket 绑定失败：{e}"))?;
+        socket
+            .connect(addr)
+            .await
+            .map_err(|e| format!("wireguard UDP connect 失败：{e}"))?;
+        let socket = Arc::new(socket);
+        self.peers[peer_idx].endpoint_addr = Some(addr);
+        self.peers[peer_idx].socket = Some(socket.clone());
+        Ok(socket)
+    }
+
+    async fn send_raw(&mut self, peer_idx: usize, msg: &[u8]) {
+        if let Ok(socket) = self.ensure_socket(peer_idx).await {
+            let _ = socket.send(msg).await;
+        }
+    }
+
+    async fn initiate_handshake(&mut self, peer_idx: usize) {
+        // 域名 endpoint 每次握手前重解析（地址变化可恢复）。
+        if self.peers[peer_idx]
+            .endpoint_host
+            .parse::<IpAddr>()
+            .is_err()
+        {
+            let (host, port) = {
+                let p = &self.peers[peer_idx];
+                (p.endpoint_host.clone(), p.endpoint_port)
+            };
+            if let Ok(addr) = resolve_host(&host, port).await {
+                if self.peers[peer_idx].endpoint_addr != Some(addr) {
+                    self.peers[peer_idx].socket = None;
+                    self.peers[peer_idx].endpoint_addr = None;
+                }
+            }
+        }
+        let msg = self.peers[peer_idx].crypto.create_initiation();
+        self.send_raw(peer_idx, &msg).await;
+    }
+
+    /// 发送内层 IP 包：选 peer、加密或排队+握手。
+    async fn send_ip_packet(&mut self, packet: Vec<u8>) {
+        let Some(dst) = ip_packet_dst(&packet) else {
+            return;
+        };
+        let Some(peer_idx) = route_peer(&self.allowed_lists(), dst) else {
+            // 无 allowed-ips 路由：丢弃不直连（与 Surge 一致）。
+            return;
+        };
+        let peer = &mut self.peers[peer_idx];
+        if peer.crypto.has_session() {
+            match peer.crypto.encrypt_transport(&packet) {
+                Ok(msg) => {
+                    self.send_raw(peer_idx, &msg).await;
+                    return;
+                }
+                Err(_) => {
+                    // 会话过期/未确认：落入排队+握手。
+                }
+            }
+        }
+        if self.peers[peer_idx].queued.len() < 64 {
+            self.peers[peer_idx].queued.push_back(packet);
+        }
+        if self.peers[peer_idx].crypto.pending_age_secs().is_none() {
+            self.initiate_handshake(peer_idx).await;
+        }
+    }
+
+    async fn flush_queued(&mut self, peer_idx: usize) {
+        loop {
+            let packet = match self.peers[peer_idx].queued.pop_front() {
+                Some(p) => p,
+                None => break,
+            };
+            match self.peers[peer_idx].crypto.encrypt_transport(&packet) {
+                Ok(msg) => self.send_raw(peer_idx, &msg).await,
+                Err(_) => {
+                    self.peers[peer_idx].queued.push_front(packet);
+                    break;
+                }
+            }
+        }
+        // 无排队数据时发空包做 key confirmation（initiator）。
+        if self.peers[peer_idx].crypto.is_initiator_session() {
+            if let Ok(msg) =
+                self.peers[peer_idx].crypto.encrypt_transport(&[])
+            {
+                self.send_raw(peer_idx, &msg).await;
+            }
+        }
+    }
+
+    async fn handle_datagram(&mut self, peer_idx: usize, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        // client-id reserved 字节入站清零后再处理。
+        let mut owned: Vec<u8>;
+        let data: &[u8] = if data.len() >= 4 && data[1..4] != [0, 0, 0] {
+            owned = data.to_vec();
+            owned[1..4].fill(0);
+            &owned
+        } else {
+            data
+        };
+        match data[0] {
+            MSG_RESPONSE => {
+                if self.peers[peer_idx].crypto.handle_response(data).is_ok() {
+                    self.flush_queued(peer_idx).await;
+                }
+            }
+            MSG_INITIATION => {
+                if let Ok(resp) =
+                    self.peers[peer_idx].crypto.handle_initiation(data)
+                {
+                    self.send_raw(peer_idx, &resp).await;
+                }
+            }
+            MSG_COOKIE => {
+                if self.peers[peer_idx].crypto.handle_cookie(data).is_ok() {
+                    // 立即以 mac2 重发 initiation。
+                    self.initiate_handshake(peer_idx).await;
+                }
+            }
+            MSG_TRANSPORT => {
+                if let Ok(packet) =
+                    self.peers[peer_idx].crypto.decrypt_transport(data)
+                {
+                    if packet.is_empty() {
+                        return; // keepalive
+                    }
+                    // 源地址须在该 peer allowed-ips 内。
+                    if let Some(src) = ip_packet_src(&packet) {
+                        if !self.peers[peer_idx]
+                            .allowed
+                            .iter()
+                            .any(|n| n.contains(src))
+                        {
+                            return;
+                        }
+                    }
+                    // 被动 keepalive：收到数据后 10s 内无发送则回空包。
+                    self.peers[peer_idx].passive_keepalive_due =
+                        Some(Instant::now() + Duration::from_secs(
+                            PASSIVE_KEEPALIVE_SECS,
+                        ));
+                    self.stack.input_packet(packet);
+                    self.poll_stack().await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn poll_stack(&mut self) {
+        let (packets, events) = self.stack.poll();
+        for packet in packets {
+            self.send_ip_packet(packet).await;
+        }
+        for event in events {
+            match event {
+                StackEvent::TcpConnected { id } => {
+                    self.tcp_connected.insert(id, true);
+                    (self.sink)(id, Event::Connected);
+                }
+                StackEvent::TcpData { id, data } => {
+                    (self.sink)(id, Event::Data(data));
+                }
+                StackEvent::TcpClosed { id } => {
+                    let was_connected =
+                        self.tcp_connected.remove(&id).unwrap_or(false);
+                    if was_connected {
+                        (self.sink)(id, Event::Closed);
+                    } else {
+                        (self.sink)(
+                            id,
+                            Event::Error(
+                                "wireguard TCP 连接失败或超时（检查 allowed-ips 路由、peer 转发/NAT 与握手）"
+                                    .into(),
+                            ),
+                        );
+                    }
+                }
+                StackEvent::TcpWritable { id } => {
+                    (self.sink)(id, Event::Writable);
+                }
+                StackEvent::UdpData { id, data } => {
+                    if id >= DNS_ID_BASE {
+                        Box::pin(self.handle_dns_response(id, &data)).await;
+                    } else {
+                        (self.sink)(id, Event::UdpData(data));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn start_connect(
+        &mut self,
+        conn_id: u64,
+        target_host: String,
+        target_port: u16,
+        is_tcp: bool,
+    ) {
+        // IP 字面量直接连；域名优先隧道内 DNS。
+        if let Ok(ip) = target_host.parse::<IpAddr>() {
+            self.start_connect_ip(conn_id, ip, target_port, is_tcp)
+                .await;
+            return;
+        }
+        if let Some(dns_ip) = self
+            .cfg
+            .dns_servers
+            .iter()
+            .find_map(|d| d.parse::<IpAddr>().ok())
+        {
+            if route_peer(&self.allowed_lists(), dns_ip).is_none() {
+                (self.sink)(
+                    conn_id,
+                    Event::Error(format!(
+                        "wireguard dns-server {dns_ip} 不在任何 peer allowed-ips 内"
+                    )),
+                );
+                return;
+            }
+            let dns_id = DNS_ID_BASE + self.next_dns;
+            self.next_dns += 1;
+            let query_id = (crate::random_u32() & 0xFFFF) as u16;
+            let qtype = if self.cfg.self_ip.is_empty() { 28 } else { 1 };
+            let query = build_dns_query(query_id, &target_host, qtype);
+            if let Err(e) = self.stack.open_udp(dns_id, dns_ip, 53) {
+                (self.sink)(conn_id, Event::Error(e));
+                return;
+            }
+            self.dns_pending.insert(
+                dns_id,
+                PendingDns {
+                    conn_id,
+                    target_host,
+                    target_port,
+                    is_tcp,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    query_id,
+                },
+            );
+            let _ = self.stack.send_udp(dns_id, &query);
+            self.poll_stack().await;
+            return;
+        }
+        // 无 dns-server：本地解析（README 注明泄漏面）。
+        match resolve_host(&target_host, target_port).await {
+            Ok(addr) => {
+                self.start_connect_ip(conn_id, addr.ip(), target_port, is_tcp)
+                    .await
+            }
+            Err(e) => (self.sink)(conn_id, Event::Error(e)),
+        }
+    }
+
+    async fn start_connect_ip(
+        &mut self,
+        conn_id: u64,
+        ip: IpAddr,
+        port: u16,
+        is_tcp: bool,
+    ) {
+        if route_peer(&self.allowed_lists(), ip).is_none() {
+            (self.sink)(
+                conn_id,
+                Event::Error(format!(
+                    "wireguard 目标 {ip} 不在任何 peer allowed-ips 内（不直连回退）"
+                )),
+            );
+            return;
+        }
+        let result = if is_tcp {
+            self.tcp_connected.insert(conn_id, false);
+            self.stack.connect_tcp(conn_id, ip, port)
+        } else {
+            let r = self.stack.open_udp(conn_id, ip, port);
+            if r.is_ok() {
+                (self.sink)(conn_id, Event::Connected);
+            }
+            r
+        };
+        if let Err(e) = result {
+            self.tcp_connected.remove(&conn_id);
+            (self.sink)(conn_id, Event::Error(e));
+            return;
+        }
+        self.poll_stack().await;
+    }
+
+    async fn handle_dns_response(&mut self, dns_id: u64, data: &[u8]) {
+        let Some(pending) = self.dns_pending.remove(&dns_id) else {
+            return;
+        };
+        self.stack.cancel(dns_id);
+        match parse_dns_response(data, pending.query_id) {
+            Some(ip) => {
+                self.start_connect_ip(
+                    pending.conn_id,
+                    ip,
+                    pending.target_port,
+                    pending.is_tcp,
+                )
+                .await
+            }
+            None => {
+                (self.sink)(
+                    pending.conn_id,
+                    Event::Error(format!(
+                        "wireguard 隧道内 DNS 解析 {} 无结果",
+                        pending.target_host
+                    )),
+                );
+            }
+        }
+    }
+
+    async fn tick(&mut self) {
+        // DNS 超时。
+        let now = Instant::now();
+        let expired: Vec<u64> = self
+            .dns_pending
+            .iter()
+            .filter(|(_, p)| p.deadline <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for dns_id in expired {
+            if let Some(pending) = self.dns_pending.remove(&dns_id) {
+                self.stack.cancel(dns_id);
+                (self.sink)(
+                    pending.conn_id,
+                    Event::Error(format!(
+                        "wireguard 隧道内 DNS 解析 {} 超时",
+                        pending.target_host
+                    )),
+                );
+            }
+        }
+
+        for idx in 0..self.peers.len() {
+            let peer = &self.peers[idx];
+            // 握手重试 / 放弃。
+            if let Some(age) = peer.crypto.pending_age_secs() {
+                let total = peer.crypto.pending_total_secs().unwrap_or(0);
+                if total > HANDSHAKE_ATTEMPT_LIMIT_SECS {
+                    self.peers[idx].crypto.clear_pending();
+                    self.peers[idx].queued.clear();
+                } else if age >= HANDSHAKE_RETRY_SECS {
+                    self.initiate_handshake(idx).await;
+                    continue;
+                }
+            }
+            let has_session = self.peers[idx].crypto.has_session();
+            let session_age = self.peers[idx].crypto.session_age_secs();
+            // Rekey：initiator 会话满 120s 或消息数达限，且有
+            // 流量需求（排队/keepalive/活跃连接）时发起。
+            let need_rekey = has_session
+                && self.peers[idx].crypto.is_initiator_session()
+                && (session_age.unwrap_or(0) >= REKEY_AFTER_SECS
+                    || self.peers[idx].crypto.send_counter()
+                        >= REKEY_AFTER_MESSAGES)
+                && (!self.stack.is_empty()
+                    || self.peers[idx].keepalive > 0
+                    || !self.peers[idx].queued.is_empty());
+            if need_rekey
+                && self.peers[idx].crypto.pending_age_secs().is_none()
+            {
+                self.initiate_handshake(idx).await;
+                continue;
+            }
+            // persistent-keepalive。
+            let keepalive = self.peers[idx].keepalive;
+            if keepalive > 0 {
+                let last_send = self.peers[idx].crypto.last_send;
+                let due = last_send
+                    .map(|t| t.elapsed().as_secs() >= keepalive)
+                    .unwrap_or(true);
+                if due {
+                    if has_session {
+                        if let Ok(msg) = self.peers[idx]
+                            .crypto
+                            .encrypt_transport(&[])
+                        {
+                            self.send_raw(idx, &msg).await;
+                        }
+                    } else if self.peers[idx]
+                        .crypto
+                        .pending_age_secs()
+                        .is_none()
+                    {
+                        self.initiate_handshake(idx).await;
+                    }
+                    continue;
+                }
+            }
+            // 被动 keepalive。
+            if let Some(due) = self.peers[idx].passive_keepalive_due {
+                if due <= now {
+                    self.peers[idx].passive_keepalive_due = None;
+                    let sent_recently = self.peers[idx]
+                        .crypto
+                        .last_send
+                        .map(|t| {
+                            t.elapsed().as_secs() < PASSIVE_KEEPALIVE_SECS
+                        })
+                        .unwrap_or(false);
+                    if !sent_recently && has_session {
+                        if let Ok(msg) = self.peers[idx]
+                            .crypto
+                            .encrypt_transport(&[])
+                        {
+                            self.send_raw(idx, &msg).await;
+                        }
+                    }
+                }
+            }
+        }
+        self.poll_stack().await;
+    }
+
+    /// 引擎主循环：命令 + 各 peer UDP 接收 + 250ms tick。
+    pub async fn run(mut self, mut cmd_rx: mpsc::Receiver<WgCmd>) {
+        // keepalive peer 预先握手（Surge Mac 暖机语义的近似：
+        // 有 keepalive 即维持会话）。
+        for idx in 0..self.peers.len() {
+            if self.peers[idx].keepalive > 0 {
+                self.initiate_handshake(idx).await;
+            }
+        }
+        let mut ticker =
+            tokio::time::interval(Duration::from_millis(250));
+        loop {
+            // 收集各 peer socket 以便 select 接收。
+            let sockets: Vec<Option<Arc<tokio::net::UdpSocket>>> =
+                self.peers.iter().map(|p| p.socket.clone()).collect();
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        None => return,
+                        Some(WgCmd::ConnectTcp { conn_id, target_host, target_port }) => {
+                            self.start_connect(conn_id, target_host, target_port, true).await;
+                        }
+                        Some(WgCmd::OpenUdp { conn_id, target_host, target_port }) => {
+                            self.start_connect(conn_id, target_host, target_port, false).await;
+                        }
+                        Some(WgCmd::TcpData { conn_id, data }) => {
+                            self.stack.send_tcp(conn_id, &data);
+                            self.poll_stack().await;
+                        }
+                        Some(WgCmd::TcpCloseWrite { conn_id }) => {
+                            self.stack.close_write_tcp(conn_id);
+                            self.poll_stack().await;
+                        }
+                        Some(WgCmd::TcpCancel { conn_id }) => {
+                            self.stack.cancel(conn_id);
+                            self.tcp_connected.remove(&conn_id);
+                            self.poll_stack().await;
+                        }
+                        Some(WgCmd::UdpData { conn_id, data }) => {
+                            if self.stack.send_udp(conn_id, &data).is_ok() {
+                                self.poll_stack().await;
+                            }
+                        }
+                        Some(WgCmd::UdpCancel { conn_id }) => {
+                            self.stack.cancel(conn_id);
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    self.tick().await;
+                }
+                received = recv_any(sockets) => {
+                    if let Some((peer_idx, data)) = received {
+                        self.handle_datagram(peer_idx, &data).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn recv_any(
+    sockets: Vec<Option<Arc<tokio::net::UdpSocket>>>,
+) -> Option<(usize, Vec<u8>)> {
+    let mut futs = Vec::new();
+    for (idx, socket) in sockets.into_iter().enumerate() {
+        if let Some(socket) = socket {
+            futs.push(Box::pin(async move {
+                let mut buf = vec![0u8; 65535];
+                match socket.recv(&mut buf).await {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((idx, buf))
+                    }
+                    Err(_) => None,
+                }
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Option<(usize, Vec<u8>)>> + Send>,
+                >);
+        }
+    }
+    if futs.is_empty() {
+        // 无 socket 时挂起，靠 cmd/tick 唤醒（select 其余分支）。
+        std::future::pending::<()>().await;
+        return None;
+    }
+    let (result, _, _) = futures::future::select_all(futs).await;
+    result
+}
+
+async fn resolve_host(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let mut addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("解析 {host} 失败：{e}"))?;
+    addrs
+        .next()
+        .ok_or_else(|| format!("解析 {host} 无结果"))
+}
+
+fn ip_packet_dst(packet: &[u8]) -> Option<IpAddr> {
+    if packet.is_empty() {
+        return None;
+    }
+    match packet[0] >> 4 {
+        4 if packet.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            packet[16], packet[17], packet[18], packet[19],
+        ))),
+        6 if packet.len() >= 40 => {
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&packet[24..40]);
+            Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+        }
+        _ => None,
+    }
+}
+
+fn ip_packet_src(packet: &[u8]) -> Option<IpAddr> {
+    if packet.is_empty() {
+        return None;
+    }
+    match packet[0] >> 4 {
+        4 if packet.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            packet[12], packet[13], packet[14], packet[15],
+        ))),
+        6 if packet.len() >= 40 => {
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&packet[8..24]);
+            Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+        }
+        _ => None,
+    }
+}
+
+// MARK: - 隧道内 DNS（A/AAAA 查询与应答解析）
+
+pub fn build_dns_query(id: u16, host: &str, qtype: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&[0x01, 0x00]); // RD
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    for label in host.trim_end_matches('.').split('.') {
+        out.push(label.len().min(63) as u8);
+        out.extend_from_slice(&label.as_bytes()[..label.len().min(63)]);
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // IN
+    out
+}
+
+pub fn parse_dns_response(data: &[u8], expect_id: u16) -> Option<IpAddr> {
+    if data.len() < 12 {
+        return None;
+    }
+    if u16::from_be_bytes([data[0], data[1]]) != expect_id {
+        return None;
+    }
+    let qd = u16::from_be_bytes([data[4], data[5]]) as usize;
+    let an = u16::from_be_bytes([data[6], data[7]]) as usize;
+    let mut pos = 12;
+    let skip_name = |data: &[u8], mut pos: usize| -> Option<usize> {
+        loop {
+            let len = *data.get(pos)? as usize;
+            if len == 0 {
+                return Some(pos + 1);
+            }
+            if len & 0xC0 == 0xC0 {
+                return Some(pos + 2);
+            }
+            pos += 1 + len;
+            if pos > data.len() {
+                return None;
+            }
+        }
+    };
+    for _ in 0..qd {
+        pos = skip_name(data, pos)? + 4;
+    }
+    for _ in 0..an {
+        pos = skip_name(data, pos)?;
+        if pos + 10 > data.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let rdlen = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
+        let rdata = pos + 10;
+        if rdata + rdlen > data.len() {
+            return None;
+        }
+        match (rtype, rdlen) {
+            (1, 4) => {
+                return Some(IpAddr::V4(Ipv4Addr::new(
+                    data[rdata],
+                    data[rdata + 1],
+                    data[rdata + 2],
+                    data[rdata + 3],
+                )))
+            }
+            (28, 16) => {
+                let mut bytes = [0u8; 16];
+                bytes.copy_from_slice(&data[rdata..rdata + 16]);
+                return Some(IpAddr::V6(Ipv6Addr::from(bytes)));
+            }
+            _ => {}
+        }
+        pos = rdata + rdlen;
+    }
+    None
+}

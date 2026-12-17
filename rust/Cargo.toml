@@ -17,6 +17,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "proto-ipv4",
     "proto-ipv6",
     "socket-tcp",
+    "socket-udp",
 ] }
 quinn = { version = "0.11", default-features = false, features = [
     "rustls-ring",
@@ -49,6 +50,9 @@ aes-gcm = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 getrandom = "0.3"
 webpki-roots = "0.26"
+# 批次 C：Snell Argon2id KDF；WireGuard ChaCha20-Poly1305/XChaCha。
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
 
 # iOS 扩展内存/体积取向：opt-level=s + fat LTO + 单 codegen-unit +
 # strip 符号，压静态库体积。panic 保持 unwind：FFI 边界用

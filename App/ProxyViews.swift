@@ -267,7 +267,9 @@ struct NodeDetailView: View {
     let node: ProxyNode
 
     private var visibleOptions: [(key: String, value: String)] {
-        let sensitive = ["password", "uuid", "psk", "token"]
+        let sensitive = ["password", "uuid", "psk", "token",
+                         "private-key", "preshared-key",
+                         "wg-private-key", "wg-peers"]
         return node.options
             .filter { !sensitive.contains($0.key.lowercased()) }
             .sorted { $0.key < $1.key }

@@ -3,12 +3,13 @@ import Foundation
 // MARK: - 模型层（App 与 Tunnel 扩展共享）
 
 /// 单个代理节点：direct / reject / http / https / socks5 / ss / trojan /
-/// vless / vmess / hysteria2 / tuic（后两者为 Rust QUIC 协议）。
+/// vless / vmess / hysteria2 / tuic / snell / wireguard
+/// （后四者为 Rust 协议，见 RustProtocols）。
 /// 协议专有参数放 options：ss 的 encrypt-method；trojan 的 sni、skip-cert-verify；
 /// vless 的 uuid、sni、ws、ws-path、ws-headers、tls、flow。
 public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
-        case direct, reject, http, https, socks5, ss, trojan, vless, vmess, hysteria2, tuic
+        case direct, reject, http, https, socks5, ss, trojan, vless, vmess, hysteria2, tuic, snell, wireguard
     }
     public var id: String { name }
     public let name: String
@@ -243,6 +244,21 @@ public struct PanelRule: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// [WireGuard <name>] 段：private-key/self-ip/mtu/dns-server
+/// 等存 options（键小写），每个 peer=(...) 存一字典
+/// （public-key/preshared-key/allowed-ips/endpoint/keepalive/
+/// client-id）。解析后由 SurgeParser 把段内容并入引用它的
+/// wireguard 节点 options（wg-* 前缀），运行时不依赖本结构。
+public struct WireGuardSection: Codable, Equatable, Sendable {
+    public let name: String
+    public var options: [String: String]
+    public var peers: [[String: String]]
+    public init(name: String, options: [String: String] = [:],
+                peers: [[String: String]] = []) {
+        self.name = name; self.options = options; self.peers = peers
+    }
+}
+
 /// 一份完整配置（对应一个 Surge profile）。
 public struct Profile: Codable, Equatable, Sendable {
     public var general: [String: String] = [:]
@@ -257,6 +273,7 @@ public struct Profile: Codable, Equatable, Sendable {
     public var mapLocals: [MapLocalRule] = []
     public var bodyRewrites: [BodyRewriteRule] = []
     public var panels: [PanelRule] = []
+    public var wireguardSections: [WireGuardSection] = []
 
     public init() {}
 

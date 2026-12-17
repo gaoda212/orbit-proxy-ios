@@ -27,11 +27,14 @@ Keychain/证书、JavaScriptCore、通知/Widget 保留 Swift（平台必须）�
   Developer 账号（99 美元/年）+ NetworkExtension entitlement 申请批准，
   以及一台 Mac（自己的、租的或借的）做签名与调试。免费 Apple ID
   侧载无法使用 Packet Tunnel。
-- 开发优先级（已定）：**先完善未实现功能并对照 Surge 手册补齐，再补全协议**（含 Snell v5/v6、Tailscale、TrustTunnel、WireGuard，后续阶段）。
+- 开发优先级（已定）：**先完善未实现功能并对照 Surge 手册补齐，再补全协议**（Snell v5/WireGuard 已落地，Snell v6/Tailscale/TrustTunnel 后续）。
 - **阶段二批次 B**：VLESS Vision（Rust padding）、REALITY 认证原语
   （完整握手未实现、明确报错）、Hysteria2 / TUIC v5（Rust
   quinn+rustls QUIC 客户端）已落地，开关 `RUST_PROTOCOLS_ENABLED=1`
   编入（默认关，与 tun2socks 共用同一静态库）。
+- **阶段二批次 C**：Snell v5（Rust，v4 同线格式；v6 外层整形
+  公开资料未确认、实验性明确报错）与 WireGuard（Rust Noise
+  IKpsk2 + smoltcp 客户端栈）已落地，同一开关编入。
 
 ## 架构
 
@@ -81,11 +84,11 @@ SurgeClone/
     MITM.swift                  本地 CA、叶子证书、TLS 终止（HTTP/1.1）
     ScriptHookAdapter.swift     脚本钩子接入代理路径
     Tun2SocksBridge.swift       Rust 内核 Swift 桥接（开关控制编译）
-  Core/RustProtocols.swift  Vision/REALITY 校验 + Hy2/TUIC 配置面
+  Core/RustProtocols.swift  Vision/REALITY 校验 + Hy2/TUIC/Snell/WG 配置面
   Core/RustQUICBridge.swift Rust FFI 桥接（仅开关开启时编译）
   rust/                 Rust workspace（单一静态库，见 docs/architecture.md）
     tun2socks/          smoltcp TCP TUN 内核（rlib）
-    protocol/           Vision/REALITY 原语/Hy2/TUIC QUIC（rlib）
+    protocol/           Vision/REALITY/Hy2/TUIC/Snell/WireGuard（rlib）
     ffi/                门面 crate，唯一 staticlib libsurgeclone_rust.a
   Tests/                单元测试（持续补充）
   docs/feature-matrix.md  对照 Surge 手册的功能差距矩阵
@@ -110,7 +113,7 @@ SurgeClone/
 
 - Surge 风格配置：`[General]`、`[Proxy]`
   （direct/reject 系/http/https/socks5/ss/trojan/vless/vmess/
-  hysteria2/tuic）、
+  hysteria2/tuic/snell/wireguard + [WireGuard <name>] 段）、
   `[Proxy Group]`（select/url-test/fallback/load-balance/smart 近似/
   subnet，含 policy-path 订阅）、`[Rule]`（DOMAIN 系含 WILDCARD、
   IP-CIDR/6、GEOIP/GEOIP,UNKNOWN、IP-ASN、DEST/SRC/IN-PORT、SRC-IP、
@@ -176,6 +179,38 @@ SurgeClone/
   TCP Connect、UDP Packet native（datagram）/quic（单向流）
   双模式（含分片/重组）、Dissociate、Heartbeat；0-RTT 未启用
   （reduce-rtt 明确报错）。配置行 `tuic` 与 tuic:// URI、订阅合并。
+- Snell v5（Rust，需开关编入）：v4/v5 同线格式 clean-room
+  互操作实现（依据 Surge 公开手册与社区公开协议分析）——
+  每方向 16B salt、Argon2id(t=3,m=8KiB,p=1) 派生
+  AES-128-GCM、小端计数器 nonce、7B 帧头 + padding swap、
+  connect/connect-v2(reuse)/UDP-over-TCP 命令、tunnel/error
+  回复；配置行 `snell,host,port,psk=,version=5`（obfs=http/
+  obfs-host/obfs-uri/reuse/udp-port）与 snell:// URI、订阅
+  合并。v5 QUIC Proxy Mode 未实现（QUIC 走 UDP-over-TCP
+  数据报）；reuse 连接池未实现（用 connect-v2 + 零帧半关闭，
+  EOF 后关 TCP）；未与真实 snell-server 互通实测。
+- Snell v6：已确认内层密码学/帧头与 v5 相同、无 obfs、
+  mode=default/unshaped/unsafe-raw；PSK 派生整形外层
+  （salt 打散、header AAD、padding/swap 派生）无公开可复现
+  规范，**实验性未实现、连接明确报错**，不以 v5 线格式冒充
+  v6。配置面（version=6/mode/obfs 校验）已实现。
+- WireGuard（Rust，需开关编入）：Noise IKpsk2 握手（含
+  preshared-key、mac1/mac2、cookie reply）、ChaCha20-Poly1305
+  数据面 + 2048 位重放窗口、allowed-ips 最长前缀选 peer 与
+  入站源地址校验、persistent-keepalive、被动 keepalive、
+  握手重试（5s+jitter）、rekey（120s/消息上限）、会话过期
+  （180s）、client-id reserved 字节；配置行
+  `wireguard, section-name=` + `[WireGuard <name>]` 段
+  （private-key/self-ip/self-ip-v6/dns-server/mtu/peer=(...)，
+  多 peer）与内联参数形态、wireguard:// URI、订阅合并
+  （生成配置附带段落可回读）。TCP/UDP 经隧道走 smoltcp
+  用户态客户端栈（与 tun2socks 同一 smoltcp/静态库，方向
+  相反：self-ip 为源主动 connect）；域名目标优先经隧道内
+  dns-server 解析（A/AAAA），未配置 dns-server 时本地解析
+  （域名可能泄漏到本地 DNS）；underlying-proxy、
+  allow-peer-access/listen-port、prefer-ipv6、Keystore
+  私钥未实现明确报错；ICMP 不转发。未与真实 WireGuard
+  peer 互通实测（假 peer 状态机 + 双栈回环验证）。
 - VLESS REALITY：pbk/sid/sni/fp 参数校验 + Rust 认证原语
   （X25519/HKDF/session_id 密封/证书 HMAC，含测试）已实现；
   **完整握手未实现**，配置出现时明确报错不静默降级，卡点见
@@ -184,7 +219,8 @@ SurgeClone/
   Hy2/TUIC 未知参数等）连接时明确报错，不静默降级。
 - Relay 支持半关闭；上游建连/握手统一 15 秒超时。
 - UDP 转发：DIRECT / SOCKS5 UDP / SS UDP（含 2022 会话化）/
-  Hysteria2 / TUIC UDP（Rust QUIC，需开关编入）/ REJECT 分流，
+  Hysteria2 / TUIC / Snell UDP-over-TCP / WireGuard UDP
+  （Rust，需开关编入）/ REJECT 分流，
   五元组会话复用与超时清理。
 - DNS：多服务器转发、DoH（RFC 8484，多 DoH 逐个尝试）、
   `[Host]` 本地映射（固定 IP/别名/server: 指定上游/script: DNS 脚本，
@@ -250,7 +286,8 @@ SurgeClone/
   此前手动触发构建（运行 #16）已验证编入 iOS 构建并链接。
 - `RUST_PROTOCOLS_ENABLED=1`：Vision padding、REALITY 原语、
   Hysteria2/TUIC QUIC 客户端（quinn + rustls 唯一 TLS/QUIC 栈，
-  ring 后端；h3 做 Hy2 HTTP/3 认证）。统一 FFI 事件模型
+  ring 后端；h3 做 Hy2 HTTP/3 认证）、Snell v5、WireGuard
+  （smoltcp 客户端栈与 tun2socks 共用同一依赖）。统一 FFI 事件模型
   （conn_id + Connected/Data/UdpData/Closed/Error/Writable
   背压），单一 tokio runtime（2 worker 线程），QUIC 连接按
   节点缓存复用、空闲 120 秒回收。FFI 头
@@ -264,8 +301,10 @@ SurgeClone/
   待 CI/真机链接后测），故开关式集成、默认关。
 - 验证：host `cargo test --workspace --all-features` 全过
   （tun2socks 19 + protocol 编解码 10 + Hy2/TUIC 回环假服务器
-  3；沙箱禁止 UDP sendto，回环用内存 UDP socket 跑完整
-  QUIC/TLS/协议握手）。真实服务端互通与真机内存/电量未实测。
+  3 + 批次 C 15：Snell 帧/假服务器 TCP+UDP、v6 报错、WG
+  向量/假 peer 握手数据面/cookie/allowed-ips/双栈回环；
+  沙箱禁止 UDP sendto，QUIC 回环用内存 UDP socket）。
+  真实服务端互通与真机内存/电量未实测。
 
 启用：
 
@@ -280,12 +319,15 @@ SurgeClone/
 
 - **真机未验证**：以上均为 CI 编译 + 单元测试 + 内核 host 测试结论；
   隧道实际转发、MITM 信任链、扩展内存等需真机实测。
-- **协议缺口**（后续阶段）：VLESS REALITY 完整握手（原语已实现）、
+- **协议缺口**（后续阶段）：Snell v6 整形外层（未确认明确
+  报错）、Snell v5 QUIC Proxy Mode、VLESS REALITY 完整握手
+  （原语已实现）、
   ss 旧流加密与多用户 iPSK、v2ray-plugin 等非 obfs 插件、
   VMess alterId != 0、Hy2 Gecko obfs/ECH、TUIC 0-RTT、
   Clash YAML 订阅均未实现，配置中出现会明确报错，不静默降级。
-- Vision/Hysteria2/TUIC 需 `RUST_PROTOCOLS_ENABLED=1` 构建才可
-  连接（默认关）；未与真实 Xray/Hysteria2/TUIC 服务端互通实测。
+- Vision/Hysteria2/TUIC/Snell/WireGuard 需
+  `RUST_PROTOCOLS_ENABLED=1` 构建才可连接（默认关）；未与真实
+  Xray/Hysteria2/TUIC/snell-server/WireGuard peer 互通实测。
 - Trojan/VLESS/VMess/HTTP(S) 节点无 UDP（QUIC 丢弃后靠应用回退 TCP）；
   IP 分片不重组；ICMP 不转发。
 - 原生 IPv6 默认绕过隧道（已知泄漏面）；`[General] ipv6 = true`
@@ -373,7 +415,7 @@ FINAL,Proxy
 ## 后续路线（按优先级）
 
 1. 真机实测（内存/电量/弱网）→ Rust 内核默认启用评估。
-2. 补全协议：Snell v5/v6、Tailscale、TrustTunnel、WireGuard、
+2. 补全协议：Snell v6（待公开规范）、Tailscale、TrustTunnel、
    VLESS REALITY 完整握手；Swift 核心模块逐个迁 Rust
    （见 docs/architecture.md 迁移表）。
 3. MITM 代理节点解密、HTTP/2 解密；Widget 小组件。
@@ -395,14 +437,17 @@ Rust 侧（workspace 统一版本，见 rust/Cargo.toml）：
 - tokio 1（MIT）异步运行时；bytes/http/futures/serde/serde_json
   （MIT OR Apache-2.0）；
 - blake2/sha2/hmac/hkdf/aes-gcm（MIT OR Apache-2.0）密码原语；
-- x25519-dalek 2（BSD-3-Clause）REALITY X25519；
+- argon2 0.5（MIT OR Apache-2.0）Snell KDF；
+  chacha20poly1305 0.10（MIT OR Apache-2.0）WireGuard AEAD；
+- x25519-dalek 2（BSD-3-Clause）REALITY/WireGuard X25519；
 - getrandom 0.3（MIT OR Apache-2.0）系统随机；
 - webpki-roots 0.26（MPL-2.0）Mozilla 根证书集；
 - rcgen 0.13（MIT OR Apache-2.0）仅测试自签证书，不进静态库。
 
 协议实现按公开规范自研（Hysteria2 官方协议文档、TUIC v5
-SPEC、XTLS Vision/REALITY 公开资料），未复制 Surge 或其他
-客户端专有代码。
+SPEC、XTLS Vision/REALITY 公开资料、Surge 公开手册与社区
+Snell 协议分析、WireGuard 公开协议文档/白皮书），未复制
+Surge 或其他客户端专有代码。
 
 ## 合规提醒
 

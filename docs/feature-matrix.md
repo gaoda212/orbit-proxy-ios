@@ -39,7 +39,7 @@
 | skip-proxy | 本次补齐 | NEProxySettings exceptionList |
 | loglevel | 已实现 | 解析保留；日志分级过滤未做（NSLog 全量） |
 | tun2socks 开关（本实现特有） | 已实现 | Rust 内核默认关 |
-| RUST_PROTOCOLS_ENABLED 开关（本实现特有） | 本次补齐 | Vision/Hy2/TUIC Rust 协议默认关，与 tun2socks 共用单一静态库，见 architecture.md |
+| RUST_PROTOCOLS_ENABLED 开关（本实现特有） | 本次补齐 | Vision/Hy2/TUIC/Snell/WireGuard Rust 协议默认关，与 tun2socks 共用单一静态库，见 architecture.md |
 | geoip-db-url / asn-db-url（本实现特有） | 本次补齐 | Surge 内置库；本实现需用户提供 MMDB |
 | SSID Setting 段 | 暂缓 | SSID 判定受平台限制，见 subnet |
 | Ponte / Port Forwarding / DHCP / Snell Server / MTProto | 平台限制/暂缓 | iOS 扩展无法监听局域网服务/做 DHCP；服务端类功能不在代理客户端范围 |
@@ -62,7 +62,10 @@
 | TUIC v5 | 本次补齐 | Rust QUIC（批次 B，需开关编入）：exporter 认证/TCP/UDP native+quic 双模式/分片重组/Heartbeat；0-RTT 未启用明确标注 |
 | VMess AEAD（alterId=0，TCP/TLS/WS/gRPC） | 本次补齐 | aes-128-gcm/chacha20-poly1305/none；alterId!=0 明确报错；UDP 未实现 |
 | gRPC gun 传输 | 本次补齐 | 手写 HTTP/2+HPACK；multiMode/压缩明确报错；未与真实服务端实测 |
-| Snell / WireGuard / Tailscale / TrustTunnel 等 | 暂缓 | 协议阶段排期；配置出现明确报错 |
+| Snell v5（v4 同线格式） | 本次补齐 | Rust（批次 C，需开关编入）：Argon2id+AES-128-GCM 帧/padding swap、connect/reuse/UDP-over-TCP、obfs=http；QUIC Proxy Mode 与 reuse 连接池未实现；未与真实 snell-server 实测 |
+| Snell v6 | 暂缓 | 内层密码学/帧头已确认与 v5 相同、mode/obfs 配置面已实现；PSK 派生整形外层无公开可复现规范，连接明确报错不冒充兼容 |
+| WireGuard | 本次补齐 | Rust（批次 C，需开关编入）：Noise IKpsk2/cookie/rekey/keepalive/allowed-ips、smoltcp 客户端栈 TCP+UDP、隧道内 DNS；underlying-proxy/allow-peer-access/listen-port/prefer-ipv6/Keystore 未实现明确报错；未与真实 peer 实测 |
+| Tailscale / TrustTunnel 等 | 暂缓 | 协议阶段排期；配置出现明确报错 |
 | 节点参数 test-url / underlying-proxy / interface 等 | 暂缓 | 参数原样保留不丢弃；underlying-proxy 链式代理未实现 |
 | policy-path 订阅（节点行/URI/base64） | 已实现 | Clash YAML 暂缓 |
 | 订阅链接一键导入 UI | 本次补齐 | 生成新配置或合并，链接不进日志 |

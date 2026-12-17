@@ -1,7 +1,8 @@
 import Foundation
 
 /// 节点 URI 与订阅文本解析：ss:// / trojan:// / vless:// / vmess:// /
-/// hysteria2://（hy2://）/ tuic:// -> ProxyNode。
+/// hysteria2://（hy2://）/ tuic:// / snell:// / wireguard://
+/// -> ProxyNode。
 ///
 /// 协议参数落点（与 Models / SurgeParser 的 options 约定一致）：
 /// - ss：password 存 ProxyNode.password，加密方法存 options["encrypt-method"]；
@@ -23,7 +24,8 @@ public enum NodeURI {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let schemeEnd = trimmed.range(of: "://") else { return nil }
         let scheme = trimmed[..<schemeEnd.lowerBound].lowercased()
-        guard ["ss", "trojan", "vless", "vmess", "hysteria2", "hy2", "tuic"]
+        guard ["ss", "trojan", "vless", "vmess", "hysteria2", "hy2", "tuic",
+               "snell", "wireguard", "wg"]
             .contains(scheme) else { return nil }
         var rest = String(trimmed[schemeEnd.upperBound...])
 
@@ -48,6 +50,12 @@ public enum NodeURI {
         case "tuic":
             return parseTUIC(authority: rest, query: query,
                              fragmentName: fragmentName)
+        case "snell":
+            return parseSnell(authority: rest, query: query,
+                              fragmentName: fragmentName)
+        case "wireguard", "wg":
+            return parseWireGuard(authority: rest, query: query,
+                                  fragmentName: fragmentName)
         case "ss": return parseSS(authority: rest, query: query, fragmentName: fragmentName)
         case "trojan": return parseTrojan(authority: rest, query: query, fragmentName: fragmentName)
         case "vmess":
@@ -68,7 +76,8 @@ public enum NodeURI {
     /// 解析一份订阅文本，返回节点列表（保持原文顺序，名字冲突自动加 " 2" / " 3" 后缀）。
     /// 支持三种形态：
     /// 1. 整段 base64（可含换行、URL-safe 字母表）解码后逐行 URI；
-    /// 2. 逐行 ss:// / trojan:// / vless:// / vmess:// / hysteria2:// / tuic:// URI；
+    /// 2. 逐行 ss:// / trojan:// / vless:// / vmess:// / hysteria2:// /
+    ///    tuic:// / snell:// / wireguard:// URI；
     /// 3. Surge 格式行（`HK = ss, example.com, 8388, encrypt-method=..., password=...`），
     ///    包一层 [Proxy] 段复用 SurgeParser 解析；若文本本身含 [Proxy] 段则按完整配置解析。
     /// 空行与 # / // 注释行跳过；无法识别的行（暂不支持协议）跳过。
@@ -91,7 +100,8 @@ public enum NodeURI {
         let lines = trimmed.components(separatedBy: .newlines)
         // 文本自带 [Proxy] 段：按完整 Surge 配置解析，只取节点。
         if lines.contains(where: {
-            $0.trimmingCharacters(in: .whitespaces).lowercased() == "[proxy]"
+            let t = $0.trimmingCharacters(in: .whitespaces).lowercased()
+            return t == "[proxy]" || t.hasPrefix("[wireguard ")
         }) {
             return deduplicated(SurgeParser.parse(trimmed).profile.proxies)
         }
@@ -443,6 +453,119 @@ public enum NodeURI {
             username: uuid, password: password, options: options)
     }
 
+
+    // MARK: - snell
+
+    /// snell://psk@host:port?version=5&obfs=http&obfs-host=&reuse=1#name
+    /// （社区 URI 形态；psk 也可放 query psk=，userinfo 可空缺省
+    /// 需 psk query。未知参数保留待连接时明确报错。）
+    private static func parseSnell(authority: String,
+                                   query: [String: String],
+                                   fragmentName: String?) -> ProxyNode? {
+        let auth = parseAuthority(authority)
+        let host: String
+        let port: Int
+        var psk = ""
+        if let auth {
+            host = auth.host
+            port = auth.port
+            psk = percentDecode(auth.userinfo)
+        } else {
+            // 无 userinfo 形态 host:port（psk 在 query）。
+            let hostPort = authority.split(separator: "/").first
+                .map(String.init) ?? authority
+            guard let colon = hostPort.lastIndex(of: ":"),
+                  let p = Int(hostPort[hostPort.index(after: colon)...]),
+                  (1...65535).contains(p) else { return nil }
+            host = percentDecode(String(hostPort[..<colon])).lowercased()
+            port = p
+        }
+        var options: [String: String] = [:]
+        for (key, value) in query {
+            let normalized = key.replacingOccurrences(of: "_", with: "-")
+            if !value.isEmpty { options[normalized] = value }
+        }
+        if psk.isEmpty { psk = options["psk"] ?? "" }
+        guard !psk.isEmpty, !host.isEmpty else { return nil }
+        options["psk"] = psk
+        if options["version"] == nil { options["version"] = "5" }
+        return ProxyNode(
+            name: nodeName(fragmentName, host: host, port: port),
+            kind: .snell, host: host, port: port, options: options)
+    }
+
+    // MARK: - wireguard
+
+    /// wireguard://<private-key>@host:port?publickey=&presharedkey=
+    /// &address=10.0.0.2&allowedips=0.0.0.0/0&mtu=1280&keepalive=25
+    /// &dns=10.0.0.1#name（社区 URI 形态，无统一标准；同时接受
+    /// 连字符参数名 private-key/public-key/allowed-ips/self-ip 等。
+    /// private-key 含 base64 的 +/= 须百分号编码或放 query。）
+    private static func parseWireGuard(authority: String,
+                                       query: [String: String],
+                                       fragmentName: String?) -> ProxyNode? {
+        guard let auth = parseAuthority(authority) else { return nil }
+        var q: [String: String] = [:]
+        for (key, value) in query {
+            q[key.replacingOccurrences(of: "_", with: "-")] = value
+        }
+        let privateKey = q["private-key"] ?? percentDecode(auth.userinfo)
+        guard !privateKey.isEmpty else { return nil }
+        guard let publicKey = q["public-key"] ?? q["publickey"],
+              !publicKey.isEmpty else { return nil }
+        var options: [String: String] = ["wg-private-key": privateKey]
+        // address 可为 10.0.0.2/32 或逗号分隔 v4,v6。
+        let address = q["address"] ?? q["self-ip"] ?? ""
+        for part in address.split(separator: ",") {
+            let ip = part.split(separator: "/").first
+                .map(String.init) ?? String(part)
+            let trimmed = ip.trimmingCharacters(in: .whitespaces)
+            if trimmed.contains(":") {
+                options["wg-self-ip-v6"] = trimmed
+            } else if !trimmed.isEmpty {
+                options["wg-self-ip"] = trimmed
+            }
+        }
+        if let v6 = q["self-ip-v6"] { options["wg-self-ip-v6"] = v6 }
+        if let dns = q["dns"] ?? q["dns-server"] {
+            options["wg-dns-server"] = dns
+        }
+        if let mtu = q["mtu"] { options["wg-mtu"] = mtu }
+        let endpointHost = auth.host.contains(":")
+            ? "[\(auth.host)]" : auth.host
+        var peer: [String: String] = [
+            "public-key": publicKey,
+            "allowed-ips": q["allowed-ips"] ?? q["allowedips"]
+                ?? "0.0.0.0/0",
+            "endpoint": "\(endpointHost):\(auth.port)",
+        ]
+        if let psk = q["preshared-key"] ?? q["presharedkey"] {
+            peer["preshared-key"] = psk
+        }
+        if let keepalive = q["keepalive"]
+            ?? q["persistent-keepalive"] ?? q["persistentkeepalive"] {
+            peer["keepalive"] = keepalive
+        }
+        if let clientID = q["client-id"] ?? q["clientid"] {
+            peer["client-id"] = clientID
+        }
+        options["wg-peers"] = SurgeParser.encodePeersJSON([peer])
+        // 未识别 query 参数保留（连接校验明确报错）。
+        let known: Set<String> = [
+            "private-key", "public-key", "publickey", "preshared-key",
+            "presharedkey", "address", "self-ip", "self-ip-v6", "dns",
+            "dns-server", "mtu", "allowed-ips", "allowedips",
+            "keepalive", "persistent-keepalive", "persistentkeepalive",
+            "client-id", "clientid",
+        ]
+        for (key, value) in q where !known.contains(key) {
+            options[key] = value
+        }
+        return ProxyNode(
+            name: nodeName(fragmentName, host: auth.host, port: auth.port),
+            kind: .wireguard, options: options)
+    }
+
     // MARK: - URI 零件
 
     private struct Authority {
@@ -567,6 +690,15 @@ public enum SubscriptionImport {
     /// 值含逗号时原样写出（Surge 格式无转义，极少数密码含逗号的
     /// 节点解析回读可能错位，属格式本身限制）。
     public static func surgeLine(for node: ProxyNode) -> String {
+        if node.kind == .wireguard {
+            // 段内容由 wireguardSectionText 另行输出；行内只引用。
+            var line = "\(node.name) = wireguard, "
+                + "section-name=\(wireguardSectionName(for: node))"
+            if let testURL = node.option("test-url") {
+                line += ", test-url=\(testURL)"
+            }
+            return line
+        }
         var parts = [node.kind.rawValue]
         if let host = node.host, let port = node.port {
             parts.append(host)
@@ -586,6 +718,56 @@ public enum SubscriptionImport {
         return "\(node.name) = " + parts.joined(separator: ", ")
     }
 
+    static func wireguardSectionName(for node: ProxyNode) -> String {
+        if let existing = node.option("section-name"), !existing.isEmpty {
+            return existing
+        }
+        let sanitized = node.name.map {
+            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
+                ? $0 : "-"
+        }
+        return String(sanitized) + "-wg"
+    }
+
+    /// WireGuard 节点 -> [WireGuard <name>] 段文本（无 wg 内容
+    /// 时返回 nil）。makeProfileText/merge 负责附带输出，
+    /// 保证 surgeLine 的 section-name 引用可回读。
+    public static func wireguardSectionText(for node: ProxyNode) -> String? {
+        guard node.kind == .wireguard,
+              node.option("wg-private-key") != nil else { return nil }
+        var lines = ["[WireGuard \(wireguardSectionName(for: node))]"]
+        let fields: [(String, String)] = [
+            ("private-key", "wg-private-key"),
+            ("self-ip", "wg-self-ip"),
+            ("self-ip-v6", "wg-self-ip-v6"),
+            ("dns-server", "wg-dns-server"),
+            ("mtu", "wg-mtu"),
+        ]
+        for (label, key) in fields {
+            if let value = node.option(key), !value.isEmpty {
+                lines.append("\(label) = \(value)")
+            }
+        }
+        if let peersJSON = node.option("wg-peers"),
+           let data = peersJSON.data(using: .utf8),
+           let peers = try? JSONSerialization.jsonObject(with: data)
+               as? [[String: String]] {
+            for peer in peers {
+                var fields: [String] = []
+                for key in ["public-key", "preshared-key", "allowed-ips",
+                            "endpoint", "keepalive", "client-id"] {
+                    if let value = peer[key], !value.isEmpty {
+                        let rendered = value.contains(",")
+                            ? "\"\(value)\"" : value
+                        fields.append("\(key) = \(rendered)")
+                    }
+                }
+                lines.append("peer = (\(fields.joined(separator: ", ")))")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// 生成一份完整新配置（占位规则：局域网直连、其余走订阅组）。
     public static func makeProfileText(nodes: [ProxyNode],
                                        subscriptionURL: String,
@@ -600,6 +782,11 @@ public enum SubscriptionImport {
             "[Proxy]",
         ]
         lines += nodes.map { surgeLine(for: $0) }
+        for node in nodes {
+            if let section = wireguardSectionText(for: node) {
+                lines += ["", section]
+            }
+        }
         lines += [
             "",
             "[Proxy Group]",
@@ -660,6 +847,13 @@ public enum SubscriptionImport {
                           of: existing)
         text = insert(lines: [groupLine], intoSection: "Proxy Group",
                       of: text)
+        for node in renamed {
+            if let section = wireguardSectionText(for: node),
+               !text.contains("[WireGuard \(wireguardSectionName(for: node))]") {
+                if !text.hasSuffix("\n") { text += "\n" }
+                text += "\n" + section + "\n"
+            }
+        }
         return (text, finalGroup)
     }
 

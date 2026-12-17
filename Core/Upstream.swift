@@ -224,8 +224,8 @@ enum Upstream {
             // 报错未实现、未知 flow 报错）在 RustProtocols。
             _ = try RustProtocols.validateVLESS(node: node)
             return try await TrojanVLESS.connectVLESS(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
-        case .hysteria2, .tuic:
-            // Rust QUIC 客户端（quinn+rustls，统一 FFI 事件模型）。
+        case .hysteria2, .tuic, .snell, .wireguard:
+            // Rust 协议客户端（统一 FFI 事件模型）。
             return try await RustProtocols.connectTCP(
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)

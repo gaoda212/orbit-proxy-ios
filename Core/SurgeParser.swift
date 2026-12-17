@@ -3,7 +3,8 @@ import Foundation
 /// Surge 风格配置解析器。
 /// 支持段落：[General]、[Proxy]、[Proxy Group]、[Rule]、[Host]、[MITM]、
 /// [URL Rewrite]、[Header Rewrite]、[Body Rewrite]、[Map Local]、
-/// [Script]、[Panel]（其它段落忽略并警告，见 docs/feature-matrix.md）。
+/// [Script]、[Panel]、[WireGuard <name>]（其它段落忽略并警告，
+/// 见 docs/feature-matrix.md）。
 /// 注释以 #、; 或 // 开头。解析不抛错，问题汇总到 issues。
 public enum SurgeParser {
 
@@ -27,9 +28,28 @@ public enum SurgeParser {
             if line.isEmpty { continue }
 
             if line.hasPrefix("[") && line.hasSuffix("]") {
-                section = String(line.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces).lowercased()
-                if !["general", "proxy", "proxy group", "rule", "mitm", "url rewrite",
+                let rawSection = String(line.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespaces)
+                section = rawSection.lowercased()
+                if section.hasPrefix("wireguard ") {
+                    // [WireGuard <name>]：段名大小写敏感保留。
+                    let name = String(rawSection.dropFirst("wireguard ".count))
+                        .trimmingCharacters(in: .whitespaces)
+                    if name.isEmpty {
+                        issues.append(.init(level: .error, line: lineNo,
+                                            message: "[WireGuard] 段缺少名称"))
+                        section = ""
+                    } else if profile.wireguardSections.contains(
+                        where: { $0.name == name }) {
+                        issues.append(.init(level: .error, line: lineNo,
+                                            message: "WireGuard 段重复：\(name)"))
+                        section = "wireguard " + name
+                    } else {
+                        profile.wireguardSections.append(
+                            WireGuardSection(name: name))
+                        section = "wireguard " + name
+                    }
+                } else if !["general", "proxy", "proxy group", "rule", "mitm", "url rewrite",
                          "header rewrite", "script", "host", "map local",
                          "body rewrite", "panel"].contains(section) {
                     issues.append(.init(level: .warning, line: lineNo,
@@ -97,10 +117,15 @@ public enum SurgeParser {
                 if let r = parsePanel(line, lineNo: lineNo, issues: &issues) {
                     profile.panels.append(r)
                 }
+            case let sec where sec.hasPrefix("wireguard "):
+                parseWireGuardSectionLine(
+                    line, sectionName: String(sec.dropFirst("wireguard ".count)),
+                    lineNo: lineNo, profile: &profile, issues: &issues)
             default:
                 issues.append(.init(level: .warning, line: lineNo, message: "段落外或未知段落的行已忽略：\(line)"))
             }
         }
+        mergeWireGuardSections(profile: &profile, issues: &issues)
         issues += validate(profile)
         return Result(profile: profile, issues: issues)
     }
@@ -124,8 +149,11 @@ public enum SurgeParser {
         case "reject", "reject-tinygif", "reject-dict", "reject-200":
             return ProxyNode(name: name, kind: .reject,
                              options: ["reject-variant": typeStr])
+        case "wireguard":
+            return parseWireGuardProxy(name: name, line: line,
+                                       lineNo: lineNo, issues: &issues)
         case "http", "https", "socks5", "ss", "trojan", "vless", "vmess",
-             "hysteria2", "hy2", "tuic":
+             "hysteria2", "hy2", "tuic", "snell":
             guard parts.count >= 3, let port = Int(parts[2]), (1...65535).contains(port) else {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) 需要 host, port：\(line)")); return nil
             }
@@ -179,6 +207,21 @@ public enum SurgeParser {
                     issues.append(.init(level: .error, line: lineNo, message: "\(name) \(typeStr) 缺少 uuid")); return nil
                 }
             }
+            if typeStr == "snell" {
+                // psk 可为 psk= 或第 4 位置参数（旧式）；存 options。
+                if options["psk"] == nil {
+                    // 位置参数形态在 parts 里表现为无 = 的裸值，
+                    // 上面已存为 options[<值>]="true"，此处不猜测：
+                    // 明确要求 psk= 写法。
+                }
+                if (options["psk"] ?? "").isEmpty {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) snell 缺少 psk")); return nil
+                }
+                if options["version"] == nil {
+                    issues.append(.init(level: .warning, line: lineNo,
+                        message: "\(name) snell 未声明 version（Surge 缺省 v1，本实现需显式 version=4/5，v6 实验性）"))
+                }
+            }
             // hy2 为 hysteria2 别名，kind 统一 hysteria2。
             let kind = ProxyNode.Kind(
                 rawValue: typeStr == "hy2" ? "hysteria2" : typeStr)!
@@ -187,8 +230,194 @@ public enum SurgeParser {
                              options: options)
         default:
             issues.append(.init(level: .error, line: lineNo,
-                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless/vmess/hysteria2/tuic）"))
+                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless/vmess/hysteria2/tuic/snell/wireguard）"))
             return nil
+        }
+    }
+
+
+    // MARK: - WireGuard（[Proxy] 行 + [WireGuard <name>] 段）
+
+    /// 例：WG = wireguard, section-name=office
+    ///     WG2 = wireguard, private-key=..., public-key=...,
+    ///           allowed-ips="0.0.0.0/0, ::/0",
+    ///           endpoint=vpn.example.com:51820, self-ip=10.0.0.2
+    /// 内联形态直接把段内容并入节点 options（wg-* 前缀）；
+    /// section-name 形态在解析结束后由 mergeWireGuardSections
+    /// 并入。allowed-ips 含逗号须加引号（引号感知切分）。
+    static func parseWireGuardProxy(name: String, line: String,
+                                    lineNo: Int,
+                                    issues: inout [ProfileIssue]) -> ProxyNode? {
+        guard let eq = line.firstIndex(of: "=") else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Proxy 行缺少 = ：\(line)"))
+            return nil
+        }
+        let parts = splitCSVRespectingQuotes(
+            String(line[line.index(after: eq)...]))
+        var options: [String: String] = [:]
+        var positional: [String] = []
+        for part in parts.dropFirst() {
+            let p = unquote(part)
+            if let e = p.firstIndex(of: "=") {
+                let k = p[..<e].trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                options[k] = unquote(String(p[p.index(after: e)...])
+                    .trimmingCharacters(in: .whitespaces))
+            } else if !p.isEmpty {
+                positional.append(p)
+            }
+        }
+        // 容忍 wireguard, host, port, private-key=... 形态：
+        // host:port 作为单 peer endpoint（未显式给 endpoint 时）。
+        if positional.count >= 2, options["endpoint"] == nil,
+           Int(positional[1]) != nil {
+            options["endpoint"] = "\(positional[0]):\(positional[1])"
+        } else if !positional.isEmpty {
+            issues.append(.init(level: .error, line: lineNo,
+                message: "\(name) wireguard 位置参数无法识别：\(positional.joined(separator: ", "))"))
+            return nil
+        }
+        if options["section-name"] != nil {
+            // 段引用形态：只保留 section-name 与通用参数，
+            // 段内容稍后并入；同时出现内联密钥视为配置错误，
+            // 避免两处来源冲突静默取一。
+            let inlineKeys = ["private-key", "public-key", "self-ip",
+                              "allowed-ips", "endpoint"]
+            if inlineKeys.contains(where: { options[$0] != nil }) {
+                issues.append(.init(level: .error, line: lineNo,
+                    message: "\(name) wireguard 同时使用 section-name 与内联参数，请只用一种"))
+                return nil
+            }
+            return ProxyNode(name: name, kind: .wireguard, options: options)
+        }
+        // 内联形态 -> wg-* options（与段合并结果同形）。
+        var nodeOptions: [String: String] = [:]
+        let sectionKeys = ["private-key", "self-ip", "self-ip-v6",
+                           "dns-server", "mtu"]
+        for key in sectionKeys {
+            if let value = options.removeValue(forKey: key) {
+                nodeOptions["wg-" + key] = value
+            }
+        }
+        var peer: [String: String] = [:]
+        for key in ["public-key", "preshared-key", "allowed-ips",
+                    "endpoint", "keepalive", "persistent-keepalive",
+                    "client-id"] {
+            if let value = options.removeValue(forKey: key) {
+                peer[key == "persistent-keepalive" ? "keepalive" : key]
+                    = value
+            }
+        }
+        if !peer.isEmpty {
+            nodeOptions["wg-peers"] = encodePeersJSON([peer])
+        }
+        // 其余参数（test-url/underlying-proxy 等）原样保留，
+        // 未知参数由 RustProtocols 校验明确报错。
+        for (k, v) in options { nodeOptions[k] = v }
+        return ProxyNode(name: name, kind: .wireguard, options: nodeOptions)
+    }
+
+    /// [WireGuard <name>] 段一行：key = value；peer = (...), (...)
+    static func parseWireGuardSectionLine(
+        _ line: String, sectionName: String, lineNo: Int,
+        profile: inout Profile, issues: inout [ProfileIssue]) {
+        guard let idx = profile.wireguardSections.firstIndex(
+            where: { $0.name == sectionName }) else { return }
+        guard let eq = line.firstIndex(of: "=") else {
+            issues.append(.init(level: .warning, line: lineNo,
+                message: "WireGuard 段行缺少 = ：\(line)"))
+            return
+        }
+        let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        let value = line[line.index(after: eq)...]
+            .trimmingCharacters(in: .whitespaces)
+        if key == "peer" {
+            let peers = parsePeerGroups(value)
+            if peers.isEmpty {
+                issues.append(.init(level: .error, line: lineNo,
+                    message: "WireGuard peer 格式无效（应为 peer = (public-key = ..., allowed-ips = ..., endpoint = ...)）：\(line)"))
+                return
+            }
+            profile.wireguardSections[idx].peers.append(
+                contentsOf: peers)
+        } else {
+            profile.wireguardSections[idx].options[key] = unquote(value)
+        }
+    }
+
+    /// peer=(k=v, k="a, b"), (k=v) -> [[k: v]]（括号/引号感知）。
+    static func parsePeerGroups(_ value: String) -> [[String: String]] {
+        var groups: [[String: String]] = []
+        var depth = 0
+        var current = ""
+        var inQuote = false
+        var bodies: [String] = []
+        for ch in value {
+            if ch == "\"" { inQuote.toggle() }
+            if !inQuote {
+                if ch == "(" {
+                    depth += 1
+                    if depth == 1 { current = ""; continue }
+                } else if ch == ")" {
+                    depth -= 1
+                    if depth == 0 {
+                        bodies.append(current)
+                        current = ""
+                        continue
+                    }
+                }
+            }
+            if depth >= 1 { current.append(ch) }
+        }
+        for body in bodies {
+            var peer: [String: String] = [:]
+            for part in splitCSVRespectingQuotes(body) {
+                let p = unquote(part)
+                if let e = p.firstIndex(of: "=") {
+                    let k = p[..<e].trimmingCharacters(in: .whitespaces)
+                        .lowercased()
+                    peer[k] = unquote(String(p[p.index(after: e)...])
+                        .trimmingCharacters(in: .whitespaces))
+                }
+            }
+            if !peer.isEmpty { groups.append(peer) }
+        }
+        return groups
+    }
+
+    static func encodePeersJSON(_ peers: [[String: String]]) -> String {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: peers) else { return "[]" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// 把 [WireGuard] 段并入引用它的节点 options（wg-* 前缀）；
+    /// 段缺失明确报错。段内未知键保留在 wg-section-* 供校验报错。
+    static func mergeWireGuardSections(profile: inout Profile,
+                                       issues: inout [ProfileIssue]) {
+        for i in profile.proxies.indices
+        where profile.proxies[i].kind == .wireguard {
+            let node = profile.proxies[i]
+            guard let sectionName = node.option("section-name") else {
+                continue
+            }
+            guard let section = profile.wireguardSections.first(
+                where: { $0.name == sectionName }) else {
+                issues.append(.init(level: .error, line: 0,
+                    message: "wireguard 节点 \(node.name) 引用的 [WireGuard \(sectionName)] 段不存在"))
+                continue
+            }
+            var options = node.options
+            for (k, v) in section.options {
+                options["wg-" + k] = v
+            }
+            options["wg-peers"] = encodePeersJSON(section.peers)
+            profile.proxies[i] = ProxyNode(
+                name: node.name, kind: .wireguard, host: node.host,
+                port: node.port, username: node.username,
+                password: node.password, options: options)
         }
     }
 
@@ -965,12 +1194,15 @@ public enum SurgeParser {
                         message: "节点 \(node.name) 传输 type=\(transport) 未实现（支持 tcp/ws/grpc）"))
                 }
             }
-            // Vision/REALITY/Hysteria2/TUIC 参数校验（未知参数、
-            // 未编译 Rust 库、REALITY 未实现均明确提示不静默）。
-            if [.vless, .hysteria2, .tuic].contains(node.kind) {
+            // Vision/REALITY/Hysteria2/TUIC/Snell/WireGuard 参数
+            // 校验（未知参数、未编译 Rust 库、REALITY/v6 未实现
+            // 均明确提示不静默）。
+            if [.vless, .hysteria2, .tuic, .snell, .wireguard]
+                .contains(node.kind) {
                 for message in RustProtocols.validationIssues(node: node) {
                     let isRealityUnimplemented =
                         message.contains("REALITY 完整握手未实现")
+                        || message.contains("snell v6")
                     let isNotCompiled = message.contains("未编译进本构建")
                         || message.contains("需 RUST_PROTOCOLS_ENABLED")
                     issues.append(.init(

@@ -1,6 +1,6 @@
 # 架构定版：Rust 核心 + Swift 薄壳
 
-更新：2026-12-17（阶段二协议批次 B 落地时定版）。
+更新：2026-12-17（批次 B 定版，批次 C Snell/WireGuard 落地同步）。
 
 ## 划分
 
@@ -34,7 +34,7 @@ rust/
   tun2socks/          smoltcp TCP TUN 内核（rlib，feature tun2socks）
   protocol/           新协议（rlib，feature protocols）：
                       Vision padding、REALITY 认证原语、
-                      Hysteria2/TUIC v5 QUIC 客户端、统一 FFI
+                      Hysteria2/TUIC QUIC、Snell v5、WireGuard、统一 FFI
   ffi/                门面 crate：唯一 staticlib libsurgeclone_rust.a，
                       按 feature 组装上面两部分
     include/surgeclone_rust.h   FFI 头（Swift 以 @_silgen_name 声明）
@@ -85,6 +85,9 @@ rust/
 | XTLS Vision padding | Rust | 已 Rust（批次 B，开关默认关） |
 | REALITY 认证原语 | Rust | 原语已 Rust；完整握手未实现（明确报错） |
 | Hysteria2 / TUIC v5 | Rust | 已 Rust（批次 B，开关默认关） |
+| Snell v5（v4 同线格式） | Rust | 已 Rust（批次 C，开关默认关） |
+| Snell v6 | Rust 配置面 | 外层整形未确认，连接明确报错（见 snell.rs） |
+| WireGuard | Rust | 已 Rust（批次 C，开关默认关；smoltcp 客户端栈） |
 | SS2022 / VMess / Trojan / VLESS gRPC | Swift | 已验证保留，待逐个迁移 |
 | SS AEAD / SOCKS5 / HTTP(S) 上游 | Swift | 待迁移 |
 | 配置解析 SurgeParser / NodeURI | Swift | 待迁移（新协议配置面先行 Swift） |
@@ -116,3 +119,21 @@ rust/
 - 回环测试：沙箱禁止 UDP sendto，测试用内存 UDP socket 对
   跑完整 QUIC/TLS/协议握手（假服务器按公开规范脚本化）；
   真实服务端互通与真机均未验证。
+
+## 批次 C 落地说明
+
+- Snell v5：clean-room 互操作（Surge 公开手册 + 社区公开
+  协议分析），Argon2id/AES-128-GCM 帧、padding swap、
+  connect/connect-v2/UDP-over-TCP、obfs=http；Swift 只做
+  配置行/URI/订阅薄壳。QUIC Proxy Mode 与 reuse 连接池
+  未实现（README 注明）。v6 已确认内层不变与 mode 配置面，
+  PSK 派生整形外层无公开可复现规范，连接明确报错。
+- WireGuard：Noise IKpsk2/cookie/rekey/keepalive/
+  allowed-ips 全 Rust；TCP/UDP 经 smoltcp 客户端栈（与
+  tun2socks 内核同 smoltcp 版本、同一静态库，方向相反：
+  内核 any_ip 终结入站，WG 栈 self-ip 主动 connect）。
+  引擎单 tokio 任务（与 QUIC 共用 Manager 唯一 runtime），
+  按节点配置缓存会话/栈。域名优先隧道内 dns-server 解析。
+- 新增依赖 argon2、chacha20poly1305（MIT OR Apache-2.0），
+  smoltcp 增加 socket-udp feature；仍单一 workspace/
+  Cargo.lock/静态库，开关默认关。

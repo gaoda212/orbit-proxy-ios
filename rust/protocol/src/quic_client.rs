@@ -39,7 +39,7 @@ pub enum Event {
 
 pub type EventSink = Arc<dyn Fn(u64, Event) + Send + Sync>;
 
-enum StreamCmd {
+pub enum StreamCmd {
     Data(Vec<u8>),
     CloseWrite,
     Cancel,
@@ -63,12 +63,24 @@ pub struct Manager {
 pub type SocketFactory =
     Arc<dyn Fn() -> Arc<dyn quinn::AsyncUdpSocket> + Send + Sync>;
 
+enum GenericUdpSender {
+    /// Snell UDP-over-TCP：数据报通道，drop 即取消。
+    Channel(mpsc::Sender<Vec<u8>>),
+    /// WireGuard：引擎命令通道。
+    Wireguard(mpsc::Sender<crate::wireguard::WgCmd>),
+}
+
 struct ManagerInner {
     sink: EventSink,
     socket_factory: Mutex<Option<SocketFactory>>,
     conns: Mutex<HashMap<String, Arc<SharedConn>>>,
     streams: Mutex<HashMap<u64, mpsc::Sender<StreamCmd>>>,
     udp_sessions: Mutex<HashMap<u64, UdpSession>>,
+    /// Snell/WireGuard UDP 会话发送端（与 QUIC udp_sessions 并行）。
+    generic_udp: Mutex<HashMap<u64, GenericUdpSender>>,
+    /// WireGuard 引擎按节点配置缓存（同节点共享会话/栈）。
+    wg_engines:
+        Mutex<HashMap<String, mpsc::Sender<crate::wireguard::WgCmd>>>,
 }
 
 struct SharedConn {
@@ -107,6 +119,8 @@ impl Manager {
                 conns: Mutex::new(HashMap::new()),
                 streams: Mutex::new(HashMap::new()),
                 udp_sessions: Mutex::new(HashMap::new()),
+                generic_udp: Mutex::new(HashMap::new()),
+                wg_engines: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -132,6 +146,32 @@ impl Manager {
             .clone()
     }
 
+    /// 取得（或创建）WireGuard 引擎命令通道。
+    fn wg_engine(
+        &self,
+        cfg: NodeConfig,
+        key: &str,
+    ) -> Result<mpsc::Sender<crate::wireguard::WgCmd>, String> {
+        if let Some(tx) =
+            self.inner.wg_engines.lock().unwrap().get(key).cloned()
+        {
+            if !tx.is_closed() {
+                return Ok(tx);
+            }
+            self.inner.wg_engines.lock().unwrap().remove(key);
+        }
+        let engine =
+            crate::wireguard::WgEngine::new(cfg, self.inner.sink.clone())?;
+        let (tx, rx) = mpsc::channel::<crate::wireguard::WgCmd>(256);
+        self.runtime.as_ref().unwrap().spawn(engine.run(rx));
+        self.inner
+            .wg_engines
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), tx.clone());
+        Ok(tx)
+    }
+
     /// 发起 TCP 连接（异步，事件上报 Connected/Error）。
     pub fn connect_tcp(
         &self,
@@ -141,11 +181,86 @@ impl Manager {
         target_port: u16,
     ) -> Result<(), String> {
         let cfg = NodeConfig::parse(cfg_json)?;
-        let shared = self.shared_conn(cfg, cfg_json.to_string());
         let (tx, rx) = mpsc::channel::<StreamCmd>(SEND_QUEUE_CHUNKS);
         self.inner.streams.lock().unwrap().insert(conn_id, tx);
+        let target_host_owned = target_host.to_string();
+        match cfg.protocol {
+            ProtocolKind::Snell => {
+                let sink = self.inner.sink.clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::snell::run_tcp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host_owned,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+            ProtocolKind::Wireguard => {
+                let engine_tx = match self.wg_engine(cfg, cfg_json) {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        self.inner.streams.lock().unwrap().remove(&conn_id);
+                        return Err(e);
+                    }
+                };
+                // StreamCmd 转发为引擎命令（背压由 streams 通道
+                // 64 块上限承担，引擎侧 pending_send 再缓冲）。
+                let fwd_tx = engine_tx.clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    let mut rx = rx;
+                    while let Some(cmd) = rx.recv().await {
+                        let wg_cmd = match cmd {
+                            StreamCmd::Data(data) => {
+                                crate::wireguard::WgCmd::TcpData {
+                                    conn_id,
+                                    data,
+                                }
+                            }
+                            StreamCmd::CloseWrite => {
+                                crate::wireguard::WgCmd::TcpCloseWrite {
+                                    conn_id,
+                                }
+                            }
+                            StreamCmd::Cancel => {
+                                crate::wireguard::WgCmd::TcpCancel {
+                                    conn_id,
+                                }
+                            }
+                        };
+                        if fwd_tx.send(wg_cmd).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let sink = self.inner.sink.clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    if engine_tx
+                        .send(crate::wireguard::WgCmd::ConnectTcp {
+                            conn_id,
+                            target_host: target_host_owned,
+                            target_port,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        sink(
+                            conn_id,
+                            Event::Error("wireguard 引擎已退出".into()),
+                        );
+                    }
+                });
+                return Ok(());
+            }
+            ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
+        }
+        let shared = self.shared_conn(cfg, cfg_json.to_string());
         let inner = self.inner.clone();
-        let target_host = target_host.to_string();
+        let target_host = target_host_owned;
         self.runtime.as_ref().unwrap().spawn(async move {
             let result = async {
                 let state = get_or_dial(&inner, &shared).await?;
@@ -179,6 +294,56 @@ impl Manager {
         target_port: u16,
     ) -> Result<(), String> {
         let cfg = NodeConfig::parse(cfg_json)?;
+        match cfg.protocol {
+            ProtocolKind::Snell => {
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Channel(tx),
+                );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::snell::run_udp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+            ProtocolKind::Wireguard => {
+                let engine_tx = self.wg_engine(cfg, cfg_json)?;
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Wireguard(engine_tx.clone()),
+                );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    if engine_tx
+                        .send(crate::wireguard::WgCmd::OpenUdp {
+                            conn_id,
+                            target_host,
+                            target_port,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        sink(
+                            conn_id,
+                            Event::Error("wireguard 引擎已退出".into()),
+                        );
+                    }
+                });
+                return Ok(());
+            }
+            ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
+        }
         let shared = self.shared_conn(cfg, cfg_json.to_string());
         let inner = self.inner.clone();
         let target_host = target_host.to_string();
@@ -261,6 +426,16 @@ impl Manager {
         if let Some(tx) = self.inner.streams.lock().unwrap().remove(&conn_id) {
             let _ = tx.try_send(StreamCmd::Cancel);
         }
+        if let Some(sender) =
+            self.inner.generic_udp.lock().unwrap().remove(&conn_id)
+        {
+            if let GenericUdpSender::Wireguard(tx) = sender {
+                let _ = tx.try_send(crate::wireguard::WgCmd::UdpCancel {
+                    conn_id,
+                });
+            }
+            // Channel drop 即结束 Snell UDP 任务。
+        }
         if let Some(session) = self.inner.udp_sessions.lock().unwrap().remove(&conn_id) {
             let inner = self.inner.clone();
             self.runtime.as_ref().unwrap().spawn(async move {
@@ -279,6 +454,22 @@ impl Manager {
 
     /// 发送一个 UDP 数据报（fire-and-forget；会话未就绪返回 Err）。
     pub fn send_udp(&self, conn_id: u64, payload: Vec<u8>) -> Result<(), String> {
+        {
+            let generic = self.inner.generic_udp.lock().unwrap();
+            if let Some(sender) = generic.get(&conn_id) {
+                return match sender {
+                    GenericUdpSender::Channel(tx) => tx
+                        .try_send(payload)
+                        .map_err(|_| "UDP 发送队列满或会话已关闭".to_string()),
+                    GenericUdpSender::Wireguard(tx) => tx
+                        .try_send(crate::wireguard::WgCmd::UdpData {
+                            conn_id,
+                            data: payload,
+                        })
+                        .map_err(|_| "UDP 发送队列满或会话已关闭".to_string()),
+                };
+            }
+        }
         let (shared, target_host, target_port, session_id) = {
             let sessions = self.inner.udp_sessions.lock().unwrap();
             let s = sessions
@@ -485,6 +676,9 @@ async fn dial_addr(
                     }
                 });
             }
+        }
+        ProtocolKind::Snell | ProtocolKind::Wireguard => {
+            unreachable!("snell/wireguard 不走 QUIC dial")
         }
     }
 
@@ -802,6 +996,9 @@ async fn open_tcp_stream(
                 .map_err(|e| format!("发送 TUIC Connect 失败：{e}"))?;
             // TUIC 无服务端响应，立即开始转发（认证失败表现为流重置）。
             Ok((send, recv, Vec::new()))
+        }
+        ProtocolKind::Snell | ProtocolKind::Wireguard => {
+            unreachable!("snell/wireguard 不走 QUIC 流")
         }
     }
 }
@@ -1300,6 +1497,9 @@ async fn send_udp_datagram(
                 Ok(())
             }
         }
+        ProtocolKind::Snell | ProtocolKind::Wireguard => {
+            unreachable!("snell/wireguard 不走 QUIC datagram")
+        }
     }
 }
 
@@ -1392,6 +1592,7 @@ fn dispatch_udp(
             );
             (pkt.assoc_id as u32, payload)
         }
+        ProtocolKind::Snell | ProtocolKind::Wireguard => return,
     };
     if let Some(payload) = payload {
         if let Some(conn_id) = state.udp_routes.lock().unwrap().get(&session_id) {

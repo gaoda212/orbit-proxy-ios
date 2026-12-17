@@ -8,13 +8,38 @@ use serde::Deserialize;
 pub enum ProtocolKind {
     Hysteria2,
     Tuic,
+    Snell,
+    Wireguard,
+}
+
+/// WireGuard peer（Surge [WireGuard] 段 peer=(...) 或内联参数）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WgPeerConfig {
+    pub public_key: String,
+    #[serde(default)]
+    pub preshared_key: String,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+    #[serde(default)]
+    pub endpoint: String,
+    /// persistent-keepalive 秒，0=关。
+    #[serde(default)]
+    pub keepalive: u64,
+    /// WARP 等服务的 reserved 字节 client-id（3 字节，斜杠十进制
+    /// 由 Swift 归一为 hex 6 字符）；空=标准 WireGuard。
+    #[serde(default)]
+    pub client_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     pub protocol: ProtocolKind,
+    /// WireGuard 无 host/port（endpoint 在 peers 内）。
+    #[serde(default)]
     pub host: String,
+    #[serde(default)]
     pub port: u16,
     /// Hysteria2 端口跳跃范围 [start, end]（含端点）；连接时在
     /// 范围内随机选端口。连接中途跳跃未实现（见 README）。
@@ -56,6 +81,41 @@ pub struct NodeConfig {
     /// TUIC 心跳间隔秒，0=不发。
     #[serde(default)]
     pub heartbeat_secs: u64,
+    // MARK: Snell（批次 C）
+    /// Snell PSK（原始 UTF-8，不做 base64 解码）。
+    #[serde(default)]
+    pub psk: String,
+    /// Snell version：4/5 同线格式；6 外层整形未确认，连接时
+    /// 明确报错（见 snell.rs 文件头）。缺省 0 视为未声明。
+    #[serde(default)]
+    pub snell_version: u32,
+    #[serde(default)]
+    pub obfs_host: String,
+    #[serde(default)]
+    pub obfs_uri: String,
+    #[serde(default)]
+    pub reuse: bool,
+    /// Snell UDP 转发端口（0=与 TCP 同端口）。
+    #[serde(default)]
+    pub udp_port: u16,
+    /// Snell v6 mode：default/unshaped/unsafe-raw（仅 v6）。
+    #[serde(default)]
+    pub mode: String,
+    // MARK: WireGuard（批次 C）
+    #[serde(default)]
+    pub private_key: String,
+    #[serde(default)]
+    pub self_ip: String,
+    #[serde(default)]
+    pub self_ip_v6: String,
+    /// 隧道内 DNS 服务器（IP 字面量列表）。
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
+    /// 隧道 MTU，0=默认 1280。
+    #[serde(default)]
+    pub mtu: u32,
+    #[serde(default)]
+    pub peers: Vec<WgPeerConfig>,
 }
 
 impl NodeConfig {
@@ -67,11 +127,13 @@ impl NodeConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.host.is_empty() {
-            return Err("节点缺少 host".into());
-        }
-        if self.port == 0 && self.port_range.is_none() {
-            return Err("节点缺少有效 port".into());
+        if self.protocol != ProtocolKind::Wireguard {
+            if self.host.is_empty() {
+                return Err("节点缺少 host".into());
+            }
+            if self.port == 0 && self.port_range.is_none() {
+                return Err("节点缺少有效 port".into());
+            }
         }
         if let Some([start, end]) = self.port_range {
             if start == 0 || end < start {
@@ -126,6 +188,73 @@ impl NodeConfig {
                         ))
                     }
                 }
+            }
+            ProtocolKind::Snell => {
+                if self.psk.is_empty() {
+                    return Err("snell 节点缺少 psk".into());
+                }
+                match self.snell_version {
+                    4 | 5 => {
+                        if !self.mode.is_empty() {
+                            return Err(
+                                "snell mode 仅 v6 可用（Surge 手册：低版本设置 mode 为配置错误）"
+                                    .into(),
+                            );
+                        }
+                        match self.obfs.to_ascii_lowercase().as_str() {
+                            "" | "off" | "none" | "http" => {}
+                            "tls" => {
+                                return Err(
+                                    "snell v4/v5 obfs=tls 官方服务端不支持（仅 http），未实现"
+                                        .into(),
+                                )
+                            }
+                            other => {
+                                return Err(format!(
+                                    "snell obfs={other} 未实现（v4/v5 支持 http）"
+                                ))
+                            }
+                        }
+                    }
+                    6 => {
+                        // v6 已确认：PSK 长度上限、无 obfs、mode 三值；
+                        // 外层整形线格式公开资料不足以确认，连接时
+                        // 明确报错（snell::connect_*），不冒充兼容。
+                        if self.psk.len() > 255 {
+                            return Err("snell v6 psk 须为 12-255 字节".into());
+                        }
+                        if !self.obfs.is_empty()
+                            && !matches!(
+                                self.obfs.to_ascii_lowercase().as_str(),
+                                "off" | "none"
+                            )
+                        {
+                            return Err("snell v6 不支持 obfs（整形由 PSK 派生）".into());
+                        }
+                        match self.mode.to_ascii_lowercase().as_str() {
+                            "" | "default" | "unshaped" | "unsafe-raw" => {}
+                            other => {
+                                return Err(format!(
+                                    "snell v6 mode={other} 未知（default/unshaped/unsafe-raw）"
+                                ))
+                            }
+                        }
+                    }
+                    0 => {
+                        return Err(
+                            "snell 节点缺少 version（Surge 缺省 v1，本实现仅 v4/v5 可连接、v6 实验性报错，请显式声明 version=5）"
+                                .into(),
+                        )
+                    }
+                    other => {
+                        return Err(format!(
+                            "snell version={other} 未实现（v1-v3 旧线格式未实现，支持 version=4/5，v6 实验性）"
+                        ))
+                    }
+                }
+            }
+            ProtocolKind::Wireguard => {
+                crate::wireguard::validate_config(self)?;
             }
         }
         Ok(())

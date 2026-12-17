@@ -1,0 +1,211 @@
+import XCTest
+@testable import SurgeClone
+
+// 阶段二协议批次 C 测试：Snell v5/v6 与 WireGuard 配置行、
+// [WireGuard] 段、URI 与订阅合并、未知参数明确报错。
+// 协议线格式与回环假服务器在 Rust 侧 cargo test
+// （rust/protocol/tests/batch_c_tests.rs），此处测 Swift 配置面。
+// 密钥均为占位假值。
+
+final class SnellConfigTests: XCTestCase {
+    func testSnellConfigLineAndJSON() throws {
+        let profile = """
+        [Proxy]
+        SN = snell, sn.example.com, 8443, psk=placeholder-psk, version=5, obfs=http, obfs-host=cdn.example.com, reuse=true
+        [Rule]
+        FINAL,SN
+        """
+        let result = SurgeParser.parse(profile)
+        let node = result.profile.proxies.first
+        XCTAssertEqual(node?.kind, .snell)
+        XCTAssertEqual(node?.option("psk"), "placeholder-psk")
+        let json = try RustProtocols.configJSON(node: node!)
+        XCTAssertTrue(json.contains("\"protocol\":\"snell\""))
+        XCTAssertTrue(json.contains("\"snell_version\":5"))
+        XCTAssertTrue(json.contains("\"obfs\":\"http\""))
+    }
+
+    func testSnellMissingVersionWarnsAndJSONThrows() {
+        let profile = """
+        [Proxy]
+        SN = snell, sn.example.com, 8443, psk=placeholder-psk
+        [Rule]
+        FINAL,SN
+        """
+        let result = SurgeParser.parse(profile)
+        XCTAssertTrue(result.issues.contains {
+            $0.message.contains("未声明 version")
+        })
+        let node = result.profile.proxies.first!
+        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
+            XCTAssertTrue("\($0)".contains("version"))
+        }
+    }
+
+    func testSnellV6ExplicitError() {
+        let node = ProxyNode(
+            name: "SN6", kind: .snell, host: "sn.example.com",
+            port: 8443,
+            options: ["psk": "placeholder-psk-16", "version": "6",
+                      "mode": "default"])
+        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
+            XCTAssertTrue("\($0)".contains("snell v6"))
+            XCTAssertTrue("\($0)".contains("未确认"))
+        }
+        // 校验期作警告（配置可保存，连接明确报错）。
+        let issues = RustProtocols.validationIssues(node: node)
+        XCTAssertTrue(issues.contains { $0.contains("snell v6") })
+    }
+
+    func testSnellUnknownOptionRejected() {
+        let node = ProxyNode(
+            name: "SN", kind: .snell, host: "sn.example.com",
+            port: 8443,
+            options: ["psk": "placeholder", "version": "5",
+                      "sni": "sn.example.com"])
+        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
+            XCTAssertTrue("\($0)".contains("sni"))
+        }
+    }
+
+    func testSnellURIAndSubscription() {
+        let uri = "snell://placeholder-psk@sn.example.com:8443"
+            + "?version=5&obfs=http&obfs-host=cdn.example.com#SN"
+        let node = NodeURI.parse(uri)
+        XCTAssertEqual(node?.kind, .snell)
+        XCTAssertEqual(node?.name, "SN")
+        XCTAssertEqual(node?.option("psk"), "placeholder-psk")
+        XCTAssertEqual(node?.option("version"), "5")
+
+        let subscription = """
+        \(uri)
+        snell://placeholder@sn2.example.com:443#SN2
+        """
+        let nodes = NodeURI.parseSubscription(text: subscription)
+        XCTAssertEqual(nodes.count, 2)
+        XCTAssertEqual(nodes[1].option("version"), "5")
+    }
+}
+
+final class WireGuardConfigTests: XCTestCase {
+    // 占位假密钥（32 字节 base64 形态，非真实凭据）。
+    private let privateKey =
+        "ERERERERERERERERERERERERERERERERERERERERERE="
+    private let publicKey =
+        "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI="
+
+    func testWireGuardSectionConfig() throws {
+        let profile = """
+        [Proxy]
+        WG = wireguard, section-name=office
+        [WireGuard office]
+        private-key = \(privateKey)
+        self-ip = 10.20.0.2
+        dns-server = 10.20.0.1
+        mtu = 1280
+        peer = (public-key = \(publicKey), allowed-ips = "10.20.0.0/24, 192.168.50.0/24", endpoint = vpn.example.com:51820, keepalive = 25)
+        [Rule]
+        FINAL,WG
+        """
+        let result = SurgeParser.parse(profile)
+        XCTAssertFalse(result.hasErrors, "\(result.issues)")
+        let node = result.profile.proxies.first
+        XCTAssertEqual(node?.kind, .wireguard)
+        XCTAssertEqual(node?.option("wg-self-ip"), "10.20.0.2")
+        let json = try RustProtocols.configJSON(node: node!)
+        XCTAssertTrue(json.contains("\"protocol\":\"wireguard\""))
+        XCTAssertTrue(json.contains("192.168.50.0/24"))
+        XCTAssertTrue(json.contains("\"keepalive\":25"))
+    }
+
+    func testWireGuardInlineConfig() throws {
+        let profile = """
+        [Proxy]
+        WG = wireguard, private-key=\(privateKey), public-key=\(publicKey), allowed-ips="0.0.0.0/0, ::/0", endpoint=vpn.example.com:51820, self-ip=10.0.0.2, persistent-keepalive=25
+        [Rule]
+        FINAL,WG
+        """
+        let result = SurgeParser.parse(profile)
+        let node = result.profile.proxies.first
+        XCTAssertEqual(node?.kind, .wireguard)
+        let json = try RustProtocols.configJSON(node: node!)
+        XCTAssertTrue(json.contains("::/0"))
+        XCTAssertTrue(json.contains("\"keepalive\":25"))
+    }
+
+    func testWireGuardMissingSectionError() {
+        let profile = """
+        [Proxy]
+        WG = wireguard, section-name=missing
+        [Rule]
+        FINAL,WG
+        """
+        let result = SurgeParser.parse(profile)
+        XCTAssertTrue(result.issues.contains {
+            $0.level == .error && $0.message.contains("段不存在")
+        })
+    }
+
+    func testWireGuardUnimplementedSectionKeys() {
+        let profile = """
+        [Proxy]
+        WG = wireguard, section-name=home
+        [WireGuard home]
+        private-key = \(privateKey)
+        self-ip = 10.8.0.1
+        listen-port = 51820
+        peer = (public-key = \(publicKey), allowed-ips = 10.8.0.2/32)
+        [Rule]
+        FINAL,WG
+        """
+        let result = SurgeParser.parse(profile)
+        let node = result.profile.proxies.first!
+        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
+            XCTAssertTrue("\($0)".contains("listen-port"))
+        }
+    }
+
+    func testWireGuardURIAndSubscriptionRoundtrip() throws {
+        let encodedPrivate = privateKey
+            .replacingOccurrences(of: "=", with: "%3D")
+        let encodedPublic = publicKey
+            .replacingOccurrences(of: "=", with: "%3D")
+        let uri = "wireguard://\(encodedPrivate)@vpn.example.com:51820"
+            + "?publickey=\(encodedPublic)&address=10.0.0.2/32"
+            + "&allowedips=0.0.0.0/0&keepalive=25&dns=10.0.0.1#WG"
+        let node = NodeURI.parse(uri)
+        XCTAssertEqual(node?.kind, .wireguard)
+        XCTAssertEqual(node?.option("wg-self-ip"), "10.0.0.2")
+        let json = try RustProtocols.configJSON(node: node!)
+        XCTAssertTrue(json.contains("vpn.example.com:51820"))
+
+        // 订阅生成配置后可回读（section-name + [WireGuard] 段）。
+        let text = SubscriptionImport.makeProfileText(
+            nodes: [node!], subscriptionURL: "https://example.com/sub")
+        XCTAssertTrue(text.contains("[WireGuard"))
+        let reparsed = SurgeParser.parse(text)
+        let roundtrip = reparsed.profile.proxies.first {
+            $0.kind == .wireguard
+        }
+        XCTAssertNotNil(roundtrip)
+        XCTAssertEqual(roundtrip?.option("wg-self-ip"), "10.0.0.2")
+        _ = try RustProtocols.configJSON(node: roundtrip!)
+    }
+
+    func testWireGuardUnknownPeerFieldRejected() {
+        let peers = SurgeParser.encodePeersJSON([[
+            "public-key": publicKey,
+            "allowed-ips": "0.0.0.0/0",
+            "endpoint": "vpn.example.com:51820",
+            "bogus-field": "x",
+        ]])
+        let node = ProxyNode(
+            name: "WG", kind: .wireguard,
+            options: ["wg-private-key": privateKey,
+                      "wg-self-ip": "10.0.0.2",
+                      "wg-peers": peers])
+        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
+            XCTAssertTrue("\($0)".contains("bogus-field"))
+        }
+    }
+}

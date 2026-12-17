@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Rust 协议库桥接（Vision / Hysteria2 / TUIC，统一 FFI 事件模型）
+// MARK: - Rust 协议库桥接（Vision/Hysteria2/TUIC/Snell/WireGuard）
 //
 // 架构（docs/architecture.md）：新协议实现在 Rust workspace
 // （rust/protocol），与 tun2socks 组装成唯一静态库
@@ -23,8 +23,9 @@ enum RustProtocols {
     #endif
 
     static var notCompiledError: Upstream.UpstreamError {
-        .badNode("Rust 协议库未编译进本构建（Vision/Hysteria2/TUIC 需以 "
-            + "RUST_PROTOCOLS_ENABLED=1 构建，见 README「Rust 核心」）")
+        .badNode("Rust 协议库未编译进本构建（Vision/Hysteria2/TUIC/"
+            + "Snell/WireGuard 需以 RUST_PROTOCOLS_ENABLED=1 构建，"
+            + "见 README「Rust 核心」）")
     }
 
     // MARK: VLESS flow / REALITY 校验
@@ -125,7 +126,10 @@ enum RustProtocols {
 
     /// 把节点 options 转成 Rust NodeConfig JSON；未知参数明确报错。
     static func configJSON(node: ProxyNode) throws -> String {
-        guard let host = node.host, let port = node.port else {
+        // WireGuard 无 host/port（endpoint 在 peers 内）。
+        let host = node.host ?? ""
+        let port = node.port ?? 0
+        if node.kind != .wireguard, node.host == nil || node.port == nil {
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 缺少 host/port")
         }
@@ -246,12 +250,217 @@ enum RustProtocols {
                 ?? node.option("congestion-controller"), !cc.isEmpty {
                 dict["cc"] = cc.lowercased()
             }
+        case .snell:
+            dict["protocol"] = "snell"
+            guard let psk = node.option("psk") ?? node.password,
+                  !psk.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "snell 节点 \(node.name) 缺少 psk")
+            }
+            dict["psk"] = psk
+            let allowed: Set<String> = [
+                "psk", "version", "obfs", "obfs-host", "obfs-uri",
+                "reuse", "udp-port", "mode", "tfo", "udp-relay",
+                "test-url", "password", "username",
+            ]
+            try rejectUnknownOptions(node: node, allowed: allowed)
+            if node.boolOption("tfo") {
+                throw Upstream.UpstreamError.badNode(
+                    "snell 节点 \(node.name) tfo（TCP Fast Open）未实现")
+            }
+            let versionRaw = node.option("version") ?? ""
+            guard let version = Int(versionRaw) else {
+                throw Upstream.UpstreamError.badNode(
+                    "snell 节点 \(node.name) 缺少有效 version"
+                    + "（请显式声明 version=4/5，v6 实验性）")
+            }
+            dict["snell_version"] = version
+            if let obfs = node.option("obfs"), !obfs.isEmpty {
+                dict["obfs"] = obfs.lowercased()
+            }
+            dict["obfs_host"] = node.option("obfs-host") ?? ""
+            dict["obfs_uri"] = node.option("obfs-uri") ?? ""
+            dict["reuse"] = node.boolOption("reuse")
+            if let udpPort = node.option("udp-port"), !udpPort.isEmpty {
+                guard let value = Int(udpPort),
+                      (1...65535).contains(value) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "snell 节点 \(node.name) udp-port 无效")
+                }
+                dict["udp_port"] = value
+            }
+            if let mode = node.option("mode"), !mode.isEmpty {
+                dict["mode"] = mode.lowercased()
+            }
+            // version/obfs/mode 组合的细校验在 Rust config.rs
+            // （单一事实源），此处只做配置面形状校验。
+            if version == 6 {
+                throw Upstream.UpstreamError.badNode(
+                    "snell v6 节点 \(node.name) 实验性未实现："
+                    + "内层密码学已确认与 v5 相同，但 PSK 派生整形"
+                    + "外层无公开可复现规范，未确认前不冒充兼容；"
+                    + "请改用 version=5 服务端")
+            }
+            guard version == 4 || version == 5 else {
+                throw Upstream.UpstreamError.badNode(
+                    "snell version=\(version) 未实现（节点 \(node.name)，"
+                    + "支持 version=4/5，v6 实验性）")
+            }
+        case .wireguard:
+            dict["protocol"] = "wireguard"
+            try fillWireGuardConfig(node: node, dict: &dict)
         default:
             throw Upstream.UpstreamError.badNode(
-                "节点 \(node.name) 类型 \(node.kind.rawValue) 不是 QUIC 协议")
+                "节点 \(node.name) 类型 \(node.kind.rawValue) 不是 Rust 协议")
         }
         let data = try JSONSerialization.data(withJSONObject: dict)
         return String(decoding: data, as: UTF8.self)
+    }
+
+
+    /// WireGuard 节点 options（wg-* 前缀，段合并/内联/URI 同形）
+    /// -> Rust NodeConfig 字段。未知段键/peer 字段明确报错；
+    /// allow-peer-access/listen-port 等未实现功能明确报错。
+    private static func fillWireGuardConfig(
+        node: ProxyNode, dict: inout [String: Any]) throws {
+        let allowed: Set<String> = [
+            "section-name", "test-url", "udp-relay", "underlying-proxy",
+            "wg-private-key", "wg-self-ip", "wg-self-ip-v6",
+            "wg-dns-server", "wg-mtu", "wg-peers",
+            // 以下为已知但未实现的 Surge 段键，单独报错说明。
+            "wg-allow-peer-access", "wg-accept-incoming",
+            "wg-listen-port", "wg-prefer-ipv6",
+            "wg-peer-passthrough-ports",
+            "wg-private-key-keystore-name",
+        ]
+        try rejectUnknownOptions(node: node, allowed: allowed)
+        if let underlying = node.option("underlying-proxy"),
+           !underlying.isEmpty,
+           underlying.uppercased() != "DIRECT" {
+            throw Upstream.UpstreamError.badNode(
+                "wireguard 节点 \(node.name) underlying-proxy=\(underlying) "
+                + "未实现（WG UDP 暂只能直连 endpoint）")
+        }
+        for key in ["wg-allow-peer-access", "wg-accept-incoming"]
+        where node.boolOption(key) {
+            throw Upstream.UpstreamError.badNode(
+                "wireguard 节点 \(node.name) allow-peer-access 未实现"
+                + "（入站连接不支持）")
+        }
+        if node.option("wg-listen-port") != nil {
+            throw Upstream.UpstreamError.badNode(
+                "wireguard 节点 \(node.name) listen-port 未实现"
+                + "（服务端模式不支持）")
+        }
+        if node.option("wg-private-key-keystore-name") != nil {
+            throw Upstream.UpstreamError.badNode(
+                "wireguard 节点 \(node.name) private-key-keystore-name "
+                + "未实现（Keystore 段未做），请用 private-key")
+        }
+        if node.option("wg-peer-passthrough-ports") != nil {
+            throw Upstream.UpstreamError.badNode(
+                "wireguard 节点 \(node.name) peer-passthrough-ports "
+                + "未实现（随 allow-peer-access）")
+        }
+        // prefer-ipv6：已解析但不改变选路（目标 IP 字面量/隧道
+        // DNS 按 self-ip 家族查询），明确报错不静默。
+        if node.boolOption("wg-prefer-ipv6") {
+            throw Upstream.UpstreamError.badNode(
+                "wireguard 节点 \(node.name) prefer-ipv6 未实现")
+        }
+        guard let privateKey = node.option("wg-private-key"),
+              !privateKey.isEmpty else {
+            throw Upstream.UpstreamError.badNode(
+                "wireguard 节点 \(node.name) 缺少 private-key")
+        }
+        dict["private_key"] = privateKey
+        dict["self_ip"] = node.option("wg-self-ip") ?? ""
+        dict["self_ip_v6"] = node.option("wg-self-ip-v6") ?? ""
+        if let dns = node.option("wg-dns-server"), !dns.isEmpty {
+            dict["dns_servers"] = dns.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && $0.lowercased() != "system" }
+        }
+        if let mtu = node.option("wg-mtu"), !mtu.isEmpty {
+            guard let value = Int(mtu) else {
+                throw Upstream.UpstreamError.badNode(
+                    "wireguard 节点 \(node.name) mtu 无效")
+            }
+            dict["mtu"] = value
+        }
+        guard let peersJSON = node.option("wg-peers"),
+              let peersData = peersJSON.data(using: .utf8),
+              let rawPeers = try? JSONSerialization.jsonObject(
+                with: peersData) as? [[String: String]],
+              !rawPeers.isEmpty else {
+            throw Upstream.UpstreamError.badNode(
+                "wireguard 节点 \(node.name) 缺少 peer")
+        }
+        var peers: [[String: Any]] = []
+        for raw in rawPeers {
+            let peerAllowed: Set<String> = [
+                "public-key", "preshared-key", "allowed-ips",
+                "endpoint", "keepalive", "persistent-keepalive",
+                "client-id",
+            ]
+            for key in raw.keys where !peerAllowed.contains(key) {
+                throw Upstream.UpstreamError.badNode(
+                    "wireguard 节点 \(node.name) peer 参数 \(key) "
+                    + "未实现，不静默忽略")
+            }
+            var peer: [String: Any] = [
+                "public_key": raw["public-key"] ?? "",
+                "preshared_key": raw["preshared-key"] ?? "",
+                "endpoint": raw["endpoint"] ?? "",
+            ]
+            peer["allowed_ips"] = (raw["allowed-ips"] ?? "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let keepaliveRaw = raw["keepalive"]
+                ?? raw["persistent-keepalive"] ?? ""
+            if !keepaliveRaw.isEmpty {
+                guard let value = Int(keepaliveRaw), value >= 0 else {
+                    throw Upstream.UpstreamError.badNode(
+                        "wireguard 节点 \(node.name) keepalive 无效")
+                }
+                peer["keepalive"] = value
+            }
+            if let clientID = raw["client-id"], !clientID.isEmpty {
+                peer["client_id"] = try normalizeClientID(
+                    clientID, node: node)
+            }
+            peers.append(peer)
+        }
+        dict["peers"] = peers
+    }
+
+    /// client-id 三种形态 -> 6 hex：83/12/235、六位 hex、
+    /// 四字符 base64（3 字节）。
+    private static func normalizeClientID(
+        _ raw: String, node: ProxyNode) throws -> String {
+        let parts = raw.split(separator: "/")
+        if parts.count == 3 {
+            var bytes: [UInt8] = []
+            for part in parts {
+                guard let value = Int(part), (0...255).contains(value)
+                else {
+                    throw Upstream.UpstreamError.badNode(
+                        "wireguard 节点 \(node.name) client-id 无效")
+                }
+                bytes.append(UInt8(value))
+            }
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        if raw.count == 6, raw.allSatisfy({ $0.isHexDigit }) {
+            return raw.lowercased()
+        }
+        if let data = Data(base64Encoded: raw), data.count == 3 {
+            return data.map { String(format: "%02x", $0) }.joined()
+        }
+        throw Upstream.UpstreamError.badNode(
+            "wireguard 节点 \(node.name) client-id 无效"
+            + "（应为 83/12/235、6 位 hex 或 4 字符 base64）")
     }
 
     private static func bandwidthBps(_ raw: String?) -> Int? {
@@ -284,7 +493,7 @@ enum RustProtocols {
                 // 连接时明确报错）；参数本身无效作错误由调用方区分。
                 issues.append("\(error)")
             }
-        case .hysteria2, .tuic:
+        case .hysteria2, .tuic, .snell, .wireguard:
             do { _ = try configJSON(node: node) }
             catch { issues.append("\(error)") }
             if !isCompiledIn {
