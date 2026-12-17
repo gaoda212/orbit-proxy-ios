@@ -426,7 +426,6 @@ final class Shadowsocks2022UDPCodec: @unchecked Sendable {
     /// 调用方用地址头长度切出载荷（地址本身由会话目标决定）。
     func decode(_ datagram: Data, now: Date = Date()) throws
         -> (addressHeader: Data, payload: Data) {
-        let body: Data
         let serverSessionID: Data
         let packetID: UInt64
         let mainHeader: Data
@@ -437,8 +436,8 @@ final class Shadowsocks2022UDPCodec: @unchecked Sendable {
                     "ss 2022 UDP 响应过短：\(datagram.count) 字节")
             }
             let nonce = Data(datagram.prefix(24))
-            body = try XChaChaPoly.open(Data(datagram.dropFirst(24)),
-                                        key: psk, nonce24: nonce)
+            let body = try XChaChaPoly.open(Data(datagram.dropFirst(24)),
+                                            key: psk, nonce24: nonce)
             guard body.count >= 16 else {
                 throw Upstream.UpstreamError.handshakeFailed(
                     "ss 2022 UDP 响应 body 过短")
@@ -461,8 +460,6 @@ final class Shadowsocks2022UDPCodec: @unchecked Sendable {
             mainHeader = try Shadowsocks2022.aeadOpen(
                 Data(datagram.dropFirst(16)), method: method, key: subkey,
                 nonce: nonce, what: "UDP 响应")
-            body = mainHeader
-            _ = body
         }
 
         // 主头：type(1) + timestamp(8) + client session ID(8) +

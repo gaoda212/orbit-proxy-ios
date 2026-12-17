@@ -402,6 +402,8 @@ final class VMessStream: ByteStream, @unchecked Sendable {
     private let sendIV: Data
     private let responseKey: Data
     private let responseIV: Data
+    /// 响应方向数据段 AEAD 密钥（ChaCha 时 MD5 扩展，建连时算一次）。
+    private let recvKey: Data
     private let responseAuth: UInt8
 
     private let sendMutex = AsyncMutex()
@@ -427,12 +429,9 @@ final class VMessStream: ByteStream, @unchecked Sendable {
                                            requestBodyIV: requestBodyIV)
         self.responseIV = response.iv
         self.responseKey = response.key
+        self.recvKey = VMess.bodyAEADKey(security: security,
+                                         bodyKey: response.key)
         self.responseAuth = responseAuth
-    }
-
-    /// 响应方向数据段 AEAD 密钥（ChaCha 时同样 MD5 扩展）。
-    private var recvKey: Data {
-        VMess.bodyAEADKey(security: security, bodyKey: responseKey)
     }
 
     private var tagLength: Int { security == .none ? 0 : 16 }
