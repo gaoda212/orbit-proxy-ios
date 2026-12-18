@@ -213,7 +213,7 @@ public struct CronExpression: Equatable, Sendable {
 ///
 /// 接线（协调者负责）：
 /// 1. project.yml 的 App Info.plist 加
-///    BGTaskSchedulerPermittedIdentifiers: [com.example.orbit.script-refresh]
+///    BGTaskSchedulerPermittedIdentifiers: [$(ORBIT_BUNDLE_ID).script-refresh]
 ///    与 UIBackgroundModes: [fetch]（改 Bundle ID 时同步改下面常量）；
 /// 2. App 启动最早时机（App.init / application(_:didFinishLaunchingWithOptions:)）
 ///    调 `ScriptScheduler.registerBackgroundTask()`——必须在启动完成前注册，
@@ -225,7 +225,7 @@ final class ScriptScheduler: ObservableObject {
 
     /// BGAppRefreshTask 标识，须与 Info.plist 的
     /// BGTaskSchedulerPermittedIdentifiers 一致。
-    static let backgroundTaskIdentifier = "com.example.orbit.script-refresh"
+    static var backgroundTaskIdentifier: String { "\(SharedConstants.mainBundleID).script-refresh" }
 
     /// 各 cron 脚本下次触发时间（脚本名 -> 时间），界面展示用。
     @Published private(set) var nextFireDates: [String: Date] = [:]

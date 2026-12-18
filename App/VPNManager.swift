@@ -15,8 +15,9 @@ final class VPNManager: ObservableObject {
     @Published private(set) var onDemandEnabled: Bool =
         SharedConfig.onDemandEnabled()
 
-    /// TODO: 改成你自己的 Tunnel 扩展 Bundle ID（与 project.yml 一致）。
-    static let tunnelBundleID = "com.example.orbit.tunnel"
+    /// Tunnel 扩展 Bundle ID：主 Bundle ID + .tunnel，
+    /// 随 Config/Signing.xcconfig 的 ORBIT_BUNDLE_ID 自动变化。
+    static var tunnelBundleID: String { "\(SharedConstants.mainBundleID).tunnel" }
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?

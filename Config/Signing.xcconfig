@@ -1,0 +1,14 @@
+// Orbit 签名身份配置（真机/TestFlight 时只改这里）
+//
+// 默认占位值与历史一致，无签名 CI 不受影响。拿到付费
+// Apple Developer 账号后：
+//   ORBIT_BUNDLE_ID  改成你注册的 App ID，如 com.yourname.orbit
+//   DEVELOPMENT_TEAM 改成 10 位 Team ID
+// Tunnel/Widget 的 bundle id 自动为 $(ORBIT_BUNDLE_ID).tunnel / .widget，
+// App Group 自动为 group.$(ORBIT_BUNDLE_ID)；三者都须在
+// Apple Developer 后台预先注册（见 docs/device-testing.md）。
+// CI 签名构建可用同名环境变量/构建设置覆盖本文件，无需改仓库。
+ORBIT_BUNDLE_ID = com.example.orbit
+ORBIT_APP_GROUP = group.$(ORBIT_BUNDLE_ID)
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic

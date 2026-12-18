@@ -1,10 +1,14 @@
 # XcodeGen 工程描述：在 Mac 上运行 `xcodegen generate` 生成 Orbit.xcodeproj
-# 改 Bundle ID 时同步改：本文件、App/VPNManager.swift、Core/SharedConfig.swift、两个 .entitlements
+# 签名身份（Bundle ID/App Group/Team）只改 Config/Signing.xcconfig，
+# 代码与 entitlements 均由 ORBIT_BUNDLE_ID 推导，见 docs/device-testing.md
 name: Orbit
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
     iOS: "16.0"
+configFiles:
+  Debug: Config/Signing.xcconfig
+  Release: Config/Signing.xcconfig
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -27,13 +31,6 @@ targets:
       - sdk: BackgroundTasks.framework
     entitlements:
       path: App/App.entitlements
-      properties:
-        com.apple.developer.networking.networkextension:
-          - packet-tunnel-provider
-        com.apple.security.application-groups:
-          - group.com.example.orbit
-        keychain-access-groups:
-          - $(AppIdentifierPrefix)group.com.example.orbit
     info:
       path: App/Info.plist
       properties:
@@ -47,12 +44,13 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         BGTaskSchedulerPermittedIdentifiers:
-          - com.example.orbit.script-refresh
+          - $(ORBIT_BUNDLE_ID).script-refresh
         UIBackgroundModes:
           - fetch
+        NSLocalNetworkUsageDescription: Orbit 需要访问本地网络，以连接局域网内的代理节点与设备（如 Ponte/Tailscale 对端）。
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.orbit
+        PRODUCT_BUNDLE_IDENTIFIER: $(ORBIT_BUNDLE_ID)
         TARGETED_DEVICE_FAMILY: "1,2"
   Tunnel:
     type: app-extension
@@ -73,13 +71,6 @@ targets:
       - sdk: UserNotifications.framework
     entitlements:
       path: Tunnel/Tunnel.entitlements
-      properties:
-        com.apple.developer.networking.networkextension:
-          - packet-tunnel-provider
-        com.apple.security.application-groups:
-          - group.com.example.orbit
-        keychain-access-groups:
-          - $(AppIdentifierPrefix)group.com.example.orbit
     info:
       path: Tunnel/Info.plist
       properties:
@@ -150,7 +141,7 @@ targets:
           echo "rust-core: built $OUT_DIR/liborbit_rust.a features=$FEATURES for $PLATFORM_NAME ($TARGETS)"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.orbit.tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: $(ORBIT_BUNDLE_ID).tunnel
         SKIP_INSTALL: YES
         # 脚本需写 rust/target 并访问 ~/.cargo，关用户脚本沙箱。
         ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -184,11 +175,6 @@ targets:
       - sdk: NetworkExtension.framework
     entitlements:
       path: Widget/Widget.entitlements
-      properties:
-        com.apple.developer.networking.networkextension:
-          - packet-tunnel-provider
-        com.apple.security.application-groups:
-          - group.com.example.orbit
     info:
       path: Widget/Info.plist
       properties:
@@ -196,7 +182,7 @@ targets:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.orbit.widget
+        PRODUCT_BUNDLE_IDENTIFIER: $(ORBIT_BUNDLE_ID).widget
         SKIP_INSTALL: YES
         TARGETED_DEVICE_FAMILY: "1,2"
   OrbitTests:
@@ -208,7 +194,7 @@ targets:
       - target: Orbit
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.orbit.tests
+        PRODUCT_BUNDLE_IDENTIFIER: $(ORBIT_BUNDLE_ID).tests
         GENERATE_INFOPLIST_FILE: YES
 schemes:
   Orbit:

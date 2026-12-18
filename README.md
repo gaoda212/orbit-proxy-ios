@@ -24,9 +24,12 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
   （运行 #16）成功，内核已编进 iOS 构建并链接、单元测试通过；
   内核仍默认关，是否默认启用待真机实测后决定。
 - **未真机验证**：无签名 CI 产物不能装机。真机运行需要付费 Apple
-  Developer 账号（99 美元/年）+ NetworkExtension entitlement 申请批准，
-  以及一台 Mac（自己的、租的或借的）做签名与调试。免费 Apple ID
-  侧载无法使用 Packet Tunnel。
+  Developer 账号（99 美元/年）+ NetworkExtension entitlement 申请批准。
+  签名身份收敛在 `Config/Signing.xcconfig` 一处，entitlements 与
+  隐私清单已齐全，CI 签名/TestFlight 模板已备好；无 Mac 也可走
+  GitHub Actions 签名构建。完整步骤与真机测试清单见
+  [docs/device-testing.md](docs/device-testing.md)。
+  免费 Apple ID 侧载无法使用 Packet Tunnel。
 - 2026-12-18 框架完成轮：REALITY TCP+UDP、全协议 UDP
   （Trojan/VLESS/VMess 补齐）、MITM 代理节点解密、普通 HTTP
   脚本钩子、模块独立开关/更新、Widget、Snell reuse 池、

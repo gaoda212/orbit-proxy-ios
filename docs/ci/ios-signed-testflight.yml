@@ -1,0 +1,125 @@
+name: iOS Signed Build + TestFlight (manual)
+
+# 签名构建/TestFlight 上传模板：仅手动触发，默认不跑，
+# 不影响 ios-build.yml 的无签名全绿检查。
+# 启用方式：把本文件复制到 .github/workflows/ios-signed-testflight.yml
+# （需仓库写权限的网页操作），并在 Settings > Secrets and variables
+# > Actions 配置下列 secrets（见 docs/device-testing.md）：
+#   APPLE_TEAM_ID                    10 位 Team ID
+#   ORBIT_BUNDLE_ID                  主 App ID，如 com.yourname.orbit
+#   BUILD_CERTIFICATE_BASE64         Apple Distribution 证书 .p12 的 base64
+#   P12_PASSWORD                     .p12 密码
+#   PROVISIONING_PROFILE_BASE64      主 App 的 App Store profile base64
+#   TUNNEL_PROVISIONING_PROFILE_BASE64  Tunnel 扩展 profile base64
+#   WIDGET_PROVISIONING_PROFILE_BASE64  Widget 扩展 profile base64
+#   APP_STORE_CONNECT_API_KEY_ID     App Store Connect API Key ID
+#   APP_STORE_CONNECT_API_ISSUER_ID  Issuer ID
+#   APP_STORE_CONNECT_API_PRIVATE_KEY  .p8 私钥全文
+# 三个 profile 必须包含 NetworkExtension(packet-tunnel) 与
+# App Groups capability，且 App Group 与 ORBIT_BUNDLE_ID 推导一致。
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_testflight:
+        description: "构建后上传 TestFlight"
+        type: boolean
+        default: true
+
+jobs:
+  signed-build:
+    runs-on: macos-15-intel
+    env:
+      TUN2SOCKS_ENABLED: "1"
+      RUST_PROTOCOLS_ENABLED: "1"
+      ORBIT_BUNDLE_ID: ${{ secrets.ORBIT_BUNDLE_ID }}
+      DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check secrets present
+        run: |
+          missing=0
+          for v in ORBIT_BUNDLE_ID DEVELOPMENT_TEAM; do
+            if [ -z "${!v}" ]; then echo "error: secret for $v is empty"; missing=1; fi
+          done
+          if [ "$missing" = 1 ]; then
+            echo "Configure signing secrets first; see docs/device-testing.md" >&2
+            exit 1
+          fi
+      - name: Install XcodeGen and Rust iOS target
+        run: |
+          brew install xcodegen
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-apple-ios
+      - name: Import signing certificate
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+        run: |
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          echo "$BUILD_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p actions "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p actions "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+      - name: Install provisioning profiles
+        env:
+          PROFILE_APP: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+          PROFILE_TUNNEL: ${{ secrets.TUNNEL_PROVISIONING_PROFILE_BASE64 }}
+          PROFILE_WIDGET: ${{ secrets.WIDGET_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          i=0
+          for p in "$PROFILE_APP" "$PROFILE_TUNNEL" "$PROFILE_WIDGET"; do
+            i=$((i+1))
+            echo "$p" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/orbit-$i.mobileprovision"
+          done
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Archive (signed, Rust core on)
+        run: |
+          xcodebuild archive \
+            -project Orbit.xcodeproj \
+            -scheme Orbit \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Orbit.xcarchive" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
+            ORBIT_BUNDLE_ID="$ORBIT_BUNDLE_ID" \
+            TUN2SOCKS_ENABLED=1 \
+            RUST_PROTOCOLS_ENABLED=1
+      - name: Export IPA
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>$DEVELOPMENT_TEAM</string>
+            <key>signingStyle</key><string>manual</string>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Orbit.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export"
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Orbit-ipa
+          path: ${{ runner.temp }}/export/*.ipa
+      - name: Upload to TestFlight
+        if: inputs.upload_testflight
+        env:
+          API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          API_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf '%s' "$API_PRIVATE_KEY" > "$HOME/.appstoreconnect/private_keys/AuthKey_${API_KEY_ID}.p8"
+          IPA=$(ls "$RUNNER_TEMP"/export/*.ipa | head -1)
+          xcrun altool --upload-app -f "$IPA" -t ios \
+            --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER_ID"

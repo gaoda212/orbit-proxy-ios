@@ -6,8 +6,24 @@ import Darwin
 /// 跨进程共享常量（App / Tunnel / Widget 共用）。
 /// 本文件自包含（不依赖其余 Core），供 Widget target 单独编入。
 public enum SharedConstants {
-    /// TODO: 改成你自己的 App Group（需与 entitlements、Apple Developer 后台一致）。
-    public static let appGroup = "group.com.example.orbit"
+    /// 主 App 的 Bundle ID，由当前进程的 bundle id 推导：
+    /// App 本身即主 id，Tunnel/Widget 后缀 .tunnel/.widget 去掉即主 id。
+    /// 签名时只改 Config/Signing.xcconfig 的 ORBIT_BUNDLE_ID，
+    /// 代码无需同步修改。无 bundle id（单测宿主等）回退占位值。
+    public static var mainBundleID: String {
+        guard let id = Bundle.main.bundleIdentifier, !id.isEmpty else {
+            return "com.example.orbit"
+        }
+        for suffix in [".tunnel", ".widget", ".tests"] where id.hasSuffix(suffix) {
+            return String(id.dropLast(suffix.count))
+        }
+        return id
+    }
+    /// App Group：group.<主 Bundle ID>，与 Signing.xcconfig 的
+    /// ORBIT_APP_GROUP 默认推导一致；若在 xcconfig 里单独改了
+    /// ORBIT_APP_GROUP，须保证仍等于 group.<ORBIT_BUNDLE_ID>，
+    /// 否则跨进程共享会静默失效（见 docs/device-testing.md）。
+    public static var appGroup: String { "group.\(mainBundleID)" }
 }
 
 
