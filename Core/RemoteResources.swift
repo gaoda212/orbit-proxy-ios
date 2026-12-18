@@ -334,13 +334,55 @@ public enum RemoteResources {
         var sets: [String: [Rule]] = [:]
         for rule in profile.rules
         where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
-            guard sets[rule.value] == nil,
-                  let text = cachedText(for: rule.value, directory: directory)
+            guard sets[rule.value] == nil else { continue }
+            // 内置 LAN 集：RULE-SET,LAN,DIRECT
+            if rule.value.uppercased() == "LAN" {
+                sets[rule.value] = Self.lanRules
+                continue
+            }
+            // 本地文件集：file://<App Group 相对路径> 或裸文件名
+            // （App Group 容器内 RuleSets/ 目录）。
+            if let text = localRuleSetText(rule.value) {
+                sets[rule.value] = parseRuleSet(
+                    text: text, isDomainSet: rule.type == "DOMAIN-SET")
+                continue
+            }
+            guard let text = cachedText(for: rule.value,
+                                        directory: directory)
             else { continue }
             sets[rule.value] = parseRuleSet(text: text,
                                             isDomainSet: rule.type == "DOMAIN-SET")
         }
         return sets
+    }
+
+    /// 内置 LAN 规则集（私有/保留网段 + .local 域名）。
+    public static var lanRules: [Rule] {
+        ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+         "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10"]
+            .map { Rule(type: "IP-CIDR", value: $0, policy: "", raw: "IP-CIDR,\($0)") }
+        + ["::1/128", "fe80::/10", "fc00::/7"]
+            .map { Rule(type: "IP-CIDR6", value: $0, policy: "", raw: "IP-CIDR6,\($0)") }
+        + [Rule(type: "DOMAIN-SUFFIX", value: "local", policy: "", raw: "DOMAIN-SUFFIX,local")]
+    }
+
+    /// 本地规则集文本：file:// 相对 App Group，或裸文件名查 RuleSets/。
+    static func localRuleSetText(_ value: String) -> String? {
+        guard !value.lowercased().hasPrefix("http") else { return nil }
+        guard let container = SharedConfig.containerURL else { return nil }
+        let relative = value.hasPrefix("file://")
+            ? String(value.dropFirst("file://".count)) : value
+        let candidates = [
+            container.appendingPathComponent(relative),
+            container.appendingPathComponent("RuleSets")
+                .appendingPathComponent(relative),
+        ]
+        for url in candidates {
+            if let text = try? String(contentsOf: url, encoding: .utf8) {
+                return text
+            }
+        }
+        return nil
     }
 
     /// 从缓存读出各 policy-path 的订阅节点，key 为 policy-path URL。
@@ -410,7 +452,8 @@ public enum RemoteResources {
                 selected: selected, testURL: group.testURL,
                 interval: group.interval, policyPath: group.policyPath,
                 timeout: group.timeout, tolerance: group.tolerance,
-                updateInterval: group.updateInterval))
+                updateInterval: group.updateInterval,
+                options: group.options, conditions: group.conditions))
         }
         merged.groups = mergedGroups
         return merged

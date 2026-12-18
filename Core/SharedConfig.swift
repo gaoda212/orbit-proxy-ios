@@ -4,123 +4,10 @@ import Darwin
 #endif
 
 
-/// App / Tunnel 跨进程共享文件协调。
-///
-/// 两层保护：
-/// 1. App Group 容器内锁文件上的 POSIX flock——跨进程互斥，覆盖
-///    「读-改-写」复合操作（流量日志追加、延迟表合并、订阅/规则集/
-///    脚本/GeoIP 缓存写入），避免两进程同时写互相覆盖或读到半成品。
-/// 2. NSFileCoordinator 协调读写 + 原子写（.atomic 先写临时文件再
-///    rename），与系统文件协调机制（iCloud/文件提供者等）兼容。
-///
-/// 进程内用递归锁保证同一线程嵌套调用（withLock 内再 read/write）
-/// 不自死锁；flock 只在最外层获取。锁文件取不到（无 App Group
-/// entitlement 等）时退化为仅进程内锁 + 原子写，功能不中断。
-public enum SharedFileCoordinator {
-    private static let recursiveLock = NSRecursiveLock()
-    private static var depth = 0
-    private static var lockFD: Int32 = -1
-
-    private static var lockFileURL: URL? {
-        let base = SharedConfig.containerURL
-            ?? FileManager.default.urls(for: .cachesDirectory,
-                                        in: .userDomainMask).first
-        return base?.appendingPathComponent(".orbit-shared.lock")
-    }
-
-    /// 在跨进程互斥下执行 body（可嵌套）。
-    public static func withLock<T>(_ body: () throws -> T) rethrows -> T {
-        recursiveLock.lock()
-        defer { recursiveLock.unlock() }
-        if depth == 0 { acquireFlock() }
-        depth += 1
-        defer {
-            depth -= 1
-            if depth == 0 { releaseFlock() }
-        }
-        return try body()
-    }
-
-    private static func acquireFlock() {
-        guard let url = lockFileURL else { return }
-        try? FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true)
-        let fd = open(url.path, O_CREAT | O_RDWR, 0o644)
-        guard fd >= 0 else { return }
-        if flock(fd, LOCK_EX) == 0 {
-            lockFD = fd
-        } else {
-            close(fd)
-        }
-    }
-
-    private static func releaseFlock() {
-        guard lockFD >= 0 else { return }
-        flock(lockFD, LOCK_UN)
-        close(lockFD)
-        lockFD = -1
-    }
-
-    /// 协调读；文件不存在/不可读返回 nil。
-    public static func read(_ url: URL) -> Data? {
-        withLock {
-            var result: Data?
-            var coordError: NSError?
-            NSFileCoordinator().coordinate(
-                readingItemAt: url, options: .withoutChanges,
-                error: &coordError) { actual in
-                result = try? Data(contentsOf: actual)
-            }
-            if coordError != nil {
-                // 协调失败（沙盒/容器异常）时退回直读，仍有 flock 保护。
-                result = try? Data(contentsOf: url)
-            }
-            return result
-        }
-    }
-
-    /// 协调写（原子写）；成功返回 true。
-    @discardableResult
-    public static func write(_ data: Data, to url: URL) -> Bool {
-        withLock {
-            try? FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true)
-            var ok = false
-            var coordError: NSError?
-            NSFileCoordinator().coordinate(
-                writingItemAt: url, options: .forReplacing,
-                error: &coordError) { actual in
-                ok = (try? data.write(to: actual, options: .atomic)) != nil
-            }
-            if coordError != nil || !ok {
-                ok = (try? data.write(to: url, options: .atomic)) != nil
-            }
-            return ok
-        }
-    }
-
-    /// 协调删除（不存在视为成功）。
-    public static func remove(_ url: URL) {
-        withLock {
-            var coordError: NSError?
-            NSFileCoordinator().coordinate(
-                writingItemAt: url, options: .forDeleting,
-                error: &coordError) { actual in
-                try? FileManager.default.removeItem(at: actual)
-            }
-            if coordError != nil {
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
-    }
-}
-
 /// App 与 Tunnel 扩展通过 App Group 共享配置文本与策略组选择。
 public enum SharedConfig {
     /// TODO: 改成你自己的 App Group（需与 entitlements、Apple Developer 后台一致）。
-    public static let appGroup = "group.com.example.orbit"
+    public static let appGroup = SharedConstants.appGroup
 
     private static var defaults: UserDefaults? { UserDefaults(suiteName: appGroup) }
 
@@ -138,6 +25,7 @@ public enum SharedConfig {
     private static let geoIPStatusKey = "geoIPStatus"
     private static let outboundModeKey = "outboundMode"
     private static let profileLibraryKey = "profileLibrary"
+    private static let modulesKey = "installedModules"
 
     public static func saveProfileText(_ text: String) {
         defaults?.set(text, forKey: profileKey)
@@ -157,6 +45,63 @@ public enum SharedConfig {
                   ProfileLibrary.self, from: data) else { return nil }
         library.normalize()
         return library
+    }
+
+    /// 已安装模块（独立开关/订阅更新）；生效配置由 ModuleStore 合并。
+    public static func saveModules(_ modules: [InstalledModule]) {
+        if let data = try? JSONEncoder().encode(modules) {
+            defaults?.set(data, forKey: modulesKey)
+        }
+    }
+    public static func loadModules() -> [InstalledModule] {
+        guard let data = defaults?.data(forKey: modulesKey) else { return [] }
+        return (try? JSONDecoder().decode(
+            [InstalledModule].self, from: data)) ?? []
+    }
+    /// 基础配置 + 启用模块的生效文本（Tunnel/App 共用）。
+    public static func effectiveProfileText() -> String {
+        let expanded = ProfileInclude.expand(
+            loadProfileText() ?? "", library: loadProfileLibrary())
+        return ModuleStore.effectiveProfileText(
+            base: expanded, modules: loadModules()).text
+    }
+
+    /// Tailscale 身份持久化：按节点名生成并保存 machine/node/disco
+    /// 私钥（base64 32 字节），重启后同一身份重新注册。
+    /// 已保存的 Tailscale 身份（只读，不生成）；无则 nil。
+    /// 区分「已注册身份可复用」与「从未生成」：无 auth-key 且
+    /// 无已保存身份时应明确报错，而不是生成新身份冒充已注册。
+    public static func storedTailscaleIdentity(
+        nodeName: String
+    ) -> (machine: String, node: String, disco: String)? {
+        let key = "tailscaleIdentity.\(nodeName)"
+        guard let stored = defaults?.dictionary(forKey: key)
+                as? [String: String],
+              let machine = stored["machine"],
+              let node = stored["node"],
+              let disco = stored["disco"] else { return nil }
+        return (machine, node, disco)
+    }
+
+    public static func tailscaleIdentity(
+        nodeName: String
+    ) -> (machine: String, node: String, disco: String) {
+        let key = "tailscaleIdentity.\(nodeName)"
+        if let stored = storedTailscaleIdentity(nodeName: nodeName) {
+            return stored
+        }
+        func randomKey() -> String {
+            var rng = SystemRandomNumberGenerator()
+            return Data((0..<32).map { _ in
+                UInt8.random(in: UInt8.min...UInt8.max, using: &rng)
+            }).base64EncodedString()
+        }
+        let identity = (machine: randomKey(), node: randomKey(),
+                        disco: randomKey())
+        defaults?.set(["machine": identity.machine,
+                       "node": identity.node,
+                       "disco": identity.disco], forKey: key)
+        return identity
     }
 
     public static func saveSelections(_ selections: [String: String]) {
@@ -222,7 +167,7 @@ public enum SharedConfig {
     /// 立即可用，再后台异步刷新过期/缺失项，刷新后重新应用到同一引擎
     /// （selections / latencies 保留）。下载失败保留旧缓存，仅记日志。
     public static func makeEngine() -> RuleEngine {
-        let text = loadProfileText() ?? ""
+        let text = effectiveProfileText()
         let result = SurgeParser.parse(text)
         let engine = RuleEngine(profile: result.profile)
         engine.selections.merge(loadSelections()) { _, new in new }

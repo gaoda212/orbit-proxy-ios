@@ -5,22 +5,168 @@
 import Foundation
 import CryptoKit
 
-// MARK: - Trojan / VLESS（TCP，可选 TLS / WebSocket / gRPC）
+// MARK: - Trojan / VLESS（TCP + UDP，可选 TLS / WebSocket / gRPC）
 //
-// Trojan：TLS 之上发送 hex(SHA224(password)) + CRLF + 0x01(CONNECT)
-//         + 地址头（SOCKS 风格 ATYP）+ CRLF，之后即裸字节流。
+// Trojan：TLS 之上发送 hex(SHA224(password)) + CRLF + CMD
+//         + 地址头（SOCKS 风格 ATYP）+ CRLF。CMD=0x01 CONNECT
+//         之后即裸字节流；CMD=0x03 UDP ASSOCIATE 之后每数据报一帧：
+//         地址头 + 长度(2 大端) + CRLF + payload，响应同格式
+//         （地址为回包源）。初始请求地址填会话目标、首帧地址重复
+//         一次（sing-box 等实现同形，服务端以每帧地址为准）。
 //         CryptoKit 无 SHA-224，下方纯 Swift 实现（SHA-256 压缩函数
 //         换初始值、输出截断 28 字节）。
-// VLESS：请求头 version(0) + UUID(16) + addonLen(0) + cmd(1=TCP)
-//        + 端口(大端) + 地址头（VLESS 风格 ATYP：域名=0x02、IPv6=0x03）；
+// VLESS：请求头 version(0) + UUID(16) + addonLen + addon
+//        + cmd(1=TCP / 2=UDP) + 端口(大端) + 地址头
+//        （VLESS 风格 ATYP：域名=0x02、IPv6=0x03）；
 //        响应头 version + addonLen + addon 需在接收流中先剥离。
+//        TCP 之后裸字节流；UDP（cmd=2，Xray 格式）每数据报
+//        2 字节大端长度前缀 + payload，目标固定为请求头地址
+//        （非 XUDP/mux，无每包地址）。
 //        传输层支持裸 TCP、可选 TLS、WebSocket、gRPC（gun）。
-//        flow=xtls-rprx-vision：addon protobuf 带 flow，payload 经
-//        Rust Vision padding 编解码（Core/RustQUICBridge.swift）；
-//        REALITY 在 Upstream 分派到 Rust 完整握手。
-// 限制：UDP 不支持（Trojan UDP ASSOCIATE / VLESS cmd=2 均未实现）。
+//        flow=xtls-rprx-vision：TCP 的 addon protobuf 带 flow、
+//        payload 经 Rust Vision padding 编解码
+//        （Core/RustQUICBridge.swift）；UDP 不走 Vision padding
+//        （Vision 仅 TCP），addon 仍带 flow 供服务端校验用户，
+//        数据报为普通长度前缀格式。plain vision 按 Xray 语义
+//        拦截 UDP/443（迫使 QUIC 回退 TCP），
+//        flow=xtls-rprx-vision-udp443 为客户端本地放行变体，
+//        线格式 addon 仍为 xtls-rprx-vision。
+//        REALITY（TCP 与 UDP）在 Rust 协议库完整握手
+//        （rust/protocol/src/reality_tls.rs），本文件只处理
+//        非 REALITY；误入 REALITY 节点明确报错，不降级普通 TLS。
 
 enum TrojanVLESS {
+
+    // MARK: 请求头构造（纯函数，单元测试覆盖）
+
+    /// Trojan 请求头：hex(SHA224(password)) + CRLF + CMD
+    /// + 地址头（SOCKS 风格）+ CRLF。CMD 0x01=CONNECT / 0x03=UDP。
+    static func trojanRequestHeader(password: String, command: UInt8,
+                                    targetHost: String,
+                                    targetPort: Int) throws -> Data {
+        var header = Data()
+        header += Data(hexString(SHA224.hash(Data(password.utf8))).utf8)
+        header += Data("\r\n".utf8)
+        header.append(command)
+        header += try ProxyAddress.encode(host: targetHost,
+                                          port: targetPort, style: .socks)
+        header += Data("\r\n".utf8)
+        return header
+    }
+
+    /// VLESS 请求头：version + UUID + addonLen + addon + cmd
+    /// + 端口（大端，在地址前）+ ATYP+地址。cmd 1=TCP / 2=UDP；
+    /// flow 为线格式 flow（空或 xtls-rprx-vision）。
+    static func vlessRequestHeader(uuid: Data, flow: String,
+                                   command: UInt8, targetHost: String,
+                                   targetPort: Int) throws -> Data {
+        guard (0...65535).contains(targetPort) else {
+            throw Upstream.UpstreamError.badNode("目标端口无效：\(targetPort)")
+        }
+        var header = Data([0x00])
+        header += uuid
+        let addon = RustProtocols.vlessAddon(flow: flow)
+        header.append(UInt8(addon.count))
+        header += addon
+        header.append(command)
+        header.append(UInt8(targetPort >> 8))
+        header.append(UInt8(targetPort & 0xFF))
+        // ProxyAddress.encode 自带端口，VLESS 头里端口在地址之前，
+        // 故这里只取其 ATYP+地址部分（去掉末尾 2 字节端口）。
+        let addrWithPort = try ProxyAddress.encode(
+            host: targetHost, port: targetPort, style: .vless)
+        header += Data(addrWithPort.dropLast(2))
+        return header
+    }
+
+    // MARK: VLESS flow 解析
+
+    /// flow 配置的解析结果。wireFlow 是 addon 里实际发送的 flow；
+    /// xtls-rprx-vision-udp443 是 Xray 客户端本地策略（放行
+    /// UDP/443），线格式仍为 xtls-rprx-vision。
+    struct VLESSFlowInfo {
+        let wireFlow: String
+        let isVision: Bool
+        let allowUDP443: Bool
+    }
+
+    static func parseVLESSFlow(node: ProxyNode) throws -> VLESSFlowInfo {
+        let flow = (node.option("flow") ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        switch flow {
+        case "":
+            return VLESSFlowInfo(wireFlow: "", isVision: false,
+                                 allowUDP443: true)
+        case "xtls-rprx-vision":
+            return VLESSFlowInfo(wireFlow: flow, isVision: true,
+                                 allowUDP443: false)
+        case "xtls-rprx-vision-udp443":
+            return VLESSFlowInfo(wireFlow: "xtls-rprx-vision",
+                                 isVision: true, allowUDP443: true)
+        default:
+            throw Upstream.UpstreamError.badNode(
+                "VLESS flow=\(flow) 未实现（节点 \(node.name)，"
+                + "仅支持 xtls-rprx-vision / xtls-rprx-vision-udp443）")
+        }
+    }
+
+    /// TCP 路径的节点规范化：-udp443 变体改写为线格式 flow，
+    /// 使既有 validateVLESS / Rust configJSON 校验通过。
+    /// 未知 flow 原样保留，由校验明确报错。
+    static func normalizedNodeForTCP(_ node: ProxyNode) -> ProxyNode {
+        let flow = (node.option("flow") ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        guard flow == "xtls-rprx-vision-udp443" else { return node }
+        return Upstream.node(node,
+                             replacingOptions: ["flow": "xtls-rprx-vision"])
+    }
+
+    /// VLESS UDP 的 flow/传输组合校验，返回 flow 解析结果。
+    /// 与 TCP 的 validateVLESS 区别：UDP 不走 Vision padding，
+    /// plain TLS + Vision 的 UDP 不依赖 Rust 库；plain vision
+    /// 拦截 UDP/443（Xray 语义），-udp443 变体放行。
+    static func validateVLESSUDP(node: ProxyNode,
+                                 targetPort: Int) throws -> VLESSFlowInfo {
+        let info = try parseVLESSFlow(node: node)
+        let transport = try ProxyTransport.kind(node: node)
+        if RustProtocols.isReality(node: node) {
+            try RustProtocols.validateRealityParams(node: node)
+            guard transport == .tcp else {
+                throw Upstream.UpstreamError.badNode(
+                    "VLESS REALITY 仅支持 TCP 传输（节点 \(node.name)）")
+            }
+        } else if info.isVision {
+            guard transport == .tcp else {
+                throw Upstream.UpstreamError.badNode(
+                    "VLESS flow=xtls-rprx-vision 仅支持 TCP 传输"
+                    + "（节点 \(node.name)）")
+            }
+            guard ProxyTransport.useTLS(node: node, defaultTLS: false)
+            else {
+                throw Upstream.UpstreamError.badNode(
+                    "VLESS flow=xtls-rprx-vision 必须配合 TLS"
+                    + "（节点 \(node.name)，请设置 security=tls）")
+            }
+        }
+        if info.isVision, !info.allowUDP443, targetPort == 443 {
+            throw Upstream.UpstreamError.badNode(
+                "flow=xtls-rprx-vision 按 Xray 语义拦截 UDP/443"
+                + "（节点 \(node.name)，QUIC 回退 TCP）；"
+                + "需放行请用 flow=xtls-rprx-vision-udp443")
+        }
+        return info
+    }
+
+    /// REALITY UDP 交 Rust 前的校验 + 节点规范化（flow 改写为
+    /// 线格式，使 RustProtocols.configJSON 的 flow 白名单通过；
+    /// UDP/443 策略已在此按原始 flow 判定）。
+    static func validatedRealityUDPNode(node: ProxyNode,
+                                        targetPort: Int) throws -> ProxyNode {
+        let info = try validateVLESSUDP(node: node,
+                                        targetPort: targetPort)
+        return Upstream.node(node,
+                             replacingOptions: ["flow": info.wireFlow])
+    }
 
     // MARK: Trojan
 
@@ -32,12 +178,9 @@ enum TrojanVLESS {
         guard let password = node.password ?? node.option("password"), !password.isEmpty else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 password")
         }
-        var header = Data()
-        header += Data(hexString(SHA224.hash(Data(password.utf8))).utf8)
-        header += Data("\r\n".utf8)
-        header.append(0x01)   // CMD = CONNECT
-        header += try ProxyAddress.encode(host: targetHost, port: targetPort, style: .socks)
-        header += Data("\r\n".utf8)
+        let header = try trojanRequestHeader(
+            password: password, command: 0x01,
+            targetHost: targetHost, targetPort: targetPort)
 
         // Trojan 默认 TLS（协议本身要求）；security=none 或 tls=false
         // 时才明文（WS/gRPC 明文部署场景）。
@@ -61,6 +204,31 @@ enum TrojanVLESS {
         }
     }
 
+    /// Trojan UDP ASSOCIATE 会话（cmd=0x03）。请求头随首个
+    /// 数据报帧一同发出（WS/gRPC 即首帧前缀，与 TCP 同策略）。
+    static func connectTrojanUDP(node: ProxyNode, targetHost: String,
+                                 targetPort: Int,
+                                 timeout: TimeInterval = Upstream.connectTimeout)
+        async throws -> any ProxyUDPSession {
+        guard let host = node.host, let port = node.port else {
+            throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
+        }
+        guard let password = node.password ?? node.option("password"),
+              !password.isEmpty else {
+            throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 password")
+        }
+        let header = try trojanRequestHeader(
+            password: password, command: 0x03,
+            targetHost: targetHost, targetPort: targetPort)
+        let addressHeader = try ProxyAddress.encode(
+            host: targetHost, port: targetPort, style: .socks)
+        let base = try await ProxyTransport.connectBase(
+            node: node, host: host, port: port, defaultTLS: true,
+            timeout: timeout)
+        return TrojanUDPSession(base: base, requestHeader: header,
+                                addressHeader: addressHeader)
+    }
+
     // MARK: VLESS
 
     static func connectVLESS(node: ProxyNode, targetHost: String, targetPort: Int,
@@ -72,31 +240,24 @@ enum TrojanVLESS {
               let uuid = parseUUID(uuidRaw) else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少有效 uuid")
         }
-        // flow 校验（Vision/REALITY 组合等明确报错）。
-        let flow = try RustProtocols.validateVLESS(node: node)
-        // 请求头：version + UUID + addonLen + addon + cmd + 端口 + 地址
-        //（注意端口在地址前）。addon 为 protobuf（field 1 = flow）。
-        var header = Data([0x00])
-        header += uuid
-        let addon = RustProtocols.vlessAddon(flow: flow)
-        header.append(UInt8(addon.count))
-        header += addon
-        header.append(0x01)   // cmd = TCP
-        guard (0...65535).contains(targetPort) else {
-            throw Upstream.UpstreamError.badNode("目标端口无效：\(targetPort)")
+        // REALITY 完整握手在 Rust；误入此处明确报错，不降级普通 TLS。
+        guard !RustProtocols.isReality(node: node) else {
+            throw Upstream.UpstreamError.badNode(
+                "VLESS REALITY 节点 \(node.name) 应走 Rust 协议库，"
+                + "不以普通 TLS 连接")
         }
-        header.append(UInt8(targetPort >> 8))
-        header.append(UInt8(targetPort & 0xFF))
-        // ProxyAddress.encode 自带端口，VLESS 头里端口在地址之前，
-        // 故这里只取其 ATYP+地址部分（去掉末尾 2 字节端口）。
-        let addrWithPort = try ProxyAddress.encode(host: targetHost, port: targetPort, style: .vless)
-        header += Data(addrWithPort.dropLast(2))
+        // -udp443 变体规范化后走既有 flow 校验。
+        let effectiveNode = normalizedNodeForTCP(node)
+        let flow = try RustProtocols.validateVLESS(node: effectiveNode)
+        let header = try vlessRequestHeader(
+            uuid: uuid, flow: flow, command: 0x01,
+            targetHost: targetHost, targetPort: targetPort)
 
         let base = try await ProxyTransport.connectBase(
-            node: node, host: host, port: port, defaultTLS: false,
+            node: effectiveNode, host: host, port: port, defaultTLS: false,
             timeout: timeout)
         do {
-            let transport = try ProxyTransport.kind(node: node)
+            let transport = try ProxyTransport.kind(node: effectiveNode)
             let stream = VLESSStream(base: base, requestHeader: header)
             if transport == .tcp {
                 // 裸 TCP/TLS：立即发出请求头，服务端先说话（banner 类协议）也能通。
@@ -117,6 +278,36 @@ enum TrojanVLESS {
             base.cancel()
             throw error
         }
+    }
+
+    /// VLESS UDP 会话（cmd=2，非 REALITY）。Vision flow 下
+    /// addon 带 flow 但数据报不走 padding（见文件头）；请求头
+    /// 随首个数据报一同发出。REALITY UDP 走 Rust run_udp。
+    static func connectVLESSUDP(node: ProxyNode, targetHost: String,
+                                targetPort: Int,
+                                timeout: TimeInterval = Upstream.connectTimeout)
+        async throws -> any ProxyUDPSession {
+        guard let host = node.host, let port = node.port else {
+            throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
+        }
+        guard let uuidRaw = node.option("uuid") ?? node.username,
+              let uuid = parseUUID(uuidRaw) else {
+            throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少有效 uuid")
+        }
+        guard !RustProtocols.isReality(node: node) else {
+            throw Upstream.UpstreamError.badNode(
+                "VLESS REALITY UDP 节点 \(node.name) 应走 Rust 协议库"
+                + "（UDPRelay 分派 openUDP）")
+        }
+        let info = try validateVLESSUDP(node: node,
+                                        targetPort: targetPort)
+        let header = try vlessRequestHeader(
+            uuid: uuid, flow: info.wireFlow, command: 0x02,
+            targetHost: targetHost, targetPort: targetPort)
+        let base = try await ProxyTransport.connectBase(
+            node: node, host: host, port: port, defaultTLS: false,
+            timeout: timeout)
+        return VLESSUDPSession(base: base, requestHeader: header)
     }
 
     /// options alpn：逗号分隔，如 "h2,http/1.1"。
@@ -696,13 +887,12 @@ enum ProxyTransport {
         if transport == .grpc, tls, alpn.isEmpty {
             alpn = ["h2"]
         }
-        let conn = try await Upstream.tcpConnect(
-            host: host, port: port, useTLS: tls,
+        let base = try await Upstream.dial(
+            node: node, host: host, port: port, useTLS: tls,
             tlsServerName: tls ? (sni ?? host) : nil,
             skipCertVerify: node.boolOption("skip-cert-verify"),
             tlsALPN: tls ? alpn : [],
             timeout: timeout)
-        let base = NWConnectionStream(conn)
         do {
             switch transport {
             case .tcp:
@@ -785,5 +975,257 @@ final class PrefixStream: ByteStream, @unchecked Sendable {
     func closeWrite() async {
         try? await flushPrefix()
         await base.closeWrite()
+    }
+}
+
+// MARK: - Trojan UDP 帧编解码
+
+/// Trojan UDP ASSOCIATE 数据报帧：地址头（SOCKS 风格 ATYP+地址
+/// +端口）+ 长度(2 大端) + CRLF + payload。增量解码，容忍任意
+/// 分片/粘包；ATYP 未知、域名长度 0、CRLF 不符明确抛错。
+struct TrojanUDPFrameDecoder {
+    private var buffer: [UInt8] = []
+
+    static func encode(addressHeader: Data, payload: Data) throws -> Data {
+        guard payload.count <= 65535 else {
+            throw Upstream.UpstreamError.badNode(
+                "Trojan UDP 数据报过长：\(payload.count) 字节（上限 65535）")
+        }
+        var out = addressHeader
+        out.append(UInt8(payload.count >> 8))
+        out.append(UInt8(payload.count & 0xFF))
+        out += Data("\r\n".utf8)
+        out += payload
+        return out
+    }
+
+    mutating func feed(_ data: Data) throws
+        -> [(address: SocksAddress, payload: Data)] {
+        buffer += [UInt8](data)
+        var frames: [(address: SocksAddress, payload: Data)] = []
+        while true {
+            guard let atyp = buffer.first else { break }
+            let headerLength: Int
+            switch atyp {
+            case 0x01:
+                headerLength = 1 + 4 + 2
+            case 0x04:
+                headerLength = 1 + 16 + 2
+            case 0x03:
+                guard buffer.count >= 2 else { return frames }
+                let domainLength = Int(buffer[1])
+                guard domainLength > 0 else {
+                    throw Upstream.UpstreamError.handshakeFailed(
+                        "Trojan UDP 帧域名长度为 0")
+                }
+                headerLength = 2 + domainLength + 2
+            default:
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "Trojan UDP 帧 ATYP 未知：\(atyp)")
+            }
+            // 地址头 + 长度(2) + CRLF(2) 齐了才能判定。
+            guard buffer.count >= headerLength + 4 else { break }
+            let length = (Int(buffer[headerLength]) << 8)
+                | Int(buffer[headerLength + 1])
+            guard buffer[headerLength + 2] == 0x0D,
+                  buffer[headerLength + 3] == 0x0A else {
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "Trojan UDP 帧 CRLF 不符")
+            }
+            let total = headerLength + 4 + length
+            guard buffer.count >= total else { break }
+            let (address, _) = try SocksAddress.decode(
+                Data(buffer.prefix(headerLength)))
+            let payload = Data(
+                buffer[(headerLength + 4)..<total])
+            buffer.removeFirst(total)
+            frames.append((address: address, payload: payload))
+        }
+        return frames
+    }
+
+    /// 流结束时校验无半截帧残留。
+    func finish() throws {
+        guard buffer.isEmpty else {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "Trojan UDP 帧被截断（残留 \(buffer.count) 字节）")
+        }
+    }
+}
+
+// MARK: - VLESS UDP 帧编解码
+
+/// VLESS UDP（cmd=2）数据报帧：2 字节大端长度 + payload。
+/// 解码先剥离响应头 version + addonLen + addon（容忍分片），
+/// 之后逐帧交付；零长帧是合法零长数据报。
+struct VLESSUDPFrameDecoder {
+    private var buffer: [UInt8] = []
+    private var responseHeaderStripped = false
+
+    static func encode(payload: Data) throws -> Data {
+        guard payload.count <= 65535 else {
+            throw Upstream.UpstreamError.badNode(
+                "VLESS UDP 数据报过长：\(payload.count) 字节（上限 65535）")
+        }
+        var out = Data([UInt8(payload.count >> 8),
+                        UInt8(payload.count & 0xFF)])
+        out += payload
+        return out
+    }
+
+    mutating func feed(_ data: Data) throws -> [Data] {
+        buffer += [UInt8](data)
+        var frames: [Data] = []
+        while true {
+            if !responseHeaderStripped {
+                guard let version = buffer.first else { break }
+                guard version == 0x00 else {
+                    throw Upstream.UpstreamError.handshakeFailed(
+                        "VLESS 响应 version 不符：\(version)")
+                }
+                guard buffer.count >= 2 else { break }
+                let addonLength = Int(buffer[1])
+                guard buffer.count >= 2 + addonLength else { break }
+                buffer.removeFirst(2 + addonLength)
+                responseHeaderStripped = true
+                continue
+            }
+            guard buffer.count >= 2 else { break }
+            let length = (Int(buffer[0]) << 8) | Int(buffer[1])
+            guard buffer.count >= 2 + length else { break }
+            frames.append(Data(buffer[2..<(2 + length)]))
+            buffer.removeFirst(2 + length)
+        }
+        return frames
+    }
+
+    /// 流结束时校验无半截响应头/帧残留。无任何字节即关闭
+    /// （响应头未到）按正常 EOF 处理，与 VLESSStream 一致。
+    func finish() throws {
+        guard buffer.isEmpty else {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "VLESS UDP 流被截断（残留 \(buffer.count) 字节）")
+        }
+    }
+}
+
+// MARK: - UDP 会话（Trojan / VLESS 共用骨架）
+
+/// 在传输层 ByteStream 之上跑数据报帧：请求头拼到首个数据报
+/// 前面同一次发送（WS/gRPC 首帧语义、Trojan 首包附带 payload
+/// 的长度模式规避都靠这个）；接收侧增量解码后逐个交付。
+/// 子类只提供帧编解码差异。receive 单消费者（UDPRelay 保证）。
+class StreamFrameUDPSession: ProxyUDPSession, @unchecked Sendable {
+    let base: any ByteStream
+    private let sendMutex = AsyncMutex()
+    private let lock = NSLock()
+    private var pendingHeader: Data?
+    private var readyDatagrams: [Data] = []
+    private var sawEOF = false
+
+    init(base: any ByteStream, requestHeader: Data) {
+        self.base = base
+        self.pendingHeader = requestHeader
+    }
+
+    /// 编码一个数据报帧（子类实现）。
+    func encodeFrame(_ payload: Data) throws -> Data {
+        throw Upstream.UpstreamError.handshakeFailed("未实现帧编码")
+    }
+
+    /// 把一块传输层数据喂给解码器，返回完整数据报（子类实现，
+    /// 仅在 receive 路径调用）。
+    func decodeFrames(_ data: Data) throws -> [Data] {
+        throw Upstream.UpstreamError.handshakeFailed("未实现帧解码")
+    }
+
+    /// 流结束时校验解码器无半截帧（子类实现）。
+    func finishDecoding() throws {}
+
+    func sendDatagram(_ payload: Data) async throws {
+        try await sendMutex.withLock { [self] in
+            let frame = try encodeFrame(payload)
+            lock.lock()
+            let header = pendingHeader
+            pendingHeader = nil
+            lock.unlock()
+            if let header {
+                try await base.send(header + frame)
+            } else {
+                try await base.send(frame)
+            }
+        }
+    }
+
+    func receiveDatagram() async throws -> Data? {
+        while true {
+            lock.lock()
+            if !readyDatagrams.isEmpty {
+                let out = readyDatagrams.removeFirst()
+                lock.unlock()
+                return out
+            }
+            let eof = sawEOF
+            lock.unlock()
+            if eof { return nil }
+            guard let chunk = try await base.receive() else {
+                try finishDecoding()
+                lock.lock()
+                sawEOF = true
+                lock.unlock()
+                continue
+            }
+            let frames = try decodeFrames(chunk)
+            if !frames.isEmpty {
+                lock.lock()
+                readyDatagrams += frames
+                lock.unlock()
+            }
+        }
+    }
+
+    func cancel() { base.cancel() }
+}
+
+final class TrojanUDPSession: StreamFrameUDPSession {
+    private let addressHeader: Data
+    private var decoder = TrojanUDPFrameDecoder()
+
+    init(base: any ByteStream, requestHeader: Data,
+         addressHeader: Data) {
+        self.addressHeader = addressHeader
+        super.init(base: base, requestHeader: requestHeader)
+    }
+
+    override func encodeFrame(_ payload: Data) throws -> Data {
+        try TrojanUDPFrameDecoder.encode(addressHeader: addressHeader,
+                                         payload: payload)
+    }
+
+    override func decodeFrames(_ data: Data) throws -> [Data] {
+        // 响应帧地址为实际回包源；会话目标固定，UDPRelay 以
+        // NAT 方式把源伪装回原目的地址，故此处不校验地址一致
+        // （域名目标的解析结果本就可能不同）。
+        try decoder.feed(data).map { $0.payload }
+    }
+
+    override func finishDecoding() throws {
+        try decoder.finish()
+    }
+}
+
+final class VLESSUDPSession: StreamFrameUDPSession {
+    private var decoder = VLESSUDPFrameDecoder()
+
+    override func encodeFrame(_ payload: Data) throws -> Data {
+        try VLESSUDPFrameDecoder.encode(payload: payload)
+    }
+
+    override func decodeFrames(_ data: Data) throws -> [Data] {
+        try decoder.feed(data)
+    }
+
+    override func finishDecoding() throws {
+        try decoder.finish()
     }
 }

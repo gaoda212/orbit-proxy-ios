@@ -12,15 +12,16 @@
 //!   user-agent: <platform> <app>；200 后为双向字节流。
 //! - UDP：单条 CONNECT _udp2 流多路复用全部数据报，帧格式
 //!   见下方编解码（出站含 app name 字段，入站不含）。
-//! - ICMP：CONNECT _icmp 帧编解码已实现（echo request/reply
-//!   格式按规范）；本 App 的 FFI/转发面没有 ICMP 入口
-//!   （TUN 路径不转发 ICMP），故只提供编解码与会话打开函数，
-//!   不假装已接入转发。
+//! - ICMP：CONNECT _icmp 转发已接入 UDP 会话 API
+//!   （target_port=0 时 payload 为 ICMP echo 报文，见 run_udp）；
+//!   TUN 路径 ICMP 包由 UDPRelay 识别后走此入口。
+//! - 多 endpoint addresses 故障转移、subscription-url 拉取
+//!   （JSON addresses/hostname）、anti-dpi 随机填充头、
+//!   client-random 前缀头已实现（TLS 指纹伪装仍未实现）。
 //! - 健康检查：会话建立后 CONNECT _check 探活（规范 §8），
 //!   407 视为认证失败并丢弃会话。
-//! - anti-DPI / client-random / TLS 指纹伪装（Chrome mimicry）
-//!   未实现：tt:// 链接带 anti_dpi/client_random 时 Swift
-//!   配置面明确报错，不静默忽略。
+//! - TLS 指纹伪装（Chrome mimicry）未实现：tls-profile 非
+//!   boringssl/none 时 Swift 配置面明确报错。
 //!
 //! 未与真实 TrustTunnel endpoint 互通实测；回环假服务器
 //! 测试覆盖 H2/H3 CONNECT、UDP 帧、407、_check。
@@ -535,14 +536,127 @@ fn tls_options(cfg: &NodeConfig) -> TlsOptions {
 }
 
 async fn dial_session(
-    cfg: NodeConfig,
+    mut cfg: NodeConfig,
     factory: Option<crate::quic_client::SocketFactory>,
 ) -> Result<Session, String> {
-    if is_http3(&cfg) {
-        dial_h3(cfg, factory).await
-    } else {
-        dial_h2(cfg).await
+    if !cfg.tt_subscription_url.is_empty() {
+        if let Ok(addresses) = fetch_subscription(&cfg).await {
+            if !addresses.is_empty() {
+                cfg.tt_addresses = addresses;
+            }
+        }
     }
+    // 多 endpoint 故障转移：addresses 逐个尝试，首个成功即用。
+    let mut candidates: Vec<(String, u16)> = Vec::new();
+    for address in &cfg.tt_addresses {
+        if let Some((host, port)) = parse_address(address, cfg.port) {
+            candidates.push((host, port));
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push((cfg.host.clone(), cfg.port));
+    }
+    let mut last_err = String::new();
+    for (host, port) in candidates {
+        let mut attempt = cfg.clone();
+        attempt.host = host;
+        attempt.port = port;
+        let result = if is_http3(&attempt) {
+            dial_h3(attempt, factory.clone()).await
+        } else {
+            dial_h2(attempt).await
+        };
+        match result {
+            Ok(session) => return Ok(session),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!("trusttunnel 全部 endpoint 失败：{last_err}"))
+}
+
+fn parse_address(address: &str, default_port: u16) -> Option<(String, u16)> {
+    let address = address.trim();
+    if address.is_empty() {
+        return None;
+    }
+    if let Some(rest) = address.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(default_port);
+        return Some((host.to_string(), port));
+    }
+    match address.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => {
+            Some((host.to_string(), port.parse().unwrap()))
+        }
+        _ => Some((address.to_string(), default_port)),
+    }
+}
+
+/// subscription-url 拉取：HTTPS GET，JSON 中 addresses 数组
+/// （字符串或 {host,port} 对象）/ hostname 字段。
+async fn fetch_subscription(cfg: &NodeConfig) -> Result<Vec<String>, String> {
+    let url = &cfg.tt_subscription_url;
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or("subscription-url 须为 https")?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = parse_address(authority, 443)
+        .ok_or("subscription-url authority 无效")?;
+    let opts = TlsOptions {
+        alpn: vec![b"http/1.1".to_vec()],
+        ..Default::default()
+    };
+    let mut stream =
+        crate::tls_client::tls_connect(&host, port, &host, &opts).await?;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| format!("subscription 请求失败：{e}"))?;
+    let mut raw = Vec::new();
+    tokio::time::timeout(IO_TIMEOUT, stream.read_to_end(&mut raw))
+        .await
+        .map_err(|_| "subscription 读取超时".to_string())?
+        .map_err(|e| format!("subscription 读取失败：{e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(&text);
+    let json: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("subscription JSON 无效：{e}"))?;
+    let mut addresses = Vec::new();
+    if let Some(list) = json.get("addresses").and_then(|v| v.as_array()) {
+        for item in list {
+            if let Some(text) = item.as_str() {
+                addresses.push(text.to_string());
+            } else if let Some(host) =
+                item.get("host").and_then(|v| v.as_str())
+            {
+                let port = item
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(cfg.port as u64);
+                addresses.push(format!("{host}:{port}"));
+            }
+        }
+    }
+    if addresses.is_empty() {
+        if let Some(hostname) = json.get("hostname").and_then(|v| v.as_str())
+        {
+            addresses.push(format!("{hostname}:{}", cfg.port));
+        }
+    }
+    Ok(addresses)
 }
 
 async fn dial_h2(cfg: NodeConfig) -> Result<Session, String> {
@@ -674,15 +788,36 @@ impl Session {
         // HTTP/2 CONNECT：:method CONNECT + :authority，
         // 不带 :scheme/:path（RFC 9113 §8.5）。http crate 以
         // uri authority 表达，h2/h3 负责伪头编码。
-        http::Request::builder()
+        let mut builder = http::Request::builder()
             .method("CONNECT")
             .uri(format!("https://{authority_value}"))
             .header("user-agent", user_agent)
             .header(
                 "proxy-authorization",
                 basic_auth_header(&self.cfg.username, &self.cfg.password),
-            )
-            .body(())
+            );
+        if self.cfg.tt_anti_dpi {
+            // 随机填充头扰动流量特征（非完整 anti-DPI 规范实现）。
+            let padding: String = crate::random_bytes(32)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            builder = builder.header("x-padding", padding);
+        }
+        if !self.cfg.tt_client_random_prefix.is_empty() {
+            builder = builder.header(
+                "x-client-random",
+                format!(
+                    "{}{}",
+                    self.cfg.tt_client_random_prefix,
+                    crate::random_bytes(8)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                ),
+            );
+        }
+        builder.body(())
             .map_err(|e| format!("构造 CONNECT 请求失败：{e}"))
     }
 
@@ -848,8 +983,7 @@ impl Session {
         Ok(mux)
     }
 
-    /// 打开 ICMP 流（编解码见文件头；转发面未接入，见 README）。
-    #[allow(dead_code)] // ICMP 转发面未接入，见文件头
+    /// 打开 ICMP 流（run_udp target_port=0 入口转发）。
     pub(crate) async fn open_icmp(
         &self,
     ) -> Result<(SendHalf, RecvHalf), String> {
@@ -942,6 +1076,13 @@ pub async fn run_udp(
     target_port: u16,
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) {
+    if target_port == 0 {
+        // ICMP echo 转发入口：payload 为 ICMP 报文
+        // （type/code/checksum/id/seq/data），经 _icmp 流转发，
+        // 回复合成 echo reply 报文经 UdpData 返回。
+        run_icmp(cache, sink, conn_id, cfg, cfg_key, target_host, rx).await;
+        return;
+    }
     if !cfg.tt_udp {
         sink(
             conn_id,
@@ -1018,4 +1159,73 @@ pub async fn run_udp(
         }
     }
     mux.routes.lock().unwrap().remove(&src_port);
+}
+
+/// ICMP echo 会话：每请求一帧 _icmp，回复帧合成 ICMP echo reply。
+async fn run_icmp(
+    cache: Arc<SessionCache>,
+    sink: EventSink,
+    conn_id: u64,
+    cfg: NodeConfig,
+    cfg_key: String,
+    target_host: String,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
+    let setup = async {
+        let dst: IpAddr = match target_host.parse() {
+            Ok(ip) => ip,
+            Err(_) => tokio::net::lookup_host((target_host.as_str(), 0))
+                .await
+                .map_err(|e| format!("解析 ICMP 目标 {target_host} 失败：{e}"))?
+                .next()
+                .map(|a| a.ip())
+                .ok_or_else(|| format!("解析 ICMP 目标 {target_host} 无结果"))?,
+        };
+        let session = cache.get(cfg, &cfg_key).await?;
+        let (send, recv) = session.open_icmp().await?;
+        Ok::<_, String>((dst, send, recv))
+    }
+    .await;
+    let (dst, mut send, mut recv) = match setup {
+        Ok(v) => v,
+        Err(e) => {
+            sink(conn_id, Event::Error(e));
+            return;
+        }
+    };
+    sink(conn_id, Event::Connected);
+    let sink2 = sink.clone();
+    let reader = tokio::spawn(async move {
+        loop {
+            match recv.recv_data().await {
+                Ok(Some(bytes)) if !bytes.is_empty() => {
+                    if let Some(reply) = decode_icmp_reply(&bytes) {
+                        // 合成 echo reply：type 0/129, code, checksum 0
+                        // （调用方按需重算）, id, seq。
+                        let icmp_type = if reply.src.is_ipv6() { 129 } else { 0 };
+                        let mut packet = vec![icmp_type, reply.code, 0, 0];
+                        packet.extend_from_slice(&reply.id.to_be_bytes());
+                        packet.extend_from_slice(&reply.seq.to_be_bytes());
+                        sink2(conn_id, Event::UdpData(packet));
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+    while let Some(payload) = rx.recv().await {
+        if payload.len() < 8 {
+            continue;
+        }
+        let id = u16::from_be_bytes([payload[4], payload[5]]);
+        let seq = u16::from_be_bytes([payload[6], payload[7]]);
+        let frame = encode_icmp_request(
+            id, dst, seq, 64, (payload.len() - 8) as u16);
+        if send.send_data(Bytes::from(frame), false).await.is_err() {
+            sink(conn_id, Event::Error(
+                "trusttunnel ICMP 发送失败".into()));
+            break;
+        }
+    }
+    reader.abort();
 }

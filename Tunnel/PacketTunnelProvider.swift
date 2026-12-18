@@ -44,6 +44,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     static let localProxyPort: UInt16 = 6152
     private var proxyServer: LocalProxyServer?
+    private var localAPIServer: LocalAPIServer?
     /// TUN 包泵 + UDP 中继（stopTunnel 时停止并释放）。
     private var packetPump: PacketFlowPump?
     private var dnsService: DNSService?
@@ -72,6 +73,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         proxyServer = server
         server.prepareMITMCAIfNeeded()
+        // 本地 HTTP API（[General] http-api = key@127.0.0.1:port）。
+        if let api = LocalAPIServer.parse(engine.profile.general["http-api"]) {
+            let apiServer = LocalAPIServer(
+                profile: engine.profile, ruleEngine: engine, key: api.key)
+            do {
+                try apiServer.start(port: api.port)
+                localAPIServer = apiServer
+                NSLog("[Orbit] 本地 HTTP API 已启动 127.0.0.1:\(api.port)")
+            } catch {
+                NSLog("[Orbit] 本地 HTTP API 启动失败：\(error)")
+            }
+        } else if engine.profile.general["http-api"] != nil {
+            NSLog("[Orbit] http-api 配置无效（需 key@127.0.0.1:port），未启动")
+        }
 
         // DNS 服务 + UDP 中继 + 包泵：先建好并持有，网络设置生效后
         // 再启动包泵读包（见下方回调），失败则一并清理。
@@ -214,6 +229,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         dnsService = nil
         proxyServer?.stop()
         proxyServer = nil
+        localAPIServer?.stop()
+        localAPIServer = nil
         completionHandler()
     }
 

@@ -1,15 +1,16 @@
 import SwiftUI
 import CryptoKit
 
-/// 设置页：MITM CA 导出（原有功能）、数据管理、远程资源、关于与限制说明。
+/// 设置页（二级结构）：连接与测速、数据为本页直接操作；
+/// MITM CA 证书、本地 API 与自动化、关于 Orbit 为 push 二级页，
+/// 避免证书域名、限制说明等长内容把设置首页拉得过长。
+/// 远程资源刷新不在此重复，规范入口为「配置 > 远程资源」。
 struct SettingsView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var vpn: VPNManager
     @State private var latencyMode: LatencyMode = SharedConfig.latencyMode()
     @State private var geoIPStatus: String? = SharedConfig.geoIPStatus()
     @State private var outboundMode: String = SharedConfig.outboundMode()
-    /// Tunnel 已发布的 MITM CA 证书（DER）；nil 表示尚未生成。
-    @State private var caDER: Data?
     @State private var showClearTrafficConfirm = false
     @State private var showClearLatencyConfirm = false
 
@@ -23,15 +24,13 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 connectionSection
-                mitmSection
+                certificateAutomationSection
                 dataSection
-                resourcesSection
-                aboutSection
-                limitsSection
+                aboutLinkSection
             }
+            .orbitListStyle(accent: .gray)
             .navigationTitle("设置")
             .onAppear {
-                caDER = SharedConfig.loadMITMCACertificateDER()
                 latencyMode = SharedConfig.latencyMode()
                 geoIPStatus = SharedConfig.geoIPStatus()
                 outboundMode = SharedConfig.outboundMode()
@@ -60,14 +59,16 @@ struct SettingsView: View {
                 set: { enabled in
                     Task { await vpn.setOnDemandEnabled(enabled) }
                 })) {
-                Label("按需连接（On Demand）", systemImage: "bolt.horizontal")
+                OrbitIconLabel(title: "按需连接（On Demand）",
+                               systemImage: "bolt.horizontal.fill", tint: .orange)
             }
             Picker(selection: $latencyMode) {
                 ForEach(LatencyMode.allCases, id: \.self) { mode in
                     Text(mode.displayName).tag(mode)
                 }
             } label: {
-                Label("测速模式", systemImage: "speedometer")
+                OrbitIconLabel(title: "测速模式", systemImage: "speedometer",
+                               tint: .teal)
             }
             .onChange(of: latencyMode) { mode in
                 SharedConfig.saveLatencyMode(mode)
@@ -78,19 +79,29 @@ struct SettingsView: View {
                 Text("全部直连").tag("direct")
                 Text("全局代理").tag("global-proxy")
             } label: {
-                Label("出站模式", systemImage: "arrow.triangle.branch")
+                OrbitIconLabel(title: "出站模式",
+                               systemImage: "arrow.triangle.branch",
+                               tint: OrbitTheme.accent)
             }
             .onChange(of: outboundMode) { mode in
                 SharedConfig.saveOutboundMode(mode)
                 state.log("出站模式切换为 \(mode)（运行中的隧道需重启连接生效）")
             }
             if let geoIPStatus {
-                Label(geoIPStatus, systemImage: "globe")
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "globe")
+                        .foregroundStyle(OrbitTheme.warning)
+                    Text(geoIPStatus)
+                        .font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(OrbitTheme.warning.opacity(0.10)))
             }
         } header: {
-            Text("连接与测速")
+            OrbitSectionHeader(title: "连接与测速",
+                               systemImage: "bolt.horizontal.fill", tint: .orange)
         } footer: {
             Text("按需连接开启后，系统会在网络变化时按规则自动拉起隧道，"
                  + "手动断开后也可能被重新拉起，关闭开关即可停用。"
@@ -101,68 +112,25 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - MITM CA
-
-    private var mitmSection: some View {
-        Section {
-            HStack {
-                Label("MITM", systemImage: "lock.shield")
-                Spacer()
-                Text(state.profile.mitm.enabled
-                     ? "已启用 · \(state.profile.mitm.hostnames.count) 个域名"
-                     : "未启用")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            if state.profile.mitm.enabled, !state.profile.mitm.hostnames.isEmpty {
-                ForEach(state.profile.mitm.hostnames, id: \.self) { hostname in
-                    Text(hostname)
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if state.profile.mitm.options["ca-p12"] != nil {
-                LabeledContent("CA 来源", value: "配置导入（ca-p12）")
-                Text("导入失败时自动回退本地自签 CA 并记日志；"
-                     + "请确保设备已安装并信任导入的 CA。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            if let caDER {
-                LabeledContent("CA 状态", value: "已生成")
-                Text("SHA-256 指纹：\(Self.fingerprint(caDER))")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                if let fileURL = Self.writeCAFile(caDER) {
-                    ShareLink(item: fileURL) {
-                        Label("导出 CA 证书（.cer）", systemImage: "square.and.arrow.up")
-                    }
-                }
-                Text("导出后在「文件」中点开证书安装描述文件（设置 > 通用 > VPN 与设备管理），"
-                     + "再到「设置 > 通用 > 关于本机 > 证书信任设置」开启完全信任。"
-                     + "未开启信任前 MITM 域名的 HTTPS 会被拒绝；证书固定的 App 仍会拒绝，属预期。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            } else {
-                LabeledContent("CA 状态", value: "尚未生成")
-                Text("在配置中启用 [MITM] 并开启一次连接后，CA 证书会在这里出现，"
-                     + "届时可导出安装。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            Button("刷新 CA 状态") { caDER = SharedConfig.loadMITMCACertificateDER() }
-        } header: {
-            Text("MITM CA 证书")
-        } footer: {
-            Text("CA 私钥只保存在 Keychain 中，这里导出的是公开证书。")
-        }
-    }
-
     // MARK: - 数据
 
     private var dataSection: some View {
-        Section("数据") {
-            LabeledContent("请求记录", value: "\(state.trafficRecords.count) 条")
-            LabeledContent("累计流量",
-                           value: "↑ \(formatBytes(state.totals.upload)) · ↓ \(formatBytes(state.totals.download))")
+        Section {
+            LabeledContent {
+                Text("\(state.trafficRecords.count) 条")
+                    .foregroundStyle(.secondary).monospacedDigit()
+            } label: {
+                OrbitIconLabel(title: "请求记录",
+                               systemImage: "arrow.up.arrow.down.circle",
+                               tint: .orange)
+            }
+            LabeledContent {
+                Text("↑ \(formatBytes(state.totals.upload)) · ↓ \(formatBytes(state.totals.download))")
+                    .foregroundStyle(.secondary).monospacedDigit()
+            } label: {
+                OrbitIconLabel(title: "累计流量", systemImage: "chart.bar.fill",
+                               tint: OrbitTheme.download)
+            }
             Button(role: .destructive) {
                 showClearTrafficConfirm = true
             } label: {
@@ -181,94 +149,180 @@ struct SettingsView: View {
                 Label("清空延迟数据", systemImage: "trash")
             }
             .disabled(state.latencies.isEmpty)
+        } header: {
+            OrbitSectionHeader(title: "数据", systemImage: "externaldrive.fill",
+                               tint: .blue)
         }
     }
 
-    // MARK: - 远程资源
+    // MARK: - 证书与自动化（二级页入口）
 
-    private var resourcesSection: some View {
+    private var certificateAutomationSection: some View {
         Section {
-            ForEach(externalResources, id: \.self) { resource in
-                Label(resource, systemImage: "link")
-                    .font(.footnote)
-                    .lineLimit(1)
-            }
-            Button {
-                Task { await state.refreshResources() }
+            NavigationLink {
+                MITMSettingsView()
             } label: {
                 HStack {
-                    Label("刷新远程资源缓存", systemImage: "arrow.triangle.2.circlepath")
+                    OrbitIconLabel(title: "MITM CA 证书",
+                                   systemImage: "lock.shield",
+                                   tint: OrbitTheme.accent)
                     Spacer()
-                    if state.isRefreshingResources { ProgressView() }
+                    Text(state.profile.mitm.enabled
+                         ? "已启用 · \(state.profile.mitm.hostnames.count) 个域名"
+                         : "未启用")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(state.profile.mitm.enabled
+                                         ? OrbitTheme.success : .secondary)
                 }
             }
-            .disabled(state.isRefreshingResources)
-            if let at = state.lastResourceRefreshAt {
-                LabeledContent("上次刷新",
-                               value: at.formatted(date: .omitted, time: .standard))
-                Text(state.resourceRefreshErrors.isEmpty
-                     ? "全部成功"
-                     : "\(state.resourceRefreshErrors.count) 个错误，详见「配置」页")
-                    .font(.footnote)
-                    .foregroundStyle(state.resourceRefreshErrors.isEmpty ? .green : .red)
+            NavigationLink {
+                AutomationSettingsView()
+            } label: {
+                HStack {
+                    OrbitIconLabel(title: "本地 API 与自动化",
+                                   systemImage: "terminal", tint: .indigo)
+                    Spacer()
+                    Text(state.profile.general["http-api"] == nil
+                         ? "未配置" : "已配置")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(state.profile.general["http-api"] == nil
+                                         ? .secondary : OrbitTheme.success)
+                }
             }
         } header: {
-            Text("远程资源")
-        } footer: {
-            Text("规则集、域名集与策略订阅的手动刷新只更新缓存，运行中的隧道需重启连接后生效。")
+            OrbitSectionHeader(title: "证书与自动化",
+                               systemImage: "lock.shield",
+                               tint: OrbitTheme.accent)
         }
     }
 
-    /// 外部资源清单（只显示主机与文件名，不展示完整链接防泄漏）。
-    private var externalResources: [String] {
-        var items: [String] = []
-        for url in RemoteResources.remoteResourceURLs(profile: state.profile) {
-            items.append(Self.resourceLabel(url))
-        }
-        for script in state.profile.scripts {
-            if let path = script.scriptPath,
-               path.hasPrefix("http://") || path.hasPrefix("https://") {
-                items.append("脚本 \(script.name)：\(Self.resourceLabel(path))")
+    private var aboutLinkSection: some View {
+        Section {
+            NavigationLink {
+                AboutView(version: appVersion)
+            } label: {
+                HStack {
+                    OrbitIconLabel(title: "关于 Orbit",
+                                   systemImage: "info.circle.fill", tint: .gray)
+                    Spacer()
+                    Text(appVersion)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
         }
-        if let geo = state.profile.general["geoip-db-url"] {
-            items.append("GeoIP 库：\(Self.resourceLabel(geo))")
+    }
+}
+
+/// MITM CA 证书二级页：状态、域名、指纹与导出（原设置页内嵌段落）。
+struct MITMSettingsView: View {
+    @EnvironmentObject var state: AppState
+    /// Tunnel 已发布的 MITM CA 证书（DER）；nil 表示尚未生成。
+    @State private var caDER: Data?
+
+    var body: some View {
+        List {
+            mitmSection
         }
-        if let asn = state.profile.general["asn-db-url"] {
-            items.append("ASN 库：\(Self.resourceLabel(asn))")
-        }
-        return items
+        .orbitListStyle(accent: OrbitTheme.accent)
+        .navigationTitle("MITM CA 证书")
+        .onAppear { caDER = SharedConfig.loadMITMCACertificateDER() }
     }
 
-    private static func resourceLabel(_ urlString: String) -> String {
-        guard let url = URL(string: urlString), let host = url.host else {
-            return "本地文件"
-        }
-        let file = url.lastPathComponent
-        return file.isEmpty ? host : "\(host)/…/\(file)"
-    }
+    // MARK: - MITM CA
 
-    // MARK: - 关于与限制
-
-    private var aboutSection: some View {
-        Section("关于") {
-            LabeledContent("版本", value: appVersion)
-            LabeledContent("节点 / 策略组 / 规则",
-                           value: "\(state.profile.proxies.count) / \(state.profile.groups.count) / \(state.profile.rules.count)")
-            Text("Orbit：Rust 核心 + Swift 薄壳的 iOS 代理，配置兼容 Surge 风格 profile。")
-                .font(.footnote).foregroundStyle(.secondary)
-        }
-    }
-
-    private var limitsSection: some View {
-        Section("已知限制") {
-            Text("TCP 以系统 HTTP/HTTPS 代理路径为主，UDP 已做 TUN 包级中继；"
-                 + "不经系统代理的 TCP 与原生 IPv6 仍绕过/被丢弃，完整转发需 tun2socks 类内核。")
-                .font(.footnote).foregroundStyle(.secondary)
-            Text("测速默认 TCP 握手延迟，可在上方切换为经代理 HTTP（generate_204）全程延迟。")
-                .font(.footnote).foregroundStyle(.secondary)
-            Text("MITM 目前仅对直连节点解密，代理节点命中时回退透传。")
-                .font(.footnote).foregroundStyle(.secondary)
+    private var mitmSection: some View {
+        Section {
+            HStack {
+                OrbitIconLabel(title: "MITM", systemImage: "lock.shield",
+                               tint: OrbitTheme.accent)
+                Spacer()
+                Text(state.profile.mitm.enabled
+                     ? "已启用 · \(state.profile.mitm.hostnames.count) 个域名"
+                     : "未启用")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(state.profile.mitm.enabled
+                                     ? OrbitTheme.success : .secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(
+                        (state.profile.mitm.enabled ? OrbitTheme.success
+                                                    : Color.secondary)
+                            .opacity(0.12)))
+            }
+            if state.profile.mitm.enabled, !state.profile.mitm.hostnames.isEmpty {
+                ForEach(state.profile.mitm.hostnames, id: \.self) { hostname in
+                    HStack(spacing: 8) {
+                        Circle().fill(Color.secondary.opacity(0.5))
+                            .frame(width: 5, height: 5)
+                        Text(hostname)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.leading, 38)
+                }
+            }
+            if state.profile.mitm.options["ca-p12"] != nil {
+                LabeledContent("CA 来源", value: "配置导入（ca-p12）")
+                Text("导入失败时自动回退本地自签 CA 并记日志；"
+                     + "请确保设备已安装并信任导入的 CA。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if let caDER {
+                HStack {
+                    Text("CA 状态")
+                    Spacer()
+                    Label("已生成", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(OrbitTheme.success)
+                }
+                Text("SHA-256 指纹：\(Self.fingerprint(caDER))")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 10,
+                                                 style: .continuous)
+                        .fill(Color.secondary.opacity(0.08)))
+                    .textSelection(.enabled)
+                if let fileURL = Self.writeCAFile(caDER) {
+                    ShareLink(item: fileURL) {
+                        OrbitIconLabel(title: "导出 CA 证书（.cer）",
+                                       systemImage: "square.and.arrow.up",
+                                       tint: OrbitTheme.success)
+                    }
+                }
+                Text("导出后在「文件」中点开证书安装描述文件（设置 > 通用 > VPN 与设备管理），"
+                     + "再到「设置 > 通用 > 关于本机 > 证书信任设置」开启完全信任。"
+                     + "未开启信任前 MITM 域名的 HTTPS 会被拒绝；证书固定的 App 仍会拒绝，属预期。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Text("CA 状态")
+                    Spacer()
+                    Text("尚未生成")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Text("在配置中启用 [MITM] 并开启一次连接后，CA 证书会在这里出现，"
+                     + "届时可导出安装。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Button {
+                caDER = SharedConfig.loadMITMCACertificateDER()
+            } label: {
+                OrbitIconLabel(title: "刷新 CA 状态",
+                               systemImage: "arrow.clockwise", tint: .blue)
+            }
+        } header: {
+            OrbitSectionHeader(title: "MITM CA 证书",
+                               systemImage: "lock.shield",
+                               tint: OrbitTheme.accent)
+        } footer: {
+            Text("CA 私钥只保存在 Keychain 中，这里导出的是公开证书。")
         }
     }
 
@@ -286,6 +340,202 @@ struct SettingsView: View {
             return url
         } catch {
             return nil
+        }
+    }
+}
+
+/// 关于二级页：版本、配置规模与已知限制。
+struct AboutView: View {
+    @EnvironmentObject var state: AppState
+    let version: String
+
+    var body: some View {
+        List {
+            aboutSection
+            limitsSection
+        }
+        .orbitListStyle(accent: .gray)
+        .navigationTitle("关于 Orbit")
+    }
+
+    // MARK: - 关于与限制
+
+    private var aboutSection: some View {
+        Section {
+            HStack(spacing: 14) {
+                OrbitIconBadge(systemImage: "globe",
+                               tint: OrbitTheme.accent, size: 48)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Orbit").font(.headline)
+                    Text("版本 \(version)")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .combine)
+            LabeledContent("节点 / 策略组 / 规则",
+                           value: "\(state.profile.proxies.count) / \(state.profile.groups.count) / \(state.profile.rules.count)")
+            Text("Orbit：Rust 核心 + Swift 薄壳的 iOS 代理，配置兼容 Surge 风格 profile。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            OrbitSectionHeader(title: "关于", systemImage: "info.circle.fill",
+                               tint: .gray)
+        }
+    }
+
+    private var limitsSection: some View {
+        Section {
+            Text("TCP 以系统 HTTP/HTTPS 代理路径为主，UDP 已做 TUN 包级中继；"
+                 + "不经系统代理的 TCP 与原生 IPv6 仍绕过/被丢弃，完整转发需 tun2socks 类内核。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Text("测速默认 TCP 握手延迟，可在「设置 > 连接与测速」切换为经代理 HTTP（generate_204）全程延迟。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Text("MITM 目前仅对直连节点解密，代理节点命中时回退透传。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            OrbitSectionHeader(title: "已知限制",
+                               systemImage: "exclamationmark.triangle.fill",
+                               tint: OrbitTheme.warning)
+        }
+    }
+
+}
+
+/// 本地 API 与自动化二级页：Local API 状态（不展示 key）、
+/// 小组件与快捷指令说明。API 服务由 Tunnel 在连接时按 [General] http-api 启动，
+/// 本页只读展示配置状态，不直接启停服务。
+struct AutomationSettingsView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var vpn: VPNManager
+
+    /// 解析 http-api 的 host:port 部分（key 永不展示）；nil 为未配置/无效。
+    private var apiEndpoint: String? {
+        guard let raw = state.profile.general["http-api"]?
+            .trimmingCharacters(in: .whitespaces), !raw.isEmpty else {
+            return nil
+        }
+        let hostPort = raw.split(separator: "@").last.map(String.init) ?? raw
+        let parts = hostPort.split(separator: ":")
+        guard parts.count == 2, UInt16(parts[1]) != nil else { return nil }
+        return hostPort
+    }
+
+    private var apiConfigured: Bool {
+        state.profile.general["http-api"] != nil
+    }
+
+    var body: some View {
+        List {
+            localAPISection
+            widgetSection
+            shortcutsSection
+        }
+        .orbitListStyle(accent: .indigo)
+        .navigationTitle("本地 API 与自动化")
+    }
+
+    private var localAPISection: some View {
+        Section {
+            HStack {
+                OrbitIconLabel(title: "本地 HTTP API",
+                               systemImage: "terminal", tint: .indigo)
+                Spacer()
+                Text(apiEndpoint != nil ? "已配置" : (apiConfigured ? "格式无效" : "未配置"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(apiEndpoint != nil
+                                     ? OrbitTheme.success
+                                     : (apiConfigured ? OrbitTheme.danger
+                                                      : .secondary))
+            }
+            if let apiEndpoint {
+                LabeledContent("监听地址", value: apiEndpoint)
+                LabeledContent("运行状态",
+                               value: vpn.isOn ? "隧道运行中（随连接启动）"
+                                               : "未连接（连接后启动）")
+                Text("请求需带 X-Key 头（配置了 key 时）；key 不在此展示，"
+                     + "见「配置 > 配置内容 > 通用参数」中的掩码或配置原文。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text("在配置 [General] 段添加 http-api = <key>@127.0.0.1:<端口> 后启用，"
+                     + "例如 http-api = mykey@127.0.0.1:6171。仅监听回环地址，"
+                     + "隧道连接期间可用，断开后自动停止。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("可用端点")
+                    .font(.subheadline.weight(.medium))
+                ForEach(Self.endpoints, id: \.self) { endpoint in
+                    Text(endpoint)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            OrbitSectionHeader(title: "本地 API（http-api）",
+                               systemImage: "terminal", tint: .indigo)
+        }
+    }
+
+    private static let endpoints = [
+        "GET  /v1/profiles/current",
+        "GET  /v1/policy_groups",
+        "POST /v1/policy_groups/select",
+        "GET/POST /v1/outbound",
+        "GET  /v1/traffic",
+        "GET  /v1/requests/recent",
+        "POST /v1/dns/flush",
+        "GET/POST /v1/modules",
+    ]
+
+    private var widgetSection: some View {
+        Section {
+            HStack(spacing: 10) {
+                OrbitIconBadge(systemImage: "rectangle.3.group.fill",
+                               tint: .pink, size: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Orbit 小组件")
+                        .font(.subheadline.weight(.medium))
+                    Text("显示连接状态与累计上行 / 下行流量（小 / 中尺寸）。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 2)
+            Text("添加方式：长按主屏幕空白处 > 左上「+」> 搜索 Orbit > 选择尺寸添加。"
+                 + "数据来自 App Group 共享存储，约每 15 分钟刷新一次，"
+                 + "连接状态变化后可能有短暂延迟。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            OrbitSectionHeader(title: "小组件（Widget）",
+                               systemImage: "rectangle.3.group.fill",
+                               tint: .pink)
+        }
+    }
+
+    private var shortcutsSection: some View {
+        Section {
+            HStack(spacing: 10) {
+                OrbitIconBadge(systemImage: "bolt.fill",
+                               tint: .orange, size: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("快捷指令")
+                        .font(.subheadline.weight(.medium))
+                    Text("「开关 Orbit」连接 / 断开 VPN；「Orbit 状态」查询状态与流量。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 2)
+            Text("在「快捷指令」App 中搜索 Orbit 即可添加，也可对 Siri 说"
+                 + "「开关 Orbit」「Orbit 状态」。首次使用前请先在 App 内连接一次，"
+                 + "以创建 VPN 配置。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            OrbitSectionHeader(title: "快捷指令与 Siri",
+                               systemImage: "bolt.fill", tint: .orange)
         }
     }
 }

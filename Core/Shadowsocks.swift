@@ -78,6 +78,26 @@ enum Shadowsocks {
         guard let password = node.password ?? node.option("password"), !password.isEmpty else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 password")
         }
+        // 旧流加密（aes-*-cfb/ctr、chacha20、salsa20、rc4-md5）。
+        if let legacy = ShadowsocksLegacy.spec(methodRaw) {
+            let addressHeader = try ProxyAddress.encode(
+                host: targetHost, port: targetPort, style: .socks)
+            let plugin = try ShadowsocksPlugin.parse(node: node)
+            var transport: any ByteStream = try await Upstream.dial(
+                node: node, host: host, port: port, timeout: timeout)
+            if let plugin { transport = plugin.wrap(transport) }
+            let key = evpBytesToKey(password: password,
+                                    keyLength: legacy.keyLength)
+            let stream = ShadowsocksLegacyStream(
+                connection: transport, spec: legacy, key: key)
+            do {
+                try await stream.sendInitial(addressHeader: addressHeader)
+            } catch {
+                stream.cancel()
+                throw error
+            }
+            return stream
+        }
         let method = try Method.parse(methodRaw)
         let addressHeader = try ProxyAddress.encode(host: targetHost, port: targetPort, style: .socks)
         // plugin 与 2022 PSK 先解析校验，配置错误在建连前明确报错。
@@ -86,8 +106,8 @@ enum Shadowsocks {
             ? try Shadowsocks2022.parsePSK(password, keyLength: method.keyLength)
             : nil
 
-        let conn = try await Upstream.tcpConnect(host: host, port: port, timeout: timeout)
-        var transport: any ByteStream = NWConnectionStream(conn)
+        var transport: any ByteStream = try await Upstream.dial(
+            node: node, host: host, port: port, timeout: timeout)
         if let plugin { transport = plugin.wrap(transport) }
 
         if method.is2022, let psk = psk2022 {

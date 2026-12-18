@@ -160,11 +160,18 @@ enum RustProtocols {
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 缺少 host/port")
         }
+        if node.kind != .wireguard, node.kind != .tailscale,
+           !(1...65535).contains(port) {
+            throw Upstream.UpstreamError.badNode(
+                "节点 \(node.name) port 无效：\(port)")
+        }
         var dict: [String: Any] = [
             "host": host,
             "port": port,
             "sni": node.option("sni") ?? "",
-            "skip_cert_verify": node.boolOption("skip-cert-verify"),
+            // 严格布尔：skip-cert-verify=maybe 不得静默按 false。
+            "skip_cert_verify": try Upstream.parseBoolOption(
+                node: node, key: "skip-cert-verify") ?? false,
         ]
         if let alpn = node.option("alpn"), !alpn.isEmpty {
             dict["alpn"] = alpn.split(separator: ",")
@@ -190,8 +197,12 @@ enum RustProtocols {
                 "upload-bandwidth", "up", "down", "pinsha256",
                 "pin-sha256", "port-range", "port-hopping", "cc",
                 "congestion-controller", "congestion-control",
+                "ech", "ech-config-list",
             ])
             try rejectUnknownOptions(node: node, allowed: allowed)
+            dict["ech"] = try Upstream.parseBoolOption(
+                node: node, key: "ech") ?? false
+            dict["ech_config_list"] = node.option("ech-config-list") ?? ""
             if let obfs = node.option("obfs"), !obfs.isEmpty {
                 dict["obfs"] = obfs.lowercased()
                 dict["obfs_password"] = node.option("obfs-password") ?? ""
@@ -202,12 +213,14 @@ enum RustProtocols {
             }
             // 带宽：Surge download/upload-bandwidth 与 Clash up/down
             // 均为 Mbps，换算 bytes/s。
-            if let down = bandwidthBps(node.option("download-bandwidth")
-                                        ?? node.option("down")) {
+            if let down = try bandwidthBps(
+                node.option("download-bandwidth")
+                    ?? node.option("down"), node: node) {
                 dict["down_bps"] = down
             }
-            if let up = bandwidthBps(node.option("upload-bandwidth")
-                                      ?? node.option("up")) {
+            if let up = try bandwidthBps(
+                node.option("upload-bandwidth")
+                    ?? node.option("up"), node: node) {
                 dict["up_bps"] = up
             }
             if let range = node.option("port-range")
@@ -245,8 +258,13 @@ enum RustProtocols {
                 "uuid", "udp-relay-mode", "heartbeat-interval",
                 "heartbeat", "cc", "congestion-controller",
                 "congestion-control",
-                "disable-sni", "reduce-rtt",
+                "disable-sni", "reduce-rtt", "ech", "ech-config-list",
             ])
+            dict["zero_rtt"] = try Upstream.parseBoolOption(
+                node: node, key: "reduce-rtt") ?? false
+            dict["ech"] = try Upstream.parseBoolOption(
+                node: node, key: "ech") ?? false
+            dict["ech_config_list"] = node.option("ech-config-list") ?? ""
             try rejectUnknownOptions(node: node, allowed: allowed)
             if node.boolOption("disable-sni") {
                 // TUIC disable-sni：不发 SNI。Rust 侧以空 sni +
@@ -259,11 +277,8 @@ enum RustProtocols {
                 }
                 dict["sni"] = host
             }
-            if node.boolOption("reduce-rtt") {
-                throw Upstream.UpstreamError.badNode(
-                    "tuic 节点 \(node.name) reduce-rtt（0-RTT）未启用："
-                    + "认证 token 依赖 TLS exporter，0-RTT 阶段不可用")
-            }
+            // reduce-rtt：Rust 侧有会话票据时 0-RTT 先行、
+            // 无票据回退 1-RTT（quic_client zero_rtt），此处放行。
             if let mode = node.option("udp-relay-mode"), !mode.isEmpty {
                 dict["udp_relay_mode"] = mode.lowercased()
             }
@@ -414,26 +429,37 @@ enum RustProtocols {
                 "wireguard 节点 \(node.name) underlying-proxy=\(underlying) "
                 + "未实现（WG UDP 暂只能直连 endpoint）")
         }
-        for key in ["wg-allow-peer-access", "wg-accept-incoming"]
-        where node.boolOption(key) {
-            throw Upstream.UpstreamError.badNode(
-                "wireguard 节点 \(node.name) allow-peer-access 未实现"
-                + "（入站连接不支持）")
+        let allowPeer = node.boolOption("wg-allow-peer-access")
+            || node.boolOption("wg-accept-incoming")
+        dict["wg_allow_peer_access"] = allowPeer
+        if let ports = node.option("wg-peer-passthrough-ports"),
+           !ports.isEmpty {
+            var values: [Int] = []
+            for part in ports.split(separator: ",") {
+                let text = part.trimmingCharacters(in: .whitespaces)
+                guard let value = Int(text),
+                      (1...65535).contains(value) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "wireguard 节点 \(node.name) "
+                        + "peer-passthrough-ports 无效：\(text)")
+                }
+                values.append(value)
+            }
+            dict["wg_peer_ports"] = values
         }
-        if node.option("wg-listen-port") != nil {
-            throw Upstream.UpstreamError.badNode(
-                "wireguard 节点 \(node.name) listen-port 未实现"
-                + "（服务端模式不支持）")
+        if let listen = node.option("wg-listen-port"),
+           !listen.isEmpty {
+            guard let value = Int(listen),
+                  (0...65535).contains(value) else {
+                throw Upstream.UpstreamError.badNode(
+                    "wireguard 节点 \(node.name) listen-port 无效")
+            }
+            dict["wg_listen_port"] = value
         }
         if node.option("wg-private-key-keystore-name") != nil {
             throw Upstream.UpstreamError.badNode(
                 "wireguard 节点 \(node.name) private-key-keystore-name "
                 + "未实现（Keystore 段未做），请用 private-key")
-        }
-        if node.option("wg-peer-passthrough-ports") != nil {
-            throw Upstream.UpstreamError.badNode(
-                "wireguard 节点 \(node.name) peer-passthrough-ports "
-                + "未实现（随 allow-peer-access）")
         }
         // prefer-ipv6：已解析但不改变选路（目标 IP 字面量/隧道
         // DNS 按 self-ip 家族查询），明确报错不静默。
@@ -542,11 +568,7 @@ enum RustProtocols {
             throw Upstream.UpstreamError.badNode(
                 "tailscale 节点 \(node.name) interface 未实现")
         }
-        if node.boolOption("ts-interactive-login") {
-            throw Upstream.UpstreamError.badNode(
-                "tailscale 节点 \(node.name) interactive-login 未实现，"
-                + "请用 auth-key（Headscale/Tailscale 预授权密钥）")
-        }
+        let interactiveLogin = node.boolOption("ts-interactive-login")
         for key in ["ts-allow-peer-access", "ts-accept-incoming"]
         where node.boolOption(key) {
             throw Upstream.UpstreamError.badNode(
@@ -587,9 +609,25 @@ enum RustProtocols {
                 + "未实现（短名解析恒开）")
         }
         let authKey = node.option("ts-auth-key") ?? ""
-        let machineKey = node.option("ts-machine-key") ?? ""
-        let nodeKey = node.option("ts-node-key") ?? ""
-        if authKey.isEmpty, machineKey.isEmpty || nodeKey.isEmpty {
+        var machineKey = node.option("ts-machine-key") ?? ""
+        var nodeKey = node.option("ts-node-key") ?? ""
+        var discoKey = node.option("ts-disco-key") ?? ""
+        if machineKey.isEmpty || nodeKey.isEmpty || discoKey.isEmpty {
+            // 身份持久化：有 auth-key（将注册绑定）/交互登录/
+            // 已有保存身份时生成或复用；三者皆无时不生成新身份
+            // 冒充已注册，下方明确报缺少 auth-key。
+            let stored = SharedConfig.storedTailscaleIdentity(
+                nodeName: node.name)
+            if !authKey.isEmpty || interactiveLogin || stored != nil {
+                let identity = SharedConfig.tailscaleIdentity(
+                    nodeName: node.name)
+                if machineKey.isEmpty { machineKey = identity.machine }
+                if nodeKey.isEmpty { nodeKey = identity.node }
+                if discoKey.isEmpty { discoKey = identity.disco }
+            }
+        }
+        if authKey.isEmpty, !interactiveLogin,
+           machineKey.isEmpty || nodeKey.isEmpty {
             throw Upstream.UpstreamError.badNode(
                 "tailscale 节点 \(node.name) 缺少 auth-key"
                 + "（或已注册身份的 machine-key+node-key）")
@@ -604,7 +642,8 @@ enum RustProtocols {
         dict["prefer_ipv6"] = node.boolOption("ts-prefer-ipv6")
         dict["machine_key"] = machineKey
         dict["node_key"] = nodeKey
-        dict["disco_key"] = node.option("ts-disco-key") ?? ""
+        dict["disco_key"] = discoKey
+        dict["interactive_login"] = interactiveLogin
         if let dns = node.option("ts-dns-server"), !dns.isEmpty {
             dict["dns_servers"] = dns.split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -703,21 +742,25 @@ enum RustProtocols {
             ?? node.option("cert-der"), !cert.isEmpty {
             dict["cert_der_b64"] = cert
         }
-        if let addresses = node.option("addresses"),
-           addresses.split(separator: ",").count > 1 {
-            throw Upstream.UpstreamError.badNode(
-                "trusttunnel 节点 \(node.name) 多 endpoint 地址故障转移"
-                + "未实现（tt:// addresses 仅用首个时请删其余）")
+        if let addresses = node.option("addresses"), !addresses.isEmpty {
+            var list = addresses.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            // has-ipv6=false：过滤 IPv6 endpoint（Rust 配置无此
+            // 字段，在此完成，不静默忽略该参数）。
+            if node.option("has-ipv6")?.lowercased() == "false" {
+                list = list.filter {
+                    !$0.hasPrefix("[")
+                        && $0.filter { $0 == ":" }.count < 2
+                }
+            }
+            dict["tt_addresses"] = list
         }
-        if node.boolOption("anti-dpi") {
-            throw Upstream.UpstreamError.badNode(
-                "trusttunnel 节点 \(node.name) anti-dpi 未实现")
-        }
-        for key in ["client-random-prefix", "client-random-auth-key"]
-        where !(node.option(key) ?? "").isEmpty {
-            throw Upstream.UpstreamError.badNode(
-                "trusttunnel 节点 \(node.name) \(key) 未实现")
-        }
+        dict["tt_anti_dpi"] = node.boolOption("anti-dpi")
+        dict["tt_client_random_prefix"] =
+            node.option("client-random-prefix") ?? ""
+        dict["tt_client_random_auth_key"] =
+            node.option("client-random-auth-key") ?? ""
         if let profile = node.option("tls-profile"),
            !profile.isEmpty,
            !["boringssl", "none"].contains(profile.lowercased()) {
@@ -725,20 +768,12 @@ enum RustProtocols {
                 "trusttunnel 节点 \(node.name) tls-profile=\(profile) "
                 + "指纹模拟未实现")
         }
-        if let subscription = node.option("subscription-url"),
-           !subscription.isEmpty {
-            throw Upstream.UpstreamError.badNode(
-                "trusttunnel 节点 \(node.name) tt:// subscription-url "
-                + "拉取未实现，请用静态 hostname/addresses 链接")
-        }
+        dict["tt_subscription_url"] =
+            node.option("subscription-url") ?? ""
         if let dns = node.option("dns-upstreams"), !dns.isEmpty {
-            throw Upstream.UpstreamError.badNode(
-                "trusttunnel 节点 \(node.name) dns-upstreams 未实现")
-        }
-        if let hasIPv6 = node.option("has-ipv6"),
-           ["false", "0", "no"].contains(hasIPv6.lowercased()) {
-            throw Upstream.UpstreamError.badNode(
-                "trusttunnel 节点 \(node.name) has-ipv6=false 未实现")
+            dict["tt_dns_upstreams"] = dns.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
         }
     }
 
@@ -770,18 +805,34 @@ enum RustProtocols {
             + "（应为 83/12/235、6 位 hex 或 4 字符 base64）")
     }
 
-    private static func bandwidthBps(_ raw: String?) -> Int? {
+    private static func bandwidthBps(_ raw: String?,
+                                     node: ProxyNode) throws -> Int? {
         guard let raw, !raw.isEmpty else { return nil }
-        // 容忍 "100" / "100 Mbps" / "100Mbps"。
+        // 容忍 "100" / "100 Mbps" / "100Mbps"；非法值明确报错，
+        // 不静默丢弃（Brutal 带宽写错会改变拥塞控制语义）。
         let number = raw.lowercased()
             .replacingOccurrences(of: "mbps", with: "")
             .trimmingCharacters(in: .whitespaces)
-        guard let mbps = Double(number), mbps > 0 else { return nil }
+        guard let mbps = Double(number), mbps > 0 else {
+            throw Upstream.UpstreamError.badNode(
+                "hysteria2 节点 \(node.name) 带宽值无效：\(raw)"
+                + "（应为 Mbps 数字）")
+        }
         return Int(mbps * 1_000_000 / 8)
     }
 
     private static func rejectUnknownOptions(
         node: ProxyNode, allowed: Set<String>) throws {
+        // Rust 协议 underlying-proxy 链式未实现，明确报错。
+        if let underlying = node.option("underlying-proxy"),
+           !underlying.isEmpty,
+           underlying.uppercased() != "DIRECT",
+           [.hysteria2, .tuic, .snell, .wireguard, .tailscale,
+            .trusttunnel].contains(node.kind) {
+            throw Upstream.UpstreamError.badNode(
+                "\(node.kind.rawValue) 节点 \(node.name) "
+                + "underlying-proxy=\(underlying) 链式未实现")
+        }
         for key in node.options.keys where !allowed.contains(key) {
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 参数 \(key) 未实现"
@@ -818,6 +869,10 @@ enum RustProtocols {
                            targetPort: Int,
                            timeout: TimeInterval) async throws
         -> any ByteStream {
+        guard (1...65535).contains(targetPort) else {
+            throw Upstream.UpstreamError.badNode(
+                "目标端口无效：\(targetPort)")
+        }
         let json = try configJSON(node: node)
         guard isCompiledIn else { throw notCompiledError }
         #if RUST_PROTOCOLS_ENABLED
@@ -834,6 +889,10 @@ enum RustProtocols {
                         onPayload: @escaping (Data) -> Void,
                         onFailure: @escaping (String) -> Void) throws
         -> RustUDPSession {
+        guard (1...65535).contains(targetPort) else {
+            throw Upstream.UpstreamError.badNode(
+                "目标端口无效：\(targetPort)")
+        }
         let json = try configJSON(node: node)
         guard isCompiledIn else { throw notCompiledError }
         #if RUST_PROTOCOLS_ENABLED

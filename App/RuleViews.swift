@@ -32,23 +32,34 @@ struct RuleListView: View {
             if state.profile.rules.isEmpty {
                 EmptyStateView(systemImage: "list.bullet.rectangle",
                                title: "没有规则",
-                               message: "到「配置」页编辑 [Rule] 段后，这里会按匹配顺序显示。")
+                               message: "到「配置」页编辑 [Rule] 段后，这里会按匹配顺序显示。",
+                               tint: .blue)
             } else if filteredRules.isEmpty {
                 EmptyStateView(systemImage: "magnifyingglass",
                                title: "没有匹配的规则",
-                               message: "换个关键词或清除策略过滤试试。")
+                               message: "换个关键词或清除策略过滤试试。",
+                               tint: .blue,
+                               actionTitle: "清除过滤") {
+                    searchText = ""
+                    policyFilter = nil
+                }
             } else {
                 Section {
                     ForEach(filteredRules, id: \.index) { item in
                         ruleRow(index: item.index, rule: item.rule)
                     }
                 } header: {
-                    Text("共 \(state.profile.rules.count) 条，显示 \(filteredRules.count) 条")
+                    OrbitSectionHeader(title: "规则",
+                                       systemImage: "list.bullet.rectangle",
+                                       count: filteredRules.count,
+                                       tint: .blue)
                 } footer: {
-                    Text("规则自上而下匹配，命中第一条即决定策略；FINAL 为兜底规则。")
+                    Text("共 \(state.profile.rules.count) 条，显示 \(filteredRules.count) 条。规则自上而下匹配，命中第一条即决定策略；FINAL 为兜底规则。")
                 }
             }
         }
+        .orbitListStyle(accent: .blue)
+        .animation(.easeInOut(duration: 0.25), value: policyFilter)
         .navigationTitle("规则")
         .searchable(text: $searchText, prompt: "搜索类型、域名或策略")
         .toolbar {
@@ -71,6 +82,8 @@ struct RuleListView: View {
                           ? "line.3.horizontal.decrease.circle"
                           : "line.3.horizontal.decrease.circle.fill")
                 }
+                .accessibilityLabel(policyFilter.map { "策略过滤：\($0)" }
+                                    ?? "按策略过滤")
             }
         }
     }
@@ -78,17 +91,19 @@ struct RuleListView: View {
     private func ruleRow(index: Int, rule: Rule) -> some View {
         HStack(spacing: 10) {
             Text("\(index + 1)")
-                .font(.caption.monospacedDigit())
+                .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 28, alignment: .trailing)
-            VStack(alignment: .leading, spacing: 3) {
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(Color.secondary.opacity(0.10)))
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(rule.type)
                         .font(.caption2.weight(.bold))
+                        .tracking(0.3)
                         .foregroundStyle(typeColor(rule.type))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(RoundedRectangle(cornerRadius: 5)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule()
                             .fill(typeColor(rule.type).opacity(0.12)))
                     if !rule.options.isEmpty {
                         Text(rule.options.keys.sorted().joined(separator: ", "))
@@ -101,12 +116,15 @@ struct RuleListView: View {
                     Text(rule.value)
                         .font(.subheadline)
                         .lineLimit(2)
+                        .truncationMode(.middle)
                 }
             }
-            Spacer()
+            Spacer(minLength: 8)
             PolicyPill(policy: rule.policy)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("第 \(index + 1) 条，\(rule.type) \(rule.value)，策略 \(rule.policy)")
     }
 
     private func typeColor(_ type: String) -> Color {

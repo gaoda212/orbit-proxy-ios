@@ -12,12 +12,18 @@ import CryptoKit
 // - SOCKS5 → UDP ASSOCIATE（TCP 控制连接保活 + UDP 中继封装 RFC 1928）；
 // - Shadowsocks → UDP AEAD（SIP004：每包随机 salt + 地址头 + 载荷整体
 //   AEAD 加密，nonce 恒 0）；
-// - Hysteria2 / TUIC → Rust QUIC 客户端 UDP（datagram/单向流，
-//   见 Core/RustProtocols.swift；未编译 Rust 库时会话创建明确失败）；
-// - REJECT / http / https / trojan / vless / vmess → 丢弃并限流日志。
-//   http(s) 代理本身无 UDP；trojan/vless 的 UDP（over TLS / XUDP）本期
-//   未实现——这类节点的 UDP（如 QUIC）被丢弃后，应用通常回退到 TCP，
-//   经系统 HTTP 代理路径走通，是可接受的降级。
+// - Hysteria2 / TUIC / Snell / WireGuard / Tailscale / TrustTunnel
+//   → Rust 协议库 UDP（见 Core/RustProtocols.swift；未编译 Rust
+//   库时会话创建明确失败）；
+// - Trojan → UDP ASSOCIATE（cmd=0x03，TLS/WS/gRPC 之上帧格式，
+//   Core/TrojanVLESS.swift）；
+// - VLESS → cmd=2 长度前缀数据报（非 REALITY 走 Swift，
+//   REALITY 走 Rust reality_tls run_udp；Vision 不走 padding，
+//   plain vision 拦截 UDP/443，-udp443 变体放行）；
+// - VMess → cmd=2，一个数据块承载一个数据报（Core/VMess.swift）；
+// - REJECT / http / https → 丢弃并限流日志（http(s) 代理无 UDP）。
+// 节点 udp-relay/udp=false 时不中继 UDP（丢弃+日志，不直连）；
+// 开关值非法或两开关冲突同样丢弃并日志说明。
 // - TCP 包 → 本类仍不转发（计数 + 限流日志）。TCP 主路径是系统
 //   HTTP/HTTPS 代理（NEProxySettings → LocalProxyServer）；编译启用
 //   Rust tun2socks 内核时，PacketFlowPump 先把 TCP 包交
@@ -293,22 +299,33 @@ final class UDPRelay {
             logger.log(category: "reject",
                        "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .http, .https, .trojan, .vless, .vmess:
+        case .http, .https:
             bump { $0.unsupportedDropped += 1 }
             logger.log(category: "unsupported-\(node.kind.rawValue)",
                        "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发，丢弃 "
                        + "\(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .direct, .socks5, .ss, .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
+        case .direct, .socks5, .ss, .trojan, .vless, .vmess,
+             .hysteria2, .tuic, .snell, .wireguard, .tailscale,
+             .trusttunnel:
             break
         }
-        // Surge 节点参数 udp-relay=false 表示该节点不中继 UDP，尊重配置。
-        if node.kind != .direct,
-           node.option("udp-relay")?.lowercased() == "false" {
-            bump { $0.unsupportedDropped += 1 }
-            logger.log(category: "udp-relay-off",
-                       "节点 \(node.name) 配置 udp-relay=false，UDP 丢弃")
-            return
+        // 节点参数 udp-relay/udp=false 表示该节点不中继 UDP，
+        // 尊重配置丢弃（不直连）；值非法/冲突明确日志。
+        if node.kind != .direct {
+            do {
+                guard try Upstream.udpRelayEnabled(node: node) else {
+                    bump { $0.unsupportedDropped += 1 }
+                    logger.log(category: "udp-relay-off",
+                               "节点 \(node.name) 配置 udp-relay=false，UDP 丢弃")
+                    return
+                }
+            } catch {
+                bump { $0.unsupportedDropped += 1 }
+                logger.log(category: "udp-relay-invalid",
+                           "UDP 丢弃：\(error)")
+                return
+            }
         }
 
         let key = SessionKey(sourceAddress: parsed.sourceAddress,
@@ -408,6 +425,36 @@ final class UDPRelay {
                                                 queue: queue, logger: logger,
                                                 onPayload: onPayload,
                                                 onFailure: onFailure)
+        case .trojan, .vmess:
+            // 同步预检：配置错误在此失败并限流日志，
+            // 不为每个数据报反复建会话。
+            try Upstream.validateUDPNode(node: node,
+                                         targetPort: Int(targetPort))
+            session = StreamProxyUDPSession(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, logger: logger,
+                onPayload: onPayload, onFailure: onFailure)
+        case .vless:
+            if RustProtocols.isReality(node: node) {
+                // REALITY UDP 在 Rust（cmd=2 长度前缀，无 Vision
+                // padding）；先做 options 白名单 + flow/UDP443
+                // 校验并规范化 flow，再交 RustProtocols.openUDP。
+                try Upstream.validateUDPNode(
+                    node: node, targetPort: Int(targetPort))
+                let prepared = try TrojanVLESS.validatedRealityUDPNode(
+                    node: node, targetPort: Int(targetPort))
+                session = try RustQUICUDPSession(
+                    node: prepared, targetHost: targetHost,
+                    targetPort: targetPort, onPayload: onPayload,
+                    onFailure: onFailure)
+            } else {
+                try Upstream.validateUDPNode(
+                    node: node, targetPort: Int(targetPort))
+                session = StreamProxyUDPSession(
+                    node: node, targetHost: targetHost,
+                    targetPort: targetPort, logger: logger,
+                    onPayload: onPayload, onFailure: onFailure)
+            }
         case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
             session = try RustQUICUDPSession(node: node,
                                              targetHost: targetHost,
@@ -1128,12 +1175,12 @@ final class PacketFlowPump {
 }
 
 
-// MARK: - Hysteria2 / TUIC UDP 会话（Rust QUIC）
+// MARK: - Rust 协议库 UDP 会话（Hy2/TUIC/Snell/WG/TS/TT/VLESS REALITY）
 
 /// 经 Rust 协议库的 UDP 会话：QUIC 连接按节点缓存复用，
-/// 本会话对应 Hy2 session id / TUIC assoc id。连接/认证异步
-/// 完成，首包在 Rust 桥接层排队，失败经 onFailure 上报后
-/// UDPRelay 移除会话（后续包重建）。
+/// 本会话对应 Hy2 session id / TUIC assoc id / REALITY 的
+/// 一条 TLS 流。连接/认证异步完成，首包在 Rust 桥接层排队，
+/// 失败经 onFailure 上报后 UDPRelay 移除会话（后续包重建）。
 final class RustQUICUDPSession: UDPSessionBase {
     private var rustSession: RustUDPSession?
     private let lock = NSLock()
@@ -1165,5 +1212,157 @@ final class RustQUICUDPSession: UDPSessionBase {
         lock.unlock()
         rustSession?.cancel()
         rustSession = nil
+    }
+}
+
+// MARK: - Trojan / VLESS / VMess UDP 会话（Swift 流式协议）
+
+/// UDPSessionBase 适配 Core 的 ProxyUDPSession：异步建连
+/// （Upstream.connectUDP），建连前排队数据报（上限 64，
+/// 超出丢弃）；发送经任务链串行化保序；接收泵逐个交付
+/// 数据报，EOF/错误经 onFailure 上报后 UDPRelay 移除会话
+/// （后续包重建）。发送失败同样结束会话，避免半死流上
+/// 继续堆积（服务端拒收/认证失败通常表现为断流）。
+final class StreamProxyUDPSession: UDPSessionBase {
+    private let node: ProxyNode
+    private let targetHost: String
+    private let targetPort: UInt16
+    private let logger: RateLimitedLogger
+
+    private let lock = NSLock()
+    private var cancelled = false
+    private var failed = false
+    private var session: (any ProxyUDPSession)?
+    /// 建连完成前排队的载荷（已占发送槽，补发时释放）。
+    private var pending: [Data] = []
+    /// 发送任务链尾，保证数据报顺序与到达顺序一致。
+    private var sendTail: Task<Void, Never>?
+
+    init(node: ProxyNode, targetHost: String, targetPort: UInt16,
+         logger: RateLimitedLogger,
+         onPayload: @escaping (Data) -> Void,
+         onFailure: @escaping (String) -> Void) {
+        self.node = node
+        self.targetHost = targetHost
+        self.targetPort = targetPort
+        self.logger = logger
+        super.init(onPayload: onPayload, onFailure: onFailure)
+    }
+
+    override func start() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let established = try await Upstream.connectUDP(
+                    node: self.node, targetHost: self.targetHost,
+                    targetPort: Int(self.targetPort))
+                self.lock.lock()
+                if self.cancelled || self.failed {
+                    self.lock.unlock()
+                    established.cancel()
+                    return
+                }
+                self.session = established
+                let queued = self.pending
+                self.pending.removeAll()
+                self.lock.unlock()
+                for payload in queued {
+                    self.enqueueSend(payload, session: established,
+                                     slotHeld: true)
+                }
+                self.receiveLoop(established)
+            } catch {
+                self.fail("\(self.node.kind.rawValue) UDP 建连失败：\(error)")
+            }
+        }
+    }
+
+    override func send(payload: Data) {
+        lock.lock()
+        if cancelled || failed {
+            lock.unlock()
+            return
+        }
+        guard acquireSendSlot() else {
+            lock.unlock()
+            logger.log(category: "stream-udp-send-full",
+                       "\(node.kind.rawValue) UDP 在途发送达上限，丢弃数据报")
+            return
+        }
+        guard let session else {
+            if pending.count < 64 {
+                pending.append(payload)
+            } else {
+                releaseSendSlot()
+                logger.log(category: "stream-udp-pending-full",
+                           "\(node.kind.rawValue) UDP 建连未完成且排队已满，丢弃数据报")
+            }
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        enqueueSend(payload, session: session, slotHeld: true)
+    }
+
+    private func enqueueSend(_ payload: Data,
+                             session: any ProxyUDPSession,
+                             slotHeld: Bool) {
+        lock.lock()
+        let previous = sendTail
+        let task = Task { [weak self] in
+            await previous?.value
+            do {
+                try await session.sendDatagram(payload)
+            } catch {
+                self?.fail("UDP 发送失败：\(error)")
+            }
+            if slotHeld { self?.releaseSendSlot() }
+        }
+        sendTail = task
+        lock.unlock()
+    }
+
+    private func receiveLoop(_ session: any ProxyUDPSession) {
+        Task { [weak self] in
+            do {
+                while let payload = try await session.receiveDatagram() {
+                    guard let self, !self.isCancelled else { return }
+                    self.onPayload(payload)
+                }
+                self?.fail("UDP 流被服务端关闭")
+            } catch {
+                self?.fail("UDP 接收失败：\(error)")
+            }
+        }
+    }
+
+    private func fail(_ reason: String) {
+        lock.lock()
+        if cancelled || failed {
+            lock.unlock()
+            return
+        }
+        failed = true
+        let session = self.session
+        self.session = nil
+        pending.removeAll()
+        lock.unlock()
+        session?.cancel()
+        onFailure("\(node.kind.rawValue) \(reason)")
+    }
+
+    override func cancel() {
+        lock.lock()
+        cancelled = true
+        let session = self.session
+        self.session = nil
+        pending.removeAll()
+        lock.unlock()
+        session?.cancel()
+    }
+
+    private var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
     }
 }

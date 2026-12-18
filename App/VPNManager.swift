@@ -95,9 +95,41 @@ final class VPNManager: ObservableObject {
             // 任意接口（Wi-Fi/蜂窝）都自动连接；更细的 SSID/域名
             // 规则后续按需扩展。注意：开启后系统可能立即拉起隧道，
             // 手动断开后也可能被规则重新拉起，关闭开关即可停用。
-            let rule = NEOnDemandRuleConnect()
-            rule.interfaceTypeMatch = .any
-            manager.onDemandRules = [rule]
+            // [General] on-demand-ssid / on-demand-domain 细则：
+            // 配置了 SSID 时仅匹配 SSID 连接（并加域名规则），
+            // 否则任意接口连接。
+            let profile = SurgeParser.parse(
+                SharedConfig.effectiveProfileText()).profile
+            let ssids = (profile.general["on-demand-ssid"] ?? "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let domains = (profile.general["on-demand-domain"] ?? "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            var rules: [NEOnDemandRule] = []
+            if !ssids.isEmpty {
+                let rule = NEOnDemandRuleConnect()
+                rule.interfaceTypeMatch = .wiFi
+                rule.ssidMatch = ssids
+                rules.append(rule)
+                let disconnect = NEOnDemandRuleDisconnect()
+                disconnect.interfaceTypeMatch = .wiFi
+                rules.append(disconnect)
+            }
+            if !domains.isEmpty {
+                let rule = NEOnDemandRuleConnect()
+                rule.interfaceTypeMatch = .any
+                rule.dnsSearchDomainMatch = domains
+                rules.append(rule)
+            }
+            if rules.isEmpty {
+                let rule = NEOnDemandRuleConnect()
+                rule.interfaceTypeMatch = .any
+                rules.append(rule)
+            }
+            manager.onDemandRules = rules
         } else {
             manager.onDemandRules = []
         }

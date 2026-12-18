@@ -471,12 +471,51 @@ public struct DNSServerEndpoint: Equatable {
 /// - fake-ip：true/false 开关（默认关）。开启后才启用 Fake-IP，
 ///   避免与现有「系统代理 + 真实解析」路径冲突（见 PacketTunnelProvider）。
 /// - fake-ip-range：假 IP 网段，如 198.18.0.1/16（默认即此值）。
-public struct DNSConfig: Equatable {
+extension DNSPacket {
+    /// 响应答案段最小 TTL（秒）；无答案/解析失败 nil。
+    public static func minTTL(_ data: Data) -> Int? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 12 else { return nil }
+        let qd = Int(bytes[4]) << 8 | Int(bytes[5])
+        let an = Int(bytes[6]) << 8 | Int(bytes[7])
+        guard an > 0 else { return nil }
+        var offset = 12
+        func skipName() -> Bool {
+            while offset < bytes.count {
+                let len = Int(bytes[offset])
+                if len == 0 { offset += 1; return true }
+                if len & 0xC0 == 0xC0 { offset += 2; return true }
+                offset += 1 + len
+            }
+            return false
+        }
+        for _ in 0..<qd {
+            guard skipName(), offset + 4 <= bytes.count else { return nil }
+            offset += 4
+        }
+        var result: Int?
+        for _ in 0..<an {
+            guard skipName(), offset + 10 <= bytes.count else { break }
+            let ttl = Int(bytes[offset + 4]) << 24
+                | Int(bytes[offset + 5]) << 16
+                | Int(bytes[offset + 6]) << 8 | Int(bytes[offset + 7])
+            let rdlen = Int(bytes[offset + 8]) << 8 | Int(bytes[offset + 9])
+            result = min(result ?? ttl, ttl)
+            offset += 10 + rdlen
+        }
+        return result
+    }
+}
+
+public struct DNSConfig {
     public var servers: [DNSServerEndpoint] = []
     public var dohURL: URL?
     /// encrypted-dns-server 可写多个 https DoH（逗号分隔），逐个尝试；
     /// dohURL 为第一个（兼容旧调用方）。quic/tls 形式暂不支持并记 issue。
     public var dohURLs: [URL] = []
+    /// DoT 端点（tls://host[:853]）；DoQ（quic://）见 Rust DNS-over-QUIC。
+    public var dotEndpoints: [(host: String, port: Int)] = []
+    public var doqEndpoints: [(host: String, port: Int)] = []
     /// always-real-ip 域名模式：Fake-IP 开启时这些域名仍真实解析。
     public var alwaysRealIPPatterns: [String] = []
     /// hijack-dns：true 或服务器列表；本实现 UDP/53 恒拦截，
@@ -530,10 +569,17 @@ public struct DNSConfig: Equatable {
                 if let url = URL(string: token),
                    url.scheme?.lowercased() == "https", url.host != nil {
                     config.dohURLs.append(url)
+                } else if let url = URL(string: token),
+                          url.scheme?.lowercased() == "tls",
+                          let host = url.host {
+                    config.dotEndpoints.append((host, url.port ?? 853))
+                } else if let url = URL(string: token),
+                          url.scheme?.lowercased() == "quic",
+                          let host = url.host {
+                    config.doqEndpoints.append((host, url.port ?? 853))
                 } else {
                     config.issues.append(
-                        "encrypted-dns-server 项不是合法的 https DoH URL"
-                        + "（quic/tls 加密 DNS 暂不支持）：\(token)（已忽略）")
+                        "encrypted-dns-server 项无法解析（支持 https DoH / tls DoT / quic DoQ）：\(token)（已忽略）")
                 }
             }
             config.dohURL = config.dohURLs.first

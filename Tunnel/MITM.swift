@@ -29,11 +29,11 @@ import CryptoKit
 //    MITMError.identity，LocalProxyServer 据此回退透传并记日志；
 //    届时替代设计是给 keyBag 加 PBES2 加密（编码器已预留结构）或
 //    引入 BoringSSL 等自带 TLS 栈（同时解决下面第 3 点）。
-// 3. 解密后向真实服务器重新加密：仅 DIRECT 节点可达——
-//    Upstream.tcpConnect(useTLS:) 能建 TLS 的前提是直连 TCP；经
-//    http/socks5/ss/trojan/vless 节点得到的 ByteStream 之上没有公开
-//    API 再套一层 TLS 客户端。因此非 DIRECT 节点不做 MITM、回退透传
-//    （LocalProxyServer 判定并记日志），不发送明文冒充 HTTPS。
+// 3. 解密后向真实服务器重新加密：DIRECT 走 NWConnection TLS；
+//    代理节点（http/socks5/ss/trojan/vless/…）之上用 SecureTransport
+//    自定义 IO（Core/TLSClientStream.swift）在 ByteStream 上套 TLS
+//    客户端，证书默认系统校验。SecureTransport 已 deprecated 但仍
+//    可用，未经真机验证。
 // 4. 只处理 HTTP/1.1：双侧 ALPN 只提供 http/1.1，客户端通常回退
 //    HTTP/1.1；强制 h2 的客户端握手失败或无 ALPN 时按 HTTP/1.1 解析。
 //    WebSocket Upgrade 在 101 后转原始双向转发。HTTP/2、QUIC 不解密。
@@ -83,6 +83,11 @@ public enum MITMScriptAction {
 /// 协调者实现此协议并赋给 LocalProxyServer.scriptHook 即可接入，
 /// 无需改 MITM 会话逻辑。实现须线程安全（多连接并发调用）。
 public protocol MITMScriptHook: AnyObject, Sendable {
+    /// 该 URL 是否有命中的 http-request / http-response 脚本。
+    /// 无命中时调用方跳过钩子，避免头字典往返重排/合并重复头、
+    /// 普通 HTTP 被无谓缓冲。默认 true（未知实现保守全量调用）。
+    func mitmHasRequestScripts(url: String) -> Bool
+    func mitmHasResponseScripts(url: String) -> Bool
     func mitmWantsRequestBody(url: String) -> Bool
     func mitmProcessRequest(_ message: MITMHTTPMessage) async throws -> MITMScriptAction
     func mitmWantsResponseBody(url: String, statusCode: Int) -> Bool
@@ -90,6 +95,8 @@ public protocol MITMScriptHook: AnyObject, Sendable {
 }
 
 public extension MITMScriptHook {
+    func mitmHasRequestScripts(url: String) -> Bool { true }
+    func mitmHasResponseScripts(url: String) -> Bool { true }
     func mitmWantsRequestBody(url: String) -> Bool { false }
     func mitmProcessRequest(_ message: MITMHTTPMessage) async throws -> MITMScriptAction {
         .proceed(message)
@@ -111,6 +118,8 @@ struct MITMContext {
     let headerEngine: HeaderRewriteEngine
     let mapLocalEngine: MapLocalEngine
     let bodyEngine: BodyRewriteEngine
+    /// 规则决策节点：DIRECT 直连 TLS，其余经节点建连后套 TLS 客户端。
+    var node: ProxyNode? = nil
 }
 
 struct MITMResult {
@@ -1476,7 +1485,7 @@ final class MITMSession: @unchecked Sendable {
     private let mapLocalEngine: MapLocalEngine
     private let bodyEngine: BodyRewriteEngine
     private let skipServerCertVerify: Bool
-    private var upstreamStream: NWConnectionStream?
+    private var upstreamStream: (any ByteStream)?
     private var upstreamReader: StreamReader?
     private var sessionFailed = false
 
@@ -1582,7 +1591,10 @@ final class MITMSession: @unchecked Sendable {
             var bodyConsumed = false
             let bodyRewriteRequest = bodyEngine.matches(
                 phase: "http-request", url: url)
-            if bodyRewriteRequest, context.scriptHook == nil {
+            var hostRetargeted = false
+            let requestHookActive = context.scriptHook?
+                .mitmHasRequestScripts(url: url) ?? false
+            if bodyRewriteRequest, !requestHookActive {
                 do {
                     let collected = try await collectBody(
                         reader: clientReader, stream: client,
@@ -1596,7 +1608,7 @@ final class MITMSession: @unchecked Sendable {
                     return
                 }
             }
-            if let hook = context.scriptHook {
+            if let hook = context.scriptHook, requestHookActive {
                 let wantsBody = hook.mitmWantsRequestBody(url: url)
                     || bodyRewriteRequest
                 if wantsBody {
@@ -1635,7 +1647,11 @@ final class MITMSession: @unchecked Sendable {
                     head.headers = modified.headers
                     if modified.url != url {
                         url = modified.url
+                        let oldHost = context.host
+                        let oldPort = context.port
                         try retarget(to: url)
+                        hostRetargeted = context.host != oldHost
+                            || context.port != oldPort
                     }
                     if let body = modified.body {
                         if !bodyConsumed {
@@ -1650,6 +1666,11 @@ final class MITMSession: @unchecked Sendable {
                 }
             }
 
+            // 脚本改 URL 到其它 host 后 Host 头须同步（retarget
+            // 只换上游连接目标，头里仍是旧 Host 会打错虚拟主机）。
+            if hostRetargeted {
+                head.set("Host", hostHeader)
+            }
             if head.value("Expect")?.lowercased() == "100-continue" {
                 try await client.send(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
                 head.remove("Expect")
@@ -1774,7 +1795,9 @@ final class MITMSession: @unchecked Sendable {
         var bodyConsumed = false
         let bodyRewriteResponse = bodyEngine.matches(
             phase: "http-response", url: url)
-        if bodyRewriteResponse, context.scriptHook == nil {
+        let responseHookActive = context.scriptHook?
+            .mitmHasResponseScripts(url: url) ?? false
+        if bodyRewriteResponse, !responseHookActive {
             do {
                 let collected = try await collectBody(
                     reader: reader, stream: upstream,
@@ -1787,7 +1810,7 @@ final class MITMSession: @unchecked Sendable {
                 return false
             }
         }
-        if let hook = context.scriptHook {
+        if let hook = context.scriptHook, responseHookActive {
             let wantsBody = hook.mitmWantsResponseBody(url: url, statusCode: statusCode)
                 || bodyRewriteResponse
             if wantsBody {
@@ -1870,17 +1893,29 @@ final class MITMSession: @unchecked Sendable {
 
     // MARK: 上游连接
 
-    private func ensureUpstream() async throws -> (NWConnectionStream, StreamReader) {
+    private func ensureUpstream() async throws -> (any ByteStream, StreamReader) {
         if let upstreamStream, let upstreamReader {
             return (upstreamStream, upstreamReader)
         }
-        // DIRECT 直连并重新加密；SNI/校验名用 CONNECT host（IP 时
-        // Upstream 内部不发 SNI）。ALPN 只给 http/1.1 与客户端侧一致。
-        let conn = try await Upstream.tcpConnect(
-            host: context.host, port: context.port, useTLS: true,
-            tlsServerName: context.host,
-            skipCertVerify: skipServerCertVerify, tlsALPN: ["http/1.1"])
-        let stream = NWConnectionStream(conn)
+        // SNI/校验名用 CONNECT host；ALPN 只给 http/1.1 与客户端侧一致。
+        let stream: any ByteStream
+        if let node = context.node, node.kind != .direct {
+            // 代理节点：先经节点建连到目标，再在 ByteStream 上套 TLS。
+            let raw = try await Upstream.connect(
+                node: node, targetHost: context.host,
+                targetPort: context.port)
+            let tls = TLSClientStream(
+                inner: raw, serverName: context.host,
+                skipCertVerify: skipServerCertVerify, alpn: ["http/1.1"])
+            try await tls.handshake()
+            stream = tls
+        } else {
+            let conn = try await Upstream.tcpConnect(
+                host: context.host, port: context.port, useTLS: true,
+                tlsServerName: context.host,
+                skipCertVerify: skipServerCertVerify, tlsALPN: ["http/1.1"])
+            stream = NWConnectionStream(conn)
+        }
         let reader = StreamReader(stream)
         upstreamStream = stream
         upstreamReader = reader
@@ -2126,7 +2161,7 @@ final class MITMSession: @unchecked Sendable {
 
     // MARK: WebSocket 等 Upgrade 后的原始双向转发
 
-    private func rawRelay(upstream: NWConnectionStream,
+    private func rawRelay(upstream: any ByteStream,
                           upstreamReader: StreamReader) async throws {
         let clientBuffered = clientReader.takeBuffered()
         if !clientBuffered.isEmpty { try await upstream.send(clientBuffered) }

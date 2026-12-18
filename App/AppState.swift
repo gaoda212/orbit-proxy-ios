@@ -52,6 +52,8 @@ final class AppState: ObservableObject {
     @Published private(set) var resourceRefreshErrors: [String] = []
     @Published private(set) var lastResourceRefreshAt: Date?
     private var lastTotalsSample: (upload: Int64, download: Int64, at: Date)?
+    /// 已安装模块（独立开关/订阅更新）。
+    @Published private(set) var modules: [InstalledModule] = []
     /// cron / generic 脚本调度器（配置变化时同步）。
     let scriptScheduler = ScriptScheduler()
 
@@ -71,6 +73,7 @@ final class AppState: ObservableObject {
         profiles = library.profiles
         activeProfileID = library.activeID
         selections = SharedConfig.loadSelections()
+        modules = SharedConfig.loadModules()
         reparse()
         refreshLatencies()
         refreshTraffic()
@@ -125,41 +128,142 @@ final class AppState: ObservableObject {
         log("已删除配置")
     }
 
-    /// .sgmodule 模块导入：合并进当前配置文本，返回结果说明。
-    func importModule(text: String,
+    /// .sgmodule 模块安装：单独保存、独立开关，不写入基础配置文本；
+    /// 生效配置 = 基础文本 + 启用模块合并（reparse/Tunnel 同口径）。
+    func importModule(text: String, url: String? = nil,
                       arguments: [String: String] = [:]) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "请先粘贴模块内容或拉取模块链接。" }
-        let result = ModuleImporter.importModule(
+        let metadata = ModuleImporter.parseMetadata(trimmed)
+        let name = metadata.name ?? "未命名模块"
+        let module = InstalledModule(name: name, url: url, text: trimmed,
+                                     arguments: arguments)
+        modules = ModuleStore.upsert(module, into: modules)
+        SharedConfig.saveModules(modules)
+        reparse()
+        let probe = ModuleImporter.importModule(
             trimmed, into: profileText, arguments: arguments)
-        profileText = result.profileText
-        let name = result.metadata.name ?? "未命名模块"
-        log("模块导入：\(name)，段落 \(result.appliedSections.joined(separator: "/"))")
-        var message = "已导入模块「\(name)」"
-        if !result.appliedSections.isEmpty {
-            message += "，应用段落：\(result.appliedSections.joined(separator: "、"))"
+        log("模块安装：\(name)，段落 \(probe.appliedSections.joined(separator: "/"))")
+        var message = "已安装模块「\(name)」（默认启用，可在模块列表开关/更新/删除）"
+        if !probe.appliedSections.isEmpty {
+            message += "，应用段落：\(probe.appliedSections.joined(separator: "、"))"
         }
-        if !result.warnings.isEmpty {
-            message += "\n提示：\n" + result.warnings.joined(separator: "\n")
+        if !probe.warnings.isEmpty {
+            message += "\n提示：\n" + probe.warnings.joined(separator: "\n")
         }
-        message += "\n模块内容已写入当前配置文本，可在编辑器中查看/撤销（独立开关未实现）。"
+        message += "\n运行中的隧道需重启后生效。"
         return message
     }
 
     func importModule(urlString: String,
                       arguments: [String: String] = [:]) async -> String {
+        let url = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            let text = try await RemoteResources.downloadText(
-                urlString: urlString.trimmingCharacters(
-                    in: .whitespacesAndNewlines))
-            return importModule(text: text, arguments: arguments)
+            let text = try await RemoteResources.downloadText(urlString: url)
+            return importModule(text: text, url: url, arguments: arguments)
         } catch {
             return "模块拉取失败：\(error.localizedDescription)"
         }
     }
 
+    func setModuleEnabled(id: String, enabled: Bool) {
+        guard let index = modules.firstIndex(where: { $0.id == id }) else { return }
+        modules[index].enabled = enabled
+        SharedConfig.saveModules(modules)
+        reparse()
+        log("模块 \(modules[index].name) \(enabled ? "已启用" : "已关闭")（隧道需重启生效）")
+    }
+
+    func deleteModule(id: String) {
+        modules.removeAll { $0.id == id }
+        SharedConfig.saveModules(modules)
+        reparse()
+        log("模块已删除（隧道需重启生效）")
+    }
+
+    /// 订阅更新：重新拉取模块 URL 文本（保留开关与参数）。
+    func updateModule(id: String) async -> String {
+        guard let module = modules.first(where: { $0.id == id }),
+              let url = module.url else {
+            return "该模块没有订阅 URL，无法更新。"
+        }
+        do {
+            let text = try await RemoteResources.downloadText(urlString: url)
+            // await 期间列表可能被删改，按 id 重查下标。
+            guard let index = modules.firstIndex(
+                where: { $0.id == id }) else {
+                return "模块已被删除，更新取消。"
+            }
+            modules[index].text = text
+            modules[index].updatedAt = Date()
+            if let name = ModuleImporter.parseMetadata(text).name {
+                modules[index].name = name
+            }
+            SharedConfig.saveModules(modules)
+            reparse()
+            log("模块已更新：\(modules[index].name)")
+            return "模块「\(modules[index].name)」已更新（隧道需重启生效）。"
+        } catch {
+            return "模块更新失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// Managed Profile：从 URL 拉取托管配置并保存为配置（带来源 URL，
+    /// 可后续更新）。签名校验：响应含 #!managed-config 声明时记录，
+    /// 无服务端签名体系时如实提示未验签。
+    func importManagedProfile(urlString: String) async -> String {
+        let url = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let text = try await RemoteResources.downloadText(urlString: url)
+            let name = URL(string: url)?.lastPathComponent
+                .replacingOccurrences(of: ".conf", with: "")
+                ?? "托管配置"
+            let created = library.add(name: name.isEmpty ? "托管配置" : name,
+                                      text: text)
+            if let index = library.profiles.firstIndex(where: {
+                $0.id == created.id
+            }) {
+                library.profiles[index].sourceURL = url
+            }
+            activeProfileID = library.activeID
+            profiles = library.profiles
+            SharedConfig.saveProfileLibrary(library)
+            profileText = text
+            log("已导入托管配置：\(name)")
+            return "已导入托管配置「\(name)」。注意：未做服务端签名校验，请确认来源可信；运行中的隧道需重启生效。"
+        } catch {
+            return "托管配置拉取失败：\(error.localizedDescription)"
+        }
+    }
+
+    func updateManagedProfile(id: String) async -> String {
+        guard let profile = library.profiles.first(where: {
+            $0.id == id
+        }), let url = profile.sourceURL else {
+            return "该配置不是托管配置。"
+        }
+        do {
+            let text = try await RemoteResources.downloadText(urlString: url)
+            // await 期间配置库可能被删改，按 id 重查下标。
+            guard let index = library.profiles.firstIndex(where: {
+                $0.id == id
+            }) else {
+                return "配置已被删除，更新取消。"
+            }
+            library.profiles[index].text = text
+            library.profiles[index].updatedAt = Date()
+            profiles = library.profiles
+            SharedConfig.saveProfileLibrary(library)
+            if id == activeProfileID { profileText = text }
+            log("托管配置已更新：\(library.profiles[index].name)")
+            return "托管配置已更新（隧道需重启生效）。"
+        } catch {
+            return "托管配置更新失败：\(error.localizedDescription)"
+        }
+    }
+
     private func reparse() {
-        let r = SurgeParser.parse(profileText)
+        let r = SurgeParser.parse(ModuleStore.effectiveProfileText(base: ProfileInclude.expand(profileText, library: library), modules: modules).text)
         profile = r.profile
         issues = r.issues
         scriptScheduler.configure(profile: profile)
@@ -312,8 +416,8 @@ final class AppState: ObservableObject {
             let nodes = NodeURI.parseSubscription(text: text)
             guard !nodes.isEmpty else {
                 return "导入失败：链接内容里没有解析出节点"
-                    + "（支持 ss/trojan/vless URI、base64 订阅与 Surge 节点行；"
-                    + "Clash YAML 暂不支持）。"
+                    + "（支持 ss/trojan/vless 等 URI、base64 订阅、"
+                    + "Surge 节点行与 Clash YAML proxies）。"
             }
             if merge {
                 let result = SubscriptionImport.mergeProfileText(

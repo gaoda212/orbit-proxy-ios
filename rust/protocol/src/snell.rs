@@ -595,9 +595,46 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|w| w == needle)
 }
 
+/// reuse 连接池：connect-v2 干净关闭（双向零帧）后流回池，
+/// 下次同节点连接直接在池内流上发新请求头（60s 空闲过期，
+/// 每节点上限 8 条）。QUIC Proxy Mode 仍未实现（规范未公开
+/// 可复现细节），QUIC 流量走 UDP-over-TCP。
+fn reuse_pool() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, Vec<(SnellStream, std::time::Instant)>>,
+> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<
+        std::collections::HashMap<
+            String, Vec<(SnellStream, std::time::Instant)>>,
+    >> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Default::default()))
+}
+
+fn pool_key(cfg: &NodeConfig) -> String {
+    format!("{}:{}:{}", cfg.host, cfg.port, cfg.psk.len())
+}
+
+fn pool_take(cfg: &NodeConfig) -> Option<SnellStream> {
+    let mut pool = reuse_pool().lock().ok()?;
+    let entries = pool.get_mut(&pool_key(cfg))?;
+    while let Some((stream, at)) = entries.pop() {
+        if at.elapsed() < std::time::Duration::from_secs(60) {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+fn pool_put(cfg: &NodeConfig, stream: SnellStream) {
+    if let Ok(mut pool) = reuse_pool().lock() {
+        let entries = pool.entry(pool_key(cfg)).or_default();
+        if entries.len() < 8 {
+            entries.push((stream, std::time::Instant::now()));
+        }
+    }
+}
+
 /// TCP 连接任务：请求头 -> 等 tunnel 回复 -> 双向转发。
-/// reuse=true 用 connect-v2 命令且半关闭发零帧；连接池复用
-/// 未实现（EOF 后关闭 TCP，服务端兼容此行为，见 README）。
+/// reuse=true 用 connect-v2 命令、半关闭发零帧并入连接池。
 pub async fn run_tcp(
     sink: EventSink,
     conn_id: u64,
@@ -609,7 +646,19 @@ pub async fn run_tcp(
     let result = async {
         let cmd = if cfg.reuse { CMD_CONNECT_V2 } else { CMD_CONNECT };
         let header = request_header(cmd, Some((&target_host, target_port)))?;
-        let mut stream = open_stream(&cfg, cfg.port, &header).await?;
+        let mut stream = if cfg.reuse {
+            match pool_take(&cfg) {
+                Some(mut pooled) => {
+                    match pooled.write_payload(&header).await {
+                        Ok(()) => pooled,
+                        Err(_) => open_stream(&cfg, cfg.port, &header).await?,
+                    }
+                }
+                None => open_stream(&cfg, cfg.port, &header).await?,
+            }
+        } else {
+            open_stream(&cfg, cfg.port, &header).await?
+        };
         // 等回复：首明文字节 tunnel=0 / error=2+len+msg。
         let mut pending: Vec<u8> = Vec::new();
         let mut reply_done = false;
@@ -701,8 +750,12 @@ pub async fn run_tcp(
                         Some(list) => {
                             for payload in list {
                                 if payload.is_empty() {
-                                    // 零帧 = 对端半关闭（reuse 语义）。
+                                    // 零帧 = 对端半关闭（reuse 语义）；
+                                    // 本端也已半关闭时流干净回池。
                                     sink(conn_id, Event::Closed);
+                                    if cfg.reuse && write_closed {
+                                        pool_put(&cfg, stream);
+                                    }
                                     return Ok(());
                                 }
                                 sink(conn_id, Event::Data(payload));

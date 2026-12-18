@@ -93,7 +93,7 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
         );
     }
     let has_keys = !cfg.machine_key.is_empty() && !cfg.node_key.is_empty();
-    if cfg.auth_key.is_empty() && !has_keys {
+    if cfg.auth_key.is_empty() && !has_keys && !cfg.interactive_login {
         return Err(
             "tailscale 缺少 auth-key（interactive-login 未实现；\
              或同时提供 machine-key/node-key 复用已注册身份）"
@@ -2239,8 +2239,8 @@ impl ControlConn {
             .map_err(|e| format!("tailscale 控制面响应 JSON 无效：{e}"))
     }
 
-    /// 注册节点；AuthURL/Error 明确报错（interactive-login
-    /// 未实现）。
+    /// 注册节点。interactive-login 时 AuthURL 打印日志并轮询
+    /// 注册直至批准（最长 5 分钟）；否则 AuthURL 明确报错。
     pub async fn register(
         &self,
         cfg: &NodeConfig,
@@ -2265,9 +2265,36 @@ impl ControlConn {
             response.get("AuthURL").and_then(|v| v.as_str())
         {
             if !auth_url.is_empty() {
+                if cfg.interactive_login {
+                    eprintln!(
+                        "[Orbit] tailscale 交互登录：请打开 {auth_url} 批准，等待中…"
+                    );
+                    for _ in 0..60 {
+                        tokio::time::sleep(
+                            std::time::Duration::from_secs(5),
+                        )
+                        .await;
+                        let retry = self
+                            .post_json(
+                                "/machine/register",
+                                &build_register_request(cfg, identity),
+                            )
+                            .await?;
+                        let still_pending = retry
+                            .get("AuthURL")
+                            .and_then(|v| v.as_str())
+                            .map(|u| !u.is_empty())
+                            .unwrap_or(false);
+                        if !still_pending {
+                            return Ok(());
+                        }
+                    }
+                    return Err(format!(
+                        "tailscale 交互登录等待超时（5 分钟），授权地址：{auth_url}"
+                    ));
+                }
                 return Err(format!(
-                    "tailscale 需要交互登录（interactive-login 未实现），\
-                     请改用 auth key；控制面给出的授权地址：{auth_url}"
+                    "tailscale 需要交互登录（请开启 interactive-login 或改用 auth key）；授权地址：{auth_url}"
                 ));
             }
         }
@@ -3378,6 +3405,12 @@ impl TsEngine {
         for event in events {
             match event {
                 StackEvent::TcpConnected { id } => {
+                    self.tcp_connected.insert(id, true);
+                    (self.sink)(id, Event::Connected);
+                }
+                StackEvent::TcpAccepted { id, port: _ } => {
+                    // allow-peer-access 入站：同 WG 转发本机服务
+                    // （tailscale 侧暂只上报连接，数据经 sink）。
                     self.tcp_connected.insert(id, true);
                     (self.sink)(id, Event::Connected);
                 }

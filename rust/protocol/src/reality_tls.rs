@@ -25,6 +25,8 @@
 //!   AES-256-GCM/SHA384、ChaCha20-Poly1305/SHA256 三套件，
 //!   KeyUpdate/NewSessionTicket/close_notify 处理。
 //!
+//! VLESS 对接含 TCP（cmd=1，Vision padding）与 UDP（cmd=2，
+//! 长度前缀数据报、无 padding，plain vision 拦截 UDP/443）。
 //! 未与真实 Xray REALITY 服务端互通实测（无服务端环境）；
 //! 回环假 REALITY 服务端按公开线格式验证完整握手与回显。
 
@@ -1401,15 +1403,16 @@ fn parse_ee_alpn(body: &[u8]) -> Option<Vec<u8>> {
 fn vless_header(
     uuid: &[u8; 16],
     flow: &str,
+    command: u8,
     target_host: &str,
     target_port: u16,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut header = vec![0u8];
     header.extend_from_slice(uuid);
     let addon = encode_addon(flow);
     header.push(addon.len() as u8);
     header.extend_from_slice(&addon);
-    header.push(1); // cmd TCP
+    header.push(command); // 1=TCP / 2=UDP
     header.extend_from_slice(&target_port.to_be_bytes());
     if let Ok(ip) = target_host.parse::<std::net::Ipv4Addr>() {
         header.push(1);
@@ -1418,11 +1421,153 @@ fn vless_header(
         header.push(3);
         header.extend_from_slice(&ip.octets());
     } else {
+        if target_host.is_empty() || target_host.len() > 255 {
+            return Err(format!(
+                "vless 目标主机名长度非法：{} 字节",
+                target_host.len()
+            ));
+        }
         header.push(2);
         header.push(target_host.len() as u8);
         header.extend_from_slice(target_host.as_bytes());
     }
-    header
+    Ok(header)
+}
+
+/// flow 配置规范化：返回 (线格式 flow, 是否放行 UDP/443)。
+/// xtls-rprx-vision-udp443 是 Xray 客户端本地策略，线格式
+/// addon 仍为 xtls-rprx-vision；未知 flow 明确报错。
+/// 注：NodeConfig::parse 目前只接受空/vision，-udp443 由
+/// Swift 侧在生成配置 JSON 前规范化；此处仍完整处理，
+/// 避免将来放宽配置校验时静默发错 addon。
+fn normalize_flow(flow: &str) -> Result<(&'static str, bool), String> {
+    match flow.to_ascii_lowercase().as_str() {
+        "" => Ok(("", true)),
+        "xtls-rprx-vision" => Ok(("xtls-rprx-vision", false)),
+        "xtls-rprx-vision-udp443" => Ok(("xtls-rprx-vision", true)),
+        other => Err(format!(
+            "vless flow={other} 未实现（仅 xtls-rprx-vision）"
+        )),
+    }
+}
+
+/// VLESS UDP 的 flow 校验：Vision 仅 TCP 走 padding，UDP
+/// 数据报为普通长度前缀格式（addon 仍带 flow）；plain
+/// vision 按 Xray 语义拦截 UDP/443，-udp443 变体放行。
+/// 返回线格式 flow。
+fn check_udp_flow(flow: &str, target_port: u16) -> Result<&'static str, String> {
+    let (wire_flow, allow_udp443) = normalize_flow(flow)?;
+    if wire_flow == "xtls-rprx-vision" && !allow_udp443 && target_port == 443 {
+        return Err(
+            "flow=xtls-rprx-vision 按 Xray 语义拦截 UDP/443\
+             （QUIC 回退 TCP）；需放行请用 flow=xtls-rprx-vision-udp443"
+                .into(),
+        );
+    }
+    Ok(wire_flow)
+}
+
+/// VLESS UDP 数据报帧：2 字节大端长度 + payload。
+fn encode_udp_datagram(payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.len() > 65535 {
+        return Err(format!(
+            "vless UDP 数据报过长：{} 字节（上限 65535）",
+            payload.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(2 + payload.len());
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// VLESS UDP 增量解码：先剥离响应头 version+addonLen+addon，
+/// 之后逐帧交付长度前缀数据报（零长帧为合法零长数据报）。
+struct VlessUdpDecoder {
+    buffer: Vec<u8>,
+    response_stripped: bool,
+}
+
+impl VlessUdpDecoder {
+    fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            response_stripped: false,
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        self.buffer.extend_from_slice(data);
+        let mut frames = Vec::new();
+        loop {
+            if !self.response_stripped {
+                let Some(&version) = self.buffer.first() else {
+                    break;
+                };
+                if version != 0 {
+                    return Err(format!(
+                        "VLESS 响应 version 不符：{version}"
+                    ));
+                }
+                if self.buffer.len() < 2 {
+                    break;
+                }
+                let addon_len = self.buffer[1] as usize;
+                if self.buffer.len() < 2 + addon_len {
+                    break;
+                }
+                self.buffer.drain(..2 + addon_len);
+                self.response_stripped = true;
+                continue;
+            }
+            if self.buffer.len() < 2 {
+                break;
+            }
+            let length =
+                u16::from_be_bytes([self.buffer[0], self.buffer[1]])
+                    as usize;
+            if self.buffer.len() < 2 + length {
+                break;
+            }
+            frames.push(self.buffer[2..2 + length].to_vec());
+            self.buffer.drain(..2 + length);
+        }
+        Ok(frames)
+    }
+
+    /// 流结束时校验无半截响应头/帧残留；无任何字节即关闭
+    /// 按正常 EOF 处理（与 Swift VLESSUDPFrameDecoder 一致）。
+    fn finish(&self) -> Result<(), String> {
+        if self.buffer.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "VLESS UDP 流被截断（残留 {} 字节）",
+                self.buffer.len()
+            ))
+        }
+    }
+}
+
+fn reality_params(cfg: &NodeConfig) -> Result<RealityParams, String> {
+    Ok(RealityParams {
+        server_name: cfg.server_name().to_string(),
+        public_key: parse_public_key(&cfg.reality_pbk)
+            .map_err(|e| e.to_string())?,
+        short_id: parse_short_id(&cfg.reality_sid)
+            .map_err(|e| e.to_string())?,
+        fingerprint: if cfg.reality_fp.is_empty() {
+            "chrome".into()
+        } else {
+            cfg.reality_fp.clone()
+        },
+        spider_x: cfg.reality_spx.clone(),
+        alpn: cfg
+            .alpn
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect(),
+    })
 }
 
 /// VLESS+REALITY TCP 连接任务（Manager 分派，事件模型同 Snell）。
@@ -1437,28 +1582,12 @@ pub async fn run_tcp(
     let result = async {
         let uuid = parse_uuid(&cfg.uuid)
             .ok_or_else(|| "vless 节点缺少有效 uuid".to_string())?;
-        let params = RealityParams {
-            server_name: cfg.server_name().to_string(),
-            public_key: parse_public_key(&cfg.reality_pbk)
-                .map_err(|e| e.to_string())?,
-            short_id: parse_short_id(&cfg.reality_sid)
-                .map_err(|e| e.to_string())?,
-            fingerprint: if cfg.reality_fp.is_empty() {
-                "chrome".into()
-            } else {
-                cfg.reality_fp.clone()
-            },
-            spider_x: cfg.reality_spx.clone(),
-            alpn: cfg
-                .alpn
-                .iter()
-                .map(|s| s.as_bytes().to_vec())
-                .collect(),
-        };
+        let params = reality_params(&cfg)?;
         let tcp = tcp_connect(&cfg.host, cfg.port).await?;
         let mut stream = reality_handshake(tcp, &params).await?;
-        let flow = cfg.flow.to_ascii_lowercase();
-        let header = vless_header(&uuid, &flow, &target_host, target_port);
+        let (flow, _) = normalize_flow(&cfg.flow)?;
+        let header =
+            vless_header(&uuid, flow, 1, &target_host, target_port)?;
         stream.write_all(&header).await?;
         sink(conn_id, Event::Connected);
 
@@ -1554,12 +1683,156 @@ pub async fn run_tcp(
     }
 }
 
+/// VLESS+REALITY UDP 会话任务（Manager 分派，事件模型同
+/// Snell UDP）：REALITY 握手后发 cmd=2 请求头，数据报以
+/// 2 字节长度前缀帧收发。Vision flow 下不走 padding
+/// （Vision 仅 TCP），addon 仍带 flow；plain vision 拦截
+/// UDP/443（见 check_udp_flow）。rx 关闭（cancel）即结束；
+/// 对端关闭/协议错误经 Event::Error 上报，Swift 侧据此
+/// 移除会话（Closed 事件不处理 UDP，见 RustQUICBridge）。
+pub async fn run_udp(
+    sink: EventSink,
+    conn_id: u64,
+    cfg: NodeConfig,
+    target_host: String,
+    target_port: u16,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
+    let result = async {
+        let uuid = parse_uuid(&cfg.uuid)
+            .ok_or_else(|| "vless 节点缺少有效 uuid".to_string())?;
+        let flow = check_udp_flow(&cfg.flow, target_port)?;
+        let params = reality_params(&cfg)?;
+        let tcp = tcp_connect(&cfg.host, cfg.port).await?;
+        let mut stream = reality_handshake(tcp, &params).await?;
+        let header =
+            vless_header(&uuid, flow, 2, &target_host, target_port)?;
+        stream.write_all(&header).await?;
+        sink(conn_id, Event::Connected);
+
+        let mut decoder = VlessUdpDecoder::new();
+        loop {
+            tokio::select! {
+                payload = rx.recv() => {
+                    match payload {
+                        Some(data) => {
+                            let frame = encode_udp_datagram(&data)?;
+                            stream.write_all(&frame).await?;
+                        }
+                        None => {
+                            stream.cancel();
+                            return Ok(());
+                        }
+                    }
+                }
+                chunk = stream.read_chunk() => {
+                    match chunk? {
+                        None => {
+                            decoder.finish()?;
+                            return Err(
+                                "vless REALITY UDP 流被服务端关闭"
+                                    .to_string(),
+                            );
+                        }
+                        Some(data) => {
+                            for frame in decoder.feed(&data)? {
+                                sink(conn_id, Event::UdpData(frame));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .await;
+    if let Err(e) = result {
+        sink(conn_id, Event::Error(e));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn vless_udp_header_and_datagram_codec() {
+        let uuid = [0x11u8; 16];
+        // cmd=2、端口在地址前、域名 ATYP=2。
+        let header =
+            vless_header(&uuid, "", 2, "example.com", 53).unwrap();
+        let mut expected = vec![0u8];
+        expected.extend_from_slice(&uuid);
+        expected.extend_from_slice(&[0, 2, 0, 53, 2, 11]);
+        expected.extend_from_slice(b"example.com");
+        assert_eq!(header, expected);
+        // Vision addon 带 flow，cmd 仍为 2。
+        let vision = vless_header(
+            &uuid,
+            "xtls-rprx-vision",
+            2,
+            "1.2.3.4",
+            443,
+        )
+        .unwrap();
+        assert_eq!(vision[17], 18); // addonLen
+        assert_eq!(&vision[18..20], &[0x0A, 0x10]);
+        assert_eq!(&vision[20..36], b"xtls-rprx-vision");
+        assert_eq!(vision[36], 2);
+        assert_eq!(&vision[37..39], &[0x01, 0xBB]);
+        assert_eq!(vision[39], 1);
+        assert_eq!(&vision[40..44], &[1, 2, 3, 4]);
+        // 域名过长明确报错，不截断长度字节。
+        assert!(vless_header(&uuid, "", 2, &"a".repeat(256), 53)
+            .is_err());
+
+        // 数据报帧与增量解码（响应头 + 分片/粘包 + 零长帧）。
+        assert_eq!(
+            encode_udp_datagram(b"hi").unwrap(),
+            vec![0, 2, b'h', b'i']
+        );
+        assert!(encode_udp_datagram(&vec![0u8; 65536]).is_err());
+        let mut decoder = VlessUdpDecoder::new();
+        // 响应头 version=0 addonLen=0，随后两帧粘包。
+        let mut wire = vec![0u8, 0];
+        wire.extend_from_slice(&encode_udp_datagram(b"one").unwrap());
+        wire.extend_from_slice(&encode_udp_datagram(b"").unwrap());
+        wire.extend_from_slice(&encode_udp_datagram(b"three").unwrap());
+        let mut frames = Vec::new();
+        for byte in &wire {
+            frames.extend(decoder.feed(&[*byte]).unwrap());
+        }
+        assert_eq!(
+            frames,
+            vec![b"one".to_vec(), Vec::new(), b"three".to_vec()]
+        );
+        decoder.finish().unwrap();
+        // 半截帧 finish 报错；响应 version 不符报错。
+        let mut truncated = VlessUdpDecoder::new();
+        truncated.feed(&[0, 0, 0, 5, b'x']).unwrap();
+        assert!(truncated.finish().is_err());
+        let mut bad_version = VlessUdpDecoder::new();
+        assert!(bad_version.feed(&[1, 0]).is_err());
+    }
+
+    #[test]
+    fn vless_udp_flow_policy() {
+        assert_eq!(check_udp_flow("", 443).unwrap(), "");
+        assert_eq!(
+            check_udp_flow("xtls-rprx-vision", 53).unwrap(),
+            "xtls-rprx-vision"
+        );
+        // plain vision 拦截 UDP/443，-udp443 变体放行且
+        // 线格式 flow 规范化。
+        assert!(check_udp_flow("xtls-rprx-vision", 443).is_err());
+        assert_eq!(
+            check_udp_flow("xtls-rprx-vision-udp443", 443).unwrap(),
+            "xtls-rprx-vision"
+        );
+        assert!(check_udp_flow("xtls-rprx-direct", 53).is_err());
     }
 
     #[test]

@@ -6,13 +6,17 @@ public struct StoredProfile: Codable, Identifiable, Equatable, Sendable {
     public var name: String
     public var text: String
     public var updatedAt: Date
+    /// Managed Profile 远程托管 URL（nil 为本地配置）。
+    public var sourceURL: String?
 
     public init(id: String = UUID().uuidString, name: String,
-                text: String, updatedAt: Date = Date()) {
+                text: String, updatedAt: Date = Date(),
+                sourceURL: String? = nil) {
         self.id = id
         self.name = name
         self.text = text
         self.updatedAt = updatedAt
+        self.sourceURL = sourceURL
     }
 }
 

@@ -1046,6 +1046,7 @@ impl Device for StackDevice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StackEvent {
     TcpConnected { id: u64 },
+    TcpAccepted { id: u64, port: u16 },
     TcpData { id: u64, data: Vec<u8> },
     TcpClosed { id: u64 },
     TcpWritable { id: u64 },
@@ -1327,6 +1328,7 @@ impl WgStack {
         });
         for (handle, port) in accepted {
             let id = self.next_accept_id;
+            events.push(StackEvent::TcpAccepted { id, port });
             self.next_accept_id += 1;
             let dst = self
                 .sockets
@@ -1463,6 +1465,10 @@ pub enum WgCmd {
     TcpCancel { conn_id: u64 },
     UdpData { conn_id: u64, data: Vec<u8> },
     UdpCancel { conn_id: u64 },
+    InboundLocal {
+        conn_id: u64,
+        write: tokio::net::tcp::OwnedWriteHalf,
+    },
 }
 
 struct PeerEngine {
@@ -1495,6 +1501,8 @@ pub struct WgEngine {
     stack: WgStack,
     peers: Vec<PeerEngine>,
     tcp_connected: HashMap<u64, bool>,
+    inbound_local: HashMap<u64, tokio::net::tcp::OwnedWriteHalf>,
+    inbound_tx: Option<mpsc::Sender<WgCmd>>,
     dns_pending: HashMap<u64, PendingDns>,
     next_dns: u64,
 }
@@ -1504,11 +1512,20 @@ impl WgEngine {
         validate_config(&cfg)?;
         let private = parse_key(&cfg.private_key).unwrap();
         let mtu = if cfg.mtu == 0 { 1280 } else { cfg.mtu as usize };
-        let stack = WgStack::new(
+        let mut stack = WgStack::new(
             cfg.self_ip.parse().ok(),
             cfg.self_ip_v6.parse().ok(),
             mtu,
         );
+        if cfg.wg_allow_peer_access {
+            let mut ports = cfg.wg_peer_ports.clone();
+            if ports.is_empty() {
+                ports = vec![80, 443, 22, 8080];
+            }
+            for port in ports {
+                let _ = stack.listen_tcp(port);
+            }
+        }
         let mut peers = Vec::new();
         for peer in &cfg.peers {
             let (host, port) = parse_endpoint(&peer.endpoint)?;
@@ -1556,6 +1573,8 @@ impl WgEngine {
             stack,
             peers,
             tcp_connected: HashMap::new(),
+            inbound_local: HashMap::new(),
+            inbound_tx: None,
             dns_pending: HashMap::new(),
             next_dns: 0,
         })
@@ -1749,10 +1768,56 @@ impl WgEngine {
                     self.tcp_connected.insert(id, true);
                     (self.sink)(id, Event::Connected);
                 }
+                StackEvent::TcpAccepted { id, port } => {
+                    self.tcp_connected.insert(id, true);
+                    // 入站转发到本机同端口服务。
+                    if let Some(tx) = self.inbound_tx.clone() {
+                        tokio::spawn(async move {
+                            if let Ok(stream) = tokio::net::TcpStream::connect(
+                                ("127.0.0.1", port),
+                            )
+                            .await
+                            {
+                                let (mut read, write) = stream.into_split();
+                                let _ = tx
+                                    .send(WgCmd::InboundLocal { conn_id: id, write })
+                                    .await;
+                                use tokio::io::AsyncReadExt;
+                                let mut buf = vec![0u8; 32 * 1024];
+                                loop {
+                                    match read.read(&mut buf).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            if tx
+                                                .send(WgCmd::TcpData {
+                                                    conn_id: id,
+                                                    data: buf[..n].to_vec(),
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = tx
+                                    .send(WgCmd::TcpCloseWrite { conn_id: id })
+                                    .await;
+                            }
+                        });
+                    }
+                }
                 StackEvent::TcpData { id, data } => {
-                    (self.sink)(id, Event::Data(data));
+                    if let Some(write) = self.inbound_local.get_mut(&id) {
+                        use tokio::io::AsyncWriteExt;
+                        let _ = write.write_all(&data).await;
+                    } else {
+                        (self.sink)(id, Event::Data(data));
+                    }
                 }
                 StackEvent::TcpClosed { id } => {
+                    self.inbound_local.remove(&id);
                     let was_connected =
                         self.tcp_connected.remove(&id).unwrap_or(false);
                     if was_connected {
@@ -2009,6 +2074,8 @@ impl WgEngine {
 
     /// 引擎主循环：命令 + 各 peer UDP 接收 + 250ms tick。
     pub async fn run(mut self, mut cmd_rx: mpsc::Receiver<WgCmd>) {
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<WgCmd>(256);
+        self.inbound_tx = Some(inbound_tx);
         // keepalive peer 预先握手（Surge Mac 暖机语义的近似：
         // 有 keepalive 即维持会话）。
         for idx in 0..self.peers.len() {
@@ -2053,6 +2120,25 @@ impl WgEngine {
                         Some(WgCmd::UdpCancel { conn_id }) => {
                             self.stack.cancel(conn_id);
                         }
+                        Some(WgCmd::InboundLocal { conn_id, write }) => {
+                            self.inbound_local.insert(conn_id, write);
+                        }
+                    }
+                }
+                cmd = inbound_rx.recv() => {
+                    match cmd {
+                        Some(WgCmd::InboundLocal { conn_id, write }) => {
+                            self.inbound_local.insert(conn_id, write);
+                        }
+                        Some(WgCmd::TcpData { conn_id, data }) => {
+                            self.stack.send_tcp(conn_id, &data);
+                            self.poll_stack().await;
+                        }
+                        Some(WgCmd::TcpCloseWrite { conn_id }) => {
+                            self.stack.close_write_tcp(conn_id);
+                            self.poll_stack().await;
+                        }
+                        _ => {}
                     }
                 }
                 _ = ticker.tick() => {

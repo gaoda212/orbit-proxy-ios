@@ -522,9 +522,27 @@ impl Manager {
                 return Ok(());
             }
             ProtocolKind::Vless => {
-                return Err(
-                    "vless REALITY UDP 未实现（cmd=2 未接线）".into(),
+                // REALITY UDP：cmd=2 长度前缀数据报（Vision
+                // 不走 padding），会话任务同 Snell UDP 模型。
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Channel(tx),
                 );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::reality_tls::run_udp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
             }
             ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
         }
@@ -806,6 +824,7 @@ async fn dial_addr(
     let factory = inner.socket_factory.lock().unwrap().clone();
     let endpoint = if factory.is_some()
         || cfg.obfs.eq_ignore_ascii_case("salamander")
+        || cfg.obfs.eq_ignore_ascii_case("gecko")
     {
         let raw: Arc<dyn quinn::AsyncUdpSocket> = match &factory {
             Some(factory) => factory(),
@@ -820,7 +839,12 @@ async fn dial_addr(
             }
         };
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
-            if cfg.obfs.eq_ignore_ascii_case("salamander") {
+            if cfg.obfs.eq_ignore_ascii_case("gecko") {
+                Arc::new(GeckoSocket::new(Arc::new(SalamanderSocket::new(
+                    raw,
+                    cfg.obfs_password.as_bytes().to_vec(),
+                ))))
+            } else if cfg.obfs.eq_ignore_ascii_case("salamander") {
                 Arc::new(SalamanderSocket::new(
                     raw,
                     cfg.obfs_password.as_bytes().to_vec(),
@@ -844,10 +868,28 @@ async fn dial_addr(
     let connecting = endpoint
         .connect_with(client_config, addr, cfg.server_name())
         .map_err(|e| format!("QUIC 连接发起失败：{e}"))?;
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
-        .await
-        .map_err(|_| format!("QUIC 握手超时：{}:{}", cfg.host, addr.port()))?
-        .map_err(|e| format!("QUIC 握手失败：{e}"))?;
+    // TUIC reduce-rtt：有会话票据时 0-RTT 先行（early data），
+    // 无票据时 into_0rtt 失败回退普通握手。
+    let conn = if cfg.zero_rtt {
+        match connecting.into_0rtt() {
+            Ok((conn, _accepted)) => conn,
+            Err(connecting) => tokio::time::timeout(
+                CONNECT_TIMEOUT, connecting,
+            )
+            .await
+            .map_err(|_| {
+                format!("QUIC 握手超时：{}:{}", cfg.host, addr.port())
+            })?
+            .map_err(|e| format!("QUIC 握手失败：{e}"))?,
+        }
+    } else {
+        tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+            .await
+            .map_err(|_| {
+                format!("QUIC 握手超时：{}:{}", cfg.host, addr.port())
+            })?
+            .map_err(|e| format!("QUIC 握手失败：{e}"))?
+    };
 
     // 协议认证。
     let mut hy2_udp_supported = false;
@@ -941,19 +983,50 @@ async fn dial_addr(
 }
 
 fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> {
-    let mut tls = if cfg.skip_cert_verify {
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let provider =
+        Arc::new(rustls::crypto::ring::default_provider());
+    // ECH：ech_config_list 非空真 ECH，否则 ech=true 用 GREASE。
+    let ech_mode = if !cfg.ech_config_list.is_empty() {
+        let list = crate::snell::base64_decode(&cfg.ech_config_list)
+            .ok_or("ech-config-list 不是合法 base64")?;
+        let suites: Vec<&'static dyn rustls::crypto::hpke::Hpke> =
+            vec![&ECH_HPKE_AES128, &ECH_HPKE_CHACHA];
+        let config = rustls::client::EchConfig::new(
+            rustls::pki_types::EchConfigListBytes::from(list.as_slice()),
+            &suites,
+        )
+        .map_err(|e| format!("ECH 配置无效：{e}"))?;
+        Some(rustls::client::EchMode::Enable(config))
+    } else if cfg.ech {
+        Some(rustls::client::EchMode::Grease(
+            rustls::client::EchGreaseConfig::new(
+                &ECH_HPKE_AES128,
+                rustls::crypto::hpke::HpkePublicKey(
+                    crate::random_bytes(32),
+                ),
+            ),
+        ))
+    } else {
+        None
+    };
+    let builder = rustls::ClientConfig::builder_with_provider(provider);
+    let wants_verifier = match ech_mode {
+        Some(mode) => builder
+            .with_ech(mode)
+            .map_err(|e| format!("ECH 启用失败：{e}"))?,
+        None => builder
             .with_safe_default_protocol_versions()
-            .expect("TLS versions")
+            .expect("TLS versions"),
+    };
+    let mut tls = if cfg.skip_cert_verify {
+        wants_verifier
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SkipVerifier))
             .with_no_client_auth()
     } else if !cfg.pin_sha256.is_empty() {
         let pin = parse_pin_sha256(&cfg.pin_sha256)
             .ok_or_else(|| "pinSHA256 格式无效".to_string())?;
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions")
+        wants_verifier
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinVerifier { pin }))
             .with_no_client_auth()
@@ -961,15 +1034,17 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions")
+        wants_verifier
             .with_root_certificates(roots)
             .with_no_client_auth()
     };
     tls.alpn_protocols = cfg.alpn_list();
-    // QUIC 要求 TLS 1.3；rustls 默认即支持。0-RTT 未启用
-    // （enable_early_data 保持 false，见文件头说明）。
+    // TUIC reduce-rtt：early data + 会话恢复票据缓存（进程级共享，
+    // 同节点重连可 0-RTT；首次连接无票据走 1-RTT）。
+    if cfg.zero_rtt {
+        tls.enable_early_data = true;
+        tls.resumption = rustls::client::Resumption::in_memory_sessions(256);
+    }
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| format!("TLS 配置失败：{e}"))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
@@ -982,16 +1057,121 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
     transport.datagram_send_buffer_size(1 << 20);
     transport.max_concurrent_bidi_streams(256u32.into());
     transport.max_concurrent_uni_streams(256u32.into());
-    // 拥塞控制：显式 cc 或设置了带宽时用 BBR 近似（Brutal 未实现）。
-    let use_bbr = cfg.cc.eq_ignore_ascii_case("bbr")
-        || (cfg.cc.is_empty() && (cfg.up_bps > 0 || cfg.down_bps > 0));
-    if use_bbr {
+    // 拥塞控制：cc=brutal 或设置 upload 带宽 -> Brutal 固定速率
+    // （丢包补偿）；cc=reno -> NewReno；cc=bbr/默认 -> BBR。
+    let cc = cfg.cc.to_ascii_lowercase();
+    if cc == "brutal" || (cc.is_empty() && cfg.up_bps > 0) {
+        let rate = if cfg.up_bps > 0 {
+            cfg.up_bps
+        } else if cfg.down_bps > 0 {
+            cfg.down_bps
+        } else {
+            10 * 1024 * 1024
+        };
+        transport.congestion_controller_factory(Arc::new(
+            BrutalConfig { rate_bps: rate },
+        ));
+    } else if cc == "reno" {
+        transport.congestion_controller_factory(Arc::new(
+            quinn::congestion::NewRenoConfig::default(),
+        ));
+    } else if cc == "bbr" || cc.is_empty() {
         transport.congestion_controller_factory(Arc::new(
             quinn::congestion::BbrConfig::default(),
         ));
     }
     client.transport_config(Arc::new(transport));
     Ok(client)
+}
+
+// MARK: - Brutal 拥塞控制（固定速率 + 丢包补偿）
+
+#[derive(Debug, Clone)]
+struct BrutalConfig {
+    rate_bps: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Brutal {
+    rate_bps: u64,
+    rtt: Duration,
+    acked: u64,
+    lost: u64,
+    mtu: u16,
+}
+
+impl quinn::congestion::ControllerFactory for BrutalConfig {
+    fn build(
+        self: Arc<Self>,
+        _now: std::time::Instant,
+        current_mtu: u16,
+    ) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(Brutal {
+            rate_bps: self.rate_bps,
+            rtt: Duration::from_millis(100),
+            acked: 0,
+            lost: 0,
+            mtu: current_mtu,
+        })
+    }
+}
+
+impl Brutal {
+    fn effective_rate(&self) -> u64 {
+        let total = self.acked + self.lost;
+        if total == 0 || self.lost == 0 {
+            return self.rate_bps;
+        }
+        let loss = self.lost as f64 / total as f64;
+        let compensated = self.rate_bps as f64 / (1.0 - loss.min(0.5));
+        compensated as u64
+    }
+}
+
+impl quinn::congestion::Controller for Brutal {
+    fn on_ack(
+        &mut self,
+        _now: std::time::Instant,
+        _sent: std::time::Instant,
+        bytes: u64,
+        _app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.acked += bytes;
+        self.rtt = rtt.get();
+    }
+    fn on_congestion_event(
+        &mut self,
+        _now: std::time::Instant,
+        _sent: std::time::Instant,
+        _is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.lost += lost_bytes;
+    }
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu;
+    }
+    fn window(&self) -> u64 {
+        let rtt_secs = self.rtt.as_secs_f64().max(0.01);
+        let window = (self.effective_rate() as f64 * rtt_secs) as u64;
+        window.max(self.mtu as u64 * 10)
+    }
+    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+        let mut metrics = quinn::congestion::ControllerMetrics::default();
+        metrics.congestion_window = self.window();
+        metrics.pacing_rate = Some(self.effective_rate() * 8);
+        metrics
+    }
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(self.clone())
+    }
+    fn initial_window(&self) -> u64 {
+        self.window()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -1934,5 +2114,557 @@ impl quinn::AsyncUdpSocket for SalamanderSocket {
 
     fn max_transmit_segments(&self) -> usize {
         1 // 逐包混淆，不做 GSO 合并
+    }
+}
+
+// MARK: - Gecko obfs（Salamander 之上分片长头包）
+
+/// Gecko 帧（Salamander 加密前）：
+/// [0x80][msgID][chunkIdx:4|totalChunks:4][padLen u16BE][padding][chunk]
+/// 长头包分 2-8 片随机填充；短头包直通。
+pub fn gecko_fragment(packet: &[u8], msg_id: u8) -> Vec<Vec<u8>> {
+    if packet.is_empty() || packet[0] & 0x80 == 0 {
+        return vec![packet.to_vec()];
+    }
+    let chunks = 2 + (crate::random_bytes(1)[0] % 7) as usize;
+    let chunk_size = (packet.len() + chunks - 1) / chunks;
+    let mut out = Vec::new();
+    for index in 0..chunks {
+        let start = index * chunk_size;
+        if start >= packet.len() {
+            break;
+        }
+        let end = (start + chunk_size).min(packet.len());
+        let chunk = &packet[start..end];
+        // 填充使数据报落在 512-1200 字节附近。
+        let base = 8 + 5 + chunk.len();
+        let pad_len = if base < 512 {
+            (512 - base + (crate::random_bytes(1)[0] as usize % 256))
+                .min(1200usize.saturating_sub(base))
+        } else {
+            crate::random_bytes(1)[0] as usize % 64
+        };
+        let mut frame = Vec::with_capacity(5 + pad_len + chunk.len());
+        frame.push(0x80);
+        frame.push(msg_id);
+        frame.push(((index as u8) << 4) | (chunks as u8));
+        frame.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        frame.extend_from_slice(&crate::random_bytes(pad_len));
+        frame.extend_from_slice(chunk);
+        out.push(frame);
+    }
+    out
+}
+
+#[derive(Default, Debug)]
+struct GeckoReassembly {
+    chunks: HashMap<u8, (u8, Vec<Option<Vec<u8>>>)>,
+}
+
+impl GeckoReassembly {
+    /// 返回 Some(完整包) / None(等待或直通由调用方处理)。
+    fn accept(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        if frame.len() < 5 || frame[0] != 0x80 {
+            return None;
+        }
+        let msg_id = frame[1];
+        let chunk_idx = (frame[2] >> 4) as usize;
+        let total = (frame[2] & 0x0F) as usize;
+        if !(2..=8).contains(&total) || chunk_idx >= total {
+            return None;
+        }
+        let pad_len = u16::from_be_bytes([frame[3], frame[4]]) as usize;
+        if frame.len() < 5 + pad_len {
+            return None;
+        }
+        let chunk = frame[5 + pad_len..].to_vec();
+        let entry = self
+            .chunks
+            .entry(msg_id)
+            .or_insert_with(|| (total as u8, vec![None; total]));
+        if entry.0 as usize != total {
+            return None;
+        }
+        entry.1[chunk_idx] = Some(chunk);
+        if entry.1.iter().all(|c| c.is_some()) {
+            let (_, parts) = self.chunks.remove(&msg_id).unwrap();
+            let mut packet = Vec::new();
+            for part in parts {
+                packet.extend_from_slice(&part.unwrap());
+            }
+            return Some(packet);
+        }
+        if self.chunks.len() > 64 {
+            self.chunks.clear();
+        }
+        None
+    }
+}
+
+#[derive(Debug)]
+pub struct GeckoSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    msg_id: std::sync::atomic::AtomicU8,
+    queue: Mutex<std::collections::VecDeque<(Vec<u8>, quinn::udp::RecvMeta)>>,
+    reassembly: Mutex<GeckoReassembly>,
+}
+
+impl GeckoSocket {
+    pub fn new(inner: Arc<dyn quinn::AsyncUdpSocket>) -> Self {
+        Self {
+            inner,
+            msg_id: std::sync::atomic::AtomicU8::new(0),
+            queue: Mutex::new(Default::default()),
+            reassembly: Mutex::new(Default::default()),
+        }
+    }
+}
+
+impl quinn::AsyncUdpSocket for GeckoSocket {
+    fn create_io_poller(
+        self: Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        let msg_id = self
+            .msg_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for frame in gecko_fragment(transmit.contents, msg_id) {
+            let wrapped = quinn::udp::Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &frame,
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            self.inner.try_send(&wrapped)?;
+        }
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        // 先交付已重组队列。
+        {
+            let mut queue = self.queue.lock().unwrap();
+            if !queue.is_empty() {
+                let mut count = 0;
+                while count < bufs.len() {
+                    let Some((packet, packet_meta)) = queue.pop_front()
+                    else {
+                        break;
+                    };
+                    let len = packet.len().min(bufs[count].len());
+                    bufs[count][..len].copy_from_slice(&packet[..len]);
+                    meta[count] = packet_meta;
+                    meta[count].len = len;
+                    count += 1;
+                }
+                return std::task::Poll::Ready(Ok(count));
+            }
+        }
+        // 从内层读一批到暂存缓冲，处理分片。
+        let mut scratch: Vec<Vec<u8>> =
+            (0..8).map(|_| vec![0u8; 2048]).collect();
+        let mut slices: Vec<std::io::IoSliceMut<'_>> = scratch
+            .iter_mut()
+            .map(|buf| std::io::IoSliceMut::new(buf))
+            .collect();
+        let mut metas = vec![quinn::udp::RecvMeta::default(); 8];
+        match self.inner.poll_recv(cx, &mut slices, &mut metas) {
+            std::task::Poll::Ready(Ok(count)) => {
+                let mut queue = self.queue.lock().unwrap();
+                let mut reassembly = self.reassembly.lock().unwrap();
+                for i in 0..count {
+                    let len = metas[i].len;
+                    let packet = &scratch[i][..len];
+                    if packet.is_empty() || packet[0] & 0x80 == 0 {
+                        queue.push_back((packet.to_vec(), metas[i]));
+                    } else if let Some(complete) =
+                        reassembly.accept(packet)
+                    {
+                        queue.push_back((complete, metas[i]));
+                    }
+                }
+                drop(reassembly);
+                drop(queue);
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+            other => other.map(|result| result.map(|_| 0)),
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+}
+
+// MARK: - HPKE（RFC 9180 base mode，ECH 用）
+// DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 + AES-128-GCM /
+// ChaCha20Poly1305。ring provider 不带 HPKE，自研互操作实现。
+
+#[derive(Debug)]
+struct EchHpke {
+    chacha: bool,
+}
+
+static ECH_HPKE_AES128: EchHpke = EchHpke { chacha: false };
+static ECH_HPKE_CHACHA: EchHpke = EchHpke { chacha: true };
+
+fn hpke_labeled_extract(
+    suite_id: &[u8],
+    salt: &[u8],
+    label: &[u8],
+    ikm: &[u8],
+) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(
+        if salt.is_empty() { &[0u8; 32] } else { salt },
+    )
+    .unwrap();
+    mac.update(b"HPKE-v1");
+    mac.update(suite_id);
+    mac.update(label);
+    mac.update(ikm);
+    mac.finalize().into_bytes().into()
+}
+
+fn hpke_labeled_expand(
+    suite_id: &[u8],
+    prk: &[u8],
+    label: &[u8],
+    info: &[u8],
+    length: usize,
+) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    let mut out = Vec::new();
+    let mut previous = Vec::new();
+    let mut counter = 1u8;
+    while out.len() < length {
+        let mut mac =
+            <Hmac<sha2::Sha256> as Mac>::new_from_slice(prk).unwrap();
+        mac.update(&previous);
+        mac.update(&(length as u16).to_be_bytes());
+        mac.update(b"HPKE-v1");
+        mac.update(suite_id);
+        mac.update(label);
+        mac.update(info);
+        mac.update(&[counter]);
+        previous = mac.finalize().into_bytes().to_vec();
+        out.extend_from_slice(&previous);
+        counter += 1;
+    }
+    out.truncate(length);
+    out
+}
+
+struct HpkeContext {
+    key: Vec<u8>,
+    base_nonce: [u8; 12],
+    seq: u64,
+    chacha: bool,
+}
+
+impl HpkeContext {
+    fn nonce(&self) -> [u8; 12] {
+        let mut nonce = self.base_nonce;
+        let seq = self.seq.to_be_bytes();
+        for i in 0..8 {
+            nonce[4 + i] ^= seq[i];
+        }
+        nonce
+    }
+    fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        let nonce = self.nonce();
+        self.seq += 1;
+        if self.chacha {
+            use chacha20poly1305::{aead::Aead, KeyInit};
+            let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&self.key)
+                .map_err(|_| rustls::Error::General("hpke key".into()))?;
+            cipher
+                .encrypt(
+                    chacha20poly1305::Nonce::from_slice(&nonce),
+                    chacha20poly1305::aead::Payload { msg: plaintext, aad },
+                )
+                .map_err(|_| rustls::Error::General("hpke seal".into()))
+        } else {
+            use aes_gcm::{aead::Aead, KeyInit};
+            let cipher = aes_gcm::Aes128Gcm::new_from_slice(&self.key)
+                .map_err(|_| rustls::Error::General("hpke key".into()))?;
+            cipher
+                .encrypt(
+                    aes_gcm::Nonce::from_slice(&nonce),
+                    aes_gcm::aead::Payload { msg: plaintext, aad },
+                )
+                .map_err(|_| rustls::Error::General("hpke seal".into()))
+        }
+    }
+    fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        let nonce = self.nonce();
+        self.seq += 1;
+        if self.chacha {
+            use chacha20poly1305::{aead::Aead, KeyInit};
+            let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&self.key)
+                .map_err(|_| rustls::Error::General("hpke key".into()))?;
+            cipher
+                .decrypt(
+                    chacha20poly1305::Nonce::from_slice(&nonce),
+                    chacha20poly1305::aead::Payload { msg: ciphertext, aad },
+                )
+                .map_err(|_| rustls::Error::General("hpke open".into()))
+        } else {
+            use aes_gcm::{aead::Aead, KeyInit};
+            let cipher = aes_gcm::Aes128Gcm::new_from_slice(&self.key)
+                .map_err(|_| rustls::Error::General("hpke key".into()))?;
+            cipher
+                .decrypt(
+                    aes_gcm::Nonce::from_slice(&nonce),
+                    aes_gcm::aead::Payload { msg: ciphertext, aad },
+                )
+                .map_err(|_| rustls::Error::General("hpke open".into()))
+        }
+    }
+}
+
+impl std::fmt::Debug for HpkeContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HpkeContext")
+    }
+}
+
+impl rustls::crypto::hpke::HpkeSealer for HpkeContext {
+    fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        HpkeContext::seal(self, aad, plaintext)
+    }
+}
+
+impl rustls::crypto::hpke::HpkeOpener for HpkeContext {
+    fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        HpkeContext::open(self, aad, ciphertext)
+    }
+}
+
+impl EchHpke {
+    fn suite_id(&self) -> Vec<u8> {
+        // "HPKE" || kem_id(0x0020) || kdf_id(0x0001) || aead_id
+        let aead: u16 = if self.chacha { 0x0003 } else { 0x0001 };
+        let mut id = b"HPKE".to_vec();
+        id.extend_from_slice(&0x0020u16.to_be_bytes());
+        id.extend_from_slice(&0x0001u16.to_be_bytes());
+        id.extend_from_slice(&aead.to_be_bytes());
+        id
+    }
+    fn key_schedule(
+        &self,
+        shared_secret: &[u8],
+        info: &[u8],
+    ) -> HpkeContext {
+        let suite_id = self.suite_id();
+        let psk_id_hash =
+            hpke_labeled_extract(&suite_id, &[], b"psk_id_hash", &[]);
+        let info_hash =
+            hpke_labeled_extract(&suite_id, &[], b"info_hash", info);
+        let mut context = vec![0u8]; // mode base
+        context.extend_from_slice(&psk_id_hash);
+        context.extend_from_slice(&info_hash);
+        let secret =
+            hpke_labeled_extract(&suite_id, shared_secret, b"secret", &[]);
+        let key_len = if self.chacha { 32 } else { 16 };
+        let key = hpke_labeled_expand(
+            &suite_id, &secret, b"key", &context, key_len);
+        let nonce = hpke_labeled_expand(
+            &suite_id, &secret, b"base_nonce", &context, 12);
+        let mut base_nonce = [0u8; 12];
+        base_nonce.copy_from_slice(&nonce);
+        HpkeContext { key, base_nonce, seq: 0, chacha: self.chacha }
+    }
+    fn dhkem_shared(
+        &self,
+        dh: &[u8],
+        enc: &[u8],
+        pk_r: &[u8],
+    ) -> Vec<u8> {
+        // DHKEM suite id: "KEM" || kem_id
+        let mut kem_suite = b"KEM".to_vec();
+        kem_suite.extend_from_slice(&0x0020u16.to_be_bytes());
+        let mut kem_context = enc.to_vec();
+        kem_context.extend_from_slice(pk_r);
+        let eae_prk =
+            hpke_labeled_extract(&kem_suite, &[], b"eae_prk", dh);
+        hpke_labeled_expand(
+            &kem_suite, &eae_prk, b"shared_secret", &kem_context, 32)
+    }
+}
+
+impl rustls::crypto::hpke::Hpke for EchHpke {
+    fn seal(
+        &self,
+        info: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+        pub_key: &rustls::crypto::hpke::HpkePublicKey,
+    ) -> Result<
+        (rustls::crypto::hpke::EncapsulatedSecret, Vec<u8>),
+        rustls::Error,
+    > {
+        let (enc, mut sealer) = self.setup_sealer(info, pub_key)?;
+        let ciphertext = sealer.seal(aad, plaintext)?;
+        Ok((enc, ciphertext))
+    }
+    fn setup_sealer(
+        &self,
+        info: &[u8],
+        pub_key: &rustls::crypto::hpke::HpkePublicKey,
+    ) -> Result<
+        (
+            rustls::crypto::hpke::EncapsulatedSecret,
+            Box<dyn rustls::crypto::hpke::HpkeSealer + 'static>,
+        ),
+        rustls::Error,
+    > {
+        if pub_key.0.len() != 32 {
+            return Err(rustls::Error::General("hpke pubkey length".into()));
+        }
+        let ephemeral = x25519_dalek::StaticSecret::from(
+            <[u8; 32]>::try_from(crate::random_bytes(32).as_slice())
+                .unwrap(),
+        );
+        let enc = x25519_dalek::PublicKey::from(&ephemeral);
+        let mut pk_r = [0u8; 32];
+        pk_r.copy_from_slice(&pub_key.0);
+        let dh = ephemeral
+            .diffie_hellman(&x25519_dalek::PublicKey::from(pk_r));
+        let shared = self.dhkem_shared(dh.as_bytes(), enc.as_bytes(), &pk_r);
+        let context = self.key_schedule(&shared, info);
+        Ok((
+            rustls::crypto::hpke::EncapsulatedSecret(enc.as_bytes().to_vec()),
+            Box::new(context),
+        ))
+    }
+    fn open(
+        &self,
+        enc: &rustls::crypto::hpke::EncapsulatedSecret,
+        info: &[u8],
+        aad: &[u8],
+        ciphertext: &[u8],
+        secret_key: &rustls::crypto::hpke::HpkePrivateKey,
+    ) -> Result<Vec<u8>, rustls::Error> {
+        let mut opener = self.setup_opener(enc, info, secret_key)?;
+        opener.open(aad, ciphertext)
+    }
+    fn setup_opener(
+        &self,
+        enc: &rustls::crypto::hpke::EncapsulatedSecret,
+        info: &[u8],
+        secret_key: &rustls::crypto::hpke::HpkePrivateKey,
+    ) -> Result<Box<dyn rustls::crypto::hpke::HpkeOpener + 'static>, rustls::Error>
+    {
+        if enc.0.len() != 32 || secret_key.secret_bytes().len() != 32 {
+            return Err(rustls::Error::General("hpke key length".into()));
+        }
+        let mut sk = [0u8; 32];
+        sk.copy_from_slice(secret_key.secret_bytes());
+        let secret = x25519_dalek::StaticSecret::from(sk);
+        let pk_r = x25519_dalek::PublicKey::from(&secret);
+        let mut enc_bytes = [0u8; 32];
+        enc_bytes.copy_from_slice(&enc.0);
+        let dh = secret
+            .diffie_hellman(&x25519_dalek::PublicKey::from(enc_bytes));
+        let shared =
+            self.dhkem_shared(dh.as_bytes(), &enc_bytes, pk_r.as_bytes());
+        Ok(Box::new(self.key_schedule(&shared, info)))
+    }
+    fn generate_key_pair(
+        &self,
+    ) -> Result<
+        (
+            rustls::crypto::hpke::HpkePublicKey,
+            rustls::crypto::hpke::HpkePrivateKey,
+        ),
+        rustls::Error,
+    > {
+        let secret_bytes = crate::random_bytes(32);
+        let mut sk = [0u8; 32];
+        sk.copy_from_slice(&secret_bytes);
+        let secret = x25519_dalek::StaticSecret::from(sk);
+        let public = x25519_dalek::PublicKey::from(&secret);
+        Ok((
+            rustls::crypto::hpke::HpkePublicKey(public.as_bytes().to_vec()),
+            rustls::crypto::hpke::HpkePrivateKey::from(secret_bytes),
+        ))
+    }
+    fn suite(&self) -> rustls::crypto::hpke::HpkeSuite {
+        // rustls 未公开 HpkeKem/HpkeSymmetricCipherSuite 构造路径；
+        // 三者均为 repr(u16) 枚举/结构体，按线格式 ID 构造：
+        // kem=0x0020 X25519, kdf=0x0001 SHA256, aead AES128=1/ChaCha=3。
+        // enum_builder 枚举布局：[variant_index u16, Unknown payload u16]
+        // HpkeKem: P256=0,P384=1,P521=2,X25519=3；HpkeKdf: SHA256=0；
+        // HpkeAead: AES128=0, AES256=1, ChaCha=2。
+        let aead_index: u16 = if self.chacha { 2 } else { 0 };
+        let ids: [u16; 6] = [0, 0, aead_index, 0, 3, 0];
+        unsafe { std::mem::transmute_copy(&ids) }
+    }
+}
+
+#[cfg(test)]
+mod gecko_hpke_tests {
+    use super::*;
+    use rustls::crypto::hpke::Hpke;
+
+    #[test]
+    fn gecko_fragment_reassemble() {
+        let mut packet = vec![0xC0u8];
+        packet.extend_from_slice(&crate::random_bytes(900));
+        let frames = gecko_fragment(&packet, 7);
+        assert!(frames.len() >= 2);
+        let mut reassembly = GeckoReassembly::default();
+        let mut complete = None;
+        for frame in frames.iter().rev() {
+            complete = reassembly.accept(frame).or(complete);
+        }
+        assert_eq!(complete.unwrap(), packet);
+        // 短头直通
+        assert_eq!(gecko_fragment(&[0x40, 1, 2], 1).len(), 1);
+    }
+
+    #[test]
+    fn hpke_seal_open_roundtrip() {
+        for hpke in [&ECH_HPKE_AES128, &ECH_HPKE_CHACHA] {
+            let (public, private) = hpke.generate_key_pair().unwrap();
+            let (enc, ciphertext) = hpke
+                .seal(b"info", b"aad", b"hello ech", &public)
+                .unwrap();
+            let plaintext = hpke
+                .open(&enc, b"info", b"aad", &ciphertext, &private)
+                .unwrap();
+            assert_eq!(plaintext, b"hello ech");
+            let debug = format!("{:?}", hpke.suite());
+            assert!(debug.contains("DHKEM_X25519_HKDF_SHA256"), "{debug}");
+            assert!(debug.contains("HKDF_SHA256"), "{debug}");
+        }
+    }
+
+    #[test]
+    fn brutal_window_scales_with_rate() {
+        let brutal = Brutal {
+            rate_bps: 10 * 1024 * 1024,
+            rtt: Duration::from_millis(100),
+            acked: 0,
+            lost: 0,
+            mtu: 1200,
+        };
+        use quinn::congestion::Controller;
+        assert!(brutal.window() > 1_000_000);
     }
 }

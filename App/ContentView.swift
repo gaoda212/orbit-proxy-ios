@@ -6,10 +6,22 @@ import SwiftUI
 /// 用 iOS 26 SDK 编译时，标签栏、导航栏、工具栏、搜索框与表单会由系统
 /// 自动套用 Liquid Glass，无需（也不应）自绘仿玻璃；自定义功能层元素的
 /// 显式玻璃效果统一走 LiquidGlass.swift。
-/// 规则、脚本等明细从「配置」页进入，避免 Tab 超过五个被系统折叠成「更多」。
+/// 信息架构（一级 / 二级）：
+/// 一级（Tab / 侧边栏，固定五项）：首页（连接与流量总览）/ 策略（组与节点选择、测速）
+/// / 请求（请求记录与 App 日志）/ 配置（配置库、模块、配置内容、导入导出、远程资源）
+/// / 设置（连接偏好、证书与自动化、数据、关于）。
+/// 二级：一律从所属一级页 push 进入并以系统返回键回退（规则、脚本、重写、
+/// 信息面板、本地映射、通用参数、MITM 证书、本地 API 与自动化、关于）；
+/// 仅「单条详情速览」（节点详情、请求详情）与「导入表单」（订阅 / 模块 / 托管配置）
+/// 用 sheet + 右上「完成」关闭，避免与 push 返回混用。同一功能只保留一个
+/// 规范入口（如远程资源刷新只在「配置」、MITM 证书只在「设置」），
+/// 首页只做总览与连接/测速快捷操作，不再重复挂明细入口。
 struct ContentView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var vpn: VPNManager
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selection: Section? = .home
+    @State private var columnVisibility = NavigationSplitViewVisibility.automatic
 
     enum Section: String, CaseIterable, Identifiable {
         case home, proxy, logs, profile, settings
@@ -32,47 +44,151 @@ struct ContentView: View {
             case .settings: return "gearshape.fill"
             }
         }
+        /// 未选中时的描边版图标（Tab 选中态由系统着色 + 实心图标双重反馈）。
+        var inactiveSystemImage: String {
+            switch self {
+            case .home: return "house"
+            case .proxy: return "point.3.connected.trianglepath.dotted"
+            case .logs: return "arrow.up.arrow.down.circle"
+            case .profile: return "doc.text"
+            case .settings: return "gearshape"
+            }
+        }
+        /// 侧边栏二级说明（一句话说清该一级页管什么，iPhone Tab 不显示）。
+        var subtitle: String {
+            switch self {
+            case .home: return "连接、流量与总览"
+            case .proxy: return "策略组、节点与测速"
+            case .logs: return "请求记录与 App 日志"
+            case .profile: return "配置库、模块与内容"
+            case .settings: return "偏好、证书与数据"
+            }
+        }
+        /// 侧边栏图标徽标色（与各页分区标题语义色呼应）。
+        var tint: Color {
+            switch self {
+            case .home: return OrbitTheme.accent
+            case .proxy: return .teal
+            case .logs: return .orange
+            case .profile: return .blue
+            case .settings: return .gray
+            }
+        }
+    }
+
+    private var failedCount: Int {
+        state.trafficRecords.filter(\.failed).count
     }
 
     var body: some View {
-        if sizeClass == .regular {
-            splitView
-        } else {
-            tabView
+        Group {
+            if sizeClass == .regular {
+                splitView
+            } else {
+                tabView
+            }
         }
+        .tint(OrbitTheme.accent)
     }
 
     private var tabView: some View {
-        TabView {
-            HomeView()
-                .tabItem { Label("首页", systemImage: "house.fill") }
-            ProxyListView()
-                .tabItem { Label("策略", systemImage: "point.3.connected.trianglepath.dotted") }
-            LogView()
-                .tabItem { Label("请求", systemImage: "arrow.up.arrow.down.circle") }
-            ProfileView()
-                .tabItem { Label("配置", systemImage: "doc.text.fill") }
-            SettingsView()
-                .tabItem { Label("设置", systemImage: "gearshape.fill") }
+        TabView(selection: Binding(
+            get: { selection ?? .home },
+            set: { selection = $0 })) {
+            ForEach(Section.allCases) { section in
+                page(for: section)
+                    .tabItem {
+                        Label(section.title,
+                              systemImage: selection == section
+                                  ? section.systemImage
+                                  : section.inactiveSystemImage)
+                    }
+                    .tag(section)
+                    .badge(section == .logs ? failedCount : 0)
+            }
         }
     }
 
-    /// iPad 分栏：侧边栏选页，详情列复用各页自带 NavigationStack。
+    /// iPad 分栏：侧边栏选页（图标徽标 + 状态提示），
+    /// 详情列复用各页自带 NavigationStack；底部常驻连接状态卡。
     private var splitView: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             List(Section.allCases, selection: $selection) { section in
-                Label(section.title, systemImage: section.systemImage)
-                    .tag(section)
+                HStack(spacing: 10) {
+                    OrbitIconBadge(systemImage: section.systemImage,
+                                   tint: section.tint)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(section.title)
+                        Text(section.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if section == .home, vpn.isOn {
+                        OrbitStatusDot(color: OrbitTheme.success,
+                                       pulsing: vpn.status != .connected)
+                    }
+                    if section == .logs, failedCount > 0 {
+                        Text("\(failedCount)")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(OrbitTheme.danger))
+                    }
+                }
+                .padding(.vertical, 2)
+                .tag(section)
             }
+            .listStyle(.sidebar)
             .navigationTitle("Orbit")
-        } detail: {
-            switch selection ?? .home {
-            case .home: HomeView()
-            case .proxy: ProxyListView()
-            case .logs: LogView()
-            case .profile: ProfileView()
-            case .settings: SettingsView()
+            .safeAreaInset(edge: .bottom) {
+                sidebarStatusCard
             }
+        } detail: {
+            Group {
+                page(for: selection ?? .home)
+            }
+            .animation(.easeInOut(duration: 0.25), value: selection)
+        }
+    }
+
+    /// 侧边栏底部连接状态卡（玻璃功能层，与首页电源状态同色语言）。
+    private var sidebarStatusCard: some View {
+        HStack(spacing: 10) {
+            OrbitStatusDot(color: vpn.isOn ? OrbitTheme.success : .secondary,
+                           pulsing: vpn.isOn && vpn.status != .connected)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(vpn.statusText)
+                    .font(.subheadline.weight(.semibold))
+                Text(state.currentNodeName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if vpn.isOn {
+                LatencyPill(ms: state.currentLatency)
+            }
+        }
+        .padding(12)
+        .orbitCard(tint: vpn.isOn ? OrbitTheme.success.opacity(0.3) : nil)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+        .animation(.easeInOut(duration: 0.35), value: vpn.isOn)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("连接状态 \(vpn.statusText)，预计出口 \(state.currentNodeName)")
+    }
+
+    @ViewBuilder
+    private func page(for section: Section) -> some View {
+        switch section {
+        case .home: HomeView()
+        case .proxy: ProxyListView()
+        case .logs: LogView()
+        case .profile: ProfileView()
+        case .settings: SettingsView()
         }
     }
 }

@@ -58,6 +58,12 @@ final class DNSService {
     /// 总耗时上限 ≈ 服务器数 × 该值，配置多个服务器时注意。
     private let upstreamTimeout: TimeInterval = 2.5
     private let dohTimeout: TimeInterval = 5
+    /// DNS 响应缓存（key 域名|类型，TTL 取响应最小 TTL 上限 3600s）+ 统计。
+    private var dnsCache: [String: (response: Data, expiry: Date)] = [:]
+    private let cacheLock = NSLock()
+    private(set) var cacheHits = 0
+    private(set) var cacheMisses = 0
+    private(set) var upstreamQueries = 0
     /// 并发查询上限：超限直接丢弃（客户端会重试），防止 DNS 洪泛
     /// 把扩展内存/连接数打满。丢弃日志限频（10 秒一条，附抑制数）。
     static let maxConcurrentQueries = 64
@@ -212,10 +218,26 @@ final class DNSService {
             }
         }
 
-        // 上游转发：DoH 优先且不降级；否则明文 UDP 逐个尝试。
+        // DNS 缓存命中直接应答（改写 ID）。
+        let cacheKey = "\(domain)|\(question.type)"
+        if let cached = cachedResponse(key: cacheKey, id: message.id,
+                                       query: query) {
+            return cached
+        }
+        // 上游转发：加密 DNS（DoH/DoT/DoQ）优先且不降级；否则明文。
         do {
-            return try await queryUpstream(query: query,
+            let response = try await queryUpstream(query: query,
                                            expectedID: message.id)
+            storeCache(key: cacheKey, response: response)
+            if let message = try? DNSPacket.parse(response),
+               let answer = message.answers.first(where: {
+                   $0.type == DNSRecordType.a && $0.rdata.count == 4
+               }) {
+                let ip = answer.rdata.map(String.init)
+                    .joined(separator: ".")
+                engine.recordResolvedIP(domain: domain, ip: ip)
+            }
+            return response
         } catch {
             NSLog("[Orbit] DNS 查询 \(domain) 上游全部失败：\(error)")
             // SERVFAIL 让客户端快速失败/重试，好过静默丢弃等超时。
@@ -323,7 +345,11 @@ final class DNSService {
             }
             throw lastError ?? DNSError.noUpstream
         }
-        if !config.dohURLs.isEmpty {
+        if !config.dohURLs.isEmpty
+            || !config.dotEndpoints.isEmpty
+            || !config.doqEndpoints.isEmpty {
+            // 加密上游链式尝试 DoH -> DoT -> DoQ，全部失败才抛错；
+            // 不降级明文（用户配置加密即期望不泄漏）。
             var lastError: Error?
             for url in config.dohURLs {
                 do {
@@ -332,6 +358,27 @@ final class DNSService {
                 } catch {
                     lastError = error
                     NSLog("[Orbit] DoH \(url.host ?? "?") 失败：\(error)，尝试下一个")
+                }
+            }
+            for endpoint in config.dotEndpoints {
+                do {
+                    return try await queryDoT(host: endpoint.host,
+                                              port: endpoint.port,
+                                              query: query,
+                                              expectedID: expectedID)
+                } catch {
+                    lastError = error
+                    NSLog("[Orbit] DoT \(endpoint.host) 失败：\(error)，尝试下一个")
+                }
+            }
+            for endpoint in config.doqEndpoints {
+                do {
+                    return try await RustDNS.queryDoQ(
+                        host: endpoint.host, port: endpoint.port,
+                        query: query, expectedID: expectedID)
+                } catch {
+                    lastError = error
+                    NSLog("[Orbit] DoQ \(endpoint.host) 失败：\(error)，尝试下一个")
                 }
             }
             throw lastError ?? DNSError.noUpstream
@@ -389,6 +436,92 @@ final class DNSService {
     /// 该地址是否落在 Fake-IP 网段内（映射可能已被淘汰）。
     func isFakeIP(_ ip: [UInt8]) -> Bool {
         fakeIPPool?.contains(ip) ?? false
+    }
+
+    private func cachedResponse(key: String, id: UInt16,
+                                query: Data) -> Data? {
+        cacheLock.lock()
+        guard let entry = dnsCache[key], entry.expiry > Date() else {
+            cacheMisses += 1
+            cacheLock.unlock()
+            return nil
+        }
+        cacheHits += 1
+        var response = entry.response
+        cacheLock.unlock()
+        if response.count >= 2 {
+            response[response.startIndex] = UInt8(id >> 8)
+            response[response.index(after: response.startIndex)] =
+                UInt8(id & 0xFF)
+        }
+        // 问题段换成本次查询的（大小写/EDNS 与首次查询可能不同，
+        // 严格客户端会校验问题段一致性）；失败回退仅改 ID 的版本。
+        return (try? DNSPacket.replacingQuestion(
+            in: response, withQuery: query)) ?? response
+    }
+
+    private func storeCache(key: String, response: Data) {
+        // 只缓存 NOERROR 且未截断的响应：NXDOMAIN/SERVFAIL/TC
+        // 缓存会把瞬时失败放大到整个 TTL 窗口。
+        guard let parsed = try? DNSPacket.parse(response),
+              parsed.responseCode == DNSResponseCode.noError,
+              !DNSPacket.isTruncated(response) else { return }
+        // 最小 TTL：解析答案段 TTL（失败则默认 60s，上限 3600s）。
+        let ttl = min(max(DNSPacket.minTTL(response) ?? 60, 5), 3600)
+        cacheLock.lock()
+        upstreamQueries += 1
+        if dnsCache.count > 2048 { dnsCache.removeAll() }
+        dnsCache[key] = (response, Date().addingTimeInterval(
+            TimeInterval(ttl)))
+        cacheLock.unlock()
+    }
+
+    /// 清空 DNS 缓存（LocalAPI /v1/dns/flush 经隧道进程内调用）。
+    func flushCache() {
+        cacheLock.lock(); dnsCache.removeAll(); cacheLock.unlock()
+    }
+
+    /// DoT（RFC 7858）：TLS 连接 + 2 字节长度前缀 DNS 报文。
+    private func queryDoT(host: String, port: Int, query: Data,
+                          expectedID: UInt16) async throws -> Data {
+        let conn = try await Upstream.tcpConnect(
+            host: host, port: port, useTLS: true, tlsServerName: host,
+            skipCertVerify: false, tlsALPN: ["dot"])
+        defer { conn.cancel() }
+        let stream = NWConnectionStream(conn)
+        var framed = Data([UInt8(query.count >> 8),
+                           UInt8(query.count & 0xFF)])
+        framed += query
+        // DoT 无内置超时：看门狗到期 cancel 连接使 receive 抛错，
+        // 避免上游黑洞永久占用 DNS 并发槽。
+        let watchdog = DispatchWorkItem { conn.cancel() }
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + dohTimeout, execute: watchdog)
+        defer { watchdog.cancel() }
+        try await stream.send(framed)
+        var buffer = Data()
+        while buffer.count < 2 {
+            guard let chunk = try await stream.receive() else {
+                throw DNSError.badResponse("DoT 连接关闭")
+            }
+            buffer += chunk
+        }
+        let length = Int(buffer[buffer.startIndex]) << 8
+            | Int(buffer[buffer.index(after: buffer.startIndex)])
+        while buffer.count < 2 + length {
+            guard let chunk = try await stream.receive() else {
+                throw DNSError.badResponse("DoT 响应未读完")
+            }
+            buffer += chunk
+        }
+        let response = Data(buffer.dropFirst(2).prefix(length))
+        guard response.count >= 2,
+              UInt16(response[response.startIndex]) << 8
+                | UInt16(response[response.index(
+                    after: response.startIndex)]) == expectedID else {
+            throw DNSError.badResponse("DoT 响应 ID 不匹配")
+        }
+        return response
     }
 
     func invalidate() {

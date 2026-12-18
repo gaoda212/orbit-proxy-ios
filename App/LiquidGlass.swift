@@ -70,7 +70,7 @@ extension View {
 
     /// 圆角矩形液态玻璃（如流量卡）。低版本回退 ultraThinMaterial 圆角矩形。
     @ViewBuilder
-    func liquidGlassRounded(cornerRadius: CGFloat = 14,
+    func liquidGlassRounded(cornerRadius: CGFloat = 20,
                             tint: Color? = nil,
                             interactive: Bool = false) -> some View {
         #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
@@ -78,11 +78,13 @@ extension View {
             glassEffect(liquidGlassValue(tint: tint, interactive: interactive),
                         in: .rect(cornerRadius: cornerRadius))
         } else {
-            materialFallback(in: RoundedRectangle(cornerRadius: cornerRadius),
+            materialFallback(in: RoundedRectangle(cornerRadius: cornerRadius,
+                                                     style: .continuous),
                              tint: tint, tintOpacity: 0.10)
         }
         #else
-        materialFallback(in: RoundedRectangle(cornerRadius: cornerRadius),
+        materialFallback(in: RoundedRectangle(cornerRadius: cornerRadius,
+                                               style: .continuous),
                          tint: tint, tintOpacity: 0.10)
         #endif
     }
@@ -141,7 +143,7 @@ extension View {
             }
         }
         .overlay {
-            shape.stroke(Color.secondary.opacity(0.18), lineWidth: 0.5)
+            shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.5)
         }
     }
 }

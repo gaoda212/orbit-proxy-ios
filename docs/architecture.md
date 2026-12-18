@@ -92,7 +92,12 @@ rust/
 | Snell v6 | Rust 配置面 | 外层整形未确认，连接明确报错（见 snell.rs） |
 | WireGuard | Rust | 已 Rust（批次 C，开关默认关；smoltcp 客户端栈） |
 | Tailscale 客户端子集 | Rust | 已 Rust 子集（批次 D，开关默认关；控制面/DERP/disco/STUN/MagicDNS，限制见 README） |
-| TrustTunnel | Rust | 已 Rust（批次 D，开关默认关；H2 优先/H3、TCP/UDP，ICMP 仅编解码） |
+| TrustTunnel | Rust | 已 Rust（开关默认关；H2 优先/H3、TCP/UDP/ICMP echo 框架、多 endpoint/subscription） |
+| DoQ（RFC 9250） | Rust | 已 Rust（doq.rs，FFI orbit_doq_query，开关默认关） |
+| Trojan/VLESS/VMess UDP | Swift/Rust | Trojan UDP ASSOCIATE、VLESS cmd=2、VMess cmd=2 Swift；REALITY UDP Rust |
+| MITM 代理节点再加密 | Swift | SecureTransport 自定义 IO（TLSClientStream） |
+| LocalAPI / $httpAPI | Swift | 进程内分派 + 回环 HTTP 服务 |
+| 模块开关/更新、Widget、App Intents | Swift | 平台保留 |
 | SS2022 / VMess / Trojan / VLESS gRPC | Swift | 已验证保留，待逐个迁移 |
 | SS AEAD / SOCKS5 / HTTP(S) 上游 | Swift | 待迁移 |
 | 配置解析 SurgeParser / NodeURI | Swift | 待迁移（新协议配置面先行 Swift） |
@@ -114,13 +119,14 @@ rust/
 - REALITY：参数校验 Swift + 完整握手 Rust 自研 TLS 1.3
   （reality_tls.rs），连接经统一 FFI 事件模型走 Rust。
 - Hysteria2：HTTP/3 认证（h3 crate）、TCP stream、UDP
-  datagram 分片/重组、Salamander obfs（自定义 AsyncUdpSocket
-  包裹 quinn）、端口跳跃建连选端口、带宽广告 + BBR 近似
-  （Brutal 未实现）、pinSHA256。Gecko obfs / ECH 明确报错。
+  datagram 分片/重组、Salamander/Gecko obfs（自定义
+  AsyncUdpSocket 包裹 quinn）、端口跳跃、Brutal 固定速率
+  拥塞（quinn Controller 自研，丢包补偿）、ECH GREASE/真 ECH
+  （自研 HPKE RFC 9180）、pinSHA256。
 - TUIC v5：exporter token 认证、Connect、Packet
   native（datagram）/quic（单向流）双模式、分片/重组、
-  Dissociate、Heartbeat。0-RTT 未启用并明确标注
-  （reduce-rtt 配置明确报错）。
+  Dissociate、Heartbeat。reduce-rtt 启用 0-RTT early data
+  + 会话票据缓存。
 - 回环测试：沙箱禁止 UDP sendto，测试用内存 UDP socket 对
   跑完整 QUIC/TLS/协议握手（假服务器按公开规范脚本化）；
   真实服务端互通与真机均未验证。
@@ -129,9 +135,9 @@ rust/
 
 - Snell v5：clean-room 互操作（Surge 公开手册 + 社区公开
   协议分析），Argon2id/AES-128-GCM 帧、padding swap、
-  connect/connect-v2/UDP-over-TCP、obfs=http；Swift 只做
-  配置行/URI/订阅薄壳。QUIC Proxy Mode 与 reuse 连接池
-  未实现（README 注明）。v6 已确认内层不变与 mode 配置面，
+  connect/connect-v2/UDP-over-TCP、obfs=http、reuse 连接池
+  （60s 空闲/每节点 8 条）；Swift 只做配置行/URI/订阅薄壳。
+  QUIC Proxy Mode 无公开规范未实现（README 注明）。v6 已确认内层不变与 mode 配置面，
   PSK 派生整形外层无公开可复现规范，连接明确报错。
 - WireGuard：Noise IKpsk2/cookie/rekey/keepalive/
   allowed-ips 全 Rust；TCP/UDP 经 smoltcp 客户端栈（与
@@ -152,15 +158,16 @@ rust/
   与 smoltcp WgStack，不重复实现。引擎单 tokio 任务（与
   QUIC 共用 Manager 唯一 runtime），按节点配置缓存。
   Swift 只做 [Tailscale] 段/内联/URI/订阅配置面。
-  身份持久化、interactive login、allow-peer-access、
-  advertise-*、完整 magicsock 未实现并明确报错/标注。
+  身份密钥 App Group 持久化、interactive-login AuthURL
+  轮询注册已接线；allow-peer-access/advertise-*/完整
+  magicsock 未完整并标注。
 - TrustTunnel：按 AdGuard 开源 PROTOCOL.md/DEEP_LINK.md
   （Apache-2.0）自研（`trusttunnel.rs`）；H2 CONNECT 优先、
   H3 可选（复用 quinn/h3），会话按节点缓存复用、_check
-  探测、_udp2 多路复用；ICMP 仅编解码与 _icmp 原语，
-  转发面未接入。tt:// TLV 深链解析在 Swift 配置面。
-  anti-dpi/client-random/TLS 指纹模拟/subscription 拉取
-  未实现明确报错。
+  探测、_udp2 多路复用、_icmp echo 转发框架、多 endpoint
+  故障转移与 subscription-url 拉取；tt:// TLV 深链解析在
+  Swift 配置面。anti-dpi/client-random 以填充头近似，
+  TLS 指纹模拟明确报错。
 - 新增依赖 h2（MIT）、tokio-rustls（MIT OR Apache-2.0）、
   xsalsa20poly1305/salsa20（MIT OR Apache-2.0，DERP/disco
   NaCl box）；仍单一 workspace/Cargo.lock/静态库/运行时/

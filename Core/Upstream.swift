@@ -7,8 +7,22 @@ import Network
 import Security
 
 /// 上游连接建立：直连 TCP / HTTP(S) 代理 CONNECT / SOCKS5 握手 /
-/// Shadowsocks AEAD / Trojan / VLESS（后三者见 Shadowsocks.swift、TrojanVLESS.swift）。
-/// 全部基于 Network.framework 的 NWConnection，对外统一返回 ByteStream。
+/// Shadowsocks AEAD / Trojan / VLESS / VMess（见 Shadowsocks.swift、
+/// TrojanVLESS.swift、VMess.swift）。
+/// 全部基于 Network.framework 的 NWConnection，对外统一返回 ByteStream；
+/// UDP 中继会话（Trojan UDP ASSOCIATE / VLESS cmd=2 / VMess cmd=2）
+/// 经 connectUDP 返回 ProxyUDPSession，数据报边界由各协议帧格式保持。
+
+/// 一个固定目标的 UDP 中继会话（UDPRelay 按五元组建一个）。
+/// 约定：sendDatagram 一次一个数据报、顺序发送；receiveDatagram
+/// 一次返回一个完整数据报（空 Data 是合法的零长数据报），
+/// 返回 nil 表示对端正常关闭，协议错误抛错。receive 单消费者。
+protocol ProxyUDPSession: AnyObject, Sendable {
+    func sendDatagram(_ payload: Data) async throws
+    func receiveDatagram() async throws -> Data?
+    func cancel()
+}
+
 enum Upstream {
 
     enum UpstreamError: Error, CustomStringConvertible {
@@ -22,6 +36,190 @@ enum Upstream {
         }
     }
 
+    // MARK: - 节点参数校验（Trojan / VLESS / VMess）
+
+    /// 复制节点并替换/删除 options（flow 变体规范化等用）。
+    static func node(_ node: ProxyNode,
+                     replacingOptions changes: [String: String?]) -> ProxyNode {
+        var options = node.options
+        for (key, value) in changes {
+            if let value { options[key] = value }
+            else { options.removeValue(forKey: key) }
+        }
+        return ProxyNode(name: node.name, kind: node.kind, host: node.host,
+                         port: node.port, username: node.username,
+                         password: node.password, options: options)
+    }
+
+    /// 严格解析布尔选项：缺失/空返回 nil；无法识别的值明确报错，
+    /// 不按 false 静默处理（如 udp-relay=maybe、tls=on-off）。
+    static func parseBoolOption(node: ProxyNode, key: String) throws -> Bool? {
+        guard let raw = node.option(key)?
+            .trimmingCharacters(in: .whitespaces).lowercased(),
+            !raw.isEmpty else { return nil }
+        switch raw {
+        case "true", "1", "yes", "on": return true
+        case "false", "0", "no", "off": return false
+        default:
+            throw UpstreamError.badNode(
+                "节点 \(node.name) 参数 \(key)=\(raw) 不是布尔值"
+                + "（应为 true/false）")
+        }
+    }
+
+    /// 节点是否中继 UDP：udp-relay（Surge）与 udp（Clash/URI 习惯）
+    /// 两个开关都认，冲突或非法值明确报错；缺省开启。
+    static func udpRelayEnabled(node: ProxyNode) throws -> Bool {
+        let relay = try parseBoolOption(node: node, key: "udp-relay")
+        let udp = try parseBoolOption(node: node, key: "udp")
+        if let relay, let udp, relay != udp {
+            throw UpstreamError.badNode(
+                "节点 \(node.name) udp 与 udp-relay 冲突，不静默取一")
+        }
+        return relay ?? udp ?? true
+    }
+
+    /// Trojan/VLESS/VMess 的 options 白名单校验：未知或未实现参数
+    /// （如 fp 指纹伪装、ech、underlying-proxy、interface）明确报错，
+    /// 不静默忽略——与 Rust 协议的 rejectUnknownOptions 同一策略。
+    /// test-url/test-timeout 为测速元数据，允许出现。
+    static func validateStreamNodeOptions(node: ProxyNode) throws {
+        let common: Set<String> = [
+            "sni", "skip-cert-verify", "alpn", "tls", "security",
+            "transport", "type", "ws", "ws-path", "ws-headers",
+            "path", "host", "grpc", "grpc-service-name",
+            "service-name", "servicename", "mode", "multi-mode",
+            "multimode", "udp", "udp-relay", "test-url",
+            "test-timeout", "password", "username", "underlying-proxy",
+        ]
+        let extra: Set<String>
+        switch node.kind {
+        case .trojan:
+            extra = []
+        case .vless:
+            extra = ["uuid", "encryption", "flow", "reality",
+                     "pbk", "sid", "spx", "fp"]
+        case .vmess:
+            extra = ["uuid", "encrypt-method", "security-cipher",
+                     "cipher", "alter-id", "alterid", "aid",
+                     "header-type", "vmess-aead"]
+        default:
+            return
+        }
+        let allowed = common.union(extra)
+        for key in node.options.keys.sorted() where !allowed.contains(key) {
+            throw UpstreamError.badNode(
+                "节点 \(node.name) 参数 \(key) 未实现"
+                + "（\(node.kind.rawValue)），不静默忽略")
+        }
+        for key in ["tls", "ws", "grpc", "skip-cert-verify",
+                    "udp", "udp-relay", "reality",
+                    "multi-mode", "multimode"]
+        where node.option(key) != nil {
+            _ = try parseBoolOption(node: node, key: key)
+        }
+        // Surge vmess-aead：本实现即 AEAD 模式，true 放行；
+        // false 是旧 MD5 认证，未实现明确报错。
+        if node.kind == .vmess,
+           let aead = try parseBoolOption(node: node,
+                                          key: "vmess-aead"),
+           !aead {
+            throw UpstreamError.badNode(
+                "vmess vmess-aead=false 的旧 MD5 认证模式未实现"
+                + "（节点 \(node.name)，仅支持 AEAD）")
+        }
+        // REALITY 专属参数出现在非 REALITY 节点上多半是配置写错
+        // （或指望 uTLS 指纹伪装，未实现），明确报错不静默丢弃。
+        if node.kind == .vless, !RustProtocols.isReality(node: node) {
+            for key in ["pbk", "sid", "spx", "fp"] {
+                if let value = node.option(key), !value.isEmpty {
+                    throw UpstreamError.badNode(
+                        "节点 \(node.name) 参数 \(key) 仅 REALITY 可用"
+                        + "（当前 security 非 reality，未实现该用法）")
+                }
+            }
+        }
+    }
+
+    /// Trojan/VLESS/VMess UDP 建连前的同步校验（options 白名单、
+    /// udp 开关、security/encryption/transport、flow 策略、
+    /// 必填凭据）：UDPRelay 建会话时先跑，配置错误同步失败
+    /// 并限流日志，不为每个数据报反复建会话。connectUDP
+    /// 内部同样调用（REALITY 的分派错误在此之后）。
+    static func validateUDPNode(node: ProxyNode,
+                                targetPort: Int) throws {
+        guard (1...65535).contains(targetPort) else {
+            throw UpstreamError.badNode("目标端口无效：\(targetPort)")
+        }
+        try validateStreamNodeOptions(node: node)
+        guard try udpRelayEnabled(node: node) else {
+            throw UpstreamError.badNode(
+                "节点 \(node.name) 配置 udp-relay=false，不中继 UDP")
+        }
+        guard let host = node.host, let port = node.port,
+              !host.isEmpty, (1...65535).contains(port) else {
+            throw UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
+        }
+        _ = try ProxyTransport.kind(node: node)
+        let security = node.option("security")?.lowercased() ?? ""
+        switch node.kind {
+        case .trojan:
+            guard ["", "none", "tls"].contains(security) else {
+                throw UpstreamError.badNode(
+                    "Trojan security=\(security) 未实现（节点 \(node.name)）")
+            }
+            guard let password = node.password
+                    ?? node.option("password"), !password.isEmpty else {
+                throw UpstreamError.badNode(
+                    "节点 \(node.name) 缺少 password")
+            }
+        case .vmess:
+            guard ["", "none", "tls"].contains(security) else {
+                throw UpstreamError.badNode(
+                    "VMess security=\(security) 未实现（节点 \(node.name)）")
+            }
+            try VMess.validateAlterID(node: node)
+            guard let uuidRaw = node.option("uuid") ?? node.username,
+                  TrojanVLESS.parseUUID(uuidRaw) != nil else {
+                throw UpstreamError.badNode(
+                    "节点 \(node.name) 缺少有效 uuid")
+            }
+            if let headerType = node.option("header-type")?.lowercased(),
+               !headerType.isEmpty, headerType != "none" {
+                throw UpstreamError.badNode(
+                    "vmess header type=\(headerType) 伪装未实现"
+                    + "（节点 \(node.name)）")
+            }
+            _ = try VMess.Security.parse(
+                node.option("encrypt-method")
+                    ?? node.option("security-cipher")
+                    ?? node.option("cipher"))
+        case .vless:
+            guard ["", "none", "tls", "reality"].contains(security)
+            else {
+                throw UpstreamError.badNode(
+                    "VLESS security=\(security) 未实现（节点 \(node.name)）")
+            }
+            if let encryption = node.option("encryption")?.lowercased(),
+               !["", "none"].contains(encryption) {
+                throw UpstreamError.badNode(
+                    "VLESS encryption=\(encryption) 未实现"
+                    + "（节点 \(node.name)）")
+            }
+            guard let uuidRaw = node.option("uuid") ?? node.username,
+                  TrojanVLESS.parseUUID(uuidRaw) != nil else {
+                throw UpstreamError.badNode(
+                    "节点 \(node.name) 缺少有效 uuid")
+            }
+            _ = try TrojanVLESS.validateVLESSUDP(
+                node: node, targetPort: targetPort)
+        default:
+            throw UpstreamError.badNode(
+                "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发"
+                + "（本入口仅 trojan/vless/vmess）")
+        }
+    }
+
     // MARK: - 基础 TCP 连接
 
     /// 建立 TCP 连接，可选 TLS。
@@ -32,6 +230,92 @@ enum Upstream {
     /// 上游建连/握手统一超时（秒）。NWConnection 自身无连接超时，
     /// 黑洞地址会让 connect 悬挂到系统 TCP 超时（分钟级），必须自加。
     static let connectTimeout: TimeInterval = 15
+
+    // MARK: - underlying-proxy 链式代理
+
+    private static let registryLock = NSLock()
+    private static var nodeRegistry: [String: ProxyNode] = [:]
+
+    /// RuleEngine 初始化/更新时注册全部节点，供 underlying-proxy
+    /// 按名查找前置节点。
+    static func registerNodes(_ nodes: [ProxyNode]) {
+        registryLock.lock()
+        for node in nodes { nodeRegistry[node.name] = node }
+        registryLock.unlock()
+    }
+
+    static func registeredNode(named name: String) -> ProxyNode? {
+        registryLock.lock(); defer { registryLock.unlock() }
+        return nodeRegistry[name]
+    }
+
+    /// 拨号到节点服务器 host:port（可选 TLS）。节点配置
+    /// underlying-proxy=<前置节点名> 时先经前置节点建连到
+    /// host:port，再在该字节流上叠 TLS（TLSClientStream）；
+    /// 前置节点自身也可链式（深度上限 4 防环）。DIRECT/空为直连。
+    static func dial(node: ProxyNode, host: String, port: Int,
+                     useTLS: Bool = false, tlsServerName: String? = nil,
+                     skipCertVerify: Bool = false,
+                     tlsALPN: [String] = [],
+                     timeout: TimeInterval = connectTimeout,
+                     depth: Int = 0) async throws -> any ByteStream {
+        let underlyingName = node.option("underlying-proxy")?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        if underlyingName.isEmpty
+            || underlyingName.uppercased() == "DIRECT" {
+            let conn = try await tcpConnect(
+                host: host, port: port, useTLS: useTLS,
+                tlsServerName: tlsServerName,
+                skipCertVerify: skipCertVerify, tlsALPN: tlsALPN,
+                timeout: timeout)
+            return NWConnectionStream(conn)
+        }
+        guard depth < 4 else {
+            throw UpstreamError.badNode(
+                "underlying-proxy 链过深/成环（节点 \(node.name)）")
+        }
+        guard let underlying = registeredNode(named: underlyingName)
+        else {
+            throw UpstreamError.badNode(
+                "underlying-proxy=\(underlyingName) 节点不存在"
+                + "（节点 \(node.name)）")
+        }
+        switch underlying.kind {
+        case .hysteria2, .tuic, .snell, .wireguard, .tailscale,
+             .trusttunnel:
+            throw UpstreamError.badNode(
+                "underlying-proxy 前置节点 \(underlyingName) 为 Rust "
+                + "协议，链式未实现（节点 \(node.name)）")
+        case .reject:
+            throw UpstreamError.badNode(
+                "underlying-proxy 不能为 REJECT（节点 \(node.name)）")
+        default:
+            break
+        }
+        if RustProtocols.isReality(node: underlying) {
+            throw UpstreamError.badNode(
+                "underlying-proxy 前置节点 \(underlyingName) 为 "
+                + "REALITY，链式未实现（节点 \(node.name)）")
+        }
+        let base = try await connect(
+            node: underlying, targetHost: host, targetPort: port,
+            timeout: timeout, depth: depth + 1)
+        if !useTLS { return base }
+        let tls = TLSClientStream(
+            inner: base, serverName: tlsServerName ?? host,
+            skipCertVerify: skipCertVerify,
+            alpn: tlsALPN.isEmpty ? ["http/1.1"] : tlsALPN)
+        do {
+            try await withHandshakeDeadline(
+                timeout, onTimeout: { tls.cancel() }) {
+                try await tls.handshake()
+            }
+        } catch {
+            tls.cancel()
+            throw error
+        }
+        return tls
+    }
 
     static func tcpConnect(host: String, port: Int, useTLS: Bool = false,
                            tlsServerName: String? = nil,
@@ -140,7 +424,12 @@ enum Upstream {
     /// 注意：ss/trojan/vless 无握手确认，返回成功不代表服务端已接受，
     /// 认证失败会在首包收发时暴露。
     static func connect(node: ProxyNode, targetHost: String, targetPort: Int,
-                        timeout: TimeInterval = connectTimeout) async throws -> any ByteStream {
+                        timeout: TimeInterval = connectTimeout,
+                        depth: Int = 0) async throws -> any ByteStream {
+        guard !targetHost.isEmpty, (1...65535).contains(targetPort) else {
+            throw UpstreamError.badNode(
+                "目标无效：\(targetHost):\(targetPort)")
+        }
         switch node.kind {
         case .direct:
             return NWConnectionStream(try await tcpConnect(host: targetHost, port: targetPort, timeout: timeout))
@@ -150,47 +439,64 @@ enum Upstream {
             guard let host = node.host, let port = node.port else {
                 throw UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
             }
-            let conn = try await tcpConnect(host: host, port: port, useTLS: node.kind == .https,
-                                            tlsServerName: node.option("sni"),
-                                            skipCertVerify: node.boolOption("skip-cert-verify"),
-                                            timeout: timeout)
+            let stream = try await dial(
+                node: node, host: host, port: port,
+                useTLS: node.kind == .https,
+                tlsServerName: node.option("sni"),
+                skipCertVerify: node.boolOption("skip-cert-verify"),
+                timeout: timeout, depth: depth)
+            let reader = StreamReader(stream)
             do {
-              try await withHandshakeDeadline(timeout, onTimeout: { conn.cancel() }) {
-                var req = "CONNECT \(targetHost):\(targetPort) HTTP/1.1\r\nHost: \(targetHost):\(targetPort)\r\n"
+              try await withHandshakeDeadline(timeout, onTimeout: { stream.cancel() }) {
+                // IPv6 目标在 CONNECT 请求行/Host 中须加方括号。
+                let authority = targetHost.contains(":")
+                    && !targetHost.hasPrefix("[")
+                    ? "[\(targetHost)]:\(targetPort)"
+                    : "\(targetHost):\(targetPort)"
+                var req = "CONNECT \(authority) HTTP/1.1\r\nHost: \(authority)\r\n"
                 if let u = node.username {
                     let cred = "\(u):\(node.password ?? "")"
                     req += "Proxy-Authorization: Basic \(Data(cred.utf8).base64EncodedString())\r\n"
                 }
                 req += "\r\n"
-                try await send(conn, Data(req.utf8))
-                let head = try await readHTTPHead(conn)
-                guard head.contains(" 200") else {
+                try await stream.send(Data(req.utf8))
+                let headData = try await reader.readUntil(
+                    Data("\r\n\r\n".utf8), limit: 64 * 1024)
+                let head = String(decoding: headData, as: UTF8.self)
+                let statusCode = head.split(separator: "\r\n").first?
+                    .split(separator: " ").dropFirst().first
+                    .flatMap { Int($0) }
+                guard statusCode == 200 else {
                     throw UpstreamError.handshakeFailed("上游 HTTP 代理 CONNECT 失败：\(head.prefix(80))")
                 }
               }
             } catch {
-                conn.cancel(); throw error
+                stream.cancel(); throw error
             }
-            return NWConnectionStream(conn)
+            return BufferedByteStream(base: stream, initial: reader.buffer)
         case .socks5:
             guard let host = node.host, let port = node.port else {
                 throw UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
             }
-            let conn = try await tcpConnect(host: host, port: port, timeout: timeout)
+            let stream = try await dial(
+                node: node, host: host, port: port,
+                timeout: timeout, depth: depth)
+            let reader = StreamReader(stream)
             do {
-                try await withHandshakeDeadline(timeout, onTimeout: { conn.cancel() }) {
-                    try await socks5Handshake(conn, node: node,
+                try await withHandshakeDeadline(timeout, onTimeout: { stream.cancel() }) {
+                    try await socks5Handshake(stream, reader: reader, node: node,
                                               targetHost: targetHost, targetPort: targetPort)
                 }
             } catch {
-                conn.cancel(); throw error
+                stream.cancel(); throw error
             }
-            return NWConnectionStream(conn)
+            return BufferedByteStream(base: stream, initial: reader.buffer)
         case .ss:
             // plugin（simple-obfs http/tls 支持，其余明确报错）与
             // 2022 方法分派都在 Shadowsocks.connect 内处理。
             return try await Shadowsocks.connect(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
         case .trojan:
+            try validateStreamNodeOptions(node: node)
             if let security = node.option("security")?.lowercased(),
                !["", "none", "tls"].contains(security) {
                 throw UpstreamError.badNode(
@@ -200,6 +506,7 @@ enum Upstream {
             _ = try ProxyTransport.kind(node: node)
             return try await TrojanVLESS.connectTrojan(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
         case .vmess:
+            try validateStreamNodeOptions(node: node)
             if let security = node.option("security")?.lowercased(),
                !["", "none", "tls"].contains(security) {
                 throw UpstreamError.badNode(
@@ -208,6 +515,7 @@ enum Upstream {
             _ = try ProxyTransport.kind(node: node)
             return try await VMess.connect(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
         case .vless:
+            try validateStreamNodeOptions(node: node)
             // 未知 security/transport/encryption 明确报错，禁止静默降级明文。
             if let security = node.option("security")?.lowercased(),
                !["", "none", "tls", "reality"].contains(security) {
@@ -220,20 +528,60 @@ enum Upstream {
                 throw UpstreamError.badNode(
                     "VLESS encryption=\(encryption) 未实现（节点 \(node.name)）")
             }
+            // flow=xtls-rprx-vision-udp443 是客户端本地的 UDP/443
+            // 放行策略，线格式与 xtls-rprx-vision 相同：TCP 路径
+            // 规范化后再校验/建连（UDP 路径见 TrojanVLESS）。
+            let effectiveNode = TrojanVLESS.normalizedNodeForTCP(node)
             // flow/REALITY 组合校验在 RustProtocols；REALITY
             // 完整握手走 Rust 协议库，其余 VLESS 走 Swift。
-            _ = try RustProtocols.validateVLESS(node: node)
-            if RustProtocols.isReality(node: node) {
+            _ = try RustProtocols.validateVLESS(node: effectiveNode)
+            if RustProtocols.isReality(node: effectiveNode) {
                 return try await RustProtocols.connectTCP(
-                    node: node, targetHost: targetHost,
+                    node: effectiveNode, targetHost: targetHost,
                     targetPort: targetPort, timeout: timeout)
             }
-            return try await TrojanVLESS.connectVLESS(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
+            return try await TrojanVLESS.connectVLESS(node: effectiveNode, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
         case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
             // Rust 协议客户端（统一 FFI 事件模型）。
             return try await RustProtocols.connectTCP(
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)
+        }
+    }
+
+    /// 建立到 targetHost:targetPort 的 UDP 中继会话
+    /// （Trojan UDP ASSOCIATE / VLESS cmd=2 / VMess cmd=2）。
+    /// VLESS REALITY 的 UDP 在 Rust 协议库（reality_tls run_udp），
+    /// 由 UDPRelay 经 RustProtocols.openUDP 分派，不走本函数；
+    /// direct/socks5/ss/Rust 协议同样在 UDPRelay 分派。
+    /// udp-relay/udp=false 的节点在此明确报错，不静默直连。
+    static func connectUDP(node: ProxyNode, targetHost: String,
+                           targetPort: Int,
+                           timeout: TimeInterval = connectTimeout)
+        async throws -> any ProxyUDPSession {
+        try validateUDPNode(node: node, targetPort: targetPort)
+        switch node.kind {
+        case .trojan:
+            return try await TrojanVLESS.connectTrojanUDP(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .vmess:
+            return try await VMess.connectUDP(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .vless:
+            if RustProtocols.isReality(node: node) {
+                throw UpstreamError.badNode(
+                    "VLESS REALITY UDP 走 Rust 协议库"
+                    + "（节点 \(node.name)，由 UDPRelay 分派 openUDP）")
+            }
+            return try await TrojanVLESS.connectVLESSUDP(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        default:
+            // validateUDPNode 已对其它类型报错，此处不可达。
+            throw UpstreamError.badNode(
+                "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发")
         }
     }
 
@@ -250,12 +598,13 @@ enum Upstream {
 
     // MARK: - SOCKS5（RFC 1928 / 1929）
 
-    static func socks5Handshake(_ conn: NWConnection, node: ProxyNode,
+    static func socks5Handshake(_ stream: any ByteStream,
+                                reader: StreamReader, node: ProxyNode,
                                 targetHost: String, targetPort: Int) async throws {
         // 1) 方法协商：无认证(0x00) + 用户名密码(0x02，如有凭据)
         let methods: [UInt8] = node.username == nil ? [0x00] : [0x00, 0x02]
-        try await send(conn, Data([0x05, UInt8(methods.count)] + methods))
-        let sel = [UInt8](try await receiveExact(conn, 2))
+        try await stream.send(Data([0x05, UInt8(methods.count)] + methods))
+        let sel = [UInt8](try await reader.readExact(2))
         guard sel[0] == 0x05 else { throw UpstreamError.handshakeFailed("SOCKS5 版本不符") }
         switch sel[1] {
         case 0x00:
@@ -264,8 +613,8 @@ enum Upstream {
             guard let u = node.username else { throw UpstreamError.handshakeFailed("上游要求认证但未配置用户名") }
             let ub = [UInt8](u.utf8), pb = [UInt8]((node.password ?? "").utf8)
             guard ub.count <= 255, pb.count <= 255 else { throw UpstreamError.badNode("用户名/密码过长") }
-            try await send(conn, Data([0x01, UInt8(ub.count)] + ub + [UInt8(pb.count)] + pb))
-            let auth = [UInt8](try await receiveExact(conn, 2))
+            try await stream.send(Data([0x01, UInt8(ub.count)] + ub + [UInt8(pb.count)] + pb))
+            let auth = [UInt8](try await reader.readExact(2))
             guard auth[1] == 0x00 else { throw UpstreamError.handshakeFailed("SOCKS5 用户名密码认证失败") }
         default:
             throw UpstreamError.handshakeFailed("SOCKS5 无可接受的认证方法：\(sel[1])")
@@ -276,26 +625,30 @@ enum Upstream {
         var req: [UInt8] = [0x05, 0x01, 0x00]
         if let ip = RuleEngine.ipv4(targetHost) {
             req += [0x01, UInt8(ip >> 24), UInt8((ip >> 16) & 0xFF), UInt8((ip >> 8) & 0xFF), UInt8(ip & 0xFF)]
+        } else if let v6 = RuleEngine.ipv6Bytes(
+            targetHost.trimmingCharacters(
+                in: CharacterSet(charactersIn: "[]"))) {
+            req += [0x04] + v6
         } else {
             let hb = [UInt8](targetHost.utf8)
             guard hb.count <= 255 else { throw UpstreamError.badNode("目标主机名过长") }
             req += [0x03, UInt8(hb.count)] + hb
         }
         req += [UInt8(targetPort >> 8), UInt8(targetPort & 0xFF)]
-        try await send(conn, Data(req))
+        try await stream.send(Data(req))
 
         // 3) 响应：VER REP RSV ATYP BND.ADDR BND.PORT
-        let head = [UInt8](try await receiveExact(conn, 4))
+        let head = [UInt8](try await reader.readExact(4))
         guard head[0] == 0x05 else { throw UpstreamError.handshakeFailed("SOCKS5 响应版本不符") }
         guard head[1] == 0x00 else { throw UpstreamError.handshakeFailed("SOCKS5 CONNECT 失败，REP=\(head[1])") }
         let addrLen: Int
         switch head[3] {
         case 0x01: addrLen = 4
         case 0x04: addrLen = 16
-        case 0x03: addrLen = Int([UInt8](try await receiveExact(conn, 1))[0])
+        case 0x03: addrLen = Int([UInt8](try await reader.readExact(1))[0])
         default: throw UpstreamError.handshakeFailed("SOCKS5 响应 ATYP 未知：\(head[3])")
         }
-        _ = try await receiveExact(conn, addrLen + 2)
+        _ = try await reader.readExact(addrLen + 2)
     }
 }
 
@@ -321,4 +674,31 @@ final class ResumeOnce: @unchecked Sendable {
         }
         return true
     }
+}
+
+
+/// 握手后带残留缓冲的字节流（CONNECT/SOCKS5 握手多读字节不丢）。
+final class BufferedByteStream: ByteStream, @unchecked Sendable {
+    private let base: any ByteStream
+    private let lock = NSLock()
+    private var initial: Data?
+
+    init(base: any ByteStream, initial: Data) {
+        self.base = base
+        self.initial = initial.isEmpty ? nil : initial
+    }
+
+    func send(_ data: Data) async throws { try await base.send(data) }
+
+    func receive() async throws -> Data? {
+        lock.lock()
+        let buffered = initial
+        initial = nil
+        lock.unlock()
+        if let buffered { return buffered }
+        return try await base.receive()
+    }
+
+    func cancel() { base.cancel() }
+    func closeWrite() async { await base.closeWrite() }
 }

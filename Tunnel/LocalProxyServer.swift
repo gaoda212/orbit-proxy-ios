@@ -8,11 +8,10 @@ import Network
 /// - 每条连接结束（或失败）时向 TrafficStore 记一条流量记录。
 /// - 第四期重写/MITM：普通 HTTP 请求先过 URL Rewrite（302/307/reject 系
 ///   直接合成响应）与 Header Rewrite（http-request 阶段）；CONNECT 命中
-///   [MITM] hostname 且规则决策为 DIRECT 时走 MITM TLS 终止（见
-///   MITM.swift，含非 DIRECT 无法再加密而回退透传的平台限制）。
-///   非 MITM 的 CONNECT 内部 URL 不可见，不做重写；普通 HTTP 的
-///   http-response 阶段 Header Rewrite 不应用（响应经 Relay 不透明转发，
-///   解析响应需改泵结构；MITM 路径内两阶段都应用）。
+///   [MITM] hostname 时走 MITM TLS 终止（DIRECT 直连 TLS、代理节点
+///   经 TLSClientStream 再加密，见 MITM.swift）。
+///   普通 HTTP 同样应用 http-request/http-response 脚本钩子与两阶段
+///   Header/Body Rewrite（命中脚本时缓冲响应头判定）。
 /// 限制：仅 TCP；UDP/QUIC 不经系统 HTTP 代理，不处理（见 README）。
 final class LocalProxyServer {
     private let engine: RuleEngine
@@ -109,7 +108,7 @@ final class LocalProxyServer {
             var sentConnectOK = false
             do {
                 let (head, rest) = try await readHead(client)
-                guard let request = HTTPProxyRequest.parse(head) else {
+                guard var request = HTTPProxyRequest.parse(head) else {
                     try? await Upstream.send(client, Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
                     client.cancel(); return
                 }
@@ -174,6 +173,102 @@ final class LocalProxyServer {
                     }
                 }
 
+                // 普通 HTTP 脚本钩子（http-request）：与 MITM 路径同一
+                // 适配层。脚本可改头/体/URL、短路响应或中断。
+                if !request.isConnect, let hook = scriptHook,
+                   hook.mitmHasRequestScripts(url: request.target) {
+                    if hook.mitmWantsRequestBody(url: request.target),
+                       collectedRequestBody == nil,
+                       let head = HTTPHead.parse(Data(request.head.utf8)) {
+                        do {
+                            let framing = try HTTPFraming.requestFraming(head)
+                            collectedRequestBody = try await Self.collectBody(
+                                initial: effectiveRest, stream: clientStream,
+                                framing: framing,
+                                cap: BodyRewriteEngine.maxBodyBytes)
+                            effectiveRest = Data()
+                        } catch {
+                            try? await clientStream.send(Data(
+                                "HTTP/1.1 413 Payload Too Large\r\n\r\n".utf8))
+                            client.cancel(); return
+                        }
+                    }
+                    let parsedHead = HTTPHead.parse(Data(request.head.utf8))
+                    let message = MITMHTTPMessage(
+                        method: request.method, url: request.target,
+                        headers: parsedHead?.headers ?? [],
+                        body: collectedRequestBody)
+                    do {
+                        switch try await hook.mitmProcessRequest(message) {
+                        case .respond(let resp):
+                            let payload = Self.serializeScriptResponse(resp)
+                            try? await clientStream.send(payload)
+                            TrafficStore.append(TrafficRecord(
+                                time: startTime, host: request.host,
+                                port: request.port, rule: "SCRIPT",
+                                policy: "SCRIPT",
+                                download: Int64(payload.count), failed: false))
+                            client.cancel(); return
+                        case .abort(let reason):
+                            NSLog("[Orbit] 脚本中断请求 \(request.target)：\(reason)")
+                            try? await clientStream.send(Data(
+                                "HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
+                            client.cancel(); return
+                        case .proceed(let modified):
+                            if var head = parsedHead {
+                                head.headers = modified.headers
+                                request.head = String(
+                                    decoding: head.serialized(), as: UTF8.self)
+                            }
+                            if let body = modified.body {
+                                collectedRequestBody = body
+                                effectiveRest = Data()
+                            }
+                            if modified.url != request.target,
+                               let url = URL(string: modified.url),
+                               let host = url.host {
+                                request.target = modified.url
+                                request.host = host
+                                request.port = url.port
+                                    ?? (url.scheme == "https" ? 443 : 80)
+                                // Host 头同步新目标，避免打错虚拟主机。
+                                if var head = HTTPHead.parse(
+                                    Data(request.head.utf8)) {
+                                    let hostValue = host.contains(":")
+                                        && !host.hasPrefix("[")
+                                        ? "[\(host)]" : host
+                                    head.set("Host", request.port == 80
+                                        ? hostValue
+                                        : "\(hostValue):\(request.port)")
+                                    request.head = String(
+                                        decoding: head.serialized(),
+                                        as: UTF8.self)
+                                }
+                            }
+                        }
+                    } catch {
+                        NSLog("[Orbit] http-request 脚本失败，放行：\(error)")
+                    }
+                }
+
+                // [IP Rewrite]：目标 IP 字面量改写，from/to 均可带端口
+                // （1.2.3.4:443 = 5.6.7.8:8443）；from 带端口时须
+                // 端口也匹配，to 带端口时同步改目标端口。
+                for rewrite in profile.ipRewrites {
+                    guard let from = HTTPProxyRequest.splitHostPort(
+                            rewrite.from, defaultPort: -1),
+                          from.0 == request.host,
+                          from.1 == -1 || from.1 == request.port,
+                          let to = HTTPProxyRequest.splitHostPort(
+                            rewrite.to, defaultPort: -1)
+                    else { continue }
+                    NSLog("[Orbit] IP Rewrite \(request.host)"
+                          + " -> \(rewrite.to)")
+                    request.host = to.0
+                    if to.1 != -1 { request.port = to.1 }
+                    break
+                }
+
                 // USER-AGENT / URL-REGEX 上下文：普通 HTTP 有完整 URL 与
                 // UA 头；CONNECT 只有 host:port（UA 头若带了仍可匹配，
                 // URL 路径在 TLS 内不可见，URL-REGEX 不命中）。
@@ -200,87 +295,75 @@ final class LocalProxyServer {
                 let upstream: any ByteStream
                 if request.isConnect,
                    MITMHostnameMatcher.shouldIntercept(host: request.host,
-                                                      config: profile.mitm) {
+                                                      config: profile.mitm)
+                    || Self.forceHTTPEngine(host: request.host,
+                                           port: request.port,
+                                           profile: profile) {
                     caStore.configure(mitm: profile.mitm)
-                    if node.kind == .direct {
-                        // MITM：先起回环 TLS listener（identity 签发失败在此
-                        // 抛错、尚未回 200，可回退透传），再回 200 并把客户端
-                        // 与拼接端点原始转发；解密会话内部应用重写/脚本并
-                        // 重新加密转发，流量按解密后字节记录。
-                        let terminator = MITMTerminator(
-                            context: MITMContext(host: request.host, port: request.port,
-                                                 profile: profile, scriptHook: scriptHook,
-                                                 urlEngine: engines.url,
-                                                 headerEngine: engines.header,
-                                                 mapLocalEngine: engines.mapLocal,
-                                                 bodyEngine: engines.body),
-                            caStore: caStore, queue: queue)
-                        let terminatorKey = UUID()
-                        var splice: NWConnection?
-                        do {
-                            splice = try await terminator.start { [weak self] result in
-                                if let self {
-                                    self.lock.lock()
-                                    self.terminators.removeValue(forKey: terminatorKey)
-                                    self.lock.unlock()
-                                }
-                                TrafficStore.append(TrafficRecord(
-                                    time: startTime, host: request.host,
-                                    port: request.port, rule: decision.rule,
-                                    policy: node.name, upload: result.upload,
-                                    download: result.download, failed: result.failed))
+                    // DIRECT 与代理节点均可 MITM（代理节点经 TLSClientStream 再加密）
+                    // MITM：先起回环 TLS listener（identity 签发失败在此
+                    // 抛错、尚未回 200，可回退透传），再回 200 并把客户端
+                    // 与拼接端点原始转发；解密会话内部应用重写/脚本并
+                    // 重新加密转发，流量按解密后字节记录。
+                    let terminator = MITMTerminator(
+                        context: MITMContext(host: request.host, port: request.port,
+                                             profile: profile, scriptHook: scriptHook,
+                                             urlEngine: engines.url,
+                                             headerEngine: engines.header,
+                                             mapLocalEngine: engines.mapLocal,
+                                             bodyEngine: engines.body, node: node),
+                        caStore: caStore, queue: queue)
+                    let terminatorKey = UUID()
+                    var splice: NWConnection?
+                    do {
+                        splice = try await terminator.start { [weak self] result in
+                            if let self {
+                                self.lock.lock()
+                                self.terminators.removeValue(forKey: terminatorKey)
+                                self.lock.unlock()
                             }
-                        } catch {
-                            NSLog("[Orbit] MITM 启动失败（\(request.host)），回退透传：\(error)")
+                            TrafficStore.append(TrafficRecord(
+                                time: startTime, host: request.host,
+                                port: request.port, rule: decision.rule,
+                                policy: node.name, upload: result.upload,
+                                download: result.download, failed: result.failed))
                         }
-                        if let splice {
-                            lock.lock(); terminators[terminatorKey] = terminator; lock.unlock()
-                            // 流量改由 terminator onFinish 记录，外层 catch 不再重复记。
-                            recordContext = nil
-                            try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
-                            sentConnectOK = true
-                            let spliceStream = NWConnectionStream(splice)
-                            upstreamRef = spliceStream
-                            if !rest.isEmpty { try await spliceStream.send(rest) }
-                            let relayKey = UUID()
-                            // 拼接 Relay 只搬运 TLS 密文字节，不计流量
-                            // （MITM 会话按明文字节经 onFinish 记录，避免重复）。
-                            let relay = Relay(client: clientStream, upstream: spliceStream) { [weak self] _, _, _ in
-                                if let self {
-                                    self.lock.lock()
-                                    self.relays.removeValue(forKey: relayKey)
-                                    self.lock.unlock()
-                                }
-                            }
-                            lock.lock(); relays[relayKey] = relay; lock.unlock()
-                            relay.start()
-                            return
-                        }
-                        // MITM 启动失败：落入下方普通 CONNECT 透传。
-                        upstream = try await Upstream.connect(node: node,
-                                                              targetHost: request.host,
-                                                              targetPort: request.port)
-                        upstreamRef = upstream
+                    } catch {
+                        NSLog("[Orbit] MITM 启动失败（\(request.host)），回退透传：\(error)")
+                    }
+                    if let splice {
+                        lock.lock(); terminators[terminatorKey] = terminator; lock.unlock()
+                        // 流量改由 terminator onFinish 记录，外层 catch 不再重复记。
+                        recordContext = nil
                         try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
                         sentConnectOK = true
-                        if !rest.isEmpty {
-                            try await upstream.send(rest)
-                            initialUpload += Int64(rest.count)
+                        let spliceStream = NWConnectionStream(splice)
+                        upstreamRef = spliceStream
+                        if !rest.isEmpty { try await spliceStream.send(rest) }
+                        let relayKey = UUID()
+                        // 拼接 Relay 只搬运 TLS 密文字节，不计流量
+                        // （MITM 会话按明文字节经 onFinish 记录，避免重复）。
+                        let relay = Relay(client: clientStream, upstream: spliceStream) { [weak self] _, _, _ in
+                            if let self {
+                                self.lock.lock()
+                                self.relays.removeValue(forKey: relayKey)
+                                self.lock.unlock()
+                            }
                         }
-                    } else {
-                        // 非 DIRECT 节点之上无公开 API 再套 TLS 客户端，
-                        // MITM 无法重新加密，回退透传（见 MITM.swift 限制 3）。
-                        NSLog("[Orbit] \(request.host) 命中 MITM 但节点为 \(node.name)（非 DIRECT），回退透传不解密")
-                        upstream = try await Upstream.connect(node: node,
-                                                              targetHost: request.host,
-                                                              targetPort: request.port)
-                        upstreamRef = upstream
-                        try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
-                        sentConnectOK = true
-                        if !rest.isEmpty {
-                            try await upstream.send(rest)
-                            initialUpload += Int64(rest.count)
-                        }
+                        lock.lock(); relays[relayKey] = relay; lock.unlock()
+                        relay.start()
+                        return
+                    }
+                    // MITM 启动失败：落入下方普通 CONNECT 透传。
+                    upstream = try await Upstream.connect(node: node,
+                                                          targetHost: request.host,
+                                                          targetPort: request.port)
+                    upstreamRef = upstream
+                    try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+                    sentConnectOK = true
+                    if !rest.isEmpty {
+                        try await upstream.send(rest)
+                        initialUpload += Int64(rest.count)
                     }
                 } else if request.isConnect {
                     upstream = try await Upstream.connect(node: node,
@@ -348,22 +431,34 @@ final class LocalProxyServer {
                     initialUpload += Int64(payload.count)
                 }
 
-                // Body Rewrite（响应阶段，普通 HTTP）：命中时缓冲响应
-                // 改写后回客户端并关连接；未命中走流式 Relay。
-                if !request.isConnect,
-                   engines.body.matches(phase: "http-response",
-                                        url: request.target) {
+                // 响应阶段处理（普通 HTTP）：仅当 Body/Header Rewrite
+                // 或 http-response 脚本命中该 URL 时才走缓冲/组帧
+                // 路径并关连接；否则流式 Relay 保 keep-alive。
+                // Upgrade 请求（WebSocket 等）不缓冲，走 Relay 原始转发。
+                let responseWorkNeeded =
+                    engines.body.matches(phase: "http-response",
+                                         url: request.target)
+                    || engines.header.hasRules(phase: .response)
+                    || (scriptHook?.mitmHasResponseScripts(
+                        url: request.target) ?? false)
+                let isUpgradeRequest = request.head.lowercased()
+                    .contains("\r\nupgrade:")
+                if !request.isConnect, responseWorkNeeded,
+                   !isUpgradeRequest {
                     do {
                         let download = try await Self.forwardBufferedResponse(
                             upstream: upstream, client: clientStream,
                             method: request.method, url: request.target,
                             bodyEngine: engines.body,
-                            headerEngine: engines.header)
+                            headerEngine: engines.header,
+                            scriptHook: scriptHook)
                         TrafficStore.append(TrafficRecord(
                             time: startTime, host: request.host,
                             port: request.port, rule: decision.rule,
                             policy: node.name, upload: initialUpload,
-                            download: download, failed: false))
+                            download: download, failed: false,
+                            requestBodyPreview: collectedRequestBody
+                                .flatMap { String(data: $0, encoding: .utf8) }))
                     } catch {
                         NSLog("[Orbit] 响应体改写转发失败 \(request.target)：\(error)")
                         TrafficStore.append(TrafficRecord(
@@ -408,6 +503,26 @@ final class LocalProxyServer {
                 client.cancel()
             }
         }
+    }
+
+    /// [General] force-http-engine-hosts：host[:port] 列表命中时
+    /// 强制走 HTTP 引擎（MITM 解密后重写/脚本），即使不在
+    /// [MITM] hostname 内（仍需 CA 信任）。
+    static func forceHTTPEngine(host: String, port: Int,
+                                profile: Profile) -> Bool {
+        let raw = profile.general["force-http-engine-hosts"] ?? ""
+        for item in raw.split(separator: ",") {
+            let entry = item.trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            if entry == host.lowercased()
+                || entry == "\(host.lowercased()):\(port)"
+                || (entry.hasPrefix("*.")
+                    && host.lowercased().hasSuffix(
+                        String(entry.dropFirst()))) {
+                return true
+            }
+        }
+        return false
     }
 
     /// 客户端源端口（IN-PORT/SRC-PORT 规则用）；取不到 nil。
@@ -504,7 +619,8 @@ final class LocalProxyServer {
         upstream: any ByteStream, client: any ByteStream,
         method: String, url: String,
         bodyEngine: BodyRewriteEngine,
-        headerEngine: HeaderRewriteEngine) async throws -> Int64 {
+        headerEngine: HeaderRewriteEngine,
+        scriptHook: (any MITMScriptHook)? = nil) async throws -> Int64 {
         let reader = StreamReader(upstream)
         while true {
             let headData = try await reader.readUntil(
@@ -522,6 +638,64 @@ final class LocalProxyServer {
             }
             head.headers = headerEngine.apply(phase: .response, url: url,
                                               headers: head.headers)
+            // 无 body 改写且脚本不要响应体时流式转发剩余字节；
+            // 脚本仍可改响应头/状态（body 不缓冲）。
+            let scriptWantsBody = scriptHook?.mitmWantsResponseBody(
+                url: url, statusCode: status) ?? false
+            if !bodyEngine.matches(phase: "http-response", url: url),
+               !scriptWantsBody {
+                if let scriptHook,
+                   scriptHook.mitmHasResponseScripts(url: url) {
+                    let message = MITMHTTPMessage(
+                        url: url, statusCode: status,
+                        headers: head.headers, body: nil)
+                    do {
+                        switch try await scriptHook
+                            .mitmProcessResponse(message) {
+                        case .proceed(let modified):
+                            head.headers = modified.headers
+                            if let newStatus = modified.statusCode,
+                               newStatus != status {
+                                head.startLine =
+                                    "HTTP/1.1 \(newStatus)"
+                            }
+                            if let body = modified.body {
+                                // 脚本给了 body：按合成响应发送，
+                                // 上游剩余字节由调用方关连接丢弃。
+                                let payload = serializeScriptResponse(
+                                    modified)
+                                try await client.send(payload)
+                                return Int64(payload.count)
+                            }
+                        case .respond(let modified):
+                            let payload = serializeScriptResponse(
+                                modified)
+                            try await client.send(payload)
+                            return Int64(payload.count)
+                        case .abort(let reason):
+                            throw Upstream.UpstreamError
+                                .handshakeFailed(
+                                    "脚本中断响应：\(reason)")
+                        }
+                    } catch let error as Upstream.UpstreamError {
+                        throw error
+                    } catch {
+                        NSLog("[Orbit] http-response 脚本失败，放行：\(error)")
+                    }
+                }
+                var total = Int64(0)
+                // 调用方随后关闭连接，头里如实声明 close。
+                head.set("Connection", "close")
+                let headBytes = head.serialized()
+                try await client.send(headBytes)
+                total += Int64(headBytes.count)
+                let framing = try HTTPFraming.responseFraming(
+                    head, requestMethod: method, statusCode: status)
+                total += try await forwardFramedBody(
+                    reader: reader, stream: upstream, client: client,
+                    framing: framing)
+                return total
+            }
             let framing = try HTTPFraming.responseFraming(
                 head, requestMethod: method, statusCode: status)
             let initial = reader.takeBuffered()
@@ -530,6 +704,25 @@ final class LocalProxyServer {
                 cap: BodyRewriteEngine.maxBodyBytes)
             body = bodyEngine.apply(phase: "http-response", url: url,
                                     body: body)
+            if let scriptHook {
+                let message = MITMHTTPMessage(
+                    url: url, statusCode: status,
+                    headers: head.headers, body: body)
+                do {
+                    switch try await scriptHook.mitmProcessResponse(message) {
+                    case .proceed(let modified), .respond(let modified):
+                        head.headers = modified.headers
+                        if let newBody = modified.body { body = newBody }
+                    case .abort(let reason):
+                        throw Upstream.UpstreamError.handshakeFailed(
+                            "脚本中断响应：\(reason)")
+                    }
+                } catch let error as Upstream.UpstreamError {
+                    throw error
+                } catch {
+                    NSLog("[Orbit] http-response 脚本失败，放行：\(error)")
+                }
+            }
             head.remove("Transfer-Encoding")
             head.set("Content-Length", String(body.count))
             head.set("Connection", "close")
@@ -538,6 +731,80 @@ final class LocalProxyServer {
             if !body.isEmpty { try await client.send(body) }
             return Int64(headBytes.count + body.count)
         }
+    }
+
+
+    /// 脚本短路响应序列化（状态行 + 头 + Content-Length body）。
+    static func serializeScriptResponse(_ resp: MITMHTTPMessage) -> Data {
+        var head = HTTPHead(startLine: "HTTP/1.1 \(resp.statusCode ?? 200) OK",
+                            headers: resp.headers)
+        head.remove("Transfer-Encoding")
+        head.set("Content-Length", String(resp.body?.count ?? 0))
+        head.set("Connection", "close")
+        return head.serialized() + (resp.body ?? Data())
+    }
+
+    /// 按组帧流式转发响应 body（reader 内含响应头后已缓冲字节）。
+    /// chunked 解析终止块即止，不等上游关连接（keep-alive 上游
+    /// 否则会挂死到超时）。返回转发字节数。
+    private static func forwardFramedBody(
+        reader: StreamReader, stream: any ByteStream,
+        client: any ByteStream,
+        framing: HTTPBodyFraming) async throws -> Int64 {
+        var total: Int64 = 0
+        func send(_ data: Data) async throws {
+            if data.isEmpty { return }
+            try await client.send(data)
+            total += Int64(data.count)
+        }
+        switch framing {
+        case .none:
+            return 0
+        case .length(let count):
+            var remaining = count
+            while remaining > 0 {
+                let piece = try await reader.readExact(
+                    min(remaining, 64 * 1024))
+                try await send(piece)
+                remaining -= piece.count
+            }
+        case .chunked:
+            while true {
+                let line = try await reader.readUntil(
+                    Data("\r\n".utf8), limit: 8 * 1024)
+                try await send(line)
+                let sizeText = String(decoding: line, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(separator: ";").first.map(String.init) ?? ""
+                guard let size = Int(sizeText, radix: 16), size >= 0
+                else {
+                    throw Upstream.UpstreamError.handshakeFailed(
+                        "chunk 大小无效：\(sizeText)")
+                }
+                if size == 0 {
+                    // trailers 直到空行。
+                    while true {
+                        let trailer = try await reader.readUntil(
+                            Data("\r\n".utf8), limit: 8 * 1024)
+                        try await send(trailer)
+                        if trailer == Data("\r\n".utf8) { return total }
+                    }
+                }
+                var remaining = size + 2  // 数据 + CRLF
+                while remaining > 0 {
+                    let piece = try await reader.readExact(
+                        min(remaining, 64 * 1024))
+                    try await send(piece)
+                    remaining -= piece.count
+                }
+            }
+        case .untilClose:
+            try await send(reader.takeBuffered())
+            while let chunk = try await stream.receive() {
+                try await send(chunk)
+            }
+        }
+        return total
     }
 
     /// 读到请求头结束（\r\n\r\n），返回头文本与同包多余字节。
@@ -564,10 +831,10 @@ final class LocalProxyServer {
 
 struct HTTPProxyRequest {
     let method: String
-    let target: String        // CONNECT 时为 host:port；普通请求为 absolute URI
-    let host: String
-    let port: Int
-    let head: String
+    var target: String        // CONNECT 时为 host:port；普通请求为 absolute URI
+    var host: String
+    var port: Int
+    var head: String
     var isConnect: Bool { method.uppercased() == "CONNECT" }
 
     /// User-Agent 头（大小写不敏感，取第一个）；无则 nil。

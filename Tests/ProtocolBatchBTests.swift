@@ -169,14 +169,28 @@ final class Hysteria2ConfigTests: XCTestCase {
     }
 
     func testUnknownParamRejected() {
+        // ech 已支持（布尔）；未知参数仍明确报错，ech 非布尔也报错。
         let node = ProxyNode(
             name: "HY", kind: .hysteria2, host: "hy.example.com",
             port: 443, password: "secret",
-            options: ["ech": "AAAA"])
+            options: ["unknown-param": "AAAA"])
         XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
-            XCTAssertTrue("\($0)".contains("ech"))
+            XCTAssertTrue("\($0)".contains("unknown-param"))
             XCTAssertTrue("\($0)".contains("未实现"))
         }
+        let badECH = ProxyNode(
+            name: "HY", kind: .hysteria2, host: "hy.example.com",
+            port: 443, password: "secret",
+            options: ["ech": "AAAA"])
+        XCTAssertThrowsError(try RustProtocols.configJSON(node: badECH)) {
+            XCTAssertTrue("\($0)".contains("ech"))
+        }
+        let goodECH = ProxyNode(
+            name: "HY", kind: .hysteria2, host: "hy.example.com",
+            port: 443, password: "secret",
+            options: ["ech": "true"])
+        XCTAssertTrue(try! RustProtocols.configJSON(node: goodECH)
+            .contains("\"ech\":true"))
     }
 
     func testSubscriptionMerge() {
@@ -231,13 +245,14 @@ final class TUICConfigTests: XCTestCase {
         XCTAssertEqual(node?.option("skip-cert-verify"), "true")
     }
 
-    func testReduceRTTExplicitError() {
+    func testReduceRTTEnabled() {
+        // reduce-rtt 已放行：configJSON 输出 zero_rtt=true，
+        // Rust 侧有票据 0-RTT、无票据回退 1-RTT。
         let node = NodeURI.parse(
             "tuic://11111111-2222-3333-4444-555555555555:secret"
             + "@tu.example.com:443?reduce_rtt=1#TU")!
-        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
-            XCTAssertTrue("\($0)".contains("0-RTT"))
-        }
+        let json = try! RustProtocols.configJSON(node: node)
+        XCTAssertTrue(json.contains("\"zero_rtt\":true"))
     }
 
     func testMissingPasswordRejected() {

@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 
 /// 规则匹配上下文：host/port 之外，各数据路径还能提供的事实。
 /// - HTTP 代理：User-Agent、完整 URL（普通 HTTP）、PROTOCOL=HTTP/HTTPS、
@@ -18,10 +19,13 @@ public struct RuleMatchContext: Equatable, Sendable {
     public var sourcePort: Int?
     /// 网络类型 WIFI / CELLULAR / WIRED，供 subnet 组 TYPE 条件。
     public var networkType: String?
+    /// 当前 Wi-Fi SSID（NEHotspotNetwork 取得，需 entitlement/定位；取不到 nil）。
+    public var ssid: String?
     public init(userAgent: String? = nil, url: String? = nil,
                 protocolName: String? = nil, inboundPort: Int? = nil,
                 sourceIP: String? = nil, sourcePort: Int? = nil,
-                networkType: String? = nil) {
+                networkType: String? = nil,
+                ssid: String? = nil) {
         self.userAgent = userAgent
         self.url = url
         self.protocolName = protocolName
@@ -29,6 +33,7 @@ public struct RuleMatchContext: Equatable, Sendable {
         self.sourceIP = sourceIP
         self.sourcePort = sourcePort
         self.networkType = networkType
+        self.ssid = ssid
     }
     public static let none = RuleMatchContext()
 }
@@ -59,6 +64,19 @@ public final class RuleEngine: @unchecked Sendable {
     private var _ruleSets: [String: [Rule]] = [:]
     private var _latencies: [String: Int] = [:]
     private var _geoIP: GeoIPDatabase?
+    /// 域名->IP 解析缓存（DNSService 填充，GEOIP/IP-CIDR 域名匹配用）。
+    private var _domainIPs: [String: String] = [:]
+    public func recordResolvedIP(domain: String, ip: String) {
+        lock.lock()
+        if _domainIPs.count > 4096 { _domainIPs.removeAll() }
+        _domainIPs[domain.lowercased()] = ip
+        lock.unlock()
+    }
+    func resolvedIP(for host: String, rule: Rule) -> String? {
+        if GeoIPDatabase.isIPAddress(host) { return host }
+        if rule.options["no-resolve"] == "true" { return nil }
+        return _domainIPs[host.lowercased()]
+    }
     private var _asnDatabase: GeoIPDatabase?
     /// load-balance 轮询计数（组名 -> 下一个序号）。
     private var loadBalanceCounters: [String: Int] = [:]
@@ -139,6 +157,7 @@ public final class RuleEngine: @unchecked Sendable {
 
     public init(profile: Profile) {
         self._profile = profile
+        Upstream.registerNodes(profile.proxies)
         for g in profile.groups where g.kind == .select {
             if let s = g.selected { _selections[g.name] = s }
         }
@@ -178,7 +197,13 @@ public final class RuleEngine: @unchecked Sendable {
                             context: RuleMatchContext = .none) -> Rule? {
         lock.lock(); defer { lock.unlock() }
         let h = host.lowercased()
-        for rule in _profile.rules {
+        // pre-matching 规则优先于普通规则顺序求值。
+        let ordered = _profile.rules.filter {
+            $0.options["pre-matching"] == "true"
+        } + _profile.rules.filter {
+            $0.options["pre-matching"] != "true"
+        }
+        for rule in ordered {
             if rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
                 if let subs = _ruleSets[rule.value],
                    subs.contains(where: {
@@ -208,6 +233,9 @@ public final class RuleEngine: @unchecked Sendable {
                     "OUTBOUND-GLOBAL-PROXY")
         }
         let rule = matchedRule(host: host, port: port, context: context)
+        if let rule, rule.options["notification"] == "true" {
+            Self.notifyRuleHit(host: host, rule: rule.raw)
+        }
         return (resolve(policy: rule?.policy ?? "DIRECT", depth: 0,
                         targetHost: host.lowercased(),
                         context: context),
@@ -242,13 +270,23 @@ public final class RuleEngine: @unchecked Sendable {
         case "DOMAIN-WILDCARD":
             // * 跨点匹配任意串、? 单字符、[abc]/[!abc] 字符类。
             return Self.domainWildcardMatch(pattern: rule.value, host: host)
-        case "IP-CIDR": return Self.ipv4(host).map { Self.cidrContains(network: v, ip: $0) } ?? false
-        case "IP-CIDR6": return Self.ipv6CIDRContains(network: v, host: host)
+        case "IP-CIDR":
+            guard let ip = resolvedIP(for: host, rule: rule) else {
+                return false
+            }
+            return Self.ipv4(ip).map {
+                Self.cidrContains(network: v, ip: $0)
+            } ?? false
+        case "IP-CIDR6":
+            guard let ip = resolvedIP(for: host, rule: rule) else {
+                return false
+            }
+            return Self.ipv6CIDRContains(network: v, host: ip)
         case "FINAL": return true
         case "GEOIP":
-            // 仅 IP 字面量查库比对国家码（大小写不敏感）；域名不解析、不命中。
-            // GEOIP,UNKNOWN：无库或查不到时命中（Surge 新版语义）。
-            guard GeoIPDatabase.isIPAddress(host) else {
+            // IP 字面量或已解析域名（DNS 缓存）查库；no-resolve 时
+            // 域名不命中。GEOIP,UNKNOWN：无库或查不到时命中。
+            guard let ip = resolvedIP(for: host, rule: rule) else {
                 return rule.value.uppercased() == "UNKNOWN"
             }
             guard let geoIP = _geoIP else {
@@ -260,12 +298,12 @@ public final class RuleEngine: @unchecked Sendable {
                 }
                 return false
             }
-            guard let code = geoIP.countryCode(forIP: host) else {
+            guard let code = geoIP.countryCode(forIP: ip) else {
                 return rule.value.uppercased() == "UNKNOWN"
             }
             return code.caseInsensitiveCompare(rule.value) == .orderedSame
         case "IP-ASN":
-            guard GeoIPDatabase.isIPAddress(host) else {
+            guard let ip = resolvedIP(for: host, rule: rule) else {
                 return rule.value.uppercased() == "UNKNOWN"
             }
             guard let asnDatabase = _asnDatabase else {
@@ -277,7 +315,7 @@ public final class RuleEngine: @unchecked Sendable {
                 }
                 return false
             }
-            guard let info = asnDatabase.asnInfo(forIP: host) else {
+            guard let info = asnDatabase.asnInfo(forIP: ip) else {
                 return rule.value.uppercased() == "UNKNOWN"
             }
             let wanted = rule.value.uppercased()
@@ -500,7 +538,28 @@ public final class RuleEngine: @unchecked Sendable {
             return .reject
         }
         if let node = _profile.proxy(named: policy) { return node }
-        guard let group = _profile.group(named: policy) else { return .direct }
+        guard let rawGroup = _profile.group(named: policy) else { return .direct }
+        // policy-regex-filter：成员名正则过滤（过滤后为空则保留原成员，
+        // 不让配置错误把组变空）。
+        let group: ProxyGroup
+        if let pattern = rawGroup.options["policy-regex-filter"],
+           let regex = compiledRegex(pattern) {
+            let filtered = rawGroup.members.filter {
+                regex.firstMatch(in: $0, range: NSRange(
+                    $0.startIndex..., in: $0)) != nil
+            }
+            group = filtered.isEmpty ? rawGroup : ProxyGroup(
+                name: rawGroup.name, kind: rawGroup.kind,
+                members: filtered, selected: rawGroup.selected,
+                testURL: rawGroup.testURL, interval: rawGroup.interval,
+                policyPath: rawGroup.policyPath,
+                timeout: rawGroup.timeout, tolerance: rawGroup.tolerance,
+                updateInterval: rawGroup.updateInterval,
+                options: rawGroup.options,
+                conditions: rawGroup.conditions)
+        } else {
+            group = rawGroup
+        }
         switch group.kind {
         case .select:
             let chosen = _selections[group.name] ?? group.selected ?? group.members.first ?? "DIRECT"
@@ -582,7 +641,14 @@ public final class RuleEngine: @unchecked Sendable {
             return tier[tier.count - 1].node
         case .subnet:
             var chosen: String?
-            if let networkType = context.networkType?.uppercased() {
+            if let ssid = context.ssid {
+                for (condition, member) in group.conditions
+                where condition.uppercased() == "SSID:" + ssid.uppercased() {
+                    chosen = member
+                    break
+                }
+            }
+            if chosen == nil, let networkType = context.networkType?.uppercased() {
                 for (condition, member) in group.conditions
                 where condition.uppercased() == "TYPE:" + networkType {
                     chosen = member
@@ -682,5 +748,29 @@ public final class RuleEngine: @unchecked Sendable {
         var addr = in6_addr()
         guard inet_pton(AF_INET6, s, &addr) == 1 else { return nil }
         return withUnsafeBytes(of: &addr) { Array($0) }
+    }
+}
+
+extension RuleEngine {
+    /// 规则命中通知（notification 参数）：同规则 60s 节流。
+    private static var lastNotify: [String: Date] = [:]
+    private static let notifyLock = NSLock()
+    static func notifyRuleHit(host: String, rule: String) {
+        notifyLock.lock()
+        let now = Date()
+        if let last = lastNotify[rule],
+           now.timeIntervalSince(last) < 60 {
+            notifyLock.unlock()
+            return
+        }
+        lastNotify[rule] = now
+        notifyLock.unlock()
+        let content = UNMutableNotificationContent()
+        content.title = "Orbit 规则命中"
+        content.body = "\(host) → \(rule)"
+        let request = UNNotificationRequest(
+            identifier: "orbit-rule-\(abs(rule.hashValue))",
+            content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
     }
 }

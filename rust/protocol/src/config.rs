@@ -77,6 +77,14 @@ pub struct NodeConfig {
     /// 拥塞控制：""/"cubic"/"bbr"；其余明确报错。
     #[serde(default)]
     pub cc: String,
+    /// ECH：true 时 GREASE；ech_config_list 非空时真 ECH。
+    #[serde(default)]
+    pub ech: bool,
+    #[serde(default)]
+    pub ech_config_list: String,
+    /// TUIC reduce-rtt / 0-RTT early data。
+    #[serde(default)]
+    pub zero_rtt: bool,
     /// TUIC UDP 模式："native"（QUIC datagram，默认）或
     /// "quic"（单向流）；其余明确报错。
     #[serde(default)]
@@ -119,6 +127,13 @@ pub struct NodeConfig {
     pub mtu: u32,
     #[serde(default)]
     pub peers: Vec<WgPeerConfig>,
+    /// allow-peer-access：peer 入站 TCP 转发到本机同端口服务。
+    #[serde(default)]
+    pub wg_allow_peer_access: bool,
+    #[serde(default)]
+    pub wg_peer_ports: Vec<u16>,
+    #[serde(default)]
+    pub wg_listen_port: u16,
     // MARK: TrustTunnel（批次 D）
     /// TrustTunnel Basic 认证用户名（password 复用上方字段）。
     #[serde(default)]
@@ -133,6 +148,19 @@ pub struct NodeConfig {
     /// 须与链首 DER 完全一致（pinning），见 trusttunnel.rs。
     #[serde(default)]
     pub cert_der_b64: String,
+    /// 多 endpoint 地址（host:port 列表）故障转移。
+    #[serde(default)]
+    pub tt_addresses: Vec<String>,
+    #[serde(default)]
+    pub tt_anti_dpi: bool,
+    #[serde(default)]
+    pub tt_client_random_prefix: String,
+    #[serde(default)]
+    pub tt_client_random_auth_key: String,
+    #[serde(default)]
+    pub tt_subscription_url: String,
+    #[serde(default)]
+    pub tt_dns_upstreams: Vec<String>,
     // MARK: Tailscale（批次 D，客户端子集）
     #[serde(default)]
     pub auth_key: String,
@@ -170,6 +198,9 @@ pub struct NodeConfig {
     pub disco_key: String,
     #[serde(default)]
     pub ephemeral: bool,
+    /// interactive-login：无 auth key 注册，等待用户打开 AuthURL 批准。
+    #[serde(default)]
+    pub interactive_login: bool,
     /// 注册时请求标签（tag:...），需 auth key/ACL 允许。
     #[serde(default)]
     pub tags: Vec<String>,
@@ -227,8 +258,12 @@ impl NodeConfig {
             }
         }
         match self.cc.to_ascii_lowercase().as_str() {
-            "" | "cubic" | "bbr" => {}
-            other => return Err(format!("cc={other} 未实现（支持 cubic/bbr）")),
+            "" | "cubic" | "bbr" | "brutal" | "reno" => {}
+            other => {
+                return Err(format!(
+                    "cc={other} 未实现（支持 cubic/bbr/brutal/reno）"
+                ))
+            }
         }
         match self.protocol {
             ProtocolKind::Hysteria2 => {
@@ -237,16 +272,16 @@ impl NodeConfig {
                 }
                 match self.obfs.to_ascii_lowercase().as_str() {
                     "" => {}
-                    "salamander" => {
+                    "salamander" | "gecko" => {
                         if self.obfs_password.len() < 4 {
                             return Err(
-                                "salamander obfs-password 至少 4 字节".into()
+                                "obfs-password 至少 4 字节".into()
                             );
                         }
                     }
                     other => {
                         return Err(format!(
-                            "hysteria2 obfs={other} 未实现（支持 salamander）"
+                            "hysteria2 obfs={other} 未实现（支持 salamander/gecko）"
                         ))
                     }
                 }

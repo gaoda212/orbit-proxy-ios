@@ -1,4 +1,15 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
+
+/// 跨进程共享常量（App / Tunnel / Widget 共用）。
+/// 本文件自包含（不依赖其余 Core），供 Widget target 单独编入。
+public enum SharedConstants {
+    /// TODO: 改成你自己的 App Group（需与 entitlements、Apple Developer 后台一致）。
+    public static let appGroup = "group.com.example.orbit"
+}
+
 
 /// 一条连接的流量记录（Tunnel 写入，App 读取）。
 public struct TrafficRecord: Codable, Identifiable, Equatable {
@@ -15,11 +26,24 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
     public var upload: Int64       // 客户端 -> 上游 字节
     public var download: Int64     // 上游 -> 客户端 字节
     public let failed: Bool
+    /// HTTP 捕获 body 预览（UTF-8 截断 4KB，仅缓冲路径记录）。
+    public var requestBodyPreview: String?
+    public var responseBodyPreview: String?
 
     public init(time: Date = Date(), host: String, port: Int, rule: String,
-                policy: String, upload: Int64 = 0, download: Int64 = 0, failed: Bool = false) {
+                policy: String, upload: Int64 = 0, download: Int64 = 0,
+                failed: Bool = false,
+                requestBodyPreview: String? = nil,
+                responseBodyPreview: String? = nil) {
         self.time = time; self.host = host; self.port = port; self.rule = rule
-        self.policy = policy; self.upload = upload; self.download = download; self.failed = failed
+        self.policy = policy; self.upload = upload; self.download = download
+        self.failed = failed
+        self.requestBodyPreview = requestBodyPreview.map {
+            String($0.prefix(4096))
+        }
+        self.responseBodyPreview = responseBodyPreview.map {
+            String($0.prefix(4096))
+        }
     }
 }
 
@@ -31,7 +55,7 @@ public enum TrafficStore {
     private static let maxRecords = 500
 
     private static var containerURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SharedConfig.appGroup)
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SharedConstants.appGroup)
     }
     private static var recordsURL: URL? { containerURL?.appendingPathComponent("traffic-records.json") }
     private static var totalsURL: URL? { containerURL?.appendingPathComponent("traffic-totals.json") }
@@ -86,3 +110,119 @@ public enum TrafficStore {
         SharedFileCoordinator.write(data, to: url)
     }
 }
+
+/// App / Tunnel 跨进程共享文件协调。
+///
+/// 两层保护：
+/// 1. App Group 容器内锁文件上的 POSIX flock——跨进程互斥，覆盖
+///    「读-改-写」复合操作（流量日志追加、延迟表合并、订阅/规则集/
+///    脚本/GeoIP 缓存写入），避免两进程同时写互相覆盖或读到半成品。
+/// 2. NSFileCoordinator 协调读写 + 原子写（.atomic 先写临时文件再
+///    rename），与系统文件协调机制（iCloud/文件提供者等）兼容。
+///
+/// 进程内用递归锁保证同一线程嵌套调用（withLock 内再 read/write）
+/// 不自死锁；flock 只在最外层获取。锁文件取不到（无 App Group
+/// entitlement 等）时退化为仅进程内锁 + 原子写，功能不中断。
+public enum SharedFileCoordinator {
+    private static let recursiveLock = NSRecursiveLock()
+    private static var depth = 0
+    private static var lockFD: Int32 = -1
+
+    private static var lockFileURL: URL? {
+        let base = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier:
+                    SharedConstants.appGroup)
+            ?? FileManager.default.urls(for: .cachesDirectory,
+                                        in: .userDomainMask).first
+        return base?.appendingPathComponent(".orbit-shared.lock")
+    }
+
+    /// 在跨进程互斥下执行 body（可嵌套）。
+    public static func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        recursiveLock.lock()
+        defer { recursiveLock.unlock() }
+        if depth == 0 { acquireFlock() }
+        depth += 1
+        defer {
+            depth -= 1
+            if depth == 0 { releaseFlock() }
+        }
+        return try body()
+    }
+
+    private static func acquireFlock() {
+        guard let url = lockFileURL else { return }
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        let fd = open(url.path, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else { return }
+        if flock(fd, LOCK_EX) == 0 {
+            lockFD = fd
+        } else {
+            close(fd)
+        }
+    }
+
+    private static func releaseFlock() {
+        guard lockFD >= 0 else { return }
+        flock(lockFD, LOCK_UN)
+        close(lockFD)
+        lockFD = -1
+    }
+
+    /// 协调读；文件不存在/不可读返回 nil。
+    public static func read(_ url: URL) -> Data? {
+        withLock {
+            var result: Data?
+            var coordError: NSError?
+            NSFileCoordinator().coordinate(
+                readingItemAt: url, options: .withoutChanges,
+                error: &coordError) { actual in
+                result = try? Data(contentsOf: actual)
+            }
+            if coordError != nil {
+                // 协调失败（沙盒/容器异常）时退回直读，仍有 flock 保护。
+                result = try? Data(contentsOf: url)
+            }
+            return result
+        }
+    }
+
+    /// 协调写（原子写）；成功返回 true。
+    @discardableResult
+    public static func write(_ data: Data, to url: URL) -> Bool {
+        withLock {
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            var ok = false
+            var coordError: NSError?
+            NSFileCoordinator().coordinate(
+                writingItemAt: url, options: .forReplacing,
+                error: &coordError) { actual in
+                ok = (try? data.write(to: actual, options: .atomic)) != nil
+            }
+            if coordError != nil || !ok {
+                ok = (try? data.write(to: url, options: .atomic)) != nil
+            }
+            return ok
+        }
+    }
+
+    /// 协调删除（不存在视为成功）。
+    public static func remove(_ url: URL) {
+        withLock {
+            var coordError: NSError?
+            NSFileCoordinator().coordinate(
+                writingItemAt: url, options: .forDeleting,
+                error: &coordError) { actual in
+                try? FileManager.default.removeItem(at: actual)
+            }
+            if coordError != nil {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+}
+

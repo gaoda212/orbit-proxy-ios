@@ -69,7 +69,8 @@ public enum SurgeParser {
                     }
                 } else if !["general", "proxy", "proxy group", "rule", "mitm", "url rewrite",
                          "header rewrite", "script", "host", "map local",
-                         "body rewrite", "panel"].contains(section) {
+                         "body rewrite", "panel", "ip rewrite", "keystore",
+                         "ssid setting"].contains(section) {
                     issues.append(.init(level: .warning, line: lineNo,
                                         message: "暂不支持的段落 [\(section)]，已忽略"))
                 }
@@ -134,6 +135,33 @@ public enum SurgeParser {
             case "panel":
                 if let r = parsePanel(line, lineNo: lineNo, issues: &issues) {
                     profile.panels.append(r)
+                }
+            case "ip rewrite":
+                // 形如 1.2.3.4 = 5.6.7.8 或 1.2.3.4 -> 5.6.7.8
+                let parts = line.contains("->")
+                    ? line.components(separatedBy: "->")
+                    : line.components(separatedBy: "=")
+                if parts.count == 2 {
+                    profile.ipRewrites.append(IPRewriteRule(
+                        from: parts[0].trimmingCharacters(in: .whitespaces),
+                        to: parts[1].trimmingCharacters(in: .whitespaces)))
+                } else {
+                    issues.append(.init(level: .warning, line: lineNo,
+                        message: "IP Rewrite 行无法解析：\(line)"))
+                }
+            case "keystore":
+                if let eq = line.firstIndex(of: "=") {
+                    let k = line[..<eq].trimmingCharacters(in: .whitespaces)
+                    let v = line[line.index(after: eq)...]
+                        .trimmingCharacters(in: .whitespaces)
+                    profile.keystore[k] = v
+                }
+            case "ssid setting":
+                if let eq = line.firstIndex(of: "=") {
+                    let k = line[..<eq].trimmingCharacters(in: .whitespaces)
+                    let v = line[line.index(after: eq)...]
+                        .trimmingCharacters(in: .whitespaces)
+                    profile.ssidSettings[k] = v
                 }
             case let sec where sec.hasPrefix("wireguard "):
                 parseWireGuardSectionLine(

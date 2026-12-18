@@ -254,7 +254,8 @@ public final class ScriptEngine: @unchecked Sendable {
             if let url = payload.url { current.url = url }
             if let method = payload.method { current.method = method }
             if let headers = payload.headers { current.headers = headers }
-            if let body = payload.body { current.body = Data(body.utf8) }
+            if let body = payload.bodyData { current.body = body }
+            else if let body = payload.body { current.body = Data(body.utf8) }
         }
         return ScriptRequestResult(request: current, matchedScripts: matched,
                                    errors: errors)
@@ -287,7 +288,8 @@ public final class ScriptEngine: @unchecked Sendable {
             }
             if let status = payload.status { current.status = status }
             if let headers = payload.headers { current.headers = headers }
-            if let body = payload.body { current.body = Data(body.utf8) }
+            if let body = payload.bodyData { current.body = body }
+            else if let body = payload.body { current.body = Data(body.utf8) }
         }
         return ScriptResponseResult(response: current, matchedScripts: matched,
                                     errors: errors)
@@ -441,6 +443,7 @@ public final class ScriptEngine: @unchecked Sendable {
         var method: String?
         var headers: [String: String]?
         var body: String?
+        var bodyData: Data?
         var status: Int?
         var response: ScriptHTTPResponse?
         var rawDescription: String?
@@ -627,10 +630,14 @@ public final class ScriptEngine: @unchecked Sendable {
         if let request {
             context.setObject(requestDictionary(request, rule: rule, state: state),
                               forKeyedSubscript: "$request" as NSString)
+            injectBinaryBody(into: context, object: "$request",
+                             body: request.body, rule: rule)
         }
         if let response {
             context.setObject(responseDictionary(response, rule: rule, state: state),
                               forKeyedSubscript: "$response" as NSString)
+            injectBinaryBody(into: context, object: "$response",
+                             body: response.body, rule: rule)
         }
 
         // $done(result)
@@ -686,6 +693,22 @@ public final class ScriptEngine: @unchecked Sendable {
         return dict
     }
 
+    /// binary-body-mode=true：body 以 Uint8Array 注入（Surge 语义）。
+    private func injectBinaryBody(into context: JSContext, object: String,
+                                  body: Data?, rule: ScriptRule) {
+        guard rule.requiresBody,
+              rule.options["binary-body-mode"] == "true",
+              let body else { return }
+        if let raw = rule.options["max-body-size"],
+           let limit = Int(raw), limit > 0, body.count > limit { return }
+        let base64 = body.base64EncodedString()
+        context.evaluateScript(
+            "(function(){var b=atob('\\(base64)');"
+            + "var a=new Uint8Array(b.length);"
+            + "for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);"
+            + "\\(object).body=a;})()")
+    }
+
     private func injectableBody(_ body: Data?, rule: ScriptRule,
                                 state: RunState, label: String) -> String? {
         guard rule.requiresBody, let body else { return nil }
@@ -696,8 +719,11 @@ public final class ScriptEngine: @unchecked Sendable {
             logHandler("[\(rule.name)] \(line)")
             return nil
         }
+        if rule.options["binary-body-mode"] == "true" {
+            return ""  // 占位，injectBinaryBody 替换为 Uint8Array
+        }
         guard let text = String(data: body, encoding: .utf8) else {
-            let line = "\(label)体不是 UTF-8 文本，未注入 body（二进制改写不支持）"
+            let line = "\(label)体不是 UTF-8 文本，未注入 body（binary-body-mode=true 可二进制注入）"
             state.appendLog(line)
             logHandler("[\(rule.name)] \(line)")
             return nil
@@ -731,6 +757,17 @@ public final class ScriptEngine: @unchecked Sendable {
             payload.headers = stringDictionary(dict["headers"])
         }
         payload.body = dict["body"] as? String
+        if payload.body == nil, let bodyValue = value.forProperty("body"),
+           bodyValue.isObject,
+           let length = bodyValue.forProperty("length")?.toInt32(),
+           length > 0, length <= 16 * 1024 * 1024 {
+            var bytes = Data(count: Int(length))
+            for index in 0..<Int(length) {
+                bytes[index] = UInt8(
+                    bodyValue.atIndex(index)?.toInt32() ?? 0)
+            }
+            payload.bodyData = bytes
+        }
         payload.status = intValue(dict["status"])
         if let matched = dict["matched"] as? Bool {
             payload.matched = matched
@@ -1251,7 +1288,7 @@ public final class ScriptEngine: @unchecked Sendable {
     }
 
     /// $surge.setSelectGroupPolicy / setOutboundMode / logbook；
-    /// $httpAPI 无本地 HTTP API 服务，回调明确报错不假装。
+    /// $httpAPI 进程内分发 LocalAPI（与回环 HTTP API 同端点子集）。
     private func injectSurge(into context: JSContext, rule: ScriptRule,
                              state: RunState) {
         guard let surge = JSValue(newObjectIn: context) else { return }
@@ -1299,13 +1336,34 @@ public final class ScriptEngine: @unchecked Sendable {
         context.setObject(surge, forKeyedSubscript: "$surge" as NSString)
 
         let httpAPI: @convention(block) () -> Void = { [weak self, weak state] in
+            // $httpAPI(method, path, body, callback)
+            // callback(error, response, data)：data 为解析后 JSON 对象。
             let args = (JSContext.currentArguments() as? [JSValue]) ?? []
-            let message = "$httpAPI 不可用：本实现未提供本地 HTTP API 服务"
-            state?.appendLog(message)
-            self?.logHandler("[\(rule.name)] \(message)")
-            if let callback = args.last, callback.isObject {
-                callback.call(withArguments: [message, NSNull(), NSNull()])
+            let callback = args.last.flatMap { $0.isObject ? $0 : nil }
+            guard let self, args.count >= 3,
+                  let method = args[0].toString(),
+                  let path = args[1].toString() else {
+                callback?.call(withArguments: [
+                    "$httpAPI 参数无效：需 (method, path, body, callback)",
+                    NSNull(), NSNull()])
+                return
             }
+            let body = (args[2].toObject() as? [String: Any]) ?? [:]
+            let response = LocalAPI.dispatch(
+                method: method, path: path, body: body,
+                profile: self.currentProfile(),
+                ruleEngine: self.ruleEngine)
+            state?.appendLog(
+                "$httpAPI \(method) \(path) -> \(response.status)")
+            let error: Any = response.status >= 400
+                ? (response.json["error"] as? String
+                    ?? "HTTP \(response.status)")
+                : NSNull()
+            callback?.call(withArguments: [
+                error,
+                ["status": response.status] as [String: Any],
+                response.json,
+            ])
         }
         context.setObject(httpAPI, forKeyedSubscript: "$httpAPI" as NSString)
     }

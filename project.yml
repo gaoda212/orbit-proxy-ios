@@ -20,6 +20,8 @@ targets:
     dependencies:
       - target: Tunnel
         embed: true
+      - target: OrbitWidget
+        embed: true
       - sdk: JavaScriptCore.framework
       - sdk: UserNotifications.framework
       - sdk: BackgroundTasks.framework
@@ -165,6 +167,38 @@ targets:
         RUST_LDFLAGS_1: "-L$(SRCROOT)/rust/target/ios -lorbit_rust -framework Security -framework SystemConfiguration"
         OTHER_SWIFT_FLAGS: "$(inherited) $(TUN2SOCKS_SWIFT_FLAGS_$(TUN2SOCKS_ENABLED)) $(RUST_PROTOCOLS_SWIFT_FLAGS_$(RUST_PROTOCOLS_ENABLED))"
         OTHER_LDFLAGS: "$(inherited) $(RUST_LDFLAGS_$(TUN2SOCKS_ENABLED)) $(RUST_LDFLAGS_$(RUST_PROTOCOLS_ENABLED))"
+  OrbitWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      # 小组件只读流量累计：仅需 TrafficLog.swift（TrafficStore +
+      # SharedFileCoordinator + App Group 常量，自包含）。
+      # 其余 Core 文件牵连 ScriptEngine/RustProtocols 等，
+      # 全部编入既编不过（排除项被 SharedConfig/Upstream 引用）
+      # 也远超小组件内存预算。
+      - Widget
+      - path: Core/TrafficLog.swift
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: NetworkExtension.framework
+    entitlements:
+      path: Widget/Widget.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - packet-tunnel-provider
+        com.apple.security.application-groups:
+          - group.com.example.orbit
+    info:
+      path: Widget/Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.orbit.widget
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
   OrbitTests:
     type: bundle.unit-test
     platform: iOS
@@ -181,7 +215,8 @@ schemes:
     build:
       targets:
         Orbit: all
-        OrbitTests: [test]
+        OrbitWidget: all
+        Tunnel: all
     test:
       targets:
         - OrbitTests

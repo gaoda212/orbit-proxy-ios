@@ -241,9 +241,13 @@ fn config_validation() {
         r#"{"protocol":"hysteria2","host":"h","port":443,"password":"x","bogus":1}"#
     )
     .is_err());
-    // 未知 obfs 明确报错。
+    // gecko obfs 与 brutal cc 已支持；未知 obfs 明确报错。
     assert!(NodeConfig::parse(
-        r#"{"protocol":"hysteria2","host":"h","port":443,"password":"x","obfs":"gecko","obfs_password":"abcd"}"#
+        r#"{"protocol":"hysteria2","host":"h","port":443,"password":"x","obfs":"gecko","obfs_password":"abcd","cc":"brutal","up_bps":1000000}"#
+    )
+    .is_ok());
+    assert!(NodeConfig::parse(
+        r#"{"protocol":"hysteria2","host":"h","port":443,"password":"x","obfs":"bogus","obfs_password":"abcd"}"#
     )
     .is_err());
     // tuic 缺 uuid 报错；未知 udp 模式报错。

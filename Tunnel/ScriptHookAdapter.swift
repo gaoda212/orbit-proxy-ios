@@ -11,6 +11,14 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
         engine = ScriptEngine(profile: profile)
     }
 
+    func mitmHasRequestScripts(url: String) -> Bool {
+        !engine.matchingScripts(type: "http-request", url: url).isEmpty
+    }
+
+    func mitmHasResponseScripts(url: String) -> Bool {
+        !engine.matchingScripts(type: "http-response", url: url).isEmpty
+    }
+
     func mitmWantsRequestBody(url: String) -> Bool {
         engine.needsRequestBody(url: url)
     }

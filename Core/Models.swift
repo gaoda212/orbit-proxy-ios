@@ -285,6 +285,9 @@ public struct Profile: Codable, Equatable, Sendable {
     public var mapLocals: [MapLocalRule] = []
     public var bodyRewrites: [BodyRewriteRule] = []
     public var panels: [PanelRule] = []
+    public var ipRewrites: [IPRewriteRule] = []
+    public var keystore: [String: String] = [:]
+    public var ssidSettings: [String: String] = [:]
     public var wireguardSections: [WireGuardSection] = []
     public var tailscaleSections: [TailscaleSection] = []
 
@@ -309,4 +312,11 @@ public struct ProfileIssue: Equatable, Sendable {
     public init(level: Level, line: Int, message: String) {
         self.level = level; self.line = line; self.message = message
     }
+}
+
+/// [IP Rewrite]：目标 IP 字面量改写（from -> to，可带端口）。
+public struct IPRewriteRule: Codable, Equatable, Sendable {
+    public var from: String
+    public var to: String
+    public init(from: String, to: String) { self.from = from; self.to = to }
 }

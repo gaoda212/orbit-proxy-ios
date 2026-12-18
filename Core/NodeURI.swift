@@ -114,6 +114,10 @@ public enum NodeURI {
             return parseSubscription(text: decoded, depth: depth + 1)
         }
 
+        // Clash YAML 订阅（proxies: 列表子集）。
+        if ClashYAML.looksLikeClash(trimmed) {
+            return deduplicated(ClashYAML.parseProxies(trimmed))
+        }
         let lines = trimmed.components(separatedBy: .newlines)
         // 文本自带 [Proxy] 段：按完整 Surge 配置解析，只取节点。
         if lines.contains(where: {
@@ -216,6 +220,10 @@ public enum NodeURI {
                 if isTruthy(value) { options["skip-cert-verify"] = "true" }
             case "peer", "servername":
                 if options["sni"] == nil, !value.isEmpty { options["sni"] = value }
+            case "udp", "udp-relay", "udp_relay":
+                // UDP 开关统一落 udp-relay（Surge 语义）；非法值保留，
+                // 连接校验时明确报错，不在此静默丢弃。
+                if !value.isEmpty { options["udp-relay"] = value.lowercased() }
             default:
                 // sni / type / path / host / alpn 等原样保留（空值不落 options）
                 if !value.isEmpty { options[key] = value }
@@ -261,6 +269,8 @@ public enum NodeURI {
                 if isTruthy(value) { options["skip-cert-verify"] = "true" }
             case "path", "host":
                 break   // 由 applyWebSocketOptions 按 type 决定落点
+            case "udp", "udp-relay", "udp_relay":
+                if !value.isEmpty { options["udp-relay"] = value.lowercased() }
             default:
                 // encryption / flow / alpn / fp / pbk / sid / spx 等原样保留，
                 // reality 公钥等参数不丢弃，将来实现时可直接用。
@@ -328,6 +338,23 @@ public enum NodeURI {
            isTruthy(allowInsecure) {
             options["skip-cert-verify"] = "true"
         }
+        if let udp = field("udp") ?? field("udp-relay") {
+            options["udp-relay"] = udp.lowercased()
+        }
+        // 未知 JSON 字段（如 fp/ech）原样保留进 options，
+        // 连接校验时明确报错，不静默忽略。
+        let knownFields: Set<String> = [
+            "v", "ps", "add", "port", "id", "aid", "scy", "net",
+            "type", "host", "path", "tls", "sni", "alpn",
+            "allowInsecure", "udp", "udp-relay",
+        ]
+        for (key, value) in obj where !knownFields.contains(key) {
+            if let text = value as? String, !text.isEmpty {
+                options[key.lowercased()] = text
+            } else if let number = value as? NSNumber {
+                options[key.lowercased()] = number.stringValue
+            }
+        }
         let name = fragmentName ?? field("ps")
         return ProxyNode(name: nodeName(name, host: host.lowercased(), port: port),
                          kind: .vmess, host: host.lowercased(), port: port,
@@ -362,6 +389,8 @@ public enum NodeURI {
                 if !value.isEmpty { options["alter-id"] = value }
             case "path", "host":
                 break
+            case "udp", "udp-relay", "udp_relay":
+                if !value.isEmpty { options["udp-relay"] = value.lowercased() }
             default:
                 if !value.isEmpty { options[key] = value }
             }

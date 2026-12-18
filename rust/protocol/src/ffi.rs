@@ -416,3 +416,44 @@ pub extern "C" fn sc_vless_addon(flow: *const c_char) -> ScBuffer {
         buffer_from_vec(crate::vision::encode_addon(&flow))
     })
 }
+
+/// DNS-over-QUIC 同步查询（Swift 后台队列调用）。
+/// 返回 0 成功并写 out/out_len；负数失败。
+#[no_mangle]
+pub extern "C" fn orbit_doq_query(
+    host: *const std::ffi::c_char,
+    port: u16,
+    query: *const u8,
+    query_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    let result = std::panic::catch_unwind(|| {
+        if host.is_null() || query.is_null() || out.is_null() || out_len.is_null() {
+            return -1;
+        }
+        let host = unsafe { std::ffi::CStr::from_ptr(host) }
+            .to_str()
+            .unwrap_or("");
+        if host.is_empty() || query_len == 0 || query_len > 65535 {
+            return -2;
+        }
+        let query = unsafe { std::slice::from_raw_parts(query, query_len) };
+        match crate::doq::query(host, port, query) {
+            Ok(response) => {
+                if response.len() > out_cap {
+                    return -3;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        response.as_ptr(), out, response.len());
+                    *out_len = response.len();
+                }
+                0
+            }
+            Err(_) => -4,
+        }
+    });
+    result.unwrap_or(-99)
+}

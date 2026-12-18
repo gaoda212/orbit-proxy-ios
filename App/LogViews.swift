@@ -10,6 +10,10 @@ struct LogView: View {
     @State private var showClearConfirm = false
     @State private var detailRecord: TrafficRecord?
 
+    private var failedCount: Int {
+        state.trafficRecords.filter(\.failed).count
+    }
+
     private var filteredRecords: [TrafficRecord] {
         state.trafficRecords.filter { record in
             if resultFilter == 1, record.failed { return false }
@@ -29,12 +33,13 @@ struct LogView: View {
             List {
                 Section {
                     Picker("日志类型", selection: $segment) {
-                        Text("请求").tag(0)
+                        Text("请求记录").tag(0)
                         Text("App 日志").tag(1)
                     }
                     .pickerStyle(.segmented)
                     .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 2, trailing: 16))
+                    .listRowSeparator(.hidden)
                 }
 
                 if segment == 0 {
@@ -43,14 +48,21 @@ struct LogView: View {
                     appLogSection
                 }
             }
+            .orbitListStyle(accent: .orange)
+            .animation(.easeInOut(duration: 0.25), value: segment)
+            .animation(.easeInOut(duration: 0.25), value: resultFilter)
             .navigationTitle("请求")
-            .searchable(text: $searchText, prompt: "搜索主机、策略或规则")
+            .searchable(text: $searchText,
+                        prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索 App 日志")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("清空") { showClearConfirm = true }
-                        .disabled(state.trafficRecords.isEmpty
-                                  && state.totals.upload == 0
-                                  && state.totals.download == 0)
+                    // 清空只作用于请求记录，App 日志分段不显示，避免误清流量。
+                    if segment == 0 {
+                        Button("清空") { showClearConfirm = true }
+                            .disabled(state.trafficRecords.isEmpty
+                                      && state.totals.upload == 0
+                                      && state.totals.download == 0)
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -58,6 +70,7 @@ struct LogView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
+                    .accessibilityLabel("刷新请求记录")
                 }
             }
             .confirmationDialog("清空请求日志？", isPresented: $showClearConfirm,
@@ -69,6 +82,8 @@ struct LogView: View {
             }
             .sheet(item: $detailRecord) { record in
                 TrafficRecordDetailView(record: record)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
             .onAppear { state.refreshTraffic() }
             .refreshable { state.refreshTraffic() }
@@ -91,27 +106,36 @@ struct LogView: View {
                 Text("失败").tag(2)
             }
             .pickerStyle(.segmented)
-            HStack {
+            HStack(spacing: 14) {
                 Label("↑ \(formatBytes(state.totals.upload))", systemImage: "arrow.up")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(OrbitTheme.upload)
                 Label("↓ \(formatBytes(state.totals.download))", systemImage: "arrow.down")
-                    .foregroundStyle(.green)
+                    .foregroundStyle(OrbitTheme.download)
                 Spacer()
-                Text("失败 \(state.trafficRecords.filter(\.failed).count) / 共 \(state.trafficRecords.count)")
-                    .foregroundStyle(.secondary)
+                Text("失败 \(failedCount) / 共 \(state.trafficRecords.count)")
+                    .foregroundStyle(failedCount > 0 ? OrbitTheme.danger : .secondary)
+                    .fontWeight(failedCount > 0 ? .semibold : .regular)
             }
             .font(.caption.monospacedDigit())
+            .contentTransition(.numericText())
+            .accessibilityElement(children: .combine)
         }
 
-        Section("请求记录（\(filteredRecords.count)）") {
+        Section {
             if state.trafficRecords.isEmpty {
                 EmptyStateView(systemImage: "tray",
                                title: "暂无请求记录",
-                               message: "开启连接并产生流量后，请求会出现在这里。")
+                               message: "开启连接并产生流量后，请求会出现在这里。",
+                               tint: .orange)
             } else if filteredRecords.isEmpty {
                 EmptyStateView(systemImage: "magnifyingglass",
                                title: "没有匹配的记录",
-                               message: "换个关键词或结果过滤试试。")
+                               message: "换个关键词或结果过滤试试。",
+                               tint: .orange,
+                               actionTitle: "清除过滤") {
+                    searchText = ""
+                    resultFilter = 0
+                }
             } else {
                 ForEach(filteredRecords) { record in
                     Button {
@@ -122,21 +146,49 @@ struct LogView: View {
                     .buttonStyle(.plain)
                 }
             }
+        } header: {
+            OrbitSectionHeader(title: "请求记录",
+                               systemImage: "arrow.up.arrow.down.circle",
+                               count: filteredRecords.count,
+                               tint: .orange)
+        }
+    }
+
+    private var filteredLogs: [String] {
+        guard !searchText.isEmpty else { return state.logs }
+        return state.logs.filter {
+            $0.localizedCaseInsensitiveContains(searchText)
         }
     }
 
     @ViewBuilder
     private var appLogSection: some View {
-        Section("App 日志（\(state.logs.count)）") {
+        Section {
             if state.logs.isEmpty {
-                Text("暂无日志").foregroundStyle(.secondary)
+                EmptyStateView(systemImage: "text.alignleft",
+                               title: "暂无日志",
+                               message: "App 运行日志会显示在这里。",
+                               tint: .gray)
+            } else if filteredLogs.isEmpty {
+                EmptyStateView(systemImage: "magnifyingglass",
+                               title: "没有匹配的日志",
+                               message: "换个关键词试试。",
+                               tint: .gray,
+                               actionTitle: "清除搜索") { searchText = "" }
             } else {
-                ForEach(Array(state.logs.enumerated()), id: \.offset) { _, line in
+                ForEach(Array(filteredLogs.enumerated()), id: \.offset) { _, line in
                     Text(line)
                         .font(.system(.footnote, design: .monospaced))
+                        .lineSpacing(2)
+                        .padding(.vertical, 1)
                         .textSelection(.enabled)
                 }
             }
+        } header: {
+            OrbitSectionHeader(title: "App 日志",
+                               systemImage: "text.alignleft",
+                               count: filteredLogs.count,
+                               tint: .gray)
         }
     }
 }
@@ -149,7 +201,48 @@ struct TrafficRecordDetailView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("请求") {
+                Section {
+                    HStack(spacing: 14) {
+                        ZStack {
+                            Circle()
+                                .fill((record.failed ? OrbitTheme.danger
+                                                     : OrbitTheme.success)
+                                    .opacity(0.14))
+                            Image(systemName: record.failed ? "xmark" : "checkmark")
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(record.failed
+                                                 ? OrbitTheme.danger
+                                                 : OrbitTheme.success)
+                        }
+                        .frame(width: 52, height: 52)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(record.host)
+                                .font(.headline)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                            HStack(spacing: 6) {
+                                PolicyPill(policy: record.policy)
+                                Text(record.failed ? "失败" : "成功")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(record.failed
+                                                     ? OrbitTheme.danger
+                                                     : OrbitTheme.success)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(16)
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .orbitCard(tint: (record.failed ? OrbitTheme.danger
+                                                    : OrbitTheme.success)
+                        .opacity(0.25))
+                    .frame(maxWidth: .infinity)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                              bottom: 6, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+                Section {
                     LabeledContent("主机", value: record.host)
                     LabeledContent("端口", value: String(record.port))
                     LabeledContent("时间", value: record.time.formatted(
@@ -159,22 +252,50 @@ struct TrafficRecordDetailView: View {
                         Spacer()
                         Label(record.failed ? "失败" : "成功",
                               systemImage: record.failed ? "xmark.circle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(record.failed ? .red : .green)
+                            .foregroundStyle(record.failed ? OrbitTheme.danger
+                                                           : OrbitTheme.success)
                     }
+                } header: {
+                    OrbitSectionHeader(title: "请求",
+                                       systemImage: "arrow.up.arrow.down.circle",
+                                       tint: .orange)
                 }
-                Section("分流") {
+                Section {
                     HStack {
                         Text("策略")
                         Spacer()
                         PolicyPill(policy: record.policy)
                     }
                     LabeledContent("命中规则", value: record.rule)
+                } header: {
+                    OrbitSectionHeader(title: "分流",
+                                       systemImage: "arrow.triangle.branch",
+                                       tint: OrbitTheme.accent)
                 }
-                Section("流量") {
-                    LabeledContent("上行", value: formatBytes(record.upload))
-                    LabeledContent("下行", value: formatBytes(record.download))
+                Section {
+                    HStack {
+                        OrbitIconLabel(title: "上行", systemImage: "arrow.up",
+                                       tint: OrbitTheme.upload)
+                        Spacer()
+                        Text(formatBytes(record.upload))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    HStack {
+                        OrbitIconLabel(title: "下行", systemImage: "arrow.down",
+                                       tint: OrbitTheme.download)
+                        Spacer()
+                        Text(formatBytes(record.download))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "流量",
+                                       systemImage: "chart.bar.fill",
+                                       tint: OrbitTheme.download)
                 }
             }
+            .orbitListStyle(accent: .orange)
             .navigationTitle("请求详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -9,6 +9,7 @@
 #![allow(deprecated)]
 
 pub mod config;
+pub mod doq;
 pub mod ffi;
 pub mod quic_client;
 pub mod reality;

@@ -37,8 +37,7 @@ public struct ModuleImportResult: Sendable {
 ///   tcp-connection/h2 可调，ca-* 明确忽略并警告（模块不能换 CA）。
 /// 不支持：[Proxy]/[Proxy Group]（模块规范本就不允许）、
 /// WireGuard/Tailscale 等段落——明确警告并跳过，不假装。
-/// 合并是一次性写入配置文本；模块的独立开关/更新订阅未实现，
-/// 导入后在配置文本中可见可改（见 feature-matrix）。
+/// 模块经 ModuleStore 单独保存（独立开关/订阅更新），生效时合并。
 public enum ModuleImporter {
 
     public static func parseMetadata(_ text: String) -> ModuleMetadata {

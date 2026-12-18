@@ -14,7 +14,7 @@ import CryptoKit
 //           派生，AAD = EAuID。KDF 为 HMAC-SHA256 链（见 kdf）。
 // - 指令段：version=1 || bodyIV(16) || bodyKey(16) || 响应校验字节 ||
 //           options(0x01 标准分块) || (padding长度<<4 | security) ||
-//           reserved || cmd(1=TCP) || port BE || 地址（VMess ATYP：
+//           reserved || cmd(1=TCP / 2=UDP) || port BE || 地址（VMess ATYP：
 //           IPv4=1/域名=2/IPv6=3）|| padding || FNV1a32 校验 BE。
 // - 数据段标准分块：2 字节大端长度 L（含 tag）+ 加密块；
 //   AES-128-GCM 直接用 bodyKey，ChaCha20-Poly1305 用
@@ -30,8 +30,13 @@ import CryptoKit
 //   legacy aes-128-cfb / zero 明确报错。alterId != 0 的旧 MD5
 //   认证模式未实现，明确报错。
 // - 传输：TCP / TLS / WebSocket / gRPC（见 TrojanVLESS 的
-//   ProxyTransport）。UDP（cmd=2）未实现，UDP 流量经 vmess 节点
-//   在 UDPRelay 处丢弃并日志。
+//   ProxyTransport）。
+// - UDP（cmd=2）：指令段 cmd 改 2、目标固定为指令段地址；
+//   数据段仍标准分块，且一个数据块恰好承载一个 UDP 数据报
+//   （不拆分、不合并，sing-vmess/Xray 同语义），响应同理。
+//   因此数据报上限为单块上限（AEAD 16368 / none 16384 字节），
+//   超限明确报错不拆包；零长数据报与结束块无法区分，
+//   发送时明确报错。非 XUDP/mux，无每包地址。
 
 enum VMess {
 
@@ -74,6 +79,32 @@ enum VMess {
     static func connect(node: ProxyNode, targetHost: String, targetPort: Int,
                         timeout: TimeInterval = Upstream.connectTimeout)
         async throws -> any ByteStream {
+        try await connect(node: node, targetHost: targetHost,
+                          targetPort: targetPort, command: 0x01,
+                          timeout: timeout)
+    }
+
+    /// VMess UDP 会话（cmd=2）。数据报与数据块一一对应，
+    /// 见文件头与 VMessStream.sendDatagram。
+    static func connectUDP(node: ProxyNode, targetHost: String,
+                           targetPort: Int,
+                           timeout: TimeInterval = Upstream.connectTimeout)
+        async throws -> any ProxyUDPSession {
+        let stream = try await connect(node: node, targetHost: targetHost,
+                                       targetPort: targetPort,
+                                       command: 0x02, timeout: timeout)
+        guard let vmessStream = stream as? VMessStream else {
+            stream.cancel()
+            throw Upstream.UpstreamError.handshakeFailed(
+                "vmess UDP 内部流类型异常")
+        }
+        return VMessUDPSession(stream: vmessStream)
+    }
+
+    private static func connect(node: ProxyNode, targetHost: String,
+                                targetPort: Int, command: UInt8,
+                                timeout: TimeInterval)
+        async throws -> any ByteStream {
         guard let host = node.host, let port = node.port else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
         }
@@ -96,7 +127,8 @@ enum VMess {
         let responseAuth = ProxyRandom.bytes(1)[0]
         let instruction = try buildInstruction(
             bodyIV: bodyIV, bodyKey: bodyKey, responseAuth: responseAuth,
-            security: security, targetHost: targetHost, targetPort: targetPort,
+            security: security, command: command,
+            targetHost: targetHost, targetPort: targetPort,
             paddingLength: Int(ProxyRandom.bytes(1)[0]) % 16)
         let wireHeader = sealRequestHeader(
             cmdKey: cmdKey(uuid: uuid), instruction: instruction,
@@ -151,9 +183,10 @@ enum VMess {
         return AESBlock.encrypt(key: key, block: plain)
     }
 
-    /// 指令段明文。
+    /// 指令段明文。command：0x01=TCP / 0x02=UDP。
     static func buildInstruction(bodyIV: Data, bodyKey: Data,
                                  responseAuth: UInt8, security: Security,
+                                 command: UInt8 = 0x01,
                                  targetHost: String, targetPort: Int,
                                  paddingLength: Int) throws -> Data {
         precondition(bodyIV.count == 16 && bodyKey.count == 16)
@@ -165,7 +198,7 @@ enum VMess {
         out.append(0x01)                       // options：标准分块
         out.append(UInt8(paddingLength << 4) | security.rawValue)
         out.append(0)                          // reserved
-        out.append(0x01)                       // cmd = TCP
+        out.append(command)                    // cmd：TCP=1 / UDP=2
         guard (0...65535).contains(targetPort) else {
             throw Upstream.UpstreamError.badNode("目标端口无效：\(targetPort)")
         }
@@ -458,6 +491,39 @@ final class VMessStream: ByteStream, @unchecked Sendable {
         }
     }
 
+    /// UDP 单数据报上限（一个数据块承载一个数据报）。
+    var maxDatagramPayload: Int { maxPlainChunk }
+
+    /// 发送一个 UDP 数据报：恰好一个数据块，不拆分。
+    /// 零长数据报与结束块同形、无法区分，明确报错；
+    /// 超过单块上限同样报错（TUN MTU 下不会触发）。
+    func sendDatagram(_ payload: Data) async throws {
+        guard !payload.isEmpty else {
+            throw Upstream.UpstreamError.badNode(
+                "vmess UDP 不支持零长数据报（与结束块无法区分）")
+        }
+        guard payload.count <= maxPlainChunk else {
+            throw Upstream.UpstreamError.badNode(
+                "vmess UDP 数据报过长：\(payload.count) 字节"
+                + "（单块上限 \(maxPlainChunk)，不拆包）")
+        }
+        let payload = Data(payload)
+        try await sendMutex.withLock { [self] in
+            guard !sentTermination else {
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "vmess 已发送结束块，不能再发送")
+            }
+            try await base.send(try encodeChunk(payload))
+        }
+    }
+
+    /// 接收一个 UDP 数据报：receive() 每次至多交付一个数据块
+    /// 的明文（plainBuffer 只装一块即返回，不跨块合并），
+    /// 故块边界即数据报边界；结束块/EOF 返回 nil。
+    func receiveDatagram() async throws -> Data? {
+        try await receive()
+    }
+
     /// 编码一个数据块（含 2 字节长度前缀）。调用方须持有 sendMutex。
     private func encodeChunk(_ payload: Data) throws -> Data {
         let sealed: Data
@@ -626,4 +692,23 @@ final class VMessStream: ByteStream, @unchecked Sendable {
     }
 
     func cancel() { base.cancel() }
+}
+
+// MARK: - VMess UDP 会话
+
+/// ProxyUDPSession 适配：数据报 ↔ VMess 数据块一一对应。
+final class VMessUDPSession: ProxyUDPSession, @unchecked Sendable {
+    private let stream: VMessStream
+
+    init(stream: VMessStream) { self.stream = stream }
+
+    func sendDatagram(_ payload: Data) async throws {
+        try await stream.sendDatagram(payload)
+    }
+
+    func receiveDatagram() async throws -> Data? {
+        try await stream.receiveDatagram()
+    }
+
+    func cancel() { stream.cancel() }
 }

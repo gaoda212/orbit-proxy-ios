@@ -247,7 +247,7 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
     private let connID: UInt64
     private let sendMutex = AsyncMutex()
     private let lock = NSLock()
-    private var connectWaiter: CheckedContinuation<Void, Error>?
+    private var connectWaiter: ((Result<Void, Error>) -> Void)?
     private var connectResult: Result<Void, Error>?
     private var receiveQueue: [Data] = []
     private var receiveWaiter: CheckedContinuation<Data?, Error>?
@@ -263,27 +263,44 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
     }
 
     func waitConnected(timeout: TimeInterval) async throws {
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                try await withCheckedThrowingContinuation { cont in
-                    self.lock.lock()
-                    if let result = self.connectResult {
-                        self.lock.unlock()
-                        cont.resume(with: result)
-                    } else {
-                        self.connectWaiter = cont
-                        self.lock.unlock()
-                    }
+        // 不用 task group 竞速：CheckedContinuation 不随任务取消
+        // 恢复，超时后任务组会等连接任务自然结束而挂死。
+        // 改为 OnceContinuation + 定时器先到先得。
+        try await withCheckedThrowingContinuation { cont in
+            let once = OnceContinuation(cont)
+            lock.lock()
+            if let result = connectResult {
+                lock.unlock()
+                switch result {
+                case .success:
+                    once.resume(returning: ())
+                case .failure(let error):
+                    once.resume(throwing: error)
+                }
+                return
+            }
+            connectWaiter = { result in
+                switch result {
+                case .success:
+                    once.resume(returning: ())
+                case .failure(let error):
+                    once.resume(throwing: error)
                 }
             }
-            group.addTask {
-                try await Task.sleep(
-                    nanoseconds: UInt64(timeout * 1_000_000_000))
-                throw Upstream.UpstreamError.connectFailed(
-                    "QUIC 连接超时（\(Int(timeout))s）")
+            lock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + timeout) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let pending = self.connectResult == nil
+                if pending { self.connectWaiter = nil }
+                self.lock.unlock()
+                if pending {
+                    once.resume(throwing:
+                        Upstream.UpstreamError.connectFailed(
+                            "QUIC 连接超时（\(Int(timeout))s）"))
+                }
             }
-            defer { group.cancelAll() }
-            try await group.next()
         }
     }
 
@@ -293,7 +310,7 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
         let waiter = connectWaiter
         connectWaiter = nil
         lock.unlock()
-        waiter?.resume()
+        waiter?(.success(()))
     }
 
     func markError(_ message: String) {
@@ -311,8 +328,8 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
         let writableWaiter = self.writableWaiter
         self.writableWaiter = nil
         lock.unlock()
-        connectWaiter?.resume(
-            throwing: Upstream.UpstreamError.connectFailed(message))
+        connectWaiter?(.failure(
+            Upstream.UpstreamError.connectFailed(message)))
         receiveWaiter?.resume(
             throwing: Upstream.UpstreamError.handshakeFailed(message))
         writableWaiter?.resume()

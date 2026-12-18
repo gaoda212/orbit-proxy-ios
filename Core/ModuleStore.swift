@@ -1,0 +1,64 @@
+import Foundation
+
+/// 已安装模块（独立开关 + 订阅更新）。
+/// 模块文本单独保存，不再一次性合并进配置文本：生效配置 =
+/// 基础配置文本 + 启用模块依次合并（ModuleImporter）。
+/// 关闭模块即恢复基础配置；有 URL 的模块可拉取更新。
+public struct InstalledModule: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var url: String?
+    public var text: String
+    public var enabled: Bool
+    public var arguments: [String: String]
+    public var updatedAt: Date
+
+    public init(id: String = UUID().uuidString, name: String,
+                url: String? = nil, text: String, enabled: Bool = true,
+                arguments: [String: String] = [:],
+                updatedAt: Date = Date()) {
+        self.id = id; self.name = name; self.url = url; self.text = text
+        self.enabled = enabled; self.arguments = arguments
+        self.updatedAt = updatedAt
+    }
+}
+
+public enum ModuleStore {
+    /// 生效配置文本：基础文本 + 启用模块依次合并。
+    /// 返回合并文本与各模块警告（不静默）。
+    public static func effectiveProfileText(
+        base: String, modules: [InstalledModule]
+    ) -> (text: String, warnings: [String]) {
+        var text = base
+        var warnings: [String] = []
+        for module in modules where module.enabled {
+            let result = ModuleImporter.importModule(
+                module.text, into: text, arguments: module.arguments)
+            text = result.profileText
+            warnings += result.warnings.map { "[\(module.name)] \($0)" }
+        }
+        return (text, warnings)
+    }
+
+    /// 安装或按 URL/名称去重更新已有模块（保留开关状态）。
+    public static func upsert(_ module: InstalledModule,
+                              into modules: [InstalledModule])
+        -> [InstalledModule] {
+        var result = modules
+        if let index = result.firstIndex(where: {
+            ($0.url != nil && $0.url == module.url) || $0.name == module.name
+        }) {
+            var updated = module
+            updated.id = result[index].id
+            updated.enabled = result[index].enabled
+            // 重装/更新未带参数时保留用户已填参数，不被默认值覆盖。
+            if updated.arguments.isEmpty {
+                updated.arguments = result[index].arguments
+            }
+            result[index] = updated
+        } else {
+            result.append(module)
+        }
+        return result
+    }
+}

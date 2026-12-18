@@ -19,6 +19,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-tcp",
     "socket-udp",
 ] }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 quinn = { version = "0.11", default-features = false, features = [
     "rustls-ring",
     "runtime-tokio",
