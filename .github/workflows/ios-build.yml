@@ -1,11 +1,5 @@
 name: iOS Build Check (unsigned)
 
-# Orbit 无签名编译检查：CODE_SIGNING_ALLOWED=NO 的产物没有签名、
-# 没有 NetworkExtension entitlement，不能安装到真机——只证明能编译。
-# Rust 核心（单一 workspace / liborbit_rust.a）默认关，手动触发时
-# 可勾选 enable_tun2socks（TCP TUN 内核）与 enable_rust_protocols
-# （Vision/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel）验证集成。
-
 on:
   push:
     branches: [main, master]
@@ -15,11 +9,15 @@ on:
       enable_tun2socks:
         description: "启用 Rust tun2socks 内核编译"
         type: boolean
-        default: false
+        default: true
       enable_rust_protocols:
         description: "启用 Rust 协议库编译"
         type: boolean
-        default: false
+        default: true
+      package_ipa:
+        description: "打包未签名 Orbit.ipa 并上传 artifact（供自签）"
+        type: boolean
+        default: true
 
 jobs:
   rust-kernel:
@@ -40,6 +38,7 @@ jobs:
     env:
       TUN2SOCKS_ENABLED: ${{ inputs.enable_tun2socks && '1' || '0' }}
       RUST_PROTOCOLS_ENABLED: ${{ inputs.enable_rust_protocols && '1' || '0' }}
+      PACKAGE_IPA: ${{ inputs.package_ipa && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
@@ -57,17 +56,56 @@ jobs:
           xcodebuild build \
             -project Orbit.xcodeproj \
             -scheme Orbit \
+            -configuration Release \
             -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
             RUST_PROTOCOLS_ENABLED="$RUST_PROTOCOLS_ENABLED"
+      - name: Package unsigned IPA (for self-signing)
+        if: github.event_name == 'workflow_dispatch' && env.PACKAGE_IPA == '1'
+        run: |
+          APP=$(find build/DerivedData/Build/Products -maxdepth 2 -name 'Orbit.app' -path '*iphoneos*' | head -1)
+          echo "App bundle: $APP"
+          test -n "$APP"
+          ls -la "$APP"
+          ls -la "$APP/PlugIns" || true
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/Orbit.app
+          mkdir -p build/ipa/entitlements
+          cp App/App.entitlements build/ipa/entitlements/
+          cp Tunnel/Tunnel.entitlements build/ipa/entitlements/
+          cp Widget/Widget.entitlements build/ipa/entitlements/ || true
+          cd build/ipa && zip -qry ../Orbit.ipa Payload && cd ../..
+          ls -lh build/Orbit.ipa
+          unzip -l build/Orbit.ipa | head -30
+      - name: Upload unsigned IPA artifact
+        if: github.event_name == 'workflow_dispatch' && env.PACKAGE_IPA == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Orbit-unsigned-ipa
+          path: |
+            build/Orbit.ipa
+            build/ipa/entitlements/
+          retention-days: 14
+      - name: Boot simulator (prewarm)
+        run: |
+          UDID=$(xcrun simctl list devices available | grep -m1 'iPhone 17 (' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "Simulator UDID: $UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
       - name: Run unit tests (simulator, no signing)
+        timeout-minutes: 20
         run: |
           xcodebuild test \
             -project Orbit.xcodeproj \
             -scheme Orbit \
             -destination 'platform=iOS Simulator,name=iPhone 17' \
+            -parallel-testing-enabled NO \
+            -maximum-parallel-testing-workers 1 \
+            -test-timeouts-enabled YES \
+            -maximum-test-execution-time-allowance 120 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
