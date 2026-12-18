@@ -82,7 +82,9 @@ public enum TrafficStore {
     public static func append(_ record: TrafficRecord) {
         // LocalAPI /v1/features/capture 开关（默认开）：
         // 关闭时不记录请求明细与流量统计。
-        guard SharedConfig.featureEnabled("capture") else { return }
+        guard UserDefaults(suiteName: SharedConstants.appGroup)?
+            .object(forKey: "orbit.feature.capture") as? Bool ?? true
+        else { return }
         SharedFileCoordinator.withLock { appendLocked(record) }
     }
 

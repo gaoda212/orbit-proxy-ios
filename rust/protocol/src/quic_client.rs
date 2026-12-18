@@ -384,27 +384,6 @@ impl Manager {
                 });
                 return Ok(());
             }
-            ProtocolKind::Masque => {
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-                self.inner.generic_udp.lock().unwrap().insert(
-                    conn_id,
-                    GenericUdpSender::Channel(tx),
-                );
-                let sink = self.inner.sink.clone();
-                let target_host = target_host.to_string();
-                self.runtime.as_ref().unwrap().spawn(async move {
-                    crate::masque::run_udp(
-                        sink,
-                        conn_id,
-                        cfg,
-                        target_host,
-                        target_port,
-                        rx,
-                    )
-                    .await;
-                });
-                return Ok(());
-            }
             ProtocolKind::Vless => {
                 let sink = self.inner.sink.clone();
                 self.runtime.as_ref().unwrap().spawn(async move {
@@ -555,6 +534,27 @@ impl Manager {
                         conn_id,
                         cfg,
                         cfg_key,
+                        target_host,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+            ProtocolKind::Masque => {
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Channel(tx),
+                );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::masque::run_udp(
+                        sink,
+                        conn_id,
+                        cfg,
                         target_host,
                         target_port,
                         rx,

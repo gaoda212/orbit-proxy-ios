@@ -737,3 +737,5 @@ Which Rule/Proxy Quality/段落搜索、sing-box JSON 导入、
 clash/flclash/pipe 深链。未完项（shadowquic、shadow-tls、
 http-api-tls、Snell v6、AnyTLS reuse 等）在审计文档中
 如实标注；全部修改待 GitHub Actions CI 编译验证后打包。
+CI #65 两处编译错误已修复（MASQUE UDP 分派归位、
+TrafficLog 自包含读 capture 开关），本地 cargo test 全过。
