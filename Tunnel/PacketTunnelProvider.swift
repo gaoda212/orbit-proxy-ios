@@ -353,7 +353,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     .fromOpaque(observer).takeUnretainedValue()
                 provider.reloadProfile()
             },
-            CFNotificationName(rawValue: SharedConfig.profileChangedNotification as CFString),
+            SharedConfig.profileChangedNotification as CFString,
             nil, .deliverImmediately)
     }
 

@@ -155,7 +155,16 @@ public enum ProfileTextEditor {
         let current = entries(in: section, text: text)
         guard !current.isEmpty else { return text }
         var reordered = current
-        reordered.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        // Array.move(fromOffsets:toOffset:) 是 SwiftUI 扩展，Core 手工实现同等语义
+        let validOffsets = fromOffsets.filter { reordered.indices.contains($0) }
+        guard !validOffsets.isEmpty else { return text }
+        let moving = validOffsets.map { reordered[$0] }
+        for index in validOffsets.sorted(by: >) {
+            reordered.remove(at: index)
+        }
+        var destination = toOffset - validOffsets.filter { $0 < toOffset }.count
+        destination = min(max(destination, 0), reordered.count)
+        reordered.insert(contentsOf: moving, at: destination)
         var lines = splitLines(text)
         for (slot, entry) in zip(current, reordered) {
             lines[slot.lineIndex] = entry.enabled
