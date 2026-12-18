@@ -11,50 +11,58 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 
 ## 当前状态（2026-12-18）
 
-- **CI 状态**：运行 #38（默认构建）与 #39（双开关
-  enable_tun2socks + enable_rust_protocols）全绿，227 个单元
-  测试 0 failures。2026-12-18 全部框架完成轮（REALITY 完整
-  握手、全协议 UDP、功能矩阵未完项、UI 美化与菜单优化）一次
-  性推送，系统测试与 CI 修绿在推送后进行，以最新运行为准；
-  本地 Rust `cargo test --workspace --all-features` 已真跑全过。
-- **功能矩阵**：逐项功能状态见
-  [docs/feature-matrix.md](docs/feature-matrix.md)
-  （已实现 / 本次补齐 / 平台限制 / 暂缓）。
-- **Rust 内核集成已验证**：手动触发 `enable_tun2socks=1` 的构建
-  （运行 #16）成功，内核已编进 iOS 构建并链接、单元测试通过；
-  内核仍默认关，是否默认启用待真机实测后决定。
-- **未真机验证**：无签名 CI 产物不能装机。真机运行需要付费 Apple
-  Developer 账号（99 美元/年）+ NetworkExtension entitlement 申请批准。
-  签名身份收敛在 `Config/Signing.xcconfig` 一处，entitlements 与
-  隐私清单已齐全，CI 签名/TestFlight 模板已备好；无 Mac 也可走
-  GitHub Actions 签名构建。完整步骤与真机测试清单见
-  [docs/device-testing.md](docs/device-testing.md)。
-  免费 Apple ID 侧载无法使用 Packet Tunnel。
-- 2026-12-18 框架完成轮：REALITY TCP+UDP、全协议 UDP
-  （Trojan/VLESS/VMess 补齐）、MITM 代理节点解密、普通 HTTP
-  脚本钩子、模块独立开关/更新、Widget、Snell reuse 池、
+- **真机已装**：未签名 IPA（运行 #53 全绿、6.21 MB，含图标/
+  Tunnel 扩展/Widget/entitlements）已交付，用户自签安装到真机
+  并反馈看着不错。签名身份收敛在 `Config/Signing.xcconfig`
+  一处，entitlements 与隐私清单齐全，CI 签名/TestFlight 模板
+  已备好；完整步骤见 [docs/device-testing.md](docs/device-testing.md)。
+- **CI 状态**：默认构建与双开关构建（enable_tun2socks +
+  enable_rust_protocols，Rust 内核+协议库编进 iOS）均已全绿
+  （运行 #47/#48，Rust 68 项测试通过）；编辑优化轮推送后
+  以最新运行为准。
+- **编辑功能（2026-12-18）**：参考 Surge/FlClash/Pipe 手册
+  （[docs/reference-apps.md](docs/reference-apps.md)，仅借鉴
+  设计、clean-room 实现，未搬 GPL 代码；仓库保持公开）。
+  节点/策略组/规则/全部段落参数均有 UI 入口与编辑界面
+  （[docs/parameter-coverage.md](docs/parameter-coverage.md)
+  逐项核对）：节点表单按协议动态字段、分享链接导入先审查
+  报告再写入、删除被引用节点选替代全量替换+Undo、组内
+  Test All/Use Fastest/隐藏不可达、规则拖拽排序/搜索/筛选/
+  快速预设、原始文本编辑器（行号+语法高亮+报错定位）、
+  版本快照（≤30）恢复、保存校验不丢数据并热重载 Tunnel。
+  原生配置为 Surge 风格段落文本，YAML 仅作 Clash 导入转换。
+- **内存与日志**：Packet Tunnel 扩展约 50 MB 上限下加固——
+  并发连接/UDP 会话/DNS 缓存/Fake-IP/叶子缓存/流量记录全设
+  上限淘汰、内存压力主动释放、每 60 秒 phys_footprint 自检
+  日志。运行日志全面化：分级+分类、App/Tunnel 双进程汇聚
+  App Group 共享文件（环形限大小、error 立即落盘）、脱敏、
+  UI 筛选/搜索/暂停/导出。
+- **三模式/诊断/备份/二维码**：出站三模式（规则/全局/直连）
+  切换卡；诊断页（流量图、订阅用量、DNS/Fake-IP、规则命中
+  行号、连接/请求/DNS/日志实时视图）；备份与恢复（本地文件
+  导出/导入校验、恢复前安全副本）；二维码扫描导入（节点/
+  订阅/模块/托管配置分类确认后写入，无相机降级粘贴导入）。
+- **内置数据与 h2 MITM**：内置 DB-IP Lite/GeoSite/CN 域名表
+  定位（BundledData）；MITM 客户端侧 ALPN 提供 h2 与
+  http/1.1，协商 h2 时走 HTTP/2 终止与转译（gRPC 双向流等
+  边发边收用法受收集上限约束，待真实 h2 客户端实测）。
+- **液态玻璃 UI**：Apple 液态玻璃为主要设计元素贯穿全部
+  界面（含编辑页），系统原生组件/材质，iOS 26 真玻璃、
+  低版本回退，不自绘仿玻璃。App 图标为深蓝底发光轨道。
+- **功能矩阵**：逐项状态见
+  [docs/feature-matrix.md](docs/feature-matrix.md)。
+- 2026-12-18 框架完成轮：REALITY 完整握手（自研 TLS 1.3，
+  loopback 验证，未与真实 Xray 互通）、全协议 UDP、MITM
+  代理节点解密、模块独立开关/更新、Widget、Snell reuse 池、
   Hy2 Brutal/Gecko/ECH、TUIC 0-RTT、TrustTunnel 多
-  endpoint/subscription/ICMP 框架、Tailscale 身份持久化/
-  interactive-login、DoT/DoQ/DNS 缓存、Clash YAML、#!include、
-  Managed Profile、IP Rewrite、Keystore、SS 旧流加密、
-  policy-regex-filter、LAN/本地规则集、pre-matching/
-  notification、On Demand SSID/域名、App Intents、
-  binary-body-mode、LocalAPI/$httpAPI、underlying-proxy
-  （Swift 协议）、UI 美化与一/二级菜单优化。Snell v6 仍待公开规范。
-- **阶段二批次 B**：VLESS Vision（Rust padding）、REALITY
-  （自研 TLS 1.3 完整握手，见下）、Hysteria2 / TUIC v5（Rust
-  quinn+rustls QUIC 客户端）已落地，开关 `RUST_PROTOCOLS_ENABLED=1`
-  编入（默认关，与 tun2socks 共用同一静态库）。
-- **阶段二批次 C**：Snell v5（Rust，v4 同线格式；v6 外层整形
-  公开资料未确认、实验性明确报错）与 WireGuard（Rust Noise
-  IKpsk2 + smoltcp 客户端栈）已落地，同一开关编入。
-- **阶段二批次 D**：Tailscale 客户端子集（Rust，优先兼容
-  Headscale：auth-key 注册、netmap 增量、DERP 中继、disco/STUN
-  直连尝试、MagicDNS、出口节点/子网路由；非完整客户端，
-  限制见下）与 TrustTunnel（Rust，AdGuard 开源协议
-  Apache-2.0：HTTP/2 优先 + HTTP/3、Basic 认证、TCP/UDP
-  转发、tt:// 深链）已落地，同一开关编入。均未与真实
-  Tailscale/Headscale/TrustTunnel 服务端互通实测。
+  endpoint、Tailscale 身份持久化、DoT/DoQ、Clash YAML、
+  #!include、Managed Profile、App Intents、LocalAPI。
+  Snell v6 因公开规范不足未冒充实现，连接明确报错。
+- **协议批次**：VLESS Vision/REALITY、Hysteria2/TUIC v5、
+  Snell v5、WireGuard、Tailscale 子集（Headscale 优先）、
+  TrustTunnel 均在 Rust 核心，开关 `RUST_PROTOCOLS_ENABLED=1`
+  编入（与 tun2socks 共用单一静态库 `liborbit_rust.a`）；
+  均未与真实服务器互通实测，待真机验证。
 
 ## 架构
 
@@ -66,6 +74,11 @@ Orbit/
     ProxyViews.swift      策略组点选、延迟着色、搜索/排序、测速、节点详情
     LogViews.swift        请求日志（过滤/搜索/详情）、App 日志
     ProfileViews.swift    多配置切换、校验、编辑器、订阅/模块导入、Panel
+    NodeEditorViews.swift 节点/策略组结构化编辑、导入审查、Undo
+    SectionEditorViews.swift 全部段落参数 UI 编辑（General/脚本/重写/Host 等）
+    DiagnosticsViews.swift 诊断页、三模式切换卡、实时视图
+    BackupViews.swift     备份导出/导入恢复
+    QRImportView.swift    二维码扫描导入
     RuleViews.swift       规则 / 脚本 / 重写明细
     SettingsView.swift    On Demand/测速模式/出站模式、MITM CA、外部资源、关于
     LiquidGlass.swift     iOS 26 液态玻璃封装（旧 SDK/旧系统自动回退材质）
@@ -113,6 +126,9 @@ Orbit/
     ffi/                门面 crate，唯一 staticlib liborbit_rust.a
   Tests/                单元测试（持续补充）
   docs/feature-matrix.md  功能矩阵（已实现/平台限制/暂缓）
+  docs/reference-apps.md  Surge/FlClash/Pipe 参考对照
+  docs/parameter-coverage.md  可编辑参数 UI 覆盖清单
+  docs/device-testing.md  真机验证清单
   docs/architecture.md    Rust 核心 + Swift 薄壳定版与迁移进度
   project.yml           XcodeGen 工程描述（deployment target iOS 16）
   example.conf          示例配置（占位节点，无真实凭据）
