@@ -1,5 +1,6 @@
 import NetworkExtension
 import Foundation
+import CoreFoundation
 
 /// Packet Tunnel 扩展入口。
 ///
@@ -352,7 +353,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     .fromOpaque(observer).takeUnretainedValue()
                 provider.reloadProfile()
             },
-            SharedConfig.profileChangedNotification as CFString,
+            CFNotificationName(rawValue: SharedConfig.profileChangedNotification as CFString),
             nil, .deliverImmediately)
     }
 

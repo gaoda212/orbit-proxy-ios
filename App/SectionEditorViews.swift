@@ -207,6 +207,13 @@ struct SectionEntryEditorView: View {
         NavigationStack {
             Form {
                 Section {
+                    OrbitEditorHeader(
+                        systemImage: "square.and.pencil",
+                        title: editing == nil ? "新增\(title)" : "编辑\(title)",
+                        subtitle: "保存时校验整份配置，校验不过不写入",
+                        tint: .blue)
+                }
+                Section {
                     TextEditor(text: $draft)
                         .font(.system(.footnote, design: .monospaced))
                         .frame(minHeight: 110)
@@ -613,6 +620,13 @@ struct GeneralSettingsEditorView: View {
 
     var body: some View {
         Form {
+            Section {
+                OrbitEditorHeader(
+                    systemImage: "slider.horizontal.3",
+                    title: "通用参数",
+                    subtitle: "DNS、测速、On Demand 与数据库参数",
+                    tint: .gray)
+            }
             Section {
                 ForEach(Self.textFields, id: \.key) { field in
                     VStack(alignment: .leading, spacing: 3) {

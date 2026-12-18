@@ -398,6 +398,13 @@ struct RuleEditorView: View {
         NavigationStack {
             Form {
                 Section {
+                    OrbitEditorHeader(
+                        systemImage: "list.bullet.rectangle",
+                        title: editing == nil ? "新增规则" : "编辑规则",
+                        subtitle: "自上而下匹配，保存后热重载",
+                        tint: .blue)
+                }
+                Section {
                     Picker("类型", selection: $type) {
                         ForEach(Self.types, id: \.self) { item in
                             Text(item).tag(item)

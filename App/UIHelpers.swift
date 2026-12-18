@@ -503,3 +503,43 @@ struct RateSparkline: View {
         }
     }
 }
+
+/// 编辑页液态玻璃头卡：图标 + 标题 + 副标题，功能层玻璃
+/// （iOS 26 glassEffect，低版本 ultraThinMaterial 回退）。
+/// 新增的全部编辑界面统一用它开场，避免普通表单堆砌感。
+struct OrbitEditorHeader: View {
+    let systemImage: String
+    let title: String
+    let subtitle: String
+    var tint: Color = OrbitTheme.accent
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: systemImage)
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(tint)
+                .frame(width: 48, height: 48)
+                .liquidGlassCircle(tint: tint.opacity(0.35),
+                                   interactive: true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.headline)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+        }
+        .padding(16)
+        .frame(maxWidth: 760, alignment: .leading)
+        .orbitCard(tint: tint.opacity(0.28))
+        .frame(maxWidth: .infinity)
+        .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                  bottom: 6, trailing: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .accessibilityElement(children: .combine)
+    }
+}

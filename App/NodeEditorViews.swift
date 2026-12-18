@@ -138,6 +138,13 @@ struct NodeEditorView: View {
         NavigationStack {
             Form {
                 Section {
+                    OrbitEditorHeader(
+                        systemImage: "server.rack",
+                        title: editing == nil ? "新增节点" : name,
+                        subtitle: "按协议填写参数，保存后校验并热重载",
+                        tint: .teal)
+                }
+                Section {
                     TextField("节点名称", text: $name)
                         .autocorrectionDisabled()
                     Picker("协议", selection: $kind) {
@@ -370,6 +377,13 @@ struct ImportNodesView: View {
         NavigationStack {
             Form {
                 Section {
+                    OrbitEditorHeader(
+                        systemImage: "link.badge.plus",
+                        title: "导入节点",
+                        subtitle: "粘贴分享链接，先审查再写入配置",
+                        tint: .teal)
+                }
+                Section {
                     TextEditor(text: $text)
                         .font(.system(.footnote, design: .monospaced))
                         .frame(minHeight: 140)
@@ -501,6 +515,13 @@ struct GroupEditorView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    OrbitEditorHeader(
+                        systemImage: "square.stack.3d.up.fill",
+                        title: editing == nil ? "新增策略组" : name,
+                        subtitle: "成员可多选、拖拽排序，类型随时切换",
+                        tint: .teal)
+                }
                 Section {
                     TextField("策略组名称", text: $name)
                         .autocorrectionDisabled()

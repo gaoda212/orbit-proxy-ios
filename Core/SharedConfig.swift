@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -37,7 +38,7 @@ public enum SharedConfig {
     public static func postProfileChangedNotification() {
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
-            CFNotificationName(profileChangedNotification as CFString),
+            CFNotificationName(rawValue: profileChangedNotification as CFString),
             nil, nil, true)
     }
 
