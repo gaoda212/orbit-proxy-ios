@@ -30,7 +30,7 @@ public enum ProfileInclude {
                rest.hasSuffix("]") {
                 name = String(rest[..<bracket])
                     .trimmingCharacters(in: .whitespaces)
-                let sectionRange = rest.index(after: bracket) ..< rest.index(before: rest.endIndex)
+                let sectionRange = rest.index(after: bracket)..<rest.index(before: rest.endIndex)
                 section = String(rest[sectionRange])
             }
             guard let library,

@@ -439,7 +439,9 @@ public enum DNSPacket {
         if length == 0 { return (Data(), 2) }
         guard buffer.count >= 2 + length else { return nil }
         let start = buffer.startIndex
-        let message = Data(buffer[buffer.index(start, offsetBy: 2)..< buffer.index(start, offsetBy: 2 + length)])
+        let lower = buffer.index(start, offsetBy: 2)
+        let upper = buffer.index(start, offsetBy: 2 + length)
+        let message = Data(buffer[lower..<upper])
         return (message, 2 + length)
     }
 

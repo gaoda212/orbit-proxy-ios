@@ -20,9 +20,10 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
   enable_rust_protocols，Rust 内核+协议库编进 iOS）均已全绿
   （运行 #47/#48）；后续轮次以最新运行为准。Rust 核心
   host 测试 `cargo test -p orbit-protocol` 71 项通过
-  （含互通轮新增 XUDP 测试）。CI #66 报错已修复
+  （含互通轮新增 XUDP 测试）。CI #66/#67 报错已修复
   （多行范围下标、DNSQuestion 重名、SSID Setting 解析、
-  WG 转发测试竞态等），以最新运行结果为准。
+  WG 转发测试确定性、LocalAPI query 鉴权解析等），
+  以最新运行结果为准。
 - **编辑功能（2026-12-18）**：参考 Surge/FlClash/Pipe 手册
   （[docs/reference-apps.md](docs/reference-apps.md)，仅借鉴
   设计、clean-room 实现，未搬 GPL 代码；仓库保持公开）。

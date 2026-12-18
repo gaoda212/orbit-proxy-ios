@@ -2686,7 +2686,12 @@ mod server_tests {
         // 转发同样重发：慢 CI 上单包可能赶在会话表更新前被丢。
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(10);
-        let n = loop {
+        // 重发握手可能在 B 的 socket 里留下多余的
+        // MSG_RESPONSE（服务端对每次 initiation 都响应），
+        // 慢 CI 上它们会排在转发包之前被收到。只接受能
+        // 解密为目标包的 MSG_TRANSPORT，其余丢弃继续等，
+        // 使测试与时序无关（确定性）。
+        let plain = loop {
             let encrypted =
                 a_crypto.encrypt_transport(&packet).unwrap();
             a_socket.send_to(&encrypted, server_addr).await.unwrap();
@@ -2696,7 +2701,21 @@ mod server_tests {
             )
             .await
             {
-                Ok(Ok((n, _))) => break n,
+                Ok(Ok((n, _))) => {
+                    if buf[0] == MSG_TRANSPORT {
+                        if let Ok(plain) =
+                            b_crypto.decrypt_transport(&buf[..n])
+                        {
+                            if plain == packet {
+                                break plain;
+                            }
+                        }
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "服务端应把 A 的包转发给 B"
+                    );
+                }
                 Ok(Err(e)) => panic!("recv forwarded failed: {e}"),
                 Err(_) => assert!(
                     tokio::time::Instant::now() < deadline,
@@ -2704,8 +2723,6 @@ mod server_tests {
                 ),
             }
         };
-        assert_eq!(buf[0], MSG_TRANSPORT);
-        let plain = b_crypto.decrypt_transport(&buf[..n]).unwrap();
         assert_eq!(plain, packet);
     }
 }

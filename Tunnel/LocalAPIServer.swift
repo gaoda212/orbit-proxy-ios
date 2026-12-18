@@ -83,12 +83,10 @@ final class LocalAPIServer {
                     $0.lowercased().hasPrefix("bearer ")
                         ? String($0.dropFirst(7)) : nil
                 }
-                var queryKey: String?
-                if let q = path.split(separator: "?").dropFirst().first {
-                    for pair in q.split(separator: "&") where pair.hasPrefix("x-key=") {
-                        queryKey = String(pair.dropFirst(6))
-                    }
-                }
+                let queryKey: String? = URLComponents(string: path)?
+                    .queryItems?
+                    .first(where: { $0.name == "x-key" })?
+                    .value
                 guard [headerKey, bearer, queryKey]
                     .contains(key) else {
                     await Self.respond(conn, status: 401,
