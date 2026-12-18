@@ -151,7 +151,7 @@ struct OrbitStatusIntent: AppIntent {
         let message = (connected ? "Orbit 已连接" : "Orbit 未连接")
             + "，当前节点 \(node)，出站模式 \(mode)，"
             + "累计上行 \(up)，下行 \(down)。"
-        return .result(dialog: "\(message)")
+        return .result(dialog: orbitDialog(message))
     }
 }
 
@@ -193,7 +193,7 @@ struct SetOutboundModeIntent: AppIntent {
         // 通知运行中的 Tunnel 重读（引擎重建时应用新模式）。
         SharedConfig.postProfileChangedNotification()
         let title = OrbitIntentSupport.modeTitle(mode.rawValue)
-        return .result(dialog: "Orbit 出站模式已切换为\(title)。")
+        return .result(dialog: orbitDialog("Orbit 出站模式已切换为\(title)。"))
     }
 }
 
@@ -261,24 +261,24 @@ struct SwitchPolicyGroupIntent: AppIntent {
             let names = profile.groups
                 .filter { $0.kind == .select }
                 .map(\.name).joined(separator: "、")
-            return .result(dialog: names.isEmpty
+            return .result(dialog: orbitDialog(names.isEmpty
                 ? "当前配置没有可切换的 select 策略组。"
                 : "策略组「\(group.name)」不存在或不是 select 组。"
-                  + "可选：\(names)。")
+                  + "可选：\(names)。"))
         }
         let target = member.trimmingCharacters(in: .whitespaces)
         guard current.members.contains(target)
                 || target == "DIRECT" || target == "REJECT" else {
-            return .result(dialog: "「\(target)」不是策略组"
+            return .result(dialog: orbitDialog("「\(target)」不是策略组"
                 + "「\(current.name)」的成员。可选："
-                + current.members.joined(separator: "、") + "。")
+                + current.members.joined(separator: "、") + "。"))
         }
         var selections = SharedConfig.loadSelections()
         selections[current.name] = target
         // saveSelections 内部发热重载通知，运行中的隧道即时生效。
         SharedConfig.saveSelections(selections)
-        return .result(dialog: "策略组「\(current.name)」已切换到"
-            + "「\(target)」。")
+        return .result(dialog: orbitDialog("策略组「\(current.name)」已切换到"
+            + "「\(target)」。"))
     }
 }
 
@@ -305,13 +305,13 @@ struct LatencyTestIntent: AppIntent {
         let label: String
         if let group {
             guard let target = profile.group(named: group.name) else {
-                return .result(dialog: "策略组「\(group.name)」不存在。")
+                return .result(dialog: orbitDialog("策略组「\(group.name)」不存在。"))
             }
             let nodes = LatencyTester.expandedNodes(of: target,
                                                     profile: profile)
             guard !nodes.isEmpty else {
-                return .result(dialog: "策略组「\(target.name)」"
-                    + "没有可测节点。")
+                return .result(dialog: orbitDialog("策略组「\(target.name)」"
+                    + "没有可测节点。"))
             }
             results = await LatencyTester.testGroup(target,
                                                     profile: profile)
@@ -331,13 +331,18 @@ struct LatencyTestIntent: AppIntent {
         LatencyTester.updateLatencies(results, testedNames: testedNames)
         guard let fastest = results.min(by: { $0.value < $1.value })
         else {
-            return .result(dialog: "测速完成（\(label)）："
-                + "\(testedNames.count) 个节点均不可达。")
+            return .result(dialog: orbitDialog("测速完成（\(label)）："
+                + "\(testedNames.count) 个节点均不可达。"))
         }
-        return .result(dialog: "测速完成（\(label)）："
+        return .result(dialog: orbitDialog("测速完成（\(label)）："
             + "\(results.count)/\(testedNames.count) 个节点可达，"
-            + "最快 \(fastest.key) \(fastest.value) ms。")
+            + "最快 \(fastest.key) \(fastest.value) ms。"))
     }
+}
+
+/// 动态字符串构造 IntentDialog（字面量可直接用，拼接/插值需此转换）。
+func orbitDialog(_ text: String) -> IntentDialog {
+    IntentDialog(LocalizedStringResource(stringLiteral: text))
 }
 
 // MARK: - 快捷指令短语

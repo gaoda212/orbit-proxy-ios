@@ -557,12 +557,11 @@ struct BackupSettingsView: View {
         }
     }
 
-    private func handleImportedFile(_ result: Result<[URL], Error>) {
+    private func handleImportedFile(_ result: Result<URL, Error>) {
         switch result {
         case .failure(let error):
             message = "导入失败：\(error.localizedDescription)"
-        case .success(let urls):
-            guard let url = urls.first else { return }
+        case .success(let url):
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
