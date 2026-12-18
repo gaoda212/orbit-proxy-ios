@@ -2635,7 +2635,15 @@ mod server_tests {
             .await
             {
                 Ok(Ok((n, _))) => break n,
-                Ok(Err(e)) => panic!("recv response failed: {e}"),
+                Ok(Err(e)) => {
+                    // Linux: 引擎尚未 bind 时发包，recv 得
+                    // ECONNREFUSED（ICMP port unreachable），
+                    // 属时序问题，重发即可，不要 panic。
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "等待 WG 握手响应超时: {e}"
+                    );
+                }
                 Err(_) => {
                     assert!(
                         tokio::time::Instant::now() < deadline,
@@ -2665,7 +2673,15 @@ mod server_tests {
             .await
             {
                 Ok(Ok((n, _))) => break n,
-                Ok(Err(e)) => panic!("recv response failed: {e}"),
+                Ok(Err(e)) => {
+                    // Linux: 引擎尚未 bind 时发包，recv 得
+                    // ECONNREFUSED（ICMP port unreachable），
+                    // 属时序问题，重发即可，不要 panic。
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "等待 WG 握手响应超时: {e}"
+                    );
+                }
                 Err(_) => assert!(
                     tokio::time::Instant::now() < deadline,
                     "等待 A 握手响应超时"
@@ -2716,7 +2732,10 @@ mod server_tests {
                         "服务端应把 A 的包转发给 B"
                     );
                 }
-                Ok(Err(e)) => panic!("recv forwarded failed: {e}"),
+                Ok(Err(e)) => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "服务端应把 A 的包转发给 B: {e}"
+                ),
                 Err(_) => assert!(
                     tokio::time::Instant::now() < deadline,
                     "服务端应把 A 的包转发给 B"
