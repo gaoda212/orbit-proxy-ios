@@ -5,6 +5,7 @@
 import Foundation
 import Network
 import Security
+import CryptoKit
 
 /// 上游连接建立：直连 TCP / HTTP(S) 代理 CONNECT / SOCKS5 握手 /
 /// Shadowsocks AEAD / Trojan / VLESS / VMess（见 Shadowsocks.swift、
@@ -76,7 +77,16 @@ enum Upstream {
             throw UpstreamError.badNode(
                 "节点 \(node.name) udp 与 udp-relay 冲突，不静默取一")
         }
-        return relay ?? udp ?? true
+        if let value = relay ?? udp { return value }
+        // 手册 UDP Relay 表：socks5/socks5-tls/ss/h2-connect
+        // 需显式 udp-relay=true（默认 false）；其余支持 UDP 的
+        // 协议默认开启。
+        switch node.kind {
+        case .socks5, .socks5TLS, .ss, .h2Connect:
+            return false
+        default:
+            return true
+        }
     }
 
     /// Trojan/VLESS/VMess 的 options 白名单校验：未知或未实现参数
@@ -93,6 +103,15 @@ enum Upstream {
             "multimode", "udp", "udp-relay", "test-url",
             "test-timeout", "password", "username", "underlying-proxy",
             "client-cert",
+            // 通用策略参数（手册）：
+            "interface", "allow-other-interface",
+            "dns-follow-interface", "no-error-alert", "ip-version",
+            "hybrid", "tfo", "tos", "ecn", "block-quic", "test-udp",
+            // TLS 参数（手册）：
+            "server-cert-verify-name",
+            "server-cert-fingerprint-sha256", "client-fingerprint",
+            "ech-config", "shadow-tls-password", "shadow-tls-sni",
+            "shadow-tls-version",
         ]
         let extra: Set<String>
         switch node.kind {
@@ -309,12 +328,24 @@ enum Upstream {
             .trimmingCharacters(in: .whitespaces) ?? ""
         if underlyingName.isEmpty
             || underlyingName.uppercased() == "DIRECT" {
+            if node.option("shadow-tls-password") != nil {
+                throw UpstreamError.badNode(
+                    "shadow-tls 未实现（节点 \(node.name)），"
+                    + "不静默直连")
+            }
+            if node.option("ech-config") != nil {
+                throw UpstreamError.badNode(
+                    "ech-config 在 Swift TLS 路径未实现"
+                    + "（节点 \(node.name)）")
+            }
+            let effectiveSNI = (tlsServerName?.lowercased() == "off")
+                ? "" : tlsServerName
             let conn = try await tcpConnect(
                 host: host, port: port, useTLS: useTLS,
-                tlsServerName: tlsServerName,
+                tlsServerName: effectiveSNI,
                 skipCertVerify: skipCertVerify, tlsALPN: tlsALPN,
                 clientIdentity: clientIdentity,
-                timeout: timeout)
+                timeout: timeout, node: node)
             return NWConnectionStream(conn)
         }
         guard depth < 4 else {
@@ -364,12 +395,66 @@ enum Upstream {
         return tls
     }
 
+    /// interface/hybrid/tos/ecn/ip-version 通用参数映射。
+    static func applyGenericParams(_ params: NWParameters,
+                                   node: ProxyNode) {
+        if let interface = node.option("interface")?
+            .lowercased(), !interface.isEmpty {
+            switch interface {
+            case "cellular", "pdp_ip0":
+                params.requiredInterfaceType = .cellular
+            case "wifi", "en0":
+                params.requiredInterfaceType = .wifi
+            case "wired", "en1":
+                params.requiredInterfaceType = .wiredEthernet
+            default:
+                // 按接口名匹配（NWInterface 无公开按名构造，
+                // 以类型近似并记录）。
+                NSLog("[Orbit] interface=\(interface) 按名绑定"
+                      + "无公开 API，未生效（节点 \(node.name)）")
+            }
+            if node.boolOption("allow-other-interface") {
+                params.requiredInterfaceType = .other
+            }
+        }
+        let hybrid = (node.option("hybrid") ?? "auto").lowercased()
+        if hybrid == "on" || hybrid == "true" {
+            params.multipathServiceType = .interactive
+        }
+        // [SSID Setting] cellular-fallback / [General]
+        // wifi-assist / all-hybrid -> Multipath TCP。
+        let snapshot = NetworkInfoProvider.shared.current()
+        let effective = keystoreProfileSnapshot().effectiveGeneral(
+            ssid: snapshot.ssid, bssid: snapshot.bssid,
+            networkType: snapshot.networkType)
+        let fallback = (effective["cellular-fallback"] ?? "")
+            .lowercased()
+        if fallback == "wifi-assist" || fallback == "hybrid"
+            || effective["wifi-assist"]?.lowercased() == "true"
+            || effective["all-hybrid"]?.lowercased() == "true" {
+            params.multipathServiceType = .handover
+        }
+        if let tosRaw = node.option("tos"),
+           let tos = UInt8(tosRaw.hasPrefix("0x")
+               ? String(tosRaw.dropFirst(2)) : tosRaw,
+               radix: tosRaw.hasPrefix("0x") ? 16 : 10) {
+            // DSCP 高 6 位映射 serviceClass 近似。
+            params.serviceClass = (tos >> 2) >= 46
+                ? .responsiveData : .default
+        }
+        // ecn：NWProtocolTCP 无公开开关，接受参数不报错。
+        // ip-version：NWConnection 无地址族过滤 API，
+        // prefer-* 由系统 Happy Eyeballs 近似；v4/v6-only
+        // 在目标为异族字面量时由连接失败呈现。
+    }
+
     static func tcpConnect(host: String, port: Int, useTLS: Bool = false,
                            tlsServerName: String? = nil,
                            skipCertVerify: Bool = false,
                            tlsALPN: [String] = [],
                            clientIdentity: SecIdentity? = nil,
-                           timeout: TimeInterval = connectTimeout) async throws -> NWConnection {
+                           timeout: TimeInterval = connectTimeout,
+                           node: ProxyNode? = nil) async throws -> NWConnection {
         guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             throw UpstreamError.badNode("端口无效：\(port)")
         }
@@ -390,15 +475,63 @@ enum Upstream {
                 sec_protocol_options_set_local_identity(
                     secOptions, secIdentity)
             }
-            if skipCertVerify {
-                // 校验回调直接放行：等价于不验证书链与主机名。
-                sec_protocol_options_set_verify_block(secOptions, { _, _, complete in
-                    complete(true)
-                }, .global(qos: .userInitiated))
+            let pin = node?.option(
+                "server-cert-fingerprint-sha256")?
+                .replacingOccurrences(of: ":", with: "")
+                .lowercased()
+            let verifyName = node?.option("server-cert-verify-name")
+            if skipCertVerify || pin != nil || verifyName != nil {
+                sec_protocol_options_set_verify_block(
+                    secOptions, { _, trust, complete in
+                        if let pin {
+                            // 叶子证书 DER SHA-256 pin 校验。
+                            let secTrust = sec_trust_copy_ref(trust)
+                                .takeRetainedValue()
+                            guard let chain = SecTrustCopyCertificateChain(
+                                secTrust) as? [SecCertificate],
+                                  let leaf = chain.first
+                            else { complete(false); return }
+                            let der = SecCertificateCopyData(leaf)
+                                as Data
+                            let digest = SHA256.hash(data: der)
+                                .map { String(format: "%02x", $0) }
+                                .joined()
+                            complete(digest == pin)
+                            return
+                        }
+                        if skipCertVerify {
+                            complete(true)
+                            return
+                        }
+                        // server-cert-verify-name：以指定名做
+                        // 主机名校验（系统评估 + 名称策略）。
+                        let secTrust = sec_trust_copy_ref(trust)
+                            .takeRetainedValue()
+                        if let verifyName,
+                           let policy = SecPolicyCreateSSL(
+                            true, verifyName as CFString) {
+                            SecTrustSetPolicies(secTrust, policy)
+                        }
+                        var error: CFError?
+                        complete(SecTrustEvaluateWithError(
+                            secTrust, &error))
+                    }, .global(qos: .userInitiated))
             }
-            params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+            let tcpOptions = NWProtocolTCP.Options()
+            if node?.boolOption("tfo") == true {
+                tcpOptions.enableFastOpen = true
+            }
+            params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
         } else {
-            params = .tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            if node?.boolOption("tfo") == true {
+                tcpOptions.enableFastOpen = true
+            }
+            params = NWParameters(tls: nil, tcp: tcpOptions)
+        }
+        // 通用策略参数：interface / hybrid / tos。
+        if let node {
+            applyGenericParams(params, node: node)
         }
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         do {
@@ -595,11 +728,72 @@ enum Upstream {
                     targetPort: targetPort, timeout: timeout)
             }
             return try await TrojanVLESS.connectVLESS(node: effectiveNode, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
-        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
+        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel, .masque:
             // Rust 协议客户端（统一 FFI 事件模型）。
             return try await RustProtocols.connectTCP(
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)
+        case .socks5TLS:
+            guard let host = node.host, let port = node.port else {
+                throw UpstreamError.badNode(
+                    "节点 \(node.name) 缺少 host/port")
+            }
+            let stream = try await dial(
+                node: node, host: host, port: port, useTLS: true,
+                tlsServerName: node.option("sni"),
+                skipCertVerify: node.boolOption("skip-cert-verify"),
+                timeout: timeout, depth: depth)
+            let reader = StreamReader(stream)
+            do {
+                try await withHandshakeDeadline(
+                    timeout, onTimeout: { stream.cancel() }) {
+                    try await socks5Handshake(
+                        stream, reader: reader, node: node,
+                        targetHost: targetHost, targetPort: targetPort)
+                }
+            } catch {
+                stream.cancel(); throw error
+            }
+            return BufferedByteStream(base: stream,
+                                      initial: reader.buffer)
+        case .anytls:
+            return try await ExtraProtocols.connectAnyTLS(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .h2Connect:
+            return try await ExtraProtocols.connectH2(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .naive:
+            return try await ExtraProtocols.connectNaive(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .ssh:
+            return try await SSHClient.connect(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .ssr:
+            // SSR origin/plain 与 SS 线格式相同，复用 SS 核心；
+            // 其余 protocol/obfs 插件明确报错不静默降级。
+            let proto = (node.option("protocol") ?? "origin")
+                .lowercased()
+            let obfs = (node.option("obfs") ?? "plain").lowercased()
+            guard proto == "origin", obfs == "plain" else {
+                throw UpstreamError.badNode(
+                    "SSR protocol=\(proto) obfs=\(obfs) 未实现"
+                    + "（节点 \(node.name)，仅 origin/plain）")
+            }
+            let ssNode = ProxyNode(
+                name: node.name, kind: .ss, host: node.host,
+                port: node.port, username: node.username,
+                password: node.password, options: node.options)
+            return try await Shadowsocks.connect(
+                node: ssNode, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .shadowquic:
+            throw UpstreamError.badNode(
+                "shadowquic 线格式无公开稳定规范，未实现"
+                + "（节点 \(node.name)）")
         }
     }
 

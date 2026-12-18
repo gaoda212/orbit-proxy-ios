@@ -3,7 +3,11 @@ import UIKit
 
 /// 策略页：策略组与节点列表、延迟着色、点选切换（select 组）、
 /// 按组/全部测速、搜索、按延迟排序、节点详情。
+/// 编辑可发现性：右上大玻璃「+」、左上可见「管理」按钮、顶部操作
+/// 提示条、每行可见铅笔编辑钮、空状态大按钮引导添加/导入。
+/// embedded=true 时不自带 NavigationStack，供首页/配置页 push 复用。
 struct ProxyListView: View {
+    var embedded = false
     @EnvironmentObject var state: AppState
     @State private var searchText = ""
     @State private var sortByLatency = false
@@ -20,13 +24,27 @@ struct ProxyListView: View {
     @State private var showNodeManager = false
 
     var body: some View {
-        NavigationStack {
+        Group {
+            if embedded {
+                content
+            } else {
+                NavigationStack { content }
+            }
+        }
+    }
+
+    private var content: some View {
             List {
+                hintSection
                 if state.profile.groups.isEmpty && state.profile.proxies.isEmpty {
                     EmptyStateView(systemImage: "point.3.connected.trianglepath.dotted",
                                    title: "没有节点或策略组",
-                                   message: "到「配置」页导入或编辑配置后，这里会显示策略组与节点。",
-                                   tint: .teal)
+                                   message: "添加一个节点，或导入订阅 / 分享链接，策略组与节点会显示在这里。",
+                                   tint: .teal,
+                                   actionTitle: "添加节点",
+                                   secondaryActionTitle: "导入分享链接",
+                                   secondaryAction: { showImportNodes = true },
+                                   action: { showNewNode = true })
                 } else if !searchText.isEmpty, filteredGroups.isEmpty,
                           filteredNodes.isEmpty {
                     EmptyStateView(systemImage: "magnifyingglass",
@@ -88,7 +106,14 @@ struct ProxyListView: View {
                     if state.isTestingLatencies {
                         ProgressView().controlSize(.small)
                     } else {
-                        Button("全部测速") { Task { await state.testAllNodes() } }
+                        Button {
+                            Task { await state.testAllNodes() }
+                        } label: {
+                            Label("测速", systemImage: "speedometer")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .liquidGlassButtonStyle()
+                        .controlSize(.small)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -116,9 +141,9 @@ struct ProxyListView: View {
                                   systemImage: "checklist")
                         }
                     } label: {
-                        Image(systemName: "plus.circle.fill")
+                        OrbitGlassPlusLabel(tint: .teal)
                     }
-                    .accessibilityLabel("新增")
+                    .accessibilityLabel("添加节点、导入或新增策略组")
                 }
             }
             .onAppear { state.refreshLatencies() }
@@ -187,6 +212,35 @@ struct ProxyListView: View {
             } message: {
                 Text(editError ?? "")
             }
+    }
+
+    /// 操作提示条：长按/左滑/铅笔/右上 + 四种编辑方式一次说清。
+    private var hintSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                Image(systemName: "hand.tap.fill")
+                    .foregroundStyle(.teal)
+                Text("点铅笔或长按节点可编辑 · 左滑删除 · 右上 + 添加/导入")
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(2)
+                Spacer()
+                Button {
+                    showNodeManager = true
+                } label: {
+                    Label("管理", systemImage: "checklist")
+                        .font(.footnote.weight(.semibold))
+                }
+                .liquidGlassButtonStyle()
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .liquidGlassCapsule(tint: Color.teal.opacity(0.25),
+                                interactive: true)
+            .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                      bottom: 2, trailing: 16))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         }
     }
 
@@ -331,6 +385,39 @@ struct ProxyListView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.trailing, 34)
+        .overlay(alignment: .trailing) {
+            // 可见铅笔编辑钮（不藏长按）：节点进节点编辑，
+            // 子策略组进组编辑；DIRECT/REJECT 不可编辑不显示。
+            if let node = state.profile.proxy(named: member),
+               node.kind != .direct, node.kind != .reject {
+                Button {
+                    editingNode = node
+                } label: {
+                    Image(systemName: "pencil.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.teal)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: 6)
+                .accessibilityLabel("编辑节点 \(member)")
+            } else if let subgroup = state.profile.group(named: member) {
+                Button {
+                    editingGroup = subgroup
+                } label: {
+                    Image(systemName: "pencil.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(OrbitTheme.accent)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: 6)
+                .accessibilityLabel("编辑策略组 \(member)")
+            }
+        }
         .contextMenu {
             if let node = state.profile.proxy(named: member),
                node.kind != .direct, node.kind != .reject {
@@ -375,14 +462,26 @@ struct ProxyListView: View {
                 Spacer()
                 KindBadge(text: node.kind.rawValue)
                 LatencyPill(ms: state.latencies[node.name])
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
             }
             .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.trailing, 34)
+        .overlay(alignment: .trailing) {
+            Button {
+                editingNode = node
+            } label: {
+                Image(systemName: "pencil.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.teal)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .offset(x: 6)
+            .accessibilityLabel("编辑节点 \(node.name)")
+        }
         .contextMenu { nodeActions(node) }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {

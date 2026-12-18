@@ -1073,7 +1073,9 @@ public final class ScriptEngine: @unchecked Sendable {
         var insecure = false
         var autoRedirect = true
         var binaryMode = false
-        var unsupportedOption: String?
+        var autoCookie = true
+        var fullHeaderMode = false
+        var policyName: String?
         if let options, options.isString {
             urlString = options.toString()
         } else if let options, options.isObject,
@@ -1105,8 +1107,18 @@ public final class ScriptEngine: @unchecked Sendable {
                 autoRedirect = redirect
             }
             binaryMode = (dict["binary-mode"] as? Bool) ?? false
-            if dict["policy"] != nil || dict["policy-descriptor"] != nil {
-                unsupportedOption = "policy"
+            autoCookie = (dict["auto-cookie"] as? Bool) ?? true
+            fullHeaderMode =
+                (dict["full-header-mode"] as? Bool) ?? false
+            // policy / policy-descriptor（后者优先）：指定
+            // 出站策略。经本地代理（隧道运行中）转发，
+            // DIRECT 则直连。
+            if let descriptor = dict["policy-descriptor"]
+                as? [String: Any] {
+                policyName = descriptor["name"] as? String
+            }
+            if policyName == nil {
+                policyName = dict["policy"] as? String
             }
         }
         // 请求超时不得超过脚本剩余时限：否则回调永远等不到
@@ -1157,11 +1169,6 @@ public final class ScriptEngine: @unchecked Sendable {
             }
         }
 
-        if let unsupportedOption {
-            deliver("$httpClient \(unsupportedOption) 选项未实现"
-                    + "（本实现直连、不经代理规则）", nil, nil)
-            return
-        }
         guard remaining > 0 else {
             deliver("脚本剩余时限不足，$httpClient 未发出", nil, nil)
             return
@@ -1188,10 +1195,35 @@ public final class ScriptEngine: @unchecked Sendable {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout
+        config.httpShouldSetCookies = autoCookie
+        config.httpCookieAcceptPolicy = autoCookie
+            ? .always : .never
+        if let policyName,
+           policyName.uppercased() != "DIRECT" {
+            // 经本地代理转发（规则引擎按目标决策；指定
+            // policy 时以临时规则锁定该目标到该策略）。
+            if let host = url.host {
+                var rules = ruleEngine?.temporaryRules ?? []
+                rules.insert(Rule(
+                    type: "DOMAIN", value: host,
+                    policy: policyName,
+                    raw: "DOMAIN,\(host),\(policyName)"), at: 0)
+                ruleEngine?.temporaryRules = rules
+            }
+            config.connectionProxyDictionary = [
+                kCFNetworkProxiesHTTPEnable as String: true,
+                kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+                kCFNetworkProxiesHTTPPort as String: 6152,
+                kCFNetworkProxiesHTTPSEnable as String: true,
+                kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
+                kCFNetworkProxiesHTTPSPort as String: 6152,
+            ]
+        }
         // 流式接收 + 累计限长：超限立即取消，不把大响应全量进内存。
         let delegate = HTTPClientDelegate(
             limit: Self.maxHTTPClientBytes, insecure: insecure,
-            autoRedirect: autoRedirect, binaryMode: binaryMode) {
+            autoRedirect: autoRedirect, binaryMode: binaryMode,
+            fullHeaderMode: fullHeaderMode) {
             error, response, data in
             deliver(error, response, data)
         }
@@ -1223,16 +1255,19 @@ public final class ScriptEngine: @unchecked Sendable {
         private let insecure: Bool
         private let autoRedirect: Bool
         private let binaryMode: Bool
+        private let fullHeaderMode: Bool
         weak var session: URLSession?
 
         init(limit: Int, insecure: Bool = false,
              autoRedirect: Bool = true, binaryMode: Bool = false,
+             fullHeaderMode: Bool = false,
              completion: @escaping (String?, [String: Any]?,
                                     HTTPClientData?) -> Void) {
             self.limit = limit
             self.insecure = insecure
             self.autoRedirect = autoRedirect
             self.binaryMode = binaryMode
+            self.fullHeaderMode = fullHeaderMode
             self.completion = completion
         }
 
@@ -1312,10 +1347,18 @@ public final class ScriptEngine: @unchecked Sendable {
                 responseHeaders[String(describing: key)] =
                     String(describing: value)
             }
+            let headersValue: Any = fullHeaderMode
+                ? responseHeaders.map {
+                    ["field": $0.key, "value": $0.value]
+                }
+                : responseHeaders
             finish(error: nil,
                    response: ["status": http.statusCode,
                               "statusCode": http.statusCode,
-                              "headers": responseHeaders],
+                              "headers": headersValue,
+                              "trailers": fullHeaderMode
+                                  ? [] as [[String: String]]
+                                  : NSNull()],
                    data: binaryMode
                        ? .binary(buffer)
                        : .text(String(decoding: buffer, as: UTF8.self)))
@@ -1346,6 +1389,10 @@ public final class ScriptEngine: @unchecked Sendable {
             var title = "", subtitle = "", body = ""
             var url: String?
             var mediaURL: String?
+            var action: String?
+            var actionText: String?
+            var soundName: String?
+            var autoDismiss: Double?
             if let first = args.first, first.isObject,
                let dict = first.toDictionary() as? [String: Any] {
                 title = dict["title"] as? String ?? ""
@@ -1368,6 +1415,11 @@ public final class ScriptEngine: @unchecked Sendable {
                         url = dict["url"] as? String
                         mediaURL = (dict["media-url"] as? String)
                             ?? (dict["mediaUrl"] as? String)
+                        action = dict["action"] as? String
+                        actionText = dict["text"] as? String
+                        soundName = dict["sound"] as? String
+                        autoDismiss = (dict["auto-dismiss"]
+                            as? NSNumber)?.doubleValue
                     }
                 }
             }
@@ -1380,11 +1432,19 @@ public final class ScriptEngine: @unchecked Sendable {
             content.title = title.isEmpty ? rule.name : title
             content.subtitle = subtitle
             content.body = body
-            content.sound = .default
+            content.sound = soundName.map {
+                UNNotificationSound(named:
+                    UNNotificationSoundName($0))
+            } ?? .default
             var userInfo: [String: Any] = ["script": rule.name]
             if let url, !url.isEmpty { userInfo["url"] = url }
             if let mediaURL, !mediaURL.isEmpty {
                 userInfo["media-url"] = mediaURL
+            }
+            if let action { userInfo["action"] = action }
+            if let actionText { userInfo["text"] = actionText }
+            if let autoDismiss {
+                userInfo["auto-dismiss"] = autoDismiss
             }
             content.userInfo = userInfo
             let request = UNNotificationRequest(
@@ -1413,24 +1473,21 @@ public final class ScriptEngine: @unchecked Sendable {
     private func injectPersistentStore(into context: JSContext, rule: ScriptRule) {
         guard let store = JSValue(newObjectIn: context) else { return }
         let prefix = "scriptStore."
-        let maxValueBytes = 1024 * 1024
+        // 手册：iOS 上限 4MB；缺省 key 按 script-path 共享；
+        // key 不得含路径分隔符。
+        let maxValueBytes = 4 * 1024 * 1024
+        let defaultKey = rule.options["script-path"] ?? rule.name
         let readBlock: @convention(block) (String?) -> Any? = { key in
             let defaults = UserDefaults(suiteName: SharedConfig.appGroup)
-            guard let key, !key.isEmpty else {
-                var all: [String: String] = [:]
-                for (k, v) in defaults?.dictionaryRepresentation() ?? [:]
-                where k.hasPrefix(prefix) {
-                    if let s = v as? String {
-                        all[String(k.dropFirst(prefix.count))] = s
-                    }
-                }
-                return all
-            }
-            return defaults?.string(forKey: prefix + key) ?? NSNull()
+            let effective = (key?.isEmpty == false) ? key! : defaultKey
+            guard !effective.contains("/") else { return NSNull() }
+            return defaults?.string(forKey: prefix + effective)
+                ?? NSNull()
         }
         let writeBlock: @convention(block) (JSValue?, String?) -> Bool = {
             [weak self] value, key in
-            guard let key, !key.isEmpty else { return false }
+            let key = (key?.isEmpty == false) ? key! : defaultKey
+            guard !key.contains("/") else { return false }
             let defaults = UserDefaults(suiteName: SharedConfig.appGroup)
             guard let defaults else { return false }
             if let value, !value.isNull, !value.isUndefined {
@@ -1573,8 +1630,8 @@ public final class ScriptEngine: @unchecked Sendable {
             ] as [String: Any],
             "dns": dnsServers,
             "cellular-data": [
-                "carrier": NSNull(),
-                "radio": NSNull(),
+                "carrier": snapshot.cellularCarrier ?? NSNull(),
+                "radio": snapshot.cellularRadio ?? NSNull(),
                 "primaryAddress": cellularAddress ?? NSNull(),
             ] as [String: Any],
         ]
@@ -1709,6 +1766,79 @@ public final class ScriptEngine: @unchecked Sendable {
                 ]
             }
         }
+        // selectGroupDetails：{groups, decisions}
+        let selectGroupDetails: @convention(block) () -> [String: Any] = {
+            [weak self] in
+            guard let self else { return [:] }
+            let profile = self.currentProfile()
+            let selections = SharedConfig.loadSelections()
+            var groups: [[String: Any]] = []
+            var decisions: [String: Any] = [:]
+            for group in profile.groups {
+                groups.append([
+                    "name": group.name,
+                    "type": group.kind.rawValue,
+                    "policies": group.members,
+                    "selected": selections[group.name]
+                        ?? group.selected ?? NSNull(),
+                ])
+                if let engine = self.ruleEngine {
+                    decisions[group.name] = engine.resolve(
+                        policy: group.name, depth: 0).name
+                }
+            }
+            return ["groups": groups, "decisions": decisions]
+        }
+        // retestGroup(groupName, callback)：触发组测速，
+        // 回调 availablePolicyNames。
+        let retestGroup: @convention(block) () -> Void = {
+            [weak self, weak state] in
+            let args = (JSContext.currentArguments() as? [JSValue])
+                ?? []
+            let callback = args.last.flatMap {
+                $0.isObject ? $0 : nil
+            }
+            guard let self, let groupName = args.first?.toString(),
+                  let group = self.currentProfile()
+                    .group(named: groupName) else {
+                callback?.call(withArguments: [[] as [String]])
+                return
+            }
+            let profile = self.currentProfile()
+            let members = group.members.compactMap {
+                profile.proxy(named: $0)
+            }
+            Task { [weak self] in
+                let results = await LatencyTester.testGroup(
+                    group, profile: profile)
+                let available = members.map(\.name).filter {
+                    results[$0] != nil
+                }
+                _ = members
+                self?.queue.async {
+                    _ = state
+                    callback?.call(withArguments: [available])
+                }
+            }
+        }
+        let setCapture: @convention(block) (Bool) -> Bool = {
+            enabled in
+            SharedConfig.saveFeature("capture", enabled: enabled)
+            return true
+        }
+        let setRewrite: @convention(block) (Bool) -> Bool = {
+            enabled in
+            SharedConfig.saveFeature("rewrite", enabled: enabled)
+            return true
+        }
+        surge.setObject(selectGroupDetails,
+                        forKeyedSubscript: "selectGroupDetails" as NSString)
+        surge.setObject(retestGroup,
+                        forKeyedSubscript: "retestGroup" as NSString)
+        surge.setObject(setCapture,
+                        forKeyedSubscript: "setHTTPCaptureEnabled" as NSString)
+        surge.setObject(setRewrite,
+                        forKeyedSubscript: "setRewriteEnabled" as NSString)
         surge.setObject(setPolicy,
                         forKeyedSubscript: "setSelectGroupPolicy" as NSString)
         surge.setObject(setMode,

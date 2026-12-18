@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import BackgroundTasks
+import Network
 
 // MARK: - Cron 表达式
 
@@ -40,9 +41,19 @@ public struct CronExpression: Equatable, Sendable {
     private static let weekdayNames = ["SUN": 0, "MON": 1, "TUE": 2, "WED": 3,
                                        "THU": 4, "FRI": 5, "SAT": 6]
 
+    /// 秒字段（6 段 cronexp 时首段；5 段为 [0]）。
+    public let seconds: Set<Int>
     public init(parsing expression: String) throws {
-        let fields = expression.split(whereSeparator: { $0.isWhitespace })
+        var fields = expression.split(whereSeparator: { $0.isWhitespace })
             .map(String.init)
+        // 手册：cronexp 5 段或 6 段（含秒）。
+        if fields.count == 6 {
+            seconds = try Self.parseField(fields[0],
+                                          range: 0...59, names: [:])
+            fields.removeFirst()
+        } else {
+            seconds = [0]
+        }
         guard fields.count == 5 else {
             throw ParseError.wrongFieldCount(fields.count)
         }
@@ -176,8 +187,10 @@ public struct CronExpression: Equatable, Sendable {
                dayMatches(dayOfMonth: day, dayOfWeek: weekday - 1) {
                 for hour in sortedHours {
                     for minute in sortedMinutes {
+                      for second in seconds.sorted() {
                         guard let candidate = calendar.date(
-                            bySettingHour: hour, minute: minute, second: 0,
+                            bySettingHour: hour, minute: minute,
+                            second: second,
                             of: dayStart) else { continue }
                         // 夏令时跳变日 bySettingHour 可能落到相邻小时，
                         // 回读校验避免在错误时刻触发。
@@ -186,7 +199,8 @@ public struct CronExpression: Equatable, Sendable {
                         guard check.hour == hour, check.minute == minute else {
                             continue
                         }
-                        if candidate >= start { return candidate }
+                        if candidate > after { return candidate }
+                      }
                     }
                 }
             }
@@ -239,6 +253,9 @@ final class ScriptScheduler: ObservableObject {
     private var engine = ScriptEngine(profile: Profile())
     private var cronRules: [ScriptRule] = []
     private var genericRules: [ScriptRule] = []
+    private var eventRules: [ScriptRule] = []
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathSignature: String?
     private var timer: Timer?
     private let logHandler: (String) -> Void
 
@@ -255,6 +272,12 @@ final class ScriptScheduler: ObservableObject {
         engine.update(profile: profile)
         cronRules = profile.scripts.filter { $0.type.lowercased() == "cron" }
         genericRules = profile.scripts.filter { $0.type.lowercased() == "generic" }
+        eventRules = profile.scripts.filter {
+            $0.type.lowercased() == "event"
+        }
+        startNetworkMonitor()
+        fireEvent("engine-started")
+        fireEvent("profile-reloaded")
         for rule in cronRules where rule.cronExpression.flatMap(CronExpression.parse) == nil {
             logHandler("脚本 \(rule.name) 的 cronexp 无效（\(rule.cronExpression ?? "缺失")），不会定时运行")
         }
@@ -296,7 +319,36 @@ final class ScriptScheduler: ObservableObject {
         return result
     }
 
-    /// 手动触发 event 脚本（系统事件源有限，界面/调度入口）。
+    /// 按 event-name 触发 event 脚本（network-changed /
+    /// engine-started / profile-reloaded / notification）。
+    /// 无 event-name 的脚本永不自动运行（手册）。
+    func fireEvent(_ name: String) {
+        for rule in eventRules
+        where rule.options["event-name"] == name {
+            Task { await runEvent(rule: rule) }
+        }
+    }
+
+    private func startNetworkMonitor() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let signature = "\(path.status)-"
+                + "\(path.usesInterfaceType(.wifi))-"
+                + "\(path.usesInterfaceType(.cellular))"
+            if let last = self.lastPathSignature,
+               last != signature {
+                self.fireEvent("network-changed")
+            }
+            self.lastPathSignature = signature
+        }
+        monitor.start(queue: DispatchQueue(
+            label: "orbit.script.network"))
+    }
+
+    /// 手动触发 event 脚本（界面入口）。
     @discardableResult
     func runEvent(rule: ScriptRule) async -> ScriptRunResult {
         runningScripts.insert(rule.name)

@@ -73,14 +73,42 @@ final class LocalAPIServer {
             let method = String(parts[0])
             let path = String(parts[1])
             if let key, !key.isEmpty {
-                let provided = head.headers.first {
+                // 鉴权：X-Key 头 / ?x-key= / Bearer。
+                let headerKey = head.headers.first {
                     $0.name.lowercased() == "x-key"
                 }?.value
-                guard provided == key else {
+                let bearer = head.headers.first {
+                    $0.name.lowercased() == "authorization"
+                }?.value.flatMap {
+                    $0.lowercased().hasPrefix("bearer ")
+                        ? String($0.dropFirst(7)) : nil
+                }
+                let queryKey = path.split(separator: "?")
+                    .dropFirst().first.flatMap { query in
+                        query.split(separator: "&").first {
+                            $0.hasPrefix("x-key=")
+                        }.map { String($0.dropFirst(6)) }
+                    }
+                guard [headerKey, bearer, queryKey]
+                    .contains(key) else {
                     await Self.respond(conn, status: 401,
                                        json: ["error": "X-Key 无效"])
                     return
                 }
+            }
+            // http-api-web-dashboard：根路径返回简单仪表盘。
+            if method == "GET", path == "/"
+                || path.hasPrefix("/?") {
+                if profile.generalBool("http-api-web-dashboard") {
+                    await Self.respondRaw(
+                        conn, status: 200,
+                        data: Data(Self.dashboardHTML.utf8),
+                        contentType: "text/html; charset=utf-8")
+                } else {
+                    await Self.respond(conn, status: 404,
+                                       json: ["error": "dashboard 未启用"])
+                }
+                return
             }
             var bodyData = Data(buffer[headEnd...])
             // 负数/超大 Content-Length 不得让 prefix 崩溃或无界读入。
@@ -98,8 +126,14 @@ final class LocalAPIServer {
             let response = LocalAPI.dispatch(
                 method: method, path: path, body: body,
                 profile: profile, ruleEngine: ruleEngine)
-            await Self.respond(conn, status: response.status,
-                               json: response.json)
+            if let raw = response.rawData {
+                await Self.respondRaw(
+                    conn, status: response.status, data: raw,
+                    contentType: response.contentType)
+            } else {
+                await Self.respond(conn, status: response.status,
+                                   json: response.json)
+            }
         }
     }
 
@@ -116,6 +150,28 @@ final class LocalAPIServer {
                 }
             }
         }
+    }
+
+    static let dashboardHTML = """
+    <!doctype html><html><head><meta charset="utf-8">
+    <title>Orbit Dashboard</title></head><body>
+    <h1>Orbit</h1><pre id="out">loading</pre>
+    <script>
+    fetch('/v1/traffic').then(r=>r.json()).then(j=>{
+      document.getElementById('out').textContent =
+        JSON.stringify(j,null,2);});
+    </script></body></html>
+    """
+
+    private static func respondRaw(_ conn: NWConnection,
+                                   status: Int, data: Data,
+                                   contentType: String) async {
+        var head = HTTPHead(
+            startLine: "HTTP/1.1 \(status) OK",
+            headers: [(name: "Content-Type", value: contentType)])
+        head.set("Content-Length", String(data.count))
+        head.set("Connection", "close")
+        try? await Upstream.send(conn, head.serialized() + data)
     }
 
     private static func respond(_ conn: NWConnection, status: Int,

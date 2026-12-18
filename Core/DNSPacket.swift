@@ -538,6 +538,21 @@ public struct DNSConfig {
     /// 是否显式配置了上游（dns-server / encrypted-dns-server 任一出现）。
     /// 显式配置却无可用上游时应 SERVFAIL，不静默降级到明文 8.8.8.8。
     public var upstreamConfigured: Bool = false
+    /// dns-server 含 system：使用网络下发的解析器（隧道内由
+    /// PacketTunnelProvider 捕获的系统 DNS 填充）。
+    public var useSystemServers: Bool = false
+    /// encrypted-dns-follow-outbound-mode：加密 DNS 跟随出站模式。
+    public var encryptedFollowOutboundMode: Bool = false
+    /// encrypted-dns-skip-cert-verification。
+    public var encryptedSkipCertVerification: Bool = false
+    /// allow-dns-svcb：默认 false 时 SVCB/HTTPS 查询不返回
+    /// ECH 等提示（手册默认行为）。
+    public var allowSVCB: Bool = false
+    /// use-local-host-item-for-proxy：代理服务器域名优先用
+    /// [Host] 映射（多地址随机选一）。
+    public var useLocalHostItemForProxy: Bool = false
+    /// hijack-dns 目标列表（ip[:port] 或 *[:port]）。
+    public var hijackTargets: [String] = []
     /// 解析中遇到的问题（不中断，调用方记日志）。
     public var issues: [String] = []
 
@@ -555,10 +570,9 @@ public struct DNSConfig {
             for item in raw.split(separator: ",") {
                 let token = item.trimmingCharacters(in: .whitespaces)
                 if token.isEmpty { continue }
-                if token.lowercased() == "system" {
-                    config.issues.append(
-                        "dns-server 中的 system 已忽略：扩展内无法查询系统解析器，"
-                        + "请填写具体服务器或 encrypted-dns-server")
+                if token.lowercased() == "system"
+                    || token.lowercased() == "local" {
+                    config.useSystemServers = true
                     continue
                 }
                 if let endpoint = parseEndpoint(token) {
@@ -627,6 +641,44 @@ public struct DNSConfig {
             config.hasExplicitDNSSettings = true
             config.hijackDNS = !["false", "0", "no"]
                 .contains(raw.lowercased())
+            // 列表形：ip[:port] 或 *[:port] 逗号分隔。
+            if config.hijackDNS,
+               !["true", "1", "yes"].contains(raw.lowercased()) {
+                config.hijackTargets = raw.split(separator: ",")
+                    .map {
+                        $0.trimmingCharacters(in: .whitespaces)
+                    }
+                    .filter { !$0.isEmpty }
+            }
+        }
+        func boolValue(_ keys: [String]) -> Bool? {
+            for key in keys {
+                if let raw = lowered[key]?
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased() {
+                    return ["true", "1", "yes"].contains(raw)
+                }
+            }
+            return nil
+        }
+        if let v = boolValue(["encrypted-dns-follow-outbound-mode",
+                              "doh-follow-outbound-mode"]) {
+            config.encryptedFollowOutboundMode = v
+            config.hasExplicitDNSSettings = true
+        }
+        if let v = boolValue(
+            ["encrypted-dns-skip-cert-verification",
+             "doh-skip-cert-verification"]) {
+            config.encryptedSkipCertVerification = v
+            config.hasExplicitDNSSettings = true
+        }
+        if let v = boolValue(["allow-dns-svcb"]) {
+            config.allowSVCB = v
+            config.hasExplicitDNSSettings = true
+        }
+        if let v = boolValue(["use-local-host-item-for-proxy"]) {
+            config.useLocalHostItemForProxy = v
+            config.hasExplicitDNSSettings = true
         }
         if let raw = lowered["fake-ip"] {
             config.hasExplicitDNSSettings = true

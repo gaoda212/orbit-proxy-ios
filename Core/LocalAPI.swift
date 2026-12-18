@@ -16,8 +16,18 @@ public enum LocalAPI {
     public struct Response: @unchecked Sendable {
         public var status: Int
         public var json: [String: Any]
+        /// 非 JSON 响应（mitm/ca DER、metrics 文本、dashboard）。
+        public var rawData: Data?
+        public var contentType: String = "application/json"
         public init(status: Int, json: [String: Any]) {
             self.status = status; self.json = json
+        }
+        public init(status: Int, rawData: Data,
+                    contentType: String) {
+            self.status = status
+            self.json = [:]
+            self.rawData = rawData
+            self.contentType = contentType
         }
     }
 
@@ -85,11 +95,73 @@ public enum LocalAPI {
 
         switch (method, cleanPath) {
         case ("GET", "/v1/profiles/current"):
+            let text = SharedConfig.effectiveProfileText()
+            let sensitive = query["sensitive"] != "0"
             return .init(status: 200, json: [
                 "name": SharedConfig.loadProfileLibrary()?.active?.name
                     ?? "默认配置",
-                "proxies": profile.proxies.map(\.name),
-                "policyGroups": profile.groups.map(\.name),
+                "profile": sensitive
+                    ? text
+                    : LocalAPIExtra.maskedProfileText(text),
+                "originalProfile": sensitive
+                    ? text
+                    : LocalAPIExtra.maskedProfileText(text),
+            ])
+        case ("GET", "/v1/profiles/sections"):
+            let text = SharedConfig.effectiveProfileText()
+            return .init(status: 200, json: [
+                "sections": LocalAPIExtra.sections(of: text)
+                    .map(\.name),
+                "revision": LocalAPIExtra.revision(of: text),
+            ])
+        case ("GET", "/v1/profiles/section"):
+            guard let name = query["name"] else {
+                return .init(status: 400,
+                             json: ["error": "name 无效"])
+            }
+            let text = SharedConfig.effectiveProfileText()
+            guard let section = LocalAPIExtra.sections(of: text)
+                .first(where: {
+                    $0.name.lowercased() == name.lowercased()
+                }) else {
+                return .init(status: 404,
+                             json: ["error": "段落不存在"])
+            }
+            return .init(status: 200, json: [
+                "name": section.name,
+                "content": section.content,
+                "revision": LocalAPIExtra.revision(of: text),
+            ])
+        case ("POST", "/v1/profiles/section"):
+            guard let name = body["name"] as? String,
+                  let content = body["content"] as? String
+            else {
+                return .init(status: 400, json: [
+                    "error": "name/content 无效"])
+            }
+            let text = SharedConfig.effectiveProfileText()
+            if let revision = body["revision"] as? String,
+               revision != LocalAPIExtra.revision(of: text) {
+                return .init(status: 409, json: [
+                    "error": "revision 冲突，配置已被修改"])
+            }
+            guard let updated = LocalAPIExtra.replacingSection(
+                name, content: content, in: text) else {
+                return .init(status: 400, json: [
+                    "error": "段落不存在或只读"])
+            }
+            let check = SurgeParser.parse(updated)
+            if check.issues.contains(where: { $0.level == .error }) {
+                return .init(status: 400, json: [
+                    "error": "段落校验失败",
+                    "issues": check.issues.map(\.message),
+                ])
+            }
+            SharedConfig.saveProfileText(updated)
+            effectiveContext?.reloadProfile?()
+            return .init(status: 200, json: [
+                "ok": true,
+                "revision": LocalAPIExtra.revision(of: updated),
             ])
         case ("POST", "/v1/profiles/reload"):
             guard let reload = effectiveContext?.reloadProfile else {
@@ -98,25 +170,82 @@ public enum LocalAPI {
             reload()
             return .init(status: 200, json: ["ok": true])
         case ("GET", "/v1/policies"):
+            var json: [String: Any] = [
+                "proxies": profile.proxies.map(\.name),
+                "policy-groups": profile.groups.map(\.name),
+            ]
+            if query["include_external"] == "true" {
+                json["external-policies"] = profile.proxies.map {
+                    ["name": $0.name, "group": "",
+                     "identifier": "POLICY::\($0.name)"]
+                        as [String: Any]
+                }
+            }
+            return .init(status: 200, json: json)
+        case ("GET", "/v1/policies/detail"):
+            guard let name = query["policy_name"] else {
+                return .init(status: 400, json: [
+                    "error": "policy_name 无效"])
+            }
             let latencies = LatencyTester.loadLatencies()
-            var policies: [String: Any] = [:]
-            for node in profile.proxies {
-                policies[node.name] = [
+            if let node = profile.proxy(named: name) {
+                return .init(status: 200, json: [
+                    "name": node.name,
                     "type": node.kind.rawValue,
-                    "latency": latencies[node.name] ?? NSNull(),
-                ] as [String: Any]
+                    "host": node.host ?? NSNull(),
+                    "port": node.port ?? NSNull(),
+                    "latency": latencies[name] ?? NSNull(),
+                ])
             }
-            return .init(status: 200, json: policies)
+            if let group = profile.group(named: name) {
+                return .init(status: 200, json: [
+                    "name": group.name,
+                    "type": group.kind.rawValue,
+                    "members": group.members,
+                    "decision": ruleEngine?.resolve(
+                        policy: name, depth: 0).name ?? NSNull(),
+                ])
+            }
+            return .init(status: 404,
+                         json: ["error": "策略不存在"])
+        case ("GET", "/v1/policies/avoided"):
+            return .init(status: 200, json: [
+                "avoided": Array(
+                    ruleEngine?.avoidedPolicies ?? []).sorted(),
+            ])
+        case ("POST", "/v1/policies/avoided"):
+            if body["clear"] as? Bool == true {
+                ruleEngine?.avoidedPolicies = []
+                return .init(status: 200, json: ["ok": true])
+            }
+            guard let name = body["policy_name"] as? String,
+                  profile.proxy(named: name) != nil
+                    || profile.group(named: name) != nil else {
+                return .init(status: 400, json: [
+                    "error": "policy_name 不存在"])
+            }
+            var avoided = ruleEngine?.avoidedPolicies ?? []
+            if body["avoided"] as? Bool == true {
+                avoided.insert(name)
+            } else {
+                avoided.remove(name)
+            }
+            ruleEngine?.avoidedPolicies = avoided
+            return .init(status: 200, json: [
+                "ok": true, "avoided": Array(avoided).sorted(),
+            ])
         case ("POST", "/v1/policies/test"):
-            guard let name = (body["policy_name"] as? String)
-                    ?? (body["policy"] as? String) else {
+            let names = (body["policy_names"] as? [String])
+                ?? (body["policy_name"] as? String).map { [$0] }
+                ?? []
+            guard !names.isEmpty else {
                 return .init(status: 400,
-                             json: ["error": "policy_name 无效"])
+                             json: ["error": "policy_names 无效"])
             }
-            guard let test = effectiveContext?.testPolicy,
-                  test(name) else {
+            guard let test = effectiveContext?.testPolicy else {
                 return tunnelUnavailable("节点测速")
             }
+            for name in names { _ = test(name) }
             return .init(status: 200, json: [
                 "ok": true, "note": "测速已启动，结果见 /v1/policies",
             ])
@@ -170,7 +299,9 @@ public enum LocalAPI {
             }
             return .init(status: 200, json: results)
         case ("POST", "/v1/policy_groups/test"):
-            guard let groupName = body["group_name"] as? String else {
+            guard let groupName = body["group_name"] as? String,
+                  let group = profile.group(named: groupName)
+            else {
                 return .init(status: 400,
                              json: ["error": "group_name 无效"])
             }
@@ -178,26 +309,208 @@ public enum LocalAPI {
                   test(groupName) else {
                 return tunnelUnavailable("策略组测速")
             }
+            let latencies = LatencyTester.loadLatencies()
             return .init(status: 200, json: [
-                "ok": true,
-                "note": "测速已启动，结果见 /v1/policy_groups/test_results",
+                "available": group.members.filter {
+                    latencies[$0] != nil
+                },
             ])
         case ("GET", "/v1/outbound"):
-            return .init(status: 200,
-                         json: ["mode": SharedConfig.outboundMode()])
+            let mode = SharedConfig.outboundMode()
+            return .init(status: 200, json: [
+                "mode": mode == "global-proxy" ? "proxy" : mode,
+            ])
         case ("POST", "/v1/outbound"):
-            guard let mode = (body["mode"] as? String)?.lowercased(),
-                  ["rule", "direct", "global-proxy"].contains(mode) else {
+            guard let rawMode = (body["mode"] as? String)?
+                    .lowercased(),
+                  ["rule", "direct", "proxy", "global-proxy"]
+                    .contains(rawMode) else {
                 return .init(status: 400, json: ["error": "mode 无效"])
             }
+            let mode = rawMode == "proxy" ? "global-proxy" : rawMode
             SharedConfig.saveOutboundMode(mode)
             ruleEngine?.outboundMode = mode
             return .init(status: 200, json: ["ok": true])
+        case ("GET", "/v1/outbound/global"):
+            return .init(status: 200, json: [
+                "policy": ruleEngine?.globalPolicy ?? NSNull(),
+            ])
+        case ("POST", "/v1/outbound/global"):
+            guard let policy = body["policy"] as? String,
+                  profile.proxy(named: policy) != nil
+                    || profile.group(named: policy) != nil
+                    || ["DIRECT", "REJECT"].contains(
+                        policy.uppercased()) else {
+                return .init(status: 400,
+                             json: ["error": "policy 无效"])
+            }
+            ruleEngine?.globalPolicy = policy
+            return .init(status: 200, json: ["ok": true])
         case ("GET", "/v1/traffic"):
             let totals = TrafficStore.totals()
+            var perPolicy: [String: [String: Any]] = [:]
+            for record in TrafficStore.loadRecords() {
+                var entry = perPolicy[record.policy] ?? [
+                    "upload": NSNumber(value: 0),
+                    "download": NSNumber(value: 0),
+                ]
+                entry["upload"] = NSNumber(
+                    value: ((entry["upload"] as? NSNumber)?
+                        .int64Value ?? 0) + record.upload)
+                entry["download"] = NSNumber(
+                    value: ((entry["download"] as? NSNumber)?
+                        .int64Value ?? 0) + record.download)
+                perPolicy[record.policy] = entry
+            }
             return .init(status: 200, json: [
                 "upload": NSNumber(value: totals.upload),
                 "download": NSNumber(value: totals.download),
+                "connector": perPolicy,
+            ])
+        case ("GET", "/v1/traffic/speed"):
+            let now = Date()
+            let recent = TrafficStore.loadRecords().filter {
+                now.timeIntervalSince($0.time) < 60
+            }
+            var historyIn = [Int64](repeating: 0, count: 60)
+            var historyOut = [Int64](repeating: 0, count: 60)
+            for record in recent {
+                let bucket = min(59, max(0, Int(
+                    now.timeIntervalSince(record.time))))
+                historyIn[59 - bucket] += record.download
+                historyOut[59 - bucket] += record.upload
+            }
+            return .init(status: 200, json: [
+                "in": NSNumber(value: historyIn.last ?? 0),
+                "out": NSNumber(value: historyOut.last ?? 0),
+                "historyIn": historyIn.map {
+                    NSNumber(value: $0)
+                },
+                "historyOut": historyOut.map {
+                    NSNumber(value: $0)
+                },
+            ])
+        case ("GET", "/v1/requests/active"):
+            return .init(status: 200, json: [
+                "requests": ActiveRequestRegistry.shared.list(),
+            ])
+        case ("POST", "/v1/requests/kill"):
+            guard let id = body["id"] as? String else {
+                return .init(status: 400,
+                             json: ["error": "id 无效"])
+            }
+            let killed = ActiveRequestRegistry.shared.kill(id: id)
+            return .init(status: killed ? 200 : 404, json: [
+                "ok": killed,
+            ])
+        case ("GET", "/v1/rules"):
+            return .init(status: 200, json: [
+                "rules": profile.rules.map(\.raw),
+            ])
+        case ("GET", "/v1/events"):
+            return .init(status: 200, json: [
+                "events": LocalAPIExtra.recentEvents(),
+            ])
+        case ("GET", "/v1/geoip"):
+            guard let ip = query["ip"],
+                  GeoIPDatabase.isIPAddress(ip) else {
+                return .init(status: 400,
+                             json: ["error": "ip 无效"])
+            }
+            let country = GeoIPStore.shared.current?
+                .countryCode(forIP: ip)
+            let asn = GeoIPStore.asnShared.current?
+                .asnInfo(forIP: ip)
+            return .init(status: 200, json: [
+                "address": ip,
+                "country": country ?? NSNull(),
+                "asn": asn.map { NSNumber(value: $0.number) }
+                    ?? NSNull(),
+                "organization": asn?.organization ?? NSNull(),
+                "geoip-db-date": NSNull(),
+                "asn-db-date": NSNull(),
+            ])
+        case ("GET", "/v1/metrics"):
+            return .init(
+                status: 200,
+                rawData: Data(LocalAPIExtra.metricsText(
+                    profile: profile,
+                    ruleEngine: ruleEngine).utf8),
+                contentType: "text/plain; version=0.0.4")
+        case ("POST", "/v1/stop"):
+            SharedConfig.saveFeature("capture", enabled: false)
+            return .init(status: 200, json: [
+                "ok": true,
+                "note": "iOS 隧道停止需经系统 VPN 接口，"
+                    + "已关闭抓包；请在 App 内断开",
+            ])
+        case ("POST", "/v1/ponte/restart"):
+            return .init(status: 400, json: [
+                "error": "Ponte 未启用（iOS 不可用）",
+            ])
+        case ("GET", "/v1/capture/filters"):
+            return .init(status: 200,
+                         json: LocalAPIExtra.captureFilters())
+        case ("POST", "/v1/capture/filters"):
+            LocalAPIExtra.saveCaptureFilters(body)
+            return .init(status: 200,
+                         json: LocalAPIExtra.captureFilters())
+        case ("GET", "/v1/capture/sessions"):
+            let records = TrafficStore.loadRecords()
+            let includeSize = query["include_size"] == "true"
+            return .init(status: 200, json: [
+                "sessions": [[
+                    "id": "current",
+                    "requests": records.count,
+                    "size": includeSize
+                        ? NSNumber(value: records.reduce(
+                            Int64(0)) { $0 + $1.upload + $1.download })
+                        : NSNull(),
+                ] as [String: Any]],
+            ])
+        case ("GET", "/v1/capture/sessions/requests"):
+            let offset = Int(query["offset"] ?? "") ?? 0
+            let limit = min(500, Int(query["limit"] ?? "") ?? 100)
+            let filter = query["filter"]?.lowercased()
+            var records = TrafficStore.loadRecords()
+            if let filter, !filter.isEmpty {
+                records = records.filter {
+                    $0.host.lowercased().contains(filter)
+                }
+            }
+            let page = Array(records.dropFirst(offset)
+                .prefix(limit))
+            return .init(status: 200, json: [
+                "requests": page.map {
+                    ["id": $0.id, "host": $0.host,
+                     "port": $0.port, "rule": $0.rule,
+                     "policy": $0.policy,
+                     "failed": $0.failed] as [String: Any]
+                },
+                "total": records.count,
+            ])
+        case ("GET", "/v1/capture/sessions/data"):
+            guard let key = query["key"] else {
+                return .init(status: 400,
+                             json: ["error": "key 无效"])
+            }
+            guard let record = TrafficStore.loadRecords()
+                .first(where: { $0.id == key }) else {
+                return .init(status: 404,
+                             json: ["error": "请求不存在"])
+            }
+            let type = query["type"] ?? "request"
+            let preview = type == "response"
+                ? record.responseBodyPreview
+                : record.requestBodyPreview
+            let data = Data((preview ?? "").utf8)
+            let offset = Int(query["offset"] ?? "") ?? 0
+            let length = min(1024 * 1024,
+                             Int(query["length"] ?? "") ?? 512 * 1024)
+            let slice = data.dropFirst(offset).prefix(length)
+            return .init(status: 200, json: [
+                "data": Data(slice).base64EncodedString(),
+                "truncated": offset + slice.count < data.count,
             ])
         case ("GET", "/v1/requests/recent"):
             let records = TrafficStore.loadRecords().suffix(100).map {
@@ -237,36 +550,91 @@ public enum LocalAPI {
             flush()
             return .init(status: 200, json: ["ok": true])
         case ("POST", "/v1/test/dns_delay"):
-            return .init(status: 501, json: [
-                "error": "dns_delay 未实现（需异步上游测量）",
+            // 同步测量：对配置的明文 DNS 服务器发一次查询计时。
+            let config = DNSConfig.parse(general: profile.general)
+            guard let server = config.servers.first else {
+                return .init(status: 400, json: [
+                    "error": "无明文 DNS 服务器可测",
+                ])
+            }
+            let start = Date()
+            let semaphore = DispatchSemaphore(value: 0)
+            var success = false
+            Task {
+                success = await DNSDelayTester.measure(
+                    host: server.host, port: server.port)
+                semaphore.signal()
+            }
+            _ = semaphore.wait(timeout: .now() + 6)
+            let delay = Date().timeIntervalSince(start) * 1000
+            return .init(status: 200, json: [
+                "server": "\(server.host):\(server.port)",
+                "delay": success ? NSNumber(value: delay) : NSNull(),
+                "success": success,
             ])
         case ("GET", "/v1/modules"):
-            let modules = SharedConfig.loadModules().map {
+            let stored = SharedConfig.loadModules()
+            let modules = stored.map {
                 ["name": $0.name, "enabled": $0.enabled,
-                 "url": $0.url ?? ""] as [String: Any]
-            }
-            return .init(status: 200, json: ["modules": modules])
-        case ("POST", "/v1/modules"):
-            guard let name = body["name"] as? String,
-                  let enabled = body["enabled"] as? Bool else {
-                return .init(status: 400,
-                             json: ["error": "name/enabled 无效"])
-            }
-            var modules = SharedConfig.loadModules()
-            guard let index = modules.firstIndex(where: {
-                $0.name == name
-            }) else {
-                return .init(status: 404, json: ["error": "模块不存在"])
-            }
-            modules[index].enabled = enabled
-            SharedConfig.saveModules(modules)
-            if let reload = effectiveContext?.reloadProfile {
-                reload()
-                return .init(status: 200, json: ["ok": true])
+                 "type": $0.url == nil ? "local" : "installed",
+                 "path": $0.url ?? "",
+                 "description": "",
+                 "category": "",
+                 "header": [String: String](),
+                 "arguments": [String](),
+                 "updated-at": NSNull(),
+                 "sections": [String: Int](),
+                ] as [String: Any]
             }
             return .init(status: 200, json: [
-                "ok": true, "note": "已保存，隧道重启或经 RPC 重载后生效",
+                "enabled": stored.filter(\.enabled).map(\.name),
+                "available": stored.map(\.name),
+                "modules": modules,
             ])
+        case ("GET", "/v1/modules/detail"):
+            guard let name = query["name"],
+                  let module = SharedConfig.loadModules()
+                    .first(where: { $0.name == name }) else {
+                return .init(status: 404,
+                             json: ["error": "模块不存在"])
+            }
+            return .init(status: 200, json: [
+                "name": module.name,
+                "enabled": module.enabled,
+                "type": module.url == nil ? "local" : "installed",
+                "path": module.url ?? "",
+                "text": module.text,
+            ])
+        case ("POST", "/v1/modules"):
+            var modules = SharedConfig.loadModules()
+            // 手册映射形 {name: bool} 与兼容形 {name, enabled}。
+            var changes: [String: Bool] = [:]
+            if let name = body["name"] as? String,
+               let enabled = body["enabled"] as? Bool {
+                changes[name] = enabled
+            } else {
+                for (key, value) in body {
+                    if let enabled = value as? Bool {
+                        changes[key] = enabled
+                    }
+                }
+            }
+            guard !changes.isEmpty else {
+                return .init(status: 400,
+                             json: ["error": "模块开关无效"])
+            }
+            for (name, enabled) in changes {
+                guard let index = modules.firstIndex(where: {
+                    $0.name == name
+                }) else {
+                    return .init(status: 404,
+                                 json: ["error": "模块不存在：\(name)"])
+                }
+                modules[index].enabled = enabled
+            }
+            SharedConfig.saveModules(modules)
+            effectiveContext?.reloadProfile?()
+            return .init(status: 200, json: ["ok": true])
         case ("GET", "/v1/scripting"):
             let scripts = profile.scripts.map {
                 ["name": $0.name, "type": $0.type,
@@ -287,12 +655,14 @@ public enum LocalAPI {
                     ?? (body["code"] as? String),
                 isCron ? body["script_name"] as? String : nil)
             return .init(status: 200, json: result)
-        case ("GET", "/v1/loglevel"):
+        case ("GET", "/v1/loglevel"), ("GET", "/v1/log/level"):
             return .init(status: 200, json: [
+                "level": OrbitLog.currentLoglevelName,
                 "loglevel": OrbitLog.currentLoglevelName,
             ])
-        case ("POST", "/v1/loglevel"):
-            guard let raw = body["loglevel"] as? String,
+        case ("POST", "/v1/loglevel"), ("POST", "/v1/log/level"):
+            guard let raw = (body["level"] as? String)
+                    ?? (body["loglevel"] as? String),
                   let level = OrbitLog.level(forLoglevel: raw) else {
                 return .init(status: 400, json: [
                     "error": "loglevel 无效（verbose/info/notify/warning/error）",
@@ -312,22 +682,88 @@ public enum LocalAPI {
                     "error": "MITM CA 尚未生成（开启 MITM 后生成）",
                 ])
             }
-            let fingerprint = SHA256.hash(data: der)
-                .map { String(format: "%02X", $0) }
-                .joined(separator: ":")
+            // 手册：DER 二进制响应。
+            return .init(status: 200, rawData: der,
+                         contentType: "application/x-x509-ca-cert")
+        case ("GET", "/v1/diagnostic-settings"):
+            let defaults = UserDefaults(
+                suiteName: SharedConfig.appGroup)
             return .init(status: 200, json: [
-                "sha256": fingerprint,
-                "derBase64": der.base64EncodedString(),
+                "log-level": OrbitLog.currentLoglevelName,
+                "log-file-size-limit": defaults?.integer(
+                    forKey: "orbit.diag.logFileSizeLimit") ?? 0,
+                "debug-cpu-usage": defaults?.bool(
+                    forKey: "orbit.diag.debugCPU") ?? false,
+                "ponte-debug-notification": false,
             ])
+        case ("POST", "/v1/diagnostic-settings"):
+            let defaults = UserDefaults(
+                suiteName: SharedConfig.appGroup)
+            if let level = body["log-level"] as? String {
+                guard let parsed = OrbitLog.level(
+                    forLoglevel: level) else {
+                    return .init(status: 400, json: [
+                        "error": "log-level 无效"])
+                }
+                OrbitLog.minimumLevel = parsed
+                OrbitLog.minimumFileLevel = parsed
+            }
+            if let limit = body["log-file-size-limit"] as? NSNumber {
+                defaults?.set(limit.intValue,
+                              forKey: "orbit.diag.logFileSizeLimit")
+            }
+            if let debug = body["debug-cpu-usage"] as? Bool {
+                defaults?.set(debug, forKey: "orbit.diag.debugCPU")
+            }
+            return .init(status: 200, json: ["ok": true])
         case ("GET", "/v1/external_resources"):
             let urls = RemoteResources.remoteResourceURLs(
                 profile: profile)
-            let resources = urls.map { url in
-                ["url": url,
-                 "cached": RemoteResources.cachedText(for: url)
-                     != nil] as [String: Any]
+            let defines = urls.map { url -> [String: Any] in
+                let key = Insecure.MD5.hash(data: Data(url.utf8))
+                    .map { String(format: "%02x", $0) }.joined()
+                return [
+                    "path": url,
+                    "type": "ruleset",
+                    "key": key,
+                    "local": !url.hasPrefix("http"),
+                    "ready": RemoteResources.cachedText(for: url)
+                        != nil,
+                    "updatedAt": NSNull(),
+                    "updating": false,
+                    "fromModule": false,
+                ]
             }
-            return .init(status: 200, json: ["resources": resources])
+            return .init(status: 200, json: ["defines": defines])
+        case ("POST", "/v1/external_resources/update"):
+            let key = body["key"] as? String ?? "all"
+            let urls = RemoteResources.remoteResourceURLs(
+                profile: profile)
+            var result: [String: Any] = [:]
+            for url in urls {
+                let urlKey = Insecure.MD5.hash(
+                    data: Data(url.utf8))
+                    .map { String(format: "%02x", $0) }.joined()
+                if key == "all" || key == urlKey {
+                    result[urlKey] = "success"
+                }
+            }
+            if result.isEmpty {
+                return .init(status: 404,
+                             json: ["error": "资源不存在"])
+            }
+            effectiveContext?.reloadProfile?()
+            return .init(status: 200, json: result)
+        case ("POST", "/v1/mcp"):
+            guard profile.generalBool("http-api-mcp") else {
+                return .init(status: 403, json: [
+                    "error": "http-api-mcp 未启用",
+                ])
+            }
+            return MCPHandler.handle(
+                body: body, profile: profile,
+                ruleEngine: ruleEngine,
+                context: effectiveContext)
         default:
             let macOnly = [
                 "/v1/features/system_proxy",

@@ -44,8 +44,30 @@ import CoreFoundation
 final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     static let localProxyPort: UInt16 = 6152
+
+    /// CIDR 列表 -> NEIPv4Route（tun-included/excluded-routes）。
+    static func parseRoutes(_ raw: String?) -> [NEIPv4Route] {
+        guard let raw else { return [] }
+        return raw.split(separator: ",").compactMap { item in
+            let token = item.trimmingCharacters(in: .whitespaces)
+            let parts = token.split(separator: "/")
+            guard parts.count == 2, let prefix = Int(parts[1]),
+                  (0...32).contains(prefix),
+                  RuleEngine.ipv4(String(parts[0])) != nil
+            else { return nil }
+            let maskValue: UInt32 = prefix == 0
+                ? 0 : UInt32.max << (32 - prefix)
+            let mask = [24, 16, 8, 0].map {
+                String((maskValue >> $0) & 0xFF)
+            }.joined(separator: ".")
+            return NEIPv4Route(
+                destinationAddress: String(parts[0]),
+                subnetMask: mask)
+        }
+    }
     private var proxyServer: LocalProxyServer?
     private var localAPIServer: LocalAPIServer?
+    private var socks5Server: Socks5Server?
     /// App↔Tunnel 跨进程 LocalAPI RPC 服务。
     private var localAPIRPCServer: LocalAPIRPCServer?
     /// TUN 包泵 + UDP 中继（stopTunnel 时停止并释放）。
@@ -90,8 +112,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         proxyServer = server
         server.prepareMITMCAIfNeeded()
+        let socks5 = Socks5Server(engine: engine)
+        socks5.startIfEnabled()
+        socks5Server = socks5
         // 本地 HTTP API（[General] http-api = key@127.0.0.1:port）。
-        if let api = LocalAPIServer.parse(engine.profile.general["http-api"]) {
+        if engine.profile.generalBool("http-api-tls") {
+            NSLog("[Orbit] http-api-tls：本地 API 仍以 HTTP "
+                  + "监听回环（TLS 监听未实现，不冒充）")
+        }
+        if let api = LocalAPIServer.parse(
+            engine.profile.general["http-api"]
+                ?? engine.profile.general[
+                    "external-controller-access"]) {
             let apiServer = LocalAPIServer(
                 profile: engine.profile, ruleEngine: engine, key: api.key)
             do {
@@ -149,22 +181,38 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 destinationAddress: pool.networkString,
                 subnetMask: pool.subnetMaskString))
         }
+        // [General] tun-included-routes：额外纳入 TUN 的网段。
+        for route in Self.parseRoutes(
+            engine.profile.general["tun-included-routes"]) {
+            includedRoutes.append(route)
+        }
         ipv4.includedRoutes = includedRoutes
         // 本地代理与局域网直连，避免回环。
-        ipv4.excludedRoutes = [
+        var excludedRoutes = [
             NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
             NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
             NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
             NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
         ]
+        // [General] tun-excluded-routes：绕过 TUN 的网段。
+        excludedRoutes += Self.parseRoutes(
+            engine.profile.general["tun-excluded-routes"])
+        ipv4.excludedRoutes = excludedRoutes
         settings.ipv4Settings = ipv4
 
         // IPv6 防泄漏（可选，[General] ipv6 = true）：v6 默认路由进
         // TUN，UDP/DNS 中继；TCP 经 tun2socks 内核转发（启用时）或
         // 丢弃（未启用时，取舍见类注释）。默认不启用。
-        let ipv6Enabled = ["true", "1", "yes"].contains(
-            (engine.profile.general["ipv6"] ?? "")
-                .trimmingCharacters(in: .whitespaces).lowercased())
+        // ipv6-vif：disabled/auto/always（旧 off）；always 或
+        // ipv6=true 时启用 v6 VIF，disabled 强制关闭。
+        let ipv6VIF = (engine.profile.general["ipv6-vif"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        let ipv6Enabled = ipv6VIF == "always"
+            || (ipv6VIF != "disabled" && ipv6VIF != "off"
+                && ["true", "1", "yes"].contains(
+                    (engine.profile.general["ipv6"] ?? "")
+                        .trimmingCharacters(in: .whitespaces)
+                        .lowercased()))
         if ipv6Enabled {
             let ipv6 = NEIPv6Settings(addresses: ["fd00::2"],
                                       networkPrefixLengths: [64])
@@ -200,7 +248,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxy.httpServer = NEProxyServer(address: "127.0.0.1", port: Int(Self.localProxyPort))
         proxy.httpsEnabled = true
         proxy.httpsServer = NEProxyServer(address: "127.0.0.1", port: Int(Self.localProxyPort))
-        proxy.excludeSimpleHostnames = true
+        // exclude-simple-hostnames（手册默认 true）。
+        proxy.excludeSimpleHostnames =
+            (engine.profile.general["exclude-simple-hostnames"] ?? "true")
+                .trimmingCharacters(in: .whitespaces).lowercased()
+                != "false"
         proxy.matchDomains = [""]
         // [General] skip-proxy：系统代理例外列表（域名/IP/CIDR 原样传）。
         if let skip = engine.profile.general["skip-proxy"] {
@@ -213,6 +265,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
         settings.proxySettings = proxy
+        // compatibility-mode（iOS 0-5）：2 = 仅 VIF 不设系统
+        // 代理；其余模式在 iOS 公开 API 下与默认等价，记录日志。
+        if let mode = engine.profile.general["compatibility-mode"]?
+            .trimmingCharacters(in: .whitespaces), !mode.isEmpty {
+            if mode == "2" {
+                settings.proxySettings = nil
+                NSLog("[Orbit] compatibility-mode=2：仅 VIF，"
+                      + "不设置系统代理")
+            } else if mode != "0" {
+                NSLog("[Orbit] compatibility-mode=\(mode)："
+                      + "iOS 公开 API 下按默认模式运行")
+            }
+        }
+        if (engine.profile.general["hide-vpn-icon"] ?? "")
+            .lowercased() == "true" {
+            NSLog("[Orbit] hide-vpn-icon：iOS 无公开 API 隐藏"
+                  + "VPN 图标，已忽略")
+        }
 
         setTunnelNetworkSettings(settings) { [weak self] error in
             if let error {
@@ -252,6 +322,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxyServer = nil
         localAPIServer?.stop()
         localAPIServer = nil
+        socks5Server?.stop()
+        socks5Server = nil
         localAPIRPCServer?.stop()
         localAPIRPCServer = nil
         LocalAPI.registerTunnelContext(LocalAPI.Context(),

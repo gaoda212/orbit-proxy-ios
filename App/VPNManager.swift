@@ -84,6 +84,7 @@ final class VPNManager: ObservableObject {
             manager = m
         }
         applyOnDemandRules(to: manager)
+        applyGeneralNetworkOptions(to: manager)
         try await manager?.saveToPreferences()
         try await manager?.loadFromPreferences()
     }
@@ -134,6 +135,38 @@ final class VPNManager: ObservableObject {
         } else {
             manager.onDemandRules = []
         }
+    }
+
+    /// [General] include-all-networks 等（iOS 14+ NETunnel-
+    /// ProviderProtocol 属性；后四者须配合 include-all-networks）。
+    private func applyGeneralNetworkOptions(
+        to manager: NETunnelProviderManager?) {
+        guard let manager,
+              let proto = manager.protocolConfiguration
+                as? NETunnelProviderProtocol else { return }
+        let general = SurgeParser.parse(
+            SharedConfig.effectiveProfileText()).profile.general
+        func flag(_ key: String) -> Bool {
+            (general[key] ?? "").trimmingCharacters(
+                in: .whitespaces).lowercased() == "true"
+        }
+        if #available(iOS 14.0, *) {
+            proto.includeAllNetworks = flag("include-all-networks")
+            if proto.includeAllNetworks {
+                proto.excludeLocalNetworks =
+                    !flag("include-local-networks")
+                proto.excludeAPNs = !flag("include-apns")
+                proto.excludeCellularServices =
+                    !flag("include-cellular-services")
+                if #available(iOS 16.4, *) {
+                    proto.excludeDeviceCommunication =
+                        !flag("include-device-communication")
+                }
+            }
+        }
+        // auto-suspend：系统休眠时断开（disconnectOnSleep）。
+        proto.disconnectOnSleep = flag("auto-suspend")
+        manager.protocolConfiguration = proto
     }
 
     /// 设置按需连接开关：安装/更新系统 VPN 配置并保存。

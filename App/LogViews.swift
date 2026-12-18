@@ -1,10 +1,19 @@
 import SwiftUI
 
-/// 请求页：请求日志（搜索/成败过滤/详情/清空）与 App 日志两个分段。
+/// 请求页：请求记录（搜索/成败过滤/详情/清空）与运行日志两个分段，
+/// 顶部大玻璃胶囊切换（运行日志带条数徽标，一眼可见不藏二级）。
 /// 页面可见时每 3 秒自动刷新请求记录。
+/// embedded=true 时不自带 NavigationStack，供首页快捷入口 push 直达
+/// 运行日志分段（initialSegment=1）。
 struct LogView: View {
+    var embedded = false
     @EnvironmentObject var state: AppState
-    @State private var segment = 0
+    @State private var segment: Int
+
+    init(initialSegment: Int = 0, embedded: Bool = false) {
+        self.embedded = embedded
+        _segment = State(initialValue: initialSegment)
+    }
     @State private var searchText = ""
     @State private var resultFilter = 0   // 0 全部 / 1 成功 / 2 失败
     @State private var showClearConfirm = false
@@ -29,14 +38,29 @@ struct LogView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
+            if embedded {
+                content
+            } else {
+                NavigationStack { content }
+            }
+        }
+    }
+
+    private var content: some View {
             List {
                 Section {
-                    Picker("日志类型", selection: $segment) {
-                        Text("请求记录").tag(0)
-                        Text("运行日志").tag(1)
-                    }
-                    .pickerStyle(.segmented)
+                    OrbitGlassSegmentedControl(
+                        items: [
+                            .init(title: "请求记录",
+                                  systemImage: "arrow.up.arrow.down.circle",
+                                  badge: failedCount),
+                            .init(title: "运行日志",
+                                  systemImage: "text.alignleft",
+                                  badge: logEntries.isEmpty
+                                      ? nil : logEntries.count),
+                        ],
+                        selection: $segment, tint: .orange)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 2, trailing: 16))
                     .listRowSeparator(.hidden)
@@ -51,7 +75,7 @@ struct LogView: View {
             .orbitListStyle(accent: .orange)
             .animation(.easeInOut(duration: 0.25), value: segment)
             .animation(.easeInOut(duration: 0.25), value: resultFilter)
-            .navigationTitle("请求")
+            .navigationTitle(embedded && segment == 1 ? "运行日志" : "请求")
             .searchable(text: $searchText,
                         prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索运行日志")
             .toolbar {
@@ -107,7 +131,6 @@ struct LogView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
-        }
     }
 
     @ViewBuilder

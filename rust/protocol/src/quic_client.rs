@@ -369,6 +369,42 @@ impl Manager {
                 });
                 return Ok(());
             }
+            ProtocolKind::Masque => {
+                let sink = self.inner.sink.clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::masque::run_tcp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host_owned,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+            ProtocolKind::Masque => {
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Channel(tx),
+                );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::masque::run_udp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
             ProtocolKind::Vless => {
                 let sink = self.inner.sink.clone();
                 self.runtime.as_ref().unwrap().spawn(async move {
@@ -935,6 +971,7 @@ async fn dial_addr(
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
         | ProtocolKind::Trusttunnel
+        | ProtocolKind::Masque
         | ProtocolKind::Socks5
         | ProtocolKind::Http
         | ProtocolKind::Vless => {
@@ -1399,6 +1436,7 @@ async fn open_tcp_stream(
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
         | ProtocolKind::Trusttunnel
+        | ProtocolKind::Masque
         | ProtocolKind::Socks5
         | ProtocolKind::Http
         | ProtocolKind::Vless => {
@@ -1905,6 +1943,7 @@ async fn send_udp_datagram(
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
         | ProtocolKind::Trusttunnel
+        | ProtocolKind::Masque
         | ProtocolKind::Socks5
         | ProtocolKind::Http
         | ProtocolKind::Vless => {
@@ -2006,6 +2045,7 @@ fn dispatch_udp(
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
         | ProtocolKind::Trusttunnel
+        | ProtocolKind::Masque
         | ProtocolKind::Socks5
         | ProtocolKind::Http
         | ProtocolKind::Vless => return,

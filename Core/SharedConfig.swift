@@ -92,8 +92,10 @@ public enum SharedConfig {
     public static func effectiveProfileText() -> String {
         let expanded = ProfileInclude.expand(
             loadProfileText() ?? "", library: loadProfileLibrary())
-        return ModuleStore.effectiveProfileText(
+        let withModules = ModuleStore.effectiveProfileText(
             base: expanded, modules: loadModules()).text
+        return OverrideStore.apply(OverrideStore.load(),
+                                   to: withModules)
     }
 
     /// Tailscale 身份持久化：按节点名生成并保存 machine/node/disco
@@ -239,6 +241,7 @@ public enum SharedConfig {
         let engine = RuleEngine(profile: result.profile)
         engine.selections.merge(loadSelections()) { _, new in new }
         engine.outboundMode = outboundMode()
+        engine.temporaryRules = TemporaryRuleStore.engineRules()
         // SCRIPT 规则求值器：脚本引擎随闭包被引擎持有；
         // $surge.setOutboundMode 等经弱引用即时作用到本引擎。
         if result.profile.scripts.contains(where: {

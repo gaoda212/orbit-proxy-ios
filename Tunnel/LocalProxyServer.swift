@@ -16,6 +16,7 @@ import Network
 final class LocalProxyServer {
     private let engine: RuleEngine
     private var listener: NWListener?
+    private var wifiListener: NWListener?
     private let queue = DispatchQueue(label: "orbit.localproxy", attributes: .concurrent)
     private var relays: [UUID: Relay] = [:]
     private var terminators: [UUID: MITMTerminator] = [:]
@@ -74,9 +75,20 @@ final class LocalProxyServer {
     func start(port: UInt16) throws {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        // 只监听本机回环，配合 NEProxySettings 的 127.0.0.1。
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1",
-                                                 port: NWEndpoint.Port(rawValue: port)!)
+        // 默认只监听回环；allow-wifi-access 且 wifi 端口与
+        // 本地代理同端口时绑全接口，非回环来源走 Wi-Fi
+        // 访问认证/局域网限制（见 handle）。
+        let general = engine.profile.general
+        let wifiEnabled = ["allow-wifi-access",
+                           "allow-hotspot-access"].contains {
+            (general[$0] ?? "").lowercased() == "true"
+        }
+        let wifiPort = UInt16(
+            general["wifi-access-http-port"] ?? "") ?? 6152
+        let bindAll = wifiEnabled && wifiPort == port
+        params.requiredLocalEndpoint = .hostPort(
+            host: bindAll ? "0.0.0.0" : "127.0.0.1",
+            port: NWEndpoint.Port(rawValue: port)!)
         let listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
@@ -105,6 +117,40 @@ final class LocalProxyServer {
         }
         listener.start(queue: queue)
         self.listener = listener
+        startWiFiAccessIfEnabled()
+    }
+
+    /// allow-wifi-access / allow-hotspot-access：局域网设备经
+    /// wifi-access-http-port（默认 6152）使用本机代理；
+    /// wifi-access-http-auth=user:pass 时要求 Basic 认证；
+    /// proxy-restricted-to-lan（默认 true）拒绝非局域网来源。
+    private func startWiFiAccessIfEnabled() {
+        let general = engine.profile.general
+        func flag(_ key: String) -> Bool {
+            (general[key] ?? "").trimmingCharacters(
+                in: .whitespaces).lowercased() == "true"
+        }
+        guard flag("allow-wifi-access")
+            || flag("allow-hotspot-access") else { return }
+        let port = UInt16(general["wifi-access-http-port"] ?? "")
+            ?? 6152
+        // 与本地代理同端口时已在 start 全接口绑定，不重复监听。
+        if port == PacketTunnelProvider.localProxyPort { return }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(
+            host: "0.0.0.0", port: NWEndpoint.Port(rawValue: port)!)
+        guard let wifi = try? NWListener(using: params) else {
+            NSLog("[Orbit] Wi-Fi 访问监听创建失败 :\(port)")
+            return
+        }
+        wifi.newConnectionHandler = { [weak self] conn in
+            guard let self else { conn.cancel(); return }
+            self.handle(client: conn, wifiAccess: true)
+        }
+        wifi.start(queue: queue)
+        wifiListener = wifi
+        NSLog("[Orbit] Wi-Fi 访问代理已监听 0.0.0.0:\(port)")
     }
 
     private func connectionEnded() {
@@ -115,6 +161,7 @@ final class LocalProxyServer {
 
     func stop() {
         listener?.cancel(); listener = nil
+        wifiListener?.cancel(); wifiListener = nil
         lock.lock()
         let all = Array(relays.values); relays.removeAll()
         let terms = Array(terminators.values); terminators.removeAll()
@@ -125,7 +172,8 @@ final class LocalProxyServer {
 
     // MARK: - 单连接处理
 
-    private func handle(client: NWConnection) {
+    private func handle(client: NWConnection,
+                        wifiAccess: Bool = false) {
         client.start(queue: queue)
         Task {
             let startTime = Date()
@@ -140,6 +188,38 @@ final class LocalProxyServer {
                 guard var request = HTTPProxyRequest.parse(head) else {
                     try? await Upstream.send(client, Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
                     client.cancel(); return
+                }
+                let remoteIP = Self.clientRemoteIP(client)
+                let isRemote = remoteIP != nil
+                    && remoteIP != "127.0.0.1" && remoteIP != "::1"
+                if wifiAccess || isRemote {
+                    let general = engine.profile.general
+                    // proxy-restricted-to-lan 默认 true。
+                    let restricted = (general[
+                        "proxy-restricted-to-lan"] ?? "true")
+                        .lowercased() != "false"
+                    if restricted,
+                       let remote = Self.clientRemoteIP(client),
+                       !RuleEngine.isLocalDestination(remote),
+                       remote != "127.0.0.1" {
+                        client.cancel(); return
+                    }
+                    if let auth = general["wifi-access-http-auth"]?
+                        .trimmingCharacters(in: .whitespaces),
+                       !auth.isEmpty {
+                        let expected = "Basic "
+                            + Data(auth.utf8).base64EncodedString()
+                        if !head.lowercased().contains(
+                            "proxy-authorization: "
+                            + expected.lowercased()) {
+                            try? await Upstream.send(client, Data(
+                                ("HTTP/1.1 407 Proxy Authentication "
+                                 + "Required\r\nProxy-Authenticate: "
+                                 + "Basic realm=\"Orbit\"\r\n\r\n")
+                                    .utf8))
+                            client.cancel(); return
+                        }
+                    }
                 }
                 let profile = engine.profile
                 let engines = rewriteEngines(for: profile)
@@ -280,10 +360,23 @@ final class LocalProxyServer {
                     }
                 }
 
-                // [IP Rewrite]：目标 IP 字面量改写，from/to 均可带端口
+                // [IP Rewrite] 手册语义：CIDR = reject/drop，
+                // IP 层首命中、不进请求日志。
+                if GeoIPDatabase.isIPAddress(request.host),
+                   let action = IPRewriteRule.decision(
+                    rules: profile.ipRewrites, ip: request.host) {
+                    if action == .reject {
+                        try? await clientStream.send(Data(
+                            "HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
+                    }
+                    client.cancel(); return
+                }
+                // [IP Rewrite] 兼容扩展：目标 IP 字面量改写，
+                // from/to 均可带端口
                 // （1.2.3.4:443 = 5.6.7.8:8443）；from 带端口时须
                 // 端口也匹配，to 带端口时同步改目标端口。
-                for rewrite in profile.ipRewrites {
+                for rewrite in profile.ipRewrites
+                where rewrite.action == .rewrite {
                     guard let from = HTTPProxyRequest.splitHostPort(
                             rewrite.from, defaultPort: -1),
                           from.0 == request.host,
@@ -312,6 +405,7 @@ final class LocalProxyServer {
                         sourcePort: Self.clientSourcePort(client))
                         .withCurrentNetwork())
                 let node = decision.node
+                BlockQUICDecider.shared.noteTCP(host: request.host)
                 recordContext = (request.host, request.port, decision.rule, node.name)
                 NSLog("[Orbit] \(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
                 if node.kind == .reject {
@@ -325,7 +419,7 @@ final class LocalProxyServer {
                     let showErrorPage = profile.general
                         .first { $0.key.lowercased()
                             == "show-error-page-for-reject" }?.value
-                        .lowercased() != "false"
+                        .lowercased() == "true"
                     if request.isConnect {
                         if variant != .drop {
                             try? await clientStream.send(Data(
@@ -345,8 +439,12 @@ final class LocalProxyServer {
                 let upstream: any ByteStream
                 if request.isConnect,
                    SharedConfig.featureEnabled("mitm"),
-                   MITMHostnameMatcher.shouldIntercept(host: request.host,
-                                                      config: profile.mitm)
+                   MITMHostnameMatcher.sourceAllowed(
+                    Self.clientRemoteIP(client) ?? "127.0.0.1",
+                    config: profile.mitm),
+                   MITMHostnameMatcher.shouldIntercept(
+                    host: request.host, port: request.port,
+                    config: profile.mitm)
                     || Self.forceHTTPEngine(host: request.host,
                                            port: request.port,
                                            profile: profile) {
@@ -532,6 +630,8 @@ final class LocalProxyServer {
                 let relayKey = UUID()
                 let relay = Relay(client: clientStream, upstream: upstream,
                                   initialUpload: initialUpload) { [weak self] upload, download, failed in
+                    ActiveRequestRegistry.shared.unregister(
+                        id: relayKey.uuidString)
                     if let self {
                         self.lock.lock(); self.relays.removeValue(forKey: relayKey); self.lock.unlock()
                     }
@@ -542,6 +642,11 @@ final class LocalProxyServer {
                                                       failed: failed))
                 }
                 lock.lock(); relays[relayKey] = relay; lock.unlock()
+                ActiveRequestRegistry.shared.register(
+                    id: relayKey.uuidString, host: request.host,
+                    port: request.port, policy: node.name) {
+                    relay.close()
+                }
                 relay.start()
             } catch {
                 NSLog("[Orbit] 代理连接失败：\(error)")
@@ -581,6 +686,14 @@ final class LocalProxyServer {
     }
 
     /// 客户端源端口（IN-PORT/SRC-PORT 规则用）；取不到 nil。
+    private static func clientRemoteIP(
+        _ client: NWConnection) -> String? {
+        if case .hostPort(let host, _) = client.endpoint {
+            return "\(host)"
+        }
+        return nil
+    }
+
     private static func clientSourcePort(_ client: NWConnection) -> Int? {
         if case .hostPort(_, let port) = client.currentPath?.remoteEndpoint {
             return Int(port.rawValue)

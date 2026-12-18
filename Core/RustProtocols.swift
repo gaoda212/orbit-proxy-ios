@@ -385,6 +385,28 @@ enum RustProtocols {
         case .tailscale:
             dict["protocol"] = "tailscale"
             try fillTailscaleConfig(node: node, dict: &dict)
+        case .masque:
+            dict["protocol"] = "masque"
+            dict["username"] = node.username
+                ?? node.option("username") ?? ""
+            dict["password"] = node.password
+                ?? node.option("password") ?? ""
+            if let hopping = node.option("port-hopping") {
+                dict["port_hopping"] = hopping
+                    .split(separator: ";")
+                    .compactMap {
+                        Int($0.trimmingCharacters(
+                            in: .whitespaces))
+                    }
+            }
+            dict["port_hopping_interval"] = node
+                .option("port-hopping-interval")
+                .flatMap(Int.init) ?? 0
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "port-hopping", "port-hopping-interval",
+                ]))
         case .trusttunnel:
             dict["protocol"] = "trusttunnel"
             try fillTrustTunnelConfig(node: node, dict: &dict,

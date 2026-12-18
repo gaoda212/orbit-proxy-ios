@@ -87,6 +87,14 @@ targets:
           - $(ORBIT_BUNDLE_ID).script-refresh
         UIBackgroundModes:
           - fetch
+        CFBundleURLTypes:
+          - CFBundleURLName: Orbit
+            CFBundleURLSchemes:
+              - orbit
+              - clash
+              - clashmeta
+              - flclash
+              - pipe
         NSCameraUsageDescription: Orbit 需要使用相机扫描节点/订阅二维码以导入配置。
         NSLocalNetworkUsageDescription: Orbit 需要访问本地网络，以连接局域网内的代理节点与设备（如 Ponte/Tailscale 对端）。
         NSLocationWhenInUseUsageDescription: Orbit 仅在你希望按当前 Wi-Fi 名称（SSID）分流时需要精确位置以读取 SSID；VPN 已安装时不需要定位，拒绝不影响其它功能。

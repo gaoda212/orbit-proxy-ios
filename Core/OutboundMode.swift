@@ -33,6 +33,15 @@ public enum OutboundMode: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    /// 玻璃胶囊分段控件用的两字短名（规则 / 全局 / 直连）。
+    public var shortName: String {
+        switch self {
+        case .rule: return "规则"
+        case .direct: return "直连"
+        case .globalProxy: return "全局"
+        }
+    }
+
     /// 一句话说明，模式卡片 / 设置页副标题共用。
     public var subtitle: String {
         switch self {

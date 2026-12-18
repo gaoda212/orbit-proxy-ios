@@ -74,16 +74,29 @@ private struct OrbitPageBackground: ViewModifier {
             .background {
                 ZStack {
                     Color(uiColor: .systemGroupedBackground)
+                    // 顶部渐变氛围带：给玻璃层一个可折射的彩色底，
+                    // 与旧版纯灰 grouped 背景一眼可辨（仍只是氛围，
+                    // 不冒充玻璃本身）。
+                    LinearGradient(
+                        colors: [accent.opacity(colorScheme == .dark ? 0.34 : 0.22),
+                                 Color.teal.opacity(colorScheme == .dark ? 0.18 : 0.10),
+                                 .clear],
+                        startPoint: .topLeading, endPoint: .center)
                     RadialGradient(
-                        colors: [accent.opacity(colorScheme == .dark ? 0.26 : 0.16),
+                        colors: [accent.opacity(colorScheme == .dark ? 0.38 : 0.24),
                                  .clear],
                         center: .topTrailing,
                         startRadius: 0, endRadius: 460)
                     RadialGradient(
-                        colors: [Color.teal.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                        colors: [Color.teal.opacity(colorScheme == .dark ? 0.22 : 0.13),
                                  .clear],
                         center: .bottomLeading,
                         startRadius: 0, endRadius: 420)
+                    RadialGradient(
+                        colors: [Color.purple.opacity(colorScheme == .dark ? 0.16 : 0.09),
+                                 .clear],
+                        center: .bottomTrailing,
+                        startRadius: 0, endRadius: 380)
                 }
                 .ignoresSafeArea()
                 .animation(.easeInOut(duration: 0.6), value: accent)
@@ -318,6 +331,11 @@ struct EmptyStateView: View {
     var message: String?
     var tint: Color = OrbitTheme.accent
     var actionTitle: String?
+    /// 次要行动（如空状态「添加节点」旁的「导入分享链接」），
+    /// 与主按钮并排的大按钮引导，避免空状态无路可走。
+    /// 注意声明顺序：action 必须在最后，旧调用的尾随闭包才绑定主行动。
+    var secondaryActionTitle: String?
+    var secondaryAction: (() -> Void)?
     var action: (() -> Void)?
 
     var body: some View {
@@ -338,11 +356,22 @@ struct EmptyStateView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 320)
             }
-            if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .liquidGlassButtonStyle(prominent: true)
-                    .controlSize(.small)
-                    .padding(.top, 2)
+            if actionTitle != nil || secondaryActionTitle != nil {
+                HStack(spacing: 10) {
+                    if let actionTitle, let action {
+                        Button(actionTitle, action: action)
+                            .liquidGlassButtonStyle(prominent: true)
+                            .controlSize(.large)
+                            .fontWeight(.semibold)
+                    }
+                    if let secondaryActionTitle, let secondaryAction {
+                        Button(secondaryActionTitle, action: secondaryAction)
+                            .liquidGlassButtonStyle()
+                            .controlSize(.large)
+                            .fontWeight(.semibold)
+                    }
+                }
+                .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity)
@@ -541,5 +570,138 @@ struct OrbitEditorHeader: View {
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - 可发现性组件（快捷宫格 / 玻璃分段 / 大玻璃圆钮）
+//
+// 真机反馈「编辑入口藏太深、和旧版没区别」后的统一整改件：
+// 首页快捷入口、配置页编辑宫格共用 OrbitGlassActionTile；
+// 出站模式与请求/运行日志共用 OrbitGlassSegmentedControl；
+// 策略/配置页右上新增入口共用 OrbitGlassPlusLabel。
+// 全部走 LiquidGlass.swift：iOS 26 真玻璃，低版本材质回退。
+
+/// 玻璃快捷宫格磁贴：大玻璃圆图标 + 标题 + 副标题/计数。
+/// 本身不带动作，调用处套 Button / NavigationLink（.plain）。
+struct OrbitGlassActionTile: View {
+    let title: String
+    var subtitle: String?
+    let systemImage: String
+    var tint: Color = OrbitTheme.accent
+    var compact = false
+
+    var body: some View {
+        VStack(spacing: compact ? 6 : 8) {
+            Image(systemName: systemImage)
+                .font(.system(size: compact ? 19 : 22, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: compact ? 44 : 52, height: compact ? 44 : 52)
+                .liquidGlassCircle(tint: tint.opacity(0.40), interactive: true)
+            Text(title)
+                .font(compact ? .caption.weight(.semibold)
+                              : .subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: compact ? 96 : 112)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 10)
+        .orbitCard(tint: tint.opacity(0.30))
+        .contentShape(RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
+                                       style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(subtitle.map { "\(title)，\($0)" } ?? title)
+    }
+}
+
+/// 醒目玻璃胶囊分段控件：整条玻璃胶囊 + 选中项着色实心胶囊，
+/// 比系统 segmented 大一号、带图标与可选计数徽标。
+/// 用于出站模式（规则/全局/直连）与请求记录/运行日志切换。
+struct OrbitGlassSegmentedControl: View {
+    struct Item: Identifiable {
+        let title: String
+        var systemImage: String?
+        var badge: Int?
+        var id: String { title }
+    }
+
+    let items: [Item]
+    @Binding var selection: Int
+    var tint: Color = OrbitTheme.accent
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                Button {
+                    withAnimation(.spring(response: 0.35,
+                                          dampingFraction: 0.82)) {
+                        selection = index
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if let systemImage = item.systemImage {
+                            Image(systemName: systemImage)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if let badge = item.badge, badge > 0 {
+                            Text("\(badge)")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundStyle(selection == index
+                                                 ? tint : .white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(
+                                    selection == index
+                                        ? Color.white.opacity(0.92)
+                                        : OrbitTheme.danger))
+                        }
+                    }
+                    .foregroundStyle(selection == index
+                                     ? Color.white : Color.primary)
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .background {
+                        if selection == index {
+                            Capsule().fill(tint.gradient)
+                                .shadow(color: tint.opacity(0.35),
+                                        radius: 6, y: 3)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selection == index ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .liquidGlassCapsule(tint: tint.opacity(0.22), interactive: true)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// 右上角大玻璃圆形「+」标签（策略/配置页新增入口）：
+/// 40pt 着色玻璃圆 + 粗白加号，比系统小图标醒目得多。
+struct OrbitGlassPlusLabel: View {
+    var tint: Color = OrbitTheme.accent
+
+    var body: some View {
+        Image(systemName: "plus")
+            .font(.system(size: 18, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 40, height: 40)
+            .liquidGlassCircle(tint: tint, interactive: true)
+            .shadow(color: tint.opacity(0.35), radius: 7, y: 3)
+            .accessibilityHidden(true)
     }
 }

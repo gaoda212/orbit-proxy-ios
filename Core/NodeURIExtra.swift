@@ -1,0 +1,409 @@
+import Foundation
+
+/// 分享链接补齐（Surge/Pipe 手册）：anytls://、ssh://、
+/// socks/socks5/socks5h、socks5+tls、http/https（须带端口，
+/// 带 path 视为网址拒绝）、trojan-go、ssr://、
+/// naive+https/naive+quic、shadowquic://。
+/// TLS 参数映射：sni/peer、allowInsecure/insecure、
+/// alpn、pinSHA256/pcs、vcn、fp/client-fingerprint
+/// （chrome/edge/android/360/qq->chromium-155，
+/// safari/ios->apple-26，firefox/golang/random->auto，
+/// 未知值拒绝导入不静默）。
+enum NodeURIExtra {
+    static func parse(scheme: String, authority: String,
+                      query: [String: String],
+                      fragmentName: String?) -> ProxyNode? {
+        // http/https 带 path 视为网址而非代理链接。
+        if scheme == "http" || scheme == "https" {
+            let afterAt = authority.split(separator: "@").last
+                .map(String.init) ?? authority
+            if afterAt.contains("/") { return nil }
+        }
+        guard let parsed = parseAuthority(authority) else {
+            return nil
+        }
+        var options: [String: String] = [:]
+        guard applyTLSQuery(query, to: &options) else { return nil }
+        let name = fragmentName.flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? "\(parsed.host):\(parsed.port)"
+        let userinfo = parsed.userinfo.map(percentDecode)
+        func splitCredential() -> (String?, String?) {
+            guard let userinfo else { return (nil, nil) }
+            if let colon = userinfo.firstIndex(of: ":") {
+                return (String(userinfo[..<colon]),
+                        String(userinfo[userinfo.index(
+                            after: colon)...]))
+            }
+            return (userinfo, nil)
+        }
+        switch scheme {
+        case "anytls":
+            guard let password = userinfo, !password.isEmpty
+            else { return nil }
+            return ProxyNode(name: name, kind: .anytls,
+                             host: parsed.host, port: parsed.port,
+                             password: password, options: options)
+        case "ssh":
+            let (username, password) = splitCredential()
+            guard let username, !username.isEmpty else { return nil }
+            if let hk = query["hk"] ?? query["host-key"]
+                ?? query["fingerprint"] {
+                options["server-fingerprint"] = hk
+            }
+            // 内嵌私钥不导入（手册）。
+            if query["private-key"] != nil
+                || query["privatekey"] != nil {
+                return nil
+            }
+            return ProxyNode(name: name, kind: .ssh,
+                             host: parsed.host, port: parsed.port,
+                             username: username,
+                             password: password, options: options)
+        case "socks", "socks5", "socks5h":
+            let (username, password) = splitCredential()
+            return ProxyNode(name: name, kind: .socks5,
+                             host: parsed.host, port: parsed.port,
+                             username: username,
+                             password: password, options: options)
+        case "socks5+tls":
+            let (username, password) = splitCredential()
+            return ProxyNode(name: name, kind: .socks5TLS,
+                             host: parsed.host, port: parsed.port,
+                             username: username,
+                             password: password, options: options)
+        case "http", "https":
+            let (username, password) = splitCredential()
+            return ProxyNode(
+                name: name,
+                kind: scheme == "https" ? .https : .http,
+                host: parsed.host, port: parsed.port,
+                username: username, password: password,
+                options: options)
+        case "trojan-go":
+            guard let password = userinfo, !password.isEmpty
+            else { return nil }
+            if let type = query["type"], type == "ws" {
+                options["ws"] = "true"
+                if let path = query["path"] {
+                    options["ws-path"] = path
+                }
+                if let host = query["host"] {
+                    options["ws-headers"] = "Host:\(host)"
+                }
+            }
+            return ProxyNode(name: name, kind: .trojan,
+                             host: parsed.host, port: parsed.port,
+                             password: password, options: options)
+        case "naive+https", "naive+quic":
+            let (username, password) = splitCredential()
+            if scheme == "naive+quic" {
+                options["transport"] = "quic"
+            }
+            return ProxyNode(name: name, kind: .naive,
+                             host: parsed.host, port: parsed.port,
+                             username: username,
+                             password: password, options: options)
+        case "shadowquic":
+            let (username, password) = splitCredential()
+            return ProxyNode(name: name, kind: .shadowquic,
+                             host: parsed.host, port: parsed.port,
+                             username: username,
+                             password: password, options: options)
+        case "ssr":
+            return parseSSR(authority: authority,
+                            fragmentName: fragmentName)
+        default:
+            return nil
+        }
+    }
+
+    /// ssr://base64(host:port:protocol:method:obfs:
+    /// base64(password)/?obfsparam=&protoparam=&remarks=)
+    static func parseSSR(authority: String,
+                         fragmentName: String?) -> ProxyNode? {
+        var text = authority
+        if let decoded = base64Decode(text) {
+            text = decoded
+        }
+        var query: [String: String] = [:]
+        if let q = text.firstIndex(of: "?") {
+            let queryText = String(text[text.index(after: q)...])
+            text = String(text[..<q])
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "/"))
+            for pair in queryText.split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                    .map(String.init)
+                if kv.count == 2 {
+                    query[kv[0]] = base64Decode(kv[1]) ?? kv[1]
+                }
+            }
+        }
+        let parts = text.split(separator: ":").map(String.init)
+        guard parts.count >= 6, let port = Int(parts[1]) else {
+            return nil
+        }
+        let password = base64Decode(parts[5]) ?? parts[5]
+        var options: [String: String] = [
+            "protocol": parts[2],
+            "encrypt-method": parts[3],
+            "obfs": parts[4],
+        ]
+        if let value = query["obfsparam"] {
+            options["obfs-param"] = value
+        }
+        if let value = query["protoparam"] {
+            options["protocol-param"] = value
+        }
+        let name = fragmentName ?? query["remarks"]
+            ?? "\(parts[0]):\(port)"
+        return ProxyNode(name: name, kind: .ssr, host: parts[0],
+                         port: port, password: password,
+                         options: options)
+    }
+
+    static func applyTLSQuery(_ query: [String: String],
+                              to options: inout [String: String])
+        -> Bool {
+        for (key, value) in query {
+            switch key.lowercased() {
+            case "sni", "peer", "servername":
+                if !value.isEmpty { options["sni"] = value }
+            case "allowinsecure", "allow-insecure", "insecure":
+                if ["1", "true", "yes"].contains(
+                    value.lowercased()) {
+                    options["skip-cert-verify"] = "true"
+                }
+            case "alpn":
+                options["alpn"] = value
+            case "pinsha256", "pcs":
+                options["server-cert-fingerprint-sha256"] = value
+            case "vcn":
+                options["server-cert-verify-name"] = value
+            case "fp", "client-fingerprint":
+                guard let mapped = mapFingerprint(value) else {
+                    return false
+                }
+                options["client-fingerprint"] = mapped
+            case "udp", "udp-relay":
+                options["udp-relay"] = value.lowercased()
+            default:
+                if !value.isEmpty, options[key] == nil {
+                    options[key] = value
+                }
+            }
+        }
+        return true
+    }
+
+    static func mapFingerprint(_ raw: String) -> String? {
+        switch raw.lowercased() {
+        case "chrome", "edge", "android", "360", "qq":
+            return "chromium-155"
+        case "safari", "ios":
+            return "apple-26"
+        case "firefox", "golang", "random", "randomized", "go":
+            return "auto"
+        case "auto", "apple-26", "chromium-155", "none", "":
+            return raw.lowercased()
+        default:
+            return nil
+        }
+    }
+
+    struct ParsedAuthority {
+        var userinfo: String?
+        var host: String
+        var port: Int
+    }
+
+    static func parseAuthority(_ s: String) -> ParsedAuthority? {
+        var rest = s
+        var userinfo: String?
+        if let at = rest.lastIndex(of: "@") {
+            userinfo = String(rest[..<at])
+            rest = String(rest[rest.index(after: at)...])
+        }
+        if let slash = rest.firstIndex(of: "/") {
+            rest = String(rest[..<slash])
+        }
+        let host: String
+        let portText: String
+        if rest.hasPrefix("[") {
+            guard let close = rest.firstIndex(of: "]") else {
+                return nil
+            }
+            host = String(rest[rest.index(after: rest.startIndex)
+                               ..<close])
+            let tail = rest[rest.index(after: close)...]
+            guard tail.hasPrefix(":") else { return nil }
+            portText = String(tail.dropFirst())
+        } else {
+            guard let colon = rest.lastIndex(of: ":") else {
+                return nil
+            }
+            host = String(rest[..<colon])
+            portText = String(rest[rest.index(after: colon)...])
+            guard !host.contains(":") else { return nil }
+        }
+        guard !host.isEmpty, let port = Int(portText),
+              (1...65535).contains(port) else { return nil }
+        return ParsedAuthority(userinfo: userinfo, host: host,
+                               port: port)
+    }
+
+    static func percentDecode(_ s: String) -> String {
+        s.removingPercentEncoding ?? s
+    }
+
+    static func base64Decode(_ s: String) -> String? {
+        var text = s.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while text.count % 4 != 0 { text += "=" }
+        guard let data = Data(base64Encoded: text) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+/// sing-box JSON 配置导入（Pipe 转换）：outbounds 转节点，
+/// route.rules 转规则行（审查报告以注释留存丢弃项）。
+enum SingBoxImport {
+    static func looksLikeSingBox(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("{")
+            && trimmed.contains("\"outbounds\"")
+    }
+
+    static func parseProxies(_ text: String) -> [ProxyNode] {
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any],
+              let outbounds = json["outbounds"]
+                as? [[String: Any]] else { return [] }
+        return outbounds.compactMap(parseOutbound)
+    }
+
+    private static func parseOutbound(
+        _ outbound: [String: Any]) -> ProxyNode? {
+        guard let type = outbound["type"] as? String,
+              let tag = outbound["tag"] as? String else {
+            return nil
+        }
+        let server = outbound["server"] as? String
+        let port = (outbound["server_port"] as? NSNumber)?.intValue
+        var options: [String: String] = [:]
+        if let tls = outbound["tls"] as? [String: Any],
+           tls["enabled"] as? Bool == true {
+            options["tls"] = "true"
+            if let sni = tls["server_name"] as? String {
+                options["sni"] = sni
+            }
+            if tls["insecure"] as? Bool == true {
+                options["skip-cert-verify"] = "true"
+            }
+            if let alpn = tls["alpn"] as? [String] {
+                options["alpn"] = alpn.joined(separator: ",")
+            }
+            if let reality = tls["reality"] as? [String: Any],
+               reality["enabled"] as? Bool == true {
+                options["security"] = "reality"
+                if let pbk = reality["public_key"] as? String {
+                    options["pbk"] = pbk
+                }
+                if let sid = reality["short_id"] as? String {
+                    options["sid"] = sid
+                }
+            }
+        }
+        if let transport = outbound["transport"]
+            as? [String: Any],
+           let transportType = transport["type"] as? String {
+            options["transport"] = transportType
+            if transportType == "ws" {
+                options["ws"] = "true"
+                if let path = transport["path"] as? String {
+                    options["ws-path"] = path
+                }
+            }
+        }
+        switch type {
+        case "shadowsocks":
+            options["encrypt-method"] =
+                outbound["method"] as? String ?? ""
+            return ProxyNode(
+                name: tag, kind: .ss, host: server, port: port,
+                password: outbound["password"] as? String,
+                options: options)
+        case "trojan":
+            return ProxyNode(
+                name: tag, kind: .trojan, host: server, port: port,
+                password: outbound["password"] as? String,
+                options: options)
+        case "vless":
+            options["uuid"] = outbound["uuid"] as? String ?? ""
+            if let flow = outbound["flow"] as? String {
+                options["flow"] = flow
+            }
+            return ProxyNode(
+                name: tag, kind: .vless, host: server, port: port,
+                username: outbound["uuid"] as? String,
+                options: options)
+        case "vmess":
+            options["uuid"] = outbound["uuid"] as? String ?? ""
+            options["encrypt-method"] =
+                outbound["security"] as? String ?? "auto"
+            return ProxyNode(
+                name: tag, kind: .vmess, host: server, port: port,
+                username: outbound["uuid"] as? String,
+                options: options)
+        case "hysteria2":
+            return ProxyNode(
+                name: tag, kind: .hysteria2, host: server,
+                port: port,
+                password: outbound["password"] as? String,
+                options: options)
+        case "tuic":
+            options["uuid"] = outbound["uuid"] as? String ?? ""
+            return ProxyNode(
+                name: tag, kind: .tuic, host: server, port: port,
+                username: outbound["uuid"] as? String,
+                password: outbound["password"] as? String,
+                options: options)
+        case "anytls":
+            return ProxyNode(
+                name: tag, kind: .anytls, host: server, port: port,
+                password: outbound["password"] as? String,
+                options: options)
+        case "socks":
+            return ProxyNode(
+                name: tag, kind: .socks5, host: server, port: port,
+                username: outbound["username"] as? String,
+                password: outbound["password"] as? String,
+                options: options)
+        case "http":
+            return ProxyNode(
+                name: tag, kind: .http, host: server, port: port,
+                username: outbound["username"] as? String,
+                password: outbound["password"] as? String,
+                options: options)
+        case "ssh":
+            return ProxyNode(
+                name: tag, kind: .ssh, host: server, port: port,
+                username: outbound["user"] as? String,
+                password: outbound["password"] as? String,
+                options: options)
+        case "wireguard":
+            options["wg-private-key"] =
+                outbound["private_key"] as? String ?? ""
+            return ProxyNode(
+                name: tag, kind: .wireguard, host: server,
+                port: port, options: options)
+        default:
+            return nil
+        }
+    }
+}

@@ -27,7 +27,10 @@ public enum NodeURI {
         let scheme = trimmed[..<schemeEnd.lowerBound].lowercased()
         guard ["ss", "trojan", "vless", "vmess", "hysteria2", "hy2", "tuic",
                "snell", "wireguard", "wg", "trusttunnel", "tt",
-               "tailscale"]
+               "tailscale", "anytls", "ssh", "socks", "socks5",
+               "socks5h", "socks5+tls", "http", "https",
+               "trojan-go", "ssr", "naive+https", "naive+quic",
+               "shadowquic"]
             .contains(scheme) else { return nil }
         var rest = String(trimmed[schemeEnd.upperBound...])
 
@@ -54,6 +57,12 @@ public enum NodeURI {
         }
 
         switch scheme {
+        case "anytls", "ssh", "socks", "socks5", "socks5h",
+             "socks5+tls", "http", "https", "trojan-go", "ssr",
+             "naive+https", "naive+quic", "shadowquic":
+            return NodeURIExtra.parse(
+                scheme: scheme, authority: rest, query: query,
+                fragmentName: fragmentName)
         case "hysteria2", "hy2":
             return parseHysteria2(authority: rest, query: query,
                                   fragmentName: fragmentName)
@@ -114,6 +123,11 @@ public enum NodeURI {
             return parseSubscription(text: decoded, depth: depth + 1)
         }
 
+        // sing-box JSON 配置（outbounds）。
+        if SingBoxImport.looksLikeSingBox(trimmed) {
+            return deduplicated(
+                SingBoxImport.parseProxies(trimmed))
+        }
         // Clash YAML 订阅（proxies: 列表子集）。
         if ClashYAML.looksLikeClash(trimmed) {
             return deduplicated(ClashYAML.parseProxies(trimmed))

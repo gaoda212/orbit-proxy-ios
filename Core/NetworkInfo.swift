@@ -1,6 +1,9 @@
 import Foundation
 import Network
 import NetworkExtension
+#if canImport(CoreTelephony)
+import CoreTelephony
+#endif
 #if canImport(CoreLocation)
 import CoreLocation
 #endif
@@ -29,18 +32,59 @@ public struct NetworkSnapshot: Codable, Equatable, Sendable {
     public var bssid: String?
     /// WIFI / CELLULAR / WIRED / nil（未知）。
     public var networkType: String?
+    /// 蜂窝运营商名 / 无线电技术（CELLULAR-* 规则、$network）。
+    public var cellularCarrier: String?
+    public var cellularRadio: String?
+    /// 主 IPv4 地址/接口/路由器（$network.v4，尽力取得）。
+    public var primaryAddress: String?
+    public var primaryInterface: String?
+    public var primaryRouter: String?
     public var fetchedAt: Date
 
     public init(ssid: String? = nil, bssid: String? = nil,
                 networkType: String? = nil,
+                cellularCarrier: String? = nil,
+                cellularRadio: String? = nil,
+                primaryAddress: String? = nil,
+                primaryInterface: String? = nil,
+                primaryRouter: String? = nil,
                 fetchedAt: Date = .distantPast) {
         self.ssid = ssid
         self.bssid = bssid
         self.networkType = networkType
+        self.cellularCarrier = cellularCarrier
+        self.cellularRadio = cellularRadio
+        self.primaryAddress = primaryAddress
+        self.primaryInterface = primaryInterface
+        self.primaryRouter = primaryRouter
         self.fetchedAt = fetchedAt
     }
 
     public static let unknown = NetworkSnapshot()
+
+    private enum CodingKeys: String, CodingKey {
+        case ssid, bssid, networkType, cellularCarrier, cellularRadio
+        case primaryAddress, primaryInterface, primaryRouter, fetchedAt
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ssid = try c.decodeIfPresent(String.self, forKey: .ssid)
+        bssid = try c.decodeIfPresent(String.self, forKey: .bssid)
+        networkType = try c.decodeIfPresent(
+            String.self, forKey: .networkType)
+        cellularCarrier = try c.decodeIfPresent(
+            String.self, forKey: .cellularCarrier)
+        cellularRadio = try c.decodeIfPresent(
+            String.self, forKey: .cellularRadio)
+        primaryAddress = try c.decodeIfPresent(
+            String.self, forKey: .primaryAddress)
+        primaryInterface = try c.decodeIfPresent(
+            String.self, forKey: .primaryInterface)
+        primaryRouter = try c.decodeIfPresent(
+            String.self, forKey: .primaryRouter)
+        fetchedAt = try c.decodeIfPresent(
+            Date.self, forKey: .fetchedAt) ?? .distantPast
+    }
 }
 
 /// SSID/网络类型提供者：后台刷新 + 同步读缓存。
@@ -157,6 +201,14 @@ public final class NetworkInfoProvider: @unchecked Sendable {
             if network != nil, self.snapshot.networkType == nil {
                 self.snapshot.networkType = "WIFI"
             }
+            let cellular = Self.cellularInfo()
+            self.snapshot.cellularCarrier = cellular.carrier
+            self.snapshot.cellularRadio = cellular.radio
+            if let primary = Self.primaryIPv4() {
+                self.snapshot.primaryAddress = primary.address
+                self.snapshot.primaryInterface = primary.interface
+                self.snapshot.primaryRouter = primary.router
+            }
             self.snapshot.fetchedAt = Date()
             let updated = self.snapshot
             self.lock.unlock()
@@ -168,6 +220,76 @@ public final class NetworkInfoProvider: @unchecked Sendable {
                     + "位置或 VPN 条件/非 Wi-Fi），SSID 条件不命中")
             }
         }
+    }
+
+    /// 运营商/无线电（CoreTelephony；扩展进程可能取不到，
+    /// nil 优雅降级）。radio 归一为 2G/3G/4G/5G 风格与
+    /// CTRadioAccessTechnology 原名均可匹配（规则侧大小写
+    /// 不敏感精确比较，存归一名）。
+    public static func cellularInfo()
+        -> (carrier: String?, radio: String?) {
+        #if canImport(CoreTelephony)
+        let info = CTTelephonyNetworkInfo()
+        let carrier = info.serviceSubscriberCellularProviders?
+            .values.first?.carrierName
+        let rawRadio = info.serviceCurrentRadioAccessTechnology?
+            .values.first
+        let radio: String?
+        switch rawRadio {
+        case CTRadioAccessTechnologyNR,
+             CTRadioAccessTechnologyNRNSA:
+            radio = "5G"
+        case CTRadioAccessTechnologyLTE:
+            radio = "LTE"
+        case CTRadioAccessTechnologyWCDMA,
+             CTRadioAccessTechnologyHSDPA,
+             CTRadioAccessTechnologyHSUPA,
+             CTRadioAccessTechnologyCDMAEVDORev0,
+             CTRadioAccessTechnologyCDMAEVDORevA,
+             CTRadioAccessTechnologyCDMAEVDORevB,
+             CTRadioAccessTechnologyeHRPD:
+            radio = "3G"
+        case CTRadioAccessTechnologyGPRS,
+             CTRadioAccessTechnologyEdge,
+             CTRadioAccessTechnologyCDMA1x:
+            radio = "2G"
+        default:
+            radio = rawRadio
+        }
+        return (carrier, radio)
+        #else
+        return (nil, nil)
+        #endif
+    }
+
+    /// 主 IPv4（getifaddrs 取 en0/pdp_ip0 等非回环地址；
+    /// 路由器地址 iOS 无公开 API，nil）。
+    public static func primaryIPv4()
+        -> (address: String, interface: String, router: String?)?
+    {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr
+        else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        var fallback: (String, String)?
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            guard let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET)
+            else { continue }
+            let name = String(cString: current.pointee.ifa_name)
+            if name == "lo0" || name.hasPrefix("utun") { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(
+                addr, socklen_t(addr.pointee.sa_len),
+                &host, socklen_t(host.count), nil, 0,
+                NI_NUMERICHOST) == 0 else { continue }
+            let address = String(cString: host)
+            if name == "en0" { return (address, name, nil) }
+            if fallback == nil { fallback = (address, name) }
+        }
+        return fallback.map { ($0.0, $0.1, nil) }
     }
 
     /// 精确位置授权状态说明（设置页展示用，不主动请求权限：
@@ -204,6 +326,12 @@ extension RuleMatchContext {
         if copy.bssid == nil { copy.bssid = snapshot.bssid }
         if copy.networkType == nil {
             copy.networkType = snapshot.networkType
+        }
+        if copy.cellularCarrier == nil {
+            copy.cellularCarrier = snapshot.cellularCarrier
+        }
+        if copy.cellularRadio == nil {
+            copy.cellularRadio = snapshot.cellularRadio
         }
         return copy
     }

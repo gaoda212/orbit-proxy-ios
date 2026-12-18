@@ -278,20 +278,27 @@ final class UDPRelay {
                 sourceIP: parsed.sourceString,
                 sourcePort: Int(segment.sourcePort))
                 .withCurrentNetwork())
-        let node = decision.node
-        // block-quic：UDP/443（QUIC）按配置丢弃，迫使应用回退 TCP。
-        // all=全部、all-proxy=走代理的、per-policy 近似为非 DIRECT。
-        if segment.destinationPort == 443 {
-            let blockQUIC = (engine.profile.general["block-quic"] ?? "")
-                .lowercased()
-            if blockQUIC == "all"
-                || ((blockQUIC == "all-proxy" || blockQUIC == "per-policy")
-                    && node.kind != .direct) {
-                bump { $0.rejectedDropped += 1 }
-                logger.log(category: "block-quic",
-                           "block-quic=\(blockQUIC) 丢弃 QUIC \(targetHost):443")
-                return
-            }
+        var node = decision.node
+        // block-quic：UDP/443（QUIC）按手册语义丢弃
+        // （per-policy/all-proxy/all/always-allow + 每策略
+        // auto/on/off/adaptive）。
+        // MITM auto-quic-block（默认 true）：MITM 目标的
+        // QUIC 恒阻断，即使 block-quic=always-allow。
+        let mitmAutoBlock = segment.destinationPort == 443
+            && engine.profile.mitm.options["auto-quic-block"]?
+                .lowercased() != "false"
+            && MITMHostnameMatcher.shouldIntercept(
+                host: targetHost, port: 443,
+                config: engine.profile.mitm)
+        if segment.destinationPort == 443,
+           mitmAutoBlock
+            || BlockQUICDecider.shared.shouldBlock(
+            host: targetHost, node: node,
+            general: engine.profile.general) {
+            bump { $0.rejectedDropped += 1 }
+            logger.log(category: "block-quic",
+                       "丢弃 QUIC \(targetHost):443")
+            return
         }
 
         switch node.kind {
@@ -300,15 +307,25 @@ final class UDPRelay {
             logger.log(category: "reject",
                        "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .http, .https:
+        case .http, .https, .ssh, .shadowquic:
+            // udp-policy-not-supported-behaviour：
+            // REJECT（默认）丢弃，DIRECT 改直连。
+            let behaviour = (engine.profile.general[
+                "udp-policy-not-supported-behaviour"] ?? "REJECT")
+                .uppercased()
+            if behaviour == "DIRECT" {
+                node = .direct
+                break
+            }
             bump { $0.unsupportedDropped += 1 }
             logger.log(category: "unsupported-\(node.kind.rawValue)",
                        "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发，丢弃 "
                        + "\(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .direct, .socks5, .ss, .trojan, .vless, .vmess,
-             .hysteria2, .tuic, .snell, .wireguard, .tailscale,
-             .trusttunnel:
+        case .direct, .socks5, .socks5TLS, .ss, .trojan, .vless,
+             .vmess, .hysteria2, .tuic, .snell, .wireguard,
+             .tailscale, .trusttunnel, .anytls, .h2Connect,
+             .masque, .ssr, .naive:
             break
         }
         // 节点参数 udp-relay/udp=false 表示该节点不中继 UDP，
@@ -456,14 +473,32 @@ final class UDPRelay {
                     targetPort: targetPort, logger: logger,
                     onPayload: onPayload, onFailure: onFailure)
             }
-        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
+        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel, .masque:
             session = try RustQUICUDPSession(node: node,
                                              targetHost: targetHost,
                                              targetPort: targetPort,
                                              onPayload: onPayload,
                                              onFailure: onFailure)
+        case .ssr:
+            let ssNode = ProxyNode(
+                name: node.name, kind: .ss, host: node.host,
+                port: node.port, username: node.username,
+                password: node.password, options: node.options)
+            session = try ShadowsocksUDPSession(
+                node: ssNode, targetHost: targetHost,
+                targetPort: targetPort, queue: queue,
+                logger: logger, onPayload: onPayload,
+                onFailure: onFailure)
+        case .anytls:
+            session = AnyTLSUDPSession(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, onPayload: onPayload,
+                onFailure: onFailure)
         default:
-            throw Upstream.UpstreamError.badNode("UDP 不支持节点类型 \(node.kind.rawValue)")
+            throw Upstream.UpstreamError.badNode(
+                "UDP 不支持节点类型 \(node.kind.rawValue)"
+                + "（h2-connect CONNECT-UDP/naive/socks5-tls"
+                + " UDP 未实现）")
         }
         holder.session = session
         return session
@@ -1374,5 +1409,131 @@ final class StreamProxyUDPSession: UDPSessionBase {
     private var isCancelled: Bool {
         lock.lock(); defer { lock.unlock() }
         return cancelled
+    }
+}
+
+/// AnyTLS UDP over TCP（UoT）：流目标为特殊地址 "udp"，
+/// 每包 SOCKS 地址 + uint16 长度 + 载荷（sing-box UoT v1
+/// 兼容形；未与真实服务端互通验证）。
+final class AnyTLSUDPSession: UDPSessionBase {
+    private let node: ProxyNode
+    private let targetHost: String
+    private let targetPort: UInt16
+    private let lock = NSLock()
+    private var stream: (any ByteStream)?
+    private var cancelled = false
+    private var pending: [Data] = []
+
+    init(node: ProxyNode, targetHost: String, targetPort: UInt16,
+         onPayload: @escaping (Data) -> Void,
+         onFailure: @escaping (String) -> Void) {
+        self.node = node
+        self.targetHost = targetHost
+        self.targetPort = targetPort
+        super.init(onPayload: onPayload, onFailure: onFailure)
+    }
+
+    override func start() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let stream = try await ExtraProtocols
+                    .connectAnyTLS(
+                        node: self.node, targetHost: "udp",
+                        targetPort: 0, timeout: 10)
+                self.lock.lock()
+                self.stream = stream
+                let queued = self.pending
+                self.pending = []
+                self.lock.unlock()
+                for payload in queued {
+                    try await self.sendPacket(stream, payload)
+                }
+                try await self.receiveLoop(stream)
+            } catch {
+                self.lock.lock()
+                let cancelled = self.cancelled
+                self.lock.unlock()
+                if !cancelled {
+                    self.onFailure("anytls UDP 失败：\(error)")
+                }
+            }
+        }
+    }
+
+    private func sendPacket(_ stream: any ByteStream,
+                            _ payload: Data) async throws {
+        var packet = ExtraProtocols.socksAddress(
+            host: targetHost, port: Int(targetPort))
+        packet.append(UInt8(payload.count >> 8))
+        packet.append(UInt8(payload.count & 0xFF))
+        packet.append(payload)
+        try await stream.send(packet)
+    }
+
+    override func send(payload: Data) {
+        lock.lock()
+        let stream = self.stream
+        if stream == nil, pending.count < 64 {
+            pending.append(payload)
+        }
+        lock.unlock()
+        guard let stream else { return }
+        Task { [weak self] in
+            do {
+                try await self?.sendPacket(stream, payload)
+            } catch {
+                self?.onFailure("anytls UDP 发送失败：\(error)")
+            }
+        }
+    }
+
+    private func receiveLoop(_ stream: any ByteStream) async throws {
+        var buffer = Data()
+        while let chunk = try await stream.receive() {
+            buffer.append(chunk)
+            while true {
+                guard buffer.count >= 4 else { break }
+                let atyp = buffer[buffer.startIndex]
+                let addressLength: Int
+                switch atyp {
+                case 0x01: addressLength = 4
+                case 0x04: addressLength = 16
+                case 0x03:
+                    guard buffer.count >= 2 else { return }
+                    addressLength = 1
+                        + Int(buffer[buffer.startIndex + 1])
+                default:
+                    throw Upstream.UpstreamError.handshakeFailed(
+                        "anytls UoT 地址类型异常 \(atyp)")
+                }
+                let headerLength = 1 + addressLength + 2 + 2
+                guard buffer.count >= headerLength else { break }
+                let lengthIndex = buffer.startIndex
+                    + headerLength - 2
+                let length = Int(buffer[lengthIndex]) << 8
+                    | Int(buffer[lengthIndex + 1])
+                guard buffer.count >= headerLength + length
+                else { break }
+                let payload = Data(buffer[
+                    (buffer.startIndex + headerLength)
+                    ..<(buffer.startIndex + headerLength + length)])
+                buffer.removeFirst(headerLength + length)
+                onPayload(payload)
+            }
+            if buffer.count > 65536 {
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "anytls UoT 缓冲溢出")
+            }
+        }
+    }
+
+    override func cancel() {
+        lock.lock()
+        cancelled = true
+        let stream = self.stream
+        self.stream = nil
+        lock.unlock()
+        stream?.cancel()
     }
 }

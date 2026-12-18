@@ -722,3 +722,18 @@ AdGuard 或其他客户端专有代码与商标素材。
 
 代理类 App 上架 App Store 需遵守 Apple 审核指南与所在地区法律法规；
 本工程仅供学习与自用研究，请自行评估用途合规性。
+
+## 手册审计（2026-12-18）
+
+逐项对照 Surge / FlClash / Pipe 公开手册审计代码实现，
+缺失补实现、行为不一致修正，逐项表见
+[docs/manual-audit.md](docs/manual-audit.md)。本轮主要补齐：
+行需求表达式、内联 [Ruleset] 与 SYSTEM/LAN 内置集、
+anytls/ssh/masque/h2-connect/socks5-tls/naive 协议、
+block-quic adaptive、[DNS Server]/[DNS Rule]、
+HTTP API 形状对齐与 MCP、模块整段替换、
+FlClash 覆盖层与 override script、Pipe 临时规则/
+Which Rule/Proxy Quality/段落搜索、sing-box JSON 导入、
+clash/flclash/pipe 深链。未完项（shadowquic、shadow-tls、
+http-api-tls、Snell v6、AnyTLS reuse 等）在审计文档中
+如实标注；全部修改待 GitHub Actions CI 编译验证后打包。

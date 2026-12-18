@@ -99,6 +99,7 @@ async fn connect_via(
         }
         ProtocolKind::Hysteria2
         | ProtocolKind::Tuic
+        | ProtocolKind::Masque
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale => Err(
             "underlying-proxy 前置为 QUIC/WireGuard/Tailscale 协议时链式 TCP 未实现"

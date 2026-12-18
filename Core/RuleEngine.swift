@@ -24,12 +24,25 @@ public struct RuleMatchContext: Equatable, Sendable {
     public var ssid: String?
     /// 当前 Wi-Fi BSSID（同上）。
     public var bssid: String?
+    /// TLS SNI / HTTP Host（extended-matching 用）。
+    public var sni: String?
+    public var hostHeader: String?
+    /// 蜂窝运营商名 / 无线电技术（CELLULAR-* 规则，iOS）。
+    public var cellularCarrier: String?
+    public var cellularRadio: String?
+    /// 当前网络所在国家码（GEOIP,REGION，Pipe Direct Region）。
+    public var regionCode: String?
     public init(userAgent: String? = nil, url: String? = nil,
                 protocolName: String? = nil, inboundPort: Int? = nil,
                 sourceIP: String? = nil, sourcePort: Int? = nil,
                 networkType: String? = nil,
                 ssid: String? = nil,
-                bssid: String? = nil) {
+                bssid: String? = nil,
+                sni: String? = nil,
+                hostHeader: String? = nil,
+                cellularCarrier: String? = nil,
+                cellularRadio: String? = nil,
+                regionCode: String? = nil) {
         self.userAgent = userAgent
         self.url = url
         self.protocolName = protocolName
@@ -39,6 +52,11 @@ public struct RuleMatchContext: Equatable, Sendable {
         self.networkType = networkType
         self.ssid = ssid
         self.bssid = bssid
+        self.sni = sni
+        self.hostHeader = hostHeader
+        self.cellularCarrier = cellularCarrier
+        self.cellularRadio = cellularRadio
+        self.regionCode = regionCode
     }
     public static let none = RuleMatchContext()
 }
@@ -77,10 +95,23 @@ public final class RuleEngine: @unchecked Sendable {
         _domainIPs[domain.lowercased()] = ip
         lock.unlock()
     }
+    /// 本次求值是否发生 DNS 解析失败（dns-failed 语义）。
+    private var dnsFailedInEvaluation = false
     func resolvedIP(for host: String, rule: Rule) -> String? {
         if GeoIPDatabase.isIPAddress(host) { return host }
         if rule.options["no-resolve"] == "true" { return nil }
-        return _domainIPs[host.lowercased()]
+        if let cached = _domainIPs[host.lowercased()] { return cached }
+        // 手册：IP 类规则对域名触发一次 DNS 解析后继续求值。
+        // requires-resolve 的 SCRIPT 规则同理在 matches 内处理。
+        if let resolver = _dnsResolver {
+            if let ip = resolver(host) {
+                if _domainIPs.count > 4096 { _domainIPs.removeAll() }
+                _domainIPs[host.lowercased()] = ip
+                return ip
+            }
+            dnsFailedInEvaluation = true
+        }
+        return nil
     }
     private var _asnDatabase: GeoIPDatabase?
     /// load-balance 轮询计数（组名 -> 下一个序号）。
@@ -94,6 +125,13 @@ public final class RuleEngine: @unchecked Sendable {
     /// 出站模式：rule（按规则，默认）/ direct（全部直连）/
     /// global-proxy（全部走主策略组）。$surge.setOutboundMode 设置。
     private var _outboundMode = "rule"
+    private var _temporaryRules: [Rule] = []
+    private var _avoidedPolicies: Set<String> = []
+    private var _groupOverrides: [String: String] = [:]
+    private var _globalPolicy: String?
+    /// IP 类规则触发的同步 DNS 解析回调（手册：求值暂停在首条
+    /// IP 规则处做一次解析）；返回 nil 表示解析失败。
+    private var _dnsResolver: ((String) -> String?)?
     private var didLogMissingASN = false
     /// 无库提示是否已打过：只提示一次，注入/更换库后重置，避免刷屏。
     private var didLogMissingGeoIP = false
@@ -155,10 +193,46 @@ public final class RuleEngine: @unchecked Sendable {
         get { lock.lock(); defer { lock.unlock() }; return _outboundMode }
         set {
             lock.lock(); defer { lock.unlock() }
+            let normalized = newValue.lowercased() == "proxy"
+                ? "global-proxy" : newValue.lowercased()
             _outboundMode = ["rule", "direct", "global-proxy"]
-                .contains(newValue.lowercased())
-                ? newValue.lowercased() : "rule"
+                .contains(normalized) ? normalized : "rule"
         }
+    }
+
+    /// 临时规则（优先于 [Rule]，不写回配置）。
+    public var temporaryRules: [Rule] {
+        get { lock.lock(); defer { lock.unlock() }
+              return _temporaryRules }
+        set { lock.lock(); defer { lock.unlock() }
+              _temporaryRules = newValue }
+    }
+    /// 自动组回避标记（Temporary Avoidance）。
+    public var avoidedPolicies: Set<String> {
+        get { lock.lock(); defer { lock.unlock() }
+              return _avoidedPolicies }
+        set { lock.lock(); defer { lock.unlock() }
+              _avoidedPolicies = newValue }
+    }
+    /// 自动组临时覆盖选择（Temporary Override）。
+    public var groupOverrides: [String: String] {
+        get { lock.lock(); defer { lock.unlock() }
+              return _groupOverrides }
+        set { lock.lock(); defer { lock.unlock() }
+              _groupOverrides = newValue }
+    }
+    /// Global 模式选定策略（/v1/outbound/global）。
+    public var globalPolicy: String? {
+        get { lock.lock(); defer { lock.unlock() }
+              return _globalPolicy }
+        set { lock.lock(); defer { lock.unlock() }
+              _globalPolicy = newValue }
+    }
+    public var dnsResolver: ((String) -> String?)? {
+        get { lock.lock(); defer { lock.unlock() }
+              return _dnsResolver }
+        set { lock.lock(); defer { lock.unlock() }
+              _dnsResolver = newValue }
     }
 
     public init(profile: Profile) {
@@ -209,23 +283,95 @@ public final class RuleEngine: @unchecked Sendable {
                             context: RuleMatchContext = .none) -> Rule? {
         lock.lock(); defer { lock.unlock() }
         let h = host.lowercased()
+        dnsFailedInEvaluation = false
+        // 临时规则优先于 [Rule]（Pipe/Surge CLI rule temp）。
+        for rule in _temporaryRules
+        where matches(rule, host: h, port: port, context: context) {
+            return rule
+        }
         // pre-matching 规则优先于普通规则顺序求值。
         let ordered = _profile.rules.filter {
             $0.options["pre-matching"] == "true"
         } + _profile.rules.filter {
             $0.options["pre-matching"] != "true"
         }
+        var finalRule: Rule?
         for rule in ordered {
-            if rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
-                if let subs = _ruleSets[rule.value],
-                   subs.contains(where: {
-                       matches($0, host: h, port: port, context: context)
-                   }) { return rule }
-            } else if matches(rule, host: h, port: port, context: context) {
+            if rule.type == "FINAL" { finalRule = rule; continue }
+            if matches(rule, host: h, port: port, context: context) {
                 return rule
             }
+            // 手册：DNS 解析失败时求值中止并报错，除非 FINAL
+            // 带 dns-failed，此时用 FINAL 策略。
+            if dnsFailedInEvaluation {
+                if let final = _profile.rules.first(
+                    where: { $0.type == "FINAL" }),
+                   final.options["dns-failed"] == "true" {
+                    return final
+                }
+                // 无 dns-failed：以 REJECT 表达 DNS 失败中止，
+                // 不静默落到 FINAL/DIRECT 泄漏。
+                return Rule(type: "FINAL", value: "",
+                            policy: "REJECT",
+                            raw: "DNS-FAILED,REJECT")
+            }
         }
-        return nil
+        return finalRule
+    }
+
+    /// 规则集子规则解析：内置 SYSTEM/LAN、[Ruleset <name>]
+    /// 内联、外部缓存（_ruleSets）；嵌套深度上限 8、环检测。
+    func ruleSetSubrules(named name: String, depth: Int,
+                         visiting: Set<String>) -> [Rule]? {
+        guard depth <= 8, !visiting.contains(name) else { return nil }
+        if let builtin = BuiltinRulesets.rules(named: name) {
+            return builtin
+        }
+        if let inline = _profile.rulesetSections[name] {
+            return inline
+        }
+        return _ruleSets[name]
+    }
+
+    func matchesRuleSet(_ rule: Rule, host: String, port: Int?,
+                        context: RuleMatchContext,
+                        depth: Int = 0,
+                        visiting: Set<String> = []) -> Bool {
+        guard let subs = ruleSetSubrules(
+            named: rule.value, depth: depth, visiting: visiting)
+        else { return false }
+        var nextVisiting = visiting
+        nextVisiting.insert(rule.value)
+        // 整集参数传播：no-resolve / extended-matching。
+        let propagateNoResolve = rule.options["no-resolve"] == "true"
+        let propagateExtended =
+            rule.options["extended-matching"] == "true"
+            || subs.contains {
+                $0.options["extended-matching"] == "true"
+            }
+        return subs.contains { sub in
+            var effective = sub
+            if propagateNoResolve || propagateExtended {
+                var options = sub.options
+                if propagateNoResolve { options["no-resolve"] = "true" }
+                if propagateExtended {
+                    options["extended-matching"] = "true"
+                }
+                effective = Rule(type: sub.type, value: sub.value,
+                                 policy: sub.policy, raw: sub.raw,
+                                 options: options,
+                                 subrules: sub.subrules)
+            }
+            if effective.type == "RULE-SET"
+                || effective.type == "DOMAIN-SET" {
+                return matchesRuleSet(
+                    effective, host: host, port: port,
+                    context: context, depth: depth + 1,
+                    visiting: nextVisiting)
+            }
+            return matches(effective, host: host, port: port,
+                           context: context)
+        }
     }
 
     /// 完整决策：节点 + 命中规则原文（供日志）。
@@ -244,7 +390,13 @@ public final class RuleEngine: @unchecked Sendable {
             return (.direct, "OUTBOUND-DIRECT")
         }
         if _outboundMode == "global-proxy" {
-            let policy = _profile.groups.first { $0.kind == .select }?.name
+            // Pipe Global：本地目的地（私网/回环/链路本地/CGNAT/
+            // 组播/.local/单标签名）仍直连。
+            if Self.isLocalDestination(host) {
+                return (.direct, "OUTBOUND-GLOBAL-LOCAL-DIRECT")
+            }
+            let policy = _globalPolicy
+                ?? _profile.groups.first { $0.kind == .select }?.name
                 ?? _profile.rules.last { $0.type == "FINAL" }?.policy
                 ?? "DIRECT"
             return (resolve(policy: policy, depth: 0,
@@ -252,13 +404,43 @@ public final class RuleEngine: @unchecked Sendable {
                     "OUTBOUND-GLOBAL-PROXY")
         }
         let rule = matchedRule(host: host, port: port, context: context)
-        if let rule, rule.options["notification"] == "true" {
-            Self.notifyRuleHit(host: host, rule: rule.raw)
+        if let rule {
+            // 手册 notification-text / notification-interval
+            // （默认 300s）；notification=true 为旧兼容形。
+            if let text = rule.options["notification-text"] {
+                let interval = rule.options["notification-interval"]
+                    .flatMap(Double.init) ?? 300
+                Self.notifyRuleHit(host: host, rule: rule.raw,
+                                   text: text, interval: interval)
+            } else if rule.options["notification"] == "true" {
+                Self.notifyRuleHit(host: host, rule: rule.raw,
+                                   text: nil, interval: 300)
+            }
         }
         return (resolve(policy: rule?.policy ?? "DIRECT", depth: 0,
                         targetHost: host.lowercased(),
                         context: context),
                 rule?.raw ?? "FINAL,DIRECT")
+    }
+
+    public static func isLocalDestination(_ host: String) -> Bool {
+        let h = host.lowercased()
+        if h.hasSuffix(".local") || !h.contains(".") { return true }
+        if let ip = ipv4(h) {
+            return ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10",
+                    "127.0.0.0/8", "169.254.0.0/16",
+                    "172.16.0.0/12", "192.168.0.0/16",
+                    "224.0.0.0/4"].contains {
+                cidrContains(network: $0, ip: ip)
+            }
+        }
+        if h.contains(":") {
+            return ["::1/128", "fc00::/7", "fe80::/10",
+                    "ff00::/8"].contains {
+                ipv6CIDRContains(network: $0, host: h)
+            }
+        }
+        return false
     }
 
     func matches(_ rule: Rule, host: String, port: Int? = nil,
@@ -278,17 +460,56 @@ public final class RuleEngine: @unchecked Sendable {
             return !matches(rule.subrules[0], host: host, port: port,
                             context: context)
         case "RULE-SET", "DOMAIN-SET":
-            // 顶层由 matchedRule 展开；作为逻辑子规则时在此展开。
-            guard let subs = _ruleSets[rule.value] else { return false }
-            return subs.contains {
-                matches($0, host: host, port: port, context: context)
+            return matchesRuleSet(rule, host: host, port: port,
+                                  context: context)
+        case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
+             "DOMAIN-WILDCARD", "DOMAIN-REGEX":
+            // extended-matching：同时匹配 TLS SNI 与 HTTP Host。
+            var hosts = [host]
+            if rule.options["extended-matching"] == "true" {
+                if let sni = context.sni { hosts.append(sni.lowercased()) }
+                if let hh = context.hostHeader {
+                    hosts.append(hh.lowercased())
+                }
             }
-        case "DOMAIN": return host == v
-        case "DOMAIN-SUFFIX": return host == v || host.hasSuffix("." + v)
-        case "DOMAIN-KEYWORD": return host.contains(v)
-        case "DOMAIN-WILDCARD":
-            // * 跨点匹配任意串、? 单字符、[abc]/[!abc] 字符类。
-            return Self.domainWildcardMatch(pattern: rule.value, host: host)
+            return hosts.contains { candidate in
+                switch rule.type {
+                case "DOMAIN": return candidate == v
+                case "DOMAIN-SUFFIX":
+                    return candidate == v
+                        || candidate.hasSuffix("." + v)
+                case "DOMAIN-KEYWORD": return candidate.contains(v)
+                case "DOMAIN-WILDCARD":
+                    return Self.domainWildcardMatch(
+                        pattern: rule.value, host: candidate)
+                default:
+                    guard let regex = compiledRegex(rule.value)
+                    else { return false }
+                    return RegexSafety.matches(regex, in: candidate)
+                        != nil
+                }
+            }
+        case "HOSTNAME-TYPE":
+            switch v.uppercased() {
+            case "DOMAIN": return !GeoIPDatabase.isIPAddress(host)
+            case "IP", "IP-ADDRESS":
+                return GeoIPDatabase.isIPAddress(host)
+            case "IPV4": return Self.ipv4(host) != nil
+            case "IPV6": return host.contains(":")
+                && GeoIPDatabase.isIPAddress(host)
+            case "SIMPLE", "SIMPLE-HOSTNAME":
+                return !host.contains(".")
+            default: return false
+            }
+        case "CELLULAR-CARRIER":
+            guard let carrier = context.cellularCarrier
+            else { return false }
+            return Self.wildcardMatch(pattern: rule.value,
+                                      value: carrier)
+        case "CELLULAR-RADIO":
+            guard let radio = context.cellularRadio else { return false }
+            return radio.caseInsensitiveCompare(rule.value)
+                == .orderedSame
         case "IP-CIDR":
             guard let ip = resolvedIP(for: host, rule: rule) else {
                 return false
@@ -327,6 +548,14 @@ public final class RuleEngine: @unchecked Sendable {
             guard let code = geoIP.countryCode(forIP: ip) else {
                 return rule.value.uppercased() == "UNKNOWN"
             }
+            if rule.value.uppercased() == "REGION" {
+                // Pipe GEOIP,REGION：与当前网络所在国家相同。
+                guard let region = context.regionCode
+                    ?? _profile.generalValue("direct-region")
+                else { return false }
+                return code.caseInsensitiveCompare(region)
+                    == .orderedSame
+            }
             return code.caseInsensitiveCompare(rule.value) == .orderedSame
         case "IP-ASN":
             guard let ip = resolvedIP(for: host, rule: rule) else {
@@ -363,6 +592,9 @@ public final class RuleEngine: @unchecked Sendable {
             guard let protocolName = context.protocolName else { return false }
             return protocolName.uppercased() == rule.value.uppercased()
         case "SCRIPT":
+            if rule.options["requires-resolve"] == "true" {
+                _ = resolvedIP(for: host, rule: rule)
+            }
             guard let evaluator = _scriptEvaluator else {
                 if !didLogMissingScriptEvaluator {
                     didLogMissingScriptEvaluator = true
@@ -602,34 +834,186 @@ public final class RuleEngine: @unchecked Sendable {
                         targetHost: String? = nil,
                         context: RuleMatchContext = .none) -> ProxyNode {
         lock.lock(); defer { lock.unlock() }
+        // 组环引用：手册语义为该组临时按 REJECT 处理（FAILED）。
         guard depth < 8 else { return .reject }
+        if policy.uppercased() == "CELLULAR" { return .cellular }
         if let variant = RejectVariant(policyName: policy),
            policy.uppercased() != "REJECT" {
             return variant.node()
         }
         if let node = _profile.proxy(named: policy) { return node }
-        guard let rawGroup = _profile.group(named: policy) else { return .direct }
-        // policy-regex-filter：成员名正则过滤（过滤后为空则保留原成员，
-        // 不让配置错误把组变空）。
-        let group: ProxyGroup
-        if let pattern = rawGroup.options["policy-regex-filter"],
+        guard let rawGroup = _profile.group(named: policy) else {
+            return .direct
+        }
+        // 临时覆盖（自动组）：覆盖成员直接生效。
+        if rawGroup.kind != .select,
+           let override = _groupOverrides[rawGroup.name] {
+            return resolve(policy: override, depth: depth + 1,
+                           targetHost: targetHost, context: context)
+        }
+        let members = assembledMembers(of: rawGroup)
+        // 无可用成员：手册回退 DIRECT（SUBSTITUTE）；
+        // Pipe：组内含 DIRECT 时用 DIRECT，否则拒绝。
+        // 含 include-all-proxies 的空组（默认配置）拒绝，
+        // 不静默直连泄漏。
+        if members.isEmpty {
+            if rawGroup.options["include-all-proxies"] == "true" {
+                return .reject
+            }
+            return .direct
+        }
+        var group = ProxyGroup(
+            name: rawGroup.name, kind: rawGroup.kind,
+            members: members, selected: rawGroup.selected,
+            testURL: rawGroup.testURL, interval: rawGroup.interval,
+            policyPath: rawGroup.policyPath,
+            timeout: rawGroup.timeout, tolerance: rawGroup.tolerance,
+            updateInterval: rawGroup.updateInterval,
+            options: rawGroup.options,
+            conditions: rawGroup.conditions)
+        // 自动组回避：有其它可用成员时避开被标记策略。
+        if [.urlTest, .fallback, .loadBalance, .smart]
+            .contains(group.kind), !_avoidedPolicies.isEmpty {
+            let kept = group.members.filter {
+                !_avoidedPolicies.contains($0)
+            }
+            if !kept.isEmpty {
+                group = ProxyGroup(
+                    name: group.name, kind: group.kind, members: kept,
+                    selected: group.selected, testURL: group.testURL,
+                    interval: group.interval,
+                    policyPath: group.policyPath,
+                    timeout: group.timeout, tolerance: group.tolerance,
+                    updateInterval: group.updateInterval,
+                    options: group.options,
+                    conditions: group.conditions)
+            }
+        }
+        // 组级 underlying-proxy：成员节点派生为
+        // "Name (via Relay)" 并注入链式参数（手册）。
+        if let via = rawGroup.options["underlying-proxy"],
+           rawGroup.kind != .subnet {
+            let base = resolveGroup(group, depth: depth,
+                                    targetHost: targetHost,
+                                    context: context)
+            if base.kind == .direct || base.kind == .reject {
+                return base
+            }
+            var options = base.options
+            options["underlying-proxy"] = via
+            return ProxyNode(
+                name: "\(base.name) (via \(via))", kind: base.kind,
+                host: base.host, port: base.port,
+                username: base.username, password: base.password,
+                options: options)
+        }
+        return resolveGroup(group, depth: depth,
+                            targetHost: targetHost, context: context)
+    }
+
+    /// 成员装配（手册 Policy Including 顺序）：显式成员 ->
+    /// include-other-group -> include-all-proxies -> policy-path
+    /// （policy-path 节点已由 RemoteResources 合并进 members，
+    /// 此处去重保序）。policy-regex-filter 只作用于纳入成员，
+    /// 不作用于显式成员；exclude-filter 反向过滤；
+    /// policy-priority 按给定正则顺序优先排序。
+    /// DNS 规则 RULE-SET 条件：域名是否属于命名规则集。
+    public func ruleSetContains(set: String, host: String) -> Bool {
+        guard let subrules = ruleSetSubrules(
+            named: set, depth: 0, visiting: []) else {
+            return false
+        }
+        return subrules.contains {
+            matches($0, host: host, port: nil, context: .none)
+        }
+    }
+
+    func assembledMembers(of group: ProxyGroup) -> [String] {
+        var explicit = group.members
+        var included: [String] = []
+        if let others = group.options["include-other-group"] {
+            for name in others.split(separator: ",") {
+                let trimmed = name.trimmingCharacters(
+                    in: .whitespaces)
+                if let other = _profile.group(named: trimmed) {
+                    included += assembledMembersShallow(of: other)
+                }
+            }
+        }
+        if group.options["include-all-proxies"] == "true" {
+            included += _profile.proxies.map(\.name)
+        }
+        if let pattern = group.options["policy-regex-filter"]
+            ?? group.options["external-policy-regex-filter"],
            let regex = compiledRegex(pattern) {
-            let filtered = rawGroup.members.filter {
+            included = included.filter {
                 regex.firstMatch(in: $0, range: NSRange(
                     $0.startIndex..., in: $0)) != nil
             }
-            group = filtered.isEmpty ? rawGroup : ProxyGroup(
-                name: rawGroup.name, kind: rawGroup.kind,
-                members: filtered, selected: rawGroup.selected,
-                testURL: rawGroup.testURL, interval: rawGroup.interval,
-                policyPath: rawGroup.policyPath,
-                timeout: rawGroup.timeout, tolerance: rawGroup.tolerance,
-                updateInterval: rawGroup.updateInterval,
-                options: rawGroup.options,
-                conditions: rawGroup.conditions)
-        } else {
-            group = rawGroup
+            // 兼容旧行为：无纳入来源时过滤显式成员，
+            // 过滤为空保留原成员不让组变空。
+            if included.isEmpty,
+               group.options["include-all-proxies"] != "true",
+               group.options["include-other-group"] == nil,
+               group.policyPath == nil {
+                let filtered = explicit.filter {
+                    regex.firstMatch(in: $0, range: NSRange(
+                        $0.startIndex..., in: $0)) != nil
+                }
+                if !filtered.isEmpty { explicit = filtered }
+            }
         }
+        if let pattern = group.options["policy-regex-exclude-filter"]
+            ?? group.options["external-policy-regex-exclude-filter"],
+           let regex = compiledRegex(pattern) {
+            included = included.filter {
+                regex.firstMatch(in: $0, range: NSRange(
+                    $0.startIndex..., in: $0)) == nil
+            }
+        }
+        var seen: Set<String> = []
+        var result: [String] = []
+        for member in explicit + included
+        where seen.insert(member).inserted {
+            result.append(member)
+        }
+        if let priority = group.options["policy-priority"] {
+            let patterns = priority.split(separator: ";")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            result = result.enumerated().sorted { a, b in
+                func rank(_ name: String) -> Int {
+                    for (index, pattern) in patterns.enumerated() {
+                        if let regex = compiledRegex(pattern),
+                           regex.firstMatch(
+                            in: name,
+                            range: NSRange(name.startIndex...,
+                                           in: name)) != nil {
+                            return index
+                        }
+                    }
+                    return patterns.count
+                }
+                let ra = rank(a.element), rb = rank(b.element)
+                return ra != rb ? ra < rb : a.offset < b.offset
+            }.map(\.element)
+        }
+        return result
+    }
+
+    private func assembledMembersShallow(of group: ProxyGroup)
+        -> [String] {
+        var members = group.members
+        if group.options["include-all-proxies"] == "true" {
+            members += _profile.proxies.map(\.name)
+        }
+        var seen: Set<String> = []
+        return members.filter { seen.insert($0).inserted }
+    }
+
+    private func resolveGroup(_ group: ProxyGroup, depth: Int,
+                              targetHost: String?,
+                              context: RuleMatchContext) -> ProxyNode {
         switch group.kind {
         case .select:
             let chosen = _selections[group.name] ?? group.selected ?? group.members.first ?? "DIRECT"
@@ -643,7 +1027,9 @@ public final class RuleEngine: @unchecked Sendable {
                                 targetHost: targetHost, context: context)
                 guard n.kind != .reject else { continue }
                 if firstUsable == nil { firstUsable = n }
-                if let l = _latencies[n.name], best == nil || l < best!.latency {
+                if let l = _latencies[n.name],
+                   group.timeout.map({ l <= $0 * 1000 }) ?? true,
+                   best == nil || l < best!.latency {
                     best = (n, l)
                 }
             }
@@ -683,9 +1069,13 @@ public final class RuleEngine: @unchecked Sendable {
             }
             return nextLoadBalanceMember(group: group.name, pool: pool).node
         case .smart:
+            // 手册：smart 静默忽略嵌套组与内置策略成员。
             var candidates: [(node: ProxyNode, latency: Int)] = []
             var firstUsable: ProxyNode?
-            for m in group.members {
+            for m in group.members
+            where _profile.group(named: m) == nil
+                && !["DIRECT", "REJECT", "CELLULAR"]
+                    .contains(m.uppercased()) {
                 let n = resolve(policy: m, depth: depth + 1,
                                 targetHost: targetHost, context: context)
                 guard n.kind != .reject else { continue }
@@ -832,22 +1222,25 @@ public final class RuleEngine: @unchecked Sendable {
 }
 
 extension RuleEngine {
-    /// 规则命中通知（notification 参数）：同规则 60s 节流。
+    /// 规则命中通知（notification-text 参数）：同规则按
+    /// notification-interval 节流（手册默认 300 秒）。
     private static var lastNotify: [String: Date] = [:]
     private static let notifyLock = NSLock()
-    static func notifyRuleHit(host: String, rule: String) {
+    static func notifyRuleHit(host: String, rule: String,
+                              text: String?, interval: Double) {
         notifyLock.lock()
         let now = Date()
         if let last = lastNotify[rule],
-           now.timeIntervalSince(last) < 60 {
+           now.timeIntervalSince(last) < interval {
             notifyLock.unlock()
             return
         }
+        if lastNotify.count > 512 { lastNotify.removeAll() }
         lastNotify[rule] = now
         notifyLock.unlock()
         let content = UNMutableNotificationContent()
         content.title = "Orbit 规则命中"
-        content.body = "\(host) → \(rule)"
+        content.body = text ?? "\(host) → \(rule)"
         let request = UNNotificationRequest(
             identifier: "orbit-rule-\(abs(rule.hashValue))",
             content: content, trigger: nil)

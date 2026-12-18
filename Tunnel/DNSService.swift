@@ -46,6 +46,7 @@ final class DNSService {
     static let virtualDNSAddress = "10.0.0.1"
 
     let config: DNSConfig
+    let dnsRuleEngine: DNSRuleEngine?
     /// Fake-IP 映射池；fake-ip 未开启或网段非法时为 nil。
     /// UDPRelay 凭它把目的假 IP 还原成域名。
     let fakeIPPool: FakeIPPool?
@@ -109,6 +110,8 @@ final class DNSService {
     init(engine: RuleEngine, config: DNSConfig) {
         self.engine = engine
         self.config = config
+        let ruleEngine = DNSRuleEngine(profile: engine.profile)
+        self.dnsRuleEngine = ruleEngine.isEmpty ? nil : ruleEngine
         // Host 集合前缀读引擎当前 ruleSets（远程集刷新后
         // 即时生效，不必重建 DNSService）。
         self.hostMatcher = HostMatcher(
@@ -191,6 +194,47 @@ final class DNSService {
         // 多问题查询极罕见且上游多不支持；仍原样转发，由上游裁决，
         // 但规则/Fake-IP 只看第一个问题（下方逻辑天然如此）。
         let domain = question.name.lowercased()
+
+        // Pipe [DNS Rule]：REJECT/PREDEFINED 直接应答，
+        // ROUTE 指定命名服务器上游，优先于 Host/Fake-IP。
+        if let dnsRuleEngine {
+            let action = dnsRuleEngine.evaluate(
+                question: DNSQuestion(name: domain,
+                                      qtype: question.type),
+                ruleSetContains: { [weak engine] set, host in
+                    engine?.ruleSetContains(set: set, host: host)
+                        ?? false
+                })
+            switch action {
+            case .reject(let drop, _):
+                if drop { return nil }
+                return try? DNSPacket.makeErrorResponse(
+                    query: query,
+                    responseCode: DNSResponseCode.nameError)
+            case .predefined(let rcode, _):
+                let code: UInt8 = rcode.uppercased() == "NXDOMAIN"
+                    ? DNSResponseCode.nameError
+                    : DNSResponseCode.noError
+                return try? DNSPacket.makeErrorResponse(
+                    query: query, responseCode: code)
+            case .route(let server, _):
+                if let endpoint = dnsRuleEngine.servers[server]?
+                    .endpoint {
+                    do {
+                        return try await queryUpstream(
+                            query: query, expectedID: message.id,
+                            serverOverrides: [endpoint])
+                    } catch {
+                        NSLog("[Orbit] DNS 规则服务器 \(server) 查询失败：\(error)")
+                        return try? DNSPacket.makeErrorResponse(
+                            query: query,
+                            responseCode: DNSResponseCode.serverFailure)
+                    }
+                }
+            case .respond, .unhandled:
+                break
+            }
+        }
 
         // [Host] 本地映射优先于规则/Fake-IP：固定 IP 直接应答，
         // 别名/指定服务器/DNS 脚本走各自解析路径。

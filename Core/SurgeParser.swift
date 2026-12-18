@@ -25,7 +25,10 @@ public enum SurgeParser {
         let lines = text.components(separatedBy: .newlines)
         for (idx, rawLine) in lines.enumerated() {
             let lineNo = idx + 1
-            let line = stripComment(rawLine).trimmingCharacters(in: .whitespaces)
+            guard let applicable = RequirementExpression
+                .applying(to: rawLine) else { continue }
+            let line = stripComment(applicable)
+                .trimmingCharacters(in: .whitespaces)
             if line.isEmpty { continue }
 
             if line.hasPrefix("[") && line.hasSuffix("]") {
@@ -67,12 +70,30 @@ public enum SurgeParser {
                         }
                         section = prefix + name
                     }
+                } else if section.hasPrefix("ruleset ") {
+                    let name = String(rawSection.dropFirst(
+                        "ruleset ".count))
+                        .trimmingCharacters(in: .whitespaces)
+                    if name.isEmpty {
+                        issues.append(.init(level: .error, line: lineNo,
+                                            message: "[Ruleset] 段缺少名称"))
+                        section = ""
+                    } else {
+                        if profile.rulesetSections[name] == nil {
+                            profile.rulesetSections[name] = []
+                        }
+                        section = "ruleset " + name
+                    }
                 } else if !["general", "proxy", "proxy group", "rule", "mitm", "url rewrite",
                          "header rewrite", "script", "host", "map local",
                          "body rewrite", "panel", "ip rewrite", "keystore",
-                         "ssid setting"].contains(section) {
-                    issues.append(.init(level: .warning, line: lineNo,
-                                        message: "暂不支持的段落 [\(section)]，已忽略"))
+                         "ssid setting", "testing", "port forwarding",
+                         "ponte", "dhcp", "snell server", "mtproto",
+                         "dns server", "dns rule"].contains(section) {
+                    if profile.unknownSections[rawSection] == nil {
+                        profile.unknownSections[rawSection] = []
+                    }
+                    section = "unknown:" + rawSection
                 }
                 continue
             }
@@ -82,11 +103,8 @@ public enum SurgeParser {
                 if let eq = line.firstIndex(of: "=") {
                     let k = line[..<eq].trimmingCharacters(in: .whitespaces)
                         .lowercased()
-                    var v = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-                    if v.count >= 2, v.hasPrefix("\""), v.hasSuffix("\"") {
-                        v = String(v.dropFirst().dropLast())
-                    }
-                    profile.general[k] = v
+                    profile.general[k] = unquote(String(
+                        line[line.index(after: eq)...]))
                 } else {
                     issues.append(.init(level: .warning, line: lineNo, message: "General 行缺少 = ：\(line)"))
                 }
@@ -142,9 +160,14 @@ public enum SurgeParser {
                     ? line.components(separatedBy: "->")
                     : line.components(separatedBy: "=")
                 if parts.count == 2 {
+                    let lhs = parts[0].trimmingCharacters(
+                        in: .whitespaces)
+                    let rhs = parts[1].trimmingCharacters(
+                        in: .whitespaces)
+                    let action = IPRewriteRule.Action(
+                        rawValue: rhs.lowercased()) ?? .rewrite
                     profile.ipRewrites.append(IPRewriteRule(
-                        from: parts[0].trimmingCharacters(in: .whitespaces),
-                        to: parts[1].trimmingCharacters(in: .whitespaces)))
+                        from: lhs, to: rhs, action: action))
                 } else {
                     issues.append(.init(level: .warning, line: lineNo,
                         message: "IP Rewrite 行无法解析：\(line)"))
@@ -178,10 +201,48 @@ public enum SurgeParser {
                 parseTailscaleSectionLine(
                     line, sectionName: String(sec.dropFirst("tailscale ".count)),
                     lineNo: lineNo, profile: &profile, issues: &issues)
+            case let sec where sec.hasPrefix("ruleset "):
+                let name = String(sec.dropFirst("ruleset ".count))
+                if let r = parseSubruleLine(line, lineNo: lineNo,
+                                           issues: &issues) {
+                    profile.rulesetSections[name, default: []].append(r)
+                }
+            case "testing":
+                if let eq = line.firstIndex(of: "=") {
+                    let k = line[..<eq]
+                        .trimmingCharacters(in: .whitespaces).lowercased()
+                    profile.testing[k] = unquote(String(
+                        line[line.index(after: eq)...]))
+                }
+            case "port forwarding":
+                if let rule = parsePortForwarding(line) {
+                    profile.portForwardings.append(rule)
+                } else {
+                    issues.append(.init(level: .warning, line: lineNo,
+                        message: "Port Forwarding 行无法解析：\(line)"))
+                }
+            case "ponte", "dhcp", "snell server", "mtproto":
+                if let eq = line.firstIndex(of: "=") {
+                    let k = line[..<eq]
+                        .trimmingCharacters(in: .whitespaces).lowercased()
+                    profile.serverSections[section, default: [:]][k] =
+                        unquote(String(line[line.index(after: eq)...]))
+                } else {
+                    profile.serverSections[section, default: [:]][line] = ""
+                }
+            case "dns server", "dns rule":
+                profile.unknownSections[
+                    section == "dns server" ? "DNS Server" : "DNS Rule",
+                    default: []].append(line)
+            case let sec where sec.hasPrefix("unknown:"):
+                profile.unknownSections[
+                    String(sec.dropFirst("unknown:".count)),
+                    default: []].append(line)
             default:
                 issues.append(.init(level: .warning, line: lineNo, message: "段落外或未知段落的行已忽略：\(line)"))
             }
         }
+        normalizeGeneral(profile: &profile, issues: &issues)
         mergeWireGuardSections(profile: &profile, issues: &issues)
         mergeTailscaleSections(profile: &profile, issues: &issues)
         issues += validate(profile)
@@ -193,6 +254,146 @@ public enum SurgeParser {
     /// 例：HK = socks5, example.com, 1080, username=u, password=p
     ///     JP = http, example.com, 8080
     ///     DIRECT2 = direct
+    /// [General] 旧键归一（手册 legacy 语义）：
+    /// doh-server -> encrypted-dns-server、doh-follow-outbound-mode
+    /// -> encrypted-dns-follow-outbound-mode、doh-skip-cert-
+    /// verification -> encrypted-dns-skip-cert-verification、
+    /// geoip-maxmind-url -> geoip-db-url；dns-server 里的加密
+    /// DNS URL 自动移入 encrypted-dns-server。
+    static func normalizeGeneral(profile: inout Profile,
+                                 issues: inout [ProfileIssue]) {
+        let legacy = [
+            "doh-server": "encrypted-dns-server",
+            "doh-follow-outbound-mode":
+                "encrypted-dns-follow-outbound-mode",
+            "doh-skip-cert-verification":
+                "encrypted-dns-skip-cert-verification",
+            "geoip-maxmind-url": "geoip-db-url",
+        ]
+        for (old, new) in legacy {
+            if let value = profile.general[old] {
+                if profile.general[new] == nil {
+                    profile.general[new] = value
+                }
+                profile.general.removeValue(forKey: old)
+            }
+        }
+        if let raw = profile.general["dns-server"] {
+            var plain: [String] = []
+            var encrypted: [String] = []
+            for item in raw.split(separator: ",") {
+                let token = item.trimmingCharacters(in: .whitespaces)
+                if token.isEmpty { continue }
+                let lower = token.lowercased()
+                if lower.hasPrefix("https://") || lower.hasPrefix("h3://")
+                    || lower.hasPrefix("tls://")
+                    || lower.hasPrefix("quic://")
+                    || lower.hasPrefix("tcp://") {
+                    encrypted.append(token)
+                } else {
+                    plain.append(token)
+                }
+            }
+            if !encrypted.isEmpty {
+                if plain.isEmpty {
+                    profile.general.removeValue(forKey: "dns-server")
+                } else {
+                    profile.general["dns-server"] =
+                        plain.joined(separator: ", ")
+                }
+                let existing = profile.general["encrypted-dns-server"]
+                profile.general["encrypted-dns-server"] =
+                    ([existing].compactMap { $0 } + encrypted)
+                    .joined(separator: ", ")
+            }
+        }
+    }
+
+    /// 规则集子规则行（[Ruleset] 段语义）：TYPE,value[,params]，
+    /// 无 policy。FINAL / pre-matching 不允许（手册）。
+    static func parseSubruleLine(_ line: String, lineNo: Int,
+                                 issues: inout [ProfileIssue]) -> Rule? {
+        let parts = splitCSVRespectingQuotes(line)
+        guard let first = parts.first else { return nil }
+        let type = first.uppercased()
+        if type == "FINAL" {
+            issues.append(.init(level: .warning, line: lineNo,
+                message: "规则集内不允许 FINAL，已跳过"))
+            return nil
+        }
+        if ["AND", "OR", "NOT"].contains(type) {
+            if let rule = parseLogicalRule(
+                line + ",DIRECT", type: type, lineNo: lineNo,
+                issues: &issues) {
+                return Rule(type: rule.type, value: rule.value,
+                            policy: "", raw: line,
+                            options: rule.options,
+                            subrules: rule.subrules)
+            }
+            return nil
+        }
+        guard parts.count >= 2 else {
+            issues.append(.init(level: .warning, line: lineNo,
+                message: "规则集行格式应为 类型,值：\(line)"))
+            return nil
+        }
+        var options: [String: String] = [:]
+        for p in parts.dropFirst(2) {
+            if let eq = p.firstIndex(of: "=") {
+                options[p[..<eq].lowercased()] =
+                    String(p[p.index(after: eq)...])
+            } else if p.lowercased() == "pre-matching" {
+                issues.append(.init(level: .warning, line: lineNo,
+                    message: "规则集内不允许 pre-matching，已忽略该参数"))
+            } else {
+                options[p.lowercased()] = "true"
+            }
+        }
+        return Rule(type: type, value: unquote(parts[1]), policy: "",
+                    raw: line, options: options)
+    }
+
+    /// [Port Forwarding] 行：`name = listen:port, target:port`
+    /// 或 `listen:port = target:port`，可带 policy。
+    static func parsePortForwarding(_ line: String)
+        -> PortForwardingRule? {
+        func hostPort(_ text: String) -> (String, Int)? {
+            let t = text.trimmingCharacters(in: .whitespaces)
+            guard let colon = t.lastIndex(of: ":"),
+                  let port = Int(t[t.index(after: colon)...]),
+                  (1...65535).contains(port) else { return nil }
+            let host = String(t[..<colon])
+            return (host.isEmpty ? "0.0.0.0" : host, port)
+        }
+        guard let eq = line.firstIndex(of: "=") else { return nil }
+        let lhs = String(line[..<eq])
+            .trimmingCharacters(in: .whitespaces)
+        let rhs = String(line[line.index(after: eq)...])
+        let parts = splitCSVRespectingQuotes(rhs)
+        if parts.count >= 2, let listen = hostPort(parts[0]),
+           let target = hostPort(parts[1]) {
+            var policy: String?
+            for part in parts.dropFirst(2) {
+                if part.lowercased().hasPrefix("policy=") {
+                    policy = String(part.dropFirst(7))
+                } else if !part.contains("=") {
+                    policy = part
+                }
+            }
+            return PortForwardingRule(
+                raw: line, listenHost: listen.0,
+                listenPort: listen.1, targetHost: target.0,
+                targetPort: target.1, policy: policy)
+        }
+        if let listen = hostPort(lhs), let target = hostPort(rhs) {
+            return PortForwardingRule(
+                raw: line, listenHost: listen.0,
+                listenPort: listen.1, targetHost: target.0,
+                targetPort: target.1)
+        }
+        return nil
+    }
+
     static func parseProxy(_ line: String, lineNo: Int, issues: inout [ProfileIssue]) -> ProxyNode? {
         guard let eq = line.firstIndex(of: "=") else {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy 行缺少 = ：\(line)")); return nil
@@ -211,7 +412,19 @@ public enum SurgeParser {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy 缺少类型：\(line)")); return nil
         }
         switch typeStr {
-        case "direct": return ProxyNode(name: name, kind: .direct)
+        case "direct", "cellular":
+            var options: [String: String] = [:]
+            for part in parts.dropFirst() {
+                if let eq = part.firstIndex(of: "=") {
+                    options[part[..<eq].lowercased()] =
+                        unquote(String(part[part.index(after: eq)...]))
+                }
+            }
+            if typeStr == "cellular", options["interface"] == nil {
+                options["interface"] = "cellular"
+            }
+            return ProxyNode(name: name, kind: .direct,
+                             options: options)
         case "reject", "reject-tinygif", "reject-dict", "reject-200",
              "reject-drop", "reject-no-drop":
             return ProxyNode(name: name, kind: .reject,
@@ -222,15 +435,27 @@ public enum SurgeParser {
         case "tailscale":
             return parseTailscaleProxy(name: name, line: line,
                                        lineNo: lineNo, issues: &issues)
-        case "http", "https", "socks5", "ss", "trojan", "vless", "vmess",
-             "hysteria2", "hy2", "tuic", "snell",
+        case "http", "https", "socks5", "socks5-tls", "h2-connect",
+             "ss", "ssr", "trojan", "vless", "vmess",
+             "hysteria2", "hy2", "tuic", "tuic-v5", "snell",
+             "anytls", "ssh", "masque", "naive", "shadowquic",
              "trusttunnel", "trust-tunnel":
             guard parts.count >= 3, let port = Int(parts[2]), (1...65535).contains(port) else {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) 需要 host, port：\(line)")); return nil
             }
             var user: String?, pass: String?
             var options: [String: String] = [:]
-            for p in parts.dropFirst(3) {
+            var rest = Array(parts.dropFirst(3))
+            if ["http", "https", "socks5", "socks5-tls"]
+                .contains(typeStr) {
+                if let first = rest.first, !first.contains("=") {
+                    user = unquote(first); rest.removeFirst()
+                    if let second = rest.first, !second.contains("=") {
+                        pass = unquote(second); rest.removeFirst()
+                    }
+                }
+            }
+            for p in rest {
                 if p.hasPrefix("username=") { user = unquote(String(p.dropFirst("username=".count))) }
                 else if p.hasPrefix("password=") { pass = unquote(String(p.dropFirst("password=".count))) }
                 else if let eq = p.firstIndex(of: "=") {
@@ -261,7 +486,7 @@ public enum SurgeParser {
                     issues.append(.init(level: .error, line: lineNo, message: "\(name) hysteria2 缺少 password")); return nil
                 }
             }
-            if typeStr == "tuic" {
+            if typeStr == "tuic" || typeStr == "tuic-v5" {
                 if options["uuid"] == nil { options["uuid"] = user }
                 if options["uuid"] == nil {
                     issues.append(.init(level: .error, line: lineNo, message: "\(name) tuic 缺少 uuid")); return nil
@@ -302,17 +527,34 @@ public enum SurgeParser {
                     issues.append(.init(level: .error, line: lineNo, message: "\(name) trusttunnel 缺少 password")); return nil
                 }
             }
-            // hy2/trust-tunnel 为别名，kind 统一。
+            if typeStr == "anytls", pass == nil {
+                issues.append(.init(level: .error, line: lineNo, message: "\(name) anytls 缺少 password")); return nil
+            }
+            if typeStr == "ssh" {
+                if (user ?? options["username"] ?? "").isEmpty {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) ssh 缺少 username")); return nil
+                }
+                if pass == nil, options["private-key"] == nil {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) ssh 需要 password 或 private-key")); return nil
+                }
+                if user == nil { user = options["username"] }
+            }
+            if typeStr == "ssr" {
+                if options["encrypt-method"] == nil || pass == nil {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) ssr 需要 encrypt-method 与 password")); return nil
+                }
+            }
             let kind = ProxyNode.Kind(
                 rawValue: typeStr == "hy2" ? "hysteria2"
                     : typeStr == "trust-tunnel" ? "trusttunnel"
+                    : typeStr == "tuic-v5" ? "tuic"
                     : typeStr)!
             return ProxyNode(name: name, kind: kind,
                              host: parts[1], port: port, username: user, password: pass,
                              options: options)
         default:
             issues.append(.init(level: .error, line: lineNo,
-                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/socks5/ss/trojan/vless/vmess/hysteria2/tuic/snell/wireguard/tailscale/trusttunnel）"))
+                                message: "\(name) 协议 \(typeStr) 暂不支持（支持 direct/reject/http/https/h2-connect/socks5/socks5-tls/ss/ssr/trojan/vless/vmess/hysteria2/tuic/snell/anytls/ssh/masque/naive/shadowquic/wireguard/tailscale/trusttunnel）"))
             return nil
         }
     }
@@ -633,7 +875,12 @@ public enum SurgeParser {
         let parameterKeys: Set<String> = [
             "url", "test-url", "interval", "policy-path", "update-interval",
             "timeout", "tolerance", "persistent", "policy-regex-filter",
+            "policy-regex-exclude-filter", "external-policy-regex-filter",
+            "external-policy-regex-exclude-filter", "policy-priority",
             "evaluate-before-use", "hidden", "icon-url", "no-alert",
+            "category", "underlying-proxy", "include-all-proxies",
+            "include-other-group", "external-policy-modifier",
+            "external-policy-name-prefix",
         ]
         for part in parts.dropFirst() {
             let p = unquote(part)
@@ -666,7 +913,9 @@ public enum SurgeParser {
                 members.append(p)
             }
         }
-        if members.isEmpty && policyPath == nil {
+        let includesMembers = options["include-all-proxies"] == "true"
+            || options["include-other-group"] != nil
+        if members.isEmpty && policyPath == nil && !includesMembers {
             issues.append(.init(level: .error, line: lineNo, message: "策略组 \(name) 没有成员")); return nil
         }
         if kind == .subnet, conditions["default"] == nil, policyPath == nil {
@@ -702,6 +951,8 @@ public enum SurgeParser {
                      "USER-AGENT", "URL-REGEX", "DEST-PORT", "SRC-PORT",
                      "IN-PORT", "SRC-IP", "PROTOCOL", "DEVICE-NAME",
                      "MAC-ADDRESS", "SCRIPT", "RULE-SET", "DOMAIN-SET",
+                     "SUBNET", "HOSTNAME-TYPE", "CELLULAR-RADIO",
+                     "CELLULAR-CARRIER", "DOMAIN-REGEX",
                      "AND", "OR", "NOT"]
         if !known.contains(type) {
             issues.append(.init(level: .warning, line: lineNo, message: "未知规则类型 \(type)，运行时将跳过"))
@@ -933,7 +1184,23 @@ public enum SurgeParser {
         // 双引号内 \" 是转义的引号（如 Map Local data="{\"ok\":true}"），
         // 还原为字面引号；其余反斜杠序列（如正则 \.）保持原样。
         if trimmed.hasPrefix("\"") {
-            return inner.replacingOccurrences(of: "\\\"", with: "\"")
+            // 手册引号转义：\" 为字面引号、\\ 为字面反斜杠；
+            // 其余反斜杠序列（如正则 \.）保持原样。
+            var out = ""
+            var i = inner.startIndex
+            while i < inner.endIndex {
+                let ch = inner[i]
+                let next = inner.index(after: i)
+                if ch == "\\", next < inner.endIndex,
+                   inner[next] == "\"" || inner[next] == "\\" {
+                    out.append(inner[next])
+                    i = inner.index(after: next)
+                } else {
+                    out.append(ch)
+                    i = next
+                }
+            }
+            return out
         }
         return inner
     }
@@ -952,9 +1219,21 @@ public enum SurgeParser {
         let v = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
         switch k {
         case "enable":
+            // Orbit 扩展键（Surge 手册无此键，靠 hostname+CA
+            // 启用）；显式写出时以它为准。
             profile.mitm.enabled = ["true", "1", "yes"].contains(v.lowercased())
+            profile.mitm.options["enable"] = v.lowercased()
         case "hostname":
             profile.mitm.hostnames = splitCSV(v)
+            if profile.mitm.options["enable"] == nil {
+                profile.mitm.enabled = true
+            }
+        case "hostname-disabled":
+            profile.mitm.options[k] = v
+            let disabled = Set(splitCSV(v).map { $0.lowercased() })
+            profile.mitm.hostnames.removeAll {
+                disabled.contains($0.lowercased())
+            }
         default:
             profile.mitm.options[k] = v
         }
@@ -1020,6 +1299,61 @@ public enum SurgeParser {
     /// 自定义选项请写在其它位置或给 pattern 加引号。
     static func parseScript(_ line: String, lineNo: Int,
                             issues: inout [ProfileIssue]) -> ScriptRule? {
+        // 旧式声明：<type> <value> <params>（手册兼容形）。
+        let legacyTypes = ["http-request", "http-response", "cron",
+                           "generic", "rule", "dns", "event"]
+        let firstWord = line.split(separator: " ").first
+            .map { $0.lowercased() } ?? ""
+        let modernHead = line.range(
+            of: "^[A-Za-z0-9_.-]+\\s*=",
+            options: .regularExpression) != nil
+        if legacyTypes.contains(firstWord), !modernHead {
+            let rest = String(line.dropFirst(firstWord.count))
+                .trimmingCharacters(in: .whitespaces)
+            // value 为第一个空白前 token，余下为 k=v 参数串；
+            // 无参数串时整段为 value。
+            var value = rest
+            var params = ""
+            if let space = rest.firstIndex(of: " ") {
+                let tail = String(rest[rest.index(after: space)...])
+                if tail.contains("=") {
+                    value = String(rest[..<space])
+                    params = tail
+                }
+            }
+            var options: [String: String] = ["type": firstWord]
+            for part in splitCSVRespectingQuotes(params) {
+                if let e = part.firstIndex(of: "=") {
+                    options[part[..<e].lowercased()] =
+                        unquote(String(part[part.index(after: e)...]))
+                }
+            }
+            switch firstWord {
+            case "http-request", "http-response":
+                options["pattern"] = value
+            case "cron": options["cronexp"] = value
+            case "event": options["event-name"] = value
+            default: break
+            }
+            let name = ["rule", "dns", "generic"].contains(firstWord)
+                ? value
+                : (options["script-path"]?
+                    .split(separator: "/").last.map(String.init)
+                    ?? firstWord)
+            guard options["script-path"] != nil else {
+                issues.append(.init(level: .error, line: lineNo,
+                    message: "Script \(name) 缺少 script-path"))
+                return nil
+            }
+            return ScriptRule(
+                name: name, type: firstWord,
+                pattern: options["pattern"],
+                scriptPath: options["script-path"],
+                requiresBody: ["true", "1", "yes"].contains(
+                    (options["requires-body"] ?? "").lowercased()),
+                cronExpression: options["cronexp"],
+                options: options, raw: line)
+        }
         guard let eq = line.firstIndex(of: "=") else {
             issues.append(.init(level: .error, line: lineNo, message: "Script 行缺少 = ：\(line)")); return nil
         }
@@ -1029,6 +1363,7 @@ public enum SurgeParser {
             "timeout", "argument", "max-body-size", "max-size",
             "update-interval", "script-update-interval", "event-name",
             "binary-body-mode", "enable", "debug", "engine",
+            "wake-system", "full-header-mode",
         ]
         let commaProneKeys: Set<String> = [
             "pattern", "cronexp", "script-path", "argument",
@@ -1059,13 +1394,19 @@ public enum SurgeParser {
                 lastKey = p.lowercased()
             }
         }
-        guard let type = options["type"]?.lowercased() else {
-            issues.append(.init(level: .error, line: lineNo, message: "Script \(name) 缺少 type")); return nil
-        }
+        // 手册：type 缺省 generic；未知 type 拒绝该行；
+        // script-path 必填。
+        let type = options["type"]?.lowercased() ?? "generic"
         if !["http-request", "http-response", "cron", "generic",
              "rule", "dns", "event"].contains(type) {
-            issues.append(.init(level: .warning, line: lineNo,
-                                message: "Script \(name) 类型 \(type) 未知，运行时将跳过"))
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Script \(name) 类型 \(type) 未知，已拒绝"))
+            return nil
+        }
+        if options["script-path"] == nil {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Script \(name) 缺少 script-path，已拒绝"))
+            return nil
         }
         return ScriptRule(name: name, type: type, pattern: options["pattern"],
                           scriptPath: options["script-path"],
@@ -1289,7 +1630,7 @@ public enum SurgeParser {
     static func validate(_ p: Profile) -> [ProfileIssue] {
         var issues: [ProfileIssue] = []
         let names = Set(p.proxies.map(\.name) + p.groups.map(\.name)
-                        + ["DIRECT", "REJECT", "REJECT-TINYGIF",
+                        + ["DIRECT", "CELLULAR", "REJECT", "REJECT-TINYGIF",
                            "REJECT-DICT", "REJECT-200",
                            "REJECT-DROP", "REJECT-NO-DROP"])
 
@@ -1494,6 +1835,26 @@ public enum SurgeParser {
             }
         }
         for r in p.rules { validateRule(r) }
+        for (_, subs) in p.rulesetSections {
+            for r in subs { validateRule(r) }
+        }
+        // 服务端/网关段落平台说明（原文保留，不冒充已运行）。
+        for (section, _) in p.serverSections {
+            let note: String
+            switch section {
+            case "dhcp":
+                note = "[DHCP] 为 Mac 网关模式功能，iOS 扩展无法提供 DHCP 服务，已保留原文不生效"
+            case "ponte":
+                note = "[Ponte] 设备间访问需双端 Ponte 服务，本实现未提供，已保留原文不生效"
+            case "snell server":
+                note = "[Snell Server] 内置服务端未运行（iOS 扩展监听局域网受限），已保留原文"
+            case "mtproto":
+                note = "[MTProto] 内置服务端未运行，已保留原文"
+            default:
+                note = "[\(section)] 已保留原文"
+            }
+            issues.append(.init(level: .warning, line: 0, message: note))
+        }
 
         for rule in p.urlRewrites {
             if let reason = RegexSafety.rejectionReason(pattern: rule.pattern) {
@@ -1640,12 +2001,126 @@ public enum SurgeParser {
     // MARK: - 工具
 
     static func stripComment(_ s: String) -> String {
-        // 注意：URL 里可能含 //，仅当行首（去空格后）为 # 或 // 时视为整行注释；
-        // 行内 # 注释仅在前面有空格时剥离，避免误伤密码等。
+        // 手册：注释以 #、;、// 开头；行内注释须在分隔符前有
+        // 至少一个空格。引号内的分隔符不算注释（密码/正则保护），
+        // URL 里的 // 前无空格，不误伤。
         let t = s.trimmingCharacters(in: .whitespaces)
-        if t.hasPrefix("#") || t.hasPrefix("//") || t.hasPrefix(";") { return "" }
-        if let r = s.range(of: " #") { return String(s[..<r.lowerBound]) }
+        if t.hasPrefix("#") || t.hasPrefix("//") || t.hasPrefix(";") {
+            return ""
+        }
+        var quote: Character?
+        var escaped = false
+        var prev: Character?
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            let ch = s[idx]
+            if escaped { escaped = false; prev = ch
+                idx = s.index(after: idx); continue }
+            if ch == "\\", quote != nil {
+                escaped = true; prev = ch
+                idx = s.index(after: idx); continue
+            }
+            if let q = quote {
+                if ch == q { quote = nil }
+                prev = ch; idx = s.index(after: idx); continue
+            }
+            if ch == "\"" || ch == "'" {
+                // 仅值开头的引号进入引号态（与 splitCSV 一致）。
+                let before = s[..<idx].trimmingCharacters(
+                    in: .whitespaces)
+                if before.isEmpty || before.hasSuffix("=")
+                    || before.hasSuffix(",") { quote = ch }
+                prev = ch; idx = s.index(after: idx); continue
+            }
+            if prev == " " || prev == "\t" {
+                if ch == "#" || ch == ";" {
+                    return String(s[..<s.index(before: idx)])
+                }
+                if ch == "/" {
+                    let next = s.index(after: idx)
+                    if next < s.endIndex, s[next] == "/" {
+                        return String(s[..<s.index(before: idx)])
+                    }
+                }
+            }
+            prev = ch
+            idx = s.index(after: idx)
+        }
         return s
+    }
+
+    /// 顶层逗号切分（引号与括号感知），供 DNS 规则等复用。
+    static func splitTopLevel(_ s: String) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var depth = 0
+        var quote: Character?
+        var escaped = false
+        for ch in s {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\", quote != nil {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if let q = quote {
+                current.append(ch)
+                if ch == q { quote = nil }
+                continue
+            }
+            switch ch {
+            case "\"", "'":
+                let trimmed = current.trimmingCharacters(
+                    in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasSuffix("=")
+                    || trimmed.hasSuffix("(") || trimmed.hasSuffix(",") {
+                    quote = ch
+                }
+                current.append(ch)
+            case "(":
+                depth += 1
+                current.append(ch)
+            case ")":
+                depth = max(0, depth - 1)
+                current.append(ch)
+            case "," where depth == 0:
+                parts.append(current.trimmingCharacters(
+                    in: .whitespaces))
+                current = ""
+            default:
+                current.append(ch)
+            }
+        }
+        parts.append(current.trimmingCharacters(in: .whitespaces))
+        return parts.filter { !$0.isEmpty }
+    }
+
+    static func parseBool(_ raw: String) -> Bool? {
+        switch raw.lowercased() {
+        case "true", "yes", "on", "1": return true
+        case "false", "no", "off", "0": return false
+        default: return nil
+        }
+    }
+
+    /// 逻辑表达式子项：((A),(B)) -> ["A", "B"]。
+    static func logicalChildren(_ expression: String) -> [String] {
+        let trimmed = expression.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("("), trimmed.hasSuffix(")") else {
+            return [trimmed]
+        }
+        let inner = String(trimmed.dropFirst().dropLast())
+        return splitTopLevel(inner).map { part in
+            let t = part.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("("), t.hasSuffix(")") {
+                return String(t.dropFirst().dropLast())
+            }
+            return t
+        }
     }
 
     static func splitCSV(_ s: String) -> [String] {

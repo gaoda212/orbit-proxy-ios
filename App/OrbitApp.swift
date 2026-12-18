@@ -21,6 +21,37 @@ struct OrbitApp: App {
                 .environmentObject(vpn)
                 // 全 App 主题色（靛蓝）；语义色见 UIHelpers.OrbitTheme。
                 .tint(OrbitTheme.accent)
+                .onOpenURL { url in
+                    handleDeepLink(url)
+                }
+        }
+    }
+}
+
+
+extension OrbitApp {
+    /// 深链导入：clash:// / clashmeta:// / flclash://
+    /// install-config?url=...、pipe://add?subscription=...、
+    /// orbit://add?module|profile|subscription=<url>。
+    /// 打开不自动抓取 profile 内容之外的资源；订阅经
+    /// 既有导入审查路径处理。
+    func handleDeepLink(_ url: URL) {
+        let components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false)
+        let query = Dictionary(
+            uniqueKeysWithValues: (components?.queryItems ?? [])
+                .compactMap { item in
+                    item.value.map { (item.name, $0) }
+                })
+        let target = query["url"] ?? query["subscription"]
+            ?? query["profile"] ?? query["module"]
+        guard let target,
+              target.hasPrefix("http://")
+                || target.hasPrefix("https://"),
+              target.count <= 2048 else { return }
+        Task {
+            _ = await state.importSubscription(
+                urlString: target, merge: false)
         }
     }
 }

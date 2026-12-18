@@ -10,6 +10,12 @@ import Foundation
 public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case direct, reject, http, https, socks5, ss, trojan, vless, vmess, hysteria2, tuic, snell, wireguard, tailscale, trusttunnel
+        // Surge 手册其余协议（2026-12 手册审计补齐）：
+        case socks5TLS = "socks5-tls"
+        case h2Connect = "h2-connect"
+        case anytls, ssh, masque
+        // Pipe 手册协议（导入兼容）：
+        case ssr, naive, shadowquic
     }
     public var id: String { name }
     public let name: String
@@ -33,6 +39,11 @@ public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
     }
     public static let direct = ProxyNode(name: "DIRECT", kind: .direct)
     public static let reject = ProxyNode(name: "REJECT", kind: .reject)
+    /// Pipe 内置策略 CELLULAR：直连但优先蜂窝接口
+    /// （options["interface"]="cellular" 由连接层解释）。
+    public static let cellular = ProxyNode(
+        name: "CELLULAR", kind: .direct,
+        options: ["interface": "cellular"])
 }
 
 /// 策略组：select（手动）/ url-test（测速选优）/ fallback（故障转移）/
@@ -290,6 +301,18 @@ public struct Profile: Codable, Equatable, Sendable {
     public var ssidSettings: [String: String] = [:]
     public var wireguardSections: [WireGuardSection] = []
     public var tailscaleSections: [TailscaleSection] = []
+    /// [Ruleset <name>] 内联规则集（Surge/Pipe）：name -> 子规则
+    /// （无 policy，policy 字段为空；可嵌套 RULE-SET/DOMAIN-SET）。
+    public var rulesetSections: [String: [Rule]] = [:]
+    /// [Testing] 吞吐测试参数（download-url 等，键小写）。
+    public var testing: [String: String] = [:]
+    /// [Port Forwarding] 行（原文保留，见 PortForwardingRule）。
+    public var portForwardings: [PortForwardingRule] = []
+    /// 未识别段落原文（手册：原样保留不报错；结构化编辑不触碰）。
+    public var unknownSections: [String: [String]] = [:]
+    /// [Ponte]/[DHCP]/[Snell Server]/[MTProto] 段键值
+    /// （平台/服务端限制见校验警告，原文保留不丢）。
+    public var serverSections: [String: [String: String]] = [:]
 
     public init() {}
 
@@ -383,9 +406,109 @@ public struct ProfileIssue: Equatable, Sendable {
     }
 }
 
-/// [IP Rewrite]：目标 IP 字面量改写（from -> to，可带端口）。
+/// [IP Rewrite]：手册语义为 `CIDR/IP = reject|drop|reflect`
+/// （reflect 已移除，接受但无效果、继续匹配下一行），
+/// 在 VIF 入口 IP 层首命中。旧 Orbit 扩展形
+/// `from = to`（目标 IP 改写）保留兼容，action=.rewrite。
 public struct IPRewriteRule: Codable, Equatable, Sendable {
+    public enum Action: String, Codable, Sendable {
+        case reject, drop, reflect, rewrite
+    }
     public var from: String
     public var to: String
-    public init(from: String, to: String) { self.from = from; self.to = to }
+    public var action: Action
+    public init(from: String, to: String,
+                action: Action = .rewrite) {
+        self.from = from; self.to = to; self.action = action
+    }
+    private enum CodingKeys: String, CodingKey {
+        case from, to, action
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        from = try c.decode(String.self, forKey: .from)
+        to = try c.decode(String.self, forKey: .to)
+        action = try c.decodeIfPresent(Action.self, forKey: .action)
+            ?? .rewrite
+    }
+    /// 目标 IP 是否命中本行（CIDR 或单 IP，v4/v6）。
+    public func matches(ip: String) -> Bool {
+        let pattern = from.trimmingCharacters(in: .whitespaces)
+        if pattern.contains("/") {
+            if let value = RuleEngine.ipv4(ip) {
+                return RuleEngine.cidrContains(
+                    network: pattern, ip: value)
+            }
+            return RuleEngine.ipv6CIDRContains(
+                network: pattern, host: ip)
+        }
+        return pattern == ip
+    }
+    /// 首命中决策：reject/drop 返回动作，reflect 跳过继续。
+    public static func decision(
+        rules: [IPRewriteRule], ip: String) -> Action? {
+        for rule in rules where rule.matches(ip: ip) {
+            switch rule.action {
+            case .reject, .drop: return rule.action
+            case .reflect, .rewrite: continue
+            }
+        }
+        return nil
+    }
+}
+
+/// [Port Forwarding] 一行：`listen = target` 或 Surge 形
+/// `name = listen-address:port, target-address:port[, policy]`。
+/// 原文保留，解析字段供 Tunnel 监听转发使用。
+public struct PortForwardingRule: Codable, Equatable, Sendable {
+    public var raw: String
+    public var listenHost: String
+    public var listenPort: Int
+    public var targetHost: String
+    public var targetPort: Int
+    public var policy: String?
+    public init(raw: String, listenHost: String, listenPort: Int,
+                targetHost: String, targetPort: Int,
+                policy: String? = nil) {
+        self.raw = raw; self.listenHost = listenHost
+        self.listenPort = listenPort; self.targetHost = targetHost
+        self.targetPort = targetPort; self.policy = policy
+    }
+}
+
+/// 临时规则（Pipe Temporary Rules / Surge CLI rule temp）：
+/// 运行时注入、优先于 [Rule]，到期自动失效，不写回配置。
+public struct TemporaryRule: Codable, Equatable, Sendable,
+                             Identifiable {
+    public var id: String
+    /// 规则原文（TYPE,value,POLICY[,params]）。
+    public var raw: String
+    public var createdAt: Date
+    /// 到期时间；nil 为手动删除前一直有效。
+    public var expiresAt: Date?
+    public init(id: String = UUID().uuidString, raw: String,
+                createdAt: Date = Date(), expiresAt: Date? = nil) {
+        self.id = id; self.raw = raw
+        self.createdAt = createdAt; self.expiresAt = expiresAt
+    }
+    public func isActive(now: Date = Date()) -> Bool {
+        expiresAt.map { $0 > now } ?? true
+    }
+}
+
+extension Profile {
+    /// [General] 布尔键（大小写不敏感，true/1/yes/on）。
+    public func generalBool(_ key: String, default fallback: Bool = false)
+        -> Bool {
+        guard let raw = general[key.lowercased()]?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        else { return fallback }
+        if ["true", "1", "yes", "on"].contains(raw) { return true }
+        if ["false", "0", "no", "off"].contains(raw) { return false }
+        return fallback
+    }
+    public func generalValue(_ key: String) -> String? {
+        general[key.lowercased()]?
+            .trimmingCharacters(in: .whitespaces)
+    }
 }

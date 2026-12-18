@@ -1,0 +1,192 @@
+# 手册功能代码审计（Surge / FlClash / Pipe）
+
+审计日期：2026-12-18。方法：逐项对照三家公开手册
+（manual.nssurge.com、getpipe.today/manual、
+FlClash GitHub concord-net/FlClash，仅参考设计不搬 GPL 代码），
+核对**代码实现**是否存在、行为是否与手册一致、UI 入口是否明显；
+缺失的补实现，行为不一致的修正。本轮全部代码修改尚未经
+GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
+新增单元测试 `Tests/ManualAuditTests.swift` 供 CI 跑。
+
+状态图例：✅ 已实现且行为一致；🔧 本次修复/补实现；
+⚠️ 部分实现（注明缺口）；⛔ 平台限制（iOS 不可行，如实标注不冒充）；
+❌ 未实现（明确报错而非静默）。
+
+## 一、配置格式与解析（Surge）
+
+| 手册项 | 代码位置 | 状态 | 本次修复 |
+|---|---|---|---|
+| 全部段落 [General]…[Ruleset 名] | Core/SurgeParser.swift、Core/Models.swift | 🔧 | 新增 [Ruleset 名] 内联段、[Testing]、[Port Forwarding]、[Ponte]、[DHCP]、[Snell Server]、[MTProto]、[DNS Server]、[DNS Rule] 识别；未知段落原样保留不报错（手册要求） |
+| 注释 # ; // 整行与行内（分隔符前空格） | SurgeParser.stripComment | 🔧 | 行内 ` #`/`;`/` //` 引号感知剥离（旧仅 ` #`） |
+| 引号值转义 `\"` `\\` | SurgeParser.unquote | 🔧 | 补转义处理 |
+| 行需求 `#!REQUIREMENT` 前/后置、`//!REQUIREMENT`、`#!IOS-ONLY` 等 | Core/Requirement.swift（新） | 🔧 | 完整表达式求值：CORE_VERSION（6.013.000 编码）、SYSTEM、SYSTEM_VERSION、DEVICE_MODEL、LANGUAGE、DEVICE_NAME；运算符 =/==/>=/=>/<=/=< />/</!=/<>/AND/&&/OR/\|\|/NOT/!/BEGINSWITH/CONTAINS/ENDSWITH/LIKE/MATCHES |
+| #!include 配置库展开/通配命名段 | Core/ProfileInclude.swift | ✅ | 递归深度 4 + 环检测（审计前已有） |
+| [General] 旧键归一（doh-server、geoip-maxmind-url、dns-server 内加密 URL） | SurgeParser.normalizeGeneral | 🔧 | 加密 URL 自动移入 encrypted-dns-server |
+| [General] 全键 UI 表单 | App/SectionEditorViews.swift | 🔧 | 扩至手册键（dns-final/strategy、tun routes、ipv6-vif、proxy-test-udp、external-controller-access、wifi 端口/auth、compatibility-mode、udp-policy-not-supported-behaviour、always-raw-tcp-hosts、direct-region 等）；删非手册键 dot-server/doq-server/loglevel；block-quic 改枚举 Picker（per-policy/all-proxy/all/always-allow，旧 true/false 映射） |
+| tun-included/excluded-routes | Tunnel/PacketTunnelProvider.swift | 🔧 | CIDR→NEIPv4Route 接线 |
+| ipv6-vif disabled/auto/always（旧 off） | PacketTunnelProvider | 🔧 | always 启用、disabled/off 强制关 |
+| exclude-simple-hostnames、compatibility-mode 0–5 | PacketTunnelProvider | 🔧 | 接线（2=仅 VIF 不设系统代理） |
+| hide-vpn-icon | PacketTunnelProvider | ⛔ | iOS 无公开 API，记日志说明 |
+| include-all-networks/local-networks/apns/cellular-services/device-communication | App/VPNManager.swift | 🔧 | 仅 include-all 时设 exclude*，避免默认副作用 |
+| auto-suspend | VPNManager | 🔧 | → disconnectOnSleep |
+| allow-wifi/hotspot-access、wifi-access-http-port 6152、wifi-access-http-auth | Tunnel/LocalProxyServer.swift | 🔧 | 全接口绑定/第二监听器、Basic 407、proxy-restricted-to-lan（默认 true）来源校验 |
+| wifi-access-socks5-port 6153 | Tunnel/Socks5Server.swift（新） | 🔧 | SOCKS5 入站 CONNECT + UDP ASSOCIATE（专用中继端口、FRAG 丢弃、首包定策略） |
+| http-api / external-controller-access 别名 | PacketTunnelProvider | 🔧 | 别名接线 |
+| http-api-tls | PacketTunnelProvider | ❌ | 未实现，记日志不冒充 |
+| show-error-page-for-reject 默认 false | LocalProxyServer | 🔧 | 旧默认 true 修正 |
+| geoip 自动更新开关、udp-priority、force-http-engine-hosts | — | ⚠️ | 键已入表单；引擎消费未逐项接线 |
+
+## 二、协议与分享链接（Surge）
+
+| 手册项 | 代码位置 | 状态 | 本次修复 |
+|---|---|---|---|
+| http/https、socks5、ss/ss2022、snell v1–5、vmess、trojan、tuic、hysteria2、vless（Vision/gRPC）、wireguard、tailscale、trust-tunnel | Core/Upstream.swift 等 | ✅ | 审计前已有，含 REALITY 完整握手 |
+| socks5-tls | Upstream | 🔧 | TLS+SOCKS5 握手分派 |
+| h2-connect | Core/ExtraProtocols.swift（新） | 🔧 | 最小 HTTP/2 CONNECT 客户端（HPACK、DATA 转发、PING/GOAWAY/RST）；CONNECT-UDP 未做 |
+| anytls v2 | ExtraProtocols、Tunnel/UDPRelay.swift | 🔧 | sha256 认证、帧协议、心跳、UDP over TCP；会话复用（reuse）未做，如实标注 |
+| ssh | Core/SSHClient.swift（新） | 🔧 | curve25519-sha256 + aes128-gcm、密码/私钥（Keystore openssh ed25519/ecdsa/rsa）认证、主机签名与 server-fingerprint 校验、direct-tcpip、idle-timeout；mlkem768 未实现（协商 curve25519） |
+| masque（RFC 9298/9297） | rust/protocol/src/masque.rs（新） | 🔧 | HTTP/3 CONNECT + CONNECT-UDP、Basic 认证、port-hopping 轮换；h3 crate API 为推测，CI 首查 |
+| naive | ExtraProtocols | 🔧 | naive+https HTTPS CONNECT + Padding 头；naive+quic 明确报错 |
+| ssr | Upstream | ⚠️ | origin/plain 复用 SS 核心；其余 protocol/obfs 明确报错 |
+| shadowquic | Upstream | ❌ | 无公开稳定规范，明确报错不静默 |
+| shadow-tls v2/v3、ech-config（Swift TLS） | Upstream | ❌ | 明确报错不静默（旧为静默忽略） |
+| client-fingerprint | Upstream/NodeURIExtra | ⚠️ | 接受并映射（fp chrome→chromium-155 等），不伪装 ClientHello |
+| sni=off、server-cert-verify-name、server-cert-fingerprint-sha256 | Upstream.tcpConnect | 🔧 | pin 校验、verify-name 策略校验、sni=off 处理 |
+| 通用参数 interface/allow-other-interface/hybrid/tfo/tos/ecn/ip-version、SSID cellular-fallback/wifi-assist/all-hybrid | Upstream.applyGenericParams | 🔧 | interface 映射、multipath handover、fast open、serviceClass 近似；ecn/ip-version 无 API 注释说明 |
+| UDP Relay 默认值（socks5/ss/h2-connect 需 udp-relay=true） | Upstream.udpRelayEnabled | 🔧 | 旧缺省也中继，修正为手册默认 false |
+| block-quic per-policy/all-proxy/all/always-allow、每策略 auto/on/off/adaptive | Core/BlockQUIC.swift（新）、UDPRelay | 🔧 | adaptive 状态机 LRU 200、tether.edge.apple/mask.icloud.com 恒阻断、noteTCP |
+| udp-policy-not-supported-behaviour=DIRECT | UDPRelay | 🔧 | 不支持 UDP 时换 DIRECT 节点 |
+| 分享链接 anytls/ssh/socks5+tls/http(s)/trojan-go/naive/shadowquic/ssr | Core/NodeURIExtra.swift（新） | 🔧 | http(s) 带 path 拒绝、ssh 内嵌私钥拒绝、hk 指纹、TLS 参数映射 sni/peer/insecure/alpn/pinSHA256/vcn、fp 未知值报错 |
+| 复制 Proxy Line 长按菜单 | — | ❌ | 未做 |
+| Snell v6 | docs/snell-v6.md | ⚠️ | 公开规范不足，实验性部分实现不冒充 |
+| external 策略 | — | ⛔ | Mac only |
+
+## 三、策略组与规则（Surge）
+
+| 手册项 | 代码位置 | 状态 | 本次修复 |
+|---|---|---|---|
+| select/url-test/fallback/load-balance/smart/subnet | Core/RuleEngine.swift | 🔧 | smart 静默忽略嵌套组与内置；环引用临时 REJECT；无可用成员回退 DIRECT（include-all 空组 REJECT） |
+| include-all-proxies/include-other-group/policy-path 装配顺序 | RuleEngine.assembledMembers | 🔧 | 显式 > include-other-group > include-all-proxies > policy-path，去重保序 |
+| policy-regex-filter 仅作用纳入成员 | RuleEngine | 🔧 | 旧作用于显式成员，修正；新增 exclude-filter、policy-priority 排序 |
+| external-policy-modifier/name-prefix、category、组 underlying-proxy | SurgeParser/RuleEngine | 🔧 | 解析 + 派生名 `Name (via Relay)` |
+| 临时覆盖 override、临时避免 avoidance | RuleEngine | 🔧 | groupOverrides/avoidedPolicies 状态 + HTTP API |
+| url-test timeout 过滤候选 | RuleEngine | 🔧 | latency ≤ timeout*1000 |
+| 规则类型全表（含 HOSTNAME-TYPE/SUBNET/CELLULAR-RADIO/CELLULAR-CARRIER/DOMAIN-REGEX） | SurgeParser/RuleEngine/NetworkInfo | 🔧 | 新类型匹配；cellular carrier/radio 经 CoreTelephony 快照 |
+| IP 类规则 DNS 暂停求值、no-resolve、dns-failed | RuleEngine | 🔧 | dnsResolver 同步解析、失败走 FINAL dns-failed 否则合成 REJECT |
+| pre-matching 仅 REJECT 家族 | RuleEngine | 🔧 | 旧无条件优先，修正 |
+| extended-matching 匹配 SNI/Host | RuleEngine | 🔧 | DOMAIN 系合并匹配，规则集整集传播 |
+| notification-text/interval（默认 300s） | RuleEngine | 🔧 | 旧 notification=true+60s 修正（兼容旧键） |
+| 内置 SYSTEM/LAN 规则集 | Core/BuiltinRulesets.swift（新） | 🔧 | SYSTEM 16 条 apple 域名 + PROCESS-NAME；LAN 补 0.0.0.0/8、192.0.0.0/24、192.0.2.0/24、224/4 |
+| 内联 [Ruleset 名]、嵌套深度 8 + 环检测 | SurgeParser/RuleEngine/RemoteResources | 🔧 | 内置 > 内联 > 外部解析顺序 |
+| GEOIP,REGION | RuleEngine | 🔧 | context.regionCode 或 general direct-region |
+| CELLULAR 内置策略 | Core/Models.swift | 🔧 | kind.direct + interface=cellular |
+| [Host] 固定 IP/通配/别名/server:/script:/DOMAIN-SET:/RULE-SET: | Core/DNSPacket.swift HostMatcher | ✅ | 审计前大部已有；server:system/多地址未逐项复核 |
+| [IP Rewrite] CIDR = reject/drop（reflect 无效果） | Models.IPRewriteRule、LocalProxyServer | 🔧 | 旧 from→to 改写语义错误，修正为手册语义（旧写法保留 .rewrite 兼容） |
+
+## 四、MITM / 重写 / 脚本 / Panel / Keystore / SSID
+
+| 手册项 | 代码位置 | 状态 | 本次修复 |
+|---|---|---|---|
+| [MITM] 无 enable 键、hostname 出现即启用 | SurgeParser.parseMITM | 🔧 | 旧要求 enable=true，修正 |
+| hostname Host List 按序首命中、裸名仅 443、:port/:0、<ip-address>/<simple-hostname> | Core/BuiltinRulesets.swift HostList、Core/Rewrite.swift | 🔧 | 旧排除恒优先，修正为首命中 |
+| hostname-disabled、client-source-address、auto-quic-block（默认 true） | SurgeParser/Rewrite/UDPRelay/LocalProxyServer | 🔧 | 解析 + 来源 CIDR 首命中 + MITM 目标 QUIC 恒阻断 |
+| [URL Rewrite] header/302/307/reject 系、[Header/Body Rewrite]、[Map Local] | Core/Rewrite.swift | ✅ | 审计前已有；GATEWAY_ADDRESS 占位、Map Local 15MB/update-interval 未逐项复核 |
+| [Panel] title/content/style/script-name/update-interval、$input/$trigger | Core/ScriptEngine.swift | ⚠️ | icon/icon-color UI 显示未核对 |
+| [Keystore] type 缺省（有 password→p12、无→openssh-private-key） | Core/ProfileInclude.swift | 🔧 | 默认类型修正；wireguard-private-key 消费未核对 |
+| [SSID Setting] SSID:/BSSID:/ROUTER:/TYPE: + 参数 | Models/SurgeParser | ✅ | 审计前已有 |
+| [Script] 七类型、type 缺省 generic、旧式声明、未知 type 报错 | SurgeParser.parseScript | 🔧 | 旧 type 必填/未知仅警告，修正 |
+| cronexp 5/6 段、event 触发（network-changed/notification/engine-started/profile-reloaded） | App/ScriptScheduler.swift | 🔧 | 6 段秒字段、NWPathMonitor network-changed、启动/重载事件 |
+| 脚本 API $network cellular、$surge.selectGroupDetails/retestGroup/setHTTPCaptureEnabled/setRewriteEnabled | ScriptEngine | 🔧 | 新增四 API |
+| $httpClient policy/policy-descriptor/auto-cookie/full-header-mode | ScriptEngine | 🔧 | 经本地代理 + 临时规则锁定目标、DIRECT 直连 |
+| $persistentStore 缺省 key=script-path、key 无 /、4MB 上限、null 删除 | ScriptEngine | 🔧 | 校验补齐 |
+| $notification.post options | ScriptEngine | 🔧 | action/text/sound/auto-dismiss 入 userInfo |
+| wake-system、debug 重读、max-size、pattern 首个匹配、engine 并行上限 | — | ⚠️ | 未逐项核对 |
+
+## 五、HTTP API / MCP（Surge）
+
+| 手册项 | 代码位置 | 状态 | 本次修复 |
+|---|---|---|---|
+| 鉴权 X-Key / ?x-key= / Bearer | Tunnel/LocalAPIServer.swift | 🔧 | 三种方式 |
+| policies {proxies,policy-groups}+include_external、detail、avoided、test policy_names | Core/LocalAPI.swift | 🔧 | 形状对齐手册 |
+| outbound mode "proxy"、outbound/global | LocalAPI | 🔧 | 双向映射 |
+| profiles/current 文本+脱敏、sections/section revision 乐观锁 | LocalAPI/Core/LocalAPIExtra.swift（新） | 🔧 | Proxy masked、秘密 <masked>、409 冲突 |
+| capture filters/sessions/data、requests active/kill、rules、events | LocalAPI/LocalAPIExtra | 🔧 | ActiveRequestRegistry kill 关 relay |
+| traffic per-policy、traffic/speed 60s 历史 | LocalAPI | 🔧 | 补齐 |
+| dns/flush、dns/test dns_delay 真测量 | LocalAPI/Core/MCPHandler.swift | 🔧 | 旧 501，改 UDP 查询真测量 |
+| modules {enabled,available,modules}/detail/POST 映射形 | LocalAPI | 🔧 | 形状对齐 |
+| log/level、diagnostic-settings、mitm/ca DER、geoip、metrics Prometheus | LocalAPI | 🔧 | 补齐 |
+| external_resources {defines}+update | LocalAPI | 🔧 | key MD5/local/ready/updatedAt |
+| http-api-web-dashboard 根路径 | LocalAPIServer | 🔧 | HTML 面板 |
+| http-api-mcp /v1/mcp | Core/MCPHandler.swift（新） | 🔧 | JSON-RPC initialize/tools/list/tools/call，8 工具转 dispatch；未启用 403 |
+
+## 六、模块与托管配置（Surge）
+
+| 手册项 | 代码位置 | 状态 | 本次修复 |
+|---|---|---|---|
+| 模块不能改 [Proxy]/[Proxy Group]、规则插顶部、不能改 MITM CA | Core/ModuleImport.swift | ✅ | 审计前已有 |
+| #!requirement 校验 | ModuleImport + Requirement | 🔧 | 不满足整模块不应用 |
+| [Ruleset 名] 合并行、[WireGuard *]/[Tailscale *]/[MTProto]/[Snell Server]/[Ponte]/[DHCP] 整段替换 | ModuleImport | 🔧 | replaceSection 补齐 |
+| 行段落 ip rewrite/ssid setting/dns server/dns rule | ModuleImport | 🔧 | 补齐 |
+| 托管配置指纹锁定 | Core/ManagedProfile.swift | ✅ | SHA-256（无签名方案如实标注） |
+
+## 七、Pipe
+
+| 手册项 | 代码位置 | 状态 | 本次修复 |
+|---|---|---|---|
+| 默认 profile（include-all-proxies 空组拒绝、LAN/GEOIP REGION/FINAL dns-failed） | SampleProfile/RuleEngine | 🔧 | 空组 REJECT、REGION、dns-failed 已接线 |
+| 连接决策顺序、Global 本地目的地直连、临时规则优先 | RuleEngine.decision | 🔧 | isLocalDestination + temporaryRules |
+| 临时规则 UI（增删/过期） | App/ManualAuditViews.swift（新）TemporaryRulesView | 🔧 | 接入配置页「全部编辑入口」 |
+| Which Rule Takes a Site | ManualAuditViews.WhichRuleView | 🔧 | 输入域名看命中规则+策略 |
+| Proxy Quality 条 | ManualAuditViews.ProxyQualityView | 🔧 | 延迟+请求成功率 |
+| 段落搜索（空段可开） | ManualAuditViews.SectionSearchView | 🔧 | 全部段落列表+存在状态 |
+| 请求详情 Copy as cURL / Share HAR | ManualAuditViews.RequestDetailActions | 🔧 | 脱敏 HAR 1.2 导出（UI 挂载点待接诊断页） |
+| [DNS Server]/[DNS Rule] 命名服务器/有序规则/动作/响应条件/dns-final/dns-strategy/限额 | Core/DNSRules.swift（新）、Tunnel/DNSService.swift | 🔧 | 求值器 + DNSService 接线（REJECT/PREDEFINED 直接答、ROUTE 指定服务器）；EVALUATE 真查询闭包未接 |
+| sing-box JSON 导入 | Core/NodeURIExtra.swift SingBoxImport | 🔧 | outbounds 转节点（tls/reality/transport 映射） |
+| 导入审查/快照 ≤30/Undo/Test All/用最快/隐藏不可达 | App/NodeEditorViews.swift 等 | ✅ | 审计前已有 |
+| clash:// / flclash:// / pipe:// / orbit:// 深链 | App/OrbitApp.swift、project.yml | 🔧 | install-config?url=、add?subscription= 等 |
+| Live Activity / Control Center 控件 / Share Extension | — | ❌ | 未做（Widget/App Intents 审计前已有基础） |
+| 诊断五分段、订阅用量、规则命中行号 | App/DiagnosticsViews.swift | ✅ | 审计前已有 |
+
+## 八、FlClash
+
+| 手册项 | 代码位置 | 状态 | 本次修复 |
+|---|---|---|---|
+| 覆盖层 custom rules/proxies/groups（订阅更新不丢） | Core/OverrideLayer.swift（新）、App/ManualAuditViews.swift OverrideLayerView | 🔧 | 独立存储，SharedConfig.effectiveProfileText 合并（规则插顶部、节点/组追加） |
+| override scripts | OverrideStore.apply | 🔧 | JS 接收 profileText 返回变换文本，失败保留原文记日志 |
+| 连接/请求/DNS/日志 Live views | DiagnosticsViews | ✅ | 审计前已有 |
+| 备份 WebDAV/本地/iCloud | Core/BackupService.swift | ✅ | 审计前已有；恢复覆盖/合并选项未逐项复核 |
+| 仪表盘卡片可编辑 | — | ❌ | 未做 |
+| QR 导入 | App | ✅ | 审计前已有 |
+
+## 九、内置数据与体积
+
+- `Resources/Data/manifest.json`：dbip-country-lite（8.4MB）、
+  dbip-asn-lite（9.7MB）、v2fly dlc、dnsmasq-china-list 启用；
+  **dbip-city-lite enabled:false**（125MB，默认不打包），
+  符合「45MB 指功能完整度、不要硬塞数据」的纠正，未改动。
+- 隧道扩展内存守约 50MB：新增结构均为有界（LRU 200、
+  事件环形缓冲、快照 ≤30、DNS 规则限额 256/1024）。
+
+## 十、未完项与风险（不如实标注即冒充）
+
+1. 全部修改未编译验证。CI 首查高风险点：Rust h3 0.0.8 API
+   （`Protocol::CONNECT_UDP`、`enable_extended_connect`、
+   `stream.id().into_inner()`、SendStream send_data/finish）；
+   Swift NWParameters(tls:nil,tcp:)、SecTrust 证书链、
+   SSH/AnyTLS/H2 流、Socks5Server UDP 端口轮询、
+   ScriptEngine 闭包捕获、LocalAPI 大 switch 类型推断。
+2. 协议互通未验证：AnyTLS（reuse 未做）、h2-connect
+   CONNECT-UDP、SSH mlkem768、MASQUE、Naive padding、
+   SSR 非 origin/plain、shadowquic、shadow-tls、
+   ech-config Swift TLS、http-api-tls、Snell v6。
+3. UI 未挂载：RequestDetailActions（cURL/HAR）需接诊断页
+   请求详情；复制 Proxy Line 长按菜单未做；仪表盘卡片
+   编辑、Live Activity、Control Center、Share Extension 未做。
+4. 未逐项核对：[Host] server:system/多地址、URL Rewrite
+   GATEWAY_ADDRESS、Map Local 15MB/update-interval、
+   Panel icon 显示、Keystore wireguard-private-key、
+   脚本 wake-system/debug/max-size、备份恢复合并选项、
+   geoip 自动更新/udp-priority/force-http-engine-hosts 消费。
+5. Mac 专属（gateway/DHCP/process 规则/CLI/Dashboard/Ponte/
+   Port Forwarding 局域网监听/Snell Server/MTProto/external）
+   iOS 多不可行，解析保留、校验警告，不假装可用。

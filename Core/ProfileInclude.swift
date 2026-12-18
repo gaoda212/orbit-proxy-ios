@@ -117,7 +117,10 @@ public enum Keystore {
         }
         let base64 = fields["base64"] ?? bareParts.first ?? ""
         guard !base64.isEmpty else { return nil }
-        return Item(type: (fields["type"] ?? "p12").lowercased(),
+        // 手册默认类型：有 password -> p12，无 -> openssh-private-key。
+        let defaultType = fields["password"] != nil
+            ? "p12" : "openssh-private-key"
+        return Item(type: (fields["type"] ?? defaultType).lowercased(),
                     base64: base64,
                     password: fields["password"])
     }

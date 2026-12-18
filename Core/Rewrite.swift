@@ -468,28 +468,66 @@ public enum MITMHostnameMatcher {
     /// host 是否应被 MITM 解密。host 可带端口 / IPv6 方括号 / 尾随点，
     /// 内部先归一化；patterns 为 [MITM] hostname 列表（支持 *. 与 - 排除）。
     public static func matches(host: String, patterns: [String]) -> Bool {
-        let h = normalizeHost(host)
-        guard !h.isEmpty else { return false }
-        var included = false
-        for raw in patterns {
-            var p = raw.trimmingCharacters(in: .whitespaces).lowercased()
-            if p.isEmpty || p.hasPrefix("%") { continue }   // %APPEND% 等占位符
-            var excluded = false
-            if p.hasPrefix("-") {
-                excluded = true
-                p = String(p.dropFirst()).trimmingCharacters(in: .whitespaces)
-            }
-            if p.hasSuffix(".") { p = String(p.dropLast()) }
-            guard !p.isEmpty, patternMatches(p, host: h) else { continue }
-            if excluded { return false }   // 排除优先，与顺序无关
-            included = true
-        }
-        return included
+        matches(host: host, port: 443, patterns: patterns)
     }
 
-    /// 结合 [MITM] enable 开关的完整判断。
+    /// 手册 Host List 语义：按序首命中决定（含/排除），
+    /// 裸名仅 443、:port 指定、:0 全端口、*? 通配、
+    /// <ip-address>/<simple-hostname> 特殊项。
+    public static func matches(host: String, port: Int,
+                               patterns: [String]) -> Bool {
+        let h = normalizeHost(host)
+        guard !h.isEmpty else { return false }
+        let raw = patterns.filter {
+            !$0.trimmingCharacters(in: .whitespaces)
+                .hasPrefix("%")
+        }.joined(separator: ",")
+        return HostList.matches(raw, host: h, port: port,
+                                defaultPort: 443)
+    }
+
+    /// 结合 [MITM] 开关的完整判断（hostname+CA 即启用，
+    /// enable 键为兼容形）。
     public static func shouldIntercept(host: String, config: MITMConfig) -> Bool {
-        config.enabled && matches(host: host, patterns: config.hostnames)
+        shouldIntercept(host: host, port: 443, config: config)
+    }
+
+    public static func shouldIntercept(host: String, port: Int,
+                                       config: MITMConfig) -> Bool {
+        config.enabled
+            && matches(host: host, port: port,
+                       patterns: config.hostnames)
+    }
+
+    /// client-source-address：来源 IP/CIDR 列表（-排除，
+    /// 首命中）；未设置等价全放行。
+    public static func sourceAllowed(
+        _ sourceIP: String, config: MITMConfig) -> Bool {
+        guard let raw = config.options["client-source-address"],
+              !raw.isEmpty else { return true }
+        for item in raw.split(separator: ",") {
+            var pattern = item.trimmingCharacters(
+                in: .whitespaces)
+            var excluded = false
+            if pattern.hasPrefix("-") {
+                excluded = true
+                pattern = String(pattern.dropFirst())
+            }
+            let matched: Bool
+            if pattern.contains("/") {
+                if let value = RuleEngine.ipv4(sourceIP) {
+                    matched = RuleEngine.cidrContains(
+                        network: pattern, ip: value)
+                } else {
+                    matched = RuleEngine.ipv6CIDRContains(
+                        network: pattern, host: sourceIP)
+                }
+            } else {
+                matched = pattern == sourceIP
+            }
+            if matched { return !excluded }
+        }
+        return false
     }
 
     private static func patternMatches(_ pattern: String, host: String) -> Bool {

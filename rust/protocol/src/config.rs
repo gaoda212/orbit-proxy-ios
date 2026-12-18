@@ -13,6 +13,7 @@ pub enum ProtocolKind {
     Wireguard,
     Tailscale,
     Trusttunnel,
+    Masque,
     Vless,
     /// 仅作 underlying-proxy 前置（SOCKS5 / HTTP CONNECT）。
     Socks5,
@@ -165,6 +166,13 @@ pub struct NodeConfig {
     pub tt_subscription_url: String,
     #[serde(default)]
     pub tt_dns_upstreams: Vec<String>,
+    // MARK: MASQUE
+    /// port-hopping 端口列表（分号列表由 Swift 归一）。
+    #[serde(default)]
+    pub port_hopping: Vec<u16>,
+    /// port-hopping-interval 秒，0=默认 30。
+    #[serde(default)]
+    pub port_hopping_interval: u64,
     // MARK: Tailscale（批次 D，客户端子集）
     #[serde(default)]
     pub auth_key: String,
@@ -401,6 +409,9 @@ impl NodeConfig {
             }
             ProtocolKind::Trusttunnel => {
                 crate::trusttunnel::validate_config(self)?;
+            }
+            ProtocolKind::Masque => {
+                crate::masque::validate_config(self)?;
             }
             ProtocolKind::Vless => {
                 // 仅 REALITY 安全层走 Rust（普通 TLS/明文 VLESS

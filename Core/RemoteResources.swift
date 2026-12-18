@@ -327,7 +327,9 @@ public enum RemoteResources {
         var urls: [String] = []
         for rule in profile.rules where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
             // 内置集（LAN / GEOSITE-* / CN-DOMAINS）不走远程下载。
-            guard !isBuiltinRuleSetName(rule.value) else { continue }
+            guard !isBuiltinRuleSetName(rule.value),
+                  profile.rulesetSections[rule.value] == nil
+            else { continue }
             if seen.insert(rule.value).inserted { urls.append(rule.value) }
         }
         for reference in hostSetReferences(profile: profile) {
@@ -384,14 +386,7 @@ public enum RemoteResources {
     }
 
     /// 内置 LAN 规则集（私有/保留网段 + .local 域名）。
-    public static var lanRules: [Rule] {
-        ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-         "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10"]
-            .map { Rule(type: "IP-CIDR", value: $0, policy: "", raw: "IP-CIDR,\($0)") }
-        + ["::1/128", "fe80::/10", "fc00::/7"]
-            .map { Rule(type: "IP-CIDR6", value: $0, policy: "", raw: "IP-CIDR6,\($0)") }
-        + [Rule(type: "DOMAIN-SUFFIX", value: "local", policy: "", raw: "DOMAIN-SUFFIX,local")]
-    }
+    public static var lanRules: [Rule] { BuiltinRulesets.lan }
 
     // MARK: - 内置规则集（打包数据）
 
@@ -401,7 +396,7 @@ public enum RemoteResources {
     /// GEOSITE-CATEGORY-ADS-ALL；名单名大小写不敏感）。
     public static func isBuiltinRuleSetName(_ value: String) -> Bool {
         let name = value.uppercased()
-        return name == "LAN" || name == "CN-DOMAINS"
+        return name == "LAN" || name == "SYSTEM" || name == "CN-DOMAINS"
             || name == "CHINA-DOMAINS" || name.hasPrefix("GEOSITE-")
     }
 
@@ -409,6 +404,9 @@ public enum RemoteResources {
     /// 只解析被引用的名单，不把整份数据展开进内存：
     /// geosite 全文约 3.8MB 文本、11.5 万条，单名单通常数千条。
     public static func builtinRuleSet(named value: String) -> [Rule]? {
+        if let rules = BuiltinRulesets.rules(named: value) {
+            return rules
+        }
         let name = value.uppercased()
         if name == "LAN" { return lanRules }
         if name == "CN-DOMAINS" || name == "CHINA-DOMAINS" {

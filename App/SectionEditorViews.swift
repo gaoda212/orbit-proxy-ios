@@ -590,33 +590,68 @@ struct GeneralSettingsEditorView: View {
     @State private var saved = false
 
     private static let textFields: [(key: String, label: String, hint: String)] = [
-        ("loglevel", "日志级别", "notify / info / verbose"),
-        ("dns-server", "DNS 服务器", "223.5.5.5, 8.8.8.8"),
-        ("encrypted-dns-server", "加密 DNS（DoH）", "https://dns.alidns.com/dns-query"),
-        ("dot-server", "DoT 服务器", "dns.example.com:853"),
-        ("doq-server", "DoQ 服务器", "dns.example.com:853"),
-        ("fake-ip-range", "Fake-IP 网段", "198.18.0.1/16"),
+        ("dns-server", "DNS 服务器", "system, 223.5.5.5, 8.8.8.8"),
+        ("encrypted-dns-server", "加密 DNS", "https://dns.alidns.com/dns-query"),
+        ("dns-final", "DNS Final 服务器（Pipe）", "secure"),
+        ("dns-strategy", "DNS 策略（Pipe）", "prefer_ipv4"),
+        ("fake-ip-range", "Fake-IP 网段（Orbit 扩展）", "198.18.0.1/16"),
         ("always-real-ip", "始终真实 IP 域名", "*.example.com"),
-        ("hijack-dns", "劫持 DNS", "8.8.8.8:53"),
+        ("hijack-dns", "劫持 DNS", "8.8.8.8:53 或 *"),
         ("skip-proxy", "系统代理例外", "192.168.0.0/16, *.local"),
-        ("proxy-test-url", "代理测速 URL", "http://www.gstatic.com/generate_204"),
-        ("internet-test-url", "网络测速 URL", "http://www.gstatic.com/generate_204"),
+        ("tun-excluded-routes", "TUN 排除网段", "192.168.0.0/16"),
+        ("tun-included-routes", "TUN 纳入网段", "10.0.0.0/8"),
+        ("ipv6-vif", "IPv6 VIF", "disabled / auto / always"),
+        ("proxy-test-url", "代理测速 URL", "http://bing.com/"),
+        ("internet-test-url", "网络测速 URL", "http://bing.com/"),
         ("test-timeout", "测速超时（秒）", "5"),
-        ("geoip-db-url", "GeoIP 数据库 URL", "https://example.com/Country.mmdb"),
-        ("geoip-db-update-interval", "GeoIP 更新间隔（秒）", "86400"),
+        ("proxy-test-udp", "UDP 测速目标", "example.com@8.8.8.8"),
+        ("geoip-maxmind-url", "GeoIP 数据库 URL", "https://example.com/Country.mmdb"),
+        ("geoip-db-url", "GeoIP URL（Orbit 旧键）", "https://example.com/Country.mmdb"),
         ("asn-db-url", "ASN 数据库 URL", "https://example.com/asn.mmdb"),
-        ("asn-db-update-interval", "ASN 更新间隔（秒）", "86400"),
         ("http-api", "本地 HTTP API", "key@127.0.0.1:6171"),
+        ("external-controller-access", "外部控制器", "key@127.0.0.1:6171"),
+        ("wifi-access-http-port", "Wi-Fi HTTP 代理端口", "6152"),
+        ("wifi-access-socks5-port", "Wi-Fi SOCKS5 端口", "6153"),
+        ("wifi-access-http-auth", "Wi-Fi 访问认证", "user:pass"),
+        ("compatibility-mode", "兼容模式（0-5）", "0"),
+        ("udp-policy-not-supported-behaviour", "UDP 不支持策略行为", "REJECT / DIRECT"),
+        ("force-http-engine-hosts", "强制 HTTP 引擎域名", "*.example.com"),
+        ("always-raw-tcp-hosts", "始终原始 TCP 域名", "*.example.com"),
         ("on-demand-ssid", "On Demand SSID", "HomeWiFi"),
         ("on-demand-domain", "On Demand 域名", "example.com"),
-        ("force-http-engine-hosts", "强制 HTTP 引擎域名", "*.example.com"),
+        ("direct-region", "Direct Region（Pipe）", "CN"),
     ]
     private static let toggleFields: [(key: String, label: String)] = [
         ("ipv6", "IPv6 防泄漏"),
-        ("fake-ip", "Fake-IP"),
-        ("block-quic", "阻止 QUIC"),
+        ("fake-ip", "Fake-IP（Orbit 扩展）"),
+        ("allow-dns-svcb", "允许 DNS SVCB"),
+        ("use-local-host-item-for-proxy", "代理域名用 Host 映射"),
+        ("encrypted-dns-follow-outbound-mode", "加密 DNS 跟随出站模式"),
+        ("encrypted-dns-skip-cert-verification", "加密 DNS 跳过证书校验"),
+        ("disable-geoip-db-auto-update", "禁用 GeoIP 自动更新"),
+        ("icmp-forwarding", "ICMP 转发"),
+        ("exclude-simple-hostnames", "排除简单主机名"),
+        ("proxy-restricted-to-lan", "代理限局域网"),
+        ("gateway-restricted-to-lan", "网关限局域网"),
+        ("udp-priority", "UDP 优先"),
+        ("show-error-page-for-reject", "REJECT 显示错误页"),
+        ("http-api-tls", "HTTP API TLS"),
+        ("http-api-web-dashboard", "HTTP API Web 仪表盘"),
+        ("http-api-mcp", "HTTP API MCP"),
+        ("auto-suspend", "自动挂起"),
+        ("allow-wifi-access", "允许 Wi-Fi 访问"),
+        ("allow-hotspot-access", "允许热点访问"),
+        ("wifi-assist", "Wi-Fi Assist"),
+        ("all-hybrid", "全 Hybrid"),
+        ("hide-vpn-icon", "隐藏 VPN 图标"),
+        ("include-all-networks", "包含所有网络"),
+        ("include-local-networks", "包含本地网络"),
+        ("include-apns", "包含 APNs"),
+        ("include-cellular-services", "包含蜂窝服务"),
+        ("include-device-communication", "包含设备通信"),
         ("tun2socks", "Rust tun2socks 内核"),
     ]
+    @State private var blockQUIC: String = "per-policy"
 
     var body: some View {
         Form {
@@ -648,6 +683,12 @@ struct GeneralSettingsEditorView: View {
                 Text("留空即删除该参数。DNS 类参数（dns-server/加密 DNS/Fake-IP）改动需重启连接生效，其余热重载。")
             }
             Section {
+                Picker("阻止 QUIC（block-quic）", selection: $blockQUIC) {
+                    Text("按策略").tag("per-policy")
+                    Text("全部代理").tag("all-proxy")
+                    Text("全部").tag("all")
+                    Text("始终允许").tag("always-allow")
+                }
                 ForEach(Self.toggleFields, id: \.key) { field in
                     Toggle(field.label, isOn: toggleBinding(field.key))
                 }
@@ -705,6 +746,10 @@ struct GeneralSettingsEditorView: View {
             toggles[field.key] = ["true", "1", "yes"].contains(
                 (state.profile.general[field.key] ?? "").lowercased())
         }
+        blockQUIC = state.profile.general["block-quic"]
+            ?? "per-policy"
+        if blockQUIC == "true" { blockQUIC = "all-proxy" }
+        if blockQUIC == "false" { blockQUIC = "always-allow" }
     }
 
     private func save() {
@@ -715,6 +760,10 @@ struct GeneralSettingsEditorView: View {
             newText = writeGeneral(key: field.key, value: value,
                                    text: newText)
         }
+        newText = writeGeneral(
+            key: "block-quic",
+            value: blockQUIC == "per-policy" ? "" : blockQUIC,
+            text: newText)
         for field in Self.toggleFields {
             // tun2socks 默认开：关时写 false，开时删键恢复默认。
             let on = toggles[field.key] ?? false

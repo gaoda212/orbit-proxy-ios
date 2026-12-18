@@ -20,6 +20,7 @@ pub mod reality_tls;
 pub mod snell;
 pub mod tailscale;
 pub mod tls_client;
+pub mod masque;
 pub mod trusttunnel;
 pub mod vision;
 pub mod wireguard;

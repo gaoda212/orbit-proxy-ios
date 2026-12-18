@@ -86,8 +86,13 @@ public enum ModuleImporter {
            !system.lowercased().contains("ios") {
             warnings.append("模块声明 system=\(system)，可能不适用于 iOS，仍按可支持段落导入")
         }
-        if let requirement = metadata.requirement {
-            warnings.append("模块 requirement=\(requirement) 未做版本校验，请自行确认")
+        if let requirement = metadata.requirement,
+           !RequirementExpression.evaluate(requirement) {
+            warnings.append(
+                "模块 requirement=\(requirement) 不满足，模块未应用")
+            return ModuleImportResult(
+                profileText: profileText, metadata: metadata,
+                appliedSections: [], warnings: warnings)
         }
 
         // 参数替换：{{{name}}}
@@ -134,6 +139,9 @@ public enum ModuleImporter {
             "header rewrite": "Header Rewrite",
             "body rewrite": "Body Rewrite",
             "map local": "Map Local", "host": "Host", "panel": "Panel",
+            "ip rewrite": "IP Rewrite",
+            "ssid setting": "SSID Setting",
+            "dns server": "DNS Server", "dns rule": "DNS Rule",
         ]
         for section in sections {
             let contentLines = section.lines.filter {
@@ -181,6 +189,23 @@ public enum ModuleImporter {
                                     section: display, profileText: result)
                 }
                 applied.append(section.name)
+            } else if section.name.hasPrefix("ruleset ") {
+                // [Ruleset <name>] 合并行（手册）。
+                let display = "Ruleset "
+                    + String(section.name.dropFirst("ruleset ".count))
+                result = insertLines(contentLines,
+                                     intoSection: display,
+                                     profileText: result)
+                applied.append(section.name)
+            } else if section.name.hasPrefix("wireguard ")
+                || section.name.hasPrefix("tailscale ")
+                || ["mtproto", "snell server", "ponte", "dhcp"]
+                    .contains(section.name) {
+                // 整段替换（手册）。
+                result = replaceSection(
+                    section.name, lines: contentLines,
+                    profileText: result)
+                applied.append(section.name)
             } else if section.name == "proxy" || section.name == "proxy group" {
                 warnings.append("模块 [\(section.name)] 段不允许调整代理/策略组，已跳过 \(contentLines.count) 行")
             } else {
@@ -193,6 +218,33 @@ public enum ModuleImporter {
     }
 
     // MARK: - 配置文本操作
+
+    /// 整段替换；不存在时新建。
+    static func replaceSection(_ name: String, lines newLines: [String],
+                               profileText: String) -> String {
+        var lines = profileText.components(separatedBy: .newlines)
+        var start: Int?
+        var end = lines.count
+        for (index, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+                if start != nil { end = index; break }
+                if trimmed.dropFirst().dropLast().lowercased()
+                    == name.lowercased() {
+                    start = index
+                }
+            }
+        }
+        if let start {
+            lines.replaceSubrange((start + 1)..<end, with: newLines)
+            return lines.joined(separator: "\n")
+        }
+        let display = name.split(separator: " ").map {
+            $0.prefix(1).uppercased() + $0.dropFirst()
+        }.joined(separator: " ")
+        return insertLines(newLines, intoSection: display,
+                           profileText: profileText)
+    }
 
     /// 把行插入段落顶部；段落不存在时在文末新建。
     static func insertLines(_ newLines: [String], intoSection section: String,

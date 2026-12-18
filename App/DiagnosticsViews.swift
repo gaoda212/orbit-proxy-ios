@@ -300,6 +300,11 @@ struct OutboundModeCard: View {
     @State private var mode: OutboundMode =
         .normalized(SharedConfig.outboundMode())
 
+    /// 展示顺序固定为 规则 / 全局 / 直连（与 allCases 的
+    /// rule/direct/globalProxy 声明序不同，按用户心智排）。
+    private static let displayModes: [OutboundMode] =
+        [.rule, .globalProxy, .direct]
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
@@ -317,12 +322,16 @@ struct OutboundModeCard: View {
                         tint: OrbitTheme.accent.opacity(0.35))
                     .contentTransition(.numericText())
             }
-            Picker("出站模式", selection: $mode) {
-                ForEach(OutboundMode.allCases, id: \.self) { item in
-                    Text(item.displayName).tag(item)
-                }
-            }
-            .pickerStyle(.segmented)
+            // 醒目玻璃胶囊三模式切换（规则 / 全局 / 直连），
+            // 首页与诊断页共用本卡，不再藏在设置页 Picker 里。
+            OrbitGlassSegmentedControl(
+                items: Self.displayModes.map {
+                    .init(title: $0.shortName, systemImage: $0.systemImage)
+                },
+                selection: Binding(
+                    get: { Self.displayModes.firstIndex(of: mode) ?? 0 },
+                    set: { mode = Self.displayModes[$0] }),
+                tint: OrbitTheme.accent)
             Text(mode.subtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)
