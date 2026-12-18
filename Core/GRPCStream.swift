@@ -519,7 +519,10 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
         // MAX_FRAME_SIZE=256KiB
         var settings = Data()
         settings += Self.setting(id: 0x1, value: 4096)
-        settings += Self.setting(id: 0x3, value: UInt32(Self.initialWindow))
+        // INITIAL_WINDOW_SIZE 的 SETTINGS id 是 0x4（0x3 是
+        // MAX_CONCURRENT_STREAMS，写错会让对端按默认 64KiB
+        // 窗口发数据、且误读并发上限）。
+        settings += Self.setting(id: 0x4, value: UInt32(Self.initialWindow))
         settings += Self.setting(id: 0x5, value: 262144)
         preface += Self.frame(type: 0x4, flags: 0, streamID: 0,
                               payload: settings)

@@ -41,6 +41,26 @@ targets:
           if [ ! -f "$ICON" ]; then
             base64 -D -i "$SRCROOT/Config/AppIcon-1024.png.b64" -o "$ICON"
           fi
+    postBuildScripts:
+      # folder reference 在 CI 曾未把下载的数据带进 .app（运行 #62
+      # IPA 无 mmdb），这里显式复制兜底；CI 设
+      # ORBIT_REQUIRE_BUNDLED_DATA=1 时缺数据直接构建失败，不再
+      # 悄悄打出无内置数据的包。
+      - name: Copy bundled data
+        script: |
+          set -eu
+          SRC="$SRCROOT/Resources/Data"
+          DST="$TARGET_BUILD_DIR/$WRAPPER_NAME/Data"
+          mkdir -p "$DST"
+          for f in dbip-country-lite.mmdb dbip-asn-lite.mmdb dlc.dat_plain.yml accelerated-domains.china.conf manifest.json LICENSES.md; do
+            if [ -f "$SRC/$f" ]; then cp -f "$SRC/$f" "$DST/$f"; fi
+          done
+          ls -lh "$DST"
+          if [ "${ORBIT_REQUIRE_BUNDLED_DATA:-0}" = "1" ]; then
+            for f in dbip-country-lite.mmdb dbip-asn-lite.mmdb dlc.dat_plain.yml accelerated-domains.china.conf; do
+              test -s "$DST/$f" || { echo "error: bundled data missing: $f"; exit 1; }
+            done
+          fi
     dependencies:
       - target: Tunnel
         embed: true

@@ -417,6 +417,49 @@ public final class RuleEngine: @unchecked Sendable {
         return false
     }
 
+    /// BSSID 规范化：去分隔符（: - .）转大写，使
+    /// aa:bb:cc:dd:ee:ff 与 AA-BB-CC-DD-EE-FF 等价。
+    public static func normalizeBSSID(_ bssid: String) -> String {
+        bssid.uppercased().filter { $0.isHexDigit }
+    }
+
+    /// SUBNET 规则 / [SSID Setting] 的网络条件表达式：
+    /// SSID:<name> / BSSID:<mac> / TYPE:WIFI|CELLULAR|WIRED
+    /// （前缀大小写不敏感；SSID 大小写不敏感比较，与
+    /// subnet 组选路一致）。快照对应字段未取得（nil）时
+    /// 不命中——优雅降级，不误判。ROUTER/MCCMNC/default
+    /// 等无公开 API 或非条件表达式一律不命中。
+    public static func subnetExpressionMatches(
+        _ expression: String, snapshot: NetworkSnapshot) -> Bool {
+        let text = expression.trimmingCharacters(in: .whitespaces)
+        guard let colon = text.firstIndex(of: ":") else {
+            return false
+        }
+        let kind = text[..<colon].uppercased()
+        let value = String(text[text.index(after: colon)...])
+            .trimmingCharacters(in: .whitespaces)
+        guard !value.isEmpty else { return false }
+        switch kind {
+        case "SSID":
+            guard let ssid = snapshot.ssid else { return false }
+            return ssid.caseInsensitiveCompare(value) == .orderedSame
+        case "BSSID":
+            guard let bssid = snapshot.bssid else { return false }
+            let normalized = normalizeBSSID(bssid)
+            return !normalized.isEmpty
+                && normalized == normalizeBSSID(value)
+        case "TYPE":
+            guard let networkType = snapshot.networkType else {
+                return false
+            }
+            let wanted = value.uppercased() == "WI-FI"
+                ? "WIFI" : value.uppercased()
+            return networkType.uppercased() == wanted
+        default:
+            return false
+        }
+    }
+
     public static func isValidPortExpression(_ expression: String) -> Bool {
         let text = expression.trimmingCharacters(in: .whitespaces)
         for prefix in [">=", "<=", ">", "<"] where text.hasPrefix(prefix) {

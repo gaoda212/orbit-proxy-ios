@@ -213,7 +213,8 @@ public enum URLRewriteDecision: Equatable {
         switch self {
         case .noMatch: return nil
         case .redirect(_, _, let r), .reject(let r), .reject200(let r),
-             .rejectImage(let r), .rejectDictionary(let r):
+             .rejectImage(let r), .rejectDictionary(let r),
+             .rejectArray(let r):
             return r
         }
     }

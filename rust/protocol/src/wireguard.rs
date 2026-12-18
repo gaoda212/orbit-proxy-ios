@@ -2603,31 +2603,47 @@ mod server_tests {
         let engine = WgEngine::new(cfg, sink).unwrap();
         let (_cmd_tx, cmd_rx) = mpsc::channel::<WgCmd>(16);
         tokio::spawn(engine.run(cmd_rx));
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let server_addr: SocketAddr =
             format!("127.0.0.1:{listen_port}").parse().unwrap();
 
-        // B 握手。
+        // B 握手。引擎 bind listen socket 是异步的：固定
+        // sleep 后只发一次 initiation，在慢 CI 上可能赶在
+        // bind 之前发出而被丢弃（UDP 无重传），随后 recv
+        // 超时假失败。改为每 200ms 重发（每次新 initiation，
+        // 避免同包重放被服务端 replay 保护丢弃）直到响应，
+        // 总预算 10s。
         let mut b_crypto =
             PeerCrypto::new(b_private, server_public, [0u8; 32], None);
-        let initiation = b_crypto.create_initiation();
-        if let Err(e) =
-            b_socket.send_to(&initiation, server_addr).await
-        {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                // 沙箱环境禁止 UDP 发送时跳过（CI 正常执行）。
-                return;
-            }
-            panic!("send initiation failed: {e}");
-        }
         let mut buf = vec![0u8; 2048];
-        let (n, _) = tokio::time::timeout(
-            Duration::from_secs(5),
-            b_socket.recv_from(&mut buf),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(10);
+        let n = loop {
+            let initiation = b_crypto.create_initiation();
+            if let Err(e) =
+                b_socket.send_to(&initiation, server_addr).await
+            {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    // 沙箱环境禁止 UDP 发送时跳过（CI 正常执行）。
+                    return;
+                }
+                panic!("send initiation failed: {e}");
+            }
+            match tokio::time::timeout(
+                Duration::from_millis(200),
+                b_socket.recv_from(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok((n, _))) => break n,
+                Ok(Err(e)) => panic!("recv response failed: {e}"),
+                Err(_) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "等待 WG 握手响应超时"
+                    );
+                }
+            }
+        };
         assert_eq!(buf[0], MSG_RESPONSE);
         b_crypto.handle_response(&buf[..n]).unwrap();
 
