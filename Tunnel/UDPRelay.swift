@@ -1516,8 +1516,7 @@ final class AnyTLSUDPSession: UDPSessionBase {
                 guard buffer.count >= headerLength + length
                 else { break }
                 let payload = Data(buffer[
-                    (buffer.startIndex + headerLength)
-                    ..<(buffer.startIndex + headerLength + length)])
+                    (buffer.startIndex + headerLength)..<(buffer.startIndex + headerLength + length)])
                 buffer.removeFirst(headerLength + length)
                 onPayload(payload)
             }

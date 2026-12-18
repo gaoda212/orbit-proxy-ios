@@ -76,8 +76,7 @@ public enum RequirementExpression {
             let rest = String(trimmed.dropFirst("#!REQUIREMENT ".count))
             if rest.hasPrefix("\""),
                let close = rest.dropFirst().firstIndex(of: "\"") {
-                let expr = String(rest[rest.index(after: rest.startIndex)
-                                       ..<close])
+                let expr = String(rest[rest.index(after: rest.startIndex)..<close])
                 let line = String(rest[rest.index(after: close)...])
                     .trimmingCharacters(in: .whitespaces)
                 return evaluate(expr, environment: environment)

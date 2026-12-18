@@ -210,14 +210,14 @@ final class ManualAuditTests: XCTestCase {
         FINAL,DIRECT
         """)
         let engine = DNSRuleEngine(profile: result.profile)
-        XCTAssertEqual(engine.evaluate(question: DNSQuestion(
+        XCTAssertEqual(engine.evaluate(question: DNSRuleQuestion(
             name: "x.ads.example", qtype: 1)),
             .reject(drop: false, noDrop: false))
-        XCTAssertEqual(engine.evaluate(question: DNSQuestion(
+        XCTAssertEqual(engine.evaluate(question: DNSRuleQuestion(
             name: "missing.example", qtype: 1)),
             .predefined(rcode: "NXDOMAIN", answers: []))
         if case .route(let server, _) = engine.evaluate(
-            question: DNSQuestion(name: "www.example.com",
+            question: DNSRuleQuestion(name: "www.example.com",
                                   qtype: 1)) {
             XCTAssertEqual(server, "backup")
         } else {

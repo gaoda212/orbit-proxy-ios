@@ -234,8 +234,7 @@ enum NodeURIExtra {
             guard let close = rest.firstIndex(of: "]") else {
                 return nil
             }
-            host = String(rest[rest.index(after: rest.startIndex)
-                               ..<close])
+            host = String(rest[rest.index(after: rest.startIndex)..<close])
             let tail = rest[rest.index(after: close)...]
             guard tail.hasPrefix(":") else { return nil }
             portText = String(tail.dropFirst())

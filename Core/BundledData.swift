@@ -183,7 +183,7 @@ public enum BundledData {
         cityLoadAttempted = true
         guard let url = self.url(for: .geoIPCity) else { return nil }
         do {
-            let database = try GeoIPDatabase(memoryMappedContentsOf: url)
+            let database = try GeoIPDatabase(contentsOf: url)
             cityDatabaseCache = database
             return database
         } catch {

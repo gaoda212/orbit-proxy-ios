@@ -562,7 +562,7 @@ public enum LocalAPI {
             var success = false
             Task {
                 success = await DNSDelayTester.measure(
-                    host: server.host, port: server.port)
+                    host: server.host, port: Int(server.port))
                 semaphore.signal()
             }
             _ = semaphore.wait(timeout: .now() + 6)

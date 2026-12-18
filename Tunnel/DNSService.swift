@@ -199,7 +199,7 @@ final class DNSService {
         // ROUTE 指定命名服务器上游，优先于 Host/Fake-IP。
         if let dnsRuleEngine {
             let action = dnsRuleEngine.evaluate(
-                question: DNSQuestion(name: domain,
+                question: DNSRuleQuestion(name: domain,
                                       qtype: question.type),
                 ruleSetContains: { [weak engine] set, host in
                     engine?.ruleSetContains(set: set, host: host)
@@ -219,7 +219,7 @@ final class DNSService {
                     query: query, responseCode: code)
             case .route(let server, _):
                 if let endpoint = dnsRuleEngine.servers[server]?
-                    .endpoint {
+                    .address {
                     do {
                         return try await queryUpstream(
                             query: query, expectedID: message.id,
@@ -271,7 +271,7 @@ final class DNSService {
         let alwaysRealIP = config.alwaysRealIPPatterns.contains {
             RuleEngine.wildcardMatch(pattern: $0, value: domain)
         }
-        if let pool = fakeIPPool, decision.node.kind != .direct,
+        if let pool = fakeIPPool, decision.node.kind != ProxyNode.Kind.direct,
            !alwaysRealIP {
             switch question.type {
             case DNSRecordType.a:

@@ -1214,9 +1214,9 @@ public final class ScriptEngine: @unchecked Sendable {
                 kCFNetworkProxiesHTTPEnable as String: true,
                 kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
                 kCFNetworkProxiesHTTPPort as String: 6152,
-                kCFNetworkProxiesHTTPSEnable as String: true,
-                kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-                kCFNetworkProxiesHTTPSPort as String: 6152,
+                "HTTPSEnable": true,
+                "HTTPSProxy": "127.0.0.1",
+                "HTTPSPort": 6152,
             ]
         }
         // 流式接收 + 累计限长：超限立即取消，不把大响应全量进内存。

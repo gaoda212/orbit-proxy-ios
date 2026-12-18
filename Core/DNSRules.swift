@@ -65,7 +65,7 @@ public enum DNSRuleAction: Equatable, Sendable {
     case unhandled(options: DNSExchangeOptions)
 }
 
-public struct DNSQuestion: Sendable {
+public struct DNSRuleQuestion: Sendable {
     public var name: String
     public var qtype: UInt16
     public init(name: String, qtype: UInt16) {
@@ -171,7 +171,7 @@ public final class DNSRuleEngine: @unchecked Sendable {
     /// 求值一条查询。evaluate 闭包执行 EVALUATE 的实际查询
     /// （返回响应摘要）；routeSetContains 供 RULE-SET 条件。
     public func evaluate(
-        question: DNSQuestion,
+        question: DNSRuleQuestion,
         ruleSetContains: (String, String) -> Bool = { _, _ in false },
         evaluate: (NamedDNSServer, DNSExchangeOptions)
             -> DNSEvaluatedResponse? = { _, _ in nil }
@@ -356,7 +356,7 @@ public final class DNSRuleEngine: @unchecked Sendable {
     // MARK: - 条件匹配
 
     func conditionMatches(
-        _ condition: String, question: DNSQuestion,
+        _ condition: String, question: DNSRuleQuestion,
         response: DNSEvaluatedResponse?,
         ruleSetContains: (String, String) -> Bool
     ) -> Bool {

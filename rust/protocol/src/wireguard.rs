@@ -2650,18 +2650,28 @@ mod server_tests {
         // A 握手（无 endpoint 配置，靠 listen 入站 + 漫游）。
         let mut a_crypto =
             PeerCrypto::new(a_private, server_public, [0u8; 32], None);
-        let initiation = a_crypto.create_initiation();
-        a_socket
-            .send_to(&initiation, server_addr)
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(10);
+        let n = loop {
+            let initiation = a_crypto.create_initiation();
+            a_socket
+                .send_to(&initiation, server_addr)
+                .await
+                .unwrap();
+            match tokio::time::timeout(
+                Duration::from_millis(200),
+                a_socket.recv_from(&mut buf),
+            )
             .await
-            .unwrap();
-        let (n, _) = tokio::time::timeout(
-            Duration::from_secs(5),
-            a_socket.recv_from(&mut buf),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+            {
+                Ok(Ok((n, _))) => break n,
+                Ok(Err(e)) => panic!("recv response failed: {e}"),
+                Err(_) => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "等待 A 握手响应超时"
+                ),
+            }
+        };
         assert_eq!(buf[0], MSG_RESPONSE);
         a_crypto.handle_response(&buf[..n]).unwrap();
 
@@ -2673,15 +2683,27 @@ mod server_tests {
         packet[16..20].copy_from_slice(&[10, 0, 0, 3]);
         packet[20..22].copy_from_slice(&12345u16.to_be_bytes());
         packet[22..24].copy_from_slice(&53u16.to_be_bytes());
-        let encrypted = a_crypto.encrypt_transport(&packet).unwrap();
-        a_socket.send_to(&encrypted, server_addr).await.unwrap();
-        let (n, _) = tokio::time::timeout(
-            Duration::from_secs(5),
-            b_socket.recv_from(&mut buf),
-        )
-        .await
-        .expect("服务端应把 A 的包转发给 B")
-        .unwrap();
+        // 转发同样重发：慢 CI 上单包可能赶在会话表更新前被丢。
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(10);
+        let n = loop {
+            let encrypted =
+                a_crypto.encrypt_transport(&packet).unwrap();
+            a_socket.send_to(&encrypted, server_addr).await.unwrap();
+            match tokio::time::timeout(
+                Duration::from_millis(200),
+                b_socket.recv_from(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok((n, _))) => break n,
+                Ok(Err(e)) => panic!("recv forwarded failed: {e}"),
+                Err(_) => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "服务端应把 A 的包转发给 B"
+                ),
+            }
+        };
         assert_eq!(buf[0], MSG_TRANSPORT);
         let plain = b_crypto.decrypt_transport(&buf[..n]).unwrap();
         assert_eq!(plain, packet);

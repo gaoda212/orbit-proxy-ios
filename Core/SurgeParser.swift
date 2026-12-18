@@ -309,6 +309,44 @@ public enum SurgeParser {
         }
     }
 
+    /// [SSID Setting] 行：手册形 `SSID:MyHome suspend=true` /
+    /// `TYPE:CELLULAR dns-server=1.1.1.1`，旧形 `MyHome = suspend=true`。
+    /// 返回 (匹配键, 参数串)；参数串原样保存供 ssidSettingParameters 解析。
+    static func parseSSIDSettingLine(_ line: String)
+        -> (key: String, value: String)? {
+        let knownParams = ["suspend", "dns-server",
+                           "encrypted-dns-server", "policy",
+                           "hijack-dns", "always-real-ip"]
+        // 旧形：key = value（等号前无空白参数串特征时优先）
+        if let eq = line.firstIndex(of: "=") {
+            let lhs = line[..<eq].trimmingCharacters(in: .whitespaces)
+            let lhsLower = lhs.lowercased()
+            let isParam = knownParams.contains {
+                lhsLower == $0 || lhsLower.hasSuffix(" " + $0)
+            }
+            if !isParam, !lhs.isEmpty {
+                let value = line[line.index(after: eq)...]
+                    .trimmingCharacters(in: .whitespaces)
+                return (lhs, value)
+            }
+        }
+        // 手册形：以首个「空白+已知参数名=」切分键与参数串。
+        var searchStart = line.startIndex
+        while let space = line[searchStart...].firstIndex(of: " ") {
+            let rest = line[line.index(after: space)...]
+            let restLower = rest.lowercased()
+            if knownParams.contains(where: { restLower.hasPrefix($0 + "=") }) {
+                let key = line[..<space]
+                    .trimmingCharacters(in: .whitespaces)
+                guard !key.isEmpty else { return nil }
+                return (key, String(rest)
+                    .trimmingCharacters(in: .whitespaces))
+            }
+            searchStart = line.index(after: space)
+        }
+        return nil
+    }
+
     /// 规则集子规则行（[Ruleset] 段语义）：TYPE,value[,params]，
     /// 无 policy。FINAL / pre-matching 不允许（手册）。
     static func parseSubruleLine(_ line: String, lineNo: Int,

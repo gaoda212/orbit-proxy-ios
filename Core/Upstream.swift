@@ -440,7 +440,7 @@ enum Upstream {
                radix: tosRaw.hasPrefix("0x") ? 16 : 10) {
             // DSCP 高 6 位映射 serviceClass 近似。
             params.serviceClass = (tos >> 2) >= 46
-                ? .responsiveData : .default
+                ? .responsiveData : .bestEffort
         }
         // ecn：NWProtocolTCP 无公开开关，接受参数不报错。
         // ip-version：NWConnection 无地址族过滤 API，
@@ -507,9 +507,9 @@ enum Upstream {
                         // 主机名校验（系统评估 + 名称策略）。
                         let secTrust = sec_trust_copy_ref(trust)
                             .takeRetainedValue()
-                        if let verifyName,
-                           let policy = SecPolicyCreateSSL(
-                            true, verifyName as CFString) {
+                        if let verifyName {
+                            let policy = SecPolicyCreateSSL(
+                                true, verifyName as CFString)
                             SecTrustSetPolicies(secTrust, policy)
                         }
                         var error: CFError?

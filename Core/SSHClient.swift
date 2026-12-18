@@ -101,11 +101,13 @@ final class SSHStream: ByteStream, @unchecked Sendable {
         }
         mutating func uint32() -> UInt32? {
             guard offset + 4 <= data.count else { return nil }
-            let b = [UInt8](data[(data.startIndex + offset)
-                                 ..<(data.startIndex + offset + 4)])
+            let b = [UInt8](data[(data.startIndex + offset)..<(data.startIndex + offset + 4)])
             offset += 4
-            return UInt32(b[0]) << 24 | UInt32(b[1]) << 16
-                | UInt32(b[2]) << 8 | UInt32(b[3])
+            var value = UInt32(b[0]) << 24
+            value |= UInt32(b[1]) << 16
+            value |= UInt32(b[2]) << 8
+            value |= UInt32(b[3])
+            return value
         }
         mutating func string() -> Data? {
             guard let length = uint32(),
