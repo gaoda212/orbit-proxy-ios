@@ -21,6 +21,15 @@ targets:
     sources:
       - App
       - Core
+    preBuildScripts:
+      # 图标 PNG 以 base64 文本存仓库（Config/AppIcon-1024.png.b64），
+      # 构建前解码生成，本地已有 PNG 时跳过
+      - name: Generate AppIcon
+        script: |
+          ICON="$SRCROOT/App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+          if [ ! -f "$ICON" ]; then
+            base64 -D -i "$SRCROOT/Config/AppIcon-1024.png.b64" -o "$ICON"
+          fi
     dependencies:
       - target: Tunnel
         embed: true
@@ -52,6 +61,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ORBIT_BUNDLE_ID)
         TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   Tunnel:
     type: app-extension
     platform: iOS
