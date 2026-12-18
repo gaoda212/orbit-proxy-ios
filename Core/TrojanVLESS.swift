@@ -908,7 +908,7 @@ enum ProxyTransport {
                         defaultHost: sni ?? host)
                 }
             case .grpc:
-                let serviceName = try GRPCConfig.serviceName(node: node)
+                let grpcConfig = try GRPCConfig.parse(node: node)
                 // :authority 取 sni 或 host 头选项，缺省 host:port。
                 let authority = sni
                     ?? node.option("host")
@@ -917,7 +917,7 @@ enum ProxyTransport {
                     timeout, onTimeout: { base.cancel() }) {
                     try await GRPCStream.connect(
                         base: base, authority: authority,
-                        serviceName: serviceName, useTLS: tls)
+                        config: grpcConfig, useTLS: tls)
                 }
             }
         } catch {

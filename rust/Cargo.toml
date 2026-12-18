@@ -69,6 +69,8 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 ml-kem = "0.2"
 kem = "=0.3.0-pre.0"
 rand_core = { version = "0.6", features = ["getrandom"] }
+# REALITY HRR 的 secp256r1/secp384r1 ECDH：复用 rustls 已链接的 ring，不引入新加密栈。
+ring = "0.17"
 
 # iOS 扩展内存/体积取向：opt-level=s + fat LTO + 单 codegen-unit +
 # strip 符号，压静态库体积。panic 保持 unwind：FFI 边界用

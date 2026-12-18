@@ -276,7 +276,8 @@ final class UDPRelay {
                 protocolName: "UDP",
                 inboundPort: Int(segment.destinationPort),
                 sourceIP: parsed.sourceString,
-                sourcePort: Int(segment.sourcePort)))
+                sourcePort: Int(segment.sourcePort))
+                .withCurrentNetwork())
         let node = decision.node
         // block-quic：UDP/443（QUIC）按配置丢弃，迫使应用回退 TCP。
         // all=全部、all-proxy=走代理的、per-policy 近似为非 DIRECT。
@@ -926,16 +927,25 @@ final class ShadowsocksUDPSession: UDPSessionBase {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 password")
         }
         self.method = try Shadowsocks.Method.parse(methodRaw)
-        // obfs plugin 是 TCP 传输包装，UDP 无对应语义：明确失败，
-        // 不静默裸发（会与服务端预期不符且暴露特征）。
+        // SIP003 plugin（simple-obfs/v2ray-plugin）是 TCP
+        // 隧道，无 UDP 线格式规范：明确失败，不静默裸发
+        // （会与服务端预期不符且暴露特征）。
         if try ShadowsocksPlugin.parse(node: node) != nil {
             throw Upstream.UpstreamError.badNode(
-                "ss plugin 节点 \(node.name) 不支持 UDP 中继（obfs 仅 TCP）")
+                "ss plugin 节点 \(node.name) 不支持 UDP 中继"
+                + "（SIP003 插件无 UDP 线格式，仅 TCP）")
         }
         if method.is2022 {
-            let psk = try Shadowsocks2022.parsePSK(password,
-                                                   keyLength: method.keyLength)
-            self.codec2022 = Shadowsocks2022UDPCodec(method: method, psk: psk)
+            let chain = try Shadowsocks2022.parsePSKChain(
+                password, keyLength: method.keyLength)
+            if chain.count > 1, method.isChaCha {
+                throw Upstream.UpstreamError.badNode(
+                    "ss 2022 ChaCha 方法不支持多用户 iPSK"
+                    + "（SIP023，节点 \(node.name)）")
+            }
+            let psk = chain.last!
+            self.codec2022 = Shadowsocks2022UDPCodec(
+                method: method, psk: psk, pskChain: chain)
             self.masterKey = psk
         } else {
             self.codec2022 = nil

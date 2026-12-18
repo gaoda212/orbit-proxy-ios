@@ -22,19 +22,38 @@ import CryptoKit
 //      24 字节 nonce 前缀 + XChaCha20-Poly1305(PSK) 加密整个 body
 //      （sessionID/packetID 在 body 内）。接收侧滑动窗口防重放、
 //      时间戳 ±30 秒校验、client session ID 回显校验。
-// 多用户 iPSK（SIP023，password 形如 "serverPSK:userPSK"）未实现，
-// 配置出现明确报错。
+// 多用户 iPSK（SIP023，password 形如
+// "iPSK0:iPSK1:...:uPSK"）：TCP salt 后逐层 identity header；
+// UDP separate header 以首个 iPSK 加密、其后 identity
+// headers、body 以 uPSK 派生。ChaCha 方法 identity header
+// 为 AES 块、规范不支持，配置出现明确报错。
 
 enum Shadowsocks2022 {
 
-    /// 解析 PSK：base64（标准或 URL-safe，可缺填充）解码后须恰为
-    /// keyLength 字节。冒号分隔的多用户形式明确报错。
-    static func parsePSK(_ raw: String, keyLength: Int) throws -> Data {
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        if trimmed.contains(":") {
+    /// 解析 PSK 链（SIP023）：冒号分隔
+    /// "iPSK0:...:uPSK"，每段 base64 且恰 keyLength 字节；
+    /// 返回全链（末段为 uPSK）。单段即普通 PSK。
+    static func parsePSKChain(_ raw: String,
+                              keyLength: Int) throws -> [Data] {
+        let parts = raw.split(separator: ":",
+                              omittingEmptySubsequences: false)
+        guard !parts.isEmpty, parts.count <= 8 else {
             throw Upstream.UpstreamError.badNode(
-                "ss 2022 多用户 iPSK（SIP023）未实现，请使用单用户 PSK")
+                "ss 2022 PSK 链段数非法（SIP023 最多 8 段）")
         }
+        return try parts.map {
+            try parseSinglePSK(String($0), keyLength: keyLength)
+        }
+    }
+
+    /// 解析 PSK 并返回 uPSK（链末段，兼容旧调用）。
+    static func parsePSK(_ raw: String, keyLength: Int) throws -> Data {
+        try parsePSKChain(raw, keyLength: keyLength).last!
+    }
+
+    private static func parseSinglePSK(_ raw: String,
+                                       keyLength: Int) throws -> Data {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
         var normalized = trimmed
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
@@ -61,6 +80,40 @@ enum Shadowsocks2022 {
         Blake3.deriveKey(context: "shadowsocks 2022 session subkey",
                          keyMaterial: psk + salt,
                          outputLength: keyLength)
+    }
+
+    /// SIP023 TCP identity headers：每 iPSK 一层 16B，
+    /// subkey=BLAKE3-derive("shadowsocks 2022 identity subkey",
+    /// iPSK||salt)，明文=BLAKE3(nextPSK)[:16]，AES 块加密。
+    static func tcpIdentityHeaders(chain: [Data], salt: Data) -> Data {
+        var out = Data()
+        guard chain.count > 1 else { return out }
+        for i in 0..<(chain.count - 1) {
+            let subkey = Blake3.deriveKey(
+                context: "shadowsocks 2022 identity subkey",
+                keyMaterial: chain[i] + salt,
+                outputLength: chain[i].count)
+            let plain = Data(Blake3.hash(chain[i + 1]).prefix(16))
+            out += AESBlock.encrypt(key: subkey, block: plain)
+        }
+        return out
+    }
+
+    /// SIP023 UDP identity headers：明文 =
+    /// BLAKE3(nextPSK)[:16] XOR (sessionID||packetID)，
+    /// 以 iPSK 本身 AES 块加密。
+    static func udpIdentityHeaders(chain: [Data],
+                                   separatePlain: Data) -> Data {
+        var out = Data()
+        guard chain.count > 1 else { return out }
+        let mask = [UInt8](separatePlain)
+        for i in 0..<(chain.count - 1) {
+            let hash = [UInt8](Blake3.hash(chain[i + 1]).prefix(16))
+            var plain = Data(count: 16)
+            for j in 0..<16 { plain[j] = hash[j] ^ mask[j] }
+            out += AESBlock.encrypt(key: chain[i], block: plain)
+        }
+        return out
     }
 
     /// AEAD seal，返回 ciphertext || tag。method 决定 AES-GCM / ChaCha。
@@ -144,6 +197,7 @@ final class Shadowsocks2022Stream: ByteStream, @unchecked Sendable {
     private let base: any ByteStream
     private let method: Shadowsocks.Method
     private let psk: Data
+    private let pskChain: [Data]
     private let requestSalt: Data
 
     private let sendMutex = AsyncMutex()
@@ -167,10 +221,12 @@ final class Shadowsocks2022Stream: ByteStream, @unchecked Sendable {
     private var sawEOF = false
 
     init(base: any ByteStream, method: Shadowsocks.Method, psk: Data,
+         pskChain: [Data] = [],
          requestSalt: Data = ProxyRandom.bytes(32)) {
         self.base = base
         self.method = method
         self.psk = psk
+        self.pskChain = pskChain.isEmpty ? [psk] : pskChain
         // salt 长度须等于密钥长度；调用方传的随机数按需截断/补齐。
         self.requestSalt = requestSalt.count >= method.keyLength
             ? Data(requestSalt.prefix(method.keyLength))
@@ -201,6 +257,8 @@ final class Shadowsocks2022Stream: ByteStream, @unchecked Sendable {
             fixed.append(UInt8(variable.count & 0xFF))
 
             var wire = requestSalt
+            wire += Shadowsocks2022.tcpIdentityHeaders(
+                chain: pskChain, salt: requestSalt)
             wire += try Shadowsocks2022.aeadSeal(
                 fixed, method: method, key: key,
                 nonce: Shadowsocks2022.nonceData(nextSendNonce()))
@@ -378,6 +436,7 @@ final class Shadowsocks2022Stream: ByteStream, @unchecked Sendable {
 final class Shadowsocks2022UDPCodec: @unchecked Sendable {
     private let method: Shadowsocks.Method
     private let psk: Data
+    private let pskChain: [Data]
     let clientSessionID: Data   // 8 字节
     private let lock = NSLock()
     private var nextPacketID: UInt64 = 0
@@ -385,9 +444,11 @@ final class Shadowsocks2022UDPCodec: @unchecked Sendable {
     private var serverWindows: [Data: ReplayWindow] = [:]
 
     init(method: Shadowsocks.Method, psk: Data,
+         pskChain: [Data] = [],
          clientSessionID: Data = ProxyRandom.bytes(8)) {
         self.method = method
         self.psk = psk
+        self.pskChain = pskChain.isEmpty ? [psk] : pskChain
         self.clientSessionID = Data(clientSessionID.prefix(8))
     }
 
@@ -413,13 +474,19 @@ final class Shadowsocks2022UDPCodec: @unchecked Sendable {
             return nonce + (try XChaChaPoly.seal(body, key: psk, nonce24: nonce))
         }
         let separatePlain = clientSessionID + Self.uint64BE(packetID)
-        let separateEncrypted = AESBlock.encrypt(key: psk, block: separatePlain)
+        // SIP023：separate header 以首个 iPSK 加密（无 iPSK
+        // 时即 uPSK），identity headers 位于其与 body 之间。
+        let separateEncrypted = AESBlock.encrypt(
+            key: pskChain[0], block: separatePlain)
         let subkey = Shadowsocks2022.sessionSubkey(
             psk: psk, salt: clientSessionID, keyLength: method.keyLength)
         let nonce = Data(separatePlain.dropFirst(4))   // [4..<16]
         let sealed = try Shadowsocks2022.aeadSeal(
             mainHeader + payload, method: method, key: subkey, nonce: nonce)
-        return separateEncrypted + sealed
+        return separateEncrypted
+            + Shadowsocks2022.udpIdentityHeaders(
+                chain: pskChain, separatePlain: separatePlain)
+            + sealed
     }
 
     /// 解码一个服务端数据报，返回 (源地址头字节数, 载荷)。
@@ -550,10 +617,13 @@ struct ReplayWindow {
 
 // MARK: - simple-obfs plugin（http / tls 模式）
 
-/// ss plugin 解析结果。仅支持 simple-obfs 的 http/tls 模式；
-/// v2ray-plugin 等其余插件明确报错，不静默忽略。
+/// ss plugin 解析结果：simple-obfs http/tls、v2ray-plugin
+/// websocket（tls/host/path，mux 须为 0）；其余插件/模式
+/// 明确报错，不静默忽略。SIP003 插件为 TCP 隧道，无 UDP
+/// 线格式，UDP 使用时明确报错（见 UDPRelay）。
 enum ShadowsocksPlugin {
     case obfs(mode: String, host: String)
+    case v2rayWebSocket(tls: Bool, host: String, path: String)
 
     /// 从节点 options 解析插件。无插件返回 nil。
     /// 支持两种写法：
@@ -569,32 +639,101 @@ enum ShadowsocksPlugin {
             return nil
         }
         // plugin 值本身可能带参数：obfs-local;obfs=http;obfs-host=x
-        var parts = plugin.split(separator: ";").map(String.init)
+        // SIP003 选项以分号分隔，特殊字符反斜杠转义。
+        var parts = splitPluginOpts(plugin)
         let name = parts.removeFirst().lowercased()
         var opts: [String: String] = [:]
-        for part in parts {
-            if let eq = part.firstIndex(of: "=") {
-                opts[String(part[..<eq]).lowercased()] =
-                    String(part[part.index(after: eq)...])
-            }
-        }
-        if let pluginOpts = node.option("plugin-opts") {
-            for part in pluginOpts.split(separator: ";") {
+        var flags: Set<String> = []
+        func absorb(_ list: [String]) {
+            for part in list {
                 if let eq = part.firstIndex(of: "=") {
                     opts[String(part[..<eq]).lowercased()] =
                         String(part[part.index(after: eq)...])
+                } else if !part.isEmpty {
+                    flags.insert(part.lowercased())
                 }
             }
+        }
+        absorb(parts)
+        if let pluginOpts = node.option("plugin-opts") {
+            absorb(splitPluginOpts(pluginOpts))
         }
         switch name {
         case "obfs-local", "obfs", "simple-obfs":
             return try makeObfs(mode: opts["obfs"] ?? "http",
                                 host: opts["obfs-host"] ?? opts["host"],
                                 node: node)
+        case "v2ray-plugin", "v2ray":
+            return try makeV2ray(opts: opts, flags: flags, node: node)
         default:
             throw Upstream.UpstreamError.badNode(
-                "ss plugin \(name) 未实现（节点 \(node.name)，仅支持 simple-obfs http/tls）")
+                "ss plugin \(name) 未实现（节点 \(node.name)，"
+                + "支持 simple-obfs http/tls、v2ray-plugin websocket）")
         }
+    }
+
+    /// SIP003 选项切分：分号分隔，\; \= \\ 转义。
+    static func splitPluginOpts(_ raw: String) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var escaped = false
+        for character in raw {
+            if escaped {
+                current.append(character)
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else if character == ";" {
+                parts.append(current)
+                current = ""
+            } else {
+                current.append(character)
+            }
+        }
+        if escaped { current.append("\\") }
+        parts.append(current)
+        return parts
+    }
+
+    private static func makeV2ray(opts: [String: String],
+                                  flags: Set<String>,
+                                  node: ProxyNode) throws
+        -> ShadowsocksPlugin {
+        let mode = (opts["mode"] ?? "websocket").lowercased()
+        guard mode == "websocket" || mode == "ws" else {
+            throw Upstream.UpstreamError.badNode(
+                "v2ray-plugin mode=\(mode) 未实现（节点 \(node.name)，"
+                + "仅 websocket）")
+        }
+        if let mux = opts["mux"], mux != "0" {
+            throw Upstream.UpstreamError.badNode(
+                "v2ray-plugin mux=\(mux) 未实现（节点 \(node.name)）；"
+                + "请将插件选项改为 mux=0 并同步服务端")
+        }
+        let tls = flags.contains("tls")
+            || ["true", "1", "yes"].contains(
+                (opts["tls"] ?? "").lowercased())
+        let host = opts["host"] ?? node.host ?? ""
+        guard !host.isEmpty else {
+            throw Upstream.UpstreamError.badNode(
+                "节点 \(node.name) v2ray-plugin 缺少 host")
+        }
+        var path = opts["path"] ?? "/"
+        if !path.hasPrefix("/") { path = "/" + path }
+        return .v2rayWebSocket(tls: tls, host: host, path: path)
+    }
+
+    /// v2ray-plugin 是否需要 TLS 传输（dial 时决定）。
+    var requiresTLS: Bool {
+        if case .v2rayWebSocket(let tls, _, _) = self { return tls }
+        return false
+    }
+
+    var tlsServerName: String? {
+        if case .v2rayWebSocket(true, let host, _) = self {
+            return host
+        }
+        return nil
     }
 
     private static func makeObfs(mode: String, host: String?,
@@ -612,11 +751,15 @@ enum ShadowsocksPlugin {
         return .obfs(mode: normalized, host: effectiveHost)
     }
 
-    /// 把插件包装到传输流上。
-    func wrap(_ base: any ByteStream) -> any ByteStream {
+    /// 把插件包装到传输流上（v2ray 需 WS 握手，异步）。
+    func wrap(_ base: any ByteStream) async throws -> any ByteStream {
         switch self {
         case .obfs(let mode, let host):
             return ObfsStream(base: base, mode: mode, host: host)
+        case .v2rayWebSocket(_, let host, let path):
+            return try await WebSocketStream.handshake(
+                over: base, path: path,
+                headers: [("Host", host)], defaultHost: host)
         }
     }
 }

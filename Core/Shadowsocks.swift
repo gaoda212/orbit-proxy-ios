@@ -84,8 +84,13 @@ enum Shadowsocks {
                 host: targetHost, port: targetPort, style: .socks)
             let plugin = try ShadowsocksPlugin.parse(node: node)
             var transport: any ByteStream = try await Upstream.dial(
-                node: node, host: host, port: port, timeout: timeout)
-            if let plugin { transport = plugin.wrap(transport) }
+                node: node, host: host, port: port,
+                useTLS: plugin?.requiresTLS ?? false,
+                tlsServerName: plugin?.tlsServerName,
+                timeout: timeout)
+            if let plugin {
+                transport = try await plugin.wrap(transport)
+            }
             let key = evpBytesToKey(password: password,
                                     keyLength: legacy.keyLength)
             let stream = ShadowsocksLegacyStream(
@@ -102,16 +107,29 @@ enum Shadowsocks {
         let addressHeader = try ProxyAddress.encode(host: targetHost, port: targetPort, style: .socks)
         // plugin 与 2022 PSK 先解析校验，配置错误在建连前明确报错。
         let plugin = try ShadowsocksPlugin.parse(node: node)
-        let psk2022 = method.is2022
-            ? try Shadowsocks2022.parsePSK(password, keyLength: method.keyLength)
+        let pskChain = method.is2022
+            ? try Shadowsocks2022.parsePSKChain(
+                password, keyLength: method.keyLength)
             : nil
+        if let pskChain, pskChain.count > 1, method.isChaCha {
+            throw Upstream.UpstreamError.badNode(
+                "ss 2022 ChaCha 方法不支持多用户 iPSK（SIP023 "
+                + "identity header 为 AES 块，节点 \(node.name)）")
+        }
 
         var transport: any ByteStream = try await Upstream.dial(
-            node: node, host: host, port: port, timeout: timeout)
-        if let plugin { transport = plugin.wrap(transport) }
+            node: node, host: host, port: port,
+            useTLS: plugin?.requiresTLS ?? false,
+            tlsServerName: plugin?.tlsServerName,
+            timeout: timeout)
+        if let plugin {
+            transport = try await plugin.wrap(transport)
+        }
 
-        if method.is2022, let psk = psk2022 {
-            let stream = Shadowsocks2022Stream(base: transport, method: method, psk: psk)
+        if method.is2022, let pskChain, let psk = pskChain.last {
+            let stream = Shadowsocks2022Stream(
+                base: transport, method: method, psk: psk,
+                pskChain: pskChain)
             do {
                 try await stream.sendInitial(addressHeader: addressHeader)
             } catch {

@@ -351,12 +351,15 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
             }
         }
         if peer.endpoint.is_empty() {
-            return Err(
-                "wireguard peer 缺少 endpoint（listen-port 入站模式未实现）"
-                    .into(),
-            );
+            if cfg.wg_listen_port == 0 {
+                return Err(
+                    "wireguard peer 缺少 endpoint（服务端模式请设置 listen-port）"
+                        .into(),
+                );
+            }
+        } else {
+            parse_endpoint(&peer.endpoint)?;
         }
-        parse_endpoint(&peer.endpoint)?;
         if peer.keepalive > 65535 {
             return Err("wireguard keepalive 超出 0-65535".into());
         }
@@ -941,6 +944,18 @@ impl PeerCrypto {
         self.pending = None;
     }
 
+    /// 当前/上一会话的本端索引（listen socket 分发 transport 用）。
+    pub fn session_indices(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(session) = &self.session {
+            out.push(session.our_index);
+        }
+        if let Some(session) = &self.prev_session {
+            out.push(session.our_index);
+        }
+        out
+    }
+
     pub fn send_counter(&self) -> u64 {
         self.session.as_ref().map(|s| s.send_counter).unwrap_or(0)
     }
@@ -1046,7 +1061,7 @@ impl Device for StackDevice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StackEvent {
     TcpConnected { id: u64 },
-    TcpAccepted { id: u64, port: u16 },
+    TcpAccepted { id: u64, port: u16, dst: IpAddr },
     TcpData { id: u64, data: Vec<u8> },
     TcpClosed { id: u64 },
     TcpWritable { id: u64 },
@@ -1083,6 +1098,9 @@ pub struct WgStack {
     /// listen socket（peer 入站/测试用；引擎默认不启用，
     /// allow-peer-access 未实现，见文件头）。
     listen_sockets: Vec<(SocketHandle, u16)>,
+    /// any_ip 拦截（exit-node/advertise-routes 转发用）：
+    /// 任意目的 IP 的 SYN 动态建 listen socket 终结。
+    any_ip: bool,
     next_accept_id: u64,
     next_local_port: u16,
     start: Instant,
@@ -1121,6 +1139,7 @@ impl WgStack {
             tcp_conns: HashMap::new(),
             udp_conns: HashMap::new(),
             listen_sockets: Vec::new(),
+            any_ip: false,
             next_accept_id: 1 << 40,
             next_local_port: 49152,
             start: Instant::now(),
@@ -1265,7 +1284,26 @@ impl WgStack {
             .map_err(|e| format!("wireguard UDP 发送失败：{e}"))
     }
 
+    /// 开启 any_ip 拦截：入站 SYN（任意目的）动态监听终结，
+    /// TcpAccepted 携带目的 IP/端口供引擎转发（exit node）。
+    pub fn set_any_ip(&mut self, enabled: bool) {
+        self.any_ip = enabled;
+        self.iface.set_any_ip(enabled);
+    }
+
     pub fn input_packet(&mut self, packet: Vec<u8>) {
+        if self.any_ip {
+            if let Some(port) = tcp_syn_dst_port(&packet) {
+                if !self
+                    .listen_sockets
+                    .iter()
+                    .any(|(_, p)| *p == port)
+                    && self.listen_sockets.len() < 256
+                {
+                    let _ = self.listen_tcp(port);
+                }
+            }
+        }
         self.device.rx.push_back(packet);
     }
 
@@ -1328,7 +1366,17 @@ impl WgStack {
         });
         for (handle, port) in accepted {
             let id = self.next_accept_id;
-            events.push(StackEvent::TcpAccepted { id, port });
+            let local_dst = self
+                .sockets
+                .get_mut::<tcp::Socket>(handle)
+                .local_endpoint()
+                .map(|e| from_smol_ip(e.addr))
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            events.push(StackEvent::TcpAccepted {
+                id,
+                port,
+                dst: local_dst,
+            });
             self.next_accept_id += 1;
             let dst = self
                 .sockets
@@ -1433,6 +1481,31 @@ impl WgStack {
     }
 }
 
+/// 解析内层 IP 包的 TCP SYN 目的端口（any_ip 拦截用）。
+pub fn tcp_syn_dst_port(packet: &[u8]) -> Option<u16> {
+    if packet.is_empty() {
+        return None;
+    }
+    let (header_len, proto) = match packet[0] >> 4 {
+        4 if packet.len() >= 20 => {
+            (((packet[0] & 0x0f) as usize) * 4, packet[9])
+        }
+        6 if packet.len() >= 40 => (40, packet[6]),
+        _ => return None,
+    };
+    if proto != 6 || packet.len() < header_len + 14 {
+        return None;
+    }
+    let flags = packet[header_len + 13];
+    if flags & 0x02 == 0 || flags & 0x10 != 0 {
+        return None; // 非 SYN 或 SYN-ACK
+    }
+    Some(u16::from_be_bytes([
+        packet[header_len + 2],
+        packet[header_len + 3],
+    ]))
+}
+
 fn to_smol_ip(ip: IpAddr) -> IpAddress {
     match ip {
         IpAddr::V4(v4) => IpAddress::Ipv4(v4),
@@ -1505,6 +1578,8 @@ pub struct WgEngine {
     inbound_tx: Option<mpsc::Sender<WgCmd>>,
     dns_pending: HashMap<u64, PendingDns>,
     next_dns: u64,
+    /// listen-port 服务端 socket（入站握手/漫游 endpoint）。
+    listen_socket: Option<Arc<tokio::net::UdpSocket>>,
 }
 
 impl WgEngine {
@@ -1528,7 +1603,11 @@ impl WgEngine {
         }
         let mut peers = Vec::new();
         for peer in &cfg.peers {
-            let (host, port) = parse_endpoint(&peer.endpoint)?;
+            let (host, port) = if peer.endpoint.is_empty() {
+                (String::new(), 0)
+            } else {
+                parse_endpoint(&peer.endpoint)?
+            };
             let client_id = if peer.client_id.is_empty() {
                 None
             } else {
@@ -1577,6 +1656,7 @@ impl WgEngine {
             inbound_tx: None,
             dns_pending: HashMap::new(),
             next_dns: 0,
+            listen_socket: None,
         })
     }
 
@@ -1615,12 +1695,30 @@ impl WgEngine {
     }
 
     async fn send_raw(&mut self, peer_idx: usize, msg: &[u8]) {
+        // 服务端模式：经 listen socket 回发到漫游 endpoint。
+        if self.peers[peer_idx].socket.is_none() {
+            if let (Some(listen), Some(addr)) = (
+                self.listen_socket.clone(),
+                self.peers[peer_idx].endpoint_addr,
+            ) {
+                let _ = listen.send_to(msg, addr).await;
+                return;
+            }
+            if self.peers[peer_idx].endpoint_host.is_empty() {
+                return; // 尚不知 peer endpoint，无法主动发送
+            }
+        }
         if let Ok(socket) = self.ensure_socket(peer_idx).await {
             let _ = socket.send(msg).await;
         }
     }
 
     async fn initiate_handshake(&mut self, peer_idx: usize) {
+        if self.peers[peer_idx].endpoint_host.is_empty()
+            && self.peers[peer_idx].endpoint_addr.is_none()
+        {
+            return; // 服务端模式等 peer 先握手
+        }
         // 域名 endpoint 每次握手前重解析（地址变化可恢复）。
         if self.peers[peer_idx]
             .endpoint_host
@@ -1696,6 +1794,15 @@ impl WgEngine {
     }
 
     async fn handle_datagram(&mut self, peer_idx: usize, data: &[u8]) {
+        self.handle_datagram_from(peer_idx, data, None).await;
+    }
+
+    async fn handle_datagram_from(
+        &mut self,
+        peer_idx: usize,
+        data: &[u8],
+        source: Option<SocketAddr>,
+    ) {
         if data.is_empty() {
             return;
         }
@@ -1711,6 +1818,9 @@ impl WgEngine {
         match data[0] {
             MSG_RESPONSE => {
                 if self.peers[peer_idx].crypto.handle_response(data).is_ok() {
+                    if let Some(addr) = source {
+                        self.peers[peer_idx].endpoint_addr = Some(addr);
+                    }
                     self.flush_queued(peer_idx).await;
                 }
             }
@@ -1718,7 +1828,11 @@ impl WgEngine {
                 if let Ok(resp) =
                     self.peers[peer_idx].crypto.handle_initiation(data)
                 {
+                    if let Some(addr) = source {
+                        self.peers[peer_idx].endpoint_addr = Some(addr);
+                    }
                     self.send_raw(peer_idx, &resp).await;
+                    self.flush_queued(peer_idx).await;
                 }
             }
             MSG_COOKIE => {
@@ -1742,6 +1856,37 @@ impl WgEngine {
                             .any(|n| n.contains(src))
                         {
                             return;
+                        }
+                    }
+                    if let Some(addr) = source {
+                        // endpoint 漫游：认证通过的 transport
+                        // 更新 peer 当前 endpoint。
+                        self.peers[peer_idx].endpoint_addr = Some(addr);
+                    }
+                    // 转发：目的非本机且路由到其它 peer 时
+                    // peer 间转发（服务端/中继模式）。
+                    if let Some(dst) = ip_packet_dst(&packet) {
+                        let is_self = self
+                            .cfg
+                            .self_ip
+                            .parse::<IpAddr>()
+                            .map(|ip| ip == dst)
+                            .unwrap_or(false)
+                            || self
+                                .cfg
+                                .self_ip_v6
+                                .parse::<IpAddr>()
+                                .map(|ip| ip == dst)
+                                .unwrap_or(false);
+                        if !is_self {
+                            if let Some(next) =
+                                route_peer(&self.allowed_lists(), dst)
+                            {
+                                if next != peer_idx {
+                                    self.send_ip_packet(packet).await;
+                                    return;
+                                }
+                            }
                         }
                     }
                     // 被动 keepalive：收到数据后 10s 内无发送则回空包。
@@ -1768,7 +1913,7 @@ impl WgEngine {
                     self.tcp_connected.insert(id, true);
                     (self.sink)(id, Event::Connected);
                 }
-                StackEvent::TcpAccepted { id, port } => {
+                StackEvent::TcpAccepted { id, port, dst: _ } => {
                     self.tcp_connected.insert(id, true);
                     // 入站转发到本机同端口服务。
                     if let Some(tx) = self.inbound_tx.clone() {
@@ -2076,6 +2221,29 @@ impl WgEngine {
     pub async fn run(mut self, mut cmd_rx: mpsc::Receiver<WgCmd>) {
         let (inbound_tx, mut inbound_rx) = mpsc::channel::<WgCmd>(256);
         self.inbound_tx = Some(inbound_tx);
+        // listen-port 服务端模式：绑定 UDP 监听入站握手。
+        if self.cfg.wg_listen_port != 0 {
+            let bind_v6: SocketAddr =
+                format!("[::]:{}", self.cfg.wg_listen_port)
+                    .parse()
+                    .unwrap();
+            match tokio::net::UdpSocket::bind(bind_v6).await {
+                Ok(socket) => {
+                    self.listen_socket = Some(Arc::new(socket));
+                }
+                Err(_) => {
+                    let bind_v4: SocketAddr =
+                        format!("0.0.0.0:{}", self.cfg.wg_listen_port)
+                            .parse()
+                            .unwrap();
+                    if let Ok(socket) =
+                        tokio::net::UdpSocket::bind(bind_v4).await
+                    {
+                        self.listen_socket = Some(Arc::new(socket));
+                    }
+                }
+            }
+        }
         // keepalive peer 预先握手（Surge Mac 暖机语义的近似：
         // 有 keepalive 即维持会话）。
         for idx in 0..self.peers.len() {
@@ -2149,8 +2317,79 @@ impl WgEngine {
                         self.handle_datagram(peer_idx, &data).await;
                     }
                 }
+                listened = recv_listen(self.listen_socket.clone()) => {
+                    if let Some((data, source)) = listened {
+                        self.handle_listen_datagram(&data, source).await;
+                    }
+                }
             }
         }
+    }
+}
+
+impl WgEngine {
+    /// listen socket 入站分发：initiation 逐 peer 试解密
+    /// （静态公钥匹配者成功）；transport 按 receiver index；
+    /// response/cookie 逐 peer 试处理。
+    async fn handle_listen_datagram(
+        &mut self,
+        data: &[u8],
+        source: SocketAddr,
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        match data[0] {
+            MSG_TRANSPORT if data.len() >= 8 => {
+                let receiver =
+                    u32::from_le_bytes(data[4..8].try_into().unwrap());
+                for idx in 0..self.peers.len() {
+                    if self.peers[idx]
+                        .crypto
+                        .session_indices()
+                        .contains(&receiver)
+                    {
+                        self.handle_datagram_from(idx, data, Some(source))
+                            .await;
+                        return;
+                    }
+                }
+            }
+            MSG_INITIATION | MSG_RESPONSE | MSG_COOKIE => {
+                for idx in 0..self.peers.len() {
+                    // 以 endpoint 已知 peer 优先尝试顺序不重要：
+                    // 密码学校验失败即跳过（不产生副作用，
+                    // handle_initiation 失败在状态变更前返回，
+                    // 时间戳重放检查在静态公钥匹配后）。
+                    let before = self.peers[idx].crypto.has_session();
+                    self.handle_datagram_from(idx, data, Some(source))
+                        .await;
+                    if self.peers[idx].endpoint_addr == Some(source)
+                        && (self.peers[idx].crypto.has_session() || before)
+                    {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn recv_listen(
+    socket: Option<Arc<tokio::net::UdpSocket>>,
+) -> Option<(Vec<u8>, SocketAddr)> {
+    let Some(socket) = socket else {
+        std::future::pending::<()>().await;
+        return None;
+    };
+    let mut buf = vec![0u8; 65535];
+    match socket.recv_from(&mut buf).await {
+        Ok((n, source)) => {
+            buf.truncate(n);
+            Some((buf, source))
+        }
+        Err(_) => None,
     }
 }
 
@@ -2303,4 +2542,132 @@ pub fn parse_dns_response(data: &[u8], expect_id: u16) -> Option<IpAddr> {
         pos = rdata + rdlen;
     }
     None
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+    use crate::config::WgPeerConfig;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[tokio::test]
+    async fn listen_port_handshake_and_peer_forwarding() {
+        let server_private = random_key();
+        let server_public = public_from_private(&server_private);
+        let a_private = random_key();
+        let a_public = public_from_private(&a_private);
+        let b_private = random_key();
+        let b_public = public_from_private(&b_private);
+
+        // B 的 UDP socket（服务端经 endpoint 主动联系 B 前，
+        // B 先向 listen port 发 initiation 建立会话）。
+        let b_socket =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b_addr = b_socket.local_addr().unwrap();
+        let a_socket =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // 选空闲 listen port。
+        let probe =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut cfg = NodeConfig::default();
+        cfg.protocol = crate::config::ProtocolKind::Wireguard;
+        cfg.private_key = hex(&server_private);
+        cfg.self_ip = "10.0.0.1".into();
+        cfg.wg_listen_port = listen_port;
+        cfg.peers = vec![
+            WgPeerConfig {
+                public_key: hex(&a_public),
+                preshared_key: String::new(),
+                allowed_ips: vec!["10.0.0.2/32".into()],
+                endpoint: String::new(),
+                keepalive: 0,
+                client_id: String::new(),
+            },
+            WgPeerConfig {
+                public_key: hex(&b_public),
+                preshared_key: String::new(),
+                allowed_ips: vec!["10.0.0.3/32".into()],
+                endpoint: b_addr.to_string(),
+                keepalive: 0,
+                client_id: String::new(),
+            },
+        ];
+        let sink: EventSink = std::sync::Arc::new(|_, _| {});
+        let engine = WgEngine::new(cfg, sink).unwrap();
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<WgCmd>(16);
+        tokio::spawn(engine.run(cmd_rx));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let server_addr: SocketAddr =
+            format!("127.0.0.1:{listen_port}").parse().unwrap();
+
+        // B 握手。
+        let mut b_crypto =
+            PeerCrypto::new(b_private, server_public, [0u8; 32], None);
+        let initiation = b_crypto.create_initiation();
+        if let Err(e) =
+            b_socket.send_to(&initiation, server_addr).await
+        {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                // 沙箱环境禁止 UDP 发送时跳过（CI 正常执行）。
+                return;
+            }
+            panic!("send initiation failed: {e}");
+        }
+        let mut buf = vec![0u8; 2048];
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            b_socket.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(buf[0], MSG_RESPONSE);
+        b_crypto.handle_response(&buf[..n]).unwrap();
+
+        // A 握手（无 endpoint 配置，靠 listen 入站 + 漫游）。
+        let mut a_crypto =
+            PeerCrypto::new(a_private, server_public, [0u8; 32], None);
+        let initiation = a_crypto.create_initiation();
+        a_socket
+            .send_to(&initiation, server_addr)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            a_socket.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(buf[0], MSG_RESPONSE);
+        a_crypto.handle_response(&buf[..n]).unwrap();
+
+        // A 发内层包 dst=10.0.0.3（B），服务端应转发给 B。
+        let mut packet = vec![0u8; 28];
+        packet[0] = 0x45;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 3]);
+        packet[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+        let encrypted = a_crypto.encrypt_transport(&packet).unwrap();
+        a_socket.send_to(&encrypted, server_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            b_socket.recv_from(&mut buf),
+        )
+        .await
+        .expect("服务端应把 A 的包转发给 B")
+        .unwrap();
+        assert_eq!(buf[0], MSG_TRANSPORT);
+        let plain = b_crypto.decrypt_transport(&buf[..n]).unwrap();
+        assert_eq!(plain, packet);
+    }
 }

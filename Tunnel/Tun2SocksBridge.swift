@@ -272,7 +272,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
         let decision = engine.decision(
             host: targetHost, port: dstPort,
             context: RuleMatchContext(protocolName: "TCP",
-                                      inboundPort: dstPort))
+                                      inboundPort: dstPort)
+                .withCurrentNetwork())
         let node = decision.node
         if node.kind == .reject {
             NSLog("[Orbit] TCP REJECT \(targetHost):\(dstPort)（\(decision.rule)）")

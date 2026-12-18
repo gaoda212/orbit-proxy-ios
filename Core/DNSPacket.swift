@@ -516,6 +516,15 @@ public struct DNSConfig {
     /// DoT 端点（tls://host[:853]）；DoQ（quic://）见 Rust DNS-over-QUIC。
     public var dotEndpoints: [(host: String, port: Int)] = []
     public var doqEndpoints: [(host: String, port: Int)] = []
+    /// DoH3 端点（h3://host[:443]/path，经 Rust h3 核心，
+    /// 真 HTTP/3 不降级 DoH/明文）。
+    public var doh3Endpoints: [(host: String, port: Int, path: String)] = []
+    /// tcp:// 明文 DNS-over-TCP 端点（encrypted-dns-server
+    /// 里的 tcp:// 形式，手册语义为明文 TCP）。
+    public var tcpServers: [DNSServerEndpoint] = []
+    /// encrypted-dns-server=off（[SSID Setting] 覆盖常用）：
+    /// 显式关闭加密 DNS，回落 dns-server 明文。
+    public var encryptedDisabled: Bool = false
     /// always-real-ip 域名模式：Fake-IP 开启时这些域名仍真实解析。
     public var alwaysRealIPPatterns: [String] = []
     /// hijack-dns：true 或服务器列表；本实现 UDP/53 恒拦截，
@@ -562,27 +571,50 @@ public struct DNSConfig {
         if let raw = lowered["encrypted-dns-server"]?
             .trimmingCharacters(in: .whitespaces), !raw.isEmpty {
             config.hasExplicitDNSSettings = true
-            config.upstreamConfigured = true
-            for item in raw.split(separator: ",") {
-                let token = item.trimmingCharacters(in: .whitespaces)
-                if token.isEmpty { continue }
-                if let url = URL(string: token),
-                   url.scheme?.lowercased() == "https", url.host != nil {
-                    config.dohURLs.append(url)
-                } else if let url = URL(string: token),
-                          url.scheme?.lowercased() == "tls",
-                          let host = url.host {
-                    config.dotEndpoints.append((host, url.port ?? 853))
-                } else if let url = URL(string: token),
-                          url.scheme?.lowercased() == "quic",
-                          let host = url.host {
-                    config.doqEndpoints.append((host, url.port ?? 853))
-                } else {
-                    config.issues.append(
-                        "encrypted-dns-server 项无法解析（支持 https DoH / tls DoT / quic DoQ）：\(token)（已忽略）")
+            if raw.lowercased() == "off" {
+                config.encryptedDisabled = true
+            } else {
+                config.upstreamConfigured = true
+                for item in raw.split(separator: ",") {
+                    let token = item.trimmingCharacters(in: .whitespaces)
+                    if token.isEmpty { continue }
+                    let url = URL(string: token)
+                    switch url?.scheme?.lowercased() {
+                    case "https" where url?.host != nil:
+                        config.dohURLs.append(url!)
+                    case "h3":
+                        if let host = url?.host {
+                            let path = (url?.path.isEmpty == false)
+                                ? url!.path : "/dns-query"
+                            config.doh3Endpoints.append(
+                                (host, url?.port ?? 443, path))
+                        } else {
+                            config.issues.append(
+                                "encrypted-dns-server h3 项缺主机：\(token)（已忽略）")
+                        }
+                    case "tls":
+                        if let host = url?.host {
+                            config.dotEndpoints.append(
+                                (host, url?.port ?? 853))
+                        }
+                    case "quic":
+                        if let host = url?.host {
+                            config.doqEndpoints.append(
+                                (host, url?.port ?? 853))
+                        }
+                    case "tcp":
+                        if let host = url?.host {
+                            config.tcpServers.append(DNSServerEndpoint(
+                                host: host,
+                                port: UInt16(url?.port ?? 53)))
+                        }
+                    default:
+                        config.issues.append(
+                            "encrypted-dns-server 项无法解析（支持 https DoH / h3 DoH3 / tls DoT / quic DoQ / tcp 明文TCP / off）：\(token)（已忽略）")
+                    }
                 }
+                config.dohURL = config.dohURLs.first
             }
-            config.dohURL = config.dohURLs.first
         }
         if let raw = lowered["always-real-ip"] {
             config.hasExplicitDNSSettings = true
@@ -790,5 +822,23 @@ public final class FakeIPPool: @unchecked Sendable {
     static func bytes(of value: UInt32) -> [UInt8] {
         [UInt8(value >> 24), UInt8((value >> 16) & 0xFF),
          UInt8((value >> 8) & 0xFF), UInt8(value & 0xFF)]
+    }
+}
+
+/// DNS 预取（近过期刷新）策略：缓存命中且剩余 TTL 进入
+/// 刷新窗口时，后台提前重查更新缓存，客户端先拿到旧应答
+/// 不等待；失败保留旧条目至过期。窗口 = min(30s, TTL 的
+/// 20%)，且 TTL 至少 20s 才预取（短 TTL 刷新收益低、
+/// 易放大上游查询）。并发/频率上限在 DNSService 执行。
+public enum DNSPrefetchPlanner {
+    public static let maxConcurrent = 8
+    public static let minIntervalPerKey: TimeInterval = 10
+
+    public static func shouldRefresh(remainingTTL: TimeInterval,
+                                     originalTTL: TimeInterval)
+        -> Bool {
+        guard originalTTL >= 20, remainingTTL > 0 else { return false }
+        let window = min(30, originalTTL * 0.2)
+        return remainingTTL <= window
     }
 }

@@ -313,6 +313,15 @@ public enum RemoteResources {
     // MARK: - 合并缓存到 Profile / 引擎
 
     /// 配置里引用的全部远程资源 URL（规则集 + policy-path），去重保序。
+    /// [Host] 的 RULE-SET:/DOMAIN-SET: 前缀引用
+    /// （与 [Rule] 同 URL 共享下载/缓存）。
+    public static func hostSetReferences(profile: Profile)
+        -> [(key: String, isDomainSet: Bool)] {
+        profile.hosts.compactMap {
+            HostMatcher.setReference(pattern: $0.pattern)
+        }
+    }
+
     public static func remoteResourceURLs(profile: Profile) -> [String] {
         var seen: Set<String> = []
         var urls: [String] = []
@@ -320,6 +329,12 @@ public enum RemoteResources {
             // 内置集（LAN / GEOSITE-* / CN-DOMAINS）不走远程下载。
             guard !isBuiltinRuleSetName(rule.value) else { continue }
             if seen.insert(rule.value).inserted { urls.append(rule.value) }
+        }
+        for reference in hostSetReferences(profile: profile) {
+            guard !isBuiltinRuleSetName(reference.key) else { continue }
+            if seen.insert(reference.key).inserted {
+                urls.append(reference.key)
+            }
         }
         for group in profile.groups {
             if let path = group.policyPath, seen.insert(path).inserted {
@@ -334,8 +349,16 @@ public enum RemoteResources {
     public static func cachedRuleSets(profile: Profile,
                                       directory: URL? = nil) -> [String: [Rule]] {
         var sets: [String: [Rule]] = [:]
-        for rule in profile.rules
-        where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
+        // [Rule] 与 [Host] 集合引用合并（同 key 只解析一次）。
+        var references: [(key: String, isDomainSet: Bool)] =
+            profile.rules
+            .filter { $0.type == "RULE-SET" || $0.type == "DOMAIN-SET" }
+            .map { ($0.value, $0.type == "DOMAIN-SET") }
+        references += hostSetReferences(profile: profile)
+        for reference in references {
+            let rule = (value: reference.key,
+                        type: reference.isDomainSet
+                            ? "DOMAIN-SET" : "RULE-SET")
             guard sets[rule.value] == nil else { continue }
             // 内置集：RULE-SET,LAN / GEOSITE-<名单> / CN-DOMAINS
             // （数据随 App 打包，见 Resources/Data/LICENSES.md）。

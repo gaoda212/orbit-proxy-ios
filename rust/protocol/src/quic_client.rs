@@ -384,6 +384,12 @@ impl Manager {
                 });
                 return Ok(());
             }
+            ProtocolKind::Socks5 | ProtocolKind::Http => {
+                return Err(
+                    "socks5/http 节点仅作 underlying-proxy 前置，不直接分派"
+                        .into(),
+                );
+            }
             ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
         }
         let shared = self.shared_conn(cfg, cfg_json.to_string());
@@ -543,6 +549,12 @@ impl Manager {
                     .await;
                 });
                 return Ok(());
+            }
+            ProtocolKind::Socks5 | ProtocolKind::Http => {
+                return Err(
+                    "socks5/http 节点仅作 underlying-proxy 前置，不直接分派"
+                        .into(),
+                );
             }
             ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
         }
@@ -923,6 +935,8 @@ async fn dial_addr(
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
         | ProtocolKind::Trusttunnel
+        | ProtocolKind::Socks5
+        | ProtocolKind::Http
         | ProtocolKind::Vless => {
             unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC dial")
         }
@@ -1385,6 +1399,8 @@ async fn open_tcp_stream(
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
         | ProtocolKind::Trusttunnel
+        | ProtocolKind::Socks5
+        | ProtocolKind::Http
         | ProtocolKind::Vless => {
             unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC 流")
         }
@@ -1889,6 +1905,8 @@ async fn send_udp_datagram(
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
         | ProtocolKind::Trusttunnel
+        | ProtocolKind::Socks5
+        | ProtocolKind::Http
         | ProtocolKind::Vless => {
             unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC datagram")
         }
@@ -1988,6 +2006,8 @@ fn dispatch_udp(
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
         | ProtocolKind::Trusttunnel
+        | ProtocolKind::Socks5
+        | ProtocolKind::Http
         | ProtocolKind::Vless => return,
     };
     if let Some(payload) = payload {

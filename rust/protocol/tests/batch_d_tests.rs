@@ -889,7 +889,7 @@ async fn tailscale_engine_loopback_derp_only() {
         force_http: true,
     };
     let (peer_derp_tx, mut peer_derp_rx) =
-        connect_derp(&derp_node, &peer_identity, true)
+        connect_derp(&derp_node, &peer_identity, true, false)
             .await
             .unwrap();
     let engine_node_public =

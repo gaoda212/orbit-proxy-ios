@@ -19,13 +19,17 @@ public struct RuleMatchContext: Equatable, Sendable {
     public var sourcePort: Int?
     /// 网络类型 WIFI / CELLULAR / WIRED，供 subnet 组 TYPE 条件。
     public var networkType: String?
-    /// 当前 Wi-Fi SSID（NEHotspotNetwork 取得，需 entitlement/定位；取不到 nil）。
+    /// 当前 Wi-Fi SSID（NEHotspotNetwork 取得，需 wifi-info
+    /// entitlement + 位置/VPN 条件；取不到 nil 优雅降级）。
     public var ssid: String?
+    /// 当前 Wi-Fi BSSID（同上）。
+    public var bssid: String?
     public init(userAgent: String? = nil, url: String? = nil,
                 protocolName: String? = nil, inboundPort: Int? = nil,
                 sourceIP: String? = nil, sourcePort: Int? = nil,
                 networkType: String? = nil,
-                ssid: String? = nil) {
+                ssid: String? = nil,
+                bssid: String? = nil) {
         self.userAgent = userAgent
         self.url = url
         self.protocolName = protocolName
@@ -34,6 +38,7 @@ public struct RuleMatchContext: Equatable, Sendable {
         self.sourcePort = sourcePort
         self.networkType = networkType
         self.ssid = ssid
+        self.bssid = bssid
     }
     public static let none = RuleMatchContext()
 }
@@ -159,12 +164,17 @@ public final class RuleEngine: @unchecked Sendable {
     public init(profile: Profile) {
         self._profile = profile
         Upstream.registerNodes(profile.proxies)
+        Upstream.registerKeystore(profile: profile)
         for g in profile.groups where g.kind == .select {
             if let s = g.selected { _selections[g.name] = s }
         }
     }
 
-    public func update(profile: Profile) { self.profile = profile }
+    public func update(profile: Profile) {
+        self.profile = profile
+        Upstream.registerNodes(profile.proxies)
+        Upstream.registerKeystore(profile: profile)
+    }
 
     /// 原子合并一轮测速结果：成功更新、失败（tested 中无结果）删除旧值。
     /// 避免调用方「读整表→改→写回」与转发线程并发时互相覆盖。
@@ -182,7 +192,8 @@ public final class RuleEngine: @unchecked Sendable {
                        context: RuleMatchContext = .none) -> ProxyNode {
         let policy = matchPolicy(host: host.lowercased(), port: port,
                                  context: context)
-        return resolve(policy: policy, depth: 0, targetHost: host.lowercased())
+        return resolve(policy: policy, depth: 0,
+                       targetHost: host.lowercased(), context: context)
     }
 
     /// 返回命中的策略名（未命中且无 FINAL 时返回 DIRECT）。
@@ -222,6 +233,13 @@ public final class RuleEngine: @unchecked Sendable {
                          context: RuleMatchContext = .none)
         -> (node: ProxyNode, rule: String) {
         lock.lock(); defer { lock.unlock() }
+        // [SSID Setting] suspend=true：命中网络整体直连
+        // （家用 Wi-Fi 暂停代理）。SSID 取不到时不生效。
+        if _profile.isSuspended(ssid: context.ssid,
+                                bssid: context.bssid,
+                                networkType: context.networkType) {
+            return (.direct, "SSID-SETTING-SUSPEND")
+        }
         if _outboundMode == "direct" {
             return (.direct, "OUTBOUND-DIRECT")
         }
@@ -283,6 +301,13 @@ public final class RuleEngine: @unchecked Sendable {
                 return false
             }
             return Self.ipv6CIDRContains(network: v, host: ip)
+        case "SUBNET":
+            // SUBNET,SSID:MyHome,DIRECT / SUBNET,TYPE:WIFI,DIRECT
+            let snapshot = NetworkSnapshot(
+                ssid: context.ssid, bssid: context.bssid,
+                networkType: context.networkType)
+            return Self.subnetExpressionMatches(rule.value,
+                                                snapshot: snapshot)
         case "FINAL": return true
         case "GEOIP":
             // IP 字面量或已解析域名（DNS 缓存）查库；no-resolve 时
@@ -529,14 +554,15 @@ public final class RuleEngine: @unchecked Sendable {
     /// load-balance：在可用成员（有延迟数据者优先）间轮询，
     /// persistent=true 时同目标主机固定同一成员；
     /// smart：延迟加权近似（最低延迟优先，容差内按延迟倒数加权轮询）；
-    /// subnet：按 TYPE 条件/default 选成员（SSID 等条件 iOS 不可判定）。
+    /// subnet：按 SSID/BSSID/TYPE 条件/default 选成员。
     public func resolve(policy: String, depth: Int,
                         targetHost: String? = nil,
                         context: RuleMatchContext = .none) -> ProxyNode {
         lock.lock(); defer { lock.unlock() }
         guard depth < 8 else { return .reject }
-        if ["REJECT-TINYGIF", "REJECT-DICT", "REJECT-200"].contains(policy) {
-            return .reject
+        if let variant = RejectVariant(policyName: policy),
+           policy.uppercased() != "REJECT" {
+            return variant.node()
         }
         if let node = _profile.proxy(named: policy) { return node }
         guard let rawGroup = _profile.group(named: policy) else { return .direct }
@@ -645,6 +671,16 @@ public final class RuleEngine: @unchecked Sendable {
             if let ssid = context.ssid {
                 for (condition, member) in group.conditions
                 where condition.uppercased() == "SSID:" + ssid.uppercased() {
+                    chosen = member
+                    break
+                }
+            }
+            if chosen == nil, let bssid = context.bssid {
+                let normalized = Self.normalizeBSSID(bssid)
+                for (condition, member) in group.conditions
+                where condition.uppercased().hasPrefix("BSSID:")
+                    && Self.normalizeBSSID(
+                        String(condition.dropFirst(6))) == normalized {
                     chosen = member
                     break
                 }

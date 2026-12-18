@@ -8,7 +8,10 @@
 // provider deprecated，后续评估 aws-lc-rs 的 iOS 构建可行性）。
 #![allow(deprecated)]
 
+pub mod chain;
 pub mod config;
+pub mod proto_ext;
+pub mod doh3;
 pub mod doq;
 pub mod ffi;
 pub mod quic_client;

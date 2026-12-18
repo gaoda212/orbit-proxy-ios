@@ -1,0 +1,2784 @@
+import Foundation
+
+/// jq 引擎（Body Rewrite 的 http-request-jq / http-response-jq）。
+///
+/// 实现 jq 1.7 的常用子集，足以覆盖社区模块的典型表达式：
+/// 管道/逗号流、路径与迭代/切片、赋值与更新赋值（含
+/// del/setpath/getpath）、对象/数组构造与字符串插值、
+/// if/try、变量绑定（as $x）、比较与算术、// 与 and/or、
+/// 以及常用内置函数（map/select/with_entries/sort_by/
+/// group_by/unique_by/test/match/sub/gsub/split/join/
+/// walk/recurse/limit/first/any/all 等）。
+///
+/// 未实现（明确报错、规则不生效，不假装）：def 自定义
+/// 函数、reduce/foreach、$__loc__/input/inputs、日期函数、
+/// 格式化字符串（@csv/@base64 等）、模块 import/include。
+/// 求值有步数与输出数上限，防恶意表达式卡死 Tunnel。
+public enum JQEngine {
+    public enum JQError: Error, Equatable, CustomStringConvertible {
+        case parse(String)
+        case runtime(String)
+        case unsupported(String)
+        case limitExceeded(String)
+        public var description: String {
+            switch self {
+            case .parse(let m): return "jq 语法错误：\(m)"
+            case .runtime(let m): return "jq 运行错误：\(m)"
+            case .unsupported(let m): return "jq 未支持：\(m)"
+            case .limitExceeded(let m): return "jq 超限：\(m)"
+            }
+        }
+    }
+
+    public static let maxSteps = 3_000_000
+    public static let maxOutputs = 10_000
+    public static let maxExpressionLength = 65_536
+
+    /// 对 JSON 文本运行 jq 程序，返回全部输出的 JSON 文本
+    /// 数组（空数组 = 无输出，调用方按 Surge 语义保留原文）。
+    public static func evaluate(program: String,
+                                jsonText: String) throws -> [String] {
+        let values = try evaluateValues(program: program,
+                                        jsonText: jsonText)
+        return values.map { $0.jsonText }
+    }
+
+    /// Body Rewrite 入口：取第一个输出替换 body；
+    /// 无输出/解析失败返回 nil（保留原文）。
+    public static func applyFirst(program: String,
+                                  toJSONText text: String) -> String? {
+        guard let outputs = try? evaluate(program: program,
+                                          jsonText: text),
+              let first = outputs.first else { return nil }
+        return first
+    }
+
+    static func evaluateValues(program: String,
+                               jsonText: String) throws -> [JQValue] {
+        guard program.count <= maxExpressionLength else {
+            throw JQError.limitExceeded(
+                "表达式超过 \(maxExpressionLength) 字符")
+        }
+        let input = try JQValue.parseJSON(jsonText)
+        var parser = JQParser(program: program)
+        let expr = try parser.parseProgram()
+        let context = JQContext()
+        let outputs = try JQEvaluator(context: context).eval(
+            expr, input: input, variables: [:])
+        guard outputs.count <= maxOutputs else {
+            throw JQError.limitExceeded("输出超过 \(maxOutputs) 个")
+        }
+        return outputs
+    }
+}
+
+/// jq 值：对象保序（键值对数组），数字统一 Double。
+enum JQValue: Equatable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([JQValue])
+    case object([(String, JQValue)])
+
+    static func == (lhs: JQValue, rhs: JQValue) -> Bool {
+        switch (lhs, rhs) {
+        case (.null, .null): return true
+        case (.bool(let a), .bool(let b)): return a == b
+        case (.number(let a), .number(let b)): return a == b
+        case (.string(let a), .string(let b)): return a == b
+        case (.array(let a), .array(let b)): return a == b
+        case (.object(let a), .object(let b)):
+            return a.count == b.count && zip(a, b).allSatisfy {
+                $0.0 == $1.0 && $0.1 == $1.1
+            }
+        default: return false
+        }
+    }
+
+    var typeName: String {
+        switch self {
+        case .null: return "null"
+        case .bool: return "boolean"
+        case .number: return "number"
+        case .string: return "string"
+        case .array: return "array"
+        case .object: return "object"
+        }
+    }
+
+    var isTruthy: Bool {
+        switch self {
+        case .null, .bool(false): return false
+        default: return true
+        }
+    }
+
+    func field(_ key: String) -> JQValue {
+        switch self {
+        case .null: return .null
+        case .object(let pairs):
+            return pairs.first(where: { $0.0 == key })?.1 ?? .null
+        default:
+            return .null   // 类型错误由调用方按需检查
+        }
+    }
+
+    /// jq 排序序：null < false < true < number < string
+    /// < array < object。
+    func compare(to other: JQValue) -> Int {
+        func rank(_ value: JQValue) -> Int {
+            switch value {
+            case .null: return 0
+            case .bool(false): return 1
+            case .bool(true): return 2
+            case .number: return 3
+            case .string: return 4
+            case .array: return 5
+            case .object: return 6
+            }
+        }
+        let ra = rank(self), rb = rank(other)
+        if ra != rb { return ra < rb ? -1 : 1 }
+        switch (self, other) {
+        case (.number(let a), .number(let b)):
+            return a == b ? 0 : (a < b ? -1 : 1)
+        case (.string(let a), .string(let b)):
+            return a == b ? 0 : (a < b ? -1 : 1)
+        case (.array(let a), .array(let b)):
+            for (x, y) in zip(a, b) {
+                let c = x.compare(to: y)
+                if c != 0 { return c }
+            }
+            return a.count == b.count ? 0 : (a.count < b.count ? -1 : 1)
+        case (.object(let a), .object(let b)):
+            // jq 对象比较：先比排序后的键数组，再逐值比。
+            let aSorted = a.sorted { $0.0 < $1.0 }
+            let bSorted = b.sorted { $0.0 < $1.0 }
+            let keysCompare = JQValue.array(aSorted.map { .string($0.0) })
+                .compare(to: .array(bSorted.map { .string($0.0) }))
+            if keysCompare != 0 { return keysCompare }
+            for (x, y) in zip(aSorted, bSorted) {
+                let c = x.1.compare(to: y.1)
+                if c != 0 { return c }
+            }
+            return 0
+        default:
+            return 0
+        }
+    }
+
+    var jsonText: String {
+        switch self {
+        case .null: return "null"
+        case .bool(let b): return b ? "true" : "false"
+        case .number(let n): return Self.formatNumber(n)
+        case .string(let s): return Self.quote(s)
+        case .array(let items):
+            return "[" + items.map(\.jsonText).joined(separator: ",")
+                + "]"
+        case .object(let pairs):
+            return "{" + pairs.map {
+                Self.quote($0.0) + ":" + $0.1.jsonText
+            }.joined(separator: ",") + "}"
+        }
+    }
+
+    static func formatNumber(_ n: Double) -> String {
+        if n.isNaN || n.isInfinite { return "null" }
+        if n == n.rounded(), abs(n) < 1e15 {
+            return String(Int64(n))
+        }
+        var text = String(n)
+        if text.hasSuffix(".0") { text = String(text.dropLast(2)) }
+        return text
+    }
+
+    static func quote(_ s: String) -> String {
+        var out = "\""
+        for scalar in s.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if scalar.value < 0x20 {
+                    out += String(format: "\\u%04x", scalar.value)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return out + "\""
+    }
+
+    // MARK: JSON 解析（保序、深度上限）
+
+    static func parseJSON(_ text: String) throws -> JQValue {
+        var parser = JSONValueParser(text: text)
+        let value = try parser.parseValue(depth: 0)
+        parser.skipWhitespace()
+        guard parser.atEnd else {
+            throw JQEngine.JQError.parse("JSON 文本有尾随内容")
+        }
+        return value
+    }
+}
+
+private struct JSONValueParser {
+    let chars: [Character]
+    var index = 0
+    var atEnd: Bool { index >= chars.count }
+
+    init(text: String) { chars = Array(text) }
+
+    mutating func skipWhitespace() {
+        while index < chars.count,
+              chars[index] == " " || chars[index] == "\n"
+                || chars[index] == "\r" || chars[index] == "\t" {
+            index += 1
+        }
+    }
+
+    mutating func parseValue(depth: Int) throws -> JQValue {
+        guard depth <= 256 else {
+            throw JQEngine.JQError.limitExceeded("JSON 嵌套过深")
+        }
+        skipWhitespace()
+        guard index < chars.count else {
+            throw JQEngine.JQError.parse("JSON 意外结束")
+        }
+        switch chars[index] {
+        case "{":
+            index += 1
+            var pairs: [(String, JQValue)] = []
+            skipWhitespace()
+            if index < chars.count, chars[index] == "}" {
+                index += 1
+                return .object(pairs)
+            }
+            while true {
+                skipWhitespace()
+                let key = try parseString()
+                skipWhitespace()
+                guard index < chars.count, chars[index] == ":" else {
+                    throw JQEngine.JQError.parse("JSON 对象缺冒号")
+                }
+                index += 1
+                let value = try parseValue(depth: depth + 1)
+                if let existing = pairs.firstIndex(
+                    where: { $0.0 == key }) {
+                    pairs[existing].1 = value
+                } else {
+                    pairs.append((key, value))
+                }
+                skipWhitespace()
+                guard index < chars.count else {
+                    throw JQEngine.JQError.parse("JSON 对象未闭合")
+                }
+                if chars[index] == "," { index += 1; continue }
+                if chars[index] == "}" {
+                    index += 1
+                    return .object(pairs)
+                }
+                throw JQEngine.JQError.parse("JSON 对象分隔符无效")
+            }
+        case "[":
+            index += 1
+            var items: [JQValue] = []
+            skipWhitespace()
+            if index < chars.count, chars[index] == "]" {
+                index += 1
+                return .array(items)
+            }
+            while true {
+                items.append(try parseValue(depth: depth + 1))
+                skipWhitespace()
+                guard index < chars.count else {
+                    throw JQEngine.JQError.parse("JSON 数组未闭合")
+                }
+                if chars[index] == "," { index += 1; continue }
+                if chars[index] == "]" {
+                    index += 1
+                    return .array(items)
+                }
+                throw JQEngine.JQError.parse("JSON 数组分隔符无效")
+            }
+        case "\"":
+            return .string(try parseString())
+        case "t":
+            try expectLiteral("true"); return .bool(true)
+        case "f":
+            try expectLiteral("false"); return .bool(false)
+        case "n":
+            try expectLiteral("null"); return .null
+        default:
+            return .number(try parseNumber())
+        }
+    }
+
+    mutating func expectLiteral(_ literal: String) throws {
+        for ch in literal {
+            guard index < chars.count, chars[index] == ch else {
+                throw JQEngine.JQError.parse("JSON 字面量无效")
+            }
+            index += 1
+        }
+    }
+
+    mutating func parseNumber() throws -> Double {
+        let start = index
+        if index < chars.count, chars[index] == "-" { index += 1 }
+        while index < chars.count,
+              chars[index].isNumber || chars[index] == "."
+                || chars[index] == "e" || chars[index] == "E"
+                || chars[index] == "+" || chars[index] == "-" {
+            index += 1
+        }
+        let text = String(chars[start..<index])
+        guard let value = Double(text) else {
+            throw JQEngine.JQError.parse("JSON 数字无效：\(text)")
+        }
+        return value
+    }
+
+    mutating func parseString() throws -> String {
+        guard index < chars.count, chars[index] == "\"" else {
+            throw JQEngine.JQError.parse("JSON 字符串缺引号")
+        }
+        index += 1
+        var out = ""
+        while index < chars.count {
+            let ch = chars[index]
+            index += 1
+            if ch == "\"" { return out }
+            if ch == "\\" {
+                guard index < chars.count else { break }
+                let esc = chars[index]
+                index += 1
+                switch esc {
+                case "\"": out += "\""
+                case "\\": out += "\\"
+                case "/": out += "/"
+                case "b": out += "\u{08}"
+                case "f": out += "\u{0C}"
+                case "n": out += "\n"
+                case "r": out += "\r"
+                case "t": out += "\t"
+                case "u":
+                    let scalar = try parseUnicodeEscape()
+                    out.unicodeScalars.append(scalar)
+                default:
+                    throw JQEngine.JQError.parse("JSON 转义无效")
+                }
+            } else {
+                out.append(ch)
+            }
+        }
+        throw JQEngine.JQError.parse("JSON 字符串未闭合")
+    }
+
+    mutating func parseUnicodeEscape() throws -> UnicodeScalar {
+        func hex4() throws -> UInt32 {
+            var value: UInt32 = 0
+            for _ in 0..<4 {
+                guard index < chars.count,
+                      let digit = chars[index].hexDigitValue else {
+                    throw JQEngine.JQError.parse("\\u 转义无效")
+                }
+                value = value * 16 + UInt32(digit)
+                index += 1
+            }
+            return value
+        }
+        let first = try hex4()
+        if (0xD800...0xDBFF).contains(first) {
+            // 高代理：须跟 \uDC00-\uDFFF。
+            guard index + 1 < chars.count,
+                  chars[index] == "\\", chars[index + 1] == "u"
+            else { throw JQEngine.JQError.parse("代理对不完整") }
+            index += 2
+            let second = try hex4()
+            guard (0xDC00...0xDFFF).contains(second) else {
+                throw JQEngine.JQError.parse("代理对无效")
+            }
+            let combined = 0x10000 + ((first - 0xD800) << 10)
+                + (second - 0xDC00)
+            guard let scalar = UnicodeScalar(combined) else {
+                throw JQEngine.JQError.parse("Unicode 码点无效")
+            }
+            return scalar
+        }
+        guard let scalar = UnicodeScalar(first) else {
+            throw JQEngine.JQError.parse("Unicode 码点无效")
+        }
+        return scalar
+    }
+}
+
+// MARK: - AST
+
+indirect enum JQExpr {
+    case identity
+    case literal(JQValue)
+    case stringParts([(String, JQExpr?)])   // 文本段 + 插值表达式
+    case field(String)                       // .name（作用于输入）
+    case index(JQExpr)                       // .[expr]
+    case iterate                             // .[]
+    case slice(JQExpr?, JQExpr?)             // .[a:b]
+    case recurse                             // ..
+    case variable(String)
+    case pipe(JQExpr, JQExpr)
+    case comma(JQExpr, JQExpr)
+    case postfix(JQExpr, JQExpr)             // base | .field 等（base 后缀）
+    case arrayConstruct(JQExpr?)
+    case objectConstruct([(JQExpr, JQExpr)]) // key 表达式 -> value
+    case negate(JQExpr)
+    case binary(String, JQExpr, JQExpr)      // + - * / % == != < <= > >= and or //
+    case assign(String, JQExpr, JQExpr)      // = |= += -= *= /= %= //=
+    case ifElse([(JQExpr, JQExpr)], JQExpr?)
+    case tryCatch(JQExpr, JQExpr?)
+    case optional(JQExpr)                    // expr?
+    case bind(JQExpr, String, JQExpr)        // expr as $x | body
+    case call(String, [JQExpr])              // 内置函数（参数为表达式）
+}
+
+// MARK: - 词法
+
+private enum JQToken: Equatable {
+    case dotField(String)        // .name
+    case dot                     // .
+    case dotDot                  // ..
+    case ident(String)
+    case variable(String)
+    case number(Double)
+    case stringParts([(String, String?)])
+    // 上面元组不可 Equatable 自动合成，改用自定义比较
+    case symbol(String)
+
+    static func == (lhs: JQToken, rhs: JQToken) -> Bool {
+        switch (lhs, rhs) {
+        case (.dotField(let a), .dotField(let b)): return a == b
+        case (.dot, .dot), (.dotDot, .dotDot): return true
+        case (.ident(let a), .ident(let b)): return a == b
+        case (.variable(let a), .variable(let b)): return a == b
+        case (.number(let a), .number(let b)): return a == b
+        case (.symbol(let a), .symbol(let b)): return a == b
+        case (.stringParts(let a), .stringParts(let b)):
+            return a.count == b.count && zip(a, b).allSatisfy {
+                $0.0 == $1.0 && $0.1 == $1.1
+            }
+        default: return false
+        }
+    }
+}
+
+private struct JQLexer {
+    let chars: [Character]
+    var index = 0
+
+    init(_ text: String) { chars = Array(text) }
+
+    mutating func tokenize() throws -> [JQToken] {
+        var tokens: [JQToken] = []
+        while true {
+            skipWhitespaceAndComments()
+            guard index < chars.count else { break }
+            let ch = chars[index]
+            switch ch {
+            case ".":
+                if peek(1) == "." {
+                    tokens.append(.dotDot); index += 2
+                } else if let next = peek(1), next.isLetter || next == "_" {
+                    index += 1
+                    tokens.append(.dotField(readIdent()))
+                } else {
+                    tokens.append(.dot); index += 1
+                }
+            case "$":
+                index += 1
+                if index < chars.count, chars[index] == "$" {
+                    // $$ 特殊变量不支持
+                    throw JQEngine.JQError.unsupported("$$ 变量")
+                }
+                let name = readIdent()
+                guard !name.isEmpty else {
+                    throw JQEngine.JQError.parse("$ 后缺变量名")
+                }
+                tokens.append(.variable(name))
+            case "\"":
+                tokens.append(.stringParts(try readStringParts()))
+            case "@":
+                // @csv 等格式化字符串未实现
+                index += 1
+                let name = readIdent()
+                throw JQEngine.JQError.unsupported("格式化字符串 @\(name)")
+            default:
+                if ch.isNumber
+                    || (ch == "-" && (peek(1)?.isNumber ?? false)
+                        && (tokens.last.map(isValueEnd) ?? false) == false) {
+                    tokens.append(.number(try readNumber()))
+                } else if ch.isLetter || ch == "_" {
+                    tokens.append(.ident(readIdent()))
+                } else {
+                    tokens.append(.symbol(try readSymbol()))
+                }
+            }
+        }
+        return tokens
+    }
+
+    private func isValueEnd(_ token: JQToken) -> Bool {
+        switch token {
+        case .dotField, .dot, .dotDot, .variable, .number,
+             .stringParts:
+            return true
+        case .ident(let name):
+            return ["true", "false", "null"].contains(name)
+        case .symbol(let s):
+            return [")", "]", "}", "?"].contains(s)
+        }
+    }
+
+    private func peek(_ offset: Int) -> Character? {
+        let i = index + offset
+        return i < chars.count ? chars[i] : nil
+    }
+
+    private mutating func skipWhitespaceAndComments() {
+        while index < chars.count {
+            let ch = chars[index]
+            if ch == " " || ch == "\n" || ch == "\r" || ch == "\t" {
+                index += 1
+            } else if ch == "#" {
+                while index < chars.count, chars[index] != "\n" {
+                    index += 1
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    private mutating func readIdent() -> String {
+        var name = ""
+        while index < chars.count,
+              chars[index].isLetter || chars[index].isNumber
+                || chars[index] == "_" {
+            name.append(chars[index])
+            index += 1
+        }
+        return name
+    }
+
+    private mutating func readNumber() throws -> Double {
+        let start = index
+        if chars[index] == "-" { index += 1 }
+        while index < chars.count,
+              chars[index].isNumber || chars[index] == "."
+                || chars[index] == "e" || chars[index] == "E"
+                || ((chars[index] == "+" || chars[index] == "-")
+                    && index > start
+                    && (chars[index - 1] == "e"
+                        || chars[index - 1] == "E")) {
+            index += 1
+        }
+        let text = String(chars[start..<index])
+        guard let value = Double(text) else {
+            throw JQEngine.JQError.parse("数字无效：\(text)")
+        }
+        return value
+    }
+
+    private mutating func readSymbol() throws -> String {
+        let three = String(chars[index..<min(index + 3, chars.count)])
+        if three == "?//" { index += 3; return "?//" }
+        let two = String(chars[index..<min(index + 2, chars.count)])
+        if ["|=", "+=", "-=", "*=", "/=", "%=", "//=", "==",
+            "!=", "<=", ">=", "//"].contains(two) {
+            index += 2
+            return two
+        }
+        let ch = chars[index]
+        guard "|,;:()[]{}=<>+-*/%!?".contains(ch) else {
+            throw JQEngine.JQError.parse("意外字符：\(ch)")
+        }
+        index += 1
+        return String(ch)
+    }
+
+    /// 字符串字面量，拆为文本段与 \(...) 插值源码段。
+    private mutating func readStringParts()
+        throws -> [(String, String?)] {
+        // chars[index] == "\""
+        index += 1
+        var parts: [(String, String?)] = []
+        var text = ""
+        while index < chars.count {
+            let ch = chars[index]
+            index += 1
+            if ch == "\"" {
+                parts.append((text, nil))
+                return parts
+            }
+            if ch == "\\" {
+                guard index < chars.count else { break }
+                let esc = chars[index]
+                if esc == "(" {
+                    index += 1
+                    let inner = try readInterpolation()
+                    parts.append((text, inner))
+                    text = ""
+                    continue
+                }
+                index += 1
+                switch esc {
+                case "\"": text += "\""
+                case "\\": text += "\\"
+                case "/": text += "/"
+                case "b": text += "\u{08}"
+                case "f": text += "\u{0C}"
+                case "n": text += "\n"
+                case "r": text += "\r"
+                case "t": text += "\t"
+                case "u":
+                    var parser = JSONValueParser(
+                        text: "\"\\u" + String(
+                            chars[index..<min(index + 4, chars.count)])
+                            + "\"")
+                    if case .string(let s) = try parser.parseValue(
+                        depth: 0) {
+                        text += s
+                    }
+                    index += 4
+                default:
+                    throw JQEngine.JQError.parse("字符串转义无效")
+                }
+            } else {
+                text.append(ch)
+            }
+        }
+        throw JQEngine.JQError.parse("字符串未闭合")
+    }
+
+    /// 读 \( ... ) 内部源码（括号配平、跳过字符串）。
+    private mutating func readInterpolation() throws -> String {
+        var depth = 1
+        var inner = ""
+        while index < chars.count {
+            let ch = chars[index]
+            if ch == "\"" {
+                // 整段字符串原样带入（含其插值由子解析处理）
+                inner.append(ch)
+                index += 1
+                while index < chars.count {
+                    let c = chars[index]
+                    inner.append(c)
+                    index += 1
+                    if c == "\\", index < chars.count {
+                        inner.append(chars[index])
+                        index += 1
+                    } else if c == "\"" {
+                        break
+                    }
+                }
+                continue
+            }
+            index += 1
+            if ch == "(" { depth += 1 }
+            if ch == ")" {
+                depth -= 1
+                if depth == 0 { return inner }
+            }
+            inner.append(ch)
+        }
+        throw JQEngine.JQError.parse("字符串插值未闭合")
+    }
+}
+
+// MARK: - 语法解析
+//
+// 优先级（低 -> 高）：
+//   pipe |  <  comma ,  <  assign = |= += ...  <  // ?//
+//   <  or  <  and  <  比较  <  + -  <  * / %  <  一元 -
+//   <  后缀（.field / [..] / ?）
+// jq 中逗号比管道结合更紧：`1,2 | .+1` 为 (1,2)|(.+1)。
+
+private struct JQParser {
+    var tokens: [JQToken]
+    var pos = 0
+
+    init(program: String) {
+        // tokenize 在 parseProgram 中执行以抛错
+        tokens = []
+        self.program = program
+    }
+    let program: String
+
+    mutating func parseProgram() throws -> JQExpr {
+        var lexer = JQLexer(program)
+        tokens = try lexer.tokenize()
+        pos = 0
+        let expr = try parsePipe()
+        guard pos >= tokens.count else {
+            throw JQEngine.JQError.parse(
+                "表达式尾部有多余内容：\(tokens[pos])")
+        }
+        return expr
+    }
+
+    private var current: JQToken? {
+        pos < tokens.count ? tokens[pos] : nil
+    }
+
+    private mutating func advance() -> JQToken? {
+        defer { pos += 1 }
+        return current
+    }
+
+    private mutating func expectSymbol(_ symbol: String) throws {
+        guard current == .symbol(symbol) else {
+            throw JQEngine.JQError.parse(
+                "期望 \(symbol)，实际 \(String(describing: current))")
+        }
+        pos += 1
+    }
+
+    private mutating func matchSymbol(_ symbol: String) -> Bool {
+        guard current == .symbol(symbol) else { return false }
+        pos += 1
+        return true
+    }
+
+    private mutating func matchIdent(_ name: String) -> Bool {
+        guard current == .ident(name) else { return false }
+        pos += 1
+        return true
+    }
+
+    mutating func parsePipe() throws -> JQExpr {
+        var left = try parseComma()
+        // expr as $x | body
+        if matchIdent("as") {
+            guard case .variable(let name)? = advance() else {
+                throw JQEngine.JQError.parse("as 后需 $变量")
+            }
+            try expectSymbol("|")
+            let body = try parsePipe()
+            return .bind(left, name, body)
+        }
+        if matchSymbol("|") {
+            let right = try parsePipe()
+            left = .pipe(left, right)
+        }
+        return left
+    }
+
+    mutating func parseComma() throws -> JQExpr {
+        var left = try parseAssign()
+        if matchSymbol(",") {
+            let right = try parseComma()
+            left = .comma(left, right)
+        }
+        return left
+    }
+
+    mutating func parseAssign() throws -> JQExpr {
+        let left = try parseAlternative()
+        if let token = current, case .symbol(let op) = token,
+           ["=", "|=", "+=", "-=", "*=", "/=", "%=", "//="]
+               .contains(op) {
+            pos += 1
+            // RHS 吃到 // 级：.a = 1, .b = 2 的逗号是流分隔
+            // 而非 RHS 的一部分；多输出 RHS 用括号 (.b, .c)。
+            let right = try parseAlternative()
+            return .assign(op, left, right)
+        }
+        return left
+    }
+
+    mutating func parseAlternative() throws -> JQExpr {
+        var left = try parseOr()
+        while current == .symbol("//") || current == .symbol("?//") {
+            pos += 1
+            let right = try parseOr()
+            left = .binary("//", left, right)
+        }
+        return left
+    }
+
+    mutating func parseOr() throws -> JQExpr {
+        var left = try parseAnd()
+        while matchIdent("or") {
+            left = .binary("or", left, try parseAnd())
+        }
+        return left
+    }
+
+    mutating func parseAnd() throws -> JQExpr {
+        var left = try parseComparison()
+        while matchIdent("and") {
+            left = .binary("and", left, try parseComparison())
+        }
+        return left
+    }
+
+    mutating func parseComparison() throws -> JQExpr {
+        var left = try parseAdditive()
+        while let token = current, case .symbol(let op) = token,
+              ["==", "!=", "<", "<=", ">", ">="].contains(op) {
+            pos += 1
+            left = .binary(op, left, try parseAdditive())
+        }
+        return left
+    }
+
+    mutating func parseAdditive() throws -> JQExpr {
+        var left = try parseMultiplicative()
+        while current == .symbol("+") || current == .symbol("-") {
+            let op = current == .symbol("+") ? "+" : "-"
+            pos += 1
+            left = .binary(op, left, try parseMultiplicative())
+        }
+        return left
+    }
+
+    mutating func parseMultiplicative() throws -> JQExpr {
+        var left = try parseUnary()
+        while let token = current, case .symbol(let op) = token,
+              ["*", "/", "%"].contains(op) {
+            pos += 1
+            left = .binary(op, left, try parseUnary())
+        }
+        return left
+    }
+
+    mutating func parseUnary() throws -> JQExpr {
+        if matchSymbol("-") {
+            return .negate(try parseUnary())
+        }
+        return try parsePostfix()
+    }
+
+    /// 后缀：term 后跟 .field / [expr] / [] / [a:b] / ?
+    mutating func parsePostfix() throws -> JQExpr {
+        var expr = try parseTerm()
+        while true {
+            if let token = current, case .dotField(let name) = token {
+                pos += 1
+                expr = .postfix(expr, .field(name))
+            } else if current == .symbol("[") {
+                pos += 1
+                if matchSymbol("]") {
+                    expr = .postfix(expr, .iterate)
+                } else if matchSymbol(":") {
+                    let upper: JQExpr? = current == .symbol("]")
+                        ? nil : try parsePipe()
+                    try expectSymbol("]")
+                    expr = .postfix(expr, .slice(nil, upper))
+                } else {
+                    let inner = try parsePipe()
+                    if matchSymbol(":") {
+                        let upper: JQExpr? = current == .symbol("]")
+                            ? nil : try parsePipe()
+                        try expectSymbol("]")
+                        expr = .postfix(expr, .slice(inner, upper))
+                    } else {
+                        try expectSymbol("]")
+                        expr = .postfix(expr, .index(inner))
+                    }
+                }
+            } else if current == .symbol("?") {
+                pos += 1
+                expr = .optional(expr)
+            } else {
+                break
+            }
+        }
+        return expr
+    }
+
+    mutating func parseTerm() throws -> JQExpr {
+        guard let token = advance() else {
+            throw JQEngine.JQError.parse("表达式意外结束")
+        }
+        switch token {
+        case .dot:
+            return .identity
+        case .dotDot:
+            return .recurse
+        case .dotField(let name):
+            return .field(name)
+        case .variable(let name):
+            return .variable(name)
+        case .number(let value):
+            return .literal(.number(value))
+        case .stringParts(let parts):
+            var converted: [(String, JQExpr?)] = []
+            for (text, interpolation) in parts {
+                if let interpolation {
+                    var sub = JQParser(program: interpolation)
+                    converted.append((text, try sub.parseProgram()))
+                } else {
+                    converted.append((text, nil))
+                }
+            }
+            if converted.count == 1, converted[0].1 == nil {
+                return .literal(.string(converted[0].0))
+            }
+            return .stringParts(converted)
+        case .symbol("("):
+            let expr = try parsePipe()
+            try expectSymbol(")")
+            return expr
+        case .symbol("["):
+            if matchSymbol("]") {
+                return .arrayConstruct(nil)
+            }
+            let expr = try parsePipe()
+            try expectSymbol("]")
+            return .arrayConstruct(expr)
+        case .symbol("{"):
+            return try parseObjectConstruct()
+        case .symbol("-"):
+            return .negate(try parseUnary())
+        case .ident(let name):
+            switch name {
+            case "null": return .literal(.null)
+            case "true": return .literal(.bool(true))
+            case "false": return .literal(.bool(false))
+            case "if":
+                return try parseIf()
+            case "try":
+                let body = try parsePostfix()
+                if matchIdent("catch") {
+                    return .tryCatch(body, try parsePostfix())
+                }
+                return .tryCatch(body, nil)
+            case "def", "reduce", "foreach", "import", "include",
+                 "module", "modulemeta":
+                throw JQEngine.JQError.unsupported(name)
+            default:
+                // 函数调用：name / name(arg; arg)
+                var args: [JQExpr] = []
+                if matchSymbol("(") {
+                    if !matchSymbol(")") {
+                        while true {
+                            args.append(try parsePipe())
+                            if matchSymbol(";") { continue }
+                            try expectSymbol(")")
+                            break
+                        }
+                    }
+                }
+                return .call(name, args)
+            }
+        default:
+            throw JQEngine.JQError.parse("意外 token：\(token)")
+        }
+    }
+
+    mutating func parseIf() throws -> JQExpr {
+        var branches: [(JQExpr, JQExpr)] = []
+        let condition = try parsePipe()
+        guard matchIdent("then") else {
+            throw JQEngine.JQError.parse("if 后缺 then")
+        }
+        branches.append((condition, try parsePipe()))
+        while matchIdent("elif") {
+            let cond = try parsePipe()
+            guard matchIdent("then") else {
+                throw JQEngine.JQError.parse("elif 后缺 then")
+            }
+            branches.append((cond, try parsePipe()))
+        }
+        var elseExpr: JQExpr?
+        if matchIdent("else") {
+            elseExpr = try parsePipe()
+        }
+        guard matchIdent("end") else {
+            throw JQEngine.JQError.parse("if 缺 end")
+        }
+        return .ifElse(branches, elseExpr)
+    }
+
+    mutating func parseObjectValue() throws -> JQExpr {
+        var left = try parseAssign()
+        if matchSymbol("|") {
+            left = .pipe(left, try parseObjectValue())
+        }
+        return left
+    }
+
+    mutating func parseObjectConstruct() throws -> JQExpr {
+        var pairs: [(JQExpr, JQExpr)] = []
+        if matchSymbol("}") {
+            return .objectConstruct(pairs)
+        }
+        while true {
+            let keyExpr: JQExpr
+            var shorthandField: String?
+            if let token = current {
+                switch token {
+                case .ident(let name):
+                    pos += 1
+                    keyExpr = .literal(.string(name))
+                    shorthandField = name
+                case .dotField(let name):
+                    pos += 1
+                    keyExpr = .literal(.string(name))
+                    shorthandField = name
+                case .stringParts:
+                    keyExpr = try parseTerm()
+                case .symbol("("):
+                    pos += 1
+                    keyExpr = try parsePipe()
+                    try expectSymbol(")")
+                case .variable(let name):
+                    pos += 1
+                    keyExpr = .literal(.string(name))
+                    // {$x} 简写：值即变量
+                    pairs.append((keyExpr, .variable(name)))
+                    if matchSymbol(",") { continue }
+                    try expectSymbol("}")
+                    return .objectConstruct(pairs)
+                default:
+                    throw JQEngine.JQError.parse(
+                        "对象键无效：\(token)")
+                }
+            } else {
+                throw JQEngine.JQError.parse("对象构造意外结束")
+            }
+            if matchSymbol(":") {
+                // 值可带管道（{a: .b | .c}），但逗号分隔
+                // 键值对，故用不吃逗号的管道解析。
+                let value = try parseObjectValue()
+                pairs.append((keyExpr, value))
+            } else if let shorthandField {
+                pairs.append((keyExpr, .field(shorthandField)))
+            } else {
+                throw JQEngine.JQError.parse("对象键后缺冒号")
+            }
+            if matchSymbol(",") { continue }
+            try expectSymbol("}")
+            return .objectConstruct(pairs)
+        }
+    }
+}
+
+// MARK: - 求值
+
+final class JQContext {
+    var steps = 0
+    func tick() throws {
+        steps += 1
+        if steps > JQEngine.maxSteps {
+            throw JQEngine.JQError.limitExceeded(
+                "步数超过 \(JQEngine.maxSteps)")
+        }
+    }
+}
+
+struct JQEvaluator {
+    let context: JQContext
+
+    func eval(_ expr: JQExpr, input: JQValue,
+              variables: [String: JQValue]) throws -> [JQValue] {
+        try context.tick()
+        switch expr {
+        case .identity:
+            return [input]
+        case .literal(let value):
+            return [value]
+        case .stringParts(let parts):
+            // 插值多输出时笛卡尔积（上限保护）
+            var results = [""]
+            for (text, interpolation) in parts {
+                if let interpolation {
+                    let values = try eval(
+                        interpolation, input: input,
+                        variables: variables)
+                    var next: [String] = []
+                    for prefix in results {
+                        for value in values {
+                            next.append(prefix + text
+                                + Self.interpolateText(value))
+                            if next.count > JQEngine.maxOutputs {
+                                throw JQEngine.JQError.limitExceeded(
+                                    "插值输出过多")
+                            }
+                        }
+                    }
+                    results = next
+                } else {
+                    results = results.map { $0 + text }
+                }
+            }
+            return results.map { .string($0) }
+        case .field(let name):
+            switch input {
+            case .null: return [.null]
+            case .object: return [input.field(name)]
+            default:
+                throw JQEngine.JQError.runtime(
+                    "不能用 .\(name) 索引 \(input.typeName)")
+            }
+        case .index(let keyExpr):
+            var outputs: [JQValue] = []
+            for key in try eval(keyExpr, input: input,
+                                variables: variables) {
+                outputs.append(try Self.index(input, key: key))
+            }
+            return outputs
+        case .iterate:
+            switch input {
+            case .array(let items): return items
+            case .object(let pairs): return pairs.map(\.1)
+            default:
+                throw JQEngine.JQError.runtime(
+                    "不能迭代 \(input.typeName)")
+            }
+        case .slice(let lowerExpr, let upperExpr):
+            let lower = try lowerExpr.map {
+                try eval($0, input: input, variables: variables).first
+            } ?? nil
+            let upper = try upperExpr.map {
+                try eval($0, input: input, variables: variables).first
+            } ?? nil
+            return [try Self.slice(input, lower: lower, upper: upper)]
+        case .recurse:
+            return Self.recurseValues(input)
+        case .variable(let name):
+            guard let value = variables[name] else {
+                throw JQEngine.JQError.runtime("变量 $\(name) 未绑定")
+            }
+            return [value]
+        case .pipe(let left, let right):
+            var outputs: [JQValue] = []
+            for value in try eval(left, input: input,
+                                  variables: variables) {
+                outputs += try eval(right, input: value,
+                                    variables: variables)
+                if outputs.count > JQEngine.maxOutputs {
+                    throw JQEngine.JQError.limitExceeded("输出过多")
+                }
+            }
+            return outputs
+        case .comma(let left, let right):
+            return try eval(left, input: input, variables: variables)
+                + eval(right, input: input, variables: variables)
+        case .postfix(let base, let suffix):
+            var outputs: [JQValue] = []
+            for value in try eval(base, input: input,
+                                  variables: variables) {
+                outputs += try eval(suffix, input: value,
+                                    variables: variables)
+            }
+            return outputs
+        case .arrayConstruct(let inner):
+            guard let inner else { return [.array([])] }
+            return [.array(try eval(inner, input: input,
+                                    variables: variables))]
+        case .objectConstruct(let pairs):
+            var results: [[(String, JQValue)]] = [[]]
+            for (keyExpr, valueExpr) in pairs {
+                let keys = try eval(keyExpr, input: input,
+                                    variables: variables)
+                let values = try eval(valueExpr, input: input,
+                                      variables: variables)
+                var next: [[(String, JQValue)]] = []
+                for existing in results {
+                    for key in keys {
+                        guard case .string(let keyText) = key else {
+                            throw JQEngine.JQError.runtime(
+                                "对象键须为字符串")
+                        }
+                        for value in values {
+                            var copy = existing
+                            if let i = copy.firstIndex(
+                                where: { $0.0 == keyText }) {
+                                copy[i].1 = value
+                            } else {
+                                copy.append((keyText, value))
+                            }
+                            next.append(copy)
+                            if next.count > JQEngine.maxOutputs {
+                                throw JQEngine.JQError.limitExceeded(
+                                    "对象构造输出过多")
+                            }
+                        }
+                    }
+                }
+                results = next
+            }
+            return results.map { .object($0) }
+        case .negate(let inner):
+            return try eval(inner, input: input,
+                            variables: variables).map { value in
+                guard case .number(let n) = value else {
+                    throw JQEngine.JQError.runtime(
+                        "不能对 \(value.typeName) 取负")
+                }
+                return .number(-n)
+            }
+        case .binary(let op, let left, let right):
+            return try evalBinary(op, left: left, right: right,
+                                  input: input, variables: variables)
+        case .assign(let op, let left, let right):
+            return try evalAssign(op, left: left, right: right,
+                                  input: input, variables: variables)
+        case .ifElse(let branches, let elseExpr):
+            for (condition, body) in branches {
+                let values = try eval(condition, input: input,
+                                      variables: variables)
+                // jq：条件多输出时逐个分支（简化：任一为真
+                // 即走该分支，与单输出常见情形一致）
+                if values.contains(where: { $0.isTruthy }) {
+                    return try eval(body, input: input,
+                                    variables: variables)
+                }
+            }
+            if let elseExpr {
+                return try eval(elseExpr, input: input,
+                                variables: variables)
+            }
+            return [input]
+        case .tryCatch(let body, let handler):
+            do {
+                return try eval(body, input: input,
+                                variables: variables)
+            } catch let error as JQEngine.JQError {
+                if case .limitExceeded = error { throw error }
+                if let handler {
+                    return try eval(handler,
+                                    input: .string(error.description),
+                                    variables: variables)
+                }
+                return []
+            }
+        case .optional(let inner):
+            do {
+                return try eval(inner, input: input,
+                                variables: variables)
+            } catch let error as JQEngine.JQError {
+                if case .limitExceeded = error { throw error }
+                return []
+            }
+        case .bind(let source, let name, let body):
+            var outputs: [JQValue] = []
+            for value in try eval(source, input: input,
+                                  variables: variables) {
+                var bound = variables
+                bound[name] = value
+                outputs += try eval(body, input: input,
+                                    variables: bound)
+            }
+            return outputs
+        case .call(let name, let args):
+            return try evalCall(name, args: args, input: input,
+                                variables: variables)
+        }
+    }
+
+    static func interpolateText(_ value: JQValue) -> String {
+        switch value {
+        case .string(let s): return s
+        default: return value.jsonText
+        }
+    }
+
+    static func index(_ input: JQValue, key: JQValue) throws -> JQValue {
+        switch (input, key) {
+        case (.null, .string), (.null, .number):
+            return .null
+        case (.object, .string(let name)):
+            return input.field(name)
+        case (.array(let items), .number(let n)):
+            var i = Int(n)
+            if i < 0 { i += items.count }
+            guard i >= 0, i < items.count else { return .null }
+            return items[i]
+        default:
+            throw JQEngine.JQError.runtime(
+                "不能用 \(key.typeName) 索引 \(input.typeName)")
+        }
+    }
+
+    static func slice(_ input: JQValue, lower: JQValue?,
+                      upper: JQValue?) throws -> JQValue {
+        func bound(_ value: JQValue?, count: Int,
+                   defaultValue: Int) -> Int {
+            guard let value, case .number(let n) = value else {
+                return defaultValue
+            }
+            var i = Int(n)
+            if i < 0 { i += count }
+            return min(max(i, 0), count)
+        }
+        switch input {
+        case .array(let items):
+            let lo = bound(lower, count: items.count, defaultValue: 0)
+            let hi = bound(upper, count: items.count,
+                           defaultValue: items.count)
+            guard lo <= hi else { return .array([]) }
+            return .array(Array(items[lo..<hi]))
+        case .string(let s):
+            let chars = Array(s)
+            let lo = bound(lower, count: chars.count, defaultValue: 0)
+            let hi = bound(upper, count: chars.count,
+                           defaultValue: chars.count)
+            guard lo <= hi else { return .string("") }
+            return .string(String(chars[lo..<hi]))
+        case .null:
+            return .null
+        default:
+            throw JQEngine.JQError.runtime(
+                "不能切片 \(input.typeName)")
+        }
+    }
+
+    static func recurseValues(_ value: JQValue) -> [JQValue] {
+        var out = [value]
+        switch value {
+        case .array(let items):
+            for item in items { out += recurseValues(item) }
+        case .object(let pairs):
+            for pair in pairs { out += recurseValues(pair.1) }
+        default:
+            break
+        }
+        return out
+    }
+
+    // MARK: 二元运算
+
+    func evalBinary(_ op: String, left: JQExpr, right: JQExpr,
+                    input: JQValue,
+                    variables: [String: JQValue]) throws -> [JQValue] {
+        if op == "//" {
+            let leftValues = try eval(left, input: input,
+                                      variables: variables)
+                .filter { $0.isTruthy }
+            if !leftValues.isEmpty { return leftValues }
+            return try eval(right, input: input, variables: variables)
+        }
+        if op == "and" || op == "or" {
+            var outputs: [JQValue] = []
+            for a in try eval(left, input: input, variables: variables) {
+                for b in try eval(right, input: input,
+                                  variables: variables) {
+                    outputs.append(.bool(op == "and"
+                        ? a.isTruthy && b.isTruthy
+                        : a.isTruthy || b.isTruthy))
+                }
+            }
+            return outputs
+        }
+        var outputs: [JQValue] = []
+        for a in try eval(left, input: input, variables: variables) {
+            for b in try eval(right, input: input,
+                              variables: variables) {
+                outputs.append(try Self.applyBinary(op, a, b))
+            }
+        }
+        return outputs
+    }
+
+    static func applyBinary(_ op: String, _ a: JQValue,
+                            _ b: JQValue) throws -> JQValue {
+        switch op {
+        case "==": return .bool(a == b)
+        case "!=": return .bool(a != b)
+        case "<": return .bool(a.compare(to: b) < 0)
+        case "<=": return .bool(a.compare(to: b) <= 0)
+        case ">": return .bool(a.compare(to: b) > 0)
+        case ">=": return .bool(a.compare(to: b) >= 0)
+        case "+":
+            switch (a, b) {
+            case (.null, _): return b
+            case (_, .null): return a
+            case (.number(let x), .number(let y)):
+                return .number(x + y)
+            case (.string(let x), .string(let y)):
+                return .string(x + y)
+            case (.array(let x), .array(let y)):
+                return .array(x + y)
+            case (.object(let x), .object(let y)):
+                var merged = x
+                for pair in y {
+                    if let i = merged.firstIndex(
+                        where: { $0.0 == pair.0 }) {
+                        merged[i].1 = pair.1
+                    } else {
+                        merged.append(pair)
+                    }
+                }
+                return .object(merged)
+            default:
+                throw JQEngine.JQError.runtime(
+                    "\(a.typeName) 与 \(b.typeName) 不能相加")
+            }
+        case "-":
+            switch (a, b) {
+            case (.number(let x), .number(let y)):
+                return .number(x - y)
+            case (.array(let x), .array(let y)):
+                return .array(x.filter { !y.contains($0) })
+            default:
+                throw JQEngine.JQError.runtime(
+                    "\(a.typeName) 与 \(b.typeName) 不能相减")
+            }
+        case "*":
+            switch (a, b) {
+            case (.number(let x), .number(let y)):
+                return .number(x * y)
+            case (.string(let s), .number(let n)),
+                 (.number(let n), .string(let s)):
+                let count = Int(n)
+                guard count >= 0, count <= 100_000 else {
+                    throw JQEngine.JQError.runtime("字符串重复次数无效")
+                }
+                return count == 0 ? .null
+                    : .string(String(repeating: s, count: count))
+            case (.object, .object):
+                return recursiveMerge(a, b)
+            default:
+                throw JQEngine.JQError.runtime(
+                    "\(a.typeName) 与 \(b.typeName) 不能相乘")
+            }
+        case "/":
+            switch (a, b) {
+            case (.number(let x), .number(let y)):
+                guard y != 0 else {
+                    throw JQEngine.JQError.runtime("除以零")
+                }
+                return .number(x / y)
+            case (.string(let s), .string(let sep)):
+                if sep.isEmpty {
+                    return .array(s.map { .string(String($0)) })
+                }
+                return .array(s.components(separatedBy: sep)
+                    .map { .string($0) })
+            default:
+                throw JQEngine.JQError.runtime(
+                    "\(a.typeName) 与 \(b.typeName) 不能相除")
+            }
+        case "%":
+            guard case .number(let x) = a,
+                  case .number(let y) = b, Int(y) != 0 else {
+                throw JQEngine.JQError.runtime("取模需非零数字")
+            }
+            return .number(Double(Int(x) % Int(y)))
+        default:
+            throw JQEngine.JQError.unsupported("运算符 \(op)")
+        }
+    }
+
+    static func recursiveMerge(_ a: JQValue, _ b: JQValue) -> JQValue {
+        guard case .object(let x) = a, case .object(let y) = b else {
+            return b
+        }
+        var merged = x
+        for pair in y {
+            if let i = merged.firstIndex(where: { $0.0 == pair.0 }) {
+                merged[i].1 = recursiveMerge(merged[i].1, pair.1)
+            } else {
+                merged.append(pair)
+            }
+        }
+        return .object(merged)
+    }
+
+    // MARK: 赋值
+
+    /// 从路径表达式提取路径组件；非路径返回 nil。
+    /// 组件为 .string 键 / .number 下标 / .null 表示 [] 全体。
+    func pathComponents(_ expr: JQExpr, input: JQValue,
+                        variables: [String: JQValue])
+        throws -> [JQValue]? {
+        switch expr {
+        case .identity:
+            return []
+        case .field(let name):
+            return [.string(name)]
+        case .iterate:
+            return [.null]
+        case .index(let keyExpr):
+            let keys = try eval(keyExpr, input: input,
+                                variables: variables)
+            guard keys.count == 1 else { return nil }
+            return [keys[0]]
+        case .postfix(let base, let suffix):
+            guard let basePath = try pathComponents(
+                base, input: input, variables: variables),
+                  let suffixPath = try pathComponents(
+                    suffix, input: input, variables: variables)
+            else { return nil }
+            return basePath + suffixPath
+        case .pipe(let left, let right):
+            guard let leftPath = try pathComponents(
+                left, input: input, variables: variables),
+                  let rightPath = try pathComponents(
+                    right, input: input, variables: variables)
+            else { return nil }
+            return leftPath + rightPath
+        case .optional(let inner):
+            return try pathComponents(inner, input: input,
+                                      variables: variables)
+        default:
+            return nil
+        }
+    }
+
+    func evalAssign(_ op: String, left: JQExpr, right: JQExpr,
+                    input: JQValue,
+                    variables: [String: JQValue]) throws -> [JQValue] {
+        guard let path = try pathComponents(
+            left, input: input, variables: variables) else {
+            throw JQEngine.JQError.runtime("赋值左侧不是路径表达式")
+        }
+        switch op {
+        case "=":
+            var outputs: [JQValue] = []
+            for value in try eval(right, input: input,
+                                  variables: variables) {
+                outputs.append(try Self.setPath(
+                    input, path: path, value: value))
+            }
+            return outputs
+        case "|=":
+            return [try updatePath(input, path: path) { old in
+                let values = try eval(right, input: old,
+                                      variables: variables)
+                return values.first   // nil 表示删除该路径
+            }]
+        case "+=", "-=", "*=", "/=", "%=", "//=":
+            let binaryOp = String(op.dropLast())
+            return [try updatePath(input, path: path) { old in
+                let values = try eval(right, input: input,
+                                      variables: variables)
+                guard let value = values.first else { return old }
+                if binaryOp == "//" {
+                    return old.isTruthy ? old : value
+                }
+                return try Self.applyBinary(binaryOp, old, value)
+            }]
+        default:
+            throw JQEngine.JQError.unsupported("赋值 \(op)")
+        }
+    }
+
+    /// 沿路径更新：transform 返回 nil 删除该节点。
+    /// 路径含 [] 时对每个元素应用。
+    func updatePath(_ value: JQValue, path: [JQValue],
+                    transform: (JQValue) throws -> JQValue?)
+        throws -> JQValue {
+        guard let head = path.first else {
+            return try transform(value) ?? .null
+        }
+        let rest = Array(path.dropFirst())
+        switch head {
+        case .null:
+            // [] 全体
+            switch value {
+            case .array(let items):
+                var out: [JQValue] = []
+                for item in items {
+                    if rest.isEmpty {
+                        if let updated = try transform(item) {
+                            out.append(updated)
+                        }
+                    } else {
+                        out.append(try updatePath(
+                            item, path: rest, transform: transform))
+                    }
+                }
+                return .array(out)
+            case .object(let pairs):
+                var out: [(String, JQValue)] = []
+                for pair in pairs {
+                    if rest.isEmpty {
+                        if let updated = try transform(pair.1) {
+                            out.append((pair.0, updated))
+                        }
+                    } else {
+                        out.append((pair.0, try updatePath(
+                            pair.1, path: rest, transform: transform)))
+                    }
+                }
+                return .object(out)
+            default:
+                throw JQEngine.JQError.runtime(
+                    "不能对 \(value.typeName) 用 [] 更新")
+            }
+        case .string(let key):
+            var pairs: [(String, JQValue)]
+            switch value {
+            case .object(let existing): pairs = existing
+            case .null: pairs = []
+            default:
+                throw JQEngine.JQError.runtime(
+                    "不能在 \(value.typeName) 上设置键 \(key)")
+            }
+            let existing = pairs.first(where: { $0.0 == key })?.1
+                ?? .null
+            let updated: JQValue?
+            if rest.isEmpty {
+                updated = try transform(existing)
+            } else {
+                updated = try updatePath(existing, path: rest,
+                                         transform: transform)
+            }
+            if let updated {
+                if let i = pairs.firstIndex(where: { $0.0 == key }) {
+                    pairs[i].1 = updated
+                } else {
+                    pairs.append((key, updated))
+                }
+            } else {
+                pairs.removeAll { $0.0 == key }
+            }
+            return .object(pairs)
+        case .number(let n):
+            var items: [JQValue]
+            switch value {
+            case .array(let existing): items = existing
+            case .null: items = []
+            default:
+                throw JQEngine.JQError.runtime(
+                    "不能在 \(value.typeName) 上设置下标")
+            }
+            var i = Int(n)
+            if i < 0 { i += items.count }
+            guard i >= 0 else {
+                throw JQEngine.JQError.runtime("下标越界")
+            }
+            while items.count <= i { items.append(.null) }
+            if rest.isEmpty {
+                if let updated = try transform(items[i]) {
+                    items[i] = updated
+                } else {
+                    items.remove(at: i)
+                }
+            } else {
+                items[i] = try updatePath(items[i], path: rest,
+                                          transform: transform)
+            }
+            return .array(items)
+        default:
+            throw JQEngine.JQError.runtime("路径组件无效")
+        }
+    }
+
+    static func setPath(_ value: JQValue, path: [JQValue],
+                        value newValue: JQValue) throws -> JQValue {
+        let evaluator = JQEvaluator(context: JQContext())
+        return try evaluator.updatePath(value, path: path) { _ in
+            newValue
+        }
+    }
+
+    static func getPath(_ value: JQValue, path: [JQValue]) -> JQValue {
+        var current = value
+        for component in path {
+            switch component {
+            case .string(let key):
+                current = current.field(key)
+            case .number(let n):
+                if case .array(let items) = current {
+                    var i = Int(n)
+                    if i < 0 { i += items.count }
+                    current = (i >= 0 && i < items.count)
+                        ? items[i] : .null
+                } else {
+                    current = .null
+                }
+            default:
+                return .null
+            }
+        }
+        return current
+    }
+
+    static func deletePath(_ value: JQValue,
+                           path: [JQValue]) throws -> JQValue {
+        guard !path.isEmpty else {
+            throw JQEngine.JQError.runtime("不能 del(.)")
+        }
+        let evaluator = JQEvaluator(context: JQContext())
+        return try evaluator.updatePath(value, path: path) { _ in nil }
+    }
+}
+
+// MARK: - 内置函数
+
+extension JQEvaluator {
+    func evalCall(_ name: String, args: [JQExpr], input: JQValue,
+                  variables: [String: JQValue]) throws -> [JQValue] {
+        func argValues(_ index: Int) throws -> [JQValue] {
+            guard index < args.count else {
+                throw JQEngine.JQError.runtime(
+                    "\(name) 参数不足")
+            }
+            return try eval(args[index], input: input,
+                            variables: variables)
+        }
+        func firstArg(_ index: Int) throws -> JQValue {
+            try argValues(index).first ?? .null
+        }
+
+        switch name {
+        // 基础
+        case "empty":
+            return []
+        case "not":
+            return [.bool(!input.isTruthy)]
+        case "type":
+            return [.string(input.typeName)]
+        case "length":
+            switch input {
+            case .null: return [.number(0)]
+            case .number(let n): return [.number(abs(n))]
+            case .string(let s): return [.number(Double(s.count))]
+            case .array(let items):
+                return [.number(Double(items.count))]
+            case .object(let pairs):
+                return [.number(Double(pairs.count))]
+            case .bool:
+                throw JQEngine.JQError.runtime("boolean 无 length")
+            }
+        case "utf8bytelength":
+            guard case .string(let s) = input else {
+                throw JQEngine.JQError.runtime(
+                    "utf8bytelength 需字符串")
+            }
+            return [.number(Double(s.utf8.count))]
+        case "keys", "keys_unsorted":
+            switch input {
+            case .object(let pairs):
+                let keys = pairs.map(\.0)
+                return [.array((name == "keys" ? keys.sorted() : keys)
+                    .map { .string($0) })]
+            case .array(let items):
+                return [.array(items.indices.map {
+                    .number(Double($0))
+                })]
+            default:
+                throw JQEngine.JQError.runtime(
+                    "\(name) 需对象/数组")
+            }
+        case "has":
+            let key = try firstArg(0)
+            switch (input, key) {
+            case (.object(let pairs), .string(let k)):
+                return [.bool(pairs.contains { $0.0 == k })]
+            case (.array(let items), .number(let n)):
+                return [.bool(Int(n) >= 0 && Int(n) < items.count)]
+            default:
+                throw JQEngine.JQError.runtime("has 参数无效")
+            }
+        case "in":
+            let container = try firstArg(0)
+            switch (input, container) {
+            case (.string(let k), .object(let pairs)):
+                return [.bool(pairs.contains { $0.0 == k })]
+            case (.number(let n), .array(let items)):
+                return [.bool(Int(n) >= 0 && Int(n) < items.count)]
+            default:
+                throw JQEngine.JQError.runtime("in 参数无效")
+            }
+        case "contains":
+            return [.bool(Self.contains(input, try firstArg(0)))]
+        case "inside":
+            return [.bool(Self.contains(try firstArg(0), input))]
+        case "values":
+            return input == .null ? [] : [input]
+        case "nulls":
+            return input == .null ? [input] : []
+        case "booleans", "numbers", "strings", "arrays",
+             "objects", "iterables", "scalars":
+            let wanted: [String: [String]] = [
+                "booleans": ["boolean"], "numbers": ["number"],
+                "strings": ["string"], "arrays": ["array"],
+                "objects": ["object"],
+                "iterables": ["array", "object"],
+                "scalars": ["null", "boolean", "number", "string"],
+            ]
+            return (wanted[name]?.contains(input.typeName) ?? false)
+                ? [input] : []
+        case "select":
+            var outputs: [JQValue] = []
+            for condition in try argValues(0) where condition.isTruthy {
+                outputs.append(input)
+            }
+            return outputs
+        case "error":
+            if args.isEmpty {
+                throw JQEngine.JQError.runtime(input.jsonText)
+            }
+            throw JQEngine.JQError.runtime(
+                Self.interpolateText(try firstArg(0)))
+        case "halt", "halt_error":
+            throw JQEngine.JQError.runtime("halt")
+        case "debug":
+            return [input]
+        case "env", "$ENV":
+            return [.object([])]
+        case "tostring":
+            if case .string = input { return [input] }
+            return [.string(input.jsonText)]
+        case "tonumber":
+            switch input {
+            case .number: return [input]
+            case .string(let s):
+                guard let n = Double(s) else {
+                    throw JQEngine.JQError.runtime(
+                        "不能把 \(s) 转为数字")
+                }
+                return [.number(n)]
+            default:
+                throw JQEngine.JQError.runtime(
+                    "\(input.typeName) 不能转为数字")
+            }
+        case "ascii_downcase", "ascii_upcase":
+            guard case .string(let s) = input else {
+                throw JQEngine.JQError.runtime("\(name) 需字符串")
+            }
+            return [.string(name == "ascii_downcase"
+                ? s.lowercased() : s.uppercased())]
+        case "ltrimstr", "rtrimstr":
+            guard case .string(let s) = input,
+                  case .string(let prefix) = try firstArg(0) else {
+                throw JQEngine.JQError.runtime("\(name) 需字符串")
+            }
+            if name == "ltrimstr", s.hasPrefix(prefix) {
+                return [.string(String(s.dropFirst(prefix.count)))]
+            }
+            if name == "rtrimstr", s.hasSuffix(prefix) {
+                return [.string(String(s.dropLast(prefix.count)))]
+            }
+            return [input]
+        case "startswith", "endswith":
+            guard case .string(let s) = input,
+                  case .string(let part) = try firstArg(0) else {
+                throw JQEngine.JQError.runtime("\(name) 需字符串")
+            }
+            return [.bool(name == "startswith"
+                ? s.hasPrefix(part) : s.hasSuffix(part))]
+        case "explode":
+            guard case .string(let s) = input else {
+                throw JQEngine.JQError.runtime("explode 需字符串")
+            }
+            return [.array(s.unicodeScalars.map {
+                .number(Double($0.value))
+            })]
+        case "implode":
+            guard case .array(let items) = input else {
+                throw JQEngine.JQError.runtime("implode 需数组")
+            }
+            var out = ""
+            for item in items {
+                guard case .number(let n) = item,
+                      let scalar = UnicodeScalar(UInt32(n)) else {
+                    throw JQEngine.JQError.runtime(
+                        "implode 元素无效")
+                }
+                out.unicodeScalars.append(scalar)
+            }
+            return [.string(out)]
+        case "floor", "ceil", "round", "sqrt", "fabs":
+            guard case .number(let n) = input else {
+                throw JQEngine.JQError.runtime("\(name) 需数字")
+            }
+            let result: Double
+            switch name {
+            case "floor": result = n.rounded(.down)
+            case "ceil": result = n.rounded(.up)
+            case "round": result = n.rounded()
+            case "sqrt": result = n.squareRoot()
+            default: result = abs(n)
+            }
+            return [.number(result)]
+        case "to_entries":
+            guard case .object(let pairs) = input else {
+                throw JQEngine.JQError.runtime(
+                    "to_entries 需对象")
+            }
+            return [.array(pairs.map {
+                .object([("key", .string($0.0)), ("value", $0.1)])
+            })]
+        case "from_entries":
+            guard case .array(let items) = input else {
+                throw JQEngine.JQError.runtime(
+                    "from_entries 需数组")
+            }
+            var pairs: [(String, JQValue)] = []
+            for item in items {
+                let keyValue = item.field("key") != .null
+                    ? item.field("key")
+                    : (item.field("Key") != .null
+                        ? item.field("Key") : item.field("name"))
+                let value = item.field("value") != .null
+                    || item.field("Value") == .null
+                    ? item.field("value") : item.field("Value")
+                guard case .string(let key) = keyValue else {
+                    throw JQEngine.JQError.runtime(
+                        "from_entries 键无效")
+                }
+                if let i = pairs.firstIndex(where: { $0.0 == key }) {
+                    pairs[i].1 = value
+                } else {
+                    pairs.append((key, value))
+                }
+            }
+            return [.object(pairs)]
+        case "with_entries":
+            guard args.count == 1 else {
+                throw JQEngine.JQError.runtime("with_entries 参数")
+            }
+            let entries = try evalCall("to_entries", args: [],
+                                       input: input,
+                                       variables: variables)
+            guard let first = entries.first else { return [] }
+            var outputs: [JQValue] = []
+            for transformed in try eval(args[0], input: first,
+                                        variables: variables) {
+                outputs += try evalCall(
+                    "from_entries", args: [], input: transformed,
+                    variables: variables)
+            }
+            return outputs
+        case "map", "map_values":
+            guard args.count == 1 else {
+                throw JQEngine.JQError.runtime("\(name) 参数")
+            }
+            switch input {
+            case .array(let items):
+                var out: [JQValue] = []
+                for item in items {
+                    let values = try eval(args[0], input: item,
+                                          variables: variables)
+                    if name == "map" {
+                        out += values
+                    } else if let first = values.first {
+                        out.append(first)
+                    }
+                }
+                return [.array(out)]
+            case .object(let pairs):
+                var out: [(String, JQValue)] = []
+                for pair in pairs {
+                    let values = try eval(args[0], input: pair.1,
+                                          variables: variables)
+                    if let first = values.first {
+                        out.append((pair.0, first))
+                    }
+                }
+                return [.object(out)]
+            default:
+                throw JQEngine.JQError.runtime(
+                    "\(name) 需数组/对象")
+            }
+        case "add":
+            guard case .array(let items) = input else {
+                throw JQEngine.JQError.runtime("add 需数组")
+            }
+            var result = JQValue.null
+            for item in items {
+                result = try Self.applyBinary("+", result, item)
+            }
+            return [result]
+        case "any", "all":
+            return [try evalAnyAll(name, args: args, input: input,
+                                   variables: variables)]
+        case "sort", "reverse", "unique", "min", "max":
+            guard case .array(let items) = input else {
+                throw JQEngine.JQError.runtime("\(name) 需数组")
+            }
+            switch name {
+            case "sort":
+                return [.array(items.sorted {
+                    $0.compare(to: $1) < 0
+                })]
+            case "reverse":
+                return [.array(items.reversed())]
+            case "unique":
+                let sorted = items.sorted {
+                    $0.compare(to: $1) < 0
+                }
+                var out: [JQValue] = []
+                for item in sorted where out.last != item {
+                    out.append(item)
+                }
+                return [.array(out)]
+            case "min":
+                return [items.min { $0.compare(to: $1) < 0 }
+                    ?? .null]
+            default:
+                return [items.max { $0.compare(to: $1) < 0 }
+                    ?? .null]
+            }
+        case "sort_by", "group_by", "unique_by", "min_by", "max_by":
+            return [try evalByFunction(name, args: args, input: input,
+                                       variables: variables)]
+        case "join":
+            guard case .array(let items) = input,
+                  case .string(let separator) = try firstArg(0)
+            else {
+                throw JQEngine.JQError.runtime("join 参数无效")
+            }
+            let parts = try items.map { item -> String in
+                switch item {
+                case .string(let s): return s
+                case .number(let n): return JQValue.formatNumber(n)
+                case .bool(let b): return b ? "true" : "false"
+                case .null: return ""
+                default:
+                    throw JQEngine.JQError.runtime(
+                        "join 元素须为标量")
+                }
+            }
+            return [.string(parts.joined(separator: separator))]
+        case "flatten":
+            let depth: Int?
+            if args.isEmpty {
+                depth = nil
+            } else if case .number(let n) = try firstArg(0) {
+                depth = Int(n)
+            } else {
+                throw JQEngine.JQError.runtime("flatten 深度无效")
+            }
+            guard case .array = input else {
+                throw JQEngine.JQError.runtime("flatten 需数组")
+            }
+            return [.array(Self.flatten(input, depth: depth))]
+        case "range":
+            let numbers = try args.map { arg -> Double in
+                let values = try eval(arg, input: input,
+                                      variables: variables)
+                guard case .number(let n)? = values.first else {
+                    throw JQEngine.JQError.runtime("range 参数无效")
+                }
+                return n
+            }
+            let from: Double, to: Double, step: Double
+            switch numbers.count {
+            case 1: from = 0; to = numbers[0]; step = 1
+            case 2: from = numbers[0]; to = numbers[1]; step = 1
+            case 3:
+                from = numbers[0]; to = numbers[1]; step = numbers[2]
+            default:
+                throw JQEngine.JQError.runtime("range 参数个数")
+            }
+            guard step != 0 else {
+                throw JQEngine.JQError.runtime("range 步长为零")
+            }
+            var outputs: [JQValue] = []
+            var current = from
+            while step > 0 ? current < to : current > to {
+                outputs.append(.number(current))
+                current += step
+                if outputs.count > JQEngine.maxOutputs {
+                    throw JQEngine.JQError.limitExceeded(
+                        "range 输出过多")
+                }
+            }
+            return outputs
+        case "del":
+            var result = input
+            for arg in args {
+                guard let path = try pathComponents(
+                    arg, input: input, variables: variables) else {
+                    throw JQEngine.JQError.runtime(
+                        "del 参数不是路径")
+                }
+                result = try Self.deletePath(result, path: path)
+            }
+            return [result]
+        case "getpath":
+            guard case .array(let path) = try firstArg(0) else {
+                throw JQEngine.JQError.runtime("getpath 需路径数组")
+            }
+            return [Self.getPath(input, path: path)]
+        case "setpath":
+            guard args.count == 2,
+                  case .array(let path) = try firstArg(0) else {
+                throw JQEngine.JQError.runtime("setpath 参数")
+            }
+            return [try Self.setPath(input, path: path,
+                                     value: try firstArg(1))]
+        case "delpaths":
+            guard case .array(let paths) = try firstArg(0) else {
+                throw JQEngine.JQError.runtime("delpaths 需数组")
+            }
+            var result = input
+            // 降序删除避免下标移位
+            let sortedPaths = paths.compactMap { path -> [JQValue]? in
+                if case .array(let components) = path {
+                    return components
+                }
+                return nil
+            }.sorted {
+                $0.map(\.jsonText).joined()
+                    > $1.map(\.jsonText).joined()
+            }
+            for path in sortedPaths {
+                result = try Self.deletePath(result, path: path)
+            }
+            return [result]
+        case "paths", "leaf_paths":
+            var out: [JQValue] = []
+            Self.collectPaths(input, prefix: [],
+                              leafOnly: name == "leaf_paths",
+                              into: &out)
+            if args.count == 1 {
+                // paths(scalars) 等过滤形式：对路径指向的
+                // 值求值过滤表达式，有输出才保留该路径。
+                var filtered: [JQValue] = []
+                for pathValue in out {
+                    guard case .array(let components) = pathValue
+                    else { continue }
+                    let value = Self.getPath(input,
+                                             path: components)
+                    let kept = try eval(args[0], input: value,
+                                        variables: variables)
+                    if !kept.isEmpty {
+                        filtered.append(pathValue)
+                    }
+                }
+                return filtered
+            }
+            return out
+        case "path":
+            guard args.count == 1,
+                  let path = try pathComponents(
+                      args[0], input: input, variables: variables)
+            else {
+                throw JQEngine.JQError.runtime("path 参数不是路径")
+            }
+            return [.array(path)]
+        case "recurse":
+            if args.isEmpty {
+                return Self.recurseValues(input)
+            }
+            // recurse(f)：反复应用 f 直到无输出（深度上限）
+            var outputs: [JQValue] = []
+            var frontier = [input]
+            var depth = 0
+            while !frontier.isEmpty, depth < 256 {
+                outputs += frontier
+                var next: [JQValue] = []
+                for value in frontier {
+                    next += try eval(args[0], input: value,
+                                     variables: variables)
+                        .filter { $0 != .null }
+                }
+                frontier = next
+                depth += 1
+                if outputs.count > JQEngine.maxOutputs {
+                    throw JQEngine.JQError.limitExceeded(
+                        "recurse 输出过多")
+                }
+            }
+            return outputs
+        case "walk":
+            guard args.count == 1 else {
+                throw JQEngine.JQError.runtime("walk 参数")
+            }
+            return [try walk(input, expr: args[0],
+                             variables: variables)]
+        case "transpose":
+            guard case .array(let rows) = input else {
+                throw JQEngine.JQError.runtime("transpose 需数组")
+            }
+            let width = rows.map { row -> Int in
+                if case .array(let cells) = row { return cells.count }
+                return 0
+            }.max() ?? 0
+            var out: [JQValue] = []
+            for column in 0..<width {
+                var cells: [JQValue] = []
+                for row in rows {
+                    if case .array(let items) = row,
+                       column < items.count {
+                        cells.append(items[column])
+                    } else {
+                        cells.append(.null)
+                    }
+                }
+                out.append(.array(cells))
+            }
+            return [.array(out)]
+        case "first", "last", "nth", "limit", "isempty":
+            return try evalStreamFunction(name, args: args,
+                                          input: input,
+                                          variables: variables)
+        case "indices", "index", "rindex":
+            return [try evalIndices(name, args: args, input: input,
+                                    variables: variables)]
+        case "test", "match", "capture", "sub", "gsub",
+             "splits", "split":
+            return try evalRegexFunction(name, args: args,
+                                         input: input,
+                                         variables: variables)
+        case "input", "inputs", "sourceline", "input_filename",
+             "getpath_":
+            throw JQEngine.JQError.unsupported(name)
+        default:
+            // 日期/格式化等未实现函数明确报错
+            throw JQEngine.JQError.unsupported("函数 \(name)")
+        }
+    }
+
+    static func contains(_ a: JQValue, _ b: JQValue) -> Bool {
+        switch (a, b) {
+        case (.string(let x), .string(let y)):
+            return x.contains(y)
+        case (.array(let x), .array(let y)):
+            return y.allSatisfy { item in
+                x.contains { contains($0, item) }
+            }
+        case (.object(let x), .object(let y)):
+            return y.allSatisfy { pair in
+                x.first(where: { $0.0 == pair.0 }).map {
+                    contains($0.1, pair.1)
+                } ?? false
+            }
+        default:
+            return a == b
+        }
+    }
+
+    static func flatten(_ value: JQValue, depth: Int?) -> [JQValue] {
+        guard case .array(let items) = value else { return [value] }
+        var out: [JQValue] = []
+        for item in items {
+            if case .array = item, depth == nil || (depth ?? 0) > 0 {
+                out += flatten(item,
+                               depth: depth.map { $0 - 1 })
+            } else {
+                out.append(item)
+            }
+        }
+        return out
+    }
+
+    static func collectPaths(_ value: JQValue, prefix: [JQValue],
+                             leafOnly: Bool,
+                             into out: inout [JQValue]) {
+        switch value {
+        case .array(let items):
+            for (index, item) in items.enumerated() {
+                let path = prefix + [.number(Double(index))]
+                if !leafOnly || isLeaf(item) {
+                    out.append(.array(path))
+                }
+                collectPaths(item, prefix: path,
+                             leafOnly: leafOnly, into: &out)
+            }
+        case .object(let pairs):
+            for pair in pairs {
+                let path = prefix + [.string(pair.0)]
+                if !leafOnly || isLeaf(pair.1) {
+                    out.append(.array(path))
+                }
+                collectPaths(pair.1, prefix: path,
+                             leafOnly: leafOnly, into: &out)
+            }
+        default:
+            break
+        }
+    }
+
+    static func isLeaf(_ value: JQValue) -> Bool {
+        switch value {
+        case .array(let items): return items.isEmpty
+        case .object(let pairs): return pairs.isEmpty
+        default: return true
+        }
+    }
+
+    func walk(_ value: JQValue, expr: JQExpr,
+              variables: [String: JQValue]) throws -> JQValue {
+        let transformed: JQValue
+        switch value {
+        case .array(let items):
+            transformed = .array(try items.map {
+                try walk($0, expr: expr, variables: variables)
+            })
+        case .object(let pairs):
+            transformed = .object(try pairs.map {
+                ($0.0, try walk($0.1, expr: expr,
+                                variables: variables))
+            })
+        default:
+            transformed = value
+        }
+        let outputs = try eval(expr, input: transformed,
+                               variables: variables)
+        return outputs.first ?? .null
+    }
+
+    func evalAnyAll(_ name: String, args: [JQExpr], input: JQValue,
+                    variables: [String: JQValue]) throws -> JQValue {
+        let values: [JQValue]
+        if args.count == 2 {
+            // any(generator; condition)
+            var collected: [JQValue] = []
+            for generated in try eval(args[0], input: input,
+                                      variables: variables) {
+                collected += try eval(args[1], input: generated,
+                                      variables: variables)
+            }
+            values = collected
+        } else if args.count == 1 {
+            // any(condition) 作用于数组元素；any 无参同理
+            guard case .array(let items) = input else {
+                throw JQEngine.JQError.runtime("\(name) 需数组")
+            }
+            var collected: [JQValue] = []
+            for item in items {
+                collected += try eval(args[0], input: item,
+                                      variables: variables)
+            }
+            values = collected
+        } else {
+            guard case .array(let items) = input else {
+                throw JQEngine.JQError.runtime("\(name) 需数组")
+            }
+            values = items
+        }
+        if name == "any" {
+            return .bool(values.contains { $0.isTruthy })
+        }
+        return .bool(values.allSatisfy { $0.isTruthy })
+    }
+
+    func evalByFunction(_ name: String, args: [JQExpr],
+                        input: JQValue,
+                        variables: [String: JQValue]) throws -> JQValue {
+        guard case .array(let items) = input, args.count == 1 else {
+            throw JQEngine.JQError.runtime("\(name) 需数组与键表达式")
+        }
+        var keyed: [(key: JQValue, value: JQValue)] = []
+        for item in items {
+            let keys = try eval(args[0], input: item,
+                                variables: variables)
+            keyed.append((keys.count == 1 ? keys[0]
+                          : .array(keys), item))
+        }
+        let sorted = keyed.sorted {
+            $0.key.compare(to: $1.key) < 0
+        }
+        switch name {
+        case "sort_by":
+            return .array(sorted.map(\.value))
+        case "group_by":
+            var groups: [[JQValue]] = []
+            var lastKey: JQValue?
+            for entry in sorted {
+                if let lastKey, lastKey == entry.key,
+                   !groups.isEmpty {
+                    groups[groups.count - 1].append(entry.value)
+                } else {
+                    groups.append([entry.value])
+                    lastKey = entry.key
+                }
+            }
+            return .array(groups.map { .array($0) })
+        case "unique_by":
+            var out: [JQValue] = []
+            var seen: [JQValue] = []
+            for entry in sorted where !seen.contains(entry.key) {
+                seen.append(entry.key)
+                out.append(entry.value)
+            }
+            return .array(out)
+        case "min_by":
+            return sorted.first?.value ?? .null
+        default:   // max_by
+            return sorted.last?.value ?? .null
+        }
+    }
+
+    func evalStreamFunction(_ name: String, args: [JQExpr],
+                            input: JQValue,
+                            variables: [String: JQValue])
+        throws -> [JQValue] {
+        switch name {
+        case "first":
+            guard args.count == 1 else {
+                throw JQEngine.JQError.runtime("first 参数")
+            }
+            let values = try eval(args[0], input: input,
+                                  variables: variables)
+            return values.first.map { [$0] } ?? []
+        case "last":
+            guard args.count == 1 else {
+                throw JQEngine.JQError.runtime("last 参数")
+            }
+            let values = try eval(args[0], input: input,
+                                  variables: variables)
+            return values.last.map { [$0] } ?? []
+        case "nth":
+            guard args.count == 2,
+                  case .number(let n)? = try eval(
+                      args[0], input: input,
+                      variables: variables).first else {
+                throw JQEngine.JQError.runtime("nth 参数")
+            }
+            let values = try eval(args[1], input: input,
+                                  variables: variables)
+            let index = Int(n)
+            return (index >= 0 && index < values.count)
+                ? [values[index]] : []
+        case "limit":
+            guard args.count == 2,
+                  case .number(let n)? = try eval(
+                      args[0], input: input,
+                      variables: variables).first else {
+                throw JQEngine.JQError.runtime("limit 参数")
+            }
+            let values = try eval(args[1], input: input,
+                                  variables: variables)
+            return Array(values.prefix(max(0, Int(n))))
+        case "isempty":
+            guard args.count == 1 else {
+                throw JQEngine.JQError.runtime("isempty 参数")
+            }
+            let values = try eval(args[0], input: input,
+                                  variables: variables)
+            return [.bool(values.isEmpty)]
+        default:
+            throw JQEngine.JQError.unsupported(name)
+        }
+    }
+
+    func evalIndices(_ name: String, args: [JQExpr],
+                     input: JQValue,
+                     variables: [String: JQValue]) throws -> JQValue {
+        guard args.count == 1 else {
+            throw JQEngine.JQError.runtime("\(name) 参数")
+        }
+        let needle = try eval(args[0], input: input,
+                              variables: variables).first ?? .null
+        var found: [Int] = []
+        switch (input, needle) {
+        case (.string(let haystack), .string(let part)):
+            guard !part.isEmpty else { return .array([]) }
+            var searchRange = haystack.startIndex..<haystack.endIndex
+            while let range = haystack.range(of: part,
+                                             range: searchRange) {
+                found.append(haystack.distance(
+                    from: haystack.startIndex, to: range.lowerBound))
+                searchRange = range.upperBound..<haystack.endIndex
+            }
+        case (.array(let items), .array(let sub)):
+            if sub.isEmpty { return .array([]) }
+            for start in 0...max(0, items.count - sub.count)
+            where start + sub.count <= items.count {
+                if Array(items[start..<(start + sub.count)]) == sub {
+                    found.append(start)
+                }
+            }
+        case (.array(let items), _):
+            for (index, item) in items.enumerated()
+            where item == needle {
+                found.append(index)
+            }
+        default:
+            throw JQEngine.JQError.runtime("\(name) 类型无效")
+        }
+        switch name {
+        case "indices":
+            return .array(found.map { .number(Double($0)) })
+        case "index":
+            return found.first.map { .number(Double($0)) } ?? .null
+        default:
+            return found.last.map { .number(Double($0)) } ?? .null
+        }
+    }
+
+    func evalRegexFunction(_ name: String, args: [JQExpr],
+                           input: JQValue,
+                           variables: [String: JQValue])
+        throws -> [JQValue] {
+        guard case .string(let text) = input else {
+            throw JQEngine.JQError.runtime("\(name) 需字符串输入")
+        }
+        func stringArg(_ index: Int) throws -> String {
+            guard index < args.count,
+                  case .string(let s)? = try eval(
+                      args[index], input: input,
+                      variables: variables).first else {
+                throw JQEngine.JQError.runtime("\(name) 参数须字符串")
+            }
+            return s
+        }
+        if name == "split" {
+            // split/1 是正则分割（jq 语义）；纯字面量请用 /
+            let pattern = try stringArg(0)
+            let flags = args.count > 1 ? try stringArg(1) : ""
+            let regex = try Self.makeRegex(pattern, flags: flags)
+            return [.array(Self.splitByRegex(text, regex: regex)
+                .map { .string($0) })]
+        }
+        if name == "splits" {
+            let pattern = try stringArg(0)
+            let flags = args.count > 1 ? try stringArg(1) : ""
+            let regex = try Self.makeRegex(pattern, flags: flags)
+            return Self.splitByRegex(text, regex: regex)
+                .map { .string($0) }
+        }
+        let pattern = try stringArg(0)
+        var flags = ""
+        var replacement: String?
+        if name == "sub" || name == "gsub" {
+            replacement = try stringArg(1)
+            if args.count > 2 { flags = try stringArg(2) }
+        } else if args.count > 1 {
+            flags = try stringArg(1)
+        }
+        let regex = try Self.makeRegex(pattern, flags: flags)
+        let fullRange = NSRange(text.startIndex..., in: text)
+        switch name {
+        case "test":
+            return [.bool(regex.firstMatch(in: text,
+                                           range: fullRange) != nil)]
+        case "match", "capture":
+            var outputs: [JQValue] = []
+            for match in regex.matches(in: text, range: fullRange) {
+                if name == "capture" {
+                    outputs.append(Self.captureObject(
+                        match: match, text: text, regex: regex))
+                } else {
+                    outputs.append(Self.matchObject(
+                        match: match, text: text, regex: regex))
+                }
+            }
+            return outputs
+        case "sub", "gsub":
+            let template = replacement ?? ""
+            var result = ""
+            var lastEnd = text.startIndex
+            let matches = regex.matches(in: text, range: fullRange)
+            let chosen = name == "sub"
+                ? Array(matches.prefix(1)) : matches
+            for match in chosen {
+                guard let range = Range(match.range, in: text) else {
+                    continue
+                }
+                result += text[lastEnd..<range.lowerBound]
+                result += Self.expandReplacement(
+                    template, match: match, text: text, regex: regex)
+                lastEnd = range.upperBound
+            }
+            result += text[lastEnd...]
+            return [.string(result)]
+        default:
+            throw JQEngine.JQError.unsupported(name)
+        }
+    }
+
+    static func makeRegex(_ pattern: String,
+                          flags: String) throws -> NSRegularExpression {
+        var options: NSRegularExpression.Options = []
+        for flag in flags {
+            switch flag {
+            case "i": options.insert(.caseInsensitive)
+            case "m": options.insert(.anchorsMatchLines)
+            case "s": options.insert(.dotMatchesLineSeparators)
+            case "x": options.insert(.allowCommentsAndWhitespace)
+            case "g", "p", "l", "n": break   // g 由函数名决定
+            default:
+                throw JQEngine.JQError.runtime(
+                    "正则标志 \(flag) 未支持")
+            }
+        }
+        do {
+            return try NSRegularExpression(pattern: pattern,
+                                           options: options)
+        } catch {
+            throw JQEngine.JQError.runtime(
+                "正则无效：\(pattern)")
+        }
+    }
+
+    static func splitByRegex(_ text: String,
+                             regex: NSRegularExpression) -> [String] {
+        var parts: [String] = []
+        var lastEnd = text.startIndex
+        for match in regex.matches(
+            in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let range = Range(match.range, in: text) else {
+                continue
+            }
+            parts.append(String(text[lastEnd..<range.lowerBound]))
+            lastEnd = range.upperBound
+        }
+        parts.append(String(text[lastEnd...]))
+        return parts
+    }
+
+    static func matchObject(match: NSTextCheckingResult,
+                            text: String,
+                            regex: NSRegularExpression) -> JQValue {
+        let offset = Range(match.range, in: text).map {
+            text.distance(from: text.startIndex, to: $0.lowerBound)
+        } ?? 0
+        let matched = Range(match.range, in: text).map {
+            String(text[$0])
+        } ?? ""
+        var captures: [JQValue] = []
+        for index in 1..<match.numberOfRanges {
+            let range = match.range(at: index)
+            if range.location == NSNotFound {
+                captures.append(.object([
+                    ("offset", .number(-1)),
+                    ("length", .number(-1)),
+                    ("string", .null),
+                    ("name", .null),
+                ]))
+            } else if let swiftRange = Range(range, in: text) {
+                captures.append(.object([
+                    ("offset", .number(Double(text.distance(
+                        from: text.startIndex,
+                        to: swiftRange.lowerBound)))),
+                    ("length", .number(Double(
+                        text.distance(from: swiftRange.lowerBound,
+                                      to: swiftRange.upperBound)))),
+                    ("string", .string(String(text[swiftRange]))),
+                    ("name", .null),
+                ]))
+            }
+        }
+        return .object([
+            ("offset", .number(Double(offset))),
+            ("length", .number(Double(matched.count))),
+            ("string", .string(matched)),
+            ("captures", .array(captures)),
+        ])
+    }
+
+    static func captureObject(match: NSTextCheckingResult,
+                              text: String,
+                              regex: NSRegularExpression) -> JQValue {
+        // 命名组 (?<name>...) 提取：NSRegularExpression 无
+        // 公开组名枚举，从 pattern 文本解析组名顺序。
+        let names = namedGroups(in: regex.pattern)
+        var pairs: [(String, JQValue)] = []
+        for (name, groupIndex) in names {
+            guard groupIndex < match.numberOfRanges else { break }
+            let range = match.range(at: groupIndex)
+            if range.location == NSNotFound {
+                pairs.append((name, .null))
+            } else if let swiftRange = Range(range, in: text) {
+                pairs.append((name,
+                              .string(String(text[swiftRange]))))
+            }
+        }
+        return .object(pairs)
+    }
+
+    /// 扫描 pattern 计算命名组的真实捕获序号（无名组
+    /// 交错时序号不等于命名组顺序）：跳过转义、字符类、
+    /// 非捕获组 (?: (?= (?! (?<= (?<! (?flags) 等。
+    static func namedGroups(in pattern: String)
+        -> [(name: String, index: Int)] {
+        var result: [(String, Int)] = []
+        let chars = Array(pattern)
+        var groupCount = 0
+        var i = 0
+        var inClass = false
+        while i < chars.count {
+            let c = chars[i]
+            if c == "\\" { i += 2; continue }
+            if inClass {
+                if c == "]" { inClass = false }
+                i += 1
+                continue
+            }
+            if c == "[" { inClass = true; i += 1; continue }
+            if c == "(" {
+                // 命名组 (?<name>...) / (?'name'...) / (?P<name>...)
+                var name: String?
+                var consumed = 1
+                if i + 2 < chars.count, chars[i + 1] == "?" {
+                    if chars[i + 2] == "<", i + 3 < chars.count,
+                       chars[i + 3] != "=", chars[i + 3] != "!" {
+                        var j = i + 3
+                        var collected = ""
+                        while j < chars.count, chars[j] != ">" {
+                            collected.append(chars[j]); j += 1
+                        }
+                        if j < chars.count {
+                            name = collected
+                            consumed = j - i + 1
+                        }
+                    } else if chars[i + 2] == "'"
+                        || (chars[i + 2] == "P" && i + 3 < chars.count
+                            && chars[i + 3] == "<") {
+                        let quote: Character = chars[i + 2] == "'"
+                            ? "'" : ">"
+                        var j = i + (quote == "'" ? 3 : 4)
+                        var collected = ""
+                        while j < chars.count, chars[j] != quote {
+                            collected.append(chars[j]); j += 1
+                        }
+                        if j < chars.count {
+                            name = collected
+                            consumed = j - i + 1
+                        }
+                    }
+                }
+                if let name {
+                    groupCount += 1
+                    result.append((name, groupCount))
+                    i += consumed
+                    continue
+                }
+                // 非捕获构造不计数：(?: (?= (?! (?<= (?<! (?flags)
+                if i + 1 < chars.count, chars[i + 1] == "?" {
+                    i += 2
+                    continue
+                }
+                groupCount += 1
+                i += 1
+                continue
+            }
+            i += 1
+        }
+        return result
+    }
+
+    /// sub/gsub 替换模板：支持 \(.name) / \(.[n]) 引用捕获，
+    /// 其余按字面量（jq 替换是字符串插值语义）。
+    static func expandReplacement(_ template: String,
+                                  match: NSTextCheckingResult,
+                                  text: String,
+                                  regex: NSRegularExpression) -> String {
+        var result = template
+        let captures = captureObject(match: match, text: text,
+                                     regex: regex)
+        if case .object(let pairs) = captures {
+            for pair in pairs {
+                let value = pair.1 == .null
+                    ? "" : Self.interpolateText(pair.1)
+                result = result.replacingOccurrences(
+                    of: "\\(.\(pair.0))", with: value)
+            }
+        }
+        for index in 0..<match.numberOfRanges {
+            let range = match.range(at: index)
+            let value = range.location == NSNotFound
+                ? ""
+                : Range(range, in: text).map { String(text[$0]) }
+                    ?? ""
+            result = result.replacingOccurrences(
+                of: "\\(.[\(index)])", with: value)
+        }
+        return result
+    }
+}

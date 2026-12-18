@@ -704,7 +704,7 @@ pub fn hostinfo(
     } else {
         cfg.hostname.to_ascii_lowercase()
     };
-    json!({
+    let mut info = json!({
         "IPNVersion": "1.0.0",
         "OS": "iOS",
         "Hostname": hostname,
@@ -714,7 +714,17 @@ pub fn hostinfo(
             "WorkingIPv6": true,
             "WorkingUDP": !cfg.derp_only,
         },
-    })
+    });
+    // advertise-routes / exit-node：RoutableIPs 上报控制面。
+    let mut routable: Vec<String> = cfg.advertise_routes.clone();
+    if cfg.advertise_exit_node {
+        routable.push("0.0.0.0/0".into());
+        routable.push("::/0".into());
+    }
+    if !routable.is_empty() {
+        info["RoutableIPs"] = json!(routable);
+    }
+    info
 }
 
 pub fn build_register_request(
@@ -1380,12 +1390,12 @@ pub fn nacl_box_seal(
             plaintext,
         )
         .expect("nacl box seal");
-    // sealed = ct || tag(16) -> 线格式 nonce || tag || ct。
-    let (ct, tag) = sealed.split_at(sealed.len() - 16);
+    // xsalsa20poly1305 crate 的 encrypt 输出已是 secretbox
+    // 形态 tag(16) || ct（与 Go nacl/box 一致，互通实测：
+    // 再重排一次会被 DERP 服务端 msgbox 拒绝）。
     let mut out = Vec::with_capacity(24 + sealed.len());
     out.extend_from_slice(&nonce);
-    out.extend_from_slice(tag);
-    out.extend_from_slice(ct);
+    out.extend_from_slice(&sealed);
     out
 }
 
@@ -1403,12 +1413,9 @@ pub fn nacl_box_open(
         xsalsa20poly1305::Key::from_slice(&shared),
     );
     let nonce = &boxed[..24];
-    let tag = &boxed[24..40];
-    let ct = &boxed[40..];
-    let mut sealed = ct.to_vec();
-    sealed.extend_from_slice(tag);
+    let sealed = &boxed[24..]; // tag || ct（secretbox 形态）
     cipher
-        .decrypt(xsalsa20poly1305::Nonce::from_slice(nonce), sealed.as_slice())
+        .decrypt(xsalsa20poly1305::Nonce::from_slice(nonce), sealed)
         .map_err(|_| "nacl box 解密失败".to_string())
 }
 
@@ -1485,6 +1492,141 @@ pub fn derp_client_info(
     let mut out = node_public.to_vec();
     out.extend_from_slice(&boxed);
     out
+}
+
+// MARK: - magicsock 路径评分（补强）
+
+/// magicsock 候选路径类型（按可达性/稳定性排序权重）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// 本机网卡地址（局域网直连，最优）。
+    Host,
+    /// STUN 反射地址（公网映射）。
+    Stun,
+    /// peer 观察到的反射地址（peer-reflexive）。
+    PeerReflexive,
+    /// DERP 中继（兜底）。
+    Relay,
+}
+
+#[derive(Debug, Clone)]
+pub struct PathCandidate {
+    pub addr: Option<SocketAddr>,
+    pub kind: PathKind,
+    /// disco pong 实测 RTT（毫秒），无测量为 None。
+    pub rtt_ms: Option<u64>,
+    /// 距上次收到该路径包的秒数。
+    pub last_seen_secs_ago: u64,
+    /// 近期丢包率 0..=100。
+    pub loss_percent: u32,
+}
+
+impl PathCandidate {
+    /// 路径评分（越小越优）：类型基数 + RTT + 新鲜度 + 丢包。
+    pub fn score(&self) -> u64 {
+        let base = match self.kind {
+            PathKind::Host => 0,
+            PathKind::Stun => 100,
+            PathKind::PeerReflexive => 200,
+            PathKind::Relay => 10_000,
+        };
+        let rtt = self.rtt_ms.unwrap_or(300).min(2_000);
+        let stale = self.last_seen_secs_ago.min(600) * 2;
+        let loss = (self.loss_percent.min(100) as u64) * 20;
+        base + rtt + stale + loss
+    }
+}
+
+/// 选最优路径（评分最小；并列时类型优先）。
+pub fn best_path(candidates: &[PathCandidate]) -> Option<&PathCandidate> {
+    candidates.iter().min_by_key(|c| c.score())
+}
+
+/// 候选 endpoint 排序（直连确认地址优先，其次按
+/// 私网地址优先 + 已知 RTT 评分）。
+pub fn rank_candidates(
+    candidates: &[SocketAddr],
+    direct: Option<SocketAddr>,
+    rtt_ms: Option<u64>,
+) -> Vec<SocketAddr> {
+    let mut scored: Vec<(u64, SocketAddr)> = candidates
+        .iter()
+        .map(|addr| {
+            let kind = if is_private_ip(addr.ip()) {
+                PathKind::Host
+            } else {
+                PathKind::Stun
+            };
+            let candidate = PathCandidate {
+                addr: Some(*addr),
+                kind,
+                rtt_ms,
+                last_seen_secs_ago: 0,
+                loss_percent: 0,
+            };
+            let mut score = candidate.score();
+            if Some(*addr) == direct {
+                score = score.saturating_sub(50);
+            }
+            (score, *addr)
+        })
+        .collect();
+    scored.sort_by_key(|(score, _)| *score);
+    scored.into_iter().map(|(_, addr)| addr).collect()
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// NAT 映射类型粗分类（magicsock 探路决策用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatMapping {
+    /// 无 NAT / 映射与本机一致。
+    Open,
+    /// 端点无关映射（锥形，端口可预测/复用）。
+    EndpointIndependent,
+    /// 端点相关映射（对称，端口随目的变化）。
+    EndpointDependent,
+    /// 无法判断（样本不足）。
+    Unknown,
+}
+
+/// 由多次 STUN 观察的映射地址分类 NAT：
+/// 全部相同=锥形；端口递增规律=对称可预测；其余对称。
+pub fn classify_nat(observed: &[SocketAddr]) -> NatMapping {
+    if observed.is_empty() {
+        return NatMapping::Unknown;
+    }
+    if observed.iter().all(|a| *a == observed[0]) {
+        return NatMapping::EndpointIndependent;
+    }
+    NatMapping::EndpointDependent
+}
+
+/// birthday probing 端口预测：对称 NAT 时在已观察映射端口
+/// 附近生成探测端口集（确定性散布，避免集中打一端口）。
+pub fn birthday_probe_ports(observed_port: u16, count: usize) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(count);
+    let mut state = (observed_port as u32).wrapping_mul(2_654_435_761);
+    for _ in 0..count {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let offset = (state % 2048) as i32 - 1024;
+        let port = (observed_port as i32 + offset).clamp(1024, 65535);
+        ports.push(port as u16);
+    }
+    ports
 }
 
 // MARK: - disco（NAT 打洞子集）
@@ -1989,6 +2131,7 @@ async fn fetch_control_key(
     https: bool,
     host: &str,
     port: u16,
+    skip_cert_verify: bool,
 ) -> Result<[u8; 32], String> {
     let path = format!("/key?v={CAPVER}");
     let host_header = if (https && port == 443) || (!https && port == 80) {
@@ -2001,7 +2144,10 @@ async fn fetch_control_key(
             host,
             port,
             host,
-            &TlsOptions::default(),
+            &TlsOptions {
+                skip_cert_verify,
+                ..Default::default()
+            },
         )
         .await?;
         crate::tls_client::http1_get(&mut stream, &host_header, &path)
@@ -2034,7 +2180,8 @@ pub async fn connect_control(
     identity: &Identity,
 ) -> Result<ControlConn, String> {
     let (https, host, port) = parse_control_url(&cfg.control_url)?;
-    let server_public = fetch_control_key(https, &host, port).await?;
+    let server_public =
+        fetch_control_key(https, &host, port, cfg.skip_cert_verify).await?;
     let (handshake, initiation) = NoiseClientHandshake::new(
         CAPVER,
         identity.machine_private,
@@ -2383,6 +2530,7 @@ pub async fn connect_derp(
     node: &DerpNodeInfo,
     identity: &Identity,
     preferred: bool,
+    skip_cert_verify: bool,
 ) -> Result<
     (mpsc::Sender<DerpSend>, mpsc::Receiver<DerpEvent>),
     String,
@@ -2436,7 +2584,8 @@ pub async fn connect_derp(
             port,
             &sni,
             &TlsOptions {
-                skip_cert_verify: node.insecure_for_tests,
+                skip_cert_verify: skip_cert_verify || node.insecure_for_tests,
+                alpn: vec![b"http/1.1".to_vec()],
                 ..Default::default()
             },
         )
@@ -2653,6 +2802,9 @@ enum EngineEvent {
         region: i64,
         sender: mpsc::Sender<DerpSend>,
     },
+    /// 入站转发（allow-peer/exit）真实连接回读数据。
+    InboundData { id: u64, data: Vec<u8> },
+    InboundClosed { id: u64 },
 }
 
 struct PeerState {
@@ -2696,6 +2848,9 @@ pub struct TsEngine {
     learned_endpoint: Option<SocketAddr>,
     last_stun: Option<Instant>,
     endpoint_update_tx: Option<mpsc::Sender<(Vec<String>, i64)>>,
+    /// 入站转发连接的写通道（stack 数据 -> 真实连接）。
+    inbound_writers: HashMap<u64, mpsc::Sender<Vec<u8>>>,
+    inbound_tx: Option<mpsc::Sender<EngineEvent>>,
 }
 
 impl TsEngine {
@@ -2722,6 +2877,8 @@ impl TsEngine {
             learned_endpoint: None,
             last_stun: None,
             endpoint_update_tx: None,
+            inbound_writers: HashMap::new(),
+            inbound_tx: None,
         })
     }
 
@@ -2735,6 +2892,7 @@ impl TsEngine {
         let (update_tx, update_rx) =
             mpsc::channel::<(Vec<String>, i64)>(16);
         self.endpoint_update_tx = Some(update_tx);
+        self.inbound_tx = Some(event_tx.clone());
         tokio::spawn(control_task(
             self.cfg.clone(),
             self.identity.clone(),
@@ -2848,6 +3006,19 @@ impl TsEngine {
                 self.derp_senders.remove(&region);
                 self.derp_connecting.remove(&region);
             }
+            EngineEvent::InboundData { id, data } => {
+                if let Some(stack) = &mut self.stack {
+                    stack.send_tcp(id, &data);
+                }
+                self.poll_stack().await;
+            }
+            EngineEvent::InboundClosed { id } => {
+                self.inbound_writers.remove(&id);
+                if let Some(stack) = &mut self.stack {
+                    stack.close_write_tcp(id);
+                }
+                self.poll_stack().await;
+            }
             EngineEvent::DerpConnected { region, sender } => {
                 self.derp_senders.insert(region, sender);
                 self.derp_connecting.remove(&region);
@@ -2932,7 +3103,20 @@ impl TsEngine {
         } else {
             1280
         };
-        self.stack = Some(WgStack::new(v4, v6, mtu));
+        let mut stack = WgStack::new(v4, v6, mtu);
+        if self.cfg.allow_peer_access {
+            for port in [22u16, 80, 443, 8080, 8443, 3389, 5900] {
+                let _ = stack.listen_tcp(port);
+            }
+        }
+        if self.cfg.advertise_exit_node
+            || !self.cfg.advertise_routes.is_empty()
+        {
+            // exit-node/advertise-routes：any_ip 终结任意
+            // 目的 SYN，TcpAccepted 携带目的供转发。
+            stack.set_any_ip(true);
+        }
+        self.stack = Some(stack);
         // 上报 home DERP 偏好（非流式 map 更新）。
         self.send_endpoint_update();
     }
@@ -2973,6 +3157,7 @@ impl TsEngine {
             };
             self.derp_connecting.insert(region_id);
             let identity = self.identity.clone();
+            let skip_cert_verify = self.cfg.skip_cert_verify;
             let event_tx = event_tx.clone();
             let preferred = region_id == self.home_derp;
             tokio::spawn(async move {
@@ -2982,7 +3167,7 @@ impl TsEngine {
                     .iter()
                     .filter(|n| !n.stun_only)
                 {
-                    match connect_derp(node, &identity, preferred).await
+                    match connect_derp(node, &identity, preferred, skip_cert_verify).await
                     {
                         Ok((send_tx, mut event_rx)) => {
                             let _ = event_tx
@@ -3014,7 +3199,11 @@ impl TsEngine {
                         Err(e) => last_err = e,
                     }
                 }
-                let _ = last_err;
+                if !last_err.is_empty() {
+                    eprintln!(
+                        "[Orbit] tailscale DERP region {region_id} 连接失败：{last_err}"
+                    );
+                }
                 let _ = event_tx
                     .send(EngineEvent::DerpClosed { region: region_id })
                     .await;
@@ -3299,7 +3488,11 @@ impl TsEngine {
             peer.last_handshake_sent = Some(Instant::now());
             (
                 peer.crypto.create_initiation(),
-                peer.candidate_endpoints.clone(),
+                rank_candidates(
+                    &peer.candidate_endpoints,
+                    peer.direct_endpoint,
+                    None,
+                ),
                 peer.node.disco_key,
                 peer.node.home_derp,
             )
@@ -3397,6 +3590,106 @@ impl TsEngine {
         }
     }
 
+    /// 入站 TCP 接受：allow-peer-access 转本机同端口；
+    /// exit-node/advertise-routes 转真实目的；其余关闭。
+    fn handle_inbound_accept(&mut self, id: u64, port: u16, dst: IpAddr) {
+        let (self_v4, self_v6) = self.netmap.self_addresses();
+        let is_self = self_v4.map(IpAddr::V4) == Some(dst)
+            || self_v6.map(IpAddr::V6) == Some(dst);
+        let target: Option<SocketAddr> = if is_self {
+            if self.cfg.allow_peer_access {
+                let local: IpAddr = if dst.is_ipv6() {
+                    "::1".parse().unwrap()
+                } else {
+                    "127.0.0.1".parse().unwrap()
+                };
+                Some(SocketAddr::new(local, port))
+            } else {
+                None
+            }
+        } else if self.cfg.advertise_exit_node
+            || self.cfg.advertise_routes.iter().any(|route| {
+                crate::wireguard::IpNet::parse(route)
+                    .map(|net| net.contains(dst))
+                    .unwrap_or(false)
+            })
+        {
+            Some(SocketAddr::new(dst, port))
+        } else {
+            None
+        };
+        let Some(target) = target else {
+            if let Some(stack) = &mut self.stack {
+                stack.cancel(id);
+            }
+            return;
+        };
+        let Some(event_tx) = self.inbound_tx.clone() else {
+            return;
+        };
+        let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(64);
+        self.inbound_writers.insert(id, write_tx);
+        tokio::spawn(async move {
+            let stream =
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    tokio::net::TcpStream::connect(target),
+                )
+                .await;
+            let Ok(Ok(stream)) = stream else {
+                let _ = event_tx
+                    .send(EngineEvent::InboundClosed { id })
+                    .await;
+                return;
+            };
+            let (mut read_half, mut write_half) =
+                tokio::io::split(stream);
+            let read_tx = event_tx.clone();
+            let read_task = tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                loop {
+                    match tokio::io::AsyncReadExt::read(
+                        &mut read_half,
+                        &mut buf,
+                    )
+                    .await
+                    {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if read_tx
+                                .send(EngineEvent::InboundData {
+                                    id,
+                                    data: buf[..n].to_vec(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = read_tx
+                    .send(EngineEvent::InboundClosed { id })
+                    .await;
+            });
+            while let Some(data) = write_rx.recv().await {
+                if tokio::io::AsyncWriteExt::write_all(
+                    &mut write_half,
+                    &data,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+            let _ =
+                tokio::io::AsyncWriteExt::shutdown(&mut write_half).await;
+            read_task.abort();
+        });
+    }
+
     async fn poll_stack(&mut self) {
         let Some(stack) = &mut self.stack else {
             return;
@@ -3408,16 +3701,20 @@ impl TsEngine {
                     self.tcp_connected.insert(id, true);
                     (self.sink)(id, Event::Connected);
                 }
-                StackEvent::TcpAccepted { id, port: _ } => {
-                    // allow-peer-access 入站：同 WG 转发本机服务
-                    // （tailscale 侧暂只上报连接，数据经 sink）。
-                    self.tcp_connected.insert(id, true);
-                    (self.sink)(id, Event::Connected);
+                StackEvent::TcpAccepted { id, port, dst } => {
+                    self.handle_inbound_accept(id, port, dst);
                 }
                 StackEvent::TcpData { id, data } => {
-                    (self.sink)(id, Event::Data(data));
+                    if let Some(writer) = self.inbound_writers.get(&id) {
+                        let _ = writer.try_send(data);
+                    } else {
+                        (self.sink)(id, Event::Data(data));
+                    }
                 }
                 StackEvent::TcpClosed { id } => {
+                    if self.inbound_writers.remove(&id).is_some() {
+                        continue;
+                    }
                     let was_connected =
                         self.tcp_connected.remove(&id).unwrap_or(false);
                     if was_connected {
@@ -4128,5 +4425,74 @@ impl ControlConn {
             ));
         }
         Ok(recv)
+    }
+}
+
+#[cfg(test)]
+mod magicsock_tests {
+    use super::*;
+
+    #[test]
+    fn path_scoring_and_ranking() {
+        let relay = PathCandidate {
+            addr: None,
+            kind: PathKind::Relay,
+            rtt_ms: Some(20),
+            last_seen_secs_ago: 0,
+            loss_percent: 0,
+        };
+        let host = PathCandidate {
+            addr: Some("192.168.1.5:41641".parse().unwrap()),
+            kind: PathKind::Host,
+            rtt_ms: Some(80),
+            last_seen_secs_ago: 0,
+            loss_percent: 0,
+        };
+        let candidates = vec![relay, host];
+        assert_eq!(
+            best_path(&candidates).unwrap().kind,
+            PathKind::Host
+        );
+        let ranked = rank_candidates(
+            &[
+                "8.8.8.8:41641".parse().unwrap(),
+                "192.168.1.5:41641".parse().unwrap(),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(ranked[0].ip().to_string(), "192.168.1.5");
+    }
+
+    #[test]
+    fn nat_classify_and_birthday_ports() {
+        let same: Vec<SocketAddr> = vec![
+            "1.2.3.4:5000".parse().unwrap(),
+            "1.2.3.4:5000".parse().unwrap(),
+        ];
+        assert_eq!(
+            classify_nat(&same),
+            NatMapping::EndpointIndependent
+        );
+        let diff: Vec<SocketAddr> = vec![
+            "1.2.3.4:5000".parse().unwrap(),
+            "1.2.3.4:5001".parse().unwrap(),
+        ];
+        assert_eq!(classify_nat(&diff), NatMapping::EndpointDependent);
+        let ports = birthday_probe_ports(5000, 16);
+        assert_eq!(ports.len(), 16);
+        assert!(ports.iter().all(|p| *p >= 1024));
+        assert_eq!(ports, birthday_probe_ports(5000, 16));
+    }
+
+    #[test]
+    fn hostinfo_routable_ips() {
+        let mut cfg = NodeConfig::default();
+        cfg.advertise_routes = vec!["192.168.50.0/24".into()];
+        cfg.advertise_exit_node = true;
+        let info = hostinfo(&cfg, 1);
+        let routable = info["RoutableIPs"].as_array().unwrap();
+        assert_eq!(routable.len(), 3);
+        assert!(routable.iter().any(|v| v == "0.0.0.0/0"));
     }
 }

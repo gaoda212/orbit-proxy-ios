@@ -203,6 +203,7 @@ public enum URLRewriteDecision: Equatable {
     case reject200(rule: String)
     case rejectImage(rule: String)
     case rejectDictionary(rule: String)
+    case rejectArray(rule: String)
 
     /// 是否命中（noMatch 之外都直接生成合成响应、不再转发上游）。
     public var isMatch: Bool { self != .noMatch }
@@ -241,6 +242,11 @@ public enum URLRewriteDecision: Equatable {
                 statusCode: 200, reason: "OK",
                 headers: [HTTPHeaderField(name: "Content-Type", value: "application/json")],
                 body: Data("{}".utf8))
+        case .rejectArray:
+            return SyntheticHTTPResponse(
+                statusCode: 200, reason: "OK",
+                headers: [HTTPHeaderField(name: "Content-Type", value: "application/json")],
+                body: Data("[]".utf8))
         }
     }
 
@@ -261,7 +267,9 @@ public struct URLRewriteEngine {
     public init(rules: [URLRewriteRule]) {
         var ok: [Compiled] = []
         var bad: [String] = []
-        let knownActions = ["302", "307", "reject", "reject-200", "reject-img", "reject-dict"]
+        let knownActions = ["302", "307", "reject", "reject-200",
+                            "reject-img", "reject-dict",
+                            "reject-tinygif", "reject-array"]
         for rule in rules {
             guard knownActions.contains(rule.action.lowercased()) else { continue }
             if let regex = RegexSafety.compile(rule.pattern) {
@@ -276,6 +284,10 @@ public struct URLRewriteEngine {
 
     /// 对完整 URL（如 https://example.com/path?q=1）做决策，首个命中生效。
     public func decide(url: String) -> URLRewriteDecision {
+        // LocalAPI /v1/features/rewrite 开关（默认开）。
+        guard SharedConfig.featureEnabled("rewrite") else {
+            return .noMatch
+        }
         guard url.count <= RegexSafety.maxInputLength else { return .noMatch }
         let nsURL = url as NSString
         let full = NSRange(location: 0, length: nsURL.length)
@@ -289,8 +301,10 @@ public struct URLRewriteEngine {
                                  location: location, rule: c.rule.raw)
             case "reject": return .reject(rule: c.rule.raw)
             case "reject-200": return .reject200(rule: c.rule.raw)
-            case "reject-img": return .rejectImage(rule: c.rule.raw)
+            case "reject-img", "reject-tinygif":
+                return .rejectImage(rule: c.rule.raw)
             case "reject-dict": return .rejectDictionary(rule: c.rule.raw)
+            case "reject-array": return .rejectArray(rule: c.rule.raw)
             default: continue   // 构造时已过滤，理论不可达
             }
         }
@@ -605,9 +619,8 @@ public struct MapLocalEngine {
 
 /// [Body Rewrite] 引擎：对已缓冲的 UTF-8 body 做正则替换
 /// （替换支持 $1 捕获引用，全部命中处替换），按配置顺序逐条应用。
-/// jq 阶段实现常用子集：`.path.to.field = <JSON字面量>`、
-/// `del(.path.to.field)`、`.path |= <字面量>`；超出子集的表达式
-/// 不生效并记入 invalidRules，不假装完整 jq。
+/// jq 阶段由 Core/JQEngine.swift 求值（管道/赋值/内置函数
+/// 常用子集）；无输出或出错保留原文，未支持语法明确不生效。
 /// body 上限 4 MiB、非 UTF-8 不改写（原样返回）。
 public struct BodyRewriteEngine {
     private struct Compiled {
@@ -704,190 +717,16 @@ public struct BodyRewriteEngine {
     }
 }
 
-/// jq 常用子集：路径赋值 / 删除。路径形如 .a.b[0].c；
-/// 值是 JSON 字面量（true/false/null/数字/"字符串"/对象/数组）。
+/// jq 入口（兼容旧名）：完整子集引擎见 Core/JQEngine.swift。
+/// 表达式无输出/出错时返回 nil，调用方保留原文（Surge 语义）。
 public enum JQSubset {
     public static func apply(expression: String,
                              toJSONText text: String) -> String? {
-        let expr = expression.trimmingCharacters(in: .whitespaces)
-        guard let data = text.data(using: .utf8),
-              var root = try? JSONSerialization.jsonObject(with: data)
-        else { return nil }
-        if expr.hasPrefix("del("), expr.hasSuffix(")") {
-            let pathText = String(expr.dropFirst(4).dropLast())
-            guard let path = parsePath(pathText),
-                  delete(path: path, in: &root) else { return nil }
-        } else if let range = expr.range(of: "|=") {
-            let pathText = String(expr[..<range.lowerBound])
-            let valueText = String(expr[range.upperBound...])
-                .trimmingCharacters(in: .whitespaces)
-            guard let path = parsePath(pathText),
-                  let value = parseJSONLiteral(valueText),
-                  assign(path: path, value: value, in: &root) else {
-                return nil
-            }
-        } else if let eq = topLevelEquals(in: expr) {
-            let pathText = String(expr[..<eq])
-            let valueText = String(expr[expr.index(after: eq)...])
-                .trimmingCharacters(in: .whitespaces)
-            guard let path = parsePath(pathText),
-                  let value = parseJSONLiteral(valueText),
-                  assign(path: path, value: value, in: &root) else {
-                return nil
-            }
-        } else {
-            return nil
+        // 配置里表达式常带单引号包裹（'del(.x) | .y = []'），剥离。
+        var expr = expression.trimmingCharacters(in: .whitespaces)
+        if expr.count >= 2, expr.hasPrefix("'"), expr.hasSuffix("'") {
+            expr = String(expr.dropFirst().dropLast())
         }
-        guard let out = try? JSONSerialization.data(
-            withJSONObject: root, options: [.sortedKeys]) else { return nil }
-        return String(data: out, encoding: .utf8)
-    }
-
-    enum PathComponent: Equatable {
-        case key(String)
-        case index(Int)
-    }
-
-    static func parsePath(_ text: String) -> [PathComponent]? {
-        var rest = text.trimmingCharacters(in: .whitespaces)
-        guard rest.hasPrefix(".") else { return nil }
-        var components: [PathComponent] = []
-        while !rest.isEmpty {
-            if rest.hasPrefix(".") {
-                rest = String(rest.dropFirst())
-                if rest.isEmpty { break }
-                if rest.hasPrefix("[") { continue }
-                var name = ""
-                while let ch = rest.first,
-                      ch.isLetter || ch.isNumber || ch == "_" || ch == "-" {
-                    name.append(ch)
-                    rest = String(rest.dropFirst())
-                }
-                guard !name.isEmpty else { return nil }
-                components.append(.key(name))
-            } else if rest.hasPrefix("[") {
-                guard let close = rest.firstIndex(of: "]") else { return nil }
-                let inside = String(rest[rest.index(after: rest.startIndex)..<close])
-                    .trimmingCharacters(in: .whitespaces)
-                if let index = Int(inside) {
-                    components.append(.index(index))
-                } else if inside.hasPrefix("\""), inside.hasSuffix("\""),
-                          inside.count >= 2 {
-                    components.append(.key(String(inside.dropFirst().dropLast())))
-                } else {
-                    return nil
-                }
-                rest = String(rest[rest.index(after: close)...])
-            } else {
-                return nil
-            }
-        }
-        return components
-    }
-
-    private static func topLevelEquals(in expr: String) -> String.Index? {
-        var depth = 0
-        var inString = false
-        var escaped = false
-        var index = expr.startIndex
-        while index < expr.endIndex {
-            let ch = expr[index]
-            if escaped {
-                escaped = false
-            } else if ch == "\\", inString {
-                escaped = true
-            } else if ch == "\"" {
-                inString.toggle()
-            } else if !inString {
-                if ch == "{" || ch == "[" || ch == "(" { depth += 1 }
-                if ch == "}" || ch == "]" || ch == ")" { depth -= 1 }
-                if ch == "=", depth == 0 {
-                    let next = expr.index(after: index)
-                    if next < expr.endIndex, expr[next] == "=" {
-                        return nil   // == 比较不支持
-                    }
-                    return index
-                }
-            }
-            index = expr.index(after: index)
-        }
-        return nil
-    }
-
-    private static func parseJSONLiteral(_ text: String) -> Any? {
-        if text == "null" { return NSNull() }
-        if let data = text.data(using: .utf8),
-           let value = try? JSONSerialization.jsonObject(
-               with: data, options: [.allowFragments]) {
-            return value
-        }
-        return nil
-    }
-
-    private static func assign(path: [PathComponent], value: Any,
-                               in root: inout Any) -> Bool {
-        guard let first = path.first else {
-            root = value
-            return true
-        }
-        switch first {
-        case .key(let key):
-            var dict = (root as? [String: Any]) ?? [:]
-            if path.count == 1 {
-                dict[key] = value
-            } else {
-                var child: Any = dict[key] ?? [String: Any]()
-                guard assign(path: Array(path.dropFirst()), value: value,
-                             in: &child) else { return false }
-                dict[key] = child
-            }
-            root = dict
-            return true
-        case .index(let index):
-            guard var array = root as? [Any],
-                  index >= 0, index < array.count else { return false }
-            if path.count == 1 {
-                array[index] = value
-            } else {
-                var child = array[index]
-                guard assign(path: Array(path.dropFirst()), value: value,
-                             in: &child) else { return false }
-                array[index] = child
-            }
-            root = array
-            return true
-        }
-    }
-
-    private static func delete(path: [PathComponent],
-                               in root: inout Any) -> Bool {
-        guard let first = path.first else { return false }
-        switch first {
-        case .key(let key):
-            guard var dict = root as? [String: Any] else { return false }
-            if path.count == 1 {
-                dict.removeValue(forKey: key)
-            } else {
-                guard var child = dict[key],
-                      delete(path: Array(path.dropFirst()), in: &child)
-                else { return false }
-                dict[key] = child
-            }
-            root = dict
-            return true
-        case .index(let index):
-            guard var array = root as? [Any],
-                  index >= 0, index < array.count else { return false }
-            if path.count == 1 {
-                array.remove(at: index)
-            } else {
-                var child = array[index]
-                guard delete(path: Array(path.dropFirst()), in: &child)
-                else { return false }
-                array[index] = child
-            }
-            root = array
-            return true
-        }
+        return JQEngine.applyFirst(program: expr, toJSONText: text)
     }
 }

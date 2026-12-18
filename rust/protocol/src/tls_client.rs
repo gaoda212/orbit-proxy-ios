@@ -203,8 +203,8 @@ pub async fn tcp_connect(
     Err(last_err)
 }
 
-pub type TlsStream =
-    tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+pub type TlsStream<S = tokio::net::TcpStream> =
+    tokio_rustls::client::TlsStream<S>;
 
 /// TLS 连接：dial_host:port 建 TCP，server_name 做 SNI/校验
 /// （IP 字面量时 rustls 不发 SNI，按 IP SAN 校验）。
@@ -218,11 +218,14 @@ pub async fn tls_connect(
     tls_wrap(tcp, server_name, opts).await
 }
 
-pub async fn tls_wrap(
-    tcp: tokio::net::TcpStream,
+pub async fn tls_wrap<S>(
+    tcp: S,
     server_name: &str,
     opts: &TlsOptions,
-) -> Result<TlsStream, String> {
+) -> Result<TlsStream<S>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let connector =
         tokio_rustls::TlsConnector::from(build_rustls_config(opts));
     let name = rustls::pki_types::ServerName::try_from(server_name)

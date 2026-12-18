@@ -301,6 +301,75 @@ public struct Profile: Codable, Equatable, Sendable {
     public func group(named name: String) -> ProxyGroup? {
         groups.first { $0.name == name }
     }
+
+    /// [SSID Setting] 命中当前网络的参数覆盖。
+    /// 行形如 `SSID:MyHome suspend=true`、
+    /// `SSID:MyHome dns-server=8.8.8.8,encrypted-dns-server=off`、
+    /// `TYPE:CELLULAR dns-server=1.1.1.1`；旧写法
+    /// `MyHome = suspend=true`（键为裸 SSID 名）同样支持。
+    /// dns-server 值本身含逗号：无 `=` 的片段续接到上一参数。
+    public func ssidSettingParameters(ssid: String?,
+                                      bssid: String?,
+                                      networkType: String?)
+        -> [String: String] {
+        let snapshot = NetworkSnapshot(ssid: ssid, bssid: bssid,
+                                       networkType: networkType)
+        var result: [String: String] = [:]
+        // 字典无序：多条同时命中时后覆盖者不确定，配置应
+        // 避免同网络多条互相冲突的参数（与 Surge 一致，
+        // 手册建议每网络一条）。
+        for (key, value) in ssidSettings {
+            let matched: Bool
+            let upper = key.uppercased()
+            if upper.hasPrefix("SSID:") || upper.hasPrefix("BSSID:")
+                || upper.hasPrefix("TYPE:") {
+                matched = RuleEngine.subnetExpressionMatches(
+                    key, snapshot: snapshot)
+            } else {
+                matched = ssid != nil
+                    && key.caseInsensitiveCompare(ssid!) == .orderedSame
+            }
+            guard matched else { continue }
+            var lastKey: String?
+            for part in value.split(separator: ",") {
+                let piece = part.trimmingCharacters(in: .whitespaces)
+                if let eq = piece.firstIndex(of: "=") {
+                    let k = piece[..<eq]
+                        .trimmingCharacters(in: .whitespaces)
+                        .lowercased()
+                    let v = piece[piece.index(after: eq)...]
+                        .trimmingCharacters(in: .whitespaces)
+                    result[k] = v
+                    lastKey = k
+                } else if let lastKey, !piece.isEmpty {
+                    result[lastKey] = (result[lastKey] ?? "")
+                        + "," + piece
+                }
+            }
+        }
+        return result
+    }
+
+    /// [General] 叠加 [SSID Setting] 命中参数后的生效值
+    /// （dns-server / encrypted-dns-server=off 等）。
+    public func effectiveGeneral(ssid: String?, bssid: String?,
+                                 networkType: String?)
+        -> [String: String] {
+        var general = self.general
+        for (key, value) in ssidSettingParameters(
+            ssid: ssid, bssid: bssid, networkType: networkType)
+        where key != "suspend" {
+            general[key] = value
+        }
+        return general
+    }
+
+    public func isSuspended(ssid: String?, bssid: String?,
+                            networkType: String?) -> Bool {
+        ssidSettingParameters(ssid: ssid, bssid: bssid,
+                              networkType: networkType)["suspend"]?
+            .lowercased() == "true"
+    }
 }
 
 /// 解析/校验时收集的问题（不中断解析，汇总报告）。

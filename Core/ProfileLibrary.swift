@@ -8,6 +8,14 @@ public struct StoredProfile: Codable, Identifiable, Equatable, Sendable {
     public var updatedAt: Date
     /// Managed Profile 远程托管 URL（nil 为本地配置）。
     public var sourceURL: String?
+    /// 托管头 interval/strict（导入/更新时解析记录）。
+    public var managedInterval: TimeInterval?
+    public var managedStrict: Bool?
+    /// 上次导入/更新的 SHA-256 指纹与用户锁定指纹
+    /// （Surge 手册无签名规范，指纹锁定为替代完整性措施，
+    /// 见 Core/ManagedProfile.swift）。
+    public var lastFingerprint: String?
+    public var pinnedFingerprint: String?
 
     public init(id: String = UUID().uuidString, name: String,
                 text: String, updatedAt: Date = Date(),

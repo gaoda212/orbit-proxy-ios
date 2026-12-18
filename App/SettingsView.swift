@@ -13,6 +13,10 @@ struct SettingsView: View {
     @State private var outboundMode: String = SharedConfig.outboundMode()
     @State private var showClearTrafficConfirm = false
     @State private var showClearLatencyConfirm = false
+    @State private var networkSnapshot = NetworkInfoProvider.shared.current()
+    @State private var loglevel: String = "notify"
+    @State private var showRejectErrorPage = true
+    @State private var rpcMessage: String?
 
     private var appVersion: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -24,6 +28,7 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 connectionSection
+                networkSection
                 certificateAutomationSection
                 dataSection
                 aboutLinkSection
@@ -34,6 +39,12 @@ struct SettingsView: View {
                 latencyMode = SharedConfig.latencyMode()
                 geoIPStatus = SharedConfig.geoIPStatus()
                 outboundMode = SharedConfig.outboundMode()
+                networkSnapshot = NetworkInfoProvider.shared.current()
+                loglevel = state.profile.general["loglevel"]
+                    ?? "notify"
+                showRejectErrorPage = state.profile.general[
+                    "show-error-page-for-reject"]?.lowercased()
+                    != "false"
             }
             .confirmationDialog("清空请求日志与累计流量？",
                                 isPresented: $showClearTrafficConfirm,
@@ -109,6 +120,113 @@ struct SettingsView: View {
                  + "经代理 HTTP 向策略组 url=（默认 generate_204）发请求测全程，"
                  + "url-test/fallback 与手动测速共用此选择，"
                  + "https 测试地址经代理无法测速请用 http 地址。")
+        }
+    }
+
+    // MARK: - 当前网络与诊断
+
+    private var networkSection: some View {
+        Section {
+            LabeledContent {
+                Text(networkSnapshot.ssid ?? "未取得")
+                    .foregroundStyle(.secondary)
+            } label: {
+                OrbitIconLabel(title: "当前 SSID",
+                               systemImage: "wifi", tint: .blue)
+            }
+            LabeledContent {
+                Text(networkSnapshot.bssid ?? "未取得")
+                    .foregroundStyle(.secondary).monospaced()
+            } label: {
+                OrbitIconLabel(title: "BSSID",
+                               systemImage: "antenna.radiowaves.left.and.right",
+                               tint: .blue)
+            }
+            LabeledContent {
+                Text(networkSnapshot.networkType ?? "未知")
+                    .foregroundStyle(.secondary)
+            } label: {
+                OrbitIconLabel(title: "网络类型",
+                               systemImage: "network", tint: .teal)
+            }
+            Button {
+                NetworkInfoProvider.shared.refresh(force: true)
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.6) {
+                    networkSnapshot = NetworkInfoProvider.shared
+                        .current()
+                }
+            } label: {
+                Label("刷新网络信息", systemImage: "arrow.clockwise")
+            }
+            Picker(selection: $loglevel) {
+                Text("详细（verbose）").tag("verbose")
+                Text("通知（notify）").tag("notify")
+                Text("信息（info）").tag("info")
+                Text("警告（warning）").tag("warning")
+                Text("仅错误（error）").tag("error")
+            } label: {
+                OrbitIconLabel(title: "日志级别",
+                               systemImage: "list.bullet.rectangle",
+                               tint: .gray)
+            }
+            .onChange(of: loglevel) { value in
+                if let error = state.setGeneralValue(
+                    key: "loglevel", value: value) {
+                    rpcMessage = error
+                } else {
+                    OrbitLog.applyLoglevel(
+                        general: ["loglevel": value])
+                    rpcMessage = "日志级别已设为 \(value)"
+                        + "（运行中的隧道热重载后生效）"
+                }
+            }
+            Toggle(isOn: $showRejectErrorPage) {
+                OrbitIconLabel(title: "REJECT 显示错误页",
+                               systemImage: "hand.raised.fill",
+                               tint: .red)
+            }
+            .onChange(of: showRejectErrorPage) { value in
+                if let error = state.setGeneralValue(
+                    key: "show-error-page-for-reject",
+                    value: value ? "true" : "false") {
+                    rpcMessage = error
+                }
+            }
+            Button {
+                Task { rpcMessage = await state.flushTunnelDNS() }
+            } label: {
+                Label("刷新隧道 DNS 缓存",
+                      systemImage: "arrow.triangle.2.circlepath")
+            }
+            Button {
+                Task {
+                    rpcMessage = await state.reloadTunnelProfile()
+                }
+            } label: {
+                Label("重载配置到运行中的隧道",
+                      systemImage: "arrow.down.doc")
+            }
+            if let rpcMessage {
+                Text(rpcMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            OrbitSectionHeader(title: "当前网络与诊断",
+                               systemImage: "wifi", tint: .blue)
+        } footer: {
+            Text("SSID/BSSID 经 NEHotspotNetwork 获取，用于 subnet "
+                 + "策略组、[SSID Setting] 与脚本 $network。"
+                 + "取得条件：App 需 Access Wi-Fi Information "
+                 + "entitlement（须在 Apple Developer 后台为 App ID "
+                 + "开启并重新签发描述文件，仅改 entitlements "
+                 + "文件会导致安装失败，故默认未内置），且满足"
+                 + "精确位置授权 / 已配置当前 Wi-Fi / VPN 已安装"
+                 + "任一。当前\(NetworkInfoProvider.locationAuthorizationDescription)。"
+                 + "未取得时 SSID 条件不命中、其余功能不受影响。"
+                 + "DNS 刷新/配置重载经 App Group 跨进程 RPC "
+                 + "作用于运行中的隧道。")
         }
     }
 

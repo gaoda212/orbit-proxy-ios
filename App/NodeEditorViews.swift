@@ -49,7 +49,8 @@ struct NodeEditorView: View {
                     ("ws-path", "WebSocket 路径", false),
                     ("ws-headers", "WS 请求头", false),
                     ("transport", "传输（grpc）", false),
-                    ("grpc-service-name", "gRPC 服务名", false)]
+                    ("grpc-service-name", "gRPC 服务名", false),
+                    ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
         case .vless:
             return [("uuid", "UUID", true),
                     ("flow", "Flow（xtls-rprx-vision）", false),
@@ -62,7 +63,8 @@ struct NodeEditorView: View {
                     ("ws-path", "WebSocket 路径", false),
                     ("ws-headers", "WS 请求头", false),
                     ("transport", "传输（grpc）", false),
-                    ("grpc-service-name", "gRPC 服务名", false)]
+                    ("grpc-service-name", "gRPC 服务名", false),
+                    ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
         case .vmess:
             return [("uuid", "UUID", true),
                     ("encrypt-method", "加密方式", false),
@@ -71,7 +73,8 @@ struct NodeEditorView: View {
                     ("ws-path", "WebSocket 路径", false),
                     ("ws-headers", "WS 请求头", false),
                     ("transport", "传输（grpc）", false),
-                    ("grpc-service-name", "gRPC 服务名", false)]
+                    ("grpc-service-name", "gRPC 服务名", false),
+                    ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
         case .hysteria2:
             return [("sni", "SNI", false),
                     ("obfs", "混淆（salamander/gecko）", false),
@@ -100,7 +103,10 @@ struct NodeEditorView: View {
             return [("protocol", "协议（http2/http3）", false),
                     ("sni", "SNI", false),
                     ("addresses", "地址列表 addresses", false)]
-        case .socks5, .http, .https, .direct, .reject:
+        case .https:
+            return [("sni", "SNI", false),
+                    ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
+        case .socks5, .http, .direct, .reject:
             return []
         }
     }

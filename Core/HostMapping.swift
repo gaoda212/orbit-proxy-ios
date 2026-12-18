@@ -21,20 +21,64 @@ public enum HostResolution: Equatable, Sendable {
 /// - 指定服务器：server:8.8.8.8 / server:https://dns.example/dns-query
 ///   （多个以逗号分隔）
 /// - DNS 脚本：script:Name
+/// pattern 集合前缀（Surge 手册）：
+/// - `DOMAIN-SET:https://example.com/domains.txt = server:...`
+/// - `RULE-SET:https://example.com/rules.txt = 10.0.0.10`
+/// 集合中仅域名类条目参与匹配（DNS 解析前无 IP 可判，
+/// IP-CIDR/GEOIP 等忽略）；集合内容经 RemoteResources
+/// 下载/缓存，与 [Rule] 同 URL 共享。
 public struct HostMatcher: Sendable {
     public let mappings: [HostMapping]
+    private let ruleSetsProvider: @Sendable () -> [String: [Rule]]
 
-    public init(mappings: [HostMapping]) {
+    public init(mappings: [HostMapping],
+                ruleSets: [String: [Rule]] = [:]) {
         self.mappings = mappings
+        self.ruleSetsProvider = { ruleSets }
+    }
+
+    public init(mappings: [HostMapping],
+                ruleSetsProvider: @escaping @Sendable ()
+                    -> [String: [Rule]]) {
+        self.mappings = mappings
+        self.ruleSetsProvider = ruleSetsProvider
     }
 
     public var isEmpty: Bool { mappings.isEmpty }
+
+    /// pattern 的集合引用：(集合 key, 是否 DOMAIN-SET)。
+    public static func setReference(pattern: String)
+        -> (key: String, isDomainSet: Bool)? {
+        let text = pattern.trimmingCharacters(in: .whitespaces)
+        let upper = text.uppercased()
+        if upper.hasPrefix("DOMAIN-SET:") {
+            let key = String(text.dropFirst("DOMAIN-SET:".count))
+                .trimmingCharacters(in: .whitespaces)
+            return key.isEmpty ? nil : (key, true)
+        }
+        if upper.hasPrefix("RULE-SET:") {
+            let key = String(text.dropFirst("RULE-SET:".count))
+                .trimmingCharacters(in: .whitespaces)
+            return key.isEmpty ? nil : (key, false)
+        }
+        return nil
+    }
 
     public func resolve(host: String) -> HostResolution? {
         var h = host.lowercased().trimmingCharacters(in: .whitespaces)
         if h.hasSuffix(".") { h = String(h.dropLast()) }
         guard !h.isEmpty else { return nil }
+        var ruleSets: [String: [Rule]]?
         for mapping in mappings {
+            if let reference = Self.setReference(
+                pattern: mapping.pattern) {
+                if ruleSets == nil { ruleSets = ruleSetsProvider() }
+                guard let subrules = ruleSets?[reference.key],
+                      Self.domainSetMatches(host: h,
+                                            subrules: subrules)
+                else { continue }
+                return Self.parseValue(mapping.value)
+            }
             var pattern = mapping.pattern.lowercased()
                 .trimmingCharacters(in: .whitespaces)
             if pattern.hasSuffix(".") { pattern = String(pattern.dropLast()) }
@@ -43,6 +87,32 @@ public struct HostMatcher: Sendable {
             return Self.parseValue(mapping.value)
         }
         return nil
+    }
+
+    /// 集合内域名类子规则匹配（IP 类忽略，见文件头）。
+    static func domainSetMatches(host: String,
+                                 subrules: [Rule]) -> Bool {
+        for rule in subrules {
+            let value = rule.value.lowercased()
+            switch rule.type {
+            case "DOMAIN":
+                if host == value { return true }
+            case "DOMAIN-SUFFIX":
+                if host == value || host.hasSuffix("." + value) {
+                    return true
+                }
+            case "DOMAIN-KEYWORD":
+                if host.contains(value) { return true }
+            case "DOMAIN-WILDCARD":
+                if RuleEngine.wildcardMatch(pattern: value,
+                                            value: host) {
+                    return true
+                }
+            default:
+                continue
+            }
+        }
+        return false
     }
 
     static func parseValue(_ rawValue: String) -> HostResolution? {

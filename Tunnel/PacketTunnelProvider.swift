@@ -46,6 +46,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     static let localProxyPort: UInt16 = 6152
     private var proxyServer: LocalProxyServer?
     private var localAPIServer: LocalAPIServer?
+    /// App↔Tunnel 跨进程 LocalAPI RPC 服务。
+    private var localAPIRPCServer: LocalAPIRPCServer?
     /// TUN 包泵 + UDP 中继（stopTunnel 时停止并释放）。
     private var packetPump: PacketFlowPump?
     private var dnsService: DNSService?
@@ -62,6 +64,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                               completionHandler: @escaping (Error?) -> Void) {
         let engine = SharedConfig.makeEngine()
         self.engine = engine
+        // SSID/网络类型监测：subnet 组、[SSID Setting]、
+        // $network 共用；取不到 SSID 时优雅降级不阻塞启动。
+        NetworkInfoProvider.shared.startMonitoring()
         observeProfileChanges()
         OrbitLog.info(.system, "隧道启动：\(engine.profile.proxies.count) 节点 "
             + "\(engine.profile.groups.count) 组 "
@@ -121,6 +126,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                   tcpBridge: bridge)
         self.dnsService = dnsService
         self.tcpBridge = bridge
+        startLocalAPIRPC(engine: engine)
         packetPump = pump
 
         let settings = NEPacketTunnelNetworkSettings(
@@ -246,7 +252,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxyServer = nil
         localAPIServer?.stop()
         localAPIServer = nil
+        localAPIRPCServer?.stop()
+        localAPIRPCServer = nil
+        LocalAPI.registerTunnelContext(LocalAPI.Context(),
+                                       engine: nil)
         engine = nil
+        NetworkInfoProvider.shared.stopMonitoring()
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             Unmanaged.passUnretained(self).toOpaque())
@@ -355,6 +366,112 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             },
             SharedConfig.profileChangedNotification as CFString,
             nil, .deliverImmediately)
+    }
+
+    /// LocalAPI 实时上下文：DNS flush/统计、配置重载、
+    /// 测速触发、脚本求值，全部作用于运行中的隧道组件。
+    private func makeLocalAPIContext(engine: RuleEngine)
+        -> LocalAPI.Context {
+        var context = LocalAPI.Context()
+        context.dnsFlush = { [weak self] in
+            self?.dnsService?.flushCache()
+            OrbitLog.info(.dns, "DNS 缓存已刷新（LocalAPI）")
+        }
+        context.dnsStats = { [weak self] in
+            guard let stats = self?.dnsService?.cacheStats() else {
+                return [:]
+            }
+            return ["entries": stats.entries, "hits": stats.hits,
+                    "misses": stats.misses,
+                    "upstreamQueries": stats.upstreamQueries,
+                    "prefetches": stats.prefetches]
+        }
+        context.reloadProfile = { [weak self] in
+            self?.reloadProfile()
+        }
+        context.testPolicyGroup = { [weak self] groupName in
+            guard let self, let engine = self.engine,
+                  let group = engine.profile.group(named: groupName)
+            else { return false }
+            Task {
+                let results = await LatencyTester.testGroup(
+                    group, profile: engine.profile)
+                engine.latencies.merge(results) { _, new in new }
+            }
+            return true
+        }
+        context.testPolicy = { [weak self] policyName in
+            guard let self, let engine = self.engine,
+                  let node = engine.profile.proxy(named: policyName)
+            else { return false }
+            Task {
+                let results = await LatencyTester.testNodes([node])
+                engine.latencies.merge(results) { _, new in new }
+            }
+            return true
+        }
+        context.evaluateScript = { [weak self] name, code, cronName in
+            guard let self, let engine = self.engine else {
+                return ["error": "隧道引擎不可用"]
+            }
+            let scriptEngine = ScriptEngine(profile: engine.profile)
+            scriptEngine.ruleEngine = engine
+            let semaphore = DispatchSemaphore(value: 0)
+            var result: [String: Any] = ["error": "脚本求值超时"]
+            Task {
+                let runResult: ScriptRunResult
+                if let code {
+                    runResult = await scriptEngine.evaluate(
+                        code: code, name: name ?? "evaluate")
+                } else if let target = cronName ?? name,
+                          let rule = engine.profile.scripts.first(
+                            where: { $0.name == target }) {
+                    runResult = await scriptEngine.runStandalone(
+                        rule: rule)
+                } else {
+                    runResult = ScriptRunResult(
+                        scriptName: name ?? "",
+                        error: "脚本不存在或未提供 script_text")
+                }
+                result = [
+                    "script": runResult.scriptName,
+                    "logs": runResult.logs,
+                    "done": runResult.doneValue ?? NSNull(),
+                    "error": runResult.error ?? NSNull(),
+                    "timedOut": runResult.timedOut,
+                ]
+                semaphore.signal()
+            }
+            _ = semaphore.wait(timeout: .now() + 15)
+            return result
+        }
+        return context
+    }
+
+    /// 启动跨进程 RPC：App 经 App Group 邮箱 + Darwin
+    /// 通知调用，请求在本进程 dispatch（与回环 HTTP API
+    /// / $httpAPI 同一路径）。
+    private func startLocalAPIRPC(engine: RuleEngine) {
+        let context = makeLocalAPIContext(engine: engine)
+        LocalAPI.registerTunnelContext(context, engine: engine)
+        let server = LocalAPIRPCServer { [weak self] request in
+            guard let self, let engine = self.engine else {
+                return LocalAPIRPC.Response(
+                    id: request.id, status: 503,
+                    json: ["error": "隧道引擎不可用"])
+            }
+            let response = LocalAPI.dispatch(
+                method: request.method, path: request.path,
+                body: request.body, profile: engine.profile,
+                ruleEngine: engine,
+                context: self.makeLocalAPIContext(engine: engine))
+            return LocalAPIRPC.Response(
+                id: request.id, status: response.status,
+                json: response.json)
+        }
+        server.start()
+        localAPIRPCServer = server
+        OrbitLog.info(.system, "LocalAPI 跨进程 RPC 已启动")
     }
 
     /// 重读生效配置并原地更新引擎：节点/策略组/规则/重写/脚本

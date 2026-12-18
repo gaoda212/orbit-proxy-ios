@@ -76,6 +76,22 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
             return Err("trusttunnel certificate DER 过短".into());
         }
     }
+    parse_client_random_prefix(&cfg.tt_client_random_prefix)?;
+    if !cfg.tt_client_random_prefix.is_empty()
+        && !cfg.tt_client_random_auth_key.is_empty()
+    {
+        return Err(
+            "trusttunnel client-random-prefix 与 client-random-auth-key 不能同时设置"
+                .into(),
+        );
+    }
+    if !cfg.tt_client_random_auth_key.is_empty()
+        && parse_hex(&cfg.tt_client_random_auth_key).is_none()
+    {
+        return Err(
+            "trusttunnel client-random-auth-key 应为 hex 编码密钥".into(),
+        );
+    }
     // ALPN 若显式配置必须与传输一致，不静默改写。
     let expect = if is_http3(cfg) { "h3" } else { "h2" };
     for alpn in &cfg.alpn {
@@ -661,13 +677,11 @@ async fn fetch_subscription(cfg: &NodeConfig) -> Result<Vec<String>, String> {
 
 async fn dial_h2(cfg: NodeConfig) -> Result<Session, String> {
     let opts = tls_options(&cfg);
-    let stream = crate::tls_client::tls_connect(
-        &cfg.host,
-        cfg.port,
-        cfg.server_name(),
-        &opts,
-    )
-    .await?;
+    // underlying-proxy：经前置节点建 TCP 再 TLS（H3/QUIC
+    // 不走此路，QUIC underlying 需 UDP 中继面）。
+    let tcp = crate::chain::dial_tcp(&cfg, &cfg.host, cfg.port).await?;
+    let stream =
+        crate::tls_client::tls_wrap(tcp, cfg.server_name(), &opts).await?;
     if let Some(alpn) = stream.get_ref().1.alpn_protocol() {
         if alpn != b"h2" {
             return Err(format!(
@@ -797,26 +811,23 @@ impl Session {
                 basic_auth_header(&self.cfg.username, &self.cfg.password),
             );
         if self.cfg.tt_anti_dpi {
-            // 随机填充头扰动流量特征（非完整 anti-DPI 规范实现）。
-            let padding: String = crate::random_bytes(32)
+            // anti-DPI 随机填充头：长度 16-32 随机（与 Surge
+            // headers=X-Padding:<random-string(16-32)> 同量级），
+            // 内容随机字母数字，扰动 CONNECT 头指纹。
+            let len = 16 + (crate::random_u32() % 17) as usize;
+            let padding: String = crate::random_bytes(len)
                 .iter()
-                .map(|b| format!("{b:02x}"))
+                .map(|b| {
+                    const TABLE: &[u8] =
+                        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+                    TABLE[(*b as usize) % TABLE.len()] as char
+                })
                 .collect();
             builder = builder.header("x-padding", padding);
         }
-        if !self.cfg.tt_client_random_prefix.is_empty() {
-            builder = builder.header(
-                "x-client-random",
-                format!(
-                    "{}{}",
-                    self.cfg.tt_client_random_prefix,
-                    crate::random_bytes(8)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                ),
-            );
-        }
+        // client-random-prefix/auth-key 作用于 TLS ClientHello
+        // random 字段，rustls 无此 API（见 validate_config 与
+        // 文件头限制）；不再以 x-client-random 头冒充。
         builder.body(())
             .map_err(|e| format!("构造 CONNECT 请求失败：{e}"))
     }
@@ -989,6 +1000,142 @@ impl Session {
     ) -> Result<(SendHalf, RecvHalf), String> {
         self.open_connect(ICMP_AUTHORITY, ICMP_USER_AGENT).await
     }
+}
+
+/// 解析 client-random-prefix `hex[/mask]`（Surge 手册：
+/// 前缀最长 32B，mask 同长；mask 置位比特取前缀、其余随机）。
+pub fn parse_client_random_prefix(
+    raw: &str,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let (prefix_hex, mask_hex) = match raw.split_once('/') {
+        Some((p, m)) => (p, Some(m)),
+        None => (raw, None),
+    };
+    let prefix = parse_hex(prefix_hex).ok_or_else(|| {
+        "trusttunnel client-random-prefix 应为 hex[/mask]".to_string()
+    })?;
+    if prefix.is_empty() || prefix.len() > 32 {
+        return Err(
+            "trusttunnel client-random-prefix 长度须为 1-32 字节".into(),
+        );
+    }
+    let mask = match mask_hex {
+        Some(m) => {
+            let mask = parse_hex(m).ok_or_else(|| {
+                "trusttunnel client-random-prefix mask 应为 hex".to_string()
+            })?;
+            if mask.len() != prefix.len() {
+                return Err(
+                    "trusttunnel client-random-prefix mask 须与前缀同长"
+                        .into(),
+                );
+            }
+            mask
+        }
+        None => vec![0xFF; prefix.len()],
+    };
+    Ok(Some((prefix, mask)))
+}
+
+pub fn parse_hex(raw: &str) -> Option<Vec<u8>> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let bytes = raw.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// 按 prefix/mask 构造 TLS client_random（32B）：mask 置位
+/// 比特取前缀，其余保留随机。rustls 当前无注入 API，本
+/// 函数供自研 TLS 路径/测试使用；连接路径限制见文件头。
+pub fn client_random_with_prefix(
+    prefix: &[u8],
+    mask: &[u8],
+    mut random: [u8; 32],
+) -> [u8; 32] {
+    for i in 0..prefix.len().min(32) {
+        let m = mask.get(i).copied().unwrap_or(0xFF);
+        random[i] = (random[i] & !m) | (prefix[i] & m);
+    }
+    random
+}
+
+/// 经 TrustTunnel 节点建连到目标（underlying 前置用）。
+pub struct TtStream {
+    send: SendHalf,
+    recv: RecvHalf,
+    _session: Arc<Session>,
+}
+
+impl crate::chain::ChunkStream for TtStream {
+    fn read_chunk(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<Vec<u8>>, String>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            match self.recv.recv_data().await? {
+                Some(bytes) if !bytes.is_empty() => {
+                    Ok(Some(bytes.to_vec()))
+                }
+                Some(_) => Ok(Some(Vec::new())),
+                None => Ok(None),
+            }
+        })
+    }
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.send
+                .send_data(Bytes::copy_from_slice(data), false)
+                .await
+        })
+    }
+    fn close_write(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>
+    {
+        Box::pin(async move {
+            let _ = self.send.send_data(Bytes::new(), true).await;
+        })
+    }
+}
+
+pub async fn connect_stream(
+    cfg: &NodeConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TtStream, String> {
+    let session = Arc::new(dial_session(cfg.clone(), None).await?);
+    session.health_check().await?;
+    let (send, recv) = session
+        .open_connect(&authority(target_host, target_port), USER_AGENT)
+        .await?;
+    Ok(TtStream {
+        send,
+        recv,
+        _session: session,
+    })
 }
 
 // MARK: - Manager 入口（TCP / UDP）

@@ -59,7 +59,12 @@ final class DNSService {
     private let upstreamTimeout: TimeInterval = 2.5
     private let dohTimeout: TimeInterval = 5
     /// DNS 响应缓存（key 域名|类型，TTL 取响应最小 TTL 上限 3600s）+ 统计。
-    private var dnsCache: [String: (response: Data, expiry: Date)] = [:]
+    private var dnsCache: [String: (response: Data, expiry: Date,
+                                    query: Data, ttl: TimeInterval)] = [:]
+    /// 预取状态：进行中 key 集 + 每 key 上次预取时刻（限频）。
+    private var prefetchInFlight: Set<String> = []
+    private var prefetchLastAt: [String: Date] = [:]
+    private(set) var prefetchCount = 0
     private let cacheLock = NSLock()
     private(set) var cacheHits = 0
     private(set) var cacheMisses = 0
@@ -104,7 +109,13 @@ final class DNSService {
     init(engine: RuleEngine, config: DNSConfig) {
         self.engine = engine
         self.config = config
-        self.hostMatcher = HostMatcher(mappings: engine.profile.hosts)
+        // Host 集合前缀读引擎当前 ruleSets（远程集刷新后
+        // 即时生效，不必重建 DNSService）。
+        self.hostMatcher = HostMatcher(
+            mappings: engine.profile.hosts,
+            ruleSetsProvider: { [weak engine] in
+                engine?.ruleSets ?? [:]
+            })
         if engine.profile.scripts.contains(where: {
             $0.type.lowercased() == "dns"
         }) {
@@ -135,8 +146,14 @@ final class DNSService {
     }
 
     convenience init(engine: RuleEngine) {
+        // [SSID Setting] 命中参数覆盖 [General] 的 DNS 设置
+        // （启动时按当前网络快照生效；切网后重启隧道重新应用）。
+        let snapshot = NetworkInfoProvider.shared.current()
         self.init(engine: engine,
-                  config: DNSConfig.parse(general: engine.profile.general))
+                  config: DNSConfig.parse(
+                    general: engine.profile.effectiveGeneral(
+                        ssid: snapshot.ssid, bssid: snapshot.bssid,
+                        networkType: snapshot.networkType)))
     }
 
     /// 是否应把 NEDNSSettings 指向虚拟 DNS 地址：
@@ -192,9 +209,15 @@ final class DNSService {
             host: domain, port: 53,
             context: RuleMatchContext(
                 protocolName: "UDP", inboundPort: inboundPort,
-                sourceIP: sourceIP, sourcePort: sourcePort))
+                sourceIP: sourceIP, sourcePort: sourcePort)
+                .withCurrentNetwork())
         if decision.node.kind == .reject {
-            NSLog("[Orbit] DNS 拒绝 \(domain)（\(decision.rule)）")
+            let variant = RejectUpgradeTracker.shared
+                .effectiveVariant(decision.node.rejectVariant,
+                                  host: domain)
+            NSLog("[Orbit] DNS 拒绝 \(domain)（\(decision.rule)，\(variant.policyName)）")
+            // REJECT-DROP 静默丢弃查询；其余 NXDOMAIN 快速失败。
+            if variant == .drop { return nil }
             return try? DNSPacket.makeErrorResponse(
                 query: query, responseCode: DNSResponseCode.nameError)
         }
@@ -218,17 +241,19 @@ final class DNSService {
             }
         }
 
-        // DNS 缓存命中直接应答（改写 ID）。
+        // DNS 缓存命中直接应答（改写 ID）；近过期时后台预取
+        // 刷新（不阻塞本次应答，见 DNSPrefetchPlanner）。
         let cacheKey = "\(domain)|\(question.type)"
         if let cached = cachedResponse(key: cacheKey, id: message.id,
                                        query: query) {
+            maybePrefetch(key: cacheKey, domain: domain)
             return cached
         }
         // 上游转发：加密 DNS（DoH/DoT/DoQ）优先且不降级；否则明文。
         do {
             let response = try await queryUpstream(query: query,
                                            expectedID: message.id)
-            storeCache(key: cacheKey, response: response)
+            storeCache(key: cacheKey, response: response, query: query)
             if let message = try? DNSPacket.parse(response),
                let answer = message.answers.first(where: {
                    $0.type == DNSRecordType.a && $0.rdata.count == 4
@@ -331,6 +356,33 @@ final class DNSService {
                         return try await queryDoH(url: url, query: query,
                                                   expectedID: expectedID)
                     }
+                    if let url = URL(string: server),
+                       let host = url.host {
+                        switch url.scheme?.lowercased() {
+                        case "h3":
+                            return try await RustDNS.queryDoH3(
+                                host: host, port: url.port ?? 443,
+                                path: url.path.isEmpty
+                                    ? "/dns-query" : url.path,
+                                query: query, expectedID: expectedID)
+                        case "tls":
+                            return try await queryDoT(
+                                host: host, port: url.port ?? 853,
+                                query: query, expectedID: expectedID)
+                        case "quic":
+                            return try await RustDNS.queryDoQ(
+                                host: host, port: url.port ?? 853,
+                                query: query, expectedID: expectedID)
+                        case "tcp":
+                            return try await queryTCP(
+                                server: DNSServerEndpoint(
+                                    host: host,
+                                    port: UInt16(url.port ?? 53)),
+                                query: query, expectedID: expectedID)
+                        default:
+                            break
+                        }
+                    }
                     if server.lowercased() == "system" {
                         throw DNSError.noUpstream
                     }
@@ -346,10 +398,13 @@ final class DNSService {
             throw lastError ?? DNSError.noUpstream
         }
         if !config.dohURLs.isEmpty
+            || !config.doh3Endpoints.isEmpty
             || !config.dotEndpoints.isEmpty
-            || !config.doqEndpoints.isEmpty {
-            // 加密上游链式尝试 DoH -> DoT -> DoQ，全部失败才抛错；
-            // 不降级明文（用户配置加密即期望不泄漏）。
+            || !config.doqEndpoints.isEmpty
+            || !config.tcpServers.isEmpty {
+            // 加密上游链式尝试 DoH -> DoH3 -> DoT -> DoQ
+            // （tcp:// 为手册明文 TCP 形式，排最后），
+            // 全部失败才抛错；不降级到未配置的明文。
             var lastError: Error?
             for url in config.dohURLs {
                 do {
@@ -358,6 +413,17 @@ final class DNSService {
                 } catch {
                     lastError = error
                     NSLog("[Orbit] DoH \(url.host ?? "?") 失败：\(error)，尝试下一个")
+                }
+            }
+            for endpoint in config.doh3Endpoints {
+                do {
+                    return try await RustDNS.queryDoH3(
+                        host: endpoint.host, port: endpoint.port,
+                        path: endpoint.path, query: query,
+                        expectedID: expectedID)
+                } catch {
+                    lastError = error
+                    NSLog("[Orbit] DoH3 \(endpoint.host) 失败：\(error)，尝试下一个")
                 }
             }
             for endpoint in config.dotEndpoints {
@@ -379,6 +445,16 @@ final class DNSService {
                 } catch {
                     lastError = error
                     NSLog("[Orbit] DoQ \(endpoint.host) 失败：\(error)，尝试下一个")
+                }
+            }
+            for server in config.tcpServers {
+                do {
+                    return try await queryTCP(
+                        server: server, query: query,
+                        expectedID: expectedID)
+                } catch {
+                    lastError = error
+                    NSLog("[Orbit] DNS-TCP \(server.host) 失败：\(error)，尝试下一个")
                 }
             }
             throw lastError ?? DNSError.noUpstream
@@ -460,7 +536,8 @@ final class DNSService {
             in: response, withQuery: query)) ?? response
     }
 
-    private func storeCache(key: String, response: Data) {
+    private func storeCache(key: String, response: Data,
+                            query: Data? = nil) {
         // 只缓存 NOERROR 且未截断的响应：NXDOMAIN/SERVFAIL/TC
         // 缓存会把瞬时失败放大到整个 TTL 窗口。
         guard let parsed = try? DNSPacket.parse(response),
@@ -471,14 +548,77 @@ final class DNSService {
         cacheLock.lock()
         upstreamQueries += 1
         if dnsCache.count > 2048 { dnsCache.removeAll() }
-        dnsCache[key] = (response, Date().addingTimeInterval(
-            TimeInterval(ttl)))
+        dnsCache[key] = (response,
+                         Date().addingTimeInterval(TimeInterval(ttl)),
+                         query ?? Data(), TimeInterval(ttl))
         cacheLock.unlock()
     }
 
     /// 清空 DNS 缓存（LocalAPI /v1/dns/flush 经隧道进程内调用）。
     func flushCache() {
-        cacheLock.lock(); dnsCache.removeAll(); cacheLock.unlock()
+        cacheLock.lock()
+        dnsCache.removeAll()
+        prefetchInFlight.removeAll()
+        prefetchLastAt.removeAll()
+        cacheLock.unlock()
+    }
+
+    /// 缓存统计（LocalAPI /v1/dns 用）。
+    func cacheStats() -> (entries: Int, hits: Int, misses: Int,
+                          upstreamQueries: Int, prefetches: Int) {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return (dnsCache.count, cacheHits, cacheMisses,
+                upstreamQueries, prefetchCount)
+    }
+
+    /// 近过期预取：命中应答后后台重查同一查询更新缓存。
+    /// 上限并发 8、同 key 10s 内只预取一次；失败保留旧条目。
+    private func maybePrefetch(key: String, domain: String) {
+        let now = Date()
+        cacheLock.lock()
+        guard let entry = dnsCache[key], !entry.query.isEmpty,
+              DNSPrefetchPlanner.shouldRefresh(
+                remainingTTL: entry.expiry.timeIntervalSince(now),
+                originalTTL: entry.ttl),
+              !prefetchInFlight.contains(key),
+              prefetchInFlight.count < DNSPrefetchPlanner.maxConcurrent,
+              now.timeIntervalSince(prefetchLastAt[key] ?? .distantPast)
+                >= DNSPrefetchPlanner.minIntervalPerKey
+        else {
+            cacheLock.unlock()
+            return
+        }
+        prefetchInFlight.insert(key)
+        prefetchLastAt[key] = now
+        if prefetchLastAt.count > 4096 { prefetchLastAt.removeAll() }
+        let refreshQuery = entry.query
+        cacheLock.unlock()
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.cacheLock.lock()
+                self.prefetchInFlight.remove(key)
+                self.cacheLock.unlock()
+            }
+            let expectedID = refreshQuery.count >= 2
+                ? UInt16(refreshQuery[refreshQuery.startIndex]) << 8
+                    | UInt16(refreshQuery[refreshQuery.index(
+                        after: refreshQuery.startIndex)])
+                : 0
+            do {
+                let response = try await self.queryUpstream(
+                    query: refreshQuery, expectedID: expectedID)
+                self.storeCache(key: key, response: response,
+                                query: refreshQuery)
+                self.cacheLock.lock()
+                self.prefetchCount += 1
+                self.cacheLock.unlock()
+                OrbitLog.debug(.dns, "DNS 预取刷新 \(domain)")
+            } catch {
+                OrbitLog.debug(.dns,
+                    "DNS 预取刷新失败 \(domain)：\(error)（保留旧缓存）")
+            }
+        }
     }
 
     /// DoT（RFC 7858）：TLS 连接 + 2 字节长度前缀 DNS 报文。

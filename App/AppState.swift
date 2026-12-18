@@ -84,6 +84,8 @@ final class AppState: ObservableObject {
         reparse()
         refreshLatencies()
         refreshTraffic()
+        // SSID 监测：App 取得后经 App Group 共享给 Tunnel。
+        NetworkInfoProvider.shared.startMonitoring()
     }
 
     // MARK: - 多配置切换
@@ -216,8 +218,8 @@ final class AppState: ObservableObject {
     }
 
     /// Managed Profile：从 URL 拉取托管配置并保存为配置（带来源 URL，
-    /// 可后续更新）。签名校验：响应含 #!managed-config 声明时记录，
-    /// 无服务端签名体系时如实提示未验签。
+    /// 可后续更新）。Surge 手册未定义签名规范，不冒充验签；
+    /// 以头 URL 一致性 + SHA-256 指纹（可锁定）做完整性校验。
     func importManagedProfile(urlString: String) async -> String {
         let url = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -227,17 +229,38 @@ final class AppState: ObservableObject {
                 ?? "托管配置"
             let created = library.add(name: name.isEmpty ? "托管配置" : name,
                                       text: text)
+            let header = ManagedProfile.parseHeader(text: text)
             if let index = library.profiles.firstIndex(where: {
                 $0.id == created.id
             }) {
                 library.profiles[index].sourceURL = url
+                library.profiles[index].managedInterval = header?.interval
+                library.profiles[index].managedStrict = header?.strict
+                library.profiles[index].lastFingerprint =
+                    ManagedProfile.fingerprint(text: text)
             }
             activeProfileID = library.activeID
             profiles = library.profiles
             SharedConfig.saveProfileLibrary(library)
             profileText = text
             log("已导入托管配置：\(name)")
-            return "已导入托管配置「\(name)」。注意：未做服务端签名校验，请确认来源可信；运行中的隧道需重启生效。"
+            var note = "已导入托管配置「\(name)」"
+            if let header {
+                note += "（更新间隔 \(Int(header.interval))s"
+                    + (header.strict ? "，严格模式" : "") + "）"
+                if header.url != url {
+                    note += "。警告：配置头 URL 与拉取来源不一致，后续更新将被拒绝"
+                }
+            } else {
+                note += "。注意：配置未带 #!MANAGED-CONFIG 头，按普通配置处理"
+            }
+            if !ManagedProfile.isHTTPS(url) {
+                note += "。警告：来源非 HTTPS，传输可被篡改"
+            }
+            note += "。Surge 手册未定义签名规范，未做服务端签名校验，"
+                + "已记录 SHA-256 指纹可在配置详情锁定；"
+                + "运行中的隧道需重启生效。"
+            return note
         } catch {
             return "托管配置拉取失败：\(error.localizedDescription)"
         }
@@ -257,15 +280,127 @@ final class AppState: ObservableObject {
             }) else {
                 return "配置已被删除，更新取消。"
             }
-            library.profiles[index].text = text
-            library.profiles[index].updatedAt = Date()
-            profiles = library.profiles
-            SharedConfig.saveProfileLibrary(library)
-            if id == activeProfileID { profileText = text }
-            log("托管配置已更新：\(library.profiles[index].name)")
-            return "托管配置已更新（隧道需重启生效）。"
+            let verdict = ManagedProfile.verifyUpdate(
+                text: text, sourceURL: url,
+                pinnedFingerprint:
+                    library.profiles[index].pinnedFingerprint,
+                previousFingerprint:
+                    library.profiles[index].lastFingerprint)
+            switch verdict {
+            case .headerMissing:
+                return "更新拒绝：远程配置未带 #!MANAGED-CONFIG 头，"
+                    + "按手册退化为普通配置，不再托管更新。"
+            case .urlMismatch(let headerURL):
+                return "更新拒绝：配置头 URL（\(headerURL)）与来源不一致。"
+            case .fingerprintMismatch(let expected, let actual):
+                return "更新拒绝：SHA-256 指纹与锁定值不符"
+                    + "（锁定 \(expected.prefix(12))…，实际 "
+                    + "\(actual.prefix(12))…）。如确为正常更新，"
+                    + "请先解除指纹锁定。"
+            case .ok(let changed):
+                let header = ManagedProfile.parseHeader(text: text)
+                library.profiles[index].text = text
+                library.profiles[index].updatedAt = Date()
+                library.profiles[index].managedInterval = header?.interval
+                library.profiles[index].managedStrict = header?.strict
+                library.profiles[index].lastFingerprint =
+                    ManagedProfile.fingerprint(text: text)
+                profiles = library.profiles
+                SharedConfig.saveProfileLibrary(library)
+                if id == activeProfileID { profileText = text }
+                log("托管配置已更新：\(library.profiles[index].name)")
+                return changed
+                    ? "托管配置已更新（内容指纹已变化，隧道需重启生效）。"
+                    : "托管配置无变化（指纹相同）。"
+            }
         } catch {
             return "托管配置更新失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 锁定/解除托管配置指纹（锁定后更新指纹不符拒绝）。
+    func setManagedFingerprintPin(id: String, pinned: Bool) {
+        guard let index = library.profiles.firstIndex(where: {
+            $0.id == id
+        }) else { return }
+        library.profiles[index].pinnedFingerprint = pinned
+            ? (library.profiles[index].lastFingerprint
+               ?? ManagedProfile.fingerprint(
+                   text: library.profiles[index].text))
+            : nil
+        profiles = library.profiles
+        SharedConfig.saveProfileLibrary(library)
+    }
+
+    /// 设置 [General] 键值（设置页 loglevel/拒绝错误页等）：
+    /// 改写配置文本对应行，经校验后保存并热重载隧道。
+    @discardableResult
+    func setGeneralValue(key: String, value: String?) -> String? {
+        var lines = profileText.components(separatedBy: "\n")
+        var inGeneral = false
+        var generalStart: Int?
+        var replaced = false
+        for index in lines.indices {
+            let trimmed = lines[index]
+                .trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                inGeneral = trimmed.lowercased() == "[general]"
+                if inGeneral { generalStart = index }
+                continue
+            }
+            guard inGeneral else { continue }
+            let parts = trimmed.split(separator: "=", maxSplits: 1)
+            if parts.count == 2,
+               parts[0].trimmingCharacters(in: .whitespaces)
+                   .lowercased() == key.lowercased() {
+                if let value {
+                    lines[index] = "\(key) = \(value)"
+                } else {
+                    lines.remove(at: index)
+                }
+                replaced = true
+                break
+            }
+        }
+        if !replaced, let value {
+            if let generalStart {
+                lines.insert("\(key) = \(value)", at: generalStart + 1)
+            } else {
+                lines.insert(contentsOf: ["[General]",
+                                          "\(key) = \(value)", ""],
+                             at: 0)
+            }
+        }
+        return applyEditedText(lines.joined(separator: "\n"),
+                               action: "设置 \(key)")
+    }
+
+    /// 经跨进程 RPC 刷新运行中隧道的 DNS 缓存；
+    /// 隧道未运行时如实报错（不假装已刷新）。
+    func flushTunnelDNS() async -> String {
+        do {
+            let response = try await LocalAPIRPC.call(
+                method: "POST", path: "/v1/dns/flush", timeout: 3)
+            return response.status == 200
+                ? "运行中隧道的 DNS 缓存已刷新。"
+                : "刷新失败：\(response.json["error"] as? String ?? "HTTP \(response.status)")"
+        } catch {
+            return "刷新失败：\(error)（隧道未运行时无缓存可刷，"
+                + "下次启动为新缓存）"
+        }
+    }
+
+    /// 经跨进程 RPC 让运行中隧道重载配置。
+    func reloadTunnelProfile() async -> String {
+        do {
+            let response = try await LocalAPIRPC.call(
+                method: "POST", path: "/v1/profiles/reload",
+                timeout: 3)
+            return response.status == 200
+                ? "运行中隧道已重载配置。"
+                : "重载失败：\(response.json["error"] as? String ?? "HTTP \(response.status)")"
+        } catch {
+            return "重载失败：\(error)（配置已保存，隧道下次启动生效）"
         }
     }
 
@@ -273,6 +408,7 @@ final class AppState: ObservableObject {
         let r = SurgeParser.parse(ModuleStore.effectiveProfileText(base: ProfileInclude.expand(profileText, library: library), modules: modules).text)
         profile = r.profile
         issues = r.issues
+        OrbitLog.applyLoglevel(general: profile.general)
         scriptScheduler.configure(profile: profile)
         // 给没有记录的 select 组补默认选择
         for g in profile.groups where g.kind == .select && selections[g.name] == nil {

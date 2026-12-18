@@ -63,6 +63,53 @@ public enum OrbitLog {
     /// 最低记录级别（debug 默认只进内存环，不落盘，省 IO）。
     public static var minimumFileLevel: Level = .info
 
+    /// 全局最低级别（[General] loglevel 映射）：低于此级别
+    /// 的日志不进内存环、不 NSLog、不落盘。默认 info
+    /// （Surge 默认 notify）。error 恒记录。
+    public static var minimumLevel: Level = .info
+
+    /// Surge loglevel 值 -> Orbit 级别：
+    /// verbose/trace/debug -> debug，info/notify -> info，
+    /// warning/warn -> warn，error -> error；未知返回 nil。
+    public static func level(forLoglevel raw: String?) -> Level? {
+        switch raw?.trimmingCharacters(in: .whitespaces)
+            .lowercased() {
+        case "verbose", "trace", "debug": return .debug
+        case "info", "notify": return .info
+        case "warning", "warn": return .warn
+        case "error": return .error
+        default: return nil
+        }
+    }
+
+    /// 当前生效的 loglevel 原始名（LocalAPI/设置页展示）。
+    public static var currentLoglevelName: String {
+        switch minimumLevel {
+        case .debug: return "verbose"
+        case .info: return "notify"
+        case .warn: return "warning"
+        case .error: return "error"
+        }
+    }
+
+    /// 应用 [General] loglevel；未配置保持默认 notify，
+    /// 未知值保持现状（校验期已给警告）。
+    public static func applyLoglevel(general: [String: String]) {
+        let raw = general.first {
+            $0.key.lowercased() == "loglevel"
+        }?.value
+        if raw == nil {
+            minimumLevel = .info
+            minimumFileLevel = .info
+            return
+        }
+        guard let level = level(forLoglevel: raw) else { return }
+        minimumLevel = level
+        // verbose 时 debug 也落盘（诊断场景）；其余文件
+        // 阈值与全局一致，避免 warn 配置下文件仍刷 info。
+        minimumFileLevel = level
+    }
+
     private static let maxFileBytes = 2 * 1024 * 1024
     private static let maxMemoryEntries = 1000
     private static let lock = NSLock()
@@ -86,6 +133,9 @@ public enum OrbitLog {
 
     public static func log(_ level: Level, _ category: Category,
                            _ message: String) {
+        guard level == .error
+                || level.severity >= minimumLevel.severity
+        else { return }
         let entry = Entry(level: level, category: category,
                           process: processName,
                           message: redact(message))

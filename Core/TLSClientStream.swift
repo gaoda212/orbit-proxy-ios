@@ -29,6 +29,7 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
     private let serverName: String?
     private let skipCertVerify: Bool
     private let alpn: [String]
+    private let clientIdentity: SecIdentity?
     private var context: SSLContext?
     private let sslQueue = DispatchQueue(label: "orbit.tlsclient")
     // 内层字节泵：后台 Task 把 inner 数据灌入缓冲，SSL 读回调阻塞取用。
@@ -40,11 +41,13 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
     private var cancelled = false
 
     init(inner: any ByteStream, serverName: String?,
-         skipCertVerify: Bool = false, alpn: [String] = ["http/1.1"]) {
+         skipCertVerify: Bool = false, alpn: [String] = ["http/1.1"],
+         clientIdentity: SecIdentity? = nil) {
         self.inner = inner
         self.serverName = serverName
         self.skipCertVerify = skipCertVerify
         self.alpn = alpn
+        self.clientIdentity = clientIdentity
     }
 
     /// 建立 TLS（握手含证书校验）。失败抛错并取消内层连接。
@@ -174,6 +177,16 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
         }
         if !alpn.isEmpty {
             _ = SSLSetALPNProtocols(ctx, alpn as CFArray)
+        }
+        if let clientIdentity {
+            // mTLS：呈现 Keystore 客户端证书（服务端请求时
+            // SecureTransport 自动发送 Certificate/CertificateVerify）。
+            let status = SSLSetCertificate(
+                ctx, [clientIdentity] as CFArray)
+            guard status == noErr else {
+                throw TLSError.context(
+                    "SSLSetCertificate \(status)")
+            }
         }
         _ = SSLSetSessionOption(ctx, .breakOnServerAuth, true)
         while true {

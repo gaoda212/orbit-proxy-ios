@@ -648,6 +648,11 @@ final class MITMCAStore: @unchecked Sendable {
     /// [MITM] ca-p12 / ca-passphrase 配置（configure 注入）。
     private var configuredP12: String?
     private var configuredPassphrase: String?
+    /// [MITM] ca-keystore-name / server-certificates 引用的
+    /// [Keystore] 所在 profile（configure 注入）。
+    private var configuredProfile: Profile?
+    private var configuredCAKeystoreName: String?
+    private var serverCertificates: [(pattern: String, name: String)] = []
     /// 已失败过的导入来源哈希，避免每连接重试+刷日志。
     private var failedImportSource: String?
     private var leafCache: [String: (identity: sec_identity_t, expiry: Date)] = [:]
@@ -656,19 +661,67 @@ final class MITMCAStore: @unchecked Sendable {
     /// ca-p12 变化时清缓存，下次 ensureCA 重新导入；ca-p12 为空
     /// 表示用本地自签 CA。口令不落日志。
     func configure(mitm: MITMConfig) {
-        let p12 = mitm.options["ca-p12"]?.trimmingCharacters(
+        configure(profile: nil, mitm: mitm)
+    }
+
+    /// 注入完整 profile：ca-keystore-name 优先于 ca-p12
+    /// （Surge 手册语义）；server-certificates 为
+    /// `host:keystore名, *.example.com:keystore名` 列表，
+    /// 命中 host 直接呈现自有证书而非 CA 签发叶子。
+    func configure(profile: Profile?, mitm: MITMConfig) {
+        var p12 = mitm.options["ca-p12"]?.trimmingCharacters(
             in: .whitespacesAndNewlines)
-        let passphrase = mitm.options["ca-passphrase"]
+        var passphrase = mitm.options["ca-passphrase"]
+        let caKeystoreName = mitm.options["ca-keystore-name"]?
+            .trimmingCharacters(in: .whitespaces)
+        if let caKeystoreName, !caKeystoreName.isEmpty,
+           let profile,
+           let item = Keystore.item(named: caKeystoreName,
+                                    profile: profile),
+           item.type == "p12" {
+            p12 = item.base64
+            passphrase = item.password
+        } else if let caKeystoreName, !caKeystoreName.isEmpty {
+            NSLog("[Orbit] MITM ca-keystore-name=\(caKeystoreName) "
+                  + "在 [Keystore] 中不存在或非 p12，回退 ca-p12/本地 CA")
+        }
+        let serverCerts = Self.parseServerCertificates(
+            mitm.options["server-certificates"])
         lock.lock()
         defer { lock.unlock() }
-        if configuredP12 != p12 || configuredPassphrase != passphrase {
+        let profileChanged = configuredProfile != profile
+        if configuredP12 != p12 || configuredPassphrase != passphrase
+            || configuredCAKeystoreName != caKeystoreName
+            || profileChanged {
             configuredP12 = (p12?.isEmpty == true) ? nil : p12
             configuredPassphrase = passphrase
+            configuredCAKeystoreName = caKeystoreName
+            configuredProfile = profile
+            serverCertificates = serverCerts
             cachedCA = nil
             cachedIssuerNameDER = nil
             cachedCASource = ""
             failedImportSource = nil
             leafCache.removeAll()
+        } else {
+            serverCertificates = serverCerts
+        }
+    }
+
+    static func parseServerCertificates(_ raw: String?)
+        -> [(pattern: String, name: String)] {
+        guard let raw else { return [] }
+        return raw.split(separator: ",").compactMap { part in
+            let piece = part.trimmingCharacters(in: .whitespaces)
+            guard let colon = piece.lastIndex(of: ":") else {
+                return nil
+            }
+            let pattern = String(piece[..<colon])
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            let name = String(piece[piece.index(after: colon)...])
+                .trimmingCharacters(in: .whitespaces)
+            guard !pattern.isEmpty, !name.isEmpty else { return nil }
+            return (pattern, name)
         }
     }
 
@@ -921,6 +974,32 @@ final class MITMCAStore: @unchecked Sendable {
     /// 叶子私钥为临时密钥、不落盘；缓存上限 128 个 host，过期自动重签。
     func leafIdentity(forHost host: String) throws -> sec_identity_t {
         let normalized = host.lowercased()
+        // server-certificates：命中 host 呈现自有证书
+        // （Keystore p12 + 证书链），不经 CA 签发。
+        lock.lock()
+        let serverCertName = serverCertificates.first {
+            MITMHostnameMatcher.matches(host: normalized,
+                                        patterns: [$0.pattern])
+        }?.name
+        let profileForCert = configuredProfile
+        lock.unlock()
+        if let serverCertName, let profileForCert {
+            if let identity = Keystore.identity(
+                named: serverCertName, profile: profileForCert) {
+                let chain = Keystore.certificateChain(
+                    named: serverCertName, profile: profileForCert)
+                if let withChain = sec_identity_create_with_certificates(
+                    identity, chain as CFArray) {
+                    return withChain
+                }
+                if let base = sec_identity_create(identity) {
+                    return base
+                }
+            }
+            NSLog("[Orbit] MITM server-certificates "
+                  + "\(normalized):\(serverCertName) 导入失败，"
+                  + "回退 CA 签发叶子")
+        }
         lock.lock()
         if let hit = leafCache[normalized], hit.expiry > Date() {
             lock.unlock()
@@ -1545,10 +1624,17 @@ final class MITMTerminator: @unchecked Sendable {
 // private，故此处自备通用 literal-without-indexing 编码
 // （不做 Huffman、不进动态表，合法且足够）。
 //
+// 流式转发：请求头完整即启动处理，DATA 经有界队列
+// （128 KiB/stream）泵入上游 HTTP/1.1 chunked 请求体，
+// 与响应流并发，支持边发边收（gRPC 客户端双向流经转译
+// 通道）；背压：队列满时帧循环停读客户端 socket，且
+// WINDOW_UPDATE 只在消费端取走数据后补发。仅 Body
+// Rewrite / 声明 wantsBody 的请求脚本走收集路径
+// （上限 16 MiB，语义上必须整段）。
 // 限制（如实标注）：
-// - 请求体整段缓冲至 END_STREAM 才发上游（上限同 HTTP/1.1
-//   收集路径 16 MiB），故 gRPC 双向流等边发边收的 h2 用法
-//   不支持；Expect: 100-continue 会先回 1xx 再收 body。
+// - 上游仍转译为 HTTP/1.1 chunked：要求原生 h2 的
+//   gRPC 服务端不适用（需上游 h2 客户端，见
+//   feature-matrix）；Expect: 100-continue 先回 1xx。
 // - 无 server push（SETTINGS ENABLE_PUSH=0，收到
 //   PUSH_PROMISE 按协议错误处理）；PRIORITY 忽略。
 // - 每 stream 一条上游连接，不做上游连接复用。
@@ -2088,7 +2174,12 @@ final class HTTP2FlowControl: @unchecked Sendable {
 final class HTTP2StreamContext: @unchecked Sendable {
     let id: UInt32
     var head: HTTP2RequestHead?
-    var body = Data()
+    /// 请求体有界队列：帧循环生产、处理任务消费
+    /// （流式泵/收集/丢弃三选一），128 KiB 背压上限。
+    let bodyQueue = BoundedByteQueue(capacityBytes: 128 * 1024)
+    var receivedBodyBytes = 0
+    var trailers: [(name: String, value: String)] = []
+    var processingStarted = false
     var headerBlock = Data()
     var headerBlockEndStream = false
     var remoteEnded = false
@@ -2566,6 +2657,20 @@ final class MITMSession: @unchecked Sendable {
     /// http/1.1（转译架构，见 HTTP2 类型注释）。
     private func connectUpstream(host: String, port: Int)
         async throws -> (any ByteStream, StreamReader) {
+        // [MITM] client-cert=<Keystore名>：上行 mTLS，
+        // 向真实服务器呈现客户端证书。配置了却导入失败
+        // 明确抛错，不静默无证书连接。
+        var clientIdentity: SecIdentity?
+        if let name = context.profile.mitm.options["client-cert"]?
+            .trimmingCharacters(in: .whitespaces), !name.isEmpty {
+            guard let identity = Keystore.identity(
+                named: name, profile: context.profile) else {
+                throw MITMError.identity(
+                    "[MITM] client-cert=\(name) 在 [Keystore] "
+                    + "中不存在或 PKCS#12 导入失败")
+            }
+            clientIdentity = identity
+        }
         let stream: any ByteStream
         if let node = context.node, node.kind != .direct {
             // 代理节点：先经节点建连到目标，再在 ByteStream 上套 TLS。
@@ -2573,14 +2678,16 @@ final class MITMSession: @unchecked Sendable {
                 node: node, targetHost: host, targetPort: port)
             let tls = TLSClientStream(
                 inner: raw, serverName: host,
-                skipCertVerify: skipServerCertVerify, alpn: ["http/1.1"])
+                skipCertVerify: skipServerCertVerify, alpn: ["http/1.1"],
+                clientIdentity: clientIdentity)
             try await tls.handshake()
             stream = tls
         } else {
             let conn = try await Upstream.tcpConnect(
                 host: host, port: port, useTLS: true,
                 tlsServerName: host,
-                skipCertVerify: skipServerCertVerify, tlsALPN: ["http/1.1"])
+                skipCertVerify: skipServerCertVerify, tlsALPN: ["http/1.1"],
+                clientIdentity: clientIdentity)
             stream = NWConnectionStream(conn)
         }
         return (stream, StreamReader(stream))
@@ -2827,8 +2934,12 @@ final class MITMSession: @unchecked Sendable {
 
     private static let h2Preface = Data(
         "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
-    private static let h2MaxConcurrentStreams = 32
-    private static let h2InitialWindow = 1024 * 1024
+    // 内存预算（Tunnel 约 50MB）：16 stream ×（队列
+    // 128KiB + 帧 64KiB）≈ 3MB，连接窗 512KiB 约束
+    // 在途 DATA 总量，响应分片 64KiB/块。
+    private static let h2MaxConcurrentStreams = 16
+    private static let h2InitialWindow = 128 * 1024
+    private static let h2ConnectionWindow = 512 * 1024
     private static let h2MaxFrameSize = 65536
     private static let h2HeaderBlockCap = 64 * 1024
 
@@ -2970,8 +3081,9 @@ final class MITMSession: @unchecked Sendable {
         try await h2SendFrame(HTTP2Frame(
             type: HTTP2FrameType.settings, flags: 0, streamID: 0,
             payload: ourSettings.serializedPayload()))
-        // 连接级接收窗口补到 h2InitialWindow。
-        let increment = UInt32(Self.h2InitialWindow - 65535)
+        // 连接级接收窗口补到 h2ConnectionWindow（约束
+        // 全部 stream 在途 DATA 总量，防多 stream 叠加爆内存）。
+        let increment = UInt32(Self.h2ConnectionWindow - 65535)
         try await h2SendFrame(HTTP2Frame(
             type: HTTP2FrameType.windowUpdate, flags: 0, streamID: 0,
             payload: Data([UInt8((increment >> 24) & 0x7F),
@@ -3343,17 +3455,21 @@ final class MITMSession: @unchecked Sendable {
                 return
             }
             do {
-                _ = try HTTP2HeaderValidation.trailers(
+                let trailers = try HTTP2HeaderValidation.trailers(
                     fields: fields, streamID: stream.id)
+                h2Lock.lock()
+                stream.trailers = trailers
+                h2Lock.unlock()
             } catch let error as HTTP2ProtocolError {
                 if case .stream(let id, let code, _) = error {
                     await h2SendRST(streamID: id, code: code)
                 }
+                stream.bodyQueue.fail("trailers 非法")
                 h2RemoveStream(stream.id)
                 return
             }
-            // trailers 不转发上游（HTTP/1.1 转译无对应语义，
-            // 脚本亦不可见），校验后丢弃并完成请求。
+            // trailers 经 chunked 尾部转发上游（gRPC
+            // grpc-status 等尾部元数据不丢失）。
             h2FinishRequest(stream)
             return
         }
@@ -3382,6 +3498,9 @@ final class MITMSession: @unchecked Sendable {
                 fields: [(name: ":status", value: "100")],
                 endStream: false, markFinal: false)
         }
+        // 请求头完整即启动处理（流式）：不等 END_STREAM，
+        // DATA 随后经队列泵入上游，双向流边发边收。
+        h2StartProcessing(stream)
         if endStream {
             h2FinishRequest(stream)
         }
@@ -3420,37 +3539,18 @@ final class MITMSession: @unchecked Sendable {
                 message: "DATA 指向未知 stream \(frame.streamID)")
         }
         let data = try frame.unpaddedPayload()
-        // 连接窗始终补回（即使 stream 随后被 RST），
-        // 否则一条坏 stream 会饿死整条连接。
-        if frame.payload.count > 0 {
-            let increment = UInt32(frame.payload.count)
-            try? await h2SendFrame(HTTP2Frame(
-                type: HTTP2FrameType.windowUpdate, flags: 0,
-                streamID: 0,
-                payload: Data([UInt8((increment >> 24) & 0x7F),
-                               UInt8((increment >> 16) & 0xFF),
-                               UInt8((increment >> 8) & 0xFF),
-                               UInt8(increment & 0xFF)])))
-        }
         h2Lock.lock()
         let alreadyEnded = stream.remoteEnded
-        let head = stream.head
-        var overflow = false
-        var lengthMismatch = false
+        let declared = stream.head?.contentLength
         if !alreadyEnded {
-            stream.body += data
-            if stream.body.count > Self.requestBodyCap {
-                overflow = true
-            }
-            if let declared = head?.contentLength,
-               stream.body.count > declared {
-                lengthMismatch = true
-            }
+            stream.receivedBodyBytes += data.count
         }
+        let received = stream.receivedBodyBytes
         h2Lock.unlock()
         if alreadyEnded {
             await h2SendRST(streamID: frame.streamID,
                             code: HTTP2ErrorCode.streamClosed)
+            stream.bodyQueue.fail("END_STREAM 后收到 DATA")
             h2Lock.lock()
             let task = stream.task
             h2Lock.unlock()
@@ -3458,32 +3558,63 @@ final class MITMSession: @unchecked Sendable {
             h2RemoveStream(frame.streamID)
             return
         }
-        if overflow || lengthMismatch {
-            NSLog("[Orbit] MITM h2 stream \(frame.streamID) 请求体"
-                  + (overflow ? "超过收集上限" : "超过 Content-Length"))
+        if let declared, received > declared {
+            NSLog("[Orbit] MITM h2 stream \(frame.streamID) "
+                  + "请求体超过 Content-Length")
             await h2SendRST(streamID: frame.streamID,
-                            code: overflow
-                                ? HTTP2ErrorCode.refusedStream
-                                : HTTP2ErrorCode.protocolError)
+                            code: HTTP2ErrorCode.protocolError)
+            stream.bodyQueue.fail("超过 Content-Length")
             h2RemoveStream(frame.streamID)
             return
         }
-        if frame.payload.count > 0 {
-            let increment = UInt32(frame.payload.count)
-            try? await h2SendFrame(HTTP2Frame(
-                type: HTTP2FrameType.windowUpdate, flags: 0,
-                streamID: frame.streamID,
-                payload: Data([UInt8((increment >> 24) & 0x7F),
-                               UInt8((increment >> 16) & 0xFF),
-                               UInt8((increment >> 8) & 0xFF),
-                               UInt8(increment & 0xFF)])))
+        // padding 字节不进队列，立即补回流控窗口；
+        // 数据字节等消费端取走后再补（见 h2ReplenishWindow
+        // 调用方），形成端到端背压。
+        let padding = frame.payload.count - data.count
+        if padding > 0 {
+            await h2ReplenishWindow(streamID: frame.streamID,
+                                    count: padding)
+        }
+        if !data.isEmpty {
+            do {
+                // 队列满时在此挂起：帧循环停读客户端 socket，
+                // TCP 背压传导到发送端（同连接其它 stream
+                // 暂时让路，属有界内存的明确取舍）。
+                try await stream.bodyQueue.enqueue(data)
+            } catch {
+                // 队列已失败/关闭（处理端提前结束）：丢弃
+                // 并补连接窗，避免饿死整条连接。
+                await h2ReplenishWindow(streamID: 0,
+                                        count: data.count)
+                if frame.endStream { h2FinishRequest(stream) }
+                return
+            }
         }
         if frame.endStream {
             h2FinishRequest(stream)
         }
     }
 
-    /// 请求收齐：校验 Content-Length 后启动处理任务。
+    /// 补发流控窗口（连接 + stream；streamID=0 只补连接）。
+    private func h2ReplenishWindow(streamID: UInt32, count: Int) async {
+        guard count > 0 else { return }
+        let increment = UInt32(count)
+        let payload = Data([UInt8((increment >> 24) & 0x7F),
+                            UInt8((increment >> 16) & 0xFF),
+                            UInt8((increment >> 8) & 0xFF),
+                            UInt8(increment & 0xFF)])
+        try? await h2SendFrame(HTTP2Frame(
+            type: HTTP2FrameType.windowUpdate, flags: 0,
+            streamID: 0, payload: payload))
+        if streamID != 0 {
+            try? await h2SendFrame(HTTP2Frame(
+                type: HTTP2FrameType.windowUpdate, flags: 0,
+                streamID: streamID, payload: payload))
+        }
+    }
+
+    /// 客户端半关闭：校验 Content-Length 后关闭队列，
+    /// 消费端（流式泵/收集）读到 nil 收尾。
     private func h2FinishRequest(_ stream: HTTP2StreamContext) {
         h2Lock.lock()
         if stream.remoteEnded {
@@ -3492,9 +3623,11 @@ final class MITMSession: @unchecked Sendable {
         }
         stream.remoteEnded = true
         let declared = stream.head?.contentLength
-        let actual = stream.body.count
+        let actual = stream.receivedBodyBytes
         h2Lock.unlock()
         if let declared, declared != actual {
+            stream.bodyQueue.fail(
+                "Content-Length 不符（声明 \(declared)，实际 \(actual)）")
             Task { [weak self] in
                 await self?.h2SendRST(
                     streamID: stream.id,
@@ -3503,6 +3636,18 @@ final class MITMSession: @unchecked Sendable {
             }
             return
         }
+        stream.bodyQueue.finish()
+    }
+
+    /// 启动 stream 处理任务（请求头完整时调用一次）。
+    private func h2StartProcessing(_ stream: HTTP2StreamContext) {
+        h2Lock.lock()
+        guard !stream.processingStarted else {
+            h2Lock.unlock()
+            return
+        }
+        stream.processingStarted = true
+        h2Lock.unlock()
         let task = Task { [weak self] in
             guard let self else { return }
             await self.h2ProcessStream(stream)
@@ -3511,6 +3656,37 @@ final class MITMSession: @unchecked Sendable {
         h2Lock.lock()
         stream.task = task
         h2Lock.unlock()
+    }
+
+    /// 丢弃剩余请求体（合成响应/脚本短路/上游提前响应时）：
+    /// 后台消费队列并补窗口，让客户端发完或断开，
+    /// 不阻塞帧循环、不占内存。
+    private func h2DiscardRemainingBody(_ stream: HTTP2StreamContext) {
+        Task { [weak self] in
+            guard let self else { return }
+            while let chunk = try? await stream.bodyQueue.dequeue() {
+                await self.h2ReplenishWindow(streamID: stream.id,
+                                             count: chunk.count)
+            }
+        }
+    }
+
+    /// 收集请求体（Body Rewrite / wantsBody 脚本路径）：
+    /// 边收边补窗口，总量上限 requestBodyCap。
+    private func h2CollectBody(_ stream: HTTP2StreamContext)
+        async throws -> Data {
+        var collected = Data()
+        while let chunk = try await stream.bodyQueue.dequeue() {
+            await h2ReplenishWindow(streamID: stream.id,
+                                    count: chunk.count)
+            collected += chunk
+            if collected.count > Self.requestBodyCap {
+                stream.bodyQueue.fail("请求体超过收集上限")
+                throw MITMError.http(
+                    "h2 请求体超过收集上限 \(Self.requestBodyCap)")
+            }
+        }
+        return collected
     }
 
 
@@ -3523,7 +3699,6 @@ final class MITMSession: @unchecked Sendable {
             h2Lock.unlock()
             return
         }
-        var requestBody = stream.body
         h2Lock.unlock()
         var method = head.method
         var url = head.url
@@ -3537,13 +3712,17 @@ final class MITMSession: @unchecked Sendable {
             targetHost = parsed.host
             targetPort = parsed.port ?? (head.scheme == "http" ? 80 : 443)
         }
+        // nil = 流式（队列泵入上游）；非 nil = 已收集整段。
+        var collectedBody: Data?
 
         do {
-            // URL Rewrite / Map Local：合成响应，不发上游。
+            // URL Rewrite / Map Local：合成响应，不发上游；
+            // 请求体后台丢弃（客户端可能仍在发）。
             let decision = urlEngine.decide(url: url)
             if let synthetic = decision.syntheticResponse() {
                 NSLog("[Orbit] MITM h2 URL Rewrite 命中："
                       + "\(decision.matchedRule ?? "")")
+                h2DiscardRemainingBody(stream)
                 try await h2SendSyntheticData(
                     streamID: stream.id, method: method,
                     data: synthetic.serialized())
@@ -3551,6 +3730,7 @@ final class MITMSession: @unchecked Sendable {
             }
             if let mapped = mapLocalEngine.decide(url: url) {
                 NSLog("[Orbit] MITM h2 Map Local 命中：\(mapped.rule)")
+                h2DiscardRemainingBody(stream)
                 try await h2SendSyntheticData(
                     streamID: stream.id, method: method,
                     data: mapped.response.serialized())
@@ -3561,21 +3741,33 @@ final class MITMSession: @unchecked Sendable {
                                          headers: headers)
             let bodyRewriteRequest = bodyEngine.matches(
                 phase: "http-request", url: url)
-            if bodyRewriteRequest {
-                requestBody = bodyEngine.apply(
-                    phase: "http-request", url: url, body: requestBody)
+            let hook = context.scriptHook
+            let hasRequestScripts = hook?.mitmHasRequestScripts(
+                url: url) ?? false
+            let scriptWantsBody = hasRequestScripts
+                && (hook?.mitmWantsRequestBody(url: url) ?? false)
+            // 仅 Body Rewrite / wantsBody 脚本收集整段
+            // （语义必须）；其余流式，双向流边发边收。
+            if bodyRewriteRequest || scriptWantsBody {
+                var collected = try await h2CollectBody(stream)
+                if bodyRewriteRequest {
+                    collected = bodyEngine.apply(
+                        phase: "http-request", url: url, body: collected)
+                }
+                collectedBody = collected
             }
-            if let hook = context.scriptHook,
-               hook.mitmHasRequestScripts(url: url) {
-                let wantsBody = hook.mitmWantsRequestBody(url: url)
-                    || bodyRewriteRequest
+            if let hook, hasRequestScripts {
+                let wantsBody = scriptWantsBody || bodyRewriteRequest
                 let message = MITMHTTPMessage(
                     method: method, url: url, headers: headers,
-                    body: wantsBody ? requestBody : nil)
+                    body: wantsBody ? collectedBody : nil)
                 switch try await hook.mitmProcessRequest(message) {
                 case .abort(let why):
                     throw MITMError.http("脚本中断请求：\(why)")
                 case .respond(let response):
+                    if collectedBody == nil {
+                        h2DiscardRemainingBody(stream)
+                    }
                     try await h2SendSynthetic(
                         streamID: stream.id, method: method,
                         statusCode: response.statusCode ?? 200,
@@ -3586,9 +3778,12 @@ final class MITMSession: @unchecked Sendable {
                     method = modified.method ?? method
                     headers = modified.headers
                     if let body = modified.body {
-                        requestBody = body
+                        if collectedBody == nil {
+                            h2DiscardRemainingBody(stream)
+                        }
+                        collectedBody = body
                     } else if wantsBody {
-                        requestBody = Data()
+                        collectedBody = Data()
                     }
                     if modified.url != url {
                         url = modified.url
@@ -3601,17 +3796,39 @@ final class MITMSession: @unchecked Sendable {
                 }
             }
 
-            // 上游 HTTP/1.1 请求组帧。
+            // 上游 HTTP/1.1 请求组帧：流式用 chunked
+            // （长度未知/未结束），收集用 Content-Length。
+            h2Lock.lock()
+            let remoteEnded = stream.remoteEnded
+            let receivedBytes = stream.receivedBodyBytes
+            h2Lock.unlock()
+            let streaming = collectedBody == nil
+            let useChunked = streaming
+                && (!remoteEnded || receivedBytes > 0
+                    || ["POST", "PUT", "PATCH"]
+                        .contains(method.uppercased()))
             var upstreamHead = HTTPHead(
                 startLine: "\(method) \(Self.h2OriginForm(url: url, path: head.path)) HTTP/1.1",
                 headers: headers)
             sanitize(&upstreamHead, keepChunked: false)
             upstreamHead.remove("Expect")
             upstreamHead.remove("Content-Length")
-            if !requestBody.isEmpty
-                || ["POST", "PUT", "PATCH"].contains(method.uppercased()) {
+            upstreamHead.remove("Transfer-Encoding")
+            if useChunked {
+                upstreamHead.set("Transfer-Encoding", "chunked")
+                // 声明 trailers 透传（gRPC 尾部元数据）。
+                upstreamHead.set("Trailer",
+                                 "grpc-status, grpc-message")
+            } else if let collectedBody,
+                      !collectedBody.isEmpty
+                        || ["POST", "PUT", "PATCH"]
+                            .contains(method.uppercased()) {
                 upstreamHead.set("Content-Length",
-                                 String(requestBody.count))
+                                 String(collectedBody.count))
+            } else if streaming,
+                      ["POST", "PUT", "PATCH"]
+                        .contains(method.uppercased()) {
+                upstreamHead.set("Content-Length", "0")
             }
             if upstreamHead.value("Host") == nil {
                 upstreamHead.headers.insert(
@@ -3624,8 +3841,50 @@ final class MITMSession: @unchecked Sendable {
                 host: targetHost, port: targetPort)
             defer { upstream.cancel() }
             try await upstream.send(upstreamHead.serialized())
-            if !requestBody.isEmpty {
-                try await upstream.send(requestBody)
+            var pumpTask: Task<Void, Never>?
+            if let collectedBody {
+                if !collectedBody.isEmpty {
+                    try await upstream.send(collectedBody)
+                }
+            } else if useChunked {
+                // 请求泵与下方响应读取并发：双向流核心。
+                // 泵失败（队列失败/上游断开）取消上游，
+                // 响应读取随之报错收尾。
+                pumpTask = Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        while let chunk = try await stream.bodyQueue
+                            .dequeue() {
+                            await self.h2ReplenishWindow(
+                                streamID: stream.id,
+                                count: chunk.count)
+                            try await upstream.send(
+                                HTTPChunkedFraming.chunk(chunk))
+                        }
+                        self.h2Lock.lock()
+                        let trailers = stream.trailers
+                        self.h2Lock.unlock()
+                        try await upstream.send(
+                            HTTPChunkedFraming.finalChunk(
+                                trailers: trailers))
+                    } catch {
+                        if !Task.isCancelled {
+                            NSLog("[Orbit] MITM h2 stream "
+                                  + "\(stream.id) 请求泵结束：\(error)")
+                            upstream.cancel()
+                        }
+                    }
+                }
+            } else {
+                // 无 body 流式（GET 等已结束）：队列应为空，
+                // 后台排空防异常 DATA 阻塞帧循环。
+                h2DiscardRemainingBody(stream)
+            }
+            defer {
+                pumpTask?.cancel()
+                if streaming {
+                    h2DiscardRemainingBody(stream)
+                }
             }
 
             // 响应头（1xx 转发为 h2 1xx HEADERS，101 不支持）。
@@ -3762,6 +4021,7 @@ final class MITMSession: @unchecked Sendable {
                                      endStream: true)
             }
         } catch {
+            h2DiscardRemainingBody(stream)
             if Task.isCancelled { return }
             NSLog("[Orbit] MITM h2 stream \(stream.id) 处理失败：\(error)")
             sessionFailed = true

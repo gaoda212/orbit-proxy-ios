@@ -457,3 +457,53 @@ pub extern "C" fn orbit_doq_query(
     });
     result.unwrap_or(-99)
 }
+
+/// DNS-over-HTTP/3 同步查询（Swift 后台队列调用）。
+/// path 为空时用 /dns-query。返回 0 成功并写 out/out_len；
+/// 负数失败。
+#[no_mangle]
+pub extern "C" fn orbit_doh3_query(
+    host: *const std::ffi::c_char,
+    port: u16,
+    path: *const std::ffi::c_char,
+    query: *const u8,
+    query_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    let result = std::panic::catch_unwind(|| {
+        if host.is_null() || query.is_null() || out.is_null() || out_len.is_null() {
+            return -1;
+        }
+        let host = unsafe { std::ffi::CStr::from_ptr(host) }
+            .to_str()
+            .unwrap_or("");
+        let path = if path.is_null() {
+            ""
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(path) }
+                .to_str()
+                .unwrap_or("")
+        };
+        if host.is_empty() || query_len == 0 || query_len > 65535 {
+            return -2;
+        }
+        let query = unsafe { std::slice::from_raw_parts(query, query_len) };
+        match crate::doh3::query(host, port, path, query) {
+            Ok(response) => {
+                if response.len() > out_cap {
+                    return -3;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        response.as_ptr(), out, response.len());
+                    *out_len = response.len();
+                }
+                0
+            }
+            Err(_) => -4,
+        }
+    });
+    result.unwrap_or(-99)
+}

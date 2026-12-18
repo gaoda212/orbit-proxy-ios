@@ -193,6 +193,41 @@ public enum SharedConfig {
         defaults?.set(mode, forKey: outboundModeKey)
     }
 
+    // MARK: 网络快照（App/Tunnel 写，另一进程读）
+
+    private static let networkSnapshotKey = "orbit.networkSnapshot"
+
+    /// 当前 SSID/BSSID/网络类型快照经 App Group 共享：
+    /// App 取得后 Tunnel 可直接用（扩展内 fetchCurrent
+    /// 受签名/entitlement 影响更不可靠）。
+    public static func saveNetworkSnapshot(
+        _ snapshot: NetworkSnapshot) {
+        guard let data = try? JSONEncoder().encode(snapshot)
+        else { return }
+        defaults?.set(data, forKey: networkSnapshotKey)
+    }
+
+    public static func loadNetworkSnapshot() -> NetworkSnapshot? {
+        guard let data = defaults?.data(
+            forKey: networkSnapshotKey) else { return nil }
+        return try? JSONDecoder().decode(NetworkSnapshot.self,
+                                         from: data)
+    }
+
+    // MARK: 功能开关（LocalAPI /v1/features/*）
+
+    /// mitm/capture/rewrite/scripting 开关，默认开；
+    /// 隧道热路径直接读共享存储，切换即时生效不需重启。
+    public static func featureEnabled(_ feature: String) -> Bool {
+        defaults?.object(forKey: "orbit.feature.\(feature)")
+            as? Bool ?? true
+    }
+
+    public static func saveFeature(_ feature: String,
+                                   enabled: Bool) {
+        defaults?.set(enabled, forKey: "orbit.feature.\(feature)")
+    }
+
     /// Tunnel 侧：读配置并构建规则引擎。无配置时返回仅 DIRECT 的空引擎。
     /// 远程资源（RULE-SET / DOMAIN-SET / policy-path）：先同步应用缓存让引擎
     /// 立即可用，再后台异步刷新过期/缺失项，刷新后重新应用到同一引擎
@@ -200,6 +235,7 @@ public enum SharedConfig {
     public static func makeEngine() -> RuleEngine {
         let text = effectiveProfileText()
         let result = SurgeParser.parse(text)
+        OrbitLog.applyLoglevel(general: result.profile.general)
         let engine = RuleEngine(profile: result.profile)
         engine.selections.merge(loadSelections()) { _, new in new }
         engine.outboundMode = outboundMode()

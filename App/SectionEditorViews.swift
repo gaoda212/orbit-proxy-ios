@@ -291,7 +291,7 @@ struct ScriptEditorListView: View {
             title: "脚本", section: "Script",
             systemImage: "curlybraces", tint: .purple,
             example: "AdBlock = type=http-request, pattern=^https://ads\\.example\\.com, script-path=https://example.com/adblock.js, requires-body=false",
-            footer: "type 支持 http-request/http-response/cron/generic/rule/dns。开关可临时禁用脚本。")
+            footer: "type 支持 http-request/http-response/cron/generic/rule/dns；engine=auto/jsc/webview（webview 在隧道扩展进程无 WebKit，自动回退 JavaScriptCore 并记日志）。开关可临时禁用脚本。")
     }
 }
 
@@ -380,7 +380,7 @@ struct HostEditorListView: View {
             title: "本地映射", section: "Host",
             systemImage: "network", tint: .cyan,
             example: "example.com = 1.2.3.4",
-            footer: "值可为固定 IP、别名域名、server:<dns> 或 script:<脚本名>；pattern 支持 * 通配。DNS 改动需重启连接生效。")
+            footer: "值可为固定 IP、别名域名、server:<dns>（支持 https/h3/tls/quic/tcp）或 script:<脚本名>；pattern 支持 * 通配，也可用 DOMAIN-SET:<url> / RULE-SET:<url> 集合前缀（仅域名条目参与）。DNS 改动需重启连接生效。")
     }
 }
 
@@ -400,7 +400,7 @@ struct GeneralEditorListView: View {
             title: "通用参数", section: "General",
             systemImage: "slider.horizontal.3", tint: .gray,
             example: "dns-server = 223.5.5.5, 8.8.8.8",
-            footer: "常用键：loglevel、dns-server、encrypted-dns-server、fake-ip、ipv6、skip-proxy。DNS 类改动需重启连接生效。",
+            footer: "常用键：loglevel（verbose/notify/info/warning/error）、dns-server、encrypted-dns-server（https/h3/tls/quic/tcp/off）、fake-ip、ipv6、skip-proxy、show-error-page-for-reject。DNS 类改动需重启连接生效。",
             allowToggle: false, allowReorder: false)
     }
 }

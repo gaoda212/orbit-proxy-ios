@@ -333,6 +333,20 @@ public final class ScriptEngine: @unchecked Sendable {
         return makeRunResult(rule: rule, outcome: outcome)
     }
 
+    /// 直接求值一段脚本代码（LocalAPI scripting/evaluate）。
+    public func evaluate(code: String,
+                         name: String = "evaluate") async
+        -> ScriptRunResult {
+        let rule = ScriptRule(name: name, type: "generic",
+                              pattern: nil, scriptPath: nil,
+                              requiresBody: false,
+                              cronExpression: nil, options: [:],
+                              raw: "")
+        let outcome = await run(rule: rule, source: code,
+                                request: nil, response: nil)
+        return makeRunResult(rule: rule, outcome: outcome)
+    }
+
     /// Panel 脚本运行：$input = {purpose: "panel", panelName}，
     /// $done({title, content, style, icon, icon-color})。
     public func runPanel(rule: ScriptRule, panelName: String,
@@ -596,6 +610,21 @@ public final class ScriptEngine: @unchecked Sendable {
                      request: ScriptHTTPRequest?,
                      response: ScriptHTTPResponse?,
                      globals: [String: Any] = [:]) async -> RunOutcome {
+        // engine=webview：WKWebView 无法在 Packet Tunnel
+        // 扩展进程内创建（WebKit 仅主 App 进程可用，扩展
+        // 无 UI 进程与 WebContent 服务连接），隧道脚本
+        // 明确回退 JavaScriptCore 并记日志，不冒充 WebView
+        // 已运行；App 进程 generic/cron 同样走 JSC（桥接
+        // $done/$httpClient 等完整 API 的 WebView 宿主未
+        // 实现，见 feature-matrix 证据与替代方案）。
+        // LocalAPI /v1/features/scripting 开关（默认开）。
+        guard SharedConfig.featureEnabled("scripting") else {
+            return RunOutcome(error: "脚本功能已被开关关闭，已放行")
+        }
+        if rule.options["engine"]?.lowercased() == "webview" {
+            logHandler("[\(rule.name)] engine=webview 在当前进程"
+                + "不可用（扩展进程无 WebKit），回退 JavaScriptCore")
+        }
         let state = RunState()
         state.timeoutLimit = timeout(for: rule)
         state.idleQueue = queue
@@ -1523,10 +1552,14 @@ public final class ScriptEngine: @unchecked Sendable {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && $0.lowercased() != "system" }
+        // SSID/BSSID：NEHotspotNetwork 后台刷新缓存
+        // （wifi-info entitlement + 位置/VPN 条件，取不到
+        // 为 null 优雅降级，见 NetworkInfoProvider 说明）。
+        let snapshot = NetworkInfoProvider.shared.current()
         let network: [String: Any] = [
             "wifi": [
-                "ssid": NSNull(),
-                "bssid": NSNull(),
+                "ssid": snapshot.ssid ?? NSNull(),
+                "bssid": snapshot.bssid ?? NSNull(),
                 "primaryAddress": wifiAddress ?? NSNull(),
             ] as [String: Any],
             "v4": [
@@ -1697,21 +1730,55 @@ public final class ScriptEngine: @unchecked Sendable {
                 return
             }
             let body = (args[2].toObject() as? [String: Any]) ?? [:]
-            let response = LocalAPI.dispatch(
-                method: method, path: path, body: body,
-                profile: self.currentProfile(),
-                ruleEngine: self.ruleEngine)
-            state?.appendLog(
-                "$httpAPI \(method) \(path) -> \(response.status)")
-            let error: Any = response.status >= 400
-                ? (response.json["error"] as? String
-                    ?? "HTTP \(response.status)")
-                : NSNull()
-            callback?.call(withArguments: [
-                error,
-                ["status": response.status] as [String: Any],
-                response.json,
-            ])
+            let deliver: (Int, [String: Any]) -> Void = {
+                [weak state] status, json in
+                state?.appendLog(
+                    "$httpAPI \(method) \(path) -> \(status)")
+                let error: Any = status >= 400
+                    ? (json["error"] as? String ?? "HTTP \(status)")
+                    : NSNull()
+                // 兼容两种回调形态：既有 (error, {status}, data)
+                // 与手册 result 对象（第 4 参 {status,data,error}）。
+                callback?.call(withArguments: [
+                    error,
+                    ["status": status] as [String: Any],
+                    json,
+                    ["status": status, "data": json,
+                     "error": error] as [String: Any],
+                ])
+            }
+            // 隧道进程内（已注册上下文）直接 dispatch；
+            // App 进程经 RPC 到运行中的隧道执行（DNS flush
+            // 等真正跨进程生效），RPC 不通时回退进程内
+            // dispatch（写操作落共享存储，实时动作返回
+            // 503 如实报错，不假装成功）。
+            if LocalAPI.tunnelContext().0 != nil {
+                let response = LocalAPI.dispatch(
+                    method: method, path: path, body: body,
+                    profile: self.currentProfile(),
+                    ruleEngine: self.ruleEngine)
+                deliver(response.status, response.json)
+            } else {
+                let profile = self.currentProfile()
+                let engine = self.ruleEngine
+                Task { [weak self] in
+                    do {
+                        let rpc = try await LocalAPIRPC.call(
+                            method: method, path: path, body: body,
+                            timeout: 2)
+                        self?.queue.async {
+                            deliver(rpc.status, rpc.json)
+                        }
+                    } catch {
+                        let response = LocalAPI.dispatch(
+                            method: method, path: path, body: body,
+                            profile: profile, ruleEngine: engine)
+                        self?.queue.async {
+                            deliver(response.status, response.json)
+                        }
+                    }
+                }
+            }
         }
         context.setObject(httpAPI, forKeyedSubscript: "$httpAPI" as NSString)
     }

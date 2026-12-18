@@ -39,6 +39,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use ml_kem::{EncodedSizeUser as _, KemCore as _};
@@ -50,7 +51,7 @@ use crate::reality::{
     client_auth_key, parse_public_key, parse_short_id, seal_session_id,
     session_plaintext, verify_cert_hmac,
 };
-use crate::tls_client::{tcp_connect, IO_TIMEOUT};
+use crate::tls_client::IO_TIMEOUT;
 use crate::vision::{encode_addon, VisionDecoder, VisionEncoder};
 
 const GROUP_X25519MLKEM768: u16 = 0x11ec;
@@ -315,17 +316,26 @@ impl RecordState {
 /// 带缓冲的 record 读取（容忍任意 TCP 分片/粘包）。
 struct RecordReader {
     buf: Vec<u8>,
+    /// 握手阶段读超时；应用数据阶段置 None（长连接空闲
+    /// 不应被 15s 读超时杀死，互通实测）。
+    timeout: Option<std::time::Duration>,
 }
 
 impl RecordReader {
     fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            timeout: Some(IO_TIMEOUT),
+        }
     }
     /// 读一条完整 record：(header, payload)。EOF 且无残留返回 None。
-    async fn read_record(
+    async fn read_record<S>(
         &mut self,
-        stream: &mut TcpStream,
-    ) -> Result<Option<([u8; 5], Vec<u8>)>, String> {
+        stream: &mut S,
+    ) -> Result<Option<([u8; 5], Vec<u8>)>, String>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
         loop {
             if self.buf.len() >= 5 {
                 let len =
@@ -342,10 +352,16 @@ impl RecordReader {
                 }
             }
             let mut chunk = [0u8; 16384];
-            let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk))
+            let n = match self.timeout {
+                Some(limit) => tokio::time::timeout(
+                    limit,
+                    stream.read(&mut chunk),
+                )
                 .await
-                .map_err(|_| "读取 TLS record 超时".to_string())?
-                .map_err(|e| format!("读取 TLS record 失败：{e}"))?;
+                .map_err(|_| "读取 TLS record 超时".to_string())?,
+                None => stream.read(&mut chunk).await,
+            }
+            .map_err(|e| format!("读取 TLS record 失败：{e}"))?;
             if n == 0 {
                 if self.buf.is_empty() {
                     return Ok(None);
@@ -372,16 +388,131 @@ fn vec16(items: &[u8]) -> Vec<u8> {
     out
 }
 
-/// fp 指纹的扩展顺序（近似浏览器量级，非 uTLS 逐字节复刻）。
-fn extension_order(fp: &str) -> Vec<u16> {
+/// fp 指纹画像（近似浏览器量级，非 uTLS 逐字节复刻）：
+/// cipher suites / groups / sigalgs / supported_versions /
+/// 扩展集合与顺序 / GREASE / 扩展乱序按各浏览器公开
+/// ClientHello 形态近似；ed25519 sigalg 为 REALITY 证书
+/// 必需而额外保留（与真实浏览器偏差，如实标注）。
+struct FpProfile {
+    cipher_suites: &'static [u16],
+    groups: &'static [u16],
+    sigalgs: &'static [u16],
+    supported_versions: &'static [u16],
+    extension_order: &'static [u16],
+    grease: bool,
+    shuffle_extensions: bool,
+    compress_certificate: Option<u16>,
+    record_size_limit: bool,
+    delegated_credentials: bool,
+}
+
+const GROUP_SECP256R1: u16 = 0x0017;
+const GROUP_SECP384R1: u16 = 0x0018;
+const GROUP_SECP521R1: u16 = 0x0019;
+
+fn fp_profile(fp: &str) -> FpProfile {
     match fp {
-        "firefox" => vec![0, 23, 65281, 10, 11, 35, 16, 5, 34, 51, 43, 13, 45, 28, 27],
-        "safari" | "ios" => vec![0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 43, 45, 28],
-        "android" => vec![0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 43, 45],
-        "edge" | "360" | "qq" => vec![0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, 28],
-        // chrome / random / randomized / 空
-        _ => vec![0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, 28],
+        "firefox" => FpProfile {
+            cipher_suites: &[
+                0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8,
+                0xc02c, 0xc030, 0xc00a, 0xc009, 0xc013, 0xc014, 0x009c,
+                0x009d, 0x002f, 0x0035,
+            ],
+            groups: &[
+                GROUP_X25519MLKEM768, GROUP_X25519, GROUP_SECP256R1,
+                GROUP_SECP384R1, GROUP_SECP521R1, 0x0100, 0x0101,
+            ],
+            sigalgs: &[
+                0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401,
+                0x0501, 0x0601, 0x0807,
+            ],
+            supported_versions: &[0x0304, 0x0303],
+            extension_order: &[
+                0, 23, 65281, 10, 11, 35, 16, 5, 34, 51, 43, 13, 45, 28,
+                27,
+            ],
+            grease: false,
+            shuffle_extensions: false,
+            compress_certificate: None,
+            record_size_limit: true,
+            delegated_credentials: true,
+        },
+        "safari" | "ios" => FpProfile {
+            cipher_suites: &[
+                0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030,
+                0xc02f, 0xcca8, 0xc00a, 0xc009, 0xc013, 0xc014, 0x009c,
+                0x009d, 0x002f, 0x0035,
+            ],
+            groups: &[
+                GROUP_X25519MLKEM768, GROUP_X25519, GROUP_SECP256R1,
+                GROUP_SECP384R1, GROUP_SECP521R1,
+            ],
+            sigalgs: &[
+                0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806,
+                0x0601, 0x0807,
+            ],
+            supported_versions: &[0x0304, 0x0303, 0x0302, 0x0301],
+            extension_order: &[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 43, 45, 28],
+            grease: false,
+            shuffle_extensions: false,
+            compress_certificate: None,
+            record_size_limit: true,
+            delegated_credentials: false,
+        },
+        "android" => FpProfile {
+            cipher_suites: &[
+                0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xcca9, 0xcca8,
+                0xc02c, 0xc030,
+            ],
+            groups: &[
+                GROUP_X25519MLKEM768, GROUP_X25519, GROUP_SECP256R1,
+                GROUP_SECP384R1,
+            ],
+            sigalgs: &[
+                0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806,
+                0x0601, 0x0807,
+            ],
+            supported_versions: &[0x0304, 0x0303],
+            extension_order: &[0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 43, 45],
+            grease: true,
+            shuffle_extensions: true,
+            compress_certificate: Some(2),
+            record_size_limit: false,
+            delegated_credentials: false,
+        },
+        // chrome / edge / 360 / qq / random / randomized / 空
+        _ => FpProfile {
+            cipher_suites: &[
+                0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xcca9, 0xcca8,
+                0xc02c, 0xc030, 0xc00a, 0xc009, 0xc013, 0xc014, 0x009c,
+                0x009d, 0x002f, 0x0035,
+            ],
+            groups: &[
+                GROUP_X25519MLKEM768, GROUP_X25519, GROUP_SECP256R1,
+                GROUP_SECP384R1,
+            ],
+            sigalgs: &[
+                0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806,
+                0x0601, 0x0807,
+            ],
+            supported_versions: &[0x0304, 0x0303],
+            extension_order: &[
+                0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27,
+                28,
+            ],
+            grease: true,
+            shuffle_extensions: true,
+            compress_certificate: Some(2),
+            record_size_limit: false,
+            delegated_credentials: false,
+        },
     }
+}
+
+/// GREASE 值（RFC 8701：0x?a?a 形态）。
+fn grease_value(seed: u8) -> u16 {
+    let byte = (seed & 0xf0) | 0x0a;
+    ((byte as u16) << 8) | byte as u16
 }
 
 pub struct RealityParams {
@@ -400,7 +531,12 @@ struct ClientHelloBuilt {
     session_id: [u8; 32],
     auth_key: [u8; 32],
     x25519_private: [u8; 32],
+    x25519_public: [u8; 32],
+    hybrid_share: Vec<u8>,
     mlkem_dk: <ml_kem::MlKem768 as ml_kem::KemCore>::DecapsulationKey,
+    /// HRR 时生成的 secp256r1/384r1 私钥（ring）。
+    ec_private: Option<ring::agreement::EphemeralPrivateKey>,
+    ec_group: u16,
 }
 
 fn build_client_hello(params: &RealityParams) -> Result<ClientHelloBuilt, String> {
@@ -412,40 +548,71 @@ fn build_client_hello(params: &RealityParams) -> Result<ClientHelloBuilt, String
     x25519_private.copy_from_slice(&x25519_private_vec);
     let (x25519_public, auth_key) =
         client_auth_key(x25519_private, &params.public_key, &random);
-
-    // X25519MLKEM768 份额：ML-KEM-768 封装密钥(1184) || X25519 公钥(32)。
-    // 经典份额与混合份额共用同一 X25519 密钥对（auth 派生自经典份额）。
     let mut rng = rand_core::OsRng;
     let (mlkem_dk, mlkem_ek) = ml_kem::MlKem768::generate(&mut rng);
     let mut hybrid_share = mlkem_ek.as_bytes().to_vec();
     hybrid_share.extend_from_slice(&x25519_public);
+    let mut built = ClientHelloBuilt {
+        message: Vec::new(),
+        random,
+        session_id: [0u8; 32],
+        auth_key,
+        x25519_private,
+        x25519_public,
+        hybrid_share,
+        mlkem_dk,
+        ec_private: None,
+        ec_group: 0,
+    };
+    let (message, session_id) = build_hello_message(
+        &mut built,
+        params,
+        &[GROUP_X25519MLKEM768, GROUP_X25519],
+        None,
+    )?;
+    built.message = message;
+    built.session_id = session_id;
+    Ok(built)
+}
 
+/// 构造 ClientHello 握手消息并密封 session_id。
+/// share_groups 为 key_share 携带的组（HRR 时仅被选组）；
+/// cookie 为 HRR cookie 扩展原样回带。
+fn build_hello_message(
+    built: &mut ClientHelloBuilt,
+    params: &RealityParams,
+    share_groups: &[u16],
+    cookie: Option<&[u8]>,
+) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let fp = params.fingerprint.to_ascii_lowercase();
+    let profile = fp_profile(&fp);
+    let grease = grease_value(crate::random_bytes(1)[0]);
     let alpn = if params.alpn.is_empty() {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
         params.alpn.clone()
     };
-    let fp = params.fingerprint.to_ascii_lowercase();
     let mut extensions: Vec<(u16, Vec<u8>)> = Vec::new();
-    // server_name
     {
         let mut name_list = Vec::new();
         name_list.push(0u8);
         name_list.extend_from_slice(&vec16(params.server_name.as_bytes()));
         extensions.push((0, vec16(&name_list)));
     }
-    extensions.push((23, Vec::new())); // extended_master_secret
-    extensions.push((65281, vec![0])); // renegotiation_info
-    // supported_groups
+    extensions.push((23, Vec::new()));
+    extensions.push((65281, vec![0]));
     {
         let mut groups = Vec::new();
-        groups.extend_from_slice(&GROUP_X25519MLKEM768.to_be_bytes());
-        groups.extend_from_slice(&GROUP_X25519.to_be_bytes());
+        if profile.grease {
+            groups.extend_from_slice(&grease.to_be_bytes());
+        }
+        for group in profile.groups {
+            groups.extend_from_slice(&group.to_be_bytes());
+        }
         extensions.push((10, vec16(&groups)));
     }
-    extensions.push((11, vec![1, 0])); // ec_point_formats
-    extensions.push((35, Vec::new())); // session_ticket
-    // ALPN
+    extensions.push((11, vec![1, 0]));
+    extensions.push((35, Vec::new()));
     {
         let mut list = Vec::new();
         for proto in &alpn {
@@ -454,66 +621,132 @@ fn build_client_hello(params: &RealityParams) -> Result<ClientHelloBuilt, String
         }
         extensions.push((16, vec16(&list)));
     }
-    extensions.push((5, vec![1, 0, 0, 0, 0])); // status_request
-    // signature_algorithms（含 ed25519 0x0807，REALITY 证书必需）
+    extensions.push((5, vec![1, 0, 0, 0, 0]));
     {
-        let schemes: [u16; 9] = [
-            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
-            0x0807,
-        ];
         let mut body = Vec::new();
-        for s in schemes {
+        for s in profile.sigalgs {
             body.extend_from_slice(&s.to_be_bytes());
         }
         extensions.push((13, vec16(&body)));
     }
-    extensions.push((18, Vec::new())); // signed_certificate_timestamp
-    extensions.push((34, Vec::new())); // delegated_credentials 占位空
-    // key_share
+    extensions.push((18, Vec::new()));
+    if profile.delegated_credentials {
+        // delegated_credentials：支持的签名算法列表。
+        let mut body = Vec::new();
+        for s in [0x0403u16, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806] {
+            body.extend_from_slice(&s.to_be_bytes());
+        }
+        extensions.push((34, vec16(&body)));
+    }
     {
         let mut shares = Vec::new();
-        shares.extend_from_slice(&GROUP_X25519MLKEM768.to_be_bytes());
-        shares.extend_from_slice(&vec16(&hybrid_share));
-        shares.extend_from_slice(&GROUP_X25519.to_be_bytes());
-        shares.extend_from_slice(&vec16(&x25519_public));
+        if profile.grease && cookie.is_none() {
+            // GREASE key_share（1 字节份额）。
+            shares.extend_from_slice(&grease.to_be_bytes());
+            shares.extend_from_slice(&vec16(&[0u8]));
+        }
+        for group in share_groups {
+            let share: Vec<u8> = match *group {
+                GROUP_X25519MLKEM768 => built.hybrid_share.clone(),
+                GROUP_X25519 => built.x25519_public.to_vec(),
+                GROUP_SECP256R1 | GROUP_SECP384R1 => {
+                    let algorithm = if *group == GROUP_SECP256R1 {
+                        &ring::agreement::ECDH_P256
+                    } else {
+                        &ring::agreement::ECDH_P384
+                    };
+                    let private = ring::agreement::EphemeralPrivateKey::generate(
+                        algorithm,
+                        &ring::rand::SystemRandom::new(),
+                    )
+                    .map_err(|_| "生成 EC 临时密钥失败".to_string())?;
+                    let public = private
+                        .compute_public_key()
+                        .map_err(|_| "计算 EC 公钥失败".to_string())?;
+                    let share = public.as_ref().to_vec();
+                    built.ec_private = Some(private);
+                    built.ec_group = *group;
+                    share
+                }
+                other => {
+                    return Err(format!(
+                        "不支持的 key_share 组：{other:#06x}"
+                    ))
+                }
+            };
+            shares.extend_from_slice(&group.to_be_bytes());
+            shares.extend_from_slice(&vec16(&share));
+        }
         extensions.push((51, vec16(&shares)));
     }
-    extensions.push((45, vec![1, 1])); // psk_key_exchange_modes: psk_dhe_ke
-    extensions.push((43, vec![2, 0x03, 0x04])); // supported_versions TLS1.3
-    extensions.push((27, vec![2, 0, 2])); // compress_certificate: brotli
-    extensions.push((28, vec![0, 0x40, 0x01])); // record_size_limit 16385
+    extensions.push((45, vec![1, 1]));
+    {
+        let mut versions = Vec::new();
+        if profile.grease {
+            versions.extend_from_slice(&grease.to_be_bytes());
+        }
+        for v in profile.supported_versions {
+            versions.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut body = vec![versions.len() as u8];
+        body.extend_from_slice(&versions);
+        extensions.push((43, body));
+    }
+    if let Some(algo) = profile.compress_certificate {
+        let mut body = Vec::new();
+        body.extend_from_slice(&vec16(&algo.to_be_bytes()));
+        // vec16 已含长度；compress_certificate 为 vec16 of u16 列表，
+        // 上面构造即 [len][algo]，正确。
+        extensions.push((27, body));
+    }
+    if profile.record_size_limit {
+        extensions.push((28, vec![0x40, 0x01]));
+    }
+    if let Some(cookie) = cookie {
+        extensions.push((44, vec16(cookie)));
+    }
+    if profile.grease && cookie.is_none() {
+        // GREASE 扩展（空体）。
+        extensions.push((grease, Vec::new()));
+    }
 
-    let order = extension_order(&fp);
+    // 扩展排序：画像顺序优先，其余补末尾；chrome 系乱序
+    // （Chrome 扩展顺序随机化行为近似，key_share 不固定位）。
+    let mut ordered: Vec<(u16, Vec<u8>)> = Vec::new();
+    for id in profile.extension_order {
+        if let Some(pos) = extensions.iter().position(|(eid, _)| eid == id) {
+            ordered.push(extensions.remove(pos));
+        }
+    }
+    ordered.extend(extensions);
+    if profile.shuffle_extensions && cookie.is_none() {
+        // Fisher-Yates（随机源 CSPRNG）。
+        for i in (1..ordered.len()).rev() {
+            let j = (crate::random_u32() as usize) % (i + 1);
+            ordered.swap(i, j);
+        }
+    }
     let mut ext_bytes = Vec::new();
-    for id in &order {
-        if let Some((_, body)) = extensions.iter().find(|(eid, _)| eid == id) {
-            // delegated_credentials 空体不合法，跳过（仅占顺序位）。
-            if *id == 34 {
-                continue;
-            }
-            ext_bytes.extend_from_slice(&ext(*id, body));
-        }
-    }
-    // 顺序表外的扩展补在末尾（保证不丢）。
-    for (id, body) in &extensions {
-        if !order.contains(id) && *id != 34 {
-            ext_bytes.extend_from_slice(&ext(*id, body));
-        }
+    for (id, body) in &ordered {
+        ext_bytes.extend_from_slice(&ext(*id, body));
     }
 
+    let random = built.random;
     let build = |session_id: &[u8; 32], ext_bytes: &[u8]| -> Vec<u8> {
         let mut body = Vec::new();
-        body.extend_from_slice(&[0x03, 0x03]); // legacy_version
+        body.extend_from_slice(&[0x03, 0x03]);
         body.extend_from_slice(&random);
         body.push(32);
         body.extend_from_slice(session_id);
-        // cipher_suites
         let mut suites = Vec::new();
-        for s in [0x1301u16, 0x1302, 0x1303] {
+        if profile.grease {
+            suites.extend_from_slice(&grease.to_be_bytes());
+        }
+        for s in profile.cipher_suites {
             suites.extend_from_slice(&s.to_be_bytes());
         }
         body.extend_from_slice(&vec16(&suites));
-        body.extend_from_slice(&[1, 0]); // compression_methods: null
+        body.extend_from_slice(&[1, 0]);
         body.extend_from_slice(&vec16(ext_bytes));
         let mut message = vec![1u8];
         let len = body.len();
@@ -526,7 +759,6 @@ fn build_client_hello(params: &RealityParams) -> Result<ClientHelloBuilt, String
         message
     };
 
-    // padding 扩展把 ClientHello 补到至少 512 字节量级（浏览器行为）。
     let zero_session = [0u8; 32];
     let mut message = build(&zero_session, &ext_bytes);
     if message.len() < 512 {
@@ -538,32 +770,26 @@ fn build_client_hello(params: &RealityParams) -> Result<ClientHelloBuilt, String
             message = build(&zero_session, &ext_bytes);
         }
     }
-
-    // 密封 session_id：AAD = session_id 置零的整个 ClientHello 握手消息。
     let unix_time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0);
     let plaintext = session_plaintext(unix_time, &params.short_id);
-    let session_id = seal_session_id(&auth_key, &random, &plaintext, &message)
-        .map_err(|e| e.to_string())?;
-    // 回填 session_id（偏移：4 头 + 2 版本 + 32 random + 1 长度 = 39）。
+    let session_id =
+        seal_session_id(&built.auth_key, &built.random, &plaintext, &message)
+            .map_err(|e| e.to_string())?;
     message[39..71].copy_from_slice(&session_id);
-
-    Ok(ClientHelloBuilt {
-        message,
-        random,
-        session_id,
-        auth_key,
-        x25519_private,
-        mlkem_dk,
-    })
+    Ok((message, session_id))
 }
 
 struct ServerHelloParsed {
     cipher: Cipher,
     group: u16,
     key_share: Vec<u8>,
+    /// HelloRetryRequest：group 为被选组、key_share 为空、
+    /// cookie 为可选 cookie 扩展内容。
+    is_hrr: bool,
+    cookie: Option<Vec<u8>>,
 }
 
 fn parse_server_hello(
@@ -586,12 +812,7 @@ fn parse_server_hello(
     };
     let _version = take(&mut pos, 2)?;
     let random = take(&mut pos, 32)?;
-    if random == HRR_RANDOM {
-        return Err(
-            "服务端要求 HelloRetryRequest（本实现预发双 key_share，不支持 HRR）"
-                .into(),
-        );
-    }
+    let is_hrr = random == HRR_RANDOM;
     let session_len = take(&mut pos, 1)?[0] as usize;
     let session = take(&mut pos, session_len)?;
     if session != expected_session {
@@ -609,6 +830,7 @@ fn parse_server_hello(
     }
     let mut group = None;
     let mut key_share = None;
+    let mut cookie = None;
     let mut supported_version_ok = false;
     while pos + 4 <= ext_end {
         let id = u16::from_be_bytes(body[pos..pos + 2].try_into().unwrap());
@@ -625,19 +847,44 @@ fn parse_server_hello(
                 supported_version_ok = data == [0x03, 0x04];
             }
             51 => {
-                if data.len() < 4 {
-                    return Err("ServerHello key_share 过短".into());
+                if is_hrr {
+                    // HRR key_share 扩展仅含被选组（2B）。
+                    if data.len() != 2 {
+                        return Err(
+                            "HelloRetryRequest key_share 应仅含组 ID".into(),
+                        );
+                    }
+                    group = Some(u16::from_be_bytes(
+                        data[0..2].try_into().unwrap(),
+                    ));
+                } else {
+                    if data.len() < 4 {
+                        return Err("ServerHello key_share 过短".into());
+                    }
+                    group = Some(u16::from_be_bytes(
+                        data[0..2].try_into().unwrap(),
+                    ));
+                    let share_len =
+                        u16::from_be_bytes(data[2..4].try_into().unwrap())
+                            as usize;
+                    if 4 + share_len != data.len() {
+                        return Err("ServerHello key_share 长度无效".into());
+                    }
+                    key_share = Some(data[4..].to_vec());
                 }
-                group = Some(u16::from_be_bytes(
-                    data[0..2].try_into().unwrap(),
-                ));
-                let share_len =
-                    u16::from_be_bytes(data[2..4].try_into().unwrap())
+            }
+            44 => {
+                // cookie 扩展：vec16 内容原样回带 CH2。
+                if data.len() < 2 {
+                    return Err("HelloRetryRequest cookie 过短".into());
+                }
+                let len =
+                    u16::from_be_bytes(data[0..2].try_into().unwrap())
                         as usize;
-                if 4 + share_len != data.len() {
-                    return Err("ServerHello key_share 长度无效".into());
+                if 2 + len != data.len() {
+                    return Err("HelloRetryRequest cookie 长度无效".into());
                 }
-                key_share = Some(data[4..].to_vec());
+                cookie = Some(data[2..].to_vec());
             }
             _ => {}
         }
@@ -649,13 +896,19 @@ fn parse_server_hello(
     Ok(ServerHelloParsed {
         cipher,
         group: group.ok_or("ServerHello 缺少 key_share")?,
-        key_share: key_share.ok_or("ServerHello 缺少 key_share")?,
+        key_share: if is_hrr {
+            Vec::new()
+        } else {
+            key_share.ok_or("ServerHello 缺少 key_share")?
+        },
+        is_hrr,
+        cookie,
     })
 }
 
 /// 由服务端 key_share 计算 ECDHE 共享秘密。
 fn shared_secret(
-    built: &ClientHelloBuilt,
+    built: &mut ClientHelloBuilt,
     group: u16,
     server_share: &[u8],
 ) -> Result<Vec<u8>, String> {
@@ -694,8 +947,30 @@ fn shared_secret(
             out.extend_from_slice(x_ss.as_bytes());
             Ok(out)
         }
+        GROUP_SECP256R1 | GROUP_SECP384R1 => {
+            let algorithm = if group == GROUP_SECP256R1 {
+                &ring::agreement::ECDH_P256
+            } else {
+                &ring::agreement::ECDH_P384
+            };
+            let private = built
+                .ec_private
+                .take()
+                .ok_or("EC 临时私钥缺失（HRR 状态不符）")?;
+            if built.ec_group != group {
+                return Err("EC key_share 组与 HRR 被选组不符".into());
+            }
+            let peer = ring::agreement::UnparsedPublicKey::new(
+                algorithm,
+                server_share,
+            );
+            ring::agreement::agree_ephemeral(private, &peer, |secret| {
+                secret.to_vec()
+            })
+            .map_err(|_| "ECDH 共享秘密计算失败".to_string())
+        }
         other => Err(format!(
-            "服务端选择未支持的 key_share 组：{other:#06x}（支持 X25519MLKEM768/X25519）"
+            "服务端选择未支持的 key_share 组：{other:#06x}（支持 X25519MLKEM768/X25519/secp256r1/secp384r1）"
         )),
     }
 }
@@ -831,11 +1106,18 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<u8>, String> {
     Ok(body[pos..pos + cert_len].to_vec())
 }
 
-/// 已建立的 REALITY TLS 应用数据流。
+type BoxStream = std::pin::Pin<Box<dyn crate::chain::AsyncReadWrite + Send>>;
+type TcpReadHalf = tokio::io::ReadHalf<BoxStream>;
+type TcpWriteHalf = tokio::io::WriteHalf<BoxStream>;
+
+/// 已建立的 REALITY TLS 应用数据流。读写半部可拆分
+/// （split）：h2 等双向并发场景若共用一把锁，读 future
+/// 持锁等数据会饿死写方向（互通实测 gRPC 死锁）。
 pub struct RealityStream {
-    tcp: TcpStream,
+    tcp_read: TcpReadHalf,
+    tcp_write: std::sync::Arc<tokio::sync::Mutex<TcpWriteHalf>>,
     reader: RecordReader,
-    client_state: RecordState,
+    client_state: std::sync::Arc<std::sync::Mutex<RecordState>>,
     server_state: RecordState,
     /// 已解密待交付的应用数据。
     pending: Vec<u8>,
@@ -845,20 +1127,254 @@ pub struct RealityStream {
 }
 
 impl RealityStream {
+    fn new(
+        tcp: BoxStream,
+        mut reader: RecordReader,
+        client_state: RecordState,
+        server_state: RecordState,
+        pending: Vec<u8>,
+        negotiated_alpn: Option<Vec<u8>>,
+    ) -> Self {
+        reader.timeout = None; // 应用数据阶段无读超时
+        let (tcp_read, tcp_write) = tokio::io::split(tcp);
+        Self {
+            tcp_read,
+            tcp_write: std::sync::Arc::new(tokio::sync::Mutex::new(
+                tcp_write,
+            )),
+            reader,
+            client_state: std::sync::Arc::new(std::sync::Mutex::new(
+                client_state,
+            )),
+            server_state,
+            pending,
+            closed: false,
+            negotiated_alpn,
+        }
+    }
+
+    /// 拆为独立读写半部（各自 AsyncRead/AsyncWrite，
+    /// tokio::io::join 组合后供 h2 等双向并发使用）。
+    pub fn split(self) -> (RealityReadHalf, RealityWriteHalf) {
+        let write = RealityWriteHalf {
+            core: RealityWriteCore {
+                tcp_write: self.tcp_write.clone(),
+                client_state: self.client_state.clone(),
+            },
+            write_fut: None,
+            write_len: 0,
+            shutdown_fut: None,
+        };
+        let read = RealityReadHalf {
+            inner: std::sync::Arc::new(tokio::sync::Mutex::new(self)),
+            read_buf: Vec::new(),
+            read_pos: 0,
+            read_fut: None,
+            eof: false,
+        };
+        (read, write)
+    }
+}
+
+/// REALITY 流写半部核心（可克隆，供 owned future 使用）。
+#[derive(Clone)]
+struct RealityWriteCore {
+    tcp_write: std::sync::Arc<tokio::sync::Mutex<TcpWriteHalf>>,
+    client_state: std::sync::Arc<std::sync::Mutex<RecordState>>,
+}
+
+pub struct RealityWriteHalf {
+    core: RealityWriteCore,
+    write_fut: Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), String>>
+                    + Send,
+            >,
+        >,
+    >,
+    write_len: usize,
+    shutdown_fut: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    >,
+}
+
+impl RealityWriteCore {
+    async fn write_all_inner(&self, data: &[u8]) -> Result<(), String> {
+        for chunk in data.chunks(16384) {
+            let record = self
+                .client_state
+                .lock()
+                .unwrap()
+                .encrypt_record(23, chunk)?;
+            let mut tcp = self.tcp_write.lock().await;
+            tokio::time::timeout(IO_TIMEOUT, tcp.write_all(&record))
+                .await
+                .map_err(|_| "发送 REALITY 应用数据超时".to_string())?
+                .map_err(|e| {
+                    format!("发送 REALITY 应用数据失败：{e}")
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn close_write_inner(&self) {
+        let record = self
+            .client_state
+            .lock()
+            .unwrap()
+            .encrypt_record(21, &[1, 0]);
+        if let Ok(record) = record {
+            let mut tcp = self.tcp_write.lock().await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tcp.write_all(&record),
+            )
+            .await;
+            let _ = tcp.shutdown().await;
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for RealityWriteHalf {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.write_fut.is_none() {
+            if buf.is_empty() {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            let half = self.core.clone();
+            let data = buf.to_vec();
+            self.write_len = data.len();
+            self.write_fut = Some(Box::pin(async move {
+                half.write_all_inner(&data).await
+            }));
+        }
+        match self.write_fut.as_mut().unwrap().as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Ok(())) => {
+                self.write_fut = None;
+                std::task::Poll::Ready(Ok(self.write_len))
+            }
+            std::task::Poll::Ready(Err(e)) => {
+                self.write_fut = None;
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    e,
+                )))
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.shutdown_fut.is_none() {
+            let half = self.core.clone();
+            self.shutdown_fut = Some(Box::pin(async move {
+                half.close_write_inner().await
+            }));
+        }
+        match self.shutdown_fut.as_mut().unwrap().as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(()) => {
+                self.shutdown_fut = None;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+/// REALITY 流读半部（内部仍持整条流，但写方向已独立，
+/// 读 future 持锁不阻塞写）。
+pub struct RealityReadHalf {
+    inner: std::sync::Arc<tokio::sync::Mutex<RealityStream>>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_fut: Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Option<Vec<u8>>, String>,
+                    > + Send,
+            >,
+        >,
+    >,
+    eof: bool,
+}
+
+impl tokio::io::AsyncRead for RealityReadHalf {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.read_pos < self.read_buf.len() {
+            let n = (self.read_buf.len() - self.read_pos)
+                .min(buf.remaining());
+            buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
+            self.read_pos += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if self.eof {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if self.read_fut.is_none() {
+            let inner = self.inner.clone();
+            self.read_fut = Some(Box::pin(async move {
+                inner.lock().await.read_chunk().await
+            }));
+        }
+        match self.read_fut.as_mut().unwrap().as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Ok(Some(data))) => {
+                self.read_fut = None;
+                if data.is_empty() {
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                self.read_buf = data;
+                self.read_pos = 0;
+                self.poll_read(cx, buf)
+            }
+            std::task::Poll::Ready(Ok(None)) => {
+                self.read_fut = None;
+                self.eof = true;
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(e)) => {
+                self.read_fut = None;
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    e,
+                )))
+            }
+        }
+    }
+}
+
+impl RealityStream {
     pub fn negotiated_alpn(&self) -> Option<&[u8]> {
         self.negotiated_alpn.as_deref()
     }
 
     pub async fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-        // 单 record 明文上限 16384。
-        for chunk in data.chunks(16384) {
-            let record = self.client_state.encrypt_record(23, chunk)?;
-            tokio::time::timeout(IO_TIMEOUT, self.tcp.write_all(&record))
-                .await
-                .map_err(|_| "发送 REALITY 应用数据超时".to_string())?
-                .map_err(|e| format!("发送 REALITY 应用数据失败：{e}"))?;
-        }
-        Ok(())
+        let half = RealityWriteCore {
+            tcp_write: self.tcp_write.clone(),
+            client_state: self.client_state.clone(),
+        };
+        half.write_all_inner(data).await
     }
 
     /// 读一块应用数据；None = 对端关闭。
@@ -871,7 +1387,7 @@ impl RealityStream {
         }
         loop {
             let Some((header, payload)) =
-                self.reader.read_record(&mut self.tcp).await?
+                self.reader.read_record(&mut self.tcp_read).await?
             else {
                 self.closed = true;
                 return Ok(None);
@@ -945,11 +1461,16 @@ impl RealityStream {
                     self.server_state.update_secret();
                     if !body.is_empty() && body[0] == 1 {
                         // request_update：回 KeyUpdate 并更新发送密钥。
-                        let record = self
-                            .client_state
-                            .encrypt_record(22, &[24, 0, 0, 1, 0])?;
-                        let _ = self.tcp.write_all(&record).await;
-                        self.client_state.update_secret();
+                        let record = {
+                            let mut state =
+                                self.client_state.lock().unwrap();
+                            let record =
+                                state.encrypt_record(22, &[24, 0, 0, 1, 0])?;
+                            state.update_secret();
+                            record
+                        };
+                        let mut tcp = self.tcp_write.lock().await;
+                        let _ = tcp.write_all(&record).await;
                     }
                 }
                 4 => {} // NewSessionTicket 忽略（不做 resumption）
@@ -960,22 +1481,15 @@ impl RealityStream {
     }
 
     pub async fn close_write(&mut self) {
-        // close_notify alert 后半关闭写方向。
-        if let Ok(record) =
-            self.client_state.encrypt_record(21, &[1, 0])
-        {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.tcp.write_all(&record),
-            )
-            .await;
-        }
-        let _ = self.tcp.shutdown().await;
+        let half = RealityWriteCore {
+            tcp_write: self.tcp_write.clone(),
+            client_state: self.client_state.clone(),
+        };
+        half.close_write_inner().await;
     }
 
     pub fn cancel(&mut self) {
         self.closed = true;
-        let _ = self.tcp.shutdown();
     }
 }
 
@@ -1043,45 +1557,84 @@ async fn spider(
 }
 
 /// REALITY 完整握手：TCP 已连接时调用。
-pub async fn reality_handshake(
-    mut tcp: TcpStream,
+pub async fn reality_handshake<S>(
+    tcp: S,
     params: &RealityParams,
-) -> Result<RealityStream, String> {
-    let built = build_client_hello(params)?;
-    let mut record = vec![22u8, 0x03, 0x01];
-    record.extend_from_slice(&(built.message.len() as u16).to_be_bytes());
-    record.extend_from_slice(&built.message);
-    tokio::time::timeout(IO_TIMEOUT, tcp.write_all(&record))
-        .await
-        .map_err(|_| "发送 ClientHello 超时".to_string())?
-        .map_err(|e| format!("发送 ClientHello 失败：{e}"))?;
-
+) -> Result<RealityStream, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    let mut tcp: std::pin::Pin<Box<dyn crate::chain::AsyncReadWrite + Send>> =
+        Box::pin(tcp);
+    let mut built = build_client_hello(params)?;
     let mut reader = RecordReader::new();
-    // ServerHello（可能先到 CCS，跳过）。
-    let server_hello_msg = loop {
-        let (header, payload) = reader
-            .read_record(&mut tcp)
-            .await?
-            .ok_or("服务端在 ServerHello 前关闭连接")?;
-        match header[0] {
-            22 => break payload,
-            20 => continue,
-            21 => {
-                return Err(format!(
-                    "服务端 TLS alert（握手阶段）：{:?}",
-                    &payload[..payload.len().min(2)]
-                ))
+    // 首个 ServerHello / HelloRetryRequest（RFC 8446 §4.1.4）：
+    // HRR 时以被选组 key_share + cookie 重发 CH2，transcript
+    // 以 message_hash(CH1) 合成消息替换 CH1。REALITY
+    // session_id 以同一 authKey/random 对 CH2 重新密封；
+    // 被选组非 X25519/MLKEM 时 CH2 不含经典份额，服务端
+    // 须以 CH1 份额派生 authKey（Xray 行为未实测，如实标注）。
+    let mut transcript_prefix: Vec<u8> = Vec::new();
+    let (sh, server_hello_msg) = loop {
+        let mut record = vec![22u8, 0x03, 0x01];
+        record.extend_from_slice(&(built.message.len() as u16).to_be_bytes());
+        record.extend_from_slice(&built.message);
+        tokio::time::timeout(IO_TIMEOUT, tcp.write_all(&record))
+            .await
+            .map_err(|_| "发送 ClientHello 超时".to_string())?
+            .map_err(|e| format!("发送 ClientHello 失败：{e}"))?;
+        let server_hello_msg = loop {
+            let (header, payload) = reader
+                .read_record(&mut tcp)
+                .await?
+                .ok_or("服务端在 ServerHello 前关闭连接")?;
+            match header[0] {
+                22 => break payload,
+                20 => continue,
+                21 => {
+                    return Err(format!(
+                        "服务端 TLS alert（握手阶段）：{:?}",
+                        &payload[..payload.len().min(2)]
+                    ))
+                }
+                other => {
+                    return Err(format!(
+                        "ServerHello 阶段收到未知 record type：{other}"
+                    ))
+                }
             }
-            other => {
-                return Err(format!(
-                    "ServerHello 阶段收到未知 record type：{other}"
-                ))
-            }
+        };
+        let sh = parse_server_hello(&server_hello_msg, &built.session_id)?;
+        if !sh.is_hrr {
+            break (sh, server_hello_msg);
         }
+        if !transcript_prefix.is_empty() {
+            return Err("服务端连续要求 HelloRetryRequest".into());
+        }
+        // message_hash 合成消息：type=254, len=hash_len,
+        // body=Hash(CH1)（hash 由 HRR 选定套件决定）。
+        let hash = sh.cipher.hash(&built.message);
+        transcript_prefix.push(254);
+        transcript_prefix.extend_from_slice(&[
+            0,
+            0,
+            hash.len() as u8,
+        ]);
+        transcript_prefix.extend_from_slice(&hash);
+        transcript_prefix.extend_from_slice(&server_hello_msg);
+        let (message, session_id) = build_hello_message(
+            &mut built,
+            params,
+            &[sh.group],
+            sh.cookie.as_deref(),
+        )?;
+        built.message = message;
+        built.session_id = session_id;
+        // CCS（middlebox compat）：CH2 前发 change_cipher_spec。
+        let _ = tcp.write_all(&[20, 0x03, 0x03, 0, 1, 1]).await;
     };
-    let sh = parse_server_hello(&server_hello_msg, &built.session_id)?;
     let cipher = sh.cipher;
-    let shared = shared_secret(&built, sh.group, &sh.key_share)?;
+    let shared = shared_secret(&mut built, sh.group, &sh.key_share)?;
 
     // 密钥调度（RFC 8446 §7.1，无 PSK）。
     let hash_len = cipher.hash_len();
@@ -1093,7 +1646,8 @@ pub async fn reality_handshake(
         &cipher.empty_hash(),
     );
     let handshake_secret = cipher.hkdf_extract(&derived, &shared);
-    let mut transcript = built.message.clone();
+    let mut transcript = transcript_prefix;
+    transcript.extend_from_slice(&built.message);
     transcript.extend_from_slice(&server_hello_msg);
     let transcript_hash = cipher.hash(&transcript);
     let client_hs_secret = cipher.derive_secret(
@@ -1304,21 +1858,20 @@ pub async fn reality_handshake(
         .map_err(|_| "发送客户端 Finished 超时".to_string())?
         .map_err(|e| format!("发送客户端 Finished 失败：{e}"))?;
 
-    Ok(RealityStream {
+    Ok(RealityStream::new(
         tcp,
         reader,
-        client_state: RecordState::new(cipher, client_app_secret),
-        server_state: RecordState::new(cipher, server_app_secret),
-        pending: flight_buf,
-        closed: false,
+        RecordState::new(cipher, client_app_secret),
+        RecordState::new(cipher, server_app_secret),
+        flight_buf,
         negotiated_alpn,
-    })
+    ))
 }
 
 /// 认证失败时为 spider 临时组装应用流（密钥调度照常推进，
 /// 仅用于向借用站点发请求，不交付代理数据）。
 fn finish_stream_for_spider(
-    tcp: TcpStream,
+    tcp: std::pin::Pin<Box<dyn crate::chain::AsyncReadWrite + Send>>,
     reader: RecordReader,
     cipher: Cipher,
     handshake_secret: &[u8],
@@ -1351,15 +1904,14 @@ fn finish_stream_for_spider(
         "s ap traffic",
         &transcript_hash,
     );
-    RealityStream {
+    RealityStream::new(
         tcp,
         reader,
-        client_state: RecordState::new(cipher, client_app_secret),
-        server_state: RecordState::new(cipher, server_app_secret),
-        pending: Vec::new(),
-        closed: false,
+        RecordState::new(cipher, client_app_secret),
+        RecordState::new(cipher, server_app_secret),
+        Vec::new(),
         negotiated_alpn,
-    }
+    )
 }
 
 fn parse_ee_alpn(body: &[u8]) -> Option<Vec<u8>> {
@@ -1396,6 +1948,86 @@ fn parse_ee_alpn(body: &[u8]) -> Option<Vec<u8>> {
         pos += len;
     }
     None
+}
+
+impl crate::chain::ChunkStream for RealityStream {
+    fn read_chunk(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<Vec<u8>>, String>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move { self.read_chunk().await })
+    }
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+    > {
+        Box::pin(async move { self.write_all(data).await })
+    }
+    fn close_write(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>
+    {
+        Box::pin(async move { self.close_write().await })
+    }
+}
+
+/// 经 VLESS+REALITY 节点建连到目标（underlying 前置用；
+/// 返回流已剥离 VLESS 响应头，剩余初始数据在 pending）。
+pub async fn connect_vless_stream(
+    cfg: &NodeConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<RealityStream, String> {
+    if cfg.transport.eq_ignore_ascii_case("grpc") {
+        return Err(
+            "underlying-proxy 前置为 REALITY+gRPC 时链式未实现".into(),
+        );
+    }
+    let uuid = parse_uuid(&cfg.uuid)
+        .ok_or_else(|| "vless 节点缺少有效 uuid".to_string())?;
+    let params = reality_params(cfg)?;
+    let tcp = crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
+    let mut stream = reality_handshake(tcp, &params).await?;
+    let (flow, _) = normalize_flow(&cfg.flow)?;
+    if flow == "xtls-rprx-vision" {
+        return Err(
+            "underlying-proxy 前置为 Vision flow 时链式未实现（padding 层）"
+                .into(),
+        );
+    }
+    let header = vless_header(&uuid, flow, 1, target_host, target_port)?;
+    stream.write_all(&header).await?;
+    // 剥离 VLESS 响应头。
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if buf.len() >= 2 {
+            let addon_len = buf[1] as usize;
+            if buf.len() >= 2 + addon_len {
+                if buf[0] != 0 {
+                    return Err(format!("VLESS 响应 version 不符：{}", buf[0]));
+                }
+                let rest = buf.split_off(2 + addon_len);
+                if !rest.is_empty() {
+                    let mut pending = rest;
+                    pending.extend_from_slice(&stream.pending);
+                    stream.pending = pending;
+                }
+                return Ok(stream);
+            }
+        }
+        match stream.read_chunk().await? {
+            None => return Err("vless 前置在响应头前关闭".into()),
+            Some(data) => buf.extend_from_slice(&data),
+        }
+    }
 }
 
 // MARK: VLESS over REALITY 对接
@@ -1570,8 +2202,11 @@ fn reality_params(cfg: &NodeConfig) -> Result<RealityParams, String> {
     })
 }
 
-/// VLESS+REALITY TCP 连接任务（Manager 分派，事件模型同 Snell）。
-pub async fn run_tcp(
+
+/// VLESS+REALITY+gRPC 组合：REALITY 握手（ALPN h2）后
+/// HTTP/2 单 stream 双向 gRPC（gun/multiMode、gzip 协商），
+/// VLESS 请求头与数据装 Hunk/MultiHunk 消息。
+async fn run_tcp_grpc(
     sink: EventSink,
     conn_id: u64,
     cfg: NodeConfig,
@@ -1582,8 +2217,256 @@ pub async fn run_tcp(
     let result = async {
         let uuid = parse_uuid(&cfg.uuid)
             .ok_or_else(|| "vless 节点缺少有效 uuid".to_string())?;
+        let mode = crate::proto_ext::GrpcMode::parse(&cfg.grpc_mode)?;
+        let path = crate::proto_ext::grpc_path(&cfg.grpc_service_name, mode)?;
+        let mut params = reality_params(&cfg)?;
+        params.alpn = vec![b"h2".to_vec()];
+        let tcp = crate::chain::dial_tcp(&cfg, &cfg.host, cfg.port).await?;
+        let stream = reality_handshake(tcp, &params).await?;
+        if let Some(alpn) = stream.negotiated_alpn() {
+            if alpn != b"h2" {
+                return Err(format!(
+                    "REALITY+gRPC 服务端 ALPN 不是 h2（{}）",
+                    String::from_utf8_lossy(alpn)
+                ));
+            }
+        }
+        let (read_half, write_half) = stream.split();
+        let io = tokio::io::join(read_half, write_half);
+        let (mut send_request, connection) =
+            h2::client::handshake(io)
+                .await
+                .map_err(|e| format!("gRPC HTTP/2 握手失败：{e}"))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut builder = http::Request::builder()
+            .method("POST")
+            .uri(format!("https://{}{}", cfg.server_name(), path))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("user-agent", "grpc-go/1.64.0");
+        if cfg.grpc_compression {
+            builder = builder
+                .header("grpc-encoding", "gzip")
+                .header("grpc-accept-encoding", "gzip");
+        } else {
+            builder = builder.header("grpc-accept-encoding", "gzip, identity");
+        }
+        let request = builder
+            .body(())
+            .map_err(|e| format!("构造 gRPC 请求失败：{e}"))?;
+        let (response, mut send_stream) = send_request
+            .send_request(request, false)
+            .map_err(|e| format!("发送 gRPC 请求失败：{e}"))?;
+        let header = vless_header(&uuid, "", 1, &target_host, target_port)?;
+        let first = crate::proto_ext::grpc_encode_message(
+            &crate::proto_ext::grpc_encode_hunk(mode, &[&header]),
+            cfg.grpc_compression,
+        );
+        send_stream
+            .send_data(bytes::Bytes::from(first), false)
+            .map_err(|e| format!("gRPC 发送 VLESS 头失败：{e}"))?;
+        // Xray gRPC 服务端在收到首包数据前不回响应头（互通实测：
+        // 等响应头再 Connected 会与「等 Connected 才发数据」的
+        // 调用方死锁）。故先报 Connected，响应头在主循环里异步等；
+        // 状态非 200 / 出错再经 Error 上报。
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = resp_tx.send(response.await);
+        });
+        let mut recv_stream: Option<h2::RecvStream> = None;
+        sink(conn_id, Event::Connected);
+        let mut decoder = crate::proto_ext::GrpcMessageDecoder::new();
+        let mut response_buf: Vec<u8> = Vec::new();
+        let mut response_stripped = false;
+        let mut write_closed = false;
+        // 待发 wire 字节：发送不得阻塞 select 主循环等流控容量，
+        // 否则响应头/回程数据无人处理、双向窗口耗尽死锁（互通
+        // 实测）。容量就绪经 select 分支唤醒后继续 flush。
+        let mut out_buf = bytes::BytesMut::new();
+        let mut end_sent = false;
+        loop {
+            if !out_buf.is_empty() {
+                send_stream.reserve_capacity(out_buf.len());
+                let capacity = send_stream.capacity();
+                if capacity > 0 {
+                    let take = capacity.min(out_buf.len());
+                    let chunk = out_buf.split_to(take).freeze();
+                    send_stream
+                        .send_data(chunk, false)
+                        .map_err(|e| format!("gRPC 发送失败：{e}"))?;
+                }
+            }
+            if write_closed && out_buf.is_empty() && !end_sent {
+                end_sent = true;
+                let _ = send_stream.send_data(bytes::Bytes::new(), true);
+            }
+            tokio::select! {
+                cmd = rx.recv(), if !write_closed => {
+                    match cmd {
+                        Some(StreamCmd::Data(data)) => {
+                            if !data.is_empty() {
+                                // multiMode：一批已排队数据合并为
+                                // 一条 MultiHunk 消息多块。
+                                let mut chunks = vec![data];
+                                if mode == crate::proto_ext::GrpcMode::Multi {
+                                    while let Ok(extra) = rx.try_recv() {
+                                        match extra {
+                                            StreamCmd::Data(d) => chunks.push(d),
+                                            StreamCmd::CloseWrite => {
+                                                write_closed = true;
+                                                break;
+                                            }
+                                            StreamCmd::Cancel => return Ok(()),
+                                        }
+                                    }
+                                }
+                                let refs: Vec<&[u8]> =
+                                    chunks.iter().map(|c| c.as_slice()).collect();
+                                let wire = crate::proto_ext::grpc_encode_message(
+                                    &crate::proto_ext::grpc_encode_hunk(mode, &refs),
+                                    cfg.grpc_compression,
+                                );
+                                out_buf.extend_from_slice(&wire);
+                                if !write_closed && rx.is_empty() {
+                                    sink(conn_id, Event::Writable);
+                                }
+                            }
+                        }
+                        Some(StreamCmd::CloseWrite) => {
+                            write_closed = true;
+                        }
+                        Some(StreamCmd::Cancel) | None => return Ok(()),
+                    }
+                }
+                capacity = futures::future::poll_fn(|cx| {
+                    send_stream.poll_capacity(cx)
+                }), if !out_buf.is_empty() => {
+                    match capacity {
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => {
+                            return Err(format!("gRPC 流控失败：{e}"));
+                        }
+                        None => return Err("gRPC 流已关闭".into()),
+                    }
+                }
+                resp = &mut resp_rx, if recv_stream.is_none() => {
+                    match resp {
+                        Ok(Ok(response)) => {
+                            if response.status().as_u16() != 200 {
+                                return Err(format!(
+                                    "gRPC HTTP 状态 {}（服务端可能不支持 gRPC 传输或路径错误）",
+                                    response.status()
+                                ));
+                            }
+                            recv_stream = Some(response.into_body());
+                        }
+                        Ok(Err(e)) => {
+                            return Err(format!("gRPC 响应失败：{e}"));
+                        }
+                        Err(_) => {
+                            return Err("gRPC 响应通道关闭".into());
+                        }
+                    }
+                }
+                data = async {
+                    match recv_stream.as_mut() {
+                        Some(stream) => stream.data().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match data {
+                        Some(Ok(bytes)) => {
+                            let len = bytes.len();
+                            if let Some(stream) = recv_stream.as_mut() {
+                                let _ = stream
+                                    .flow_control()
+                                    .release_capacity(len);
+                            }
+                            for chunk in decoder.feed(&bytes)? {
+                                let mut payload = chunk;
+                                if !response_stripped {
+                                    response_buf.extend_from_slice(&payload);
+                                    if response_buf.len() < 2 {
+                                        continue;
+                                    }
+                                    let addon_len = response_buf[1] as usize;
+                                    if response_buf.len() < 2 + addon_len {
+                                        continue;
+                                    }
+                                    if response_buf[0] != 0 {
+                                        return Err(format!(
+                                            "VLESS 响应 version 不符：{}",
+                                            response_buf[0]
+                                        ));
+                                    }
+                                    payload =
+                                        response_buf.split_off(2 + addon_len);
+                                    response_buf.clear();
+                                    response_stripped = true;
+                                }
+                                if !payload.is_empty() {
+                                    sink(conn_id, Event::Data(payload));
+                                }
+                            }
+                        }
+                        Some(Err(e)) => {
+                            return Err(format!("gRPC 接收失败：{e}"));
+                        }
+                        None => {
+                            // trailers grpc-status 校验。
+                            if let Ok(Some(trailers)) = recv_stream
+                                .as_mut()
+                                .expect("recv_stream 已就绪")
+                                .trailers()
+                                .await
+                            {
+                                if let Some(status) =
+                                    trailers.get("grpc-status")
+                                {
+                                    if status != "0" {
+                                        return Err(format!(
+                                            "gRPC 状态 {}",
+                                            status.to_str().unwrap_or("?")
+                                        ));
+                                    }
+                                }
+                            }
+                            sink(conn_id, Event::Closed);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .await;
+    if let Err(e) = result {
+        sink(conn_id, Event::Error(e));
+    }
+}
+
+/// VLESS+REALITY TCP 连接任务（Manager 分派，事件模型同 Snell）。
+pub async fn run_tcp(
+    sink: EventSink,
+    conn_id: u64,
+    cfg: NodeConfig,
+    target_host: String,
+    target_port: u16,
+    mut rx: mpsc::Receiver<StreamCmd>,
+) {
+    if cfg.transport.eq_ignore_ascii_case("grpc")
+        || cfg.transport.eq_ignore_ascii_case("gun")
+    {
+        run_tcp_grpc(sink, conn_id, cfg, target_host, target_port, rx).await;
+        return;
+    }
+    let result = async {
+        let uuid = parse_uuid(&cfg.uuid)
+            .ok_or_else(|| "vless 节点缺少有效 uuid".to_string())?;
         let params = reality_params(&cfg)?;
-        let tcp = tcp_connect(&cfg.host, cfg.port).await?;
+        let tcp = crate::chain::dial_tcp(&cfg, &cfg.host, cfg.port).await?;
         let mut stream = reality_handshake(tcp, &params).await?;
         let (flow, _) = normalize_flow(&cfg.flow)?;
         let header =
@@ -1683,11 +2566,112 @@ pub async fn run_tcp(
     }
 }
 
+/// XUDP（Mux.Cool Single XUDP）帧编码：Vision flow 的 UDP
+/// 不能用 VLESS cmd=2（Xray 服务端明确拒绝，互通实测），
+/// 须以 TCP 请求 v1.mux.cool:9527 + Vision padding 承载
+/// mux 帧。帧格式（Project X Mux.Cool 公开规范）：
+/// meta_len u16BE || ID u16BE(0) || status(New=1/Keep=2) ||
+/// option(0x01=有数据) || network(0x02=UDP) || port u16BE ||
+/// addr_type(1=v4/2=domain/3=v6) || addr || [New 时
+/// GlobalID 8B] || data_len u16BE || data。
+pub fn xudp_encode_frame(
+    first: bool,
+    target_host: &str,
+    target_port: u16,
+    global_id: &[u8; 8],
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    if payload.len() > u16::MAX as usize {
+        return Err("XUDP 数据报过大".into());
+    }
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&0u16.to_be_bytes()); // Single XUDP ID=0
+    meta.push(if first { 0x01 } else { 0x02 });
+    meta.push(0x01); // OptionData
+    meta.push(0x02); // UDP
+    meta.extend_from_slice(&target_port.to_be_bytes());
+    if let Ok(ip) = target_host.parse::<std::net::Ipv4Addr>() {
+        meta.push(1);
+        meta.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = target_host.parse::<std::net::Ipv6Addr>() {
+        meta.push(3);
+        meta.extend_from_slice(&ip.octets());
+    } else {
+        if target_host.is_empty() || target_host.len() > 255 {
+            return Err("XUDP 目标主机名长度非法".into());
+        }
+        meta.push(2);
+        meta.push(target_host.len() as u8);
+        meta.extend_from_slice(target_host.as_bytes());
+    }
+    if first {
+        meta.extend_from_slice(global_id);
+    }
+    let mut out = Vec::with_capacity(2 + meta.len() + 2 + payload.len());
+    out.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    out.extend_from_slice(&meta);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// XUDP/mux 帧增量解码器：输出每个带数据帧的 payload。
+#[derive(Default)]
+pub struct XudpDecoder {
+    buf: Vec<u8>,
+}
+
+impl XudpDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        loop {
+            if self.buf.len() < 2 {
+                break;
+            }
+            let meta_len =
+                u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
+            if meta_len < 4 {
+                return Err(format!("XUDP meta 长度无效：{meta_len}"));
+            }
+            if self.buf.len() < 2 + meta_len {
+                break;
+            }
+            let option = self.buf[2 + 3];
+            if option & 0x01 == 0 {
+                self.buf.drain(..2 + meta_len);
+                continue;
+            }
+            if self.buf.len() < 2 + meta_len + 2 {
+                break;
+            }
+            let data_len = u16::from_be_bytes([
+                self.buf[2 + meta_len],
+                self.buf[2 + meta_len + 1],
+            ]) as usize;
+            if self.buf.len() < 2 + meta_len + 2 + data_len {
+                break;
+            }
+            let payload = self.buf
+                [2 + meta_len + 2..2 + meta_len + 2 + data_len]
+                .to_vec();
+            self.buf.drain(..2 + meta_len + 2 + data_len);
+            out.push(payload);
+        }
+        Ok(out)
+    }
+}
+
 /// VLESS+REALITY UDP 会话任务（Manager 分派，事件模型同
-/// Snell UDP）：REALITY 握手后发 cmd=2 请求头，数据报以
-/// 2 字节长度前缀帧收发。Vision flow 下不走 padding
-/// （Vision 仅 TCP），addon 仍带 flow；plain vision 拦截
-/// UDP/443（见 check_udp_flow）。rx 关闭（cancel）即结束；
+/// Snell UDP）：无 flow 时 cmd=2 请求头 + 2 字节长度前缀
+/// 数据报；Vision flow 时 Xray 拒绝 cmd=2，改走 XUDP
+/// （v1.mux.cool + Vision padding + mux 帧，见
+/// xudp_encode_frame）；plain vision 拦截 UDP/443
+/// （见 check_udp_flow）。rx 关闭（cancel）即结束；
 /// 对端关闭/协议错误经 Event::Error 上报，Swift 侧据此
 /// 移除会话（Closed 事件不处理 UDP，见 RustQUICBridge）。
 pub async fn run_udp(
@@ -1703,21 +2687,49 @@ pub async fn run_udp(
             .ok_or_else(|| "vless 节点缺少有效 uuid".to_string())?;
         let flow = check_udp_flow(&cfg.flow, target_port)?;
         let params = reality_params(&cfg)?;
-        let tcp = tcp_connect(&cfg.host, cfg.port).await?;
+        let tcp = crate::chain::dial_tcp(&cfg, &cfg.host, cfg.port).await?;
         let mut stream = reality_handshake(tcp, &params).await?;
-        let header =
-            vless_header(&uuid, flow, 2, &target_host, target_port)?;
+        // Vision flow：Xray 拒绝 cmd=2 UDP，改走 XUDP
+        // （TCP 请求 v1.mux.cool:9527 + Vision padding +
+        // mux 帧，互通实测）。无 flow 保持 cmd=2 长度前缀。
+        let xudp = flow == "xtls-rprx-vision";
+        let header = if xudp {
+            vless_header(&uuid, flow, 1, "v1.mux.cool", 9527)?
+        } else {
+            vless_header(&uuid, flow, 2, &target_host, target_port)?
+        };
         stream.write_all(&header).await?;
         sink(conn_id, Event::Connected);
 
         let mut decoder = VlessUdpDecoder::new();
+        let mut vision_encoder = VisionEncoder::new(uuid);
+        let mut vision_decoder = VisionDecoder::new(uuid);
+        let mut xudp_decoder = XudpDecoder::new();
+        let mut xudp_first = true;
+        let mut xudp_global_id = [0u8; 8];
+        xudp_global_id.copy_from_slice(&crate::random_bytes(8));
+        let mut response_buf: Vec<u8> = Vec::new();
+        let mut response_stripped = !xudp;
         loop {
             tokio::select! {
                 payload = rx.recv() => {
                     match payload {
                         Some(data) => {
-                            let frame = encode_udp_datagram(&data)?;
-                            stream.write_all(&frame).await?;
+                            if xudp {
+                                let frame = xudp_encode_frame(
+                                    xudp_first,
+                                    &target_host,
+                                    target_port,
+                                    &xudp_global_id,
+                                    &data,
+                                )?;
+                                xudp_first = false;
+                                let wire = vision_encoder.encode(&frame);
+                                stream.write_all(&wire).await?;
+                            } else {
+                                let frame = encode_udp_datagram(&data)?;
+                                stream.write_all(&frame).await?;
+                            }
                         }
                         None => {
                             stream.cancel();
@@ -1735,8 +2747,47 @@ pub async fn run_udp(
                             );
                         }
                         Some(data) => {
-                            for frame in decoder.feed(&data)? {
-                                sink(conn_id, Event::UdpData(frame));
+                            if xudp {
+                                let mut payload = data;
+                                if !response_stripped {
+                                    response_buf
+                                        .extend_from_slice(&payload);
+                                    if response_buf.len() < 2 {
+                                        continue;
+                                    }
+                                    let addon_len =
+                                        response_buf[1] as usize;
+                                    if response_buf.len()
+                                        < 2 + addon_len
+                                    {
+                                        continue;
+                                    }
+                                    if response_buf[0] != 0 {
+                                        return Err(format!(
+                                            "VLESS 响应 version 不符：{}",
+                                            response_buf[0]
+                                        ));
+                                    }
+                                    payload = response_buf
+                                        .split_off(2 + addon_len);
+                                    response_buf.clear();
+                                    response_stripped = true;
+                                    if payload.is_empty() {
+                                        continue;
+                                    }
+                                }
+                                let plain = vision_decoder
+                                    .feed(&payload)
+                                    .map_err(|e| e.to_string())?;
+                                for frame in
+                                    xudp_decoder.feed(&plain)?
+                                {
+                                    sink(conn_id, Event::UdpData(frame));
+                                }
+                            } else {
+                                for frame in decoder.feed(&data)? {
+                                    sink(conn_id, Event::UdpData(frame));
+                                }
                             }
                         }
                     }
@@ -1756,6 +2807,73 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn hrr_parse_and_ch2_rebuild() {
+        // 构造 HelloRetryRequest：HRR random + session 回显 +
+        // supported_versions + key_share(组) + cookie。
+        let session = [7u8; 32];
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&HRR_RANDOM);
+        body.push(32);
+        body.extend_from_slice(&session);
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.push(0);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&43u16.to_be_bytes());
+        exts.extend_from_slice(&2u16.to_be_bytes());
+        exts.extend_from_slice(&[0x03, 0x04]);
+        exts.extend_from_slice(&51u16.to_be_bytes());
+        exts.extend_from_slice(&2u16.to_be_bytes());
+        exts.extend_from_slice(&0x0017u16.to_be_bytes()); // secp256r1
+        let cookie = b"retry-cookie";
+        exts.extend_from_slice(&44u16.to_be_bytes());
+        exts.extend_from_slice(
+            &((cookie.len() + 2) as u16).to_be_bytes(),
+        );
+        exts.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
+        exts.extend_from_slice(cookie);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut message = vec![2u8];
+        message.extend_from_slice(
+            &(body.len() as u32).to_be_bytes()[1..],
+        );
+        message.extend_from_slice(&body);
+        let parsed = parse_server_hello(&message, &session).unwrap();
+        assert!(parsed.is_hrr);
+        assert_eq!(parsed.group, 0x0017);
+        assert_eq!(parsed.cookie.as_deref(), Some(&cookie[..]));
+
+        // CH2：被选组单 key_share + cookie 回显 + session 重密封。
+        let params = RealityParams {
+            server_name: "example.com".into(),
+            public_key: [9u8; 32],
+            short_id: [1, 2, 3, 4, 0, 0, 0, 0],
+            fingerprint: "chrome".into(),
+            spider_x: "/".into(),
+            alpn: vec![b"h2".to_vec()],
+        };
+        let mut built = build_client_hello(&params).unwrap();
+        let (ch2, _session) = build_hello_message(
+            &mut built,
+            &params,
+            &[0x0017],
+            parsed.cookie.as_deref(),
+        )
+        .unwrap();
+        assert!(ch2
+            .windows(cookie.len())
+            .any(|w| w == cookie));
+        assert!(built.ec_private.is_some());
+        // fp 画像差异：chrome 与 firefox 密码套件/扩展不同。
+        let chrome = fp_profile("chrome");
+        let firefox = fp_profile("firefox");
+        assert_ne!(chrome.cipher_suites, firefox.cipher_suites);
+        assert!(chrome.grease);
+        assert!(!firefox.grease);
     }
 
     #[test]
@@ -1833,6 +2951,27 @@ mod tests {
             "xtls-rprx-vision"
         );
         assert!(check_udp_flow("xtls-rprx-direct", 53).is_err());
+    }
+
+    #[test]
+    fn xudp_frame_roundtrip() {
+        let gid = [1u8; 8];
+        let first =
+            xudp_encode_frame(true, "127.0.0.1", 53, &gid, b"hello")
+                .unwrap();
+        // meta: ID0 status1 opt1 net2 port53 type1 addr4 gid8 = 20
+        assert_eq!(&first[..2], &20u16.to_be_bytes());
+        assert_eq!(first[4], 0x01);
+        let keep =
+            xudp_encode_frame(false, "example.com", 443, &gid, b"world!")
+                .unwrap();
+        assert_eq!(keep[4], 0x02);
+        let mut decoder = XudpDecoder::new();
+        let mut frames = decoder.feed(&first[..5]).unwrap();
+        assert!(frames.is_empty());
+        frames.extend(decoder.feed(&first[5..]).unwrap());
+        frames.extend(decoder.feed(&keep).unwrap());
+        assert_eq!(frames, vec![b"hello".to_vec(), b"world!".to_vec()]);
     }
 
     #[test]

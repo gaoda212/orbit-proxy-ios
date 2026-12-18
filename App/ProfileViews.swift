@@ -238,7 +238,14 @@ struct ProfileView: View {
             date: .abbreviated, time: .shortened)
         guard let source = profile.sourceURL,
               let host = URL(string: source)?.host else { return date }
-        return "托管 · \(host) · \(date)"
+        var subtitle = "托管 · \(host) · \(date)"
+        if let interval = profile.managedInterval {
+            subtitle += " · 间隔 \(Int(interval))s"
+        }
+        if profile.pinnedFingerprint != nil {
+            subtitle += " · 指纹已锁定"
+        }
+        return subtitle
     }
 
     @ViewBuilder
@@ -252,6 +259,15 @@ struct ProfileView: View {
                       systemImage: "arrow.clockwise")
             }
             .disabled(updatingProfileIDs.contains(profile.id))
+            Button {
+                state.setManagedFingerprintPin(
+                    id: profile.id,
+                    pinned: profile.pinnedFingerprint == nil)
+            } label: {
+                Label(profile.pinnedFingerprint == nil
+                      ? "锁定 SHA-256 指纹" : "解除指纹锁定",
+                      systemImage: "lock.shield")
+            }
         }
         Button {
             renamingProfile = profile
@@ -1491,7 +1507,10 @@ struct ManagedProfileImportView: View {
                 } footer: {
                     Text("拉取后保存为一份新配置并切换为当前配置，来源链接会保留，"
                          + "之后可在「配置列表」左滑或长按该配置选择「更新托管配置」。"
-                         + "未做服务端签名校验，请确认来源可信。")
+                         + "Surge 公开手册未定义托管配置签名规范，无法做服务端"
+                         + "签名校验；Orbit 改以 #!MANAGED-CONFIG 头 URL 一致性"
+                         + "与 SHA-256 指纹（可锁定）做完整性校验，请使用 HTTPS"
+                         + "并确认来源可信。")
                 }
                 if let resultMessage {
                     Section {

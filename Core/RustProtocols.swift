@@ -45,10 +45,18 @@ enum RustProtocols {
             // （rust/protocol/src/reality_tls.rs），连接走 Rust
             // 协议库；不当普通 TLS 静默降级。
             try validateRealityParams(node: node)
-            guard transport == "tcp" || transport.isEmpty else {
+            guard ["tcp", "grpc", "gun", ""].contains(transport) else {
                 throw Upstream.UpstreamError.badNode(
-                    "VLESS REALITY 仅支持 TCP 传输（节点 \(node.name)，"
-                    + "当前 type=\(transport)；gRPC/xHTTP 组合未接线）")
+                    "VLESS REALITY 传输 type=\(transport) 未实现"
+                    + "（节点 \(node.name)，支持 tcp/grpc）")
+            }
+            if transport == "grpc" || transport == "gun" {
+                guard flow.isEmpty else {
+                    throw Upstream.UpstreamError.badNode(
+                        "VLESS REALITY+gRPC 不支持 flow=\(flow)"
+                        + "（节点 \(node.name)）")
+                }
+                _ = try GRPCConfig.parse(node: node)
             }
             if !flow.isEmpty, flow != "xtls-rprx-vision" {
                 throw Upstream.UpstreamError.badNode(
@@ -143,6 +151,15 @@ enum RustProtocols {
 
     /// 把节点 options 转成 Rust NodeConfig JSON；未知参数明确报错。
     static func configJSON(node: ProxyNode) throws -> String {
+        let dict = try configDict(node: node, depth: 0)
+        let data = try JSONSerialization.data(
+            withJSONObject: dict, options: [.withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// NodeConfig 字典（underlying-proxy 嵌套递归用）。
+    static func configDict(node: ProxyNode, depth: Int) throws
+        -> [String: Any] {
         // tt:// subscription-only 节点无 host/port，先明确
         // 报拉取未实现，而不是含糊的缺少 host/port。
         if node.kind == .trusttunnel,
@@ -307,6 +324,7 @@ enum RustProtocols {
                 "psk", "version", "obfs", "obfs-host", "obfs-uri",
                 "reuse", "udp-port", "mode", "tfo", "udp-relay",
                 "test-url", "password", "username",
+                "underlying-proxy",
             ]
             try rejectUnknownOptions(node: node, allowed: allowed)
             if node.boolOption("tfo") {
@@ -340,13 +358,23 @@ enum RustProtocols {
             // version/obfs/mode 组合的细校验在 Rust config.rs
             // （单一事实源），此处只做配置面形状校验。
             if version == 6 {
-                throw Upstream.UpstreamError.badNode(
-                    "snell v6 节点 \(node.name) 实验性未实现："
-                    + "内层密码学已确认与 v5 相同，但 PSK 派生整形"
-                    + "外层无公开可复现规范，未确认前不冒充兼容；"
-                    + "请改用 version=5 服务端")
+                // v6：unshaped/unsafe-raw 按公开语义实验性
+                // 实现（未与真实 v6 服务端实测，见
+                // docs/snell-v6.md）；default 整形外层无公开
+                // 可复现规范，明确报错不冒充。
+                let mode = (node.option("mode") ?? "default")
+                    .lowercased()
+                guard mode == "unshaped" || mode == "unsafe-raw"
+                else {
+                    throw Upstream.UpstreamError.badNode(
+                        "snell v6 节点 \(node.name) mode=\(mode) "
+                        + "未实现：default 的 PSK 派生整形外层无"
+                        + "公开可复现规范（见 docs/snell-v6.md）；"
+                        + "可改用 mode=unshaped/unsafe-raw（实验性，"
+                        + "须与服务端一致）或 version=5")
+                }
             }
-            guard version == 4 || version == 5 else {
+            guard [4, 5, 6].contains(version) else {
                 throw Upstream.UpstreamError.badNode(
                     "snell version=\(version) 未实现（节点 \(node.name)，"
                     + "支持 version=4/5，v6 实验性）")
@@ -388,28 +416,108 @@ enum RustProtocols {
             dict["reality_spx"] = node.option("spx") ?? ""
             dict["reality_fp"] = (node.option("fp") ?? "").lowercased()
             dict["flow"] = flow
+            let transport = (node.option("transport")
+                ?? node.option("type") ?? "tcp").lowercased()
+            dict["transport"] = transport
+            if transport == "grpc" || transport == "gun" {
+                let grpc = try GRPCConfig.parse(node: node)
+                dict["grpc_service_name"] =
+                    node.option("grpc-service-name")
+                    ?? node.option("service-name")
+                    ?? node.option("servicename")
+                    ?? node.option("path") ?? ""
+                dict["grpc_mode"] = grpc.multiMode ? "multi" : "gun"
+                dict["grpc_compression"] = grpc.compression
+            }
             let allowed = commonAllowed.union([
                 "uuid", "security", "reality", "pbk", "sid", "spx",
                 "fp", "flow", "transport", "type", "encryption",
+                "underlying-proxy", "grpc-service-name",
+                "service-name", "servicename", "path", "mode",
+                "multi-mode", "multimode", "compression",
+                "grpc-compression",
             ])
             try rejectUnknownOptions(node: node, allowed: allowed)
         default:
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 类型 \(node.kind.rawValue) 不是 Rust 协议")
         }
-        // withoutEscapingSlashes：默认会把 CIDR/路径里的 / 转义
-        // 成 \/（JSON 合法但可读性差，且与 Rust 侧日志/测试的
-        // 原文匹配不一致）。
-        let data = try JSONSerialization.data(
-            withJSONObject: dict, options: [.withoutEscapingSlashes])
-        return String(decoding: data, as: UTF8.self)
+        // underlying-proxy 链式：TCP 型 Rust 协议（snell/
+        // trusttunnel/REALITY）经 Rust chain 建连，前置节点
+        // 递归序列化为嵌套 NodeConfig。QUIC/WG/Tailscale
+        // 主节点需 UDP 中继面，明确报错（见 rejectUnknownOptions
+        // 与各 fill 函数）。
+        if let underlyingName = node.option("underlying-proxy")?
+            .trimmingCharacters(in: .whitespaces),
+           !underlyingName.isEmpty,
+           underlyingName.uppercased() != "DIRECT" {
+            guard depth < 4 else {
+                throw Upstream.UpstreamError.badNode(
+                    "underlying-proxy 链过深/成环（节点 \(node.name)）")
+            }
+            guard [.snell, .trusttunnel, .vless].contains(node.kind)
+            else {
+                throw Upstream.UpstreamError.badNode(
+                    "\(node.kind.rawValue) 节点 \(node.name) "
+                    + "underlying-proxy 链式未实现（QUIC/WG/"
+                    + "Tailscale 需 UDP 中继面）")
+            }
+            guard let underlying = Upstream.registeredNode(
+                named: underlyingName) else {
+                throw Upstream.UpstreamError.badNode(
+                    "underlying-proxy=\(underlyingName) 节点不存在"
+                    + "（节点 \(node.name)）")
+            }
+            dict["underlying"] = try underlyingDict(
+                node: underlying, depth: depth + 1,
+                mainNode: node)
+        }
+        return dict
+    }
+
+    /// 前置节点序列化：socks5/http/snell/trusttunnel/
+    /// REALITY 可作 Rust chain 前置；Swift 协议（ss/trojan/
+    /// vmess）与 QUIC/WG/Tailscale 明确报错说明支持范围。
+    private static func underlyingDict(node: ProxyNode, depth: Int,
+                                       mainNode: ProxyNode) throws
+        -> [String: Any] {
+        switch node.kind {
+        case .socks5, .http:
+            guard let host = node.host, let port = node.port else {
+                throw Upstream.UpstreamError.badNode(
+                    "underlying-proxy 前置节点 \(node.name) "
+                    + "缺少 host/port")
+            }
+            var dict: [String: Any] = [
+                "protocol": node.kind == .socks5 ? "socks5" : "http",
+                "host": host,
+                "port": port,
+            ]
+            if let username = node.username, !username.isEmpty {
+                dict["username"] = username
+            }
+            if let password = node.password, !password.isEmpty {
+                dict["password"] = password
+            }
+            return dict
+        case .snell, .trusttunnel:
+            return try configDict(node: node, depth: depth)
+        case .vless where isReality(node: node):
+            return try configDict(node: node, depth: depth)
+        default:
+            throw Upstream.UpstreamError.badNode(
+                "underlying-proxy 前置节点 \(node.name)"
+                + "（\(node.kind.rawValue)）链式未实现"
+                + "（节点 \(mainNode.name)；支持 socks5/http/"
+                + "snell/trusttunnel/REALITY 前置）")
+        }
     }
 
 
     /// WireGuard 节点 options（wg-* 前缀，段合并/内联/URI 同形）
     /// -> Rust NodeConfig 字段。未知段键/peer 字段明确报错；
     /// allow-peer-access/listen-port 已接线传 Rust；
-    /// prefer-ipv6/Keystore 私钥等未实现功能明确报错。
+    /// prefer-ipv6 等未实现功能明确报错；Keystore 私钥已接线。
     private static func fillWireGuardConfig(
         node: ProxyNode, dict: inout [String: Any]) throws {
         let allowed: Set<String> = [
@@ -457,10 +565,26 @@ enum RustProtocols {
             }
             dict["wg_listen_port"] = value
         }
-        if node.option("wg-private-key-keystore-name") != nil {
-            throw Upstream.UpstreamError.badNode(
-                "wireguard 节点 \(node.name) private-key-keystore-name "
-                + "未实现（Keystore 段未做），请用 private-key")
+        // private-key-keystore-name：从 [Keystore] 的
+        // wireguard-private-key 条目取私钥（与 private-key
+        // 二选一，keystore 优先，与 Surge 一致）。
+        var keystorePrivateKey: String?
+        if let keystoreName = node.option(
+            "wg-private-key-keystore-name")?
+            .trimmingCharacters(in: .whitespaces),
+           !keystoreName.isEmpty {
+            // Keystore 内容经 Upstream 注册表取得当前 profile
+            guard let key = Keystore.wireGuardPrivateKey(
+                named: keystoreName,
+                profile: Upstream.keystoreProfileSnapshot())
+            else {
+                throw Upstream.UpstreamError.badNode(
+                    "wireguard 节点 \(node.name) "
+                    + "private-key-keystore-name=\(keystoreName) "
+                    + "在 [Keystore] 中不存在或不是 "
+                    + "wireguard-private-key 条目")
+            }
+            keystorePrivateKey = key
         }
         // prefer-ipv6：已解析但不改变选路（目标 IP 字面量/隧道
         // DNS 按 self-ip 家族查询），明确报错不静默。
@@ -468,7 +592,8 @@ enum RustProtocols {
             throw Upstream.UpstreamError.badNode(
                 "wireguard 节点 \(node.name) prefer-ipv6 未实现")
         }
-        guard let privateKey = node.option("wg-private-key"),
+        guard let privateKey = keystorePrivateKey
+                ?? node.option("wg-private-key"),
               !privateKey.isEmpty else {
             throw Upstream.UpstreamError.badNode(
                 "wireguard 节点 \(node.name) 缺少 private-key")
@@ -570,20 +695,19 @@ enum RustProtocols {
                 "tailscale 节点 \(node.name) interface 未实现")
         }
         let interactiveLogin = node.boolOption("ts-interactive-login")
-        for key in ["ts-allow-peer-access", "ts-accept-incoming"]
-        where node.boolOption(key) {
-            throw Upstream.UpstreamError.badNode(
-                "tailscale 节点 \(node.name) allow-peer-access 未实现"
-                + "（入站连接不支持）")
-        }
-        if node.boolOption("ts-advertise-exit-node") {
-            throw Upstream.UpstreamError.badNode(
-                "tailscale 节点 \(node.name) advertise-exit-node 未实现")
-        }
+        // allow-peer-access / advertise-exit-node /
+        // advertise-routes 已接线（Rust 入站 TCP 转发 +
+        // Hostinfo RoutableIPs；UDP exit 转发未实现）。
+        dict["allow_peer_access"] =
+            node.boolOption("ts-allow-peer-access")
+            || node.boolOption("ts-accept-incoming")
+        dict["advertise_exit_node"] =
+            node.boolOption("ts-advertise-exit-node")
         if let routes = node.option("ts-advertise-routes"),
            !routes.isEmpty {
-            throw Upstream.UpstreamError.badNode(
-                "tailscale 节点 \(node.name) advertise-routes 未实现")
+            dict["advertise_routes"] = routes.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
         }
         if node.boolOption("ts-auto-add-magic-dns-rule") {
             throw Upstream.UpstreamError.badNode(
@@ -599,7 +723,7 @@ enum RustProtocols {
            !ports.isEmpty {
             throw Upstream.UpstreamError.badNode(
                 "tailscale 节点 \(node.name) peer-passthrough-ports "
-                + "未实现（随 allow-peer-access）")
+                + "未实现（allow-peer-access 监听常用端口集）")
         }
         // magic-dns-short-name：短名解析已实现（恒开）；
         // 显式 false 的语义差异如实报错而非静默。
@@ -686,7 +810,7 @@ enum RustProtocols {
             "addresses", "has-ipv6", "dns-upstreams",
             "anti-dpi", "client-random-prefix",
             "client-random-auth-key", "tls-profile",
-            "subscription-url",
+            "subscription-url", "underlying-proxy",
         ])
         try rejectUnknownOptions(node: node, allowed: allowed)
         guard let username = node.username
@@ -824,15 +948,17 @@ enum RustProtocols {
 
     private static func rejectUnknownOptions(
         node: ProxyNode, allowed: Set<String>) throws {
-        // Rust 协议 underlying-proxy 链式未实现，明确报错。
+        // QUIC/WG/Tailscale 主节点 underlying 需 UDP 中继面，
+        // 明确报错；TCP 型 Rust 协议在 configDict 嵌套处理。
         if let underlying = node.option("underlying-proxy"),
            !underlying.isEmpty,
            underlying.uppercased() != "DIRECT",
-           [.hysteria2, .tuic, .snell, .wireguard, .tailscale,
-            .trusttunnel].contains(node.kind) {
+           [.hysteria2, .tuic, .wireguard, .tailscale]
+            .contains(node.kind) {
             throw Upstream.UpstreamError.badNode(
                 "\(node.kind.rawValue) 节点 \(node.name) "
-                + "underlying-proxy=\(underlying) 链式未实现")
+                + "underlying-proxy=\(underlying) 链式未实现"
+                + "（需 UDP 中继面）")
         }
         for key in node.options.keys where !allowed.contains(key) {
             throw Upstream.UpstreamError.badNode(

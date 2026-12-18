@@ -157,11 +157,18 @@ public enum SurgeParser {
                     profile.keystore[k] = v
                 }
             case "ssid setting":
-                if let eq = line.firstIndex(of: "=") {
-                    let k = line[..<eq].trimmingCharacters(in: .whitespaces)
-                    let v = line[line.index(after: eq)...]
-                        .trimmingCharacters(in: .whitespaces)
-                    profile.ssidSettings[k] = v
+                // 手册形：SSID:MyHome suspend=true /
+                // SSID:MyHome dns-server=8.8.8.8,encrypted-dns-server=off
+                // （表达式与参数以空白分隔，SSID 名可含空格时
+                // 以最后一个空白后的参数串为准需引号——此处按
+                // 首个「空白+已知参数名=」切分）。
+                // 旧形：MyHome = suspend=true / MyHome = DIRECT。
+                if let parsed = Self.parseSSIDSettingLine(line) {
+                    profile.ssidSettings[parsed.key] = parsed.value
+                } else {
+                    issues.append(.init(
+                        level: .warning, line: lineNo,
+                        message: "SSID Setting 行无法解析：\(line)"))
                 }
             case let sec where sec.hasPrefix("wireguard "):
                 parseWireGuardSectionLine(
@@ -205,7 +212,8 @@ public enum SurgeParser {
         }
         switch typeStr {
         case "direct": return ProxyNode(name: name, kind: .direct)
-        case "reject", "reject-tinygif", "reject-dict", "reject-200":
+        case "reject", "reject-tinygif", "reject-dict", "reject-200",
+             "reject-drop", "reject-no-drop":
             return ProxyNode(name: name, kind: .reject,
                              options: ["reject-variant": typeStr])
         case "wireguard":
@@ -962,7 +970,8 @@ public enum SurgeParser {
                                 message: "URL Rewrite 格式应为 正则 替换 动作：\(line)")); return nil
         }
         let action = parts[2].lowercased()
-        if !["302", "307", "reject", "reject-200", "reject-img", "reject-dict"].contains(action) {
+        if !["302", "307", "reject", "reject-200", "reject-img",
+             "reject-dict", "reject-tinygif", "reject-array"].contains(action) {
             issues.append(.init(level: .warning, line: lineNo,
                                 message: "URL Rewrite 未知动作 \(action)，运行时将忽略该行"))
         }
@@ -1073,13 +1082,25 @@ public enum SurgeParser {
     ///   example.com = script:MyDNS
     static func parseHost(_ line: String, lineNo: Int,
                           issues: inout [ProfileIssue]) -> HostMapping? {
-        guard let eq = line.firstIndex(of: "=") else {
+        // 集合前缀 pattern 含 URL（查询串可有 =）：以
+        // 「空格=空格」为分隔；普通行取首个 =。
+        let upper = line.uppercased()
+        let separator: Range<String.Index>?
+        if upper.hasPrefix("DOMAIN-SET:")
+            || upper.hasPrefix("RULE-SET:") {
+            separator = line.range(of: " = ")
+                ?? line.firstIndex(of: "=").map { $0..<$0 }
+        } else {
+            separator = line.firstIndex(of: "=").map { $0..<$0 }
+        }
+        guard let separator else {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "Host 行缺少 = ：\(line)"))
             return nil
         }
-        let pattern = unquote(String(line[..<eq]))
-        let value = unquote(String(line[line.index(after: eq)...]))
+        let pattern = unquote(String(line[..<separator.lowerBound]))
+        let value = unquote(String(line[separator.upperBound...])
+            .trimmingCharacters(in: CharacterSet(charactersIn: " =")))
         guard !pattern.isEmpty, !value.isEmpty else {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "Host 行 pattern/value 不能为空：\(line)"))
@@ -1269,7 +1290,8 @@ public enum SurgeParser {
         var issues: [ProfileIssue] = []
         let names = Set(p.proxies.map(\.name) + p.groups.map(\.name)
                         + ["DIRECT", "REJECT", "REJECT-TINYGIF",
-                           "REJECT-DICT", "REJECT-200"])
+                           "REJECT-DICT", "REJECT-200",
+                           "REJECT-DROP", "REJECT-NO-DROP"])
 
         // 重名：节点/组各自重复已在解析时报错并丢弃后者；此处补
         // 跨类冲突（节点名=组名，解析顺序决定谁生效、极易误配）与
@@ -1346,9 +1368,11 @@ public enum SurgeParser {
                         message: "vmess 节点 \(node.name) encrypt-method=none 无加密，仅建议在 TLS 传输内使用"))
                 }
                 for key in ["alter-id", "alterid", "aid"] {
-                    if let raw = node.option(key), !raw.isEmpty, raw != "0" {
+                    if let raw = node.option(key), !raw.isEmpty,
+                       Int(raw.trimmingCharacters(
+                           in: .whitespaces)) == nil {
                         issues.append(.init(level: .error, line: 0,
-                            message: "vmess 节点 \(node.name) alterId=\(raw) 旧 MD5 认证未实现，仅支持 alterId=0"))
+                            message: "vmess 节点 \(node.name) alterId=\(raw) 非法"))
                     }
                 }
             }
@@ -1523,12 +1547,11 @@ public enum SurgeParser {
             case .subnet:
                 for condition in g.conditions.keys {
                     let upper = condition.uppercased()
-                    if upper.hasPrefix("SSID:") || upper.hasPrefix("BSSID:")
-                        || upper.hasPrefix("ROUTER:")
+                    if upper.hasPrefix("ROUTER:")
                         || upper.hasPrefix("MCCMNC:") {
                         issues.append(.init(
                             level: .warning, line: 0,
-                            message: "subnet 组 \(g.name) 条件 \(condition) 在 iOS 无公开 API 可靠判定，运行时不命中（TYPE/default 可用）"))
+                            message: "subnet 组 \(g.name) 条件 \(condition) 在 iOS 无公开 API 可靠判定，运行时不命中（SSID/BSSID/TYPE/default 可用，SSID 需 wifi-info entitlement）"))
                     }
                 }
             case .loadBalance:

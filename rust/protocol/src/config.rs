@@ -3,9 +3,10 @@
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ProtocolKind {
+    #[default]
     Hysteria2,
     Tuic,
     Snell,
@@ -13,10 +14,13 @@ pub enum ProtocolKind {
     Tailscale,
     Trusttunnel,
     Vless,
+    /// 仅作 underlying-proxy 前置（SOCKS5 / HTTP CONNECT）。
+    Socks5,
+    Http,
 }
 
 /// WireGuard peer（Surge [WireGuard] 段 peer=(...) 或内联参数）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct WgPeerConfig {
     pub public_key: String,
@@ -35,7 +39,7 @@ pub struct WgPeerConfig {
     pub client_id: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     pub protocol: ProtocolKind,
@@ -226,6 +230,21 @@ pub struct NodeConfig {
     /// VLESS flow："" 或 "xtls-rprx-vision"。
     #[serde(default)]
     pub flow: String,
+    /// 传输："" / "tcp" / "grpc"（VLESS REALITY gRPC 组合）。
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub grpc_service_name: String,
+    /// gRPC mode："" / "gun" / "multi"。
+    #[serde(default)]
+    pub grpc_mode: String,
+    /// gRPC gzip 压缩协商（grpc-encoding: gzip）。
+    #[serde(default)]
+    pub grpc_compression: bool,
+    /// underlying-proxy 前置节点（嵌套配置，深度上限 4，
+    /// 见 chain.rs）。TCP 类 Rust 协议经前置建连。
+    #[serde(default)]
+    pub underlying: Option<Box<NodeConfig>>,
 }
 
 fn default_true() -> bool {
@@ -417,6 +436,42 @@ impl NodeConfig {
                 {
                     return Err("vless REALITY spx 应为以 / 开头的路径".into());
                 }
+                match self.transport.to_ascii_lowercase().as_str() {
+                    "" | "tcp" => {}
+                    "grpc" | "gun" => {
+                        if !self.flow.is_empty() {
+                            return Err(
+                                "vless REALITY gRPC 组合不支持 Vision flow".into(),
+                            );
+                        }
+                        crate::proto_ext::GrpcMode::parse(&self.grpc_mode)?;
+                        crate::proto_ext::grpc_path(
+                            &self.grpc_service_name,
+                            crate::proto_ext::GrpcMode::Gun,
+                        )?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "vless REALITY transport={other} 未实现（支持 tcp/grpc）"
+                        ))
+                    }
+                }
+            }
+            ProtocolKind::Socks5 | ProtocolKind::Http => {}
+        }
+        if let Some(underlying) = &self.underlying {
+            underlying.validate()?;
+            match underlying.protocol {
+                ProtocolKind::Hysteria2
+                | ProtocolKind::Tuic
+                | ProtocolKind::Wireguard
+                | ProtocolKind::Tailscale => {
+                    return Err(
+                        "underlying-proxy 前置为 QUIC/WireGuard/Tailscale 协议时链式 TCP 未实现（需 UDP 中继面）；请改用 socks5/http/snell/vless-reality/trusttunnel 前置"
+                            .into(),
+                    );
+                }
+                _ => {}
             }
         }
         Ok(())

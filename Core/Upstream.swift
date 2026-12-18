@@ -92,6 +92,7 @@ enum Upstream {
             "service-name", "servicename", "mode", "multi-mode",
             "multimode", "udp", "udp-relay", "test-url",
             "test-timeout", "password", "username", "underlying-proxy",
+            "client-cert",
         ]
         let extra: Set<String>
         switch node.kind {
@@ -236,6 +237,42 @@ enum Upstream {
 
     private static let registryLock = NSLock()
     private static var nodeRegistry: [String: ProxyNode] = [:]
+    private static var keystoreProfile = Profile()
+
+    /// 注册当前配置的 [Keystore]，供 client-cert=<name>
+    /// 解析客户端证书。RuleEngine 初始化/热重载时调用。
+    static func registerKeystore(profile: Profile) {
+        registryLock.lock()
+        keystoreProfile = profile
+        registryLock.unlock()
+    }
+
+    static func keystoreProfileSnapshot() -> Profile {
+        registryLock.lock(); defer { registryLock.unlock() }
+        return keystoreProfile
+    }
+
+    /// 节点 client-cert 引用的客户端 identity；未配置返回
+    /// nil，配置了却找不到/导入失败抛错（不静默无证书连接，
+    /// 否则 mTLS 服务端只会以晦涩的握手失败呈现）。
+    static func clientIdentity(for node: ProxyNode)
+        throws -> SecIdentity? {
+        guard let name = node.option("client-cert")?
+            .trimmingCharacters(in: .whitespaces),
+              !name.isEmpty else { return nil }
+        registryLock.lock()
+        let profile = keystoreProfile
+        registryLock.unlock()
+        guard let identity = Keystore.identity(named: name,
+                                               profile: profile)
+        else {
+            throw UpstreamError.badNode(
+                "节点 \(node.name) client-cert=\(name) 在 "
+                + "[Keystore] 中不存在或 PKCS#12 导入失败"
+                + "（检查 type=p12/base64/password）")
+        }
+        return identity
+    }
 
     /// RuleEngine 初始化/更新时注册全部节点，供 underlying-proxy
     /// 按名查找前置节点。
@@ -260,6 +297,14 @@ enum Upstream {
                      tlsALPN: [String] = [],
                      timeout: TimeInterval = connectTimeout,
                      depth: Int = 0) async throws -> any ByteStream {
+        // client-cert 只对 TLS 连接有意义；非 TLS 节点配了
+        // 也明确报错，避免用户以为 mTLS 已生效。
+        let clientIdentity = try clientIdentity(for: node)
+        if clientIdentity != nil, !useTLS {
+            throw UpstreamError.badNode(
+                "节点 \(node.name) 配了 client-cert 但连接不是 "
+                + "TLS，客户端证书无处呈现")
+        }
         let underlyingName = node.option("underlying-proxy")?
             .trimmingCharacters(in: .whitespaces) ?? ""
         if underlyingName.isEmpty
@@ -268,6 +313,7 @@ enum Upstream {
                 host: host, port: port, useTLS: useTLS,
                 tlsServerName: tlsServerName,
                 skipCertVerify: skipCertVerify, tlsALPN: tlsALPN,
+                clientIdentity: clientIdentity,
                 timeout: timeout)
             return NWConnectionStream(conn)
         }
@@ -282,21 +328,20 @@ enum Upstream {
                 + "（节点 \(node.name)）")
         }
         switch underlying.kind {
-        case .hysteria2, .tuic, .snell, .wireguard, .tailscale,
-             .trusttunnel:
+        case .hysteria2, .tuic, .wireguard, .tailscale:
+            // UDP 型 Rust 协议作前置需 UDP 中继面，未实现。
             throw UpstreamError.badNode(
-                "underlying-proxy 前置节点 \(underlyingName) 为 Rust "
-                + "协议，链式未实现（节点 \(node.name)）")
+                "underlying-proxy 前置节点 \(underlyingName) 为 "
+                + "\(underlying.kind.rawValue)，链式未实现"
+                + "（节点 \(node.name)）")
         case .reject:
             throw UpstreamError.badNode(
                 "underlying-proxy 不能为 REJECT（节点 \(node.name)）")
         default:
+            // snell/trusttunnel/REALITY 前置经 Rust 协议库
+            // connectTCP 建连（其自身 underlying 在 Rust
+            // config 嵌套处理）。
             break
-        }
-        if RustProtocols.isReality(node: underlying) {
-            throw UpstreamError.badNode(
-                "underlying-proxy 前置节点 \(underlyingName) 为 "
-                + "REALITY，链式未实现（节点 \(node.name)）")
         }
         let base = try await connect(
             node: underlying, targetHost: host, targetPort: port,
@@ -305,7 +350,8 @@ enum Upstream {
         let tls = TLSClientStream(
             inner: base, serverName: tlsServerName ?? host,
             skipCertVerify: skipCertVerify,
-            alpn: tlsALPN.isEmpty ? ["http/1.1"] : tlsALPN)
+            alpn: tlsALPN.isEmpty ? ["http/1.1"] : tlsALPN,
+            clientIdentity: clientIdentity)
         do {
             try await withHandshakeDeadline(
                 timeout, onTimeout: { tls.cancel() }) {
@@ -322,6 +368,7 @@ enum Upstream {
                            tlsServerName: String? = nil,
                            skipCertVerify: Bool = false,
                            tlsALPN: [String] = [],
+                           clientIdentity: SecIdentity? = nil,
                            timeout: TimeInterval = connectTimeout) async throws -> NWConnection {
         guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             throw UpstreamError.badNode("端口无效：\(port)")
@@ -336,6 +383,12 @@ enum Upstream {
             }
             for proto in tlsALPN {
                 sec_protocol_options_add_tls_application_protocol(secOptions, proto)
+            }
+            if let clientIdentity,
+               let secIdentity = sec_identity_create(clientIdentity) {
+                // mTLS：服务端请求客户端证书时呈现 Keystore 身份。
+                sec_protocol_options_set_local_identity(
+                    secOptions, secIdentity)
             }
             if skipCertVerify {
                 // 校验回调直接放行：等价于不验证书链与主机名。

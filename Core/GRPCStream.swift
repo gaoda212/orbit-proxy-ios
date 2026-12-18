@@ -1,5 +1,8 @@
 // 本文件位于 Core/：App 与 Tunnel 共享协议实现。
 import Foundation
+#if canImport(Compression)
+import Compression
+#endif
 
 // MARK: - gRPC 传输（gun 模式，VLESS / Trojan / VMess 共用）
 //
@@ -7,10 +10,12 @@ import Foundation
 // 上传+下载），故手写最小 HTTP/2 客户端（RFC 7540）+ HPACK
 // 解码（RFC 7541，含 Huffman 与动态表）+ gRPC 消息帧
 // （5 字节前缀 + protobuf Hunk{bytes data = 1}）。
-// 仅单 stream（id=1）双向流：POST /{serviceName}/Tun，
-// serviceName 默认 GunService。multiMode（TunMulti）未实现，
-// 配置出现明确报错。gRPC 压缩（compressed flag=1）未实现，
-// 收到明确报错。
+// 仅单 stream（id=1）双向流：gun 模式 POST
+// /{serviceName}/Tun、multiMode POST /{serviceName}/TunMulti
+// （MultiHunk repeated bytes），serviceName 默认 GunService；
+// 自定义路径 "a/b/tun|tunmulti" 按 Xray 语义替换末段。
+// gRPC gzip 压缩：发送按配置协商（grpc-encoding: gzip），
+// 接收 compressed flag=1 按 gzip 解压。
 // 流控：发送侧遵守对端连接/流窗口与 MAX_FRAME_SIZE，窗口不足
 // 时 send 挂起等待 WINDOW_UPDATE；接收侧初始窗口 1 MiB，
 // 消费后以 WINDOW_UPDATE 补回。
@@ -18,33 +23,94 @@ import Foundation
 // 环境），帧/HPACK 编解码按 RFC 向量与脚本化假服务器单元测试。
 
 enum GRPCConfig {
-    /// 从节点 options 解析 serviceName 并校验不支持的模式。
-    static func serviceName(node: ProxyNode) throws -> String {
+    struct Parsed {
+        var path: String
+        var multiMode: Bool
+        var compression: Bool
+    }
+
+    /// 从节点 options 解析 gRPC 路径/模式/压缩。
+    /// mode=gun|multi、multi-mode=true、compression=gzip。
+    static func parse(node: ProxyNode) throws -> Parsed {
+        var multi = node.boolOption("multi-mode")
+            || node.boolOption("multimode")
         if let mode = node.option("mode")?.lowercased(),
-           !mode.isEmpty, mode != "gun" {
-            throw Upstream.UpstreamError.badNode(
-                "gRPC mode=\(mode) 未实现（节点 \(node.name)，仅支持 gun）")
+           !mode.isEmpty {
+            switch mode {
+            case "gun":
+                break
+            case "multi", "multimode", "multi-mode":
+                multi = true
+            default:
+                throw Upstream.UpstreamError.badNode(
+                    "gRPC mode=\(mode) 不支持（节点 \(node.name)，"
+                    + "仅 gun/multi）")
+            }
         }
-        if node.boolOption("multi-mode") || node.boolOption("multimode") {
-            throw Upstream.UpstreamError.badNode(
-                "gRPC multiMode 未实现（节点 \(node.name)）")
+        var compression = node.boolOption("grpc-compression")
+        if let value = node.option("compression")?.lowercased(),
+           !value.isEmpty {
+            switch value {
+            case "gzip":
+                compression = true
+            case "identity", "none", "false":
+                compression = false
+            default:
+                throw Upstream.UpstreamError.badNode(
+                    "gRPC compression=\(value) 不支持（节点 "
+                    + "\(node.name)，仅 gzip）")
+            }
         }
         var name = node.option("grpc-service-name")
             ?? node.option("service-name")
             ?? node.option("servicename")
             ?? node.option("path")
-            ?? "GunService"
+            ?? ""
         name = name.trimmingCharacters(in: .whitespaces)
         while name.hasPrefix("/") { name.removeFirst() }
         while name.hasSuffix("/") { name.removeLast() }
-        if name.isEmpty { name = "GunService" }
-        // serviceName 含 / 时视为已是完整路径前缀（如 "a/b"），
-        // 调用方拼 /{name}/Tun；含空格等非法字符明确报错。
         if name.contains(" ") || name.contains("?") {
             throw Upstream.UpstreamError.badNode(
                 "gRPC serviceName 非法：\(name)（节点 \(node.name)）")
         }
-        return name
+        let method = multi ? "TunMulti" : "Tun"
+        let path: String
+        if name.isEmpty {
+            path = "/GunService/\(method)"
+        } else if name.contains("|") {
+            // Xray 自定义路径："/my/path/tun|tunmulti"。
+            let parts = name.split(separator: "|",
+                                   omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[0].isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "gRPC serviceName 自定义路径非法：\(name)"
+                    + "（节点 \(node.name)）")
+            }
+            if multi {
+                var segments = parts[0].split(separator: "/")
+                guard !segments.isEmpty else {
+                    throw Upstream.UpstreamError.badNode(
+                        "gRPC serviceName 自定义路径非法：\(name)")
+                }
+                segments[segments.count - 1] = parts[1]
+                path = "/" + segments.joined(separator: "/")
+            } else {
+                path = "/" + String(parts[0])
+            }
+        } else {
+            path = "/\(name)/\(method)"
+        }
+        return Parsed(path: path, multiMode: multi,
+                      compression: compression)
+    }
+
+    /// 兼容旧调用：返回 serviceName（gun 路径中段）。
+    static func serviceName(node: ProxyNode) throws -> String {
+        let parsed = try parse(node: node)
+        var path = parsed.path
+        if path.hasSuffix("/Tun") { path.removeLast(4) }
+        if path.hasPrefix("/") { path.removeFirst() }
+        return path
     }
 }
 
@@ -204,7 +270,8 @@ final class HPACKDecoder {
 /// without indexing，字符串不做 Huffman）。
 enum HPACKEncoder {
     static func encodeRequestHeaders(authority: String, path: String,
-                                     scheme: String) -> Data {
+                                     scheme: String,
+                                     compression: Bool = false) -> Data {
         var out = Data()
         out.append(0x83)   // :method POST（静态表 3）
         out.append(scheme == "https" ? 0x87 : 0x86)   // :scheme
@@ -213,6 +280,14 @@ enum HPACKEncoder {
         out += literal(nameIndex: 31, value: "application/grpc")
         out += literal(nameIndex: 58, value: "Orbit/0.1 grpc")
         out += literal(name: "te", value: "trailers")
+        if compression {
+            out += literal(name: "grpc-encoding", value: "gzip")
+            out += literal(name: "grpc-accept-encoding",
+                           value: "gzip")
+        } else {
+            out += literal(name: "grpc-accept-encoding",
+                           value: "gzip, identity")
+        }
         return out
     }
 
@@ -393,6 +468,8 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
     private static let initialWindow = 1024 * 1024
 
     private let base: any ByteStream
+    private let multiMode: Bool
+    private let compression: Bool
     private let lock = NSLock()
     private let hpackDecoder = HPACKDecoder()
 
@@ -425,7 +502,18 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
     static func connect(base: any ByteStream, authority: String,
                         serviceName: String, useTLS: Bool) async throws
         -> GRPCStream {
-        let stream = GRPCStream(base: base)
+        try await connect(base: base, authority: authority,
+                          config: GRPCConfig.Parsed(
+                            path: "/\(serviceName)/Tun",
+                            multiMode: false, compression: false),
+                          useTLS: useTLS)
+    }
+
+    static func connect(base: any ByteStream, authority: String,
+                        config: GRPCConfig.Parsed,
+                        useTLS: Bool) async throws -> GRPCStream {
+        let stream = GRPCStream(base: base, multiMode: config.multiMode,
+                                compression: config.compression)
         var preface = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
         // SETTINGS：HEADER_TABLE_SIZE=4096、INITIAL_WINDOW_SIZE=1MiB、
         // MAX_FRAME_SIZE=256KiB
@@ -439,8 +527,9 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
         preface += Self.windowUpdateFrame(
             streamID: 0, increment: UInt32(Self.initialWindow - 65535))
         let headerBlock = HPACKEncoder.encodeRequestHeaders(
-            authority: authority, path: "/\(serviceName)/Tun",
-            scheme: useTLS ? "https" : "http")
+            authority: authority, path: config.path,
+            scheme: useTLS ? "https" : "http",
+            compression: config.compression)
         // HEADERS：END_HEADERS，不 END_STREAM（双向流）
         preface += Self.frame(type: 0x1, flags: 0x4,
                               streamID: Self.streamID, payload: headerBlock)
@@ -454,8 +543,11 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
         return stream
     }
 
-    private init(base: any ByteStream) {
+    private init(base: any ByteStream, multiMode: Bool = false,
+                 compression: Bool = false) {
         self.base = base
+        self.multiMode = multiMode
+        self.compression = compression
     }
 
     private static func setting(id: UInt16, value: UInt32) -> Data {
@@ -489,18 +581,130 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
 
     // MARK: gRPC 消息帧（Hunk protobuf）
 
-    /// 一个 Hunk 消息：5 字节 gRPC 前缀 + protobuf field 1 (bytes)。
+    /// 一个 Hunk/MultiHunk 消息：5 字节 gRPC 前缀 +
+    /// protobuf field 1 (bytes，multi 时 repeated 多块)；
+    /// compression 时消息体 gzip 且 compressed flag=1。
     static func encodeHunk(_ data: Data) -> Data {
-        var message = Data([0x0A])   // field 1, wire type 2
-        message += varint(UInt64(data.count))
-        message += data
-        var out = Data([0,
+        encodeHunks([data], compression: false)
+    }
+
+    static func encodeHunks(_ chunks: [Data],
+                            compression: Bool) -> Data {
+        var message = Data()
+        for chunk in chunks {
+            message.append(0x0A)   // field 1, wire type 2
+            message += varint(UInt64(chunk.count))
+            message += chunk
+        }
+        var flag: UInt8 = 0
+        if compression, let zipped = gzip(message) {
+            message = zipped
+            flag = 1
+        }
+        var out = Data([flag,
                         UInt8((message.count >> 24) & 0xFF),
                         UInt8((message.count >> 16) & 0xFF),
                         UInt8((message.count >> 8) & 0xFF),
                         UInt8(message.count & 0xFF)])
         out += message
         return out
+    }
+
+    /// gzip 压缩（Compression 框架 raw DEFLATE + gzip 头尾）。
+    static func gzip(_ data: Data) -> Data? {
+        #if canImport(Compression)
+        let capacity = data.count + 1024
+        var deflated = Data(count: capacity)
+        let written = deflated.withUnsafeMutableBytes { dst -> Int in
+            guard let dstBase = dst.baseAddress else { return 0 }
+            return data.withUnsafeBytes { src -> Int in
+                guard let srcBase = src.baseAddress else { return 0 }
+                return compression_encode_buffer(
+                    dstBase.assumingMemoryBound(to: UInt8.self),
+                    capacity,
+                    srcBase.assumingMemoryBound(to: UInt8.self),
+                    data.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written > 0 else { return nil }
+        deflated.count = written
+        var out = Data([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF])
+        out += deflated
+        let crc = crc32([UInt8](data))
+        for i in 0..<4 {
+            out.append(UInt8((crc >> UInt32(i * 8)) & 0xFF))
+        }
+        let size = UInt32(truncatingIfNeeded: data.count)
+        for i in 0..<4 {
+            out.append(UInt8((size >> UInt32(i * 8)) & 0xFF))
+        }
+        return out
+        #else
+        return nil
+        #endif
+    }
+
+    /// gzip 解压（剥头尾 + raw DEFLATE 解码，校验 ISIZE）。
+    static func gunzip(_ data: Data) -> Data? {
+        let bytes = [UInt8](data)
+        guard bytes.count > 18, bytes[0] == 0x1F, bytes[1] == 0x8B,
+              bytes[2] == 8 else { return nil }
+        let flags = bytes[3]
+        var offset = 10
+        if flags & 0x04 != 0 {
+            guard offset + 2 <= bytes.count else { return nil }
+            let xlen = Int(bytes[offset]) | Int(bytes[offset + 1]) << 8
+            offset += 2 + xlen
+        }
+        if flags & 0x08 != 0 {
+            while offset < bytes.count, bytes[offset] != 0 {
+                offset += 1
+            }
+            offset += 1
+        }
+        if flags & 0x10 != 0 {
+            while offset < bytes.count, bytes[offset] != 0 {
+                offset += 1
+            }
+            offset += 1
+        }
+        if flags & 0x02 != 0 { offset += 2 }
+        guard offset < bytes.count - 8 else { return nil }
+        let deflate = Data(bytes[offset..<(bytes.count - 8)])
+        let isize = Int(bytes[bytes.count - 4])
+            | Int(bytes[bytes.count - 3]) << 8
+            | Int(bytes[bytes.count - 2]) << 16
+            | Int(bytes[bytes.count - 1]) << 24
+        guard isize > 0, isize <= 64 * 1024 * 1024 else { return nil }
+        #if canImport(Compression)
+        var output = Data(count: isize)
+        let decoded = output.withUnsafeMutableBytes { dst -> Int in
+            guard let dstBase = dst.baseAddress else { return 0 }
+            return deflate.withUnsafeBytes { src -> Int in
+                guard let srcBase = src.baseAddress else { return 0 }
+                return compression_decode_buffer(
+                    dstBase.assumingMemoryBound(to: UInt8.self), isize,
+                    srcBase.assumingMemoryBound(to: UInt8.self),
+                    deflate.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard decoded == isize else { return nil }
+        return output
+        #else
+        return nil
+        #endif
+    }
+
+    static func crc32(_ bytes: [UInt8]) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in bytes {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc >> 1)
+                    ^ (0xEDB8_8320 & (0 &- (crc & 1)))
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
     }
 
     private static func varint(_ value: UInt64) -> Data {
@@ -582,13 +786,24 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
         if data.isEmpty { return }
         let data = Data(data)
         try await sendMutex.withLock { [self] in
-            // 大块切成多个 Hunk（单消息上限 64 KiB）
-            var framed = Data()
+            // 大块切块（单块上限 64 KiB）；multiMode 合并为
+            // 一条 MultiHunk 消息多块，gun 每块一条消息。
+            var chunks: [Data] = []
             var offset = 0
             while offset < data.count {
                 let n = min(64 * 1024, data.count - offset)
-                framed += Self.encodeHunk(Data(data[offset..<(offset + n)]))
+                chunks.append(Data(data[offset..<(offset + n)]))
                 offset += n
+            }
+            var framed = Data()
+            if multiMode {
+                framed = Self.encodeHunks(chunks,
+                                          compression: compression)
+            } else {
+                for chunk in chunks {
+                    framed += Self.encodeHunks(
+                        [chunk], compression: compression)
+                }
             }
             try await enqueueAndFlush(framed)
         }
@@ -1064,9 +1279,9 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
     private func drainGRPCMessagesLocked() throws {
         while grpcBuffer.count >= 5 {
             let compressed = grpcBuffer[0]
-            guard compressed == 0 else {
+            guard compressed <= 1 else {
                 throw Upstream.UpstreamError.handshakeFailed(
-                    "gRPC 压缩消息未实现（compressed flag=\(compressed)）")
+                    "gRPC compressed flag 非法：\(compressed)")
             }
             let length = (Int(grpcBuffer[1]) << 24)
                 | (Int(grpcBuffer[2]) << 16) | (Int(grpcBuffer[3]) << 8)
@@ -1076,8 +1291,17 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
                     "gRPC 消息过大：\(length)")
             }
             guard grpcBuffer.count >= 5 + length else { return }
-            let message = Data(grpcBuffer[5..<(5 + length)])
+            var message = Data(grpcBuffer[5..<(5 + length)])
             grpcBuffer.removeFirst(5 + length)
+            if compressed == 1 {
+                guard let unzipped = Self.gunzip(message) else {
+                    throw Upstream.UpstreamError.handshakeFailed(
+                        "gRPC gzip 消息解压失败")
+                }
+                message = unzipped
+            }
+            // Hunk 与 MultiHunk 同为 field 1 repeated，
+            // decodeHunk 拼接全部块。
             plainBuffer += try Self.decodeHunk(message)
         }
     }

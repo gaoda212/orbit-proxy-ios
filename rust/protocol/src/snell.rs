@@ -40,7 +40,6 @@ use std::sync::Arc;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Key, Nonce};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::config::NodeConfig;
@@ -102,6 +101,9 @@ pub struct FrameEncoder {
     salt: [u8; SALT_LEN],
     counter: u64,
     first: bool,
+    /// true=v4/v5 padding+swap 整形；false=v6 unshaped
+    /// （padLen=0、无 swap，公开语义「AES only, no shaping」）。
+    shaped: bool,
 }
 
 impl FrameEncoder {
@@ -113,13 +115,30 @@ impl FrameEncoder {
     }
 
     pub fn with_salt(psk: &[u8], salt: [u8; SALT_LEN]) -> Result<Self, String> {
+        Self::with_salt_shaped(psk, salt, true)
+    }
+
+    pub fn with_salt_shaped(
+        psk: &[u8],
+        salt: [u8; SALT_LEN],
+        shaped: bool,
+    ) -> Result<Self, String> {
         let key = derive_key(psk, &salt)?;
         Ok(Self {
             cipher: Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(&key)),
             salt,
             counter: 0,
             first: true,
+            shaped,
         })
+    }
+
+    /// v6 unshaped 编码器（随机 salt）。
+    pub fn new_unshaped(psk: &[u8]) -> Result<Self, String> {
+        let salt_vec = crate::random_bytes(SALT_LEN);
+        let mut salt = [0u8; SALT_LEN];
+        salt.copy_from_slice(&salt_vec);
+        Self::with_salt_shaped(psk, salt, false)
     }
 
     fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
@@ -152,7 +171,9 @@ impl FrameEncoder {
     }
 
     fn encode_frame(&mut self, payload: &[u8]) -> Vec<u8> {
-        let pad_len = if self.first {
+        let pad_len = if !self.shaped {
+            0
+        } else if self.first {
             0x100 + (crate::random_u32() % 0x100) as usize
         } else {
             (crate::random_u32() % 64) as usize
@@ -173,7 +194,9 @@ impl FrameEncoder {
         let sealed_header = self.seal(&header);
         let mut sealed_payload = self.seal(payload);
         let mut padding = crate::random_bytes(pad_len);
-        swap_padding(&mut padding, &mut sealed_payload);
+        if self.shaped {
+            swap_padding(&mut padding, &mut sealed_payload);
+        }
         let mut out = Vec::with_capacity(
             sealed_header.len() + pad_len + sealed_payload.len(),
         );
@@ -193,16 +216,22 @@ pub struct FrameDecoder {
     buf: Vec<u8>,
     /// 已解密的帧头 (pad_len, payload_len)，等待帧体到齐。
     pending: Option<(usize, usize)>,
+    shaped: bool,
 }
 
 impl FrameDecoder {
     pub fn new(psk: &[u8]) -> Self {
+        Self::with_shaped(psk, true)
+    }
+
+    pub fn with_shaped(psk: &[u8], shaped: bool) -> Self {
         Self {
             psk: psk.to_vec(),
             cipher: None,
             counter: 0,
             buf: Vec::new(),
             pending: None,
+            shaped,
         }
     }
 
@@ -266,7 +295,9 @@ impl FrameDecoder {
             let mut body: Vec<u8> = self.buf.drain(..need).collect();
             let mut sealed_payload = body.split_off(pad_len);
             let mut padding = body;
-            swap_padding(&mut padding, &mut sealed_payload);
+            if self.shaped {
+                swap_padding(&mut padding, &mut sealed_payload);
+            }
             let payload = self.open(&sealed_payload)?;
             self.pending = None;
             out.push(payload);
@@ -407,14 +438,11 @@ impl SnellV6Mode {
                 "header AAD 长度序列的派生算法",
                 "padding 目标长度与 swap 模式的派生算法",
             ],
-            Self::Unshaped => &[
-                "外层帧布局（salt/帧头是否明文、字段顺序）",
-                "padding 策略与帧长上限",
-            ],
-            Self::UnsafeRaw => &[
-                "原始流分帧边界与半关闭信号",
-                "请求头/回复码在原始流中的确切位置",
-            ],
+            // unshaped/unsafe-raw 已按公开语义实现（见
+            // V6OuterLayer 实现与 docs/snell-v6.md 证据链），
+            // 无缺失条目；未与真实 v6 服务端互通实测。
+            Self::Unshaped => &[],
+            Self::UnsafeRaw => &[],
         }
     }
 }
@@ -515,8 +543,8 @@ pub trait SnellV6OuterLayer {
         -> Result<Vec<Vec<u8>>, SnellV6Error>;
 }
 
-/// 当前唯一的外层实现：参数已解析，但线格式未确认，
-/// 一切编码/解码明确报错、不产出任何字节。
+/// default 模式外层：PSK 派生整形无公开可复现规范，
+/// 一切编码/解码明确报错、不产出任何字节（不冒充）。
 pub struct UnconfirmedV6OuterLayer {
     pub params: SnellV6Params,
 }
@@ -535,42 +563,113 @@ impl SnellV6OuterLayer for UnconfirmedV6OuterLayer {
     fn mode(&self) -> SnellV6Mode {
         self.params.mode
     }
-
-    fn encode_first(
-        &mut self,
-        _inner_first_frame: &[u8],
-    ) -> Result<Vec<u8>, SnellV6Error> {
+    fn encode_first(&mut self, _f: &[u8]) -> Result<Vec<u8>, SnellV6Error> {
         Err(self.error())
     }
-
-    fn encode(
-        &mut self,
-        _inner_frame: &[u8],
-    ) -> Result<Vec<u8>, SnellV6Error> {
+    fn encode(&mut self, _f: &[u8]) -> Result<Vec<u8>, SnellV6Error> {
         Err(self.error())
     }
-
-    fn feed(
-        &mut self,
-        _wire: &[u8],
-    ) -> Result<Vec<Vec<u8>>, SnellV6Error> {
+    fn feed(&mut self, _w: &[u8]) -> Result<Vec<Vec<u8>>, SnellV6Error> {
         Err(self.error())
     }
 }
 
-/// v6 连接入口校验：先解析参数（配置错误具体报错），
-/// 参数合法也仍以实验性错误拒绝——在 open_stream 建连前
-/// 调用，保证不向 v6 服务端发出任何 v5 形态字节。
+/// v6 unshaped / unsafe-raw 外层实现（公开语义推导，
+/// 证据链见 docs/snell-v6.md；未与真实 v6 服务端实测，
+/// 如实标注实验性）：
+/// - unshaped：「AES-128-GCM only, no PSK-derived shaping，
+///   wire looks like plain AEAD (≈ v3)」「skip profile
+///   derivation」+ 内层与 v5 相同 => salt 明文 + 7B 帧头
+///   AEAD 帧、padLen=0、无 swap；
+/// - unsafe-raw：「cleartext, no encryption, PSK not used
+///   cryptographically」+ 内层请求/响应不变 => 请求头/
+///   回复码/数据明文裸流，半关闭靠 TCP FIN（无零帧，
+///   故不支持 reuse）。
+pub enum V6OuterLayer {
+    Unshaped {
+        encoder: FrameEncoder,
+        decoder: FrameDecoder,
+    },
+    UnsafeRaw,
+    Default(UnconfirmedV6OuterLayer),
+}
+
+impl V6OuterLayer {
+    pub fn new(params: SnellV6Params) -> Result<Self, String> {
+        match params.mode {
+            SnellV6Mode::Unshaped => Ok(Self::Unshaped {
+                encoder: FrameEncoder::new_unshaped(&params.psk)?,
+                decoder: FrameDecoder::with_shaped(&params.psk, false),
+            }),
+            SnellV6Mode::UnsafeRaw => {
+                if params.reuse {
+                    return Err(
+                        "snell v6 mode=unsafe-raw 不支持 reuse（明文裸流无零帧半关闭信号）"
+                            .into(),
+                    );
+                }
+                Ok(Self::UnsafeRaw)
+            }
+            SnellV6Mode::Default => {
+                Ok(Self::Default(UnconfirmedV6OuterLayer::new(params)))
+            }
+        }
+    }
+
+    pub fn is_raw(&self) -> bool {
+        matches!(self, Self::UnsafeRaw)
+    }
+}
+
+impl SnellV6OuterLayer for V6OuterLayer {
+    fn mode(&self) -> SnellV6Mode {
+        match self {
+            Self::Unshaped { .. } => SnellV6Mode::Unshaped,
+            Self::UnsafeRaw => SnellV6Mode::UnsafeRaw,
+            Self::Default(inner) => inner.mode(),
+        }
+    }
+    fn encode_first(&mut self, frame: &[u8]) -> Result<Vec<u8>, SnellV6Error> {
+        self.encode(frame)
+    }
+    fn encode(&mut self, frame: &[u8]) -> Result<Vec<u8>, SnellV6Error> {
+        match self {
+            Self::Unshaped { encoder, .. } => Ok(encoder.encode(frame)),
+            Self::UnsafeRaw => Ok(frame.to_vec()),
+            Self::Default(inner) => inner.encode(frame),
+        }
+    }
+    fn feed(&mut self, wire: &[u8]) -> Result<Vec<Vec<u8>>, SnellV6Error> {
+        match self {
+            Self::Unshaped { decoder, .. } => decoder
+                .feed(wire)
+                .map_err(|_| SnellV6Error { mode: SnellV6Mode::Unshaped }),
+            Self::UnsafeRaw => {
+                if wire.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![wire.to_vec()])
+                }
+            }
+            Self::Default(inner) => inner.feed(wire),
+        }
+    }
+}
+
+/// v6 连接入口校验：default 明确拒绝（整形规范未公开）；
+/// unshaped/unsafe-raw 参数合法即可连接（实验性，未实测）。
 fn ensure_connectable(cfg: &NodeConfig) -> Result<(), String> {
     if cfg.snell_version == 6 {
         let params = SnellV6Params::from_config(cfg)?;
-        let mut outer = UnconfirmedV6OuterLayer::new(params);
-        // 经外层接口走一遍首帧编码：未来规范确认后只需替换
-        // 外层实现，此处即成为真实首包路径；当前必为实验性错误。
-        return outer
-            .encode_first(&[])
-            .map(|_| ())
-            .map_err(|e| e.to_string());
+        if params.mode == SnellV6Mode::Default {
+            let mut outer = UnconfirmedV6OuterLayer::new(params);
+            return outer
+                .encode_first(&[])
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+        }
+        // 构造一遍外层做参数校验（如 unsafe-raw+reuse）。
+        V6OuterLayer::new(params)?;
     }
     Ok(())
 }
@@ -661,45 +760,53 @@ pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// 流编解码：v4/v5 整形帧，或 v6 外层（unshaped/raw）。
+enum SnellCodec {
+    V5 {
+        encoder: FrameEncoder,
+        decoder: FrameDecoder,
+    },
+    V6(V6OuterLayer),
+}
+
+impl SnellCodec {
+    fn encode(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::V5 { encoder, .. } => Ok(encoder.encode(payload)),
+            Self::V6(outer) => outer.encode(payload).map_err(|e| e.to_string()),
+        }
+    }
+    fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        match self {
+            Self::V5 { decoder, .. } => decoder.feed(data),
+            Self::V6(outer) => {
+                // unshaped 解码错误需保留具体原因：直接走内层。
+                match outer {
+                    V6OuterLayer::Unshaped { decoder, .. } => decoder.feed(data),
+                    _ => outer.feed(data).map_err(|e| e.to_string()),
+                }
+            }
+        }
+    }
+    fn is_raw(&self) -> bool {
+        matches!(self, Self::V6(outer) if outer.is_raw())
+    }
+}
+
 /// 已建立的 snell TCP 流（obfs 头已处理、请求头已发）。
-struct SnellStream {
-    read_half: tokio::net::tcp::OwnedReadHalf,
-    write_half: tokio::net::tcp::OwnedWriteHalf,
-    encoder: FrameEncoder,
-    decoder: FrameDecoder,
+/// 读写半部为 boxed trait object，underlying-proxy 链式
+/// 建连（chain.rs）可注入任意字节流。
+pub struct SnellStream {
+    read_half: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
+    write_half: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+    codec: SnellCodec,
     /// obfs=http 时等待剥离响应头。
     obfs_pending: bool,
     obfs_buf: Vec<u8>,
+    /// connect_stream 回复剥离后剩余的初始明文。
+    pending: std::collections::VecDeque<Vec<u8>>,
 }
 
-async fn dial(cfg: &NodeConfig, port: u16) -> Result<TcpStream, String> {
-    let addrs: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((cfg.host.as_str(), port))
-            .await
-            .map_err(|e| format!("解析 {} 失败：{e}", cfg.host))?
-            .collect();
-    let mut last_err = String::new();
-    for addr in addrs {
-        match tokio::time::timeout(
-            crate::quic_client::CONNECT_TIMEOUT,
-            TcpStream::connect(addr),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Ok(Err(e)) => last_err = format!("snell 连接 {} 失败：{e}", addr),
-            Err(_) => last_err = format!("snell 连接 {} 超时", addr),
-        }
-    }
-    Err(if last_err.is_empty() {
-        format!("解析 {} 无结果", cfg.host)
-    } else {
-        last_err
-    })
-}
 
 async fn open_stream(
     cfg: &NodeConfig,
@@ -707,10 +814,17 @@ async fn open_stream(
     first_plaintext: &[u8],
 ) -> Result<SnellStream, String> {
     ensure_connectable(cfg)?;
-    let stream = dial(cfg, port).await?;
-    let (read_half, mut write_half) = stream.into_split();
-    let mut encoder = FrameEncoder::new(cfg.psk.as_bytes())?;
-    let first = encoder.encode(first_plaintext);
+    let stream = crate::chain::dial_tcp(cfg, &cfg.host, port).await?;
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut codec = if cfg.snell_version == 6 {
+        SnellCodec::V6(V6OuterLayer::new(SnellV6Params::from_config(cfg)?)?)
+    } else {
+        SnellCodec::V5 {
+            encoder: FrameEncoder::new(cfg.psk.as_bytes())?,
+            decoder: FrameDecoder::new(cfg.psk.as_bytes()),
+        }
+    };
+    let first = codec.encode(first_plaintext)?;
     let obfs = cfg.obfs.eq_ignore_ascii_case("http");
     let mut wire = Vec::new();
     if obfs {
@@ -722,12 +836,12 @@ async fn open_stream(
         .await
         .map_err(|e| format!("snell 发送请求头失败：{e}"))?;
     Ok(SnellStream {
-        read_half,
-        write_half,
-        encoder,
-        decoder: FrameDecoder::new(cfg.psk.as_bytes()),
+        read_half: Box::pin(read_half),
+        write_half: Box::pin(write_half),
+        codec,
         obfs_pending: obfs,
         obfs_buf: Vec::new(),
+        pending: Default::default(),
     })
 }
 
@@ -768,13 +882,13 @@ impl SnellStream {
                 if rest.is_empty() {
                     continue;
                 }
-                let payloads = self.decoder.feed(&rest)?;
+                let payloads = self.codec.feed(&rest)?;
                 if !payloads.is_empty() {
                     return Ok(Some(payloads));
                 }
                 continue;
             }
-            let payloads = self.decoder.feed(data)?;
+            let payloads = self.codec.feed(data)?;
             if !payloads.is_empty() {
                 return Ok(Some(payloads));
             }
@@ -784,11 +898,125 @@ impl SnellStream {
     }
 
     async fn write_payload(&mut self, payload: &[u8]) -> Result<(), String> {
-        let wire = self.encoder.encode(payload);
+        if payload.is_empty() && self.codec.is_raw() {
+            // raw 无零帧：半关闭靠 FIN。
+            use tokio::io::AsyncWriteExt as _;
+            return self
+                .write_half
+                .shutdown()
+                .await
+                .map_err(|e| format!("snell 半关闭失败：{e}"));
+        }
+        let wire = self.codec.encode(payload)?;
         self.write_half
             .write_all(&wire)
             .await
             .map_err(|e| format!("snell 发送失败：{e}"))
+    }
+}
+
+impl crate::chain::ChunkStream for SnellStream {
+    fn read_chunk(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<Vec<u8>>, String>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            if let Some(data) = self.pending.pop_front() {
+                if data.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(data));
+            }
+            match self.read_payloads().await? {
+                None => Ok(None),
+                Some(payloads) => {
+                    let mut iter = payloads.into_iter();
+                    let first = iter.next().unwrap_or_default();
+                    self.pending.extend(iter);
+                    if first.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(first))
+                    }
+                }
+            }
+        })
+    }
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+    > {
+        Box::pin(async move { self.write_payload(data).await })
+    }
+    fn close_write(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>
+    {
+        Box::pin(async move {
+            let _ = self.write_payload(&[]).await;
+        })
+    }
+}
+
+/// 经 Snell 节点建连到目标并等待 tunnel 回复
+/// （underlying-proxy 前置用）。
+pub async fn connect_stream(
+    cfg: &NodeConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<SnellStream, String> {
+    let cmd = if cfg.reuse { CMD_CONNECT_V2 } else { CMD_CONNECT };
+    let header = request_header(cmd, Some((target_host, target_port)))?;
+    let mut stream = open_stream(cfg, cfg.port, &header).await?;
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        match stream.read_payloads().await? {
+            None => return Err("snell 服务端在回复前关闭连接".into()),
+            Some(payloads) => {
+                for payload in payloads {
+                    pending.extend_from_slice(&payload);
+                    if pending.is_empty() {
+                        continue;
+                    }
+                    match pending[0] {
+                        REPLY_TUNNEL => {
+                            let rest = pending.split_off(1);
+                            if !rest.is_empty() {
+                                stream.pending.push_back(rest);
+                            }
+                            return Ok(stream);
+                        }
+                        REPLY_ERROR => {
+                            if pending.len() < 2 {
+                                continue;
+                            }
+                            let msg_len = pending[1] as usize;
+                            if pending.len() < 2 + msg_len {
+                                continue;
+                            }
+                            let msg = String::from_utf8_lossy(
+                                &pending[2..2 + msg_len],
+                            )
+                            .into_owned();
+                            return Err(format!(
+                                "snell 服务端拒绝连接：{msg}"
+                            ));
+                        }
+                        other => {
+                            return Err(format!("snell 回复码未知：{other}"))
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1085,7 +1313,11 @@ mod v6_tests {
             SnellV6Mode::Unshaped,
             SnellV6Mode::UnsafeRaw,
         ] {
-            assert!(!mode.missing_spec().is_empty());
+            if mode == SnellV6Mode::Default {
+                assert!(!mode.missing_spec().is_empty());
+            } else {
+                assert!(mode.missing_spec().is_empty());
+            }
             assert_eq!(SnellV6Mode::parse(mode.as_str()).unwrap(), mode);
         }
     }
@@ -1127,29 +1359,65 @@ mod v6_tests {
     }
 
     #[test]
-    fn v6_outer_layer_never_emits_bytes() {
-        for mode in ["default", "unshaped", "unsafe-raw"] {
-            let params = SnellV6Params::from_config(&v6_cfg(
-                mode,
-                "placeholder-psk-16",
-                "",
-            ))
-            .unwrap();
-            let mut outer = UnconfirmedV6OuterLayer::new(params);
-            assert_eq!(outer.mode().as_str(), mode);
-            let err = outer.encode_first(b"inner").unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("实验性未实现"), "{msg}");
-            assert!(msg.contains("未确认"), "{msg}");
-            assert!(msg.contains("不冒充兼容"), "{msg}");
-            assert!(msg.contains(mode), "{msg}");
-            assert!(outer.encode(b"inner").is_err());
-            assert!(outer.feed(b"wire").is_err());
-            // ensure_connectable 同样明确拒绝（建连前）。
-            let cfg = v6_cfg(mode, "placeholder-psk-16", "");
-            assert!(ensure_connectable(&cfg)
-                .unwrap_err()
-                .contains("未确认"));
+    fn v6_default_never_emits_bytes() {
+        let params = SnellV6Params::from_config(&v6_cfg(
+            "default",
+            "placeholder-psk-16",
+            "",
+        ))
+        .unwrap();
+        let mut outer = V6OuterLayer::new(params).unwrap();
+        let err = outer.encode_first(b"inner").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("实验性未实现"), "{msg}");
+        assert!(msg.contains("未确认"), "{msg}");
+        assert!(msg.contains("不冒充兼容"), "{msg}");
+        assert!(outer.feed(b"wire").is_err());
+        let cfg = v6_cfg("default", "placeholder-psk-16", "");
+        assert!(ensure_connectable(&cfg).unwrap_err().contains("未确认"));
+    }
+
+    #[test]
+    fn v6_unshaped_roundtrip_no_padding() {
+        let params = SnellV6Params::from_config(&v6_cfg(
+            "unshaped",
+            "placeholder-psk-16",
+            "",
+        ))
+        .unwrap();
+        let mut client = V6OuterLayer::new(params.clone()).unwrap();
+        let mut server = V6OuterLayer::new(params).unwrap();
+        let wire = client.encode_first(b"request-header").unwrap();
+        // salt(16) + sealed header(23) + sealed payload(14+16)，无 padding
+        assert_eq!(wire.len(), 16 + 23 + 30);
+        let mut out = Vec::new();
+        for byte in &wire {
+            out.extend(server.feed(&[*byte]).unwrap());
         }
+        assert_eq!(out, vec![b"request-header".to_vec()]);
+        // 反方向
+        let wire2 = server.encode(b"reply").unwrap();
+        assert_eq!(
+            client.feed(&wire2).unwrap(),
+            vec![b"reply".to_vec()]
+        );
+        let cfg = v6_cfg("unshaped", "placeholder-psk-16", "");
+        assert!(ensure_connectable(&cfg).is_ok());
+    }
+
+    #[test]
+    fn v6_unsafe_raw_plaintext() {
+        let params = SnellV6Params::from_config(&v6_cfg(
+            "unsafe-raw",
+            "placeholder-psk-16",
+            "",
+        ))
+        .unwrap();
+        let mut outer = V6OuterLayer::new(params).unwrap();
+        assert!(outer.is_raw());
+        assert_eq!(outer.encode(b"plain").unwrap(), b"plain".to_vec());
+        assert_eq!(outer.feed(b"plain").unwrap(), vec![b"plain".to_vec()]);
+        let cfg = v6_cfg("unsafe-raw", "placeholder-psk-16", "");
+        assert!(ensure_connectable(&cfg).is_ok());
     }
 }

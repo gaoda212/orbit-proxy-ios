@@ -27,8 +27,12 @@ import CryptoKit
 //   （用响应 key/IV）。
 // - security：aes-128-gcm / chacha20-poly1305 / none（none 无加密，
 //   配置校验警告；仅建议在 TLS 传输内使用）。auto 映射 aes-128-gcm。
-//   legacy aes-128-cfb / zero 明确报错。alterId != 0 的旧 MD5
-//   认证模式未实现，明确报错。
+//   legacy aes-128-cfb / zero 明确报错。alterId != 0 走旧版
+//   MD5 认证（V2Fly 公开文档）：随机选 alter UUID、
+//   auth=HMAC-MD5(alterUUID, timestamp BE64)、指令段
+//   AES-128-CFB（key=CmdKey、IV=MD5(timestamp 重复 4 次)），
+//   响应 key/IV=MD5(请求 bodyKey/bodyIV)、响应头 AES-128-CFB；
+//   数据段分块与 AEAD 模式相同。
 // - 传输：TCP / TLS / WebSocket / gRPC（见 TrojanVLESS 的
 //   ProxyTransport）。
 // - UDP（cmd=2）：指令段 cmd 改 2、目标固定为指令段地址；
@@ -62,16 +66,101 @@ enum VMess {
         }
     }
 
-    /// alterId 校验：仅 0（AEAD 模式）。
-    static func validateAlterID(node: ProxyNode) throws {
+    /// alterId 解析：0=AEAD；>0=旧版 MD5 认证。
+    static func alterID(node: ProxyNode) throws -> Int {
         for key in ["alter-id", "alterid", "aid"] {
-            if let raw = node.option(key), !raw.isEmpty,
-               raw.trimmingCharacters(in: .whitespaces) != "0" {
-                throw Upstream.UpstreamError.badNode(
-                    "vmess alterId=\(raw) 的旧 MD5 认证模式未实现"
-                    + "（节点 \(node.name)，仅支持 alterId=0 AEAD）")
+            if let raw = node.option(key), !raw.isEmpty {
+                let trimmed = raw.trimmingCharacters(
+                    in: .whitespaces)
+                guard let value = Int(trimmed),
+                      (0...65535).contains(value) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "vmess alterId=\(raw) 非法（节点 \(node.name)）")
+                }
+                return value
             }
         }
+        return 0
+    }
+
+    static func validateAlterID(node: ProxyNode) throws {
+        _ = try alterID(node: node)
+    }
+
+    /// alter ID 链：next = MD5(prev || 固定串)，与 prev 相同
+    /// 时追加第二固定串再哈希（V2Fly 公开文档）。
+    static func alterUUID(uuid: Data, index: Int) -> Data {
+        var current = uuid
+        for _ in 0..<index {
+            var next = Data(Insecure.MD5.hash(
+                data: current
+                    + Data("16167dc8-16b6-4e6d-b8bb-65dd68113a81".utf8)))
+            if next == current {
+                next = Data(Insecure.MD5.hash(
+                    data: next
+                        + Data("533eff8a-4113-4b10-b5ce-0f5d76b98cd2"
+                            .utf8)))
+            }
+            current = next
+        }
+        return current
+    }
+
+    /// AES-128-CFB128 流（加解密同构，feedback 为密文）。
+    static func aesCFB(key: Data, iv: Data, data: Data,
+                       encrypt: Bool) -> Data {
+        precondition(key.count == 16 && iv.count == 16)
+        var feedback = [UInt8](iv)
+        var out = Data()
+        let bytes = [UInt8](data)
+        var offset = 0
+        while offset < bytes.count {
+            let keystream = [UInt8](
+                AESBlock.encrypt(key: key, block: Data(feedback)))
+            let n = min(16, bytes.count - offset)
+            var cipherBlock: [UInt8] = []
+            for i in 0..<n {
+                let input = bytes[offset + i]
+                let output = input ^ keystream[i]
+                out.append(output)
+                cipherBlock.append(encrypt ? output : input)
+            }
+            if n == 16 { feedback = cipherBlock }
+            offset += n
+        }
+        return out
+    }
+
+    /// 旧版请求头：HMAC-MD5 认证(16) || AES-CFB(指令段)。
+    static func sealLegacyRequestHeader(uuid: Data, alterId: Int,
+                                        instruction: Data,
+                                        timestamp: Date) -> Data {
+        let seconds = UInt64(
+            max(0, timestamp.timeIntervalSince1970))
+        let tsBE = Data((0..<8).reversed().map {
+            UInt8((seconds >> (8 * $0)) & 0xFF)
+        })
+        // 随机选 alter 索引 0...alterId（0 为主 UUID）。
+        let random2 = [UInt8](ProxyRandom.bytes(2))
+        let index = alterId > 0
+            ? (Int(random2[0]) << 8 | Int(random2[1])) % (alterId + 1)
+            : 0
+        let alter = alterUUID(uuid: uuid, index: index)
+        let auth = Data(HMAC<Insecure.MD5>.authenticationCode(
+            for: tsBE, using: SymmetricKey(data: alter)))
+        let iv = Data(Insecure.MD5.hash(
+            data: tsBE + tsBE + tsBE + tsBE))
+        let sealed = aesCFB(key: cmdKey(uuid: uuid), iv: iv,
+                            data: instruction, encrypt: true)
+        return auth + sealed
+    }
+
+    /// 旧版响应 key/IV：MD5(请求 bodyKey) / MD5(请求 bodyIV)。
+    static func legacyResponseKeyIV(requestBodyKey: Data,
+                                    requestBodyIV: Data)
+        -> (key: Data, iv: Data) {
+        (Data(Insecure.MD5.hash(data: requestBodyKey)),
+         Data(Insecure.MD5.hash(data: requestBodyIV)))
     }
 
     // MARK: 建连
@@ -108,7 +197,7 @@ enum VMess {
         guard let host = node.host, let port = node.port else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
         }
-        try validateAlterID(node: node)
+        let alterId = try alterID(node: node)
         guard let uuidRaw = node.option("uuid") ?? node.username,
               let uuid = TrojanVLESS.parseUUID(uuidRaw) else {
             throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少有效 uuid")
@@ -130,17 +219,22 @@ enum VMess {
             security: security, command: command,
             targetHost: targetHost, targetPort: targetPort,
             paddingLength: Int(ProxyRandom.bytes(1)[0]) % 16)
-        let wireHeader = sealRequestHeader(
-            cmdKey: cmdKey(uuid: uuid), instruction: instruction,
-            timestamp: Date(), authRandom: ProxyRandom.bytes(4),
-            connectionNonce: ProxyRandom.bytes(8))
+        let wireHeader = alterId > 0
+            ? sealLegacyRequestHeader(
+                uuid: uuid, alterId: alterId,
+                instruction: instruction, timestamp: Date())
+            : sealRequestHeader(
+                cmdKey: cmdKey(uuid: uuid), instruction: instruction,
+                timestamp: Date(), authRandom: ProxyRandom.bytes(4),
+                connectionNonce: ProxyRandom.bytes(8))
 
         let base = try await ProxyTransport.connectBase(
             node: node, host: host, port: port, defaultTLS: false,
             timeout: timeout)
         let stream = VMessStream(base: base, security: security,
                                  requestBodyIV: bodyIV, requestBodyKey: bodyKey,
-                                 responseAuth: responseAuth)
+                                 responseAuth: responseAuth,
+                                 legacy: alterId > 0)
         do {
             try await base.send(wireHeader)
         } catch {
@@ -438,6 +532,7 @@ final class VMessStream: ByteStream, @unchecked Sendable {
     /// 响应方向数据段 AEAD 密钥（ChaCha 时 MD5 扩展，建连时算一次）。
     private let recvKey: Data
     private let responseAuth: UInt8
+    private let legacy: Bool
 
     private let sendMutex = AsyncMutex()
     private var sendCount: UInt16 = 0
@@ -453,13 +548,18 @@ final class VMessStream: ByteStream, @unchecked Sendable {
     private var sawEOF = false
 
     init(base: any ByteStream, security: VMess.Security,
-         requestBodyIV: Data, requestBodyKey: Data, responseAuth: UInt8) {
+         requestBodyIV: Data, requestBodyKey: Data, responseAuth: UInt8,
+         legacy: Bool = false) {
         self.base = base
         self.security = security
+        self.legacy = legacy
         self.sendIV = requestBodyIV
         self.sendKey = VMess.bodyAEADKey(security: security, bodyKey: requestBodyKey)
-        let response = VMess.responseKeyIV(requestBodyKey: requestBodyKey,
-                                           requestBodyIV: requestBodyIV)
+        let response = legacy
+            ? VMess.legacyResponseKeyIV(requestBodyKey: requestBodyKey,
+                                        requestBodyIV: requestBodyIV)
+            : VMess.responseKeyIV(requestBodyKey: requestBodyKey,
+                                  requestBodyIV: requestBodyIV)
         self.responseIV = response.iv
         self.responseKey = response.key
         self.recvKey = VMess.bodyAEADKey(security: security,
@@ -603,6 +703,28 @@ final class VMessStream: ByteStream, @unchecked Sendable {
     /// 推进一格接收状态机。调用方须持有 lock。
     private func decryptStepLocked() throws -> Bool {
         if !responseHeaderStripped {
+            if legacy {
+                // 旧版响应头：AES-CFB 流，内容 =
+                // responseAuth||options||cmd||cmdLen||cmdData。
+                guard wireBuffer.count >= 4 else { return false }
+                let head = VMess.aesCFB(
+                    key: responseKey, iv: responseIV,
+                    data: Data(wireBuffer.prefix(4)), encrypt: false)
+                let commandLength = Int([UInt8](head)[3])
+                let total = 4 + commandLength
+                guard wireBuffer.count >= total else { return false }
+                let content = VMess.aesCFB(
+                    key: responseKey, iv: responseIV,
+                    data: Data(wireBuffer.prefix(total)),
+                    encrypt: false)
+                guard [UInt8](content)[0] == responseAuth else {
+                    throw Upstream.UpstreamError.handshakeFailed(
+                        "vmess 响应校验字节不符（uuid 可能不正确）")
+                }
+                wireBuffer.removeFirst(total)
+                responseHeaderStripped = true
+                return true
+            }
             guard let result = try VMess.openResponseHeader(
                 responseKey: responseKey, responseIV: responseIV,
                 wire: Data(wireBuffer)) else { return false }

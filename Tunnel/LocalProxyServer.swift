@@ -60,7 +60,7 @@ final class LocalProxyServer {
     func prepareMITMCAIfNeeded() {
         let mitm = engine.profile.mitm
         // ca-p12/ca-passphrase 注入（导入失败回退本地 CA 并日志）。
-        caStore.configure(mitm: mitm)
+        caStore.configure(profile: engine.profile, mitm: mitm)
         guard mitm.enabled, !mitm.hostnames.isEmpty else { return }
         DispatchQueue.global(qos: .utility).async { [caStore] in
             do {
@@ -309,26 +309,48 @@ final class LocalProxyServer {
                         protocolName: request.isConnect ? "HTTPS" : "HTTP",
                         inboundPort: Int(PacketTunnelProvider.localProxyPort),
                         sourceIP: "127.0.0.1",
-                        sourcePort: Self.clientSourcePort(client)))
+                        sourcePort: Self.clientSourcePort(client))
+                        .withCurrentNetwork())
                 let node = decision.node
                 recordContext = (request.host, request.port, decision.rule, node.name)
                 NSLog("[Orbit] \(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
                 if node.kind == .reject {
-                    try? await clientStream.send(Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
+                    // REJECT 族语义：自动升级 DROP、错误页、
+                    // TINYGIF/DICT/200 合成响应（明文 HTTP）；
+                    // CONNECT 无法投递合成 body，非 DROP 回
+                    // 403、DROP 静默断开。
+                    let variant = RejectUpgradeTracker.shared
+                        .effectiveVariant(node.rejectVariant,
+                                          host: request.host)
+                    let showErrorPage = profile.general
+                        .first { $0.key.lowercased()
+                            == "show-error-page-for-reject" }?.value
+                        .lowercased() != "false"
+                    if request.isConnect {
+                        if variant != .drop {
+                            try? await clientStream.send(Data(
+                                "HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
+                        }
+                    } else if let payload = variant.httpResponse(
+                        host: request.host,
+                        showErrorPage: showErrorPage) {
+                        try? await clientStream.send(payload)
+                    }
                     TrafficStore.append(TrafficRecord(time: startTime, host: request.host,
                                                       port: request.port, rule: decision.rule,
-                                                      policy: node.name, failed: true))
+                                                      policy: variant.policyName, failed: true))
                     client.cancel(); return
                 }
 
                 let upstream: any ByteStream
                 if request.isConnect,
+                   SharedConfig.featureEnabled("mitm"),
                    MITMHostnameMatcher.shouldIntercept(host: request.host,
                                                       config: profile.mitm)
                     || Self.forceHTTPEngine(host: request.host,
                                            port: request.port,
                                            profile: profile) {
-                    caStore.configure(mitm: profile.mitm)
+                    caStore.configure(profile: profile, mitm: profile.mitm)
                     // DIRECT 与代理节点均可 MITM（代理节点经 TLSClientStream 再加密）
                     // MITM：先起回环 TLS listener（identity 签发失败在此
                     // 抛错、尚未回 200，可回退透传），再回 200 并把客户端
@@ -422,10 +444,14 @@ final class LocalProxyServer {
                     guard let h = node.host, let p = node.port else {
                         throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
                     }
-                    let conn = try await Upstream.tcpConnect(host: h, port: p,
-                                                             useTLS: node.kind == .https,
-                                                             tlsServerName: node.option("sni"),
-                                                             skipCertVerify: node.boolOption("skip-cert-verify"))
+                    let conn = try await Upstream.tcpConnect(
+                        host: h, port: p,
+                        useTLS: node.kind == .https,
+                        tlsServerName: node.option("sni"),
+                        skipCertVerify: node.boolOption("skip-cert-verify"),
+                        clientIdentity: node.kind == .https
+                            ? try Upstream.clientIdentity(for: node)
+                            : nil)
                     upstream = NWConnectionStream(conn)
                     upstreamRef = upstream
                     var raw = effectiveHead
