@@ -223,12 +223,13 @@ final class RustQUICManager: @unchecked Sendable {
             send: { [weak self, weak state] payload in
                 guard let self, let state else { return }
                 state.enqueue(payload) { data in
+                    let dataCount = data.count
                     _ = data.withUnsafeBytes { raw in
                         sc_proto_send_udp(
                             handle, connID,
                             raw.baseAddress?.assumingMemoryBound(
                                 to: UInt8.self),
-                            data.count)
+                            dataCount)
                     }
                 }
             },
@@ -382,11 +383,12 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
                     throw Upstream.UpstreamError.handshakeFailed(
                         "QUIC 流已关闭")
                 }
+                let dataCount = data.count
                 let result = data.withUnsafeBytes { raw in
                     sc_proto_send(
                         handle, connID,
                         raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                        data.count)
+                        dataCount)
                 }
                 switch result {
                 case 0:
@@ -530,11 +532,12 @@ final class VisionStream: ByteStream, @unchecked Sendable {
     func send(_ data: Data) async throws {
         if data.isEmpty { return }
         try await sendMutex.withLock { [self] in
+            let dataCount = data.count
             let encoded = data.withUnsafeBytes { raw in
                 dataFromBuffer(sc_vision_encode(
                     visionHandle,
                     raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                    data.count))
+                    dataCount))
             }
             if !encoded.isEmpty {
                 try await base.send(encoded)
@@ -558,11 +561,12 @@ final class VisionStream: ByteStream, @unchecked Sendable {
                 return nil
             }
             var ok: Int32 = 0
+            let chunkCount = chunk.count
             let decoded = chunk.withUnsafeBytes { raw in
                 dataFromBuffer(sc_vision_decode(
                     visionHandle,
                     raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                    chunk.count, &ok))
+                    chunkCount, &ok))
             }
             guard ok == 1 else {
                 throw Upstream.UpstreamError.handshakeFailed(

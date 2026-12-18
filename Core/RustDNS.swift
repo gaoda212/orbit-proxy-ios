@@ -25,6 +25,11 @@ enum RustDNS {
             DispatchQueue.global(qos: .userInitiated).async {
                 var out = Data(count: 65535)
                 var outLen = 0
+                // 先拷贝长度：withUnsafeMutableBytes 是对 out 的
+                // 独占（写）访问，闭包内再读 out.count 会触发
+                // exclusivity 编译错误（overlapping accesses）。
+                let queryCount = query.count
+                let outCap = out.count
                 let status = host.withCString { hostPtr in
                     query.withUnsafeBytes { queryRaw in
                         out.withUnsafeMutableBytes { outRaw in
@@ -32,10 +37,10 @@ enum RustDNS {
                                 hostPtr, UInt16(port),
                                 queryRaw.baseAddress?
                                     .assumingMemoryBound(to: UInt8.self),
-                                query.count,
+                                queryCount,
                                 outRaw.baseAddress?
                                     .assumingMemoryBound(to: UInt8.self),
-                                out.count, &outLen)
+                                outCap, &outLen)
                         }
                     }
                 }
