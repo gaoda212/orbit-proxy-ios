@@ -223,6 +223,15 @@ struct MITMSettingsView: View {
     var body: some View {
         List {
             mitmSection
+            Section {
+                NavigationLink {
+                    MITMEditorView()
+                } label: {
+                    OrbitIconLabel(title: "编辑 MITM 开关与域名",
+                                   systemImage: "pencil",
+                                   tint: .purple)
+                }
+            }
         }
         .orbitListStyle(accent: OrbitTheme.accent)
         .navigationTitle("MITM CA 证书")

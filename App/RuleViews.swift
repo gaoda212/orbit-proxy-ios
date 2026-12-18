@@ -1,60 +1,98 @@
 import SwiftUI
 
-/// 规则页：按配置顺序展示、搜索、按策略过滤、类型着色徽标。
+/// 规则页（可编辑，参考 Clash/Hiddify 规则管理）：
+/// 按配置顺序展示，搜索、按类型/策略筛选，新增/编辑/删除、
+/// 拖拽排序（即匹配顺序）、启用开关（禁用行保留在配置中）。
+/// 数据源为配置文本 [Rule] 段条目（含禁用行），保存校验后热重载。
 struct RuleListView: View {
     @EnvironmentObject var state: AppState
     @State private var searchText = ""
     @State private var policyFilter: String?
+    @State private var typeFilter: String?
+    @State private var editingEntry: ProfileTextEditor.Entry?
+    @State private var showNewRule = false
+    @State private var editError: String?
+
+    private var entries: [ProfileTextEditor.Entry] {
+        ProfileTextEditor.entries(in: "Rule", text: state.profileText)
+    }
 
     private var policies: [String] {
         var seen: [String] = []
-        for rule in state.profile.rules where !seen.contains(rule.policy) {
-            seen.append(rule.policy)
+        for entry in entries {
+            if let policy = ProfileTextEditor.rulePolicy(of: entry.content),
+               !seen.contains(policy) {
+                seen.append(policy)
+            }
         }
         return seen
     }
 
-    private var filteredRules: [(index: Int, rule: Rule)] {
-        state.profile.rules.enumerated().compactMap { index, rule in
-            if let policyFilter, rule.policy != policyFilter { return nil }
-            if !searchText.isEmpty,
-               !rule.type.localizedCaseInsensitiveContains(searchText),
-               !rule.value.localizedCaseInsensitiveContains(searchText),
-               !rule.policy.localizedCaseInsensitiveContains(searchText) {
+    private var types: [String] {
+        var seen: [String] = []
+        for entry in entries {
+            let type = ruleType(entry)
+            if !seen.contains(type) { seen.append(type) }
+        }
+        return seen
+    }
+
+    private func ruleType(_ entry: ProfileTextEditor.Entry) -> String {
+        ProfileTextEditor.splitTopLevel(entry.content).first?
+            .uppercased() ?? ""
+    }
+
+    private var isFiltering: Bool {
+        !searchText.isEmpty || policyFilter != nil || typeFilter != nil
+    }
+
+    private var filteredEntries: [(index: Int, entry: ProfileTextEditor.Entry)] {
+        entries.enumerated().compactMap { index, entry in
+            if let policyFilter,
+               ProfileTextEditor.rulePolicy(of: entry.content) != policyFilter {
                 return nil
             }
-            return (index: index, rule: rule)
+            if let typeFilter, ruleType(entry) != typeFilter { return nil }
+            if !searchText.isEmpty,
+               !entry.content.localizedCaseInsensitiveContains(searchText) {
+                return nil
+            }
+            return (index: index, entry: entry)
         }
     }
 
     var body: some View {
         List {
-            if state.profile.rules.isEmpty {
+            if entries.isEmpty {
                 EmptyStateView(systemImage: "list.bullet.rectangle",
                                title: "没有规则",
-                               message: "到「配置」页编辑 [Rule] 段后，这里会按匹配顺序显示。",
-                               tint: .blue)
-            } else if filteredRules.isEmpty {
+                               message: "点右上角 + 新增规则，或到「配置」页导入配置。",
+                               tint: .blue,
+                               actionTitle: "新增规则") { showNewRule = true }
+            } else if filteredEntries.isEmpty {
                 EmptyStateView(systemImage: "magnifyingglass",
                                title: "没有匹配的规则",
-                               message: "换个关键词或清除策略过滤试试。",
+                               message: "换个关键词或清除筛选试试。",
                                tint: .blue,
-                               actionTitle: "清除过滤") {
+                               actionTitle: "清除筛选") {
                     searchText = ""
                     policyFilter = nil
+                    typeFilter = nil
                 }
             } else {
                 Section {
-                    ForEach(filteredRules, id: \.index) { item in
-                        ruleRow(index: item.index, rule: item.rule)
+                    ForEach(filteredEntries, id: \.entry.id) { item in
+                        ruleRow(index: item.index, entry: item.entry)
                     }
+                    .onMove(perform: isFiltering ? nil : moveRules)
+                    .onDelete(perform: deleteRules)
                 } header: {
                     OrbitSectionHeader(title: "规则",
                                        systemImage: "list.bullet.rectangle",
-                                       count: filteredRules.count,
+                                       count: filteredEntries.count,
                                        tint: .blue)
                 } footer: {
-                    Text("共 \(state.profile.rules.count) 条，显示 \(filteredRules.count) 条。规则自上而下匹配，命中第一条即决定策略；FINAL 为兜底规则。")
+                    Text("共 \(entries.count) 条，显示 \(filteredEntries.count) 条。规则自上而下匹配，命中第一条即决定策略；FINAL 为兜底。编辑按钮进入排序模式拖拽调整顺序\(isFiltering ? "（筛选时不可排序）" : "")；开关可临时禁用一条规则。")
                 }
             }
         }
@@ -65,31 +103,157 @@ struct RuleListView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button {
-                        policyFilter = nil
-                    } label: {
-                        Label("全部策略", systemImage: policyFilter == nil ? "checkmark" : "line.3.horizontal.decrease.circle")
-                    }
-                    ForEach(policies, id: \.self) { policy in
+                    Menu("按类型筛选") {
                         Button {
-                            policyFilter = policy
+                            typeFilter = nil
                         } label: {
-                            Label(policy, systemImage: policyFilter == policy ? "checkmark" : "circle")
+                            Label("全部类型",
+                                  systemImage: typeFilter == nil
+                                      ? "checkmark" : "circle")
+                        }
+                        ForEach(types, id: \.self) { type in
+                            Button {
+                                typeFilter = type
+                            } label: {
+                                Label(type,
+                                      systemImage: typeFilter == type
+                                          ? "checkmark" : "circle")
+                            }
+                        }
+                    }
+                    Menu("按策略筛选") {
+                        Button {
+                            policyFilter = nil
+                        } label: {
+                            Label("全部策略",
+                                  systemImage: policyFilter == nil
+                                      ? "checkmark" : "circle")
+                        }
+                        ForEach(policies, id: \.self) { policy in
+                            Button {
+                                policyFilter = policy
+                            } label: {
+                                Label(policy,
+                                      systemImage: policyFilter == policy
+                                          ? "checkmark" : "circle")
+                            }
                         }
                     }
                 } label: {
-                    Image(systemName: policyFilter == nil
+                    Image(systemName: (policyFilter == nil && typeFilter == nil)
                           ? "line.3.horizontal.decrease.circle"
                           : "line.3.horizontal.decrease.circle.fill")
                 }
-                .accessibilityLabel(policyFilter.map { "策略过滤：\($0)" }
-                                    ?? "按策略过滤")
+                .accessibilityLabel("筛选规则")
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        addPreset("PROTOCOL,UDP,REJECT")
+                    } label: {
+                        Label("一键 Block QUIC（UDP 拒绝）",
+                              systemImage: "bolt.slash")
+                    }
+                    Button {
+                        addPreset("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve")
+                        addPreset("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve")
+                        addPreset("DOMAIN-SUFFIX,local,DIRECT")
+                    } label: {
+                        Label("局域网直连预设", systemImage: "house")
+                    }
+                } label: {
+                    Image(systemName: "wand.and.stars")
+                }
+                .accessibilityLabel("快速预设")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                EditButton()
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showNewRule = true
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                }
+                .accessibilityLabel("新增规则")
+            }
+        }
+        .sheet(item: $editingEntry) { entry in
+            RuleEditorView(editing: entry).environmentObject(state)
+        }
+        .sheet(isPresented: $showNewRule) {
+            RuleEditorView(editing: nil).environmentObject(state)
+        }
+        .overlay(alignment: .bottom) {
+            if state.undoText != nil {
+                HStack(spacing: 12) {
+                    Text(state.undoLabel ?? "已删除")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Button("撤销") { state.performUndo() }
+                        .fontWeight(.bold)
+                    Button {
+                        state.clearUndo()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .liquidGlassCapsule(interactive: true)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+            }
+        }
+        .alert("提示", isPresented: Binding(
+            get: { editError != nil },
+            set: { if !$0 { editError = nil } })) {
+            Button("好", role: .cancel) { editError = nil }
+        } message: {
+            Text(editError ?? "")
         }
     }
 
-    private func ruleRow(index: Int, rule: Rule) -> some View {
-        HStack(spacing: 10) {
+    private func moveRules(fromOffsets: IndexSet, toOffset: Int) {
+        let newText = ProfileTextEditor.moveEntries(
+            in: "Rule", fromOffsets: fromOffsets, toOffset: toOffset,
+            text: state.profileText)
+        editError = state.applyEditedText(newText, action: "规则排序")
+    }
+
+    private func addPreset(_ line: String) {
+        guard !entries.contains(where: { $0.content == line }) else {
+            editError = "该预设规则已存在。"
+            return
+        }
+        let newText = ProfileTextEditor.insert(
+            line: line, into: "Rule", text: state.profileText,
+            atStart: true)
+        editError = state.applyEditedText(newText, action: "添加预设规则")
+    }
+
+    private func deleteRules(at offsets: IndexSet) {
+        state.markUndo(label: "删除 \(offsets.count) 条规则")
+        var newText = state.profileText
+        // 从后往前删，避免 occurrence 定位漂移。
+        for offset in offsets.sorted(by: >) {
+            let entry = filteredEntries[offset].entry
+            if let updated = ProfileTextEditor.delete(entry, text: newText) {
+                newText = updated
+            }
+        }
+        editError = state.applyEditedText(newText, action: "删除规则")
+        if editError != nil { state.clearUndo() }
+    }
+
+    private func ruleRow(index: Int,
+                         entry: ProfileTextEditor.Entry) -> some View {
+        let parts = ProfileTextEditor.splitTopLevel(entry.content)
+        let type = ruleType(entry)
+        let policy = ProfileTextEditor.rulePolicy(of: entry.content) ?? ""
+        let value = parts.count > 2 ? parts[1]
+            : (type == "FINAL" ? "" : (parts.count > 1 ? parts[1] : ""))
+        return HStack(spacing: 10) {
             Text("\(index + 1)")
                 .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -97,34 +261,72 @@ struct RuleListView: View {
                 .background(Circle().fill(Color.secondary.opacity(0.10)))
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(rule.type)
+                    Text(type)
                         .font(.caption2.weight(.bold))
                         .tracking(0.3)
-                        .foregroundStyle(typeColor(rule.type))
+                        .foregroundStyle(typeColor(type))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Capsule()
-                            .fill(typeColor(rule.type).opacity(0.12)))
-                    if !rule.options.isEmpty {
-                        Text(rule.options.keys.sorted().joined(separator: ", "))
-                            .font(.caption2)
+                            .fill(typeColor(type).opacity(0.12)))
+                    if !entry.enabled {
+                        Text("已禁用")
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
                     }
                 }
-                if !rule.value.isEmpty {
-                    Text(rule.value)
+                if !value.isEmpty {
+                    Text(value)
                         .font(.subheadline)
                         .lineLimit(2)
                         .truncationMode(.middle)
                 }
             }
             Spacer(minLength: 8)
-            PolicyPill(policy: rule.policy)
+            PolicyPill(policy: policy)
+            Toggle("", isOn: Binding(
+                get: { entry.enabled },
+                set: { enabled in
+                    if let newText = ProfileTextEditor.setEnabled(
+                        entry, enabled: enabled, text: state.profileText) {
+                        editError = state.applyEditedText(
+                            newText,
+                            action: enabled ? "启用规则" : "禁用规则")
+                    }
+                }))
+                .labelsHidden()
+                .accessibilityLabel("\(type) \(value) \(entry.enabled ? "已启用" : "已禁用")")
         }
         .padding(.vertical, 3)
+        .opacity(entry.enabled ? 1 : 0.45)
+        .contentShape(Rectangle())
+        .onTapGesture { editingEntry = entry }
+        .contextMenu {
+            Button {
+                editingEntry = entry
+            } label: {
+                Label("编辑规则", systemImage: "pencil")
+            }
+            Button {
+                let newText = ProfileTextEditor.insert(
+                    line: entry.content, into: "Rule",
+                    text: state.profileText)
+                editError = state.applyEditedText(newText, action: "复制规则")
+            } label: {
+                Label("复制规则", systemImage: "doc.on.doc")
+            }
+            Button(role: .destructive) {
+                if let newText = ProfileTextEditor.delete(
+                    entry, text: state.profileText) {
+                    editError = state.applyEditedText(
+                        newText, action: "删除规则")
+                }
+            } label: {
+                Label("删除规则", systemImage: "trash")
+            }
+        }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("第 \(index + 1) 条，\(rule.type) \(rule.value)，策略 \(rule.policy)")
+        .accessibilityLabel("第 \(index + 1) 条，\(type) \(value)，策略 \(policy)\(entry.enabled ? "" : "，已禁用")")
     }
 
     private func typeColor(_ type: String) -> Color {
@@ -135,6 +337,186 @@ struct RuleListView: View {
         case let t where t.hasPrefix("IP-CIDR"): return .orange
         case let t where t.hasPrefix("DOMAIN"): return .blue
         default: return .secondary
+        }
+    }
+}
+
+/// 规则编辑表单：类型选择（动态提示）、值、策略选择、选项。
+/// RULE-SET/DOMAIN-SET 的值即订阅 URL，可在此编辑更新间隔。
+struct RuleEditorView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let editing: ProfileTextEditor.Entry?
+
+    @State private var type = "DOMAIN-SUFFIX"
+    @State private var value = ""
+    @State private var policy = "DIRECT"
+    @State private var optionsText = ""
+    @State private var insertAtTop = false
+    @State private var errorMessage: String?
+    @State private var loaded = false
+
+    private static let types = [
+        "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD",
+        "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN", "DEST-PORT",
+        "SRC-IP", "SRC-PORT", "IN-PORT", "PROTOCOL",
+        "USER-AGENT", "URL-REGEX", "RULE-SET", "DOMAIN-SET",
+        "SCRIPT", "AND", "OR", "NOT", "FINAL",
+    ]
+
+    private var valueHint: String {
+        switch type {
+        case "DOMAIN", "DOMAIN-SUFFIX": return "域名，如 example.com"
+        case "DOMAIN-KEYWORD": return "关键词，如 ads"
+        case "DOMAIN-WILDCARD": return "通配域名，如 *.example.com"
+        case "IP-CIDR", "SRC-IP": return "网段，如 192.168.0.0/16"
+        case "IP-CIDR6": return "IPv6 网段，如 ::1/128"
+        case "GEOIP": return "国家码，如 CN"
+        case "IP-ASN": return "ASN 号，如 13335"
+        case "DEST-PORT", "SRC-PORT", "IN-PORT": return "端口，如 443"
+        case "PROTOCOL": return "TCP / UDP / ICMP"
+        case "USER-AGENT": return "UA 通配，如 *MicroMessenger*"
+        case "URL-REGEX": return "URL 正则"
+        case "RULE-SET", "DOMAIN-SET": return "规则集订阅 URL"
+        case "SCRIPT": return "脚本名"
+        case "AND", "OR", "NOT":
+            return "子规则组合，如 ((DOMAIN-SUFFIX,example.com),(DEST-PORT,443))"
+        case "FINAL": return "兜底规则无值"
+        default: return "规则值"
+        }
+    }
+
+    private var policyCandidates: [String] {
+        var items = ["DIRECT", "REJECT"]
+        items += state.profile.groups.map(\.name)
+        items += state.profile.proxies.map(\.name)
+        if !items.contains(policy) { items.append(policy) }
+        return items
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("类型", selection: $type) {
+                        ForEach(Self.types, id: \.self) { item in
+                            Text(item).tag(item)
+                        }
+                    }
+                    if type != "FINAL" {
+                        TextField(valueHint, text: $value)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .font(.system(.body, design: .monospaced))
+                    }
+                    Picker("策略", selection: $policy) {
+                        ForEach(policyCandidates, id: \.self) { item in
+                            Text(item).tag(item)
+                        }
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "规则",
+                                       systemImage: "list.bullet.rectangle",
+                                       tint: .blue)
+                } footer: {
+                    if type == "RULE-SET" || type == "DOMAIN-SET" {
+                        Text("规则集订阅：在下方选项填 update-interval=86400 控制刷新间隔；刷新入口在「配置 > 远程资源」。")
+                    } else if editing == nil {
+                        Text("新规则默认加到末尾（FINAL 之前请手动排序）；打开下方开关可加到最前面优先匹配。")
+                    }
+                }
+                Section {
+                    TextField("选项，如 no-resolve 或 update-interval=86400",
+                              text: $optionsText)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.system(.body, design: .monospaced))
+                    if editing == nil {
+                        Toggle("插入到最前面", isOn: $insertAtTop)
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "选项",
+                                       systemImage: "slider.horizontal.3",
+                                       tint: .gray)
+                }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "xmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(OrbitTheme.danger)
+                    }
+                }
+            }
+            .orbitListStyle(accent: .blue)
+            .navigationTitle(editing == nil ? "新增规则" : "编辑规则")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存") { save() }.bold()
+                }
+            }
+            .onAppear(perform: load)
+        }
+    }
+
+    private func load() {
+        guard !loaded else { return }
+        loaded = true
+        if let group = state.profile.groups.first {
+            policy = group.name
+        }
+        guard let entry = editing else { return }
+        let parts = ProfileTextEditor.splitTopLevel(entry.content)
+        guard let first = parts.first else { return }
+        type = first.uppercased()
+        policy = ProfileTextEditor.rulePolicy(of: entry.content) ?? "DIRECT"
+        if type == "FINAL" {
+            value = ""
+            optionsText = parts.dropFirst(2).joined(separator: ",")
+        } else if ["AND", "OR", "NOT"].contains(type) {
+            value = parts.count > 2
+                ? parts[1..<(parts.count - 1)].joined(separator: ",")
+                : ""
+            optionsText = ""
+        } else {
+            value = parts.count > 1 ? parts[1] : ""
+            optionsText = parts.dropFirst(3).joined(separator: ",")
+        }
+    }
+
+    private func save() {
+        let trimmedValue = value.trimmingCharacters(in: .whitespaces)
+        if type != "FINAL", trimmedValue.isEmpty {
+            errorMessage = "规则值不能为空。"; return
+        }
+        let options = optionsText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let line = ProfileTextEditor.ruleLine(
+            type: type, value: type == "FINAL" ? "" : trimmedValue,
+            policy: policy, options: options)
+        let newText: String
+        if let entry = editing {
+            guard let replaced = ProfileTextEditor.replace(
+                entry, with: line, text: state.profileText) else {
+                errorMessage = "原规则已不存在，请返回刷新。"
+                return
+            }
+            newText = replaced
+        } else {
+            newText = ProfileTextEditor.insert(
+                line: line, into: "Rule", text: state.profileText,
+                atStart: insertAtTop)
+        }
+        if let error = state.applyEditedText(
+            newText, action: editing == nil ? "新增规则" : "编辑规则") {
+            errorMessage = error
+        } else {
+            dismiss()
         }
     }
 }

@@ -1,0 +1,573 @@
+import SwiftUI
+import UIKit
+
+/// 通用段落条目编辑器（脚本/重写/Map Local/Host/Panel/General）：
+/// 列表 + 新增/编辑（原始行表单，带格式示例）+ 删除 + 启用开关
+/// + 拖拽排序。参考 Surge 的段落组织与 FlClash 的列表编辑习惯：
+/// 左滑删除、长按菜单、编辑按钮排序。
+struct SectionEntriesView: View {
+    @EnvironmentObject var state: AppState
+    let title: String
+    let section: String
+    let systemImage: String
+    let tint: Color
+    /// 新增/编辑表单的格式示例与说明。
+    let example: String
+    let footer: String
+    /// General 等 key=value 段不提供启用开关（注释掉即删除语义不同）。
+    var allowToggle: Bool = true
+    var allowReorder: Bool = true
+
+    @State private var editingEntry: ProfileTextEditor.Entry?
+    @State private var showNew = false
+    @State private var searchText = ""
+    @State private var editError: String?
+
+    private var entries: [ProfileTextEditor.Entry] {
+        ProfileTextEditor.entries(in: section, text: state.profileText)
+    }
+    private var filtered: [ProfileTextEditor.Entry] {
+        guard !searchText.isEmpty else { return entries }
+        return entries.filter {
+            $0.content.localizedCaseInsensitiveContains(searchText)
+        }
+    }
+
+    var body: some View {
+        List {
+            if entries.isEmpty {
+                EmptyStateView(systemImage: systemImage,
+                               title: "暂无\(title)",
+                               message: "点右上角 + 新增。示例：\n\(example)",
+                               tint: tint,
+                               actionTitle: "新增") { showNew = true }
+            } else {
+                Section {
+                    ForEach(filtered) { entry in
+                        entryRow(entry)
+                    }
+                    .onMove(perform: (allowReorder && searchText.isEmpty)
+                            ? move : nil)
+                    .onDelete(perform: delete)
+                } header: {
+                    OrbitSectionHeader(title: title, systemImage: systemImage,
+                                       count: filtered.count, tint: tint)
+                } footer: {
+                    Text(footer)
+                }
+            }
+        }
+        .orbitListStyle(accent: tint)
+        .navigationTitle(title)
+        .searchable(text: $searchText, prompt: "搜索")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { EditButton() }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showNew = true
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                }
+                .accessibilityLabel("新增\(title)")
+            }
+        }
+        .sheet(item: $editingEntry) { entry in
+            SectionEntryEditorView(title: title, section: section,
+                                   example: example, editing: entry)
+                .environmentObject(state)
+        }
+        .sheet(isPresented: $showNew) {
+            SectionEntryEditorView(title: title, section: section,
+                                   example: example, editing: nil)
+                .environmentObject(state)
+        }
+        .alert("提示", isPresented: Binding(
+            get: { editError != nil },
+            set: { if !$0 { editError = nil } })) {
+            Button("好", role: .cancel) { editError = nil }
+        } message: {
+            Text(editError ?? "")
+        }
+    }
+
+    private func entryRow(_ entry: ProfileTextEditor.Entry) -> some View {
+        HStack(spacing: 10) {
+            OrbitIconBadge(systemImage: systemImage,
+                           tint: entry.enabled ? tint : .gray, size: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.name ?? entry.content)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                if entry.name != nil {
+                    Text(entry.content)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+                if !entry.enabled {
+                    Text("已禁用").font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if allowToggle {
+                Toggle("", isOn: Binding(
+                    get: { entry.enabled },
+                    set: { enabled in
+                        if let newText = ProfileTextEditor.setEnabled(
+                            entry, enabled: enabled,
+                            text: state.profileText) {
+                            editError = state.applyEditedText(
+                                newText,
+                                action: enabled ? "启用\(title)"
+                                                : "禁用\(title)")
+                        }
+                    }))
+                    .labelsHidden()
+            }
+        }
+        .padding(.vertical, 2)
+        .opacity(entry.enabled ? 1 : 0.45)
+        .contentShape(Rectangle())
+        .onTapGesture { editingEntry = entry }
+        .contextMenu {
+            Button {
+                editingEntry = entry
+            } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+            Button {
+                UIPasteboard.general.string = entry.content
+            } label: {
+                Label("复制", systemImage: "doc.on.doc")
+            }
+            Button(role: .destructive) {
+                if let newText = ProfileTextEditor.delete(
+                    entry, text: state.profileText) {
+                    editError = state.applyEditedText(
+                        newText, action: "删除\(title)")
+                }
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                if let newText = ProfileTextEditor.delete(
+                    entry, text: state.profileText) {
+                    editError = state.applyEditedText(
+                        newText, action: "删除\(title)")
+                }
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                editingEntry = entry
+            } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+            .tint(.blue)
+        }
+    }
+
+    private func move(fromOffsets: IndexSet, toOffset: Int) {
+        let newText = ProfileTextEditor.moveEntries(
+            in: section, fromOffsets: fromOffsets, toOffset: toOffset,
+            text: state.profileText)
+        editError = state.applyEditedText(newText, action: "\(title)排序")
+    }
+
+    private func delete(at offsets: IndexSet) {
+        var newText = state.profileText
+        for offset in offsets.sorted(by: >) {
+            if let updated = ProfileTextEditor.delete(
+                filtered[offset], text: newText) {
+                newText = updated
+            }
+        }
+        editError = state.applyEditedText(newText, action: "删除\(title)")
+    }
+}
+
+/// 单条原始行编辑（等宽字体 + 示例 + 保存校验）。
+struct SectionEntryEditorView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let section: String
+    let example: String
+    let editing: ProfileTextEditor.Entry?
+
+    @State private var draft = ""
+    @State private var errorMessage: String?
+    @State private var loaded = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextEditor(text: $draft)
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 110)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } header: {
+                    OrbitSectionHeader(title: "\(title)条目",
+                                       systemImage: "square.and.pencil",
+                                       tint: .blue)
+                } footer: {
+                    Text("格式示例：\n\(example)\n保存时会校验整份配置，校验不过不写入。")
+                }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "xmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(OrbitTheme.danger)
+                    }
+                }
+            }
+            .orbitListStyle(accent: .blue)
+            .navigationTitle(editing == nil ? "新增\(title)" : "编辑\(title)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存") { save() }.bold()
+                }
+            }
+            .onAppear {
+                guard !loaded else { return }
+                loaded = true
+                draft = editing?.content ?? ""
+            }
+        }
+    }
+
+    private func save() {
+        let line = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else {
+            errorMessage = "内容不能为空。"; return
+        }
+        guard !line.contains("\n") else {
+            errorMessage = "一条条目只能写一行。"; return
+        }
+        let newText: String
+        if let entry = editing {
+            guard let replaced = ProfileTextEditor.replace(
+                entry, with: line, text: state.profileText) else {
+                errorMessage = "原条目已不存在，请返回刷新。"
+                return
+            }
+            newText = replaced
+        } else {
+            newText = ProfileTextEditor.insert(
+                line: line, into: section, text: state.profileText)
+        }
+        if let error = state.applyEditedText(
+            newText, action: editing == nil ? "新增\(title)"
+                                            : "编辑\(title)") {
+            errorMessage = error
+        } else {
+            dismiss()
+        }
+    }
+}
+
+// MARK: - 各段落编辑页（配置 > 配置内容 入口）
+
+struct ScriptEditorListView: View {
+    var body: some View {
+        SectionEntriesView(
+            title: "脚本", section: "Script",
+            systemImage: "curlybraces", tint: .purple,
+            example: "AdBlock = type=http-request, pattern=^https://ads\\.example\\.com, script-path=https://example.com/adblock.js, requires-body=false",
+            footer: "type 支持 http-request/http-response/cron/generic/rule/dns。开关可临时禁用脚本。")
+    }
+}
+
+struct RewriteEditorListView: View {
+    @EnvironmentObject var state: AppState
+    var body: some View {
+        List {
+            Section {
+                NavigationLink {
+                    SectionEntriesView(
+                        title: "URL 重写", section: "URL Rewrite",
+                        systemImage: "link", tint: .teal,
+                        example: "^https?://example\\.com/old https://example.com/new 302",
+                        footer: "格式：URL正则 替换地址 动作（302/307/reject/reject-200 等）。")
+                } label: {
+                    detailLabel("URL 重写", systemImage: "link",
+                                tint: .teal,
+                                count: count("URL Rewrite"))
+                }
+                NavigationLink {
+                    SectionEntriesView(
+                        title: "Header 重写", section: "Header Rewrite",
+                        systemImage: "text.badge.plus", tint: .teal,
+                        example: "http-request ^https?://example\\.com header-add X-Test value",
+                        footer: "格式：阶段 URL正则 操作 头名 [值]，操作为 header-add/header-del/header-replace。")
+                } label: {
+                    detailLabel("Header 重写",
+                                systemImage: "text.badge.plus", tint: .teal,
+                                count: count("Header Rewrite"))
+                }
+                NavigationLink {
+                    SectionEntriesView(
+                        title: "Body 重写", section: "Body Rewrite",
+                        systemImage: "doc.text.magnifyingglass", tint: .teal,
+                        example: "http-response ^https://example\\.com value abc",
+                        footer: "格式：阶段 URL正则 查找正则 替换文本；支持 http-response-jq 变体。")
+                } label: {
+                    detailLabel("Body 重写",
+                                systemImage: "doc.text.magnifyingglass",
+                                tint: .teal, count: count("Body Rewrite"))
+                }
+            } header: {
+                OrbitSectionHeader(title: "重写",
+                                   systemImage: "arrow.triangle.2.circlepath",
+                                   tint: .teal)
+            } footer: {
+                Text("每类重写可增删改、开关与排序；保存后热重载。")
+            }
+        }
+        .orbitListStyle(accent: .teal)
+        .navigationTitle("重写")
+    }
+
+    private func count(_ section: String) -> Int {
+        ProfileTextEditor.entries(in: section, text: state.profileText).count
+    }
+
+    private func detailLabel(_ title: String, systemImage: String,
+                             tint: Color, count: Int) -> some View {
+        HStack {
+            OrbitIconLabel(title: title, systemImage: systemImage, tint: tint)
+            Spacer()
+            Text("\(count)")
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.secondary.opacity(0.12)))
+        }
+    }
+}
+
+struct MapLocalEditorListView: View {
+    var body: some View {
+        SectionEntriesView(
+            title: "Map Local", section: "Map Local",
+            systemImage: "doc.badge.gearshape", tint: .orange,
+            example: "^http://example\\.com/json data-type=text data=\"{}\" status-code=200",
+            footer: "命中后不发上游，直接以本地数据合成响应。data-type 支持 text/tiny-gif/base64/file。")
+    }
+}
+
+struct HostEditorListView: View {
+    var body: some View {
+        SectionEntriesView(
+            title: "本地映射", section: "Host",
+            systemImage: "network", tint: .cyan,
+            example: "example.com = 1.2.3.4",
+            footer: "值可为固定 IP、别名域名、server:<dns> 或 script:<脚本名>；pattern 支持 * 通配。DNS 改动需重启连接生效。")
+    }
+}
+
+struct PanelEditorListView: View {
+    var body: some View {
+        SectionEntriesView(
+            title: "信息面板", section: "Panel",
+            systemImage: "rectangle.on.rectangle", tint: .pink,
+            example: "PanelA = title=\"标题\", content=\"内容\", style=info",
+            footer: "静态面板写 title/content；动态面板用 script-name 指向 type=generic 脚本。")
+    }
+}
+
+struct GeneralEditorListView: View {
+    var body: some View {
+        SectionEntriesView(
+            title: "通用参数", section: "General",
+            systemImage: "slider.horizontal.3", tint: .gray,
+            example: "dns-server = 223.5.5.5, 8.8.8.8",
+            footer: "常用键：loglevel、dns-server、encrypted-dns-server、fake-ip、ipv6、skip-proxy。DNS 类改动需重启连接生效。",
+            allowToggle: false, allowReorder: false)
+    }
+}
+
+/// MITM 编辑：总开关 + 域名列表增删（- 前缀为排除项）。
+struct MITMEditorView: View {
+    @EnvironmentObject var state: AppState
+    @State private var newHostname = ""
+    @State private var editError: String?
+
+    private var mitm: MITMConfig { state.profile.mitm }
+
+    var body: some View {
+        List {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { mitm.enabled },
+                    set: { setEnabled($0) })) {
+                    OrbitIconLabel(title: "启用 MITM",
+                                   systemImage: "lock.shield",
+                                   tint: .purple)
+                }
+            } footer: {
+                Text("开启后对下方域名做 HTTPS 解密（需在设置里安装并信任 CA 证书）。开关与域名改动保存后热重载，CA 本身需重启连接生成。")
+            }
+            Section {
+                if mitm.hostnames.isEmpty {
+                    Text("尚未添加域名")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(mitm.hostnames, id: \.self) { hostname in
+                    HStack(spacing: 10) {
+                        Image(systemName: hostname.hasPrefix("-")
+                              ? "minus.circle" : "checkmark.circle")
+                            .foregroundStyle(hostname.hasPrefix("-")
+                                             ? OrbitTheme.danger
+                                             : OrbitTheme.success)
+                        Text(hostname)
+                            .font(.subheadline.monospaced())
+                            .lineLimit(1)
+                    }
+                }
+                .onDelete(perform: deleteHostnames)
+                HStack(spacing: 8) {
+                    TextField("域名，如 *.example.com 或 -api.example.com",
+                              text: $newHostname)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.system(.body, design: .monospaced))
+                    Button("添加") { addHostname() }
+                        .disabled(newHostname
+                            .trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            } header: {
+                OrbitSectionHeader(title: "解密域名",
+                                   systemImage: "globe",
+                                   count: mitm.hostnames.count,
+                                   tint: .purple)
+            } footer: {
+                Text("支持 *.example.com 通配；- 前缀表示排除。左滑删除。")
+            }
+            Section {
+                NavigationLink {
+                    SectionEntriesView(
+                        title: "MITM 参数", section: "MITM",
+                        systemImage: "slider.horizontal.3", tint: .gray,
+                        example: "skip-server-cert-verify = true",
+                        footer: "ca-passphrase / ca-p12 / skip-server-cert-verify 等参数在此编辑。enable 与 hostname 建议用上方控件。",
+                        allowToggle: false, allowReorder: false)
+                } label: {
+                    OrbitIconLabel(title: "高级参数（原始行）",
+                                   systemImage: "curlybraces", tint: .gray)
+                }
+            }
+        }
+        .orbitListStyle(accent: .purple)
+        .navigationTitle("MITM")
+        .alert("提示", isPresented: Binding(
+            get: { editError != nil },
+            set: { if !$0 { editError = nil } })) {
+            Button("好", role: .cancel) { editError = nil }
+        } message: {
+            Text(editError ?? "")
+        }
+    }
+
+    private func setEnabled(_ enabled: Bool) {
+        let line = "enable = \(enabled ? "true" : "false")"
+        let newText = ProfileTextEditor.upsertNamed(
+            section: "MITM", line: line, text: state.profileText)
+        editError = state.applyEditedText(newText, action: "MITM 开关")
+    }
+
+    private func writeHostnames(_ hostnames: [String]) {
+        let line = "hostname = " + hostnames.joined(separator: ", ")
+        let newText: String
+        if hostnames.isEmpty,
+           let entry = ProfileTextEditor.entry(
+               named: "hostname", in: "MITM", text: state.profileText),
+           let deleted = ProfileTextEditor.delete(
+               entry, text: state.profileText) {
+            newText = deleted
+        } else {
+            newText = ProfileTextEditor.upsertNamed(
+                section: "MITM", line: line, text: state.profileText)
+        }
+        editError = state.applyEditedText(newText, action: "MITM 域名")
+    }
+
+    private func addHostname() {
+        let hostname = newHostname
+            .trimmingCharacters(in: .whitespaces)
+        guard !hostname.isEmpty, !mitm.hostnames.contains(hostname)
+        else { return }
+        writeHostnames(mitm.hostnames + [hostname])
+        newHostname = ""
+    }
+
+    private func deleteHostnames(at offsets: IndexSet) {
+        var hostnames = mitm.hostnames
+        hostnames.remove(atOffsets: offsets)
+        writeHostnames(hostnames)
+    }
+}
+
+/// 已安装模块文本编辑（等宽 + 保存校验由模块合并解析兜底）。
+struct ModuleTextEditorView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let module: InstalledModule
+    @State private var draft = ""
+    @State private var errorMessage: String?
+    @State private var loaded = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                TextEditor(text: $draft)
+                    .font(.system(.footnote, design: .monospaced))
+                    .lineSpacing(2)
+                    .scrollContentBackground(.hidden)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                if let errorMessage {
+                    Divider()
+                    Label(errorMessage, systemImage: "xmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(OrbitTheme.danger)
+                        .padding(10)
+                }
+            }
+            .navigationTitle("编辑模块")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存") {
+                        if let error = state.updateModuleText(
+                            id: module.id, text: draft) {
+                            errorMessage = error
+                        } else {
+                            dismiss()
+                        }
+                    }
+                    .bold()
+                }
+            }
+            .onAppear {
+                guard !loaded else { return }
+                loaded = true
+                draft = module.text
+            }
+        }
+    }
+}

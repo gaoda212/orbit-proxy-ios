@@ -52,10 +52,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var tcpBridge: Tun2SocksBridge?
     /// 周期测速任务（stopTunnel 时取消）。
     private var latencyTask: Task<Void, Never>?
+    /// 当前规则引擎（热重载时原地更新 profile，数据路径不中断）。
+    private var engine: RuleEngine?
 
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
         let engine = SharedConfig.makeEngine()
+        self.engine = engine
+        observeProfileChanges()
         // 载入上次测速结果，url-test / fallback 启动即可选优，不必等首轮测速。
         engine.latencies = LatencyTester.loadLatencies()
         let server = LocalProxyServer(engine: engine)
@@ -231,6 +235,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxyServer = nil
         localAPIServer?.stop()
         localAPIServer = nil
+        engine = nil
+        CFNotificationCenterRemoveEveryObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque())
         completionHandler()
     }
 
@@ -290,7 +298,56 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data,
                                    completionHandler: ((Data?) -> Void)? = nil) {
-        // 预留：App 可通过 sendProviderMessage 查询状态/流量，后续实现。
-        completionHandler?(nil)
+        // App 可发 "reload" 立即热重载配置（Darwin 通知的兜底通道）。
+        if String(decoding: messageData, as: UTF8.self) == "reload" {
+            reloadProfile()
+            completionHandler?(Data("ok".utf8))
+        } else {
+            completionHandler?(nil)
+        }
+    }
+
+    // MARK: - 配置热重载
+
+    /// 监听 App 的配置变更 Darwin 通知（编辑节点/规则/策略组、
+    /// 切换策略选择、开关模块后发出）。
+    private func observeProfileChanges() {
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let provider = Unmanaged<PacketTunnelProvider>
+                    .fromOpaque(observer).takeUnretainedValue()
+                provider.reloadProfile()
+            },
+            SharedConfig.profileChangedNotification as CFString,
+            nil, .deliverImmediately)
+    }
+
+    /// 重读生效配置并原地更新引擎：节点/策略组/规则/重写/脚本
+    /// 列表即时生效，已建立连接不受影响。DNS 上游/Fake-IP、
+    /// MITM CA、网络设置属启动期组件，改动需重启连接。
+    private func reloadProfile() {
+        guard let engine else { return }
+        let result = SurgeParser.parse(SharedConfig.effectiveProfileText())
+        engine.update(profile: result.profile)
+        Upstream.registerNodes(result.profile.proxies)
+        var selections = engine.selections
+        selections.merge(SharedConfig.loadSelections()) { _, new in new }
+        engine.selections = selections
+        engine.outboundMode = SharedConfig.outboundMode()
+        if let server = proxyServer {
+            if !result.profile.scripts.isEmpty {
+                let adapter = ScriptHookAdapter(profile: result.profile)
+                server.scriptHook = adapter
+                Task { _ = await adapter.engine.prefetchScripts() }
+            } else {
+                server.scriptHook = nil
+            }
+        }
+        NSLog("[Orbit] 配置已热重载：\(result.profile.proxies.count) 节点 "
+              + "\(result.profile.groups.count) 组 "
+              + "\(result.profile.rules.count) 规则")
     }
 }

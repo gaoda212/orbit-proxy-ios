@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 策略页：策略组与节点列表、延迟着色、点选切换（select 组）、
 /// 按组/全部测速、搜索、按延迟排序、节点详情。
@@ -7,6 +8,16 @@ struct ProxyListView: View {
     @State private var searchText = ""
     @State private var sortByLatency = false
     @State private var detailNode: ProxyNode?
+    @State private var editingNode: ProxyNode?
+    @State private var showNewNode = false
+    @State private var showImportNodes = false
+    @State private var editingGroup: ProxyGroup?
+    @State private var showNewGroup = false
+    @State private var deletingNode: ProxyNode?
+    @State private var deletingGroup: ProxyGroup?
+    @State private var editError: String?
+    @State private var hideUnreachable = false
+    @State private var showNodeManager = false
 
     var body: some View {
         NavigationStack {
@@ -65,6 +76,7 @@ struct ProxyListView: View {
                             Text("配置顺序").tag(false)
                             Text("延迟优先").tag(true)
                         }
+                        Toggle("隐藏不可达", isOn: $hideUnreachable)
                     } label: {
                         Image(systemName: sortByLatency
                               ? "arrow.up.arrow.down.circle.fill"
@@ -79,12 +91,101 @@ struct ProxyListView: View {
                         Button("全部测速") { Task { await state.testAllNodes() } }
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            showNewNode = true
+                        } label: {
+                            Label("新增节点", systemImage: "plus")
+                        }
+                        Button {
+                            showImportNodes = true
+                        } label: {
+                            Label("导入分享链接", systemImage: "link.badge.plus")
+                        }
+                        Button {
+                            showNewGroup = true
+                        } label: {
+                            Label("新增策略组",
+                                  systemImage: "square.stack.3d.up.badge.plus")
+                        }
+                        Button {
+                            showNodeManager = true
+                        } label: {
+                            Label("管理节点（多选删除）",
+                                  systemImage: "checklist")
+                        }
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                    }
+                    .accessibilityLabel("新增")
+                }
             }
             .onAppear { state.refreshLatencies() }
             .sheet(item: $detailNode) { node in
                 NodeDetailView(node: node)
+                    .environmentObject(state)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+            }
+            .sheet(item: $editingNode) { node in
+                NodeEditorView(editing: node).environmentObject(state)
+            }
+            .sheet(isPresented: $showNewNode) {
+                NodeEditorView(editing: nil).environmentObject(state)
+            }
+            .sheet(isPresented: $showImportNodes) {
+                ImportNodesView().environmentObject(state)
+            }
+            .sheet(item: $editingGroup) { group in
+                GroupEditorView(editing: group).environmentObject(state)
+            }
+            .sheet(isPresented: $showNewGroup) {
+                GroupEditorView(editing: nil).environmentObject(state)
+            }
+            .sheet(isPresented: $showNodeManager) {
+                NodeManagerView().environmentObject(state)
+            }
+            .overlay(alignment: .bottom) {
+                if state.undoText != nil {
+                    HStack(spacing: 12) {
+                        Text(state.undoLabel ?? "已删除")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button("撤销") { state.performUndo() }
+                            .fontWeight(.bold)
+                        Button {
+                            state.clearUndo()
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .liquidGlassCapsule(interactive: true)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.4, dampingFraction: 0.85),
+                       value: state.undoText != nil)
+            .sheet(item: $deletingNode) { node in
+                DeletePolicyView(name: node.name, isGroup: false)
+                    .environmentObject(state)
+                    .presentationDetents([.medium, .large])
+            }
+            .sheet(item: $deletingGroup) { group in
+                DeletePolicyView(name: group.name, isGroup: true)
+                    .environmentObject(state)
+                    .presentationDetents([.medium, .large])
+            }
+            .alert("提示", isPresented: Binding(
+                get: { editError != nil },
+                set: { if !$0 { editError = nil } })) {
+                Button("好", role: .cancel) { editError = nil }
+            } message: {
+                Text(editError ?? "")
             }
         }
     }
@@ -119,6 +220,26 @@ struct ProxyListView: View {
                     .lineLimit(1)
                 KindBadge(text: group.kind.rawValue)
                 Spacer()
+                if group.kind == .select {
+                    Button {
+                        state.useFastest(group: group)
+                    } label: {
+                        Label("用最快", systemImage: "bolt.fill")
+                    }
+                    .font(.caption.weight(.medium))
+                    .textCase(nil)
+                    .controlSize(.small)
+                    .liquidGlassButtonStyle()
+                }
+                Button {
+                    editingGroup = group
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
+                .font(.caption.weight(.medium))
+                .textCase(nil)
+                .controlSize(.small)
+                .liquidGlassButtonStyle()
                 if state.testingGroups.contains(group.name) {
                     ProgressView().controlSize(.small)
                 } else {
@@ -211,11 +332,19 @@ struct ProxyListView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            if let node = state.profile.proxy(named: member) {
+            if let node = state.profile.proxy(named: member),
+               node.kind != .direct, node.kind != .reject {
+                nodeActions(node)
+            } else if let subgroup = state.profile.group(named: member) {
                 Button {
-                    detailNode = node
+                    editingGroup = subgroup
                 } label: {
-                    Label("查看节点详情", systemImage: "info.circle")
+                    Label("编辑策略组", systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    deletingGroup = subgroup
+                } label: {
+                    Label("删除策略组", systemImage: "trash")
                 }
             }
         }
@@ -254,6 +383,80 @@ struct ProxyListView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu { nodeActions(node) }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                deletingNode = node
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                editingNode = node
+            } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+            .tint(.blue)
+        }
+        .swipeActions(edge: .leading) {
+            Button {
+                Task { await state.testNode(node) }
+            } label: {
+                Label("测速", systemImage: "speedometer")
+            }
+            .tint(.teal)
+        }
+    }
+
+    @ViewBuilder
+    private func nodeActions(_ node: ProxyNode) -> some View {
+        Button {
+            editingNode = node
+        } label: {
+            Label("编辑节点", systemImage: "pencil")
+        }
+        Button {
+            duplicateNode(node)
+        } label: {
+            Label("复制节点", systemImage: "doc.on.doc")
+        }
+        Button {
+            Task { await state.testNode(node) }
+        } label: {
+            Label("测速", systemImage: "speedometer")
+        }
+        Button {
+            UIPasteboard.general.string =
+                SubscriptionImport.surgeLine(for: node)
+        } label: {
+            Label("复制节点行", systemImage: "doc.on.clipboard")
+        }
+        Button {
+            detailNode = node
+        } label: {
+            Label("查看详情", systemImage: "info.circle")
+        }
+        Button(role: .destructive) {
+            deletingNode = node
+        } label: {
+            Label("删除节点", systemImage: "trash")
+        }
+    }
+
+    private func duplicateNode(_ node: ProxyNode) {
+        var name = node.name + " 副本"
+        var n = 2
+        let used = Set(state.profile.proxies.map(\.name)
+                       + state.profile.groups.map(\.name))
+        while used.contains(name) {
+            name = "\(node.name) 副本 \(n)"; n += 1
+        }
+        let copy = ProxyNode(name: name, kind: node.kind, host: node.host,
+                             port: node.port, username: node.username,
+                             password: node.password, options: node.options)
+        let newText = ProfileTextEditor.insert(
+            line: SubscriptionImport.surgeLine(for: copy),
+            into: "Proxy", text: state.profileText)
+        editError = state.applyEditedText(newText, action: "复制节点")
     }
 
     // MARK: - 过滤与排序
@@ -275,9 +478,16 @@ struct ProxyListView: View {
     }
 
     private func sortedMembers(_ group: ProxyGroup) -> [String] {
-        let members = searchText.isEmpty || group.name.localizedCaseInsensitiveContains(searchText)
+        var members = searchText.isEmpty || group.name.localizedCaseInsensitiveContains(searchText)
             ? group.members
             : group.members.filter { $0.localizedCaseInsensitiveContains(searchText) }
+        if hideUnreachable, !state.latencies.isEmpty {
+            members = members.filter {
+                $0 == "DIRECT" || $0 == "REJECT"
+                    || state.latencies[$0] != nil
+                    || state.profile.group(named: $0) != nil
+            }
+        }
         guard sortByLatency else { return members }
         return members.sorted {
             (state.latencies[$0] ?? Int.max) < (state.latencies[$1] ?? Int.max)
@@ -285,6 +495,9 @@ struct ProxyListView: View {
     }
 
     private func sortedNodes(_ nodes: [ProxyNode]) -> [ProxyNode] {
+        let nodes = (hideUnreachable && !state.latencies.isEmpty)
+            ? nodes.filter { state.latencies[$0.name] != nil }
+            : nodes
         guard sortByLatency else { return nodes }
         return nodes.sorted {
             (state.latencies[$0.name] ?? Int.max) < (state.latencies[$1.name] ?? Int.max)
@@ -297,6 +510,7 @@ struct NodeDetailView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     let node: ProxyNode
+    @State private var showEditor = false
 
     private var visibleOptions: [(key: String, value: String)] {
         let sensitive = ["password", "uuid", "psk", "token",
@@ -383,9 +597,24 @@ struct NodeDetailView: View {
             .navigationTitle(node.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Task { await state.testNode(node) }
+                    } label: {
+                        Label("测速", systemImage: "speedometer")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if node.kind != .direct && node.kind != .reject {
+                        Button("编辑") { showEditor = true }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
                 }
+            }
+            .sheet(isPresented: $showEditor) {
+                NodeEditorView(editing: node).environmentObject(state)
             }
         }
     }

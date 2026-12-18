@@ -54,6 +54,11 @@ final class AppState: ObservableObject {
     private var lastTotalsSample: (upload: Int64, download: Int64, at: Date)?
     /// 已安装模块（独立开关/订阅更新）。
     @Published private(set) var modules: [InstalledModule] = []
+    /// 当前配置的版本快照（最新在前，最多 30 个）。
+    @Published private(set) var snapshots: [ProfileSnapshot] = []
+    /// 最近一次删除前的配置文本（Undo 用，Pipe 式多选删除撤销）。
+    @Published private(set) var undoText: String?
+    @Published private(set) var undoLabel: String?
     /// cron / generic 脚本调度器（配置变化时同步）。
     let scriptScheduler = ScriptScheduler()
 
@@ -74,6 +79,8 @@ final class AppState: ObservableObject {
         activeProfileID = library.activeID
         selections = SharedConfig.loadSelections()
         modules = SharedConfig.loadModules()
+        snapshots = SharedConfig.loadSnapshots()
+            .filter { $0.profileID == activeProfileID }
         reparse()
         refreshLatencies()
         refreshTraffic()
@@ -438,6 +445,230 @@ final class AppState: ObservableObject {
         } catch {
             return "导入失败：\(error.localizedDescription)"
         }
+    }
+
+    // MARK: - 结构化编辑（节点/策略组/规则/脚本/重写/MITM）
+
+    /// 提交一次结构化编辑：先解析校验新文本，出现**新增**错误
+    /// 则拒绝提交并返回错误说明（原配置不丢）；通过则写回
+    /// profileText（didSet 落盘 + 发热重载通知给 Tunnel）。
+    /// 返回 nil 表示成功。
+    @discardableResult
+    func applyEditedText(_ newText: String, action: String) -> String? {
+        guard newText != profileText else { return nil }
+        let oldErrors = SurgeParser.parse(profileText).issues
+            .filter { $0.level == .error }.map(\.message)
+        var remaining = oldErrors
+        var newErrors: [String] = []
+        for issue in SurgeParser.parse(newText).issues
+        where issue.level == .error {
+            if let idx = remaining.firstIndex(of: issue.message) {
+                remaining.remove(at: idx)
+            } else {
+                newErrors.append(issue.line > 0
+                    ? "第 \(issue.line) 行：\(issue.message)"
+                    : issue.message)
+            }
+        }
+        guard newErrors.isEmpty else {
+            let message = "保存失败，配置未改动：\n"
+                + newErrors.prefix(5).joined(separator: "\n")
+            log("\(action)被校验拦截：\(newErrors.first ?? "")")
+            return message
+        }
+        recordSnapshot(label: action)
+        profileText = newText
+        log("\(action)（已保存，运行中的隧道热重载）")
+        return nil
+    }
+
+    /// 从分享链接/剪贴板文本导入节点（多行 URI、base64 订阅、
+    /// Surge 节点行均可）：合并进当前配置，重名自动加后缀，
+    /// 并把新节点加入第一个 select 组（无则新建 Proxy 组）。
+    /// 返回结果说明。
+    func importNodes(fromText text: String) -> String {
+        let nodes = NodeURI.parseSubscription(text: text)
+        guard !nodes.isEmpty else {
+            return "没有解析出节点。支持 ss:// trojan:// vless:// "
+                + "vmess:// hysteria2:// tuic:// snell:// 等分享链接，"
+                + "也可粘贴整段订阅内容。"
+        }
+        var used = Set(profile.proxies.map(\.name)
+                       + profile.groups.map(\.name)
+                       + ["DIRECT", "REJECT"])
+        var renamed: [ProxyNode] = []
+        for node in nodes {
+            var name = node.name
+            if used.contains(name) {
+                var n = 2
+                while used.contains("\(node.name) \(n)") { n += 1 }
+                name = "\(node.name) \(n)"
+            }
+            used.insert(name)
+            renamed.append(name == node.name ? node : ProxyNode(
+                name: name, kind: node.kind, host: node.host,
+                port: node.port, username: node.username,
+                password: node.password, options: node.options))
+        }
+        var newText = profileText
+        for node in renamed {
+            newText = ProfileTextEditor.insert(
+                line: SubscriptionImport.surgeLine(for: node),
+                into: "Proxy", text: newText)
+            if let section = SubscriptionImport
+                .wireguardSectionText(for: node)
+                ?? SubscriptionImport.tailscaleSectionText(for: node) {
+                if !newText.hasSuffix("\n") { newText += "\n" }
+                newText += "\n" + section + "\n"
+            }
+        }
+        // 加入第一个 select 组，方便立刻选用；没有则新建。
+        if let group = profile.groups.first(where: { $0.kind == .select }),
+           let entry = ProfileTextEditor.entry(
+               named: group.name, in: "Proxy Group", text: newText) {
+            let line = ProfileTextEditor.groupLine(
+                name: group.name, kind: group.kind,
+                members: group.members + renamed.map(\.name),
+                testURL: group.testURL, interval: group.interval,
+                timeout: group.timeout, tolerance: group.tolerance,
+                policyPath: group.policyPath,
+                updateInterval: group.updateInterval,
+                options: group.options, conditions: group.conditions)
+            newText = ProfileTextEditor.replace(
+                entry, with: line, text: newText) ?? newText
+        } else {
+            newText = ProfileTextEditor.insert(
+                line: ProfileTextEditor.groupLine(
+                    name: "Proxy", kind: .select,
+                    members: renamed.map(\.name) + ["DIRECT"]),
+                into: "Proxy Group", text: newText)
+        }
+        if let error = applyEditedText(newText, action: "导入节点") {
+            return error
+        }
+        return "已导入 \(renamed.count) 个节点："
+            + renamed.map(\.name).joined(separator: "、")
+    }
+
+    /// 单节点测速（节点行长按/左滑触发）。
+    func testNode(_ node: ProxyNode) async {
+        await performTest(nodes: [node], timeout: 5, label: node.name)
+    }
+
+    /// 编辑已安装模块的文本内容（保留开关/来源/参数）。
+    @discardableResult
+    func updateModuleText(id: String, text: String) -> String? {
+        guard let index = modules.firstIndex(where: { $0.id == id })
+        else { return "模块不存在。" }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "模块内容不能为空。" }
+        modules[index].text = trimmed
+        modules[index].updatedAt = Date()
+        if let name = ModuleImporter.parseMetadata(trimmed).name {
+            modules[index].name = name
+        }
+        SharedConfig.saveModules(modules)
+        reparse()
+        SharedConfig.postProfileChangedNotification()
+        log("模块已编辑：\(modules[index].name)（隧道热重载）")
+        return nil
+    }
+
+    // MARK: - 快照 / Undo / 导入审查 / 删除替代（参考 Pipe）
+
+    /// 编辑前留快照（同文本不重复，每配置最多 30 个）。
+    func recordSnapshot(label: String) {
+        let snapshot = ProfileSnapshot(
+            profileID: activeProfileID, label: label, text: profileText)
+        snapshots = ProfileSnapshot.inserting(snapshot, into: snapshots)
+        var all = SharedConfig.loadSnapshots()
+            .filter { $0.profileID != activeProfileID }
+        all += snapshots
+        SharedConfig.saveSnapshots(all)
+    }
+
+    func restoreSnapshot(_ snapshot: ProfileSnapshot) {
+        recordSnapshot(label: "恢复快照前")
+        profileText = snapshot.text
+        log("已恢复快照：\(snapshot.label)")
+    }
+
+    func deleteSnapshot(_ snapshot: ProfileSnapshot) {
+        snapshots.removeAll { $0.id == snapshot.id }
+        var all = SharedConfig.loadSnapshots()
+            .filter { $0.profileID != activeProfileID }
+        all += snapshots
+        SharedConfig.saveSnapshots(all)
+    }
+
+    /// 删除类操作前登记 Undo 点。
+    func markUndo(label: String) {
+        undoText = profileText
+        undoLabel = label
+    }
+
+    func performUndo() {
+        guard let undoText else { return }
+        profileText = undoText
+        log("已撤销：\(undoLabel ?? "删除")")
+        self.undoText = nil
+        undoLabel = nil
+    }
+
+    func clearUndo() {
+        undoText = nil
+        undoLabel = nil
+    }
+
+    /// 导入审查：只解析不写入，返回将导入的节点与重名提示。
+    func previewImport(fromText text: String)
+        -> (nodes: [ProxyNode], renamed: [String]) {
+        let nodes = NodeURI.parseSubscription(text: text)
+        let used = Set(profile.proxies.map(\.name)
+                       + profile.groups.map(\.name)
+                       + ["DIRECT", "REJECT"])
+        let renamed = nodes.filter { used.contains($0.name) }
+            .map(\.name)
+        return (nodes, renamed)
+    }
+
+    /// 删除节点/组并把引用替换为指定替代策略（Pipe Replace With）。
+    @discardableResult
+    func deletePolicy(name: String, isGroup: Bool,
+                      replacement: String) -> String? {
+        let section = isGroup ? "Proxy Group" : "Proxy"
+        guard let entry = ProfileTextEditor.entry(
+            named: name, in: section, text: profileText),
+              var newText = ProfileTextEditor.delete(
+                entry, text: profileText) else {
+            return "「\(name)」不存在。"
+        }
+        if replacement == "DIRECT" {
+            newText = ProfileTextEditor.removeReferences(
+                to: name, text: newText)
+        } else {
+            // 组内成员直接换名；规则策略换名。renameReferences
+            // 同时处理两者，正是替代语义。
+            newText = ProfileTextEditor.renameReferences(
+                from: name, to: replacement, text: newText)
+        }
+        markUndo(label: "删除\(name)")
+        return applyEditedText(
+            newText, action: isGroup ? "删除策略组" : "删除节点")
+    }
+
+    /// select 组一键用最快成员（Pipe Use Fastest）。
+    func useFastest(group: ProxyGroup) {
+        let nodes = LatencyTester.expandedNodes(
+            of: group, profile: profile)
+        guard let best = nodes
+            .filter({ latencies[$0.name] != nil })
+            .min(by: { (latencies[$0.name] ?? .max)
+                       < (latencies[$1.name] ?? .max) }) else {
+            log("\(group.name)：暂无测速数据，先测速")
+            return
+        }
+        select(group: group.name, member: best.name)
     }
 
     /// 恢复内置示例配置。

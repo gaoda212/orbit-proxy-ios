@@ -119,3 +119,34 @@ public struct ProfileLibrary: Codable, Equatable, Sendable {
         profiles[index].updatedAt = Date()
     }
 }
+
+/// 配置版本快照（Pipe 式本地快照）：每次结构化编辑/文本保存前
+/// 自动留一份，每份配置最多保留 30 个，可一键恢复。
+public struct ProfileSnapshot: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var profileID: String
+    public var createdAt: Date
+    public var label: String
+    public var text: String
+
+    public init(id: String = UUID().uuidString, profileID: String,
+                createdAt: Date = Date(), label: String, text: String) {
+        self.id = id
+        self.profileID = profileID
+        self.createdAt = createdAt
+        self.label = label
+        self.text = text
+    }
+
+    /// 插入新快照并裁剪到上限（同文本不重复留）。
+    public static func inserting(_ snapshot: ProfileSnapshot,
+                                 into list: [ProfileSnapshot],
+                                 limit: Int = 30) -> [ProfileSnapshot] {
+        if list.first?.text == snapshot.text { return list }
+        var result = [snapshot] + list
+        if result.count > limit {
+            result.removeLast(result.count - limit)
+        }
+        return result
+    }
+}

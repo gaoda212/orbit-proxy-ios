@@ -1,0 +1,973 @@
+import SwiftUI
+import UIKit
+
+/// 节点编辑表单（参考 sing-box SFI / Hiddify / NekoBox 的动态字段）：
+/// 协议切换时字段随之变化；未覆盖的高级参数在「高级参数」里
+/// 以 key=value 逐行编辑，不丢已有配置。保存走
+/// AppState.applyEditedText 校验后写回并热重载。
+struct NodeEditorView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    /// 编辑已有节点时传入；新建为 nil。presetKind 为新建默认协议。
+    let editing: ProxyNode?
+    var presetKind: ProxyNode.Kind = .ss
+
+    @State private var name = ""
+    @State private var kind: ProxyNode.Kind = .ss
+    @State private var host = ""
+    @State private var port = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var fields: [String: String] = [:]
+    @State private var toggles: [String: Bool] = [:]
+    @State private var extraOptions = ""
+    @State private var errorMessage: String?
+    @State private var loaded = false
+
+    private static let kinds: [(ProxyNode.Kind, String)] = [
+        (.ss, "Shadowsocks"), (.trojan, "Trojan"),
+        (.vless, "VLESS"), (.vmess, "VMess"),
+        (.hysteria2, "Hysteria2"), (.tuic, "TUIC"),
+        (.snell, "Snell"), (.wireguard, "WireGuard"),
+        (.tailscale, "Tailscale"), (.trusttunnel, "TrustTunnel"),
+        (.socks5, "SOCKS5"), (.http, "HTTP"), (.https, "HTTPS"),
+        (.direct, "DIRECT"), (.reject, "REJECT"),
+    ]
+
+    /// 各协议表单字段：(options 键, 标签, 是否敏感)。
+    private func fieldSpecs(for kind: ProxyNode.Kind)
+        -> [(key: String, label: String, secure: Bool)] {
+        switch kind {
+        case .ss:
+            return [("encrypt-method", "加密方式", false),
+                    ("obfs", "混淆 obfs（http/tls）", false),
+                    ("obfs-host", "混淆域名", false),
+                    ("plugin", "插件 plugin", false)]
+        case .trojan:
+            return [("sni", "SNI", false),
+                    ("ws-path", "WebSocket 路径", false),
+                    ("ws-headers", "WS 请求头", false),
+                    ("transport", "传输（grpc）", false),
+                    ("grpc-service-name", "gRPC 服务名", false)]
+        case .vless:
+            return [("uuid", "UUID", true),
+                    ("flow", "Flow（xtls-rprx-vision）", false),
+                    ("sni", "SNI", false),
+                    ("security", "安全（tls/reality）", false),
+                    ("pbk", "REALITY 公钥 pbk", true),
+                    ("sid", "REALITY Short ID", false),
+                    ("spx", "REALITY SpiderX", false),
+                    ("fp", "指纹 fp", false),
+                    ("ws-path", "WebSocket 路径", false),
+                    ("ws-headers", "WS 请求头", false),
+                    ("transport", "传输（grpc）", false),
+                    ("grpc-service-name", "gRPC 服务名", false)]
+        case .vmess:
+            return [("uuid", "UUID", true),
+                    ("encrypt-method", "加密方式", false),
+                    ("alter-id", "Alter ID", false),
+                    ("sni", "SNI", false),
+                    ("ws-path", "WebSocket 路径", false),
+                    ("ws-headers", "WS 请求头", false),
+                    ("transport", "传输（grpc）", false),
+                    ("grpc-service-name", "gRPC 服务名", false)]
+        case .hysteria2:
+            return [("sni", "SNI", false),
+                    ("obfs", "混淆（salamander/gecko）", false),
+                    ("obfs-password", "混淆密码", true),
+                    ("port-range", "端口跳跃范围", false),
+                    ("up", "上行带宽 Mbps", false),
+                    ("down", "下行带宽 Mbps", false),
+                    ("alpn", "ALPN", false),
+                    ("pinsha256", "证书指纹 pinsha256", false)]
+        case .tuic:
+            return [("uuid", "UUID", true),
+                    ("sni", "SNI", false),
+                    ("congestion-control", "拥塞控制", false),
+                    ("alpn", "ALPN", false),
+                    ("heartbeat-interval", "心跳间隔 ms", false)]
+        case .snell:
+            return [("psk", "PSK", true),
+                    ("version", "版本（4/5）", false),
+                    ("obfs", "混淆 obfs（http/tls）", false),
+                    ("obfs-host", "混淆域名", false)]
+        case .wireguard:
+            return [("section-name", "段名 section-name", false)]
+        case .tailscale:
+            return [("section-name", "段名 section-name", false)]
+        case .trusttunnel:
+            return [("protocol", "协议（http2/http3）", false),
+                    ("sni", "SNI", false),
+                    ("addresses", "地址列表 addresses", false)]
+        case .socks5, .http, .https, .direct, .reject:
+            return []
+        }
+    }
+
+    private func toggleSpecs(for kind: ProxyNode.Kind)
+        -> [(key: String, label: String)] {
+        var specs: [(String, String)] = []
+        if [.vless, .vmess].contains(kind) {
+            specs.append(("tls", "TLS"))
+            specs.append(("ws", "WebSocket"))
+        }
+        if kind == .trojan { specs.append(("ws", "WebSocket")) }
+        if [.trojan, .vless, .vmess, .hysteria2, .tuic, .https,
+            .trusttunnel].contains(kind) {
+            specs.append(("skip-cert-verify", "跳过证书校验"))
+        }
+        if ![.direct, .reject, .wireguard, .tailscale].contains(kind) {
+            specs.append(("udp-relay", "UDP 转发"))
+        }
+        return specs
+    }
+
+    private var needsHostPort: Bool {
+        ![.direct, .reject, .wireguard, .tailscale].contains(kind)
+    }
+    private var needsUsername: Bool {
+        [.socks5, .http, .https, .trusttunnel].contains(kind)
+    }
+    private var needsPassword: Bool {
+        [.ss, .trojan, .hysteria2, .tuic, .trusttunnel,
+         .socks5, .http, .https].contains(kind)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("节点名称", text: $name)
+                        .autocorrectionDisabled()
+                    Picker("协议", selection: $kind) {
+                        ForEach(Self.kinds, id: \.0) { item in
+                            Text(item.1).tag(item.0)
+                        }
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "基本", systemImage: "server.rack",
+                                       tint: .teal)
+                } footer: {
+                    if editing != nil {
+                        Text("改名会自动同步策略组成员与规则策略引用。")
+                    }
+                }
+                if needsHostPort {
+                    Section {
+                        TextField("服务器地址", text: $host)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        TextField("端口", text: $port)
+                            .keyboardType(.numberPad)
+                    } header: {
+                        OrbitSectionHeader(title: "服务器",
+                                           systemImage: "network", tint: .teal)
+                    }
+                }
+                if needsUsername || needsPassword {
+                    Section {
+                        if needsUsername {
+                            TextField("用户名", text: $username)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        }
+                        if needsPassword {
+                            SecureField("密码", text: $password)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        }
+                    } header: {
+                        OrbitSectionHeader(title: "认证",
+                                           systemImage: "key", tint: .orange)
+                    }
+                }
+                if !fieldSpecs(for: kind).isEmpty
+                    || !toggleSpecs(for: kind).isEmpty {
+                    Section {
+                        ForEach(fieldSpecs(for: kind), id: \.key) { spec in
+                            if spec.secure {
+                                SecureField(spec.label, text: fieldBinding(spec.key))
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                            } else {
+                                TextField(spec.label, text: fieldBinding(spec.key))
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                            }
+                        }
+                        ForEach(toggleSpecs(for: kind), id: \.key) { spec in
+                            Toggle(spec.label, isOn: toggleBinding(spec.key))
+                        }
+                    } header: {
+                        OrbitSectionHeader(title: "协议参数",
+                                           systemImage: "slider.horizontal.3",
+                                           tint: .indigo)
+                    }
+                }
+                Section {
+                    TextEditor(text: $extraOptions)
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 70)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } header: {
+                    OrbitSectionHeader(title: "高级参数",
+                                       systemImage: "curlybraces", tint: .gray)
+                } footer: {
+                    Text("每行一个 key=value，表单未覆盖的参数在此编辑；留空即删除。WireGuard/Tailscale 的段内容请在配置文本的 [WireGuard]/[Tailscale] 段编辑。")
+                }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "xmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(OrbitTheme.danger)
+                    }
+                }
+            }
+            .orbitListStyle(accent: .teal)
+            .navigationTitle(editing == nil ? "新增节点" : "编辑节点")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存") { save() }.bold()
+                }
+            }
+            .onAppear(perform: load)
+        }
+    }
+
+    private func fieldBinding(_ key: String) -> Binding<String> {
+        Binding(get: { fields[key] ?? "" },
+                set: { fields[key] = $0 })
+    }
+    private func toggleBinding(_ key: String) -> Binding<Bool> {
+        Binding(get: { toggles[key] ?? false },
+                set: { toggles[key] = $0 })
+    }
+
+    private func load() {
+        guard !loaded else { return }
+        loaded = true
+        guard let node = editing else {
+            kind = presetKind
+            if presetKind == .ss {
+                fields["encrypt-method"] = "aes-256-gcm"
+            }
+            return
+        }
+        name = node.name
+        kind = node.kind
+        host = node.host ?? ""
+        port = node.port.map(String.init) ?? ""
+        username = node.username ?? ""
+        password = node.password ?? ""
+        let knownKeys = Set(fieldSpecs(for: node.kind).map(\.key)
+                            + toggleSpecs(for: node.kind).map(\.key))
+        var extra: [String] = []
+        for key in node.options.keys.sorted() {
+            let value = node.options[key] ?? ""
+            // wg-*/ts-* 段内容不进表单，避免误改密钥结构。
+            if key.hasPrefix("wg-") || key.hasPrefix("ts-") { continue }
+            if toggleSpecs(for: node.kind).contains(where: { $0.key == key }) {
+                toggles[key] = ["true", "1", "yes"]
+                    .contains(value.lowercased())
+            } else if knownKeys.contains(key) {
+                fields[key] = value
+            } else {
+                extra.append("\(key)=\(value)")
+            }
+        }
+        extraOptions = extra.joined(separator: "\n")
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmedName.isEmpty else {
+            errorMessage = "节点名称不能为空。"; return
+        }
+        guard !trimmedName.contains(","), !trimmedName.contains("=") else {
+            errorMessage = "节点名称不能包含逗号或等号。"; return
+        }
+        if needsHostPort {
+            guard !host.trimmingCharacters(in: .whitespaces).isEmpty,
+                  let portValue = Int(port), (1...65535).contains(portValue)
+            else {
+                errorMessage = "请填写有效的服务器地址与端口（1-65535）。"
+                return
+            }
+        }
+        var options: [String: String] = [:]
+        // 保留 wg-*/ts-* 段合并参数不进文本行（段本身在配置里）。
+        if let node = editing {
+            for (key, value) in node.options
+            where key.hasPrefix("wg-") || key.hasPrefix("ts-") {
+                options[key] = value
+            }
+        }
+        for spec in fieldSpecs(for: kind) {
+            let value = (fields[spec.key] ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty { options[spec.key] = value }
+        }
+        for spec in toggleSpecs(for: kind) {
+            if toggles[spec.key] == true { options[spec.key] = "true" }
+        }
+        for line in extraOptions.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, let eq = trimmed.firstIndex(of: "=")
+            else { continue }
+            let key = trimmed[..<eq]
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            let value = trimmed[trimmed.index(after: eq)...]
+                .trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty, !value.isEmpty { options[key] = value }
+        }
+        // ws 路径填了但没开 ws 开关时自动补齐，避免参数失效。
+        if options["ws-path"] != nil, options["ws"] == nil,
+           [.trojan, .vless, .vmess].contains(kind) {
+            options["ws"] = "true"
+        }
+        let node = ProxyNode(
+            name: trimmedName, kind: kind,
+            host: needsHostPort
+                ? host.trimmingCharacters(in: .whitespaces) : nil,
+            port: needsHostPort ? Int(port) : nil,
+            username: username.isEmpty ? nil : username,
+            password: password.isEmpty ? nil : password,
+            options: options)
+        var newText = ProfileTextEditor.upsertNamed(
+            section: "Proxy",
+            line: SubscriptionImport.surgeLine(for: node),
+            replacingName: editing?.name,
+            text: state.profileText)
+        if let old = editing, old.name != trimmedName {
+            newText = ProfileTextEditor.renameReferences(
+                from: old.name, to: trimmedName, text: newText)
+        }
+        if let error = state.applyEditedText(
+            newText, action: editing == nil ? "新增节点" : "编辑节点") {
+            errorMessage = error
+        } else {
+            dismiss()
+        }
+    }
+}
+
+/// 从剪贴板/粘贴导入分享链接（多行批量）。
+struct ImportNodesView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var resultMessage: String?
+    @State private var reviewed = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextEditor(text: $text)
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 140)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            text = clip
+                        }
+                    } label: {
+                        OrbitIconLabel(title: "从剪贴板粘贴",
+                                       systemImage: "doc.on.clipboard",
+                                       tint: .orange)
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "分享链接",
+                                       systemImage: "link.badge.plus",
+                                       tint: .teal)
+                } footer: {
+                    Text("支持 ss:// trojan:// vless:// vmess:// hysteria2:// tuic:// snell:// 等，一行一个可批量导入；也可粘贴整段订阅内容。新节点自动加入第一个手动策略组。")
+                }
+                if reviewed {
+                    reviewSection
+                }
+                if let resultMessage {
+                    Section {
+                        Label(resultMessage, systemImage: "info.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    Button {
+                        if reviewed {
+                            resultMessage = state.importNodes(fromText: text)
+                            reviewed = false
+                        } else {
+                            reviewed = true
+                        }
+                    } label: {
+                        Text(reviewed ? "确认导入" : "审查导入内容")
+                            .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .liquidGlassButtonStyle(prominent: true)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .disabled(text.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .orbitListStyle(accent: .teal)
+            .navigationTitle("导入节点")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onChange(of: text) { _ in reviewed = false }
+        }
+    }
+
+    /// 导入审查报告（Pipe 式）：数量、协议分布、重名改名提示。
+    private var reviewSection: some View {
+        let preview = state.previewImport(fromText: text)
+        return Section {
+            if preview.nodes.isEmpty {
+                Label("没有解析出节点，请检查链接格式。",
+                      systemImage: "xmark.circle.fill")
+                    .foregroundStyle(OrbitTheme.danger)
+            } else {
+                Label("将导入 \(preview.nodes.count) 个节点",
+                      systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(OrbitTheme.success)
+                ForEach(preview.nodes) { node in
+                    HStack(spacing: 8) {
+                        Text(node.name).lineLimit(1)
+                        Spacer()
+                        KindBadge(text: node.kind.rawValue)
+                        if preview.renamed.contains(node.name) {
+                            Text("重名将改名")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(OrbitTheme.warning)
+                        }
+                    }
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "导入审查",
+                               systemImage: "doc.text.magnifyingglass",
+                               tint: .indigo)
+        } footer: {
+            Text("确认后写入当前配置并加入第一个手动策略组；保存前会自动留版本快照。")
+        }
+    }
+}
+
+/// 策略组编辑：类型切换、成员多选+排序、测速参数、订阅地址。
+struct GroupEditorView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let editing: ProxyGroup?
+
+    @State private var name = ""
+    @State private var kind: ProxyGroup.Kind = .select
+    @State private var members: [String] = []
+    @State private var testURL = ""
+    @State private var interval = ""
+    @State private var timeout = ""
+    @State private var tolerance = ""
+    @State private var policyPath = ""
+    @State private var updateInterval = ""
+    @State private var extraOptions = ""
+    @State private var conditionsText = ""
+    @State private var errorMessage: String?
+    @State private var loaded = false
+    @State private var showMemberPicker = false
+
+    private static let kinds: [(ProxyGroup.Kind, String)] = [
+        (.select, "手动选择 select"),
+        (.urlTest, "测速选优 url-test"),
+        (.fallback, "故障转移 fallback"),
+        (.loadBalance, "负载均衡 load-balance"),
+        (.smart, "智能选优 smart"),
+        (.subnet, "网络条件 subnet"),
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("策略组名称", text: $name)
+                        .autocorrectionDisabled()
+                    Picker("类型", selection: $kind) {
+                        ForEach(Self.kinds, id: \.0) { item in
+                            Text(item.1).tag(item.0)
+                        }
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "基本",
+                                       systemImage: "square.stack.3d.up.fill",
+                                       tint: .teal)
+                }
+                if kind == .subnet {
+                    Section {
+                        TextEditor(text: $conditionsText)
+                            .font(.system(.footnote, design: .monospaced))
+                            .frame(minHeight: 90)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    } header: {
+                        OrbitSectionHeader(title: "条件",
+                                           systemImage: "wifi", tint: .indigo)
+                    } footer: {
+                        Text("每行一个条件=策略，如 default=Proxy、TYPE:CELLULAR=DIRECT、SSID:Home=DIRECT。")
+                    }
+                } else {
+                    Section {
+                        if members.isEmpty {
+                            Text("尚未选择成员")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(members, id: \.self) { member in
+                            HStack {
+                                Text(member).lineLimit(1)
+                                Spacer()
+                                if let node = state.profile.proxy(named: member) {
+                                    KindBadge(text: node.kind.rawValue)
+                                } else if state.profile.group(named: member) != nil {
+                                    KindBadge(text: "策略组")
+                                }
+                            }
+                        }
+                        .onMove { members.move(fromOffsets: $0, toOffset: $1) }
+                        .onDelete { members.remove(atOffsets: $0) }
+                        Button {
+                            showMemberPicker = true
+                        } label: {
+                            OrbitIconLabel(title: "添加成员", systemImage: "plus",
+                                           tint: OrbitTheme.success)
+                        }
+                    } header: {
+                        OrbitSectionHeader(title: "成员",
+                                           systemImage: "list.bullet",
+                                           count: members.count, tint: .teal)
+                    } footer: {
+                        Text("长按拖拽排序，左滑移除。fallback 按顺序取第一个可达成员，顺序有意义。")
+                    }
+                }
+                Section {
+                    TextField("订阅地址 policy-path（可选）", text: $policyPath)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    if kind != .select && kind != .subnet {
+                        TextField("测速 URL", text: $testURL)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        TextField("测速间隔（秒）", text: $interval)
+                            .keyboardType(.numberPad)
+                        TextField("测速超时（秒）", text: $timeout)
+                            .keyboardType(.numberPad)
+                        if kind == .urlTest || kind == .smart {
+                            TextField("容差（毫秒）", text: $tolerance)
+                                .keyboardType(.numberPad)
+                        }
+                    }
+                    TextField("订阅更新间隔（秒）", text: $updateInterval)
+                        .keyboardType(.numberPad)
+                } header: {
+                    OrbitSectionHeader(title: "测速与订阅",
+                                       systemImage: "speedometer", tint: .orange)
+                }
+                Section {
+                    TextEditor(text: $extraOptions)
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 60)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } header: {
+                    OrbitSectionHeader(title: "高级参数",
+                                       systemImage: "curlybraces", tint: .gray)
+                } footer: {
+                    Text("每行一个 key=value，如 persistent=true、policy-regex-filter=HK。")
+                }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "xmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(OrbitTheme.danger)
+                    }
+                }
+            }
+            .orbitListStyle(accent: .teal)
+            .navigationTitle(editing == nil ? "新增策略组" : "编辑策略组")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    EditButton()
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存") { save() }.bold()
+                }
+            }
+            .sheet(isPresented: $showMemberPicker) {
+                MemberPickerView(excluding: name, selected: $members)
+                    .environmentObject(state)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
+            .onAppear(perform: load)
+        }
+    }
+
+    private func load() {
+        guard !loaded else { return }
+        loaded = true
+        guard let group = editing else { return }
+        name = group.name
+        kind = group.kind
+        members = group.members
+        testURL = group.testURL ?? ""
+        interval = group.interval.map(String.init) ?? ""
+        timeout = group.timeout.map(String.init) ?? ""
+        tolerance = group.tolerance.map(String.init) ?? ""
+        policyPath = group.policyPath ?? ""
+        updateInterval = group.updateInterval.map(String.init) ?? ""
+        extraOptions = group.options.keys.sorted()
+            .map { "\($0)=\(group.options[$0] ?? "")" }
+            .joined(separator: "\n")
+        conditionsText = group.conditions.keys.sorted {
+            if $0 == "default" { return true }
+            if $1 == "default" { return false }
+            return $0 < $1
+        }.map { "\($0)=\(group.conditions[$0] ?? "")" }
+            .joined(separator: "\n")
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmedName.isEmpty else {
+            errorMessage = "策略组名称不能为空。"; return
+        }
+        guard !trimmedName.contains(","), !trimmedName.contains("=")
+        else {
+            errorMessage = "名称不能包含逗号或等号。"; return
+        }
+        var options: [String: String] = [:]
+        for line in extraOptions.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, let eq = trimmed.firstIndex(of: "=")
+            else { continue }
+            let key = trimmed[..<eq]
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            let value = trimmed[trimmed.index(after: eq)...]
+                .trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty, !value.isEmpty { options[key] = value }
+        }
+        var conditions: [String: String] = [:]
+        if kind == .subnet {
+            for line in conditionsText.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty, let eq = trimmed.firstIndex(of: "=")
+                else { continue }
+                let key = trimmed[..<eq]
+                    .trimmingCharacters(in: .whitespaces)
+                let value = trimmed[trimmed.index(after: eq)...]
+                    .trimmingCharacters(in: .whitespaces)
+                if !key.isEmpty, !value.isEmpty { conditions[key] = value }
+            }
+            guard conditions["default"] != nil else {
+                errorMessage = "subnet 组必须有 default 条件。"; return
+            }
+        } else if members.isEmpty && policyPath.isEmpty {
+            errorMessage = "请至少添加一个成员，或填写订阅地址。"
+            return
+        }
+        let line = ProfileTextEditor.groupLine(
+            name: trimmedName, kind: kind, members: members,
+            testURL: testURL.isEmpty ? nil : testURL,
+            interval: Int(interval), timeout: Int(timeout),
+            tolerance: Int(tolerance),
+            policyPath: policyPath.isEmpty ? nil : policyPath,
+            updateInterval: Int(updateInterval),
+            options: options, conditions: conditions)
+        var newText = ProfileTextEditor.upsertNamed(
+            section: "Proxy Group", line: line,
+            replacingName: editing?.name, text: state.profileText)
+        if let old = editing, old.name != trimmedName {
+            newText = ProfileTextEditor.renameReferences(
+                from: old.name, to: trimmedName, text: newText)
+        }
+        if let error = state.applyEditedText(
+            newText, action: editing == nil ? "新增策略组" : "编辑策略组") {
+            errorMessage = error
+        } else {
+            dismiss()
+        }
+    }
+}
+
+/// 成员多选：节点 + 其它策略组 + DIRECT/REJECT，勾选即加入。
+struct MemberPickerView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let excluding: String
+    @Binding var selected: [String]
+    @State private var searchText = ""
+
+    private var candidates: [(name: String, detail: String)] {
+        var items: [(String, String)] = [("DIRECT", "直连"),
+                                         ("REJECT", "拒绝")]
+        items += state.profile.proxies.map { ($0.name, $0.kind.rawValue) }
+        items += state.profile.groups
+            .filter { $0.name != excluding }
+            .map { ($0.name, "策略组 · \($0.kind.rawValue)") }
+        guard !searchText.isEmpty else { return items }
+        return items.filter {
+            $0.0.localizedCaseInsensitiveContains(searchText)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(candidates, id: \.name) { item in
+                    Button {
+                        if let idx = selected.firstIndex(of: item.name) {
+                            selected.remove(at: idx)
+                        } else {
+                            selected.append(item.name)
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: selected.contains(item.name)
+                                  ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(selected.contains(item.name)
+                                                 ? OrbitTheme.accent
+                                                 : Color.secondary.opacity(0.45))
+                            Text(item.name).foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer()
+                            KindBadge(text: item.detail)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .orbitListStyle(accent: .teal)
+            .navigationTitle("选择成员")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "搜索节点或策略组")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+/// 删除被引用节点/组（Pipe Replace With）：预览受影响行，
+/// 选择替代策略后全量替换；删除后可 Undo。
+struct DeletePolicyView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    let name: String
+    let isGroup: Bool
+    @State private var replacement = "DIRECT"
+    @State private var errorMessage: String?
+
+    private var affectedLines: [String] {
+        var lines: [String] = []
+        for entry in ProfileTextEditor.entries(
+            in: "Proxy Group", text: state.profileText)
+        where entry.name != name {
+            if ProfileTextEditor.groupMembers(of: entry.content)
+                .contains(name)
+                || entry.content.contains("=\(name)") {
+                lines.append("[Proxy Group] \(entry.content)")
+            }
+        }
+        for entry in ProfileTextEditor.entries(
+            in: "Rule", text: state.profileText)
+        where ProfileTextEditor.rulePolicy(of: entry.content) == name {
+            lines.append("[Rule] \(entry.content)")
+        }
+        return lines
+    }
+
+    private var candidates: [String] {
+        var items = ["DIRECT", "REJECT"]
+        items += state.profile.groups.map(\.name).filter { $0 != name }
+        items += state.profile.proxies.map(\.name).filter { $0 != name }
+        return items
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if affectedLines.isEmpty {
+                        Label("未被策略组或规则引用，可直接删除。",
+                              systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(OrbitTheme.success)
+                    } else {
+                        ForEach(affectedLines, id: \.self) { line in
+                            Text(line)
+                                .font(.caption.monospaced())
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                        }
+                    }
+                } header: {
+                    OrbitSectionHeader(
+                        title: "受影响引用（\(affectedLines.count)）",
+                        systemImage: "link", tint: .orange)
+                }
+                if !affectedLines.isEmpty {
+                    Section {
+                        Picker("替代为", selection: $replacement) {
+                            ForEach(candidates, id: \.self) { item in
+                                Text(item).tag(item)
+                            }
+                        }
+                    } footer: {
+                        Text("组内成员与规则策略将全量替换为所选策略；选 DIRECT 时从组中移除、规则改直连。删除后可在策略页底部撤销。")
+                    }
+                }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "xmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(OrbitTheme.danger)
+                    }
+                }
+                Section {
+                    Button(role: .destructive) {
+                        if let error = state.deletePolicy(
+                            name: name, isGroup: isGroup,
+                            replacement: replacement) {
+                            errorMessage = error
+                        } else {
+                            dismiss()
+                        }
+                    } label: {
+                        Text("删除「\(name)」")
+                            .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .orbitListStyle(accent: .orange)
+            .navigationTitle(isGroup ? "删除策略组" : "删除节点")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+/// 节点多选管理（Pipe Edit 多选删除 + Undo）。
+struct NodeManagerView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection: Set<String> = []
+    @State private var searchText = ""
+    @State private var errorMessage: String?
+
+    private var nodes: [ProxyNode] {
+        guard !searchText.isEmpty else { return state.profile.proxies }
+        return state.profile.proxies.filter {
+            $0.name.localizedCaseInsensitiveContains(searchText)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(selection: $selection) {
+                ForEach(nodes) { node in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(node.name).lineLimit(1)
+                            if let host = node.host {
+                                Text("\(host):\(node.port.map(String.init) ?? "")")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        KindBadge(text: node.kind.rawValue)
+                        LatencyPill(ms: state.latencies[node.name])
+                    }
+                    .tag(node.name)
+                }
+            }
+            .orbitListStyle(accent: .teal)
+            .environment(\.editMode, .constant(.active))
+            .navigationTitle("管理节点")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "搜索节点")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("全选") {
+                        selection = Set(nodes.map(\.name))
+                    }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button(role: .destructive) {
+                        deleteSelected()
+                    } label: {
+                        Label("删除所选（\(selection.count)）",
+                              systemImage: "trash")
+                    }
+                    .disabled(selection.isEmpty)
+                }
+            }
+            .alert("提示", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } })) {
+                Button("好", role: .cancel) { errorMessage = nil }
+            } message: {
+                Text(errorMessage ?? "")
+            }
+        }
+    }
+
+    private func deleteSelected() {
+        var newText = state.profileText
+        for name in selection {
+            if let entry = ProfileTextEditor.entry(
+                named: name, in: "Proxy", text: newText),
+               let updated = ProfileTextEditor.delete(
+                   entry, text: newText) {
+                newText = ProfileTextEditor.removeReferences(
+                    to: name, text: updated)
+            }
+        }
+        state.markUndo(label: "删除 \(selection.count) 个节点")
+        if let error = state.applyEditedText(
+            newText, action: "批量删除节点") {
+            errorMessage = error
+            state.clearUndo()
+        } else {
+            dismiss()
+        }
+    }
+}

@@ -26,9 +26,24 @@ public enum SharedConfig {
     private static let outboundModeKey = "outboundMode"
     private static let profileLibraryKey = "profileLibrary"
     private static let modulesKey = "installedModules"
+    private static let snapshotsKey = "profileSnapshots"
+
+    /// 跨进程热重载通知名（Darwin notification，App -> Tunnel）。
+    public static let profileChangedNotification =
+        "com.example.orbit.profileChanged"
+
+    /// 通知运行中的 Tunnel 重读配置（节点/规则/策略组热生效；
+    /// DNS/MITM CA 等启动期组件仍需重启连接）。
+    public static func postProfileChangedNotification() {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(profileChangedNotification as CFString),
+            nil, nil, true)
+    }
 
     public static func saveProfileText(_ text: String) {
         defaults?.set(text, forKey: profileKey)
+        postProfileChangedNotification()
     }
     public static func loadProfileText() -> String? {
         defaults?.string(forKey: profileKey)
@@ -58,6 +73,20 @@ public enum SharedConfig {
         return (try? JSONDecoder().decode(
             [InstalledModule].self, from: data)) ?? []
     }
+    /// 配置版本快照（全部配置共用一表，按 profileID 过滤）。
+    public static func loadSnapshots() -> [ProfileSnapshot] {
+        guard let data = defaults?.data(forKey: snapshotsKey) else {
+            return []
+        }
+        return (try? JSONDecoder().decode(
+            [ProfileSnapshot].self, from: data)) ?? []
+    }
+    public static func saveSnapshots(_ snapshots: [ProfileSnapshot]) {
+        if let data = try? JSONEncoder().encode(snapshots) {
+            defaults?.set(data, forKey: snapshotsKey)
+        }
+    }
+
     /// 基础配置 + 启用模块的生效文本（Tunnel/App 共用）。
     public static func effectiveProfileText() -> String {
         let expanded = ProfileInclude.expand(
@@ -106,6 +135,7 @@ public enum SharedConfig {
 
     public static func saveSelections(_ selections: [String: String]) {
         defaults?.set(selections, forKey: selectionsKey)
+        postProfileChangedNotification()
     }
     public static func loadSelections() -> [String: String] {
         defaults?.dictionary(forKey: selectionsKey) as? [String: String] ?? [:]

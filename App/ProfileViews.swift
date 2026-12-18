@@ -21,6 +21,8 @@ struct ProfileView: View {
     @State private var newProfileName = ""
     @State private var showNewProfile = false
     @State private var renamingProfile: StoredProfile?
+    @State private var editingModule: InstalledModule?
+    @State private var showURLImport = false
     @State private var renameText = ""
 
     private var errorCount: Int { state.issues.filter { $0.level == .error }.count }
@@ -36,6 +38,7 @@ struct ProfileView: View {
                 }
                 modulesSection
                 detailSection
+                snapshotsSection
                 importExportSection
                 resourcesSection
                 dangerSection
@@ -64,6 +67,16 @@ struct ProfileView: View {
                 ManagedProfileImportView()
                     .environmentObject(state)
                     .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
+            .sheet(item: $editingModule) { module in
+                ModuleTextEditorView(module: module)
+                    .environmentObject(state)
+            }
+            .sheet(isPresented: $showURLImport) {
+                ProfileURLImportView()
+                    .environmentObject(state)
+                    .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $showModuleImport) {
@@ -389,6 +402,8 @@ struct ProfileView: View {
                 .accessibilityLabel("\(module.name) \(module.enabled ? "已启用" : "已关闭")")
         }
         .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onTapGesture { editingModule = module }
         .contextMenu { moduleActions(module) }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
@@ -396,6 +411,12 @@ struct ProfileView: View {
             } label: {
                 Label("删除", systemImage: "trash")
             }
+            Button {
+                editingModule = module
+            } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+            .tint(.blue)
             if module.url != nil {
                 Button {
                     updateModule(module)
@@ -418,6 +439,11 @@ struct ProfileView: View {
 
     @ViewBuilder
     private func moduleActions(_ module: InstalledModule) -> some View {
+        Button {
+            editingModule = module
+        } label: {
+            Label("编辑模块内容", systemImage: "pencil")
+        }
         if module.url != nil {
             Button {
                 updateModule(module)
@@ -472,10 +498,25 @@ struct ProfileView: View {
                 OrbitIconLabel(title: "从剪贴板导入",
                                systemImage: "doc.on.clipboard", tint: .orange)
             }
+            Button {
+                showURLImport = true
+            } label: {
+                OrbitIconLabel(title: "从 URL 导入配置",
+                               systemImage: "link",
+                               tint: .indigo)
+            }
             ShareLink(item: state.profileText) {
                 OrbitIconLabel(title: "导出配置文本",
                                systemImage: "square.and.arrow.up",
                                tint: OrbitTheme.success)
+            }
+            Button {
+                UIPasteboard.general.string = state.profileText
+                importMessage = "配置文本已复制到剪贴板。"
+            } label: {
+                OrbitIconLabel(title: "复制配置到剪贴板",
+                               systemImage: "doc.on.doc",
+                               tint: .gray)
             }
         } header: {
             OrbitSectionHeader(title: "导入与导出",
@@ -483,6 +524,56 @@ struct ProfileView: View {
                                tint: .blue)
         } footer: {
             Text("文件 / 剪贴板导入会覆盖当前配置文本；订阅导入可选合并或生成新配置。托管配置与模块的导入分别在上方「配置列表」「模块」中。")
+        }
+    }
+
+    /// 版本快照（Pipe 式）：编辑前自动留存，最多 30 个。
+    private var snapshotsSection: some View {
+        Section {
+            if state.snapshots.isEmpty {
+                Label("暂无快照，编辑配置后自动生成",
+                      systemImage: "clock.arrow.circlepath")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(state.snapshots.prefix(10)) { snapshot in
+                HStack(spacing: 10) {
+                    OrbitIconBadge(systemImage: "clock.arrow.circlepath",
+                                   tint: .indigo, size: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(snapshot.label)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Text(snapshot.createdAt.formatted(
+                            date: .abbreviated, time: .standard))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("恢复") {
+                        state.restoreSnapshot(snapshot)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+                }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        state.deleteSnapshot(snapshot)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "版本快照",
+                               systemImage: "clock.arrow.circlepath",
+                               count: state.snapshots.isEmpty
+                                   ? nil : state.snapshots.count,
+                               tint: .indigo)
+        } footer: {
+            if !state.snapshots.isEmpty {
+                Text("每次编辑保存前自动留一份（最多 30 个）；恢复前也会先留当前版本。")
+            }
         }
     }
 
@@ -518,13 +609,13 @@ struct ProfileView: View {
                             tint: .blue, count: state.profile.rules.count)
             }
             NavigationLink {
-                ScriptListView()
+                ScriptEditorListView()
             } label: {
                 detailLabel("脚本", systemImage: "curlybraces",
                             tint: .purple, count: state.profile.scripts.count)
             }
             NavigationLink {
-                RewriteListView()
+                RewriteEditorListView()
             } label: {
                 detailLabel("重写", systemImage: "arrow.triangle.2.circlepath",
                             tint: .teal,
@@ -533,25 +624,32 @@ struct ProfileView: View {
                                 + state.profile.bodyRewrites.count)
             }
             NavigationLink {
-                MapLocalListView()
+                MapLocalEditorListView()
             } label: {
                 detailLabel("Map Local", systemImage: "doc.badge.gearshape",
                             tint: .orange, count: state.profile.mapLocals.count)
             }
             NavigationLink {
-                HostListView()
+                HostEditorListView()
             } label: {
                 detailLabel("本地映射 [Host]", systemImage: "network",
                             tint: .cyan, count: state.profile.hosts.count)
             }
             NavigationLink {
-                PanelListView()
+                PanelEditorListView()
             } label: {
                 detailLabel("信息面板 [Panel]", systemImage: "rectangle.on.rectangle",
                             tint: .pink, count: state.profile.panels.count)
             }
             NavigationLink {
-                GeneralSettingsView()
+                MITMEditorView()
+            } label: {
+                detailLabel("MITM", systemImage: "lock.shield",
+                            tint: .purple,
+                            count: state.profile.mitm.hostnames.count)
+            }
+            NavigationLink {
+                GeneralEditorListView()
             } label: {
                 detailLabel("通用参数 [General]", systemImage: "slider.horizontal.3",
                             tint: .gray, count: state.profile.general.count)
@@ -560,7 +658,7 @@ struct ProfileView: View {
             OrbitSectionHeader(title: "配置内容", systemImage: "list.bullet",
                                tint: .blue)
         } footer: {
-            Text("明细为当前生效配置（含已启用模块）的只读视图，修改请用「编辑配置文本」。MITM 状态与 CA 证书在「设置」页。")
+            Text("规则/脚本/重写/Map Local/Host/Panel/MITM/通用参数均可直接增删改与开关，保存后热重载；节点与策略组在「策略」页编辑。CA 证书在「设置」页。")
         }
     }
 
@@ -673,6 +771,7 @@ struct ProfileEditView: View {
     @State private var showImporter = false
     @State private var showSaveWithErrors = false
     @State private var showDiscardConfirm = false
+    @State private var scrollToLine: Int?
 
     private var isDirty: Bool { draft != state.profileText }
     private var draftResult: SurgeParser.Result { SurgeParser.parse(draft) }
@@ -711,26 +810,28 @@ struct ProfileEditView: View {
 
             Divider()
 
-            TextEditor(text: $draft)
-                .font(.system(.footnote, design: .monospaced))
-                .lineSpacing(2)
-                .scrollContentBackground(.hidden)
+            CodeEditorView(text: $draft, scrollToLine: $scrollToLine)
                 .background(Color(uiColor: .systemBackground))
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
 
             if !draftResult.issues.isEmpty {
                 Divider()
                 List(Array(draftResult.issues.enumerated()), id: \.offset) { _, issue in
-                    Label {
-                        Text(issue.line > 0 ? "第 \(issue.line) 行：\(issue.message)" : issue.message)
-                            .font(.footnote)
-                    } icon: {
-                        Image(systemName: issue.level == .error
-                              ? "xmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(issue.level == .error ? OrbitTheme.danger
-                                                               : OrbitTheme.warning)
+                    Button {
+                        if issue.line > 0 { scrollToLine = issue.line }
+                    } label: {
+                        Label {
+                            Text(issue.line > 0 ? "第 \(issue.line) 行：\(issue.message)" : issue.message)
+                                .font(.footnote)
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                        } icon: {
+                            Image(systemName: issue.level == .error
+                                  ? "xmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(issue.level == .error ? OrbitTheme.danger
+                                                                       : OrbitTheme.warning)
+                        }
                     }
+                    .buttonStyle(.plain)
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
@@ -1484,5 +1585,256 @@ struct MapLocalListView: View {
         }
         .orbitListStyle(accent: .orange)
         .navigationTitle("Map Local")
+    }
+}
+
+/// 从 URL 导入整份配置（覆盖当前配置，保存前校验提示）。
+struct ProfileURLImportView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var urlText = ""
+    @State private var resultMessage: String?
+    @State private var isFetching = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://…（配置链接）", text: $urlText)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        if let text = UIPasteboard.general.string {
+                            urlText = text.trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                        }
+                    } label: {
+                        OrbitIconLabel(title: "从剪贴板粘贴",
+                                       systemImage: "doc.on.clipboard",
+                                       tint: .orange)
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "配置链接", systemImage: "link",
+                                       tint: .indigo)
+                } footer: {
+                    Text("拉取后覆盖当前配置文本（多配置库中其它配置不受影响）；带托管更新的配置请用「导入托管配置」。")
+                }
+                if let resultMessage {
+                    Section {
+                        Label(resultMessage, systemImage: "info.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    Button {
+                        Task { await fetch() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isFetching {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(isFetching ? "拉取中…" : "拉取并导入")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .liquidGlassButtonStyle(prominent: true)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .disabled(isFetching || urlText
+                        .trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .orbitListStyle(accent: .indigo)
+            .navigationTitle("URL 导入配置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func fetch() async {
+        isFetching = true
+        defer { isFetching = false }
+        do {
+            let text = try await RemoteResources.downloadText(
+                urlString: urlText.trimmingCharacters(
+                    in: .whitespacesAndNewlines))
+            let errors = SurgeParser.parse(text).issues
+                .filter { $0.level == .error }.count
+            state.profileText = text
+            state.log("已从 URL 导入配置（\(errors) 个错误）")
+            resultMessage = errors == 0
+                ? "导入成功，校验通过。"
+                : "已导入，但有 \(errors) 个校验错误，请到配置页查看报告。"
+        } catch {
+            resultMessage = "拉取失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+/// 代码编辑器：等宽字体、行号栏、基础语法高亮
+/// （段头/注释/禁用行/键名）、按行滚动定位（报错点击跳转）。
+struct CodeEditorView: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var scrollToLine: Int?
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        let gutter = UITextView()
+        gutter.isEditable = false
+        gutter.isSelectable = false
+        gutter.isScrollEnabled = false
+        gutter.backgroundColor = .secondarySystemGroupedBackground
+        gutter.textAlignment = .right
+        gutter.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        gutter.textColor = .tertiaryLabel
+        gutter.textContainerInset = UIEdgeInsets(
+            top: 8, left: 2, bottom: 8, right: 6)
+        gutter.translatesAutoresizingMaskIntoConstraints = false
+
+        let editor = UITextView()
+        editor.delegate = context.coordinator
+        editor.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        editor.autocorrectionType = .no
+        editor.autocapitalizationType = .none
+        editor.smartQuotesType = .no
+        editor.smartDashesType = .no
+        editor.backgroundColor = .systemBackground
+        editor.textContainerInset = UIEdgeInsets(
+            top: 8, left: 6, bottom: 8, right: 6)
+        editor.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(gutter)
+        container.addSubview(editor)
+        NSLayoutConstraint.activate([
+            gutter.leadingAnchor.constraint(
+                equalTo: container.leadingAnchor),
+            gutter.topAnchor.constraint(equalTo: container.topAnchor),
+            gutter.bottomAnchor.constraint(
+                equalTo: container.bottomAnchor),
+            gutter.widthAnchor.constraint(equalToConstant: 44),
+            editor.leadingAnchor.constraint(
+                equalTo: gutter.trailingAnchor),
+            editor.trailingAnchor.constraint(
+                equalTo: container.trailingAnchor),
+            editor.topAnchor.constraint(equalTo: container.topAnchor),
+            editor.bottomAnchor.constraint(
+                equalTo: container.bottomAnchor),
+        ])
+        context.coordinator.gutter = gutter
+        context.coordinator.editor = editor
+        editor.attributedText = Self.highlight(text)
+        context.coordinator.refreshGutter()
+        return container
+    }
+
+    func updateUIView(_ container: UIView, context: Context) {
+        let coordinator = context.coordinator
+        guard let editor = coordinator.editor else { return }
+        if editor.text != text, !coordinator.isEditing {
+            editor.attributedText = Self.highlight(text)
+            coordinator.refreshGutter()
+        }
+        if let line = scrollToLine {
+            coordinator.scroll(toLine: line)
+            DispatchQueue.main.async { scrollToLine = nil }
+        }
+    }
+
+    static func highlight(_ text: String) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: text)
+        let full = NSRange(location: 0, length: result.length)
+        let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        result.addAttributes(
+            [.font: font, .foregroundColor: UIColor.label], range: full)
+        var location = 0
+        for line in text.components(separatedBy: "\n") {
+            let length = (line as NSString).length
+            let range = NSRange(location: location, length: length)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                result.addAttributes(
+                    [.foregroundColor: UIColor.systemBlue,
+                     .font: UIFont.monospacedSystemFont(
+                        ofSize: 13, weight: .bold)],
+                    range: range)
+            } else if trimmed.hasPrefix(
+                ProfileTextEditor.disabledMarker) {
+                result.addAttribute(
+                    .foregroundColor, value: UIColor.systemOrange,
+                    range: range)
+            } else if trimmed.hasPrefix("#") || trimmed.hasPrefix(";")
+                        || trimmed.hasPrefix("//") {
+                result.addAttribute(
+                    .foregroundColor, value: UIColor.secondaryLabel,
+                    range: range)
+            } else if let eq = line.firstIndex(of: "=") {
+                let keyLength = line.distance(
+                    from: line.startIndex, to: eq)
+                result.addAttribute(
+                    .foregroundColor, value: UIColor.systemTeal,
+                    range: NSRange(location: location, length: keyLength))
+            }
+            location += length + 1
+        }
+        return result
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: CodeEditorView
+        weak var editor: UITextView?
+        weak var gutter: UITextView?
+        var isEditing = false
+
+        init(_ parent: CodeEditorView) { self.parent = parent }
+
+        func textViewDidChange(_ textView: UITextView) {
+            isEditing = true
+            parent.text = textView.text
+            // 重高亮但保留光标位置。
+            let selection = textView.selectedRange
+            textView.attributedText = CodeEditorView.highlight(
+                textView.text)
+            textView.selectedRange = selection
+            refreshGutter()
+            isEditing = false
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            gutter?.contentOffset = scrollView.contentOffset
+        }
+
+        func refreshGutter() {
+            guard let editor, let gutter else { return }
+            let count = editor.text
+                .components(separatedBy: "\n").count
+            gutter.text = (1...max(count, 1))
+                .map(String.init).joined(separator: "\n")
+            gutter.contentOffset = editor.contentOffset
+        }
+
+        func scroll(toLine line: Int) {
+            guard let editor else { return }
+            let lines = editor.text.components(separatedBy: "\n")
+            guard line >= 1, line <= lines.count else { return }
+            var location = 0
+            for i in 0..<(line - 1) {
+                location += (lines[i] as NSString).length + 1
+            }
+            let range = NSRange(
+                location: location,
+                length: (lines[line - 1] as NSString).length)
+            editor.scrollRangeToVisible(range)
+            editor.selectedRange = range
+            editor.becomeFirstResponder()
+        }
     }
 }
