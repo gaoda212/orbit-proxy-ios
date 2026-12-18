@@ -86,7 +86,8 @@ Orbit/
     SharedConfig.swift    App Group 共享配置与策略组选择
     DNSPacket.swift       DNS 报文编解码
     IPPacket.swift        IP/UDP 包解析与回包封装
-    GeoIP.swift           纯 Swift MaxMind DB 读取器
+    GeoIP.swift           纯 Swift MMDB 读取器（mmap 按需分页）
+    BundledData.swift     内置数据定位（DB-IP Lite/geosite/CN 域名表）
     Rewrite.swift         URL/Header/Body 重写、Map Local、正则安全检查
     HostMapping.swift     [Host] 本地 DNS 映射匹配
     ProfileLibrary.swift  多配置库模型
@@ -153,7 +154,10 @@ Orbit/
   合并进现有配置）；出站模式（按规则/全部直连/全局代理，设置页切换）。
 - RULE-SET / DOMAIN-SET：远程下载、App Group 缓存、过期刷新、
   规则集文本解析（类型行/纯域名/纯 IP/CIDR/Clash payload 行），
-  匹配时展开；下载或解析失败保留旧缓存。
+  匹配时展开；下载或解析失败保留旧缓存。内置集开箱可用：
+  `RULE-SET,LAN`、`RULE-SET,CN-DOMAINS`（中国域名表）、
+  `RULE-SET,GEOSITE-<名单名>`（v2fly domain-list-community，
+  如 `GEOSITE-GEOLOCATION-CN`、`GEOSITE-GOOGLE`）。
 - policy-path 策略订阅：Surge 节点行、ss:// trojan:// vless://
   vmess:// hysteria2:// hy2:// tuic:// snell:// wireguard://
   trusttunnel:// tt:// tailscale:// URI 列表、base64 订阅与
@@ -316,10 +320,15 @@ Orbit/
   DOMAIN REJECT 返回 NXDOMAIN、Fake-IP 可开关（默认关）；
   显式上游全部无效时 SERVFAIL，不静默降级明文 DNS。
 - GEOIP / IP-ASN：纯 Swift MMDB 读取（24/28/32-bit record、
-  全数据类型），`geoip-db-url` / `asn-db-url` 下载缓存，换源失败
-  保留旧库并记录状态（设置页可见）；ASN 库需自备（Surge 内置，
-  本实现不内置）；仅未压缩 .mmdb 直链；IP 字面量与已解析域名
-  缓存均可命中（no-resolve 跳过）。
+  全数据类型），文件型库 mmap 按需分页不整载内存。内置
+  DB-IP Country/ASN Lite（CC BY 4.0，CI 构建时按
+  `Resources/Data/manifest.json` 固定版本下载校验后打包，
+  不进 git 仓库；来源/许可证见 `Resources/Data/LICENSES.md`），
+  未配置即默认启用；`geoip-db-url` / `asn-db-url` 可覆盖为用户库
+  并按间隔在线更新（落盘下载 + mmap，换源失败保留旧库/回退
+  内置并记录状态，设置页可见），`=none` 关闭、`=bundled` 强制
+  内置；仅未压缩 .mmdb 直链；IP 字面量与已解析域名缓存均可
+  命中（no-resolve 跳过）。
 
 ### MITM、重写、脚本
 
@@ -436,7 +445,7 @@ Orbit/
 - 测速可选 TCP 握手或经代理 HTTP；HTTP 模式 https 测试地址经代理
   无法测速（无公开 API 在代理流上叠 TLS），请用 http 地址。
 - DNS 上游不经代理节点；Fake-IP 模式下 IP-CIDR 规则对被假 IP
-  域名不生效；GEOIP 整库载入内存，City 级大库慎用。
+  域名不生效；GEOIP 库 mmap 按需分页，City 级大库亦可安全使用。
 - MITM 仅 HTTP/1.1，h2/QUIC 不解密，证书固定 App 仍拒绝；
   代理节点再加密用已弃用的 SecureTransport，未真机验证；
 - ca-p12 导入未经真机验证，失败自动回退本地 CA 并记日志。

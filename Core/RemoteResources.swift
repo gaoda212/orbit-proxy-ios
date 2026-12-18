@@ -317,6 +317,8 @@ public enum RemoteResources {
         var seen: Set<String> = []
         var urls: [String] = []
         for rule in profile.rules where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
+            // 内置集（LAN / GEOSITE-* / CN-DOMAINS）不走远程下载。
+            guard !isBuiltinRuleSetName(rule.value) else { continue }
             if seen.insert(rule.value).inserted { urls.append(rule.value) }
         }
         for group in profile.groups {
@@ -335,9 +337,11 @@ public enum RemoteResources {
         for rule in profile.rules
         where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
             guard sets[rule.value] == nil else { continue }
-            // 内置 LAN 集：RULE-SET,LAN,DIRECT
-            if rule.value.uppercased() == "LAN" {
-                sets[rule.value] = Self.lanRules
+            // 内置集：RULE-SET,LAN / GEOSITE-<名单> / CN-DOMAINS
+            // （数据随 App 打包，见 Resources/Data/LICENSES.md）。
+            // 数据未打包时返回空集，规则不命中且不误走远程下载。
+            if isBuiltinRuleSetName(rule.value) {
+                sets[rule.value] = builtinRuleSet(named: rule.value) ?? []
                 continue
             }
             // 本地文件集：file://<App Group 相对路径> 或裸文件名
@@ -364,6 +368,108 @@ public enum RemoteResources {
         + ["::1/128", "fe80::/10", "fc00::/7"]
             .map { Rule(type: "IP-CIDR6", value: $0, policy: "", raw: "IP-CIDR6,\($0)") }
         + [Rule(type: "DOMAIN-SUFFIX", value: "local", policy: "", raw: "DOMAIN-SUFFIX,local")]
+    }
+
+    // MARK: - 内置规则集（打包数据）
+
+    /// 是否内置规则集名：LAN、CN-DOMAINS（别名 CHINA-DOMAINS）、
+    /// GEOSITE-<名单名>（v2fly domain-list-community 名单，
+    /// 如 GEOSITE-GEOLOCATION-CN、GEOSITE-GOOGLE、
+    /// GEOSITE-CATEGORY-ADS-ALL；名单名大小写不敏感）。
+    public static func isBuiltinRuleSetName(_ value: String) -> Bool {
+        let name = value.uppercased()
+        return name == "LAN" || name == "CN-DOMAINS"
+            || name == "CHINA-DOMAINS" || name.hasPrefix("GEOSITE-")
+    }
+
+    /// 内置规则集子规则；数据未打包/名单不存在返回 nil。
+    /// 只解析被引用的名单，不把整份数据展开进内存：
+    /// geosite 全文约 3.8MB 文本、11.5 万条，单名单通常数千条。
+    public static func builtinRuleSet(named value: String) -> [Rule]? {
+        let name = value.uppercased()
+        if name == "LAN" { return lanRules }
+        if name == "CN-DOMAINS" || name == "CHINA-DOMAINS" {
+            guard let url = BundledData.url(for: .chinaDomains),
+                  let text = try? String(contentsOf: url, encoding: .utf8)
+            else { return nil }
+            return parseChinaDomains(text: text)
+        }
+        if name.hasPrefix("GEOSITE-") {
+            let listName = String(name.dropFirst("GEOSITE-".count))
+                .lowercased()
+            guard !listName.isEmpty,
+                  let url = BundledData.url(for: .geosite),
+                  let text = try? String(contentsOf: url, encoding: .utf8)
+            else { return nil }
+            return parseGeosite(text: text, listName: listName)
+        }
+        return nil
+    }
+
+    /// 解析 dlc.dat_plain.yml 中指定名单：
+    /// domain:x → DOMAIN-SUFFIX，full:x → DOMAIN，
+    /// keyword:x → DOMAIN-KEYWORD；regexp:x 无对应域名规则类型，
+    /// 跳过（全文约 373 条）。属性后缀（:@cn 等）剥离。
+    /// 名单不存在返回 nil，存在但为空返回空数组。
+    static func parseGeosite(text: String, listName: String) -> [Rule]? {
+        var rules: [Rule] = []
+        var seen: Set<String> = []
+        var inTargetList = false
+        var found = false
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("- name:") {
+                let name = line.dropFirst("- name:".count)
+                    .trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                inTargetList = name.lowercased() == listName
+                if inTargetList { found = true }
+                continue
+            }
+            guard inTargetList, line.hasPrefix("- \""),
+                  line.hasSuffix("\"") else { continue }
+            var entry = String(line.dropFirst(3).dropLast())
+            if let attr = entry.range(of: ":@") {
+                entry = String(entry[..<attr.lowerBound])
+            }
+            guard let colon = entry.firstIndex(of: ":") else { continue }
+            let kind = String(entry[..<colon])
+            let value = String(entry[entry.index(after: colon)...])
+            let type: String
+            switch kind {
+            case "domain": type = "DOMAIN-SUFFIX"
+            case "full": type = "DOMAIN"
+            case "keyword": type = "DOMAIN-KEYWORD"
+            default: continue   // regexp 等不支持类型跳过
+            }
+            let normalized = type == "DOMAIN-KEYWORD"
+                ? value.lowercased() : normalizedDomain(value)
+            guard let normalized,
+                  seen.insert(type + "|" + normalized).inserted else {
+                continue
+            }
+            rules.append(Rule(type: type, value: normalized, policy: "",
+                              raw: "\(type),\(normalized)"))
+        }
+        return found ? rules : nil
+    }
+
+    /// 解析 dnsmasq-china-list 的 server=/<域名>/<DNS> 行，
+    /// 全部按 DOMAIN-SUFFIX 语义（中国域名直连集）。
+    static func parseChinaDomains(text: String) -> [Rule] {
+        var rules: [Rule] = []
+        var seen: Set<String> = []
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("server=/") else { continue }
+            let rest = line.dropFirst("server=/".count)
+            guard let slash = rest.firstIndex(of: "/") else { continue }
+            guard let domain = normalizedDomain(String(rest[..<slash])),
+                  seen.insert(domain).inserted else { continue }
+            rules.append(Rule(type: "DOMAIN-SUFFIX", value: domain,
+                              policy: "", raw: "DOMAIN-SUFFIX,\(domain)"))
+        }
+        return rules
     }
 
     /// 本地规则集文本：file:// 相对 App Group，或裸文件名查 RuleSets/。
@@ -504,6 +610,7 @@ public enum RemoteResources {
             }
         }
         for rule in profile.rules where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
+            guard !isBuiltinRuleSetName(rule.value) else { continue }
             add(urlString: rule.value,
                 interval: rule.options["update-interval"].flatMap(Int.init),
                 ruleSet: true)

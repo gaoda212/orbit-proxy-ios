@@ -21,6 +21,17 @@ targets:
     sources:
       - App
       - Core
+    resources:
+      # 内置数据（DB-IP Country/ASN Lite、geosite、CN 域名表）：
+      # 二进制不进仓库，CI 构建前由 scripts/fetch_bundled_data.py
+      # 按 Resources/Data/manifest.json 下载校验后放入此目录，
+      # 以 folder reference 整目录打包为 App bundle 的 Data/。
+      # 只打包一份在主 App；Tunnel 扩展经 containing app bundle
+      # 只读 mmap 访问（Core/BundledData.swift），不重复占体积。
+      # 本地未下载时目录内只有 manifest.json/LICENSES.md，
+      # 构建照常、运行时回退无内置库。
+      - path: Resources/Data
+        type: folder
     preBuildScripts:
       # 图标 PNG 以 base64 文本存仓库（Config/AppIcon-1024.png.b64），
       # 构建前解码生成，本地已有 PNG 时跳过
@@ -56,6 +67,7 @@ targets:
           - $(ORBIT_BUNDLE_ID).script-refresh
         UIBackgroundModes:
           - fetch
+        NSCameraUsageDescription: Orbit 需要使用相机扫描节点/订阅二维码以导入配置。
         NSLocalNetworkUsageDescription: Orbit 需要访问本地网络，以连接局域网内的代理节点与设备（如 Ponte/Tailscale 对端）。
     settings:
       base:

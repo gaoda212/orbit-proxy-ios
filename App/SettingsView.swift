@@ -116,6 +116,27 @@ struct SettingsView: View {
 
     private var dataSection: some View {
         Section {
+            NavigationLink {
+                DiagnosticsView()
+            } label: {
+                OrbitIconLabel(title: "诊断与实时视图",
+                               systemImage: "waveform.path.ecg",
+                               tint: .teal)
+            }
+            NavigationLink {
+                BackupSettingsView()
+            } label: {
+                OrbitIconLabel(title: "备份与恢复",
+                               systemImage: "externaldrive.fill.badge.timemachine",
+                               tint: .indigo)
+            }
+            NavigationLink {
+                QRImportView()
+            } label: {
+                OrbitIconLabel(title: "扫码导入",
+                               systemImage: "qrcode.viewfinder",
+                               tint: .purple)
+            }
             LabeledContent {
                 Text("\(state.trafficRecords.count) 条")
                     .foregroundStyle(.secondary).monospacedDigit()
@@ -361,6 +382,7 @@ struct AboutView: View {
     var body: some View {
         List {
             aboutSection
+            dataSourcesSection
             limitsSection
         }
         .orbitListStyle(accent: .gray)
@@ -390,6 +412,26 @@ struct AboutView: View {
                 .font(.footnote).foregroundStyle(.secondary)
         } header: {
             OrbitSectionHeader(title: "关于", systemImage: "info.circle.fill",
+                               tint: .gray)
+        }
+    }
+
+    /// 内置数据署名（CC BY 4.0 等许可证要求，见
+    /// Resources/Data/LICENSES.md，随数据打包）。
+    private var dataSourcesSection: some View {
+        Section {
+            LabeledContent("GeoIP / ASN 库",
+                           value: BundledData.url(for: .geoIPCountry) != nil
+                               ? "DB-IP Lite（内置）" : "未打包")
+            Text("IP Geolocation by DB-IP (db-ip.com)，"
+                 + "licensed under CC BY 4.0。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Text("域名名单：v2fly/domain-list-community（MIT）、"
+                 + "felixonmars/dnsmasq-china-list（WTFPL）。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            OrbitSectionHeader(title: "内置数据",
+                               systemImage: "cylinder.split.1x2",
                                tint: .gray)
         }
     }

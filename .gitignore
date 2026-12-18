@@ -1,0 +1,6 @@
+# 内置数据二进制不进仓库：CI 构建时按 Resources/Data/manifest.json
+# 下载校验后打包（scripts/fetch_bundled_data.py）。本地下载的副本同样忽略，
+# 只提交 manifest.json 与 LICENSES.md。
+Resources/Data/*.mmdb
+Resources/Data/dlc.dat_plain.yml
+Resources/Data/accelerated-domains.china.conf

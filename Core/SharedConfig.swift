@@ -217,7 +217,8 @@ public enum SharedConfig {
             Task { _ = await scriptEngine.prefetchScripts() }
         }
         RemoteResources.applyCached(profile: result.profile, engine: engine)
-        // GEOIP 数据库：同步应用缓存，后台按间隔刷新（无 geoip-db-url 时为空操作）。
+        // GEOIP/ASN 数据库：同步加载（用户库缓存或内置 DB-IP Lite，
+        // mmap），后台按间隔刷新用户库（未配置时用内置库不下载）。
         GeoIPStore.shared.applyCached(profile: result.profile, engine: engine)
         GeoIPStore.asnShared.applyCached(profile: result.profile, engine: engine)
         Task {

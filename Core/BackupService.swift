@@ -1,0 +1,926 @@
+import Foundation
+#if canImport(Security)
+import Security
+#endif
+
+// MARK: - 备份包（配置 + 模块打包 JSON）
+//
+// 一份备份 = 多配置库（全部配置文本与激活项）+ 已安装模块
+// （含开关/参数/订阅 URL）+ 策略组选择 + 出站/测速模式。
+// 打包为单个 JSON 文件，可经 WebDAV / iCloud Drive / 本地文件
+// 导出与恢复。备份内含节点密码等敏感信息，界面须提醒用户
+// 只存放到可信位置（WebDAV 优先 https）。
+//
+// 本文件只依赖 Foundation/Security 与 Core 模型：Core 全量编入
+// App 与 Tunnel 两 target 均可编译（Tunnel 不调用备份逻辑；
+// 若介意扩展体积，可在 project.yml 的 Tunnel sources 中排除本文件）。
+
+/// 备份/恢复相关错误，文案可直接展示给用户。
+public enum BackupError: Error, LocalizedError, Equatable, Sendable {
+    case invalidURL(String)
+    case invalidPackage(String)
+    case http(status: Int, message: String)
+    case notFound(String)
+    case iCloudUnavailable(String)
+    case fileIO(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let detail):
+            return "地址无效：\(detail)"
+        case .invalidPackage(let detail):
+            return "备份文件无效：\(detail)"
+        case .http(let status, let message):
+            if status == 401 || status == 403 {
+                return "服务器拒绝访问（HTTP \(status)），请检查用户名与密码/应用专用密码。"
+            }
+            return message.isEmpty
+                ? "服务器返回 HTTP \(status)。"
+                : "服务器返回 HTTP \(status)：\(message)"
+        case .notFound(let detail):
+            return "未找到备份：\(detail)"
+        case .iCloudUnavailable(let detail):
+            return "iCloud Drive 不可用：\(detail)"
+        case .fileIO(let detail):
+            return "文件读写失败：\(detail)"
+        }
+    }
+}
+
+/// 一次恢复的结果汇总（界面展示用）。
+public struct OrbitBackupRestoreReport: Equatable, Sendable {
+    public var profileCount: Int
+    public var activeProfileName: String?
+    public var moduleCount: Int
+    public var selectionCount: Int
+    public var outboundMode: String
+
+    public var summary: String {
+        var parts = ["\(profileCount) 份配置"]
+        if let activeProfileName { parts.append("激活「\(activeProfileName)」") }
+        parts.append("\(moduleCount) 个模块")
+        parts.append("\(selectionCount) 个策略组选择")
+        return parts.joined(separator: "、")
+    }
+}
+
+/// Orbit 备份包（JSON）。formatVersion 只增不改语义；
+/// 旧版本 App 遇到更高版本备份时明确拒绝，不静默半恢复。
+public struct OrbitBackupPackage: Codable, Equatable, Sendable {
+    public static let currentFormatVersion = 1
+    /// 备份文件大小上限（配置+模块文本远小于此，防误选大文件）。
+    public static let maxBytes = 20 * 1024 * 1024
+
+    public var formatVersion: Int
+    public var app: String
+    public var createdAt: Date
+    /// 多配置库（旧单配置场景可为 nil，此时以 activeProfileText 为准）。
+    public var profileLibrary: ProfileLibrary?
+    /// 激活配置文本（与库内激活项冗余保存，库缺失时仍可恢复）。
+    public var activeProfileText: String
+    public var modules: [InstalledModule]
+    public var selections: [String: String]
+    public var outboundMode: String
+    public var latencyMode: String?
+
+    public init(createdAt: Date = Date(),
+                profileLibrary: ProfileLibrary?,
+                activeProfileText: String,
+                modules: [InstalledModule],
+                selections: [String: String],
+                outboundMode: String,
+                latencyMode: String? = nil) {
+        self.formatVersion = Self.currentFormatVersion
+        self.app = "Orbit"
+        self.createdAt = createdAt
+        self.profileLibrary = profileLibrary
+        self.activeProfileText = activeProfileText
+        self.modules = modules
+        self.selections = selections
+        self.outboundMode = outboundMode
+        self.latencyMode = latencyMode
+    }
+
+    /// 从当前共享存储打包（App 侧调用）。
+    public static func makeCurrent(createdAt: Date = Date())
+        -> OrbitBackupPackage {
+        let library = SharedConfig.loadProfileLibrary()
+        let activeText = SharedConfig.loadProfileText()
+            ?? library?.active?.text ?? ""
+        return OrbitBackupPackage(
+            createdAt: createdAt,
+            profileLibrary: library,
+            activeProfileText: activeText,
+            modules: SharedConfig.loadModules(),
+            selections: SharedConfig.loadSelections(),
+            outboundMode: SharedConfig.outboundMode(),
+            latencyMode: SharedConfig.latencyMode().rawValue)
+    }
+
+    public var profileCount: Int { profileLibrary?.profiles.count ?? 1 }
+
+    public var summary: String {
+        let name = profileLibrary?.active?.name
+        var parts = ["\(profileCount) 份配置"]
+        if let name { parts.append("激活「\(name)」") }
+        parts.append("\(modules.count) 个模块")
+        parts.append("备份于 \(createdAt.formatted(date: .abbreviated, time: .shortened))")
+        return parts.joined(separator: "、")
+    }
+
+    // MARK: 编解码
+
+    private static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private static func decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    public func encodedData() throws -> Data {
+        do { return try Self.encoder().encode(self) } catch {
+            throw BackupError.invalidPackage("打包失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 解码并校验；任何不合规都抛错，绝不返回半成品。
+    public static func decode(_ data: Data) throws -> OrbitBackupPackage {
+        guard !data.isEmpty else {
+            throw BackupError.invalidPackage("文件为空")
+        }
+        guard data.count <= maxBytes else {
+            throw BackupError.invalidPackage(
+                "文件超过 \(maxBytes / 1024 / 1024) MB 上限")
+        }
+        let package: OrbitBackupPackage
+        do {
+            package = try decoder().decode(OrbitBackupPackage.self, from: data)
+        } catch {
+            throw BackupError.invalidPackage(
+                "不是 Orbit 备份 JSON（\(error.localizedDescription)）")
+        }
+        try package.validate()
+        return package
+    }
+
+    public func validate() throws {
+        guard app == "Orbit" else {
+            throw BackupError.invalidPackage("app 字段不是 Orbit")
+        }
+        guard formatVersion >= 1 else {
+            throw BackupError.invalidPackage("formatVersion 非法")
+        }
+        guard formatVersion <= Self.currentFormatVersion else {
+            throw BackupError.invalidPackage(
+                "备份格式版本 \(formatVersion) 高于当前 App 支持的 "
+                + "\(Self.currentFormatVersion)，请先升级 Orbit")
+        }
+        let hasLibrary = !(profileLibrary?.profiles.isEmpty ?? true)
+        guard hasLibrary
+                || !activeProfileText
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty else {
+            throw BackupError.invalidPackage("备份里没有任何配置文本")
+        }
+    }
+
+    /// 恢复到共享存储并通知运行中的 Tunnel 热重载。
+    /// 注意：App 进程内 AppState 的内存副本不会自动刷新，
+    /// 界面层需提示重启 App（或接线 AppState 重载方法后调用）。
+    @discardableResult
+    public func apply() throws -> OrbitBackupRestoreReport {
+        try validate()
+        var activeName: String?
+        var count = 1
+        if var library = profileLibrary, !library.profiles.isEmpty {
+            library.normalize()
+            SharedConfig.saveProfileLibrary(library)
+            SharedConfig.saveProfileText(
+                library.active?.text ?? activeProfileText)
+            activeName = library.active?.name
+            count = library.profiles.count
+        } else {
+            // 无配置库的备份：以单配置形式恢复，并重建配置库，
+            // 避免 App 下次启动时把旧库的激活文本覆盖回来。
+            let library = ProfileLibrary(singleName: "恢复的配置",
+                                         text: activeProfileText)
+            SharedConfig.saveProfileLibrary(library)
+            SharedConfig.saveProfileText(activeProfileText)
+            activeName = library.active?.name
+        }
+        SharedConfig.saveModules(modules)
+        SharedConfig.saveSelections(selections)
+        let mode = ["rule", "direct", "global-proxy"].contains(outboundMode)
+            ? outboundMode : "rule"
+        SharedConfig.saveOutboundMode(mode)
+        if let latencyMode,
+           let parsed = LatencyMode(rawValue: latencyMode) {
+            SharedConfig.saveLatencyMode(parsed)
+        }
+        SharedConfig.postProfileChangedNotification()
+        return OrbitBackupRestoreReport(
+            profileCount: count,
+            activeProfileName: activeName,
+            moduleCount: modules.count,
+            selectionCount: selections.count,
+            outboundMode: mode)
+    }
+
+    /// 带时间戳的备份文件名，如 orbit-backup-20261218-171200.json。
+    public static func timestampedFileName(for date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return "orbit-backup-\(formatter.string(from: date)).json"
+    }
+
+    public static let defaultFileName = "orbit-backup.json"
+}
+
+// MARK: - 本地安全副本与上次备份记录
+
+public enum BackupService {
+    private static let lastBackupAtKey = "lastBackupAt"
+    private static let lastBackupSourceKey = "lastBackupSource"
+
+    private static var defaults: UserDefaults? {
+        UserDefaults(suiteName: SharedConfig.appGroup)
+    }
+
+    /// 恢复前把当前状态留一份本地安全副本（App Group 容器
+    /// Backups/ 下；无容器时退到 caches），返回文件 URL。
+    @discardableResult
+    public static func saveLocalSafetyCopy(
+        _ package: OrbitBackupPackage = .makeCurrent()
+    ) throws -> URL {
+        let base = SharedConfig.containerURL
+            ?? FileManager.default.urls(for: .cachesDirectory,
+                                        in: .userDomainMask).first
+        guard let base else {
+            throw BackupError.fileIO("找不到可写的本地目录")
+        }
+        let directory = base.appendingPathComponent("Backups",
+                                                    isDirectory: true)
+        let name = "pre-restore-"
+            + OrbitBackupPackage.timestampedFileName(for: Date())
+                .replacingOccurrences(of: "orbit-backup-", with: "")
+        let url = directory.appendingPathComponent(name)
+        let data = try package.encodedData()
+        guard SharedFileCoordinator.write(data, to: url) else {
+            throw BackupError.fileIO("安全副本写入失败")
+        }
+        return url
+    }
+
+    public static func recordLastBackup(source: String,
+                                        at date: Date = Date()) {
+        defaults?.set(date, forKey: lastBackupAtKey)
+        defaults?.set(source, forKey: lastBackupSourceKey)
+    }
+
+    public static func lastBackup() -> (at: Date, source: String)? {
+        guard let at = defaults?.object(forKey: lastBackupAtKey) as? Date
+        else { return nil }
+        return (at, defaults?.string(forKey: lastBackupSourceKey) ?? "")
+    }
+}
+
+// MARK: - WebDAV 备份/恢复（PROPFIND / MKCOL / PUT / GET，Basic auth）
+
+/// WebDAV 连接配置（不含密码；密码只存 Keychain）。
+public struct WebDAVConfig: Codable, Equatable, Sendable {
+    /// 服务器根地址，可带路径，如
+    /// https://dav.example.com/remote.php/dav/files/user/
+    public var baseURLString: String
+    public var username: String
+    /// 备份目录（相对根地址，可嵌套，如 Orbit/Backups）。
+    public var directory: String
+    public var fileName: String
+
+    public init(baseURLString: String = "",
+                username: String = "",
+                directory: String = "Orbit",
+                fileName: String = OrbitBackupPackage.defaultFileName) {
+        self.baseURLString = baseURLString
+        self.username = username
+        self.directory = directory
+        self.fileName = fileName
+    }
+
+    public var isComplete: Bool {
+        !baseURLString.trimmingCharacters(in: .whitespaces).isEmpty
+            && !username.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// 是否明文 http（局域网 NAS 常见；界面据此提示风险）。
+    public var usesPlainHTTP: Bool {
+        baseURLString.trimmingCharacters(in: .whitespaces)
+            .lowercased().hasPrefix("http://")
+    }
+
+    /// Keychain 账户标识（用户名@主机），不含密码。
+    public var credentialAccount: String {
+        let host = URL(string: baseURLString)?.host ?? "webdav"
+        return "\(username)@\(host)"
+    }
+
+    /// 清洗后的目录分量（去空段与 ..，防路径穿越）。
+    public var directoryComponents: [String] {
+        directory.split(separator: "/")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
+    /// 清洗后的文件名（只取最后一段）。
+    public var sanitizedFileName: String {
+        let name = (fileName as NSString).lastPathComponent
+            .trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? OrbitBackupPackage.defaultFileName : name
+    }
+}
+
+/// WebDAV 配置持久化（App Group defaults，不含密码）。
+public enum WebDAVConfigStore {
+    private static let key = "webdavBackupConfig"
+
+    public static func load() -> WebDAVConfig {
+        guard let data = UserDefaults(suiteName: SharedConfig.appGroup)?
+                .data(forKey: key),
+              let config = try? JSONDecoder().decode(
+                WebDAVConfig.self, from: data) else {
+            return WebDAVConfig()
+        }
+        return config
+    }
+
+    public static func save(_ config: WebDAVConfig) {
+        if let data = try? JSONEncoder().encode(config) {
+            UserDefaults(suiteName: SharedConfig.appGroup)?
+                .set(data, forKey: key)
+        }
+    }
+}
+
+/// WebDAV 密码的 Keychain 存储（仅本机、首次解锁后可用）。
+public enum WebDAVCredentialStore {
+    private static var service: String {
+        SharedConstants.mainBundleID + ".webdav"
+    }
+
+    public static func save(password: String, account: String) {
+        #if canImport(Security)
+        guard !account.isEmpty else { return }
+        if password.isEmpty { delete(account: account); return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(password.utf8),
+            kSecAttrAccessible as String:
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(query as CFDictionary,
+                                   attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = query
+            add.merge(attributes) { _, new in new }
+            SecItemAdd(add as CFDictionary, nil)
+        }
+        #endif
+    }
+
+    public static func load(account: String) -> String? {
+        #if canImport(Security)
+        guard !account.isEmpty else { return nil }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item)
+                == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+        #else
+        return nil
+        #endif
+    }
+
+    public static func delete(account: String) {
+        #if canImport(Security)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+        #endif
+    }
+}
+
+/// PROPFIND 返回的一条资源。
+public struct WebDAVEntry: Equatable, Sendable, Identifiable {
+    public var href: String
+    public var displayName: String
+    public var isCollection: Bool
+    public var contentLength: Int64?
+    public var lastModified: Date?
+
+    public var id: String { href }
+
+    public init(href: String, displayName: String, isCollection: Bool,
+                contentLength: Int64? = nil, lastModified: Date? = nil) {
+        self.href = href
+        self.displayName = displayName
+        self.isCollection = isCollection
+        self.contentLength = contentLength
+        self.lastModified = lastModified
+    }
+}
+
+/// WebDAV 客户端。Basic auth 预先带 Authorization 头
+/// （多数 NAS/网盘 WebDAV 不发 401 挑战或挑战后 PUT 重试不友好）。
+public struct WebDAVClient: Sendable {
+    public var config: WebDAVConfig
+    public var password: String
+    public var session: URLSession
+
+    public init(config: WebDAVConfig, password: String,
+                session: URLSession = .shared) {
+        self.config = config
+        self.password = password
+        self.session = session
+    }
+
+    // MARK: URL 组装（纯函数，可单测）
+
+    /// 根地址校验与规范化：仅 http/https、必须有主机；
+    /// 去掉 URL 内嵌的 userinfo（凭据统一走 Basic 头，避免进日志）。
+    public static func validatedBaseURL(_ string: String) throws -> URL {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty else {
+            throw BackupError.invalidURL(
+                "请填写完整的 http(s) 地址，如 https://dav.example.com/dav/")
+        }
+        components.scheme = scheme
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        guard let url = components.url else {
+            throw BackupError.invalidURL(trimmed)
+        }
+        return url
+    }
+
+    /// 根地址 + 目录分量 + 可选文件名，逐段百分号编码。
+    public static func resolveURL(config: WebDAVConfig,
+                                  fileName: String?) throws -> URL {
+        var url = try validatedBaseURL(config.baseURLString)
+        for component in config.directoryComponents {
+            url = url.appendingPathComponent(component, isDirectory: true)
+        }
+        if let fileName {
+            let name = (fileName as NSString).lastPathComponent
+            guard !name.isEmpty else {
+                throw BackupError.invalidURL("文件名为空")
+            }
+            url = url.appendingPathComponent(name, isDirectory: false)
+        } else if !url.absoluteString.hasSuffix("/") {
+            // 目录型请求带尾斜杠，避免服务器 301 后方法被改写。
+            url = URL(string: url.absoluteString + "/") ?? url
+        }
+        return url
+    }
+
+    public static func authorizationHeader(username: String,
+                                           password: String) -> String {
+        "Basic " + Data("\(username):\(password)".utf8)
+            .base64EncodedString()
+    }
+
+    /// 组装请求（纯函数，可单测）：方法/Basic 头/Depth/Content-Type。
+    public func makeRequest(url: URL, method: String,
+                            body: Data? = nil,
+                            depth: String? = nil) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = method == "PUT" ? 60 : 30
+        request.setValue(
+            Self.authorizationHeader(username: config.username,
+                                     password: password),
+            forHTTPHeaderField: "Authorization")
+        request.setValue("Orbit/1.0", forHTTPHeaderField: "User-Agent")
+        if let depth {
+            request.setValue(depth, forHTTPHeaderField: "Depth")
+        }
+        if let body {
+            request.httpBody = body
+            request.setValue("\(body.count)",
+                             forHTTPHeaderField: "Content-Length")
+            if method == "PUT" {
+                request.setValue("application/json",
+                                 forHTTPHeaderField: "Content-Type")
+            } else {
+                request.setValue("application/xml; charset=utf-8",
+                                 forHTTPHeaderField: "Content-Type")
+            }
+        }
+        return request
+    }
+
+    static let propfindBody = Data("""
+    <?xml version="1.0" encoding="utf-8"?>
+    <d:propfind xmlns:d="DAV:"><d:prop><d:displayname/>\
+    <d:getcontentlength/><d:getlastmodified/><d:resourcetype/>\
+    </d:prop></d:propfind>
+    """.utf8)
+
+    // MARK: 操作
+
+    /// 测试连接：PROPFIND 备份目录（Depth: 1）。
+    /// 目录不存在（404）时退到根地址验证服务器与凭据，
+    /// 返回空列表表示「可连通、目录尚未创建」。
+    public func testConnection() async throws -> [WebDAVEntry] {
+        let directoryURL = try Self.resolveURL(config: config, fileName: nil)
+        do {
+            return try await propfind(url: directoryURL)
+        } catch BackupError.notFound {
+            let root = try Self.validatedBaseURL(config.baseURLString)
+            _ = try await propfind(url: root)
+            return []
+        }
+    }
+
+    /// 列出备份目录下的 JSON 文件（新到旧）。
+    public func listBackups() async throws -> [WebDAVEntry] {
+        let directoryURL = try Self.resolveURL(config: config, fileName: nil)
+        let entries = try await propfind(url: directoryURL)
+        return entries
+            .filter { !$0.isCollection
+                && $0.displayName.lowercased().hasSuffix(".json") }
+            .sorted {
+                ($0.lastModified ?? .distantPast)
+                    > ($1.lastModified ?? .distantPast)
+            }
+    }
+
+    /// 上传备份：逐级 MKCOL 建目录（已存在返回 405，忽略），再 PUT。
+    public func upload(data: Data, fileName: String? = nil) async throws {
+        try await ensureDirectory()
+        let name = fileName ?? config.sanitizedFileName
+        let url = try Self.resolveURL(config: config, fileName: name)
+        let (_, response) = try await perform(
+            makeRequest(url: url, method: "PUT", body: data))
+        guard [200, 201, 204].contains(response.statusCode) else {
+            throw BackupError.http(status: response.statusCode, message: "")
+        }
+    }
+
+    /// 下载备份文件内容。
+    public func download(fileName: String? = nil) async throws -> Data {
+        let name = fileName ?? config.sanitizedFileName
+        let url = try Self.resolveURL(config: config, fileName: name)
+        let (data, response) = try await perform(
+            makeRequest(url: url, method: "GET"))
+        if response.statusCode == 404 {
+            throw BackupError.notFound("WebDAV 上没有 \(name)")
+        }
+        guard response.statusCode == 200 else {
+            throw BackupError.http(status: response.statusCode,
+                                   message: Self.bodySnippet(data))
+        }
+        return data
+    }
+
+    // MARK: 内部
+
+    private func ensureDirectory() async throws {
+        guard !config.directoryComponents.isEmpty else { return }
+        var partial = config
+        var built: [String] = []
+        for component in config.directoryComponents {
+            built.append(component)
+            partial.directory = built.joined(separator: "/")
+            let url = try Self.resolveURL(config: partial, fileName: nil)
+            let (_, response) = try await perform(
+                makeRequest(url: url, method: "MKCOL"))
+            // 201 新建；405 已存在；301/308 部分服务器对已存在目录重定向。
+            guard [201, 405, 301, 308].contains(response.statusCode) else {
+                throw BackupError.http(
+                    status: response.statusCode,
+                    message: "创建目录 \(partial.directory) 失败")
+            }
+        }
+    }
+
+    private func propfind(url: URL) async throws -> [WebDAVEntry] {
+        let (data, response) = try await perform(makeRequest(
+            url: url, method: "PROPFIND",
+            body: Self.propfindBody, depth: "1"))
+        if response.statusCode == 404 {
+            throw BackupError.notFound(url.path)
+        }
+        guard response.statusCode == 207 || response.statusCode == 200 else {
+            throw BackupError.http(status: response.statusCode,
+                                   message: Self.bodySnippet(data))
+        }
+        return Self.parsePROPFIND(data)
+    }
+
+    private func perform(_ request: URLRequest) async throws
+        -> (Data, HTTPURLResponse) {
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw BackupError.http(status: -1, message: "非 HTTP 响应")
+            }
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw BackupError.http(status: http.statusCode, message: "")
+            }
+            return (data, http)
+        } catch let error as BackupError {
+            throw error
+        } catch {
+            throw BackupError.http(
+                status: -1,
+                message: "网络错误：\(error.localizedDescription)")
+        }
+    }
+
+    static func bodySnippet(_ data: Data) -> String {
+        guard let text = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        let cleaned = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        return String(cleaned.prefix(160))
+    }
+
+    // MARK: PROPFIND XML 解析（纯函数，可单测）
+
+    public static func parsePROPFIND(_ data: Data) -> [WebDAVEntry] {
+        let delegate = PROPFINDParserDelegate()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.shouldProcessNamespaces = false
+        _ = parser.parse()
+        return delegate.entries
+    }
+
+    static func parseWebDAVDate(_ string: String) -> Date? {
+        let trimmed = string.trimmingCharacters(in: .whitespaces)
+        let rfc1123 = DateFormatter()
+        rfc1123.locale = Locale(identifier: "en_US_POSIX")
+        rfc1123.timeZone = TimeZone(secondsFromGMT: 0)
+        rfc1123.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let date = rfc1123.date(from: trimmed) { return date }
+        return ISO8601DateFormatter().date(from: trimmed)
+    }
+}
+
+/// PROPFIND multistatus 解析：容忍任意命名空间前缀（d:/D:/无前缀）。
+private final class PROPFINDParserDelegate: NSObject, XMLParserDelegate {
+    private(set) var entries: [WebDAVEntry] = []
+    private var href = ""
+    private var displayName = ""
+    private var contentLength: Int64?
+    private var lastModified: Date?
+    private var isCollection = false
+    private var currentElement = ""
+    private var text = ""
+
+    private func localName(_ elementName: String) -> String {
+        elementName.split(separator: ":").last
+            .map { $0.lowercased() } ?? elementName.lowercased()
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String,
+                namespaceURI: String?, qualifiedName qName: String?,
+                attributes attributeDict: [String: String]) {
+        let name = localName(elementName)
+        currentElement = name
+        text = ""
+        if name == "response" {
+            href = ""; displayName = ""; contentLength = nil
+            lastModified = nil; isCollection = false
+        } else if name == "collection" {
+            isCollection = true
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        text += string
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String,
+                namespaceURI: String?, qualifiedName qName: String?) {
+        let name = localName(elementName)
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch name {
+        case "href": href = value
+        case "displayname": displayName = value
+        case "getcontentlength": contentLength = Int64(value)
+        case "getlastmodified":
+            lastModified = WebDAVClient.parseWebDAVDate(value)
+        case "response":
+            guard !href.isEmpty else { break }
+            let decoded = href.removingPercentEncoding ?? href
+            let fallback = (decoded as NSString).lastPathComponent
+            entries.append(WebDAVEntry(
+                href: decoded,
+                displayName: displayName.isEmpty ? fallback : displayName,
+                isCollection: isCollection,
+                contentLength: contentLength,
+                lastModified: lastModified))
+        default: break
+        }
+        if name == currentElement { text = "" }
+    }
+}
+
+// MARK: - iCloud Drive 备份（ubiquity 容器，优雅降级）
+//
+// 需要 entitlement（接线时加入 App.entitlements 并在开发者后台开启）：
+//   com.apple.developer.icloud-container-identifiers = [iCloud.<bundle id>]
+//   com.apple.developer.ubiquity-container-identifiers = [iCloud.<bundle id>]
+//   com.apple.developer.icloud-services = [CloudDocuments]
+// 未配置 entitlement / 未登录 iCloud / iCloud Drive 关闭时，
+// 本类型一律抛 BackupError.iCloudUnavailable 并说明原因，
+// 界面据此禁用按钮而不是崩溃或假装成功。
+// 注意：url(forUbiquityContainerIdentifier:) 可能阻塞，
+// 同步 API 只应在后台调用；界面用 *Async 版本。
+
+public enum ICloudBackupStore {
+    /// 容器内子目录（Documents/Orbit/，文件 App 中可见）。
+    public static let folderName = "Orbit"
+
+    /// 可用性检查（同步，可能阻塞——后台调用）。
+    public static func availability() -> Result<URL, BackupError> {
+        guard FileManager.default.ubiquityIdentityToken != nil else {
+            return .failure(.iCloudUnavailable(
+                "未登录 iCloud，或 iCloud Drive 未开启"
+                + "（设置 > Apple 账户 > iCloud > iCloud Drive）。"))
+        }
+        guard let container = FileManager.default
+                .url(forUbiquityContainerIdentifier: nil) else {
+            return .failure(.iCloudUnavailable(
+                "未获得 iCloud 容器：App 尚未配置 iCloud entitlement，"
+                + "或容器未在开发者后台创建。"))
+        }
+        return .success(container)
+    }
+
+    /// Documents/Orbit 目录（不存在则创建，同步，后台调用）。
+    public static func backupDirectory() throws -> URL {
+        let container = try availability().get()
+        let directory = container
+            .appendingPathComponent("Documents", isDirectory: true)
+            .appendingPathComponent(folderName, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+        } catch {
+            throw BackupError.fileIO(
+                "创建 iCloud 目录失败：\(error.localizedDescription)")
+        }
+        return directory
+    }
+
+    /// 写入备份（NSFileCoordinator 协调写，同步，后台调用）。
+    public static func save(data: Data,
+                            fileName: String
+                                = OrbitBackupPackage.defaultFileName) throws {
+        let url = try backupDirectory()
+            .appendingPathComponent(sanitized(fileName))
+        var coordinatorError: NSError?
+        var writeError: Error?
+        NSFileCoordinator().coordinate(
+            writingItemAt: url, options: .forReplacing,
+            error: &coordinatorError) { actual in
+            do { try data.write(to: actual, options: .atomic) } catch {
+                writeError = error
+            }
+        }
+        if let coordinatorError {
+            throw BackupError.fileIO(coordinatorError.localizedDescription)
+        }
+        if let writeError {
+            throw BackupError.fileIO(writeError.localizedDescription)
+        }
+    }
+
+    /// 读取备份（同步，后台调用）。文件尚在云端未下载时
+    /// 触发下载并抛错提示稍后重试，不返回空数据冒充。
+    public static func load(fileName: String
+                                = OrbitBackupPackage.defaultFileName)
+        throws -> Data {
+        let directory = try backupDirectory()
+        let name = sanitized(fileName)
+        let url = directory.appendingPathComponent(name)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            let placeholder = directory
+                .appendingPathComponent(".\(name).icloud")
+            if FileManager.default.fileExists(atPath: placeholder.path) {
+                try? FileManager.default
+                    .startDownloadingUbiquitousItem(at: url)
+                throw BackupError.iCloudUnavailable(
+                    "备份正在从 iCloud 下载，请稍后重试恢复。")
+            }
+            throw BackupError.notFound("iCloud Drive 中没有 \(name)")
+        }
+        var coordinatorError: NSError?
+        var result: Result<Data, Error>?
+        NSFileCoordinator().coordinate(
+            readingItemAt: url, options: .withoutChanges,
+            error: &coordinatorError) { actual in
+            result = Result { try Data(contentsOf: actual) }
+        }
+        if let coordinatorError {
+            throw BackupError.fileIO(coordinatorError.localizedDescription)
+        }
+        switch result {
+        case .success(let data): return data
+        case .failure(let error):
+            throw BackupError.fileIO(error.localizedDescription)
+        case nil:
+            throw BackupError.fileIO("读取 iCloud 备份失败")
+        }
+    }
+
+    /// 列出 iCloud 备份目录中的 JSON（新到旧，同步，后台调用）。
+    public static func listBackups() throws -> [WebDAVEntry] {
+        let directory = try backupDirectory()
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey,
+                                         .fileSizeKey])) ?? []
+        var entries: [WebDAVEntry] = []
+        for url in urls {
+            var name = url.lastPathComponent
+            // 未下载占位文件：.orbit-backup.json.icloud
+            if name.hasPrefix("."), name.hasSuffix(".icloud") {
+                name = String(name.dropFirst().dropLast(".icloud".count))
+            }
+            guard name.lowercased().hasSuffix(".json") else { continue }
+            let values = try? url.resourceValues(
+                forKeys: [.contentModificationDateKey, .fileSizeKey])
+            entries.append(WebDAVEntry(
+                href: url.path, displayName: name, isCollection: false,
+                contentLength: values?.fileSize.map(Int64.init),
+                lastModified: values?.contentModificationDate))
+        }
+        return entries.sorted {
+            ($0.lastModified ?? .distantPast)
+                > ($1.lastModified ?? .distantPast)
+        }
+    }
+
+    private static func sanitized(_ fileName: String) -> String {
+        let name = (fileName as NSString).lastPathComponent
+            .trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? OrbitBackupPackage.defaultFileName : name
+    }
+
+    // MARK: Async 包装（界面调用，不阻塞主线程）
+
+    public static func availabilityAsync()
+        async -> Result<URL, BackupError> {
+        await Task.detached(priority: .userInitiated) {
+            availability()
+        }.value
+    }
+
+    public static func saveAsync(data: Data, fileName: String) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try save(data: data, fileName: fileName)
+        }.value
+    }
+
+    public static func loadAsync(fileName: String) async throws -> Data {
+        try await Task.detached(priority: .userInitiated) {
+            try load(fileName: fileName)
+        }.value
+    }
+
+    public static func listBackupsAsync() async throws -> [WebDAVEntry] {
+        try await Task.detached(priority: .userInitiated) {
+            try listBackups()
+        }.value
+    }
+}

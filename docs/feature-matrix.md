@@ -40,7 +40,7 @@
 | loglevel | 已实现 | 解析保留；日志分级过滤未做（NSLog 全量） |
 | tun2socks 开关（本实现特有） | 已实现 | Rust 内核默认关 |
 | RUST_PROTOCOLS_ENABLED 开关（本实现特有） | 本次补齐 | Vision/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel Rust 协议默认关，与 tun2socks 共用单一静态库，见 architecture.md |
-| geoip-db-url / asn-db-url（本实现特有） | 本次补齐 | Surge 内置库；本实现需用户提供 MMDB |
+| geoip-db-url / asn-db-url | 本次补齐 | 内置 DB-IP Country/ASN Lite（CC BY 4.0，CI 下载打包，mmap）；用户 URL 可覆盖并按间隔更新，=none 关闭，=bundled 强制内置 |
 | SSID Setting 段 | 本次补齐 | 解析保留 + subnet SSID 条件接线；当前 SSID 获取受平台限制（NEHotspotNetwork 需权限/真机），未取到时不命中 |
 | Ponte / Port Forwarding / DHCP / Snell Server / MTProto | 平台限制/暂缓 | iOS 扩展无法监听局域网服务/做 DHCP；服务端类功能不在代理客户端范围 |
 | Keystore 段 | 本次补齐 | 解析 + base64 PKCS#12 身份导入（SecPKCS12Import）；https 节点客户端证书接线见限制 |
@@ -151,7 +151,7 @@
 | $request/$response/$done/$argument/$script | 已实现 | |
 | $trigger/$input/$cronexp/$event/$domain | 本次补齐 | |
 | $environment / $network | 本次补齐 | SSID/BSSID/运营商平台限制给 null |
-| $utils.geoip/ipasn/ipaso/ungzip | 本次补齐 | 需对应 MMDB；ungzip 输入 base64 |
+| $utils.geoip/ipasn/ipaso/ungzip | 本次补齐 | 默认内置 DB-IP Lite 库；ungzip 输入 base64 |
 | $surge.setSelectGroupPolicy/setOutboundMode/logbook | 本次补齐 | 出站模式 rule/direct/global-proxy |
 | $httpClient（get/post/put/delete/head/patch/options） | 本次补齐 | insecure/auto-redirect/binary-mode；流式限长 |
 | $notification / $persistentStore / console / setTimeout | 已实现 | |

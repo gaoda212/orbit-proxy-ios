@@ -6,5 +6,9 @@
 	<array>
 		<string>$(ORBIT_APP_GROUP)</string>
 	</array>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider</string>
+	</array>
 </dict>
 </plist>

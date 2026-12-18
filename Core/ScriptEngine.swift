@@ -119,7 +119,8 @@ public struct ScriptRunResult: Sendable {
 /// JavaScriptCore 脚本引擎，兼容 Surge 脚本 API 的常用子集：
 /// $request / $response / $done / $httpClient.get|post|put|delete|head /
 /// $notification.post / $persistentStore.read|write / console.log /
-/// $argument / $script / setTimeout / clearTimeout。
+/// $argument / $script / setTimeout / setInterval / atob / btoa /
+/// TextEncoder / TextDecoder。
 ///
 /// 执行模型与限制（重要）：
 /// - 所有脚本在一条串行队列上执行（JSContext 非线程安全，且保证
@@ -133,12 +134,15 @@ public struct ScriptRunResult: Sendable {
 ///   API 没有硬中断：若脚本陷入死循环（while(true){}），evaluateScript
 ///   无法被强制杀死，会一直占用串行队列与 CPU，后续脚本只能逐个超时放行，
 ///   直至扩展被系统因资源超限杀掉。脚本来源需可信。
-/// - body 只支持 UTF-8 文本：非 UTF-8 的 body 不注入（$request.body 为
-///   undefined 并记日志），$done 回写的 body 按 UTF-8 编码。二进制改写不支持。
+/// - body 默认 UTF-8 文本：非 UTF-8 的 body 不注入（$request.body 为
+///   undefined 并记日志）；binary-body-mode=true 时以 Uint8Array
+///   注入，$done 回写 body 可为字符串或 Uint8Array。
 /// - $notification.post 在 Tunnel 扩展内只能发本地通知，且需用户已在主 App
 ///   授权通知权限（扩展内无法弹授权框）；未授权时仅记日志。
-/// - $httpClient 走 URLSession 直连（不经本 App 代理规则），响应体按
-///   UTF-8 文本回传，上限 maxHTTPClientBytes。
+/// - $httpClient 走 URLSession 直连（不经本 App 代理规则），响应体
+///   默认 UTF-8 文本、binary-mode 时 Uint8Array，上限
+///   maxHTTPClientBytes；请求超时钳制到脚本剩余时限，脚本结束
+///   时取消在途请求。
 public final class ScriptEngine: @unchecked Sendable {
 
     /// 未写 timeout 选项时的默认脚本时限（秒）。含 $httpClient 的脚本
@@ -474,10 +478,31 @@ public final class ScriptEngine: @unchecked Sendable {
         var pendingFinish: RunOutcome?   // JS 执行中 $done/异常，待执行完再恢复
         var logs: [String] = []
         var context: JSContext?          // 持有至运行结束，防回调 JSValue 被回收
-        var pendingCallbacks: [Int: JSValue] = [:]
+        // $httpClient 与定时器回调分开登记：clearTimeout 误传
+        // http 回调 id 时不得扣掉其待办计数（曾可致计数为负、
+        // 脚本干等看门狗）。
+        var httpCallbacks: [Int: JSValue] = [:]
+        var timerCallbacks: [Int: (callback: JSValue, args: [JSValue])] = [:]
+        var httpSessions: [Int: URLSession] = [:]
         var nextCallbackID = 0
         var watchdog: DispatchWorkItem?
         var timeoutLimit: TimeInterval = ScriptEngine.defaultTimeout
+        var deadline: Date?
+        var doneCount = 0
+        var idleGraceScheduled = false
+        weak var idleQueue: DispatchQueue?
+
+        /// 距脚本看门狗截止的剩余秒数（$httpClient 超时钳制用）。
+        func remainingTime() -> TimeInterval {
+            lock.lock(); defer { lock.unlock() }
+            guard let deadline else { return timeoutLimit }
+            return max(0, deadline.timeIntervalSinceNow)
+        }
+
+        var hasPendingFinish: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return pendingFinish != nil || finished
+        }
 
         /// 结束运行并恢复调用方。JS 尚在执行且非强制时先挂起，
         /// 等 evaluateScript/回调返回后由 finishAfterJSExecution 落地，
@@ -494,10 +519,15 @@ public final class ScriptEngine: @unchecked Sendable {
             let continuation = self.continuation
             self.continuation = nil
             let watchdog = self.watchdog
+            let sessions = Array(httpSessions.values)
+            httpSessions.removeAll()
             var outcome = outcome
             outcome.logs = logs
             lock.unlock()
             watchdog?.cancel()
+            // 脚本已结束（$done/异常/超时）：取消在途 $httpClient，
+            // 不再白下载至 8 MiB 上限；其回调随后被 isFinished 挡住。
+            sessions.forEach { $0.invalidateAndCancel() }
             continuation?.resume(returning: outcome)
         }
 
@@ -507,11 +537,40 @@ public final class ScriptEngine: @unchecked Sendable {
             lock.lock()
             jsExecuting = false
             let pending = pendingFinish
-            let idle = pendingAsync == 0 && !finished
+            let idle = pendingAsync == 0 && !finished && pending == nil
+            if idle {
+                if idleGraceScheduled {
+                    lock.unlock()
+                    return
+                }
+                idleGraceScheduled = true
+            }
+            let queue = idleQueue
             lock.unlock()
             if let pending {
                 finish(pending)
             } else if idle {
+                // Promise 微任务（async/await、.then 里的 $done）
+                // 可能在 evaluateScript 返回后才跑：给 5ms 宽限再
+                // 判「未调用 $done」，避免误杀。同步 $done 不走
+                // 此路径（pendingFinish 已挂起），不受影响。
+                if let queue {
+                    queue.asyncAfter(deadline: .now() + 0.005) { [weak self] in
+                        self?.finishIfStillIdle()
+                    }
+                } else {
+                    finishIfStillIdle()
+                }
+            }
+        }
+
+        private func finishIfStillIdle() {
+            lock.lock()
+            idleGraceScheduled = false
+            let idle = !jsExecuting && pendingAsync == 0
+                && !finished && pendingFinish == nil
+            lock.unlock()
+            if idle {
                 finish(RunOutcome(error: "脚本结束但未调用 $done，已放行"))
             }
         }
@@ -539,6 +598,7 @@ public final class ScriptEngine: @unchecked Sendable {
                      globals: [String: Any] = [:]) async -> RunOutcome {
         let state = RunState()
         state.timeoutLimit = timeout(for: rule)
+        state.idleQueue = queue
         return await withCheckedContinuation { continuation in
             state.lock.lock()
             state.continuation = continuation
@@ -573,6 +633,7 @@ public final class ScriptEngine: @unchecked Sendable {
         }
         state.lock.lock()
         state.watchdog = watchdog
+        state.deadline = Date().addingTimeInterval(limit)
         state.lock.unlock()
         DispatchQueue.global(qos: .utility)
             .asyncAfter(deadline: .now() + limit, execute: watchdog)
@@ -622,6 +683,7 @@ public final class ScriptEngine: @unchecked Sendable {
             context.setObject(NSNull(), forKeyedSubscript: "$input" as NSString)
         }
         context.setObject(NSNull(), forKeyedSubscript: "$intent" as NSString)
+        injectBase64AndText(into: context)
         injectEnvironment(into: context)
         injectNetwork(into: context)
         injectUtils(into: context)
@@ -640,15 +702,27 @@ public final class ScriptEngine: @unchecked Sendable {
                              body: response.body, rule: rule)
         }
 
-        // $done(result)
-        let doneBlock: @convention(block) (JSValue?) -> Void = { [weak state] value in
-            state?.finish(RunOutcome(payload: Self.parseDone(value)))
+        // $done(result)：只认第一次，重复调用记日志忽略
+        // （常见于回调与兜底定时器双路 $done）。
+        let doneBlock: @convention(block) (JSValue?) -> Void = { [weak self, weak state] value in
+            guard let state else { return }
+            state.lock.lock()
+            state.doneCount += 1
+            let count = state.doneCount
+            state.lock.unlock()
+            if count > 1 {
+                let line = "重复 $done 已忽略（只认第一次）"
+                state.appendLog(line)
+                self?.logHandler("[\(rule.name)] \(line)")
+                return
+            }
+            state.finish(RunOutcome(payload: Self.parseDone(value)))
         }
         context.setObject(doneBlock, forKeyedSubscript: "$done" as NSString)
 
         // console.log / error / warn
         if let console = JSValue(newObjectIn: context) {
-            for level in ["log", "error", "warn", "info"] {
+            for level in ["log", "error", "warn", "info", "debug"] {
                 let block: @convention(block) () -> Void = { [weak self, weak state] in
                     let args = (JSContext.currentArguments() as? [JSValue]) ?? []
                     let line = args.map { $0.toString() ?? "undefined" }
@@ -746,10 +820,17 @@ public final class ScriptEngine: @unchecked Sendable {
             return payload
         }
         if let resp = dict["response"] as? [String: Any] {
+            // body 可为字符串或 Uint8Array（binary-body-mode 短路）。
+            var respBody = (resp["body"] as? String).map { Data($0.utf8) }
+            if respBody == nil {
+                respBody = bytesValue(
+                    value.forProperty("response")?.forProperty("body"))
+            }
             payload.response = ScriptHTTPResponse(
-                status: intValue(resp["status"]) ?? 200,
+                status: intValue(resp["status"])
+                    ?? intValue(resp["statusCode"]) ?? 200,
                 headers: stringDictionary(resp["headers"]),
-                body: (resp["body"] as? String).map { Data($0.utf8) })
+                body: respBody)
         }
         payload.url = dict["url"] as? String
         payload.method = dict["method"] as? String
@@ -757,18 +838,11 @@ public final class ScriptEngine: @unchecked Sendable {
             payload.headers = stringDictionary(dict["headers"])
         }
         payload.body = dict["body"] as? String
-        if payload.body == nil, let bodyValue = value.forProperty("body"),
-           bodyValue.isObject,
-           let length = bodyValue.forProperty("length")?.toInt32(),
-           length > 0, length <= 16 * 1024 * 1024 {
-            var bytes = Data(count: Int(length))
-            for index in 0..<Int(length) {
-                bytes[index] = UInt8(
-                    bodyValue.atIndex(index)?.toInt32() ?? 0)
-            }
-            payload.bodyData = bytes
+        if payload.body == nil {
+            payload.bodyData = bytesValue(value.forProperty("body"))
         }
         payload.status = intValue(dict["status"])
+            ?? intValue(dict["statusCode"])
         if let matched = dict["matched"] as? Bool {
             payload.matched = matched
         } else if let matched = dict["matched"] as? NSNumber {
@@ -799,16 +873,143 @@ public final class ScriptEngine: @unchecked Sendable {
         for (key, v) in dict {
             if let s = v as? String { out[key] = s }
             else if let n = v as? NSNumber { out[key] = n.stringValue }
+            else if let array = v as? [Any] {
+                // 多值头（如 set-cookie 数组）合并保留，不丢弃。
+                let parts = array.compactMap { item -> String? in
+                    if let s = item as? String { return s }
+                    if let n = item as? NSNumber { return n.stringValue }
+                    return nil
+                }
+                if !parts.isEmpty { out[key] = parts.joined(separator: ", ") }
+            }
         }
         return out
     }
 
+    /// JS Uint8Array / ArrayBuffer -> Data（上限 16 MiB，
+    /// 与请求体收集上限一致；超限/非字节数组返回 nil）。
+    private static func bytesValue(_ value: JSValue?) -> Data? {
+        guard let value, value.isObject else { return nil }
+        var array = value
+        if value.forProperty("length")?.isUndefined == true {
+            // ArrayBuffer：有 byteLength 无 length。普通对象
+            // 两者皆无，必须返回 nil（否则 $httpClient 的
+            // JSON body 会被误判为空字节数组）。
+            guard let byteLengthValue = value.forProperty("byteLength"),
+                  !byteLengthValue.isUndefined,
+                  let ctor = value.context?
+                      .objectForKeyedSubscript("Uint8Array")
+            else { return nil }
+            let byteLength = byteLengthValue.toInt32()
+            guard byteLength >= 0 else { return nil }
+            let wrapped: JSValue? = ctor.construct(withArguments: [value])
+            guard let wrapped, !wrapped.isUndefined,
+                  wrapped.forProperty("length")?.toInt32() == byteLength
+            else { return nil }
+            array = wrapped
+        }
+        guard let length = array.forProperty("length")?.toInt32(),
+              length >= 0, length <= 16 * 1024 * 1024 else { return nil }
+        var bytes = Data(count: Int(length))
+        for index in 0..<Int(length) {
+            bytes[index] = UInt8(
+                truncatingIfNeeded: array.atIndex(index)?.toInt32() ?? 0)
+        }
+        return bytes
+    }
+
+    /// atob/btoa 与 TextEncoder/TextDecoder：JavaScriptCore
+    /// 裸 JSContext 无这些 Web API，而脚本与 binary-body-mode
+    /// 注入（injectBinaryBody 用 atob）都依赖它们。
+    /// atob/btoa 按 Web 语义走 Latin-1 字节串，非法输入抛
+    /// JS 异常（不静默返回空串掩盖错误）。
+    private func injectBase64AndText(into context: JSContext) {
+        let btoaBlock: @convention(block) (JSValue?) -> String = { value in
+            let text = (value?.isNull == true || value?.isUndefined == true)
+                ? "" : (value?.toString() ?? "")
+            var bytes: [UInt8] = []
+            for scalar in text.unicodeScalars {
+                guard scalar.value <= 0xFF else {
+                    if let ctx = JSContext.current() {
+                        ctx.exception = JSValue(
+                            newErrorFromMessage:
+                                "btoa: 字符串含 Latin-1 之外字符",
+                            in: ctx)
+                    }
+                    return ""
+                }
+                bytes.append(UInt8(scalar.value))
+            }
+            return Data(bytes).base64EncodedString()
+        }
+        let atobBlock: @convention(block) (JSValue?) -> String = { value in
+            let text = (value?.isNull == true || value?.isUndefined == true)
+                ? "" : (value?.toString() ?? "")
+            let compact = text.filter { !$0.isWhitespace }
+            guard let data = Data(base64Encoded: compact) else {
+                if let ctx = JSContext.current() {
+                    ctx.exception = JSValue(
+                        newErrorFromMessage: "atob: 非法 base64",
+                        in: ctx)
+                }
+                return ""
+            }
+            return String(bytes: [UInt8](data), encoding: .isoLatin1) ?? ""
+        }
+        context.setObject(btoaBlock, forKeyedSubscript: "btoa" as NSString)
+        context.setObject(atobBlock, forKeyedSubscript: "atob" as NSString)
+        // TextEncoder/TextDecoder 以 JS 多填充实现（UTF-8）。
+        context.evaluateScript("""
+            if (typeof TextEncoder === 'undefined') {
+              globalThis.TextEncoder = function() {};
+              TextEncoder.prototype.encode = function(s) {
+                var u = unescape(encodeURIComponent(String(s)));
+                var a = new Uint8Array(u.length);
+                for (var i = 0; i < u.length; i++) a[i] = u.charCodeAt(i);
+                return a;
+              };
+            }
+            if (typeof TextDecoder === 'undefined') {
+              globalThis.TextDecoder = function() {};
+              TextDecoder.prototype.decode = function(input) {
+                if (!input) return '';
+                var a = (input instanceof ArrayBuffer)
+                  ? new Uint8Array(input) : input;
+                var s = '';
+                for (var i = 0; i < a.length; i += 8192) {
+                  s += String.fromCharCode.apply(null,
+                    Array.prototype.slice.call(a, i, i + 8192));
+                }
+                try { return decodeURIComponent(escape(s)); }
+                catch (e) { return s; }
+              };
+            }
+            """)
+    }
+
     // MARK: $httpClient
 
-    /// $httpClient.get/post/put/delete/head(options, callback)
-    /// options：URL 字符串，或 {url, headers, body, timeout}；
+    /// $httpClient 回调 data：文本模式为 UTF-8 字符串，
+    /// binary-mode=true 为 Uint8Array（与 Surge 语义一致；
+    /// 旧实现回 base64 字符串，脚本需 atob 的写法请改直接用
+    /// 字节数组，或 btoa(String.fromCharCode(...data))）。
+    private enum HTTPClientData {
+        case text(String)
+        case binary(Data)
+    }
+
+    /// $httpClient.get/post/put/delete/head/patch/options
+    /// (options, callback)
+    /// options：URL 字符串，或 {url, headers, body, timeout,
+    /// insecure, auto-redirect, binary-mode}；body 可为字符串、
+    /// Uint8Array/ArrayBuffer/数字数组（按字节发送），或
+    /// 普通对象（按 JSON 发送并在
+    /// 未设 Content-Type 时补 application/json）。
     /// callback(error, response, data)：成功 error=null，
-    /// response={status, headers}，data 为 UTF-8 文本。
+    /// response={status, statusCode, headers}。
+    /// timeout 单位秒，钳制到脚本剩余时限（看门狗先到则取消
+    /// 在途请求，回调不再执行）。policy/policy-descriptor
+    /// 指定出站策略本实现未支持，明确回调 error，不静默直连。
     /// 直连网络、不经代理规则；回调回到脚本串行队列执行。
     private func injectHTTPClient(into context: JSContext, rule: ScriptRule,
                                   state: RunState) {
@@ -816,7 +1017,11 @@ public final class ScriptEngine: @unchecked Sendable {
         for method in ["get", "post", "put", "delete", "head", "patch", "options"] {
             let block: @convention(block) (JSValue?, JSValue?) -> Void = {
                 [weak self, weak state] options, callback in
-                guard let self, let state, let callback, callback.isObject else {
+                guard let self, let state else { return }
+                guard let callback, callback.isObject else {
+                    let line = "$httpClient.\(method.lowercased()) 缺少 callback，已忽略"
+                    state.appendLog(line)
+                    self.logHandler("[\(rule.name)] \(line)")
                     return
                 }
                 self.performHTTP(method: method.uppercased(), options: options,
@@ -830,19 +1035,39 @@ public final class ScriptEngine: @unchecked Sendable {
     /// 在脚本队列上调用（由 $httpClient block 触发）。
     private func performHTTP(method: String, options: JSValue?,
                              callback: JSValue, state: RunState) {
+        guard !state.hasPendingFinish else { return }
         var urlString: String?
         var headers: [String: String] = [:]
-        var body: String?
+        var bodyData: Data?
+        var bodyIsJSON = false
         var timeout: TimeInterval = 30
         var insecure = false
         var autoRedirect = true
         var binaryMode = false
+        var unsupportedOption: String?
         if let options, options.isString {
             urlString = options.toString()
-        } else if let dict = options?.toDictionary() as? [String: Any] {
-            urlString = dict["url"] as? String
+        } else if let options, options.isObject,
+                  let dict = options.toDictionary() as? [String: Any] {
+            urlString = (dict["url"] as? String) ?? (dict["URL"] as? String)
             headers = Self.stringDictionary(dict["headers"])
-            body = dict["body"] as? String
+            if let bodyValue = options.forProperty("body"),
+               !bodyValue.isUndefined, !bodyValue.isNull {
+                if bodyValue.isString {
+                    bodyData = Data((bodyValue.toString() ?? "").utf8)
+                } else if let bytes = Self.bytesValue(bodyValue) {
+                    bodyData = bytes
+                } else if bodyValue.isObject,
+                          let object = bodyValue.toObject(),
+                          JSONSerialization.isValidJSONObject(object),
+                          let json = try? JSONSerialization.data(
+                              withJSONObject: object) {
+                    bodyData = json
+                    bodyIsJSON = true
+                } else {
+                    bodyData = Data((bodyValue.toString() ?? "").utf8)
+                }
+            }
             if let t = (dict["timeout"] as? NSNumber)?.doubleValue, t > 0 {
                 timeout = min(t, 120)
             }
@@ -851,34 +1076,67 @@ public final class ScriptEngine: @unchecked Sendable {
                 autoRedirect = redirect
             }
             binaryMode = (dict["binary-mode"] as? Bool) ?? false
+            if dict["policy"] != nil || dict["policy-descriptor"] != nil {
+                unsupportedOption = "policy"
+            }
         }
+        // 请求超时不得超过脚本剩余时限：否则回调永远等不到
+        // （看门狗先放行），且连接白占资源。
+        let remaining = state.remainingTime()
+        timeout = min(timeout, max(remaining, 0.1))
 
         state.lock.lock()
         state.pendingAsync += 1
         state.nextCallbackID += 1
         let callbackID = state.nextCallbackID
-        state.pendingCallbacks[callbackID] = callback   // 防 JSValue 被回收
+        state.httpCallbacks[callbackID] = callback   // 防 JSValue 被回收
         state.lock.unlock()
 
         // 回调统一回到串行队列执行 JS，并做待办计数收尾。
-        let deliver: (String?, [String: Any]?, String?) -> Void = {
+        let deliver: (String?, [String: Any]?, HTTPClientData?) -> Void = {
             [weak self, weak state] error, response, data in
             guard let self, let state else { return }
             self.queue.async {
                 state.lock.lock()
-                let cb = state.pendingCallbacks.removeValue(forKey: callbackID)
+                let cb = state.httpCallbacks.removeValue(forKey: callbackID)
+                state.httpSessions.removeValue(forKey: callbackID)
                 state.pendingAsync -= 1
                 state.jsExecuting = true
                 state.lock.unlock()
                 if !state.isFinished, let cb {
+                    let dataArgument: Any
+                    switch data {
+                    case .text(let text):
+                        dataArgument = text
+                    case .binary(let bytes):
+                        // 在回调所属 context 里构造 Uint8Array。
+                        let base64 = bytes.base64EncodedString()
+                        dataArgument = cb.context?.evaluateScript(
+                            "(function(b){var s=atob(b);"
+                            + "var a=new Uint8Array(s.length);"
+                            + "for(var i=0;i<s.length;i++)"
+                            + "a[i]=s.charCodeAt(i);return a;})('\(base64)')")
+                            ?? NSNull()
+                    case nil:
+                        dataArgument = NSNull()
+                    }
                     cb.call(withArguments: [error ?? NSNull(),
                                             response ?? NSNull(),
-                                            data ?? NSNull()])
+                                            dataArgument])
                 }
                 state.finishAfterJSExecution()
             }
         }
 
+        if let unsupportedOption {
+            deliver("$httpClient \(unsupportedOption) 选项未实现"
+                    + "（本实现直连、不经代理规则）", nil, nil)
+            return
+        }
+        guard remaining > 0 else {
+            deliver("脚本剩余时限不足，$httpClient 未发出", nil, nil)
+            return
+        }
         guard let urlString, let url = URL(string: urlString),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
@@ -888,14 +1146,20 @@ public final class ScriptEngine: @unchecked Sendable {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
-        if let body, method != "GET", method != "HEAD" {
-            request.httpBody = Data(body.utf8)
+        if let bodyData, method != "GET", method != "HEAD" {
+            request.httpBody = bodyData
+            if bodyIsJSON,
+               headers.keys.contains(where: {
+                   $0.lowercased() == "content-type"
+               }) == false {
+                request.setValue("application/json",
+                                 forHTTPHeaderField: "Content-Type")
+            }
         }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout
-        // 流式接收 + 累计限长：超限立即取消，不把大响应全量进内存
-        // （旧实现 dataTask completion 先整包下载再判大小）。
+        // 流式接收 + 累计限长：超限立即取消，不把大响应全量进内存。
         let delegate = HTTPClientDelegate(
             limit: Self.maxHTTPClientBytes, insecure: insecure,
             autoRedirect: autoRedirect, binaryMode: binaryMode) {
@@ -905,13 +1169,24 @@ public final class ScriptEngine: @unchecked Sendable {
         let session = URLSession(configuration: config, delegate: delegate,
                                  delegateQueue: nil)
         delegate.session = session
+        // 登记在途会话：脚本 $done/超时结束时由 RunState 取消。
+        state.lock.lock()
+        state.httpSessions[callbackID] = session
+        let alreadyFinished = state.finished || state.pendingFinish != nil
+        state.lock.unlock()
+        if alreadyFinished {
+            session.invalidateAndCancel()
+            deliver("脚本已结束，$httpClient 已取消", nil, nil)
+            return
+        }
         session.dataTask(with: request).resume()
     }
 
     /// $httpClient 流式下载代理：累计字节超上限即取消并回调 error。
     private final class HTTPClientDelegate: NSObject, URLSessionDataDelegate {
         private let limit: Int
-        private let completion: (String?, [String: Any]?, String?) -> Void
+        private let completion: (String?, [String: Any]?,
+                                 HTTPClientData?) -> Void
         private var buffer = Data()
         private var httpResponse: HTTPURLResponse?
         private var finished = false
@@ -923,7 +1198,8 @@ public final class ScriptEngine: @unchecked Sendable {
 
         init(limit: Int, insecure: Bool = false,
              autoRedirect: Bool = true, binaryMode: Bool = false,
-             completion: @escaping (String?, [String: Any]?, String?) -> Void) {
+             completion: @escaping (String?, [String: Any]?,
+                                    HTTPClientData?) -> Void) {
             self.limit = limit
             self.insecure = insecure
             self.autoRedirect = autoRedirect
@@ -956,7 +1232,7 @@ public final class ScriptEngine: @unchecked Sendable {
 
         private func finish(error: String?,
                             response: [String: Any]?,
-                            data: String?) {
+                            data: HTTPClientData?) {
             lock.lock()
             guard !finished else { lock.unlock(); return }
             finished = true
@@ -992,7 +1268,8 @@ public final class ScriptEngine: @unchecked Sendable {
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         didCompleteWithError error: Error?) {
             if let error {
-                // 超限取消时 finish 已回调，这里被 finished 挡住。
+                // 超限/取消时 finish 已回调，这里被 finished 挡住；
+                // 脚本结束取消时 deliver 侧以 isFinished 挡回调。
                 finish(error: error.localizedDescription,
                        response: nil, data: nil)
                 return
@@ -1008,36 +1285,66 @@ public final class ScriptEngine: @unchecked Sendable {
             }
             finish(error: nil,
                    response: ["status": http.statusCode,
+                              "statusCode": http.statusCode,
                               "headers": responseHeaders],
                    data: binaryMode
-                       ? buffer.base64EncodedString()
-                       : String(decoding: buffer, as: UTF8.self))
+                       ? .binary(buffer)
+                       : .text(String(decoding: buffer, as: UTF8.self)))
         }
     }
 
     // MARK: $notification
 
-    /// $notification.post(title, subtitle, body)，亦接受单对象
-    /// {title, subtitle, body}。发本地通知；限制：需用户已在主 App 授权，
-    /// Tunnel 扩展内无法请求授权，未授权时通知被系统丢弃、仅留日志。
+    /// $notification.post(title, subtitle, body[, options])，
+    /// 亦接受单对象 {title, subtitle, body, url}。options 可为
+    /// URL 字符串或 {url, media-url}：url/media-url 存入通知
+    /// userInfo（点击跳转需主 App 通知代理处理，本文件只负责
+    /// 携带，不假装已实现跳转）。null/undefined 参数按空串
+    /// 处理（不显示字面 "null"）。
+    /// 发本地通知；限制：需用户已在主 App 授权，Tunnel 扩展内
+    /// 无法请求授权，未授权时通知被系统丢弃、仅留日志。
     private func injectNotification(into context: JSContext, rule: ScriptRule,
                                     state: RunState) {
         guard let notification = JSValue(newObjectIn: context) else { return }
         let block: @convention(block) () -> Void = { [weak self, weak state] in
             let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+            func stringArg(_ index: Int) -> String {
+                guard args.indices.contains(index) else { return "" }
+                let value = args[index]
+                if value.isNull || value.isUndefined { return "" }
+                return value.toString() ?? ""
+            }
             var title = "", subtitle = "", body = ""
+            var url: String?
+            var mediaURL: String?
             if let first = args.first, first.isObject,
                let dict = first.toDictionary() as? [String: Any] {
                 title = dict["title"] as? String ?? ""
                 subtitle = dict["subtitle"] as? String ?? ""
                 body = dict["body"] as? String ?? ""
+                url = dict["url"] as? String
+                mediaURL = (dict["media-url"] as? String)
+                    ?? (dict["mediaUrl"] as? String)
             } else {
-                title = args.indices.contains(0) ? (args[0].toString() ?? "") : ""
-                subtitle = args.indices.contains(1) ? (args[1].toString() ?? "") : ""
-                body = args.indices.contains(2) ? (args[2].toString() ?? "") : ""
+                title = stringArg(0)
+                subtitle = stringArg(1)
+                body = stringArg(2)
+                if args.indices.contains(3) {
+                    let options = args[3]
+                    if options.isString {
+                        url = options.toString()
+                    } else if options.isObject,
+                              let dict = options.toDictionary()
+                                  as? [String: Any] {
+                        url = dict["url"] as? String
+                        mediaURL = (dict["media-url"] as? String)
+                            ?? (dict["mediaUrl"] as? String)
+                    }
+                }
             }
-            let line = "通知：\(title) \(subtitle) \(body)"
+            var line = "通知：\(title) \(subtitle) \(body)"
                 .trimmingCharacters(in: .whitespaces)
+            if let url, !url.isEmpty { line += " url=\(url)" }
             state?.appendLog(line)
             self?.logHandler("[\(rule.name)] \(line)")
             let content = UNMutableNotificationContent()
@@ -1045,6 +1352,12 @@ public final class ScriptEngine: @unchecked Sendable {
             content.subtitle = subtitle
             content.body = body
             content.sound = .default
+            var userInfo: [String: Any] = ["script": rule.name]
+            if let url, !url.isEmpty { userInfo["url"] = url }
+            if let mediaURL, !mediaURL.isEmpty {
+                userInfo["media-url"] = mediaURL
+            }
+            content.userInfo = userInfo
             let request = UNNotificationRequest(
                 identifier: "orbit.script.\(UUID().uuidString)",
                 content: content, trigger: nil)
@@ -1061,13 +1374,17 @@ public final class ScriptEngine: @unchecked Sendable {
 
     // MARK: $persistentStore
 
-    /// $persistentStore.read(key) / write(value, key) / write(null, key) 删除。
-    /// 存 App Group UserDefaults（键加前缀隔离），App 与 Tunnel 共享。
-    /// 只有字符串能原样往返；数字/布尔存其字符串形式，对象存 toString 结果，
-    /// 脚本惯例是自己 JSON.stringify 后存字符串。read() 无参返回全部键值。
+    /// $persistentStore.read(key) / write(value, key) /
+    /// write(null, key) 删除 / remove(key)（删除别名）。
+    /// 存 App Group UserDefaults（键加前缀隔离），App 与 Tunnel
+    /// 共享。字符串原样往返；数字/布尔存字符串形式；对象/数组
+    /// 存 JSON 文本（read 返回该文本，脚本 JSON.parse 还原；
+    /// 旧实现存 "[object Object]" 丢失数据）。单值上限 1 MiB，
+    /// 超限 write 返回 false。read() 无参返回全部键值。
     private func injectPersistentStore(into context: JSContext, rule: ScriptRule) {
         guard let store = JSValue(newObjectIn: context) else { return }
         let prefix = "scriptStore."
+        let maxValueBytes = 1024 * 1024
         let readBlock: @convention(block) (String?) -> Any? = { key in
             let defaults = UserDefaults(suiteName: SharedConfig.appGroup)
             guard let key, !key.isEmpty else {
@@ -1082,19 +1399,49 @@ public final class ScriptEngine: @unchecked Sendable {
             }
             return defaults?.string(forKey: prefix + key) ?? NSNull()
         }
-        let writeBlock: @convention(block) (JSValue?, String?) -> Bool = { value, key in
+        let writeBlock: @convention(block) (JSValue?, String?) -> Bool = {
+            [weak self] value, key in
             guard let key, !key.isEmpty else { return false }
             let defaults = UserDefaults(suiteName: SharedConfig.appGroup)
             guard let defaults else { return false }
             if let value, !value.isNull, !value.isUndefined {
-                defaults.set(value.toString() ?? "", forKey: prefix + key)
+                let text: String
+                if value.isObject, !value.isString {
+                    guard let object = value.toObject(),
+                          JSONSerialization.isValidJSONObject(object),
+                          let json = try? JSONSerialization.data(
+                              withJSONObject: object),
+                          let string = String(data: json, encoding: .utf8)
+                    else { return false }
+                    text = string
+                } else {
+                    text = value.toString() ?? ""
+                }
+                guard text.utf8.count <= maxValueBytes else {
+                    self?.logHandler(
+                        "[\(rule.name)] $persistentStore 值超过 "
+                        + "\(maxValueBytes / 1024) KiB 上限，未写入 key=\(key)")
+                    return false
+                }
+                defaults.set(text, forKey: prefix + key)
             } else {
                 defaults.removeObject(forKey: prefix + key)
             }
+            // App/Tunnel 跨进程可见：显式同步到 App Group 容器。
+            _ = defaults.synchronize()
+            return true
+        }
+        let removeBlock: @convention(block) (String?) -> Bool = { key in
+            guard let key, !key.isEmpty,
+                  let defaults = UserDefaults(
+                      suiteName: SharedConfig.appGroup) else { return false }
+            defaults.removeObject(forKey: prefix + key)
+            _ = defaults.synchronize()
             return true
         }
         store.setObject(readBlock, forKeyedSubscript: "read" as NSString)
         store.setObject(writeBlock, forKeyedSubscript: "write" as NSString)
+        store.setObject(removeBlock, forKeyedSubscript: "remove" as NSString)
         context.setObject(store, forKeyedSubscript: "$persistentStore" as NSString)
     }
 
@@ -1203,7 +1550,8 @@ public final class ScriptEngine: @unchecked Sendable {
 
     /// $utils.geoip / ipasn / ipaso / ungzip。
     /// geoip 需 geoip-db-url 库、ipasn/ipaso 需 asn-db-url 库，
-    /// 无库返回 null（不假装内置）；ungzip 输入 base64 gzip 文本，
+    /// 默认内置 DB-IP Lite 库，无库（未打包/=none）返回 null；
+    /// ungzip 输入 base64 gzip 文本，
     /// 返回解压后的 UTF-8 文本，失败 null。
     private func injectUtils(into context: JSContext) {
         guard let utils = JSValue(newObjectIn: context) else { return }
@@ -1368,52 +1716,106 @@ public final class ScriptEngine: @unchecked Sendable {
         context.setObject(httpAPI, forKeyedSubscript: "$httpAPI" as NSString)
     }
 
-    // MARK: setTimeout / clearTimeout
+    // MARK: setTimeout / setInterval
 
-    /// Surge 脚本常用 setTimeout 做延迟 $done。回调回到串行队列执行；
-    /// 脚本已超时结束时回调直接丢弃。只支持函数形式，不支持字符串代码。
+    /// setTimeout(callback, delayMs, ...args) /
+    /// setInterval(callback, delayMs, ...args)，clearTimeout /
+    /// clearInterval 互通取消。回调回到串行队列执行并收到
+    /// 额外参数；脚本已 $done/超时结束时回调丢弃，interval
+    /// 自动停止。只支持函数形式，不支持字符串代码。
+    /// interval 计为一个待办：脚本只挂 interval 不 $done 时
+    /// 运行至脚本超时（与浏览器语义一致），interval 最小
+    /// 间隔钳制 10ms 防忙循环占满脚本队列。
     private func injectTimers(into context: JSContext, state: RunState) {
-        let setBlock: @convention(block) (JSValue?, JSValue?) -> Int = {
-            [weak self, weak state] callback, delayValue in
-            guard let self, let state, let callback, callback.isObject else {
-                return 0
-            }
-            let rawDelay = delayValue?.toDouble() ?? 0
-            let delayMS = rawDelay.isFinite ? rawDelay : 0
-            let delay = min(max(delayMS, 0), 3_600_000) / 1000
-            state.lock.lock()
-            state.pendingAsync += 1
-            state.nextCallbackID += 1
-            let callbackID = state.nextCallbackID
-            state.pendingCallbacks[callbackID] = callback
-            state.lock.unlock()
+        // 递归调度需自引用闭包：用盒子持有。
+        final class Scheduler {
+            var schedule: ((Int, TimeInterval, Bool) -> Void)?
+        }
+        let scheduler = Scheduler()
+        scheduler.schedule = { [weak self, weak state, weak scheduler] id, delay, repeats in
+            guard let self, let state else { return }
             DispatchQueue.global(qos: .utility)
                 .asyncAfter(deadline: .now() + delay) { [weak state] in
                     guard let state else { return }
                     self.queue.async {
                         state.lock.lock()
-                        let cb = state.pendingCallbacks.removeValue(forKey: callbackID)
-                        if cb != nil { state.pendingAsync -= 1 }
+                        let entry = state.timerCallbacks[id]
+                        if !repeats, entry != nil {
+                            state.timerCallbacks.removeValue(forKey: id)
+                            state.pendingAsync -= 1
+                        }
                         state.jsExecuting = true
                         state.lock.unlock()
-                        // cb 为 nil 表示已被 clearTimeout 取消，计数已在那边扣过。
-                        if let cb, !state.isFinished {
-                            cb.call(withArguments: [])
+                        // entry 为 nil 表示已被 clear 取消，计数已扣过。
+                        if let entry, !state.isFinished {
+                            entry.callback.call(withArguments: entry.args)
+                        }
+                        if repeats {
+                            // $done/异常/被 clear 后停止续期并扣计数。
+                            state.lock.lock()
+                            let stillRegistered =
+                                state.timerCallbacks[id] != nil
+                            let shouldStop = !stillRegistered
+                                || state.pendingFinish != nil
+                                || state.finished
+                            if shouldStop, stillRegistered {
+                                state.timerCallbacks.removeValue(forKey: id)
+                                state.pendingAsync -= 1
+                            }
+                            state.lock.unlock()
+                            if !shouldStop {
+                                scheduler?.schedule?(id, delay, true)
+                            }
                         }
                         state.finishAfterJSExecution()
                     }
                 }
-            return callbackID
+        }
+
+        func registerTimer(repeats: Bool, state: RunState) -> Int {
+            let args = (JSContext.currentArguments() as? [JSValue]) ?? []
+            guard let callback = args.first,
+                  callback.isObject, !state.hasPendingFinish else {
+                return 0
+            }
+            let rawDelay = args.indices.contains(1)
+                ? args[1].toDouble() : 0
+            let delayMS = rawDelay.isFinite ? rawDelay : 0
+            var delay = min(max(delayMS, 0), 3_600_000) / 1000
+            if repeats { delay = max(delay, 0.01) }
+            let extraArgs = args.count > 2 ? Array(args.dropFirst(2)) : []
+            state.lock.lock()
+            state.pendingAsync += 1
+            state.nextCallbackID += 1
+            let id = state.nextCallbackID
+            state.timerCallbacks[id] = (callback, extraArgs)
+            state.lock.unlock()
+            scheduler.schedule?(id, delay, repeats)
+            return id
+        }
+        let setTimeoutBlock: @convention(block) () -> Int = { [weak state] in
+            guard let state else { return 0 }
+            return registerTimer(repeats: false, state: state)
+        }
+        let setIntervalBlock: @convention(block) () -> Int = { [weak state] in
+            guard let state else { return 0 }
+            return registerTimer(repeats: true, state: state)
         }
         let clearBlock: @convention(block) (Int) -> Void = { [weak state] id in
             guard let state else { return }
             state.lock.lock()
-            if state.pendingCallbacks.removeValue(forKey: id) != nil {
+            if state.timerCallbacks.removeValue(forKey: id) != nil {
                 state.pendingAsync -= 1
             }
             state.lock.unlock()
         }
-        context.setObject(setBlock, forKeyedSubscript: "setTimeout" as NSString)
-        context.setObject(clearBlock, forKeyedSubscript: "clearTimeout" as NSString)
+        context.setObject(setTimeoutBlock,
+                          forKeyedSubscript: "setTimeout" as NSString)
+        context.setObject(setIntervalBlock,
+                          forKeyedSubscript: "setInterval" as NSString)
+        context.setObject(clearBlock,
+                          forKeyedSubscript: "clearTimeout" as NSString)
+        context.setObject(clearBlock,
+                          forKeyedSubscript: "clearInterval" as NSString)
     }
 }

@@ -397,7 +397,9 @@ final class GeoIPStatusStageOneTests: XCTestCase {
         var profile = Profile()
         profile.general["geoip-db-url"] =
             "https://example.com/country.mmdb"
-        let store = GeoIPStore()
+        // 关内置库：CI 打包了内置数据时默认会回退内置库，
+        // 本测试只验证无缓存状态记录。
+        let store = GeoIPStore(useBundledDatabase: false)
         XCTAssertNil(store.loadCached(profile: profile, directory: dir))
         // 无缓存不静默：状态明确记录，且不含完整 URL。
         XCTAssertNotNil(store.lastStatus)

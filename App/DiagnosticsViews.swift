@@ -1,0 +1,1036 @@
+import SwiftUI
+
+// MARK: - 诊断页与实时视图组件
+//
+// 本文件新增（尚未接线，入口建议见子任务报告）：
+// - DiagnosticsView：诊断二级页，概览（出站模式 / 近 60 秒流量图 /
+//   订阅用量 / DNS 与 Fake-IP / 规则命中行号 / 脚本日志）+
+//   连接、请求、DNS、日志四个实时分段。
+// - OutboundModeCard：规则 / 全局 / 直连三模式切换卡
+//   （模型与判定在 Core/OutboundMode.swift，持久化走既有
+//   SharedConfig.outboundMode，与设置页 Picker 同一存储）。
+// - TrafficRateChartCard：近 60 秒上下行速率图，复用 UIHelpers 的
+//   自绘 RateSparkline（与首页曲线同一视觉语言，避免引入 Charts
+//   的版本差异）；窗口截取为纯函数 TrafficChartSeries，可单测。
+// - SubscriptionUsageCard：订阅用量/到期卡（解析在
+//   Core/SubscriptionUsage.swift；当前尚无数据写入方，usage 为 nil
+//   时显示空状态，不编造数字）。
+// - ConnectionLiveView / RequestLiveView / DNSLiveView /
+//   LogLiveView：四个实时视图组件，入参为纯数据，可独立复用；
+//   刷新由父视图 .task 每 2 秒驱动（refreshTraffic + 重读日志）。
+//
+// 视觉：系统 List + orbitListStyle，功能层卡片走 orbitCard /
+// liquidGlassCapsule（LiquidGlass.swift 封装，iOS 26 真玻璃、
+// 低版本材质回退），不自绘仿玻璃。
+
+// MARK: - 纯数据变换（可单测）
+
+/// 流量图窗口截取与统计。
+enum TrafficChartSeries {
+    /// 取最近 seconds 秒内的采样（按时间升序）。
+    /// 未来时间的采样（时钟回拨等异常）剔除，避免曲线右端跳变。
+    static func window(samples: [TrafficSample], now: Date,
+                       seconds: TimeInterval = 60) -> [TrafficSample] {
+        let cutoff = now.addingTimeInterval(-seconds)
+        return samples
+            .filter { $0.id >= cutoff && $0.id <= now }
+            .sorted { $0.id < $1.id }
+    }
+
+    /// 窗口内峰值速率（上下行取大者），无采样为 0。
+    static func peakRate(samples: [TrafficSample]) -> Double {
+        samples.map { max($0.uploadRate, $0.downloadRate) }.max() ?? 0
+    }
+}
+
+/// 按策略聚合的连接统计（连接实时视图用）。
+struct ConnectionStats {
+    struct PolicyStat: Identifiable, Equatable {
+        let policy: String
+        var count = 0
+        var upload: Int64 = 0
+        var download: Int64 = 0
+        var failed = 0
+        var id: String { policy }
+        var totalBytes: Int64 { upload + download }
+    }
+
+    /// 按总流量降序（并列时按连接数降序、策略名升序，保证稳定）。
+    static func make(records: [TrafficRecord]) -> [PolicyStat] {
+        var byPolicy: [String: PolicyStat] = [:]
+        for record in records {
+            var stat = byPolicy[record.policy]
+                ?? PolicyStat(policy: record.policy)
+            stat.count += 1
+            stat.upload += record.upload
+            stat.download += record.download
+            if record.failed { stat.failed += 1 }
+            byPolicy[record.policy] = stat
+        }
+        return byPolicy.values.sorted {
+            if $0.totalBytes != $1.totalBytes {
+                return $0.totalBytes > $1.totalBytes
+            }
+            if $0.count != $1.count { return $0.count > $1.count }
+            return $0.policy < $1.policy
+        }
+    }
+}
+
+// MARK: - 诊断页
+
+/// 诊断二级页：概览 + 连接/请求/DNS/日志实时分段。
+/// 作为 push 二级页使用（自带 List，不嵌 NavigationStack，
+/// 与规则/脚本等二级页一致）。subscriptionUsage 由调用方注入，
+/// 未接线数据前传 nil 显示空状态。
+struct DiagnosticsView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var vpn: VPNManager
+    var subscriptionUsage: SubscriptionUsage?
+    var subscriptionTitle: String = "订阅用量"
+
+    @State private var segment = 0
+    @State private var logEntries: [OrbitLog.Entry] = []
+
+    private var dnsConfig: DNSConfig {
+        DNSConfig.parse(general: state.profile.general)
+    }
+    private var dnsEntries: [OrbitLog.Entry] {
+        logEntries.filter { $0.category == .dns }
+    }
+    private var scriptEntries: [OrbitLog.Entry] {
+        logEntries.filter { $0.category == .script }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Picker("诊断视图", selection: $segment) {
+                    Text("概览").tag(0)
+                    Text("连接").tag(1)
+                    Text("请求").tag(2)
+                    Text("DNS").tag(3)
+                    Text("日志").tag(4)
+                }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                          bottom: 2, trailing: 16))
+                .listRowSeparator(.hidden)
+            }
+
+            switch segment {
+            case 1:
+                ConnectionLiveView(
+                    records: state.trafficRecords,
+                    totals: state.totals,
+                    uploadRate: state.uploadRate,
+                    downloadRate: state.downloadRate,
+                    isConnected: vpn.isOn,
+                    statusText: vpn.statusText,
+                    connectedSince: vpn.connectedSince,
+                    currentNodeName: state.currentNodeName)
+            case 2:
+                RequestLiveView(records: state.trafficRecords)
+            case 3:
+                DNSLiveView(config: dnsConfig, entries: dnsEntries)
+            case 4:
+                LogLiveView(entries: logEntries)
+            default:
+                overviewSections
+            }
+        }
+        .orbitListStyle(accent: .teal)
+        .animation(.easeInOut(duration: 0.25), value: segment)
+        .navigationTitle("诊断")
+        .refreshable { refresh() }
+        .task {
+            refresh()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if Task.isCancelled { break }
+                refresh()
+            }
+        }
+    }
+
+    private func refresh() {
+        state.refreshTraffic()
+        logEntries = OrbitLog.loadEntries(limit: 500)
+    }
+
+    // MARK: 概览
+
+    @ViewBuilder
+    private var overviewSections: some View {
+        Section {
+            OutboundModeCard(profile: state.profile)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                          bottom: 6, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+        } header: {
+            OrbitSectionHeader(title: "出站模式",
+                               systemImage: "arrow.triangle.branch",
+                               tint: OrbitTheme.accent)
+        }
+
+        Section {
+            TrafficRateChartCard(samples: state.trafficHistory)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                          bottom: 6, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+        } header: {
+            OrbitSectionHeader(title: "流量 · 近 60 秒",
+                               systemImage: "chart.xyaxis.line",
+                               tint: OrbitTheme.download)
+        }
+
+        Section {
+            SubscriptionUsageCard(usage: subscriptionUsage,
+                                  title: subscriptionTitle)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                          bottom: 6, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+        } header: {
+            OrbitSectionHeader(title: "订阅",
+                               systemImage: "gauge.with.dots.needle.33percent",
+                               tint: .purple)
+        }
+
+        Section {
+            DNSConfigRows(config: dnsConfig)
+            ForEach(Array(dnsEntries.prefix(3))) { entry in
+                OrbitLogRow(entry: entry)
+            }
+        } header: {
+            OrbitSectionHeader(title: "DNS / Fake-IP",
+                               systemImage: "network",
+                               count: dnsEntries.count,
+                               tint: .teal)
+        } footer: {
+            Text("配置取自当前配置 [General] 的 dns-server / "
+                 + "encrypted-dns-server / fake-ip；下方为最近 DNS 日志，"
+                 + "完整列表见上方 DNS 分段。")
+        }
+
+        Section {
+            if state.trafficRecords.isEmpty {
+                EmptyStateView(systemImage: "arrow.triangle.branch",
+                               title: "暂无规则命中记录",
+                               message: "开启连接并产生流量后，最近命中的规则与行号会出现在这里。",
+                               tint: OrbitTheme.accent)
+            } else {
+                ForEach(Array(state.trafficRecords.prefix(8))) { record in
+                    DiagRecordRow(
+                        record: record,
+                        lineNumber: RuleHitLocator.lineNumber(
+                            ruleLabel: record.rule,
+                            rules: state.profile.rules,
+                            profileText: state.profileText))
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "规则命中",
+                               systemImage: "list.bullet.rectangle",
+                               count: state.profile.rules.count,
+                               tint: .blue)
+        } footer: {
+            Text("行号为命中规则在当前配置文本 [Rule] 段中的位置；"
+                 + "规则集展开或模块注入的规则无对应行，显示「行号未知」。")
+        }
+
+        Section {
+            if state.profile.scripts.isEmpty, scriptEntries.isEmpty {
+                EmptyStateView(systemImage: "curlybraces",
+                               title: "暂无脚本",
+                               message: "当前配置没有 [Script]，也没有脚本运行日志。",
+                               tint: .purple)
+            } else {
+                ForEach(Array(scriptTypeCounts.enumerated()),
+                        id: \.offset) { _, item in
+                    HStack {
+                        OrbitIconLabel(title: item.type,
+                                       systemImage: "curlybraces",
+                                       tint: .purple)
+                        Spacer()
+                        Text("\(item.count) 个")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                ForEach(Array(scriptEntries.prefix(5))) { entry in
+                    OrbitLogRow(entry: entry)
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "脚本",
+                               systemImage: "curlybraces",
+                               count: state.profile.scripts.count,
+                               tint: .purple)
+        } footer: {
+            Text("上方为配置内脚本按类型计数与最近脚本日志；"
+                 + "脚本管理在「配置 > 脚本」。")
+        }
+    }
+
+    private var scriptTypeCounts: [(type: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for script in state.profile.scripts {
+            counts[script.type.lowercased(), default: 0] += 1
+        }
+        return counts
+            .map { (type: $0.key, count: $0.value) }
+            .sorted { $0.type < $1.type }
+    }
+}
+
+// MARK: - 出站模式卡
+
+/// 规则 / 全局 / 直连三模式切换卡。持久化走既有
+/// SharedConfig.saveOutboundMode（与设置页 Picker、脚本
+/// $surge.setOutboundMode 同一存储）；运行中的隧道需重启连接
+/// 才生效，与设置页现有提示口径一致。
+struct OutboundModeCard: View {
+    let profile: Profile
+    var onModeChange: ((OutboundMode) -> Void)?
+
+    @State private var mode: OutboundMode =
+        .normalized(SharedConfig.outboundMode())
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                OrbitIconBadge(systemImage: mode.systemImage,
+                               tint: OrbitTheme.accent, size: 28)
+                Text("出站模式")
+                    .font(.headline)
+                Spacer()
+                Text(mode.displayName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(OrbitTheme.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .liquidGlassCapsule(
+                        tint: OrbitTheme.accent.opacity(0.35))
+                    .contentTransition(.numericText())
+            }
+            Picker("出站模式", selection: $mode) {
+                ForEach(OutboundMode.allCases, id: \.self) { item in
+                    Text(item.displayName).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text(mode.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if mode == .globalProxy {
+                Label("全局目标：\(OutboundModeDecider.globalPolicy(profile: profile))",
+                      systemImage: "globe")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(OrbitTheme.accent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Text("切换后运行中的隧道需重启连接生效。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(maxWidth: 760, alignment: .leading)
+        .orbitCard(tint: OrbitTheme.accent.opacity(0.22))
+        .frame(maxWidth: .infinity)
+        .animation(.easeInOut(duration: 0.25), value: mode)
+        .onAppear {
+            // 同步设置页 / 脚本在别处改过的模式。
+            mode = .normalized(SharedConfig.outboundMode())
+        }
+        .onChange(of: mode) { newMode in
+            SharedConfig.saveOutboundMode(newMode.rawValue)
+            onModeChange?(newMode)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("出站模式，当前\(mode.displayName)")
+    }
+}
+
+// MARK: - 流量图表（近 60 秒）
+
+/// 近 60 秒上下行速率图卡：图例 + 峰值 + 自绘双线曲线
+/// （RateSparkline）+ 时间轴标注 + 当前速率。
+struct TrafficRateChartCard: View {
+    let samples: [TrafficSample]
+    var windowSeconds: TimeInterval = 60
+    var now: Date = Date()
+
+    private var windowed: [TrafficSample] {
+        TrafficChartSeries.window(samples: samples, now: now,
+                                  seconds: windowSeconds)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 14) {
+                legendItem(title: "下行", color: OrbitTheme.download)
+                legendItem(title: "上行", color: OrbitTheme.upload)
+                Spacer()
+                Text("峰值 \(formatRate(TrafficChartSeries.peakRate(samples: windowed)))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+            }
+            if windowed.count > 1 {
+                RateSparkline(samples: windowed, height: 88)
+                HStack {
+                    Text("-\(Int(windowSeconds)) 秒")
+                    Spacer()
+                    Text("现在")
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 12) {
+                    OrbitIconBadge(systemImage: "waveform.path.ecg",
+                                   tint: .secondary, size: 32)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("暂无速率数据")
+                            .font(.subheadline.weight(.medium))
+                        Text("开启连接并产生流量后，这里显示近 "
+                             + "\(Int(windowSeconds)) 秒速率曲线。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+            }
+            if let last = windowed.last {
+                HStack(spacing: 14) {
+                    Label("↓ \(formatRate(last.downloadRate))",
+                          systemImage: "arrow.down")
+                        .foregroundStyle(OrbitTheme.download)
+                    Label("↑ \(formatRate(last.uploadRate))",
+                          systemImage: "arrow.up")
+                        .foregroundStyle(OrbitTheme.upload)
+                    Spacer()
+                    Text("\(windowed.count) 个采样")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption.monospacedDigit().weight(.medium))
+                .contentTransition(.numericText())
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 760, alignment: .leading)
+        .orbitCard()
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("近 \(Int(windowSeconds)) 秒流量速率图")
+    }
+
+    private func legendItem(title: String, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - 订阅用量卡
+
+/// 订阅用量 / 到期卡：进度条（按用量健康度着色）、已用/总量/
+/// 剩余、上下行拆分、到期日与剩余天数。usage 为 nil 时显示
+/// 空状态（服务未返回 subscription-userinfo 或尚未接线）。
+struct SubscriptionUsageCard: View {
+    let usage: SubscriptionUsage?
+    var title: String = "订阅用量"
+    var now: Date = Date()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                OrbitIconBadge(
+                    systemImage: "gauge.with.dots.needle.33percent",
+                    tint: .purple, size: 28)
+                Text(title)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                if let usage {
+                    expiryBadge(usage)
+                }
+            }
+            if let usage {
+                usageBody(usage)
+            } else {
+                Text("暂无用量信息。订阅服务未返回 subscription-userinfo，"
+                     + "或尚未刷新订阅。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: 760, alignment: .leading)
+        .orbitCard(tint: Color.purple.opacity(0.20))
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    @ViewBuilder
+    private func usageBody(_ usage: SubscriptionUsage) -> some View {
+        progressBar(usage)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(usage.usedBytes.map(formatBytes) ?? "已用未知")
+                .font(.system(.title3, design: .rounded)
+                    .weight(.bold).monospacedDigit())
+                .contentTransition(.numericText())
+            Text(usage.total.map { "/ \(formatBytes($0))" }
+                 ?? "/ 不限量或总量未知")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Spacer()
+            if let remaining = usage.remainingBytes {
+                Text("剩余 \(formatBytes(remaining))")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(levelColor(usage.usageLevel))
+                    .contentTransition(.numericText())
+            }
+        }
+        HStack(spacing: 14) {
+            Label("↓ \(usage.download.map(formatBytes) ?? "—")",
+                  systemImage: "arrow.down")
+                .foregroundStyle(OrbitTheme.download)
+            Label("↑ \(usage.upload.map(formatBytes) ?? "—")",
+                  systemImage: "arrow.up")
+                .foregroundStyle(OrbitTheme.upload)
+            Spacer()
+            if let fetchedAt = usage.fetchedAt {
+                Text("更新于 \(fetchedAt.formatted(date: .omitted, time: .shortened))")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        if let expire = usage.expire {
+            Label(expiryText(usage, expire: expire),
+                  systemImage: "calendar")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(expiryColor(usage.expiryState(now: now)))
+        }
+    }
+
+    private func progressBar(_ usage: SubscriptionUsage) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.16))
+                if let fraction = usage.usedFraction, fraction > 0 {
+                    Capsule()
+                        .fill(levelColor(usage.usageLevel).gradient)
+                        .frame(width: max(10, geo.size.width
+                                           * CGFloat(fraction)))
+                }
+            }
+        }
+        .frame(height: 10)
+        .animation(.easeInOut(duration: 0.4),
+                   value: usage.usedFraction)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func expiryBadge(_ usage: SubscriptionUsage) -> some View {
+        let state = usage.expiryState(now: now)
+        if state != .unknown {
+            Text(badgeText(usage, state: state))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(expiryColor(state))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .liquidGlassCapsule(
+                    tint: expiryColor(state).opacity(0.35))
+        }
+    }
+
+    private func badgeText(_ usage: SubscriptionUsage,
+                           state: SubscriptionUsage.ExpiryState) -> String {
+        switch state {
+        case .expired: return "已到期"
+        case .expiringSoon:
+            return "剩 \(usage.remainingDays(now: now) ?? 0) 天"
+        case .active:
+            return "剩 \(usage.remainingDays(now: now) ?? 0) 天"
+        case .unknown: return ""
+        }
+    }
+
+    private func expiryText(_ usage: SubscriptionUsage,
+                            expire: Date) -> String {
+        let date = expire.formatted(date: .abbreviated, time: .omitted)
+        if usage.isExpired(now: now) {
+            return "\(date) 已到期"
+        }
+        return "\(date) 到期 · 剩余 \(usage.remainingDays(now: now) ?? 0) 天"
+    }
+
+    private func levelColor(
+        _ level: SubscriptionUsage.UsageLevel) -> Color {
+        switch level {
+        case .unknown: return .secondary
+        case .normal: return OrbitTheme.success
+        case .high: return OrbitTheme.warning
+        case .exhausted: return OrbitTheme.danger
+        }
+    }
+
+    private func expiryColor(
+        _ state: SubscriptionUsage.ExpiryState) -> Color {
+        switch state {
+        case .unknown: return .secondary
+        case .expired: return OrbitTheme.danger
+        case .expiringSoon: return OrbitTheme.warning
+        case .active: return OrbitTheme.success
+        }
+    }
+
+    private var accessibilityText: String {
+        guard let usage else { return "\(title)，暂无用量信息" }
+        var parts = [title]
+        if let used = usage.usedBytes {
+            parts.append("已用 \(formatBytes(used))")
+        }
+        if let total = usage.total {
+            parts.append("总量 \(formatBytes(total))")
+        }
+        if let days = usage.remainingDays(now: now) {
+            parts.append(usage.isExpired(now: now)
+                         ? "已到期" : "剩余 \(days) 天")
+        }
+        return parts.joined(separator: "，")
+    }
+}
+
+// MARK: - 实时视图：连接
+
+/// 连接实时视图：连接状态、累计/速率汇总、按策略聚合、
+/// 最近连接。数据由父视图定时刷新后传入。
+struct ConnectionLiveView: View {
+    let records: [TrafficRecord]
+    let totals: (upload: Int64, download: Int64)
+    let uploadRate: Double
+    let downloadRate: Double
+    let isConnected: Bool
+    let statusText: String
+    let connectedSince: Date?
+    let currentNodeName: String
+
+    private var failedCount: Int { records.filter(\.failed).count }
+    private var policyStats: [ConnectionStats.PolicyStat] {
+        ConnectionStats.make(records: records)
+    }
+
+    var body: some View {
+        Section {
+            HStack(spacing: 10) {
+                OrbitStatusDot(
+                    color: isConnected ? OrbitTheme.success : .secondary,
+                    pulsing: isConnected)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(statusText)
+                        .font(.headline)
+                    Text("预计出口：\(currentNodeName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                if let connectedSince, isConnected {
+                    Text(formatDuration(
+                        Date().timeIntervalSince(connectedSince)))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                }
+            }
+            HStack(spacing: 14) {
+                Label("↓ \(formatBytes(totals.download)) · \(formatRate(downloadRate))",
+                      systemImage: "arrow.down")
+                    .foregroundStyle(OrbitTheme.download)
+                Label("↑ \(formatBytes(totals.upload)) · \(formatRate(uploadRate))",
+                      systemImage: "arrow.up")
+                    .foregroundStyle(OrbitTheme.upload)
+                Spacer()
+            }
+            .font(.caption.monospacedDigit().weight(.medium))
+            .contentTransition(.numericText())
+            HStack {
+                Text("连接记录")
+                Spacer()
+                Text("失败 \(failedCount) / 共 \(records.count)")
+                    .foregroundStyle(failedCount > 0
+                                     ? OrbitTheme.danger : .secondary)
+                    .fontWeight(failedCount > 0 ? .semibold : .regular)
+                    .monospacedDigit()
+            }
+        } header: {
+            OrbitSectionHeader(title: "连接状态",
+                               systemImage: "antenna.radiowaves.left.and.right",
+                               tint: OrbitTheme.success)
+        }
+
+        Section {
+            if policyStats.isEmpty {
+                EmptyStateView(systemImage: "chart.pie",
+                               title: "暂无连接数据",
+                               message: "产生流量后，这里按策略聚合连接数与流量。",
+                               tint: OrbitTheme.success)
+            } else {
+                ForEach(Array(policyStats.prefix(10))) { stat in
+                    HStack(spacing: 10) {
+                        PolicyPill(policy: stat.policy)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(stat.count) 条连接"
+                                 + (stat.failed > 0
+                                    ? " · 失败 \(stat.failed)" : ""))
+                                .font(.caption)
+                                .foregroundStyle(stat.failed > 0
+                                                 ? OrbitTheme.danger
+                                                 : .secondary)
+                        }
+                        Spacer()
+                        Text("↑ \(formatBytes(stat.upload))  ↓ \(formatBytes(stat.download))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "按策略聚合",
+                               systemImage: "chart.pie.fill",
+                               count: policyStats.count,
+                               tint: OrbitTheme.accent)
+        }
+
+        Section {
+            if records.isEmpty {
+                EmptyStateView(systemImage: "tray",
+                               title: "暂无连接记录",
+                               message: "开启连接并产生流量后，最近连接会出现在这里。",
+                               tint: .orange)
+            } else {
+                ForEach(Array(records.prefix(20))) { record in
+                    DiagRecordRow(record: record, lineNumber: nil,
+                                  showLineNumber: false)
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "最近连接",
+                               systemImage: "arrow.up.arrow.down.circle",
+                               count: records.count,
+                               tint: .orange)
+        }
+    }
+}
+
+// MARK: - 实时视图：请求
+
+/// 请求实时视图：最近请求记录（主机/端口/策略/规则/流量/成败）。
+/// 与「请求」页的完整列表（搜索/过滤/详情）分工：此处为诊断
+/// 场景的只读速览。
+struct RequestLiveView: View {
+    let records: [TrafficRecord]
+
+    var body: some View {
+        Section {
+            if records.isEmpty {
+                EmptyStateView(systemImage: "tray",
+                               title: "暂无请求记录",
+                               message: "开启连接并产生流量后，请求会出现在这里。",
+                               tint: .orange)
+            } else {
+                ForEach(Array(records.prefix(50))) { record in
+                    DiagRecordRow(record: record, lineNumber: nil,
+                                  showLineNumber: false)
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "最近请求",
+                               systemImage: "arrow.up.arrow.down.circle",
+                               count: records.count,
+                               tint: .orange)
+        } footer: {
+            Text("完整请求列表（搜索、成败过滤、详情）在「请求」页。")
+        }
+    }
+}
+
+// MARK: - 实时视图：DNS
+
+/// DNS 实时视图：当前 DNS/Fake-IP 配置摘要 + 最近 DNS 日志。
+struct DNSLiveView: View {
+    let config: DNSConfig
+    let entries: [OrbitLog.Entry]
+
+    var body: some View {
+        Section {
+            DNSConfigRows(config: config)
+        } header: {
+            OrbitSectionHeader(title: "DNS 配置",
+                               systemImage: "network",
+                               tint: .teal)
+        } footer: {
+            Text("取自当前配置 [General]；修改后需重启连接生效。")
+        }
+
+        Section {
+            if entries.isEmpty {
+                EmptyStateView(systemImage: "network",
+                               title: "暂无 DNS 日志",
+                               message: "开启连接并产生域名解析后，DNS 日志会出现在这里。",
+                               tint: .teal)
+            } else {
+                ForEach(Array(entries.prefix(30))) { entry in
+                    OrbitLogRow(entry: entry)
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "DNS 日志",
+                               systemImage: "text.alignleft",
+                               count: entries.count,
+                               tint: .teal)
+        }
+    }
+}
+
+/// DNS/Fake-IP 配置摘要行（概览与 DNS 分段共用）。
+struct DNSConfigRows: View {
+    let config: DNSConfig
+
+    var body: some View {
+        Group {
+            if !config.hasExplicitDNSSettings {
+                Label("未显式配置 DNS（无 dns-server / "
+                      + "encrypted-dns-server / fake-ip）",
+                      systemImage: "info.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            diagRow(title: "上游 DNS", systemImage: "server.rack",
+                    tint: .teal,
+                    value: config.servers.isEmpty
+                        ? "未配置"
+                        : config.servers.map {
+                            $0.port == 53 ? $0.host
+                                          : "\($0.host):\($0.port)"
+                          }.joined(separator: ", "))
+            if !config.dohURLs.isEmpty {
+                diagRow(title: "DoH", systemImage: "lock.shield",
+                        tint: .teal,
+                        value: config.dohURLs
+                            .map(\.absoluteString)
+                            .joined(separator: ", "))
+            }
+            if !config.dotEndpoints.isEmpty {
+                diagRow(title: "DoT", systemImage: "lock.shield",
+                        tint: .teal,
+                        value: config.dotEndpoints
+                            .map { "tls://\($0.host):\($0.port)" }
+                            .joined(separator: ", "))
+            }
+            if !config.doqEndpoints.isEmpty {
+                diagRow(title: "DoQ", systemImage: "lock.shield",
+                        tint: .teal,
+                        value: config.doqEndpoints
+                            .map { "quic://\($0.host):\($0.port)" }
+                            .joined(separator: ", "))
+            }
+            diagRow(title: "Fake-IP", systemImage: "theatermasks",
+                    tint: config.fakeIPEnabled
+                        ? OrbitTheme.success : .secondary,
+                    value: config.fakeIPEnabled
+                        ? "开启 · \(config.fakeIPRange)" : "关闭")
+            if !config.alwaysRealIPPatterns.isEmpty {
+                diagRow(title: "真实 IP 例外",
+                        systemImage: "checkmark.shield",
+                        tint: .teal,
+                        value: config.alwaysRealIPPatterns
+                            .joined(separator: ", "))
+            }
+            if config.hijackDNS {
+                diagRow(title: "Hijack DNS",
+                        systemImage: "arrow.triangle.turn.up.right.diamond",
+                        tint: .teal, value: "开启")
+            }
+            ForEach(Array(config.issues.enumerated()),
+                    id: \.offset) { _, issue in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(OrbitTheme.warning)
+                    Text(issue)
+                        .font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private func diagRow(title: String, systemImage: String,
+                         tint: Color, value: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            OrbitIconLabel(title: title, systemImage: systemImage,
+                           tint: tint)
+            Spacer()
+            Text(value)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title)：\(value)")
+    }
+}
+
+// MARK: - 实时视图：日志
+
+/// 日志实时视图：最近运行日志（只读速览；级别/分类过滤与
+/// 导出在「请求 > 运行日志」）。
+struct LogLiveView: View {
+    let entries: [OrbitLog.Entry]
+
+    var body: some View {
+        Section {
+            if entries.isEmpty {
+                EmptyStateView(systemImage: "text.alignleft",
+                               title: "暂无日志",
+                               message: "App 与 Tunnel 的运行日志汇聚在这里（敏感信息已脱敏）。",
+                               tint: .gray)
+            } else {
+                ForEach(Array(entries.prefix(80))) { entry in
+                    OrbitLogRow(entry: entry)
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "运行日志",
+                               systemImage: "text.alignleft",
+                               count: entries.count,
+                               tint: .gray)
+        } footer: {
+            Text("每 2 秒自动刷新；过滤与导出在「请求 > 运行日志」。")
+        }
+    }
+}
+
+// MARK: - 共用行
+
+/// 一条流量记录行（诊断场景）：成败图标、主机:端口、命中规则、
+/// 可选行号胶囊、策略与流量。
+struct DiagRecordRow: View {
+    let record: TrafficRecord
+    /// 命中规则在配置文本中的行号；nil 显示「行号未知」，
+    /// 传入 .some(nil) 与不传无区别——连接/请求分段传 nil
+    /// 时不显示行号胶囊，概览规则命中区用 showLineNumber 控制。
+    var lineNumber: Int?
+    var showLineNumber: Bool = true
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: record.failed
+                  ? "xmark.circle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(record.failed
+                                 ? OrbitTheme.danger
+                                 : OrbitTheme.success)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(record.host):\(record.port)")
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 6) {
+                    Text(record.rule)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if showLineNumber {
+                        Text(lineNumber.map { "第 \($0) 行" }
+                             ?? "行号未知")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(lineNumber == nil
+                                             ? .secondary
+                                             : OrbitTheme.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(
+                                (lineNumber == nil
+                                 ? Color.secondary
+                                 : OrbitTheme.accent).opacity(0.12)))
+                            .fixedSize()
+                    }
+                }
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 3) {
+                PolicyPill(policy: record.policy)
+                Text("↑ \(formatBytes(record.upload))  ↓ \(formatBytes(record.download))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Text(record.time.formatted(date: .omitted,
+                                           time: .standard))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(record.host):\(record.port)，策略 \(record.policy)，"
+            + "规则 \(record.rule)"
+            + (lineNumber.map { "，第 \($0) 行" } ?? "")
+            + "，\(record.failed ? "失败" : "成功")")
+    }
+}
+
+/// 一条运行日志行（诊断场景只读版，与 LogViews 的行同语言）。
+struct OrbitLogRow: View {
+    let entry: OrbitLog.Entry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(entry.level.rawValue.uppercased())
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(levelColor)
+                KindBadge(text: entry.category.rawValue)
+                Text(entry.process)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(entry.time.formatted(date: .omitted,
+                                          time: .standard))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Text(entry.message)
+                .font(.system(.footnote, design: .monospaced))
+                .lineSpacing(2)
+                .textSelection(.enabled)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var levelColor: Color {
+        switch entry.level {
+        case .debug: return .secondary
+        case .info: return OrbitTheme.accent
+        case .warn: return OrbitTheme.warning
+        case .error: return OrbitTheme.danger
+        }
+    }
+}

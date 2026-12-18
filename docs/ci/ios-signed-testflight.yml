@@ -76,6 +76,10 @@ jobs:
             i=$((i+1))
             echo "$p" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/orbit-$i.mobileprovision"
           done
+      # 内置数据不进仓库：按 manifest 固定版本下载并校验 sha256
+      # 后打包进 IPA（见 Resources/Data/LICENSES.md）。
+      - name: Fetch bundled data (pinned + sha256 verified)
+        run: python3 scripts/fetch_bundled_data.py
       - name: Generate Xcode project
         run: xcodegen generate
       - name: Archive (signed, Rust core on)

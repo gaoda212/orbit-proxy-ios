@@ -17,10 +17,22 @@ import Foundation
 // 配置：[General] geoip-db-url = https://…/Country.mmdb
 //       可选 geoip-db-update-interval = 86400（秒，默认同 RemoteResources）
 //
+// 内置库（默认启用）：CI 打包 DB-IP Country/ASN Lite（CC BY 4.0，
+// 见 Resources/Data/LICENSES.md），未配置 geoip-db-url / asn-db-url
+// 时直接用内置库，GEOIP / IP-ASN 开箱可用；配置了 URL 则以用户库
+// 覆盖并按间隔在线更新，下载/缓存损坏时回退内置库不至于无库可用。
+// 特殊值：geoip-db-url = bundled 强制内置；= none 关闭该库。
+//
+// 内存：文件型库（内置/缓存/本地文件）一律 mmap 按需分页
+// （Data(contentsOf:options:.mappedIfSafe)），不整载内存；
+// metadata 标记只扫文件尾 128KB，不触碰全库。查询只触及搜索树
+// 路径与命中记录所在页，City 级别（百 MB）库在 Tunnel 约 50MB
+// 扩展上限下也可安全使用。下载走 download task 落盘再 mmap，
+// 不把整库读进内存。
+//
 // 限制：
 // - 只支持未压缩的 .mmdb 直链；.mmdb.gz / .tar.gz / .zip 不做解压，下载后会
 //   明确报错并保留旧库（Surge 的 geoip-db-url 同样要求 mmdb 文件本身）。
-// - 整库载入内存（Country 级别约数 MB；City 级别数十 MB，Tunnel 扩展慎用）。
 // - 不做 DNS 解析：GEOIP 只对 IP 字面量命中，域名目标需上层先解析出 IP。
 
 /// 数据段解码出的值。pointer 类型在解码时透明跟随，不单独出现。
@@ -154,7 +166,8 @@ public struct GeoIPMetadata: Equatable {
 /// mmdb 数据段 / metadata 共用的二进制解码器。
 /// pointerBase：pointer 类型值的基准偏移（数据段为搜索树+16，metadata 为其起始）。
 struct MMDBDecoder {
-    let bytes: [UInt8]
+    /// 底层字节（文件型库为 mmap 的 Data，按需分页，不整载）。
+    let bytes: Data
     let pointerBase: Int
     /// 嵌套深度上限：防损坏文件用自引用 pointer / 深层嵌套把栈打爆。
     static let maxDepth = 128
@@ -246,7 +259,7 @@ struct MMDBDecoder {
         }
         let remaining = bytes.count - cursor
 
-        func payload(_ count: Int) throws -> ArraySlice<UInt8> {
+        func payload(_ count: Int) throws -> Data {
             guard count >= 0, count <= remaining else {
                 throw GeoIPError.truncated(
                     "类型 \(type) 需要 \(count) 字节，仅剩 \(remaining)（偏移 \(offset)）")
@@ -311,8 +324,9 @@ struct MMDBDecoder {
             }
             let raw = Array(try payload(size))
             var padded = [UInt8](repeating: 0, count: 16 - size) + raw
-            let high = bigEndianUInt(in: padded, at: 0, count: 8)
-            let low = bigEndianUInt(in: padded, at: 8, count: 8)
+            let paddedData = Data(padded)
+            let high = bigEndianUInt(in: paddedData, at: 0, count: 8)
+            let low = bigEndianUInt(in: paddedData, at: 8, count: 8)
             padded.removeAll()
             return (.uint128(high: high, low: low), cursor + size)
         case 11, 12: // array / container（container 已废弃，按元素序列解码）
@@ -346,7 +360,7 @@ struct MMDBDecoder {
         bigEndianUInt(in: bytes, at: offset, count: count)
     }
 
-    private func bigEndianUInt(in buffer: [UInt8], at offset: Int, count: Int) -> UInt64 {
+    private func bigEndianUInt(in buffer: Data, at offset: Int, count: Int) -> UInt64 {
         var v: UInt64 = 0
         for i in 0..<count { v = (v << 8) | UInt64(buffer[offset + i]) }
         return v
@@ -355,10 +369,16 @@ struct MMDBDecoder {
 
 // MARK: - 数据库
 
-/// 一份已载入内存的 mmdb。不可变，任意线程可并发查询。
+/// 一份 mmdb。不可变，任意线程可并发查询。
+/// 文件型库以 mmap 持有（isMemoryMapped=true），只按需分页；
+/// 内存型库（init(data:)）直接持有调用方的 Data 不再拷贝一份。
 public final class GeoIPDatabase: @unchecked Sendable {
     public let metadata: GeoIPMetadata
-    private let bytes: [UInt8]
+    /// 是否以内存映射方式持有文件（false 为整库在内存中）。
+    public let isMemoryMapped: Bool
+    /// 库文件总字节数（mmap 时不代表内存占用）。
+    public var byteCount: Int { data.count }
+    private let data: Data
     /// metadata 标记偏移；数据段为 [searchTreeSize+16, markerOffset)。
     private let markerOffset: Int
     /// IPv6 库中沿 96 个 0 bit（::/96）预走的结果，IPv4 查询的起点（见 lookup 说明）。
@@ -376,8 +396,14 @@ public final class GeoIPDatabase: @unchecked Sendable {
     /// 当前共享库（GeoIPStore.shared.current 的快捷方式，未加载时为 nil）。
     public static var shared: GeoIPDatabase? { GeoIPStore.shared.current }
 
-    public init(data: Data) throws {
-        let bytes = [UInt8](data)
+    public convenience init(data: Data) throws {
+        try self.init(data: data, memoryMapped: false)
+    }
+
+    init(data: Data, memoryMapped: Bool) throws {
+        // Data 切片的 startIndex 可能非 0，归一化后下标即文件偏移；
+        // 整段 Data 时不拷贝，mmap 页保持映射。
+        let bytes = data.startIndex == 0 ? data : Data(data)
         guard bytes.count > Self.metadataMarker.count else {
             throw GeoIPError.fileTooSmall
         }
@@ -397,7 +423,8 @@ public final class GeoIPDatabase: @unchecked Sendable {
                     throw GeoIPError.invalidMetadata(
                         "搜索树 \(metadata.searchTreeSize) 字节超出文件（标记在 \(markerOffset)）")
                 }
-                self.bytes = bytes
+                self.data = bytes
+                self.isMemoryMapped = memoryMapped
                 self.metadata = metadata
                 self.markerOffset = markerOffset
                 self.ipv4Prefix = metadata.ipVersion == 6
@@ -414,20 +441,44 @@ public final class GeoIPDatabase: @unchecked Sendable {
         throw lastError
     }
 
+    /// 从文件打开：优先 mmap 按需分页（内置库/缓存/本地文件均走此路），
+    /// 映射失败（如特殊文件系统）才回退整读并在日志中明示，
+    /// isMemoryMapped 如实反映实际方式。
     public convenience init(contentsOf url: URL) throws {
-        try self.init(data: Data(contentsOf: url))
+        let loaded = try Self.loadFileData(url)
+        try self.init(data: loaded.data, memoryMapped: loaded.mapped)
     }
 
+    private static func loadFileData(_ url: URL) throws
+        -> (data: Data, mapped: Bool) {
+        do {
+            return (try Data(contentsOf: url, options: .mappedIfSafe), true)
+        } catch {
+            NSLog("[Orbit] GeoIP mmap 打开失败，回退整读：\(url.lastPathComponent)")
+            return (try Data(contentsOf: url), false)
+        }
+    }
+
+    /// metadata 标记搜索窗口：标记必在文件尾部（其后只有 metadata），
+    /// 只扫最后 128KB，避免 mmap 场景把全库页都触进来
+    /// （MaxMind 官方读取器同样只搜尾部窗口）。
+    static let metadataSearchWindow = 128 * 1024
+
     /// 标记出现位置（降序，最多取最后 16 个候选，避免坏文件全量重试）。
-    private static func markerOffsets(in bytes: [UInt8]) -> [Int] {
+    private static func markerOffsets(in bytes: Data) -> [Int] {
         let marker = metadataMarker
         guard bytes.count >= marker.count else { return [] }
+        let windowStart = max(0, bytes.count - metadataSearchWindow)
         var offsets: [Int] = []
         var i = bytes.count - marker.count
-        while i >= 0, offsets.count < 16 {
-            if bytes[i] == marker[0],
-               Array(bytes[i..<(i + marker.count)]) == marker {
-                offsets.append(i)
+        while i >= windowStart, offsets.count < 16 {
+            if bytes[i] == marker[0] {
+                var matched = true
+                for j in 1..<marker.count where bytes[i + j] != marker[j] {
+                    matched = false
+                    break
+                }
+                if matched { offsets.append(i) }
             }
             i -= 1
         }
@@ -472,7 +523,7 @@ public final class GeoIPDatabase: @unchecked Sendable {
         guard case .data(let offset) = result else { return nil }
         do {
             let decoder = MMDBDecoder(
-                bytes: bytes,
+                bytes: data,
                 pointerBase: metadata.searchTreeSize + Self.dataSeparatorSize)
             return try decoder.decode(at: offset).value
         } catch {
@@ -559,7 +610,7 @@ public final class GeoIPDatabase: @unchecked Sendable {
     }
 
     private func traverse(bits: [UInt8], startNode: Int) -> Traversal {
-        Self.traverse(bytes: bytes, metadata: metadata, markerOffset: markerOffset,
+        Self.traverse(bytes: data, metadata: metadata, markerOffset: markerOffset,
                       bits: bits, startNode: startNode)
     }
 
@@ -589,7 +640,7 @@ public final class GeoIPDatabase: @unchecked Sendable {
         }
     }
 
-    private static func traverse(bytes: [UInt8], metadata: GeoIPMetadata,
+    private static func traverse(bytes: Data, metadata: GeoIPMetadata,
                                  markerOffset: Int, bits: [UInt8],
                                  startNode: Int) -> Traversal {
         var node = startNode
@@ -621,7 +672,7 @@ public final class GeoIPDatabase: @unchecked Sendable {
 
     /// 读节点的一条记录。node 必须 < node_count（调用方已保证），
     /// 偏移因此必在搜索树内；仍做边界检查防坏 metadata。
-    private static func readRecord(bytes: [UInt8], metadata: GeoIPMetadata,
+    private static func readRecord(bytes: Data, metadata: GeoIPMetadata,
                                    node: Int, right: Bool) -> Int? {
         let nodeByteSize = metadata.recordSize / 4   // 24→6，28→7，32→8
         let base = node * nodeByteSize
@@ -717,24 +768,37 @@ public final class GeoIPDatabase: @unchecked Sendable {
 ///
 /// 缓存布局：<App Group>/GeoIP/<SHA256(URL)>.mmdb + 同名 .json（fetchedAt）。
 /// 文件名只含哈希，下载链接（含可能的 token）不落盘；错误信息只带主机名。
-/// 下载内容先完整解析校验通过才覆盖缓存与当前库，失败保留旧库。
+/// 下载先落临时文件、mmap 解析校验通过才覆盖缓存与当前库，失败保留旧库。
+///
+/// 来源优先级：用户配置的 geoip-db-url / asn-db-url（http 直链按间隔
+/// 更新、本地文件直接 mmap）> 内置 DB-IP Lite 库（随 App 打包，
+/// 随发版更新）。未配置时用内置库；用户库尚无缓存/损坏时先回退
+/// 内置库，刷新成功后切换。geoip-db-url = none 可关闭，= bundled
+/// 强制内置。本地未打包数据（未跑 fetch 脚本）时内置库不存在，
+/// 行为与无内置库一致并在状态中明示。
 public final class GeoIPStore {
     public static let shared = GeoIPStore()
     /// ASN 库（[General] asn-db-url）：与 GeoIP 共用 MMDB 读取/缓存，
-    /// Surge 内置 ASN 库；本实现需用户提供 ASN MMDB，未配置时
-    /// IP-ASN / $utils.ipasn 不命中并明确提示，不假装内置。
+    /// 内置 DB-IP ASN Lite，未配置时 IP-ASN / $utils.ipasn 直接可用。
     public static let asnShared = GeoIPStore(configKey: "asn-db-url",
                                              label: "ASN")
     private let configKey: String
     private let label: String
+    /// 内置库文件（nil 表示禁用内置或本地未打包数据）。
+    private let bundledDatabaseURL: URL?
+    /// 内置库来源标识（与用户 URL 区分，仅内存比对）。
+    private var bundledSource: String? {
+        bundledDatabaseURL.map { "bundled:\($0.lastPathComponent)" }
+    }
 
     /// 未写 geoip-db-update-interval 时的默认刷新间隔（秒）。
     public static let defaultUpdateInterval = RemoteResources.defaultUpdateInterval
-    /// 单次下载大小上限。Country 库数 MB；City 库可达数十 MB，
-    /// 但 Tunnel 扩展内存有限，超限放弃并保留旧库。
-    public static let maxResponseBytes = 64 * 1024 * 1024
-    /// 单次下载超时（秒），mmdb 比规则集大，给得比 RemoteResources 宽。
-    public static let downloadTimeout: TimeInterval = 30
+    /// 单次下载大小上限（落盘文件大小，非内存）：下载走 download
+    /// task 落盘 + mmap，City 级别百 MB 库也不占扩展内存；
+    /// 上限只防错误链接拉到无界文件。
+    public static let maxResponseBytes = 256 * 1024 * 1024
+    /// 单次下载超时（秒）：City 库百 MB 量级，给得比规则集宽。
+    public static let downloadTimeout: TimeInterval = 120
 
     private let lock = NSLock()
     private var _current: GeoIPDatabase?
@@ -744,9 +808,47 @@ public final class GeoIPStore {
     /// 供设置页展示，避免换源失败静默继续用旧库却无任何提示。
     private var _lastStatus: String?
 
-    public init(configKey: String = "geoip-db-url", label: String = "GeoIP") {
+    /// - useBundledDatabase: 未配置用户库时是否启用内置 DB-IP Lite
+    ///   （默认启用；测试可关）。
+    /// - bundledDatabaseURL: 注入内置库路径（测试用）；nil 时按
+    ///   configKey 从 App bundle 定位（geoip→Country、asn→ASN）。
+    public init(configKey: String = "geoip-db-url", label: String = "GeoIP",
+                useBundledDatabase: Bool = true,
+                bundledDatabaseURL: URL? = nil) {
         self.configKey = configKey
         self.label = label
+        if let bundledDatabaseURL {
+            self.bundledDatabaseURL = bundledDatabaseURL
+        } else if useBundledDatabase {
+            self.bundledDatabaseURL = BundledData.url(
+                for: configKey == "asn-db-url" ? .asn : .geoIPCountry)
+        } else {
+            self.bundledDatabaseURL = nil
+        }
+    }
+
+    /// 当前库是否为内置库（设置页展示来源用）。
+    public var isUsingBundledDatabase: Bool {
+        currentSource != nil && currentSource == bundledSource
+    }
+
+    /// 是否有内置库可用（已打包且文件存在）。
+    public var hasBundledDatabase: Bool { bundledDatabaseURL != nil }
+
+    /// 同步加载内置库并设为当前库；无内置/加载失败返回 nil 不动旧库。
+    @discardableResult
+    private func loadBundled() -> GeoIPDatabase? {
+        guard let url = bundledDatabaseURL, let source = bundledSource
+        else { return nil }
+        if currentSource == source, let current { return current }
+        do {
+            let db = try GeoIPDatabase(contentsOf: url)
+            setCurrent(db, source: source)
+            return db
+        } catch {
+            NSLog("[Orbit] \(label) 内置库加载失败：\(error)")
+            return nil
+        }
     }
 
     /// 当前已加载的库；未加载为 nil。线程安全。
@@ -856,7 +958,72 @@ public final class GeoIPStore {
                 dir.appendingPathComponent(key + ".json"))
     }
 
-    /// 读缓存原文与拉取时间；无缓存返回 nil。directory 仅供测试注入。
+    /// 缓存库文件路径（存在且非空才返回）；加载时直接 mmap 此文件，
+    /// 不把整库读进内存。directory 仅供测试注入。
+    public static func cachedFileURL(for urlString: String,
+                                     directory: URL? = nil) -> URL? {
+        guard let urls = cacheURLs(for: urlString, directory: directory),
+              let attrs = try? FileManager.default
+                .attributesOfItem(atPath: urls.db.path),
+              let size = attrs[.size] as? NSNumber, size.intValue > 0 else {
+            return nil
+        }
+        return urls.db
+    }
+
+    /// 缓存拉取时间（只读元数据/文件时间，不读库文件本身）。
+    static func cachedFetchedAt(for urlString: String,
+                                directory: URL? = nil) -> Date? {
+        guard let urls = cacheURLs(for: urlString, directory: directory),
+              FileManager.default.fileExists(atPath: urls.db.path) else {
+            return nil
+        }
+        if let metaData = SharedFileCoordinator.read(urls.meta),
+           let meta = try? JSONDecoder().decode(CacheMetadata.self,
+                                                from: metaData) {
+            return Date(timeIntervalSince1970: meta.fetchedAt)
+        }
+        if let attrs = try? FileManager.default
+            .attributesOfItem(atPath: urls.db.path),
+           let mtime = attrs[.modificationDate] as? Date {
+            return mtime
+        }
+        return .distantPast
+    }
+
+    /// 把已下载落盘的库文件原子换入缓存（rename 替换：正在 mmap
+    /// 旧缓存的进程继续读旧 inode，不受影响）并写拉取时间。
+    /// 成功返回缓存文件路径，失败返回 nil（临时文件由调用方清理）。
+    static func storeCachedFile(from sourceURL: URL, for urlString: String,
+                                fetchedAt: Date = Date(),
+                                directory: URL? = nil) -> URL? {
+        SharedFileCoordinator.withLock {
+            guard let urls = cacheURLs(for: urlString, directory: directory)
+            else { return nil }
+            do {
+                try FileManager.default.createDirectory(
+                    at: urls.db.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                if FileManager.default.fileExists(atPath: urls.db.path) {
+                    _ = try FileManager.default.replaceItemAt(
+                        urls.db, withItemAt: sourceURL)
+                } else {
+                    try FileManager.default.moveItem(at: sourceURL,
+                                                     to: urls.db)
+                }
+                let meta = CacheMetadata(
+                    fetchedAt: fetchedAt.timeIntervalSince1970)
+                _ = SharedFileCoordinator.write(
+                    try JSONEncoder().encode(meta), to: urls.meta)
+                return urls.db
+            } catch {
+                return nil
+            }
+        }
+    }
+
+    /// 读缓存原文与拉取时间（整库读入内存，仅供测试/小库场景；
+    /// 正式加载走 cachedFileURL + mmap）。无缓存返回 nil。
     public static func cachedData(for urlString: String,
                                   directory: URL? = nil) -> (data: Data, fetchedAt: Date)? {
         return SharedFileCoordinator.withLock {
@@ -914,62 +1081,110 @@ public final class GeoIPStore {
     }
 
     /// 是否需要刷新：无缓存，或距上次拉取已超过 interval 秒。
+    /// 只看元数据，不读库文件（mmap 场景不触页）。
     public static func isStale(urlString: String, interval: Int,
                                now: Date = Date(), directory: URL? = nil) -> Bool {
-        guard let cached = cachedData(for: urlString, directory: directory) else {
+        guard cachedFileURL(for: urlString, directory: directory) != nil,
+              let fetchedAt = cachedFetchedAt(for: urlString,
+                                              directory: directory) else {
             return true
         }
         let effective = interval > 0 ? interval : defaultUpdateInterval
-        return now.timeIntervalSince(cached.fetchedAt) >= TimeInterval(effective)
+        return now.timeIntervalSince(fetchedAt) >= TimeInterval(effective)
     }
 
     // MARK: 加载 / 刷新
 
-    /// 同步从缓存（或本地文件）加载并设为当前库，启动时让引擎立刻可用。
-    /// - 未配置 geoip-db-url：清空当前库，返回 nil；
-    /// - 缓存缺失/损坏/本地文件读失败：保留已有旧库，返回当前库（可能为 nil）。
+    /// 配置值特殊形态：none/off 关闭该库，bundled 强制内置库。
+    private enum ConfiguredSource {
+        case disabled
+        case bundled
+        case user(String)
+    }
+
+    private func configuredSource(profile: Profile) -> ConfiguredSource? {
+        guard let value = Self.configuredURL(profile: profile, key: configKey)
+        else { return nil }
+        switch value.lowercased() {
+        case "none", "off", "disabled": return .disabled
+        case "bundled", "builtin": return .bundled
+        default: return .user(value)
+        }
+    }
+
+    /// 同步加载当前应使用的库，启动时让引擎立刻可用（全部 mmap）。
+    /// - 未配置 geoip-db-url：用内置库（未打包数据时清空并明示）；
+    /// - = none：清空当前库；= bundled：强制内置库；
+    /// - 配置了用户库：本地文件直接 mmap，http 库用缓存 mmap；
+    ///   缓存缺失/损坏/本地文件失败时保留已有旧库，无旧库则回退
+    ///   内置库，状态中明示，刷新成功后切换到用户库。
     @discardableResult
     public func loadCached(profile: Profile, directory: URL? = nil) -> GeoIPDatabase? {
-        guard let urlString = Self.configuredURL(profile: profile, key: configKey) else {
+        switch configuredSource(profile: profile) {
+        case .disabled:
             setCurrent(nil)
             recordStatus(nil)
             return nil
+        case .bundled, nil:
+            if let db = loadBundled() {
+                recordStatus(nil)
+                return db
+            }
+            setCurrent(nil)
+            recordStatus("\(label) 内置库未打包（构建时未下载数据），"
+                         + "配置 \(configKey) 后可用")
+            return nil
+        case .user(let urlString):
+            return loadUserDatabase(urlString: urlString, directory: directory)
         }
+    }
+
+    private func loadUserDatabase(urlString: String,
+                                  directory: URL?) -> GeoIPDatabase? {
         let host = Self.sourceHost(urlString)
         let sourceChanged = currentSource != nil && currentSource != urlString
+            && !isUsingBundledDatabase
         if let localURL = Self.localFileURL(urlString) {
             do {
                 setCurrent(try GeoIPDatabase(contentsOf: localURL),
                            source: urlString)
                 recordStatus(nil)
             } catch {
-                // 换源/本地文件失败：保留旧库，但明确记录状态，不静默。
-                recordStatus(current == nil
-                    ? "GeoIP 本地文件加载失败（\(host)），当前无可用库：\(error)"
-                    : "GeoIP 换源失败（\(host)），保留旧库继续使用：\(error)")
+                // 本地文件失败：保留旧库，无旧库回退内置，均明示状态。
+                let fallback = current ?? loadBundled()
+                recordStatus(fallback == nil
+                    ? "\(label) 本地文件加载失败（\(host)），当前无可用库：\(error)"
+                    : "\(label) 本地文件加载失败（\(host)），"
+                      + "\(isUsingBundledDatabase ? "暂用内置库" : "保留旧库")继续使用：\(error)")
             }
             return current
         }
-        if let cached = Self.cachedData(for: urlString, directory: directory) {
+        if let cacheURL = Self.cachedFileURL(for: urlString,
+                                             directory: directory) {
             do {
-                setCurrent(try GeoIPDatabase(data: cached.data),
+                setCurrent(try GeoIPDatabase(contentsOf: cacheURL),
                            source: urlString)
                 recordStatus(nil)
                 return current
             } catch {
-                recordStatus(current == nil
-                    ? "GeoIP 缓存损坏（\(host)），当前无可用库，等待刷新下载"
-                    : "GeoIP 新源缓存损坏（\(host)），保留旧库继续使用，等待刷新下载")
+                let fallback = current ?? loadBundled()
+                recordStatus(fallback == nil
+                    ? "\(label) 缓存损坏（\(host)），当前无可用库，等待刷新下载"
+                    : "\(label) 用户库缓存损坏（\(host)），"
+                      + "\(isUsingBundledDatabase ? "暂用内置库" : "保留旧库")，等待刷新下载")
                 return current
             }
         }
-        // 新源无缓存：旧库（若有）暂保留，状态明确标注来源不一致。
-        if current != nil {
+        // 用户库尚无缓存：旧库暂保留，无旧库先用内置库，
+        // 状态明确标注，刷新下载成功后切换。
+        if current != nil, !isUsingBundledDatabase {
             recordStatus(sourceChanged
-                ? "GeoIP 已换源（\(host)）但新源尚无缓存，暂保留旧库，刷新成功后切换"
-                : "GeoIP 缓存缺失（\(host)），暂保留内存中的旧库，刷新成功后更新")
+                ? "\(label) 已换源（\(host)）但新源尚无缓存，暂保留旧库，刷新成功后切换"
+                : "\(label) 缓存缺失（\(host)），暂保留内存中的旧库，刷新成功后更新")
+        } else if loadBundled() != nil {
+            recordStatus("\(label) 用户库尚无缓存（\(host)），暂用内置库，刷新下载成功后切换")
         } else {
-            recordStatus("GeoIP 尚无缓存（\(host)），刷新下载成功后 GEOIP 规则才命中")
+            recordStatus("\(label) 尚无缓存（\(host)），刷新下载成功后规则才命中")
         }
         return current
     }
@@ -984,17 +1199,40 @@ public final class GeoIPStore {
         return db
     }
 
-    /// 按 update-interval 下载刷新（force 时无视间隔）。
-    /// 成功：校验解析 → 写缓存 → 换当前库。失败：保留旧缓存与旧库，
-    /// 返回错误列表（空表示成功/无需刷新/未配置），错误不含完整 URL。
+    /// 按 update-interval 下载刷新用户库（force 时无视间隔）。
+    /// 未配置/=bundled 时确保内置库已加载即返回（内置库随 App
+    /// 发版更新，不在线下载）；=none 清空。用户库成功：落盘下载 →
+    /// mmap 校验解析 → 原子换入缓存 → mmap 当前库，全程不整载内存。
+    /// 失败：保留旧缓存与旧库（无旧库时回退内置），返回错误列表
+    /// （空表示成功/无需刷新），错误不含完整 URL。
     public func refresh(profile: Profile, force: Bool = false,
                         directory: URL? = nil) async -> [String] {
-        guard let urlString = Self.configuredURL(profile: profile, key: configKey) else {
+        switch configuredSource(profile: profile) {
+        case .disabled:
+            setCurrent(nil)
             recordStatus(nil)
             return []
+        case .bundled, nil:
+            _ = loadCached(profile: profile, directory: directory)
+            return []
+        case .user(let urlString):
+            return await refreshUserDatabase(
+                urlString: urlString, profile: profile,
+                force: force, directory: directory)
+        }
+    }
+
+    private func refreshUserDatabase(urlString: String, profile: Profile,
+                                     force: Bool,
+                                     directory: URL?) async -> [String] {
+        // 失败时当前可用库的如实描述（旧用户库/内置库/无库）。
+        func fallbackNote() -> String {
+            if current == nil { _ = loadBundled() }
+            if current == nil { return "当前无可用库" }
+            return isUsingBundledDatabase ? "暂用内置库" : "保留旧库"
         }
         if let localURL = Self.localFileURL(urlString) {
-            // 本地文件不走缓存；未强制且已有库时不重复读。
+            // 本地文件不走缓存；未强制且已有库时不重复打开。
             if !force, current != nil, currentSource == urlString { return [] }
             do {
                 setCurrent(try GeoIPDatabase(contentsOf: localURL),
@@ -1002,9 +1240,8 @@ public final class GeoIPStore {
                 recordStatus(nil)
                 return []
             } catch {
-                let message = current == nil
-                    ? "GeoIP 数据库本地文件加载失败，当前无可用库：\(error)"
-                    : "GeoIP 数据库本地文件加载失败，保留旧库：\(error)"
+                let message = "\(label) 数据库本地文件加载失败，"
+                    + "\(fallbackNote())：\(error)"
                 recordStatus(message)
                 return [message]
             }
@@ -1012,14 +1249,12 @@ public final class GeoIPStore {
         guard let url = URL(string: urlString),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", url.host != nil else {
-            let message = current == nil
-                ? "GeoIP 数据库地址无效（仅支持 http/https 直链或本地文件），当前无可用库"
-                : "GeoIP 数据库地址无效（仅支持 http/https 直链或本地文件），保留旧库"
+            let message = "\(label) 数据库地址无效"
+                + "（仅支持 http/https 直链或本地文件），\(fallbackNote())"
             recordStatus(message)
             return [message]
         }
         let host = url.host ?? "未知主机"
-        // 失败统一记录状态（保留旧库/无库如实标注），不静默。
         func fail(_ message: String) -> [String] {
             recordStatus(message)
             return [message]
@@ -1028,41 +1263,72 @@ public final class GeoIPStore {
            !Self.isStale(urlString: urlString,
                          interval: Self.updateInterval(profile: profile),
                          directory: directory) {
-            // 缓存还新鲜：确保当前库已从该源缓存加载即可，不下载。
+            // 缓存还新鲜：确保当前库已从该源缓存 mmap 加载，不下载。
             if current == nil || currentSource != urlString {
                 _ = loadCached(profile: profile, directory: directory)
             }
             return []
         }
+        var downloadedURL: URL?
+        defer {
+            if let downloadedURL {
+                try? FileManager.default.removeItem(at: downloadedURL)
+            }
+        }
         do {
-            let data = try await Self.download(url: url)
-            guard !data.isEmpty else {
-                return fail("GeoIP 数据库下载失败（\(host)）：响应为空，\(current == nil ? "当前无可用库" : "保留旧库")")
+            let fileURL = try await Self.downloadToFile(url: url)
+            downloadedURL = fileURL
+            let size = (try? FileManager.default
+                .attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?
+                .intValue ?? 0
+            guard size > 0 else {
+                return fail("\(label) 数据库下载失败（\(host)）：响应为空，\(fallbackNote())")
             }
-            if data.starts(with: [0x1F, 0x8B]) {
-                return fail("GeoIP 数据库下载失败（\(host)）：响应是 gzip 压缩包，"
-                        + "请改用未压缩 .mmdb 直链，\(current == nil ? "当前无可用库" : "保留旧库")")
+            // 只读文件头 2 字节识别压缩包，不整读。
+            let head = Self.fileHead(fileURL, count: 2)
+            if head == [0x1F, 0x8B] {
+                return fail("\(label) 数据库下载失败（\(host)）：响应是 gzip 压缩包，"
+                        + "请改用未压缩 .mmdb 直链，\(fallbackNote())")
             }
-            if data.starts(with: [0x50, 0x4B]) {   // "PK" zip
-                return fail("GeoIP 数据库下载失败（\(host)）：响应是 zip 压缩包，"
-                        + "请改用未压缩 .mmdb 直链，\(current == nil ? "当前无可用库" : "保留旧库")")
+            if head == [0x50, 0x4B] {   // "PK" zip
+                return fail("\(label) 数据库下载失败（\(host)）：响应是 zip 压缩包，"
+                        + "请改用未压缩 .mmdb 直链，\(fallbackNote())")
             }
-            // 校验通过才覆盖缓存/当前库，避免错误页冲掉可用旧库。
-            let db = try GeoIPDatabase(data: data)
+            // mmap 校验解析通过才换入缓存，避免错误页冲掉可用旧库。
+            _ = try GeoIPDatabase(contentsOf: fileURL)
             var errors: [String] = []
-            if !Self.storeCached(data: data, for: urlString, directory: directory) {
-                errors.append("GeoIP 数据库缓存写入失败（\(host)），本次运行仍使用新库")
+            if let cacheURL = Self.storeCachedFile(
+                from: fileURL, for: urlString, directory: directory) {
+                downloadedURL = nil   // 已移入缓存，不再清理
+                setCurrent(try GeoIPDatabase(contentsOf: cacheURL),
+                           source: urlString)
+            } else {
+                // 缓存写失败：本次运行直接 mmap 临时文件，
+                // 文件保留到进程结束（defer 清理会让映射失效，故保留）。
+                errors.append("\(label) 数据库缓存写入失败（\(host)），本次运行仍使用新库")
+                setCurrent(try GeoIPDatabase(contentsOf: fileURL),
+                           source: urlString)
+                downloadedURL = nil
             }
-            setCurrent(db, source: urlString)
             recordStatus(errors.isEmpty ? nil : errors.joined(separator: "；"))
             return errors
         } catch let error as GeoIPError {
-            return fail("GeoIP 数据库下载失败（\(host)）：\(error.description)，\(current == nil ? "当前无可用库" : "保留旧库")")
+            return fail("\(label) 数据库下载失败（\(host)）：\(error.description)，\(fallbackNote())")
         } catch let error as DownloadError {
-            return fail("GeoIP 数据库下载失败（\(host)）：\(error.description)，\(current == nil ? "当前无可用库" : "保留旧库")")
+            return fail("\(label) 数据库下载失败（\(host)）：\(error.description)，\(fallbackNote())")
         } catch {
-            return fail("GeoIP 数据库下载失败（\(host)）：\(error.localizedDescription)，\(current == nil ? "当前无可用库" : "保留旧库")")
+            return fail("\(label) 数据库下载失败（\(host)）：\(error.localizedDescription)，\(fallbackNote())")
         }
+    }
+
+    /// 读文件头若干字节（识别压缩包魔数用）。
+    private static func fileHead(_ url: URL, count: Int) -> [UInt8] {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return []
+        }
+        defer { try? handle.close() }
+        let data = handle.readData(ofLength: count)
+        return [UInt8](data)
     }
 
     /// refresh + 成功后把当前库注入同一引擎。
@@ -1086,7 +1352,7 @@ public final class GeoIPStore {
         return nil
     }
 
-    // MARK: 下载（流式限长，同 RemoteResources）
+    // MARK: 下载（download task 落盘 + 限长，不整载内存）
 
     private enum DownloadError: Error, CustomStringConvertible {
         case httpStatus(Int)
@@ -1103,22 +1369,25 @@ public final class GeoIPStore {
         }
     }
 
-    private final class DownloadDelegate: NSObject, URLSessionDataDelegate {
-        private let limit: Int
-        private var buffer = Data()
+    /// download task 委托：响应直接落系统临时文件，进度回调里
+    /// 检查已写字节数超限即取消；完成时把文件移到自有临时路径
+    /// （系统临时文件在回调返回后即被删除，必须同步移走）。
+    private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
+        private let limit: Int64
         private var failure: DownloadError?
-        private var continuation: CheckedContinuation<Data, Error>?
-        private var task: URLSessionDataTask?
+        private var downloadedURL: URL?
+        private var continuation: CheckedContinuation<URL, Error>?
+        private var task: URLSessionDownloadTask?
         private var cancelRequested = false
         private let stateLock = NSLock()
 
-        init(limit: Int) { self.limit = limit }
+        init(limit: Int) { self.limit = Int64(limit) }
 
         func start(session: URLSession, request: URLRequest,
-                   continuation: CheckedContinuation<Data, Error>) {
+                   continuation: CheckedContinuation<URL, Error>) {
             stateLock.lock()
             self.continuation = continuation
-            let task = session.dataTask(with: request)
+            let task = session.downloadTask(with: request)
             self.task = task
             let cancelled = cancelRequested
             stateLock.unlock()
@@ -1133,7 +1402,7 @@ public final class GeoIPStore {
             task?.cancel()
         }
 
-        private func finish(with result: Result<Data, Error>) {
+        private func finish(with result: Result<URL, Error>) {
             stateLock.lock()
             let continuation = self.continuation
             self.continuation = nil
@@ -1141,49 +1410,69 @@ public final class GeoIPStore {
             continuation?.resume(with: result)
         }
 
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                        didReceive response: URLResponse,
-                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-            if let http = response as? HTTPURLResponse,
-               !(200...299).contains(http.statusCode) {
-                failure = .httpStatus(http.statusCode)
-                completionHandler(.cancel)
-                return
-            }
-            if response.expectedContentLength > Int64(limit) {
+        func urlSession(_ session: URLSession,
+                        downloadTask: URLSessionDownloadTask,
+                        didWriteData bytesWritten: Int64,
+                        totalBytesWritten: Int64,
+                        totalBytesExpectedToWrite: Int64) {
+            if totalBytesWritten > limit
+                || totalBytesExpectedToWrite > limit {
                 failure = .tooLarge
-                completionHandler(.cancel)
-                return
+                downloadTask.cancel()
             }
-            completionHandler(.allow)
         }
 
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                        didReceive data: Data) {
-            buffer.append(data)
-            if buffer.count > limit {
+        func urlSession(_ session: URLSession,
+                        downloadTask: URLSessionDownloadTask,
+                        didFinishDownloadingTo location: URL) {
+            if let http = downloadTask.response as? HTTPURLResponse,
+               !(200...299).contains(http.statusCode) {
+                failure = .httpStatus(http.statusCode)
+                return
+            }
+            let size = (try? FileManager.default
+                .attributesOfItem(atPath: location.path)[.size] as? NSNumber)?
+                .int64Value ?? 0
+            guard size <= limit else {
                 failure = .tooLarge
-                buffer = Data()
-                dataTask.cancel()
+                return
+            }
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent(
+                    "orbit-geoip-\(UUID().uuidString).mmdb")
+            do {
+                try FileManager.default.moveItem(at: location, to: dest)
+                downloadedURL = dest
+            } catch {
+                failure = .transport("下载文件落盘失败")
             }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         didCompleteWithError error: Error?) {
             if let failure {
+                if let downloadedURL {
+                    try? FileManager.default.removeItem(at: downloadedURL)
+                }
                 finish(with: .failure(failure))
             } else if let error {
-                finish(with: .failure(DownloadError.transport(error.localizedDescription)))
+                finish(with: .failure(
+                    DownloadError.transport(error.localizedDescription)))
+            } else if let downloadedURL {
+                finish(with: .success(downloadedURL))
             } else {
-                finish(with: .success(buffer))
+                finish(with: .failure(
+                    DownloadError.transport("下载未产生文件")))
             }
         }
     }
 
-    private static func download(url: URL) async throws -> Data {
+    /// 下载到临时文件并返回路径（调用方负责移入缓存或删除）。
+    private static func downloadToFile(url: URL) async throws -> URL {
         var request = URLRequest(url: url, timeoutInterval: downloadTimeout)
         request.setValue("Orbit/0.1", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/octet-stream, */*", forHTTPHeaderField: "Accept")
+        request.setValue("application/octet-stream, */*",
+                         forHTTPHeaderField: "Accept")
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = downloadTimeout
         config.timeoutIntervalForResource = downloadTimeout

@@ -126,7 +126,8 @@ public final class RuleEngine: @unchecked Sendable {
     }
 
     /// ASN 数据库（[General] asn-db-url），IP-ASN 规则据此查 ASN 号。
-    /// 为 nil 时 IP-ASN 永不命中（Surge 内置库，本实现需用户提供）。
+    /// 为 nil 时 IP-ASN 永不命中（默认内置 DB-IP ASN Lite，
+    /// asn-db-url 可覆盖，=none 关闭）。
     public var asnDatabase: GeoIPDatabase? {
         get { lock.lock(); defer { lock.unlock() }; return _asnDatabase }
         set {
@@ -293,8 +294,8 @@ public final class RuleEngine: @unchecked Sendable {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
                 if !didLogMissingGeoIP {
                     didLogMissingGeoIP = true
-                    NSLog("[Orbit] GEOIP 规则需要 GeoIP 数据库"
-                          + "（[General] 配置 geoip-db-url），当前无库，GEOIP 不命中")
+                    NSLog("[Orbit] GEOIP 规则无可用数据库"
+                          + "（内置库未打包或 geoip-db-url=none），GEOIP 不命中")
                 }
                 return false
             }
@@ -310,8 +311,8 @@ public final class RuleEngine: @unchecked Sendable {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
                 if !didLogMissingASN {
                     didLogMissingASN = true
-                    NSLog("[Orbit] IP-ASN 规则需要 ASN 数据库"
-                          + "（[General] 配置 asn-db-url），当前无库，IP-ASN 不命中")
+                    NSLog("[Orbit] IP-ASN 规则无可用数据库"
+                          + "（内置库未打包或 asn-db-url=none），IP-ASN 不命中")
                 }
                 return false
             }

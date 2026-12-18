@@ -518,15 +518,149 @@ final class GeoIPStoreTests: XCTestCase {
     }
 
     func testRefreshFailureKeepsOldDatabase() async throws {
-        let store = GeoIPStore()
+        let store = GeoIPStore(useBundledDatabase: false)
         store.setCurrent(try TestMMDB.ipv4Database())
         // 非 http(s)/本地路径的地址直接报错，旧库保留。
         let errors = await store.refresh(
             profile: profile(url: "ftp://example.com/Country.mmdb"), force: true)
         XCTAssertFalse(errors.isEmpty)
         XCTAssertEqual(store.current?.countryCode(forIP: "1.2.3.4"), "CN")
-        // 未配置时 loadCached 清空当前库。
+        // 未配置且无内置库时 loadCached 清空当前库并明示状态。
         XCTAssertNil(store.loadCached(profile: Profile()))
         XCTAssertNil(store.current)
+        XCTAssertNotNil(store.lastStatus)
+    }
+}
+
+
+// MARK: - mmap 与内置库
+
+final class GeoIPMmapBundledTests: XCTestCase {
+    private func writeTempDatabase() throws -> URL {
+        let section = DataSectionBuilder()
+        let cn = section.countryRecord(code: "CN")
+        let data = TestMMDB.build(dataSection: section.bytes, routes: [
+            (TestMMDB.prefixBits(bytes: [1, 0, 0, 0], length: 8), cn),
+        ])
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("geoip-test-\(UUID().uuidString).mmdb")
+        try data.write(to: url)
+        return url
+    }
+
+    func testFileDatabaseIsMemoryMapped() throws {
+        let url = try writeTempDatabase()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let db = try GeoIPDatabase(contentsOf: url)
+        XCTAssertTrue(db.isMemoryMapped)
+        XCTAssertGreaterThan(db.byteCount, 0)
+        XCTAssertEqual(db.countryCode(forIP: "1.2.3.4"), "CN")
+        // 内存型库不标记 mmap。
+        let memory = try TestMMDB.ipv4Database()
+        XCTAssertFalse(memory.isMemoryMapped)
+    }
+
+    func testBundledDatabaseIsDefaultAndUserConfigOverrides() async throws {
+        let bundledURL = try writeTempDatabase()
+        defer { try? FileManager.default.removeItem(at: bundledURL) }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GeoIPTests-\(UUID().uuidString)",
+                                    isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = GeoIPStore(bundledDatabaseURL: bundledURL)
+
+        // 未配置 geoip-db-url：默认启用内置库（mmap）。
+        let loaded = store.loadCached(profile: Profile(), directory: dir)
+        XCTAssertEqual(loaded?.countryCode(forIP: "1.2.3.4"), "CN")
+        XCTAssertTrue(store.isUsingBundledDatabase)
+        XCTAssertTrue(loaded?.isMemoryMapped == true)
+        // 未配置时 refresh 不下载、保持内置库。
+        let errors = await store.refresh(profile: Profile(), directory: dir)
+        XCTAssertTrue(errors.isEmpty)
+        XCTAssertTrue(store.isUsingBundledDatabase)
+
+        // 配置用户库但尚无缓存：暂用内置库并明示，等待刷新切换。
+        var profile = Profile()
+        profile.general["geoip-db-url"] = "https://example.com/Country.mmdb"
+        _ = store.loadCached(profile: profile, directory: dir)
+        XCTAssertTrue(store.isUsingBundledDatabase)
+        XCTAssertTrue(store.lastStatus?.contains("内置库") == true)
+
+        // = none 关闭；= bundled 强制内置。
+        profile.general["geoip-db-url"] = "none"
+        XCTAssertNil(store.loadCached(profile: profile, directory: dir))
+        XCTAssertNil(store.current)
+        profile.general["geoip-db-url"] = "bundled"
+        XCTAssertNotNil(store.loadCached(profile: profile, directory: dir))
+        XCTAssertTrue(store.isUsingBundledDatabase)
+    }
+
+    func testCachedUserDatabaseLoadsViaMmap() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GeoIPTests-\(UUID().uuidString)",
+                                    isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let section = DataSectionBuilder()
+        let us = section.countryRecord(code: "US")
+        let data = TestMMDB.build(dataSection: section.bytes, routes: [
+            (TestMMDB.prefixBits(bytes: [5, 0, 0, 0], length: 8), us),
+        ])
+        let url = "https://example.com/Country.mmdb"
+        XCTAssertTrue(GeoIPStore.storeCached(data: data, for: url,
+                                             directory: dir))
+        XCTAssertNotNil(GeoIPStore.cachedFileURL(for: url, directory: dir))
+        let store = GeoIPStore(useBundledDatabase: false)
+        var profile = Profile()
+        profile.general["geoip-db-url"] = url
+        let loaded = store.loadCached(profile: profile, directory: dir)
+        XCTAssertEqual(loaded?.countryCode(forIP: "5.1.2.3"), "US")
+        XCTAssertTrue(loaded?.isMemoryMapped == true)
+        XCTAssertFalse(store.isUsingBundledDatabase)
+    }
+}
+
+final class BundledRuleSetTests: XCTestCase {
+    func testBuiltinNames() {
+        XCTAssertTrue(RemoteResources.isBuiltinRuleSetName("LAN"))
+        XCTAssertTrue(RemoteResources.isBuiltinRuleSetName("CN-DOMAINS"))
+        XCTAssertTrue(RemoteResources.isBuiltinRuleSetName(
+            "GEOSITE-GEOLOCATION-CN"))
+        XCTAssertFalse(RemoteResources.isBuiltinRuleSetName(
+            "https://example.com/rules.list"))
+    }
+
+    func testParseGeositeSelectsOnlyTargetList() {
+        let text = """
+        lists:
+          - name: "google"
+            length: 3
+            rules:
+              - "domain:google.com"
+              - "full:www.google.com:@cn"
+              - "regexp:^google\\..*"
+          - name: "geolocation-cn"
+            length: 1
+            rules:
+              - "domain:example.cn"
+        """
+        let google = RemoteResources.parseGeosite(
+            text: text, listName: "google")
+        XCTAssertEqual(google?.map(\.value),
+                       ["google.com", "www.google.com"])
+        XCTAssertEqual(google?.map(\.type), ["DOMAIN-SUFFIX", "DOMAIN"])
+        XCTAssertNil(RemoteResources.parseGeosite(
+            text: text, listName: "missing"))
+    }
+
+    func testParseChinaDomains() {
+        let text = """
+        server=/example.cn/114.114.114.114
+        server=/EXAMPLE.com/114.114.114.114
+        # comment
+        bogus-nxdomain=1.2.3.4
+        """
+        let rules = RemoteResources.parseChinaDomains(text: text)
+        XCTAssertEqual(rules.map(\.value), ["example.cn", "example.com"])
+        XCTAssertTrue(rules.allSatisfy { $0.type == "DOMAIN-SUFFIX" })
     }
 }

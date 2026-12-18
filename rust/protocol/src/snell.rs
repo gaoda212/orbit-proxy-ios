@@ -351,23 +351,226 @@ pub fn parse_udp_response(
     Ok(Some((host, port, payload, header_len + data_len)))
 }
 
-fn v6_unconfirmed_error(cfg: &NodeConfig) -> String {
-    let mode = if cfg.mode.is_empty() {
-        "default"
-    } else {
-        cfg.mode.as_str()
-    };
-    format!(
-        "snell v6（mode={mode}）实验性未实现：内层密码学/帧头已确认与 v5 相同，\
-         但 PSK 派生整形外层（salt 打散、header AAD、padding/swap 派生）\
-         无公开可复现规范，未确认前不冒充兼容；请改用 version=5 服务端，\
-         或等待公开规范/可验证向量"
-    )
+// MARK: - Snell v6 框架（参数解析 + 外层结构预留，不冒充实现）
+//
+// 已确认（公开手册/分析）：内层请求/响应与密码学与 v5 相同
+// （Argon2id 同参数、AES-128-GCM、7B 内层头、地址编码）、
+// 无 obfs、mode=default/unshaped/unsafe-raw、PSK 12-255 字节、
+// 无 QUIC Proxy Mode。未确认：各 mode 的外层线格式派生细节
+// （见 SnellV6Mode::missing_spec）。因此本节只做三件事：
+// 1. 参数解析与校验（SnellV6Params::from_config），配置错误
+//    给出具体原因，而不是笼统的「未实现」；
+// 2. 外层接口预留（SnellV6OuterLayer）：未来拿到公开规范或
+//    可验证向量后，在此接口后接 PSK 派生整形，内层直接复用
+//    FrameEncoder/FrameDecoder 与 request_header/udp_*；
+// 3. 连接一律以实验性错误明确拒绝（SnellV6Error），绝不以
+//    v5 线格式冒充 v6 发出任何字节。
+
+/// Snell v6 mode（Surge 手册三值；空字符串等同 default）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnellV6Mode {
+    /// PSK 派生整形（salt 打散/掩码、header AAD、padding/swap
+    /// 派生），抗流量分析的默认模式。
+    Default,
+    /// 无整形但保留帧结构（公开资料仅确认语义，未确认布局）。
+    Unshaped,
+    /// 原始模式（公开资料仅确认语义，未确认分帧/半关闭信号）。
+    UnsafeRaw,
 }
 
+impl SnellV6Mode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "default" => Ok(Self::Default),
+            "unshaped" => Ok(Self::Unshaped),
+            "unsafe-raw" => Ok(Self::UnsafeRaw),
+            other => Err(format!(
+                "snell v6 mode={other} 未知（default/unshaped/unsafe-raw）"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Unshaped => "unshaped",
+            Self::UnsafeRaw => "unsafe-raw",
+        }
+    }
+
+    /// 该 mode 尚缺的公开可复现规范条目（错误信息与后续补齐
+    /// 清单共用，避免「未实现」一句话掩盖具体缺口）。
+    pub fn missing_spec(self) -> &'static [&'static str] {
+        match self {
+            Self::Default => &[
+                "salt 打散置换/掩码的 PSK 派生算法",
+                "header AAD 长度序列的派生算法",
+                "padding 目标长度与 swap 模式的派生算法",
+            ],
+            Self::Unshaped => &[
+                "外层帧布局（salt/帧头是否明文、字段顺序）",
+                "padding 策略与帧长上限",
+            ],
+            Self::UnsafeRaw => &[
+                "原始流分帧边界与半关闭信号",
+                "请求头/回复码在原始流中的确切位置",
+            ],
+        }
+    }
+}
+
+/// 解析校验后的 Snell v6 参数。psk 只供未来外层派生使用，
+/// Debug 输出脱敏，绝不进日志。
+#[derive(Clone)]
+pub struct SnellV6Params {
+    pub mode: SnellV6Mode,
+    pub psk: Vec<u8>,
+    pub reuse: bool,
+    /// UDP 转发端口（0=与 TCP 同端口），语义同 v5。
+    pub udp_port: u16,
+}
+
+impl std::fmt::Debug for SnellV6Params {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnellV6Params")
+            .field("mode", &self.mode)
+            .field("psk", &format_args!("<{} bytes redacted>", self.psk.len()))
+            .field("reuse", &self.reuse)
+            .field("udp_port", &self.udp_port)
+            .finish()
+    }
+}
+
+impl SnellV6Params {
+    /// 从节点配置解析 v6 参数：version 必须为 6、PSK 须为
+    /// 12-255 字节（手册下限，config.rs 此前只查上限）、
+    /// obfs 必须为空/off/none（整形由 PSK 派生）、mode 三值。
+    pub fn from_config(cfg: &NodeConfig) -> Result<Self, String> {
+        if cfg.snell_version != 6 {
+            return Err(format!(
+                "snell v6 参数解析要求 version=6（实际 version={}）",
+                cfg.snell_version
+            ));
+        }
+        let psk = cfg.psk.as_bytes();
+        if !(12..=255).contains(&psk.len()) {
+            return Err(format!(
+                "snell v6 psk 须为 12-255 字节（实际 {} 字节）",
+                psk.len()
+            ));
+        }
+        match cfg.obfs.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "none" => {}
+            other => {
+                return Err(format!(
+                    "snell v6 不支持 obfs={other}（整形由 PSK 派生）"
+                ))
+            }
+        }
+        Ok(Self {
+            mode: SnellV6Mode::parse(&cfg.mode)?,
+            psk: psk.to_vec(),
+            reuse: cfg.reuse,
+            udp_port: cfg.udp_port,
+        })
+    }
+}
+
+/// v6 实验性错误：携带 mode 与具体缺失规范条目，连接路径
+/// 原样上报。文案保留「实验性未实现/未确认/不冒充兼容」，
+/// 供上层与测试按关键词识别。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnellV6Error {
+    pub mode: SnellV6Mode,
+}
+
+impl std::fmt::Display for SnellV6Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "snell v6（mode={}）实验性未实现：内层密码学/帧头已确认与 v5 相同，\
+             但外层线格式未确认（缺：{}），无公开可复现规范，\
+             未确认前不冒充兼容；请改用 version=5 服务端，\
+             或等待公开规范/可验证向量",
+            self.mode.as_str(),
+            self.mode.missing_spec().join("；"),
+        )
+    }
+}
+
+impl std::error::Error for SnellV6Error {}
+
+/// v6 外层（PSK 派生整形）接口预留。未来实现须满足：
+/// - encode_first 产出连接首包（内层首帧经整形后的字节）；
+/// - encode 后续帧、feed 增量解码产出内层明文 payload 列表，
+///   语义与 FrameEncoder/FrameDecoder 对齐，内层复用二者；
+/// - 任一派生细节未确认前，实现不得返回 Ok 字节。
+pub trait SnellV6OuterLayer {
+    fn mode(&self) -> SnellV6Mode;
+    fn encode_first(&mut self, inner_first_frame: &[u8])
+        -> Result<Vec<u8>, SnellV6Error>;
+    fn encode(&mut self, inner_frame: &[u8])
+        -> Result<Vec<u8>, SnellV6Error>;
+    fn feed(&mut self, wire: &[u8])
+        -> Result<Vec<Vec<u8>>, SnellV6Error>;
+}
+
+/// 当前唯一的外层实现：参数已解析，但线格式未确认，
+/// 一切编码/解码明确报错、不产出任何字节。
+pub struct UnconfirmedV6OuterLayer {
+    pub params: SnellV6Params,
+}
+
+impl UnconfirmedV6OuterLayer {
+    pub fn new(params: SnellV6Params) -> Self {
+        Self { params }
+    }
+
+    fn error(&self) -> SnellV6Error {
+        SnellV6Error { mode: self.params.mode }
+    }
+}
+
+impl SnellV6OuterLayer for UnconfirmedV6OuterLayer {
+    fn mode(&self) -> SnellV6Mode {
+        self.params.mode
+    }
+
+    fn encode_first(
+        &mut self,
+        _inner_first_frame: &[u8],
+    ) -> Result<Vec<u8>, SnellV6Error> {
+        Err(self.error())
+    }
+
+    fn encode(
+        &mut self,
+        _inner_frame: &[u8],
+    ) -> Result<Vec<u8>, SnellV6Error> {
+        Err(self.error())
+    }
+
+    fn feed(
+        &mut self,
+        _wire: &[u8],
+    ) -> Result<Vec<Vec<u8>>, SnellV6Error> {
+        Err(self.error())
+    }
+}
+
+/// v6 连接入口校验：先解析参数（配置错误具体报错），
+/// 参数合法也仍以实验性错误拒绝——在 open_stream 建连前
+/// 调用，保证不向 v6 服务端发出任何 v5 形态字节。
 fn ensure_connectable(cfg: &NodeConfig) -> Result<(), String> {
     if cfg.snell_version == 6 {
-        return Err(v6_unconfirmed_error(cfg));
+        let params = SnellV6Params::from_config(cfg)?;
+        let mut outer = UnconfirmedV6OuterLayer::new(params);
+        // 经外层接口走一遍首帧编码：未来规范确认后只需替换
+        // 外层实现，此处即成为真实首包路径；当前必为实验性错误。
+        return outer
+            .encode_first(&[])
+            .map(|_| ())
+            .map_err(|e| e.to_string());
     }
     Ok(())
 }
@@ -844,3 +1047,109 @@ pub async fn run_udp(
 }
 
 pub type SharedSink = Arc<dyn Fn(u64, Event) + Send + Sync>;
+
+
+#[cfg(test)]
+mod v6_tests {
+    use super::*;
+
+    fn v6_cfg(mode: &str, psk: &str, obfs: &str) -> NodeConfig {
+        let json = format!(
+            r#"{{"protocol":"snell","host":"127.0.0.1","port":8443,
+                "psk":"{psk}","snell_version":6,"mode":"{mode}",
+                "obfs":"{obfs}"}}"#
+        );
+        // NodeConfig::parse 会先做配置面校验；短 PSK 等用例需绕过
+        // 其上限检查之外的路径，故直接反序列化构造。
+        serde_json::from_str(&json).expect("cfg json")
+    }
+
+    #[test]
+    fn v6_mode_parse() {
+        assert_eq!(SnellV6Mode::parse("").unwrap(), SnellV6Mode::Default);
+        assert_eq!(
+            SnellV6Mode::parse("DEFAULT").unwrap(),
+            SnellV6Mode::Default
+        );
+        assert_eq!(
+            SnellV6Mode::parse("unshaped").unwrap(),
+            SnellV6Mode::Unshaped
+        );
+        assert_eq!(
+            SnellV6Mode::parse(" unsafe-raw ").unwrap(),
+            SnellV6Mode::UnsafeRaw
+        );
+        assert!(SnellV6Mode::parse("shaped").is_err());
+        for mode in [
+            SnellV6Mode::Default,
+            SnellV6Mode::Unshaped,
+            SnellV6Mode::UnsafeRaw,
+        ] {
+            assert!(!mode.missing_spec().is_empty());
+            assert_eq!(SnellV6Mode::parse(mode.as_str()).unwrap(), mode);
+        }
+    }
+
+    #[test]
+    fn v6_params_validation() {
+        let ok = SnellV6Params::from_config(&v6_cfg(
+            "unshaped",
+            "placeholder-psk-16",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(ok.mode, SnellV6Mode::Unshaped);
+        assert_eq!(ok.psk.len(), 18);
+        // PSK 下限 12 字节（config 面此前只查上限）。
+        let short = SnellV6Params::from_config(&v6_cfg("default", "short", ""));
+        assert!(short.unwrap_err().contains("12-255"));
+        let long_psk = "x".repeat(256);
+        let long =
+            SnellV6Params::from_config(&v6_cfg("default", &long_psk, ""));
+        assert!(long.unwrap_err().contains("12-255"));
+        // obfs 必须关。
+        let obfs = SnellV6Params::from_config(&v6_cfg(
+            "default",
+            "placeholder-psk-16",
+            "http",
+        ));
+        assert!(obfs.unwrap_err().contains("不支持 obfs"));
+        assert!(SnellV6Params::from_config(&v6_cfg(
+            "default",
+            "placeholder-psk-16",
+            "off"
+        ))
+        .is_ok());
+        // Debug 不泄漏 PSK。
+        let dbg = format!("{:?}", ok);
+        assert!(!dbg.contains("placeholder"), "{dbg}");
+        assert!(dbg.contains("redacted"), "{dbg}");
+    }
+
+    #[test]
+    fn v6_outer_layer_never_emits_bytes() {
+        for mode in ["default", "unshaped", "unsafe-raw"] {
+            let params = SnellV6Params::from_config(&v6_cfg(
+                mode,
+                "placeholder-psk-16",
+                "",
+            ))
+            .unwrap();
+            let mut outer = UnconfirmedV6OuterLayer::new(params);
+            assert_eq!(outer.mode().as_str(), mode);
+            let err = outer.encode_first(b"inner").unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("实验性未实现"), "{msg}");
+            assert!(msg.contains("未确认"), "{msg}");
+            assert!(msg.contains("不冒充兼容"), "{msg}");
+            assert!(msg.contains(mode), "{msg}");
+            assert!(outer.encode(b"inner").is_err());
+            assert!(outer.feed(b"wire").is_err());
+            // ensure_connectable 同样明确拒绝（建连前）。
+            let cfg = v6_cfg(mode, "placeholder-psk-16", "");
+            assert!(ensure_connectable(&cfg)
+                .unwrap_err()
+                .contains("未确认"));
+        }
+    }
+}
