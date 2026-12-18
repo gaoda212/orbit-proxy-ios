@@ -146,7 +146,9 @@ final class WireGuardConfigTests: XCTestCase {
         })
     }
 
-    func testWireGuardUnimplementedSectionKeys() {
+    func testWireGuardListenPortWiredAndUnimplementedKeys() throws {
+        // listen-port 已接线（wg_listen_port 传 Rust，服务端
+        // 模式未完整见 README）：放行并原样传递。
         let profile = """
         [Proxy]
         WG = wireguard, section-name=home
@@ -160,8 +162,25 @@ final class WireGuardConfigTests: XCTestCase {
         """
         let result = SurgeParser.parse(profile)
         let node = result.profile.proxies.first!
-        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
-            XCTAssertTrue("\($0)".contains("listen-port"))
+        let json = try RustProtocols.configJSON(node: node)
+        XCTAssertTrue(json.contains("\"wg_listen_port\":51820"))
+        // 仍未实现的段键（prefer-ipv6）明确报错，不静默忽略。
+        let unimplemented = """
+        [Proxy]
+        WG = wireguard, section-name=home
+        [WireGuard home]
+        private-key = \(privateKey)
+        self-ip = 10.8.0.1
+        prefer-ipv6 = true
+        peer = (public-key = \(publicKey), allowed-ips = 10.8.0.2/32)
+        [Rule]
+        FINAL,WG
+        """
+        let badNode = SurgeParser.parse(unimplemented)
+            .profile.proxies.first!
+        XCTAssertThrowsError(
+            try RustProtocols.configJSON(node: badNode)) {
+            XCTAssertTrue("\($0)".contains("prefer-ipv6"))
         }
     }
 

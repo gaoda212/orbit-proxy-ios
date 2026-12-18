@@ -367,11 +367,19 @@ final class UDPWiringTests: XCTestCase {
                             options: ["uuid": "u",
                                       "security": "reality",
                                       "fp": "chrome", "pbk": "k"]))
+        // underlying-proxy 链式对 Swift 协议（trojan/vless/vmess
+        // 等经 Upstream.dial）已实现，校验须放行；未实现的
+        // interface 仍明确报错，不静默忽略。
+        try Upstream.validateStreamNodeOptions(
+            node: ProxyNode(name: "VM", kind: .vmess,
+                            host: "vm.example.com", port: 443,
+                            options: ["uuid": "u",
+                                      "underlying-proxy": "P"]))
         XCTAssertThrowsError(try Upstream.validateStreamNodeOptions(
             node: ProxyNode(name: "VM", kind: .vmess,
                             host: "vm.example.com", port: 443,
                             options: ["uuid": "u",
-                                      "underlying-proxy": "P"])))
+                                      "interface": "en0"])))
     }
 
     func testURIUDPSwitchCanonicalization() throws {

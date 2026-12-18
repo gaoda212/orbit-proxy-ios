@@ -80,7 +80,8 @@ enum Upstream {
     }
 
     /// Trojan/VLESS/VMess 的 options 白名单校验：未知或未实现参数
-    /// （如 fp 指纹伪装、ech、underlying-proxy、interface）明确报错，
+    /// （如 fp 指纹伪装、ech、interface）明确报错；
+    /// underlying-proxy 链式已实现（dial），在白名单内。
     /// 不静默忽略——与 Rust 协议的 rejectUnknownOptions 同一策略。
     /// test-url/test-timeout 为测速元数据，允许出现。
     static func validateStreamNodeOptions(node: ProxyNode) throws {

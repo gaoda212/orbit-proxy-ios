@@ -408,7 +408,8 @@ enum RustProtocols {
 
     /// WireGuard 节点 options（wg-* 前缀，段合并/内联/URI 同形）
     /// -> Rust NodeConfig 字段。未知段键/peer 字段明确报错；
-    /// allow-peer-access/listen-port 等未实现功能明确报错。
+    /// allow-peer-access/listen-port 已接线传 Rust；
+    /// prefer-ipv6/Keystore 私钥等未实现功能明确报错。
     private static func fillWireGuardConfig(
         node: ProxyNode, dict: inout [String: Any]) throws {
         let allowed: Set<String> = [
@@ -535,9 +536,9 @@ enum RustProtocols {
     }
 
 /// Tailscale 节点 options（ts-* 前缀，段合并/内联/URI 同形）
-    /// -> Rust NodeConfig。未知参数与未实现功能（interactive
-    /// login、allow-peer-access、advertise-*、underlying-proxy
-    /// 等）明确报错，不静默忽略。子集范围见 README。
+    /// -> Rust NodeConfig。interactive-login 已接线；未知参数
+    /// 与未实现功能（allow-peer-access、advertise-*、
+    /// underlying-proxy 等）明确报错，不静默忽略。见 README。
     private static func fillTailscaleConfig(
         node: ProxyNode, dict: inout [String: Any]) throws {
         let allowed: Set<String> = [
@@ -673,9 +674,9 @@ enum RustProtocols {
         }
     }
 
-    /// TrustTunnel 节点 options -> Rust NodeConfig。tt://
-    /// 的 anti-dpi/client-random/tls-profile/subscription 等
-    /// 未实现特性明确报错；未知参数明确报错。
+    /// TrustTunnel 节点 options -> Rust NodeConfig。anti-dpi/
+    /// client-random 已接线（填充头近似）；tls-profile 等
+    /// 未实现特性与未知参数明确报错。
     private static func fillTrustTunnelConfig(
         node: ProxyNode, dict: inout [String: Any],
         commonAllowed: Set<String>) throws {

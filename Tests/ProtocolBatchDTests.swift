@@ -66,7 +66,7 @@ final class TailscaleConfigTests: XCTestCase {
         })
     }
 
-    func testUnknownAndUnimplementedRejected() {
+    func testUnknownAndUnimplementedRejected() throws {
         let unknown = ProxyNode(
             name: "TS", kind: .tailscale,
             options: ["ts-auth-key": "tskey-auth-example",
@@ -75,13 +75,17 @@ final class TailscaleConfigTests: XCTestCase {
             try RustProtocols.configJSON(node: unknown)) {
             XCTAssertTrue("\($0)".contains("ts-bogus-key"))
         }
+        // interactive-login 已接线（AuthURL 经日志呈现、轮询
+        // 注册）：无 auth-key 时放行并把开关传给 Rust。用独立
+        // 节点名，避免生成的持久化身份污染下方 noAuth 断言。
         let interactive = ProxyNode(
-            name: "TS", kind: .tailscale,
+            name: "TS-Interactive-\(UUID().uuidString)",
+            kind: .tailscale,
             options: ["ts-interactive-login": "true"])
-        XCTAssertThrowsError(
-            try RustProtocols.configJSON(node: interactive)) {
-            XCTAssertTrue("\($0)".contains("interactive-login"))
-        }
+        let interactiveJSON = try RustProtocols.configJSON(
+            node: interactive)
+        XCTAssertTrue(interactiveJSON.contains(
+            "\"interactive_login\":true"))
         let advertise = ProxyNode(
             name: "TS", kind: .tailscale,
             options: ["ts-auth-key": "tskey-auth-example",
@@ -90,7 +94,11 @@ final class TailscaleConfigTests: XCTestCase {
             try RustProtocols.configJSON(node: advertise)) {
             XCTAssertTrue("\($0)".contains("advertise-routes"))
         }
-        let noAuth = ProxyNode(name: "TS", kind: .tailscale)
+        // 无 auth-key、无交互登录、无已保存身份时明确报错。
+        // 节点名带 UUID：身份按节点名持久化，固定名会被其它
+        // 用例（或上次运行）生成的身份污染而误放行。
+        let noAuth = ProxyNode(
+            name: "TS-NoAuth-\(UUID().uuidString)", kind: .tailscale)
         XCTAssertThrowsError(
             try RustProtocols.configJSON(node: noAuth)) {
             XCTAssertTrue("\($0)".contains("auth-key"))
@@ -156,7 +164,7 @@ final class TrustTunnelConfigTests: XCTestCase {
         XCTAssertTrue(json.contains("\"username\":\"user\""))
     }
 
-    func testMissingCredentialsAndUnknownOption() {
+    func testMissingCredentialsAndUnknownOption() throws {
         let profile = """
         [Proxy]
         TT = trusttunnel, vpn.example.com, 443, username=user
@@ -176,15 +184,15 @@ final class TrustTunnelConfigTests: XCTestCase {
             try RustProtocols.configJSON(node: unknown)) {
             XCTAssertTrue("\($0)".contains("bogus"))
         }
+        // anti-dpi 已接线（填充头近似，见 README）：放行并把
+        // 开关传给 Rust，不再按未实现报错。
         let antiDPI = ProxyNode(
             name: "TT", kind: .trusttunnel,
             host: "vpn.example.com", port: 443,
             username: "user", password: "pass",
             options: ["anti-dpi": "true"])
-        XCTAssertThrowsError(
-            try RustProtocols.configJSON(node: antiDPI)) {
-            XCTAssertTrue("\($0)".contains("anti-dpi"))
-        }
+        let antiDPIJSON = try RustProtocols.configJSON(node: antiDPI)
+        XCTAssertTrue(antiDPIJSON.contains("\"tt_anti_dpi\":true"))
     }
 
     func testAuthorityURI() throws {
