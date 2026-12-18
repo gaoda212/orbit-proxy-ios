@@ -21,7 +21,7 @@ enum RustDNS {
             throw DoQError.queryFailed("端口无效：\(port)")
         }
         #if RUST_PROTOCOLS_ENABLED
-        return try await withCheckedThrowingContinuation { cont in
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 var out = Data(count: 65535)
                 var outLen = 0

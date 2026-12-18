@@ -266,7 +266,7 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
         // 不用 task group 竞速：CheckedContinuation 不随任务取消
         // 恢复，超时后任务组会等连接任务自然结束而挂死。
         // 改为 OnceContinuation + 定时器先到先得。
-        try await withCheckedThrowingContinuation { cont in
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let once = OnceContinuation(cont)
             lock.lock()
             if let result = connectResult {
@@ -393,7 +393,7 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
                     return
                 case -2:
                     // 背压：等 Writable 事件。
-                    await withCheckedContinuation { cont in
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                         lock.lock()
                         writableWaiter = cont
                         lock.unlock()
@@ -407,7 +407,7 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
     }
 
     func receive() async throws -> Data? {
-        try await withCheckedThrowingContinuation { cont in
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
             lock.lock()
             if !receiveQueue.isEmpty {
                 let data = receiveQueue.removeFirst()

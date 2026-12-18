@@ -346,7 +346,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
 
     /// 把数据回送内核，返回被接受字节数；连接已不可写返回 nil。
     fileprivate func kernelSend(id: UInt64, data: Data) async -> Int? {
-        await withCheckedContinuation { cont in
+        await withCheckedContinuation { (cont: CheckedContinuation<Int?, Never>) in
             queue.async { [weak self] in
                 guard let self, let kernel = self.kernel else {
                     cont.resume(returning: nil)
@@ -659,7 +659,7 @@ final class TunConnection: ByteStream, @unchecked Sendable {
 
     func receive() async throws -> Data? {
         if let data = popInbound() { return data }
-        return try await withCheckedThrowingContinuation { cont in
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
             lock.lock()
             if !inbound.isEmpty {
                 let data = inbound.removeFirst()
@@ -761,7 +761,7 @@ final class TunConnection: ByteStream, @unchecked Sendable {
     }
 
     private func waitWritable() async throws {
-        try await withCheckedThrowingContinuation { cont in
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             lock.lock()
             if writableSignaled {
                 writableSignaled = false
