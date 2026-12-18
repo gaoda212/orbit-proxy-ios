@@ -25,7 +25,7 @@ struct NodeEditorView: View {
     @State private var errorMessage: String?
     @State private var loaded = false
 
-    private static let kinds: [(ProxyNode.Kind, String)] = [
+    private static let kinds: [(kind: ProxyNode.Kind, title: String)] = [
         (.ss, "Shadowsocks"), (.trojan, "Trojan"),
         (.vless, "VLESS"), (.vmess, "VMess"),
         (.hysteria2, "Hysteria2"), (.tuic, "TUIC"),
@@ -141,8 +141,8 @@ struct NodeEditorView: View {
                     TextField("节点名称", text: $name)
                         .autocorrectionDisabled()
                     Picker("协议", selection: $kind) {
-                        ForEach(Self.kinds, id: \.0) { item in
-                            Text(item.1).tag(item.0)
+                        ForEach(Self.kinds, id: \.kind) { item in
+                            Text(item.title).tag(item.kind)
                         }
                     }
                 } header: {
@@ -489,7 +489,7 @@ struct GroupEditorView: View {
     @State private var loaded = false
     @State private var showMemberPicker = false
 
-    private static let kinds: [(ProxyGroup.Kind, String)] = [
+    private static let kinds: [(kind: ProxyGroup.Kind, title: String)] = [
         (.select, "手动选择 select"),
         (.urlTest, "测速选优 url-test"),
         (.fallback, "故障转移 fallback"),
@@ -505,8 +505,8 @@ struct GroupEditorView: View {
                     TextField("策略组名称", text: $name)
                         .autocorrectionDisabled()
                     Picker("类型", selection: $kind) {
-                        ForEach(Self.kinds, id: \.0) { item in
-                            Text(item.1).tag(item.0)
+                        ForEach(Self.kinds, id: \.kind) { item in
+                            Text(item.title).tag(item.kind)
                         }
                     }
                 } header: {

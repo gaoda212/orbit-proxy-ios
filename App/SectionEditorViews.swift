@@ -571,3 +571,167 @@ struct ModuleTextEditorView: View {
         }
     }
 }
+
+/// [General] 结构化设置表单：全部已知参数都有 UI 入口，
+/// 未知键在「全部参数（原始行）」里增删改，不丢数据。
+struct GeneralSettingsEditorView: View {
+    @EnvironmentObject var state: AppState
+    @State private var values: [String: String] = [:]
+    @State private var toggles: [String: Bool] = [:]
+    @State private var loaded = false
+    @State private var editError: String?
+    @State private var saved = false
+
+    private static let textFields: [(key: String, label: String, hint: String)] = [
+        ("loglevel", "日志级别", "notify / info / verbose"),
+        ("dns-server", "DNS 服务器", "223.5.5.5, 8.8.8.8"),
+        ("encrypted-dns-server", "加密 DNS（DoH）", "https://dns.alidns.com/dns-query"),
+        ("dot-server", "DoT 服务器", "dns.example.com:853"),
+        ("doq-server", "DoQ 服务器", "dns.example.com:853"),
+        ("fake-ip-range", "Fake-IP 网段", "198.18.0.1/16"),
+        ("always-real-ip", "始终真实 IP 域名", "*.example.com"),
+        ("hijack-dns", "劫持 DNS", "8.8.8.8:53"),
+        ("skip-proxy", "系统代理例外", "192.168.0.0/16, *.local"),
+        ("proxy-test-url", "代理测速 URL", "http://www.gstatic.com/generate_204"),
+        ("internet-test-url", "网络测速 URL", "http://www.gstatic.com/generate_204"),
+        ("test-timeout", "测速超时（秒）", "5"),
+        ("geoip-db-url", "GeoIP 数据库 URL", "https://example.com/Country.mmdb"),
+        ("geoip-db-update-interval", "GeoIP 更新间隔（秒）", "86400"),
+        ("asn-db-url", "ASN 数据库 URL", "https://example.com/asn.mmdb"),
+        ("asn-db-update-interval", "ASN 更新间隔（秒）", "86400"),
+        ("http-api", "本地 HTTP API", "key@127.0.0.1:6171"),
+        ("on-demand-ssid", "On Demand SSID", "HomeWiFi"),
+        ("on-demand-domain", "On Demand 域名", "example.com"),
+        ("force-http-engine-hosts", "强制 HTTP 引擎域名", "*.example.com"),
+    ]
+    private static let toggleFields: [(key: String, label: String)] = [
+        ("ipv6", "IPv6 防泄漏"),
+        ("fake-ip", "Fake-IP"),
+        ("block-quic", "阻止 QUIC"),
+        ("tun2socks", "Rust tun2socks 内核"),
+    ]
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(Self.textFields, id: \.key) { field in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(field.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        TextField(field.hint, text: binding(field.key))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .font(.system(.body, design: .monospaced))
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                OrbitSectionHeader(title: "通用与 DNS 参数",
+                                   systemImage: "slider.horizontal.3",
+                                   tint: .gray)
+            } footer: {
+                Text("留空即删除该参数。DNS 类参数（dns-server/加密 DNS/Fake-IP）改动需重启连接生效，其余热重载。")
+            }
+            Section {
+                ForEach(Self.toggleFields, id: \.key) { field in
+                    Toggle(field.label, isOn: toggleBinding(field.key))
+                }
+            } header: {
+                OrbitSectionHeader(title: "开关", systemImage: "switch.2",
+                                   tint: .teal)
+            }
+            Section {
+                Button {
+                    save()
+                } label: {
+                    Text(saved ? "已保存" : "保存通用参数")
+                        .fontWeight(.semibold)
+                        .frame(maxWidth: .infinity)
+                }
+                .liquidGlassButtonStyle(prominent: true)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                NavigationLink {
+                    GeneralEditorListView()
+                } label: {
+                    OrbitIconLabel(title: "全部参数（原始行增删）",
+                                   systemImage: "list.bullet", tint: .gray)
+                }
+            }
+            if let editError {
+                Section {
+                    Label(editError, systemImage: "xmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(OrbitTheme.danger)
+                }
+            }
+        }
+        .orbitListStyle(accent: .gray)
+        .navigationTitle("通用参数")
+        .onAppear(perform: load)
+    }
+
+    private func binding(_ key: String) -> Binding<String> {
+        Binding(get: { values[key] ?? "" },
+                set: { values[key] = $0; saved = false })
+    }
+    private func toggleBinding(_ key: String) -> Binding<Bool> {
+        Binding(get: { toggles[key] ?? false },
+                set: { toggles[key] = $0; saved = false })
+    }
+
+    private func load() {
+        guard !loaded else { return }
+        loaded = true
+        for field in Self.textFields {
+            values[field.key] = state.profile.general[field.key] ?? ""
+        }
+        for field in Self.toggleFields {
+            toggles[field.key] = ["true", "1", "yes"].contains(
+                (state.profile.general[field.key] ?? "").lowercased())
+        }
+    }
+
+    private func save() {
+        var newText = state.profileText
+        for field in Self.textFields {
+            let value = (values[field.key] ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            newText = writeGeneral(key: field.key, value: value,
+                                   text: newText)
+        }
+        for field in Self.toggleFields {
+            // tun2socks 默认开：关时写 false，开时删键恢复默认。
+            let on = toggles[field.key] ?? false
+            let value: String
+            if field.key == "tun2socks" {
+                value = on ? "" : "false"
+            } else {
+                value = on ? "true" : ""
+            }
+            newText = writeGeneral(key: field.key, value: value,
+                                   text: newText)
+        }
+        if let error = state.applyEditedText(newText, action: "通用参数") {
+            editError = error
+        } else {
+            editError = nil
+            saved = true
+        }
+    }
+
+    private func writeGeneral(key: String, value: String,
+                              text: String) -> String {
+        if value.isEmpty {
+            if let entry = ProfileTextEditor.entry(
+                named: key, in: "General", text: text),
+               let deleted = ProfileTextEditor.delete(entry, text: text) {
+                return deleted
+            }
+            return text
+        }
+        return ProfileTextEditor.upsertNamed(
+            section: "General", line: "\(key) = \(value)", text: text)
+    }
+}

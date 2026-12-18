@@ -34,7 +34,7 @@ struct LogView: View {
                 Section {
                     Picker("日志类型", selection: $segment) {
                         Text("请求记录").tag(0)
-                        Text("App 日志").tag(1)
+                        Text("运行日志").tag(1)
                     }
                     .pickerStyle(.segmented)
                     .listRowBackground(Color.clear)
@@ -53,7 +53,7 @@ struct LogView: View {
             .animation(.easeInOut(duration: 0.25), value: resultFilter)
             .navigationTitle("请求")
             .searchable(text: $searchText,
-                        prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索 App 日志")
+                        prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索运行日志")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     // 清空只作用于请求记录，App 日志分段不显示，避免误清流量。
@@ -85,14 +85,27 @@ struct LogView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
-            .onAppear { state.refreshTraffic() }
+            .onAppear {
+                state.refreshTraffic()
+                refreshLogs()
+            }
             .refreshable { state.refreshTraffic() }
             .task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     if Task.isCancelled { break }
                     state.refreshTraffic()
+                    if segment == 1, !logPaused { refreshLogs() }
                 }
+            }
+            .confirmationDialog("清空运行日志？",
+                                isPresented: $showLogClearConfirm,
+                                titleVisibility: .visible) {
+                Button("清空日志", role: .destructive) {
+                    OrbitLog.clear()
+                    logEntries = []
+                }
+                Button("取消", role: .cancel) {}
             }
         }
     }
@@ -154,42 +167,134 @@ struct LogView: View {
         }
     }
 
-    private var filteredLogs: [String] {
-        guard !searchText.isEmpty else { return state.logs }
-        return state.logs.filter {
-            $0.localizedCaseInsensitiveContains(searchText)
+    @State private var logEntries: [OrbitLog.Entry] = []
+    @State private var logLevelFilter: OrbitLog.Level?
+    @State private var logCategoryFilter: OrbitLog.Category?
+    @State private var logPaused = false
+    @State private var showLogClearConfirm = false
+
+    private var filteredLogEntries: [OrbitLog.Entry] {
+        logEntries.filter { entry in
+            if let logLevelFilter,
+               entry.level.severity < logLevelFilter.severity {
+                return false
+            }
+            if let logCategoryFilter, entry.category != logCategoryFilter {
+                return false
+            }
+            if !searchText.isEmpty,
+               !entry.message.localizedCaseInsensitiveContains(searchText),
+               !entry.category.rawValue.contains(searchText) {
+                return false
+            }
+            return true
         }
     }
 
     @ViewBuilder
     private var appLogSection: some View {
         Section {
-            if state.logs.isEmpty {
+            HStack(spacing: 10) {
+                Menu {
+                    Button("全部级别") { logLevelFilter = nil }
+                    ForEach(OrbitLog.Level.allCases, id: \.self) { level in
+                        Button("\(level.rawValue) 及以上") {
+                            logLevelFilter = level
+                        }
+                    }
+                } label: {
+                    Label(logLevelFilter?.rawValue ?? "级别",
+                          systemImage: "line.3.horizontal.decrease.circle")
+                        .font(.caption.weight(.semibold))
+                }
+                Menu {
+                    Button("全部分类") { logCategoryFilter = nil }
+                    ForEach(OrbitLog.Category.allCases, id: \.self) { cat in
+                        Button(cat.rawValue) { logCategoryFilter = cat }
+                    }
+                } label: {
+                    Label(logCategoryFilter?.rawValue ?? "分类",
+                          systemImage: "tag")
+                        .font(.caption.weight(.semibold))
+                }
+                Spacer()
+                Button {
+                    logPaused.toggle()
+                    if !logPaused { refreshLogs() }
+                } label: {
+                    Label(logPaused ? "继续" : "暂停",
+                          systemImage: logPaused ? "play.fill" : "pause.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                ShareLink(item: OrbitLog.exportText()) {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                        .font(.caption.weight(.semibold))
+                }
+                Button(role: .destructive) {
+                    showLogClearConfirm = true
+                } label: {
+                    Label("清空", systemImage: "trash")
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderless)
+        }
+        Section {
+            if filteredLogEntries.isEmpty {
                 EmptyStateView(systemImage: "text.alignleft",
                                title: "暂无日志",
-                               message: "App 运行日志会显示在这里。",
+                               message: "App 与 Tunnel 的运行日志汇聚在这里（敏感信息已脱敏）。",
                                tint: .gray)
-            } else if filteredLogs.isEmpty {
-                EmptyStateView(systemImage: "magnifyingglass",
-                               title: "没有匹配的日志",
-                               message: "换个关键词试试。",
-                               tint: .gray,
-                               actionTitle: "清除搜索") { searchText = "" }
             } else {
-                ForEach(Array(filteredLogs.enumerated()), id: \.offset) { _, line in
-                    Text(line)
-                        .font(.system(.footnote, design: .monospaced))
-                        .lineSpacing(2)
-                        .padding(.vertical, 1)
-                        .textSelection(.enabled)
+                ForEach(filteredLogEntries) { entry in
+                    logRow(entry)
                 }
             }
         } header: {
-            OrbitSectionHeader(title: "App 日志",
+            OrbitSectionHeader(title: "运行日志",
                                systemImage: "text.alignleft",
-                               count: filteredLogs.count,
+                               count: filteredLogEntries.count,
                                tint: .gray)
+        } footer: {
+            Text("App/Tunnel 双进程汇聚，环形保留最近日志；内存分类含扩展占用自检（上限约 50MB）。")
         }
+    }
+
+    private func logRow(_ entry: OrbitLog.Entry) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(entry.level.rawValue.uppercased())
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(levelColor(entry.level))
+                KindBadge(text: entry.category.rawValue)
+                Text(entry.process)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(entry.time.formatted(date: .omitted,
+                                          time: .standard))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Text(entry.message)
+                .font(.system(.footnote, design: .monospaced))
+                .lineSpacing(2)
+                .textSelection(.enabled)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func levelColor(_ level: OrbitLog.Level) -> Color {
+        switch level {
+        case .debug: return .secondary
+        case .info: return OrbitTheme.accent
+        case .warn: return OrbitTheme.warning
+        case .error: return OrbitTheme.danger
+        }
+    }
+
+    private func refreshLogs() {
+        logEntries = OrbitLog.loadEntries()
     }
 }
 

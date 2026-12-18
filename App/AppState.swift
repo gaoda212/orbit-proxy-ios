@@ -289,6 +289,7 @@ final class AppState: ObservableObject {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
         logs.insert("[\(f.string(from: Date()))] \(msg)", at: 0)
         if logs.count > 200 { logs.removeLast(logs.count - 200) }
+        OrbitLog.info(.profile, msg)
     }
 
     // MARK: - 流量统计与请求日志

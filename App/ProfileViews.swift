@@ -649,7 +649,43 @@ struct ProfileView: View {
                             count: state.profile.mitm.hostnames.count)
             }
             NavigationLink {
-                GeneralEditorListView()
+                SectionEntriesView(
+                    title: "IP Rewrite", section: "IP Rewrite",
+                    systemImage: "arrow.left.arrow.right", tint: .cyan,
+                    example: "1.2.3.4 = 5.6.7.8",
+                    footer: "目标 IP 字面量改写，可带端口。")
+            } label: {
+                detailLabel("IP Rewrite",
+                            systemImage: "arrow.left.arrow.right",
+                            tint: .cyan,
+                            count: state.profile.ipRewrites.count)
+            }
+            NavigationLink {
+                SectionEntriesView(
+                    title: "Keystore", section: "Keystore",
+                    systemImage: "key.fill", tint: .orange,
+                    example: "my-cert = <base64>",
+                    footer: "证书/密钥条目；敏感值请勿提交公开仓库。",
+                    allowToggle: false, allowReorder: false)
+            } label: {
+                detailLabel("Keystore", systemImage: "key.fill",
+                            tint: .orange,
+                            count: state.profile.keystore.count)
+            }
+            NavigationLink {
+                SectionEntriesView(
+                    title: "SSID Setting", section: "SSID Setting",
+                    systemImage: "wifi", tint: .blue,
+                    example: "HomeWiFi = Proxy",
+                    footer: "按 Wi-Fi SSID 切换策略（iOS 取 SSID 受限，见校验警告）。",
+                    allowToggle: false, allowReorder: false)
+            } label: {
+                detailLabel("SSID Setting", systemImage: "wifi",
+                            tint: .blue,
+                            count: state.profile.ssidSettings.count)
+            }
+            NavigationLink {
+                GeneralSettingsEditorView()
             } label: {
                 detailLabel("通用参数 [General]", systemImage: "slider.horizontal.3",
                             tint: .gray, count: state.profile.general.count)

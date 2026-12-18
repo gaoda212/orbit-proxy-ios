@@ -54,12 +54,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var latencyTask: Task<Void, Never>?
     /// 当前规则引擎（热重载时原地更新 profile，数据路径不中断）。
     private var engine: RuleEngine?
+    /// 内存自检周期任务。
+    private var memoryTask: Task<Void, Never>?
 
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
         let engine = SharedConfig.makeEngine()
         self.engine = engine
         observeProfileChanges()
+        OrbitLog.info(.system, "隧道启动：\(engine.profile.proxies.count) 节点 "
+            + "\(engine.profile.groups.count) 组 "
+            + "\(engine.profile.rules.count) 规则")
+        MemoryGuard.logFootprint(context: "隧道启动")
+        startMemoryMonitor()
         // 载入上次测速结果，url-test / fallback 启动即可选优，不必等首轮测速。
         engine.latencies = LatencyTester.loadLatencies()
         let server = LocalProxyServer(engine: engine)
@@ -221,7 +228,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
-        NSLog("[Orbit] 隧道停止：\(reason.rawValue)")
+        OrbitLog.info(.system, "隧道停止：reason=\(reason.rawValue)")
+        MemoryGuard.logFootprint(context: "隧道停止")
+        memoryTask?.cancel()
+        memoryTask = nil
         latencyTask?.cancel()
         latencyTask = nil
         // 先停包泵（停止读包、拆除 UDP 会话与 tun2socks 内核），
@@ -307,6 +317,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    // MARK: - 内存自检与压力响应
+
+    /// 每 60 秒记录 phys_footprint；系统内存压力时主动释放
+    /// DNS 缓存等可再生缓存，目标常驻远低于 50MB 上限。
+    private func startMemoryMonitor() {
+        MemoryGuard.observePressure { [weak self] event in
+            OrbitLog.warn(.memory,
+                "系统内存压力 \(event.contains(.critical) ? "critical" : "warning")，释放缓存")
+            self?.dnsService?.flushCache()
+            MemoryGuard.logFootprint(context: "内存压力释放后")
+        }
+        memoryTask?.cancel()
+        memoryTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                if Task.isCancelled { break }
+                MemoryGuard.logFootprint(context: "周期自检")
+            }
+        }
+    }
+
     // MARK: - 配置热重载
 
     /// 监听 App 的配置变更 Darwin 通知（编辑节点/规则/策略组、
@@ -346,8 +377,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 server.scriptHook = nil
             }
         }
-        NSLog("[Orbit] 配置已热重载：\(result.profile.proxies.count) 节点 "
-              + "\(result.profile.groups.count) 组 "
-              + "\(result.profile.rules.count) 规则")
+        OrbitLog.info(.profile,
+            "配置已热重载：\(result.profile.proxies.count) 节点 "
+            + "\(result.profile.groups.count) 组 "
+            + "\(result.profile.rules.count) 规则")
     }
 }

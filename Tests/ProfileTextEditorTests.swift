@@ -205,3 +205,25 @@ extension ProfileTextEditorTests {
         XCTAssertEqual(deduped.count, 30)
     }
 }
+
+extension ProfileTextEditorTests {
+    func testLogRedaction() {
+        XCTAssertFalse(OrbitLog.redact(
+            "HK = ss, example.com, 8388, password=hunter2")
+            .contains("hunter2"))
+        XCTAssertFalse(OrbitLog.redact(
+            "订阅 https://example.com/sub?token=abc123 拉取失败")
+            .contains("abc123"))
+        XCTAssertFalse(OrbitLog.redact(
+            "导入 ss://YWVzLTI1Ni1nY206cGFzcw@example.com:8388#HK")
+            .contains("YWVz"))
+        XCTAssertTrue(OrbitLog.redact(
+            "规则 DOMAIN-SUFFIX,google.com,Proxy 命中")
+            .contains("google.com"))
+    }
+
+    func testMemoryFootprintReadable() {
+        // 测试宿主进程应能读到非零 phys_footprint。
+        XCTAssertGreaterThan(MemoryGuard.physFootprintBytes(), 0)
+    }
+}

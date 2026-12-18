@@ -28,6 +28,10 @@ final class LocalProxyServer {
                               mapLocal: MapLocalEngine,
                               body: BodyRewriteEngine)?
     private let lock = NSLock()
+    /// 并发连接上限（扩展内存约 50MB）：超限直接拒绝新连接，
+    /// 防止连接洪泛把扩展撑爆被系统杀。
+    static let maxConcurrentConnections = 256
+    private var activeConnections = 0
 
     private func rewriteEngines(for profile: Profile)
         -> (url: URLRewriteEngine, header: HeaderRewriteEngine,
@@ -75,13 +79,38 @@ final class LocalProxyServer {
                                                  port: NWEndpoint.Port(rawValue: port)!)
         let listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] conn in
-            self?.handle(client: conn)
+            guard let self else { conn.cancel(); return }
+            self.lock.lock()
+            let overLimit = self.activeConnections
+                >= Self.maxConcurrentConnections
+            if !overLimit { self.activeConnections += 1 }
+            self.lock.unlock()
+            if overLimit {
+                OrbitLog.warn(.connection,
+                    "并发连接达上限 \(Self.maxConcurrentConnections)，拒绝新连接")
+                conn.cancel()
+                return
+            }
+            conn.stateUpdateHandler = { [weak self] state in
+                if case .cancelled = state {
+                    self?.connectionEnded()
+                } else if case .failed = state {
+                    self?.connectionEnded()
+                }
+            }
+            self.handle(client: conn)
         }
         listener.stateUpdateHandler = { state in
             if case .failed(let e) = state { NSLog("[Orbit] 本地代理监听失败：\(e)") }
         }
         listener.start(queue: queue)
         self.listener = listener
+    }
+
+    private func connectionEnded() {
+        lock.lock()
+        activeConnections = max(0, activeConnections - 1)
+        lock.unlock()
     }
 
     func stop() {
