@@ -41,6 +41,16 @@ jobs:
       PACKAGE_IPA: ${{ inputs.package_ipa && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Cache bundled data
+        uses: actions/cache@v4
+        with:
+          path: |
+            Resources/Data/*.mmdb
+            Resources/Data/dlc.dat_plain.yml
+            Resources/Data/accelerated-domains.china.conf
+          key: bundled-data-${{ hashFiles('Resources/Data/manifest.json') }}
+      - name: Fetch bundled data (pinned + sha256 verified)
+        run: python3 scripts/fetch_bundled_data.py
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate Xcode project
