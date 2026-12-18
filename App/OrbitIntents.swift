@@ -45,9 +45,10 @@ struct OrbitStatusIntent: AppIntent {
             fromByteCount: totals.upload, countStyle: .file)
         let down = ByteCountFormatter.string(
             fromByteCount: totals.download, countStyle: .file)
-        return .result(dialog: connected
+        let message = connected
             ? "Orbit 已连接，累计上行 \(up)，下行 \(down)。"
-            : "Orbit 未连接，累计上行 \(up)，下行 \(down)。")
+            : "Orbit 未连接，累计上行 \(up)，下行 \(down)。"
+        return .result(dialog: "\(message)")
     }
 }
 
