@@ -390,12 +390,12 @@ fn trusttunnel_frame_codecs() {
 
 #[test]
 fn config_validation_errors() {
-    // Tailscale：无 auth key 且无身份、advertise 未实现。
+    // Tailscale：无 auth key 且无身份报错；advertise 已接线可解析。
     assert!(NodeConfig::parse(r#"{"protocol":"tailscale"}"#).is_err());
     assert!(NodeConfig::parse(
         r#"{"protocol":"tailscale","auth_key":"k","advertise_exit_node":true}"#
     )
-    .is_err());
+    .is_ok());
     assert!(NodeConfig::parse(
         r#"{"protocol":"tailscale","auth_key":"k","control_url":"ftp://x"}"#
     )

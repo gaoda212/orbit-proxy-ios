@@ -11,6 +11,9 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 
 ## 当前状态（2026-12-19）
 
+- **编译修复**：补回 `TemporaryRuleStore.engineRules()`
+  函数声明（临时规则解析为引擎 Rule 列表）；Rust batch_d
+  测试对齐 Tailscale advertise 已接线语义。
 - **界面重构（2026-12-19，学开源代理 App）**：对照 Hiddify /
   sing-box SFI / FlClash / Streisand / v2rayNG 的信息层级
   （见 [docs/design-reference.md](docs/design-reference.md)，只借鉴

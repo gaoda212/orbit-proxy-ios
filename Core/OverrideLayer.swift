@@ -162,6 +162,7 @@ public enum TemporaryRuleStore {
     }
 
     /// 解析为引擎 Rule 列表。
+    public static func engineRules() -> [Rule] {
         load().compactMap { temporary in
             SurgeParser.parse(
                 "[Rule]\n\(temporary.raw)\nFINAL,DIRECT")
