@@ -225,8 +225,9 @@ final class MITMHostnameTests: XCTestCase {
                                                    patterns: patterns))
     }
 
-    func testExclusionWinsRegardlessOfOrder() {
-        XCTAssertFalse(MITMHostnameMatcher.matches(
+    func testExclusionFirstMatchOrder() {
+        // 手册 Host List 按序首命中：排除项须写在包含项之前。
+        XCTAssertTrue(MITMHostnameMatcher.matches(
             host: "api.example.com",
             patterns: ["*.example.com", "-api.example.com"]))
         XCTAssertFalse(MITMHostnameMatcher.matches(
@@ -234,7 +235,7 @@ final class MITMHostnameTests: XCTestCase {
             patterns: ["-api.example.com", "*.example.com"]))
         XCTAssertFalse(MITMHostnameMatcher.matches(
             host: "a.internal.example.com",
-            patterns: ["*.example.com", "-*.internal.example.com"]))
+            patterns: ["-*.internal.example.com", "*.example.com"]))
         XCTAssertTrue(MITMHostnameMatcher.matches(
             host: "www.example.com",
             patterns: ["*.example.com", "-api.example.com"]))
@@ -244,7 +245,7 @@ final class MITMHostnameTests: XCTestCase {
         XCTAssertTrue(MITMHostnameMatcher.matches(host: "anything.example.net",
                                                   patterns: ["*"]))
         XCTAssertFalse(MITMHostnameMatcher.matches(
-            host: "bank.example.net", patterns: ["*", "-bank.example.net"]))
+            host: "bank.example.net", patterns: ["-bank.example.net", "*"]))
         // 大小写、端口、尾随点归一化；%APPEND% 占位符忽略。
         XCTAssertTrue(MITMHostnameMatcher.matches(
             host: "WWW.Example.COM:443", patterns: ["%APPEND%", "*.example.com"]))
@@ -269,7 +270,7 @@ final class MITMHostnameTests: XCTestCase {
         let text = """
         [MITM]
         enable = true
-        hostname = *.example.com, -api.example.com
+        hostname = -api.example.com, *.example.com
         [Rule]
         FINAL,DIRECT
         """

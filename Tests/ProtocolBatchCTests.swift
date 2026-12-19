@@ -50,7 +50,7 @@ final class SnellConfigTests: XCTestCase {
                       "mode": "default"])
         XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
             XCTAssertTrue("\($0)".contains("snell v6"))
-            XCTAssertTrue("\($0)".contains("未确认"))
+            XCTAssertTrue("\($0)".contains("未实现"))
         }
         // 校验期作警告（配置可保存，连接明确报错）。
         let issues = RustProtocols.validationIssues(node: node)

@@ -72,7 +72,8 @@ final class SwiftCompletionTests: XCTestCase {
         XCTAssertEqual(legacy?.password, "p,w=d")
 
         let bare = Keystore.parseItem("QUJD")
-        XCTAssertEqual(bare?.type, "p12")
+        // 手册默认：无 password 时为 openssh-private-key
+        XCTAssertEqual(bare?.type, "openssh-private-key")
         XCTAssertNil(Keystore.parseItem(""))
     }
 

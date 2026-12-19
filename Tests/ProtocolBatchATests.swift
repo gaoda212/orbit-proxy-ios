@@ -226,9 +226,11 @@ final class Shadowsocks2022Tests: XCTestCase {
             encoded, keyLength: 32))
         XCTAssertThrowsError(try Shadowsocks2022.parsePSK(
             "not!base64!", keyLength: 16))
-        // 多用户 iPSK 明确报错
-        XCTAssertThrowsError(try Shadowsocks2022.parsePSK(
-            encoded + ":" + encoded, keyLength: 16))
+        // 多用户 iPSK 链（SIP023）：parsePSK 返回末段 uPSK
+        XCTAssertEqual(try Shadowsocks2022.parsePSK(
+            encoded + ":" + encoded, keyLength: 16), psk16)
+        XCTAssertEqual(try Shadowsocks2022.parsePSKChain(
+            encoded + ":" + encoded, keyLength: 16).count, 2)
     }
 
     func testMethodParsing() throws {
@@ -478,9 +480,11 @@ final class ObfsPluginTests: XCTestCase {
                       "plugin-opts": "obfs=tls;obfs-host=cdn.example.com"])
         XCTAssertNotNil(try ShadowsocksPlugin.parse(node: uriStyle))
 
-        let v2ray = ProxyNode(name: "C", kind: .ss, host: "h", port: 1,
-                              options: ["plugin": "v2ray-plugin"])
-        XCTAssertThrowsError(try ShadowsocksPlugin.parse(node: v2ray))
+        let v2ray = ProxyNode(
+            name: "C", kind: .ss, host: "h", port: 1,
+            options: ["plugin": "v2ray-plugin",
+                      "plugin-opts": "mode=websocket;host=cdn.example.com"])
+        XCTAssertNotNil(try ShadowsocksPlugin.parse(node: v2ray))
 
         let none = ProxyNode(name: "D", kind: .ss, host: "h", port: 1)
         XCTAssertNil(try ShadowsocksPlugin.parse(node: none))
@@ -725,7 +729,8 @@ final class VMessTests: XCTestCase {
     func testAlterIDAndSecurityValidation() {
         let node = ProxyNode(name: "V", kind: .vmess, host: "h", port: 443,
                              options: ["alter-id": "64"])
-        XCTAssertThrowsError(try VMess.validateAlterID(node: node))
+        XCTAssertNoThrow(try VMess.validateAlterID(node: node))
+        XCTAssertEqual(try VMess.alterID(node: node), 64)
         XCTAssertThrowsError(try VMess.Security.parse("aes-128-cfb"))
         XCTAssertEqual(try VMess.Security.parse("auto"), .aes128GCM)
         XCTAssertEqual(try VMess.Security.parse("none"), .none)
@@ -917,7 +922,7 @@ final class ProtocolParsingTests: XCTestCase {
         XCTAssertTrue(result.issues.contains {
             $0.message.contains("encrypt-method=none")
         })
-        XCTAssertTrue(result.issues.contains {
+        XCTAssertFalse(result.issues.contains {
             $0.message.contains("alterId=64")
         })
         XCTAssertTrue(result.issues.contains {

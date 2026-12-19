@@ -11,6 +11,7 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 
 ## 当前状态（2026-12-19）
 
+- **CI #76 单测对齐**：368 测试中 12 处过期期望按手册语义更新（MITM hostname 首命中、v2ray-plugin/SS2022 iPSK/VMess alterId/Tailscale advertise/interface 已实现、Snell v6 报错文案、Keystore 裸条目默认 openssh-private-key），以最新运行结果为准。
 - **CI #75 单测修复**：cron 六段含秒与 `$persistentStore` 缺省
   key（script-path 含 `/` 不再误拒）、DNS `system` 条目合法不报
   issue、gRPC `mode=multi` 合法且服务名剥 `/TunMulti`、公网

@@ -90,10 +90,9 @@ final class TailscaleConfigTests: XCTestCase {
             name: "TS", kind: .tailscale,
             options: ["ts-auth-key": "tskey-auth-example",
                       "ts-advertise-routes": "192.168.1.0/24"])
-        XCTAssertThrowsError(
-            try RustProtocols.configJSON(node: advertise)) {
-            XCTAssertTrue("\($0)".contains("advertise-routes"))
-        }
+        let advertiseJSON = try RustProtocols.configJSON(
+            node: advertise)
+        XCTAssertTrue(advertiseJSON.contains("advertise_routes"))
         // 无 auth-key、无交互登录、无已保存身份时明确报错。
         // 节点名带 UUID：身份按节点名持久化，固定名会被其它
         // 用例（或上次运行）生成的身份污染而误放行。
