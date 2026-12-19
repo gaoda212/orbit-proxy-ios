@@ -114,14 +114,13 @@ struct ProxyListView: View {
                     if state.isTestingLatencies {
                         ProgressView().controlSize(.small)
                     } else {
+                        // 工具栏按钮走系统尺寸/玻璃，不自写字号与
+                        // controlSize（按钮尺寸规范只管行内/整行）。
                         Button {
                             Task { await state.testAllNodes() }
                         } label: {
                             Label("全部测速", systemImage: "speedometer")
-                                .font(.subheadline.weight(.semibold))
                         }
-                        .liquidGlassButtonStyle()
-                        .controlSize(.small)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -188,20 +187,23 @@ struct ProxyListView: View {
             }
             .overlay(alignment: .bottom) {
                 if state.undoText != nil {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 8) {
                         Text(state.undoLabel ?? "已删除")
                             .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Button("撤销") { state.performUndo() }
-                            .fontWeight(.bold)
-                        Button {
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        OrbitCapsuleButton(title: "撤销",
+                                           prominent: true) {
+                            state.performUndo()
+                        }
+                        OrbitIconButton(systemImage: "xmark",
+                                        label: "关闭撤销提示") {
                             state.clearUndo()
-                        } label: {
-                            Image(systemName: "xmark")
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 8)
                     .liquidGlassCapsule(interactive: true)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 12)
@@ -239,15 +241,12 @@ struct ProxyListView: View {
                 Text("点铅笔编辑 · 左滑删除 · 右上 + 新增/导入")
                     .font(.footnote.weight(.medium))
                     .lineLimit(2)
-                Spacer()
-                Button {
+                Spacer(minLength: 4)
+                OrbitCapsuleButton(title: "管理节点",
+                                   systemImage: "checklist",
+                                   tint: .teal) {
                     showNodeManager = true
-                } label: {
-                    Label("管理节点", systemImage: "checklist")
-                        .font(.footnote.weight(.semibold))
                 }
-                .liquidGlassButtonStyle()
-                .controlSize(.small)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -276,78 +275,135 @@ struct ProxyListView: View {
                                                  : "该组暂无成员")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Spacer()
+                    Spacer(minLength: 4)
                     if group.policyPath == nil {
-                        Button {
+                        OrbitCapsuleButton(title: "编辑策略组",
+                                           systemImage: "pencil") {
                             editingGroup = group
-                        } label: {
-                            Label("编辑策略组", systemImage: "pencil")
-                                .font(.subheadline.weight(.medium))
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(OrbitTheme.accent)
                     }
                 }
                 .padding(.vertical, 2)
             }
         } header: {
-            HStack(spacing: 7) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(OrbitTheme.accent)
-                Text(group.name)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                KindBadge(text: group.kind.rawValue)
-                Spacer()
-                if group.kind == .select {
-                    Button {
-                        state.useFastest(group: group)
-                    } label: {
-                        Label("用最快", systemImage: "bolt.fill")
-                    }
-                    .font(.caption.weight(.medium))
-                    .textCase(nil)
-                    .controlSize(.small)
-                    .liquidGlassButtonStyle()
-                }
-                Button {
-                    editingGroup = group
-                } label: {
-                    Label("编辑", systemImage: "pencil")
-                }
-                .font(.caption.weight(.medium))
-                .textCase(nil)
-                .controlSize(.small)
-                .liquidGlassButtonStyle()
-                if state.testingGroups.contains(group.name) {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.small)
-                        Text("测试中…")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .textCase(nil)
-                } else {
-                    // 组头醒目主操作：整组全部测速（实心玻璃），
-                    // 与次要的「用最快 / 编辑」拉开层级。
-                    Button {
-                        Task { await state.testGroup(group) }
-                    } label: {
-                        Label("全部测速", systemImage: "speedometer")
-                            .font(.caption.weight(.bold))
-                    }
-                    .textCase(nil)
-                    .controlSize(.small)
-                    .tint(.teal)
-                    .liquidGlassButtonStyle(prominent: true)
-                    .accessibilityLabel("全部测速策略组 \(group.name)")
-                }
-            }
-            .textCase(nil)
+            groupHeader(group)
         } footer: {
             groupFooter(group)
         }
+    }
+
+    /// 组头一行：组名 + 类型徽标 + 等高胶囊操作（高 32，
+    /// OrbitCapsuleButton，文字 lineLimit(1)+fixedSize 不竖排）。
+    /// 「全部测速」prominent 始终可见；宽度不够时先把「编辑」
+    /// 收进溢出菜单（…），再不够（大字号/窄分屏）把「用最快」
+    /// 与类型徽标也收起，组名截断让位、按钮不被挤压。
+    /// 宽屏（iPad/横屏）三胶囊全显。
+    private func groupHeader(_ group: ProxyGroup) -> some View {
+        ViewThatFits(in: .horizontal) {
+            groupHeaderRow(group, mode: .full)
+            groupHeaderRow(group, mode: .editOverflow)
+            groupHeaderRow(group, mode: .compact)
+        }
+        .textCase(nil)
+    }
+
+    private enum GroupHeaderMode {
+        /// 用最快 / 编辑 / 全部测速三胶囊全显（组名完整才选此档）。
+        case full
+        /// 编辑收进 … 菜单，组名可截断。
+        case editOverflow
+        /// 用最快与编辑都进 … 菜单、隐藏类型徽标，只保全部测速。
+        case compact
+    }
+
+    private func groupHeaderRow(_ group: ProxyGroup,
+                                mode: GroupHeaderMode) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "square.stack.3d.up.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(OrbitTheme.accent)
+            Text(group.name)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                // full 档组名按完整宽度参与测量：放不下就落到
+                // 下一档（编辑进菜单）而不是挤压按钮；其余档
+                // 组名截断、优先保按钮。
+                .fixedSize(horizontal: mode == .full, vertical: false)
+                .layoutPriority(mode == .full ? 0 : -1)
+            if mode != .compact {
+                KindBadge(text: group.kind.rawValue)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 6) {
+                if group.kind == .select, mode != .compact {
+                    OrbitCapsuleButton(title: "用最快",
+                                       systemImage: "bolt.fill") {
+                        state.useFastest(group: group)
+                    }
+                    .accessibilityLabel("用最快，策略组 \(group.name)")
+                }
+                if mode == .full {
+                    OrbitCapsuleButton(title: "编辑",
+                                       systemImage: "pencil") {
+                        editingGroup = group
+                    }
+                    .accessibilityLabel("编辑策略组 \(group.name)")
+                } else {
+                    Menu {
+                        if group.kind == .select, mode == .compact {
+                            Button {
+                                state.useFastest(group: group)
+                            } label: {
+                                Label("用最快", systemImage: "bolt.fill")
+                            }
+                        }
+                        Button {
+                            editingGroup = group
+                        } label: {
+                            Label("编辑策略组", systemImage: "pencil")
+                        }
+                    } label: {
+                        // Menu 标签不能套 OrbitCapsuleButton（那是
+                        // Button），按胶囊同一口径复刻：高 32、
+                        // 水平内边距 12、液态玻璃胶囊，与相邻
+                        // 胶囊等高一行。
+                        Image(systemName: "ellipsis")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(height: OrbitButtonMetrics.capsuleHeight)
+                            .foregroundStyle(OrbitTheme.accent)
+                            .liquidGlassCapsule(interactive: true)
+                    }
+                    .accessibilityLabel("更多操作，策略组 \(group.name)")
+                }
+                if state.testingGroups.contains(group.name) {
+                    // 测试中占位与胶囊等高（32），组头不跳高。
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.small)
+                        Text("测试中…")
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: OrbitButtonMetrics.capsuleHeight)
+                    .accessibilityLabel("策略组 \(group.name) 测试中")
+                } else {
+                    OrbitCapsuleButton(title: "全部测速",
+                                       systemImage: "speedometer",
+                                       prominent: true,
+                                       tint: .teal) {
+                        Task { await state.testGroup(group) }
+                    }
+                    .accessibilityLabel("全部测速策略组 \(group.name)")
+                }
+            }
+            .layoutPriority(1)
+        }
+        .textCase(nil)
     }
 
     @ViewBuilder
@@ -426,31 +482,18 @@ struct ProxyListView: View {
             // 子策略组进组编辑；DIRECT/REJECT 不可编辑不显示。
             if let node = state.profile.proxy(named: member),
                node.kind != .direct, node.kind != .reject {
-                Button {
+                OrbitIconButton(systemImage: "pencil",
+                                label: "编辑节点 \(member)",
+                                tint: .teal) {
                     editingNode = node
-                } label: {
-                    Image(systemName: "pencil.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.teal)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .offset(x: 6)
-                .accessibilityLabel("编辑节点 \(member)")
             } else if let subgroup = state.profile.group(named: member) {
-                Button {
+                OrbitIconButton(systemImage: "pencil",
+                                label: "编辑策略组 \(member)") {
                     editingGroup = subgroup
-                } label: {
-                    Image(systemName: "pencil.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(OrbitTheme.accent)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .offset(x: 6)
-                .accessibilityLabel("编辑策略组 \(member)")
             }
         }
         .swipeActions(edge: .trailing) {
@@ -546,18 +589,12 @@ struct ProxyListView: View {
             // DIRECT/REJECT 不是可编辑节点，不挂假铅笔入口
             // （与组内成员行口径一致）。
             if node.kind != .direct, node.kind != .reject {
-                Button {
+                OrbitIconButton(systemImage: "pencil",
+                                label: "编辑节点 \(node.name)",
+                                tint: .teal) {
                     editingNode = node
-                } label: {
-                    Image(systemName: "pencil.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.teal)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .offset(x: 6)
-                .accessibilityLabel("编辑节点 \(node.name)")
             }
         }
         .contextMenu { nodeActions(node) }

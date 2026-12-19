@@ -662,6 +662,7 @@ struct HomeView: View {
                 .accessibilityElement(children: .combine)
             }
 
+            // 整行次操作：次按钮规范（高 44），不自写 frame/padding/字重。
             Button {
                 Task { await state.testAllNodes() }
             } label: {
@@ -672,12 +673,9 @@ struct HomeView: View {
                         Image(systemName: "speedometer")
                     }
                     Text(state.isTestingAllNodes ? "测速中…" : "全部测速")
-                        .fontWeight(.medium)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
             }
-            .liquidGlassButtonStyle()
+            .orbitSecondaryButton()
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
             .disabled(state.isTestingLatencies)

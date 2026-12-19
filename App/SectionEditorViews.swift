@@ -482,16 +482,13 @@ struct PanelEditorListView: View {
                     KindBadge(text: style)
                 }
                 if panel.scriptName != nil {
-                    Button {
+                    OrbitIconButton(systemImage: "arrow.clockwise",
+                                    label: "刷新面板") {
                         Task {
                             _ = await state.scriptScheduler.runPanel(
                                 panel: panel, profile: state.profile)
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
                     }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("刷新面板")
                 }
             }
             if let content = result?.panelContent ?? panel.content {
@@ -574,7 +571,7 @@ struct MITMEditorView: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .font(.system(.body, design: .monospaced))
-                    Button("添加") { addHostname() }
+                    OrbitCapsuleButton(title: "添加") { addHostname() }
                         .disabled(newHostname
                             .trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -839,10 +836,8 @@ struct GeneralSettingsEditorView: View {
                     save()
                 } label: {
                     Text(saved ? "已保存" : "保存通用参数")
-                        .fontWeight(.semibold)
-                        .frame(maxWidth: .infinity)
                 }
-                .liquidGlassButtonStyle(prominent: true)
+                .orbitPrimaryButton()
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 NavigationLink {

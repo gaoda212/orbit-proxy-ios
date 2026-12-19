@@ -30,7 +30,7 @@ struct TemporaryRulesView: View {
                     TemporaryRuleStore.save(rules)
                     draft = ""
                 }
-                .liquidGlassButtonStyle(prominent: true)
+                .orbitPrimaryButton()
                 .disabled(draft.trimmingCharacters(
                     in: .whitespaces).isEmpty)
             } header: {
@@ -97,7 +97,7 @@ struct WhichRuleView: View {
                             .withCurrentNetwork())
                     result = "\(decision.rule)\n→ \(decision.node.name)"
                 }
-                .liquidGlassButtonStyle(prominent: true)
+                .orbitPrimaryButton()
                 .disabled(host.trimmingCharacters(
                     in: .whitespaces).isEmpty)
                 if let result {
@@ -160,7 +160,7 @@ struct OverrideLayerView: View {
                     loadedLayer = layer
                     saved = true
                 }
-                .liquidGlassButtonStyle(prominent: true)
+                .orbitPrimaryButton()
             }
         }
         .orbitListStyle(accent: .purple)

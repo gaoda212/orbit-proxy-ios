@@ -22,6 +22,10 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
   导入导出」，诊断只在首页，MITM 编辑只在配置、证书只在设置；
   域名映射 [Host] 与本地响应 [Map Local] 彻底区分；未保存返回
   弹确认防丢改动；空状态补齐并给下一步操作。液态玻璃保持。
+  按钮尺寸统一规范：主按钮高 50、次按钮高 44、胶囊高 32、
+  图标按钮 36×36，全 App 同一套液态玻璃按钮组件；策略组头
+  「用最快/编辑/全部测速」改一行等高胶囊、文字不换行，空间
+  不足收进溢出菜单，不再挤成竖排。
 - **CI #76 单测对齐**：368 测试中 12 处过期期望按手册语义更新（MITM hostname 首命中、v2ray-plugin/SS2022 iPSK/VMess alterId/Tailscale advertise/interface 已实现、Snell v6 报错文案、Keystore 裸条目默认 openssh-private-key），以最新运行结果为准。
 - **CI #75 单测修复**：cron 六段含秒与 `$persistentStore` 缺省
   key（script-path 含 `/` 不再误拒）、DNS `system` 条目合法不报

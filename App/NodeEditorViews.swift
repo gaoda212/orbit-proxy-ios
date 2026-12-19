@@ -466,10 +466,8 @@ struct ImportNodesView: View {
                         }
                     } label: {
                         Text(reviewed ? "确认导入" : "审查导入内容")
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity)
                     }
-                    .liquidGlassButtonStyle(prominent: true)
+                    .orbitPrimaryButton()
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .disabled(text.trimmingCharacters(
@@ -937,6 +935,7 @@ struct DeletePolicyView: View {
                     } label: {
                         Text("删除「\(name)」")
                             .fontWeight(.semibold)
+                            .lineLimit(1)
                             .frame(maxWidth: .infinity)
                     }
                 }

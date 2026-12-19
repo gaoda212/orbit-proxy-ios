@@ -264,7 +264,7 @@ struct BackupSettingsView: View {
                 Label("立即备份到 WebDAV",
                       systemImage: "arrow.up.circle.fill")
             }
-            .liquidGlassButtonStyle(prominent: true)
+            .orbitPrimaryButton()
             .disabled(!canUseWebDAV)
 
             Button {
@@ -353,7 +353,7 @@ struct BackupSettingsView: View {
                 Label("立即备份到 iCloud Drive",
                       systemImage: "icloud.and.arrow.up.fill")
             }
-            .liquidGlassButtonStyle(prominent: true)
+            .orbitPrimaryButton()
             .disabled(!iCloudAvailable || busyLabel != nil)
 
             Button {
@@ -443,8 +443,7 @@ struct BackupSettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("恢复", action: restore)
-                .liquidGlassButtonStyle()
+            OrbitCapsuleButton(title: "恢复", action: restore)
                 .disabled(busyLabel != nil)
         }
     }

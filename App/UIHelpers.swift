@@ -32,6 +32,98 @@ enum OrbitTheme {
     static let pageSpacing: CGFloat = 12
 }
 
+// MARK: - 按钮尺寸规范（全 App 唯一口径，禁止各写各的）
+//
+// 四档：主按钮（整行主操作）高 50 / 次按钮（整行次操作）高 44 /
+// 胶囊按钮（行内/组头小操作）高 32 / 图标按钮 36×36。
+// 字号：主/次 .body semibold，胶囊 .footnote semibold；
+// 内边距：主/次水平 16，胶囊水平 12；圆角：主/次 14，胶囊全圆。
+// 文字一律 lineLimit(1)，胶囊 fixedSize 防挤压竖排。
+// 用法：整行按钮套 .orbitPrimaryButton() / .orbitSecondaryButton()，
+// 行内小按钮用 OrbitCapsuleButton，纯图标用 OrbitIconButton。
+
+enum OrbitButtonMetrics {
+    static let primaryHeight: CGFloat = 50
+    static let secondaryHeight: CGFloat = 44
+    static let capsuleHeight: CGFloat = 32
+    static let iconSize: CGFloat = 36
+    static let cornerRadius: CGFloat = 14
+}
+
+extension View {
+    /// 主按钮：整行、等高 50、液态玻璃 prominent。
+    func orbitPrimaryButton() -> some View {
+        font(.body.weight(.semibold))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, minHeight: OrbitButtonMetrics.primaryHeight)
+            .liquidGlassButtonStyle(prominent: true)
+    }
+
+    /// 次按钮：整行、等高 44、液态玻璃普通。
+    func orbitSecondaryButton() -> some View {
+        font(.body.weight(.semibold))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, minHeight: OrbitButtonMetrics.secondaryHeight)
+            .liquidGlassButtonStyle()
+    }
+}
+
+/// 胶囊小按钮（组头/行内操作）：等高 32、文字不换行、不被挤压。
+struct OrbitCapsuleButton: View {
+    let title: String
+    var systemImage: String? = nil
+    var prominent = false
+    var tint: Color? = nil
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                }
+                Text(title)
+            }
+            .font(.footnote.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 12)
+            .frame(height: OrbitButtonMetrics.capsuleHeight)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(prominent ? Color.white : (tint ?? OrbitTheme.accent))
+        .background {
+            if prominent {
+                Capsule().fill(tint ?? OrbitTheme.accent)
+            }
+        }
+        .liquidGlassCapsule(tint: prominent ? nil : tint?.opacity(0.35),
+                            interactive: true)
+        .accessibilityLabel(title)
+    }
+}
+
+/// 图标按钮：36×36 液态玻璃圆，工具栏外行内用。
+struct OrbitIconButton: View {
+    let systemImage: String
+    let label: String
+    var tint: Color? = nil
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.body.weight(.semibold))
+                .frame(width: OrbitButtonMetrics.iconSize,
+                       height: OrbitButtonMetrics.iconSize)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(tint ?? OrbitTheme.accent)
+        .liquidGlassCircle(interactive: true)
+        .accessibilityLabel(label)
+    }
+}
+
 extension View {
     /// 页面背景：系统 grouped 底色 + 顶部一抹极淡的主题色氛围光。
     /// 氛围光只是给液态玻璃一个可折射的底，不冒充玻璃本身；
@@ -543,16 +635,13 @@ struct EmptyStateView: View {
             if actionTitle != nil || secondaryActionTitle != nil {
                 HStack(spacing: 10) {
                     if let actionTitle, let action {
-                        Button(actionTitle, action: action)
-                            .liquidGlassButtonStyle(prominent: true)
-                            .controlSize(.large)
-                            .fontWeight(.semibold)
+                        OrbitCapsuleButton(title: actionTitle,
+                                           prominent: true,
+                                           action: action)
                     }
                     if let secondaryActionTitle, let secondaryAction {
-                        Button(secondaryActionTitle, action: secondaryAction)
-                            .liquidGlassButtonStyle()
-                            .controlSize(.large)
-                            .fontWeight(.semibold)
+                        OrbitCapsuleButton(title: secondaryActionTitle,
+                                           action: secondaryAction)
                     }
                 }
                 .padding(.top, 4)

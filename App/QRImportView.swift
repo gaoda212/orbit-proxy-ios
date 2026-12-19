@@ -135,6 +135,7 @@ struct QRImportView: View {
                         manualText = ""
                     } label: {
                         Label("清除并重新扫描", systemImage: "qrcode.viewfinder")
+                            .lineLimit(1)
                     }
                 } header: {
                     OrbitSectionHeader(title: "导入结果",
@@ -168,7 +169,7 @@ struct QRImportView: View {
                             payload = nil
                             resultMessage = nil
                         }
-                        .liquidGlassButtonStyle()
+                        .orbitSecondaryButton()
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 18)
@@ -212,7 +213,7 @@ struct QRImportView: View {
                         UIApplication.shared.open(url)
                     }
                 }
-                .liquidGlassButtonStyle()
+                .orbitSecondaryButton()
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 18)
@@ -312,7 +313,7 @@ struct QRImportView: View {
                 } label: {
                     Label("导入到当前配置", systemImage: "square.and.arrow.down")
                 }
-                .liquidGlassButtonStyle(prominent: true)
+                .orbitPrimaryButton()
             case .subscriptionURL(let url):
                 Button {
                     run { await state.importSubscription(
@@ -321,28 +322,28 @@ struct QRImportView: View {
                     Label("合并订阅到当前配置",
                           systemImage: "arrow.triangle.merge")
                 }
-                .liquidGlassButtonStyle(prominent: true)
+                .orbitPrimaryButton()
                 Button {
                     run { await state.importSubscription(
                         urlString: url, merge: false) }
                 } label: {
                     Label("生成新配置", systemImage: "doc.badge.plus")
                 }
-                .liquidGlassButtonStyle()
+                .orbitSecondaryButton()
             case .moduleURL(let url):
                 Button {
                     run { await state.importModule(urlString: url) }
                 } label: {
                     Label("安装模块", systemImage: "puzzlepiece.extension")
                 }
-                .liquidGlassButtonStyle(prominent: true)
+                .orbitPrimaryButton()
             case .managedProfileURL(let url):
                 Button {
                     run { await state.importManagedProfile(urlString: url) }
                 } label: {
                     Label("导入托管配置", systemImage: "doc.badge.plus")
                 }
-                .liquidGlassButtonStyle(prominent: true)
+                .orbitPrimaryButton()
             case .unknown(let text):
                 Button {
                     resultMessage = state.importNodes(fromText: text)
@@ -350,7 +351,7 @@ struct QRImportView: View {
                     Label("尝试按节点文本导入",
                           systemImage: "square.and.arrow.down")
                 }
-                .liquidGlassButtonStyle()
+                .orbitSecondaryButton()
             }
             if isWorking {
                 HStack(spacing: 8) {
@@ -385,22 +386,19 @@ struct QRImportView: View {
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
             HStack(spacing: 10) {
-                Button {
+                OrbitCapsuleButton(title: "从剪贴板粘贴",
+                                   systemImage: "doc.on.clipboard") {
                     if let text = UIPasteboard.general.string {
                         manualText = text
                     }
-                } label: {
-                    Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
                 }
-                .liquidGlassButtonStyle()
                 Spacer()
-                Button {
+                OrbitCapsuleButton(title: "解析文本",
+                                   systemImage: "text.viewfinder",
+                                   prominent: true) {
                     payload = QRImportClassifier.classify(manualText)
                     resultMessage = nil
-                } label: {
-                    Label("解析文本", systemImage: "text.viewfinder")
                 }
-                .liquidGlassButtonStyle(prominent: true)
                 .disabled(manualText
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .isEmpty)

@@ -493,11 +493,9 @@ struct ProfileView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("恢复") {
+            OrbitCapsuleButton(title: "恢复") {
                 state.restoreSnapshot(snapshot)
             }
-            .font(.caption.weight(.semibold))
-            .buttonStyle(.borderless)
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
@@ -829,19 +827,24 @@ struct ProfileView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+            // 整行次操作：次按钮规范（高 44）。
             Button {
                 Task { await state.refreshResources() }
             } label: {
-                HStack {
-                    OrbitIconLabel(title: "刷新远程资源",
-                                   systemImage: "arrow.triangle.2.circlepath",
-                                   tint: .teal)
-                    Spacer()
+                HStack(spacing: 8) {
                     if state.isRefreshingResources {
                         ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
                     }
+                    Text(state.isRefreshingResources
+                         ? "刷新中…" : "刷新远程资源")
                 }
             }
+            .tint(.teal)
+            .orbitSecondaryButton()
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
             .disabled(state.isRefreshingResources || externalResources.isEmpty)
             if let at = state.lastResourceRefreshAt {
                 LabeledContent("上次刷新",
@@ -902,11 +905,16 @@ struct ProfileView: View {
 
     private var dangerSection: some View {
         Section {
+            // 整行次操作：次按钮规范（高 44），危险色着色。
             Button(role: .destructive) {
                 showRestoreConfirm = true
             } label: {
                 Label("恢复示例配置", systemImage: "arrow.counterclockwise")
             }
+            .tint(OrbitTheme.danger)
+            .orbitSecondaryButton()
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         } header: {
             OrbitSectionHeader(title: "危险操作",
                                systemImage: "exclamationmark.triangle.fill",
@@ -1204,12 +1212,9 @@ struct SubscriptionImportView: View {
                             }
                             Text(state.isImportingSubscription
                                  ? "导入中…" : "拉取并导入")
-                                .fontWeight(.semibold)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
                     }
-                    .liquidGlassButtonStyle(prominent: true)
+                    .orbitPrimaryButton()
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .disabled(state.isImportingSubscription
@@ -1334,12 +1339,10 @@ struct ModuleImportView: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "puzzlepiece.extension")
-                            Text("安装模块").fontWeight(.semibold)
+                            Text("安装模块")
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
                     }
-                    .liquidGlassButtonStyle(prominent: true)
+                    .orbitPrimaryButton()
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .disabled(moduleText.trimmingCharacters(
@@ -1439,12 +1442,9 @@ struct ManagedProfileImportView: View {
                                 Image(systemName: "cloud.and.arrow.down")
                             }
                             Text(isImporting ? "导入中…" : "拉取并导入")
-                                .fontWeight(.semibold)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
                     }
-                    .liquidGlassButtonStyle(prominent: true)
+                    .orbitPrimaryButton()
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .disabled(isImporting
@@ -1512,11 +1512,9 @@ struct ProfileURLImportView: View {
                                 ProgressView().controlSize(.small)
                             }
                             Text(isFetching ? "拉取中…" : "拉取并导入")
-                                .fontWeight(.semibold)
                         }
-                        .frame(maxWidth: .infinity)
                     }
-                    .liquidGlassButtonStyle(prominent: true)
+                    .orbitPrimaryButton()
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .disabled(isFetching || urlText

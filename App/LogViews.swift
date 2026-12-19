@@ -191,6 +191,7 @@ struct LogView: View {
                 showClearConfirm = true
             } label: {
                 Label("清空请求记录与累计流量", systemImage: "trash")
+                    .lineLimit(1)
             }
             .disabled(state.trafficRecords.isEmpty
                       && state.totals.upload == 0
@@ -227,47 +228,68 @@ struct LogView: View {
     @ViewBuilder
     private var appLogSection: some View {
         Section {
-            HStack(spacing: 10) {
-                Menu {
-                    Button("全部级别") { logLevelFilter = nil }
-                    ForEach(OrbitLog.Level.allCases, id: \.self) { level in
-                        Button("\(level.rawValue) 及以上") {
-                            logLevelFilter = level
+            // 行内小操作统一胶囊高 32；五个胶囊一行放不下，
+            // 分两行（过滤 / 动作）防挤压竖排。
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Menu {
+                        Button("全部级别") { logLevelFilter = nil }
+                        ForEach(OrbitLog.Level.allCases, id: \.self) { level in
+                            Button("\(level.rawValue) 及以上") {
+                                logLevelFilter = level
+                            }
                         }
+                    } label: {
+                        Label(logLevelFilter?.rawValue ?? "级别",
+                              systemImage: "line.3.horizontal.decrease.circle")
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 12)
+                            .frame(height: OrbitButtonMetrics.capsuleHeight)
                     }
-                } label: {
-                    Label(logLevelFilter?.rawValue ?? "级别",
-                          systemImage: "line.3.horizontal.decrease.circle")
-                        .font(.caption.weight(.semibold))
-                }
-                Menu {
-                    Button("全部分类") { logCategoryFilter = nil }
-                    ForEach(OrbitLog.Category.allCases, id: \.self) { cat in
-                        Button(cat.rawValue) { logCategoryFilter = cat }
+                    .foregroundStyle(OrbitTheme.accent)
+                    .liquidGlassCapsule(interactive: true)
+                    Menu {
+                        Button("全部分类") { logCategoryFilter = nil }
+                        ForEach(OrbitLog.Category.allCases, id: \.self) { cat in
+                            Button(cat.rawValue) { logCategoryFilter = cat }
+                        }
+                    } label: {
+                        Label(logCategoryFilter?.rawValue ?? "分类",
+                              systemImage: "tag")
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 12)
+                            .frame(height: OrbitButtonMetrics.capsuleHeight)
                     }
-                } label: {
-                    Label(logCategoryFilter?.rawValue ?? "分类",
-                          systemImage: "tag")
-                        .font(.caption.weight(.semibold))
+                    .foregroundStyle(OrbitTheme.accent)
+                    .liquidGlassCapsule(interactive: true)
+                    Spacer()
                 }
-                Spacer()
-                Button {
-                    logPaused.toggle()
-                    if !logPaused { refreshLogs() }
-                } label: {
-                    Label(logPaused ? "继续" : "暂停",
-                          systemImage: logPaused ? "play.fill" : "pause.fill")
-                        .font(.caption.weight(.semibold))
-                }
-                ShareLink(item: OrbitLog.exportText()) {
-                    Label("导出", systemImage: "square.and.arrow.up")
-                        .font(.caption.weight(.semibold))
-                }
-                Button(role: .destructive) {
-                    showLogClearConfirm = true
-                } label: {
-                    Label("清空", systemImage: "trash")
-                        .font(.caption.weight(.semibold))
+                HStack(spacing: 8) {
+                    OrbitCapsuleButton(
+                        title: logPaused ? "继续" : "暂停",
+                        systemImage: logPaused ? "play.fill" : "pause.fill") {
+                        logPaused.toggle()
+                        if !logPaused { refreshLogs() }
+                    }
+                    ShareLink(item: OrbitLog.exportText()) {
+                        Label("导出", systemImage: "square.and.arrow.up")
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 12)
+                            .frame(height: OrbitButtonMetrics.capsuleHeight)
+                    }
+                    .foregroundStyle(OrbitTheme.accent)
+                    .liquidGlassCapsule(interactive: true)
+                    OrbitCapsuleButton(title: "清空", systemImage: "trash",
+                                       tint: OrbitTheme.danger) {
+                        showLogClearConfirm = true
+                    }
+                    Spacer()
                 }
             }
             .buttonStyle(.borderless)

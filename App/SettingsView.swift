@@ -154,6 +154,7 @@ struct SettingsView: View {
                 }
             } label: {
                 Label("刷新网络信息", systemImage: "arrow.clockwise")
+                    .lineLimit(1)
             }
             Picker(selection: $loglevel) {
                 Text("详细（verbose）").tag("verbose")
@@ -194,6 +195,7 @@ struct SettingsView: View {
             } label: {
                 Label("刷新隧道 DNS 缓存",
                       systemImage: "arrow.triangle.2.circlepath")
+                    .lineLimit(1)
             }
             Button {
                 Task {
@@ -202,6 +204,7 @@ struct SettingsView: View {
             } label: {
                 Label("重载配置到运行中的隧道",
                       systemImage: "arrow.down.doc")
+                    .lineLimit(1)
             }
             if let rpcMessage {
                 Text(rpcMessage)
@@ -245,6 +248,7 @@ struct SettingsView: View {
                 showClearLatencyConfirm = true
             } label: {
                 Label("清空延迟数据", systemImage: "trash")
+                    .lineLimit(1)
             }
             .disabled(state.latencies.isEmpty)
         } header: {

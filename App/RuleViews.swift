@@ -189,17 +189,18 @@ struct RuleListView: View {
                 HStack(spacing: 12) {
                     Text(state.undoLabel ?? "已删除")
                         .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
                     Spacer()
-                    Button("撤销") { state.performUndo() }
-                        .fontWeight(.bold)
-                    Button {
+                    OrbitCapsuleButton(title: "撤销") {
+                        state.performUndo()
+                    }
+                    OrbitIconButton(systemImage: "xmark",
+                                    label: "关闭撤销提示") {
                         state.clearUndo()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.vertical, 8)
                 .liquidGlassCapsule(interactive: true)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
