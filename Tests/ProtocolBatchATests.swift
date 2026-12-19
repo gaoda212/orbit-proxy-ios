@@ -846,14 +846,37 @@ final class GRPCTests: XCTestCase {
     }
 
     func testGRPCConfigValidation() throws {
+        // mode=multi 已实现（TunMulti / MultiHunk），不再抛错：
+        // parse 应标 multiMode 且路径末段为 TunMulti，
+        // serviceName 兼容入口仍只返回服务名本身。
         let multi = ProxyNode(name: "G", kind: .vless, host: "h", port: 443,
                               options: ["mode": "multi"])
-        XCTAssertThrowsError(try GRPCConfig.serviceName(node: multi))
+        let multiParsed = try GRPCConfig.parse(node: multi)
+        XCTAssertTrue(multiParsed.multiMode)
+        XCTAssertEqual(multiParsed.path, "/GunService/TunMulti")
+        XCTAssertEqual(try GRPCConfig.serviceName(node: multi),
+                       "GunService")
+        let customMulti = ProxyNode(
+            name: "G", kind: .vless, host: "h", port: 443,
+            options: ["grpc-service-name": "my-service",
+                      "mode": "multi"])
+        XCTAssertEqual(try GRPCConfig.parse(node: customMulti).path,
+                       "/my-service/TunMulti")
+        XCTAssertEqual(try GRPCConfig.serviceName(node: customMulti),
+                       "my-service")
+        // 未知 mode 仍是配置错误，必须抛错而非静默按 gun 处理。
+        let bogus = ProxyNode(name: "G", kind: .vless, host: "h", port: 443,
+                              options: ["mode": "bogus"])
+        XCTAssertThrowsError(try GRPCConfig.parse(node: bogus))
+        XCTAssertThrowsError(try GRPCConfig.serviceName(node: bogus))
         let custom = ProxyNode(
             name: "G", kind: .vless, host: "h", port: 443,
             options: ["grpc-service-name": "my-service"])
         XCTAssertEqual(try GRPCConfig.serviceName(node: custom), "my-service")
         let plain = ProxyNode(name: "G", kind: .vless, host: "h", port: 443)
+        XCTAssertFalse(try GRPCConfig.parse(node: plain).multiMode)
+        XCTAssertEqual(try GRPCConfig.parse(node: plain).path,
+                       "/GunService/Tun")
         XCTAssertEqual(try GRPCConfig.serviceName(node: plain), "GunService")
     }
 }

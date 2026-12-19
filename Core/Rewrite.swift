@@ -513,18 +513,10 @@ public enum MITMHostnameMatcher {
                 excluded = true
                 pattern = String(pattern.dropFirst())
             }
-            let matched: Bool
-            if pattern.contains("/") {
-                if let value = RuleEngine.ipv4(sourceIP) {
-                    matched = RuleEngine.cidrContains(
-                        network: pattern, ip: value)
-                } else {
-                    matched = RuleEngine.ipv6CIDRContains(
-                        network: pattern, host: sourceIP)
-                }
-            } else {
-                matched = pattern == sourceIP
-            }
+            // CIDR 或单 IP（v4/v6，单 IP 按字节比较，
+            // IPv6 压缩/展开/zone id 写法等价）。
+            let matched = RuleEngine.ipOrCIDRContains(
+                network: pattern, ip: sourceIP)
             if matched { return !excluded }
         }
         return false

@@ -440,8 +440,9 @@ public final class DNSRuleEngine: @unchecked Sendable {
     }
 
     static func cidrContains(network: String, ip: String) -> Bool {
-        guard let ipValue = RuleEngine.ipv4(ip) else { return false }
-        return RuleEngine.cidrContains(network: network, ip: ipValue)
+        // IP-CIDR 与 IP-CIDR6 共用此入口：必须同时支持 v4/v6，
+        // 只走 ipv4 会让 IP-CIDR6 对 AAAA 应答恒不命中。
+        RuleEngine.ipOrCIDRContains(network: network, ip: ip)
     }
 
     public static func qtypeNumber(_ name: String) -> UInt16? {

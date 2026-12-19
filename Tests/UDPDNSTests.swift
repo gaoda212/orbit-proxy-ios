@@ -265,8 +265,13 @@ final class DNSConfigTests: XCTestCase {
             "encrypted-dns-server": "http://insecure.example.com/dns-query",
         ])
         XCTAssertEqual(config.servers, [DNSServerEndpoint(host: "8.8.8.8")])
+        // system 是合法条目（用网络下发的解析器），不报 issue；
+        // 只有非 https 的 DoH 被拒绝并报 1 条 issue。
+        XCTAssertTrue(config.useSystemServers)
         XCTAssertNil(config.dohURL)   // 非 https 的 DoH 被拒绝
-        XCTAssertEqual(config.issues.count, 2)
+        XCTAssertEqual(config.issues.count, 1)
+        XCTAssertTrue(config.issues.first?.contains("insecure.example.com")
+                      ?? false)
     }
 }
 

@@ -317,9 +317,16 @@ public struct Profile: Codable, Equatable, Sendable {
     public init() {}
 
     public func proxy(named name: String) -> ProxyNode? {
-        if name == "DIRECT" { return .direct }
-        if name == "REJECT" { return .reject }
-        return proxies.first { $0.name == name }
+        // 内置策略名大小写不敏感（Surge 手册）：规则/组里写
+        // direct / reject / cellular 与大写等价。此前精确匹配
+        // 大写，小写 reject 查不到节点又查不到组，resolve
+        // 兜底成 DIRECT——拒绝规则被静默放行直连。
+        switch name.uppercased() {
+        case "DIRECT": return .direct
+        case "REJECT": return .reject
+        case "CELLULAR": return .cellular
+        default: return proxies.first { $0.name == name }
+        }
     }
     public func group(named name: String) -> ProxyGroup? {
         groups.first { $0.name == name }
@@ -431,18 +438,10 @@ public struct IPRewriteRule: Codable, Equatable, Sendable {
         action = try c.decodeIfPresent(Action.self, forKey: .action)
             ?? .rewrite
     }
-    /// 目标 IP 是否命中本行（CIDR 或单 IP，v4/v6）。
+    /// 目标 IP 是否命中本行（CIDR 或单 IP，v4/v6；单 IP 按
+    /// 解析后字节比较，IPv6 压缩/展开写法等价）。
     public func matches(ip: String) -> Bool {
-        let pattern = from.trimmingCharacters(in: .whitespaces)
-        if pattern.contains("/") {
-            if let value = RuleEngine.ipv4(ip) {
-                return RuleEngine.cidrContains(
-                    network: pattern, ip: value)
-            }
-            return RuleEngine.ipv6CIDRContains(
-                network: pattern, host: ip)
-        }
-        return pattern == ip
+        RuleEngine.ipOrCIDRContains(network: from, ip: ip)
     }
     /// 首命中决策：reject/drop 返回动作，reflect 跳过继续。
     public static func decision(

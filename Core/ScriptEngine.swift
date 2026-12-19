@@ -1468,26 +1468,35 @@ public final class ScriptEngine: @unchecked Sendable {
     /// 存 App Group UserDefaults（键加前缀隔离），App 与 Tunnel
     /// 共享。字符串原样往返；数字/布尔存字符串形式；对象/数组
     /// 存 JSON 文本（read 返回该文本，脚本 JSON.parse 还原；
-    /// 旧实现存 "[object Object]" 丢失数据）。单值上限 1 MiB，
-    /// 超限 write 返回 false。read() 无参返回全部键值。
+    /// 旧实现存 "[object Object]" 丢失数据）。单值上限 4 MiB，
+    /// 超限 write 返回 false。read/write/remove 省略 key 时用
+    /// 缺省 key（script-path）。
     private func injectPersistentStore(into context: JSContext, rule: ScriptRule) {
         guard let store = JSValue(newObjectIn: context) else { return }
         let prefix = "scriptStore."
         // 手册：iOS 上限 4MB；缺省 key 按 script-path 共享；
-        // key 不得含路径分隔符。
+        // 显式 key 不得含路径分隔符。注意缺省 key 本身就是
+        // script-path（URL/本地路径必然含「/」），不能套用显式
+        // key 的校验，否则无 key 的 read/write 恒失败；本实现
+        // 存 UserDefaults 前缀键，缺省 key 含「/」无路径穿越问题。
         let maxValueBytes = 4 * 1024 * 1024
-        let defaultKey = rule.options["script-path"] ?? rule.name
+        let defaultKey = rule.scriptPath
+            ?? rule.options["script-path"] ?? rule.name
+        // 解析有效 key：显式 key 校验无「/」，缺省/空 key 用
+        // defaultKey；显式 key 非法返回 nil。
+        let resolveKey: (String?) -> String? = { key in
+            guard let key, !key.isEmpty else { return defaultKey }
+            return key.contains("/") ? nil : key
+        }
         let readBlock: @convention(block) (String?) -> Any? = { key in
             let defaults = UserDefaults(suiteName: SharedConfig.appGroup)
-            let effective = (key?.isEmpty == false) ? key! : defaultKey
-            guard !effective.contains("/") else { return NSNull() }
+            guard let effective = resolveKey(key) else { return NSNull() }
             return defaults?.string(forKey: prefix + effective)
                 ?? NSNull()
         }
         let writeBlock: @convention(block) (JSValue?, String?) -> Bool = {
             [weak self] value, key in
-            let key = (key?.isEmpty == false) ? key! : defaultKey
-            guard !key.contains("/") else { return false }
+            guard let key = resolveKey(key) else { return false }
             let defaults = UserDefaults(suiteName: SharedConfig.appGroup)
             guard let defaults else { return false }
             if let value, !value.isNull, !value.isUndefined {
@@ -1518,7 +1527,8 @@ public final class ScriptEngine: @unchecked Sendable {
             return true
         }
         let removeBlock: @convention(block) (String?) -> Bool = { key in
-            guard let key, !key.isEmpty,
+            // remove() 无参删缺省 key，与 read/write 缺省语义一致。
+            guard let key = resolveKey(key),
                   let defaults = UserDefaults(
                       suiteName: SharedConfig.appGroup) else { return false }
             defaults.removeObject(forKey: prefix + key)

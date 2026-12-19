@@ -9,7 +9,14 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 保留 Swift（平台必须）。配置语法兼容 Surge 风格 profile，
 已有配置可直接迁移。仅供学习与自用研究。
 
-## 当前状态（2026-12-18）
+## 当前状态（2026-12-19）
+
+- **CI #75 单测修复**：cron 六段含秒与 `$persistentStore` 缺省
+  key（script-path 含 `/` 不再误拒）、DNS `system` 条目合法不报
+  issue、gRPC `mode=multi` 合法且服务名剥 `/TunMulti`、公网
+  IPv6 不再误判本地目的地、CIDR 严格校验与 zone/方括号归一、
+  内置策略名大小写不敏感、LocalAPI 出站模式测试恢复共享状态
+  防污染。以最新运行结果为准。
 
 - **真机已装**：未签名 IPA（运行 #53 全绿、6.21 MB，含图标/
   Tunnel 扩展/Widget/entitlements）已交付，用户自签安装到真机

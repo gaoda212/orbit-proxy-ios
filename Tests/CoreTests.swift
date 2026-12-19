@@ -68,6 +68,54 @@ final class RuleEngineTests: XCTestCase {
         let e = RuleEngine(profile: SurgeParser.parse(text).profile)
         XCTAssertEqual(e.decide(host: "fd12::1").kind, .reject)
         XCTAssertEqual(e.decide(host: "2001:db8::1").kind, .direct)
+        // 展开/大写写法与压缩写法等价；方括号与 zone id 不
+        // 影响网段归属（fe80::1%en0 仍在 fe80::/10 内）。
+        XCTAssertEqual(
+            e.decide(host: "FD12:0000:0000:0000:0000:0000:0000:0001").kind,
+            .reject)
+        XCTAssertTrue(RuleEngine.ipv6CIDRContains(
+            network: "::1/128", host: "::1"))
+        XCTAssertTrue(RuleEngine.ipv6CIDRContains(
+            network: "::1/128",
+            host: "0:0:0:0:0:0:0:1"))
+        XCTAssertTrue(RuleEngine.ipv6CIDRContains(
+            network: "::1/128", host: "[::1]"))
+        XCTAssertFalse(RuleEngine.ipv6CIDRContains(
+            network: "::1/128", host: "::2"))
+        // fe80::/10 覆盖 fe80–febf，fec0 起不再是链路本地。
+        XCTAssertTrue(RuleEngine.ipv6CIDRContains(
+            network: "fe80::/10", host: "fe80::1%en0"))
+        XCTAssertTrue(RuleEngine.ipv6CIDRContains(
+            network: "fe80::/10", host: "febf::1"))
+        XCTAssertFalse(RuleEngine.ipv6CIDRContains(
+            network: "fe80::/10", host: "fec0::1"))
+        XCTAssertFalse(RuleEngine.ipv6CIDRContains(
+            network: "fe80::/10", host: "2001:db8::1"))
+        // /0 命中全部 v6；非法前缀/地址/空段一律不命中。
+        XCTAssertTrue(RuleEngine.ipv6CIDRContains(
+            network: "::/0", host: "2001:db8::1"))
+        XCTAssertFalse(RuleEngine.ipv6CIDRContains(
+            network: "fd00::/129", host: "fd12::1"))
+        XCTAssertFalse(RuleEngine.ipv6CIDRContains(
+            network: "fd00:://8", host: "fd12::1"))
+        XCTAssertFalse(RuleEngine.ipv6CIDRContains(
+            network: "fd00::/8", host: "192.168.1.1"))
+        XCTAssertFalse(RuleEngine.isValidIPOrCIDR("fd00::/129"))
+        XCTAssertTrue(RuleEngine.isValidIPOrCIDR("fe80::/10"))
+        // 单地址精确匹配按字节比较，不做字符串相等。
+        XCTAssertTrue(RuleEngine.ipOrCIDRContains(
+            network: "::1", ip: "[0:0:0:0:0:0:0:1]"))
+        XCTAssertFalse(RuleEngine.ipOrCIDRContains(
+            network: "::1", ip: "::2"))
+        // 公网 IPv6 不是本地目的地（裸 v6 无 "."，曾被误判
+        // 为单标签主机名）；本地 v6 与单标签名仍为本地。
+        XCTAssertFalse(RuleEngine.isLocalDestination("2001:db8::1"))
+        XCTAssertFalse(RuleEngine.isLocalDestination("2606:4700::1111"))
+        XCTAssertTrue(RuleEngine.isLocalDestination("::1"))
+        XCTAssertTrue(RuleEngine.isLocalDestination("fe80::1%en0"))
+        XCTAssertTrue(RuleEngine.isLocalDestination("fd12::1"))
+        XCTAssertTrue(RuleEngine.isLocalDestination("printer"))
+        XCTAssertFalse(RuleEngine.isLocalDestination("example.com"))
     }
 
     func testDestPortRule() {

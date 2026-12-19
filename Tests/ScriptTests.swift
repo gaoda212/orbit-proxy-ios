@@ -48,9 +48,34 @@ final class CronExpressionTests: XCTestCase {
         XCTAssertEqual(expr.minutes, [5, 25, 45])
     }
 
+    func testParseSixFieldsWithSeconds() throws {
+        // 手册 cronexp 支持 6 段（秒 分 时 日 月 周），首段为秒。
+        let expr = try CronExpression(parsing: "30 */5 8 * * 1-5")
+        XCTAssertEqual(expr.seconds, [30])
+        XCTAssertEqual(expr.minutes, Set(stride(from: 0, through: 55, by: 5)))
+        XCTAssertEqual(expr.hours, [8])
+        XCTAssertEqual(expr.daysOfWeek, [1, 2, 3, 4, 5])
+        // 5 段时秒固定为 0。
+        let five = try CronExpression(parsing: "30 8 * * *")
+        XCTAssertEqual(five.seconds, [0])
+        // 下次触发落在指定秒；同分钟内未到秒数不跳到下一分钟。
+        let everyMinute = try CronExpression(parsing: "30 * * * * *")
+        XCTAssertEqual(everyMinute.nextDate(after: date(2026, 12, 16, 10, 0, 10),
+                                            calendar: calendar),
+                       date(2026, 12, 16, 10, 0, 30))
+        XCTAssertEqual(everyMinute.nextDate(after: date(2026, 12, 16, 10, 0, 30),
+                                            calendar: calendar),
+                       date(2026, 12, 16, 10, 1, 30))
+        XCTAssertTrue(everyMinute.matches(date: date(2026, 12, 16, 10, 0, 30),
+                                          calendar: calendar))
+        XCTAssertFalse(everyMinute.matches(date: date(2026, 12, 16, 10, 0, 0),
+                                           calendar: calendar))
+    }
+
     func testParseInvalid() {
         XCTAssertNil(CronExpression.parse("* * * *"))            // 四段
-        XCTAssertNil(CronExpression.parse("* * * * * *"))        // 六段
+        XCTAssertNil(CronExpression.parse("* * * * * * *"))      // 七段
+        XCTAssertNil(CronExpression.parse("60 * * * * *"))       // 六段秒超界
         XCTAssertNil(CronExpression.parse("60 * * * *"))         // 分超界
         XCTAssertNil(CronExpression.parse("* 24 * * *"))         // 时超界
         XCTAssertNil(CronExpression.parse("* * 0 * *"))          // 日超界
@@ -389,6 +414,53 @@ final class ScriptEngineExecutionTests: XCTestCase {
         let result = await engine.runStandalone(rule: rule)
         XCTAssertNil(result.error)
         XCTAssertTrue(result.logs.contains("read=v1 after=null"))
+    }
+
+    func testCronExecutionWritesStoreAndNotification() async throws {
+        // cron 脚本典型用法：无 key 写 $persistentStore（缺省 key
+        // = script-path，含「/」，不得被显式 key 的无斜杠校验
+        // 挡掉）+ $notification.post。规则按配置解析后的形态
+        // 构造（options 含 script-path），复现 CI 失败形态。
+        let marker = "cron-\(UUID().uuidString)"
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("script-test-\(UUID().uuidString).js")
+        let source = """
+        if ($persistentStore.read() === null) {
+          const ok = $persistentStore.write("\(marker)");
+          console.log("write=" + ok);
+          $notification.post("CronTitle", "CronSub", "CronBody");
+        } else {
+          console.log("readback=" + $persistentStore.read());
+          $persistentStore.write(null);
+        }
+        $done({});
+        """
+        try source.write(to: file, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let rule = ScriptRule(
+            name: "CronStore", type: "cron", pattern: nil,
+            scriptPath: file.path, requiresBody: false,
+            cronExpression: "*/5 * * * *",
+            options: ["type": "cron", "cronexp": "*/5 * * * *",
+                      "script-path": file.path, "timeout": "3"],
+            raw: "CronStore")
+        var profile = Profile()
+        profile.scripts = [rule]
+        let engine = ScriptEngine(profile: profile)
+        engine.logHandler = { _ in }
+
+        let first = await engine.runStandalone(rule: rule)
+        XCTAssertNil(first.error)
+        XCTAssertTrue(first.logs.contains("write=true"),
+                      "缺省 key 写入应成功，logs=\(first.logs)")
+        XCTAssertTrue(first.logs.contains { $0.contains("CronTitle") },
+                      "通知应记入运行日志，logs=\(first.logs)")
+
+        // 第二次运行读回上次写入（跨运行持久化），并清理。
+        let second = await engine.runStandalone(rule: rule)
+        XCTAssertNil(second.error)
+        XCTAssertTrue(second.logs.contains("readback=\(marker)"),
+                      "应读回上次 cron 写入，logs=\(second.logs)")
     }
 
     func testSetTimeoutDone() async throws {

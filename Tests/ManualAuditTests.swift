@@ -171,6 +171,39 @@ final class ManualAuditTests: XCTestCase {
             host: "example.com", port: 443).node.kind, .reject)
     }
 
+    /// 回归：新建引擎默认规则模式，即使配置里有名为 Proxy
+    /// 的 select 组，也必须尊重规则（FINAL,DIRECT 直连、
+    /// REJECT 拒绝），不能被全局代理模式覆盖；只有显式
+    /// 切到 global-proxy 才全走主策略组。内置策略名大小写
+    /// 不敏感（小写 reject/direct 等价）。
+    func testRuleModeRespectsFinalDirect() {
+        let result = SurgeParser.parse("""
+        [Proxy]
+        HK = socks5, hk.example.com, 1080
+        [Proxy Group]
+        Proxy = select, HK, DIRECT
+        [Rule]
+        DOMAIN,ads.example.com,reject
+        FINAL,direct
+        """)
+        let engine = RuleEngine(profile: result.profile)
+        XCTAssertEqual(engine.outboundMode, "rule")
+        XCTAssertEqual(engine.decision(
+            host: "www.example.com", port: 443).node.kind,
+            .direct)
+        XCTAssertEqual(engine.decision(
+            host: "ads.example.com", port: 443).node.kind,
+            .reject)
+        engine.outboundMode = "global-proxy"
+        XCTAssertEqual(engine.decision(
+            host: "www.example.com", port: 443).node.name,
+            "HK")
+        engine.outboundMode = "rule"
+        XCTAssertEqual(engine.decision(
+            host: "www.example.com", port: 443).node.kind,
+            .direct)
+    }
+
     func testHostList() {
         XCTAssertTrue(HostList.matches(
             "*.example.com:0", host: "a.example.com", port: 8443))
@@ -276,6 +309,12 @@ final class ManualAuditTests: XCTestCase {
                        ["A"])
         XCTAssertEqual(
             policies.json["policy-groups"] as? [String], ["G"])
+        // POST /v1/outbound 会把 global-proxy 持久化到共享
+        // 存储（SharedConfig），后续经 makeEngine 构建的引擎
+        // 会绕过规则全走主策略组（Proxy），FINAL,DIRECT
+        // 失效。测完必须恢复原模式，不污染其它测试。
+        let previousMode = SharedConfig.outboundMode()
+        defer { SharedConfig.saveOutboundMode(previousMode) }
         let outbound = LocalAPI.dispatch(
             method: "POST", path: "/v1/outbound",
             body: ["mode": "proxy"],

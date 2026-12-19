@@ -104,11 +104,16 @@ enum GRPCConfig {
                       compression: compression)
     }
 
-    /// 兼容旧调用：返回 serviceName（gun 路径中段）。
+    /// 兼容旧调用：返回 serviceName（路径中段，剥掉
+    /// gun 的 /Tun 与 multi 的 /TunMulti 末段）。
     static func serviceName(node: ProxyNode) throws -> String {
         let parsed = try parse(node: node)
         var path = parsed.path
-        if path.hasSuffix("/Tun") { path.removeLast(4) }
+        if path.hasSuffix("/TunMulti") {
+            path.removeLast("/TunMulti".count)
+        } else if path.hasSuffix("/Tun") {
+            path.removeLast("/Tun".count)
+        }
         if path.hasPrefix("/") { path.removeFirst() }
         return path
     }

@@ -5,7 +5,8 @@ import Network
 
 // MARK: - Cron 表达式
 
-/// 五段 cron 表达式：分 时 日 月 周。
+/// cron 表达式：五段（分 时 日 月 周）或六段（秒 分 时 日 月 周，
+/// 手册 cronexp 两种都支持；五段时秒固定为 0）。
 /// 每段支持：`*`、`*/n`、`a`、`a-b`、`a-b/n`、逗号列表（可混合，如 `1,15,30-45/5`）；
 /// 月段支持 JAN-DEC、周段支持 SUN-SAT（大小写不敏感）；周 0 与 7 都表示周日。
 /// 日/周语义与标准 cron 一致：两段都受限时取「或」，一段为 `*` 时以另一段为准。
@@ -28,7 +29,7 @@ public struct CronExpression: Equatable, Sendable {
         public var errorDescription: String? {
             switch self {
             case .wrongFieldCount(let n):
-                return "cron 表达式应为五段（分 时 日 月 周），实际 \(n) 段"
+                return "cron 表达式应为五段（分 时 日 月 周）或六段（秒 分 时 日 月 周），实际 \(n) 段"
             case .invalidField(let field, let reason):
                 return "cron 字段「\(field)」无效：\(reason)"
             }
@@ -143,14 +144,16 @@ public struct CronExpression: Equatable, Sendable {
         return result
     }
 
-    /// 某时刻（按分钟粒度）是否命中。秒忽略。
+    /// 某时刻是否命中（精确到秒：六段按秒字段，五段秒固定为 0，
+    /// 与 nextDate 的触发时刻一致）。
     public func matches(date: Date, calendar: Calendar = .current) -> Bool {
-        let c = calendar.dateComponents([.minute, .hour, .day, .month, .weekday],
-                                        from: date)
-        guard let minute = c.minute, let hour = c.hour, let day = c.day,
-              let month = c.month, let weekday = c.weekday else { return false }
-        guard minutes.contains(minute), hours.contains(hour),
-              months.contains(month) else { return false }
+        let c = calendar.dateComponents(
+            [.second, .minute, .hour, .day, .month, .weekday], from: date)
+        guard let second = c.second, let minute = c.minute, let hour = c.hour,
+              let day = c.day, let month = c.month,
+              let weekday = c.weekday else { return false }
+        guard seconds.contains(second), minutes.contains(minute),
+              hours.contains(hour), months.contains(month) else { return false }
         return dayMatches(dayOfMonth: day, dayOfWeek: weekday - 1)
     }
 

@@ -115,7 +115,9 @@ public enum HostList {
             case "<ip-address>":
                 hit = GeoIPDatabase.isIPAddress(h)
             case "<simple-hostname>":
-                hit = !h.contains(".")
+                // 裸 IPv6 无 "."，但它是 IP 字面量不是简单主机名。
+                hit = !h.contains(".") && !h.contains(":")
+                    && !GeoIPDatabase.isIPAddress(h)
             default:
                 hit = RuleEngine.wildcardMatch(pattern: entry.pattern,
                                                value: h)

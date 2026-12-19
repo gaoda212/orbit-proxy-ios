@@ -424,8 +424,10 @@ public final class RuleEngine: @unchecked Sendable {
     }
 
     public static func isLocalDestination(_ host: String) -> Bool {
-        let h = host.lowercased()
-        if h.hasSuffix(".local") || !h.contains(".") { return true }
+        let h = host.trimmingCharacters(in: .whitespaces).lowercased()
+        // IP 字面量先按网段判定：裸 IPv6 不含 "."，不能落入
+        // 下面的单标签主机名分支，否则公网 IPv6 会被误判本地
+        // （global-proxy 绕过、IP-IS-PRIVATE 误命中）。
         if let ip = ipv4(h) {
             return ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10",
                     "127.0.0.0/8", "169.254.0.0/16",
@@ -434,13 +436,16 @@ public final class RuleEngine: @unchecked Sendable {
                 cidrContains(network: $0, ip: ip)
             }
         }
-        if h.contains(":") {
+        if ipv6Bytes(h) != nil {
             return ["::1/128", "fc00::/7", "fe80::/10",
                     "ff00::/8"].contains {
                 ipv6CIDRContains(network: $0, host: h)
             }
         }
-        return false
+        if h.hasSuffix(".local") { return true }
+        // 单标签主机名（printer / localhost）：含冒号的不是
+        // 主机名（多为非法 IPv6 字面量），不按本地处理。
+        return !h.isEmpty && !h.contains(".") && !h.contains(":")
     }
 
     func matches(_ rule: Rule, host: String, port: Int? = nil,
@@ -498,7 +503,9 @@ public final class RuleEngine: @unchecked Sendable {
             case "IPV6": return host.contains(":")
                 && GeoIPDatabase.isIPAddress(host)
             case "SIMPLE", "SIMPLE-HOSTNAME":
-                return !host.contains(".")
+                // 裸 IPv6 无 "."，但它是 IP 字面量不是简单主机名。
+                return !host.contains(".") && !host.contains(":")
+                    && !GeoIPDatabase.isIPAddress(host)
             default: return false
             }
         case "CELLULAR-CARRIER":
@@ -710,16 +717,25 @@ public final class RuleEngine: @unchecked Sendable {
         return false
     }
 
-    /// IP 或 CIDR（v4/v6）是否包含目标 IP；无 / 时按单地址精确匹配。
+    /// IP 或 CIDR（v4/v6）是否包含目标 IP；无 / 时按单地址
+    /// 精确匹配（按解析后字节比较，压缩/展开/大小写/方括号/
+    /// zone id 等写法等价，不做字符串相等）。
     public static func ipOrCIDRContains(network: String, ip: String) -> Bool {
         let text = network.trimmingCharacters(in: .whitespaces)
+        let target = ip.trimmingCharacters(in: .whitespaces)
         if !text.contains("/") {
-            return text.lowercased() == ip.lowercased()
+            if let a = ipv6Bytes(text), let b = ipv6Bytes(target) {
+                return a == b
+            }
+            if let a = ipv4(text), let b = ipv4(target) {
+                return a == b
+            }
+            return text.lowercased() == target.lowercased()
         }
-        if let value = ipv4(ip) {
+        if let value = ipv4(target) {
             return cidrContains(network: text, ip: value)
         }
-        return ipv6CIDRContains(network: text, host: ip)
+        return ipv6CIDRContains(network: text, host: target)
     }
 
     public static func isValidIPOrCIDR(_ value: String) -> Bool {
@@ -727,11 +743,26 @@ public final class RuleEngine: @unchecked Sendable {
         if !text.contains("/") {
             return GeoIPDatabase.isIPAddress(text)
         }
-        let seg = text.split(separator: "/")
-        guard seg.count == 2, let bits = Int(seg[1]) else { return false }
+        // 严格切分：fd00:://8、fd00::/8/、/8 均非法，
+        // 不能靠 split 省略空段蒙混过关。
+        let seg = text.split(separator: "/",
+                             omittingEmptySubsequences: false)
+        guard seg.count == 2,
+              let bits = prefixBits(String(seg[1])) else { return false }
         if ipv4(String(seg[0])) != nil { return (0...32).contains(bits) }
         if ipv6Bytes(String(seg[0])) != nil { return (0...128).contains(bits) }
         return false
+    }
+
+    /// CIDR 前缀长度：仅十进制数字（拒绝 +8 / -1 / 8x 等
+    /// Int() 会放行或误读的写法），范围由调用方按地址族校验。
+    static func prefixBits(_ s: String) -> Int? {
+        let text = s.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty,
+              text.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return nil
+        }
+        return Int(text)
     }
 
     /// DOMAIN-WILDCARD：* 任意串（含点）、? 单字符、
@@ -1181,30 +1212,45 @@ public final class RuleEngine: @unchecked Sendable {
     // MARK: - IP 工具
 
     static func ipv4(_ s: String) -> UInt32? {
-        let parts = s.split(separator: ".")
+        // 严格切分并只接受十进制数字段：1.2.3.4. / 1..2.3 /
+        // +1.2.3.4 均非法（与 inet_pton 口径一致）。
+        let text = s.trimmingCharacters(in: .whitespaces)
+        let parts = text.split(separator: ".",
+                               omittingEmptySubsequences: false)
         guard parts.count == 4 else { return nil }
         var v: UInt32 = 0
         for p in parts {
-            guard let n = UInt32(p), n <= 255 else { return nil }
+            guard !p.isEmpty,
+                  p.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let n = UInt32(p), n <= 255 else { return nil }
             v = (v << 8) | n
         }
         return v
     }
 
     static func cidrContains(network: String, ip: UInt32) -> Bool {
-        let seg = network.split(separator: "/")
+        let seg = network.trimmingCharacters(in: .whitespaces)
+            .split(separator: "/", omittingEmptySubsequences: false)
         guard seg.count == 2, let base = ipv4(String(seg[0])),
-              let bits = Int(seg[1]), (0...32).contains(bits) else { return false }
+              let bits = prefixBits(String(seg[1])),
+              (0...32).contains(bits) else { return false }
         if bits == 0 { return true }
         let mask: UInt32 = bits == 32 ? 0xFFFF_FFFF : (~UInt32(0) << (32 - bits))
         return (base & mask) == (ip & mask)
     }
 
     /// IPv6 CIDR：用 inet_pton 解析后逐字节比较前缀。
+    /// 基址与目标均经 ipv6Bytes 归一（压缩/展开/大小写、
+    /// [方括号]、%zone id 写法等价）；前缀长度严格校验，
+    /// ::1/128 只命中 ::1 本身、fe80::/10 覆盖 fe80–febf。
     static func ipv6CIDRContains(network: String, host: String) -> Bool {
-        let seg = network.split(separator: "/")
-        guard seg.count == 2, let bits = Int(seg[1]), (0...128).contains(bits),
-              let base = ipv6Bytes(String(seg[0])), let ip = ipv6Bytes(host) else { return false }
+        let seg = network.trimmingCharacters(in: .whitespaces)
+            .split(separator: "/", omittingEmptySubsequences: false)
+        guard seg.count == 2,
+              let bits = prefixBits(String(seg[1])),
+              (0...128).contains(bits),
+              let base = ipv6Bytes(String(seg[0])),
+              let ip = ipv6Bytes(host) else { return false }
         let full = bits / 8, rem = bits % 8
         for i in 0..<full where base[i] != ip[i] { return false }
         if rem > 0 {
@@ -1214,9 +1260,21 @@ public final class RuleEngine: @unchecked Sendable {
         return true
     }
 
+    /// IPv6 字面量 → 16 字节。容忍首尾空白、[::1] 方括号与
+    /// fe80::1%en0 zone id（与 GeoIPDatabase.parseIP 口径
+    /// 一致；zone 只标识接口、不影响网段归属）。压缩与展开
+    /// 写法由 inet_pton 统一解析。域名/IPv4 返回 nil。
     static func ipv6Bytes(_ s: String) -> [UInt8]? {
+        var text = s.trimmingCharacters(in: .whitespaces)
+        if text.hasPrefix("["), text.hasSuffix("]"), text.count > 2 {
+            text = String(text.dropFirst().dropLast())
+        }
+        if let zone = text.firstIndex(of: "%") {
+            text = String(text[..<zone])
+        }
+        guard text.contains(":") else { return nil }
         var addr = in6_addr()
-        guard inet_pton(AF_INET6, s, &addr) == 1 else { return nil }
+        guard inet_pton(AF_INET6, text, &addr) == 1 else { return nil }
         return withUnsafeBytes(of: &addr) { Array($0) }
     }
 }
