@@ -43,7 +43,6 @@ struct ProxyListView: View {
 
     private var content: some View {
             List {
-                hintSection
                 if state.profile.groups.isEmpty && state.profile.proxies.isEmpty {
                     EmptyStateView(systemImage: "point.3.connected.trianglepath.dotted",
                                    title: "没有节点或策略组",
@@ -231,34 +230,6 @@ struct ProxyListView: View {
             }
     }
 
-    /// 操作提示条：铅笔/左滑/右上 + 三种编辑方式一次说清；
-    /// 「管理节点」（多选删除）的唯一入口也在这里，不进「+」菜单。
-    private var hintSection: some View {
-        Section {
-            HStack(spacing: 8) {
-                Image(systemName: "hand.tap.fill")
-                    .foregroundStyle(.teal)
-                Text("点铅笔编辑 · 左滑删除 · 右上 + 新增/导入")
-                    .font(.footnote.weight(.medium))
-                    .lineLimit(2)
-                Spacer(minLength: 4)
-                OrbitCapsuleButton(title: "管理节点",
-                                   systemImage: "checklist",
-                                   tint: .teal) {
-                    showNodeManager = true
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .liquidGlassCapsule(tint: Color.teal.opacity(0.25),
-                                interactive: true)
-            .listRowInsets(EdgeInsets(top: 6, leading: 16,
-                                      bottom: 2, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-        }
-    }
-
     // MARK: - 策略组
 
     @ViewBuilder
@@ -292,116 +263,54 @@ struct ProxyListView: View {
         }
     }
 
-    /// 组头一行：组名 + 类型徽标 + 等高胶囊操作（高 32，
-    /// OrbitCapsuleButton，文字 lineLimit(1)+fixedSize 不竖排）。
-    /// 「全部测速」prominent 始终可见；宽度不够时先把「编辑」
-    /// 收进溢出菜单（…），再不够（大字号/窄分屏）把「用最快」
-    /// 与类型徽标也收起，组名截断让位、按钮不被挤压。
-    /// 宽屏（iPad/横屏）三胶囊全显。
+    /// 组头一行（FlClash 式卡片组头）：组名 + 类型 + 测速，
+    /// 其余（用最快/编辑/删除）收进溢出菜单，按钮永不挤压竖排。
     private func groupHeader(_ group: ProxyGroup) -> some View {
-        ViewThatFits(in: .horizontal) {
-            groupHeaderRow(group, mode: .full)
-            groupHeaderRow(group, mode: .editOverflow)
-            groupHeaderRow(group, mode: .compact)
-        }
-        .textCase(nil)
-    }
-
-    private enum GroupHeaderMode {
-        /// 用最快 / 编辑 / 全部测速三胶囊全显（组名完整才选此档）。
-        case full
-        /// 编辑收进 … 菜单，组名可截断。
-        case editOverflow
-        /// 用最快与编辑都进 … 菜单、隐藏类型徽标，只保全部测速。
-        case compact
-    }
-
-    private func groupHeaderRow(_ group: ProxyGroup,
-                                mode: GroupHeaderMode) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "square.stack.3d.up.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(OrbitTheme.accent)
             Text(group.name)
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                // full 档组名按完整宽度参与测量：放不下就落到
-                // 下一档（编辑进菜单）而不是挤压按钮；其余档
-                // 组名截断、优先保按钮。
-                .fixedSize(horizontal: mode == .full, vertical: false)
-                .layoutPriority(mode == .full ? 0 : -1)
-            if mode != .compact {
-                KindBadge(text: group.kind.rawValue)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
+                .lineLimit(1).truncationMode(.tail)
+                .layoutPriority(-1)
+            KindBadge(text: group.kind.rawValue)
+                .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 4)
-            HStack(spacing: 6) {
-                if group.kind == .select, mode != .compact {
-                    OrbitCapsuleButton(title: "用最快",
-                                       systemImage: "bolt.fill") {
-                        state.useFastest(group: group)
-                    }
-                    .accessibilityLabel("用最快，策略组 \(group.name)")
+            if state.testingGroups.contains(group.name) {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.small)
+                    Text("测试中…").font(.footnote.weight(.semibold)).lineLimit(1)
                 }
-                if mode == .full {
-                    OrbitCapsuleButton(title: "编辑",
-                                       systemImage: "pencil") {
-                        editingGroup = group
-                    }
-                    .accessibilityLabel("编辑策略组 \(group.name)")
-                } else {
-                    Menu {
-                        if group.kind == .select, mode == .compact {
-                            Button {
-                                state.useFastest(group: group)
-                            } label: {
-                                Label("用最快", systemImage: "bolt.fill")
-                            }
-                        }
-                        Button {
-                            editingGroup = group
-                        } label: {
-                            Label("编辑策略组", systemImage: "pencil")
-                        }
-                    } label: {
-                        // Menu 标签不能套 OrbitCapsuleButton（那是
-                        // Button），按胶囊同一口径复刻：高 32、
-                        // 水平内边距 12、液态玻璃胶囊，与相邻
-                        // 胶囊等高一行。
-                        Image(systemName: "ellipsis")
-                            .font(.footnote.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .frame(height: OrbitButtonMetrics.capsuleHeight)
-                            .foregroundStyle(OrbitTheme.accent)
-                            .liquidGlassCapsule(interactive: true)
-                    }
-                    .accessibilityLabel("更多操作，策略组 \(group.name)")
+                .padding(.horizontal, 12)
+                .frame(height: OrbitButtonMetrics.capsuleHeight)
+            } else {
+                OrbitCapsuleButton(title: "全部测速",
+                                   systemImage: "speedometer",
+                                   prominent: true, tint: .teal) {
+                    Task { await state.testGroup(group) }
                 }
-                if state.testingGroups.contains(group.name) {
-                    // 测试中占位与胶囊等高（32），组头不跳高。
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.small)
-                        Text("测试中…")
-                            .font(.footnote.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel("全部测速策略组 \(group.name)")
+            }
+            Menu {
+                if group.kind == .select {
+                    Button { state.useFastest(group: group) } label: {
+                        Label("用最快", systemImage: "bolt.fill")
                     }
+                }
+                Button { editingGroup = group } label: {
+                    Label("编辑策略组", systemImage: "pencil")
+                }
+                Button(role: .destructive) { deletingGroup = group } label: {
+                    Label("删除策略组", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.footnote.weight(.semibold))
                     .padding(.horizontal, 12)
                     .frame(height: OrbitButtonMetrics.capsuleHeight)
-                    .accessibilityLabel("策略组 \(group.name) 测试中")
-                } else {
-                    OrbitCapsuleButton(title: "全部测速",
-                                       systemImage: "speedometer",
-                                       prominent: true,
-                                       tint: .teal) {
-                        Task { await state.testGroup(group) }
-                    }
-                    .accessibilityLabel("全部测速策略组 \(group.name)")
-                }
+                    .foregroundStyle(OrbitTheme.accent)
+                    .liquidGlassCapsule(interactive: true)
             }
-            .layoutPriority(1)
+            .accessibilityLabel("更多操作，策略组 \(group.name)")
         }
         .textCase(nil)
     }
@@ -452,7 +361,7 @@ struct ProxyListView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     if let node = state.profile.proxy(named: member), let host = node.host {
-                        Text("\(host):\(node.port.map(String.init) ?? "")")
+                        Text("\(node.kind.rawValue) · \(host):\(node.port.map(String.init) ?? "")")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -465,11 +374,9 @@ struct ProxyListView: View {
                     }
                 }
                 Spacer()
-                if let node = state.profile.proxy(named: member) {
-                    KindBadge(text: node.kind.rawValue)
-                    if node.kind != .direct && node.kind != .reject {
-                        latencyColumn(ms: state.latencies[member])
-                    }
+                if let node = state.profile.proxy(named: member),
+                   node.kind != .direct, node.kind != .reject {
+                    LatencyPill(ms: state.latencies[member])
                 }
             }
             .padding(.vertical, 2)
@@ -569,7 +476,7 @@ struct ProxyListView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     if let host = node.host {
-                        Text("\(host):\(node.port.map(String.init) ?? "")")
+                        Text("\(node.kind.rawValue) · \(host):\(node.port.map(String.init) ?? "")")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -577,8 +484,7 @@ struct ProxyListView: View {
                     }
                 }
                 Spacer()
-                KindBadge(text: node.kind.rawValue)
-                latencyColumn(ms: state.latencies[node.name])
+                LatencyPill(ms: state.latencies[node.name])
             }
             .padding(.vertical, 2)
             .contentShape(Rectangle())
@@ -620,15 +526,6 @@ struct ProxyListView: View {
                 Label("测速", systemImage: "speedometer")
             }
             .tint(.teal)
-        }
-    }
-
-    /// 节点行右侧延迟列：ms 胶囊 + 同色延迟条（颜色分档），
-    /// 未测显示「—」与空轨道。
-    private func latencyColumn(ms: Int?) -> some View {
-        VStack(alignment: .trailing, spacing: 5) {
-            LatencyPill(ms: ms)
-            LatencyBar(ms: ms)
         }
     }
 

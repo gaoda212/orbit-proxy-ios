@@ -4,7 +4,7 @@ import SwiftUI
 /// 详情/清空，含累计流量清零）与运行日志两个分段，设置页不再重复；
 /// 顶部大玻璃胶囊切换（运行日志带条数徽标，一眼可见不藏二级）。
 /// 页面可见时每 3 秒自动刷新请求记录。
-/// embedded=true 时不自带 NavigationStack，供首页快捷入口 push 直达
+/// embedded=true 时不自带 NavigationStack，供 push 直达
 /// 运行日志分段（initialSegment=1）。
 struct LogView: View {
     var embedded = false

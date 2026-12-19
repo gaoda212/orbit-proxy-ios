@@ -5,7 +5,7 @@ import CryptoKit
 /// 数据与导入 > 当前网络与维护 > 关于。MITM CA 证书、本地 API
 /// 与自动化、备份与恢复、关于 Orbit 为 push 二级页。
 /// 活动类不在此重复：请求记录/运行日志/累计流量与清空在「请求」，
-/// 诊断只有一个主入口（首页快捷宫格「诊断」），远程资源刷新在
+/// 诊断只有一个主入口（首页下方「诊断」），远程资源刷新在
 /// 「配置 > 远程资源」。扫码导入在「配置 > 导入导出」，MITM
 /// 开关与域名编辑在「配置 > 内容编辑 > MITM」，此处不重复。
 struct SettingsView: View {
@@ -13,7 +13,6 @@ struct SettingsView: View {
     @EnvironmentObject var vpn: VPNManager
     @State private var latencyMode: LatencyMode = SharedConfig.latencyMode()
     @State private var geoIPStatus: String? = SharedConfig.geoIPStatus()
-    @State private var outboundMode: String = SharedConfig.outboundMode()
     @State private var showClearLatencyConfirm = false
     @State private var networkSnapshot = NetworkInfoProvider.shared.current()
     @State private var loglevel: String = "notify"
@@ -40,7 +39,6 @@ struct SettingsView: View {
             .onAppear {
                 latencyMode = SharedConfig.latencyMode()
                 geoIPStatus = SharedConfig.geoIPStatus()
-                outboundMode = SharedConfig.outboundMode()
                 networkSnapshot = NetworkInfoProvider.shared.current()
                 loglevel = state.profile.general["loglevel"]
                     ?? "notify"
@@ -80,19 +78,6 @@ struct SettingsView: View {
             .onChange(of: latencyMode) { mode in
                 SharedConfig.saveLatencyMode(mode)
                 state.log("测速模式切换为\(mode.displayName)")
-            }
-            Picker(selection: $outboundMode) {
-                Text("按规则").tag("rule")
-                Text("全局代理").tag("global-proxy")
-                Text("全部直连").tag("direct")
-            } label: {
-                OrbitIconLabel(title: "出站模式",
-                               systemImage: "arrow.triangle.branch",
-                               tint: OrbitTheme.accent)
-            }
-            .onChange(of: outboundMode) { mode in
-                SharedConfig.saveOutboundMode(mode)
-                state.log("出站模式切换为 \(mode)（运行中的隧道需重启连接生效）")
             }
             if let geoIPStatus {
                 HStack(alignment: .top, spacing: 8) {
@@ -257,7 +242,7 @@ struct SettingsView: View {
                                tint: .blue)
         } footer: {
             Text("请求记录、运行日志与累计流量（含清空）在「请求」页；"
-                 + "连接/DNS/脚本诊断在首页快捷宫格「诊断」。")
+                 + "出站模式在首页切换；诊断在首页下方。")
         }
     }
 

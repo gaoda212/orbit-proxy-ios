@@ -63,10 +63,10 @@ struct ContentView: View {
         /// 侧边栏二级说明（一句话说清该一级页管什么，iPhone Tab 不显示）。
         var subtitle: String {
             switch self {
-            case .home: return "连接、流量与总览"
+            case .home: return "连接、当前节点与模式"
             case .proxy: return "策略组、节点与测速"
             case .logs: return "请求记录与 App 日志"
-            case .profile: return "配置库、模块与内容"
+            case .profile: return "配置库与内容编辑"
             case .settings: return "偏好、证书与数据"
             }
         }

@@ -1,35 +1,20 @@
 import SwiftUI
 import NetworkExtension
 
-/// 首页：连接 + 快捷（参考 Surge/FlClash/Pipe 的首页定位）。
-/// 大连接卡一卡整合（状态大标题 + 模式副标题 + 流量波形 +
-/// 电源按钮 + 上/下行速率与累计 + 当前组/节点点按编辑 + Tailnet
-/// 状态行 + 规则/全局/直连分段，信息层级参考常见代理客户端
-/// 首页排布，视觉与实现为 Orbit 自有）+ 快捷入口宫格
-/// （新增节点/导入节点/规则/诊断/运行日志/编辑配置，
-/// 一级直达不藏二级）+ 当前配置摘要 + 最近请求。
-/// 菜单口径：磁贴名 = 目标页标题（新增节点/导入节点/规则/
-/// 编辑配置），不另造叫法；表单类（新增/导入/编辑当前组节点）
-/// 走 sheet，列表类（规则/诊断/日志/编辑配置/策略/脚本）
-/// 走 push，与 ContentView 的返回路径约定一致。策略组与节点
-/// 的主入口是「策略」Tab，首页只留快捷与摘要跳转，不再在
-/// 摘要里把节点/策略组拆成两个同目的地入口。
-/// 页面可见时每 2 秒刷新流量与延迟（速率由此估算）。
-/// 视觉：头卡渐变氛围 + 轨道环 + 玻璃宫格，与旧版一眼可辨；
-/// 低版本材质回退见 LiquidGlass.swift。
+/// 首页只做连接（学 Hiddify/SFI：大连接钮 + 当前节点卡 +
+/// 模式分段，导入在右上 +，见 docs/design-reference.md）。
+/// 状态 → 电源 → 当前节点卡（点按进策略切换）→ 规则/全局/
+/// 直连 → 速率波形；无节点给订阅导入/新增节点；下方只留
+/// 诊断一行。不再堆快捷宫格/摘要/最近请求（与各 Tab 重复）。
+/// 页面可见时每 2 秒刷新流量与延迟。
 struct HomeView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var vpn: VPNManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var haloPhase = false
-    @State private var detailRecord: TrafficRecord?
     @State private var showNewNode = false
-    @State private var showNewTailscaleNode = false
-    @State private var showImportChoice = false
     @State private var showSubscriptionImport = false
     @State private var showImportNodes = false
-    @State private var editingCurrentNode: ProxyNode?
-    @State private var editingCurrentGroup: ProxyGroup?
     /// 出站模式（大连接卡副标题与卡内分段共用；持久化口径
     /// 与 OutboundModeCard / 设置页一致，见 onChange）。
     @State private var outboundMode: OutboundMode =
@@ -48,13 +33,32 @@ struct HomeView: View {
         NavigationStack {
             List {
                 connectionSection
-                quickActionsSection
-                summarySection
-                recentSection
+                if state.profile.proxies.isEmpty {
+                    emptyNodesSection
+                }
+                diagnosticsLinkSection
             }
             .orbitListStyle(accent: vpn.isOn ? OrbitTheme.success
                                              : OrbitTheme.accent)
             .navigationTitle("Orbit")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button { showSubscriptionImport = true } label: {
+                            Label("订阅导入", systemImage: "arrow.down.circle")
+                        }
+                        Button { showImportNodes = true } label: {
+                            Label("导入节点", systemImage: "link.badge.plus")
+                        }
+                        Button { showNewNode = true } label: {
+                            Label("新增节点", systemImage: "plus")
+                        }
+                    } label: {
+                        OrbitGlassPlusLabel(tint: OrbitTheme.accent)
+                    }
+                    .accessibilityLabel("订阅导入、导入节点或新增节点")
+                }
+            }
             .refreshable {
                 state.refreshTraffic()
                 state.refreshLatencies()
@@ -78,17 +82,8 @@ struct HomeView: View {
             .onChange(of: outboundMode) { newMode in
                 SharedConfig.saveOutboundMode(newMode.rawValue)
             }
-            .sheet(item: $detailRecord) { record in
-                TrafficRecordDetailView(record: record)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-            }
             .sheet(isPresented: $showNewNode) {
                 NodeEditorView(editing: nil).environmentObject(state)
-            }
-            .sheet(isPresented: $showNewTailscaleNode) {
-                NodeEditorView(editing: nil, presetKind: .tailscale)
-                    .environmentObject(state)
             }
             .sheet(isPresented: $showSubscriptionImport) {
                 SubscriptionImportView()
@@ -99,20 +94,57 @@ struct HomeView: View {
             .sheet(isPresented: $showImportNodes) {
                 ImportNodesView().environmentObject(state)
             }
-            .sheet(item: $editingCurrentNode) { node in
-                NodeEditorView(editing: node).environmentObject(state)
+        }
+    }
+
+    private var hasTailnet: Bool {
+        state.profile.proxies.contains { $0.kind == .tailscale }
+            || !state.profile.tailscaleSections.isEmpty
+    }
+
+    /// 无节点空状态（Hiddify/SFI 式）：首页只给两个动作，
+    /// 不让用户先去别的 Tab 找入口。
+    private var emptyNodesSection: some View {
+        Section {
+            VStack(spacing: 10) {
+                Text("还没有节点").font(.headline)
+                Text("导入订阅，或手动新增一个节点后即可连接。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button { showSubscriptionImport = true } label: {
+                    Label("订阅导入", systemImage: "arrow.down.circle")
+                }
+                .orbitPrimaryButton()
+                Button { showNewNode = true } label: {
+                    Label("新增节点", systemImage: "plus")
+                }
+                .orbitSecondaryButton()
             }
-            .sheet(item: $editingCurrentGroup) { group in
-                GroupEditorView(editing: group).environmentObject(state)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+    }
+
+    private var diagnosticsLinkSection: some View {
+        Section {
+            NavigationLink { DiagnosticsView() } label: {
+                HStack(spacing: 10) {
+                    OrbitIconBadge(systemImage: "stethoscope", tint: .orange, size: 30)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("诊断").font(.subheadline.weight(.semibold))
+                        Text("连接、DNS、内存与引擎状态")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
             }
-            .confirmationDialog("导入节点", isPresented: $showImportChoice,
-                                titleVisibility: .visible) {
-                Button("订阅导入") { showSubscriptionImport = true }
-                Button("导入节点") { showImportNodes = true }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("「订阅导入」用订阅链接一键拉取；「导入节点」粘贴 ss:// / trojan:// 等分享链接批量导入；扫码导入在「配置 > 导入导出」。")
-            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -130,13 +162,9 @@ struct HomeView: View {
         Section {
             VStack(spacing: 16) {
                 statusHeader
-                waveform
                 powerButton
-                rateRow
-                Divider()
                 connectionInfo
-                tailnetRow
-                Divider()
+                if hasTailnet { tailnetRow }
                 VStack(alignment: .leading, spacing: 6) {
                     OutboundModeSegmented(profile: state.profile,
                                           mode: $outboundMode)
@@ -144,6 +172,9 @@ struct HomeView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                Divider()
+                rateRow
+                waveform
                 if let error = vpn.lastError {
                     errorBanner(error)
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -189,76 +220,6 @@ struct HomeView: View {
                                     style: .continuous))
         .animation(.easeInOut(duration: 0.6), value: vpn.isOn)
         .accessibilityHidden(true)
-    }
-
-    // MARK: - 快捷入口（一级直达）
-
-    private var quickActionsSection: some View {
-        Section {
-            LiquidGlassContainer(spacing: 12) {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                    GridItem(.flexible(), spacing: 12),
-                                    GridItem(.flexible(), spacing: 12)],
-                          spacing: 12) {
-                    Button { showNewNode = true } label: {
-                        OrbitGlassActionTile(
-                            title: "新增节点", subtitle: "手动填写参数",
-                            systemImage: "plus.circle.fill", tint: .teal)
-                    }
-                    .buttonStyle(.plain)
-                    Button { showImportChoice = true } label: {
-                        OrbitGlassActionTile(
-                            title: "导入节点", subtitle: "订阅导入 / 分享链接",
-                            systemImage: "link.badge.plus", tint: .blue)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        RuleListView()
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "规则",
-                            subtitle: "\(state.profile.rules.count) 条 · 点按编辑",
-                            systemImage: "list.bullet.rectangle", tint: .indigo)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        DiagnosticsView()
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "诊断", subtitle: "连接 / DNS / 脚本",
-                            systemImage: "stethoscope", tint: .orange)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        LogView(initialSegment: 1, embedded: true)
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "运行日志", subtitle: "App 与 Tunnel",
-                            systemImage: "text.alignleft", tint: .gray)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        ProfileEditView()
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "编辑配置", subtitle: "段落文本直接编辑",
-                            systemImage: "square.and.pencil",
-                            tint: OrbitTheme.accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .frame(maxWidth: 760)
-            .frame(maxWidth: .infinity)
-            .listRowInsets(EdgeInsets(top: 6, leading: 16,
-                                      bottom: 6, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-        } header: {
-            OrbitSectionHeader(title: "快捷入口",
-                               systemImage: "square.grid.2x2.fill",
-                               tint: OrbitTheme.accent)
-        }
     }
 
     private var powerButton: some View {
@@ -448,30 +409,7 @@ struct HomeView: View {
     private var tailnetRow: some View {
         let nodes = state.profile.proxies.filter { $0.kind == .tailscale }
         let sections = state.profile.tailscaleSections
-        if nodes.isEmpty && sections.isEmpty {
-            Button {
-                showNewTailscaleNode = true
-            } label: {
-                HStack(spacing: 10) {
-                    OrbitIconBadge(
-                        systemImage:
-                            "point.3.connected.trianglepath.dotted",
-                        tint: .secondary, size: 24)
-                    Text("Tailnet").font(.subheadline)
-                    Spacer()
-                    Text("未配置 · 新增 Tailscale 节点")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Tailnet 未配置，点按新增 Tailscale 节点")
-        } else {
+        Group {
             HStack(spacing: 10) {
                 OrbitIconBadge(
                     systemImage: "point.3.connected.trianglepath.dotted",
@@ -510,83 +448,36 @@ struct HomeView: View {
         return names.joined(separator: "、")
     }
 
+    /// 当前节点卡（Hiddify 式）：一整行点按进策略页切换，
+    /// 不在首页再放编辑铅笔/组编辑等第二套入口。
     private var connectionInfo: some View {
-        VStack(spacing: 12) {
-            // 当前组 / 节点卡可点进编辑（铅笔图标明示，不藏长按）。
-            Button {
-                if let name = state.currentGroupName,
-                   let group = state.profile.group(named: name) {
-                    editingCurrentGroup = group
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    infoRow(title: "当前策略组",
-                            systemImage: "point.3.connected.trianglepath.dotted",
-                            tint: .teal,
-                            value: state.currentGroupName ?? "—")
-                    if state.currentGroupName != nil { editHint }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(state.currentGroupName == nil)
-            Button {
-                if let node = state.profile.proxy(
-                    named: state.currentNodeName),
-                   node.kind != .direct, node.kind != .reject {
-                    editingCurrentNode = node
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    OrbitIconBadge(systemImage: "arrow.up.forward.circle.fill",
-                                   tint: OrbitTheme.success, size: 24)
-                    Text("预计出口")
-                    Spacer()
+        NavigationLink { ProxyListView(embedded: true) } label: {
+            HStack(spacing: 12) {
+                NodeRegionBadge(
+                    name: state.currentNodeName,
+                    kind: state.profile.proxy(named: state.currentNodeName)?.kind,
+                    selected: vpn.isOn, size: 40)
+                VStack(alignment: .leading, spacing: 2) {
                     Text(state.currentNodeName)
-                        .foregroundStyle(.secondary)
+                        .font(.headline).foregroundStyle(.primary)
+                        .lineLimit(1).truncationMode(.middle)
+                    Text(state.currentGroupName.map { "策略组 \($0) · 点按切换" }
+                         ?? "点按切换节点")
+                        .font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                    LatencyPill(ms: state.currentLatency)
-                    // DIRECT/REJECT 不是可编辑节点，不挂假铅笔入口。
-                    if let node = state.profile.proxy(
-                        named: state.currentNodeName),
-                       node.kind != .direct, node.kind != .reject {
-                        editHint
-                    }
                 }
-                .contentShape(Rectangle())
+                Spacer(minLength: 8)
+                LatencyPill(ms: state.currentLatency)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
-            if let groupName = state.currentGroupName,
-               let selected = state.selections[groupName],
-               selected != state.currentNodeName {
-                infoRow(title: "组内选择",
-                        systemImage: "checkmark.circle.fill",
-                        tint: OrbitTheme.accent,
-                        value: selected)
-            }
+            .padding(12)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .liquidGlassCapsule(interactive: true)
         }
-        .font(.subheadline)
-    }
-
-    private var editHint: some View {
-        Image(systemName: "pencil.circle.fill")
-            .font(.body)
-            .foregroundStyle(OrbitTheme.accent)
-            .accessibilityLabel("点按编辑")
-    }
-
-    private func infoRow(title: String, systemImage: String,
-                         tint: Color, value: String) -> some View {
-        HStack(spacing: 10) {
-            OrbitIconBadge(systemImage: systemImage, tint: tint, size: 24)
-            Text(title)
-            Spacer()
-            Text(value)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("当前节点 \(state.currentNodeName)，点按切换")
     }
 
     private func errorBanner(_ error: String) -> some View {
@@ -621,129 +512,9 @@ struct HomeView: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: - 配置摘要与快捷操作
-
-    private var summarySection: some View {
-        Section {
-            HStack(spacing: 8) {
-                // 策略组与节点的唯一主入口是「策略」页：摘要只留
-                // 一个入口并报清两类计数，不再拆成两个同目的地磁贴；
-                // 规则已在上方快捷宫格一级直达，摘要不重复挂。
-                NavigationLink {
-                    ProxyListView(embedded: true)
-                } label: {
-                    summaryLinkItem(
-                        title: "策略",
-                        detail: "\(state.profile.groups.count) 个策略组 · \(state.profile.proxies.count) 个节点",
-                        systemImage: "point.3.connected.trianglepath.dotted",
-                        tint: .teal)
-                }
-                .buttonStyle(.plain)
-                NavigationLink {
-                    ScriptEditorListView()
-                } label: {
-                    summaryLinkItem(
-                        title: "脚本",
-                        detail: "\(state.profile.scripts.count) 个脚本",
-                        systemImage: "curlybraces", tint: .purple)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.vertical, 6)
-            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-
-            if state.issues.contains(where: { $0.level == .error }) {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(OrbitTheme.warning)
-                    Text("配置有 \(state.issues.filter { $0.level == .error }.count) 个错误，见「配置」Tab")
-                        .font(.subheadline)
-                }
-                .accessibilityElement(children: .combine)
-            }
-
-            // 整行次操作：次按钮规范（高 44），不自写 frame/padding/字重。
-            Button {
-                Task { await state.testAllNodes() }
-            } label: {
-                HStack(spacing: 8) {
-                    if state.isTestingAllNodes {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "speedometer")
-                    }
-                    Text(state.isTestingAllNodes ? "测速中…" : "全部测速")
-                }
-            }
-            .orbitSecondaryButton()
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .disabled(state.isTestingLatencies)
-
-        } header: {
-            OrbitSectionHeader(title: "当前配置", systemImage: "doc.text.fill",
-                               tint: .blue)
-        }
-    }
-
-    /// 当前配置摘要项：标题 = 目标页标题，副行报计数，右侧
-    /// chevron 明示 push（与快捷宫格的 sheet 表单区分返回路径）。
-    private func summaryLinkItem(title: String, detail: String,
-                                 systemImage: String,
-                                 tint: Color) -> some View {
-        HStack(spacing: 10) {
-            OrbitIconBadge(systemImage: systemImage, tint: tint, size: 30)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            Spacer(minLength: 4)
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title)，\(detail)")
-    }
-
-    // MARK: - 最近请求
-
-    private var recentSection: some View {
-        Section {
-            if state.trafficRecords.isEmpty {
-                EmptyStateView(systemImage: "tray",
-                               title: "暂无请求记录",
-                               message: "开启连接并产生流量后，最近的请求会显示在这里。")
-            } else {
-                ForEach(state.trafficRecords.prefix(5)) { record in
-                    Button {
-                        detailRecord = record
-                    } label: {
-                        TrafficRecordRow(record: record)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        } header: {
-            OrbitSectionHeader(title: "最近请求",
-                               systemImage: "clock.arrow.circlepath",
-                               count: state.trafficRecords.isEmpty
-                                   ? nil : state.trafficRecords.count,
-                               tint: .orange)
-        }
-    }
 }
 
-/// 一条请求记录行（首页最近请求与请求页共用）：
+/// 一条请求记录行（请求页使用）：
 /// 成败图标徽标 + 主机/策略规则 + 时间与流量右对齐。
 struct TrafficRecordRow: View {
     let record: TrafficRecord

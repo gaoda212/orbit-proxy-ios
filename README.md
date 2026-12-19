@@ -11,6 +11,17 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 
 ## 当前状态（2026-12-19）
 
+- **界面重构（2026-12-19，学开源代理 App）**：对照 Hiddify /
+  sing-box SFI / FlClash / Streisand / v2rayNG 的信息层级
+  （见 [docs/design-reference.md](docs/design-reference.md)，只借鉴
+  组织不搬 GPL 代码/资产）瘦身五 Tab。首页只做连接：状态 →
+  大电源钮 → 当前节点卡（点按进策略切换）→ 规则/全局/直连 →
+  速率波形，右上 + 导入/新增，无节点给订阅导入/新增节点，
+  下方只留诊断一行；删六宫格/配置摘要/最近请求等与各 Tab
+  重复的入口。策略组头只留组名+类型+全部测速，用最快/编辑/
+  删除收进溢出菜单；节点行只留地区/名称/协议·地址/延迟胶囊；
+  删操作提示条。出站模式只在首页，设置不再重复。按钮统一
+  液态玻璃规范不变。
 - **iOS 16 可用性修复**：`selectionDisabled` 为 iOS 17+ API，
   部署目标 iOS 16 下改为 `orbitSelectionDisabled` 兼容封装
   （iOS 17+ 走系统实现，iOS 16 回退不参与命中测试）；全仓
