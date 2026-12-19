@@ -79,9 +79,9 @@ final class LocalAPIServer {
                 }?.value
                 let bearer = head.headers.first {
                     $0.name.lowercased() == "authorization"
-                }?.value.flatMap {
-                    $0.lowercased().hasPrefix("bearer ")
-                        ? String($0.dropFirst(7)) : nil
+                }?.value.flatMap { (value: String) -> String? in
+                    value.lowercased().hasPrefix("bearer ")
+                        ? String(value.dropFirst(7)) : nil
                 }
                 let queryKey: String? = URLComponents(string: path)?
                     .queryItems?
