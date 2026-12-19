@@ -155,10 +155,12 @@ final class VPNManager: ObservableObject {
             if proto.includeAllNetworks {
                 proto.excludeLocalNetworks =
                     !flag("include-local-networks")
-                proto.excludeAPNs = !flag("include-apns")
-                proto.excludeCellularServices =
-                    !flag("include-cellular-services")
                 if #available(iOS 16.4, *) {
+                    proto.excludeAPNs = !flag("include-apns")
+                    proto.excludeCellularServices =
+                        !flag("include-cellular-services")
+                }
+                if #available(iOS 17.4, *) {
                     proto.excludeDeviceCommunication =
                         !flag("include-device-communication")
                 }

@@ -2553,6 +2553,72 @@ mod server_tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// 内存通道确定性版：双 peer 握手 + 服务端解密 A 包、
+    /// allowed-ips 路由选 B、再加密转发给 B，全程无 socket、
+    /// 无时序依赖，CI 必跑。
+    #[test]
+    fn in_memory_handshake_and_peer_forwarding() {
+        let server_private = random_key();
+        let server_public = public_from_private(&server_private);
+        let a_private = random_key();
+        let a_public = public_from_private(&a_private);
+        let b_private = random_key();
+        let b_public = public_from_private(&b_private);
+
+        // 服务端两侧 responder 会话 + A/B initiator。
+        let mut server_a =
+            PeerCrypto::new(server_private, a_public, [0u8; 32], None);
+        let mut server_b =
+            PeerCrypto::new(server_private, b_public, [0u8; 32], None);
+        let mut a =
+            PeerCrypto::new(a_private, server_public, [0u8; 32], None);
+        let mut b =
+            PeerCrypto::new(b_private, server_public, [0u8; 32], None);
+
+        let resp = server_a.handle_initiation(&a.create_initiation())
+            .expect("server handles A initiation");
+        a.handle_response(&resp).expect("A handles response");
+        let resp = server_b.handle_initiation(&b.create_initiation())
+            .expect("server handles B initiation");
+        b.handle_response(&resp).expect("B handles response");
+        // key confirmation：B 先发空 transport 确认会话，
+        // 服务端才能向 B 发送。
+        let confirm = b.encrypt_transport(&[]).expect("B confirm");
+        server_b.decrypt_transport(&confirm).expect("server confirms B");
+
+        // A 发内层包 dst=10.0.0.3（B）。
+        let mut packet = vec![0u8; 28];
+        packet[0] = 0x45;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 3]);
+        packet[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+        let encrypted = a.encrypt_transport(&packet).expect("A encrypt");
+        let plain = server_a.decrypt_transport(&encrypted)
+            .expect("server decrypts A packet");
+        // WG transport 明文填充到 16 字节倍数，比较前缀。
+        assert!(plain.starts_with(&packet));
+
+        // allowed-ips 路由：dst 10.0.0.3 应选 B（下标 1）。
+        let allowed = vec![
+            vec![IpNet::parse("10.0.0.2/32").unwrap()],
+            vec![IpNet::parse("10.0.0.3/32").unwrap()],
+        ];
+        let dst = ip_packet_dst(&plain).expect("dst ip");
+        assert_eq!(route_peer(&allowed, dst), Some(1));
+
+        // 服务端加密转发给 B，B 解密得原包。
+        let forwarded = server_b.encrypt_transport(&plain)
+            .expect("server encrypts to B");
+        let received = b.decrypt_transport(&forwarded)
+            .expect("B decrypts forwarded packet");
+        assert!(received.starts_with(&packet));
+    }
+
+    // UDP socket 版：真实 listen port + 引擎转发。此前 CI
+    // 10s 超时根因是明文填充使 plain == packet 永不成立，
+    // 已改填充感知比较；内存版另行覆盖逻辑确定性。
     #[tokio::test]
     async fn listen_port_handshake_and_peer_forwarding() {
         // 环境预检：UDP loopback 不可用（沙箱/CI 限制）时
@@ -2785,7 +2851,7 @@ mod server_tests {
                         if let Ok(plain) =
                             b_crypto.decrypt_transport(&buf[..n])
                         {
-                            if plain == packet {
+                            if plain.starts_with(&packet) {
                                 break plain;
                             }
                         }
@@ -2805,6 +2871,6 @@ mod server_tests {
                 ),
             }
         };
-        assert_eq!(plain, packet);
+        assert!(plain.starts_with(&packet));
     }
 }

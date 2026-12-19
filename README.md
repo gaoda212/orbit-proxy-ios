@@ -20,7 +20,7 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
   enable_rust_protocols，Rust 内核+协议库编进 iOS）均已全绿
   （运行 #47/#48）；后续轮次以最新运行为准。Rust 核心
   host 测试 `cargo test -p orbit-protocol` 71 项通过
-  （含互通轮新增 XUDP 测试）。CI #66/#67/#69/#70 报错已修复（LocalAPI 头取值改显式循环、WG 转发测试补 key confirmation 与多余握手响应排空）
+  （含互通轮新增 XUDP 测试）。CI #66/#67/#69/#70/#71 报错已修复（节点编辑表单补齐 socks5-tls/h2-connect/anytls/ssh/masque/ssr/naive/shadowquic、ScriptScheduler 网络回调 MainActor 隔离、excludeAPNs/Cellular iOS 16.4 与 excludeDeviceCommunication iOS 17.4 守卫；WG 转发测试超时根因为 transport 明文填充使等值比较永不成立，改填充感知比较并新增内存通道确定性测试）
   （多行范围下标、DNSQuestion 重名、SSID Setting 解析、
   WG 转发测试确定性、LocalAPI query 鉴权解析等），
   以最新运行结果为准。

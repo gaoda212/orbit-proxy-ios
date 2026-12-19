@@ -334,15 +334,17 @@ final class ScriptScheduler: ObservableObject {
         let monitor = NWPathMonitor()
         pathMonitor = monitor
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
             let signature = "\(path.status)-"
                 + "\(path.usesInterfaceType(.wifi))-"
                 + "\(path.usesInterfaceType(.cellular))"
-            if let last = self.lastPathSignature,
-               last != signature {
-                self.fireEvent("network-changed")
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let last = self.lastPathSignature,
+                   last != signature {
+                    self.fireEvent("network-changed")
+                }
+                self.lastPathSignature = signature
             }
-            self.lastPathSignature = signature
         }
         monitor.start(queue: DispatchQueue(
             label: "orbit.script.network"))

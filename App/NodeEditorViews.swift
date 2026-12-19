@@ -32,6 +32,10 @@ struct NodeEditorView: View {
         (.snell, "Snell"), (.wireguard, "WireGuard"),
         (.tailscale, "Tailscale"), (.trusttunnel, "TrustTunnel"),
         (.socks5, "SOCKS5"), (.http, "HTTP"), (.https, "HTTPS"),
+        (.socks5TLS, "SOCKS5-TLS"), (.h2Connect, "H2-CONNECT"),
+        (.anytls, "AnyTLS"), (.ssh, "SSH"), (.masque, "MASQUE"),
+        (.ssr, "SSR"), (.naive, "NaiveProxy"),
+        (.shadowquic, "ShadowQUIC"),
         (.direct, "DIRECT"), (.reject, "REJECT"),
     ]
 
@@ -106,6 +110,37 @@ struct NodeEditorView: View {
         case .https:
             return [("sni", "SNI", false),
                     ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
+        case .socks5TLS:
+            return [("sni", "SNI", false),
+                    ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
+        case .h2Connect:
+            return [("sni", "SNI", false),
+                    ("path", "路径 path", false)]
+        case .anytls:
+            return [("sni", "SNI", false),
+                    ("idle-session-check-interval", "空闲检查间隔 s", false),
+                    ("idle-session-timeout", "空闲超时 s", false),
+                    ("min-idle-session", "最小空闲会话", false)]
+        case .ssh:
+            return [("private-key", "私钥 private-key", true),
+                    ("private-key-passphrase", "私钥口令", true),
+                    ("host-key", "主机公钥 host-key", false)]
+        case .masque:
+            return [("sni", "SNI", false),
+                    ("path", "路径 path", false)]
+        case .ssr:
+            return [("encrypt-method", "加密方式", false),
+                    ("protocol", "协议 protocol", false),
+                    ("protocol-param", "协议参数", false),
+                    ("obfs", "混淆 obfs", false),
+                    ("obfs-param", "混淆参数", false)]
+        case .naive:
+            return [("sni", "SNI", false),
+                    ("padding", "Padding", false)]
+        case .shadowquic:
+            return [("sni", "SNI", false),
+                    ("alpn", "ALPN", false),
+                    ("congestion-control", "拥塞控制", false)]
         case .socks5, .http, .direct, .reject:
             return []
         }
