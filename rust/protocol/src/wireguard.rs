@@ -2660,7 +2660,7 @@ mod server_tests {
                 panic!("send initiation failed: {e}");
             }
             match tokio::time::timeout(
-                Duration::from_millis(200),
+                Duration::from_millis(500),
                 b_socket.recv_from(&mut buf),
             )
             .await
@@ -2685,6 +2685,27 @@ mod server_tests {
         };
         assert_eq!(buf[0], MSG_RESPONSE);
         b_crypto.handle_response(&buf[..n]).unwrap();
+        // 重发产生的多余 initiation 会让服务端建立更新的
+        // 会话并逐个响应；排空队列并逐个 handle_response，
+        // 使本地密钥与服务端最新会话一致，否则转发包用
+        // 新会话加密、本地旧密钥解不开（慢 CI 必现）。
+        while let Ok(Ok((n, _))) = tokio::time::timeout(
+            Duration::from_millis(300),
+            b_socket.recv_from(&mut buf),
+        )
+        .await
+        {
+            if buf[0] == MSG_RESPONSE {
+                let _ = b_crypto.handle_response(&buf[..n]);
+            }
+        }
+
+        // key confirmation：responder 会话在收到 initiator
+        // 首个 transport 前未确认、不能发送；B 发空包确认，
+        // 否则服务端转发给 B 时加密被拒、只排队不发。
+        if let Ok(confirm) = b_crypto.encrypt_transport(&[]) {
+            let _ = b_socket.send_to(&confirm, server_addr).await;
+        }
 
         // A 握手（无 endpoint 配置，靠 listen 入站 + 漫游）。
         let mut a_crypto =
@@ -2698,7 +2719,7 @@ mod server_tests {
                 .await
                 .unwrap();
             match tokio::time::timeout(
-                Duration::from_millis(200),
+                Duration::from_millis(500),
                 a_socket.recv_from(&mut buf),
             )
             .await
@@ -2721,6 +2742,17 @@ mod server_tests {
         };
         assert_eq!(buf[0], MSG_RESPONSE);
         a_crypto.handle_response(&buf[..n]).unwrap();
+        // 同 B：排空多余握手响应，同步服务端最新会话。
+        while let Ok(Ok((n, _))) = tokio::time::timeout(
+            Duration::from_millis(300),
+            a_socket.recv_from(&mut buf),
+        )
+        .await
+        {
+            if buf[0] == MSG_RESPONSE {
+                let _ = a_crypto.handle_response(&buf[..n]);
+            }
+        }
 
         // A 发内层包 dst=10.0.0.3（B），服务端应转发给 B。
         let mut packet = vec![0u8; 28];

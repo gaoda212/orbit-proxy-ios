@@ -74,14 +74,19 @@ final class LocalAPIServer {
             let path = String(parts[1])
             if let key, !key.isEmpty {
                 // 鉴权：X-Key 头 / ?x-key= / Bearer。
-                let headerKey = head.headers.first {
-                    $0.name.lowercased() == "x-key"
-                }?.value
-                let bearer = head.headers.first {
-                    $0.name.lowercased() == "authorization"
-                }?.value.flatMap { (value: String) -> String? in
-                    value.lowercased().hasPrefix("bearer ")
-                        ? String(value.dropFirst(7)) : nil
+                // headers 是元组数组，first 尾随闭包与可选链
+                // 有歧义，用显式循环取值。
+                var headerKey: String?
+                var bearer: String?
+                for header in head.headers {
+                    let name = header.name.lowercased()
+                    if name == "x-key", headerKey == nil {
+                        headerKey = header.value
+                    } else if name == "authorization", bearer == nil,
+                              header.value.lowercased()
+                                .hasPrefix("bearer ") {
+                        bearer = String(header.value.dropFirst(7))
+                    }
                 }
                 let queryKey: String? = URLComponents(string: path)?
                     .queryItems?
