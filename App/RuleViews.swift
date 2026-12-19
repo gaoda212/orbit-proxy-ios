@@ -66,7 +66,7 @@ struct RuleListView: View {
             if entries.isEmpty {
                 EmptyStateView(systemImage: "list.bullet.rectangle",
                                title: "没有规则",
-                               message: "点右上角 + 新增规则，或到「配置」页导入配置。",
+                               message: "点右上角 + 新增规则，或到「配置 > 导入导出」导入。",
                                tint: .blue,
                                actionTitle: "新增规则") { showNewRule = true }
             } else if filteredEntries.isEmpty {
@@ -324,6 +324,22 @@ struct RuleListView: View {
             } label: {
                 Label("删除规则", systemImage: "trash")
             }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                if let offset = filteredEntries.firstIndex(
+                    where: { $0.entry.id == entry.id }) {
+                    deleteRules(at: IndexSet([offset]))
+                }
+            } label: {
+                Label("删除规则", systemImage: "trash")
+            }
+            Button {
+                editingEntry = entry
+            } label: {
+                Label("编辑规则", systemImage: "pencil")
+            }
+            .tint(.blue)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("第 \(index + 1) 条，\(type) \(value)，策略 \(policy)\(entry.enabled ? "" : "，已禁用")")

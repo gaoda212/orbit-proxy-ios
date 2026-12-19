@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// 手册审计补齐的 UI：临时规则、Which Rule、覆盖层、
-/// Proxy Quality、段落搜索。液态玻璃风格与现有页面一致。
+/// 规则工具 UI：临时规则、规则查询、覆盖层、节点质量、段落搜索。
+/// 入口在「配置 > 内容编辑 > 规则工具」，入口名 = 本页标题。液态玻璃风格一致。
 
 struct TemporaryRulesView: View {
     @EnvironmentObject var state: AppState
@@ -31,8 +31,10 @@ struct TemporaryRulesView: View {
                     draft = ""
                 }
                 .liquidGlassButtonStyle(prominent: true)
+                .disabled(draft.trimmingCharacters(
+                    in: .whitespaces).isEmpty)
             } header: {
-                OrbitSectionHeader(title: "新增（优先于 [Rule]）",
+                OrbitSectionHeader(title: "新增临时规则",
                                    systemImage: "clock.badge",
                                    tint: .orange)
             }
@@ -53,12 +55,16 @@ struct TemporaryRulesView: View {
                     TemporaryRuleStore.save(rules)
                 }
                 if rules.isEmpty {
-                    Text("暂无临时规则").foregroundStyle(.secondary)
+                    Text("暂无临时规则，在上方添加；到期自动失效，左滑可提前删除。")
+                        .foregroundStyle(.secondary)
                 }
             } header: {
                 OrbitSectionHeader(title: "临时规则",
                                    systemImage: "list.bullet",
+                                   count: rules.isEmpty ? nil : rules.count,
                                    tint: .orange)
+            } footer: {
+                Text("临时规则优先于 [Rule] 匹配，不写入配置文本。")
             }
         }
         .orbitListStyle(accent: .orange)
@@ -92,13 +98,15 @@ struct WhichRuleView: View {
                     result = "\(decision.rule)\n→ \(decision.node.name)"
                 }
                 .liquidGlassButtonStyle(prominent: true)
+                .disabled(host.trimmingCharacters(
+                    in: .whitespaces).isEmpty)
                 if let result {
                     Text(result)
                         .font(.system(.body, design: .monospaced))
                 }
             } header: {
                 OrbitSectionHeader(
-                    title: "Which Rule Takes a Site",
+                    title: "规则查询",
                     systemImage: "magnifyingglass", tint: .blue)
             }
         }
@@ -109,9 +117,16 @@ struct WhichRuleView: View {
 
 struct OverrideLayerView: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
     @State private var layer = OverrideLayer()
+    @State private var loadedLayer: OverrideLayer?
     @State private var loaded = false
     @State private var saved = false
+    @State private var showExitConfirm = false
+
+    private var isDirty: Bool {
+        loadedLayer != nil && layer != loadedLayer
+    }
 
     var body: some View {
         List {
@@ -140,8 +155,9 @@ struct OverrideLayerView: View {
                                    tint: .purple)
             }
             Section {
-                Button(saved ? "已保存" : "保存覆盖层") {
+                Button(saved && !isDirty ? "已保存" : "保存覆盖层") {
                     OverrideStore.save(layer)
+                    loadedLayer = layer
                     saved = true
                 }
                 .liquidGlassButtonStyle(prominent: true)
@@ -149,10 +165,33 @@ struct OverrideLayerView: View {
         }
         .orbitListStyle(accent: .purple)
         .navigationTitle("覆盖层")
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    if isDirty { showExitConfirm = true } else { dismiss() }
+                } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: "chevron.left")
+                            .font(.body.weight(.semibold))
+                        Text("配置")
+                    }
+                }
+                .accessibilityLabel("返回配置")
+            }
+        }
+        .confirmationDialog("放弃未保存的覆盖层修改？",
+                            isPresented: $showExitConfirm,
+                            titleVisibility: .visible) {
+            Button("放弃修改", role: .destructive) { dismiss() }
+            Button("继续编辑", role: .cancel) {}
+        }
+        .onChange(of: layer) { _ in saved = false }
         .onAppear {
             guard !loaded else { return }
             loaded = true
             layer = OverrideStore.load()
+            loadedLayer = layer
         }
     }
 
@@ -193,6 +232,12 @@ struct ProxyQualityView: View {
         let latencies = LatencyTester.loadLatencies()
         let records = TrafficStore.loadRecords()
         List {
+            if state.profile.proxies.isEmpty {
+                EmptyStateView(systemImage: "gauge.with.dots.needle.50percent",
+                               title: "没有节点",
+                               message: "在「策略」页添加节点或导入订阅后，这里显示延迟与失败率。",
+                               tint: .teal)
+            }
             Section {
                 ForEach(state.profile.proxies) { node in
                     let nodeRecords = records.filter {
@@ -222,8 +267,10 @@ struct ProxyQualityView: View {
                     }
                 }
             } header: {
-                OrbitSectionHeader(title: "Proxy Quality",
+                OrbitSectionHeader(title: "节点质量",
                                    systemImage: "gauge.with.dots.needle.50percent",
+                                   count: state.profile.proxies.isEmpty
+                                       ? nil : state.profile.proxies.count,
                                    tint: .teal)
             }
         }
@@ -253,21 +300,104 @@ struct SectionSearchView: View {
                 || $0.lowercased().contains(query.lowercased())
         }
         List {
-            ForEach(sections, id: \.self) { name in
-                HStack {
-                    Text("[\(name)]")
-                        .font(.system(.body, design: .monospaced))
-                    Spacer()
-                    Text(existing.contains(name.lowercased())
-                         ? "已存在" : "空段落")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            if sections.isEmpty {
+                EmptyStateView(systemImage: "magnifyingglass",
+                               title: "没有匹配的段落",
+                               message: "换个段落名，或清除搜索查看全部段落。",
+                               tint: .gray,
+                               actionTitle: "清除搜索") { query = "" }
+            } else {
+                Section {
+                    ForEach(sections, id: \.self) { name in
+                        NavigationLink {
+                            destination(for: name)
+                        } label: {
+                            HStack {
+                                Text("[\(name)]")
+                                    .font(.system(.body, design: .monospaced))
+                                Spacer()
+                                Text(existing.contains(name.lowercased())
+                                     ? "已存在" : "空段落")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "段落",
+                                       systemImage: "text.magnifyingglass",
+                                       count: sections.count, tint: .gray)
+                } footer: {
+                    Text("点按段落跳转到对应编辑页；没有专用编辑页的段落打开「编辑配置」定位文本。")
                 }
             }
         }
         .orbitListStyle(accent: .gray)
         .navigationTitle("段落搜索")
         .searchable(text: $query, prompt: "搜索段落")
+    }
+
+    /// 段落 -> 编辑页（与「配置 > 内容编辑」同一批目标页，搜索只是索引）。
+    @ViewBuilder
+    private func destination(for name: String) -> some View {
+        switch name {
+        case "General":
+            GeneralSettingsEditorView()
+        case "Proxy", "Proxy Group":
+            ProxyListView(embedded: true)
+        case "Rule":
+            RuleListView()
+        case "Host":
+            HostEditorListView()
+        case "URL Rewrite":
+            SectionEntriesView(
+                title: "URL 重写", section: "URL Rewrite",
+                systemImage: "link", tint: .teal,
+                example: "^https?://example\\.com/old https://example.com/new 302",
+                footer: "格式：URL正则 替换地址 动作（302/307/reject/reject-200 等）。")
+        case "Header Rewrite":
+            SectionEntriesView(
+                title: "Header 重写", section: "Header Rewrite",
+                systemImage: "text.badge.plus", tint: .teal,
+                example: "http-request ^https?://example\\.com header-add X-Test value",
+                footer: "格式：阶段 URL正则 操作 头名 [值]，操作为 header-add/header-del/header-replace。")
+        case "Body Rewrite":
+            SectionEntriesView(
+                title: "Body 重写", section: "Body Rewrite",
+                systemImage: "doc.text.magnifyingglass", tint: .teal,
+                example: "http-response ^https://example\\.com value abc",
+                footer: "格式：阶段 URL正则 查找正则 替换文本；支持 http-response-jq 变体。")
+        case "Map Local":
+            MapLocalEditorListView()
+        case "MITM":
+            MITMEditorView()
+        case "Keystore":
+            SectionEntriesView(
+                title: "密钥库", section: "Keystore",
+                systemImage: "key.fill", tint: .orange,
+                example: "my-cert = <base64>",
+                footer: "证书/密钥条目；敏感值请勿提交公开仓库。",
+                allowToggle: false, allowReorder: false)
+        case "SSID Setting":
+            SectionEntriesView(
+                title: "SSID 策略", section: "SSID Setting",
+                systemImage: "wifi", tint: .blue,
+                example: "HomeWiFi = Proxy",
+                footer: "按 Wi-Fi SSID 切换策略（iOS 取 SSID 受限，见校验警告）。",
+                allowToggle: false, allowReorder: false)
+        case "Script":
+            ScriptEditorListView()
+        case "Panel":
+            PanelEditorListView()
+        case "IP Rewrite":
+            SectionEntriesView(
+                title: "IP 改写", section: "IP Rewrite",
+                systemImage: "arrow.left.arrow.right", tint: .cyan,
+                example: "1.2.3.4 = 5.6.7.8",
+                footer: "目标 IP 字面量改写，可带端口。")
+        default:
+            ProfileEditView()
+        }
     }
 }
 

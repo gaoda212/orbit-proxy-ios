@@ -264,7 +264,7 @@ struct NodeEditorView: View {
                     OrbitSectionHeader(title: "高级参数",
                                        systemImage: "curlybraces", tint: .gray)
                 } footer: {
-                    Text("每行一个 key=value，表单未覆盖的参数在此编辑；留空即删除。WireGuard/Tailscale 的段内容请在配置文本的 [WireGuard]/[Tailscale] 段编辑。")
+                    Text("每行一个 key=value，表单未覆盖的参数在此编辑；留空即删除。WireGuard/Tailscale 的段内容请在「编辑配置」的 [WireGuard]/[Tailscale] 段编辑。")
                 }
                 if let errorMessage {
                     Section {
@@ -480,8 +480,10 @@ struct ImportNodesView: View {
             .navigationTitle("导入节点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
+                // 表单类 sheet 统一左上「取消」关闭（与新增/编辑
+                // 节点、策略组一致）；导入动作在表单内完成。
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
                 }
             }
             .onChange(of: text) { _ in reviewed = false }
@@ -802,6 +804,15 @@ struct MemberPickerView: View {
     var body: some View {
         NavigationStack {
             List {
+                if candidates.isEmpty {
+                    EmptyStateView(systemImage: "magnifyingglass",
+                                   title: "没有匹配的成员",
+                                   message: "换个关键词试试，或清除搜索查看全部节点与策略组。",
+                                   tint: .teal,
+                                   actionTitle: "清除搜索") {
+                        searchText = ""
+                    }
+                }
                 ForEach(candidates, id: \.name) { item in
                     Button {
                         if let idx = selected.firstIndex(of: item.name) {
@@ -960,6 +971,20 @@ struct NodeManagerView: View {
     var body: some View {
         NavigationStack {
             List(selection: $selection) {
+                if nodes.isEmpty {
+                    EmptyStateView(
+                        systemImage: searchText.isEmpty
+                            ? "server.rack" : "magnifyingglass",
+                        title: searchText.isEmpty
+                            ? "没有节点" : "没有匹配的节点",
+                        message: searchText.isEmpty
+                            ? "先在策略页右上「+」新增或导入节点，再回来批量管理。"
+                            : "换个关键词试试，或清除搜索查看全部节点。",
+                        tint: .teal,
+                        actionTitle: searchText.isEmpty ? nil : "清除搜索",
+                        action: { searchText = "" })
+                        .selectionDisabled(true)
+                }
                 ForEach(nodes) { node in
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {

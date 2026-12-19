@@ -2,7 +2,8 @@ import SwiftUI
 
 // MARK: - 诊断页与实时视图组件
 //
-// 本文件包含（入口：首页快捷宫格「诊断」push 进入）：
+// 本文件包含（唯一主入口：首页快捷宫格「诊断」push 进入；
+// 设置/请求页不再设诊断入口，请求页只管记录与日志管理）：
 // - DiagnosticsView：诊断二级页，概览（出站模式 / 近 60 秒流量图 /
 //   订阅用量 / DNS 与 Fake-IP / 规则命中行号 / 脚本日志）+
 //   连接、请求、DNS、日志四个实时分段。
@@ -143,6 +144,14 @@ struct DiagnosticsView: View {
         .orbitListStyle(accent: .teal)
         .animation(.easeInOut(duration: 0.25), value: segment)
         .navigationTitle("诊断")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { refresh() } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel("刷新诊断数据")
+            }
+        }
         .refreshable { refresh() }
         .task {
             refresh()
@@ -217,6 +226,10 @@ struct DiagnosticsView: View {
 
         Section {
             DNSConfigRows(config: dnsConfig)
+            if dnsEntries.isEmpty {
+                Text("暂无 DNS 日志，开启连接并产生域名解析后会出现在这里。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             ForEach(Array(dnsEntries.prefix(3))) { entry in
                 OrbitLogRow(entry: entry)
             }
@@ -1087,7 +1100,9 @@ struct RequestLiveView: View {
                                count: records.count,
                                tint: .orange)
         } footer: {
-            Text("完整请求列表（搜索、成败过滤、详情）在「请求」页。")
+            Text(records.count > 50
+                 ? "仅显示最近 50 条；完整请求列表（搜索、成败过滤、详情、清空）在「请求」页。"
+                 : "完整请求列表（搜索、成败过滤、详情、清空）在「请求」页。")
         }
     }
 }
@@ -1243,7 +1258,9 @@ struct LogLiveView: View {
                                count: entries.count,
                                tint: .gray)
         } footer: {
-            Text("每 2 秒自动刷新；过滤与导出在「请求 > 运行日志」。")
+            Text(entries.count > 80
+                 ? "仅显示最近 80 条，每 2 秒自动刷新；过滤、导出与清空在「请求 > 运行日志」。"
+                 : "每 2 秒自动刷新；过滤、导出与清空在「请求 > 运行日志」。")
         }
     }
 }

@@ -4,6 +4,9 @@ import UniformTypeIdentifiers
 
 // MARK: - 备份与恢复页面（WebDAV / iCloud Drive / 本地文件）
 //
+// 唯一入口：设置 > 数据与导入 > 备份与恢复。扫码导入节点/订阅
+// 不属于备份，不在此重复（唯一入口在设置 > 数据与导入）。
+//
 // 一份备份打包全部配置 + 模块 + 策略组选择 + 模式（见
 // Core/BackupService.swift 的 OrbitBackupPackage）。
 // 恢复流程统一为：下载/读取 -> 解码校验 -> 预览确认 ->
@@ -67,9 +70,7 @@ struct BackupSettingsView: View {
     var body: some View {
         List {
             overviewSection
-            webDAVSection
-            iCloudSection
-            importSection
+            // 操作结果紧跟概览展示，避免在长列表底部被漏看。
             if let message {
                 Section {
                     Text(message)
@@ -81,6 +82,8 @@ struct BackupSettingsView: View {
                                        tint: OrbitTheme.accent)
                 }
             }
+            webDAVSection
+            iCloudSection
         }
         .orbitListStyle(accent: .blue)
         .navigationTitle("备份与恢复")
@@ -178,7 +181,7 @@ struct BackupSettingsView: View {
             }
             .disabled(busyLabel != nil)
         } header: {
-            OrbitSectionHeader(title: "概览",
+            OrbitSectionHeader(title: "概览与本地文件",
                                systemImage: "externaldrive.fill",
                                tint: .blue)
         } footer: {
@@ -220,6 +223,10 @@ struct BackupSettingsView: View {
                     .foregroundStyle(OrbitTheme.warning)
             }
 
+            if !config.isComplete {
+                Text("填完服务器地址与用户名后，下方 WebDAV 操作可用。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Button {
                 run("测试连接") {
                     let entries = try await client().testConnection()
@@ -405,24 +412,6 @@ struct BackupSettingsView: View {
             Text("备份存放在 iCloud Drive 的 Documents/Orbit/，"
                  + "可在「文件」App 中查看。未开启 iCloud Drive "
                  + "或 App 未配置 iCloud 容器时此处会说明原因。")
-        }
-    }
-
-    // MARK: 二维码导入入口
-
-    private var importSection: some View {
-        Section {
-            NavigationLink {
-                QRImportView()
-            } label: {
-                OrbitIconLabel(title: "扫码导入节点 / 订阅",
-                               systemImage: "qrcode.viewfinder",
-                               tint: OrbitTheme.accent)
-            }
-        } header: {
-            OrbitSectionHeader(title: "导入",
-                               systemImage: "square.and.arrow.down",
-                               tint: OrbitTheme.accent)
         }
     }
 

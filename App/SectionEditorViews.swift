@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 通用段落条目编辑器（脚本/重写/Map Local/Host/Panel/General）：
+/// 通用段落条目编辑器（脚本/重写/本地响应/域名映射/信息面板/通用参数等）：
 /// 列表 + 新增/编辑（原始行表单，带格式示例）+ 删除 + 启用开关
 /// + 拖拽排序。参考 Surge 的段落组织与 FlClash 的列表编辑习惯：
 /// 左滑删除、长按菜单、编辑按钮排序。
@@ -41,6 +41,12 @@ struct SectionEntriesView: View {
                                message: "点右上角 + 新增。示例：\n\(example)",
                                tint: tint,
                                actionTitle: "新增") { showNew = true }
+            } else if filtered.isEmpty {
+                EmptyStateView(systemImage: "magnifyingglass",
+                               title: "没有匹配的\(title)",
+                               message: "换个关键词，或清除搜索查看全部条目。",
+                               tint: tint,
+                               actionTitle: "清除搜索") { searchText = "" }
             } else {
                 Section {
                     ForEach(filtered) { entry in
@@ -283,7 +289,7 @@ struct SectionEntryEditorView: View {
     }
 }
 
-// MARK: - 各段落编辑页（配置 > 配置内容 入口）
+// MARK: - 各段落编辑页（配置 > 内容编辑 入口，入口名 = 本页标题）
 
 struct ScriptEditorListView: View {
     var body: some View {
@@ -367,37 +373,155 @@ struct RewriteEditorListView: View {
 struct MapLocalEditorListView: View {
     var body: some View {
         SectionEntriesView(
-            title: "Map Local", section: "Map Local",
+            title: "本地响应", section: "Map Local",
             systemImage: "doc.badge.gearshape", tint: .orange,
             example: "^http://example\\.com/json data-type=text data=\"{}\" status-code=200",
-            footer: "命中后不发上游，直接以本地数据合成响应。data-type 支持 text/tiny-gif/base64/file。")
+            footer: "[Map Local] 命中后不发上游，直接以本地数据合成响应。data-type 支持 text/tiny-gif/base64/file。")
     }
 }
 
 struct HostEditorListView: View {
     var body: some View {
         SectionEntriesView(
-            title: "本地映射", section: "Host",
+            title: "域名映射", section: "Host",
             systemImage: "network", tint: .cyan,
             example: "example.com = 1.2.3.4",
-            footer: "值可为固定 IP、别名域名、server:<dns>（支持 https/h3/tls/quic/tcp）或 script:<脚本名>；pattern 支持 * 通配，也可用 DOMAIN-SET:<url> / RULE-SET:<url> 集合前缀（仅域名条目参与）。DNS 改动需重启连接生效。")
+            footer: "[Host] 值可为固定 IP、别名域名、server:<dns>（支持 https/h3/tls/quic/tcp）或 script:<脚本名>；pattern 支持 * 通配，也可用 DOMAIN-SET:<url> / RULE-SET:<url> 集合前缀（仅域名条目参与）。DNS 改动需重启连接生效。")
     }
 }
 
+/// 信息面板：上半预览（静态内容直接展示，动态脚本点刷新运行），
+/// 下半进入条目编辑。预览与编辑同一主入口，不再分只读/编辑两页。
 struct PanelEditorListView: View {
+    @EnvironmentObject var state: AppState
+    @State private var showNew = false
+
+    private static let example =
+        "PanelA = title=\"标题\", content=\"内容\", style=info"
+
     var body: some View {
-        SectionEntriesView(
-            title: "信息面板", section: "Panel",
-            systemImage: "rectangle.on.rectangle", tint: .pink,
-            example: "PanelA = title=\"标题\", content=\"内容\", style=info",
-            footer: "静态面板写 title/content；动态面板用 script-name 指向 type=generic 脚本。")
+        List {
+            if state.profile.panels.isEmpty {
+                EmptyStateView(systemImage: "rectangle.on.rectangle",
+                               title: "没有信息面板",
+                               message: "新增 [Panel] 条目后，静态内容与动态脚本结果显示在这里。示例：\n\(Self.example)",
+                               tint: .pink,
+                               actionTitle: "新增") { showNew = true }
+            } else {
+                Section {
+                    ForEach(state.profile.panels) { panel in
+                        panelRow(panel)
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "信息面板",
+                                       systemImage: "rectangle.on.rectangle",
+                                       count: state.profile.panels.count,
+                                       tint: .pink)
+                } footer: {
+                    Text("动态面板点右侧刷新运行脚本；带 update-interval 的面板进入本页时自动刷新。")
+                }
+                Section {
+                    NavigationLink {
+                        SectionEntriesView(
+                            title: "信息面板条目", section: "Panel",
+                            systemImage: "rectangle.on.rectangle", tint: .pink,
+                            example: Self.example,
+                            footer: "静态面板写 title/content；动态面板用 script-name 指向 type=generic 脚本。")
+                    } label: {
+                        OrbitIconLabel(title: "信息面板条目",
+                                       systemImage: "square.and.pencil",
+                                       tint: .pink)
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "编辑",
+                                       systemImage: "square.and.pencil",
+                                       tint: .pink)
+                }
+            }
+        }
+        .orbitListStyle(accent: .pink)
+        .navigationTitle("信息面板")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showNew = true
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                }
+                .accessibilityLabel("新增信息面板条目")
+            }
+        }
+        .sheet(isPresented: $showNew) {
+            SectionEntryEditorView(title: "信息面板条目", section: "Panel",
+                                   example: Self.example, editing: nil)
+                .environmentObject(state)
+        }
+        .task {
+            for panel in state.profile.panels
+            where panel.scriptName != nil
+                && (panel.updateInterval ?? 0) > 0 {
+                _ = await state.scriptScheduler.runPanel(
+                    panel: panel, profile: state.profile,
+                    trigger: "auto-interval")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func panelRow(_ panel: PanelRule) -> some View {
+        let result = state.scriptScheduler.panelResults[panel.name]
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 10) {
+                OrbitIconBadge(systemImage: "rectangle.on.rectangle",
+                               tint: .pink, size: 30)
+                Text(result?.panelTitle ?? panel.title ?? panel.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                if let style = result?.panelStyle ?? panel.style {
+                    KindBadge(text: style)
+                }
+                if panel.scriptName != nil {
+                    Button {
+                        Task {
+                            _ = await state.scriptScheduler.runPanel(
+                                panel: panel, profile: state.profile)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("刷新面板")
+                }
+            }
+            if let content = result?.panelContent ?? panel.content {
+                Text(content)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 40)
+            }
+            if let error = result?.error {
+                Label("脚本失败：\(error)",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(OrbitTheme.danger)
+                    .padding(.leading, 40)
+            }
+            if let scriptName = panel.scriptName {
+                Text("脚本：\(scriptName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 40)
+            }
+        }
+        .padding(.vertical, 3)
     }
 }
 
 struct GeneralEditorListView: View {
     var body: some View {
         SectionEntriesView(
-            title: "通用参数", section: "General",
+            title: "全部参数（原始行）", section: "General",
             systemImage: "slider.horizontal.3", tint: .gray,
             example: "dns-server = 223.5.5.5, 8.8.8.8",
             footer: "常用键：loglevel（verbose/notify/info/warning/error）、dns-server、encrypted-dns-server（https/h3/tls/quic/tcp/off）、fake-ip、ipv6、skip-proxy、show-error-page-for-reject。DNS 类改动需重启连接生效。",
@@ -428,7 +552,7 @@ struct MITMEditorView: View {
             }
             Section {
                 if mitm.hostnames.isEmpty {
-                    Text("尚未添加域名")
+                    Text("尚未添加域名，在下方输入后点「添加」。")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(mitm.hostnames, id: \.self) { hostname in
@@ -465,7 +589,7 @@ struct MITMEditorView: View {
             Section {
                 NavigationLink {
                     SectionEntriesView(
-                        title: "MITM 参数", section: "MITM",
+                        title: "高级参数（原始行）", section: "MITM",
                         systemImage: "slider.horizontal.3", tint: .gray,
                         example: "skip-server-cert-verify = true",
                         footer: "ca-passphrase / ca-p12 / skip-server-cert-verify 等参数在此编辑。enable 与 hostname 建议用上方控件。",
@@ -474,6 +598,10 @@ struct MITMEditorView: View {
                     OrbitIconLabel(title: "高级参数（原始行）",
                                    systemImage: "curlybraces", tint: .gray)
                 }
+            } header: {
+                OrbitSectionHeader(title: "高级",
+                                   systemImage: "slider.horizontal.3",
+                                   tint: .gray)
             }
         }
         .orbitListStyle(accent: .purple)
@@ -583,11 +711,21 @@ struct ModuleTextEditorView: View {
 /// 未知键在「全部参数（原始行）」里增删改，不丢数据。
 struct GeneralSettingsEditorView: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
     @State private var values: [String: String] = [:]
     @State private var toggles: [String: Bool] = [:]
+    @State private var loadedValues: [String: String] = [:]
+    @State private var loadedToggles: [String: Bool] = [:]
+    @State private var loadedBlockQUIC = "per-policy"
     @State private var loaded = false
     @State private var editError: String?
     @State private var saved = false
+    @State private var showExitConfirm = false
+
+    private var isDirty: Bool {
+        loaded && (values != loadedValues || toggles != loadedToggles
+                   || blockQUIC != loadedBlockQUIC)
+    }
 
     private static let textFields: [(key: String, label: String, hint: String)] = [
         ("dns-server", "DNS 服务器", "system, 223.5.5.5, 8.8.8.8"),
@@ -710,7 +848,7 @@ struct GeneralSettingsEditorView: View {
                 NavigationLink {
                     GeneralEditorListView()
                 } label: {
-                    OrbitIconLabel(title: "全部参数（原始行增删）",
+                    OrbitIconLabel(title: "全部参数（原始行）",
                                    systemImage: "list.bullet", tint: .gray)
                 }
             }
@@ -724,6 +862,27 @@ struct GeneralSettingsEditorView: View {
         }
         .orbitListStyle(accent: .gray)
         .navigationTitle("通用参数")
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    if isDirty { showExitConfirm = true } else { dismiss() }
+                } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: "chevron.left")
+                            .font(.body.weight(.semibold))
+                        Text("配置")
+                    }
+                }
+                .accessibilityLabel("返回配置")
+            }
+        }
+        .confirmationDialog("有未保存的通用参数修改，放弃并返回？",
+                            isPresented: $showExitConfirm,
+                            titleVisibility: .visible) {
+            Button("放弃修改", role: .destructive) { dismiss() }
+            Button("继续编辑", role: .cancel) {}
+        }
         .onAppear(perform: load)
     }
 
@@ -750,6 +909,9 @@ struct GeneralSettingsEditorView: View {
             ?? "per-policy"
         if blockQUIC == "true" { blockQUIC = "all-proxy" }
         if blockQUIC == "false" { blockQUIC = "always-allow" }
+        loadedValues = values
+        loadedToggles = toggles
+        loadedBlockQUIC = blockQUIC
     }
 
     private func save() {
@@ -781,6 +943,9 @@ struct GeneralSettingsEditorView: View {
         } else {
             editError = nil
             saved = true
+            loadedValues = values
+            loadedToggles = toggles
+            loadedBlockQUIC = blockQUIC
         }
     }
 

@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// 请求页：请求记录（搜索/成败过滤/详情/清空）与运行日志两个分段，
+/// 请求页是活动与日志的唯一管理入口：请求记录（搜索/成败过滤/
+/// 详情/清空，含累计流量清零）与运行日志两个分段，设置页不再重复；
 /// 顶部大玻璃胶囊切换（运行日志带条数徽标，一眼可见不藏二级）。
 /// 页面可见时每 3 秒自动刷新请求记录。
 /// embedded=true 时不自带 NavigationStack，供首页快捷入口 push 直达
@@ -74,32 +75,26 @@ struct LogView: View {
             }
             .orbitListStyle(accent: .orange)
             .animation(.easeInOut(duration: 0.25), value: segment)
+            .onChange(of: segment) { _ in searchText = "" }
             .animation(.easeInOut(duration: 0.25), value: resultFilter)
             .navigationTitle(embedded && segment == 1 ? "运行日志" : "请求")
             .searchable(text: $searchText,
                         prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索运行日志")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    // 清空只作用于请求记录，App 日志分段不显示，避免误清流量。
-                    if segment == 0 {
-                        Button("清空") { showClearConfirm = true }
-                            .disabled(state.trafficRecords.isEmpty
-                                      && state.totals.upload == 0
-                                      && state.totals.download == 0)
-                    }
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         state.refreshTraffic()
+                        refreshLogs()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .accessibilityLabel("刷新请求记录")
+                    .accessibilityLabel(segment == 0
+                                        ? "刷新请求记录" : "刷新运行日志")
                 }
             }
-            .confirmationDialog("清空请求日志？", isPresented: $showClearConfirm,
+            .confirmationDialog("清空请求记录与累计流量？", isPresented: $showClearConfirm,
                                 titleVisibility: .visible) {
-                Button("清空日志与累计流量", role: .destructive) { state.clearTraffic() }
+                Button("清空记录与累计流量", role: .destructive) { state.clearTraffic() }
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("将删除全部请求记录，首页累计上行/下行流量一并清零。")
@@ -113,7 +108,7 @@ struct LogView: View {
                 state.refreshTraffic()
                 refreshLogs()
             }
-            .refreshable { state.refreshTraffic() }
+            .refreshable { state.refreshTraffic(); refreshLogs() }
             .task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -187,6 +182,21 @@ struct LogView: View {
                                systemImage: "arrow.up.arrow.down.circle",
                                count: filteredRecords.count,
                                tint: .orange)
+        }
+
+        // 破坏性操作放列表末尾（不在导航栏），且只清请求记录与
+        // 累计流量，不动运行日志；运行日志的清空在日志分段内。
+        Section {
+            Button(role: .destructive) {
+                showClearConfirm = true
+            } label: {
+                Label("清空请求记录与累计流量", systemImage: "trash")
+            }
+            .disabled(state.trafficRecords.isEmpty
+                      && state.totals.upload == 0
+                      && state.totals.download == 0)
+        } footer: {
+            Text("只删除请求记录并清零首页累计上行/下行流量，运行日志不受影响。")
         }
     }
 
@@ -263,9 +273,19 @@ struct LogView: View {
             .buttonStyle(.borderless)
         }
         Section {
-            if filteredLogEntries.isEmpty {
+            if filteredLogEntries.isEmpty, !logEntries.isEmpty {
+                EmptyStateView(systemImage: "magnifyingglass",
+                               title: "没有匹配的日志",
+                               message: "换个关键词，或清除级别/分类过滤试试。",
+                               tint: .gray,
+                               actionTitle: "清除过滤") {
+                    searchText = ""
+                    logLevelFilter = nil
+                    logCategoryFilter = nil
+                }
+            } else if filteredLogEntries.isEmpty {
                 EmptyStateView(systemImage: "text.alignleft",
-                               title: "暂无日志",
+                               title: "暂无运行日志",
                                message: "App 与 Tunnel 的运行日志汇聚在这里（敏感信息已脱敏）。",
                                tint: .gray)
             } else {

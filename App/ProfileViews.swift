@@ -2,13 +2,16 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 
-/// 配置页（编辑入口一级可见，自上而下）：
-/// 编辑宫格（节点/策略组/规则/脚本/重写/模块/General/MITM 一级直达
-/// + 醒目文本编辑器入口）> 当前配置摘要与校验报告 > 配置列表 >
-/// 模块（独立开关/更新/删除/导入）> 全部编辑入口列表（Map Local、
-/// 本地映射、信息面板等）> 导入与导出 > 版本快照 > 远程资源 >
-/// 危险操作。右上大玻璃「+」：新建/订阅/模块/托管/URL 导入。
-/// MITM 证书不在此重复展示，规范入口为「设置 > MITM CA 证书」。
+/// 配置页菜单（每功能一个主入口，入口名 = 目标页标题）：
+/// 当前配置摘要/校验报告 >
+/// 配置库（配置切换/模块开关/版本快照，子标题分段）>
+/// 内容编辑（液态玻璃宫格：策略/规则/脚本/重写/域名映射/
+/// 本地响应/信息面板/通用参数/MITM + 编辑配置大卡；
+/// 高级段落与规则工具为同区列表行，不与宫格重复）>
+/// 导入导出（订阅导入/扫码导入/URL 导入配置/导入托管配置/
+/// 导入模块/文件/剪贴板；导出配置文本/复制）> 远程资源 >
+/// 危险操作。右上大玻璃「+」只做新建配置，导入统一在导入导出区。
+/// MITM CA 证书规范入口为「设置 > MITM CA 证书」，此处不重复。
 struct ProfileView: View {
     @EnvironmentObject var state: AppState
     @State private var showImporter = false
@@ -28,63 +31,34 @@ struct ProfileView: View {
 
     private var errorCount: Int { state.issues.filter { $0.level == .error }.count }
     private var warningCount: Int { state.issues.filter { $0.level == .warning }.count }
+    private var activeProfileName: String {
+        state.profiles.first { $0.id == state.activeProfileID }?.name ?? "当前配置"
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollViewReader { scrollProxy in
             List {
-                editGridSection(scrollProxy: scrollProxy)
                 summarySection
                 if !state.issues.isEmpty {
                     issuesSection
                 }
-                profilesSection
-                modulesSection
-                    .id("modules")
-                detailSection
+                librarySection
+                contentSection
                 importExportSection
-                snapshotsSection
                 resourcesSection
                 dangerSection
-            }
             }
             .orbitListStyle(accent: .blue)
             .animation(.easeInOut(duration: 0.3), value: state.activeProfileID)
             .navigationTitle("配置")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            showNewProfile = true
-                        } label: {
-                            Label("新建配置", systemImage: "doc.badge.plus")
-                        }
-                        Button {
-                            showSubscriptionImport = true
-                        } label: {
-                            Label("订阅链接导入", systemImage: "link.badge.plus")
-                        }
-                        Button {
-                            showModuleImport = true
-                        } label: {
-                            Label("导入模块 .sgmodule",
-                                  systemImage: "puzzlepiece.extension")
-                        }
-                        Button {
-                            showManagedImport = true
-                        } label: {
-                            Label("导入托管配置",
-                                  systemImage: "cloud.and.arrow.down")
-                        }
-                        Button {
-                            showURLImport = true
-                        } label: {
-                            Label("从 URL 导入配置", systemImage: "link")
-                        }
+                    Button {
+                        showNewProfile = true
                     } label: {
                         OrbitGlassPlusLabel(tint: .blue)
                     }
-                    .accessibilityLabel("新建或导入配置")
+                    .accessibilityLabel("新建配置")
                 }
             }
             .fileImporter(isPresented: $showImporter,
@@ -180,245 +154,171 @@ struct ProfileView: View {
         }
     }
 
-    // MARK: - 编辑宫格（一级直达）
+    // MARK: - 当前配置摘要与校验报告
 
-    /// 顶部编辑宫格：全部编辑入口一级可见，不藏二级列表深处。
-    /// 模块磁贴滚动到下方模块区（开关/更新/删除都在那一区）。
-    private func editGridSection(scrollProxy: ScrollViewProxy) -> some View {
+    private var summarySection: some View {
         Section {
-            LiquidGlassContainer(spacing: 10) {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
-                                    GridItem(.flexible(), spacing: 10),
-                                    GridItem(.flexible(), spacing: 10),
-                                    GridItem(.flexible(), spacing: 10)],
-                          spacing: 10) {
-                    NavigationLink {
-                        ProxyListView(embedded: true)
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "节点",
-                            subtitle: "\(state.profile.proxies.count) 个",
-                            systemImage: "server.rack", tint: .teal,
-                            compact: true)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        ProxyListView(embedded: true)
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "策略组",
-                            subtitle: "\(state.profile.groups.count) 个",
-                            systemImage: "square.stack.3d.up.fill",
-                            tint: OrbitTheme.accent, compact: true)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        RuleListView()
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "规则",
-                            subtitle: "\(state.profile.rules.count) 条",
-                            systemImage: "list.bullet.rectangle", tint: .blue,
-                            compact: true)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        ScriptEditorListView()
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "脚本",
-                            subtitle: "\(state.profile.scripts.count) 个",
-                            systemImage: "curlybraces", tint: .purple,
-                            compact: true)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        RewriteEditorListView()
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "重写",
-                            subtitle: "\(state.profile.urlRewrites.count + state.profile.headerRewrites.count + state.profile.bodyRewrites.count) 条",
-                            systemImage: "arrow.triangle.2.circlepath",
-                            tint: .teal, compact: true)
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        withAnimation {
-                            scrollProxy.scrollTo("modules", anchor: .top)
-                        }
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "模块",
-                            subtitle: "\(state.modules.count) 个已装",
-                            systemImage: "puzzlepiece.extension",
-                            tint: .purple, compact: true)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        GeneralSettingsEditorView()
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "General",
-                            subtitle: "\(state.profile.general.count) 项参数",
-                            systemImage: "slider.horizontal.3", tint: .gray,
-                            compact: true)
-                    }
-                    .buttonStyle(.plain)
-                    NavigationLink {
-                        MITMEditorView()
-                    } label: {
-                        OrbitGlassActionTile(
-                            title: "MITM",
-                            subtitle: "\(state.profile.mitm.hostnames.count) 个域名",
-                            systemImage: "lock.shield", tint: .pink,
-                            compact: true)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .frame(maxWidth: 760)
-            .frame(maxWidth: .infinity)
-            .listRowInsets(EdgeInsets(top: 6, leading: 16,
-                                      bottom: 6, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-
-            NavigationLink {
-                ProfileEditView()
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .liquidGlassCircle(tint: OrbitTheme.accent,
-                                           interactive: true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("编辑配置文本")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                        Text("段落文本直接编辑 · 实时校验 · 保存热重载")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.subheadline.weight(.semibold))
+            HStack(spacing: 14) {
+                OrbitIconBadge(systemImage: errorCount > 0
+                                   ? "exclamationmark.triangle.fill"
+                                   : "checkmark.seal.fill",
+                               tint: errorCount > 0 ? OrbitTheme.warning
+                                                    : OrbitTheme.success,
+                               size: 48)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(errorCount > 0 ? "配置有 \(errorCount) 个错误" : "配置校验通过")
+                        .font(.headline)
+                    Text("\(activeProfileName) · \(state.profile.proxies.count) 节点 · \(state.profile.groups.count) 策略组 · \(state.profile.rules.count) 规则"
+                         + (warningCount > 0 ? " · \(warningCount) 警告" : ""))
+                        .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
-                .padding(14)
-                .frame(maxWidth: 760, alignment: .leading)
-                .orbitCard(tint: OrbitTheme.accent.opacity(0.35))
-                .frame(maxWidth: .infinity)
-                .contentShape(RoundedRectangle(
-                    cornerRadius: OrbitTheme.cardRadius,
-                    style: .continuous))
+                Spacer()
             }
-            .buttonStyle(.plain)
-            .listRowInsets(EdgeInsets(top: 6, leading: 16,
-                                      bottom: 6, trailing: 16))
+            .padding(16)
+            .frame(maxWidth: 760, alignment: .leading)
+            .orbitCard(tint: (errorCount > 0 ? OrbitTheme.warning
+                                             : OrbitTheme.success).opacity(0.25))
+            .frame(maxWidth: .infinity)
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
+            .accessibilityElement(children: .combine)
         } header: {
-            OrbitSectionHeader(title: "编辑入口",
-                               systemImage: "square.grid.2x2.fill",
+            OrbitSectionHeader(title: "当前配置", systemImage: "doc.text.fill",
                                tint: .blue)
-        } footer: {
-            Text("节点/策略组/规则/脚本/重写/模块/General/MITM 点按直达编辑；更多段落见下方「全部编辑入口」。")
         }
     }
 
-    // MARK: - 多配置
-
-    private var profilesSection: some View {
+    private var issuesSection: some View {
         Section {
-            ForEach(state.profiles) { profile in
-                Button {
-                    state.switchProfile(id: profile.id)
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: profile.id == state.activeProfileID
-                              ? "checkmark.circle.fill" : "circle")
-                            .font(.title3)
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(profile.id == state.activeProfileID
-                                             ? OrbitTheme.accent
-                                             : Color.secondary.opacity(0.45))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(profile.name)
-                                .fontWeight(profile.id == state.activeProfileID
-                                            ? .semibold : .regular)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(profileSubtitle(profile))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        Spacer()
-                        if profile.id == state.activeProfileID {
-                            Text("当前")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(OrbitTheme.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Capsule()
-                                    .fill(OrbitTheme.accent.opacity(0.12)))
-                        }
-                    }
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
+            ForEach(Array(state.issues.enumerated()), id: \.offset) { _, issue in
+                Label {
+                    Text(issue.line > 0 ? "第 \(issue.line) 行：\(issue.message)" : issue.message)
+                        .font(.footnote)
+                } icon: {
+                    Image(systemName: issue.level == .error
+                          ? "xmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(issue.level == .error ? OrbitTheme.danger
+                                                               : OrbitTheme.warning)
                 }
-                .buttonStyle(.plain)
-                .orbitRowBackground(selected: profile.id == state.activeProfileID)
-                .accessibilityAddTraits(profile.id == state.activeProfileID
-                                        ? .isSelected : [])
-                .contextMenu { profileActions(profile) }
-                .swipeActions(edge: .trailing) {
-                    Button(role: .destructive) {
-                        state.deleteProfile(id: profile.id)
-                    } label: {
-                        Label("删除", systemImage: "trash")
-                    }
-                    if profile.sourceURL != nil {
-                        Button {
-                            updateManaged(profile)
-                        } label: {
-                            Label("更新托管配置", systemImage: "arrow.clockwise")
-                        }
-                        .tint(.teal)
-                    }
-                    Button {
-                        renamingProfile = profile
-                        renameText = profile.name
-                    } label: {
-                        Label("重命名", systemImage: "pencil")
-                    }
-                    Button {
-                        state.duplicateProfile(id: profile.id)
-                    } label: {
-                        Label("复制", systemImage: "doc.on.doc")
-                    }
-                }
-            }
-            Button {
-                showNewProfile = true
-            } label: {
-                OrbitIconLabel(title: "新建配置", systemImage: "plus",
-                               tint: OrbitTheme.success)
-            }
-            Button {
-                showManagedImport = true
-            } label: {
-                OrbitIconLabel(title: "导入托管配置（Managed Profile）",
-                               systemImage: "cloud.and.arrow.down", tint: .teal)
             }
         } header: {
-            OrbitSectionHeader(title: "配置列表", systemImage: "doc.on.doc.fill",
-                               count: state.profiles.count, tint: .blue)
+            OrbitSectionHeader(title: "校验报告",
+                               systemImage: "exclamationmark.triangle.fill",
+                               count: state.issues.count,
+                               tint: errorCount > 0 ? OrbitTheme.danger
+                                                    : OrbitTheme.warning)
+        }
+    }
+
+    // MARK: - 配置库（配置 / 模块 / 版本快照）
+
+    private var librarySection: some View {
+        Section {
+            subheader("配置", count: state.profiles.count)
+            ForEach(state.profiles) { profile in
+                profileRow(profile)
+            }
+
+            subheader("模块", count: state.modules.isEmpty
+                      ? nil : state.modules.count)
+            if state.modules.isEmpty {
+                emptyRow(systemImage: "puzzlepiece.extension", tint: .purple,
+                         title: "尚未安装模块",
+                         message: "在下方「导入导出」导入模块后，可在此独立开关、更新或删除。")
+            }
+            ForEach(state.modules) { module in
+                moduleRow(module)
+            }
+
+            subheader("版本快照", count: state.snapshots.isEmpty
+                      ? nil : state.snapshots.count)
+            if state.snapshots.isEmpty {
+                emptyRow(systemImage: "clock.arrow.circlepath", tint: .indigo,
+                         title: "暂无快照",
+                         message: "编辑保存前自动留存，最多 30 个。")
+            }
+            ForEach(state.snapshots.prefix(3)) { snapshot in
+                snapshotRow(snapshot)
+            }
+        } header: {
+            OrbitSectionHeader(title: "配置库", systemImage: "doc.on.doc.fill",
+                               tint: .blue)
         } footer: {
-            Text("点按切换配置；左滑或长按可重命名、复制、删除，托管配置还可更新。切换或更新后，运行中的隧道需重启连接才生效。")
+            Text("点按配置切换，左滑或长按可重命名、复制、删除，托管配置还可更新；点按模块编辑内容。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照只显示最近 3 个。新建配置点右上角 +，导入在下方「导入导出」。")
+        }
+    }
+
+    private func profileRow(_ profile: StoredProfile) -> some View {
+        Button {
+            state.switchProfile(id: profile.id)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: profile.id == state.activeProfileID
+                      ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(profile.id == state.activeProfileID
+                                     ? OrbitTheme.accent
+                                     : Color.secondary.opacity(0.45))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(profile.name)
+                        .fontWeight(profile.id == state.activeProfileID
+                                    ? .semibold : .regular)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(profileSubtitle(profile))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                if profile.id == state.activeProfileID {
+                    Text("当前")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(OrbitTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule()
+                            .fill(OrbitTheme.accent.opacity(0.12)))
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .orbitRowBackground(selected: profile.id == state.activeProfileID)
+        .accessibilityAddTraits(profile.id == state.activeProfileID
+                                ? .isSelected : [])
+        .contextMenu { profileActions(profile) }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                state.deleteProfile(id: profile.id)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            if profile.sourceURL != nil {
+                Button {
+                    updateManaged(profile)
+                } label: {
+                    Label("更新托管配置", systemImage: "arrow.clockwise")
+                }
+                .tint(.teal)
+            }
+            Button {
+                renamingProfile = profile
+                renameText = profile.name
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Button {
+                state.duplicateProfile(id: profile.id)
+            } label: {
+                Label("复制", systemImage: "doc.on.doc")
+            }
         }
     }
 
@@ -485,102 +385,6 @@ struct ProfileView: View {
         }
     }
 
-    // MARK: - 摘要与问题
-
-    private var summarySection: some View {
-        Section {
-            HStack(spacing: 14) {
-                OrbitIconBadge(systemImage: errorCount > 0
-                                   ? "exclamationmark.triangle.fill"
-                                   : "checkmark.seal.fill",
-                               tint: errorCount > 0 ? OrbitTheme.warning
-                                                    : OrbitTheme.success,
-                               size: 48)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(errorCount > 0 ? "配置有 \(errorCount) 个错误" : "配置校验通过")
-                        .font(.headline)
-                    Text("\(state.profile.proxies.count) 节点 · \(state.profile.groups.count) 策略组 · \(state.profile.rules.count) 规则"
-                         + (warningCount > 0 ? " · \(warningCount) 警告" : ""))
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            .padding(16)
-            .frame(maxWidth: 760, alignment: .leading)
-            .orbitCard(tint: (errorCount > 0 ? OrbitTheme.warning
-                                             : OrbitTheme.success).opacity(0.25))
-            .frame(maxWidth: .infinity)
-            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .accessibilityElement(children: .combine)
-        }
-    }
-
-    private var issuesSection: some View {
-        Section {
-            // 校验问题逐条列出（错误红 / 警告橙）。
-            ForEach(Array(state.issues.enumerated()), id: \.offset) { _, issue in
-                Label {
-                    Text(issue.line > 0 ? "第 \(issue.line) 行：\(issue.message)" : issue.message)
-                        .font(.footnote)
-                } icon: {
-                    Image(systemName: issue.level == .error
-                          ? "xmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(issue.level == .error ? OrbitTheme.danger
-                                                               : OrbitTheme.warning)
-                }
-            }
-        } header: {
-            OrbitSectionHeader(title: "校验报告",
-                               systemImage: "exclamationmark.triangle.fill",
-                               count: state.issues.count,
-                               tint: errorCount > 0 ? OrbitTheme.danger
-                                                    : OrbitTheme.warning)
-        }
-    }
-
-    // MARK: - 模块（独立开关 / 更新 / 删除）
-
-    private var modulesSection: some View {
-        Section {
-            if state.modules.isEmpty {
-                HStack(spacing: 10) {
-                    OrbitIconBadge(systemImage: "puzzlepiece.extension",
-                                   tint: .purple, size: 30)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("尚未安装模块")
-                            .font(.subheadline.weight(.medium))
-                        Text("导入 .sgmodule 后可在此独立开关、更新或删除，不改动基础配置。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-                .padding(.vertical, 2)
-            }
-            ForEach(state.modules) { module in
-                moduleRow(module)
-            }
-            Button {
-                showModuleImport = true
-            } label: {
-                OrbitIconLabel(title: "导入模块 .sgmodule",
-                               systemImage: "plus", tint: .purple)
-            }
-        } header: {
-            OrbitSectionHeader(title: "模块", systemImage: "puzzlepiece.extension",
-                               count: state.modules.isEmpty
-                                   ? nil : state.modules.count,
-                               tint: .purple)
-        } footer: {
-            if !state.modules.isEmpty {
-                Text("生效配置 = 当前配置 + 已启用模块；开关、更新或删除后，运行中的隧道需重启连接才生效。")
-            }
-        }
-    }
-
     private func moduleRow(_ module: InstalledModule) -> some View {
         HStack(spacing: 10) {
             OrbitIconBadge(systemImage: "puzzlepiece.extension",
@@ -619,14 +423,14 @@ struct ProfileView: View {
             Button {
                 editingModule = module
             } label: {
-                Label("编辑", systemImage: "pencil")
+                Label("编辑模块", systemImage: "pencil")
             }
             .tint(.blue)
             if module.url != nil {
                 Button {
                     updateModule(module)
                 } label: {
-                    Label("更新", systemImage: "arrow.clockwise")
+                    Label("更新模块", systemImage: "arrow.clockwise")
                 }
                 .tint(.teal)
             }
@@ -647,7 +451,7 @@ struct ProfileView: View {
         Button {
             editingModule = module
         } label: {
-            Label("编辑模块内容", systemImage: "pencil")
+            Label("编辑模块", systemImage: "pencil")
         }
         if module.url != nil {
             Button {
@@ -675,22 +479,304 @@ struct ProfileView: View {
         }
     }
 
-    // MARK: - 导入与导出
+    private func snapshotRow(_ snapshot: ProfileSnapshot) -> some View {
+        HStack(spacing: 10) {
+            OrbitIconBadge(systemImage: "clock.arrow.circlepath",
+                           tint: .indigo, size: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(snapshot.label)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Text(snapshot.createdAt.formatted(
+                    date: .abbreviated, time: .standard))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("恢复") {
+                state.restoreSnapshot(snapshot)
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderless)
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                state.deleteSnapshot(snapshot)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+    }
+
+    // MARK: - 内容编辑（宫格主入口 + 高级段落/规则工具列表）
+
+    private var contentSection: some View {
+        Section {
+            LiquidGlassContainer(spacing: 10) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                    GridItem(.flexible(), spacing: 10),
+                                    GridItem(.flexible(), spacing: 10)],
+                          spacing: 10) {
+                    NavigationLink {
+                        ProxyListView(embedded: true)
+                    } label: {
+                        OrbitGlassActionTile(
+                            title: "策略",
+                            subtitle: "\(state.profile.proxies.count) 节点 · \(state.profile.groups.count) 组",
+                            systemImage: "square.stack.3d.up.fill",
+                            tint: OrbitTheme.accent, compact: true)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink {
+                        RuleListView()
+                    } label: {
+                        OrbitGlassActionTile(
+                            title: "规则",
+                            subtitle: "\(state.profile.rules.count) 条",
+                            systemImage: "list.bullet.rectangle", tint: .blue,
+                            compact: true)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink {
+                        ScriptEditorListView()
+                    } label: {
+                        OrbitGlassActionTile(
+                            title: "脚本",
+                            subtitle: "\(state.profile.scripts.count) 个",
+                            systemImage: "curlybraces", tint: .purple,
+                            compact: true)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink {
+                        RewriteEditorListView()
+                    } label: {
+                        OrbitGlassActionTile(
+                            title: "重写",
+                            subtitle: "\(state.profile.urlRewrites.count + state.profile.headerRewrites.count + state.profile.bodyRewrites.count) 条",
+                            systemImage: "arrow.triangle.2.circlepath",
+                            tint: .teal, compact: true)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink {
+                        HostEditorListView()
+                    } label: {
+                        OrbitGlassActionTile(
+                            title: "域名映射",
+                            subtitle: "[Host] · \(state.profile.hosts.count) 条",
+                            systemImage: "network", tint: .cyan,
+                            compact: true)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink {
+                        MapLocalEditorListView()
+                    } label: {
+                        OrbitGlassActionTile(
+                            title: "本地响应",
+                            subtitle: "[Map Local] · \(state.profile.mapLocals.count) 条",
+                            systemImage: "doc.badge.gearshape",
+                            tint: .orange, compact: true)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink {
+                        PanelEditorListView()
+                    } label: {
+                        OrbitGlassActionTile(
+                            title: "信息面板",
+                            subtitle: "[Panel] · \(state.profile.panels.count) 个",
+                            systemImage: "rectangle.on.rectangle",
+                            tint: .pink, compact: true)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink {
+                        GeneralSettingsEditorView()
+                    } label: {
+                        OrbitGlassActionTile(
+                            title: "通用参数",
+                            subtitle: "[General] · \(state.profile.general.count) 项",
+                            systemImage: "slider.horizontal.3", tint: .gray,
+                            compact: true)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink {
+                        MITMEditorView()
+                    } label: {
+                        OrbitGlassActionTile(
+                            title: "MITM",
+                            subtitle: "\(state.profile.mitm.hostnames.count) 个域名",
+                            systemImage: "lock.shield", tint: .purple,
+                            compact: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: 760)
+            .frame(maxWidth: .infinity)
+            .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                      bottom: 6, trailing: 16))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+
+            NavigationLink {
+                ProfileEditView()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .liquidGlassCircle(tint: OrbitTheme.accent,
+                                           interactive: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("编辑配置")
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                        Text("段落文本直接编辑 · 实时校验 · 保存热重载")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .frame(maxWidth: 760, alignment: .leading)
+                .orbitCard(tint: OrbitTheme.accent.opacity(0.35))
+                .frame(maxWidth: .infinity)
+                .contentShape(RoundedRectangle(
+                    cornerRadius: OrbitTheme.cardRadius,
+                    style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                      bottom: 6, trailing: 16))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+
+            subheader("高级段落")
+            NavigationLink {
+                SectionEntriesView(
+                    title: "IP 改写", section: "IP Rewrite",
+                    systemImage: "arrow.left.arrow.right", tint: .cyan,
+                    example: "1.2.3.4 = 5.6.7.8",
+                    footer: "目标 IP 字面量改写，可带端口。")
+            } label: {
+                entryLabel("IP 改写", subtitle: "[IP Rewrite]",
+                           systemImage: "arrow.left.arrow.right",
+                           tint: .cyan, count: state.profile.ipRewrites.count)
+            }
+            NavigationLink {
+                SectionEntriesView(
+                    title: "密钥库", section: "Keystore",
+                    systemImage: "key.fill", tint: .orange,
+                    example: "my-cert = <base64>",
+                    footer: "证书/密钥条目；敏感值请勿提交公开仓库。",
+                    allowToggle: false, allowReorder: false)
+            } label: {
+                entryLabel("密钥库", subtitle: "[Keystore]",
+                           systemImage: "key.fill", tint: .orange,
+                           count: state.profile.keystore.count)
+            }
+            NavigationLink {
+                SectionEntriesView(
+                    title: "SSID 策略", section: "SSID Setting",
+                    systemImage: "wifi", tint: .blue,
+                    example: "HomeWiFi = Proxy",
+                    footer: "按 Wi-Fi SSID 切换策略（iOS 取 SSID 受限，见校验警告）。",
+                    allowToggle: false, allowReorder: false)
+            } label: {
+                entryLabel("SSID 策略", subtitle: "[SSID Setting]",
+                           systemImage: "wifi", tint: .blue,
+                           count: state.profile.ssidSettings.count)
+            }
+
+            subheader("规则工具")
+            NavigationLink {
+                TemporaryRulesView()
+            } label: {
+                entryLabel("临时规则", subtitle: "限时规则，优先于 [Rule]",
+                           systemImage: "clock.badge", tint: .orange)
+            }
+            NavigationLink {
+                WhichRuleView()
+            } label: {
+                entryLabel("规则查询", subtitle: "查询域名命中的规则与策略",
+                           systemImage: "magnifyingglass", tint: .blue)
+            }
+            NavigationLink {
+                OverrideLayerView()
+            } label: {
+                entryLabel("覆盖层", subtitle: "自定义规则/节点/策略组，订阅更新不丢失",
+                           systemImage: "square.stack.3d.up", tint: .purple)
+            }
+            NavigationLink {
+                ProxyQualityView()
+            } label: {
+                entryLabel("节点质量", subtitle: "延迟与请求失败率",
+                           systemImage: "gauge.with.dots.needle.50percent",
+                           tint: .teal)
+            }
+            NavigationLink {
+                SectionSearchView()
+            } label: {
+                entryLabel("段落搜索", subtitle: "按段落名跳转到对应编辑页",
+                           systemImage: "text.magnifyingglass", tint: .gray)
+            }
+        } header: {
+            OrbitSectionHeader(title: "内容编辑",
+                               systemImage: "square.grid.3x3.fill",
+                               tint: .blue)
+        } footer: {
+            Text("编辑当前配置「\(activeProfileName)」，保存后热重载；节点与策略组在「策略」页编辑。MITM CA 证书在「设置 > MITM CA 证书」安装与信任。")
+        }
+    }
+
+    // MARK: - 导入导出
 
     private var importExportSection: some View {
         Section {
+            subheader("导入")
             Button {
                 showSubscriptionImport = true
             } label: {
-                OrbitIconLabel(title: "订阅链接一键导入",
-                               systemImage: "link.badge.plus", tint: .teal)
+                entryLabel("订阅导入", subtitle: "链接拉取节点，可合并或生成新配置",
+                           systemImage: "link.badge.plus", tint: .teal)
             }
+            .buttonStyle(.plain)
+            NavigationLink {
+                QRImportView()
+            } label: {
+                entryLabel("扫码导入", subtitle: "扫描二维码导入节点或订阅",
+                           systemImage: "qrcode.viewfinder", tint: .purple)
+            }
+            Button {
+                showURLImport = true
+            } label: {
+                entryLabel("URL 导入配置", subtitle: "拉取整份配置，覆盖当前配置",
+                           systemImage: "link", tint: .indigo)
+            }
+            .buttonStyle(.plain)
+            Button {
+                showManagedImport = true
+            } label: {
+                entryLabel("导入托管配置", subtitle: "保留来源链接，可在配置库更新",
+                           systemImage: "cloud.and.arrow.down", tint: .teal)
+            }
+            .buttonStyle(.plain)
+            Button {
+                showModuleImport = true
+            } label: {
+                entryLabel("导入模块", subtitle: ".sgmodule，独立开关不改基础配置",
+                           systemImage: "puzzlepiece.extension", tint: .purple)
+            }
+            .buttonStyle(.plain)
             Button {
                 showImporter = true
             } label: {
-                OrbitIconLabel(title: "从文件导入",
-                               systemImage: "square.and.arrow.down", tint: .blue)
+                entryLabel("从文件导入", subtitle: "覆盖当前配置",
+                           systemImage: "square.and.arrow.down", tint: .blue)
             }
+            .buttonStyle(.plain)
             Button {
                 if let text = UIPasteboard.general.string, !text.isEmpty {
                     state.profileText = text
@@ -700,268 +786,32 @@ struct ProfileView: View {
                     importMessage = "剪贴板里没有文本。"
                 }
             } label: {
-                OrbitIconLabel(title: "从剪贴板导入",
-                               systemImage: "doc.on.clipboard", tint: .orange)
+                entryLabel("从剪贴板导入", subtitle: "覆盖当前配置",
+                           systemImage: "doc.on.clipboard", tint: .orange)
             }
-            Button {
-                showURLImport = true
-            } label: {
-                OrbitIconLabel(title: "从 URL 导入配置",
-                               systemImage: "link",
-                               tint: .indigo)
-            }
+            .buttonStyle(.plain)
+
+            subheader("导出")
             ShareLink(item: state.profileText) {
-                OrbitIconLabel(title: "导出配置文本",
-                               systemImage: "square.and.arrow.up",
-                               tint: OrbitTheme.success)
+                entryLabel("导出配置文本", subtitle: "分享当前配置的段落文本",
+                           systemImage: "square.and.arrow.up",
+                           tint: OrbitTheme.success)
             }
             Button {
                 UIPasteboard.general.string = state.profileText
                 importMessage = "配置文本已复制到剪贴板。"
             } label: {
-                OrbitIconLabel(title: "复制配置到剪贴板",
-                               systemImage: "doc.on.doc",
-                               tint: .gray)
+                entryLabel("复制配置到剪贴板", subtitle: "复制当前配置的段落文本",
+                           systemImage: "doc.on.doc", tint: .gray)
             }
+            .buttonStyle(.plain)
         } header: {
-            OrbitSectionHeader(title: "导入与导出",
+            OrbitSectionHeader(title: "导入导出",
                                systemImage: "square.and.arrow.down.on.square",
                                tint: .blue)
         } footer: {
-            Text("文件 / 剪贴板导入会覆盖当前配置文本；订阅导入可选合并或生成新配置。托管配置与模块的导入分别在上方「配置列表」「模块」中。")
+            Text("标「覆盖当前配置」的导入只替换当前配置文本，配置库中其它配置不受影响；订阅导入可选合并或生成新配置。")
         }
-    }
-
-    /// 版本快照（Pipe 式）：编辑前自动留存，最多 30 个。
-    private var snapshotsSection: some View {
-        Section {
-            if state.snapshots.isEmpty {
-                Label("暂无快照，编辑配置后自动生成",
-                      systemImage: "clock.arrow.circlepath")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(state.snapshots.prefix(10)) { snapshot in
-                HStack(spacing: 10) {
-                    OrbitIconBadge(systemImage: "clock.arrow.circlepath",
-                                   tint: .indigo, size: 28)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(snapshot.label)
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                        Text(snapshot.createdAt.formatted(
-                            date: .abbreviated, time: .standard))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("恢复") {
-                        state.restoreSnapshot(snapshot)
-                    }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.borderless)
-                }
-                .swipeActions(edge: .trailing) {
-                    Button(role: .destructive) {
-                        state.deleteSnapshot(snapshot)
-                    } label: {
-                        Label("删除", systemImage: "trash")
-                    }
-                }
-            }
-        } header: {
-            OrbitSectionHeader(title: "版本快照",
-                               systemImage: "clock.arrow.circlepath",
-                               count: state.snapshots.isEmpty
-                                   ? nil : state.snapshots.count,
-                               tint: .indigo)
-        } footer: {
-            if !state.snapshots.isEmpty {
-                Text("每次编辑保存前自动留一份（最多 30 个）；恢复前也会先留当前版本。")
-            }
-        }
-    }
-
-    private var dangerSection: some View {
-        Section {
-            Button(role: .destructive) {
-                showRestoreConfirm = true
-            } label: {
-                Label("恢复示例配置", systemImage: "arrow.counterclockwise")
-            }
-        } header: {
-            OrbitSectionHeader(title: "危险操作",
-                               systemImage: "exclamationmark.triangle.fill",
-                               tint: OrbitTheme.danger)
-        }
-    }
-
-    // MARK: - 配置内容（编辑 + 只读明细，均为 push 二级页）
-
-    private var detailSection: some View {
-        Section {
-            NavigationLink {
-                ProxyListView(embedded: true)
-            } label: {
-                detailLabel("节点与策略组", systemImage: "server.rack",
-                            tint: .teal,
-                            count: state.profile.proxies.count
-                                + state.profile.groups.count)
-            }
-            NavigationLink {
-                ProfileEditView()
-            } label: {
-                OrbitIconLabel(title: "编辑配置文本",
-                               systemImage: "square.and.pencil",
-                               tint: OrbitTheme.accent)
-            }
-            NavigationLink {
-                RuleListView()
-            } label: {
-                detailLabel("规则", systemImage: "list.bullet.rectangle",
-                            tint: .blue, count: state.profile.rules.count)
-            }
-            NavigationLink {
-                ScriptEditorListView()
-            } label: {
-                detailLabel("脚本", systemImage: "curlybraces",
-                            tint: .purple, count: state.profile.scripts.count)
-            }
-            NavigationLink {
-                RewriteEditorListView()
-            } label: {
-                detailLabel("重写", systemImage: "arrow.triangle.2.circlepath",
-                            tint: .teal,
-                            count: state.profile.urlRewrites.count
-                                + state.profile.headerRewrites.count
-                                + state.profile.bodyRewrites.count)
-            }
-            NavigationLink {
-                MapLocalEditorListView()
-            } label: {
-                detailLabel("Map Local", systemImage: "doc.badge.gearshape",
-                            tint: .orange, count: state.profile.mapLocals.count)
-            }
-            NavigationLink {
-                HostEditorListView()
-            } label: {
-                detailLabel("本地映射 [Host]", systemImage: "network",
-                            tint: .cyan, count: state.profile.hosts.count)
-            }
-            NavigationLink {
-                PanelEditorListView()
-            } label: {
-                detailLabel("信息面板 [Panel]", systemImage: "rectangle.on.rectangle",
-                            tint: .pink, count: state.profile.panels.count)
-            }
-            NavigationLink {
-                MITMEditorView()
-            } label: {
-                detailLabel("MITM", systemImage: "lock.shield",
-                            tint: .purple,
-                            count: state.profile.mitm.hostnames.count)
-            }
-            NavigationLink {
-                SectionEntriesView(
-                    title: "IP Rewrite", section: "IP Rewrite",
-                    systemImage: "arrow.left.arrow.right", tint: .cyan,
-                    example: "1.2.3.4 = 5.6.7.8",
-                    footer: "目标 IP 字面量改写，可带端口。")
-            } label: {
-                detailLabel("IP Rewrite",
-                            systemImage: "arrow.left.arrow.right",
-                            tint: .cyan,
-                            count: state.profile.ipRewrites.count)
-            }
-            NavigationLink {
-                SectionEntriesView(
-                    title: "Keystore", section: "Keystore",
-                    systemImage: "key.fill", tint: .orange,
-                    example: "my-cert = <base64>",
-                    footer: "证书/密钥条目；敏感值请勿提交公开仓库。",
-                    allowToggle: false, allowReorder: false)
-            } label: {
-                detailLabel("Keystore", systemImage: "key.fill",
-                            tint: .orange,
-                            count: state.profile.keystore.count)
-            }
-            NavigationLink {
-                SectionEntriesView(
-                    title: "SSID Setting", section: "SSID Setting",
-                    systemImage: "wifi", tint: .blue,
-                    example: "HomeWiFi = Proxy",
-                    footer: "按 Wi-Fi SSID 切换策略（iOS 取 SSID 受限，见校验警告）。",
-                    allowToggle: false, allowReorder: false)
-            } label: {
-                detailLabel("SSID Setting", systemImage: "wifi",
-                            tint: .blue,
-                            count: state.profile.ssidSettings.count)
-            }
-            NavigationLink {
-                GeneralSettingsEditorView()
-            } label: {
-                detailLabel("通用参数 [General]", systemImage: "slider.horizontal.3",
-                            tint: .gray, count: state.profile.general.count)
-            }
-            NavigationLink {
-                TemporaryRulesView()
-            } label: {
-                OrbitIconLabel(title: "临时规则",
-                               systemImage: "clock.badge",
-                               tint: .orange)
-            }
-            NavigationLink {
-                WhichRuleView()
-            } label: {
-                OrbitIconLabel(title: "规则查询 Which Rule",
-                               systemImage: "magnifyingglass",
-                               tint: .blue)
-            }
-            NavigationLink {
-                OverrideLayerView()
-            } label: {
-                OrbitIconLabel(title: "覆盖层（自定义规则/节点/组）",
-                               systemImage: "square.stack.3d.up",
-                               tint: .purple)
-            }
-            NavigationLink {
-                ProxyQualityView()
-            } label: {
-                OrbitIconLabel(title: "节点质量 Proxy Quality",
-                               systemImage: "gauge.with.dots.needle.50percent",
-                               tint: .teal)
-            }
-            NavigationLink {
-                SectionSearchView()
-            } label: {
-                OrbitIconLabel(title: "段落搜索",
-                               systemImage: "text.magnifyingglass",
-                               tint: .gray)
-            }
-        } header: {
-            OrbitSectionHeader(title: "全部编辑入口", systemImage: "list.bullet",
-                               tint: .blue)
-        } footer: {
-            Text("全部段落均可直接增删改与开关，保存后热重载；CA 证书在「设置」页。")
-        }
-    }
-
-    private func detailLabel(_ title: String, systemImage: String,
-                             tint: Color, count: Int) -> some View {
-        HStack {
-            OrbitIconLabel(title: title, systemImage: systemImage, tint: tint)
-            Spacer()
-            countPill(count)
-        }
-    }
-
-    private func countPill(_ count: Int) -> some View {
-        Text("\(count)")
-            .font(.caption.monospacedDigit().weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(Color.secondary.opacity(0.12)))
     }
 
     // MARK: - 远程资源
@@ -969,9 +819,9 @@ struct ProfileView: View {
     private var resourcesSection: some View {
         Section {
             if externalResources.isEmpty {
-                Label("暂无远程资源", systemImage: "tray")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                emptyRow(systemImage: "tray", tint: .teal,
+                         title: "暂无远程资源",
+                         message: "配置里引用 RULE-SET / DOMAIN-SET、policy-path 或远程脚本后显示在这里。")
             }
             ForEach(externalResources, id: \.self) { resource in
                 Label(resource, systemImage: "link")
@@ -992,7 +842,7 @@ struct ProfileView: View {
                     }
                 }
             }
-            .disabled(state.isRefreshingResources)
+            .disabled(state.isRefreshingResources || externalResources.isEmpty)
             if let at = state.lastResourceRefreshAt {
                 LabeledContent("上次刷新",
                                value: at.formatted(date: .omitted, time: .standard))
@@ -1011,6 +861,8 @@ struct ProfileView: View {
         } header: {
             OrbitSectionHeader(title: "远程资源",
                                systemImage: "arrow.triangle.2.circlepath",
+                               count: externalResources.isEmpty
+                                   ? nil : externalResources.count,
                                tint: .teal)
         } footer: {
             Text("刷新 RULE-SET / DOMAIN-SET 与 policy-path 订阅缓存；运行中的隧道需重启连接后才应用新缓存。清单只显示主机与文件名，不展示完整链接。")
@@ -1045,9 +897,95 @@ struct ProfileView: View {
         let file = url.lastPathComponent
         return file.isEmpty ? host : "\(host)/…/\(file)"
     }
+
+    // MARK: - 危险操作
+
+    private var dangerSection: some View {
+        Section {
+            Button(role: .destructive) {
+                showRestoreConfirm = true
+            } label: {
+                Label("恢复示例配置", systemImage: "arrow.counterclockwise")
+            }
+        } header: {
+            OrbitSectionHeader(title: "危险操作",
+                               systemImage: "exclamationmark.triangle.fill",
+                               tint: OrbitTheme.danger)
+        }
+    }
+
+    // MARK: - 行组件
+
+    /// 区内子标题（配置库/内容编辑/导入导出的二级分组）。
+    private func subheader(_ title: String, count: Int? = nil) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            if let count {
+                Text("\(count)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Capsule()
+                        .fill(Color.secondary.opacity(0.14)))
+            }
+            Spacer()
+        }
+        .padding(.top, 6)
+        .listRowSeparator(.hidden)
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    private func entryLabel(_ title: String, subtitle: String,
+                            systemImage: String, tint: Color,
+                            count: Int? = nil) -> some View {
+        HStack(spacing: 10) {
+            OrbitIconBadge(systemImage: systemImage, tint: tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer()
+            if let count {
+                Text("\(count)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.secondary.opacity(0.12)))
+            }
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+
+    private func emptyRow(systemImage: String, tint: Color,
+                          title: String, message: String) -> some View {
+        HStack(spacing: 10) {
+            OrbitIconBadge(systemImage: systemImage, tint: tint, size: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.vertical, 2)
+    }
 }
 
-/// 配置文本编辑器：等宽字体、实时校验预览、未保存标记、保存/还原/导入。
+/// 编辑配置（段落文本编辑器）：等宽字体、实时校验预览、未保存标记、保存/还原/导入。
 struct ProfileEditView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
@@ -1055,6 +993,7 @@ struct ProfileEditView: View {
     @State private var showImporter = false
     @State private var showSaveWithErrors = false
     @State private var showDiscardConfirm = false
+    @State private var showExitConfirm = false
     @State private var scrollToLine: Int?
 
     private var isDirty: Bool { draft != state.profileText }
@@ -1125,7 +1064,20 @@ struct ProfileEditView: View {
         }
         .navigationTitle("编辑配置")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    if isDirty { showExitConfirm = true } else { dismiss() }
+                } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: "chevron.left")
+                            .font(.body.weight(.semibold))
+                        Text("配置")
+                    }
+                }
+                .accessibilityLabel("返回配置")
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
                     Button {
@@ -1174,209 +1126,18 @@ struct ProfileEditView: View {
             Button("放弃修改", role: .destructive) { draft = state.profileText }
             Button("取消", role: .cancel) {}
         }
+        .confirmationDialog("有未保存的修改，放弃并返回？",
+                            isPresented: $showExitConfirm,
+                            titleVisibility: .visible) {
+            Button("放弃修改", role: .destructive) { dismiss() }
+            Button("继续编辑", role: .cancel) {}
+        }
     }
 
     private func save() {
         state.profileText = draft
         state.log("配置已保存（\(draftErrors) 个错误）")
         dismiss()
-    }
-}
-
-/// [Script] 只读列表。
-struct ScriptListView: View {
-    @EnvironmentObject var state: AppState
-    var body: some View {
-        List {
-            if state.profile.scripts.isEmpty {
-                EmptyStateView(systemImage: "curlybraces", title: "没有脚本",
-                               message: "在配置 [Script] 段添加后显示在这里。",
-                               tint: .purple)
-            } else {
-                Section {
-                    ForEach(state.profile.scripts) { script in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 10) {
-                                OrbitIconBadge(systemImage: "curlybraces",
-                                               tint: .purple, size: 28)
-                                Text(script.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-                                Spacer()
-                                KindBadge(text: script.type)
-                            }
-                            Group {
-                                if let pattern = script.pattern {
-                                    Text(pattern).lineLimit(2)
-                                }
-                                if let cron = script.cronExpression {
-                                    Text("cron：\(cron)").font(.caption.monospaced())
-                                }
-                                if let path = script.scriptPath {
-                                    Text(path).lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-                            }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 38)
-                        }
-                        .padding(.vertical, 3)
-                    }
-                } header: {
-                    OrbitSectionHeader(title: "脚本", systemImage: "curlybraces",
-                                       count: state.profile.scripts.count,
-                                       tint: .purple)
-                }
-            }
-        }
-        .orbitListStyle(accent: .purple)
-        .navigationTitle("脚本")
-    }
-}
-
-/// [URL Rewrite] / [Header Rewrite] / [Body Rewrite] 只读列表（Map Local 单独成页）。
-struct RewriteListView: View {
-    @EnvironmentObject var state: AppState
-    var body: some View {
-        List {
-            Section {
-                if state.profile.urlRewrites.isEmpty {
-                    Label("暂无 URL 重写", systemImage: "tray")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(state.profile.urlRewrites) { rule in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(rule.pattern).font(.subheadline).lineLimit(2)
-                            Spacer()
-                            KindBadge(text: rule.action)
-                        }
-                        if !rule.replacement.isEmpty {
-                            Text("→ \(rule.replacement)")
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                }
-            } header: {
-                OrbitSectionHeader(title: "URL 重写",
-                                   systemImage: "link",
-                                   count: state.profile.urlRewrites.count,
-                                   tint: .teal)
-            }
-            Section {
-                if state.profile.headerRewrites.isEmpty {
-                    Label("暂无 Header 重写", systemImage: "tray")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(state.profile.headerRewrites) { rule in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text("\(rule.operation) \(rule.headerName)")
-                                .font(.subheadline).lineLimit(1)
-                            Spacer()
-                            KindBadge(text: rule.phase)
-                        }
-                        Text(rule.pattern).font(.caption)
-                            .foregroundStyle(.secondary).lineLimit(2)
-                        if let value = rule.headerValue {
-                            Text(value).font(.caption)
-                                .foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                }
-            } header: {
-                OrbitSectionHeader(title: "Header 重写",
-                                   systemImage: "text.badge.plus",
-                                   count: state.profile.headerRewrites.count,
-                                   tint: .teal)
-            }
-            Section {
-                if state.profile.bodyRewrites.isEmpty {
-                    Label("暂无 Body 重写", systemImage: "tray")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(state.profile.bodyRewrites) { rule in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(rule.pattern).font(.subheadline).lineLimit(2)
-                            Spacer()
-                            KindBadge(text: rule.phase)
-                        }
-                        ForEach(Array(rule.replacements.enumerated()),
-                                id: \.offset) { _, replacement in
-                            Text("\(replacement.find) → \(replacement.replace)")
-                                .font(.caption).foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                }
-            } header: {
-                OrbitSectionHeader(title: "Body 重写",
-                                   systemImage: "doc.text.magnifyingglass",
-                                   count: state.profile.bodyRewrites.count,
-                                   tint: .teal)
-            }
-        }
-        .orbitListStyle(accent: .teal)
-        .navigationTitle("重写")
-    }
-}
-
-/// [General] 只读列表。
-struct GeneralSettingsView: View {
-    @EnvironmentObject var state: AppState
-    var body: some View {
-        List {
-            if state.profile.general.isEmpty {
-                EmptyStateView(systemImage: "slider.horizontal.3",
-                               title: "没有通用参数",
-                               message: "在配置 [General] 段添加后显示在这里。",
-                               tint: .gray)
-            } else {
-                Section {
-                    ForEach(state.profile.general.keys.sorted(), id: \.self) { key in
-                        LabeledContent {
-                            Text(Self.displayValue(
-                                key: key,
-                                value: state.profile.general[key] ?? ""))
-                                .font(.subheadline.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .truncationMode(.middle)
-                        } label: {
-                            Text(key).font(.subheadline.monospaced())
-                        }
-                    }
-                } header: {
-                    OrbitSectionHeader(title: "通用参数 [General]",
-                                       systemImage: "slider.horizontal.3",
-                                       count: state.profile.general.count,
-                                       tint: .gray)
-                }
-            }
-        }
-        .orbitListStyle(accent: .gray)
-        .navigationTitle("通用参数")
-    }
-}
-
-
-extension GeneralSettingsView {
-    /// 敏感键（http-api 的 key、密码、令牌等）不展示明文。
-    static func displayValue(key: String, value: String) -> String {
-        let lowered = key.lowercased()
-        let sensitive = ["key", "password", "token", "secret", "psk"]
-        if sensitive.contains(where: { lowered.contains($0) }) {
-            return "••••••"
-        }
-        if lowered == "http-api", let at = value.lastIndex(of: "@") {
-            return "••••••@" + String(value[value.index(after: at)...])
-        }
-        return value
     }
 }
 
@@ -1468,97 +1229,8 @@ struct SubscriptionImportView: View {
     }
 }
 
-/// [Panel] 信息面板列表：静态内容直接展示，动态脚本点刷新运行。
-struct PanelListView: View {
-    @EnvironmentObject var state: AppState
-
-    var body: some View {
-        List {
-            if state.profile.panels.isEmpty {
-                EmptyStateView(systemImage: "rectangle.on.rectangle",
-                               title: "没有信息面板",
-                               message: "在配置 [Panel] 段添加后显示在这里。",
-                               tint: .pink)
-            } else {
-                Section {
-                    ForEach(state.profile.panels) { panel in
-                        panelRow(panel)
-                    }
-                } header: {
-                    OrbitSectionHeader(title: "信息面板 [Panel]",
-                                       systemImage: "rectangle.on.rectangle",
-                                       count: state.profile.panels.count,
-                                       tint: .pink)
-                }
-            }
-        }
-        .orbitListStyle(accent: .pink)
-        .navigationTitle("信息面板")
-        .task {
-            // 进入页面时自动刷新带 update-interval 的动态面板。
-            for panel in state.profile.panels
-            where panel.scriptName != nil
-                && (panel.updateInterval ?? 0) > 0 {
-                _ = await state.scriptScheduler.runPanel(
-                    panel: panel, profile: state.profile,
-                    trigger: "auto-interval")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func panelRow(_ panel: PanelRule) -> some View {
-        let result = state.scriptScheduler.panelResults[panel.name]
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 10) {
-                OrbitIconBadge(systemImage: "rectangle.on.rectangle",
-                               tint: .pink, size: 30)
-                Text(result?.panelTitle ?? panel.title ?? panel.name)
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                if let style = result?.panelStyle ?? panel.style {
-                    KindBadge(text: style)
-                }
-                if panel.scriptName != nil {
-                    Button {
-                        Task {
-                            _ = await state.scriptScheduler.runPanel(
-                                panel: panel, profile: state.profile)
-                        }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("刷新面板")
-                }
-            }
-            if let content = result?.panelContent ?? panel.content {
-                Text(content)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 40)
-            }
-            if let error = result?.error {
-                Label("脚本失败：\(error)",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(OrbitTheme.danger)
-                    .padding(.leading, 40)
-            }
-            if let scriptName = panel.scriptName {
-                Text("脚本：\(scriptName)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 40)
-            }
-        }
-        .padding(.vertical, 3)
-    }
-}
-
 /// .sgmodule 模块导入：粘贴内容或拉取链接，参数可填。
-/// 安装后单独保存（不写入基础配置），在「配置 > 模块」独立开关/更新/删除；
+/// 安装后单独保存（不写入基础配置），在「配置 > 配置库」独立开关/更新/删除；
 /// 经链接拉取时保留来源 URL 以便订阅更新。
 struct ModuleImportView: View {
     @EnvironmentObject var state: AppState
@@ -1673,8 +1345,8 @@ struct ModuleImportView: View {
                     .disabled(moduleText.trimmingCharacters(
                         in: .whitespacesAndNewlines).isEmpty)
                 } footer: {
-                    Text("安装后默认启用，在「配置 > 模块」可开关、更新或删除，基础配置文本不受影响；"
-                         + "Rule/Script/重写/Map Local/Host/Panel 插入对应段落顶部，"
+                    Text("安装后默认启用，在「配置 > 配置库」可开关、更新或删除，基础配置文本不受影响；"
+                         + "Rule/Script/重写/本地响应/域名映射/信息面板插入对应段落顶部，"
                          + "General/MITM 按覆盖/%APPEND%/%INSERT% 合并，"
                          + "Proxy/Proxy Group 不允许模块调整。")
                 }
@@ -1705,7 +1377,7 @@ struct ModuleImportView: View {
 }
 
 /// 托管配置（Managed Profile）导入：从 URL 拉取并保存为新配置，
-/// 保留来源 URL，后续在「配置列表」左滑/长按更新。
+/// 保留来源 URL，后续在「配置 > 配置库」左滑/长按更新。
 struct ManagedProfileImportView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
@@ -1738,7 +1410,7 @@ struct ManagedProfileImportView: View {
                                        tint: .teal)
                 } footer: {
                     Text("拉取后保存为一份新配置并切换为当前配置，来源链接会保留，"
-                         + "之后可在「配置列表」左滑或长按该配置选择「更新托管配置」。"
+                         + "之后可在「配置 > 配置库」左滑或长按该配置选择「更新托管配置」。"
                          + "Surge 公开手册未定义托管配置签名规范，无法做服务端"
                          + "签名校验；Orbit 改以 #!MANAGED-CONFIG 头 URL 一致性"
                          + "与 SHA-256 指纹（可锁定）做完整性校验，请使用 HTTPS"
@@ -1789,89 +1461,6 @@ struct ManagedProfileImportView: View {
                 }
             }
         }
-    }
-}
-
-/// [Host] 本地映射只读列表。
-struct HostListView: View {
-    @EnvironmentObject var state: AppState
-    var body: some View {
-        List {
-            if state.profile.hosts.isEmpty {
-                EmptyStateView(systemImage: "network",
-                               title: "没有本地映射",
-                               message: "在配置 [Host] 段添加后显示在这里。",
-                               tint: .cyan)
-            } else {
-                Section {
-                    ForEach(state.profile.hosts) { host in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(host.pattern)
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text("→ \(host.value)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .truncationMode(.middle)
-                        }
-                        .padding(.vertical, 3)
-                    }
-                } header: {
-                    OrbitSectionHeader(title: "本地映射 [Host]",
-                                       systemImage: "network",
-                                       count: state.profile.hosts.count,
-                                       tint: .cyan)
-                }
-            }
-        }
-        .orbitListStyle(accent: .cyan)
-        .navigationTitle("本地映射")
-    }
-}
-
-/// [Map Local] 只读列表（本地数据合成响应，不展示 data 明文）。
-struct MapLocalListView: View {
-    @EnvironmentObject var state: AppState
-    var body: some View {
-        List {
-            if state.profile.mapLocals.isEmpty {
-                EmptyStateView(systemImage: "doc.badge.gearshape",
-                               title: "没有 Map Local 规则",
-                               message: "在配置 [Map Local] 段添加后显示在这里。",
-                               tint: .orange)
-            } else {
-                Section {
-                    ForEach(state.profile.mapLocals) { rule in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(rule.pattern)
-                                    .font(.subheadline)
-                                    .lineLimit(2)
-                                Spacer()
-                                KindBadge(text: rule.dataType)
-                            }
-                            Text("状态码 \(rule.statusCode)"
-                                 + (rule.headers.isEmpty
-                                    ? "" : " · \(rule.headers.count) 个响应头"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 3)
-                    }
-                } header: {
-                    OrbitSectionHeader(title: "Map Local",
-                                       systemImage: "doc.badge.gearshape",
-                                       count: state.profile.mapLocals.count,
-                                       tint: .orange)
-                } footer: {
-                    Text("命中后以本地数据合成响应、不发上游；data 内容不在此展示。")
-                }
-            }
-        }
-        .orbitListStyle(accent: .orange)
-        .navigationTitle("Map Local")
     }
 }
 
@@ -1958,7 +1547,7 @@ struct ProfileURLImportView: View {
             state.log("已从 URL 导入配置（\(errors) 个错误）")
             resultMessage = errors == 0
                 ? "导入成功，校验通过。"
-                : "已导入，但有 \(errors) 个校验错误，请到配置页查看报告。"
+                : "已导入，但有 \(errors) 个校验错误，请到配置页查看校验报告。"
         } catch {
             resultMessage = "拉取失败：\(error.localizedDescription)"
         }

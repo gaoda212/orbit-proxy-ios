@@ -1,12 +1,19 @@
 import SwiftUI
 import NetworkExtension
 
-/// 首页：大连接卡一卡整合（状态大标题 + 模式副标题 + 流量波形 +
-/// 电源按钮 + 上/下行速率行 + 当前组/节点点按编辑 + Tailnet
+/// 首页：连接 + 快捷（参考 Surge/FlClash/Pipe 的首页定位）。
+/// 大连接卡一卡整合（状态大标题 + 模式副标题 + 流量波形 +
+/// 电源按钮 + 上/下行速率与累计 + 当前组/节点点按编辑 + Tailnet
 /// 状态行 + 规则/全局/直连分段，信息层级参考常见代理客户端
 /// 首页排布，视觉与实现为 Orbit 自有）+ 快捷入口宫格
-/// （添加节点/导入/编辑规则/诊断/运行日志/配置文本，
-/// 一级直达不藏二级）+ 流量与最近请求。
+/// （新增节点/导入节点/规则/诊断/运行日志/编辑配置，
+/// 一级直达不藏二级）+ 当前配置摘要 + 最近请求。
+/// 菜单口径：磁贴名 = 目标页标题（新增节点/导入节点/规则/
+/// 编辑配置），不另造叫法；表单类（新增/导入/编辑当前组节点）
+/// 走 sheet，列表类（规则/诊断/日志/编辑配置/策略/脚本）
+/// 走 push，与 ContentView 的返回路径约定一致。策略组与节点
+/// 的主入口是「策略」Tab，首页只留快捷与摘要跳转，不再在
+/// 摘要里把节点/策略组拆成两个同目的地入口。
 /// 页面可见时每 2 秒刷新流量与延迟（速率由此估算）。
 /// 视觉：头卡渐变氛围 + 轨道环 + 玻璃宫格，与旧版一眼可辨；
 /// 低版本材质回退见 LiquidGlass.swift。
@@ -17,6 +24,7 @@ struct HomeView: View {
     @State private var haloPhase = false
     @State private var detailRecord: TrafficRecord?
     @State private var showNewNode = false
+    @State private var showNewTailscaleNode = false
     @State private var showImportChoice = false
     @State private var showSubscriptionImport = false
     @State private var showImportNodes = false
@@ -41,7 +49,6 @@ struct HomeView: View {
             List {
                 connectionSection
                 quickActionsSection
-                trafficSection
                 summarySection
                 recentSection
             }
@@ -79,6 +86,10 @@ struct HomeView: View {
             .sheet(isPresented: $showNewNode) {
                 NodeEditorView(editing: nil).environmentObject(state)
             }
+            .sheet(isPresented: $showNewTailscaleNode) {
+                NodeEditorView(editing: nil, presetKind: .tailscale)
+                    .environmentObject(state)
+            }
             .sheet(isPresented: $showSubscriptionImport) {
                 SubscriptionImportView()
                     .environmentObject(state)
@@ -96,11 +107,11 @@ struct HomeView: View {
             }
             .confirmationDialog("导入节点", isPresented: $showImportChoice,
                                 titleVisibility: .visible) {
-                Button("订阅链接导入") { showSubscriptionImport = true }
-                Button("粘贴分享链接") { showImportNodes = true }
+                Button("订阅导入") { showSubscriptionImport = true }
+                Button("导入节点") { showImportNodes = true }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("订阅链接一键拉取，或粘贴 ss:// / trojan:// 等分享链接批量导入；扫码导入在「设置」。")
+                Text("「订阅导入」用订阅链接一键拉取；「导入节点」粘贴 ss:// / trojan:// 等分享链接批量导入；扫码导入在「配置 > 导入导出」。")
             }
         }
     }
@@ -191,13 +202,13 @@ struct HomeView: View {
                           spacing: 12) {
                     Button { showNewNode = true } label: {
                         OrbitGlassActionTile(
-                            title: "添加节点", subtitle: "手动填写参数",
+                            title: "新增节点", subtitle: "手动填写参数",
                             systemImage: "plus.circle.fill", tint: .teal)
                     }
                     .buttonStyle(.plain)
                     Button { showImportChoice = true } label: {
                         OrbitGlassActionTile(
-                            title: "导入订阅", subtitle: "订阅 / 分享链接",
+                            title: "导入节点", subtitle: "订阅导入 / 分享链接",
                             systemImage: "link.badge.plus", tint: .blue)
                     }
                     .buttonStyle(.plain)
@@ -205,8 +216,8 @@ struct HomeView: View {
                         RuleListView()
                     } label: {
                         OrbitGlassActionTile(
-                            title: "编辑规则",
-                            subtitle: "\(state.profile.rules.count) 条规则",
+                            title: "规则",
+                            subtitle: "\(state.profile.rules.count) 条 · 点按编辑",
                             systemImage: "list.bullet.rectangle", tint: .indigo)
                     }
                     .buttonStyle(.plain)
@@ -230,7 +241,7 @@ struct HomeView: View {
                         ProfileEditView()
                     } label: {
                         OrbitGlassActionTile(
-                            title: "配置文本", subtitle: "段落文本编辑",
+                            title: "编辑配置", subtitle: "段落文本直接编辑",
                             systemImage: "square.and.pencil",
                             tint: OrbitTheme.accent)
                     }
@@ -439,7 +450,7 @@ struct HomeView: View {
         let sections = state.profile.tailscaleSections
         if nodes.isEmpty && sections.isEmpty {
             Button {
-                showNewNode = true
+                showNewTailscaleNode = true
             } label: {
                 HStack(spacing: 10) {
                     OrbitIconBadge(
@@ -448,7 +459,7 @@ struct HomeView: View {
                         tint: .secondary, size: 24)
                     Text("Tailnet").font(.subheadline)
                     Spacer()
-                    Text("未配置 · 添加 Tailscale 节点")
+                    Text("未配置 · 新增 Tailscale 节点")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -459,7 +470,7 @@ struct HomeView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Tailnet 未配置，点按添加 Tailscale 节点")
+            .accessibilityLabel("Tailnet 未配置，点按新增 Tailscale 节点")
         } else {
             HStack(spacing: 10) {
                 OrbitIconBadge(
@@ -513,7 +524,7 @@ struct HomeView: View {
                             systemImage: "point.3.connected.trianglepath.dotted",
                             tint: .teal,
                             value: state.currentGroupName ?? "—")
-                    editHint
+                    if state.currentGroupName != nil { editHint }
                 }
                 .contentShape(Rectangle())
             }
@@ -536,7 +547,12 @@ struct HomeView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     LatencyPill(ms: state.currentLatency)
-                    editHint
+                    // DIRECT/REJECT 不是可编辑节点，不挂假铅笔入口。
+                    if let node = state.profile.proxy(
+                        named: state.currentNodeName),
+                       node.kind != .direct, node.kind != .reject {
+                        editHint
+                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -588,31 +604,7 @@ struct HomeView: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: - 流量
-
-    private var trafficSection: some View {
-        Section {
-            // 两张流量卡同属一个玻璃容器，iOS 26 下正确融合渲染。
-            LiquidGlassContainer(spacing: 12) {
-                HStack(spacing: 12) {
-                    StatCard(title: "下行", value: formatBytes(state.totals.download),
-                             detail: "↓ \(formatRate(state.downloadRate))",
-                             systemImage: "arrow.down", tint: OrbitTheme.download)
-                    StatCard(title: "上行", value: formatBytes(state.totals.upload),
-                             detail: "↑ \(formatRate(state.uploadRate))",
-                             systemImage: "arrow.up", tint: OrbitTheme.upload)
-                }
-            }
-            .frame(maxWidth: 760)
-            .frame(maxWidth: .infinity)
-            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-        } header: {
-            OrbitSectionHeader(title: "流量", systemImage: "chart.bar.fill",
-                               tint: OrbitTheme.download)
-        }
-    }
+    // MARK: - 流量波形辅助
 
     private var peakRate: Double {
         state.trafficHistory
@@ -634,33 +626,26 @@ struct HomeView: View {
     private var summarySection: some View {
         Section {
             HStack(spacing: 8) {
+                // 策略组与节点的唯一主入口是「策略」页：摘要只留
+                // 一个入口并报清两类计数，不再拆成两个同目的地磁贴；
+                // 规则已在上方快捷宫格一级直达，摘要不重复挂。
                 NavigationLink {
                     ProxyListView(embedded: true)
                 } label: {
-                    summaryItem(value: state.profile.proxies.count, label: "节点",
-                                systemImage: "server.rack", tint: .teal)
-                }
-                .buttonStyle(.plain)
-                NavigationLink {
-                    ProxyListView(embedded: true)
-                } label: {
-                    summaryItem(value: state.profile.groups.count, label: "策略组",
-                                systemImage: "square.stack.3d.up.fill",
-                                tint: OrbitTheme.accent)
-                }
-                .buttonStyle(.plain)
-                NavigationLink {
-                    RuleListView()
-                } label: {
-                    summaryItem(value: state.profile.rules.count, label: "规则",
-                                systemImage: "list.bullet.rectangle", tint: .blue)
+                    summaryLinkItem(
+                        title: "策略",
+                        detail: "\(state.profile.groups.count) 个策略组 · \(state.profile.proxies.count) 个节点",
+                        systemImage: "point.3.connected.trianglepath.dotted",
+                        tint: .teal)
                 }
                 .buttonStyle(.plain)
                 NavigationLink {
                     ScriptEditorListView()
                 } label: {
-                    summaryItem(value: state.profile.scripts.count, label: "脚本",
-                                systemImage: "curlybraces", tint: .purple)
+                    summaryLinkItem(
+                        title: "脚本",
+                        detail: "\(state.profile.scripts.count) 个脚本",
+                        systemImage: "curlybraces", tint: .purple)
                 }
                 .buttonStyle(.plain)
             }
@@ -671,7 +656,7 @@ struct HomeView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(OrbitTheme.warning)
-                    Text("配置有 \(state.issues.filter { $0.level == .error }.count) 个错误，见「配置」页")
+                    Text("配置有 \(state.issues.filter { $0.level == .error }.count) 个错误，见「配置」Tab")
                         .font(.subheadline)
                 }
                 .accessibilityElement(children: .combine)
@@ -686,7 +671,7 @@ struct HomeView: View {
                     } else {
                         Image(systemName: "speedometer")
                     }
-                    Text(state.isTestingAllNodes ? "测速中…" : "测速全部节点")
+                    Text(state.isTestingAllNodes ? "测速中…" : "全部测速")
                         .fontWeight(.medium)
                 }
                 .frame(maxWidth: .infinity)
@@ -703,20 +688,33 @@ struct HomeView: View {
         }
     }
 
-    private func summaryItem(value: Int, label: String,
-                             systemImage: String, tint: Color) -> some View {
-        VStack(spacing: 5) {
+    /// 当前配置摘要项：标题 = 目标页标题，副行报计数，右侧
+    /// chevron 明示 push（与快捷宫格的 sheet 表单区分返回路径）。
+    private func summaryLinkItem(title: String, detail: String,
+                                 systemImage: String,
+                                 tint: Color) -> some View {
+        HStack(spacing: 10) {
             OrbitIconBadge(systemImage: systemImage, tint: tint, size: 30)
-            Text("\(value)")
-                .font(.system(.title3, design: .rounded).weight(.bold).monospacedDigit())
-                .contentTransition(.numericText())
-            Text(label)
-                .font(.caption)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(label) \(value)")
+        .accessibilityLabel("\(title)，\(detail)")
     }
 
     // MARK: - 最近请求

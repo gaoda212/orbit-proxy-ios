@@ -1,11 +1,17 @@
 import SwiftUI
 import UIKit
 
-/// 策略页：策略组与节点列表、地区标识（国旗/协议图标）、
-/// 延迟 ms + 延迟条、点选切换（select 组）、组头「全部测试」、
-/// 搜索、按延迟排序、节点详情。
-/// 编辑可发现性：右上大玻璃「+」、左上可见「管理」按钮、顶部操作
-/// 提示条、每行可见铅笔编辑钮、空状态大按钮引导添加/导入。
+/// 策略页：策略组与节点的唯一主入口（首页/配置页只做快捷
+/// 跳转到这里，不另设一套组/节点编辑菜单）。策略组与节点列表、
+/// 地区标识（国旗/协议图标）、延迟 ms + 延迟条、点选切换
+/// （select 组）、组头与右上「全部测速」、搜索、按延迟排序、
+/// 节点详情。
+/// 菜单口径：右上大玻璃「+」只管新增/导入（新增节点/导入
+/// 节点/订阅导入/新增策略组，名称 = 目标页标题）；「管理
+/// 节点」是批量删除不是新增，只在顶部提示条留一个入口，
+/// 不与「+」重复。每行可见铅笔编辑钮 + 左滑（编辑/删除）+
+/// 长按菜单三处口径一致；表单/详情走 sheet，列表 push 只
+/// 发生在 embedded 复用时由宿主页承担。
 /// embedded=true 时不自带 NavigationStack，供首页/配置页 push 复用。
 struct ProxyListView: View {
     var embedded = false
@@ -16,6 +22,7 @@ struct ProxyListView: View {
     @State private var editingNode: ProxyNode?
     @State private var showNewNode = false
     @State private var showImportNodes = false
+    @State private var showSubscriptionImport = false
     @State private var editingGroup: ProxyGroup?
     @State private var showNewGroup = false
     @State private var deletingNode: ProxyNode?
@@ -40,16 +47,16 @@ struct ProxyListView: View {
                 if state.profile.groups.isEmpty && state.profile.proxies.isEmpty {
                     EmptyStateView(systemImage: "point.3.connected.trianglepath.dotted",
                                    title: "没有节点或策略组",
-                                   message: "添加一个节点，或导入订阅 / 分享链接，策略组与节点会显示在这里。",
+                                   message: "先订阅导入或新增一个节点，策略组与节点会显示在这里；分享链接批量导入在右上「+ > 导入节点」。",
                                    tint: .teal,
-                                   actionTitle: "添加节点",
-                                   secondaryActionTitle: "导入分享链接",
-                                   secondaryAction: { showImportNodes = true },
-                                   action: { showNewNode = true })
+                                   actionTitle: "订阅导入",
+                                   secondaryActionTitle: "新增节点",
+                                   secondaryAction: { showNewNode = true },
+                                   action: { showSubscriptionImport = true })
                 } else if !searchText.isEmpty, filteredGroups.isEmpty,
                           filteredNodes.isEmpty {
                     EmptyStateView(systemImage: "magnifyingglass",
-                                   title: "没有匹配的节点",
+                                   title: "没有匹配的策略组或节点",
                                    message: "换个关键词试试，或清除搜索查看全部策略组与节点。",
                                    tint: .teal,
                                    actionTitle: "清除搜索") { searchText = "" }
@@ -110,7 +117,7 @@ struct ProxyListView: View {
                         Button {
                             Task { await state.testAllNodes() }
                         } label: {
-                            Label("全部测试", systemImage: "speedometer")
+                            Label("全部测速", systemImage: "speedometer")
                                 .font(.subheadline.weight(.semibold))
                         }
                         .liquidGlassButtonStyle()
@@ -127,24 +134,25 @@ struct ProxyListView: View {
                         Button {
                             showImportNodes = true
                         } label: {
-                            Label("导入分享链接", systemImage: "link.badge.plus")
+                            Label("导入节点", systemImage: "link.badge.plus")
                         }
+                        Button {
+                            showSubscriptionImport = true
+                        } label: {
+                            Label("订阅导入",
+                                  systemImage: "arrow.down.circle")
+                        }
+                        Divider()
                         Button {
                             showNewGroup = true
                         } label: {
                             Label("新增策略组",
                                   systemImage: "square.stack.3d.up.badge.plus")
                         }
-                        Button {
-                            showNodeManager = true
-                        } label: {
-                            Label("管理节点（多选删除）",
-                                  systemImage: "checklist")
-                        }
                     } label: {
                         OrbitGlassPlusLabel(tint: .teal)
                     }
-                    .accessibilityLabel("添加节点、导入或新增策略组")
+                    .accessibilityLabel("新增节点、导入节点、订阅导入或新增策略组")
                 }
             }
             .onAppear { state.refreshLatencies() }
@@ -162,6 +170,12 @@ struct ProxyListView: View {
             }
             .sheet(isPresented: $showImportNodes) {
                 ImportNodesView().environmentObject(state)
+            }
+            .sheet(isPresented: $showSubscriptionImport) {
+                SubscriptionImportView()
+                    .environmentObject(state)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
             }
             .sheet(item: $editingGroup) { group in
                 GroupEditorView(editing: group).environmentObject(state)
@@ -215,20 +229,21 @@ struct ProxyListView: View {
             }
     }
 
-    /// 操作提示条：长按/左滑/铅笔/右上 + 四种编辑方式一次说清。
+    /// 操作提示条：铅笔/左滑/右上 + 三种编辑方式一次说清；
+    /// 「管理节点」（多选删除）的唯一入口也在这里，不进「+」菜单。
     private var hintSection: some View {
         Section {
             HStack(spacing: 8) {
                 Image(systemName: "hand.tap.fill")
                     .foregroundStyle(.teal)
-                Text("点铅笔或长按节点可编辑 · 左滑删除 · 右上 + 添加/导入")
+                Text("点铅笔编辑 · 左滑删除 · 右上 + 新增/导入")
                     .font(.footnote.weight(.medium))
                     .lineLimit(2)
                 Spacer()
                 Button {
                     showNodeManager = true
                 } label: {
-                    Label("管理", systemImage: "checklist")
+                    Label("管理节点", systemImage: "checklist")
                         .font(.footnote.weight(.semibold))
                 }
                 .liquidGlassButtonStyle()
@@ -261,6 +276,17 @@ struct ProxyListView: View {
                                                  : "该组暂无成员")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    Spacer()
+                    if group.policyPath == nil {
+                        Button {
+                            editingGroup = group
+                        } label: {
+                            Label("编辑策略组", systemImage: "pencil")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(OrbitTheme.accent)
+                    }
                 }
                 .padding(.vertical, 2)
             }
@@ -303,19 +329,19 @@ struct ProxyListView: View {
                     }
                     .textCase(nil)
                 } else {
-                    // 组头醒目主操作：整组全部测试（实心玻璃），
+                    // 组头醒目主操作：整组全部测速（实心玻璃），
                     // 与次要的「用最快 / 编辑」拉开层级。
                     Button {
                         Task { await state.testGroup(group) }
                     } label: {
-                        Label("全部测试", systemImage: "speedometer")
+                        Label("全部测速", systemImage: "speedometer")
                             .font(.caption.weight(.bold))
                     }
                     .textCase(nil)
                     .controlSize(.small)
                     .tint(.teal)
                     .liquidGlassButtonStyle(prominent: true)
-                    .accessibilityLabel("全部测试策略组 \(group.name)")
+                    .accessibilityLabel("全部测速策略组 \(group.name)")
                 }
             }
             .textCase(nil)
@@ -427,6 +453,45 @@ struct ProxyListView: View {
                 .accessibilityLabel("编辑策略组 \(member)")
             }
         }
+        .swipeActions(edge: .trailing) {
+            if let node = state.profile.proxy(named: member),
+               node.kind != .direct, node.kind != .reject {
+                Button(role: .destructive) {
+                    deletingNode = node
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                Button {
+                    editingNode = node
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
+                .tint(.blue)
+            } else if let subgroup = state.profile.group(named: member) {
+                Button(role: .destructive) {
+                    deletingGroup = subgroup
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                Button {
+                    editingGroup = subgroup
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
+                .tint(.blue)
+            }
+        }
+        .swipeActions(edge: .leading) {
+            if let node = state.profile.proxy(named: member),
+               node.kind != .direct, node.kind != .reject {
+                Button {
+                    Task { await state.testNode(node) }
+                } label: {
+                    Label("测速", systemImage: "speedometer")
+                }
+                .tint(.teal)
+            }
+        }
         .contextMenu {
             if let node = state.profile.proxy(named: member),
                node.kind != .direct, node.kind != .reject {
@@ -478,32 +543,38 @@ struct ProxyListView: View {
         .buttonStyle(.plain)
         .padding(.trailing, 34)
         .overlay(alignment: .trailing) {
-            Button {
-                editingNode = node
-            } label: {
-                Image(systemName: "pencil.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.teal)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
+            // DIRECT/REJECT 不是可编辑节点，不挂假铅笔入口
+            // （与组内成员行口径一致）。
+            if node.kind != .direct, node.kind != .reject {
+                Button {
+                    editingNode = node
+                } label: {
+                    Image(systemName: "pencil.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.teal)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: 6)
+                .accessibilityLabel("编辑节点 \(node.name)")
             }
-            .buttonStyle(.plain)
-            .offset(x: 6)
-            .accessibilityLabel("编辑节点 \(node.name)")
         }
         .contextMenu { nodeActions(node) }
         .swipeActions(edge: .trailing) {
-            Button(role: .destructive) {
-                deletingNode = node
-            } label: {
-                Label("删除", systemImage: "trash")
+            if node.kind != .direct, node.kind != .reject {
+                Button(role: .destructive) {
+                    deletingNode = node
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                Button {
+                    editingNode = node
+                } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
+                .tint(.blue)
             }
-            Button {
-                editingNode = node
-            } label: {
-                Label("编辑", systemImage: "pencil")
-            }
-            .tint(.blue)
         }
         .swipeActions(edge: .leading) {
             Button {
@@ -526,15 +597,17 @@ struct ProxyListView: View {
 
     @ViewBuilder
     private func nodeActions(_ node: ProxyNode) -> some View {
-        Button {
-            editingNode = node
-        } label: {
-            Label("编辑节点", systemImage: "pencil")
-        }
-        Button {
-            duplicateNode(node)
-        } label: {
-            Label("复制节点", systemImage: "doc.on.doc")
+        if node.kind != .direct, node.kind != .reject {
+            Button {
+                editingNode = node
+            } label: {
+                Label("编辑节点", systemImage: "pencil")
+            }
+            Button {
+                duplicateNode(node)
+            } label: {
+                Label("复制节点", systemImage: "doc.on.doc")
+            }
         }
         Button {
             Task { await state.testNode(node) }
@@ -552,10 +625,12 @@ struct ProxyListView: View {
         } label: {
             Label("查看详情", systemImage: "info.circle")
         }
-        Button(role: .destructive) {
-            deletingNode = node
-        } label: {
-            Label("删除节点", systemImage: "trash")
+        if node.kind != .direct, node.kind != .reject {
+            Button(role: .destructive) {
+                deletingNode = node
+            } label: {
+                Label("删除节点", systemImage: "trash")
+            }
         }
     }
 
@@ -723,7 +798,7 @@ struct NodeDetailView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     if node.kind != .direct && node.kind != .reject {
-                        Button("编辑") { showEditor = true }
+                        Button("编辑节点") { showEditor = true }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {

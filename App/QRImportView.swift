@@ -123,21 +123,29 @@ struct QRImportView: View {
             if let payload {
                 detectedSection(payload)
             }
-            manualSection
+            // 结果紧跟识别/导入动作展示，不沉到手动粘贴区下方。
             if let resultMessage {
                 Section {
                     Text(resultMessage)
                         .font(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        payload = nil
+                        self.resultMessage = nil
+                        manualText = ""
+                    } label: {
+                        Label("清除并重新扫描", systemImage: "qrcode.viewfinder")
+                    }
                 } header: {
                     OrbitSectionHeader(title: "导入结果",
                                        systemImage: "checkmark.circle",
                                        tint: OrbitTheme.success)
                 }
             }
+            manualSection
         }
         .orbitListStyle(accent: OrbitTheme.accent)
-        .navigationTitle("二维码导入")
+        .navigationTitle("扫码导入")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { checkCamera() }
     }

@@ -1,17 +1,19 @@
 import SwiftUI
 import CryptoKit
 
-/// 设置页（二级结构）：连接与测速、数据为本页直接操作；
-/// MITM CA 证书、本地 API 与自动化、关于 Orbit 为 push 二级页，
-/// 避免证书域名、限制说明等长内容把设置首页拉得过长。
-/// 远程资源刷新不在此重复，规范入口为「配置 > 远程资源」。
+/// 设置页只放系统项，顺序固定：连接偏好 > 证书与自动化 >
+/// 数据与导入 > 当前网络与维护 > 关于。MITM CA 证书、本地 API
+/// 与自动化、备份与恢复、关于 Orbit 为 push 二级页。
+/// 活动类不在此重复：请求记录/运行日志/累计流量与清空在「请求」，
+/// 诊断只有一个主入口（首页快捷宫格「诊断」），远程资源刷新在
+/// 「配置 > 远程资源」。扫码导入在「配置 > 导入导出」，MITM
+/// 开关与域名编辑在「配置 > 内容编辑 > MITM」，此处不重复。
 struct SettingsView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var vpn: VPNManager
     @State private var latencyMode: LatencyMode = SharedConfig.latencyMode()
     @State private var geoIPStatus: String? = SharedConfig.geoIPStatus()
     @State private var outboundMode: String = SharedConfig.outboundMode()
-    @State private var showClearTrafficConfirm = false
     @State private var showClearLatencyConfirm = false
     @State private var networkSnapshot = NetworkInfoProvider.shared.current()
     @State private var loglevel: String = "notify"
@@ -28,9 +30,9 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 connectionSection
-                networkSection
                 certificateAutomationSection
                 dataSection
+                networkSection
                 aboutLinkSection
             }
             .orbitListStyle(accent: .gray)
@@ -45,12 +47,6 @@ struct SettingsView: View {
                 showRejectErrorPage = state.profile.general[
                     "show-error-page-for-reject"]?.lowercased()
                     != "false"
-            }
-            .confirmationDialog("清空请求日志与累计流量？",
-                                isPresented: $showClearTrafficConfirm,
-                                titleVisibility: .visible) {
-                Button("清空", role: .destructive) { state.clearTraffic() }
-                Button("取消", role: .cancel) {}
             }
             .confirmationDialog("清空延迟数据？",
                                 isPresented: $showClearLatencyConfirm,
@@ -87,8 +83,8 @@ struct SettingsView: View {
             }
             Picker(selection: $outboundMode) {
                 Text("按规则").tag("rule")
-                Text("全部直连").tag("direct")
                 Text("全局代理").tag("global-proxy")
+                Text("全部直连").tag("direct")
             } label: {
                 OrbitIconLabel(title: "出站模式",
                                systemImage: "arrow.triangle.branch",
@@ -123,7 +119,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 当前网络与诊断
+    // MARK: - 当前网络与维护
 
     private var networkSection: some View {
         Section {
@@ -213,7 +209,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
         } header: {
-            OrbitSectionHeader(title: "当前网络与诊断",
+            OrbitSectionHeader(title: "当前网络与维护",
                                systemImage: "wifi", tint: .blue)
         } footer: {
             Text("SSID/BSSID 经 NEHotspotNetwork 获取，用于 subnet "
@@ -230,17 +226,10 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 数据
+    // MARK: - 数据与导入
 
     private var dataSection: some View {
         Section {
-            NavigationLink {
-                DiagnosticsView()
-            } label: {
-                OrbitIconLabel(title: "诊断与实时视图",
-                               systemImage: "waveform.path.ecg",
-                               tint: .teal)
-            }
             NavigationLink {
                 BackupSettingsView()
             } label: {
@@ -248,36 +237,6 @@ struct SettingsView: View {
                                systemImage: "externaldrive.fill.badge.timemachine",
                                tint: .indigo)
             }
-            NavigationLink {
-                QRImportView()
-            } label: {
-                OrbitIconLabel(title: "扫码导入",
-                               systemImage: "qrcode.viewfinder",
-                               tint: .purple)
-            }
-            LabeledContent {
-                Text("\(state.trafficRecords.count) 条")
-                    .foregroundStyle(.secondary).monospacedDigit()
-            } label: {
-                OrbitIconLabel(title: "请求记录",
-                               systemImage: "arrow.up.arrow.down.circle",
-                               tint: .orange)
-            }
-            LabeledContent {
-                Text("↑ \(formatBytes(state.totals.upload)) · ↓ \(formatBytes(state.totals.download))")
-                    .foregroundStyle(.secondary).monospacedDigit()
-            } label: {
-                OrbitIconLabel(title: "累计流量", systemImage: "chart.bar.fill",
-                               tint: OrbitTheme.download)
-            }
-            Button(role: .destructive) {
-                showClearTrafficConfirm = true
-            } label: {
-                Label("清空请求日志与累计流量", systemImage: "trash")
-            }
-            .disabled(state.trafficRecords.isEmpty
-                      && state.totals.upload == 0 && state.totals.download == 0)
-
             if let at = state.lastLatencyTestAt {
                 LabeledContent("上次测速",
                                value: at.formatted(date: .abbreviated, time: .standard))
@@ -289,8 +248,12 @@ struct SettingsView: View {
             }
             .disabled(state.latencies.isEmpty)
         } header: {
-            OrbitSectionHeader(title: "数据", systemImage: "externaldrive.fill",
+            OrbitSectionHeader(title: "数据与导入",
+                               systemImage: "externaldrive.fill",
                                tint: .blue)
+        } footer: {
+            Text("请求记录、运行日志与累计流量（含清空）在「请求」页；"
+                 + "连接/DNS/脚本诊断在首页快捷宫格「诊断」。")
         }
     }
 
@@ -363,13 +326,8 @@ struct MITMSettingsView: View {
         List {
             mitmSection
             Section {
-                NavigationLink {
-                    MITMEditorView()
-                } label: {
-                    OrbitIconLabel(title: "编辑 MITM 开关与域名",
-                                   systemImage: "pencil",
-                                   tint: .purple)
-                }
+            } footer: {
+                Text("MITM 开关与域名在「配置 > 内容编辑 > MITM」编辑；此处只管证书。")
             }
         }
         .orbitListStyle(accent: OrbitTheme.accent)
