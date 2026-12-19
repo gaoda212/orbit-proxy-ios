@@ -278,13 +278,12 @@ final class SwiftCompletionTests: XCTestCase {
 
     // MARK: 5. jq 扩展
 
-    func testJQManualExample() {
-        let result = JQSubset.apply(
+    func testJQManualExample() throws {
+        let result = try XCTUnwrap(JQSubset.apply(
             expression: ".headers |= with_entries(select(.key | test(\"^X-\") | not))",
-            toJSONText: "{\"headers\":{\"X-A\":\"1\",\"Content-Type\":\"text/html\"}}")
-        XCTAssertNotNil(result)
-        XCTAssertTrue(result!.contains("Content-Type"))
-        XCTAssertFalse(result!.contains("X-A"))
+            toJSONText: "{\"headers\":{\"X-A\":\"1\",\"Content-Type\":\"text/html\"}}"))
+        XCTAssertTrue(result.contains("Content-Type"))
+        XCTAssertFalse(result.contains("X-A"))
     }
 
     func testJQCoreExpressions() throws {

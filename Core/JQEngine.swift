@@ -1941,15 +1941,19 @@ extension JQEvaluator {
             let entries = try evalCall("to_entries", args: [],
                                        input: input,
                                        variables: variables)
-            guard let first = entries.first else { return [] }
-            var outputs: [JQValue] = []
-            for transformed in try eval(args[0], input: first,
-                                        variables: variables) {
-                outputs += try evalCall(
-                    "from_entries", args: [], input: transformed,
-                    variables: variables)
+            // jq 定义：with_entries(f) == to_entries | map(f)
+            // | from_entries，f 逐条作用于每个 entry，
+            // 不是作用于 entries 数组整体。
+            guard let first = entries.first,
+                  case .array(let items) = first else { return [] }
+            var mapped: [JQValue] = []
+            for item in items {
+                mapped += try eval(args[0], input: item,
+                                   variables: variables)
             }
-            return outputs
+            return try evalCall(
+                "from_entries", args: [], input: .array(mapped),
+                variables: variables)
         case "map", "map_values":
             guard args.count == 1 else {
                 throw JQEngine.JQError.runtime("\(name) 参数")
