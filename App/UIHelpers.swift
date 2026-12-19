@@ -125,6 +125,18 @@ struct OrbitIconButton: View {
 }
 
 extension View {
+    /// selectionDisabled 的低版本兼容封装：该 API 为 iOS 17+，
+    /// 部署目标 iOS 16 时直接调用会编译报错。iOS 17+ 走系统实现，
+    /// iOS 16 回退为不参与命中测试（空状态行本就不可选，行为等价）。
+    @ViewBuilder
+    func orbitSelectionDisabled(_ disabled: Bool = true) -> some View {
+        if #available(iOS 17.0, *) {
+            selectionDisabled(disabled)
+        } else {
+            allowsHitTesting(!disabled)
+        }
+    }
+
     /// 页面背景：系统 grouped 底色 + 顶部一抹极淡的主题色氛围光。
     /// 氛围光只是给液态玻璃一个可折射的底，不冒充玻璃本身；
     /// 深色模式下自动降低强度。accent 变化（如连接成功变绿）时平滑过渡。

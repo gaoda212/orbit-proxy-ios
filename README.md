@@ -11,6 +11,10 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 
 ## 当前状态（2026-12-19）
 
+- **iOS 16 可用性修复**：`selectionDisabled` 为 iOS 17+ API，
+  部署目标 iOS 16 下改为 `orbitSelectionDisabled` 兼容封装
+  （iOS 17+ 走系统实现，iOS 16 回退不参与命中测试）；全仓
+  已排查同类 iOS 17 API，无其它未守卫调用。
 - **菜单逻辑优化（2026-12-19）**：逐页审计一/二级菜单并重构
   信息架构。五 Tab 职责清晰：首页（连接与快捷）、策略（组与
   节点唯一主入口）、请求（活动与日志）、配置（配置库/内容编辑/

@@ -982,7 +982,7 @@ struct NodeManagerView: View {
                         tint: .teal,
                         actionTitle: searchText.isEmpty ? nil : "清除搜索",
                         action: { searchText = "" })
-                        .selectionDisabled(true)
+                        .orbitSelectionDisabled(true)
                 }
                 ForEach(nodes) { node in
                     HStack(spacing: 10) {
