@@ -742,3 +742,7 @@ http-api-tls、Snell v6、AnyTLS reuse 等）在审计文档中
 如实标注；全部修改待 GitHub Actions CI 编译验证后打包。
 CI #65 两处编译错误已修复（MASQUE UDP 分派归位、
 TrafficLog 自包含读 capture 开关），本地 cargo test 全过。
+CI #66–#70 后续错误逐轮修复：多行下标语法、DNSQuestion
+重名、LocalAPI 鉴权头取值改显式循环、WG 转发测试
+key-confirmation 确认包、ManualAuditTests 数组形
+RequirementExpression.applying 重载。

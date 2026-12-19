@@ -105,6 +105,13 @@ public enum RequirementExpression {
         return rawLine
     }
 
+    /// 批量处理多行原文：逐行 applying，丢弃不满足需求的行。
+    public static func applying(to lines: [String],
+                                environment: Environment = Environment())
+        -> [String] {
+        lines.compactMap { applying(to: $0, environment: environment) }
+    }
+
     /// 求值需求表达式。语法错误按不满足处理（不误放行）。
     public static func evaluate(_ expression: String,
                                 environment: Environment = Environment())
