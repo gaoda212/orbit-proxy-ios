@@ -1101,6 +1101,10 @@ pub struct WgStack {
     /// any_ip 拦截（exit-node/advertise-routes 转发用）：
     /// 任意目的 IP 的 SYN 动态建 listen socket 终结。
     any_ip: bool,
+    /// poll 复用 scratch：连接 id 列表与接收缓冲，避免每轮
+    /// poll 多次 collect 分配 + 每连接 32/64KB 临时缓冲分配。
+    scratch_ids: Vec<u64>,
+    scratch_buf: Vec<u8>,
     next_accept_id: u64,
     next_local_port: u16,
     start: Instant,
@@ -1140,6 +1144,8 @@ impl WgStack {
             udp_conns: HashMap::new(),
             listen_sockets: Vec::new(),
             any_ip: false,
+            scratch_ids: Vec::new(),
+            scratch_buf: vec![0u8; 65535],
             next_accept_id: 1 << 40,
             next_local_port: 49152,
             start: Instant::now(),
@@ -1223,13 +1229,15 @@ impl WgStack {
             return Err("wireguard 栈连接数达上限".into());
         }
         let socket = udp::Socket::new(
+            // 每 UDP 连接缓冲 32KB*2（原 64KB*2）：数据报约
+            // 1.5KB，32KB 可排队约 20 包，足够吸收突发。
             udp::PacketBuffer::new(
-                vec![udp::PacketMetadata::EMPTY; 64],
-                vec![0u8; 64 * 1024],
+                vec![udp::PacketMetadata::EMPTY; 32],
+                vec![0u8; 32 * 1024],
             ),
             udp::PacketBuffer::new(
-                vec![udp::PacketMetadata::EMPTY; 64],
-                vec![0u8; 64 * 1024],
+                vec![udp::PacketMetadata::EMPTY; 32],
+                vec![0u8; 32 * 1024],
             ),
         );
         let handle = self.sockets.add(socket);
@@ -1251,8 +1259,26 @@ impl WgStack {
     }
 
     pub fn send_tcp(&mut self, id: u64, data: &[u8]) {
-        if let Some(conn) = self.tcp_conns.get_mut(&id) {
-            conn.pending_send.extend(data.iter().copied());
+        // pending_send 上限 512KB/连接：对端窗口长期关闭时
+        // 无界排队是 jetsam 风险；超限 abort 该连接（poll
+        // 交付 TcpClosed），而非丢字节破坏 TCP 流语义。
+        const MAX_PENDING_SEND: usize = 512 * 1024;
+        let over = match self.tcp_conns.get_mut(&id) {
+            Some(conn) => {
+                if conn.pending_send.len() + data.len()
+                    > MAX_PENDING_SEND
+                {
+                    conn.pending_send.clear();
+                    Some(conn.handle)
+                } else {
+                    conn.pending_send.extend(data.iter().copied());
+                    None
+                }
+            }
+            None => None,
+        };
+        if let Some(handle) = over {
+            self.sockets.get_mut::<tcp::Socket>(handle).abort();
         }
     }
 
@@ -1298,7 +1324,7 @@ impl WgStack {
                     .listen_sockets
                     .iter()
                     .any(|(_, p)| *p == port)
-                    && self.listen_sockets.len() < 256
+                    && self.listen_sockets.len() < 32
                 {
                     let _ = self.listen_tcp(port);
                 }
@@ -1319,7 +1345,9 @@ impl WgStack {
     pub fn poll(&mut self) -> (Vec<Vec<u8>>, Vec<StackEvent>) {
         let mut events = Vec::new();
         // 先把 pending_send 灌入 socket 发送缓冲。
-        let ids: Vec<u64> = self.tcp_conns.keys().copied().collect();
+        let mut ids = std::mem::take(&mut self.scratch_ids);
+        ids.clear();
+        ids.extend(self.tcp_conns.keys().copied());
         for id in &ids {
             let (handle, had_pending) = {
                 let conn = &self.tcp_conns[id];
@@ -1329,9 +1357,10 @@ impl WgStack {
                 let socket = self.sockets.get_mut::<tcp::Socket>(handle);
                 if socket.can_send() {
                     let conn = self.tcp_conns.get_mut(id).unwrap();
-                    let data: Vec<u8> =
-                        conn.pending_send.iter().copied().collect();
-                    match socket.send_slice(&data) {
+                    // make_contiguous 零拷贝借出连续切片（此前
+                    // 每轮 poll 把全部 pending collect 成新 Vec）。
+                    let data = conn.pending_send.make_contiguous();
+                    match socket.send_slice(data) {
                         Ok(sent) => {
                             conn.pending_send.drain(..sent);
                             if conn.pending_send.is_empty() {
@@ -1400,7 +1429,8 @@ impl WgStack {
         }
 
         // TCP 状态/数据收集。
-        let ids: Vec<u64> = self.tcp_conns.keys().copied().collect();
+        ids.clear();
+        ids.extend(self.tcp_conns.keys().copied());
         let mut finished = Vec::new();
         for id in &ids {
             let Some(conn) = self.tcp_conns.get(id) else {
@@ -1421,13 +1451,17 @@ impl WgStack {
                 events.push(StackEvent::TcpConnected { id: *id });
             }
             if socket.can_recv() {
-                let mut buf = vec![0u8; 32 * 1024];
-                if let Ok(n) = socket.recv_slice(&mut buf) {
+                // 复用 scratch 缓冲，只为交付数据分配确切大小 Vec。
+                let mut buf = std::mem::take(&mut self.scratch_buf);
+                if let Ok(n) = socket.recv_slice(&mut buf[..32 * 1024]) {
                     if n > 0 {
-                        buf.truncate(n);
-                        events.push(StackEvent::TcpData { id: *id, data: buf });
+                        events.push(StackEvent::TcpData {
+                            id: *id,
+                            data: buf[..n].to_vec(),
+                        });
                     }
                 }
+                self.scratch_buf = buf;
             }
             let conn = &self.tcp_conns[id];
             let timed_out = !conn.connected
@@ -1449,14 +1483,15 @@ impl WgStack {
         }
 
         // UDP 数据收集（只交付来自目标地址的包）。
-        let udp_ids: Vec<u64> = self.udp_conns.keys().copied().collect();
-        for id in udp_ids {
+        ids.clear();
+        ids.extend(self.udp_conns.keys().copied());
+        let mut buf = std::mem::take(&mut self.scratch_buf);
+        for id in &ids {
             let (handle, dst, dst_port) = {
-                let c = &self.udp_conns[&id];
+                let c = &self.udp_conns[id];
                 (c.handle, c.dst, c.dst_port)
             };
             let socket = self.sockets.get_mut::<udp::Socket>(handle);
-            let mut buf = vec![0u8; 65535];
             while socket.can_recv() {
                 match socket.recv_slice(&mut buf) {
                     Ok((n, meta)) => {
@@ -1464,7 +1499,7 @@ impl WgStack {
                             && meta.endpoint.port == dst_port
                         {
                             events.push(StackEvent::UdpData {
-                                id,
+                                id: *id,
                                 data: buf[..n].to_vec(),
                             });
                         }
@@ -1474,6 +1509,8 @@ impl WgStack {
             }
         }
 
+        self.scratch_buf = buf;
+        self.scratch_ids = ids;
         // 再 poll 一次把刚灌入/ACK 包吐出。
         let now = self.now();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
@@ -1958,7 +1995,7 @@ impl WgEngine {
                         use tokio::io::AsyncWriteExt;
                         let _ = write.write_all(&data).await;
                     } else {
-                        (self.sink)(id, Event::Data(data));
+                        (self.sink)(id, Event::Data(bytes::Bytes::from(data)));
                     }
                 }
                 StackEvent::TcpClosed { id } => {
@@ -1984,7 +2021,7 @@ impl WgEngine {
                     if id >= DNS_ID_BASE {
                         Box::pin(self.handle_dns_response(id, &data)).await;
                     } else {
-                        (self.sink)(id, Event::UdpData(data));
+                        (self.sink)(id, Event::UdpData(bytes::Bytes::from(data)));
                     }
                 }
             }
@@ -2424,12 +2461,7 @@ async fn recv_any(
 }
 
 async fn resolve_host(host: &str, port: u16) -> Result<SocketAddr, String> {
-    let mut addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("解析 {host} 失败：{e}"))?;
-    addrs
-        .next()
-        .ok_or_else(|| format!("解析 {host} 无结果"))
+    Ok(crate::dns_cache::lookup(host, port).await?[0])
 }
 
 fn ip_packet_dst(packet: &[u8]) -> Option<IpAddr> {

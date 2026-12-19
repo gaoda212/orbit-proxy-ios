@@ -485,10 +485,30 @@ public struct TemporaryRule: Codable, Equatable, Sendable,
     public var createdAt: Date
     /// 到期时间；nil 为手动删除前一直有效。
     public var expiresAt: Date?
+    /// 断开 VPN 时清除（借鉴 Reka 临时规则语义）；
+    /// 旧存档无此键，解码缺省 false。
+    public var clearOnDisconnect: Bool
     public init(id: String = UUID().uuidString, raw: String,
-                createdAt: Date = Date(), expiresAt: Date? = nil) {
+                createdAt: Date = Date(), expiresAt: Date? = nil,
+                clearOnDisconnect: Bool = false) {
         self.id = id; self.raw = raw
         self.createdAt = createdAt; self.expiresAt = expiresAt
+        self.clearOnDisconnect = clearOnDisconnect
+    }
+    private enum CodingKeys: String, CodingKey {
+        case id, raw, createdAt, expiresAt, clearOnDisconnect
+    }
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(
+            keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        raw = try container.decode(String.self, forKey: .raw)
+        createdAt = try container.decode(
+            Date.self, forKey: .createdAt)
+        expiresAt = try container.decodeIfPresent(
+            Date.self, forKey: .expiresAt)
+        clearOnDisconnect = try container.decodeIfPresent(
+            Bool.self, forKey: .clearOnDisconnect) ?? false
     }
     public func isActive(now: Date = Date()) -> Bool {
         expiresAt.map { $0 > now } ?? true

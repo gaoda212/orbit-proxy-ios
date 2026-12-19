@@ -34,7 +34,8 @@
 //! 未实现/限制（配置出现明确报错或 README 注明）：
 //! - interactive-login（浏览器 SSO）未实现，需 auth key；
 //! - allow-peer-access / advertise-exit-node /
-//!   advertise-routes（入站与通告）未实现；
+//!   advertise-routes 已接线（RoutableIPs 通告 + 入站 TCP
+//!   转发）；UDP exit 转发未实现；
 //! - 身份持久化：未配置 machine-key/node-key/disco-key 时
 //!   每次引擎启动生成新身份重新注册（auth key 须可复用）；
 //! - magicsock 完整 NAT 打洞（birthday probing、UPnP/
@@ -76,22 +77,9 @@ pub const CAPVER: u32 = 142;
 pub const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 
 pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
-    if cfg.allow_peer_access {
-        return Err(
-            "tailscale allow-peer-access 未实现（入站连接不支持）".into(),
-        );
-    }
-    if cfg.advertise_exit_node {
-        return Err(
-            "tailscale advertise-exit-node 未实现（本子集只做出口节点客户端）"
-                .into(),
-        );
-    }
-    if !cfg.advertise_routes.is_empty() {
-        return Err(
-            "tailscale advertise-routes 未实现（子网通告不支持）".into(),
-        );
-    }
+    // allow-peer-access / advertise-exit-node / advertise-routes
+    // 已接线：RoutableIPs 上报控制面，入站 TCP 转发本机同端口
+    // 或真实目的（见入站接受路径）；UDP exit 转发未实现。
     let has_keys = !cfg.machine_key.is_empty() && !cfg.node_key.is_empty();
     if cfg.auth_key.is_empty() && !has_keys && !cfg.interactive_login {
         return Err(
@@ -2932,8 +2920,28 @@ impl TsEngine {
                         Some(cmd) => {
                             if self.ready() {
                                 self.handle_cmd(cmd).await;
-                            } else {
+                            } else if self.pending_cmds.len() < 512 {
                                 self.pending_cmds.push_back((Instant::now(), cmd));
+                            } else {
+                                // 未就绪排队上限：超限明确报错，
+                                // 不无界囤积命令（含 TcpData 字节）。
+                                match cmd {
+                                    TsCmd::ConnectTcp {
+                                        conn_id, ..
+                                    }
+                                    | TsCmd::OpenUdp {
+                                        conn_id, ..
+                                    } => {
+                                        (self.sink)(
+                                            conn_id,
+                                            Event::Error(
+                                                "tailscale 未就绪排队已满"
+                                                    .into(),
+                                            ),
+                                        );
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         None => break,
@@ -3708,7 +3716,7 @@ impl TsEngine {
                     if let Some(writer) = self.inbound_writers.get(&id) {
                         let _ = writer.try_send(data);
                     } else {
-                        (self.sink)(id, Event::Data(data));
+                        (self.sink)(id, Event::Data(bytes::Bytes::from(data)));
                     }
                 }
                 StackEvent::TcpClosed { id } => {
@@ -3762,7 +3770,7 @@ impl TsEngine {
                             }
                         }
                     } else {
-                        (self.sink)(id, Event::UdpData(data));
+                        (self.sink)(id, Event::UdpData(bytes::Bytes::from(data)));
                     }
                 }
             }

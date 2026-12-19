@@ -23,8 +23,22 @@
 //! 时钟。[`Kernel::poll`] 返回下一次需要 poll 的延迟（重传/超时/
 //! TIME-WAIT 到期），宿主据此设定时器；喂包与发送内部已即时 pump，
 //! 定时器只负责无流量时的重传与清理。
+//!
+//! 热路径与内存（Tunnel Extension 约 50MB jetsam 上限）：
+//! - 喂包/send 只扫描该包/该连接对应的一个 socket（定向扫描），
+//!   不再每包全扫全部连接；其它连接的定时器状态变化（重传超时、
+//!   TIME-WAIT 到期等）在 [`Kernel::poll`] 的全扫中交付，宿主须
+//!   按 poll 返回延迟驱动定时器（契约不变）。
+//! - id / 四元组 / listen 端口都走索引表 O(1) 定位，索引只在连接
+//!   建立/关闭时重建，不在每包路径上维护。
+//! - TUN 包缓冲走有界池复用（rx 喂入与 tx 生成共用），稳态每包
+//!   零分配（Data 事件的 Vec 除外，其所有权交给宿主）。
+//! - 事件/回包的临时 Vec 复用容量，不每轮 pump 新分配。
 
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -113,41 +127,148 @@ impl Default for KernelConfig {
     }
 }
 
+/// 内核运行计数（诊断/内存定位用，借鉴 Usage Timeline 的思路：
+/// 宿主每分钟采样一次，与 resident memory、活跃连接数一起记录，
+/// 即可定位内存增长与流量/连接数的相关性）。全部为单调计数，
+/// 热路径只做 u64 自增，无锁无分配。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct KernelStats {
+    pub packets_in: u64,
+    pub bytes_in: u64,
+    pub packets_out: u64,
+    pub bytes_out: u64,
+    /// 经 Data 事件交付宿主的字节数（客户端 → 上游方向）。
+    pub data_bytes_to_host: u64,
+    /// 宿主 send 被内核接受的字节数（上游 → 客户端方向）。
+    pub send_bytes_accepted: u64,
+    pub connections_opened: u64,
+    pub connections_closed: u64,
+    pub peak_connections: u64,
+    pub dropped_full: u64,
+    pub dropped_malformed: u64,
+    /// 全扫次数（poll 定时器路径）与定向扫描次数（每包路径）。
+    pub full_scans: u64,
+    pub targeted_scans: u64,
+}
+
 /// listen 备用 socket 上限：每个曾用过的目的端口至多留一个备用，
-/// 超限时回收最旧的备用（活跃连接不受影响）。
-const MAX_LISTEN_SPARES: usize = 64;
+/// 超限时回收最旧的备用（活跃连接不受影响）。每个备用预分配
+/// rx+tx 缓冲（默认 48KB），16 个上限即约 768KB 空闲占用；
+/// 常见目的端口远少于 16，超限回收不影响正确性。
+const MAX_LISTEN_SPARES: usize = 16;
 /// 单次 Data 事件最大字节数。
 const DATA_CHUNK: usize = 32 * 1024;
 /// pump 内部迭代上限，防病态情况下无限循环占住串行队列。
 const MAX_PUMP_ITERS: usize = 32;
+/// 包缓冲池上限：96 个 ≤9KB 缓冲最坏约 864KB，MTU 1500 时约
+/// 144KB。池满时多余缓冲直接释放，不无界囤积。
+const MAX_POOLED_BUFFERS: usize = 96;
+const MAX_POOLED_CAPACITY: usize = 9216;
+
+/// 简单乘法哈希：键是顺序递增的 id 与已编码的四元组，
+/// 不需要 SipHash 的抗碰撞性，省每包哈希成本。
+#[derive(Default)]
+struct FastHasher(u64);
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 ^= self.0 >> 29;
+    }
+    #[inline]
+    fn write_u128(&mut self, n: u128) {
+        self.write_u64(n as u64);
+        self.write_u64((n >> 64) as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, n: u16) {
+        self.write_u64(n as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// 四元组索引键：地址编码进 u128（IPv4 低 32 位 + 版本标记）。
+type TupleKey = (bool, u128, u16, u128, u16);
+
+fn addr_key(addr: IpAddress) -> (bool, u128) {
+    match addr {
+        IpAddress::Ipv4(a) => (false, u32::from_be_bytes(a.octets()) as u128),
+        IpAddress::Ipv6(a) => (true, u128::from_be_bytes(a.octets())),
+    }
+}
+
+fn tuple_key(src: IpAddress, src_port: u16, dst: IpAddress, dst_port: u16) -> TupleKey {
+    let (v6, s) = addr_key(src);
+    let (_, d) = addr_key(dst);
+    (v6, s, src_port, d, dst_port)
+}
+
+/// TUN 包缓冲池（单线程 Rc，内核本就 confined 在串行队列）。
+type BufPool = Rc<RefCell<Vec<Vec<u8>>>>;
+
+fn pool_take(pool: &BufPool) -> Vec<u8> {
+    pool.borrow_mut().pop().unwrap_or_default()
+}
+
+fn pool_put(pool: &BufPool, mut buf: Vec<u8>) {
+    if buf.capacity() > MAX_POOLED_CAPACITY {
+        return;
+    }
+    buf.clear();
+    let mut guard = pool.borrow_mut();
+    if guard.len() < MAX_POOLED_BUFFERS {
+        guard.push(buf);
+    }
+}
 
 /// TUN 设备抽象：rx 队列由宿主喂包填充，tx 队列收集内核生成的包，
 /// pump 结束后统一回调宿主，避免在 smoltcp poll 内部触发回调。
 struct TunDevice {
     rx: VecDeque<Vec<u8>>,
     tx: Vec<Vec<u8>>,
+    pool: BufPool,
     mtu: usize,
 }
 
-struct TunRxToken(Vec<u8>);
+struct TunRxToken {
+    buf: Vec<u8>,
+    pool: BufPool,
+}
 impl RxToken for TunRxToken {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.0)
+        let result = f(&self.buf);
+        pool_put(&self.pool, self.buf);
+        result
     }
 }
 
-struct TunTxToken<'a>(&'a mut Vec<Vec<u8>>);
+struct TunTxToken<'a> {
+    tx: &'a mut Vec<Vec<u8>>,
+    pool: BufPool,
+}
 impl TxToken for TunTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = pool_take(&self.pool);
+        buf.clear();
+        buf.resize(len, 0);
         let result = f(&mut buf);
-        self.0.push(buf);
+        self.tx.push(buf);
         result
     }
 }
@@ -158,11 +279,23 @@ impl Device for TunDevice {
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let packet = self.rx.pop_front()?;
-        Some((TunRxToken(packet), TunTxToken(&mut self.tx)))
+        Some((
+            TunRxToken {
+                buf: packet,
+                pool: self.pool.clone(),
+            },
+            TunTxToken {
+                tx: &mut self.tx,
+                pool: self.pool.clone(),
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        Some(TunTxToken(&mut self.tx))
+        Some(TunTxToken {
+            tx: &mut self.tx,
+            pool: self.pool.clone(),
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -202,12 +335,29 @@ struct Conn {
     dst: Option<(IpAddress, u16)>,
 }
 
+/// pump 的扫描范围。
+enum ScanScope {
+    /// 全扫（poll 定时器路径：回收超时/TIME-WAIT 等无包触发的变化）。
+    Full,
+    /// 只扫一个连接（喂包/send 路径：只有该连接可能因本次操作变化；
+    /// 其它连接的定时器变化等下一次 poll 全扫交付）。
+    One(Option<usize>),
+}
+
 pub struct Kernel {
     config: KernelConfig,
     iface: Interface,
     device: TunDevice,
     sockets: SocketSet<'static>,
     conns: Vec<Conn>,
+    /// id → conns 下标；四元组 → 下标；listen 端口 → 备用下标。
+    /// 结构变化（建/删/announce）后重建，热路径只读。
+    id_index: FastMap<u64, usize>,
+    tuple_index: FastMap<TupleKey, usize>,
+    spare_index: FastMap<u16, usize>,
+    announced_count: usize,
+    stats: KernelStats,
+    events_scratch: Vec<Event>,
     next_id: u64,
     on_event: Box<dyn FnMut(Event)>,
     /// (完整 IP 包, IP 版本 4/6)
@@ -223,6 +373,7 @@ impl Kernel {
         let mut device = TunDevice {
             rx: VecDeque::new(),
             tx: Vec::new(),
+            pool: Rc::new(RefCell::new(Vec::new())),
             mtu: config.mtu.clamp(576, 9000),
         };
         let mut iface_config = Config::new(HardwareAddress::Ip);
@@ -255,6 +406,12 @@ impl Kernel {
             device,
             sockets: SocketSet::new(Vec::new()),
             conns: Vec::new(),
+            id_index: FastMap::default(),
+            tuple_index: FastMap::default(),
+            spare_index: FastMap::default(),
+            announced_count: 0,
+            stats: KernelStats::default(),
+            events_scratch: Vec::new(),
             next_id: 1,
             on_event,
             on_packet,
@@ -263,31 +420,85 @@ impl Kernel {
 
     /// 当前活跃连接数（已 announce 且未 Closed，不含 listen 备用）。
     pub fn connection_count(&self) -> usize {
-        self.conns.iter().filter(|c| c.announced).count()
+        self.announced_count
+    }
+
+    /// 运行计数快照（诊断采样用）。
+    pub fn stats(&self) -> KernelStats {
+        self.stats
+    }
+
+    fn conn_idx(&self, id: u64) -> Option<usize> {
+        self.id_index
+            .get(&id)
+            .copied()
+            .filter(|&i| self.conns[i].announced)
+    }
+
+    /// 结构变化后重建索引（连接建立/关闭/announce 时调用，
+    /// 不在每包路径上）。
+    fn rebuild_indexes(&mut self) {
+        self.id_index.clear();
+        self.tuple_index.clear();
+        self.spare_index.clear();
+        for (i, conn) in self.conns.iter().enumerate() {
+            self.id_index.insert(conn.id, i);
+            if let (Some((src, sp)), Some((dst, dp))) = (conn.src, conn.dst) {
+                self.tuple_index.insert(tuple_key(src, sp, dst, dp), i);
+            } else if !conn.announced {
+                self.spare_index.entry(conn.listen_port).or_insert(i);
+            }
+        }
     }
 
     /// 喂入一个 TUN 读到的 IP 包。仅 TCP 包应喂入；其余返回 NotTcp。
     pub fn input_packet(&mut self, packet: &[u8], now_ms: i64) -> InputResult {
         let peek = match peek_tcp(packet) {
             Peek::NotTcp => return InputResult::NotTcp,
-            Peek::Malformed => return InputResult::Malformed,
+            Peek::Malformed => {
+                self.stats.dropped_malformed += 1;
+                return InputResult::Malformed;
+            }
             Peek::Tcp(p) => p,
         };
         if peek.syn && !peek.ack {
             match self.prepare_for_syn(&peek) {
                 Ok(()) => {}
-                Err(result) => return result,
+                Err(result) => {
+                    if result == InputResult::DroppedFull {
+                        self.stats.dropped_full += 1;
+                    }
+                    return result;
+                }
             }
         }
-        self.device.rx.push_back(packet.to_vec());
-        self.pump(now_ms);
+        self.stats.packets_in += 1;
+        self.stats.bytes_in += packet.len() as u64;
+        // 定向扫描目标：已有连接按四元组定位；新 SYN 定位到将
+        // 接受它的 listen 备用；未知四元组（smoltcp 回 RST）无目标。
+        let focus = self
+            .tuple_index
+            .get(&tuple_key(peek.src, peek.src_port, peek.dst, peek.dst_port))
+            .copied()
+            .or_else(|| {
+                if peek.syn && !peek.ack {
+                    self.spare_index.get(&peek.dst_port).copied()
+                } else {
+                    None
+                }
+            });
+        let mut buf = pool_take(&self.device.pool);
+        buf.clear();
+        buf.extend_from_slice(packet);
+        self.device.rx.push_back(buf);
+        self.pump(now_ms, ScanScope::One(focus));
         InputResult::Accepted
     }
 
     /// 驱动定时器（重传、keep-alive、TIME-WAIT、半开回收），
     /// 返回下一次 poll 的建议延迟毫秒数；None 表示无需定时器。
     pub fn poll(&mut self, now_ms: i64) -> Option<i64> {
-        self.pump(now_ms);
+        self.pump(now_ms, ScanScope::Full);
         let now = Instant::from_millis(now_ms);
         let mut delay = self
             .iface
@@ -311,7 +522,7 @@ impl Kernel {
     /// 剩余部分等 Writable 事件后重试）；连接不存在/已不可写返回 None。
     /// 握手未完成时返回 Some(0) 并在可写时发 Writable。
     pub fn send(&mut self, id: u64, data: &[u8], now_ms: i64) -> Option<usize> {
-        let idx = self.conns.iter().position(|c| c.id == id && c.announced)?;
+        let idx = self.conn_idx(id)?;
         if data.is_empty() {
             return Some(0);
         }
@@ -319,10 +530,11 @@ impl Kernel {
         let sock = self.sockets.get_mut::<tcp::Socket>(handle);
         match sock.send_slice(data) {
             Ok(n) => {
+                self.stats.send_bytes_accepted += n as u64;
                 if n < data.len() {
                     self.conns[idx].want_writable = true;
                 }
-                self.pump(now_ms);
+                self.pump(now_ms, ScanScope::One(Some(idx)));
                 Some(n)
             }
             Err(_) => {
@@ -340,37 +552,37 @@ impl Kernel {
 
     /// 半关闭写方向：已排队数据发完后发 FIN，仍可继续接收。
     pub fn close_write(&mut self, id: u64, now_ms: i64) -> bool {
-        let Some(idx) = self.conns.iter().position(|c| c.id == id && c.announced) else {
+        let Some(idx) = self.conn_idx(id) else {
             return false;
         };
         let handle = self.conns[idx].handle;
         self.sockets.get_mut::<tcp::Socket>(handle).close();
-        self.pump(now_ms);
+        self.pump(now_ms, ScanScope::One(Some(idx)));
         true
     }
 
     /// 立即拆除连接并向客户端发 RST（如规则 REJECT、上游建连失败）。
     pub fn abort(&mut self, id: u64, now_ms: i64) -> bool {
-        let Some(idx) = self.conns.iter().position(|c| c.id == id && c.announced) else {
+        let Some(idx) = self.conn_idx(id) else {
             return false;
         };
         self.conns[idx].aborted_by_us = true;
         let handle = self.conns[idx].handle;
         self.sockets.get_mut::<tcp::Socket>(handle).abort();
-        self.pump(now_ms);
+        self.pump(now_ms, ScanScope::One(Some(idx)));
         true
     }
 
     /// 背压：暂停/恢复交付该连接的 Data 事件。暂停期间数据留在
     /// smoltcp 接收缓冲里，窗口随之关闭，客户端自然降速。
     pub fn set_read_paused(&mut self, id: u64, paused: bool, now_ms: i64) -> bool {
-        let Some(idx) = self.conns.iter().position(|c| c.id == id && c.announced) else {
+        let Some(idx) = self.conn_idx(id) else {
             return false;
         };
         if self.conns[idx].read_paused != paused {
             self.conns[idx].read_paused = paused;
             if !paused {
-                self.pump(now_ms);
+                self.pump(now_ms, ScanScope::One(Some(idx)));
             }
         }
         true
@@ -381,32 +593,36 @@ impl Kernel {
     /// SYN 到达前确保有可接受它的 listen socket，并做上限/去重判断。
     fn prepare_for_syn(&mut self, peek: &TcpPeek) -> Result<(), InputResult> {
         // 同四元组已有连接（SYN 重传或端口复用）：
-        for i in 0..self.conns.len() {
-            let conn = &self.conns[i];
-            if conn.src == Some((peek.src, peek.src_port))
-                && conn.dst == Some((peek.dst, peek.dst_port))
-            {
-                let state = self.sockets.get::<tcp::Socket>(conn.handle).state();
-                if state == tcp::State::TimeWait {
-                    // 旧连接 TIME-WAIT 期间同四元组新 SYN：静默移除旧
-                    // socket（不发 RST，免得误杀新连接），按新连接处理。
-                    let handle = conn.handle;
-                    self.sockets.remove(handle);
-                    self.conns.remove(i);
-                    break;
+        if let Some(&i) = self
+            .tuple_index
+            .get(&tuple_key(peek.src, peek.src_port, peek.dst, peek.dst_port))
+        {
+            let state = self.sockets.get::<tcp::Socket>(self.conns[i].handle).state();
+            if state == tcp::State::TimeWait {
+                // 旧连接 TIME-WAIT 期间同四元组新 SYN：静默移除旧
+                // socket（不发 RST，免得误杀新连接），按新连接处理。
+                // 该连接的 Closed 事件此前已在进入 TIME-WAIT 前的
+                // 状态变化中交付（Closed 只在 socket Closed 时发；
+                // TIME-WAIT 中被移除则不再发，与原实现一致）。
+                let handle = self.conns[i].handle;
+                self.sockets.remove(handle);
+                let removed = self.conns.remove(i);
+                if removed.announced {
+                    self.announced_count -= 1;
                 }
+                self.rebuild_indexes();
+            } else {
                 // SYN 重传：直接喂包，smoltcp 会重发 SYN-ACK。
                 return Ok(());
             }
         }
-        if self.connection_count() >= self.config.max_connections {
+        if self.announced_count >= self.config.max_connections {
             return Err(InputResult::DroppedFull);
         }
         // 该端口已有 listen 备用则直接用；否则新建。
-        let has_spare = self.conns.iter().any(|c| {
-            !c.announced
-                && c.listen_port == peek.dst_port
-                && self.sockets.get::<tcp::Socket>(c.handle).state() == tcp::State::Listen
+        let has_spare = self.spare_index.get(&peek.dst_port).is_some_and(|&i| {
+            self.sockets.get::<tcp::Socket>(self.conns[i].handle).state()
+                == tcp::State::Listen
         });
         if !has_spare {
             self.evict_oldest_spare_if_needed();
@@ -439,6 +655,7 @@ impl Kernel {
         let handle = self.sockets.add(sock);
         let id = self.next_id;
         self.next_id += 1;
+        let idx = self.conns.len();
         self.conns.push(Conn {
             id,
             handle,
@@ -453,185 +670,256 @@ impl Kernel {
             src: None,
             dst: None,
         });
+        self.id_index.insert(id, idx);
+        self.spare_index.entry(port).or_insert(idx);
     }
 
     fn evict_oldest_spare_if_needed(&mut self) {
-        let spares: Vec<usize> = self
-            .conns
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                !c.announced
-                    && self.sockets.get::<tcp::Socket>(c.handle).state() == tcp::State::Listen
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if spares.len() >= MAX_LISTEN_SPARES {
-            let idx = spares[0];
-            let handle = self.conns[idx].handle;
-            self.sockets.remove(handle);
-            self.conns.remove(idx);
+        // 一趟扫描计数并记最旧备用下标，不分配临时 Vec。
+        let mut count = 0usize;
+        let mut oldest: Option<usize> = None;
+        for (i, c) in self.conns.iter().enumerate() {
+            if !c.announced
+                && self.sockets.get::<tcp::Socket>(c.handle).state() == tcp::State::Listen
+            {
+                count += 1;
+                if oldest.is_none() {
+                    oldest = Some(i);
+                }
+            }
+        }
+        if count >= MAX_LISTEN_SPARES {
+            if let Some(idx) = oldest {
+                let handle = self.conns[idx].handle;
+                self.sockets.remove(handle);
+                self.conns.remove(idx);
+                self.rebuild_indexes();
+            }
         }
     }
 
     /// 驱动协议栈并把回包/事件回调宿主，直到无新进展。
     /// 回调不在 smoltcp poll 内部触发，且回调期间不持有 socket 借用。
-    fn pump(&mut self, now_ms: i64) {
+    fn pump(&mut self, now_ms: i64, scope: ScanScope) {
         let now = Instant::from_millis(now_ms);
+        let mut scope = scope;
         for _ in 0..MAX_PUMP_ITERS {
-            loop {
-                match self.iface.poll(now, &mut self.device, &mut self.sockets) {
-                    PollResult::None => break,
-                    PollResult::SocketStateChanged => {}
-                }
-            }
+            // smoltcp poll 内部已循环处理全部 ingress/egress，
+            // 一次调用即排空；无需外层重复 poll 到 None。
+            let changed = matches!(
+                self.iface.poll(now, &mut self.device, &mut self.sockets),
+                PollResult::SocketStateChanged
+            );
             // 先交回包（如 SYN-ACK），再发事件（如 NewConnection）。
-            let packets: Vec<Vec<u8>> = std::mem::take(&mut self.device.tx);
-            for packet in &packets {
+            // 回包缓冲回调后回池复用，tx Vec 容量保留。
+            let mut packets = std::mem::take(&mut self.device.tx);
+            for packet in packets.drain(..) {
+                self.stats.packets_out += 1;
+                self.stats.bytes_out += packet.len() as u64;
                 let version = if packet.first().map(|b| b >> 4) == Some(6) {
                     6
                 } else {
                     4
                 };
-                (self.on_packet)(packet, version);
+                (self.on_packet)(&packet, version);
+                pool_put(&self.device.pool, packet);
             }
-            let (events, needs_repoll) = self.scan_sockets(now_ms);
-            for event in events {
-                (self.on_event)(event);
-            }
+            self.device.tx = packets;
+            // 定向扫描且协议栈保证无状态变化时跳过扫描；
+            // 全扫（poll）永远执行，回收无包触发的定时器变化。
+            // 例外：close/abort/恢复读等本地状态变化不经 poll
+            // 报告，调用方以 One(Some(idx)) 传入时 changed 可能
+            // 为 false 但仍须扫描——故 One(Some) 不跳过，只有
+            // One(None)（未知四元组）且无变化时才跳过。
+            let needs_repoll = match &scope {
+                ScanScope::Full => {
+                    self.stats.full_scans += 1;
+                    self.scan_all(now_ms)
+                }
+                ScanScope::One(Some(idx)) => {
+                    self.stats.targeted_scans += 1;
+                    self.scan_one(*idx, now_ms)
+                }
+                ScanScope::One(None) => {
+                    let _ = changed;
+                    false
+                }
+            };
             if !needs_repoll {
                 break;
             }
+            // 排空接收缓冲/回收半开后需要再 poll 把 ACK/RST 发出；
+            // 后续轮次仍只扫同一目标（全扫保持全扫）。
+            scope = match scope {
+                ScanScope::Full => ScanScope::Full,
+                ScanScope::One(idx) => ScanScope::One(idx),
+            };
         }
     }
 
-    /// 扫描全部 socket，生成事件并回收已结束连接。
-    /// 返回 (事件列表, 是否需要再 poll 一轮)——排空接收缓冲会打开
-    /// 窗口、回收半开连接要发 RST，都需要再 poll 才能把包发出去。
-    fn scan_sockets(&mut self, now_ms: i64) -> (Vec<Event>, bool) {
-        let mut events = Vec::new();
+    /// 全扫全部 socket，生成事件并回收已结束连接。
+    /// 返回是否需要再 poll 一轮。
+    fn scan_all(&mut self, now_ms: i64) -> bool {
         let mut needs_repoll = false;
-        let mut remove_indices: Vec<usize> = Vec::new();
-
-        for idx in 0..self.conns.len() {
-            let handle = self.conns[idx].handle;
-            let state = self.sockets.get::<tcp::Socket>(handle).state();
-
-            // 半开回收：SYN-RECEIVED 超时仍未完成握手。
-            if self.conns[idx].announced
-                && state == tcp::State::SynReceived
-                && now_ms - self.conns[idx].announced_ms
-                    > self.config.syn_received_timeout_ms
-            {
-                self.conns[idx].aborted_by_us = true;
-                self.sockets.get_mut::<tcp::Socket>(handle).abort();
-                needs_repoll = true;
-                continue;
+        let mut idx = 0;
+        while idx < self.conns.len() {
+            let (repoll, removed) = self.scan_conn(idx, now_ms);
+            needs_repoll |= repoll;
+            if !removed {
+                idx += 1;
             }
+            // removed 时 conns 已左移，同一 idx 是下一条连接。
+        }
+        self.flush_events();
+        needs_repoll
+    }
 
-            // 新连接 announce（SYN 已被 listen socket 接受）。
-            if !self.conns[idx].announced
-                && !matches!(state, tcp::State::Listen | tcp::State::Closed)
-            {
-                let sock = self.sockets.get::<tcp::Socket>(handle);
-                if let (Some(local), Some(remote)) =
-                    (sock.local_endpoint(), sock.remote_endpoint())
-                {
-                    let conn = &mut self.conns[idx];
-                    conn.announced = true;
-                    conn.announced_ms = now_ms;
-                    conn.dst = Some((local.addr, local.port));
-                    conn.src = Some((remote.addr, remote.port));
-                    events.push(Event::NewConnection {
-                        id: conn.id,
-                        dst_addr: local.addr,
-                        dst_port: local.port,
-                        src_addr: remote.addr,
-                        src_port: remote.port,
-                    });
-                }
+    /// 定向扫描一个连接。返回是否需要再 poll 一轮。
+    fn scan_one(&mut self, idx: usize, now_ms: i64) -> bool {
+        if idx >= self.conns.len() {
+            return false;
+        }
+        let (needs_repoll, _) = self.scan_conn(idx, now_ms);
+        self.flush_events();
+        needs_repoll
+    }
+
+    fn flush_events(&mut self) {
+        let mut events = std::mem::take(&mut self.events_scratch);
+        for event in events.drain(..) {
+            (self.on_event)(event);
+        }
+        self.events_scratch = events;
+    }
+
+    /// 扫描一条连接：announce / 排空数据 / EOF / 可写 / 关闭回收。
+    /// 事件写入 events_scratch（由调用方 flush）；返回
+    /// (是否需要再 poll, 本连接是否已被移除)。
+    fn scan_conn(&mut self, idx: usize, now_ms: i64) -> (bool, bool) {
+        let handle = self.conns[idx].handle;
+        let state = self.sockets.get::<tcp::Socket>(handle).state();
+        let mut needs_repoll = false;
+        let mut structure_changed = false;
+
+        // 半开回收：SYN-RECEIVED 超时仍未完成握手。
+        if self.conns[idx].announced
+            && state == tcp::State::SynReceived
+            && now_ms - self.conns[idx].announced_ms > self.config.syn_received_timeout_ms
+        {
+            self.conns[idx].aborted_by_us = true;
+            self.sockets.get_mut::<tcp::Socket>(handle).abort();
+            return (true, false);
+        }
+
+        // 新连接 announce（SYN 已被 listen socket 接受）。
+        if !self.conns[idx].announced
+            && !matches!(state, tcp::State::Listen | tcp::State::Closed)
+        {
+            let sock = self.sockets.get::<tcp::Socket>(handle);
+            if let (Some(local), Some(remote)) = (sock.local_endpoint(), sock.remote_endpoint()) {
+                let conn = &mut self.conns[idx];
+                conn.announced = true;
+                conn.announced_ms = now_ms;
+                conn.dst = Some((local.addr, local.port));
+                conn.src = Some((remote.addr, remote.port));
+                self.announced_count += 1;
+                self.stats.connections_opened += 1;
+                self.stats.peak_connections = self
+                    .stats
+                    .peak_connections
+                    .max(self.announced_count as u64);
+                structure_changed = true;
+                self.events_scratch.push(Event::NewConnection {
+                    id: conn.id,
+                    dst_addr: local.addr,
+                    dst_port: local.port,
+                    src_addr: remote.addr,
+                    src_port: remote.port,
+                });
             }
+        }
 
-            if self.conns[idx].announced {
-                // 排空接收数据（背压暂停时跳过）。
-                if !self.conns[idx].read_paused {
-                    loop {
-                        let sock = self.sockets.get_mut::<tcp::Socket>(handle);
-                        if !sock.can_recv() {
-                            break;
+        if self.conns[idx].announced {
+            // 排空接收数据（背压暂停时跳过）。
+            if !self.conns[idx].read_paused {
+                loop {
+                    let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+                    if !sock.can_recv() {
+                        break;
+                    }
+                    match sock.recv(|buf| {
+                        let n = buf.len().min(DATA_CHUNK);
+                        (n, buf[..n].to_vec())
+                    }) {
+                        Ok(data) if !data.is_empty() => {
+                            self.stats.data_bytes_to_host += data.len() as u64;
+                            self.events_scratch.push(Event::Data {
+                                id: self.conns[idx].id,
+                                data,
+                            });
+                            needs_repoll = true; // 窗口更新 ACK
                         }
-                        match sock.recv(|buf| {
-                            let n = buf.len().min(DATA_CHUNK);
-                            (n, buf[..n].to_vec())
-                        }) {
-                            Ok(data) if !data.is_empty() => {
-                                events.push(Event::Data {
-                                    id: self.conns[idx].id,
-                                    data,
-                                });
-                                needs_repoll = true; // 窗口更新 ACK
-                            }
-                            _ => break,
-                        }
+                        _ => break,
                     }
                 }
-                let sock = self.sockets.get::<tcp::Socket>(handle);
-                // 读半关闭：数据已排空且对端不再发送（FIN 语义）。
-                // Closed 状态不发 ReadClosed：abort/RST 只发 Closed，
-                // 避免宿主误把重置当正常 EOF 继续等上游数据。
-                if !self.conns[idx].eof_emitted
-                    && !sock.can_recv()
-                    && !sock.may_recv()
-                    && !matches!(
-                        state,
-                        tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed
-                    )
-                {
-                    self.conns[idx].eof_emitted = true;
-                    events.push(Event::ReadClosed {
-                        id: self.conns[idx].id,
-                    });
-                }
-                // 可写通知。
-                if self.conns[idx].want_writable && sock.can_send() {
-                    self.conns[idx].want_writable = false;
-                    events.push(Event::Writable {
-                        id: self.conns[idx].id,
-                    });
-                }
             }
-
-            if state == tcp::State::Closed {
-                if self.conns[idx].announced {
-                    let reason = if self.conns[idx].aborted_by_us {
-                        CloseReason::Aborted
-                    } else if matches!(
-                        self.conns[idx].prev_state,
-                        tcp::State::TimeWait | tcp::State::LastAck | tcp::State::Closing
-                    ) {
-                        CloseReason::Normal
-                    } else {
-                        CloseReason::Reset
-                    };
-                    events.push(Event::Closed {
-                        id: self.conns[idx].id,
-                        reason,
-                    });
-                }
-                remove_indices.push(idx);
-            } else {
-                self.conns[idx].prev_state = state;
+            let sock = self.sockets.get::<tcp::Socket>(handle);
+            // 读半关闭：数据已排空且对端不再发送（FIN 语义）。
+            // Closed 状态不发 ReadClosed：abort/RST 只发 Closed，
+            // 避免宿主误把重置当正常 EOF 继续等上游数据。
+            if !self.conns[idx].eof_emitted
+                && !sock.can_recv()
+                && !sock.may_recv()
+                && !matches!(
+                    state,
+                    tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed
+                )
+            {
+                self.conns[idx].eof_emitted = true;
+                self.events_scratch.push(Event::ReadClosed {
+                    id: self.conns[idx].id,
+                });
+            }
+            // 可写通知。
+            if self.conns[idx].want_writable && sock.can_send() {
+                self.conns[idx].want_writable = false;
+                self.events_scratch.push(Event::Writable {
+                    id: self.conns[idx].id,
+                });
             }
         }
 
-        // 倒序移除，避免下标失效。Closed socket 的 RST（如有）已在
-        // 本轮 pump 的 poll egress 阶段发出，此时移除安全。
-        for idx in remove_indices.into_iter().rev() {
-            let handle = self.conns[idx].handle;
+        if state == tcp::State::Closed {
+            if self.conns[idx].announced {
+                let reason = if self.conns[idx].aborted_by_us {
+                    CloseReason::Aborted
+                } else if matches!(
+                    self.conns[idx].prev_state,
+                    tcp::State::TimeWait | tcp::State::LastAck | tcp::State::Closing
+                ) {
+                    CloseReason::Normal
+                } else {
+                    CloseReason::Reset
+                };
+                self.events_scratch.push(Event::Closed {
+                    id: self.conns[idx].id,
+                    reason,
+                });
+                self.announced_count -= 1;
+                self.stats.connections_closed += 1;
+            }
+            // Closed socket 的 RST（如有）已在本轮 pump 的 poll
+            // egress 阶段发出，此时移除安全。
             self.sockets.remove(handle);
             self.conns.remove(idx);
+            self.rebuild_indexes();
+            return (needs_repoll, true);
         }
-        (events, needs_repoll)
+        self.conns[idx].prev_state = state;
+        if structure_changed {
+            self.rebuild_indexes();
+        }
+        (needs_repoll, false)
     }
 }
 

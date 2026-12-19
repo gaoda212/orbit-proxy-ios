@@ -117,7 +117,21 @@ public final class RuleEngine: @unchecked Sendable {
     /// load-balance 轮询计数（组名 -> 下一个序号）。
     private var loadBalanceCounters: [String: Int] = [:]
     /// load-balance persistent=true 时同目标固定成员（组|host -> 成员名）。
+    /// 内存缓存 + App Group 持久化（跨进程/重启保持，24h 过期），
+    /// 见 LoadBalanceStickyStore。
     private var loadBalanceSticky: [String: String] = [:]
+    /// smart 组平滑加权轮询当前权重（组名 -> 成员名 -> 当前值）。
+    private var smartCurrentWeights: [String: [String: Double]] = [:]
+    /// smart 组同目标亲和（组|host -> 成员名）：成员仍在同档
+    /// 容差内时不换出口，避免同站连接 IP 跳变。
+    private var smartSticky: [String: String] = [:]
+    /// 节点延迟历史统计（EWMA/抖动/连续失败），smart 评分用。
+    private var _latencyStats: [String: NodeLatencyStats] = [:]
+    /// Explain Route 的 resolve 追踪（仅 explain 期间非 nil）。
+    private var _resolveTrace: [String]?
+    /// 规则命中计数（规则原文 -> 次数），持久化见 RuleHitCountStore。
+    private var _hitCounts: [String: Int]?
+    private var hitsSinceSave = 0
     /// SCRIPT 规则同步求值器（SharedConfig 注入脚本引擎实现）；
     /// nil 时 SCRIPT 规则不命中并只提示一次。
     private var _scriptEvaluator: ((RuleScriptRequest) -> Bool)?
@@ -125,7 +139,9 @@ public final class RuleEngine: @unchecked Sendable {
     /// 出站模式：rule（按规则，默认）/ direct（全部直连）/
     /// global-proxy（全部走主策略组）。$surge.setOutboundMode 设置。
     private var _outboundMode = "rule"
-    private var _temporaryRules: [Rule] = []
+    /// 临时规则条目（规则 + 到期 + 断开清除标记）；求值时
+    /// 逐条查到期，长驻 Tunnel 不必等重载才失效。
+    private var _temporaryRules: [TemporaryRuleEntry] = []
     private var _avoidedPolicies: Set<String> = []
     private var _groupOverrides: [String: String] = [:]
     private var _globalPolicy: String?
@@ -155,7 +171,38 @@ public final class RuleEngine: @unchecked Sendable {
     /// 节点延迟（毫秒），key 为节点名；url-test / fallback 据此选优（LatencyTester 填充）。
     public var latencies: [String: Int] {
         get { lock.lock(); defer { lock.unlock() }; return _latencies }
-        set { lock.lock(); defer { lock.unlock() }; _latencies = newValue }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _latencies = newValue
+            for (name, value) in newValue {
+                recordLatencySampleLocked(name: name, ms: value)
+            }
+        }
+    }
+
+    /// 节点延迟历史统计（smart 评分与诊断展示用）。
+    public var latencyStats: [String: NodeLatencyStats] {
+        lock.lock(); defer { lock.unlock() }
+        return _latencyStats
+    }
+
+    private func recordLatencySampleLocked(name: String, ms: Int) {
+        var stats = _latencyStats[name] ?? NodeLatencyStats()
+        let sample = Double(max(1, ms))
+        if stats.samples == 0 {
+            stats.ewmaMs = sample
+            stats.jitterMs = 0
+        } else {
+            let deviation = abs(sample - stats.ewmaMs)
+            stats.jitterMs = stats.jitterMs * 0.65
+                + deviation * 0.35
+            stats.ewmaMs = stats.ewmaMs * 0.65 + sample * 0.35
+        }
+        stats.samples += 1
+        stats.consecutiveFailures = 0
+        stats.lastMs = ms
+        stats.updatedAt = Date()
+        _latencyStats[name] = stats
     }
     /// GeoIP 数据库，GEOIP 规则据此查国家码（GeoIPStore 加载后注入）。
     /// 为 nil 时 GEOIP 永不命中（域名目标同样不命中，不做 DNS 解析）。
@@ -202,10 +249,51 @@ public final class RuleEngine: @unchecked Sendable {
 
     /// 临时规则（优先于 [Rule]，不写回配置）。
     public var temporaryRules: [Rule] {
-        get { lock.lock(); defer { lock.unlock() }
-              return _temporaryRules }
-        set { lock.lock(); defer { lock.unlock() }
-              _temporaryRules = newValue }
+        get {
+            lock.lock(); defer { lock.unlock() }
+            pruneTemporaryRulesLocked()
+            return _temporaryRules.map(\.rule)
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _temporaryRules = newValue.map {
+                TemporaryRuleEntry(rule: $0, expiresAt: nil,
+                                   clearOnDisconnect: false)
+            }
+        }
+    }
+
+    /// 带到期/断开清除语义地装载临时规则（SharedConfig 用）。
+    public func applyTemporaryRules(_ rules: [TemporaryRule]) {
+        lock.lock(); defer { lock.unlock() }
+        _temporaryRules = rules.compactMap { temporary in
+            SurgeParser.parse(
+                "[Rule]\n\(temporary.raw)\nFINAL,DIRECT")
+                .profile.rules.first.map {
+                    TemporaryRuleEntry(
+                        rule: $0, expiresAt: temporary.expiresAt,
+                        clearOnDisconnect:
+                            temporary.clearOnDisconnect)
+                }
+        }
+        pruneTemporaryRulesLocked()
+    }
+
+    /// 断开 VPN 时调用：清除标记了 clearOnDisconnect 的
+    /// 临时规则（其余保留至到期）。返回清除条数。
+    @discardableResult
+    public func clearTemporaryRulesOnDisconnect() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let before = _temporaryRules.count
+        _temporaryRules.removeAll { $0.clearOnDisconnect }
+        return before - _temporaryRules.count
+    }
+
+    private func pruneTemporaryRulesLocked(
+        now: Date = Date()) {
+        _temporaryRules.removeAll {
+            $0.expiresAt.map { $0 <= now } ?? false
+        }
     }
     /// 自动组回避标记（Temporary Avoidance）。
     public var avoidedPolicies: Set<String> {
@@ -256,8 +344,15 @@ public final class RuleEngine: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         for name in testedNames where results[name] == nil {
             _latencies.removeValue(forKey: name)
+            var stats = _latencyStats[name] ?? NodeLatencyStats()
+            stats.consecutiveFailures += 1
+            stats.updatedAt = Date()
+            _latencyStats[name] = stats
         }
         _latencies.merge(results) { _, new in new }
+        for (name, value) in results {
+            recordLatencySampleLocked(name: name, ms: value)
+        }
     }
 
     /// 对一个目标主机（域名或 IP 字面量）做决策，返回最终节点。
@@ -284,10 +379,13 @@ public final class RuleEngine: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let h = host.lowercased()
         dnsFailedInEvaluation = false
-        // 临时规则优先于 [Rule]（Pipe/Surge CLI rule temp）。
-        for rule in _temporaryRules
-        where matches(rule, host: h, port: port, context: context) {
-            return rule
+        // 临时规则优先于 [Rule]（Pipe/Surge CLI rule temp），
+        // 到期条目求值时即失效。
+        pruneTemporaryRulesLocked()
+        for entry in _temporaryRules
+        where matches(entry.rule, host: h, port: port,
+                      context: context) {
+            return entry.rule
         }
         // pre-matching 规则优先于普通规则顺序求值。
         let ordered = _profile.rules.filter {
@@ -375,8 +473,11 @@ public final class RuleEngine: @unchecked Sendable {
     }
 
     /// 完整决策：节点 + 命中规则原文（供日志）。
+    /// countHit=true 时计入规则命中计数（Tunnel 真实流量路径）；
+    /// 规则查询/预览类调用应传 false，避免污染统计。
     public func decision(host: String, port: Int? = nil,
-                         context: RuleMatchContext = .none)
+                         context: RuleMatchContext = .none,
+                         countHit: Bool = true)
         -> (node: ProxyNode, rule: String) {
         lock.lock(); defer { lock.unlock() }
         // [SSID Setting] suspend=true：命中网络整体直连
@@ -404,6 +505,9 @@ public final class RuleEngine: @unchecked Sendable {
                     "OUTBOUND-GLOBAL-PROXY")
         }
         let rule = matchedRule(host: host, port: port, context: context)
+        if countHit, let rule {
+            recordHitLocked(ruleRaw: rule.raw)
+        }
         if let rule {
             // 手册 notification-text / notification-interval
             // （默认 300s）；notification=true 为旧兼容形。
@@ -547,7 +651,7 @@ public final class RuleEngine: @unchecked Sendable {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
                 if !didLogMissingGeoIP {
                     didLogMissingGeoIP = true
-                    NSLog("[Orbit] GEOIP 规则无可用数据库"
+                    OrbitLog.warn(.rule, "GEOIP 规则无可用数据库"
                           + "（内置库未打包或 geoip-db-url=none），GEOIP 不命中")
                 }
                 return false
@@ -572,7 +676,7 @@ public final class RuleEngine: @unchecked Sendable {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
                 if !didLogMissingASN {
                     didLogMissingASN = true
-                    NSLog("[Orbit] IP-ASN 规则无可用数据库"
+                    OrbitLog.warn(.rule, "IP-ASN 规则无可用数据库"
                           + "（内置库未打包或 asn-db-url=none），IP-ASN 不命中")
                 }
                 return false
@@ -605,7 +709,7 @@ public final class RuleEngine: @unchecked Sendable {
             guard let evaluator = _scriptEvaluator else {
                 if !didLogMissingScriptEvaluator {
                     didLogMissingScriptEvaluator = true
-                    NSLog("[Orbit] SCRIPT 规则 \(rule.value) 无脚本求值器"
+                    OrbitLog.warn(.script, "SCRIPT 规则 \(rule.value) 无脚本求值器"
                           + "（脚本未预取或类型非 rule），不命中")
                 }
                 return false
@@ -938,8 +1042,14 @@ public final class RuleEngine: @unchecked Sendable {
                 username: base.username, password: base.password,
                 options: options)
         }
-        return resolveGroup(group, depth: depth,
-                            targetHost: targetHost, context: context)
+        let resolved = resolveGroup(group, depth: depth,
+                                    targetHost: targetHost,
+                                    context: context)
+        if _resolveTrace != nil {
+            _resolveTrace?.append(
+                "\(group.name)（\(group.kind.rawValue)）→ \(resolved.name)")
+        }
+        return resolved
     }
 
     /// 成员装配（手册 Policy Including 顺序）：显式成员 ->
@@ -1089,6 +1199,13 @@ public final class RuleEngine: @unchecked Sendable {
             let pool = alive.isEmpty ? usable : alive
             if group.boolOption("persistent"), let targetHost {
                 let key = group.name + "|" + targetHost.lowercased()
+                // 内存未命中时读跨进程持久化表（App/Tunnel/
+                // 重启后同目标仍固定同一成员，24h 过期）。
+                if loadBalanceSticky[key] == nil,
+                   let persisted = LoadBalanceStickyStore
+                    .load()[key] {
+                    loadBalanceSticky[key] = persisted
+                }
                 if let sticky = loadBalanceSticky[key],
                    let hit = pool.first(where: { $0.member == sticky }) {
                     return hit.node
@@ -1096,12 +1213,19 @@ public final class RuleEngine: @unchecked Sendable {
                 let picked = nextLoadBalanceMember(group: group.name, pool: pool)
                 if loadBalanceSticky.count > 4096 { loadBalanceSticky.removeAll() }
                 loadBalanceSticky[key] = picked.member
+                LoadBalanceStickyStore.save(key: key,
+                                            member: picked.member)
                 return picked.node
             }
             return nextLoadBalanceMember(group: group.name, pool: pool).node
         case .smart:
             // 手册：smart 静默忽略嵌套组与内置策略成员。
-            var candidates: [(node: ProxyNode, latency: Int)] = []
+            // 评分 = EWMA 延迟 + 0.5×抖动（历史统计，见
+            // recordLatencySampleLocked）；无历史时退化为
+            // 当前延迟。非 Surge Smart 完整算法（其按域名
+            // 学习的历史数据本实现无反馈通道），不冒充。
+            var candidates: [(member: String, node: ProxyNode,
+                              score: Double)] = []
             var firstUsable: ProxyNode?
             for m in group.members
             where _profile.group(named: m) == nil
@@ -1111,25 +1235,45 @@ public final class RuleEngine: @unchecked Sendable {
                                 targetHost: targetHost, context: context)
                 guard n.kind != .reject else { continue }
                 if firstUsable == nil { firstUsable = n }
-                if let l = _latencies[n.name] { candidates.append((n, l)) }
+                if let l = _latencies[n.name] {
+                    let stats = _latencyStats[n.name]
+                    let score = (stats?.ewmaMs ?? Double(l))
+                        + 0.5 * (stats?.jitterMs ?? 0)
+                    candidates.append((m, n, score))
+                }
             }
-            guard let best = candidates.min(by: { $0.latency < $1.latency })
+            guard let best = candidates.min(by: { $0.score < $1.score })
             else { return firstUsable ?? .reject }
-            // 容差（默认 50ms）内视为同档，按延迟倒数加权轮询，
-            // 避免全部流量压到单一最低延迟节点。
-            let tolerance = group.tolerance ?? 50
-            let tier = candidates.filter { $0.latency <= best.latency + tolerance }
-            if tier.count == 1 { return tier[0].node }
-            let counter = loadBalanceCounters[group.name, default: 0]
-            loadBalanceCounters[group.name] = counter + 1
-            let weights = tier.map { 1.0 / Double(max(1, $0.latency)) }
-            let total = weights.reduce(0, +)
-            var slot = Double(counter % 1000) / 1000.0 * total
-            for (index, weight) in weights.enumerated() {
-                slot -= weight
-                if slot <= 0 { return tier[index].node }
+            // 容差（默认 50ms）内视为同档。
+            let tolerance = Double(group.tolerance ?? 50)
+            let tier = candidates.filter {
+                $0.score <= best.score + tolerance
             }
-            return tier[tier.count - 1].node
+            if tier.count == 1 {
+                if let targetHost {
+                    smartSticky[group.name + "|"
+                        + targetHost.lowercased()] = tier[0].member
+                }
+                return tier[0].node
+            }
+            // 同目标亲和：上次成员仍在同档内则不换出口。
+            if let targetHost {
+                let key = group.name + "|" + targetHost.lowercased()
+                if let sticky = smartSticky[key],
+                   let hit = tier.first(where: {
+                       $0.member == sticky }) {
+                    return hit.node
+                }
+                let picked = smoothWeightedPick(
+                    group: group.name, tier: tier)
+                if smartSticky.count > 4096 {
+                    smartSticky.removeAll()
+                }
+                smartSticky[key] = picked.member
+                return picked.node
+            }
+            return smoothWeightedPick(group: group.name,
+                                      tier: tier).node
         case .subnet:
             var chosen: String?
             if let ssid = context.ssid {
@@ -1176,6 +1320,32 @@ public final class RuleEngine: @unchecked Sendable {
         let counter = loadBalanceCounters[group, default: 0]
         loadBalanceCounters[group] = counter + 1
         return pool[counter % pool.count]
+    }
+
+    /// 平滑加权轮询（nginx SWRR）：权重 = 1/评分，
+    /// 分布均匀且无突发连选同一成员。调用方已持锁。
+    private func smoothWeightedPick(
+        group: String,
+        tier: [(member: String, node: ProxyNode, score: Double)]
+    ) -> (member: String, node: ProxyNode) {
+        var current = smartCurrentWeights[group] ?? [:]
+        let weights = tier.map { 1.0 / max(1.0, $0.score) }
+        let total = weights.reduce(0, +)
+        var bestIndex = 0
+        for (index, candidate) in tier.enumerated() {
+            current[candidate.member, default: 0] += weights[index]
+            if current[candidate.member, default: 0]
+                > current[tier[bestIndex].member, default: 0] {
+                bestIndex = index
+            }
+        }
+        current[tier[bestIndex].member, default: 0] -= total
+        // 清掉已不在同档的成员权重，防表膨胀。
+        let tierMembers = Set(tier.map(\.member))
+        smartCurrentWeights[group] = current.filter {
+            tierMembers.contains($0.key)
+        }
+        return (tier[bestIndex].member, tier[bestIndex].node)
     }
 
     /// URL-REGEX 编译缓存（调用方已持锁）。
@@ -1303,5 +1473,287 @@ extension RuleEngine {
             identifier: "orbit-rule-\(abs(rule.hashValue))",
             content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
+    }
+}
+
+// MARK: - 延迟统计 / Explain Route / 命中计数 / 持久化粘性
+
+/// 节点延迟历史统计（smart 评分、诊断展示）。
+public struct NodeLatencyStats: Codable, Equatable, Sendable {
+    public var ewmaMs: Double = 0
+    public var jitterMs: Double = 0
+    public var lastMs: Int = 0
+    public var samples: Int = 0
+    public var consecutiveFailures: Int = 0
+    public var updatedAt: Date = .distantPast
+    public init() {}
+    /// smart 评分（越小越好）：EWMA + 半抖动。
+    public var score: Double { ewmaMs + 0.5 * jitterMs }
+}
+
+struct TemporaryRuleEntry {
+    var rule: Rule
+    var expiresAt: Date?
+    var clearOnDisconnect: Bool
+}
+
+/// Explain Route 结果：输入域名/IP + 端口/传输层，
+/// 输出命中规则、策略路径、实际出站与 DNS 需求。
+/// 与 decision() 同一求值路径（matchedRule + resolve），
+/// 但不计命中、不发通知；load-balance/smart 的轮询
+/// 状态会随 explain 推进一格（与真实决策一致）。
+public struct RouteExplanation: Equatable, Sendable {
+    public var host: String
+    public var port: Int?
+    /// TCP / UDP（context.protocolName 透传，缺省 TCP）。
+    public var transport: String
+    public var outboundMode: String
+    /// 命中的规则原文；出站模式短路时为模式标记。
+    public var matchedRuleRaw: String?
+    public var matchedRuleType: String?
+    public var matchedPolicy: String?
+    /// 是否命中临时规则（排在配置规则之前）。
+    public var viaTemporaryRule: Bool
+    /// 策略组展开路径，如 ["Proxy（select）→ HK"]，
+    /// 外层在前。
+    public var policyPath: [String]
+    /// 实际出站节点名与类型。
+    public var outboundNode: String
+    public var outboundKind: String
+    /// 目标是否为 IP 字面量。
+    public var isIPLiteral: Bool
+    /// 求值是否需要先做 DNS 解析（存在无 no-resolve 的
+    /// IP 类规则且域名未缓存、非 IP 字面量）。
+    public var needsDNSResolution: Bool
+    /// 域名解析缓存是否已命中（命中则 IP 类规则可直接判定）。
+    public var dnsCacheHit: Bool
+    public var resolvedIP: String?
+    /// 求值中 DNS 解析失败（dns-failed 语义触发）。
+    public var dnsFailed: Bool
+}
+
+extension RuleEngine {
+    /// Explain Route（借鉴 Reka 的同类功能，Core 实现）：
+    /// 不发真实连接，只跑规则求值与策略展开。
+    public func explain(host: String, port: Int? = nil,
+                        transport: String = "TCP",
+                        context: RuleMatchContext = .none)
+        -> RouteExplanation {
+        lock.lock(); defer { lock.unlock() }
+        var ctx = context
+        if ctx.protocolName == nil {
+            ctx.protocolName = transport.uppercased()
+        }
+        let h = host.lowercased()
+        let isIP = GeoIPDatabase.isIPAddress(h)
+        let cachedIP = isIP ? h : _domainIPs[h]
+        // 是否需要 DNS：非 IP、未缓存，且配置含需解析的
+        // IP 类规则（无 no-resolve）或 requires-resolve 脚本。
+        let needsDNS = !isIP && cachedIP == nil
+            && _profile.rules.contains { rule in
+                (["IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN"]
+                    .contains(rule.type)
+                    && rule.options["no-resolve"] != "true")
+                || rule.options["requires-resolve"] == "true"
+            }
+        func finish(rule: Rule?, viaTemporary: Bool,
+                    node: ProxyNode,
+                    path: [String]) -> RouteExplanation {
+            RouteExplanation(
+                host: h, port: port,
+                transport: ctx.protocolName ?? "TCP",
+                outboundMode: _outboundMode,
+                matchedRuleRaw: rule?.raw,
+                matchedRuleType: rule?.type,
+                matchedPolicy: rule?.policy,
+                viaTemporaryRule: viaTemporary,
+                policyPath: path,
+                outboundNode: node.name,
+                outboundKind: node.kind.rawValue,
+                isIPLiteral: isIP,
+                needsDNSResolution: needsDNS,
+                dnsCacheHit: !isIP && cachedIP != nil,
+                resolvedIP: cachedIP ?? _domainIPs[h],
+                dnsFailed: dnsFailedInEvaluation)
+        }
+        if _profile.isSuspended(ssid: ctx.ssid,
+                                bssid: ctx.bssid,
+                                networkType: ctx.networkType) {
+            return finish(
+                rule: Rule(type: "SSID-SETTING", value: "",
+                           policy: "DIRECT",
+                           raw: "SSID-SETTING-SUSPEND"),
+                viaTemporary: false, node: .direct, path: [])
+        }
+        if _outboundMode == "direct" {
+            return finish(
+                rule: Rule(type: "OUTBOUND", value: "",
+                           policy: "DIRECT",
+                           raw: "OUTBOUND-DIRECT"),
+                viaTemporary: false, node: .direct, path: [])
+        }
+        _resolveTrace = []
+        defer { _resolveTrace = nil }
+        if _outboundMode == "global-proxy" {
+            if Self.isLocalDestination(h) {
+                return finish(
+                    rule: Rule(type: "OUTBOUND", value: "",
+                               policy: "DIRECT",
+                               raw: "OUTBOUND-GLOBAL-LOCAL-DIRECT"),
+                    viaTemporary: false, node: .direct, path: [])
+            }
+            let policy = _globalPolicy
+                ?? _profile.groups.first { $0.kind == .select }?.name
+                ?? _profile.rules.last { $0.type == "FINAL" }?.policy
+                ?? "DIRECT"
+            let node = resolve(policy: policy, depth: 0,
+                               targetHost: h, context: ctx)
+            return finish(
+                rule: Rule(type: "OUTBOUND", value: "",
+                           policy: policy,
+                           raw: "OUTBOUND-GLOBAL-PROXY"),
+                viaTemporary: false, node: node,
+                path: Array((_resolveTrace ?? []).reversed()))
+        }
+        let rule = matchedRule(host: h, port: port, context: ctx)
+        let viaTemporary = rule.map { matched in
+            _temporaryRules.contains {
+                $0.rule.raw == matched.raw
+            }
+        } ?? false
+        let node = resolve(policy: rule?.policy ?? "DIRECT",
+                           depth: 0, targetHost: h, context: ctx)
+        return finish(rule: rule, viaTemporary: viaTemporary,
+                      node: node,
+                      path: Array((_resolveTrace ?? []).reversed()))
+    }
+
+    // MARK: 规则命中计数
+
+    /// 全部命中计数（规则原文 -> 次数），含持久化历史。
+    public var ruleHitCounts: [String: Int] {
+        lock.lock(); defer { lock.unlock() }
+        if _hitCounts == nil {
+            _hitCounts = RuleHitCountStore.load()
+        }
+        return _hitCounts ?? [:]
+    }
+
+    /// 重置命中计数（内存 + 持久化一并清）。
+    public func resetRuleHitCounts() {
+        lock.lock(); defer { lock.unlock() }
+        _hitCounts = [:]
+        hitsSinceSave = 0
+        RuleHitCountStore.save([:])
+    }
+
+    /// 立即落盘命中计数（断开/进后台时调用，避免丢最近计数）。
+    public func flushRuleHitCounts() {
+        lock.lock(); defer { lock.unlock() }
+        guard let counts = _hitCounts else { return }
+        RuleHitCountStore.save(counts)
+        hitsSinceSave = 0
+    }
+
+    func recordHitLocked(ruleRaw: String) {
+        if _hitCounts == nil {
+            _hitCounts = RuleHitCountStore.load()
+        }
+        let key = ruleRaw.trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty else { return }
+        if _hitCounts?[key] == nil,
+           (_hitCounts?.count ?? 0) >= 4096 {
+            return  // 表满后只计已有规则，防膨胀
+        }
+        _hitCounts?[key, default: 0] += 1
+        hitsSinceSave += 1
+        // 每 16 次落盘一次：真实流量路径不做逐次 IO，
+        // 进程被杀最多丢 15 次计数。
+        if hitsSinceSave >= 16, let counts = _hitCounts {
+            RuleHitCountStore.save(counts)
+            hitsSinceSave = 0
+        }
+    }
+}
+
+/// 规则命中计数持久化（App Group UserDefaults，跨进程合并：
+/// 保存时读-改-写取每键最大值，避免 App/Tunnel 互相覆盖）。
+public enum RuleHitCountStore {
+    private static let key = "orbit.ruleHitCounts.v1"
+    private static var defaults: UserDefaults? {
+        UserDefaults(suiteName: SharedConstants.appGroup)
+    }
+    public static func load() -> [String: Int] {
+        guard let data = defaults?.data(forKey: key),
+              let counts = try? JSONDecoder().decode(
+                [String: Int].self, from: data) else { return [:] }
+        return counts
+    }
+    public static func save(_ counts: [String: Int]) {
+        SharedFileCoordinator.withLock {
+            var merged = load()
+            if counts.isEmpty {
+                merged = [:]  // 显式重置
+            } else {
+                for (rule, count) in counts {
+                    merged[rule] = max(merged[rule] ?? 0, count)
+                }
+            }
+            if let data = try? JSONEncoder().encode(merged) {
+                defaults?.set(data, forKey: key)
+            }
+        }
+    }
+}
+
+/// load-balance persistent 粘性表持久化（App Group，
+/// 跨进程/重启保持同目标同成员，24h 过期，上限 4096 条）。
+public enum LoadBalanceStickyStore {
+    public static let ttl: TimeInterval = 24 * 3600
+    private static let key = "orbit.loadBalanceSticky.v1"
+    private struct Entry: Codable {
+        var member: String
+        var updatedAt: Date
+    }
+    private static var defaults: UserDefaults? {
+        UserDefaults(suiteName: SharedConstants.appGroup)
+    }
+    private static func loadEntries() -> [String: Entry] {
+        guard let data = defaults?.data(forKey: key),
+              let entries = try? JSONDecoder().decode(
+                [String: Entry].self, from: data) else {
+            return [:]
+        }
+        let cutoff = Date().addingTimeInterval(-ttl)
+        return entries.filter { $0.value.updatedAt > cutoff }
+    }
+    public static func load() -> [String: String] {
+        loadEntries().mapValues(\.member)
+    }
+    public static func save(key stickyKey: String,
+                            member: String) {
+        SharedFileCoordinator.withLock {
+            var entries = loadEntries()
+            entries[stickyKey] = Entry(member: member,
+                                       updatedAt: Date())
+            if entries.count > 4096 {
+                // 淘汰最旧的四分之一，避免逐条淘汰反复写。
+                let sorted = entries.sorted {
+                    $0.value.updatedAt < $1.value.updatedAt
+                }
+                for (oldKey, _) in sorted.prefix(
+                    entries.count / 4) {
+                    entries.removeValue(forKey: oldKey)
+                }
+            }
+            if let data = try? JSONEncoder().encode(entries) {
+                defaults?.set(data, forKey: key)
+            }
+        }
+    }
+    public static func clear() {
+        SharedFileCoordinator.withLock {
+            defaults?.removeObject(forKey: key)
+        }
     }
 }

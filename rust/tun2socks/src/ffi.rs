@@ -294,3 +294,59 @@ pub extern "C" fn tun2socks_connection_count(kernel: *const Kernel) -> usize {
     }));
     result.unwrap_or(0)
 }
+
+/// 内核运行计数（与头文件 tun2socks_stats 布局一致）。
+/// 宿主每分钟采样一次，与 resident memory 一起记录定位内存问题；
+/// 采样本身只拷贝 14 个 u64，不进热路径。
+#[repr(C)]
+#[derive(Default)]
+pub struct Tun2SocksStats {
+    pub packets_in: u64,
+    pub bytes_in: u64,
+    pub packets_out: u64,
+    pub bytes_out: u64,
+    pub data_bytes_to_host: u64,
+    pub send_bytes_accepted: u64,
+    pub connections_opened: u64,
+    pub connections_closed: u64,
+    pub peak_connections: u64,
+    pub current_connections: u64,
+    pub dropped_full: u64,
+    pub dropped_malformed: u64,
+    pub full_scans: u64,
+    pub targeted_scans: u64,
+}
+
+/// 读取运行计数快照。返回 0 成功，-1 参数错误，-100 panic。
+#[no_mangle]
+pub extern "C" fn tun2socks_stats(
+    kernel: *const Kernel,
+    out: *mut Tun2SocksStats,
+) -> i32 {
+    if kernel.is_null() || out.is_null() {
+        return ERR_BAD_ARG;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kernel = unsafe { &*kernel };
+        let s = kernel.stats();
+        let stats = Tun2SocksStats {
+            packets_in: s.packets_in,
+            bytes_in: s.bytes_in,
+            packets_out: s.packets_out,
+            bytes_out: s.bytes_out,
+            data_bytes_to_host: s.data_bytes_to_host,
+            send_bytes_accepted: s.send_bytes_accepted,
+            connections_opened: s.connections_opened,
+            connections_closed: s.connections_closed,
+            peak_connections: s.peak_connections,
+            current_connections: kernel.connection_count() as u64,
+            dropped_full: s.dropped_full,
+            dropped_malformed: s.dropped_malformed,
+            full_scans: s.full_scans,
+            targeted_scans: s.targeted_scans,
+        };
+        unsafe { *out = stats };
+        0
+    }));
+    result.unwrap_or(ERR_PANIC)
+}

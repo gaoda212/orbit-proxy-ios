@@ -9,6 +9,7 @@ import SwiftUI
 struct LogView: View {
     var embedded = false
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var traffic: TrafficState
     @State private var segment: Int
 
     init(initialSegment: Int = 0, embedded: Bool = false) {
@@ -19,13 +20,21 @@ struct LogView: View {
     @State private var resultFilter = 0   // 0 全部 / 1 成功 / 2 失败
     @State private var showClearConfirm = false
     @State private var detailRecord: TrafficRecord?
+    /// 渲染上限（分页）：记录最多 500 条、日志最多 2000 条，
+    /// 一次全量进 List 是滑动卡顿来源；先渲染一页，
+    /// 底部「显示更多」逐页展开。过滤/搜索变化时重置。
+    @State private var recordRenderLimit = 100
+    @State private var logRenderLimit = 200
+    /// 滚动冻结（借鉴 Reka 的 live 列表模式）：用户开始
+    /// 滚动即冻结自动刷新，列表不再在手指下跳动/重排；
+    /// 点顶部横幅恢复 live 并立即刷新一次。
+    @State private var liveFrozen = false
+    @State private var exportText: String?
 
-    private var failedCount: Int {
-        state.trafficRecords.filter(\.failed).count
-    }
+    private var failedCount: Int { traffic.failedCount }
 
     private var filteredRecords: [TrafficRecord] {
-        state.trafficRecords.filter { record in
+        traffic.records.filter { record in
             if resultFilter == 1, record.failed { return false }
             if resultFilter == 2, !record.failed { return false }
             if !searchText.isEmpty,
@@ -49,6 +58,12 @@ struct LogView: View {
     }
 
     private var content: some View {
+        // 过滤只算一遍（旧实现 body 内求值 3 次 × 500/2000 条）。
+        content(records: filteredRecords, logs: filteredLogEntries)
+    }
+
+    private func content(records: [TrafficRecord],
+                         logs: [OrbitLog.Entry]) -> some View {
             List {
                 Section {
                     OrbitGlassSegmentedControl(
@@ -67,16 +82,56 @@ struct LogView: View {
                     .listRowSeparator(.hidden)
                 }
 
+                if liveFrozen {
+                    Section {
+                        Button {
+                            liveFrozen = false
+                            state.refreshTraffic()
+                            if segment == 1 { refreshLogs() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "pause.circle.fill")
+                                    .foregroundStyle(OrbitTheme.warning)
+                                Text("已冻结实时更新 · 点按恢复")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "play.circle")
+                                    .foregroundStyle(OrbitTheme.accent)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(
+                            OrbitTheme.warning.opacity(0.12))
+                    }
+                }
                 if segment == 0 {
-                    requestSections
+                    requestSections(records)
                 } else {
-                    appLogSection
+                    appLogSection(logs)
                 }
             }
             .orbitListStyle(accent: .orange)
-            .animation(.easeInOut(duration: 0.25), value: segment)
-            .onChange(of: segment) { _ in searchText = "" }
-            .animation(.easeInOut(duration: 0.25), value: resultFilter)
+            // 滚动即冻结 live 刷新（与 List 滚动手势并行识别，
+            // 不拦截滚动本身）；恢复靠顶部横幅点按。
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { _ in
+                        if !liveFrozen { liveFrozen = true }
+                    })
+            .onChange(of: segment) { _ in
+                searchText = ""
+                recordRenderLimit = 100
+                logRenderLimit = 200
+            }
+            .onChange(of: searchText) { _ in
+                recordRenderLimit = 100
+                logRenderLimit = 200
+            }
+            .onChange(of: resultFilter) { _ in
+                recordRenderLimit = 100
+            }
             .navigationTitle(embedded && segment == 1 ? "运行日志" : "请求")
             .searchable(text: $searchText,
                         prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索运行日志")
@@ -113,8 +168,37 @@ struct LogView: View {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     if Task.isCancelled { break }
+                    // 冻结（滚动中）或日志暂停时不刷新，
+                    // 列表内容在手指下保持不动。
+                    if liveFrozen { continue }
                     state.refreshTraffic()
                     if segment == 1, !logPaused { refreshLogs() }
+                }
+            }
+            .sheet(item: Binding(
+                get: { exportText.map { ExportTextItem(text: $0) } },
+                set: { exportText = $0?.text })) { item in
+                NavigationStack {
+                    ScrollView {
+                        Text(item.text)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                            .padding()
+                    }
+                    .navigationTitle("导出运行日志")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            ShareLink(item: item.text) {
+                                Label("分享", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { exportText = nil }
+                        }
+                    }
                 }
             }
             .confirmationDialog("清空运行日志？",
@@ -129,7 +213,7 @@ struct LogView: View {
     }
 
     @ViewBuilder
-    private var requestSections: some View {
+    private func requestSections(_ records: [TrafficRecord]) -> some View {
         Section {
             Picker("结果", selection: $resultFilter) {
                 Text("全部").tag(0)
@@ -138,12 +222,12 @@ struct LogView: View {
             }
             .pickerStyle(.segmented)
             HStack(spacing: 14) {
-                Label("↑ \(formatBytes(state.totals.upload))", systemImage: "arrow.up")
+                Label("↑ \(formatBytes(traffic.totals.upload))", systemImage: "arrow.up")
                     .foregroundStyle(OrbitTheme.upload)
-                Label("↓ \(formatBytes(state.totals.download))", systemImage: "arrow.down")
+                Label("↓ \(formatBytes(traffic.totals.download))", systemImage: "arrow.down")
                     .foregroundStyle(OrbitTheme.download)
                 Spacer()
-                Text("失败 \(failedCount) / 共 \(state.trafficRecords.count)")
+                Text("失败 \(failedCount) / 共 \(traffic.records.count)")
                     .foregroundStyle(failedCount > 0 ? OrbitTheme.danger : .secondary)
                     .fontWeight(failedCount > 0 ? .semibold : .regular)
             }
@@ -153,12 +237,12 @@ struct LogView: View {
         }
 
         Section {
-            if state.trafficRecords.isEmpty {
+            if traffic.records.isEmpty {
                 EmptyStateView(systemImage: "tray",
                                title: "暂无请求记录",
                                message: "开启连接并产生流量后，请求会出现在这里。",
                                tint: .orange)
-            } else if filteredRecords.isEmpty {
+            } else if records.isEmpty {
                 EmptyStateView(systemImage: "magnifyingglass",
                                title: "没有匹配的记录",
                                message: "换个关键词或结果过滤试试。",
@@ -168,19 +252,28 @@ struct LogView: View {
                     resultFilter = 0
                 }
             } else {
-                ForEach(filteredRecords) { record in
+                ForEach(records.prefix(recordRenderLimit)) { record in
                     Button {
                         detailRecord = record
                     } label: {
-                        TrafficRecordRow(record: record)
+                        TrafficRecordRow(record: record).equatable()
                     }
                     .buttonStyle(.plain)
+                }
+                if records.count > recordRenderLimit {
+                    Button {
+                        recordRenderLimit += 100
+                    } label: {
+                        Text("显示更多（已显示 \(recordRenderLimit) / \(records.count)）")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
                 }
             }
         } header: {
             OrbitSectionHeader(title: "请求记录",
                                systemImage: "arrow.up.arrow.down.circle",
-                               count: filteredRecords.count,
+                               count: records.count,
                                tint: .orange)
         }
 
@@ -193,9 +286,9 @@ struct LogView: View {
                 Label("清空请求记录与累计流量", systemImage: "trash")
                     .lineLimit(1)
             }
-            .disabled(state.trafficRecords.isEmpty
-                      && state.totals.upload == 0
-                      && state.totals.download == 0)
+            .disabled(traffic.records.isEmpty
+                      && traffic.totals.upload == 0
+                      && traffic.totals.download == 0)
         } footer: {
             Text("只删除请求记录并清零首页累计上行/下行流量，运行日志不受影响。")
         }
@@ -226,7 +319,7 @@ struct LogView: View {
     }
 
     @ViewBuilder
-    private var appLogSection: some View {
+    private func appLogSection(_ logs: [OrbitLog.Entry]) -> some View {
         Section {
             // 行内小操作统一胶囊高 32；五个胶囊一行放不下，
             // 分两行（过滤 / 动作）防挤压竖排。
@@ -275,7 +368,17 @@ struct LogView: View {
                         logPaused.toggle()
                         if !logPaused { refreshLogs() }
                     }
-                    ShareLink(item: OrbitLog.exportText()) {
+                    // 导出文本点按时后台生成：旧实现 ShareLink
+                    // 参数在每次 body 求值时同步读文件+格式化
+                    // 最多 5000 条日志，是日志页卡顿重灾区。
+                    Button {
+                        Task {
+                            exportText = await Task.detached(
+                                priority: .utility) {
+                                OrbitLog.exportText()
+                            }.value
+                        }
+                    } label: {
                         Label("导出", systemImage: "square.and.arrow.up")
                             .font(.footnote.weight(.semibold))
                             .lineLimit(1)
@@ -295,7 +398,7 @@ struct LogView: View {
             .buttonStyle(.borderless)
         }
         Section {
-            if filteredLogEntries.isEmpty, !logEntries.isEmpty {
+            if logs.isEmpty, !logEntries.isEmpty {
                 EmptyStateView(systemImage: "magnifyingglass",
                                title: "没有匹配的日志",
                                message: "换个关键词，或清除级别/分类过滤试试。",
@@ -305,25 +408,41 @@ struct LogView: View {
                     logLevelFilter = nil
                     logCategoryFilter = nil
                 }
-            } else if filteredLogEntries.isEmpty {
+            } else if logs.isEmpty {
                 EmptyStateView(systemImage: "text.alignleft",
                                title: "暂无运行日志",
                                message: "App 与 Tunnel 的运行日志汇聚在这里（敏感信息已脱敏）。",
                                tint: .gray)
             } else {
-                ForEach(filteredLogEntries) { entry in
+                ForEach(logs.prefix(logRenderLimit)) { entry in
                     logRow(entry)
+                }
+                if logs.count > logRenderLimit {
+                    Button {
+                        logRenderLimit += 200
+                    } label: {
+                        Text("显示更多（已显示 \(logRenderLimit) / \(logs.count)）")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
                 }
             }
         } header: {
             OrbitSectionHeader(title: "运行日志",
                                systemImage: "text.alignleft",
-                               count: filteredLogEntries.count,
+                               count: logs.count,
                                tint: .gray)
         } footer: {
             Text("App/Tunnel 双进程汇聚，环形保留最近日志；内存分类含扩展占用自检（上限约 50MB）。")
         }
     }
+
+    private static let logTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .medium
+        return f
+    }()
 
     private func logRow(_ entry: OrbitLog.Entry) -> some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -336,8 +455,7 @@ struct LogView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(entry.time.formatted(date: .omitted,
-                                          time: .standard))
+                Text(Self.logTimeFormatter.string(from: entry.time))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -358,9 +476,22 @@ struct LogView: View {
         }
     }
 
+    /// 后台读日志文件并解码（最多 2000 行 JSON），
+    /// 主线程只在内容变化时赋值，避免轮询全页重绘。
     private func refreshLogs() {
-        logEntries = OrbitLog.loadEntries()
+        Task {
+            let loaded = await Task.detached(priority: .utility) {
+                OrbitLog.loadEntries()
+            }.value
+            if loaded != logEntries { logEntries = loaded }
+        }
     }
+}
+
+/// 导出文本 sheet 的 Identifiable 包装。
+private struct ExportTextItem: Identifiable {
+    let text: String
+    var id: String { String(text.count) }
 }
 
 /// 单条请求详情。

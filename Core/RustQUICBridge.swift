@@ -117,8 +117,8 @@ final class RustQUICManager: @unchecked Sendable {
                                 payload: payload)
         }
         if handle == nil {
-            NSLog("[Orbit] Rust 协议 Manager 创建失败：%@",
-                  rustLastError())
+            OrbitLog.error(.node,
+                "Rust 协议 Manager 创建失败：\(rustLastError())")
         }
     }
 

@@ -82,9 +82,11 @@ struct ContentView: View {
         }
     }
 
-    private var failedCount: Int {
-        state.trafficRecords.filter(\.failed).count
-    }
+    /// 失败角标数：只订阅 failedCount 的变化（见 body 的
+    /// onReceive），不观察整个 TrafficState——否则每条新
+    /// 请求都会让根视图重算并连带重建全部 Tab 页。
+    /// 数值由 TrafficState 写入时算好，不再过滤 500 条。
+    @State private var failedCount = 0
 
     var body: some View {
         Group {
@@ -95,6 +97,9 @@ struct ContentView: View {
             }
         }
         .tint(OrbitTheme.accent)
+        .onReceive(state.traffic.failedCountPublisher) {
+            failedCount = $0
+        }
     }
 
     private var tabView: some View {
@@ -175,7 +180,7 @@ struct ContentView: View {
             }
             Spacer()
             if vpn.isOn {
-                LatencyPill(ms: state.currentLatency)
+                LatencyPill(ms: state.currentLatency).equatable()
             }
         }
         .padding(12)

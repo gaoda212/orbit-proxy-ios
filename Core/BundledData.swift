@@ -187,7 +187,7 @@ public enum BundledData {
             cityDatabaseCache = database
             return database
         } catch {
-            NSLog("[Orbit] 内置 City 库 mmap 打开失败，城市信息不可用：\(error)")
+            OrbitLog.warn(.system, "内置 City 库 mmap 打开失败，城市信息不可用：\(error)")
             return nil
         }
     }

@@ -813,3 +813,22 @@ RequirementExpression.applying 重载。
   数无数据源，不编造）、DNS 错误/警告（共享日志内计数）。
 - 底部保持五项 Tab（首页/策略/请求/配置/设置）系统液态
   玻璃样式，大标题、卡片留白与状态色层级统一。
+
+## 性能与补齐轮（2026-12-19 晚）
+
+- UI 卡顿修复：拆分流量/速率状态对象、无变化不发布、主线程
+  IO/解码移后台、列表行预计算+分页渲染、玻璃只留关键层、
+  背景与常驻动画降载；请求/日志滚动冻结 live 刷新（借鉴 Reka
+  设计组织），诊断四瓷砖 + 一键结论。
+- 内核优化：tun2socks 定向扫描（每包 O(N)→O(1)）、包缓冲池、
+  Bytes 零拷贝、批量写、Snell 原地编解码、发送队列与会话上限
+  背压、进程级 DNS 缓存（TTL 60s）、热路径包 opt-level=3、
+  内核计数 + 每分钟内存采样日志。Rust 测试 95 个全绿。
+- 功能补齐：jq def/reduce/foreach/@format/日期函数、smart 组
+  EWMA 评分、load-balance persistent 跨进程持久化、Core 日志
+  全量分级、Explain Route、临时规则到期/断开清除、规则命中
+  计数、DNS 来源记录与泄漏/NAT/一键诊断 Core 逻辑；Tailscale
+  allow-peer-access/advertise 开关拦截移除、入站 TCP 转发接线。
+- 仍如实保留：Snell v6 default 整形无公开规范、PROCESS-NAME
+  等平台限制、Tailscale UDP exit、jq import/input、smart 非
+  完整算法；Explain/计数/DNS 记录的 UI 与 Tunnel 接入待后续。

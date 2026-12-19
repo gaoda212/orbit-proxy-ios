@@ -9,6 +9,8 @@ import NetworkExtension
 /// 页面可见时每 2 秒刷新流量与延迟。
 struct HomeView: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var traffic: TrafficState
+    @EnvironmentObject var liveRate: LiveRateState
     @EnvironmentObject var vpn: VPNManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var haloPhase = false
@@ -63,9 +65,13 @@ struct HomeView: View {
                 state.refreshTraffic()
                 state.refreshLatencies()
             }
-            .task {
+            // 轮询只在隧道开启时跑（未连接时流量/延迟不会变）；
+            // 页面不可见 .task 自动取消，波形随之停。刷新本身
+            // 已移后台线程且无变化不发布（见 AppState）。
+            .task(id: vpn.isOn) {
                 state.refreshTraffic()
                 state.refreshLatencies()
+                guard vpn.isOn else { return }
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     if Task.isCancelled { break }
@@ -79,6 +85,8 @@ struct HomeView: View {
                 outboundMode = .normalized(SharedConfig.outboundMode())
             }
             .onChange(of: vpn.isOn) { _ in restartHalo() }
+            // 页面不可见停呼吸光晕，避免后台常驻动画合成。
+            .onDisappear { haloPhase = false }
             .onChange(of: outboundMode) { newMode in
                 SharedConfig.saveOutboundMode(newMode.rawValue)
             }
@@ -308,7 +316,7 @@ struct HomeView: View {
             }
             Spacer()
             if vpn.isOn {
-                LatencyPill(ms: state.currentLatency)
+                LatencyPill(ms: state.currentLatency).equatable()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -336,7 +344,7 @@ struct HomeView: View {
     /// 无数据时保留同高占位（平直基线 + 说明），卡高不跳变。
     @ViewBuilder
     private var waveform: some View {
-        if state.trafficHistory.count > 1 {
+        if liveRate.history.count > 1 {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 14) {
                     legendItem(title: "下行", color: OrbitTheme.download)
@@ -347,11 +355,11 @@ struct HomeView: View {
                         .foregroundStyle(.secondary)
                         .contentTransition(.numericText())
                 }
-                RateSparkline(samples: state.trafficHistory, height: 56)
+                RateSparkline(samples: liveRate.history, height: 56).equatable()
             }
         } else {
             VStack(spacing: 6) {
-                RateSparkline(samples: [], height: 40)
+                RateSparkline(samples: [], height: 40).equatable()
                 Text("暂无流量波形 · 开启连接并产生流量后显示")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -365,13 +373,13 @@ struct HomeView: View {
     private var rateRow: some View {
         HStack(spacing: 12) {
             rateCell(title: "下行", systemImage: "arrow.down",
-                     rate: state.downloadRate,
-                     total: state.totals.download,
+                     rate: liveRate.downloadRate,
+                     total: traffic.totals.download,
                      tint: OrbitTheme.download)
             Divider().frame(height: 40)
             rateCell(title: "上行", systemImage: "arrow.up",
-                     rate: state.uploadRate,
-                     total: state.totals.upload,
+                     rate: liveRate.uploadRate,
+                     total: traffic.totals.upload,
                      tint: OrbitTheme.upload)
         }
     }
@@ -456,7 +464,7 @@ struct HomeView: View {
                 NodeRegionBadge(
                     name: state.currentNodeName,
                     kind: state.profile.proxy(named: state.currentNodeName)?.kind,
-                    selected: vpn.isOn, size: 40)
+                    selected: vpn.isOn, size: 40).equatable()
                 VStack(alignment: .leading, spacing: 2) {
                     Text(state.currentNodeName)
                         .font(.headline).foregroundStyle(.primary)
@@ -467,7 +475,7 @@ struct HomeView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                LatencyPill(ms: state.currentLatency)
+                LatencyPill(ms: state.currentLatency).equatable()
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -498,7 +506,7 @@ struct HomeView: View {
     // MARK: - 流量波形辅助
 
     private var peakRate: Double {
-        state.trafficHistory
+        liveRate.history
             .map { max($0.uploadRate, $0.downloadRate) }.max() ?? 0
     }
 
@@ -516,8 +524,17 @@ struct HomeView: View {
 
 /// 一条请求记录行（请求页使用）：
 /// 成败图标徽标 + 主机/策略规则 + 时间与流量右对齐。
-struct TrafficRecordRow: View {
+struct TrafficRecordRow: View, Equatable {
     let record: TrafficRecord
+    /// 行时间格式化缓存：.formatted() 每行每次 body 都建
+    /// FormatStyle，500 行列表滚动时积少成多。
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .medium
+        return f
+    }()
+
     var body: some View {
         HStack(spacing: 10) {
             ZStack {
@@ -550,7 +567,7 @@ struct TrafficRecordRow: View {
             Spacer(minLength: 8)
 
             VStack(alignment: .trailing, spacing: 4) {
-                Text(record.time.formatted(date: .omitted, time: .standard))
+                Text(Self.timeFormatter.string(from: record.time))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Text("↑ \(formatBytes(record.upload))  ↓ \(formatBytes(record.download))")

@@ -2,17 +2,82 @@ import Foundation
 import Combine
 
 /// 一次流量速率采样（首页速率曲线用）。
-struct TrafficSample: Identifiable {
+struct TrafficSample: Identifiable, Equatable {
     let id: Date
     let uploadRate: Double    // 字节/秒
     let downloadRate: Double  // 字节/秒
 }
 
+/// 请求记录与累计流量（高频变化，独立成对象）：
+/// 只让真正展示它们的页面（请求页/诊断/角标）重算，
+/// 不再经 AppState 的粗粒度 @Published 拖全 Tab 重绘——
+/// 这是滑动卡顿的主因之一。赋值前先比对，无变化不发布。
+@MainActor
+final class TrafficState: ObservableObject {
+    /// 请求日志（最新在前，最多 500 条，Tunnel 写入）。
+    @Published private(set) var records: [TrafficRecord] = []
+    /// 累计上行 / 下行字节数。
+    @Published private(set) var totals: (upload: Int64, download: Int64) = (0, 0)
+    /// 失败记录数（写入时算一次，角标/页头 O(1) 读取，
+    /// 不再每次 body 过滤 500 条）。
+    @Published private(set) var failedCount = 0
+
+    /// 角标专用：只在失败数变化时发值。
+    var failedCountPublisher: AnyPublisher<Int, Never> {
+        $failedCount.removeDuplicates().eraseToAnyPublisher()
+    }
+
+    func apply(records newRecords: [TrafficRecord],
+               totals newTotals: (upload: Int64, download: Int64)) {
+        if newRecords != records {
+            records = newRecords
+            failedCount = newRecords.lazy.filter(\.failed).count
+        }
+        if newTotals.upload != totals.upload
+            || newTotals.download != totals.download {
+            totals = newTotals
+        }
+    }
+}
+
+/// 实时速率与波形采样（每 2 秒可能变化，独立成对象）：
+/// 只有首页速率区与诊断流量卡观察它；速率归零后
+/// 不再发布，静止页面零重绘。
+@MainActor
+final class LiveRateState: ObservableObject {
+    @Published private(set) var uploadRate: Double = 0
+    @Published private(set) var downloadRate: Double = 0
+    /// 最近的速率采样（最多 40 个），首页迷你曲线用。
+    @Published private(set) var history: [TrafficSample] = []
+
+    func apply(upload: Double, download: Double,
+               sample: TrafficSample?) {
+        if upload != uploadRate { uploadRate = upload }
+        if download != downloadRate { downloadRate = download }
+        if let sample {
+            history.append(sample)
+            if history.count > 40 {
+                history.removeFirst(history.count - 40)
+            }
+        }
+    }
+
+    func reset() {
+        if uploadRate != 0 { uploadRate = 0 }
+        if downloadRate != 0 { downloadRate = 0 }
+        if !history.isEmpty { history = [] }
+    }
+}
+
 /// App 全局状态：配置文本、解析结果、策略组选择、日志。
+/// 高频的流量/速率已拆到 TrafficState / LiveRateState，
+/// 本对象只承载低频状态（配置/选择/测速结果等）。
 @MainActor
 final class AppState: ObservableObject {
     @Published var profileText: String {
         didSet {
+            // 同值赋值不重复解析/落盘（编辑器回写、切换同配置等）。
+            guard profileText != oldValue else { return }
             reparse()
             SharedConfig.saveProfileText(profileText)
             library.updateActiveText(profileText)
@@ -36,15 +101,17 @@ final class AppState: ObservableObject {
     @Published private(set) var lastLatencyTestAt: Date?
     /// 正在测速的策略组名集合（界面据此禁用按钮、显示进度）。
     @Published private(set) var testingGroups: Set<String> = []
-    /// 请求日志（最新在前，最多 500 条，Tunnel 写入）。
-    @Published private(set) var trafficRecords: [TrafficRecord] = []
-    /// 累计上行 / 下行字节数。
-    @Published private(set) var totals: (upload: Int64, download: Int64) = (0, 0)
-    /// 当前上行 / 下行速率（字节/秒），由相邻两次 refreshTraffic 的总量差估算。
-    @Published private(set) var uploadRate: Double = 0
-    @Published private(set) var downloadRate: Double = 0
-    /// 最近的速率采样（最多 40 个），首页迷你曲线用。
-    @Published private(set) var trafficHistory: [TrafficSample] = []
+    /// 请求记录/累计流量与实时速率：独立 ObservableObject，
+    /// 由根视图注入 environment，展示页按需观察（见文件头）。
+    let traffic = TrafficState()
+    let liveRate = LiveRateState()
+    /// 兼容旧调用点的只读转发（非 @Published，本身不触发重绘；
+    /// 需要随变化刷新的视图请观察 traffic / liveRate）。
+    var trafficRecords: [TrafficRecord] { traffic.records }
+    var totals: (upload: Int64, download: Int64) { traffic.totals }
+    var uploadRate: Double { liveRate.uploadRate }
+    var downloadRate: Double { liveRate.downloadRate }
+    var trafficHistory: [TrafficSample] { liveRate.history }
     /// 是否正在测全部节点（与按组测速互斥展示）。
     @Published private(set) var isTestingAllNodes = false
     /// 远程资源（规则集/订阅）手动刷新状态。
@@ -52,6 +119,11 @@ final class AppState: ObservableObject {
     @Published private(set) var resourceRefreshErrors: [String] = []
     @Published private(set) var lastResourceRefreshAt: Date?
     private var lastTotalsSample: (upload: Int64, download: Int64, at: Date)?
+    /// refreshTraffic 在途标记：轮询重叠时合并，避免并发读文件。
+    private var trafficRefreshInFlight = false
+    /// resolvedNodeName 备忘（策略名 -> 出口节点）：行渲染高频调用，
+    /// 配置/选择/延迟变化时失效（见 reparse/select/延迟更新处）。
+    private var resolvedCache: [String: String] = [:]
     /// 已安装模块（独立开关/订阅更新）。
     @Published private(set) var modules: [InstalledModule] = []
     /// 当前配置的版本快照（最新在前，最多 30 个）。
@@ -405,6 +477,7 @@ final class AppState: ObservableObject {
     }
 
     private func reparse() {
+        resolvedCache.removeAll()
         let r = SurgeParser.parse(ModuleStore.effectiveProfileText(base: ProfileInclude.expand(profileText, library: library), modules: modules).text)
         profile = r.profile
         issues = r.issues
@@ -417,45 +490,82 @@ final class AppState: ObservableObject {
     }
 
     func select(group: String, member: String) {
+        resolvedCache.removeAll()
         selections[group] = member
         log("策略组 \(group) 切换到 \(member)")
     }
 
+    private static let logTimeFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
+    }()
+
     func log(_ msg: String) {
-        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
-        logs.insert("[\(f.string(from: Date()))] \(msg)", at: 0)
+        logs.insert("[\(Self.logTimeFormatter.string(from: Date()))] \(msg)", at: 0)
         if logs.count > 200 { logs.removeLast(logs.count - 200) }
         OrbitLog.info(.profile, msg)
     }
 
     // MARK: - 流量统计与请求日志
 
-    /// 从共享存储重读请求日志与累计流量（Tunnel 持续写入，界面出现/下拉时调用）。
+    /// 从共享存储重读请求日志与累计流量（Tunnel 持续写入，
+    /// 界面出现/下拉/轮询时调用）。文件读取 + JSON 解码
+    /// （最多 500 条、带跨进程 flock）放后台线程，主线程只做
+    /// 比对与赋值；无变化不发布，静止/未连接时零重绘。
+    /// 在途时合并重复调用，轮询不会叠加读文件。
     func refreshTraffic() {
-        trafficRecords = Array(TrafficStore.loadRecords().reversed())
-        totals = TrafficStore.totals()
-        let now = Date()
-        if let last = lastTotalsSample {
-            let dt = now.timeIntervalSince(last.at)
-            if dt >= 0.5 {
-                uploadRate = Double(max(0, totals.upload - last.upload)) / dt
-                downloadRate = Double(max(0, totals.download - last.download)) / dt
-                trafficHistory.append(TrafficSample(id: now, uploadRate: uploadRate,
-                                                    downloadRate: downloadRate))
-                if trafficHistory.count > 40 {
-                    trafficHistory.removeFirst(trafficHistory.count - 40)
-                }
-                lastTotalsSample = (totals.upload, totals.download, now)
-            }
-        } else {
-            lastTotalsSample = (totals.upload, totals.download, now)
+        guard !trafficRefreshInFlight else { return }
+        trafficRefreshInFlight = true
+        Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                (records: Array(TrafficStore.loadRecords().reversed()),
+                 totals: TrafficStore.totals())
+            }.value
+            guard let self else { return }
+            self.trafficRefreshInFlight = false
+            self.applyTraffic(records: loaded.records,
+                              totals: loaded.totals)
         }
+    }
+
+    private func applyTraffic(
+        records: [TrafficRecord],
+        totals newTotals: (upload: Int64, download: Int64)) {
+        traffic.apply(records: records, totals: newTotals)
+        let now = Date()
+        guard let last = lastTotalsSample else {
+            lastTotalsSample = (newTotals.upload, newTotals.download, now)
+            return
+        }
+        let dt = now.timeIntervalSince(last.at)
+        guard dt >= 0.5 else { return }
+        let upDelta = max(0, newTotals.upload - last.upload)
+        let downDelta = max(0, newTotals.download - last.download)
+        lastTotalsSample = (newTotals.upload, newTotals.download, now)
+        if upDelta == 0, downDelta == 0 {
+            // 无流量：速率归零一次后不再发布、不再追加采样，
+            // 波形静止、页面零重绘（旧实现每 2 秒全量发布）。
+            let wasActive = liveRate.uploadRate > 0
+                || liveRate.downloadRate > 0
+            liveRate.apply(
+                upload: 0, download: 0,
+                sample: wasActive
+                    ? TrafficSample(id: now, uploadRate: 0,
+                                    downloadRate: 0)
+                    : nil)
+            return
+        }
+        let up = Double(upDelta) / dt
+        let down = Double(downDelta) / dt
+        liveRate.apply(upload: up, download: down,
+                       sample: TrafficSample(id: now, uploadRate: up,
+                                             downloadRate: down))
     }
 
     /// 清空请求日志与累计流量。
     func clearTraffic() {
         TrafficStore.clear()
-        uploadRate = 0; downloadRate = 0; trafficHistory = []
+        liveRate.reset()
+        traffic.apply(records: [], totals: (0, 0))
         lastTotalsSample = nil
         refreshTraffic()
         log("已清空请求日志与累计流量")
@@ -465,8 +575,16 @@ final class AppState: ObservableObject {
 
     /// 从共享存储重读延迟表（Tunnel 周期测速会更新它）。
     func refreshLatencies() {
-        latencies = LatencyTester.loadLatencies()
-        lastLatencyTestAt = LatencyTester.lastUpdatedAt()
+        // 轮询高频调用：无变化不赋值，避免 @Published 全页重绘。
+        let loaded = LatencyTester.loadLatencies()
+        if loaded != latencies {
+            latencies = loaded
+            resolvedCache.removeAll()
+        }
+        let updatedAt = LatencyTester.lastUpdatedAt()
+        if updatedAt != lastLatencyTestAt {
+            lastLatencyTestAt = updatedAt
+        }
     }
 
     /// 是否有任意组正在测速（全页测速按钮禁用判断）。
@@ -515,6 +633,7 @@ final class AppState: ObservableObject {
         let tested = Set(nodes.map(\.name))
         for name in tested where results[name] == nil { latencies.removeValue(forKey: name) }
         latencies.merge(results) { _, new in new }
+        resolvedCache.removeAll()
         LatencyTester.updateLatencies(results, testedNames: tested)
         lastLatencyTestAt = Date()
         log("测速完成（\(label)）：\(results.count)/\(nodes.count) 个节点可达")
@@ -817,6 +936,7 @@ final class AppState: ObservableObject {
     /// 清空共享延迟表。
     func clearLatencies() {
         LatencyTester.clearLatencies()
+        resolvedCache.removeAll()
         latencies = [:]
         lastLatencyTestAt = nil
         log("已清空延迟数据")
@@ -825,6 +945,17 @@ final class AppState: ObservableObject {
     /// 把策略名递归解析到最终节点名（select 取选择，url-test 取最低延迟，
     /// fallback 取第一个可达；无测速数据时取第一个成员）。首页展示预计出口用。
     func resolvedNodeName(policy: String, visited: Set<String> = []) -> String {
+        // 顶层调用走备忘：策略页每行/组头/组尾都会调，
+        // 递归解析（含 expandedNodes）只算一次。
+        if visited.isEmpty, let cached = resolvedCache[policy] {
+            return cached
+        }
+        let resolved = resolveNodeName(policy: policy, visited: visited)
+        if visited.isEmpty { resolvedCache[policy] = resolved }
+        return resolved
+    }
+
+    private func resolveNodeName(policy: String, visited: Set<String>) -> String {
         if profile.proxy(named: policy) != nil { return policy }
         guard let group = profile.group(named: policy), !visited.contains(group.name) else {
             return policy

@@ -412,6 +412,22 @@ public struct HeaderRewriteEngine {
         compiled.contains { $0.phase == phase }
     }
 
+    /// 指定阶段是否有规则命中该 URL。普通 HTTP 响应阶段
+    /// 上层应以此判断是否走缓冲组帧路径，避免「配了任意
+    /// 响应头规则、所有响应都被缓冲关连接」。
+    public func hasRules(phase: HeaderRewritePhase,
+                         url: String) -> Bool {
+        guard url.count <= RegexSafety.maxInputLength else {
+            return false
+        }
+        let full = NSRange(location: 0,
+                           length: (url as NSString).length)
+        return compiled.contains {
+            $0.phase == phase
+                && $0.regex.firstMatch(in: url, range: full) != nil
+        }
+    }
+
     /// 对头列表应用指定阶段、URL 命中的全部规则（按配置顺序）。
     /// 头名比较大小写不敏感；原有头的顺序与大小写写法保留
     /// （replace 改值时保留原头名写法，新增时用规则里的写法）。

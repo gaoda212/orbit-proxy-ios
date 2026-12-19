@@ -1,0 +1,408 @@
+import Foundation
+
+/// 网络诊断 Core 逻辑（借鉴 Reka 的泄漏测试 / NAT 类型 /
+/// 一键诊断等功能，只借鉴功能形态，独立实现）。
+///
+/// 本文件只含可单测的纯逻辑与记录存储：STUN 探测、泄漏
+/// 测试域名查询等网络动作由 Tunnel/App 层执行后把观测
+/// 结果喂进来分类/汇总，避免 Core 假装已完成探测。
+
+// MARK: - DNS 结果来源记录
+
+/// 一次 DNS 应答的来源（借鉴 Reka 的 DNS 结果溯源）。
+public enum DNSResolutionSource: String, Codable, Sendable {
+    case cache          // 本地响应缓存
+    case hosts          // [Host] 本地映射
+    case fakeIP         // Fake-IP 合成
+    case upstreamPlain  // 明文上游（UDP/TCP 53）
+    case upstreamDoH    // DoH / DoH3
+    case upstreamDoT    // DoT
+    case upstreamDoQ    // DoQ
+    case script         // [Host] script: / DNS 脚本
+    case rejected       // 规则 REJECT（NXDOMAIN/静默）
+}
+
+public struct DNSResolutionRecord: Codable, Equatable, Sendable {
+    public var domain: String
+    public var queryType: String
+    public var source: DNSResolutionSource
+    /// 上游服务器描述（如 "8.8.8.8" / DoH URL 主机），
+    /// 非上游来源为 nil。不得含凭据/query。
+    public var upstream: String?
+    public var answers: [String]
+    public var elapsedMs: Int
+    public var timestamp: Date
+
+    public init(domain: String, queryType: String,
+                source: DNSResolutionSource,
+                upstream: String? = nil,
+                answers: [String] = [],
+                elapsedMs: Int,
+                timestamp: Date = Date()) {
+        self.domain = domain.lowercased()
+        self.queryType = queryType.uppercased()
+        self.source = source
+        self.upstream = upstream
+        self.answers = answers
+        self.elapsedMs = elapsedMs
+        self.timestamp = timestamp
+    }
+}
+
+/// DNS 解析记录环形存储（App Group，跨进程可读，
+/// 上限 500 条；Tunnel 记录、App 展示）。
+public enum DNSResolutionLog {
+    public static let capacity = 500
+    private static let key = "orbit.dnsResolutionLog.v1"
+    private static var defaults: UserDefaults? {
+        UserDefaults(suiteName: SharedConstants.appGroup)
+    }
+
+    public static func record(_ entry: DNSResolutionRecord) {
+        SharedFileCoordinator.withLock {
+            var entries = loadLocked()
+            entries.append(entry)
+            if entries.count > capacity {
+                entries.removeFirst(entries.count - capacity)
+            }
+            if let data = try? JSONEncoder().encode(entries) {
+                defaults?.set(data, forKey: key)
+            }
+        }
+    }
+
+    /// 最新在前。
+    public static func load(limit: Int = capacity)
+        -> [DNSResolutionRecord] {
+        Array(loadLocked().suffix(limit).reversed())
+    }
+
+    public static func clear() {
+        SharedFileCoordinator.withLock {
+            defaults?.removeObject(forKey: key)
+        }
+    }
+
+    private static func loadLocked() -> [DNSResolutionRecord] {
+        guard let data = defaults?.data(forKey: key),
+              let entries = try? JSONDecoder().decode(
+                [DNSResolutionRecord].self, from: data)
+        else { return [] }
+        return entries
+    }
+
+    /// 按来源汇总：次数与平均耗时（诊断页展示）。
+    public static func summary(
+        _ entries: [DNSResolutionRecord])
+        -> [(source: DNSResolutionSource, count: Int,
+             averageMs: Double)] {
+        var grouped: [DNSResolutionSource: [Int]] = [:]
+        for entry in entries {
+            grouped[entry.source, default: []]
+                .append(entry.elapsedMs)
+        }
+        return grouped.map { source, values in
+            (source, values.count,
+             Double(values.reduce(0, +)) / Double(values.count))
+        }.sorted { $0.count > $1.count }
+    }
+}
+
+// MARK: - NAT 类型分类
+
+public enum NATType: String, Codable, Sendable {
+    case openInternet = "开放网络（无 NAT）"
+    case fullCone = "Full Cone（全锥型）"
+    case restrictedCone = "Restricted Cone（受限锥型）"
+    case portRestrictedCone = "Port Restricted Cone（端口受限锥型）"
+    case symmetric = "Symmetric（对称型）"
+    case symmetricUDPFirewall = "Symmetric UDP 防火墙"
+    case blocked = "UDP 被阻断"
+    case unknown = "未知"
+}
+
+/// STUN 探测观测（RFC 3489 经典流程的观测结果，
+/// 探测动作由上层执行；nil = 该步未测）。
+public struct NATProbeObservations: Equatable, Sendable {
+    /// STUN 服务器是否可达（收到 Binding 响应）。
+    public var stunReachable: Bool
+    /// 映射地址是否与本地地址相同（无 NAT）。
+    public var mappedEqualsLocal: Bool?
+    /// 换目的 IP 后映射地址是否变化（对称型特征）。
+    public var mappingChangesWithDestination: Bool?
+    /// 能否收到来自不同 IP 的包（全锥型过滤特征）。
+    public var receivesFromDifferentIP: Bool?
+    /// 能否收到同 IP 不同端口的包（受限锥型过滤特征）。
+    public var receivesFromDifferentPort: Bool?
+    public init(stunReachable: Bool,
+                mappedEqualsLocal: Bool? = nil,
+                mappingChangesWithDestination: Bool? = nil,
+                receivesFromDifferentIP: Bool? = nil,
+                receivesFromDifferentPort: Bool? = nil) {
+        self.stunReachable = stunReachable
+        self.mappedEqualsLocal = mappedEqualsLocal
+        self.mappingChangesWithDestination =
+            mappingChangesWithDestination
+        self.receivesFromDifferentIP = receivesFromDifferentIP
+        self.receivesFromDifferentPort =
+            receivesFromDifferentPort
+    }
+}
+
+public enum NATClassifier {
+    public static func classify(
+        _ observations: NATProbeObservations) -> NATType {
+        guard observations.stunReachable else { return .blocked }
+        if observations.mappedEqualsLocal == true {
+            // 无 NAT 但过滤仍可能挡不同来源：防火墙型。
+            if observations.receivesFromDifferentIP == false {
+                return .symmetricUDPFirewall
+            }
+            return .openInternet
+        }
+        if observations.mappingChangesWithDestination == true {
+            return .symmetric
+        }
+        guard observations.mappingChangesWithDestination == false
+        else { return .unknown }
+        if observations.receivesFromDifferentIP == true {
+            return .fullCone
+        }
+        if observations.receivesFromDifferentPort == true {
+            return .restrictedCone
+        }
+        if observations.receivesFromDifferentPort == false {
+            return .portRestrictedCone
+        }
+        return .unknown
+    }
+}
+
+// MARK: - DNS 泄漏判定
+
+public enum DNSLeakVerdict: String, Codable, Sendable {
+    case noLeak = "未发现泄漏"
+    case possibleLeak = "可能泄漏"
+    case leak = "存在泄漏"
+    case inconclusive = "无法判定"
+}
+
+public struct DNSLeakAssessment: Equatable, Sendable {
+    public var verdict: DNSLeakVerdict
+    public var reasons: [String]
+}
+
+/// 泄漏判定纯逻辑：观测到的解析器集合（泄漏测试服务
+/// 返回）与预期解析器（配置上游/代理出口侧解析器）、
+/// 已知本地 ISP 解析器比对。观测动作由上层执行。
+public enum DNSLeakChecker {
+    public static func assess(
+        observedResolvers: [String],
+        expectedResolvers: [String],
+        knownLocalResolvers: [String] = [],
+        observedCountries: [String] = [],
+        expectedCountry: String? = nil)
+        -> DNSLeakAssessment {
+        let observed = Set(observedResolvers)
+        guard !observed.isEmpty else {
+            return DNSLeakAssessment(
+                verdict: .inconclusive,
+                reasons: ["未观测到解析器（泄漏测试未完成或被拦截）"])
+        }
+        var reasons: [String] = []
+        let localHits = observed.intersection(
+            Set(knownLocalResolvers))
+        if !localHits.isEmpty {
+            reasons.append(
+                "观测到本地 ISP 解析器："
+                + localHits.sorted().joined(separator: ", "))
+            return DNSLeakAssessment(verdict: .leak,
+                                     reasons: reasons)
+        }
+        let expected = Set(expectedResolvers)
+        if !expected.isEmpty {
+            let unexpected = observed.subtracting(expected)
+            if unexpected.isEmpty {
+                reasons.append("解析器与配置上游一致")
+                return DNSLeakAssessment(verdict: .noLeak,
+                                         reasons: reasons)
+            }
+            reasons.append(
+                "观测到预期外解析器："
+                + unexpected.sorted().joined(separator: ", "))
+            return DNSLeakAssessment(verdict: .possibleLeak,
+                                     reasons: reasons)
+        }
+        if let expectedCountry, !observedCountries.isEmpty {
+            let mismatched = Set(observedCountries)
+                .subtracting([expectedCountry])
+            if mismatched.isEmpty {
+                reasons.append("解析器所在国家与代理出口一致")
+                return DNSLeakAssessment(verdict: .noLeak,
+                                         reasons: reasons)
+            }
+            reasons.append(
+                "解析器国家（\(mismatched.sorted().joined(separator: ", "))）"
+                + "与代理出口（\(expectedCountry)）不一致")
+            return DNSLeakAssessment(verdict: .possibleLeak,
+                                     reasons: reasons)
+        }
+        return DNSLeakAssessment(
+            verdict: .inconclusive,
+            reasons: ["无预期解析器/国家可比对，仅记录观测结果"])
+    }
+}
+
+// MARK: - 一键网络诊断汇总
+
+public enum DiagnosticStatus: String, Codable, Sendable {
+    case pass, warn, fail, unknown
+}
+
+public struct DiagnosticCheck: Equatable, Sendable {
+    public var name: String
+    public var status: DiagnosticStatus
+    public var detail: String
+    public init(name: String, status: DiagnosticStatus,
+                detail: String) {
+        self.name = name
+        self.status = status
+        self.detail = detail
+    }
+}
+
+/// 一键诊断的输入观测（各探测由上层执行，缺失为 nil
+/// 并在报告中如实标「未测」，不冒充通过）。
+public struct NetworkDiagnosticInput: Sendable {
+    public var vpnConnected: Bool?
+    public var outboundNode: String?
+    public var nodeLatencyMs: Int?
+    public var dnsElapsedMs: Int?
+    public var dnsSource: DNSResolutionSource?
+    public var dnsLeak: DNSLeakAssessment?
+    public var natType: NATType?
+    public var ipv6LeakDetected: Bool?
+    public var captivePortalSuspected: Bool?
+    public init() {}
+}
+
+public struct NetworkDiagnosticReport: Equatable, Sendable {
+    public var checks: [DiagnosticCheck]
+    /// 通过数 / 已测数（unknown 不计入分母）。
+    public var passedCount: Int
+    public var measuredCount: Int
+    public var summaryLine: String
+}
+
+public enum NetworkDiagnostics {
+    public static func report(
+        _ input: NetworkDiagnosticInput)
+        -> NetworkDiagnosticReport {
+        var checks: [DiagnosticCheck] = []
+        func add(_ name: String, _ status: DiagnosticStatus,
+                 _ detail: String) {
+            checks.append(DiagnosticCheck(
+                name: name, status: status, detail: detail))
+        }
+        switch input.vpnConnected {
+        case .some(true):
+            add("VPN 连接", .pass,
+                input.outboundNode.map { "出站节点 \($0)" }
+                    ?? "已连接")
+        case .some(false):
+            add("VPN 连接", .fail, "未连接")
+        case .none:
+            add("VPN 连接", .unknown, "未测")
+        }
+        switch input.nodeLatencyMs {
+        case .some(let ms) where ms <= 300:
+            add("节点延迟", .pass, "\(ms) ms")
+        case .some(let ms) where ms <= 800:
+            add("节点延迟", .warn, "\(ms) ms（偏高）")
+        case .some(let ms):
+            add("节点延迟", .fail, "\(ms) ms（过高）")
+        case .none:
+            add("节点延迟", .unknown, "未测")
+        }
+        switch input.dnsElapsedMs {
+        case .some(let ms) where ms <= 200:
+            add("DNS 解析", .pass, dnsDetail(input, ms: ms))
+        case .some(let ms) where ms <= 1000:
+            add("DNS 解析", .warn, dnsDetail(input, ms: ms))
+        case .some(let ms):
+            add("DNS 解析", .fail, dnsDetail(input, ms: ms))
+        case .none:
+            add("DNS 解析", .unknown, "未测")
+        }
+        if let leak = input.dnsLeak {
+            let status: DiagnosticStatus
+            switch leak.verdict {
+            case .noLeak: status = .pass
+            case .possibleLeak: status = .warn
+            case .leak: status = .fail
+            case .inconclusive: status = .unknown
+            }
+            add("DNS 泄漏", status,
+                leak.verdict.rawValue + "："
+                + leak.reasons.joined(separator: "；"))
+        } else {
+            add("DNS 泄漏", .unknown, "未测")
+        }
+        if let nat = input.natType {
+            let status: DiagnosticStatus
+            switch nat {
+            case .openInternet, .fullCone: status = .pass
+            case .restrictedCone, .portRestrictedCone:
+                status = .warn
+            case .symmetric, .symmetricUDPFirewall, .blocked:
+                status = .fail
+            case .unknown: status = .unknown
+            }
+            add("NAT 类型", status, nat.rawValue)
+        } else {
+            add("NAT 类型", .unknown, "未测")
+        }
+        switch input.ipv6LeakDetected {
+        case .some(true):
+            add("IPv6 泄漏", .fail, "检测到 IPv6 直连泄漏")
+        case .some(false):
+            add("IPv6 泄漏", .pass, "未检测到")
+        case .none:
+            add("IPv6 泄漏", .unknown, "未测")
+        }
+        switch input.captivePortalSuspected {
+        case .some(true):
+            add("强制门户", .warn, "疑似需要网页认证")
+        case .some(false):
+            add("强制门户", .pass, "未检测到")
+        case .none:
+            add("强制门户", .unknown, "未测")
+        }
+        let measured = checks.filter { $0.status != .unknown }
+        let passed = measured.filter { $0.status == .pass }.count
+        let failed = measured.filter { $0.status == .fail }.count
+        let summary: String
+        if measured.isEmpty {
+            summary = "尚无诊断数据"
+        } else if failed > 0 {
+            summary = "\(passed)/\(measured.count) 项通过，"
+                + "\(failed) 项异常"
+        } else if passed == measured.count {
+            summary = "全部 \(measured.count) 项检查通过"
+        } else {
+            summary = "\(passed)/\(measured.count) 项通过，"
+                + "其余为警告"
+        }
+        return NetworkDiagnosticReport(
+            checks: checks, passedCount: passed,
+            measuredCount: measured.count, summaryLine: summary)
+    }
+
+    private static func dnsDetail(
+        _ input: NetworkDiagnosticInput, ms: Int) -> String {
+        if let source = input.dnsSource {
+            return "\(ms) ms（来源 \(source.rawValue)）"
+        }
+        return "\(ms) ms"
+    }
+}

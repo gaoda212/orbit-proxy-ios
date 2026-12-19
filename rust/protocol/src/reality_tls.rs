@@ -2407,7 +2407,7 @@ async fn run_tcp_grpc(
                                     response_stripped = true;
                                 }
                                 if !payload.is_empty() {
-                                    sink(conn_id, Event::Data(payload));
+                                    sink(conn_id, Event::Data(bytes::Bytes::from(payload)));
                                 }
                             }
                         }
@@ -2552,7 +2552,7 @@ pub async fn run_tcp(
                                 payload
                             };
                             if !out.is_empty() {
-                                sink(conn_id, Event::Data(out));
+                                sink(conn_id, Event::Data(bytes::Bytes::from(out)));
                             }
                         }
                     }
@@ -2782,11 +2782,11 @@ pub async fn run_udp(
                                 for frame in
                                     xudp_decoder.feed(&plain)?
                                 {
-                                    sink(conn_id, Event::UdpData(frame));
+                                    sink(conn_id, Event::UdpData(bytes::Bytes::from(frame)));
                                 }
                             } else {
                                 for frame in decoder.feed(&data)? {
-                                    sink(conn_id, Event::UdpData(frame));
+                                    sink(conn_id, Event::UdpData(bytes::Bytes::from(frame)));
                                 }
                             }
                         }

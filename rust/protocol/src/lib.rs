@@ -9,6 +9,7 @@
 #![allow(deprecated)]
 
 pub mod chain;
+pub mod dns_cache;
 pub mod config;
 pub mod proto_ext;
 pub mod doh3;

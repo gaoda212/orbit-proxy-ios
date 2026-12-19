@@ -86,12 +86,17 @@ struct ConnectionStats {
 /// 未接线数据前传 nil 显示空状态。
 struct DiagnosticsView: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var traffic: TrafficState
+    @EnvironmentObject var liveRate: LiveRateState
     @EnvironmentObject var vpn: VPNManager
     var subscriptionUsage: SubscriptionUsage?
     var subscriptionTitle: String = "订阅用量"
 
     @State private var segment = 0
     @State private var logEntries: [OrbitLog.Entry] = []
+    /// 规则命中行号缓存（规则原文 -> 行号）：定位要全文
+    /// 扫描，旧实现概览 8 行每行每次 body 各扫一遍。
+    @State private var hitLineCache: [String: Int] = [:]
 
     private var dnsConfig: DNSConfig {
         DNSConfig.parse(general: state.profile.general)
@@ -104,7 +109,11 @@ struct DiagnosticsView: View {
     }
 
     var body: some View {
-        List {
+        // DNS/脚本日志过滤与 DNS 配置解析一次 body 只算一遍。
+        let dns = dnsEntries
+        let script = scriptEntries
+        let config = dnsConfig
+        return List {
             Section {
                 Picker("诊断视图", selection: $segment) {
                     Text("概览").tag(0)
@@ -123,22 +132,23 @@ struct DiagnosticsView: View {
             switch segment {
             case 1:
                 ConnectionLiveView(
-                    records: state.trafficRecords,
-                    totals: state.totals,
-                    uploadRate: state.uploadRate,
-                    downloadRate: state.downloadRate,
+                    records: traffic.records,
+                    totals: traffic.totals,
+                    uploadRate: liveRate.uploadRate,
+                    downloadRate: liveRate.downloadRate,
                     isConnected: vpn.isOn,
                     statusText: vpn.statusText,
                     connectedSince: vpn.connectedSince,
                     currentNodeName: state.currentNodeName)
             case 2:
-                RequestLiveView(records: state.trafficRecords)
+                RequestLiveView(records: traffic.records)
             case 3:
-                DNSLiveView(config: dnsConfig, entries: dnsEntries)
+                DNSLiveView(config: config, entries: dns)
             case 4:
                 LogLiveView(entries: logEntries)
             default:
-                overviewSections
+                overviewSections(dns: dns, script: script,
+                                 config: config)
             }
         }
         .orbitListStyle(accent: .teal)
@@ -153,6 +163,9 @@ struct DiagnosticsView: View {
             }
         }
         .refreshable { refresh() }
+        .onAppear { recomputeHitLines() }
+        .onChange(of: traffic.records) { _ in recomputeHitLines() }
+        .onChange(of: state.profileText) { _ in recomputeHitLines() }
         .task {
             refresh()
             while !Task.isCancelled {
@@ -165,16 +178,89 @@ struct DiagnosticsView: View {
 
     private func refresh() {
         state.refreshTraffic()
-        logEntries = OrbitLog.loadEntries(limit: 500)
+        // 日志文件读取+解码放后台，无变化不赋值（防轮询重绘）。
+        Task {
+            let loaded = await Task.detached(priority: .utility) {
+                OrbitLog.loadEntries(limit: 500)
+            }.value
+            if loaded != logEntries { logEntries = loaded }
+        }
+    }
+
+    /// 重算最近 8 条命中的行号缓存（记录/配置变化时调用，
+    /// 不在 body 里全文扫描）。
+    private func recomputeHitLines() {
+        var cache: [String: Int] = [:]
+        for record in traffic.records.prefix(8)
+        where cache[record.rule] == nil {
+            if let line = RuleHitLocator.lineNumber(
+                ruleLabel: record.rule,
+                rules: state.profile.rules,
+                profileText: state.profileText) {
+                cache[record.rule] = line
+            }
+        }
+        if cache != hitLineCache { hitLineCache = cache }
     }
 
     // MARK: 概览
 
     @ViewBuilder
-    private var overviewSections: some View {
+    private func overviewSections(dns: [OrbitLog.Entry],
+                                  script: [OrbitLog.Entry],
+                                  config: DNSConfig) -> some View {
+        // 一键结论（借鉴 Reka 诊断的 Network OK / 问题清单）：
+        // 先给结论，再往下看细节卡。
+        networkSummarySection(dns: dns)
+        // 四瓷砖直达（借鉴 Reka Tools 顶部瓷砖的组织方式，
+        // 只借鉴信息层级）：最近请求/连接/DNS 结果/日志。
         Section {
-            EngineStatusCard(records: state.trafficRecords,
-                             dnsConfig: dnsConfig,
+            LazyVGrid(columns: [GridItem(.flexible()),
+                                GridItem(.flexible()),
+                                GridItem(.flexible()),
+                                GridItem(.flexible())],
+                      spacing: 10) {
+                Button { segment = 2 } label: {
+                    OrbitGlassActionTile(
+                        title: "最近请求",
+                        subtitle: "\(traffic.records.count) 条",
+                        systemImage: "arrow.up.arrow.down.circle",
+                        tint: .orange, compact: true)
+                }
+                .buttonStyle(.plain)
+                Button { segment = 1 } label: {
+                    OrbitGlassActionTile(
+                        title: "连接",
+                        subtitle: vpn.isOn ? "运行中" : "未连接",
+                        systemImage: "point.3.connected.trianglepath.dotted",
+                        tint: .teal, compact: true)
+                }
+                .buttonStyle(.plain)
+                Button { segment = 3 } label: {
+                    OrbitGlassActionTile(
+                        title: "DNS 结果",
+                        subtitle: "\(dns.count) 条",
+                        systemImage: "network",
+                        tint: .blue, compact: true)
+                }
+                .buttonStyle(.plain)
+                Button { segment = 4 } label: {
+                    OrbitGlassActionTile(
+                        title: "日志",
+                        subtitle: "\(logEntries.count) 条",
+                        systemImage: "text.alignleft",
+                        tint: .gray, compact: true)
+                }
+                .buttonStyle(.plain)
+            }
+            .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                      bottom: 6, trailing: 16))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+        Section {
+            EngineStatusCard(records: traffic.records,
+                             dnsConfig: config,
                              logEntries: logEntries,
                              isConnected: vpn.isOn)
                 .listRowInsets(EdgeInsets(top: 6, leading: 16,
@@ -200,7 +286,7 @@ struct DiagnosticsView: View {
         }
 
         Section {
-            TrafficRateChartCard(samples: state.trafficHistory)
+            TrafficRateChartCard(samples: liveRate.history)
                 .listRowInsets(EdgeInsets(top: 6, leading: 16,
                                           bottom: 6, trailing: 16))
                 .listRowBackground(Color.clear)
@@ -225,18 +311,18 @@ struct DiagnosticsView: View {
         }
 
         Section {
-            DNSConfigRows(config: dnsConfig)
-            if dnsEntries.isEmpty {
+            DNSConfigRows(config: config)
+            if dns.isEmpty {
                 Text("暂无 DNS 日志，开启连接并产生域名解析后会出现在这里。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            ForEach(Array(dnsEntries.prefix(3))) { entry in
+            ForEach(Array(dns.prefix(3))) { entry in
                 OrbitLogRow(entry: entry)
             }
         } header: {
             OrbitSectionHeader(title: "DNS / Fake-IP",
                                systemImage: "network",
-                               count: dnsEntries.count,
+                               count: dns.count,
                                tint: .teal)
         } footer: {
             Text("配置取自当前配置 [General] 的 dns-server / "
@@ -245,19 +331,16 @@ struct DiagnosticsView: View {
         }
 
         Section {
-            if state.trafficRecords.isEmpty {
+            if traffic.records.isEmpty {
                 EmptyStateView(systemImage: "arrow.triangle.branch",
                                title: "暂无规则命中记录",
                                message: "开启连接并产生流量后，最近命中的规则与行号会出现在这里。",
                                tint: OrbitTheme.accent)
             } else {
-                ForEach(Array(state.trafficRecords.prefix(8))) { record in
+                ForEach(Array(traffic.records.prefix(8))) { record in
                     DiagRecordRow(
                         record: record,
-                        lineNumber: RuleHitLocator.lineNumber(
-                            ruleLabel: record.rule,
-                            rules: state.profile.rules,
-                            profileText: state.profileText))
+                        lineNumber: hitLineCache[record.rule])
                 }
             }
         } header: {
@@ -271,7 +354,7 @@ struct DiagnosticsView: View {
         }
 
         Section {
-            if state.profile.scripts.isEmpty, scriptEntries.isEmpty {
+            if state.profile.scripts.isEmpty, script.isEmpty {
                 EmptyStateView(systemImage: "curlybraces",
                                title: "暂无脚本",
                                message: "当前配置没有 [Script]，也没有脚本运行日志。",
@@ -289,7 +372,7 @@ struct DiagnosticsView: View {
                             .monospacedDigit()
                     }
                 }
-                ForEach(Array(scriptEntries.prefix(5))) { entry in
+                ForEach(Array(script.prefix(5))) { entry in
                     OrbitLogRow(entry: entry)
                 }
             }
@@ -301,6 +384,62 @@ struct DiagnosticsView: View {
         } footer: {
             Text("上方为配置内脚本按类型计数与最近脚本日志；"
                  + "脚本管理在「配置 > 脚本」。")
+        }
+    }
+
+    /// 一键诊断结论：无问题显示 Network OK，否则逐条列
+    /// 问题（只报已有数据源能证实的项，不编造）。
+    private func networkProblems(dns: [OrbitLog.Entry]) -> [String] {
+        let configErrors = state.issues
+            .filter { $0.level == .error }.count
+        let dnsErrors = dns.filter { $0.level == .error }.count
+        var problems: [String] = []
+        if !vpn.isOn { problems.append("隧道未连接") }
+        if configErrors > 0 {
+            problems.append("配置有 \(configErrors) 个错误")
+        }
+        if traffic.failedCount > 0 {
+            problems.append("最近请求失败 \(traffic.failedCount) 条")
+        }
+        if dnsErrors > 0 {
+            problems.append("DNS 错误日志 \(dnsErrors) 条")
+        }
+        return problems
+    }
+
+    @ViewBuilder
+    private func networkSummarySection(
+        dns: [OrbitLog.Entry]) -> some View {
+        let problems = networkProblems(dns: dns)
+        Section {
+            HStack(spacing: 10) {
+                Image(systemName: problems.isEmpty
+                      ? "checkmark.seal.fill"
+                      : "exclamationmark.triangle.fill")
+                    .font(.title3)
+                    .foregroundStyle(problems.isEmpty
+                                     ? OrbitTheme.success
+                                     : OrbitTheme.warning)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(problems.isEmpty ? "Network OK"
+                                          : "发现 \(problems.count) 项问题")
+                        .font(.headline)
+                    Text(problems.isEmpty
+                         ? "连接、配置与 DNS 暂无异常记录"
+                         : problems.joined(separator: "；"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .combine)
+        } header: {
+            OrbitSectionHeader(title: "一键诊断",
+                               systemImage: "stethoscope",
+                               tint: problems.isEmpty
+                                   ? OrbitTheme.success
+                                   : OrbitTheme.warning)
         }
     }
 
@@ -492,15 +631,19 @@ struct EngineStatusCard: View {
         default: return OrbitTheme.success
         }
     }
-    private var dnsErrorCount: Int {
-        logEntries.filter { $0.category == .dns && $0.level == .error }
-            .count
+    /// 一次遍历算齐三项计数（旧实现每次 body 过滤三遍）。
+    private var counts: (dnsError: Int, dnsWarn: Int, failed: Int) {
+        var dnsError = 0, dnsWarn = 0
+        for entry in logEntries where entry.category == .dns {
+            if entry.level == .error { dnsError += 1 }
+            else if entry.level == .warn { dnsWarn += 1 }
+        }
+        return (dnsError, dnsWarn,
+                records.lazy.filter(\.failed).count)
     }
-    private var dnsWarnCount: Int {
-        logEntries.filter { $0.category == .dns && $0.level == .warn }
-            .count
-    }
-    private var failedCount: Int { records.filter(\.failed).count }
+    private var dnsErrorCount: Int { counts.dnsError }
+    private var dnsWarnCount: Int { counts.dnsWarn }
+    private var failedCount: Int { counts.failed }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1269,7 +1412,7 @@ struct LogLiveView: View {
 
 /// 一条流量记录行（诊断场景）：成败图标、主机:端口、命中规则、
 /// 可选行号胶囊、策略与流量。
-struct DiagRecordRow: View {
+struct DiagRecordRow: View, Equatable {
     let record: TrafficRecord
     /// 命中规则在配置文本中的行号；nil 显示「行号未知」，
     /// 传入 .some(nil) 与不传无区别——连接/请求分段传 nil
@@ -1318,8 +1461,7 @@ struct DiagRecordRow: View {
                 Text("↑ \(formatBytes(record.upload))  ↓ \(formatBytes(record.download))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Text(record.time.formatted(date: .omitted,
-                                           time: .standard))
+                Text(orbitTimeString(record.time))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -1335,7 +1477,7 @@ struct DiagRecordRow: View {
 }
 
 /// 一条运行日志行（诊断场景只读版，与 LogViews 的行同语言）。
-struct OrbitLogRow: View {
+struct OrbitLogRow: View, Equatable {
     let entry: OrbitLog.Entry
 
     var body: some View {
@@ -1349,8 +1491,7 @@ struct OrbitLogRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(entry.time.formatted(date: .omitted,
-                                          time: .standard))
+                Text(orbitTimeString(entry.time))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }

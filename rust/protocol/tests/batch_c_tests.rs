@@ -204,7 +204,7 @@ async fn snell_tcp_loopback_fake_server() {
     wait_event(&events, 1, |e| matches!(e, Event::Connected)).await;
     manager.send(1, b"ping-payload".to_vec()).unwrap();
     let data = wait_event(&events, 1, |e| matches!(e, Event::Data(_))).await;
-    assert_eq!(data, Event::Data(b"ping-payload".to_vec()));
+    assert_eq!(data, Event::Data(bytes::Bytes::from_static(b"ping-payload")));
     manager.cancel(1);
 }
 
@@ -226,7 +226,7 @@ async fn snell_udp_loopback_fake_server() {
     manager.send_udp(2, b"dns-query".to_vec()).unwrap();
     let data =
         wait_event(&events, 2, |e| matches!(e, Event::UdpData(_))).await;
-    assert_eq!(data, Event::UdpData(b"dns-query".to_vec()));
+    assert_eq!(data, Event::UdpData(bytes::Bytes::from_static(b"dns-query")));
     manager.cancel(2);
 }
 

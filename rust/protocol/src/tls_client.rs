@@ -176,14 +176,8 @@ pub async fn tcp_connect(
     host: &str,
     port: u16,
 ) -> Result<tokio::net::TcpStream, String> {
-    let addrs: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|e| format!("解析 {host} 失败：{e}"))?
-            .collect();
-    if addrs.is_empty() {
-        return Err(format!("解析 {host} 无结果"));
-    }
+    // 解析走进程级缓存（60s TTL）：同节点反复建连免系统解析往返。
+    let addrs = crate::dns_cache::lookup(host, port).await?;
     let mut last_err = String::new();
     for addr in addrs {
         match tokio::time::timeout(
@@ -200,6 +194,8 @@ pub async fn tcp_connect(
             Err(_) => last_err = format!("连接 {addr} 超时"),
         }
     }
+    // 全部地址拨号失败：失效缓存，下次建连重新解析（防粘住旧 IP）。
+    crate::dns_cache::invalidate(host, port);
     Err(last_err)
 }
 

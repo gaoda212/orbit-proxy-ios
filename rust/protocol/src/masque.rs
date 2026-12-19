@@ -55,15 +55,8 @@ struct Session {
 
 async fn dial(cfg: &NodeConfig) -> Result<Session, String> {
     let port = current_port(cfg);
-    let addrs: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((cfg.host.as_str(), port))
-            .await
-            .map_err(|e| format!("解析 {} 失败：{e}", cfg.host))?
-            .collect();
-    let addr = addrs
-        .first()
-        .copied()
-        .ok_or_else(|| format!("解析 {} 无结果", cfg.host))?;
+    let addrs = crate::dns_cache::lookup(&cfg.host, port).await?;
+    let addr = addrs[0];
     let opts = crate::tls_client::TlsOptions {
         skip_cert_verify: cfg.skip_cert_verify,
         pin_sha256: crate::config::parse_pin_sha256(
@@ -206,6 +199,11 @@ pub async fn run_tcp(
                         if send.send_data(Bytes::from(data)).await.is_err() {
                             break;
                         }
+                        // 背压恢复信号（此前缺失，队列满时 Swift
+                        // 侧会一直等 Writable）。
+                        if rx.is_empty() {
+                            sink(conn_id, Event::Writable);
+                        }
                     }
                     Some(StreamCmd::CloseWrite) => {
                         let _ = send.finish().await;
@@ -221,7 +219,7 @@ pub async fn run_tcp(
                     Ok(Some(mut bytes)) if bytes.has_remaining() => {
                         let data = bytes
                             .copy_to_bytes(bytes.remaining());
-                        sink(conn_id, Event::Data(data.to_vec()));
+                        sink(conn_id, Event::Data(data));
                     }
                     _ => break,
                 }
@@ -349,7 +347,7 @@ pub async fn run_udp(
                             decode_varint(&data[used..]) else { continue };
                         if context != 0 { continue }
                         sink(conn_id, Event::UdpData(
-                            data[used + used2..].to_vec()));
+                            data.slice(used + used2..)));
                     }
                     Err(_) => break,
                 }

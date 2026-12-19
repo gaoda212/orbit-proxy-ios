@@ -230,7 +230,7 @@ impl EventCollector {
             .iter()
             .filter(|(id, _)| *id == conn_id)
             .flat_map(|(_, e)| match e {
-                Event::Data(d) => d.clone(),
+                Event::Data(d) => d.to_vec(),
                 _ => Vec::new(),
             })
             .collect()
@@ -243,7 +243,7 @@ impl EventCollector {
             .iter()
             .filter(|(id, _)| *id == conn_id)
             .filter_map(|(_, e)| match e {
-                Event::UdpData(d) => Some(d.clone()),
+                Event::UdpData(d) => Some(d.to_vec()),
                 _ => None,
             })
             .collect()

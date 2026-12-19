@@ -148,13 +148,15 @@ pub extern "C" fn sc_proto_create(
         // 期间 ctx 有效，destroy 后不再回调）。
         let ctx_addr = ctx as usize;
         let sink = Arc::new(move |conn_id: u64, event: Event| {
-            let (kind, data): (i32, Vec<u8>) = match event {
-                Event::Connected => (SC_EVENT_CONNECTED, Vec::new()),
+            let (kind, data): (i32, bytes::Bytes) = match event {
+                Event::Connected => (SC_EVENT_CONNECTED, bytes::Bytes::new()),
                 Event::Data(d) => (SC_EVENT_DATA, d),
                 Event::UdpData(d) => (SC_EVENT_UDP_DATA, d),
-                Event::Closed => (SC_EVENT_CLOSED, Vec::new()),
-                Event::Error(m) => (SC_EVENT_ERROR, m.into_bytes()),
-                Event::Writable => (SC_EVENT_WRITABLE, Vec::new()),
+                Event::Closed => (SC_EVENT_CLOSED, bytes::Bytes::new()),
+                Event::Error(m) => {
+                    (SC_EVENT_ERROR, bytes::Bytes::from(m.into_bytes()))
+                }
+                Event::Writable => (SC_EVENT_WRITABLE, bytes::Bytes::new()),
             };
             on_event(
                 ctx_addr as *mut c_void,

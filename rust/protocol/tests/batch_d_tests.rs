@@ -1000,7 +1000,7 @@ async fn tailscale_engine_loopback_derp_only() {
         .wait_for("tailscale echo", |events| {
             events.iter().any(|(id, e)| {
                 *id == 1
-                    && matches!(e, Event::Data(d) if d == b"hello-tailnet")
+                    && matches!(e, Event::Data(d) if &d[..] == b"hello-tailnet")
             })
         })
         .await;
@@ -1244,7 +1244,7 @@ async fn trusttunnel_h2_loopback_tcp_udp_auth() {
         .wait_for("tt h2 echo", |events| {
             events.iter().any(|(id, e)| {
                 *id == 1
-                    && matches!(e, Event::Data(d) if d == b"hello-tt")
+                    && matches!(e, Event::Data(d) if &d[..] == b"hello-tt")
             })
         })
         .await;
@@ -1262,7 +1262,7 @@ async fn trusttunnel_h2_loopback_tcp_udp_auth() {
         .wait_for("tt udp echo", |events| {
             events.iter().any(|(id, e)| {
                 *id == 2
-                    && matches!(e, Event::UdpData(d) if d == b"dns-query")
+                    && matches!(e, Event::UdpData(d) if &d[..] == b"dns-query")
             })
         })
         .await;
@@ -1545,7 +1545,7 @@ async fn trusttunnel_h3_loopback_tcp() {
         .wait_for("tt h3 echo", |events| {
             events.iter().any(|(id, e)| {
                 *id == 1
-                    && matches!(e, Event::Data(d) if d == b"hello-h3")
+                    && matches!(e, Event::Data(d) if &d[..] == b"hello-h3")
             })
         })
         .await;

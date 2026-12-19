@@ -152,8 +152,10 @@ public final class ScriptEngine: @unchecked Sendable {
     public static let maxHTTPClientBytes = 8 * 1024 * 1024
 
     /// 脚本日志出口（console.log / 引擎警告）。在脚本队列或任意线程调用，
-    /// 实现方需自行保证线程安全。默认走 NSLog。
-    public var logHandler: (String) -> Void = { NSLog("[Orbit][Script] \($0)") }
+    /// 实现方需自行保证线程安全。默认走 OrbitLog（受 loglevel 过滤）。
+    public var logHandler: (String) -> Void = {
+        OrbitLog.info(.script, $0)
+    }
 
     /// 关联的规则引擎（$surge.setOutboundMode / setSelectGroupPolicy
     /// 即时生效用；SharedConfig 创建引擎时注入，弱引用防循环）。

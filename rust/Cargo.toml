@@ -83,3 +83,20 @@ codegen-units = 1
 strip = "symbols"
 debug = false
 panic = "unwind"
+incremental = false
+
+# 热路径包单独 opt-level=3：整体保持 "s" 压体积/内存足迹，但
+# 协议栈与加密是每包必经路径，体积收益不抵 CPU/电量代价。
+# 这些包体积占比小，升到 3 对静态库总大小影响有限。
+[profile.release.package.smoltcp]
+opt-level = 3
+[profile.release.package.ring]
+opt-level = 3
+[profile.release.package.rustls]
+opt-level = 3
+[profile.release.package.quinn-proto]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.aes-gcm]
+opt-level = 3

@@ -53,6 +53,19 @@ final class Tun2SocksBridge: @unchecked Sendable {
     /// 线程调用，不能 queue.sync 读 running 以免阻塞包泵）。
     private let acceptingLock = NSLock()
     private var acceptingPackets = false
+    /// 入站包批量队列（任意线程投递、queue 上整批排空）：
+    /// 此前每包一个 queue.async 块且无上限，包泵快于内核时
+    /// DispatchQueue 无界积压是 jetsam 风险；现批量合并 +
+    /// 有界（超限丢包，TCP 自行重传）。
+    private let inboundLock = NSLock()
+    private var pendingPackets: [Data] = []
+    private var pendingBytes = 0
+    private var drainScheduled = false
+    private static let maxPendingPackets = 1024
+    private static let maxPendingBytes = 4 * 1024 * 1024
+    /// 每分钟 stats 采样定时器（Usage Timeline 式诊断）。
+    private var statsTimer: DispatchSourceTimer?
+    private var lastSampledPacketsIn: UInt64 = 0
     #endif
 
     init(engine: RuleEngine, dnsService: DNSService) {
@@ -92,6 +105,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
             }
             running = true
             setAccepting(true)
+            startStatsTimerLocked()
             NSLog("[Orbit] tun2socks 内核已启动（TCP TUN 转发）")
         }
         #endif
@@ -106,6 +120,13 @@ final class Tun2SocksBridge: @unchecked Sendable {
             setAccepting(false)
             pollTimer?.cancel()
             pollTimer = nil
+            statsTimer?.cancel()
+            statsTimer = nil
+            inboundLock.lock()
+            pendingPackets.removeAll()
+            pendingBytes = 0
+            drainScheduled = false
+            inboundLock.unlock()
             // 先销毁内核再关 Relay：Relay 关闭触发的 conn.cancel()
             // 投递回 queue 时 kernel 已为 nil，只做本地状态清理。
             if let kernel {
@@ -133,29 +154,23 @@ final class Tun2SocksBridge: @unchecked Sendable {
         let accepting = acceptingPackets
         acceptingLock.unlock()
         guard accepting else { return false }
-        queue.async { [weak self] in
-            guard let self, self.running, let kernel = self.kernel else { return }
-            let rc = packet.withUnsafeBytes { buf -> Int32 in
-                tun2socks_input_packet(
-                    kernel,
-                    buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                    buf.count, Self.nowMs())
+        inboundLock.lock()
+        if pendingPackets.count >= Self.maxPendingPackets
+            || pendingBytes + packet.count > Self.maxPendingBytes {
+            inboundLock.unlock()
+            logger.log(category: "tun2socks-inbound-full",
+                       "tun2socks 入站队列已满，丢弃 TCP 包（客户端将重传）")
+            return true
+        }
+        pendingPackets.append(packet)
+        pendingBytes += packet.count
+        let shouldSchedule = !drainScheduled
+        if shouldSchedule { drainScheduled = true }
+        inboundLock.unlock()
+        if shouldSchedule {
+            queue.async { [weak self] in
+                self?.drainPendingPacketsLocked()
             }
-            switch rc {
-            case 0:
-                break
-            case 3:
-                self.logger.log(category: "tun2socks-full",
-                                "tun2socks 连接数达上限，新 TCP 连接被丢弃（客户端将重传）")
-            case -100:
-                NSLog("[Orbit] tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
-                self.running = false
-                self.setAccepting(false)
-            default:
-                self.logger.log(category: "tun2socks-input",
-                                "tun2socks 丢弃 TCP 包，rc=\(rc)")
-            }
-            self.scheduleTimerRefreshLocked()
         }
         return true
         #else
@@ -196,6 +211,90 @@ final class Tun2SocksBridge: @unchecked Sendable {
     #if TUN2SOCKS_ENABLED
 
     // MARK: 内核回调处理（均在 queue 上，禁止重入 FFI）
+
+    /// 整批排空入站包（queue 上）：一批只刷新一次定时器，
+    /// 每包不再单独投递 Dispatch 块。快照语义：排空期间新到
+    /// 的包形成下一批，不越过已入队的 send/abort 块。
+    private func drainPendingPacketsLocked() {
+        inboundLock.lock()
+        let batch = pendingPackets
+        pendingPackets = []
+        pendingBytes = 0
+        drainScheduled = false
+        inboundLock.unlock()
+        guard running, let kernel else { return }
+        for packet in batch {
+            let rc = packet.withUnsafeBytes { buf -> Int32 in
+                tun2socks_input_packet(
+                    kernel,
+                    buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                    buf.count, Self.nowMs())
+            }
+            switch rc {
+            case 0:
+                break
+            case 3:
+                logger.log(category: "tun2socks-full",
+                           "tun2socks 连接数达上限，新 TCP 连接被丢弃（客户端将重传）")
+            case -100:
+                NSLog("[Orbit] tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
+                running = false
+                setAccepting(false)
+                return
+            default:
+                logger.log(category: "tun2socks-input",
+                           "tun2socks 丢弃 TCP 包，rc=\(rc)")
+            }
+        }
+        scheduleTimerRefreshLocked()
+    }
+
+    /// 每分钟采样内核计数 + 扩展 resident memory 并打一行日志：
+    /// 定位内存增长与连接数/流量的相关性（借鉴 Usage Timeline）。
+    /// 无流量且无连接时不打，避免空闲刷日志。
+    private func startStatsTimerLocked() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(60),
+                       repeating: .seconds(60))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.running, let kernel = self.kernel
+            else { return }
+            var stats = Tun2SocksStats()
+            guard tun2socks_stats(kernel, &stats) == 0 else { return }
+            let active = stats.currentConnections > 0
+            let moved = stats.packetsIn != self.lastSampledPacketsIn
+            self.lastSampledPacketsIn = stats.packetsIn
+            guard active || moved else { return }
+            NSLog("[Orbit] tun2socks stats resident=%.1fMB conns=%llu peak=%llu "
+                  + "in=%llu/%lluB out=%llu/%lluB data=%lluB send=%lluB "
+                  + "droppedFull=%llu malformed=%llu",
+                  Self.residentMemoryMB(),
+                  stats.currentConnections, stats.peakConnections,
+                  stats.packetsIn, stats.bytesIn,
+                  stats.packetsOut, stats.bytesOut,
+                  stats.dataBytesToHost, stats.sendBytesAccepted,
+                  stats.droppedFull, stats.droppedMalformed)
+        }
+        timer.resume()
+        statsTimer = timer
+    }
+
+    private static func residentMemoryMB() -> Double {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size
+                / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self,
+                                  capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_,
+                          task_flavor_t(MACH_TASK_BASIC_INFO),
+                          intPtr, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return -1 }
+        return Double(info.resident_size) / 1_048_576
+    }
 
     fileprivate func kernelPacket(_ packet: Data, ipVersion: Int32) {
         onPacket?(packet, ipVersion == 6 ? AF_INET6 : AF_INET)
@@ -269,14 +368,19 @@ final class Tun2SocksBridge: @unchecked Sendable {
             targetHost = dstString
         }
 
+        // 连接 Timeline 式阶段耗时：规则决策 / 上游建连分别计时，
+        // 失败日志带阶段名，定位慢/失败卡在哪一步。
+        let decisionStart = DispatchTime.now()
         let decision = engine.decision(
             host: targetHost, port: dstPort,
             context: RuleMatchContext(protocolName: "TCP",
                                       inboundPort: dstPort)
                 .withCurrentNetwork())
         let node = decision.node
+        let decisionMs = Self.elapsedMs(since: decisionStart)
         if node.kind == .reject {
-            NSLog("[Orbit] TCP REJECT \(targetHost):\(dstPort)（\(decision.rule)）")
+            NSLog("[Orbit] TCP REJECT \(targetHost):\(dstPort)（\(decision.rule)）"
+                  + " stage=rule-reject decision=\(decisionMs)ms")
             TrafficStore.append(TrafficRecord(
                 time: startTime, host: targetHost, port: dstPort,
                 rule: decision.rule, policy: node.name, failed: true))
@@ -284,6 +388,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
             return
         }
 
+        let connectStart = DispatchTime.now()
         do {
             let upstream = try await Upstream.connect(
                 node: node, targetHost: targetHost, targetPort: dstPort)
@@ -296,7 +401,9 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 return
             }
             NSLog("[Orbit] TCP 新连接 \(srcDescription) -> "
-                  + "\(targetHost):\(dstPort) 经 \(node.name)（\(decision.rule)）")
+                  + "\(targetHost):\(dstPort) 经 \(node.name)（\(decision.rule)）"
+                  + " decision=\(decisionMs)ms"
+                  + " connect=\(Self.elapsedMs(since: connectStart))ms")
             let relay = Relay(client: conn, upstream: upstream) { [weak self] upload, download, failed in
                 TrafficStore.append(TrafficRecord(
                     time: startTime, host: targetHost, port: dstPort,
@@ -316,7 +423,9 @@ final class Tun2SocksBridge: @unchecked Sendable {
             }
         } catch {
             NSLog("[Orbit] TCP 上游建连失败 \(targetHost):\(dstPort) "
-                  + "经 \(node.name)：\(error)")
+                  + "经 \(node.name)：\(error)"
+                  + " stage=upstream-connect decision=\(decisionMs)ms"
+                  + " connect=\(Self.elapsedMs(since: connectStart))ms")
             TrafficStore.append(TrafficRecord(
                 time: startTime, host: targetHost, port: dstPort,
                 rule: decision.rule, policy: node.name, failed: true))
@@ -346,7 +455,10 @@ final class Tun2SocksBridge: @unchecked Sendable {
     // MARK: TunConnection 回调入口（Relay 泵任务上调用，投递到 queue）
 
     /// 把数据回送内核，返回被接受字节数；连接已不可写返回 nil。
-    fileprivate func kernelSend(id: UInt64, data: Data) async -> Int? {
+    /// offset 之前的字节已发送：直接偏移指针，不拷贝剩余数据
+    /// （此前每次部分接受都 Data(dropFirst) 拷贝一遍）。
+    fileprivate func kernelSend(id: UInt64, data: Data,
+                                offset: Int) async -> Int? {
         await withCheckedContinuation { (cont: CheckedContinuation<Int?, Never>) in
             queue.async { [weak self] in
                 guard let self, let kernel = self.kernel else {
@@ -354,10 +466,12 @@ final class Tun2SocksBridge: @unchecked Sendable {
                     return
                 }
                 let accepted = data.withUnsafeBytes { buf -> Int64 in
-                    tun2socks_send(
+                    guard let base = buf.baseAddress else { return -1 }
+                    return tun2socks_send(
                         kernel, id,
-                        buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                        buf.count, Self.nowMs())
+                        base.advanced(by: offset)
+                            .assumingMemoryBound(to: UInt8.self),
+                        buf.count - offset, Self.nowMs())
                 }
                 self.scheduleTimerRefreshLocked()
                 cont.resume(returning: accepted >= 0 ? Int(accepted) : nil)
@@ -430,6 +544,11 @@ final class Tun2SocksBridge: @unchecked Sendable {
             let delay = max(delayMs, 5)
             timer.schedule(deadline: .now() + .milliseconds(Int(delay)))
         }
+    }
+
+    private static func elapsedMs(since start: DispatchTime) -> Int64 {
+        Int64((DispatchTime.now().uptimeNanoseconds
+               - start.uptimeNanoseconds) / 1_000_000)
     }
 
     private static func nowMs() -> Int64 {
@@ -560,6 +679,31 @@ private func tun2socks_set_read_paused(
     _ nowMs: Int64
 ) -> Int32
 
+/// 与 rust/tun2socks/include/tun2socks.h 的 tun2socks_stats_t
+/// 布局一致（14 个 u64）。
+private struct Tun2SocksStats {
+    var packetsIn: UInt64 = 0
+    var bytesIn: UInt64 = 0
+    var packetsOut: UInt64 = 0
+    var bytesOut: UInt64 = 0
+    var dataBytesToHost: UInt64 = 0
+    var sendBytesAccepted: UInt64 = 0
+    var connectionsOpened: UInt64 = 0
+    var connectionsClosed: UInt64 = 0
+    var peakConnections: UInt64 = 0
+    var currentConnections: UInt64 = 0
+    var droppedFull: UInt64 = 0
+    var droppedMalformed: UInt64 = 0
+    var fullScans: UInt64 = 0
+    var targetedScans: UInt64 = 0
+}
+
+@_silgen_name("tun2socks_stats")
+private func tun2socks_stats(
+    _ kernel: UnsafeMutableRawPointer?,
+    _ out: UnsafeMutablePointer<Tun2SocksStats>?
+) -> Int32
+
 // MARK: - 单连接字节流（Relay 的 client 侧）
 
 /// 把内核连接事件适配成 ByteStream，与 NWConnectionStream 同接口：
@@ -572,6 +716,8 @@ final class TunConnection: ByteStream, @unchecked Sendable {
 
     private let lock = NSLock()
     private var inbound: [Data] = []
+    /// 队首下标（避免 removeFirst 的 O(n) 搬移）；压实摊销。
+    private var inboundHead = 0
     private var inboundBytes = 0
     private var readClosed = false     // 客户端 FIN，数据排空后 EOF
     private var closed = false         // 内核 Closed，不再有事件
@@ -583,8 +729,13 @@ final class TunConnection: ByteStream, @unchecked Sendable {
     private var writableWaiter: CheckedContinuation<Void, Error>?
 
     /// 入站积压超此值暂停内核读事件（窗口关闭背压），排空到低水位恢复。
-    private static let pauseThreshold = 256 * 1024
-    private static let resumeThreshold = 64 * 1024
+    /// 128KB/连接：256 连接全积压时约 32MB 仍偏高，但 Relay
+    /// 正常排空下积压远低于此；水位是背压触发点而非常驻占用。
+    private static let pauseThreshold = 128 * 1024
+    private static let resumeThreshold = 32 * 1024
+    /// receive 合并交付上限：多块小数据合并为一次上游 send，
+    /// 减少 TLS 记录/队列块数量；单块时零拷贝原样交付。
+    private static let coalesceLimit = 64 * 1024
 
     init(id: UInt64, bridge: Tun2SocksBridge) {
         self.id = id
@@ -598,6 +749,43 @@ final class TunConnection: ByteStream, @unchecked Sendable {
 
     // 内核事件（桥接 queue 上调用）
 
+    /// 锁内：队列是否为空。
+    private var inboundIsEmptyLocked: Bool {
+        inboundHead >= inbound.count
+    }
+
+    /// 锁内：取出队首一块（更新字节数并摊销压实）。
+    private func popHeadLocked() -> Data? {
+        guard !inboundIsEmptyLocked else { return nil }
+        let data = inbound[inboundHead]
+        inboundHead += 1
+        inboundBytes -= data.count
+        if inboundHead >= inbound.count {
+            inbound.removeAll(keepingCapacity: true)
+            inboundHead = 0
+        } else if inboundHead >= 64 && inboundHead * 2 >= inbound.count {
+            inbound.removeFirst(inboundHead)
+            inboundHead = 0
+        }
+        return data
+    }
+
+    /// 锁内：合并取出至多 coalesceLimit 字节（多块才拷贝合并）。
+    private func popCoalescedLocked() -> Data? {
+        guard let first = popHeadLocked() else { return nil }
+        if inboundIsEmptyLocked || first.count >= Self.coalesceLimit {
+            return first
+        }
+        var merged = Data(capacity: min(
+            Self.coalesceLimit, first.count + inboundBytes))
+        merged.append(first)
+        while merged.count < Self.coalesceLimit,
+              let next = popHeadLocked() {
+            merged.append(next)
+        }
+        return merged
+    }
+
     func deliver(_ data: Data) {
         lock.lock()
         inbound.append(data)
@@ -609,8 +797,7 @@ final class TunConnection: ByteStream, @unchecked Sendable {
         if let w = receiveWaiter {
             receiveWaiter = nil
             waiter = w
-            head = inbound.removeFirst()
-            inboundBytes -= head!.count
+            head = popHeadLocked()
         }
         let shouldPause = inboundBytes > Self.pauseThreshold && !readPaused
         if shouldPause { readPaused = true }
@@ -624,7 +811,7 @@ final class TunConnection: ByteStream, @unchecked Sendable {
     func markReadClosed() {
         lock.lock()
         readClosed = true
-        let waiter = inbound.isEmpty ? receiveWaiter : nil
+        let waiter = inboundIsEmptyLocked ? receiveWaiter : nil
         if waiter != nil { receiveWaiter = nil }
         lock.unlock()
         waiter?.resume(returning: nil)
@@ -646,7 +833,7 @@ final class TunConnection: ByteStream, @unchecked Sendable {
     func markClosed() {
         lock.lock()
         closed = true
-        let recvWaiter = inbound.isEmpty ? receiveWaiter : nil
+        let recvWaiter = inboundIsEmptyLocked ? receiveWaiter : nil
         if recvWaiter != nil { receiveWaiter = nil }
         let writeWaiter = writableWaiter
         writableWaiter = nil
@@ -662,9 +849,8 @@ final class TunConnection: ByteStream, @unchecked Sendable {
         if let data = popInbound() { return data }
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
             lock.lock()
-            if !inbound.isEmpty {
-                let data = inbound.removeFirst()
-                inboundBytes -= data.count
+            if !inboundIsEmptyLocked {
+                let data = popCoalescedLocked()!
                 lock.unlock()
                 maybeResumeReading()
                 cont.resume(returning: data)
@@ -688,8 +874,8 @@ final class TunConnection: ByteStream, @unchecked Sendable {
             guard let bridge else {
                 throw Upstream.UpstreamError.connectFailed("tun2socks 桥接已释放")
             }
-            let slice = Data(data.dropFirst(offset))
-            guard let accepted = await bridge.kernelSend(id: id, data: slice)
+            guard let accepted = await bridge.kernelSend(
+                id: id, data: data, offset: offset)
             else {
                 throw Upstream.UpstreamError.connectFailed("TCP 连接已不可写")
             }
@@ -740,12 +926,11 @@ final class TunConnection: ByteStream, @unchecked Sendable {
 
     private func popInbound() -> Data? {
         lock.lock()
-        guard !inbound.isEmpty else {
+        guard !inboundIsEmptyLocked else {
             lock.unlock()
             return nil
         }
-        let data = inbound.removeFirst()
-        inboundBytes -= data.count
+        let data = popCoalescedLocked()!
         lock.unlock()
         maybeResumeReading()
         return data

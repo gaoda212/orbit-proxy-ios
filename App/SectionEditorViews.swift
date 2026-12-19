@@ -23,18 +23,22 @@ struct SectionEntriesView: View {
     @State private var searchText = ""
     @State private var editError: String?
 
-    private var entries: [ProfileTextEditor.Entry] {
-        ProfileTextEditor.entries(in: section, text: state.profileText)
-    }
-    private var filtered: [ProfileTextEditor.Entry] {
-        guard !searchText.isEmpty else { return entries }
-        return entries.filter {
-            $0.content.localizedCaseInsensitiveContains(searchText)
-        }
+    /// 缓存解析结果：旧实现每次 body 全文扫描解析段落，
+    /// 且 filtered/count 反复求值；配置变化时才重算。
+    @State private var entries: [ProfileTextEditor.Entry] = []
+
+    private func reloadEntries() {
+        entries = ProfileTextEditor.entries(
+            in: section, text: state.profileText)
     }
 
     var body: some View {
-        List {
+        let filtered: [ProfileTextEditor.Entry] = searchText.isEmpty
+            ? entries
+            : entries.filter {
+                $0.content.localizedCaseInsensitiveContains(searchText)
+            }
+        return List {
             if entries.isEmpty {
                 EmptyStateView(systemImage: systemImage,
                                title: "暂无\(title)",
@@ -64,6 +68,8 @@ struct SectionEntriesView: View {
             }
         }
         .orbitListStyle(accent: tint)
+        .onAppear { reloadEntries() }
+        .onChange(of: state.profileText) { _ in reloadEntries() }
         .navigationTitle(title)
         .searchable(text: $searchText, prompt: "搜索")
         .toolbar {

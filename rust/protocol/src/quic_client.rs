@@ -24,13 +24,25 @@ use crate::config::{parse_pin_sha256, parse_uuid, NodeConfig, ProtocolKind};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_CONN_TTL: Duration = Duration::from_secs(120);
-const SEND_QUEUE_CHUNKS: usize = 64;
+/// 每流发送队列块数上限（背压点）。Swift 单块最大 64KB，
+/// 16 块即单流最坏约 1MB 排队；此前 64 块最坏约 4MB/流，
+/// 多流并发时是 50MB 扩展内存的主要风险。队列满经
+/// Event::Writable 恢复（各协议泵均已实现 Writable 通知）。
+pub(crate) const SEND_QUEUE_CHUNKS: usize = 16;
+/// Manager 同时承载的 TCP 流 / UDP 会话上限（jetsam 防护：
+/// 超限明确报错而非继续分配）。TUN 内核自身上限 256 连接，
+/// 本地代理另有连接，1024 留足余量。
+const MAX_STREAMS: usize = 1024;
+const MAX_UDP_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Connected,
-    Data(Vec<u8>),
-    UdpData(Vec<u8>),
+    /// Bytes 而非 Vec：QUIC/TT/MASQUE 回程数据本就是 Bytes，
+    /// 零拷贝直达 FFI 回调（Swift 在回调内拷贝一次）；
+    /// Vec 来源用 Bytes::from(vec) 转换同样零拷贝。
+    Data(Bytes),
+    UdpData(Bytes),
     Closed,
     Error(String),
     /// 发送队列由满转空，Swift 侧可继续 send（背压）。
@@ -221,6 +233,17 @@ impl Manager {
         target_port: u16,
     ) -> Result<(), String> {
         let cfg = NodeConfig::parse(cfg_json)?;
+        {
+            let mut streams = self.inner.streams.lock().unwrap();
+            // 非 QUIC 泵结束不主动移除条目（靠 Swift cancel）；
+            // 接近上限时先清已关闭通道，避免条目无界累积。
+            if streams.len() >= MAX_STREAMS / 2 {
+                streams.retain(|_, tx| !tx.is_closed());
+            }
+            if streams.len() >= MAX_STREAMS {
+                return Err("协议流数量达上限".into());
+            }
+        }
         let (tx, rx) = mpsc::channel::<StreamCmd>(SEND_QUEUE_CHUNKS);
         self.inner.streams.lock().unwrap().insert(conn_id, tx);
         let target_host_owned = target_host.to_string();
@@ -420,7 +443,7 @@ impl Manager {
                 Ok((send_stream, recv_stream, initial)) => {
                     (inner.sink)(conn_id, Event::Connected);
                     if !initial.is_empty() {
-                        (inner.sink)(conn_id, Event::Data(initial));
+                        (inner.sink)(conn_id, Event::Data(Bytes::from(initial)));
                     }
                     run_stream(inner.clone(), conn_id, send_stream, recv_stream, rx).await;
                 }
@@ -443,6 +466,21 @@ impl Manager {
         target_port: u16,
     ) -> Result<(), String> {
         let cfg = NodeConfig::parse(cfg_json)?;
+        {
+            let mut generic = self.inner.generic_udp.lock().unwrap();
+            if generic.len() >= MAX_UDP_SESSIONS / 2 {
+                generic.retain(|_, sender| match sender {
+                    GenericUdpSender::Channel(tx) => !tx.is_closed(),
+                    GenericUdpSender::Wireguard(tx) => !tx.is_closed(),
+                    GenericUdpSender::Tailscale(tx) => !tx.is_closed(),
+                });
+            }
+            let total = generic.len()
+                + self.inner.udp_sessions.lock().unwrap().len();
+            if total >= MAX_UDP_SESSIONS {
+                return Err("UDP 会话数量达上限".into());
+            }
+        }
         match cfg.protocol {
             ProtocolKind::Snell => {
                 let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
@@ -841,13 +879,7 @@ async fn dial(
 ) -> Result<Arc<ConnState>, String> {
     let cfg = &shared.cfg;
     let port = cfg.connect_port();
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((cfg.host.as_str(), port))
-        .await
-        .map_err(|e| format!("解析 {} 失败：{e}", cfg.host))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("解析 {} 无结果", cfg.host));
-    }
+    let addrs = crate::dns_cache::lookup(&cfg.host, port).await?;
     let mut last_err = String::new();
     for addr in addrs {
         match dial_addr(inner, cfg, addr).await {
@@ -855,6 +887,7 @@ async fn dial(
             Err(e) => last_err = e,
         }
     }
+    crate::dns_cache::invalidate(&cfg.host, port);
     Err(last_err)
 }
 
@@ -1336,20 +1369,55 @@ async fn run_stream(
     mut recv_stream: quinn::RecvStream,
     mut rx: mpsc::Receiver<StreamCmd>,
 ) {
-    let mut buf = vec![0u8; 32 * 1024];
     let mut write_open = true;
     let mut was_full = false;
+    // 批量写复用容器：一次排空队列里已就绪的 Data 块，
+    // write_all_chunks 零拷贝合并为更少的 QUIC 帧。
+    let mut chunks: Vec<Bytes> = Vec::new();
     loop {
         tokio::select! {
             cmd = rx.recv(), if write_open => {
                 match cmd {
                     Some(StreamCmd::Data(data)) => {
-                        if send_stream.write_all(&data).await.is_err() {
+                        chunks.clear();
+                        let mut total = data.len();
+                        chunks.push(Bytes::from(data));
+                        let mut deferred: Option<StreamCmd> = None;
+                        while total < 256 * 1024 {
+                            match rx.try_recv() {
+                                Ok(StreamCmd::Data(extra)) => {
+                                    total += extra.len();
+                                    chunks.push(Bytes::from(extra));
+                                }
+                                Ok(other) => {
+                                    deferred = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if send_stream
+                            .write_all_chunks(&mut chunks)
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         if was_full && rx.len() < SEND_QUEUE_CHUNKS / 2 {
                             was_full = false;
                             (inner.sink)(conn_id, Event::Writable);
+                        }
+                        match deferred {
+                            Some(StreamCmd::CloseWrite) => {
+                                let _ = send_stream.finish();
+                                write_open = false;
+                            }
+                            Some(StreamCmd::Cancel) => {
+                                let _ = send_stream.reset(0u32.into());
+                                let _ = recv_stream.stop(0u32.into());
+                                break;
+                            }
+                            _ => {}
                         }
                     }
                     Some(StreamCmd::CloseWrite) => {
@@ -1363,10 +1431,11 @@ async fn run_stream(
                     }
                 }
             }
-            read = recv_stream.read(&mut buf) => {
+            // read_chunk 零拷贝交付 Bytes（原 read+to_vec 每块多一次拷贝）。
+            read = recv_stream.read_chunk(32 * 1024, true) => {
                 match read {
-                    Ok(Some(n)) if n > 0 => {
-                        (inner.sink)(conn_id, Event::Data(buf[..n].to_vec()));
+                    Ok(Some(chunk)) if !chunk.bytes.is_empty() => {
+                        (inner.sink)(conn_id, Event::Data(chunk.bytes));
                     }
                     Ok(_) => break, // EOF
                     Err(_) => break,
@@ -2052,7 +2121,7 @@ fn dispatch_udp(
     };
     if let Some(payload) = payload {
         if let Some(conn_id) = state.udp_routes.lock().unwrap().get(&session_id) {
-            (inner.sink)(*conn_id, Event::UdpData(payload));
+            (inner.sink)(*conn_id, Event::UdpData(Bytes::from(payload)));
         }
     }
 }

@@ -1942,7 +1942,7 @@ public enum SurgeParser {
             case .smart:
                 issues.append(.init(
                     level: .warning, line: 0,
-                    message: "smart 组 \(g.name) 为延迟加权近似实现，不等同 Surge Smart 的完整算法"))
+                    message: "smart 组 \(g.name) 以 EWMA 延迟+抖动评分选优，不等同 Surge Smart 的完整算法"))
             case .subnet:
                 for condition in g.conditions.keys {
                     let upper = condition.uppercased()
@@ -1957,7 +1957,7 @@ public enum SurgeParser {
                 if g.boolOption("persistent") {
                     issues.append(.init(
                         level: .warning, line: 0,
-                        message: "load-balance 组 \(g.name) persistent=true：同目标主机固定同一成员（进程内记忆，重启后重新分配）"))
+                        message: "load-balance 组 \(g.name) persistent=true：同目标主机固定同一成员（跨进程持久化，24 小时过期）"))
                 }
             default:
                 break

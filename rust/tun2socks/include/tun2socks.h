@@ -129,6 +129,32 @@ int32_t paused, int64_t now_ms);
 /* 当前活跃连接数（诊断用）。 */
 size_t tun2socks_connection_count(const tun2socks_kernel *kernel);
 
+/*
+* 内核运行计数（单调递增，current_connections 为当前值）。
+* 宿主每分钟采样一次，与扩展 resident memory 一起记录，
+* 用于定位内存增长与流量/连接数的相关性（Usage Timeline 式）。
+*/
+typedef struct {
+uint64_t packets_in;
+uint64_t bytes_in;
+uint64_t packets_out;
+uint64_t bytes_out;
+uint64_t data_bytes_to_host;
+uint64_t send_bytes_accepted;
+uint64_t connections_opened;
+uint64_t connections_closed;
+uint64_t peak_connections;
+uint64_t current_connections;
+uint64_t dropped_full;
+uint64_t dropped_malformed;
+uint64_t full_scans;
+uint64_t targeted_scans;
+} tun2socks_stats_t;
+
+/* 读取运行计数快照。0 成功，-1 参数错误，-100 panic。 */
+int32_t tun2socks_stats(const tun2socks_kernel *kernel,
+tun2socks_stats_t *out);
+
 #ifdef __cplusplus
 }
 #endif

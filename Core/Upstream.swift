@@ -410,8 +410,10 @@ enum Upstream {
             default:
                 // 按接口名匹配（NWInterface 无公开按名构造，
                 // 以类型近似并记录）。
-                NSLog("[Orbit] interface=\(interface) 按名绑定"
-                      + "无公开 API，未生效（节点 \(node.name)）")
+                OrbitLog.warnOnce(
+                    "interface-\(interface)-\(node.name)", .node,
+                    "interface=\(interface) 按名绑定"
+                    + "无公开 API，未生效（节点 \(node.name)）")
             }
             if node.boolOption("allow-other-interface") {
                 params.requiredInterfaceType = .other

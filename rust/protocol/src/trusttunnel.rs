@@ -479,6 +479,18 @@ impl SessionCache {
     ) -> Result<Arc<Session>, String> {
         let slot = {
             let mut slots = self.slots.lock().unwrap();
+            // 会话缓存上限：节点配置频繁变更时旧会话不无界累积。
+            // 超限先清已关闭/空闲槽（在用会话 Arc 由使用者持有，
+            // 移出缓存不影响其存活）。
+            const MAX_TT_SESSIONS: usize = 8;
+            if slots.len() >= MAX_TT_SESSIONS && !slots.contains_key(key) {
+                slots.retain(|_, slot| match slot.try_lock() {
+                    Ok(guard) => guard
+                        .as_ref()
+                        .is_some_and(|s| !s.closed.load(Ordering::SeqCst)),
+                    Err(_) => true,
+                });
+            }
             slots
                 .entry(key.to_string())
                 .or_insert_with(|| {
@@ -717,15 +729,8 @@ async fn dial_h3(
     cfg: NodeConfig,
     factory: Option<crate::quic_client::SocketFactory>,
 ) -> Result<Session, String> {
-    let addrs: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((cfg.host.as_str(), cfg.port))
-            .await
-            .map_err(|e| format!("解析 {} 失败：{e}", cfg.host))?
-            .collect();
-    let addr = addrs
-        .first()
-        .copied()
-        .ok_or_else(|| format!("解析 {} 无结果", cfg.host))?;
+    let addrs = crate::dns_cache::lookup(&cfg.host, cfg.port).await?;
+    let addr = addrs[0];
     let opts = tls_options(&cfg);
     let tls = crate::tls_client::build_rustls_config(&opts);
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(
@@ -963,7 +968,7 @@ impl Session {
                                     {
                                         sink(
                                             conn_id,
-                                            Event::UdpData(frame.payload),
+                                            Event::UdpData(bytes::Bytes::from(frame.payload)),
                                         );
                                     }
                                 }
@@ -1175,12 +1180,54 @@ pub async fn run_tcp(
             cmd = rx.recv(), if write_open => {
                 match cmd {
                     Some(StreamCmd::Data(data)) => {
-                        if send.send_data(Bytes::from(data), false).await.is_err() {
+                        // 批量排空已就绪块，减少 select 唤醒；
+                        // 每块仍独立 h2/h3 DATA 帧（流控语义不变）。
+                        let mut batch = vec![data];
+                        let mut deferred: Option<StreamCmd> = None;
+                        while batch.len() < crate::quic_client::SEND_QUEUE_CHUNKS {
+                            match rx.try_recv() {
+                                Ok(StreamCmd::Data(extra)) => batch.push(extra),
+                                Ok(other) => {
+                                    deferred = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let mut failed = false;
+                        for chunk in batch {
+                            if send
+                                .send_data(Bytes::from(chunk), false)
+                                .await
+                                .is_err()
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
                             break;
                         }
-                        if was_full && rx.len() < 32 {
+                        if was_full
+                            && rx.len()
+                                < crate::quic_client::SEND_QUEUE_CHUNKS / 2
+                        {
                             was_full = false;
                             sink(conn_id, Event::Writable);
+                        }
+                        match deferred {
+                            Some(StreamCmd::CloseWrite) => {
+                                let _ = send
+                                    .send_data(Bytes::new(), true)
+                                    .await;
+                                write_open = false;
+                            }
+                            Some(StreamCmd::Cancel) => {
+                                send.reset();
+                                recv.stop();
+                                break;
+                            }
+                            _ => {}
                         }
                     }
                     Some(StreamCmd::CloseWrite) => {
@@ -1197,13 +1244,13 @@ pub async fn run_tcp(
             data = recv.recv_data() => {
                 match data {
                     Ok(Some(bytes)) if !bytes.is_empty() => {
-                        sink(conn_id, Event::Data(bytes.to_vec()));
+                        sink(conn_id, Event::Data(bytes));
                     }
                     _ => break,
                 }
             }
         }
-        if rx.len() >= 64 {
+        if rx.len() >= crate::quic_client::SEND_QUEUE_CHUNKS {
             was_full = true;
         }
     }
@@ -1242,15 +1289,10 @@ pub async fn run_udp(
     let setup = async {
         let dst: IpAddr = match target_host.parse() {
             Ok(ip) => ip,
-            Err(_) => tokio::net::lookup_host((
-                target_host.as_str(),
-                target_port,
-            ))
-            .await
-            .map_err(|e| format!("解析 UDP 目标 {target_host} 失败：{e}"))?
-            .next()
-            .map(|a| a.ip())
-            .ok_or_else(|| format!("解析 UDP 目标 {target_host} 无结果"))?,
+            Err(_) => crate::dns_cache::lookup(&target_host, target_port)
+                .await
+                .map_err(|e| format!("解析 UDP 目标 {target_host} 失败：{e}"))?[0]
+                .ip(),
         };
         let session = cache.get(cfg, &cfg_key).await?;
         let mux = session.udp_mux().await?;
@@ -1321,12 +1363,10 @@ async fn run_icmp(
     let setup = async {
         let dst: IpAddr = match target_host.parse() {
             Ok(ip) => ip,
-            Err(_) => tokio::net::lookup_host((target_host.as_str(), 0))
+            Err(_) => crate::dns_cache::lookup(&target_host, 0)
                 .await
-                .map_err(|e| format!("解析 ICMP 目标 {target_host} 失败：{e}"))?
-                .next()
-                .map(|a| a.ip())
-                .ok_or_else(|| format!("解析 ICMP 目标 {target_host} 无结果"))?,
+                .map_err(|e| format!("解析 ICMP 目标 {target_host} 失败：{e}"))?[0]
+                .ip(),
         };
         let session = cache.get(cfg, &cfg_key).await?;
         let (send, recv) = session.open_icmp().await?;
@@ -1353,7 +1393,7 @@ async fn run_icmp(
                         let mut packet = vec![icmp_type, reply.code, 0, 0];
                         packet.extend_from_slice(&reply.id.to_be_bytes());
                         packet.extend_from_slice(&reply.seq.to_be_bytes());
-                        sink2(conn_id, Event::UdpData(packet));
+                        sink2(conn_id, Event::UdpData(bytes::Bytes::from(packet)));
                     }
                 }
                 _ => break,

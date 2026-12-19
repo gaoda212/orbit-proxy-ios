@@ -21,11 +21,9 @@ async fn query_async(
     let addr: SocketAddr = if let Ok(ip) = host.parse::<IpAddr>() {
         SocketAddr::new(ip, port)
     } else {
-        tokio::net::lookup_host((host, port))
+        crate::dns_cache::lookup(host, port)
             .await
-            .map_err(|e| format!("DoH3 解析 {host} 失败：{e}"))?
-            .next()
-            .ok_or_else(|| format!("DoH3 解析 {host} 无结果"))?
+            .map_err(|e| format!("DoH3 {e}"))?[0]
     };
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),

@@ -10,9 +10,14 @@ import Foundation
 /// group_by/unique_by/test/match/sub/gsub/split/join/
 /// walk/recurse/limit/first/any/all 等）。
 ///
-/// 未实现（明确报错、规则不生效，不假装）：def 自定义
-/// 函数、reduce/foreach、$__loc__/input/inputs、日期函数、
-/// 格式化字符串（@csv/@base64 等）、模块 import/include。
+/// 已含 def 自定义函数（值参数 $x 与过滤器参数闭包、
+/// 递归、按元数重载）、reduce/foreach、格式化字符串
+/// （@text/@json/@html/@uri/@csv/@tsv/@sh/@base64/@base64d，
+/// 含 @format "\(...)" 形）与日期函数（now/todate/fromdate/
+/// gmtime/localtime/mktime/strptime/strftime/strflocaltime）。
+/// 未实现（明确报错、规则不生效，不假装）：$__loc__/
+/// input/inputs（单 body 无输入流）、模块 import/include、
+/// as 解构模式（as [$a] / as {$a}）。
 /// 求值有步数与输出数上限，防恶意表达式卡死 Tunnel。
 public enum JQEngine {
     public enum JQError: Error, Equatable, CustomStringConvertible {
@@ -443,6 +448,12 @@ indirect enum JQExpr {
     case optional(JQExpr)                    // expr?
     case bind(JQExpr, String, JQExpr)        // expr as $x | body
     case call(String, [JQExpr])              // 内置函数（参数为表达式）
+    /// def name(params): body; rest。params 为 (名, 是否 $值参数)；
+    /// 裸名参数是过滤器闭包（在调用点环境求值）。
+    case define(String, [(String, Bool)], JQExpr, JQExpr)
+    case reduce(JQExpr, String, JQExpr, JQExpr)
+    case foreach(JQExpr, String, JQExpr, JQExpr, JQExpr?)
+    case format(String)                      // @csv 等
 }
 
 // MARK: - 词法
@@ -452,6 +463,7 @@ private enum JQToken: Equatable {
     case dot                     // .
     case dotDot                  // ..
     case ident(String)
+    case format(String)          // @csv
     case variable(String)
     case number(Double)
     case stringParts([(String, String?)])
@@ -463,6 +475,7 @@ private enum JQToken: Equatable {
         case (.dotField(let a), .dotField(let b)): return a == b
         case (.dot, .dot), (.dotDot, .dotDot): return true
         case (.ident(let a), .ident(let b)): return a == b
+        case (.format(let a), .format(let b)): return a == b
         case (.variable(let a), .variable(let b)): return a == b
         case (.number(let a), .number(let b)): return a == b
         case (.symbol(let a), .symbol(let b)): return a == b
@@ -511,10 +524,12 @@ private struct JQLexer {
             case "\"":
                 tokens.append(.stringParts(try readStringParts()))
             case "@":
-                // @csv 等格式化字符串未实现
                 index += 1
                 let name = readIdent()
-                throw JQEngine.JQError.unsupported("格式化字符串 @\(name)")
+                guard !name.isEmpty else {
+                    throw JQEngine.JQError.parse("@ 后缺格式名")
+                }
+                tokens.append(.format(name))
             default:
                 if ch.isNumber
                     || (ch == "-" && (peek(1)?.isNumber ?? false)
@@ -533,7 +548,7 @@ private struct JQLexer {
     private func isValueEnd(_ token: JQToken) -> Bool {
         switch token {
         case .dotField, .dot, .dotDot, .variable, .number,
-             .stringParts:
+             .stringParts, .format:
             return true
         case .ident(let name):
             return ["true", "false", "null"].contains(name)
@@ -759,6 +774,9 @@ private struct JQParser {
     }
 
     mutating func parsePipe() throws -> JQExpr {
+        if current == .ident("def") {
+            return try parseDefine()
+        }
         var left = try parseComma()
         // expr as $x | body
         if matchIdent("as") {
@@ -774,6 +792,66 @@ private struct JQParser {
             left = .pipe(left, right)
         }
         return left
+    }
+
+    /// def name: body; rest / def name($x; f): body; rest。
+    /// body 以 ; 结束（parsePipe 不吃 ;）；rest 为其后管道级表达式。
+    mutating func parseDefine() throws -> JQExpr {
+        pos += 1  // def
+        guard case .ident(let name)? = advance() else {
+            throw JQEngine.JQError.parse("def 后需函数名")
+        }
+        var params: [(String, Bool)] = []
+        if matchSymbol("(") {
+            while true {
+                if case .variable(let param)? = current {
+                    pos += 1
+                    params.append((param, true))
+                } else if case .ident(let param)? = current {
+                    pos += 1
+                    params.append((param, false))
+                } else {
+                    throw JQEngine.JQError.parse(
+                        "def 参数应为 $变量 或过滤器名")
+                }
+                if matchSymbol(";") { continue }
+                try expectSymbol(")")
+                break
+            }
+        }
+        try expectSymbol(":")
+        let body = try parsePipe()
+        try expectSymbol(";")
+        let rest = try parsePipe()
+        return .define(name, params, body, rest)
+    }
+
+    /// reduce/foreach TERM as $x (init; update[; extract])。
+    mutating func parseReduceForeach(
+        foreach: Bool) throws -> JQExpr {
+        let source = try parsePostfix()
+        guard matchIdent("as") else {
+            throw JQEngine.JQError.parse(
+                "\(foreach ? "foreach" : "reduce") 后缺 as")
+        }
+        if current == .symbol("[") || current == .symbol("{") {
+            throw JQEngine.JQError.unsupported("as 解构模式")
+        }
+        guard case .variable(let name)? = advance() else {
+            throw JQEngine.JQError.parse("as 后需 $变量")
+        }
+        try expectSymbol("(")
+        let initial = try parsePipe()
+        try expectSymbol(";")
+        let update = try parsePipe()
+        var extract: JQExpr?
+        if foreach, matchSymbol(";") {
+            extract = try parsePipe()
+        }
+        try expectSymbol(")")
+        return foreach
+            ? .foreach(source, name, initial, update, extract)
+            : .reduce(source, name, initial, update)
     }
 
     mutating func parseComma() throws -> JQExpr {
@@ -913,6 +991,27 @@ private struct JQParser {
             return .field(name)
         case .variable(let name):
             return .variable(name)
+        case .format(let name):
+            guard JQEvaluator.formatNames.contains(name) else {
+                throw JQEngine.JQError.unsupported(
+                    "格式化字符串 @\(name)")
+            }
+            // @sh "echo \(.a)"：插值逐个按格式渲染，字面段原样。
+            if case .stringParts(let parts)? = current {
+                pos += 1
+                var converted: [(String, JQExpr?)] = []
+                for (text, interpolation) in parts {
+                    if let interpolation {
+                        var sub = JQParser(program: interpolation)
+                        converted.append((text, .pipe(
+                            try sub.parseProgram(), .format(name))))
+                    } else {
+                        converted.append((text, nil))
+                    }
+                }
+                return .stringParts(converted)
+            }
+            return .format(name)
         case .number(let value):
             return .literal(.number(value))
         case .stringParts(let parts):
@@ -957,8 +1056,11 @@ private struct JQParser {
                     return .tryCatch(body, try parsePostfix())
                 }
                 return .tryCatch(body, nil)
-            case "def", "reduce", "foreach", "import", "include",
-                 "module", "modulemeta":
+            case "reduce":
+                return try parseReduceForeach(foreach: false)
+            case "foreach":
+                return try parseReduceForeach(foreach: true)
+            case "import", "include", "module", "modulemeta":
                 throw JQEngine.JQError.unsupported(name)
             default:
                 // 函数调用：name / name(arg; arg)
@@ -1072,6 +1174,7 @@ private struct JQParser {
 
 final class JQContext {
     var steps = 0
+    var callDepth = 0
     func tick() throws {
         steps += 1
         if steps > JQEngine.maxSteps {
@@ -1081,8 +1184,28 @@ final class JQContext {
     }
 }
 
-struct JQEvaluator {
+/// def 函数定义（闭包）：捕获定义点的变量与函数表，
+/// 使递归与词法作用域成立；过滤器参数同理以 0 元函数注入。
+final class JQFunctionDef {
+    let params: [(String, Bool)]
+    let body: JQExpr
+    let capturedVariables: [String: JQValue]
+    var capturedFunctions: [String: JQFunctionDef]
+    init(params: [(String, Bool)], body: JQExpr,
+         capturedVariables: [String: JQValue],
+         capturedFunctions: [String: JQFunctionDef]) {
+        self.params = params
+        self.body = body
+        self.capturedVariables = capturedVariables
+        self.capturedFunctions = capturedFunctions
+    }
+}
+
+final class JQEvaluator {
     let context: JQContext
+    /// 当前可见的 def 函数，key 为 "名/元数"（同名不同元数并存）。
+    var functions: [String: JQFunctionDef] = [:]
+    init(context: JQContext) { self.context = context }
 
     func eval(_ expr: JQExpr, input: JQValue,
               variables: [String: JQValue]) throws -> [JQValue] {
@@ -1279,7 +1402,137 @@ struct JQEvaluator {
         case .call(let name, let args):
             return try evalCall(name, args: args, input: input,
                                 variables: variables)
+        case .define(let name, let params, let body, let rest):
+            let key = "\(name)/\(params.count)"
+            let definition = JQFunctionDef(
+                params: params, body: body,
+                capturedVariables: variables,
+                capturedFunctions: functions)
+            // 自引用进捕获表，递归成立；rest 期间同名覆盖，
+            // 退出恢复外层定义（词法作用域）。
+            definition.capturedFunctions[key] = definition
+            let previous = functions[key]
+            functions[key] = definition
+            defer { functions[key] = previous }
+            return try eval(rest, input: input,
+                            variables: variables)
+        case .reduce(let source, let name, let initial, let update):
+            // jq 语义（实测 1.7）：init 多输出逐个成状态；
+            // update 多输出取最后一个，空输出状态变 null。
+            var states = try eval(initial, input: input,
+                                  variables: variables)
+            for item in try eval(source, input: input,
+                                 variables: variables) {
+                var next: [JQValue] = []
+                for state in states {
+                    var bound = variables
+                    bound[name] = item
+                    let outputs = try eval(
+                        update, input: state, variables: bound)
+                    next.append(outputs.last ?? .null)
+                }
+                states = next
+                if states.count > JQEngine.maxOutputs {
+                    throw JQEngine.JQError.limitExceeded(
+                        "reduce 状态过多")
+                }
+            }
+            return states
+        case .foreach(let source, let name, let initial,
+                      let update, let extract):
+            // update 多输出逐个分支成状态，每步对每个状态
+            // 输出 extract（缺省为状态本身）。
+            var states = try eval(initial, input: input,
+                                  variables: variables)
+            var outputs: [JQValue] = []
+            for item in try eval(source, input: input,
+                                 variables: variables) {
+                var next: [JQValue] = []
+                for state in states {
+                    var bound = variables
+                    bound[name] = item
+                    next += try eval(update, input: state,
+                                     variables: bound)
+                }
+                states = next
+                if states.count > JQEngine.maxOutputs {
+                    throw JQEngine.JQError.limitExceeded(
+                        "foreach 状态过多")
+                }
+                for state in states {
+                    if let extract {
+                        // extract 可见本轮 $x（jq 语义实测）。
+                        var bound = variables
+                        bound[name] = item
+                        outputs += try eval(
+                            extract, input: state,
+                            variables: bound)
+                    } else {
+                        outputs.append(state)
+                    }
+                }
+                if outputs.count > JQEngine.maxOutputs {
+                    throw JQEngine.JQError.limitExceeded(
+                        "foreach 输出过多")
+                }
+            }
+            return outputs
+        case .format(let name):
+            return [.string(try Self.formatValue(name, input))]
         }
+    }
+
+    /// 调用 def 函数：$值参数在调用点求值（多输出笛卡尔积），
+    /// 裸名参数为过滤器闭包（捕获调用点变量/函数表）。
+    func invoke(_ definition: JQFunctionDef, args: [JQExpr],
+                input: JQValue,
+                variables: [String: JQValue]) throws -> [JQValue] {
+        context.callDepth += 1
+        defer { context.callDepth -= 1 }
+        guard context.callDepth <= 512 else {
+            throw JQEngine.JQError.limitExceeded(
+                "def 调用深度超过 512（疑似无限递归）")
+        }
+        var combinations: [[String: JQValue]] = [[:]]
+        var closures: [String: JQFunctionDef] = [:]
+        for (index, param) in definition.params.enumerated() {
+            if param.1 {
+                let values = try eval(args[index], input: input,
+                                      variables: variables)
+                var next: [[String: JQValue]] = []
+                for combo in combinations {
+                    for value in values {
+                        var copy = combo
+                        copy[param.0] = value
+                        next.append(copy)
+                    }
+                }
+                combinations = next
+                if combinations.count > JQEngine.maxOutputs {
+                    throw JQEngine.JQError.limitExceeded(
+                        "def 参数组合过多")
+                }
+            } else {
+                closures["\(param.0)/0"] = JQFunctionDef(
+                    params: [], body: args[index],
+                    capturedVariables: variables,
+                    capturedFunctions: functions)
+            }
+        }
+        var outputs: [JQValue] = []
+        for combo in combinations {
+            var bound = definition.capturedVariables
+            for (key, value) in combo { bound[key] = value }
+            let saved = functions
+            functions = definition.capturedFunctions
+            for (key, closure) in closures {
+                functions[key] = closure
+            }
+            defer { functions = saved }
+            outputs += try eval(definition.body, input: input,
+                                variables: bound)
+        }
+        return outputs
     }
 
     static func interpolateText(_ value: JQValue) -> String {
@@ -1727,6 +1980,11 @@ extension JQEvaluator {
         }
         func firstArg(_ index: Int) throws -> JQValue {
             try argValues(index).first ?? .null
+        }
+        // def 定义优先于同名同元数内置函数（jq 语义）。
+        if let definition = functions["\(name)/\(args.count)"] {
+            return try invoke(definition, args: args, input: input,
+                              variables: variables)
         }
 
         switch name {
@@ -2227,6 +2485,57 @@ extension JQEvaluator {
             return try evalRegexFunction(name, args: args,
                                          input: input,
                                          variables: variables)
+        case "now":
+            return [.number(Date().timeIntervalSince1970)]
+        case "todate", "todateiso8601":
+            guard case .number(let epoch) = input else {
+                throw JQEngine.JQError.runtime(
+                    "todate 需 epoch 秒数")
+            }
+            return [.string(Self.iso8601Text(epoch: epoch))]
+        case "fromdate", "fromdateiso8601":
+            guard case .string(let text) = input,
+                  let epoch = Self.parseISO8601(text) else {
+                throw JQEngine.JQError.runtime(
+                    "日期不符合 \"%Y-%m-%dT%H:%M:%SZ\" 格式")
+            }
+            return [.number(epoch)]
+        case "gmtime", "localtime":
+            guard case .number(let epoch) = input else {
+                throw JQEngine.JQError.runtime(
+                    "\(name) 需 epoch 秒数")
+            }
+            return [Self.brokenDownValue(
+                epoch: epoch, local: name == "localtime")]
+        case "mktime":
+            return [.number(try Self.epoch(
+                fromBrokenDown: input))]
+        case "strptime":
+            guard case .string(let text) = input,
+                  case .string(let format) = try firstArg(0),
+                  let broken = Self.parseDate(
+                    text: text, format: format) else {
+                throw JQEngine.JQError.runtime(
+                    "strptime 解析失败")
+            }
+            return [broken]
+        case "strftime", "strflocaltime":
+            guard case .string(let format) = try firstArg(0)
+            else {
+                throw JQEngine.JQError.runtime(
+                    "\(name) 需格式字符串")
+            }
+            // jq：输入可为 broken-down 数组或 epoch 秒数。
+            let broken: JQValue
+            if case .number(let epoch) = input {
+                broken = Self.brokenDownValue(
+                    epoch: epoch, local: name == "strflocaltime")
+            } else {
+                broken = input
+            }
+            return [.string(try Self.formatDate(
+                broken: broken, format: format,
+                local: name == "strflocaltime"))]
         case "input", "inputs", "sourceline", "input_filename",
              "getpath_":
             throw JQEngine.JQError.unsupported(name)
@@ -2784,5 +3093,498 @@ extension JQEvaluator {
                 of: "\\(.[\(index)])", with: value)
         }
         return result
+    }
+}
+
+// MARK: - 格式化字符串与日期函数
+
+extension JQEvaluator {
+    static let formatNames: Set<String> = [
+        "text", "json", "html", "uri", "csv", "tsv", "sh",
+        "base64", "base64d",
+    ]
+
+    /// @format 渲染（语义对照 jq 1.7 实测）。
+    static func formatValue(_ name: String,
+                            _ input: JQValue) throws -> String {
+        switch name {
+        case "text":
+            return interpolateText(input)
+        case "json":
+            return input.jsonText
+        case "html":
+            return interpolateText(input)
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "'", with: "&apos;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+        case "uri":
+            // jq @uri：仅 [A-Za-z0-9-_.~] 不编码，其余 %XX。
+            var out = ""
+            for byte in interpolateText(input).utf8 {
+                let scalar = UnicodeScalar(byte)
+                if CharacterSet.alphanumerics.contains(scalar)
+                    || "-_.~".contains(Character(scalar)) {
+                    out.append(Character(scalar))
+                } else {
+                    out += String(format: "%%%02X", byte)
+                }
+            }
+            return out
+        case "csv", "tsv":
+            guard case .array(let items) = input else {
+                throw JQEngine.JQError.runtime(
+                    "\(input.typeName) 不能 @\(name) 格式化，仅数组")
+            }
+            return try items.map { item in
+                switch item {
+                case .null: return ""
+                case .bool(let b): return b ? "true" : "false"
+                case .number(let n):
+                    return JQValue.number(n).jsonText
+                case .string(let text):
+                    if name == "csv" {
+                        return "\"" + text.replacingOccurrences(
+                            of: "\"", with: "\"\"") + "\""
+                    }
+                    return text
+                        .replacingOccurrences(of: "\\", with: "\\\\")
+                        .replacingOccurrences(of: "\t", with: "\\t")
+                        .replacingOccurrences(of: "\n", with: "\\n")
+                        .replacingOccurrences(of: "\r", with: "\\r")
+                case .array, .object:
+                    throw JQEngine.JQError.runtime(
+                        "@\(name) 元素须为标量")
+                }
+            }.joined(separator: name == "csv" ? "," : "\t")
+        case "sh":
+            func quote(_ value: JQValue) throws -> String {
+                switch value {
+                case .null: return "null"
+                case .bool(let b): return b ? "true" : "false"
+                case .number(let n):
+                    return JQValue.number(n).jsonText
+                case .string(let text):
+                    return "'" + text.replacingOccurrences(
+                        of: "'", with: "'\\''") + "'"
+                case .array, .object:
+                    throw JQEngine.JQError.runtime(
+                        "@sh 元素须为标量")
+                }
+            }
+            if case .array(let items) = input {
+                return try items.map(quote).joined(separator: " ")
+            }
+            return try quote(input)
+        case "base64":
+            return Data(interpolateText(input).utf8)
+                .base64EncodedString()
+        case "base64d":
+            guard case .string(let text) = input,
+                  let data = Data(base64Encoded: text),
+                  let decoded = String(data: data,
+                                       encoding: .utf8) else {
+                throw JQEngine.JQError.runtime(
+                    "@base64d 输入不是有效 base64 字符串")
+            }
+            return decoded
+        default:
+            throw JQEngine.JQError.unsupported(
+                "格式化字符串 @\(name)")
+        }
+    }
+
+    // MARK: 日期（民用历算法，不依赖时区数据库；
+    // localtime/strflocaltime 用系统当前时区偏移）
+
+    /// epoch -> [年, 月-1, 日, 时, 分, 秒, 星期(周日0), 年内日-1]。
+    static func brokenDown(epoch: Double,
+                           local: Bool) -> [Int] {
+        var seconds = Int64(epoch.rounded(.down))
+        if local {
+            seconds += Int64(TimeZone.current
+                .secondsFromGMT(for: Date(
+                    timeIntervalSince1970: epoch)))
+        }
+        let days = floorDiv(seconds, 86400)
+        let daySeconds = seconds - days * 86400
+        let (year, month, day) = civil(fromDays: days)
+        // 1970-01-01 为周四（4）。
+        let weekday = Int(((days % 7) + 7 + 4) % 7)
+        let yearStart = daysFromCivil(year: year, month: 1, day: 1)
+        return [year, month - 1, day,
+                Int(daySeconds / 3600),
+                Int(daySeconds % 3600 / 60),
+                Int(daySeconds % 60),
+                weekday, Int(days - yearStart)]
+    }
+
+    static func brokenDownValue(epoch: Double,
+                                local: Bool) -> JQValue {
+        .array(brokenDown(epoch: epoch, local: local)
+            .map { .number(Double($0)) })
+    }
+
+    static func epoch(fromBrokenDown value: JQValue) throws
+        -> Double {
+        let parts = try brokenParts(value)
+        let days = daysFromCivil(year: parts[0],
+                                 month: parts[1] + 1, day: parts[2])
+        return Double(days * 86400 + Int64(parts[3]) * 3600
+                      + Int64(parts[4]) * 60 + Int64(parts[5]))
+    }
+
+    static func brokenParts(_ value: JQValue) throws -> [Int] {
+        guard case .array(let items) = value, items.count >= 6
+        else {
+            throw JQEngine.JQError.runtime(
+                "broken-down 时间须为至少 6 元数组")
+        }
+        return try items.map { item in
+            guard case .number(let n) = item else {
+                throw JQEngine.JQError.runtime(
+                    "broken-down 时间元素须为数字")
+            }
+            return Int(n)
+        }
+    }
+
+    static func iso8601Text(epoch: Double) -> String {
+        let p = brokenDown(epoch: epoch, local: false)
+        return String(format: "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                      p[0], p[1] + 1, p[2], p[3], p[4], p[5])
+    }
+
+    /// jq fromdate 严格 "%Y-%m-%dT%H:%M:%SZ"（实测拒绝
+    /// 小数秒与时区偏移），此处同口径不放宽。
+    static func parseISO8601(_ text: String) -> Double? {
+        let chars = Array(text)
+        guard chars.count == 20, chars[4] == "-",
+              chars[7] == "-", chars[10] == "T",
+              chars[13] == ":", chars[16] == ":",
+              chars[19] == "Z" else { return nil }
+        func num(_ range: ClosedRange<Int>) -> Int? {
+            let part = String(chars[range])
+            guard part.allSatisfy({ $0.isNumber }) else {
+                return nil
+            }
+            return Int(part)
+        }
+        guard let year = num(0...3), let month = num(5...6),
+              let day = num(8...9), let hour = num(11...12),
+              let minute = num(14...15),
+              let second = num(17...18),
+              (1...12).contains(month), (1...31).contains(day),
+              hour < 24, minute < 60, second < 61 else {
+            return nil
+        }
+        let days = daysFromCivil(year: year, month: month,
+                                 day: day)
+        return Double(days * 86400 + Int64(hour) * 3600
+                      + Int64(minute) * 60 + Int64(second))
+    }
+
+    /// strftime 子集：%Y %y %C %m %d %e %H %k %I %l %M %S
+    /// %p %P %j %a %A %b %B %h %F %T %R %r %D %s %z %Z %u %w %%.
+    static func formatDate(broken: JQValue, format: String,
+                           local: Bool) throws -> String {
+        var parts = try brokenParts(broken)
+        while parts.count < 8 { parts.append(0) }
+        let epoch = try epoch(fromBrokenDown: broken)
+        // 星期/年内日缺失或为占位时由日期重算，保证 %a/%j 正确。
+        let recomputed = brokenDown(epoch: epoch, local: false)
+        parts[6] = recomputed[6]
+        parts[7] = recomputed[7]
+        let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu",
+                        "Fri", "Sat"]
+        let weekdaysFull = ["Sunday", "Monday", "Tuesday",
+                            "Wednesday", "Thursday", "Friday",
+                            "Saturday"]
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        let monthsFull = ["January", "February", "March",
+                          "April", "May", "June", "July",
+                          "August", "September", "October",
+                          "November", "December"]
+        func pad(_ value: Int, _ width: Int = 2) -> String {
+            String(format: "%0\(width)d", value)
+        }
+        var out = ""
+        var index = format.startIndex
+        while index < format.endIndex {
+            let ch = format[index]
+            index = format.index(after: index)
+            guard ch == "%", index < format.endIndex else {
+                out.append(ch)
+                continue
+            }
+            let code = format[index]
+            index = format.index(after: index)
+            let hour12 = parts[3] % 12 == 0 ? 12 : parts[3] % 12
+            switch code {
+            case "Y": out += pad(parts[0], 4)
+            case "y": out += pad(((parts[0] % 100) + 100) % 100)
+            case "C": out += pad(parts[0] / 100)
+            case "m": out += pad(parts[1] + 1)
+            case "d": out += pad(parts[2])
+            case "e": out += String(format: "%2d", parts[2])
+            case "H": out += pad(parts[3])
+            case "k": out += String(format: "%2d", parts[3])
+            case "I": out += pad(hour12)
+            case "l": out += String(format: "%2d", hour12)
+            case "M": out += pad(parts[4])
+            case "S": out += pad(parts[5])
+            case "p": out += parts[3] < 12 ? "AM" : "PM"
+            case "P": out += parts[3] < 12 ? "am" : "pm"
+            case "j": out += pad(parts[7] + 1, 3)
+            case "a": out += weekdays[parts[6] % 7]
+            case "A": out += weekdaysFull[parts[6] % 7]
+            case "b", "h": out += months[min(11, max(0, parts[1]))]
+            case "B":
+                out += monthsFull[min(11, max(0, parts[1]))]
+            case "F":
+                out += "\(pad(parts[0], 4))-\(pad(parts[1] + 1))"
+                    + "-\(pad(parts[2]))"
+            case "T":
+                out += "\(pad(parts[3])):\(pad(parts[4]))"
+                    + ":\(pad(parts[5]))"
+            case "R": out += "\(pad(parts[3])):\(pad(parts[4]))"
+            case "r":
+                out += "\(pad(hour12)):\(pad(parts[4]))"
+                    + ":\(pad(parts[5])) "
+                    + (parts[3] < 12 ? "AM" : "PM")
+            case "D":
+                out += "\(pad(parts[1] + 1))/\(pad(parts[2]))"
+                    + "/\(pad(((parts[0] % 100) + 100) % 100))"
+            case "s": out += String(Int64(epoch))
+            case "u": out += String(parts[6] == 0 ? 7 : parts[6])
+            case "w": out += String(parts[6])
+            case "z", "Z":
+                if local {
+                    let offset = TimeZone.current
+                        .secondsFromGMT(for: Date(
+                            timeIntervalSince1970: epoch))
+                    if code == "Z" {
+                        out += TimeZone.current.abbreviation(
+                            for: Date(timeIntervalSince1970: epoch))
+                            ?? ""
+                    } else {
+                        let sign = offset < 0 ? "-" : "+"
+                        let absOffset = abs(offset)
+                        out += sign + pad(absOffset / 3600)
+                            + pad(absOffset % 3600 / 60)
+                    }
+                } else {
+                    out += code == "z" ? "+0000" : "UTC"
+                }
+            case "%": out += "%"
+            case "n": out += "\n"
+            case "t": out += "\t"
+            default:
+                throw JQEngine.JQError.unsupported(
+                    "strftime 格式 %\(code)")
+            }
+        }
+        return out
+    }
+
+    /// strptime 子集（与 formatDate 对应常用码）；解析失败 nil。
+    static func parseDate(text: String,
+                          format: String) -> JQValue? {
+        var year = 1970, month = 1, day = 1
+        var hour = 0, minute = 0, second = 0
+        var pm: Bool?
+        var textIndex = text.startIndex
+        var formatIndex = format.startIndex
+        func readNumber(maxDigits: Int) -> Int? {
+            var digits = ""
+            while textIndex < text.endIndex,
+                  text[textIndex].isNumber,
+                  digits.count < maxDigits {
+                digits.append(text[textIndex])
+                textIndex = text.index(after: textIndex)
+            }
+            return digits.isEmpty ? nil : Int(digits)
+        }
+        func readWord() -> String {
+            var word = ""
+            while textIndex < text.endIndex,
+                  text[textIndex].isLetter {
+                word.append(text[textIndex])
+                textIndex = text.index(after: textIndex)
+            }
+            return word
+        }
+        let monthNames = ["jan": 1, "feb": 2, "mar": 3,
+                          "apr": 4, "may": 5, "jun": 6,
+                          "jul": 7, "aug": 8, "sep": 9,
+                          "oct": 10, "nov": 11, "dec": 12,
+                          "january": 1, "february": 2,
+                          "march": 3, "april": 4, "june": 6,
+                          "july": 7, "august": 8,
+                          "september": 9, "october": 10,
+                          "november": 11, "december": 12]
+        while formatIndex < format.endIndex {
+            let fch = format[formatIndex]
+            formatIndex = format.index(after: formatIndex)
+            if fch == " " {
+                while textIndex < text.endIndex,
+                      text[textIndex] == " " {
+                    textIndex = text.index(after: textIndex)
+                }
+                continue
+            }
+            guard fch == "%", formatIndex < format.endIndex
+            else {
+                guard textIndex < text.endIndex,
+                      text[textIndex] == fch else { return nil }
+                textIndex = text.index(after: textIndex)
+                continue
+            }
+            let code = format[formatIndex]
+            formatIndex = format.index(after: formatIndex)
+            switch code {
+            case "Y":
+                guard let v = readNumber(maxDigits: 4)
+                else { return nil }
+                year = v
+            case "y":
+                guard let v = readNumber(maxDigits: 2)
+                else { return nil }
+                year = v >= 69 ? 1900 + v : 2000 + v
+            case "m":
+                guard let v = readNumber(maxDigits: 2)
+                else { return nil }
+                month = v
+            case "d", "e":
+                while textIndex < text.endIndex,
+                      text[textIndex] == " " {
+                    textIndex = text.index(after: textIndex)
+                }
+                guard let v = readNumber(maxDigits: 2)
+                else { return nil }
+                day = v
+            case "H", "k":
+                while textIndex < text.endIndex,
+                      text[textIndex] == " " {
+                    textIndex = text.index(after: textIndex)
+                }
+                guard let v = readNumber(maxDigits: 2)
+                else { return nil }
+                hour = v
+            case "I", "l":
+                while textIndex < text.endIndex,
+                      text[textIndex] == " " {
+                    textIndex = text.index(after: textIndex)
+                }
+                guard let v = readNumber(maxDigits: 2)
+                else { return nil }
+                hour = v % 12
+            case "M":
+                guard let v = readNumber(maxDigits: 2)
+                else { return nil }
+                minute = v
+            case "S":
+                guard let v = readNumber(maxDigits: 2)
+                else { return nil }
+                second = v
+            case "p", "P":
+                let word = readWord().lowercased()
+                guard word == "am" || word == "pm"
+                else { return nil }
+                pm = word == "pm"
+            case "b", "B", "h":
+                guard let v = monthNames[readWord().lowercased()]
+                else { return nil }
+                month = v
+            case "a", "A":
+                _ = readWord()  // 星期名忽略，由日期重算
+            case "j":
+                guard let v = readNumber(maxDigits: 3)
+                else { return nil }
+                let days = daysFromCivil(year: year, month: 1,
+                                         day: 1) + Int64(v - 1)
+                let civil = civil(fromDays: days)
+                month = civil.1
+                day = civil.2
+            case "F":
+                guard let nested = parseDate(
+                    text: String(text[textIndex...]),
+                    format: "%Y-%m-%d"),
+                      let parts = try? brokenParts(nested)
+                else { return nil }
+                year = parts[0]; month = parts[1] + 1
+                day = parts[2]
+                textIndex = text.index(textIndex, offsetBy: 10,
+                                       limitedBy: text.endIndex)
+                    ?? text.endIndex
+            case "T":
+                guard let nested = parseDate(
+                    text: String(text[textIndex...]),
+                    format: "%H:%M:%S"),
+                      let parts = try? brokenParts(nested)
+                else { return nil }
+                hour = parts[3]; minute = parts[4]
+                second = parts[5]
+                textIndex = text.index(textIndex, offsetBy: 8,
+                                       limitedBy: text.endIndex)
+                    ?? text.endIndex
+            case "s":
+                guard let v = readNumber(maxDigits: 12)
+                else { return nil }
+                return brokenDownValue(epoch: Double(v),
+                                       local: false)
+            case "%":
+                guard textIndex < text.endIndex,
+                      text[textIndex] == "%" else { return nil }
+                textIndex = text.index(after: textIndex)
+            default:
+                return nil
+            }
+        }
+        if let pm, pm { hour += 12 }
+        guard (1...12).contains(month), (1...31).contains(day),
+              hour < 24, minute < 60, second < 61 else {
+            return nil
+        }
+        let days = daysFromCivil(year: year, month: month,
+                                 day: day)
+        let epoch = Double(days * 86400 + Int64(hour) * 3600
+                           + Int64(minute) * 60 + Int64(second))
+        return brokenDownValue(epoch: epoch, local: false)
+    }
+
+    static func floorDiv(_ a: Int64, _ b: Int64) -> Int64 {
+        let q = a / b
+        return (a % b != 0 && (a < 0) != (b < 0)) ? q - 1 : q
+    }
+
+    /// days since 1970-01-01 -> (年, 月, 日)（Hinnant 算法）。
+    static func civil(fromDays days: Int64) -> (Int, Int, Int) {
+        let z = days + 719468
+        let era = floorDiv(z, 146097)
+        let doe = z - era * 146097
+        let yoe = (doe - doe / 1460 + doe / 36524
+                   - doe / 146096) / 365
+        let y = yoe + era * 400
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let d = doy - (153 * mp + 2) / 5 + 1
+        let m = mp + (mp < 10 ? 3 : -9)
+        return (Int(y + (m <= 2 ? 1 : 0)), Int(m), Int(d))
+    }
+
+    static func daysFromCivil(year: Int, month: Int,
+                              day: Int) -> Int64 {
+        var y = Int64(year)
+        let m = Int64(month)
+        if m <= 2 { y -= 1 }
+        let era = floorDiv(y, 400)
+        let yoe = y - era * 400
+        let mp = m + (m > 2 ? -3 : 9)
+        let doy = (153 * mp + 2) / 5 + Int64(day) - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146097 + doe - 719468
     }
 }

@@ -167,7 +167,7 @@ impl Harness {
                 while Instant::now() < deadline {
                     match self.next_event(deadline) {
                         Ok(Event::UdpData(d)) => {
-                            got = Some(d);
+                            got = Some(d.to_vec());
                             break;
                         }
                         Ok(Event::Error(e)) => {

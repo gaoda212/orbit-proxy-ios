@@ -18,6 +18,8 @@ struct OrbitApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(state)
+                .environmentObject(state.traffic)
+                .environmentObject(state.liveRate)
                 .environmentObject(vpn)
                 // 全 App 主题色（靛蓝）；语义色见 UIHelpers.OrbitTheme。
                 .tint(OrbitTheme.accent)

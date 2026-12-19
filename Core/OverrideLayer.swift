@@ -121,8 +121,47 @@ public enum TemporaryRuleStore {
         UserDefaults(suiteName: SharedConfig.appGroup)?
             .set(data, forKey: key)
     }
+    /// 有效期预设（借鉴 Reka：1 分钟–24 小时）。
+    public static let durationPresets: [TimeInterval] = [
+        60, 5 * 60, 15 * 60, 3600, 4 * 3600, 12 * 3600,
+        24 * 3600,
+    ]
+    public static let minDuration: TimeInterval = 60
+    public static let maxDuration: TimeInterval = 24 * 3600
+
+    /// 新增一条临时规则：duration 钳制到 1 分钟–24 小时；
+    /// 规则原文先经解析校验，非法返回 nil 不入库。
+    @discardableResult
+    public static func add(raw: String, duration: TimeInterval,
+                           clearOnDisconnect: Bool = false)
+        -> TemporaryRule? {
+        let trimmed = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard SurgeParser.parse(
+            "[Rule]\n\(trimmed)\nFINAL,DIRECT")
+            .profile.rules.first != nil else { return nil }
+        let clamped = min(max(duration, minDuration),
+                          maxDuration)
+        let rule = TemporaryRule(
+            raw: trimmed,
+            expiresAt: Date().addingTimeInterval(clamped),
+            clearOnDisconnect: clearOnDisconnect)
+        save(load() + [rule])
+        return rule
+    }
+
+    /// 断开 VPN 时清除标记规则并落盘，返回清除条数。
+    /// 引擎侧同步清除见
+    /// RuleEngine.clearTemporaryRulesOnDisconnect()。
+    @discardableResult
+    public static func clearOnDisconnectRules() -> Int {
+        let rules = load()
+        let kept = rules.filter { !$0.clearOnDisconnect }
+        if kept.count != rules.count { save(kept) }
+        return rules.count - kept.count
+    }
+
     /// 解析为引擎 Rule 列表。
-    public static func engineRules() -> [Rule] {
         load().compactMap { temporary in
             SurgeParser.parse(
                 "[Rule]\n\(temporary.raw)\nFINAL,DIRECT")

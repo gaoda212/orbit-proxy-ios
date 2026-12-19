@@ -241,7 +241,7 @@ public enum SharedConfig {
         let engine = RuleEngine(profile: result.profile)
         engine.selections.merge(loadSelections()) { _, new in new }
         engine.outboundMode = outboundMode()
-        engine.temporaryRules = TemporaryRuleStore.engineRules()
+        engine.applyTemporaryRules(TemporaryRuleStore.load())
         // SCRIPT 规则求值器：脚本引擎随闭包被引擎持有；
         // $surge.setOutboundMode 等经弱引用即时作用到本引擎。
         if result.profile.scripts.contains(where: {
@@ -264,12 +264,12 @@ public enum SharedConfig {
             let errors = await GeoIPStore.shared.refresh(
                 profile: result.profile, engine: engine)
             for error in errors {
-                NSLog("[Orbit] GeoIP 刷新：\(error)")
+                OrbitLog.warn(.system, "GeoIP 刷新：\(error)")
             }
             let asnErrors = await GeoIPStore.asnShared.refresh(
                 profile: result.profile, engine: engine)
             for error in asnErrors {
-                NSLog("[Orbit] ASN 刷新：\(error)")
+                OrbitLog.warn(.system, "ASN 刷新：\(error)")
             }
         }
         if !RemoteResources.remoteResourceURLs(profile: result.profile).isEmpty {
@@ -278,7 +278,7 @@ public enum SharedConfig {
                 let errors = await RemoteResources.refresh(profile: profile,
                                                            engine: engine)
                 for error in errors {
-                    NSLog("[Orbit] 远程资源刷新：\(error)")
+                    OrbitLog.warn(.profile, "远程资源刷新：\(error)")
                 }
             }
         }

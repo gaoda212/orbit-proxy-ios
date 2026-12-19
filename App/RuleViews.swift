@@ -13,63 +13,80 @@ struct RuleListView: View {
     @State private var showNewRule = false
     @State private var editError: String?
 
-    private var entries: [ProfileTextEditor.Entry] {
-        ProfileTextEditor.entries(in: "Rule", text: state.profileText)
+    /// 规则行预解析模型：类型/值/策略在配置变化时算一次，
+    /// 行 body 不再逐行 splitTopLevel/rulePolicy 解析。
+    private struct RuleRowModel: Identifiable {
+        let index: Int
+        let entry: ProfileTextEditor.Entry
+        let type: String
+        let value: String
+        let policy: String
+        var id: String { entry.id }
     }
 
-    private var policies: [String] {
-        var seen: [String] = []
-        for entry in entries {
-            if let policy = ProfileTextEditor.rulePolicy(of: entry.content),
-               !seen.contains(policy) {
-                seen.append(policy)
+    /// 缓存的解析结果（配置文本变化时重算）：旧实现 entries/
+    /// policies/types/filteredEntries 每个计算属性都重新
+    /// 全文扫描解析，一次 body 扫 6 遍，大配置必卡。
+    @State private var entries: [ProfileTextEditor.Entry] = []
+    @State private var rowModels: [RuleRowModel] = []
+    @State private var policies: [String] = []
+    @State private var types: [String] = []
+
+    private func reloadEntries() {
+        let parsed = ProfileTextEditor.entries(
+            in: "Rule", text: state.profileText)
+        entries = parsed
+        var seenPolicies: [String] = []
+        var seenTypes: [String] = []
+        rowModels = parsed.enumerated().map { index, entry in
+            let parts = ProfileTextEditor.splitTopLevel(entry.content)
+            let type = parts.first?.uppercased() ?? ""
+            let policy = ProfileTextEditor.rulePolicy(
+                of: entry.content) ?? ""
+            let value = parts.count > 2 ? parts[1]
+                : (type == "FINAL" ? ""
+                   : (parts.count > 1 ? parts[1] : ""))
+            if !policy.isEmpty, !seenPolicies.contains(policy) {
+                seenPolicies.append(policy)
             }
+            if !seenTypes.contains(type) { seenTypes.append(type) }
+            return RuleRowModel(index: index, entry: entry,
+                                type: type, value: value,
+                                policy: policy)
         }
-        return seen
-    }
-
-    private var types: [String] {
-        var seen: [String] = []
-        for entry in entries {
-            let type = ruleType(entry)
-            if !seen.contains(type) { seen.append(type) }
-        }
-        return seen
-    }
-
-    private func ruleType(_ entry: ProfileTextEditor.Entry) -> String {
-        ProfileTextEditor.splitTopLevel(entry.content).first?
-            .uppercased() ?? ""
+        policies = seenPolicies
+        types = seenTypes
     }
 
     private var isFiltering: Bool {
         !searchText.isEmpty || policyFilter != nil || typeFilter != nil
     }
 
-    private var filteredEntries: [(index: Int, entry: ProfileTextEditor.Entry)] {
-        entries.enumerated().compactMap { index, entry in
-            if let policyFilter,
-               ProfileTextEditor.rulePolicy(of: entry.content) != policyFilter {
-                return nil
+    private var filteredModels: [RuleRowModel] {
+        rowModels.filter { model in
+            if let policyFilter, model.policy != policyFilter {
+                return false
             }
-            if let typeFilter, ruleType(entry) != typeFilter { return nil }
+            if let typeFilter, model.type != typeFilter { return false }
             if !searchText.isEmpty,
-               !entry.content.localizedCaseInsensitiveContains(searchText) {
-                return nil
+               !model.entry.content
+                   .localizedCaseInsensitiveContains(searchText) {
+                return false
             }
-            return (index: index, entry: entry)
+            return true
         }
     }
 
     var body: some View {
-        List {
+        let filtered = filteredModels
+        return List {
             if entries.isEmpty {
                 EmptyStateView(systemImage: "list.bullet.rectangle",
                                title: "没有规则",
                                message: "点右上角 + 新增规则，或到「配置 > 导入导出」导入。",
                                tint: .blue,
                                actionTitle: "新增规则") { showNewRule = true }
-            } else if filteredEntries.isEmpty {
+            } else if filtered.isEmpty {
                 EmptyStateView(systemImage: "magnifyingglass",
                                title: "没有匹配的规则",
                                message: "换个关键词或清除筛选试试。",
@@ -81,23 +98,24 @@ struct RuleListView: View {
                 }
             } else {
                 Section {
-                    ForEach(filteredEntries, id: \.entry.id) { item in
-                        ruleRow(index: item.index, entry: item.entry)
+                    ForEach(filtered) { model in
+                        ruleRow(model)
                     }
                     .onMove(perform: isFiltering ? nil : moveRules)
                     .onDelete(perform: deleteRules)
                 } header: {
                     OrbitSectionHeader(title: "规则",
                                        systemImage: "list.bullet.rectangle",
-                                       count: filteredEntries.count,
+                                       count: filtered.count,
                                        tint: .blue)
                 } footer: {
-                    Text("共 \(entries.count) 条，显示 \(filteredEntries.count) 条。规则自上而下匹配，命中第一条即决定策略；FINAL 为兜底。编辑按钮进入排序模式拖拽调整顺序\(isFiltering ? "（筛选时不可排序）" : "")；开关可临时禁用一条规则。")
+                    Text("共 \(entries.count) 条，显示 \(filtered.count) 条。规则自上而下匹配，命中第一条即决定策略；FINAL 为兜底。编辑按钮进入排序模式拖拽调整顺序\(isFiltering ? "（筛选时不可排序）" : "")；开关可临时禁用一条规则。")
                 }
             }
         }
         .orbitListStyle(accent: .blue)
-        .animation(.easeInOut(duration: 0.25), value: policyFilter)
+        .onAppear { reloadEntries() }
+        .onChange(of: state.profileText) { _ in reloadEntries() }
         .navigationTitle("规则")
         .searchable(text: $searchText, prompt: "搜索类型、域名或策略")
         .toolbar {
@@ -238,7 +256,7 @@ struct RuleListView: View {
         var newText = state.profileText
         // 从后往前删，避免 occurrence 定位漂移。
         for offset in offsets.sorted(by: >) {
-            let entry = filteredEntries[offset].entry
+            let entry = filteredModels[offset].entry
             if let updated = ProfileTextEditor.delete(entry, text: newText) {
                 newText = updated
             }
@@ -247,13 +265,12 @@ struct RuleListView: View {
         if editError != nil { state.clearUndo() }
     }
 
-    private func ruleRow(index: Int,
-                         entry: ProfileTextEditor.Entry) -> some View {
-        let parts = ProfileTextEditor.splitTopLevel(entry.content)
-        let type = ruleType(entry)
-        let policy = ProfileTextEditor.rulePolicy(of: entry.content) ?? ""
-        let value = parts.count > 2 ? parts[1]
-            : (type == "FINAL" ? "" : (parts.count > 1 ? parts[1] : ""))
+    private func ruleRow(_ model: RuleRowModel) -> some View {
+        let index = model.index
+        let entry = model.entry
+        let type = model.type
+        let policy = model.policy
+        let value = model.value
         return HStack(spacing: 10) {
             Text("\(index + 1)")
                 .font(.caption2.monospacedDigit().weight(.semibold))
@@ -328,7 +345,7 @@ struct RuleListView: View {
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                if let offset = filteredEntries.firstIndex(
+                if let offset = filteredModels.firstIndex(
                     where: { $0.entry.id == entry.id }) {
                     deleteRules(at: IndexSet([offset]))
                 }

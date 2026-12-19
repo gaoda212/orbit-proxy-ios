@@ -92,13 +92,15 @@ struct OrbitCapsuleButton: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(prominent ? Color.white : (tint ?? OrbitTheme.accent))
+        // 行内/组头小按钮数量多：用平涂着色胶囊代替逐个
+        // glassEffect（每块玻璃都是一次模糊合成，滚动时最贵）；
+        // 玻璃只留关键层（大连接卡/分段/工具栏/整行主次按钮）。
+        // 尺寸规范不变：胶囊高 32。
         .background {
-            if prominent {
-                Capsule().fill(tint ?? OrbitTheme.accent)
-            }
+            Capsule().fill(prominent
+                           ? (tint ?? OrbitTheme.accent)
+                           : (tint ?? OrbitTheme.accent).opacity(0.14))
         }
-        .liquidGlassCapsule(tint: prominent ? nil : tint?.opacity(0.35),
-                            interactive: true)
         .accessibilityLabel(title)
     }
 }
@@ -119,7 +121,10 @@ struct OrbitIconButton: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(tint ?? OrbitTheme.accent)
-        .liquidGlassCircle(interactive: true)
+        // 同胶囊按钮：列表行内图标钮用平涂圆底，不逐行上玻璃。
+        // 尺寸规范不变：36×36。
+        .background(Circle().fill(
+            (tint ?? OrbitTheme.accent).opacity(0.12)))
         .accessibilityLabel(label)
     }
 }
@@ -156,8 +161,9 @@ extension View {
     /// 功能层卡片：液态玻璃圆角矩形（iOS 26）/ 材质回退（低版本）
     /// + 一层极淡投影托起层级。应在 padding 之后调用。
     func orbitCard(tint: Color? = nil) -> some View {
+        // 不叠投影：卡片在列表/宫格里数量多，shadow 是逐卡
+        // 离屏渲染；玻璃/材质本身已有层级分离。
         liquidGlassRounded(cornerRadius: OrbitTheme.cardRadius, tint: tint)
-            .shadow(color: Color.black.opacity(0.06), radius: 10, y: 4)
     }
 
     /// 选中行背景：主题色淡染；未选中恢复系统行底色（深浅色自适应）。
@@ -178,32 +184,24 @@ private struct OrbitPageBackground: ViewModifier {
             .background {
                 ZStack {
                     Color(uiColor: .systemGroupedBackground)
-                    // 顶部渐变氛围带：给玻璃层一个可折射的彩色底，
-                    // 与旧版纯灰 grouped 背景一眼可辨（仍只是氛围，
-                    // 不冒充玻璃本身）。
+                    // 顶部渐变氛围带：给玻璃层一个可折射的彩色底
+                    // （仍只是氛围，不冒充玻璃本身）。只留两层
+                    // 全屏渐变：旧版四层径向渐变在滚动时逐帧
+                    // 全屏合成，是滑动掉帧的来源之一；也不再对
+                    // accent 做整屏渐变动画（连接状态切换时
+                    // 0.6 秒全屏重绘），直接切换。
                     LinearGradient(
                         colors: [accent.opacity(colorScheme == .dark ? 0.34 : 0.22),
                                  Color.teal.opacity(colorScheme == .dark ? 0.18 : 0.10),
                                  .clear],
                         startPoint: .topLeading, endPoint: .center)
                     RadialGradient(
-                        colors: [accent.opacity(colorScheme == .dark ? 0.38 : 0.24),
+                        colors: [accent.opacity(colorScheme == .dark ? 0.30 : 0.18),
                                  .clear],
                         center: .topTrailing,
                         startRadius: 0, endRadius: 460)
-                    RadialGradient(
-                        colors: [Color.teal.opacity(colorScheme == .dark ? 0.22 : 0.13),
-                                 .clear],
-                        center: .bottomLeading,
-                        startRadius: 0, endRadius: 420)
-                    RadialGradient(
-                        colors: [Color.purple.opacity(colorScheme == .dark ? 0.16 : 0.09),
-                                 .clear],
-                        center: .bottomTrailing,
-                        startRadius: 0, endRadius: 380)
                 }
                 .ignoresSafeArea()
-                .animation(.easeInOut(duration: 0.6), value: accent)
             }
     }
 }
@@ -227,6 +225,19 @@ func formatBytes(_ bytes: Int64) -> String {
 func formatRate(_ bytesPerSecond: Double) -> String {
     if bytesPerSecond < 1 { return "0 B/s" }
     return formatBytes(Int64(bytesPerSecond)) + "/s"
+}
+
+/// 行时间格式化（缓存 DateFormatter）：列表行不要用
+/// .formatted()，它每次 body 都新建 FormatStyle。
+private let orbitRowTimeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateStyle = .none
+    f.timeStyle = .medium
+    return f
+}()
+
+func orbitTimeString(_ date: Date) -> String {
+    orbitRowTimeFormatter.string(from: date)
 }
 
 /// 连接时长格式化：HH:MM:SS。
@@ -332,6 +343,8 @@ struct OrbitStatusDot: View {
         }
         .frame(width: 9, height: 9)
         .onAppear { restart() }
+        // 页面不可见时停掉常驻呼吸动画，避免后台持续合成。
+        .onDisappear { phase = false }
         .onChange(of: pulsing) { _ in restart() }
         .accessibilityHidden(true)
     }
@@ -360,7 +373,7 @@ struct OrbitPressButtonStyle: ButtonStyle {
 
 /// 延迟胶囊标签；nil（未测/不可达）显示灰色「—」。
 /// 圆点 + 等宽数字，宽度下限保证列表右缘对齐。
-struct LatencyPill: View {
+struct LatencyPill: View, Equatable {
     let ms: Int?
     var body: some View {
         HStack(spacing: 4) {
@@ -381,9 +394,11 @@ struct LatencyPill: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .frame(minWidth: 62)
-        // iOS 26 液态玻璃胶囊（按延迟着色），低版本材质回退，见 LiquidGlass.swift。
-        .liquidGlassCapsule(tint: ms.map { latencyColor($0).opacity(0.4) })
-        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: ms)
+        // 延迟胶囊每行一枚：平涂着色胶囊代替逐行 glassEffect
+        // （滚动列表里几十块玻璃逐帧模糊是最贵的合成）；
+        // 也不挂 spring 动画，测速批量更新时不逐行弹跳。
+        .background(Capsule().fill(
+            (ms.map(latencyColor) ?? Color.secondary).opacity(0.14)))
         .accessibilityLabel(ms.map { $0 == 0 ? "直连" : "延迟 \($0) 毫秒" }
                             ?? "延迟未测")
     }
@@ -414,7 +429,6 @@ struct LatencyBar: View {
             }
         }
         .frame(width: width, height: 5)
-        .animation(.easeInOut(duration: 0.35), value: ms)
         .accessibilityHidden(true)
     }
 }
@@ -460,8 +474,27 @@ enum NodeRegion {
         ("爱尔兰", "IE"),
     ]
 
+    /// 国旗推导缓存（节点名 -> 国旗，空串表示无地区）：
+    /// 推导要扫 50 个关键词 + 分词，行渲染每帧调用太贵；
+    /// 节点名集合有限，缓存后行 body 只剩字典查找。
+    private static var flagCache: [String: String] = [:]
+    private static let flagCacheLock = NSLock()
+
     /// 节点名对应的国旗 emoji，无可识别地区时 nil。
     static func flag(forName name: String) -> String? {
+        flagCacheLock.lock()
+        let cached = flagCache[name]
+        flagCacheLock.unlock()
+        if let cached { return cached.isEmpty ? nil : cached }
+        let flag = deriveFlag(forName: name)
+        flagCacheLock.lock()
+        if flagCache.count > 2000 { flagCache.removeAll() }
+        flagCache[name] = flag ?? ""
+        flagCacheLock.unlock()
+        return flag
+    }
+
+    private static func deriveFlag(forName name: String) -> String? {
         if let existing = existingFlag(in: name) { return existing }
         for (keyword, code) in keywords where name.contains(keyword) {
             return flagEmoji(code: code)
@@ -530,7 +563,7 @@ enum NodeRegion {
 /// 节点行左侧地区徽标：有地区显示国旗，无则协议图标；
 /// 选中/预计出口时右下角叠一枚小对勾（替代整行左侧大圆圈，
 /// 给节点名与延迟条让位）。
-struct NodeRegionBadge: View {
+struct NodeRegionBadge: View, Equatable {
     let name: String
     var kind: ProxyNode.Kind?
     var selected = false
@@ -707,7 +740,7 @@ struct StatCard: View {
 
 /// 速率迷你曲线：平滑双线（下行绿 / 上行橙）+ 下行面积填充 +
 /// 网格基线 + 末端圆点。自绘 Path 做数据绘图，避免引入 Charts 版本差异。
-struct RateSparkline: View {
+struct RateSparkline: View, Equatable {
     let samples: [TrafficSample]
     var height: CGFloat = 64
 
@@ -740,8 +773,11 @@ struct RateSparkline: View {
             }
         }
         .frame(height: height)
+        // 采样每 2 秒一帧、动画 0.45 秒插值即可（远低于
+        // 10fps 上限）；动画键用末采样 id，不再每次 body
+        // 分配速率数组。页面不可见时父级轮询已停，零重绘。
         .animation(.easeInOut(duration: 0.45),
-                   value: samples.map(\.downloadRate))
+                   value: samples.last?.id)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("速率曲线")
         .accessibilityValue(samples.last.map {
@@ -833,8 +869,8 @@ struct OrbitEditorHeader: View {
                 .font(.title2.weight(.semibold))
                 .foregroundStyle(tint)
                 .frame(width: 48, height: 48)
-                .liquidGlassCircle(tint: tint.opacity(0.35),
-                                   interactive: true)
+                // 卡片本身已是玻璃层，图标不再叠第二层玻璃。
+                .background(Circle().fill(tint.opacity(0.16)))
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.headline)
@@ -881,7 +917,9 @@ struct OrbitGlassActionTile: View {
                 .font(.system(size: compact ? 19 : 22, weight: .semibold))
                 .foregroundStyle(tint)
                 .frame(width: compact ? 44 : 52, height: compact ? 44 : 52)
-                .liquidGlassCircle(tint: tint.opacity(0.40), interactive: true)
+                // 磁贴卡片已是玻璃层，图标圆不再叠玻璃
+                // （宫格一屏十余块双层玻璃是滚动重灾区）。
+                .background(Circle().fill(tint.opacity(0.16)))
             Text(title)
                 .font(compact ? .caption.weight(.semibold)
                               : .subheadline.weight(.semibold))

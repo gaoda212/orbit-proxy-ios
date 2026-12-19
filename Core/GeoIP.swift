@@ -454,7 +454,7 @@ public final class GeoIPDatabase: @unchecked Sendable {
         do {
             return (try Data(contentsOf: url, options: .mappedIfSafe), true)
         } catch {
-            NSLog("[Orbit] GeoIP mmap 打开失败，回退整读：\(url.lastPathComponent)")
+            OrbitLog.warn(.system, "GeoIP mmap 打开失败，回退整读：\(url.lastPathComponent)")
             return (try Data(contentsOf: url), false)
         }
     }
@@ -708,7 +708,7 @@ public final class GeoIPDatabase: @unchecked Sendable {
         didLogCorruptRecord = true
         logLock.unlock()
         if shouldLog {
-            NSLog("[Orbit] GeoIP 数据库损坏，后续同类错误不再提示：\(message)")
+            OrbitLog.error(.system, "GeoIP 数据库损坏，后续同类错误不再提示：\(message)")
         }
     }
 
@@ -846,7 +846,7 @@ public final class GeoIPStore {
             setCurrent(db, source: source)
             return db
         } catch {
-            NSLog("[Orbit] \(label) 内置库加载失败：\(error)")
+            OrbitLog.warn(.system, "\(label) 内置库加载失败：\(error)")
             return nil
         }
     }
@@ -890,7 +890,7 @@ public final class GeoIPStore {
             SharedConfig.saveGeoIPStatus(status)
         }
         if let status {
-            NSLog("[Orbit] \(label) 状态：\(status)")
+            OrbitLog.info(.system, "\(label) 状态：\(status)")
         }
     }
 

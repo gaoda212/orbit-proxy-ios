@@ -37,7 +37,7 @@
 
 use std::sync::Arc;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes128Gcm, Key, Nonce};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -141,20 +141,30 @@ impl FrameEncoder {
         Self::with_salt_shaped(psk, salt, false)
     }
 
-    fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
+    /// 原地加密 buf 并返回 tag：避免每帧 sealed Vec 分配+拷贝。
+    fn seal_in_place(&mut self, buf: &mut [u8]) -> [u8; TAG_LEN] {
         let nonce = nonce_bytes(self.counter);
         self.counter += 1;
-        self.cipher
-            .encrypt(
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(
                 Nonce::from_slice(&nonce),
-                Payload { msg: plaintext, aad: &[] },
+                &[],
+                buf,
             )
-            .expect("AES-GCM seal")
+            .expect("AES-GCM seal");
+        let mut out = [0u8; TAG_LEN];
+        out.copy_from_slice(&tag);
+        out
     }
 
     /// 编码一个 payload（可为空 = 半关闭零帧；超上限自动分帧）。
     pub fn encode(&mut self, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
+        // 预分配：帧数 * (头+tag+padding 上限+tag) + payload + salt。
+        let frames = payload.len().div_ceil(MAX_PAYLOAD).max(1);
+        let mut out = Vec::with_capacity(
+            SALT_LEN + payload.len() + frames * (HEADER_LEN + 2 * TAG_LEN + 0x200),
+        );
         if self.first {
             out.extend_from_slice(&self.salt);
         }
@@ -182,38 +192,50 @@ impl FrameEncoder {
     }
 
     /// 固定 padding 长度编码（测试向量用）。
+    /// 单次分配 + 原地加密：布局 seal(头) || padding || seal(payload)，
+    /// 与原多 Vec 拼接的线格式逐字节一致（padding 随机内容除外）。
     pub fn encode_frame_with_padding(
         &mut self,
         payload: &[u8],
         pad_len: usize,
     ) -> Vec<u8> {
-        let mut header = [0u8; HEADER_LEN];
-        header[0] = 0x04;
-        header[3..5].copy_from_slice(&(pad_len as u16).to_be_bytes());
-        header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-        let sealed_header = self.seal(&header);
-        let mut sealed_payload = self.seal(payload);
-        let mut padding = crate::random_bytes(pad_len);
-        if self.shaped {
-            swap_padding(&mut padding, &mut sealed_payload);
+        let header_len = HEADER_LEN + TAG_LEN;
+        let payload_off = header_len + pad_len;
+        let mut out = vec![0u8; payload_off + payload.len() + TAG_LEN];
+        out[0] = 0x04;
+        out[3..5].copy_from_slice(&(pad_len as u16).to_be_bytes());
+        out[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        let tag = self.seal_in_place(&mut out[..HEADER_LEN]);
+        out[HEADER_LEN..header_len].copy_from_slice(&tag);
+        if pad_len > 0 {
+            getrandom::fill(&mut out[header_len..payload_off])
+                .expect("system CSPRNG unavailable");
         }
-        let mut out = Vec::with_capacity(
-            sealed_header.len() + pad_len + sealed_payload.len(),
+        out[payload_off..payload_off + payload.len()]
+            .copy_from_slice(payload);
+        let tag = self.seal_in_place(
+            &mut out[payload_off..payload_off + payload.len()],
         );
-        out.extend_from_slice(&sealed_header);
-        out.extend_from_slice(&padding);
-        out.extend_from_slice(&sealed_payload);
+        out[payload_off + payload.len()..].copy_from_slice(&tag);
+        if self.shaped && pad_len > 0 {
+            let (head, sealed_payload) = out.split_at_mut(payload_off);
+            swap_padding(&mut head[header_len..], sealed_payload);
+        }
         out
     }
 }
 
 /// 一方向的帧解码器：喂任意分片，产出明文 payload 列表。
 /// 空 payload 帧以空 Vec 产出（半关闭信号），调用方据此 EOF。
+/// 游标推进 + 原地解密：此前每帧 drain(..need).collect() 既
+/// 分配又搬移剩余缓冲；现在只在游标过半时偶尔压实一次。
 pub struct FrameDecoder {
     psk: Vec<u8>,
     cipher: Option<Aes128Gcm>,
     counter: u64,
     buf: Vec<u8>,
+    /// buf 中已消费前缀长度（游标）。
+    pos: usize,
     /// 已解密的帧头 (pad_len, payload_len)，等待帧体到齐。
     pending: Option<(usize, usize)>,
     shaped: bool,
@@ -230,33 +252,57 @@ impl FrameDecoder {
             cipher: None,
             counter: 0,
             buf: Vec::new(),
+            pos: 0,
             pending: None,
             shaped,
         }
     }
 
-    fn open(&mut self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+    /// 原地解密 buf[start..start+len]（尾随 TAG_LEN 字节为 tag），
+    /// 明文留在原地。
+    fn open_in_place(
+        &mut self,
+        start: usize,
+        len: usize,
+    ) -> Result<(), String> {
         let nonce = nonce_bytes(self.counter);
         self.counter += 1;
+        let (body, tag) = self.buf[start..start + len + TAG_LEN]
+            .split_at_mut(len);
+        let tag = aes_gcm::Tag::from_slice(tag);
         self.cipher
             .as_ref()
             .expect("cipher set")
-            .decrypt(
+            .decrypt_in_place_detached(
                 Nonce::from_slice(&nonce),
-                Payload { msg: sealed, aad: &[] },
+                &[],
+                body,
+                tag,
             )
-            .map_err(|_| "snell AEAD 解密失败（psk 不符或线格式不符）".to_string())
+            .map_err(|_| {
+                "snell AEAD 解密失败（psk 不符或线格式不符）".to_string()
+            })
     }
 
     pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        // 压实：游标已消费过半才搬移，避免每帧 memmove。
+        if self.pos > 0 && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
         loop {
+            let avail = self.buf.len() - self.pos;
             if self.cipher.is_none() {
-                if self.buf.len() < SALT_LEN {
+                if avail < SALT_LEN {
                     break;
                 }
-                let salt: Vec<u8> = self.buf.drain(..SALT_LEN).collect();
+                let mut salt = [0u8; SALT_LEN];
+                salt.copy_from_slice(
+                    &self.buf[self.pos..self.pos + SALT_LEN],
+                );
+                self.pos += SALT_LEN;
                 let key = derive_key(&self.psk, &salt)?;
                 self.cipher =
                     Some(Aes128Gcm::new(Key::<Aes128Gcm>::from_slice(&key)));
@@ -264,15 +310,15 @@ impl FrameDecoder {
             }
             if self.pending.is_none() {
                 let need = HEADER_LEN + TAG_LEN;
-                if self.buf.len() < need {
+                if avail < need {
                     break;
                 }
-                let sealed: Vec<u8> = self.buf.drain(..need).collect();
-                let header = self.open(&sealed)?;
-                if header.len() != HEADER_LEN || header[0] != 0x04 {
+                self.open_in_place(self.pos, HEADER_LEN)?;
+                let header = &self.buf[self.pos..self.pos + HEADER_LEN];
+                if header[0] != 0x04 {
                     return Err(format!(
                         "snell 帧头不符：{:02x?}",
-                        &header[..header.len().min(7)]
+                        &header[..7]
                     ));
                 }
                 let pad_len =
@@ -284,23 +330,33 @@ impl FrameDecoder {
                         "snell payload 过大：{payload_len} > {MAX_PAYLOAD}"
                     ));
                 }
+                self.pos += need;
                 self.pending = Some((pad_len, payload_len));
                 continue;
             }
             let (pad_len, payload_len) = self.pending.unwrap();
             let need = pad_len + payload_len + TAG_LEN;
-            if self.buf.len() < need {
+            if avail < need {
                 break;
             }
-            let mut body: Vec<u8> = self.buf.drain(..need).collect();
-            let mut sealed_payload = body.split_off(pad_len);
-            let mut padding = body;
-            if self.shaped {
-                swap_padding(&mut padding, &mut sealed_payload);
+            if self.shaped && pad_len > 0 {
+                let (padding, sealed_payload) = self.buf
+                    [self.pos..self.pos + need]
+                    .split_at_mut(pad_len);
+                swap_padding(padding, sealed_payload);
             }
-            let payload = self.open(&sealed_payload)?;
+            let payload_start = self.pos + pad_len;
+            self.open_in_place(payload_start, payload_len)?;
+            let payload =
+                self.buf[payload_start..payload_start + payload_len]
+                    .to_vec();
+            self.pos += need;
             self.pending = None;
             out.push(payload);
+        }
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
         }
         Ok(out)
     }
@@ -1046,20 +1102,42 @@ fn pool_key(cfg: &NodeConfig) -> String {
 
 fn pool_take(cfg: &NodeConfig) -> Option<SnellStream> {
     let mut pool = reuse_pool().lock().ok()?;
-    let entries = pool.get_mut(&pool_key(cfg))?;
+    let key = pool_key(cfg);
+    let entries = pool.get_mut(&key)?;
+    let mut taken = None;
     while let Some((stream, at)) = entries.pop() {
         if at.elapsed() < std::time::Duration::from_secs(60) {
-            return Some(stream);
+            taken = Some(stream);
+            break;
         }
     }
-    None
+    // 空条目连 key 一起回收，避免节点变更后 key 无界累积。
+    if pool.get(&key).is_some_and(|e| e.is_empty()) {
+        pool.remove(&key);
+    }
+    taken
 }
 
 fn pool_put(cfg: &NodeConfig, stream: SnellStream) {
     if let Ok(mut pool) = reuse_pool().lock() {
+        // 总量上限 32 条（每节点 8 条）：多节点轮换时池不无界
+        // 占用连接与缓冲；入池时顺带清过期条目。
+        const MAX_POOL_TOTAL: usize = 32;
+        let now = std::time::Instant::now();
+        pool.retain(|_, entries| {
+            entries.retain(|(_, at)| {
+                now.duration_since(*at)
+                    < std::time::Duration::from_secs(60)
+            });
+            !entries.is_empty()
+        });
+        let total: usize = pool.values().map(|e| e.len()).sum();
+        if total >= MAX_POOL_TOTAL {
+            return;
+        }
         let entries = pool.entry(pool_key(cfg)).or_default();
         if entries.len() < 8 {
-            entries.push((stream, std::time::Instant::now()));
+            entries.push((stream, now));
         }
     }
 }
@@ -1147,7 +1225,7 @@ pub async fn run_tcp(
                 sink(conn_id, Event::Closed);
                 return Ok(());
             }
-            sink(conn_id, Event::Data(payload));
+            sink(conn_id, Event::Data(bytes::Bytes::from(payload)));
         }
         let mut write_closed = false;
         loop {
@@ -1156,7 +1234,51 @@ pub async fn run_tcp(
                     match cmd {
                         Some(StreamCmd::Data(data)) => {
                             if !write_closed {
-                                stream.write_payload(&data).await?;
+                                // 批量合并已就绪块为一次 write_payload
+                                // （编码器内部按 MAX_PAYLOAD 分帧，
+                                // 线格式不变；减少 AEAD 帧与写次数）。
+                                // 此前本泵不发 Writable，队列满时
+                                // Swift 侧会一直等——现补齐背压信号。
+                                let mut merged = data;
+                                let mut deferred: Option<StreamCmd> =
+                                    None;
+                                while merged.len() < 256 * 1024 {
+                                    match rx.try_recv() {
+                                        Ok(StreamCmd::Data(extra)) => {
+                                            merged.extend_from_slice(
+                                                &extra,
+                                            );
+                                        }
+                                        Ok(other) => {
+                                            deferred = Some(other);
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                stream.write_payload(&merged).await?;
+                                if rx.is_empty() {
+                                    sink(conn_id, Event::Writable);
+                                }
+                                match deferred {
+                                    Some(StreamCmd::CloseWrite) => {
+                                        write_closed = true;
+                                        if cfg.reuse {
+                                            let _ = stream
+                                                .write_payload(&[])
+                                                .await;
+                                        } else {
+                                            let _ = stream
+                                                .write_half
+                                                .shutdown()
+                                                .await;
+                                        }
+                                    }
+                                    Some(StreamCmd::Cancel) => {
+                                        return Ok(());
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         Some(StreamCmd::CloseWrite) => {
@@ -1189,7 +1311,7 @@ pub async fn run_tcp(
                                     }
                                     return Ok(());
                                 }
-                                sink(conn_id, Event::Data(payload));
+                                sink(conn_id, Event::Data(bytes::Bytes::from(payload)));
                             }
                         }
                     }
@@ -1256,7 +1378,7 @@ pub async fn run_udp(
                                     match parse_udp_response(&plain_buf)? {
                                         Some((_h, _p, data, used)) => {
                                             plain_buf.drain(..used);
-                                            sink(conn_id, Event::UdpData(data));
+                                            sink(conn_id, Event::UdpData(bytes::Bytes::from(data)));
                                         }
                                         None => break,
                                     }

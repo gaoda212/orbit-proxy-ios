@@ -32,3 +32,13 @@
 
 按钮统一液态玻璃规范（主 50 / 次 44 / 胶囊 32 / 图标 36），
 见 App/UIHelpers.swift 的 OrbitButtonMetrics。
+
+## Reka 参考（2026-12-19）
+
+Reka（getreka.com，iPhone/iPad/Mac 代理 App，文档公开、源码未确认
+开源）只借鉴设计组织，不搬代码/文案。借鉴落地：请求/日志列表
+live 刷新但滚动即冻结、点横幅恢复；诊断概览四瓷砖（最近请求/
+连接/DNS 结果/日志）+ 一键结论（Network OK/问题清单）；Explain
+Route、临时规则（1 分钟–24 小时、断开清除）、规则命中计数、
+DNS 来源记录、连接阶段耗时与内存采样日志。未做：Tools 独立
+一级页、连接 Timeline 视图、HTTP body 捕获详情。

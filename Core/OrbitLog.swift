@@ -164,6 +164,21 @@ public enum OrbitLog {
         log(.error, category, message)
     }
 
+    private static var warnedOnceKeys: Set<String> = []
+
+    /// 同 key 只记一次的 warn（热路径重复提示防刷屏/防落盘 IO
+    /// 放大；key 表上限 256，满后新 key 不再记录）。
+    public static func warnOnce(_ key: String,
+                                _ category: Category,
+                                _ message: String) {
+        lock.lock()
+        let first = !warnedOnceKeys.contains(key)
+            && warnedOnceKeys.count < 256
+        if first { warnedOnceKeys.insert(key) }
+        lock.unlock()
+        if first { warn(category, message) }
+    }
+
     private static func appendToFile(_ entry: Entry) {
         guard let url = logURL,
               let data = try? JSONEncoder().encode(entry) else { return }

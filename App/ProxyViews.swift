@@ -41,7 +41,54 @@ struct ProxyListView: View {
         }
     }
 
+    /// 一次 body 只算一遍的派生数据：过滤/排序结果 +
+    /// 名称查找字典 + 每组已排序成员 + 每组预计出口。
+    /// 旧实现每个计算属性在 body 里被反复求值，每行再做
+    /// 多次线性查找（proxy(named:)）与递归出口解析，
+    /// 节点多时滑动必卡。
+    private struct Derived {
+        var groups: [ProxyGroup]
+        var nodes: [ProxyNode]
+        var nodeByName: [String: ProxyNode]
+        var groupByName: [String: ProxyGroup]
+        var membersByGroup: [String: [String]]
+        var resolvedByGroup: [String: String]
+    }
+
+    private var derived: Derived {
+        let groups = filteredGroups
+        var nodeByName = Dictionary(
+            state.profile.proxies.map { ($0.name, $0) },
+            uniquingKeysWith: { first, _ in first })
+        // 内置策略与 proxy(named:) 同口径（大小写不敏感的
+        // direct/reject/cellular 在行内以大写成员名出现）。
+        if nodeByName["DIRECT"] == nil { nodeByName["DIRECT"] = .direct }
+        if nodeByName["REJECT"] == nil { nodeByName["REJECT"] = .reject }
+        if nodeByName["CELLULAR"] == nil { nodeByName["CELLULAR"] = .cellular }
+        let groupByName = Dictionary(
+            state.profile.groups.map { ($0.name, $0) },
+            uniquingKeysWith: { first, _ in first })
+        var membersByGroup: [String: [String]] = [:]
+        var resolvedByGroup: [String: String] = [:]
+        for group in groups {
+            membersByGroup[group.name] = sortedMembers(group)
+            resolvedByGroup[group.name] =
+                state.resolvedNodeName(policy: group.name)
+        }
+        return Derived(groups: groups,
+                       nodes: sortedNodes(filteredNodes),
+                       nodeByName: nodeByName,
+                       groupByName: groupByName,
+                       membersByGroup: membersByGroup,
+                       resolvedByGroup: resolvedByGroup)
+    }
+
     private var content: some View {
+        let data = derived
+        return content(data)
+    }
+
+    private func content(_ data: Derived) -> some View {
             List {
                 if state.profile.groups.isEmpty && state.profile.proxies.isEmpty {
                     EmptyStateView(systemImage: "point.3.connected.trianglepath.dotted",
@@ -52,26 +99,26 @@ struct ProxyListView: View {
                                    secondaryActionTitle: "新增节点",
                                    secondaryAction: { showNewNode = true },
                                    action: { showSubscriptionImport = true })
-                } else if !searchText.isEmpty, filteredGroups.isEmpty,
-                          filteredNodes.isEmpty {
+                } else if !searchText.isEmpty, data.groups.isEmpty,
+                          data.nodes.isEmpty {
                     EmptyStateView(systemImage: "magnifyingglass",
                                    title: "没有匹配的策略组或节点",
                                    message: "换个关键词试试，或清除搜索查看全部策略组与节点。",
                                    tint: .teal,
                                    actionTitle: "清除搜索") { searchText = "" }
                 }
-                ForEach(filteredGroups) { group in
-                    groupSection(group)
+                ForEach(data.groups) { group in
+                    groupSection(group, data: data)
                 }
-                if !filteredNodes.isEmpty {
+                if !data.nodes.isEmpty {
                     Section {
-                        ForEach(sortedNodes(filteredNodes)) { node in
+                        ForEach(data.nodes) { node in
                             nodeRow(node, group: nil)
                         }
                     } header: {
                         OrbitSectionHeader(title: "全部节点",
                                            systemImage: "server.rack",
-                                           count: filteredNodes.count,
+                                           count: data.nodes.count,
                                            tint: .teal)
                     }
                 }
@@ -233,10 +280,12 @@ struct ProxyListView: View {
     // MARK: - 策略组
 
     @ViewBuilder
-    private func groupSection(_ group: ProxyGroup) -> some View {
+    private func groupSection(_ group: ProxyGroup,
+                              data: Derived) -> some View {
         Section {
-            ForEach(sortedMembers(group), id: \.self) { member in
-                memberRow(member, group: group)
+            ForEach(data.membersByGroup[group.name] ?? group.members,
+                    id: \.self) { member in
+                memberRow(member, group: group, data: data)
             }
             if group.members.isEmpty {
                 HStack(spacing: 8) {
@@ -259,7 +308,7 @@ struct ProxyListView: View {
         } header: {
             groupHeader(group)
         } footer: {
-            groupFooter(group)
+            groupFooter(group, data: data)
         }
     }
 
@@ -316,8 +365,9 @@ struct ProxyListView: View {
     }
 
     @ViewBuilder
-    private func groupFooter(_ group: ProxyGroup) -> some View {
-        let resolved = state.resolvedNodeName(policy: group.name)
+    private func groupFooter(_ group: ProxyGroup,
+                             data: Derived) -> some View {
+        let resolved = data.resolvedByGroup[group.name] ?? group.name
         switch group.kind {
         case .select:
             Text("点选成员切换；当前预计出口：\(resolved)")
@@ -335,14 +385,19 @@ struct ProxyListView: View {
     }
 
     @ViewBuilder
-    private func memberRow(_ member: String, group: ProxyGroup) -> some View {
+    private func memberRow(_ member: String, group: ProxyGroup,
+                           data: Derived) -> some View {
+        // 行内只做字典查找，不再线性扫 proxies/groups、
+        // 不再递归解析出口（派生数据已在 body 入口算好）。
+        let node = data.nodeByName[member]
+        let subgroup = data.groupByName[member]
         let isSelected = group.kind == .select && state.selections[group.name] == member
         let isResolved = group.kind != .select
-            && state.resolvedNodeName(policy: group.name) == member
+            && data.resolvedByGroup[group.name] == member
         Button {
             if group.kind == .select {
                 state.select(group: group.name, member: member)
-            } else if let node = state.profile.proxy(named: member) {
+            } else if let node {
                 detailNode = node
             }
         } label: {
@@ -351,22 +406,20 @@ struct ProxyListView: View {
                 // 选中/预计出口以徽标右下小对勾标示。
                 NodeRegionBadge(
                     name: member,
-                    kind: state.profile.proxy(named: member)?.kind,
-                    selected: isSelected || isResolved)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.7),
-                               value: isSelected || isResolved)
+                    kind: node?.kind,
+                    selected: isSelected || isResolved).equatable()
                 VStack(alignment: .leading, spacing: 2) {
                     Text(member)
                         .fontWeight((isSelected || isResolved) ? .semibold : .regular)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if let node = state.profile.proxy(named: member), let host = node.host {
+                    if let node, let host = node.host {
                         Text("\(node.kind.rawValue) · \(host):\(node.port.map(String.init) ?? "")")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                    } else if state.profile.group(named: member) != nil {
+                    } else if subgroup != nil {
                         Text("策略组 → \(state.resolvedNodeName(policy: member))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -374,9 +427,8 @@ struct ProxyListView: View {
                     }
                 }
                 Spacer()
-                if let node = state.profile.proxy(named: member),
-                   node.kind != .direct, node.kind != .reject {
-                    LatencyPill(ms: state.latencies[member])
+                if let node, node.kind != .direct, node.kind != .reject {
+                    LatencyPill(ms: state.latencies[member]).equatable()
                 }
             }
             .padding(.vertical, 2)
@@ -387,15 +439,14 @@ struct ProxyListView: View {
         .overlay(alignment: .trailing) {
             // 可见铅笔编辑钮（不藏长按）：节点进节点编辑，
             // 子策略组进组编辑；DIRECT/REJECT 不可编辑不显示。
-            if let node = state.profile.proxy(named: member),
-               node.kind != .direct, node.kind != .reject {
+            if let node, node.kind != .direct, node.kind != .reject {
                 OrbitIconButton(systemImage: "pencil",
                                 label: "编辑节点 \(member)",
                                 tint: .teal) {
                     editingNode = node
                 }
                 .offset(x: 6)
-            } else if let subgroup = state.profile.group(named: member) {
+            } else if let subgroup {
                 OrbitIconButton(systemImage: "pencil",
                                 label: "编辑策略组 \(member)") {
                     editingGroup = subgroup
@@ -404,8 +455,7 @@ struct ProxyListView: View {
             }
         }
         .swipeActions(edge: .trailing) {
-            if let node = state.profile.proxy(named: member),
-               node.kind != .direct, node.kind != .reject {
+            if let node, node.kind != .direct, node.kind != .reject {
                 Button(role: .destructive) {
                     deletingNode = node
                 } label: {
@@ -417,7 +467,7 @@ struct ProxyListView: View {
                     Label("编辑", systemImage: "pencil")
                 }
                 .tint(.blue)
-            } else if let subgroup = state.profile.group(named: member) {
+            } else if let subgroup {
                 Button(role: .destructive) {
                     deletingGroup = subgroup
                 } label: {
@@ -432,8 +482,7 @@ struct ProxyListView: View {
             }
         }
         .swipeActions(edge: .leading) {
-            if let node = state.profile.proxy(named: member),
-               node.kind != .direct, node.kind != .reject {
+            if let node, node.kind != .direct, node.kind != .reject {
                 Button {
                     Task { await state.testNode(node) }
                 } label: {
@@ -443,10 +492,9 @@ struct ProxyListView: View {
             }
         }
         .contextMenu {
-            if let node = state.profile.proxy(named: member),
-               node.kind != .direct, node.kind != .reject {
+            if let node, node.kind != .direct, node.kind != .reject {
                 nodeActions(node)
-            } else if let subgroup = state.profile.group(named: member) {
+            } else if let subgroup {
                 Button {
                     editingGroup = subgroup
                 } label: {
@@ -460,7 +508,6 @@ struct ProxyListView: View {
             }
         }
         .orbitRowBackground(selected: isSelected || isResolved)
-        .animation(.easeInOut(duration: 0.25), value: isSelected || isResolved)
         .accessibilityAddTraits((isSelected || isResolved) ? .isSelected : [])
     }
 
@@ -469,7 +516,7 @@ struct ProxyListView: View {
             detailNode = node
         } label: {
             HStack(spacing: 10) {
-                NodeRegionBadge(name: node.name, kind: node.kind)
+                NodeRegionBadge(name: node.name, kind: node.kind).equatable()
                 VStack(alignment: .leading, spacing: 2) {
                     Text(node.name)
                         .fontWeight(.medium)
@@ -484,7 +531,7 @@ struct ProxyListView: View {
                     }
                 }
                 Spacer()
-                LatencyPill(ms: state.latencies[node.name])
+                LatencyPill(ms: state.latencies[node.name]).equatable().equatable()
             }
             .padding(.vertical, 2)
             .contentShape(Rectangle())
@@ -608,10 +655,11 @@ struct ProxyListView: View {
             ? group.members
             : group.members.filter { $0.localizedCaseInsensitiveContains(searchText) }
         if hideUnreachable, !state.latencies.isEmpty {
+            let groupNames = Set(state.profile.groups.map(\.name))
             members = members.filter {
                 $0 == "DIRECT" || $0 == "REJECT"
                     || state.latencies[$0] != nil
-                    || state.profile.group(named: $0) != nil
+                    || groupNames.contains($0)
             }
         }
         guard sortByLatency else { return members }
@@ -665,7 +713,7 @@ struct NodeDetailView: View {
                                 .lineLimit(2)
                             HStack(spacing: 6) {
                                 KindBadge(text: node.kind.rawValue)
-                                LatencyPill(ms: state.latencies[node.name])
+                                LatencyPill(ms: state.latencies[node.name]).equatable()
                             }
                         }
                         Spacer()
@@ -698,7 +746,7 @@ struct NodeDetailView: View {
                     HStack {
                         Text("延迟")
                         Spacer()
-                        LatencyPill(ms: state.latencies[node.name])
+                        LatencyPill(ms: state.latencies[node.name]).equatable()
                     }
                 } header: {
                     OrbitSectionHeader(title: "节点", systemImage: "server.rack",
