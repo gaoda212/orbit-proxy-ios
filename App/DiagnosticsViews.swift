@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - 诊断页与实时视图组件
 //
-// 本文件新增（尚未接线，入口建议见子任务报告）：
+// 本文件包含（入口：首页快捷宫格「诊断」push 进入）：
 // - DiagnosticsView：诊断二级页，概览（出站模式 / 近 60 秒流量图 /
 //   订阅用量 / DNS 与 Fake-IP / 规则命中行号 / 脚本日志）+
 //   连接、请求、DNS、日志四个实时分段。
@@ -164,6 +164,21 @@ struct DiagnosticsView: View {
     @ViewBuilder
     private var overviewSections: some View {
         Section {
+            EngineStatusCard(records: state.trafficRecords,
+                             dnsConfig: dnsConfig,
+                             logEntries: logEntries,
+                             isConnected: vpn.isOn)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                          bottom: 6, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+        } header: {
+            OrbitSectionHeader(title: "引擎状况",
+                               systemImage: "cpu.fill",
+                               tint: OrbitTheme.success)
+        }
+
+        Section {
             OutboundModeCard(profile: state.profile)
                 .listRowInsets(EdgeInsets(top: 6, leading: 16,
                                           bottom: 6, trailing: 16))
@@ -302,7 +317,7 @@ struct OutboundModeCard: View {
 
     /// 展示顺序固定为 规则 / 全局 / 直连（与 allCases 的
     /// rule/direct/globalProxy 声明序不同，按用户心智排）。
-    private static let displayModes: [OutboundMode] =
+    static let displayModes: [OutboundMode] =
         [.rule, .globalProxy, .direct]
 
     var body: some View {
@@ -323,26 +338,8 @@ struct OutboundModeCard: View {
                     .contentTransition(.numericText())
             }
             // 醒目玻璃胶囊三模式切换（规则 / 全局 / 直连），
-            // 首页与诊断页共用本卡，不再藏在设置页 Picker 里。
-            OrbitGlassSegmentedControl(
-                items: Self.displayModes.map {
-                    .init(title: $0.shortName, systemImage: $0.systemImage)
-                },
-                selection: Binding(
-                    get: { Self.displayModes.firstIndex(of: mode) ?? 0 },
-                    set: { mode = Self.displayModes[$0] }),
-                tint: OrbitTheme.accent)
-            Text(mode.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if mode == .globalProxy {
-                Label("全局目标：\(OutboundModeDecider.globalPolicy(profile: profile))",
-                      systemImage: "globe")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(OrbitTheme.accent)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
+            // 首页大连接卡与本卡共用同一组件与持久化口径。
+            OutboundModeSegmented(profile: profile, mode: $mode)
             Text("切换后运行中的隧道需重启连接生效。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -362,6 +359,320 @@ struct OutboundModeCard: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("出站模式，当前\(mode.displayName)")
+    }
+}
+
+
+/// 出站模式分段控件（规则 / 全局 / 直连）+ 模式说明 +
+/// 全局目标。首页大连接卡内嵌与诊断页 OutboundModeCard
+/// 共用；持久化由调用方 onChange 写 SharedConfig，
+/// 与设置页 Picker、脚本 $surge.setOutboundMode 同一存储。
+struct OutboundModeSegmented: View {
+    let profile: Profile
+    @Binding var mode: OutboundMode
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            OrbitGlassSegmentedControl(
+                items: OutboundModeCard.displayModes.map {
+                    .init(title: $0.shortName, systemImage: $0.systemImage)
+                },
+                selection: Binding(
+                    get: {
+                        OutboundModeCard.displayModes
+                            .firstIndex(of: mode) ?? 0
+                    },
+                    set: { mode = OutboundModeCard.displayModes[$0] }),
+                tint: OrbitTheme.accent)
+            Text(mode.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if mode == .globalProxy {
+                Label("全局目标：\(OutboundModeDecider.globalPolicy(profile: profile))",
+                      systemImage: "globe")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(OrbitTheme.accent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: mode)
+    }
+}
+
+// MARK: - 引擎状况卡
+
+/// 引擎状况纯解析（可单测）：从共享日志里取 Tunnel 进程
+/// 最近一次内存自检值。MemoryGuard.logFootprint 的文案为
+/// 「内存 X.XMB（上下文，扩展上限约 50MB）」，进程字段为
+/// Tunnel；解析不到返回 nil，界面如实标注来源、不编造。
+enum EngineStatusParser {
+    static func tunnelMemory(
+        entries: [OrbitLog.Entry]
+    ) -> (megabytes: Double, at: Date)? {
+        // loadEntries 最新在前，首个命中即最近一次自检。
+        for entry in entries
+        where entry.process == "Tunnel"
+            && entry.category == .memory {
+            if let mb = memoryMegabytes(in: entry.message) {
+                return (mb, entry.time)
+            }
+        }
+        return nil
+    }
+
+    static func memoryMegabytes(in message: String) -> Double? {
+        guard let marker = message.range(of: "内存 ") else { return nil }
+        let tail = message[marker.upperBound...]
+        var number = ""
+        for character in tail {
+            if character.isNumber || character == "." {
+                number.append(character)
+            } else {
+                break
+            }
+        }
+        guard tail.dropFirst(number.count).hasPrefix("MB") else {
+            return nil
+        }
+        return Double(number)
+    }
+
+    /// 内存占比与分档色阈值（MB）：>40 红、>30 黄、其余绿，
+    /// 与 MemoryGuard.logFootprint 的日志分级口径一致。
+    static func memoryLevel(megabytes: Double) -> Int {
+        megabytes > 40 ? 2 : (megabytes > 30 ? 1 : 0)
+    }
+}
+
+/// 引擎状况卡（诊断页概览顶部）：内存占用/剩余（50MB 上限）、
+/// 连接记录、DNS 缓存、预留地址（Fake-IP）、DNS 错误、
+/// 解析器统计。数据来源如实标注：
+/// - 内存优先取共享日志中 Tunnel 最近自检值；读不到时显示
+///   App 进程 phys_footprint 并注明非 Tunnel 占用；
+/// - DNS 缓存/解析器统计经 LocalAPIRPC GET /v1/dns 向运行中
+///   隧道取真实计数，隧道未运行/无响应显示「—」；
+/// - 连接数为已记录请求数（无活跃连接数数据源，不冒充）；
+/// - Fake-IP 已分配数无数据源，只显示配置网段。
+struct EngineStatusCard: View {
+    let records: [TrafficRecord]
+    let dnsConfig: DNSConfig
+    let logEntries: [OrbitLog.Entry]
+    let isConnected: Bool
+
+    @State private var dnsCacheStats: [String: Int]?
+    @State private var appMemoryMB = MemoryGuard.footprintMB()
+
+    private static let limitMB: Double = 50
+
+    private var tunnelMemory: (megabytes: Double, at: Date)? {
+        EngineStatusParser.tunnelMemory(entries: logEntries)
+    }
+    private var primaryMemoryMB: Double {
+        tunnelMemory?.megabytes ?? appMemoryMB
+    }
+    private var memoryColor: Color {
+        switch EngineStatusParser.memoryLevel(
+            megabytes: primaryMemoryMB) {
+        case 2: return OrbitTheme.danger
+        case 1: return OrbitTheme.warning
+        default: return OrbitTheme.success
+        }
+    }
+    private var dnsErrorCount: Int {
+        logEntries.filter { $0.category == .dns && $0.level == .error }
+            .count
+    }
+    private var dnsWarnCount: Int {
+        logEntries.filter { $0.category == .dns && $0.level == .warn }
+            .count
+    }
+    private var failedCount: Int { records.filter(\.failed).count }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                OrbitIconBadge(systemImage: "cpu.fill",
+                               tint: memoryColor, size: 28)
+                Text("引擎状况").font(.headline)
+                Spacer()
+                Text(isConnected ? "隧道运行中" : "隧道未连接")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isConnected
+                                     ? OrbitTheme.success : .secondary)
+            }
+            memoryBlock
+            Divider()
+            statusRow(title: "连接数", systemImage: "arrow.up.arrow.down",
+                      tint: .orange,
+                      value: "\(records.count) 条记录"
+                          + (failedCount > 0
+                             ? " · 失败 \(failedCount)" : ""))
+            statusRow(title: "DNS 缓存", systemImage: "tray.full.fill",
+                      tint: .teal, value: dnsCacheText)
+            statusRow(title: "预留地址 (Fake-IP)",
+                      systemImage: "theatermasks", tint: .purple,
+                      value: dnsConfig.fakeIPEnabled
+                          ? dnsConfig.fakeIPRange : "未启用")
+            statusRow(title: "DNS 错误",
+                      systemImage: "exclamationmark.triangle.fill",
+                      tint: dnsErrorCount > 0
+                          ? OrbitTheme.danger : .secondary,
+                      value: "\(dnsErrorCount) 错误 · \(dnsWarnCount) 警告")
+            statusRow(title: "解析器统计", systemImage: "network",
+                      tint: .blue, value: resolverText)
+            Text(sourceNote)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(maxWidth: 760, alignment: .leading)
+        .orbitCard(tint: memoryColor.opacity(0.18))
+        .frame(maxWidth: .infinity)
+        .animation(.easeInOut(duration: 0.35), value: primaryMemoryMB)
+        .task(id: isConnected) {
+            appMemoryMB = MemoryGuard.footprintMB()
+            while !Task.isCancelled {
+                await fetchDNSStats()
+                appMemoryMB = MemoryGuard.footprintMB()
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("引擎状况，内存 \(memoryText)")
+    }
+
+    private var memoryText: String {
+        String(format: "%.1f MB", primaryMemoryMB)
+    }
+
+    private var memoryBlock: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(memoryText)
+                    .font(.system(.title, design: .rounded)
+                        .weight(.bold).monospacedDigit())
+                    .foregroundStyle(memoryColor)
+                    .contentTransition(.numericText())
+                Text("/ \(Int(Self.limitMB)) MB 上限")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("剩余 \(String(format: "%.1f", max(0, Self.limitMB - primaryMemoryMB))) MB")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(memoryColor)
+                    .contentTransition(.numericText())
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.16))
+                    Capsule()
+                        .fill(memoryColor.gradient)
+                        .frame(width: max(
+                            8, geo.size.width
+                                * CGFloat(min(1, primaryMemoryMB
+                                              / Self.limitMB))))
+                }
+            }
+            .frame(height: 10)
+            .accessibilityHidden(true)
+            Text(memorySourceText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var memorySourceText: String {
+        if let tunnelMemory {
+            return "Tunnel 进程占用（共享日志最近自检 "
+                + tunnelMemory.at.formatted(date: .omitted,
+                                            time: .standard)
+                + "）；>30 MB 黄、>40 MB 红。"
+        }
+        return "App 进程占用（phys_footprint）；Tunnel 占用暂无"
+            + "共享日志记录，连接后周期自检会写入。"
+    }
+
+    private var dnsCacheText: String {
+        guard let stats = dnsCacheStats,
+              let entries = stats["entries"] else {
+            return isConnected ? "—（暂无响应）" : "—（隧道未运行）"
+        }
+        let hits = stats["hits"] ?? 0
+        let misses = stats["misses"] ?? 0
+        return "\(entries) 条 · 命中 \(hits) / 未命中 \(misses)"
+    }
+
+    private var resolverText: String {
+        if let stats = dnsCacheStats,
+           let upstream = stats["upstreamQueries"] {
+            let prefetches = stats["prefetches"] ?? 0
+            return "上游查询 \(upstream) · 预取 \(prefetches)"
+        }
+        let configured = dnsConfig.servers.count
+            + dnsConfig.dohURLs.count + dnsConfig.dotEndpoints.count
+            + dnsConfig.doqEndpoints.count
+            + dnsConfig.doh3Endpoints.count
+        return configured > 0
+            ? "上游 \(configured) 个（配置）· 查询 —"
+            : "未配置上游 · 查询 —"
+    }
+
+    private var sourceNote: String {
+        "连接数为已记录请求数（非实时活跃连接）；DNS 错误为"
+            + "最近 \(logEntries.count) 条共享日志内计数；"
+            + "Fake-IP 已分配地址数无数据源，只显示配置网段。"
+    }
+
+    private func statusRow(title: String, systemImage: String,
+                           tint: Color, value: String) -> some View {
+        HStack(spacing: 10) {
+            OrbitIconBadge(systemImage: systemImage, tint: tint,
+                           size: 24)
+            Text(title).font(.subheadline)
+            Spacer()
+            Text(value)
+                .font(.subheadline.monospacedDigit().weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .contentTransition(.numericText())
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title)：\(value)")
+    }
+
+    /// 向运行中隧道取 DNS 缓存/解析器真实计数
+    /// （GET /v1/dns 的 cache 字段）；失败清空为「—」，
+    /// 不保留过期数字冒充实时。
+    @MainActor
+    private func fetchDNSStats() async {
+        guard isConnected else {
+            dnsCacheStats = nil
+            return
+        }
+        do {
+            let response = try await LocalAPIRPC.call(
+                method: "GET", path: "/v1/dns", timeout: 2)
+            guard response.status == 200,
+                  let cache = response.json["cache"]
+                      as? [String: Any] else {
+                dnsCacheStats = nil
+                return
+            }
+            var parsed: [String: Int] = [:]
+            for (key, value) in cache {
+                if let number = value as? NSNumber {
+                    parsed[key] = number.intValue
+                }
+            }
+            dnsCacheStats = parsed.isEmpty ? nil : parsed
+        } catch LocalAPIRPC.RPCError.busy {
+            // 另一条 RPC 在途：保留上一轮真实计数，下轮再刷。
+            return
+        } catch {
+            dnsCacheStats = nil
+        }
     }
 }
 

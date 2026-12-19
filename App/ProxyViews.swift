@@ -1,8 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// 策略页：策略组与节点列表、延迟着色、点选切换（select 组）、
-/// 按组/全部测速、搜索、按延迟排序、节点详情。
+/// 策略页：策略组与节点列表、地区标识（国旗/协议图标）、
+/// 延迟 ms + 延迟条、点选切换（select 组）、组头「全部测试」、
+/// 搜索、按延迟排序、节点详情。
 /// 编辑可发现性：右上大玻璃「+」、左上可见「管理」按钮、顶部操作
 /// 提示条、每行可见铅笔编辑钮、空状态大按钮引导添加/导入。
 /// embedded=true 时不自带 NavigationStack，供首页/配置页 push 复用。
@@ -109,7 +110,7 @@ struct ProxyListView: View {
                         Button {
                             Task { await state.testAllNodes() }
                         } label: {
-                            Label("测速", systemImage: "speedometer")
+                            Label("全部测试", systemImage: "speedometer")
                                 .font(.subheadline.weight(.semibold))
                         }
                         .liquidGlassButtonStyle()
@@ -295,17 +296,26 @@ struct ProxyListView: View {
                 .controlSize(.small)
                 .liquidGlassButtonStyle()
                 if state.testingGroups.contains(group.name) {
-                    ProgressView().controlSize(.small)
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.small)
+                        Text("测试中…")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .textCase(nil)
                 } else {
+                    // 组头醒目主操作：整组全部测试（实心玻璃），
+                    // 与次要的「用最快 / 编辑」拉开层级。
                     Button {
                         Task { await state.testGroup(group) }
                     } label: {
-                        Label("测速", systemImage: "speedometer")
+                        Label("全部测试", systemImage: "speedometer")
+                            .font(.caption.weight(.bold))
                     }
-                    .font(.caption.weight(.medium))
                     .textCase(nil)
                     .controlSize(.small)
-                    .liquidGlassButtonStyle()
+                    .tint(.teal)
+                    .liquidGlassButtonStyle(prominent: true)
+                    .accessibilityLabel("全部测试策略组 \(group.name)")
                 }
             }
             .textCase(nil)
@@ -346,13 +356,12 @@ struct ProxyListView: View {
             }
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: (isSelected || isResolved)
-                      ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle((isSelected || isResolved)
-                                     ? OrbitTheme.accent
-                                     : Color.secondary.opacity(0.45))
+                // 地区标识：国旗 emoji / 地区码推导，无则协议图标；
+                // 选中/预计出口以徽标右下小对勾标示。
+                NodeRegionBadge(
+                    name: member,
+                    kind: state.profile.proxy(named: member)?.kind,
+                    selected: isSelected || isResolved)
                     .animation(.spring(response: 0.35, dampingFraction: 0.7),
                                value: isSelected || isResolved)
                 VStack(alignment: .leading, spacing: 2) {
@@ -377,7 +386,7 @@ struct ProxyListView: View {
                 if let node = state.profile.proxy(named: member) {
                     KindBadge(text: node.kind.rawValue)
                     if node.kind != .direct && node.kind != .reject {
-                        LatencyPill(ms: state.latencies[member])
+                        latencyColumn(ms: state.latencies[member])
                     }
                 }
             }
@@ -445,7 +454,7 @@ struct ProxyListView: View {
             detailNode = node
         } label: {
             HStack(spacing: 10) {
-                OrbitIconBadge(systemImage: "server.rack", tint: .teal, size: 30)
+                NodeRegionBadge(name: node.name, kind: node.kind)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(node.name)
                         .fontWeight(.medium)
@@ -461,7 +470,7 @@ struct ProxyListView: View {
                 }
                 Spacer()
                 KindBadge(text: node.kind.rawValue)
-                LatencyPill(ms: state.latencies[node.name])
+                latencyColumn(ms: state.latencies[node.name])
             }
             .padding(.vertical, 2)
             .contentShape(Rectangle())
@@ -503,6 +512,15 @@ struct ProxyListView: View {
                 Label("测速", systemImage: "speedometer")
             }
             .tint(.teal)
+        }
+    }
+
+    /// 节点行右侧延迟列：ms 胶囊 + 同色延迟条（颜色分档），
+    /// 未测显示「—」与空轨道。
+    private func latencyColumn(ms: Int?) -> some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            LatencyPill(ms: ms)
+            LatencyBar(ms: ms)
         }
     }
 
@@ -630,8 +648,8 @@ struct NodeDetailView: View {
             List {
                 Section {
                     HStack(spacing: 14) {
-                        OrbitIconBadge(systemImage: "server.rack",
-                                       tint: .teal, size: 48)
+                        NodeRegionBadge(name: node.name,
+                                        kind: node.kind, size: 48)
                         VStack(alignment: .leading, spacing: 5) {
                             Text(node.name)
                                 .font(.headline)

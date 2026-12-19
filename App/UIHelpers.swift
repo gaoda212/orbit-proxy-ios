@@ -285,6 +285,190 @@ struct LatencyPill: View {
     }
 }
 
+
+/// 延迟条：与 LatencyPill 同色分档（<200 绿 / <500 橙 / 其余红），
+/// 长度按 600ms 封顶线性映射；未测只显示空轨道，不编造数值。
+/// 策略组节点行在延迟 ms 下方用它一眼比快慢（信息层级参考
+/// 常见代理客户端的组列表排布，绘制为自有实现）。
+struct LatencyBar: View {
+    let ms: Int?
+    var width: CGFloat = 56
+
+    private var fraction: CGFloat {
+        guard let ms else { return 0 }
+        if ms == 0 { return 0.06 }
+        return min(1, max(0.06, CGFloat(ms) / 600))
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Capsule().fill(Color.secondary.opacity(0.16))
+            if ms != nil {
+                Capsule()
+                    .fill(latencyColor(ms ?? 0).gradient)
+                    .frame(width: width * fraction)
+            }
+        }
+        .frame(width: width, height: 5)
+        .animation(.easeInOut(duration: 0.35), value: ms)
+        .accessibilityHidden(true)
+    }
+}
+
+/// 节点地区标识解析（纯函数）：先取节点名里已有的国旗 emoji，
+/// 再按地区码 token（HK / JP / US…，UK 归一 GB）或中文地区/
+/// 城市关键词推导国旗；都无则 nil，界面回退协议图标。
+/// 只做展示推导，不改变节点名与任何连接行为。
+enum NodeRegion {
+    private static let codes: Set<String> = [
+        "HK", "TW", "JP", "SG", "KR", "US", "GB", "DE", "FR", "NL",
+        "AU", "CA", "IN", "TH", "VN", "MY", "PH", "ID", "ES", "IT",
+        "CH", "SE", "NO", "DK", "FI", "PL", "RU", "TR", "AE", "BR",
+        "MX", "NZ", "IE", "BE", "AT", "CZ", "PT", "GR", "IL", "ZA",
+        "AR", "CL", "CO", "PE", "EG", "NG", "KE", "PK", "BD", "LK",
+        "KH", "MM", "LA", "NP", "MN", "KZ", "UA", "RO", "HU", "SK",
+        "HR", "RS", "BG", "LT", "LV", "EE", "IS", "LU", "MT", "CY",
+    ]
+
+    private static let keywords: [(String, String)] = [
+        ("香港", "HK"), ("台湾", "TW"), ("台灣", "TW"), ("台北", "TW"),
+        ("日本", "JP"), ("东京", "JP"), ("大阪", "JP"),
+        ("新加坡", "SG"), ("狮城", "SG"),
+        ("韩国", "KR"), ("韓國", "KR"), ("首尔", "KR"),
+        ("美国", "US"), ("美國", "US"), ("洛杉矶", "US"),
+        ("纽约", "US"), ("硅谷", "US"), ("西雅图", "US"),
+        ("芝加哥", "US"), ("达拉斯", "US"),
+        ("英国", "GB"), ("英國", "GB"), ("伦敦", "GB"),
+        ("德国", "DE"), ("德國", "DE"), ("法兰克福", "DE"),
+        ("法国", "FR"), ("巴黎", "FR"),
+        ("荷兰", "NL"), ("阿姆斯特丹", "NL"),
+        ("澳大利亚", "AU"), ("澳洲", "AU"), ("悉尼", "AU"),
+        ("加拿大", "CA"), ("多伦多", "CA"), ("温哥华", "CA"),
+        ("印度尼西亚", "ID"), ("印尼", "ID"),
+        ("印度", "IN"), ("泰国", "TH"), ("越南", "VN"),
+        ("马来西亚", "MY"), ("吉隆坡", "MY"),
+        ("菲律宾", "PH"),
+        ("西班牙", "ES"), ("意大利", "IT"), ("瑞士", "CH"),
+        ("瑞典", "SE"), ("挪威", "NO"), ("丹麦", "DK"),
+        ("芬兰", "FI"), ("波兰", "PL"), ("俄罗斯", "RU"),
+        ("土耳其", "TR"), ("阿联酋", "AE"), ("迪拜", "AE"),
+        ("巴西", "BR"), ("墨西哥", "MX"), ("新西兰", "NZ"),
+        ("爱尔兰", "IE"),
+    ]
+
+    /// 节点名对应的国旗 emoji，无可识别地区时 nil。
+    static func flag(forName name: String) -> String? {
+        if let existing = existingFlag(in: name) { return existing }
+        for (keyword, code) in keywords where name.contains(keyword) {
+            return flagEmoji(code: code)
+        }
+        let tokens = name.uppercased().split {
+            !$0.isLetter && !$0.isNumber
+        }
+        for token in tokens {
+            let code = String(token)
+            if code == "UK" { return flagEmoji(code: "GB") }
+            if codes.contains(code) { return flagEmoji(code: code) }
+        }
+        return nil
+    }
+
+    /// 提取名字中已有的国旗（区域指示符成对出现）。
+    private static func existingFlag(in name: String) -> String? {
+        let scalars = Array(name.unicodeScalars)
+        guard scalars.count > 1 else { return nil }
+        for index in 0..<(scalars.count - 1) {
+            let first = scalars[index].value
+            let second = scalars[index + 1].value
+            if (0x1F1E6...0x1F1FF).contains(first),
+               (0x1F1E6...0x1F1FF).contains(second) {
+                var flag = ""
+                flag.unicodeScalars.append(scalars[index])
+                flag.unicodeScalars.append(scalars[index + 1])
+                return flag
+            }
+        }
+        return nil
+    }
+
+    private static func flagEmoji(code: String) -> String? {
+        var flag = ""
+        for scalar in code.unicodeScalars {
+            guard let regional = UnicodeScalar(127_397 + scalar.value)
+            else { return nil }
+            flag.unicodeScalars.append(regional)
+        }
+        return flag.isEmpty ? nil : flag
+    }
+
+    /// 无地区标识时回退的协议图标（SF Symbols）。
+    static func protocolSystemImage(kind: ProxyNode.Kind) -> String {
+        switch kind {
+        case .direct: return "arrow.right.circle.fill"
+        case .reject: return "hand.raised.circle.fill"
+        case .http, .https: return "globe"
+        case .socks5, .socks5TLS: return "arrow.left.arrow.right.circle"
+        case .ss, .ssr: return "lock.shield.fill"
+        case .trojan, .anytls: return "shield.fill"
+        case .vless, .vmess: return "bolt.horizontal.circle.fill"
+        case .hysteria2, .tuic, .shadowquic: return "wind.circle.fill"
+        case .snell: return "hare.fill"
+        case .wireguard: return "key.fill"
+        case .tailscale: return "point.3.connected.trianglepath.dotted"
+        case .trusttunnel, .naive: return "lock.circle.fill"
+        case .h2Connect: return "arrow.up.forward.circle.fill"
+        case .ssh: return "terminal.fill"
+        case .masque: return "theatermasks.fill"
+        }
+    }
+}
+
+/// 节点行左侧地区徽标：有地区显示国旗，无则协议图标；
+/// 选中/预计出口时右下角叠一枚小对勾（替代整行左侧大圆圈，
+/// 给节点名与延迟条让位）。
+struct NodeRegionBadge: View {
+    let name: String
+    var kind: ProxyNode.Kind?
+    var selected = false
+    var size: CGFloat = 38
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                Circle()
+                    .fill((selected ? OrbitTheme.accent
+                                     : Color.secondary).opacity(0.12))
+                if let flag = NodeRegion.flag(forName: name) {
+                    Text(flag).font(.system(size: size * 0.52))
+                } else if let kind {
+                    Image(systemName:
+                            NodeRegion.protocolSystemImage(kind: kind))
+                        .font(.system(size: size * 0.44,
+                                      weight: .semibold))
+                        .foregroundStyle(selected ? OrbitTheme.accent
+                                                  : .teal)
+                } else {
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.system(size: size * 0.44,
+                                      weight: .semibold))
+                        .foregroundStyle(OrbitTheme.accent)
+                }
+            }
+            .frame(width: size, height: size)
+            if selected {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white, OrbitTheme.accent)
+                    .background(Circle().fill(
+                        Color(uiColor: .systemBackground)))
+                    .offset(x: 3, y: 3)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 /// 节点协议小徽标（SS / TROJAN / SOCKS5 …），与策略胶囊同为胶囊形。
 struct KindBadge: View {
     let text: String

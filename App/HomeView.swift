@@ -1,9 +1,12 @@
 import SwiftUI
 import NetworkExtension
 
-/// 首页：大玻璃头卡（连接开关 + 当前组/节点点按编辑）+ 出站模式
-/// 玻璃胶囊（规则/全局/直连）+ 快捷入口宫格（添加节点/导入/编辑规则/
-/// 诊断/运行日志/配置文本，一级直达不藏二级）+ 流量与最近请求。
+/// 首页：大连接卡一卡整合（状态大标题 + 模式副标题 + 流量波形 +
+/// 电源按钮 + 上/下行速率行 + 当前组/节点点按编辑 + Tailnet
+/// 状态行 + 规则/全局/直连分段，信息层级参考常见代理客户端
+/// 首页排布，视觉与实现为 Orbit 自有）+ 快捷入口宫格
+/// （添加节点/导入/编辑规则/诊断/运行日志/配置文本，
+/// 一级直达不藏二级）+ 流量与最近请求。
 /// 页面可见时每 2 秒刷新流量与延迟（速率由此估算）。
 /// 视觉：头卡渐变氛围 + 轨道环 + 玻璃宫格，与旧版一眼可辨；
 /// 低版本材质回退见 LiquidGlass.swift。
@@ -19,6 +22,10 @@ struct HomeView: View {
     @State private var showImportNodes = false
     @State private var editingCurrentNode: ProxyNode?
     @State private var editingCurrentGroup: ProxyGroup?
+    /// 出站模式（大连接卡副标题与卡内分段共用；持久化口径
+    /// 与 OutboundModeCard / 设置页一致，见 onChange）。
+    @State private var outboundMode: OutboundMode =
+        .normalized(SharedConfig.outboundMode())
 
     private var isBusy: Bool {
         vpn.status == .connecting || vpn.status == .reasserting
@@ -33,7 +40,6 @@ struct HomeView: View {
         NavigationStack {
             List {
                 connectionSection
-                modeSection
                 quickActionsSection
                 trafficSection
                 summarySection
@@ -56,8 +62,15 @@ struct HomeView: View {
                     state.refreshLatencies()
                 }
             }
-            .onAppear { restartHalo() }
+            .onAppear {
+                restartHalo()
+                // 同步设置页 / 脚本在别处改过的出站模式。
+                outboundMode = .normalized(SharedConfig.outboundMode())
+            }
             .onChange(of: vpn.isOn) { _ in restartHalo() }
+            .onChange(of: outboundMode) { newMode in
+                SharedConfig.saveOutboundMode(newMode.rawValue)
+            }
             .sheet(item: $detailRecord) { record in
                 TrafficRecordDetailView(record: record)
                     .presentationDetents([.medium, .large])
@@ -105,10 +118,21 @@ struct HomeView: View {
     private var connectionSection: some View {
         Section {
             VStack(spacing: 16) {
+                statusHeader
+                waveform
                 powerButton
-                statusText
+                rateRow
                 Divider()
                 connectionInfo
+                tailnetRow
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    OutboundModeSegmented(profile: state.profile,
+                                          mode: $outboundMode)
+                    Text("切换出站模式后，运行中的隧道需重启连接生效。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 if let error = vpn.lastError {
                     errorBanner(error)
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -156,21 +180,7 @@ struct HomeView: View {
         .accessibilityHidden(true)
     }
 
-    // MARK: - 出站模式与快捷入口（一级直达）
-
-    private var modeSection: some View {
-        Section {
-            OutboundModeCard(profile: state.profile)
-                .listRowInsets(EdgeInsets(top: 6, leading: 16,
-                                          bottom: 6, trailing: 16))
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-        } header: {
-            OrbitSectionHeader(title: "出站模式",
-                               systemImage: "arrow.triangle.branch",
-                               tint: OrbitTheme.accent)
-        }
-    }
+    // MARK: - 快捷入口（一级直达）
 
     private var quickActionsSection: some View {
         Section {
@@ -288,29 +298,205 @@ struct HomeView: View {
         .accessibilityValue(vpn.statusText)
     }
 
-    private var statusText: some View {
-        VStack(spacing: 5) {
-            HStack(spacing: 8) {
-                OrbitStatusDot(color: vpn.isOn ? OrbitTheme.success : .secondary,
-                               pulsing: isBusy)
-                Text(vpn.statusText)
-                    .font(.title2.weight(.bold))
+    /// 大连接卡头部：状态大标题（已连接/未连接…）+ 随出站
+    /// 模式变化的副标题 + 连接时长，右上角当前延迟胶囊。
+    private var statusHeader: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 9) {
+                    OrbitStatusDot(
+                        color: vpn.isOn ? OrbitTheme.success : .secondary,
+                        pulsing: isBusy)
+                    Text(vpn.statusText)
+                        .font(.system(.largeTitle, design: .rounded)
+                            .weight(.bold))
+                        .contentTransition(.opacity)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                Text(modeSubtitle)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .contentTransition(.opacity)
-            }
-            if let since = vpn.connectedSince, vpn.status == .connected {
-                TimelineView(.periodic(from: since, by: 1)) { context in
-                    Text("已连接 \(formatDuration(context.date.timeIntervalSince(since)))")
-                        .font(.subheadline.monospacedDigit())
+                if let since = vpn.connectedSince,
+                   vpn.status == .connected {
+                    TimelineView(.periodic(from: since, by: 1)) { context in
+                        Text("已连接 \(formatDuration(context.date.timeIntervalSince(since)))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(vpn.isOn ? "正在建立隧道…"
+                                  : "点按下方按钮开启代理")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            } else {
-                Text(vpn.isOn ? "正在建立隧道…" : "点按上方按钮开启代理")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if vpn.isOn {
+                LatencyPill(ms: state.currentLatency)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .animation(.easeInOut(duration: 0.3), value: vpn.statusText)
+        .animation(.easeInOut(duration: 0.3), value: outboundMode)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(vpn.statusText)，\(modeSubtitle)")
+    }
+
+    /// 副标题随出站模式变化：规则模式报策略组数，
+    /// 全局报目标策略，直连说明规则不参与。
+    private var modeSubtitle: String {
+        switch outboundMode {
+        case .rule:
+            return "按规则 · \(state.profile.groups.count) 个策略组"
+        case .globalProxy:
+            return "全局代理 · 走 "
+                + OutboundModeDecider.globalPolicy(profile: state.profile)
+        case .direct:
+            return "全部直连 · 规则不参与判定"
+        }
+    }
+
+    /// 卡内流量波形：复用 trafficHistory 采样与 RateSparkline；
+    /// 无数据时保留同高占位（平直基线 + 说明），卡高不跳变。
+    @ViewBuilder
+    private var waveform: some View {
+        if state.trafficHistory.count > 1 {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 14) {
+                    legendItem(title: "下行", color: OrbitTheme.download)
+                    legendItem(title: "上行", color: OrbitTheme.upload)
+                    Spacer()
+                    Text("峰值 \(formatRate(peakRate))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                }
+                RateSparkline(samples: state.trafficHistory, height: 56)
+            }
+        } else {
+            VStack(spacing: 6) {
+                RateSparkline(samples: [], height: 40)
+                Text("暂无流量波形 · 开启连接并产生流量后显示")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    /// 上/下行速率行：当前速率大字 + 累计总量小字，
+    /// 与下方流量统计卡同口径（refreshTraffic 估算）。
+    private var rateRow: some View {
+        HStack(spacing: 12) {
+            rateCell(title: "下行", systemImage: "arrow.down",
+                     rate: state.downloadRate,
+                     total: state.totals.download,
+                     tint: OrbitTheme.download)
+            Divider().frame(height: 40)
+            rateCell(title: "上行", systemImage: "arrow.up",
+                     rate: state.uploadRate,
+                     total: state.totals.upload,
+                     tint: OrbitTheme.upload)
+        }
+    }
+
+    private func rateCell(title: String, systemImage: String,
+                          rate: Double, total: Int64,
+                          tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(title, systemImage: systemImage)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            Text(formatRate(rate))
+                .font(.system(.title3, design: .rounded)
+                    .weight(.bold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .contentTransition(.numericText())
+            Text("累计 \(formatBytes(total))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .contentTransition(.numericText())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(title)速率 \(formatRate(rate))，累计 \(formatBytes(total))")
+    }
+
+    /// Tailnet 状态行：配置里有 tailscale 节点或 [Tailscale]
+    /// 段时显示节点名与配置/隧道状态；无则显示未配置入口
+    /// （点按打开新增节点，协议可选 Tailscale）。
+    /// 只报配置与隧道状态，不冒充 Tailnet 在线状态
+    /// （无控制面状态数据源）。
+    @ViewBuilder
+    private var tailnetRow: some View {
+        let nodes = state.profile.proxies.filter { $0.kind == .tailscale }
+        let sections = state.profile.tailscaleSections
+        if nodes.isEmpty && sections.isEmpty {
+            Button {
+                showNewNode = true
+            } label: {
+                HStack(spacing: 10) {
+                    OrbitIconBadge(
+                        systemImage:
+                            "point.3.connected.trianglepath.dotted",
+                        tint: .secondary, size: 24)
+                    Text("Tailnet").font(.subheadline)
+                    Spacer()
+                    Text("未配置 · 添加 Tailscale 节点")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Tailnet 未配置，点按添加 Tailscale 节点")
+        } else {
+            HStack(spacing: 10) {
+                OrbitIconBadge(
+                    systemImage: "point.3.connected.trianglepath.dotted",
+                    tint: vpn.isOn ? OrbitTheme.success : .teal, size: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Tailnet").font(.subheadline)
+                    Text(tailnetNames(nodes: nodes, sections: sections))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                OrbitStatusDot(
+                    color: vpn.isOn ? OrbitTheme.success : .secondary,
+                    pulsing: isBusy)
+                Text(vpn.isOn ? "隧道运行中" : "已配置 · 未连接")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(vpn.isOn
+                                     ? OrbitTheme.success : .secondary)
+                    .lineLimit(1)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(
+                "Tailnet \(tailnetNames(nodes: nodes, sections: sections))，"
+                + (vpn.isOn ? "隧道运行中" : "已配置，未连接"))
+        }
+    }
+
+    private func tailnetNames(nodes: [ProxyNode],
+                              sections: [TailscaleSection]) -> String {
+        let names = nodes.map(\.name)
+            + sections.map(\.name).filter { name in
+                !nodes.contains { $0.name == name }
+            }
+        return names.joined(separator: "、")
     }
 
     private var connectionInfo: some View {
@@ -422,52 +608,10 @@ struct HomeView: View {
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
-
-            rateCard
         } header: {
             OrbitSectionHeader(title: "流量", systemImage: "chart.bar.fill",
                                tint: OrbitTheme.download)
         }
-    }
-
-    @ViewBuilder
-    private var rateCard: some View {
-        Group {
-            if state.trafficHistory.count > 1 {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 14) {
-                        legendItem(title: "下行速率", color: OrbitTheme.download)
-                        legendItem(title: "上行速率", color: OrbitTheme.upload)
-                        Spacer()
-                        Text("峰值 \(formatRate(peakRate))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .contentTransition(.numericText())
-                    }
-                    RateSparkline(samples: state.trafficHistory)
-                }
-            } else {
-                HStack(spacing: 12) {
-                    OrbitIconBadge(systemImage: "waveform.path.ecg",
-                                   tint: .secondary, size: 32)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("暂无速率数据")
-                            .font(.subheadline.weight(.medium))
-                        Text("开启连接并产生流量后，这里会显示速率曲线 · 连接记录 \(state.trafficRecords.count)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: 760, alignment: .leading)
-        .orbitCard()
-        .frame(maxWidth: .infinity)
-        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
     }
 
     private var peakRate: Double {
