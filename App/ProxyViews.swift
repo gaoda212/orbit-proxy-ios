@@ -531,7 +531,7 @@ struct ProxyListView: View {
                     }
                 }
                 Spacer()
-                LatencyPill(ms: state.latencies[node.name]).equatable().equatable()
+                LatencyPill(ms: state.latencies[node.name]).equatable()
             }
             .padding(.vertical, 2)
             .contentShape(Rectangle())

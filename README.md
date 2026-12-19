@@ -11,6 +11,11 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 
 ## 当前状态（2026-12-19）
 
+- **编译修复**：策略节点行延迟胶囊去掉重复 `.equatable()`
+  （`EquatableView` 本身不再可 equatable）；段落编辑器筛选
+  结果提为计算属性，列表展示与滑动删除共用同一口径，删除
+  先快照防下标错位。全仓已排查同类重复 equatable 与筛选
+  作用域问题，无其它残留。
 - **编译修复**：补回 `TemporaryRuleStore.engineRules()`
   函数声明（临时规则解析为引擎 Rule 列表）；Rust batch_d
   测试对齐 Tailscale advertise 已接线语义。

@@ -32,12 +32,18 @@ struct SectionEntriesView: View {
             in: section, text: state.profileText)
     }
 
-    var body: some View {
-        let filtered: [ProfileTextEditor.Entry] = searchText.isEmpty
+    /// 当前搜索筛选结果；body 展示与 onDelete 下标共用同一口径，
+    /// 避免 body 局部变量在 delete(at:) 中不可见。
+    private var filtered: [ProfileTextEditor.Entry] {
+        searchText.isEmpty
             ? entries
             : entries.filter {
                 $0.content.localizedCaseInsensitiveContains(searchText)
             }
+    }
+
+    var body: some View {
+        let filtered = filtered
         return List {
             if entries.isEmpty {
                 EmptyStateView(systemImage: systemImage,
@@ -191,10 +197,14 @@ struct SectionEntriesView: View {
     }
 
     private func delete(at offsets: IndexSet) {
+        // 先快照筛选结果：逐条删除会改 profileText 并触发重载，
+        // offsets 必须始终对应删除前的列表。
+        let snapshot = filtered
         var newText = state.profileText
         for offset in offsets.sorted(by: >) {
+            guard snapshot.indices.contains(offset) else { continue }
             if let updated = ProfileTextEditor.delete(
-                filtered[offset], text: newText) {
+                snapshot[offset], text: newText) {
                 newText = updated
             }
         }
