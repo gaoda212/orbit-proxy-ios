@@ -79,6 +79,8 @@ struct SettingsView: View {
                                tint: .teal)
             }
             .onChange(of: latencyMode) { mode in
+                // onAppear 同步已存值时不重复保存/记日志。
+                guard SharedConfig.latencyMode() != mode else { return }
                 SharedConfig.saveLatencyMode(mode)
                 state.log("测速模式切换为\(mode.displayName)")
             }
@@ -156,6 +158,11 @@ struct SettingsView: View {
                                tint: .gray)
             }
             .onChange(of: loglevel) { value in
+                // onAppear 把配置值同步进 @State 也会触发此处：
+                // 与配置现值相同则跳过，避免每次进设置页都
+                // 写一遍配置（解析 + 落盘 + 留快照）。
+                guard state.profile.general["loglevel"]?.lowercased()
+                        != value else { return }
                 if let error = state.setGeneralValue(
                     key: "loglevel", value: value) {
                     rpcMessage = error
@@ -172,6 +179,10 @@ struct SettingsView: View {
                                tint: .red)
             }
             .onChange(of: showRejectErrorPage) { value in
+                // 同上：onAppear 同步不回写配置。
+                guard (state.profile.general[
+                        "show-error-page-for-reject"]?.lowercased()
+                        != "false") != value else { return }
                 if let error = state.setGeneralValue(
                     key: "show-error-page-for-reject",
                     value: value ? "true" : "false") {

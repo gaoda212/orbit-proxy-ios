@@ -57,6 +57,24 @@ struct RuleListView: View {
         }
     }
 
+    /// 过滤结果备忘键：条目版本 + 搜索/筛选条件。
+    /// body 会因撤销提示等无关发布重算，规则可达数千条，
+    /// 键不变时不重过滤（缓存盒写入不触发发布）。
+    private final class FilterCache {
+        var key: FilterKey?
+        var value: [RuleRowModel] = []
+    }
+
+    private struct FilterKey: Equatable {
+        var version: Int
+        var search: String
+        var policy: String?
+        var type: String?
+    }
+
+    @State private var filterCache = FilterCache()
+    @State private var entriesVersion = 0
+
     private func reloadEntries() {
         let parsed = ProfileTextEditor.entries(
             in: "Rule", text: state.profileText)
@@ -81,6 +99,7 @@ struct RuleListView: View {
         }
         policies = seenPolicies
         types = seenTypes
+        entriesVersion += 1
     }
 
     private var isFiltering: Bool {
@@ -88,6 +107,18 @@ struct RuleListView: View {
     }
 
     private var filteredModels: [RuleRowModel] {
+        let key = FilterKey(version: entriesVersion,
+                            search: searchText,
+                            policy: policyFilter,
+                            type: typeFilter)
+        if filterCache.key == key { return filterCache.value }
+        let value = computeFilteredModels()
+        filterCache.key = key
+        filterCache.value = value
+        return value
+    }
+
+    private func computeFilteredModels() -> [RuleRowModel] {
         rowModels.filter { model in
             if let policyFilter, model.policy != policyFilter {
                 return false
@@ -260,7 +291,9 @@ struct RuleListView: View {
                 Button {
                     showNewRule = true
                 } label: {
-                    Image(systemName: "plus.circle.fill")
+                    // 与首页/策略/配置右上新增入口同尺寸
+                    // （40pt 玻璃圆），不再各页一个大小。
+                    OrbitGlassPlusLabel(tint: .blue)
                 }
                 .accessibilityLabel("新增规则")
             }

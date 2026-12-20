@@ -33,7 +33,10 @@
 //!   建立/关闭时重建，不在每包路径上维护。
 //! - TUN 包缓冲走有界池复用（rx 喂入与 tx 生成共用），稳态每包
 //!   零分配（Data 事件的 Vec 除外，其所有权交给宿主）。
-//! - 事件/回包的临时 Vec 复用容量，不每轮 pump 新分配。
+//! - 事件/回包的临时 Vec 复用容量，不每轮 pump 新分配；
+//!   突发后闲置的容器/缓冲池容量在 poll 时回收，不常驻
+//!   峰值内存。announce 只增量登记索引，整表重建仅在
+//!   连接删除（下标左移）时发生。
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -499,6 +502,7 @@ impl Kernel {
     /// 返回下一次 poll 的建议延迟毫秒数；None 表示无需定时器。
     pub fn poll(&mut self, now_ms: i64) -> Option<i64> {
         self.pump(now_ms, ScanScope::Full);
+        self.trim_idle_capacities();
         let now = Instant::from_millis(now_ms);
         let mut delay = self
             .iface
@@ -757,6 +761,49 @@ impl Kernel {
         }
     }
 
+    /// 回收突发流量后闲置的容器容量：连接/事件/回包容器
+    /// 与包缓冲池只涨不缩时，峰值内存会常驻到扩展被
+    /// jetsam（上限约 50MB）；poll（定时器路径、非每包）
+    /// 时把明显过剩的容量还给分配器。阈值留足余量，
+    /// 稳态流量下不触发反复扩缩。
+    fn trim_idle_capacities(&mut self) {
+        if self.conns.capacity() > 64
+            && self.conns.len() * 4 < self.conns.capacity()
+        {
+            self.conns.shrink_to_fit();
+        }
+        for map_len_cap in [
+            (self.id_index.len(), self.id_index.capacity()),
+            (self.tuple_index.len(), self.tuple_index.capacity()),
+            (self.spare_index.len(), self.spare_index.capacity()),
+        ] {
+            let (len, cap) = map_len_cap;
+            if cap > 64 && len * 4 < cap {
+                // 三张表同口径判断，任一过剩则一并回收
+                // （shrink 本身只在 poll 路径、且过剩才走）。
+                self.id_index.shrink_to_fit();
+                self.tuple_index.shrink_to_fit();
+                self.spare_index.shrink_to_fit();
+                break;
+            }
+        }
+        if self.events_scratch.capacity() > 128 {
+            self.events_scratch.shrink_to_fit();
+        }
+        if self.device.tx.capacity() > 128 {
+            self.device.tx.shrink_to_fit();
+        }
+        // 包缓冲池：稳态保留 32 个足够复用，多余的释放
+        // （池上限 96 个、最坏约 864KB，见 MAX_POOLED_*）。
+        let mut pool = self.device.pool.borrow_mut();
+        if pool.len() > 32 {
+            pool.truncate(32);
+        }
+        if pool.capacity() > 64 {
+            pool.shrink_to_fit();
+        }
+    }
+
     /// 全扫全部 socket，生成事件并回收已结束连接。
     /// 返回是否需要再 poll 一轮。
     fn scan_all(&mut self, now_ms: i64) -> bool {
@@ -917,7 +964,20 @@ impl Kernel {
         }
         self.conns[idx].prev_state = state;
         if structure_changed {
-            self.rebuild_indexes();
+            // announce 不改变 conns 下标，只需增量登记四元组
+            // 并摘掉该端口的备用登记（本 socket 已不是备用，
+            // 下一条同端口 SYN 要能新建备用）。旧实现每条
+            // 连接建立都整表重建三张索引（O(连接数) 哈希
+            // 插入），连接 churn 高时白白烧串行队列；
+            // 只有删除（下标左移）才需要 rebuild_indexes。
+            let conn = &self.conns[idx];
+            if let (Some((src, sp)), Some((dst, dp))) = (conn.src, conn.dst) {
+                self.tuple_index
+                    .insert(tuple_key(src, sp, dst, dp), idx);
+            }
+            if self.spare_index.get(&conn.listen_port) == Some(&idx) {
+                self.spare_index.remove(&conn.listen_port);
+            }
         }
         (needs_repoll, false)
     }

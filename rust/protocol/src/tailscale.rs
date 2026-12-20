@@ -35,11 +35,14 @@
 //! - interactive-login（浏览器 SSO）未实现，需 auth key；
 //! - allow-peer-access / advertise-exit-node /
 //!   advertise-routes 已接线（RoutableIPs 通告 + 入站 TCP
-//!   转发 + UDP exit/子网路由转发：解密后内层 UDP 包按
-//!   4 元组建真实 UDP socket 出去、回复合成 IP 包经
-//!   WG/DERP 回 peer；上限 128 flow、60s idle、单包
-//!   payload <=2048B 不分片重组，超限/分片包丢弃；
-//!   allow-peer-access 的本机 UDP 交付未实现）；
+//!   转发 + 入站 UDP 转发：exit/子网路由目的按 4 元组建
+//!   真实 UDP socket 出去，allow-peer-access 下目的为本
+//!   节点 tailnet IP 的 UDP 转本机同端口服务，回复均合成
+//!   IP 包经 WG/DERP 回 peer；两类共用 flow 表，上限
+//!   128 flow、每 flow 队列 16、60s idle、单包 payload
+//!   <=2048B 不分片重组，超限/分片包与回环/广播/组播
+//!   目的丢弃；本机服务看到的源为回环临时端口，与入站
+//!   TCP 转发一致）；
 //! - 身份持久化：未配置 machine-key/node-key/disco-key 时
 //!   每次引擎启动生成新身份重新注册（auth key 须可复用）；
 //! - magicsock 完整 NAT 打洞（birthday probing、UPnP/
@@ -83,8 +86,9 @@ pub const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
     // allow-peer-access / advertise-exit-node / advertise-routes
     // 已接线：RoutableIPs 上报控制面，入站 TCP 转发本机同端口
-    // 或真实目的，入站 UDP 经 exit/子网路由转发（见
-    // try_forward_udp_exit，上限与丢弃语义在该处注明）。
+    // 或真实目的，入站 UDP 按目的分流 exit/子网路由或本机
+    // 同端口服务（见 try_forward_udp_inbound，上限与丢弃
+    // 语义在该处注明）。
     let has_keys = !cfg.machine_key.is_empty() && !cfg.node_key.is_empty();
     if cfg.auth_key.is_empty() && !has_keys && !cfg.interactive_login {
         return Err(
@@ -2798,10 +2802,11 @@ enum EngineEvent {
     /// 入站转发（allow-peer/exit）真实连接回读数据。
     InboundData { id: u64, data: Vec<u8> },
     InboundClosed { id: u64 },
-    /// UDP exit 转发回复：已合成内层 IP 包，待加密回 peer。
-    UdpExitReply { key: UdpExitKey, packet: Vec<u8> },
-    /// UDP exit flow 结束（idle/错误/被淘汰后任务退出）。
-    UdpExitClosed { key: UdpExitKey, flow_id: u64 },
+    /// UDP 转发（exit/子网路由/allow-peer 本机交付）回复：
+    /// 已合成内层 IP 包，待加密回 peer。
+    UdpForwardReply { key: UdpForwardKey, packet: Vec<u8> },
+    /// UDP 转发 flow 结束（idle/错误/被淘汰后任务退出）。
+    UdpForwardClosed { key: UdpForwardKey, flow_id: u64 },
 }
 
 struct PeerState {
@@ -2853,9 +2858,10 @@ pub struct TsEngine {
     routes_cache: Vec<(IpNet, [u8; 32])>,
     /// advertise-routes 预解析网段（配置静态，构造时解析）。
     advertise_route_nets: Vec<IpNet>,
-    /// UDP exit 转发 flow 表（上限见 MAX_UDP_EXIT_FLOWS）。
-    udp_exit_flows: HashMap<UdpExitKey, UdpExitFlow>,
-    next_udp_exit_id: u64,
+    /// UDP 转发 flow 表（exit 与 allow-peer 本机交付共用，
+    /// 上限见 MAX_UDP_FORWARD_FLOWS）。
+    udp_forward_flows: HashMap<UdpForwardKey, UdpForwardFlow>,
+    next_udp_forward_id: u64,
     /// poll_into 复用缓冲（容量跨轮保留）。
     poll_packets: Vec<Vec<u8>>,
     poll_events: Vec<StackEvent>,
@@ -2894,8 +2900,8 @@ impl TsEngine {
             inbound_tx: None,
             routes_cache: Vec::new(),
             advertise_route_nets,
-            udp_exit_flows: HashMap::new(),
-            next_udp_exit_id: 1,
+            udp_forward_flows: HashMap::new(),
+            next_udp_forward_id: 1,
             poll_packets: Vec::new(),
             poll_events: Vec::new(),
         })
@@ -3060,8 +3066,8 @@ impl TsEngine {
                 }
                 self.poll_stack().await;
             }
-            EngineEvent::UdpExitReply { key, packet } => {
-                if let Some(flow) = self.udp_exit_flows.get_mut(&key)
+            EngineEvent::UdpForwardReply { key, packet } => {
+                if let Some(flow) = self.udp_forward_flows.get_mut(&key)
                 {
                     flow.last_seen = Instant::now();
                 }
@@ -3069,15 +3075,15 @@ impl TsEngine {
                 // 与栈出站包同一路径）。
                 self.send_inner_to_peer(key.peer_key, packet).await;
             }
-            EngineEvent::UdpExitClosed { key, flow_id } => {
+            EngineEvent::UdpForwardClosed { key, flow_id } => {
                 // 只清同一代 flow，避免误删已重建的同键 flow。
                 if self
-                    .udp_exit_flows
+                    .udp_forward_flows
                     .get(&key)
                     .map(|flow| flow.id == flow_id)
                     .unwrap_or(false)
                 {
-                    self.udp_exit_flows.remove(&key);
+                    self.udp_forward_flows.remove(&key);
                 }
             }
             EngineEvent::DerpConnected { region, sender } => {
@@ -3149,10 +3155,10 @@ impl TsEngine {
                 self.home_derp = region;
             }
         }
-        // peer 已从 netmap 移除：其 UDP exit flow 一并回收
+        // peer 已从 netmap 移除：其 UDP 转发 flow 一并回收
         // （drop 发送端，flow 任务随即退出）。
         let peers = &self.peers;
-        self.udp_exit_flows
+        self.udp_forward_flows
             .retain(|key, _| peers.contains_key(&key.peer_key));
     }
 
@@ -3858,7 +3864,7 @@ impl TsEngine {
     }
 
     /// 内层 IP 包加密发往指定 peer：有会话直发（直连/DERP），
-    /// 无会话排队（上限 64）并触发握手。栈出站与 UDP exit
+    /// 无会话排队（上限 64）并触发握手。栈出站与 UDP 转发
     /// 回复共用。
     async fn send_inner_to_peer(
         &mut self,
@@ -3887,32 +3893,63 @@ impl TsEngine {
         }
     }
 
-    /// 入站内层包 UDP exit/子网路由转发尝试：返回 true 表示
-    /// 已消费（转发或丢弃），false 交 smoltcp 栈。
-    fn try_forward_udp_exit(
+    /// 入站内层包 UDP 转发尝试：allow-peer-access 下目的为
+    /// 本节点的转本机同端口服务，exit/子网路由目的转真实
+    /// 目的。返回 true 表示已消费（转发或丢弃），false 交
+    /// smoltcp 栈（TCP/ICMP、出站 UDP 会话回包等）。
+    fn try_forward_udp_inbound(
         &mut self,
         peer_key: [u8; 32],
         packet: &[u8],
     ) -> bool {
-        if !self.cfg.advertise_exit_node
+        if !self.cfg.allow_peer_access
+            && !self.cfg.advertise_exit_node
             && self.advertise_route_nets.is_empty()
         {
             return false;
         }
         let (self_v4, self_v6) = self.netmap.self_addresses();
-        let decision = classify_udp_exit(
+        // 出站 UDP 会话回包（dst=本节点、元组与栈内连接
+        // 对应）必须交栈交付，allow-peer-access 不得截走。
+        if let UdpParse::Parsed(parsed) = parse_udp_packet(packet) {
+            let is_self = self_v4.map(IpAddr::V4) == Some(parsed.dst)
+                || self_v6.map(IpAddr::V6) == Some(parsed.dst);
+            if is_self
+                && self.stack.as_ref().is_some_and(|stack| {
+                    stack.is_expected_udp_reply(
+                        parsed.src,
+                        parsed.src_port,
+                        parsed.dst_port,
+                    )
+                })
+            {
+                return false;
+            }
+        }
+        // 本机交付优先于 exit：目的为本节点时 exit 分类
+        // 本就交回（NotConsumed），顺序只为语义清晰。
+        let decision = match classify_udp_peer_access(
             packet,
             peer_key,
             self_v4,
             self_v6,
-            self.cfg.advertise_exit_node,
-            &self.advertise_route_nets,
-            &self.routes_cache,
-        );
+            self.cfg.allow_peer_access,
+        ) {
+            UdpForwardDecision::NotConsumed => classify_udp_exit(
+                packet,
+                peer_key,
+                self_v4,
+                self_v6,
+                self.cfg.advertise_exit_node,
+                &self.advertise_route_nets,
+                &self.routes_cache,
+            ),
+            decision => decision,
+        };
         let (key, target, payload) = match decision {
-            UdpExitDecision::NotConsumed => return false,
-            UdpExitDecision::Dropped => return true,
-            UdpExitDecision::Forward {
+            UdpForwardDecision::NotConsumed => return false,
+            UdpForwardDecision::Dropped => return true,
+            UdpForwardDecision::Forward {
                 key,
                 target,
                 payload,
@@ -3925,7 +3962,7 @@ impl TsEngine {
         // payload 以 Option 取放、失败从错误回收，零 clone。
         let mut payload = Some(payload);
         for _ in 0..2 {
-            if let Some(flow) = self.udp_exit_flows.get_mut(&key) {
+            if let Some(flow) = self.udp_forward_flows.get_mut(&key) {
                 match flow.tx.try_send(payload.take().unwrap()) {
                     Ok(()) => {
                         flow.last_seen = Instant::now();
@@ -3937,39 +3974,39 @@ impl TsEngine {
                     }
                     Err(mpsc::error::TrySendError::Closed(msg)) => {
                         payload = Some(msg);
-                        self.udp_exit_flows.remove(&key);
+                        self.udp_forward_flows.remove(&key);
                         continue;
                     }
                 }
             }
             // 新 flow：达上限淘汰最久未用（drop 其发送端，
             // 任务退出），保证并发与内存封顶且新 flow 可建。
-            if self.udp_exit_flows.len() >= MAX_UDP_EXIT_FLOWS {
+            if self.udp_forward_flows.len() >= MAX_UDP_FORWARD_FLOWS {
                 if let Some(oldest) = self
-                    .udp_exit_flows
+                    .udp_forward_flows
                     .iter()
                     .min_by_key(|(_, flow)| flow.last_seen)
                     .map(|(key, _)| *key)
                 {
-                    self.udp_exit_flows.remove(&oldest);
+                    self.udp_forward_flows.remove(&oldest);
                 }
             }
             let (tx, rx) =
-                mpsc::channel::<Vec<u8>>(MAX_UDP_EXIT_QUEUE);
-            let flow_id = self.next_udp_exit_id;
-            self.next_udp_exit_id =
-                self.next_udp_exit_id.wrapping_add(1).max(1);
+                mpsc::channel::<Vec<u8>>(MAX_UDP_FORWARD_QUEUE);
+            let flow_id = self.next_udp_forward_id;
+            self.next_udp_forward_id =
+                self.next_udp_forward_id.wrapping_add(1).max(1);
             // 首包先入队再 spawn，任务起来即可发出。
             let _ = tx.try_send(payload.take().unwrap());
-            self.udp_exit_flows.insert(
+            self.udp_forward_flows.insert(
                 key,
-                UdpExitFlow {
+                UdpForwardFlow {
                     id: flow_id,
                     tx,
                     last_seen: Instant::now(),
                 },
             );
-            tokio::spawn(udp_exit_flow_task(
+            tokio::spawn(udp_forward_flow_task(
                 key,
                 flow_id,
                 target,
@@ -4147,10 +4184,12 @@ impl TsEngine {
                             return;
                         }
                     }
-                    // UDP exit/子网路由转发优先于入栈：目的
-                    // 非本节点的 UDP 不进 smoltcp（any_ip 只
-                    // 终结 TCP SYN，UDP 入栈只会被丢弃）。
-                    if self.try_forward_udp_exit(key, &plain) {
+                    // 入站 UDP 转发优先于入栈：exit/子网路由
+                    // 目的与 allow-peer 本机目的都不进
+                    // smoltcp（any_ip 只终结 TCP SYN，栈内
+                    // 无 UDP 监听，入栈只会被丢弃；出站 UDP
+                    // 回包在 try_forward 内识别后交栈）。
+                    if self.try_forward_udp_inbound(key, &plain) {
                         return;
                     }
                     if let Some(stack) = &mut self.stack {
@@ -4391,10 +4430,10 @@ impl TsEngine {
                 );
             }
         }
-        // UDP exit flow 兜底回收：任务 idle 自退并通知清表，
+        // UDP 转发 flow 兜底回收：任务 idle 自退并通知清表，
         // 此处防 Closed 事件因通道满丢失后表项残留。
-        self.udp_exit_flows.retain(|_, flow| {
-            flow.last_seen.elapsed() < UDP_EXIT_IDLE + Duration::from_secs(30)
+        self.udp_forward_flows.retain(|_, flow| {
+            flow.last_seen.elapsed() < UDP_FORWARD_IDLE + Duration::from_secs(30)
         });
         self.ensure_derp(event_tx);
         self.maybe_stun().await;
@@ -4429,32 +4468,40 @@ impl TsEngine {
 }
 
 
-// MARK: - UDP exit / 子网路由转发
+// MARK: - 入站 UDP 转发（exit / 子网路由 / allow-peer 本机交付）
 //
 // 数据路径：peer 经 WG（直连 UDP 或 DERP）发来内层 IP 包，
-// 解密后若为 UDP 且目的非本节点、且本节点 advertise-exit-node
-// 或目的落在 advertise-routes 内，则不进 smoltcp 栈，而是按
-// (peer, src, src_port, dst, dst_port) 4 元组建真实 UDP socket
-// （connect 到真实目的，内核做 NAT）转发 payload；真实回复
-// 合成为内层 IP/UDP 包（src=原目的、dst=原 peer 地址），
-// 经同一 peer 的 WG 会话加密后走直连/DERP 回去。
+// 解密后若为 UDP，则不进 smoltcp 栈（出站 UDP 会话回包
+// 除外，见 try_forward_udp_inbound），而是按目的分流：
+// - 目的为本节点 tailnet IP 且 allow-peer-access 开启：
+//   转本机回环同端口 UDP 服务（任意端口，与入站 TCP 的
+//   固定监听端口集不同，UDP 无需预建监听 socket）；
+// - 目的非本节点且 advertise-exit-node 或落在
+//   advertise-routes 内：转真实目的。
+// 两类都按 (peer, src, src_port, dst, dst_port) 建真实
+// UDP socket（connect 到目标，内核做 NAT）转发 payload；
+// 回复合成为内层 IP/UDP 包（src=原目的、dst=原 peer
+// 地址），经同一 peer 的 WG 会话加密后走直连/DERP 回去。
+// 本机交付时 key.dst 保留 tailnet IP，peer 看到的回复源
+// 即本节点 tailnet IP:同端口；本机服务看到的源为回环
+// 临时端口（与入站 TCP 转发一致，不透传 peer 地址）。
 //
 // 内存/并发上限（iOS 隧道扩展 ~50MB 预算）：
-// - flow 数 <= MAX_UDP_EXIT_FLOWS，满时淘汰最久未用 flow；
-// - 每 flow 出站队列 MAX_UDP_EXIT_QUEUE 包，满则丢包（UDP 语义）；
-// - 单包 payload <= MAX_UDP_EXIT_PAYLOAD，超限丢弃、不做
+// - flow 数 <= MAX_UDP_FORWARD_FLOWS，满时淘汰最久未用 flow；
+// - 每 flow 出站队列 MAX_UDP_FORWARD_QUEUE 包，满则丢包（UDP 语义）；
+// - 单包 payload <= MAX_UDP_FORWARD_PAYLOAD，超限丢弃、不做
 //   IP 分片/重组（分片入站包同样丢弃）；
-// - flow idle UDP_EXIT_IDLE 后回收 socket 与任务；
+// - flow idle UDP_FORWARD_IDLE 后回收 socket 与任务；
 // - 回复经引擎事件通道 try_send，通道满丢包不阻塞 flow 任务。
 // 最坏驻留约 128 * (队列 16*2KiB + 接收缓冲 2KiB) ≈ 4.3MB。
 
-const MAX_UDP_EXIT_FLOWS: usize = 128;
-const MAX_UDP_EXIT_QUEUE: usize = 16;
-const MAX_UDP_EXIT_PAYLOAD: usize = 2048;
-const UDP_EXIT_IDLE: Duration = Duration::from_secs(60);
+const MAX_UDP_FORWARD_FLOWS: usize = 128;
+const MAX_UDP_FORWARD_QUEUE: usize = 16;
+const MAX_UDP_FORWARD_PAYLOAD: usize = 2048;
+const UDP_FORWARD_IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct UdpExitKey {
+struct UdpForwardKey {
     peer_key: [u8; 32],
     src: IpAddr,
     src_port: u16,
@@ -4462,21 +4509,21 @@ struct UdpExitKey {
     dst_port: u16,
 }
 
-struct UdpExitFlow {
+struct UdpForwardFlow {
     id: u64,
     tx: mpsc::Sender<Vec<u8>>,
     last_seen: Instant,
 }
 
-enum UdpExitDecision {
-    /// 非 exit UDP（TCP/ICMP/本节点目的/已有 peer 路由等），
-    /// 交回 smoltcp 栈处理。
+enum UdpForwardDecision {
+    /// 不属本类转发（TCP/ICMP/目的不匹配/已有 peer 路由
+    /// 等），交回下一级分类或 smoltcp 栈处理。
     NotConsumed,
-    /// 属于 exit 转发范围但包无效/超限/目的被禁：丢弃，
+    /// 属于本类转发范围但包无效/超限/地址被禁：丢弃，
     /// 不交栈（避免伪造目的绕到本机服务）。
     Dropped,
     Forward {
-        key: UdpExitKey,
+        key: UdpForwardKey,
         target: SocketAddr,
         payload: Vec<u8>,
     },
@@ -4678,6 +4725,79 @@ fn build_udp_ip_packet(
     packet
 }
 
+/// 回环/广播/组播/未指定地址：入站 UDP 的目的或源出现
+/// 即丢弃（目的为回环等于绕过 allow-peer-access 直摸
+/// 本机服务；广播/组播不做本机交付与 exit 转发）。
+fn is_blocked_udp_addr(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
+}
+
+/// allow-peer-access 本机 UDP 交付分类：目的为本节点
+/// tailnet IP 时转回环同端口。未开启或目的非本节点交回
+/// exit 分类；开启时回环/广播/组播目的与伪造源（回环/
+/// 广播/组播/未指定/冒充本节点）直接丢弃，不交栈。
+/// 出站 UDP 回包的识别在引擎层先于本分类完成。
+fn classify_udp_peer_access(
+    packet: &[u8],
+    peer_key: [u8; 32],
+    self_v4: Option<Ipv4Addr>,
+    self_v6: Option<Ipv6Addr>,
+    allow_peer_access: bool,
+) -> UdpForwardDecision {
+    if !allow_peer_access {
+        return UdpForwardDecision::NotConsumed;
+    }
+    let is_self = |ip: IpAddr| {
+        self_v4.map(IpAddr::V4) == Some(ip)
+            || self_v6.map(IpAddr::V6) == Some(ip)
+    };
+    let parsed = match parse_udp_packet(packet) {
+        UdpParse::NotUdp => return UdpForwardDecision::NotConsumed,
+        UdpParse::Invalid => {
+            // 无效 UDP（分片/checksum/长度）：目的为本节点
+            // 或被禁地址时截断丢弃，其余交 exit 分类裁决。
+            return match ip_packet_dst(packet) {
+                Some(dst) if is_self(dst) || is_blocked_udp_addr(dst) => {
+                    UdpForwardDecision::Dropped
+                }
+                _ => UdpForwardDecision::NotConsumed,
+            };
+        }
+        UdpParse::Parsed(parsed) => parsed,
+    };
+    if !is_self(parsed.dst) {
+        if is_blocked_udp_addr(parsed.dst) {
+            return UdpForwardDecision::Dropped;
+        }
+        return UdpForwardDecision::NotConsumed;
+    }
+    if is_blocked_udp_addr(parsed.src) || is_self(parsed.src) {
+        return UdpForwardDecision::Dropped;
+    }
+    if parsed.payload.len() > MAX_UDP_FORWARD_PAYLOAD {
+        return UdpForwardDecision::Dropped;
+    }
+    let local: IpAddr = if parsed.dst.is_ipv6() {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    UdpForwardDecision::Forward {
+        key: UdpForwardKey {
+            peer_key,
+            src: parsed.src,
+            src_port: parsed.src_port,
+            dst: parsed.dst,
+            dst_port: parsed.dst_port,
+        },
+        target: SocketAddr::new(local, parsed.dst_port),
+        payload: parsed.payload.to_vec(),
+    }
+}
+
 /// exit 转发分类。`routes` 为路由表缓存：目的已有更具体
 /// （前缀 >0）的 peer 路由时交回栈走 peer，不当 exit 目的；
 /// 默认路由（前缀 0，选中出口节点）不算。
@@ -4689,32 +4809,33 @@ fn classify_udp_exit(
     advertise_exit_node: bool,
     advertise_route_nets: &[IpNet],
     routes: &[(IpNet, [u8; 32])],
-) -> UdpExitDecision {
+) -> UdpForwardDecision {
     let parsed = match parse_udp_packet(packet) {
-        UdpParse::NotUdp => return UdpExitDecision::NotConsumed,
+        UdpParse::NotUdp => return UdpForwardDecision::NotConsumed,
         UdpParse::Invalid => {
             // 无效 UDP：仅当本节点在做 exit/子网转发时才
             // 截断丢弃，否则交栈按原有语义处理。
             if advertise_exit_node || !advertise_route_nets.is_empty()
             {
-                return UdpExitDecision::Dropped;
+                return UdpForwardDecision::Dropped;
             }
-            return UdpExitDecision::NotConsumed;
+            return UdpForwardDecision::NotConsumed;
         }
         UdpParse::Parsed(parsed) => parsed,
     };
     let is_self = self_v4.map(IpAddr::V4) == Some(parsed.dst)
         || self_v6.map(IpAddr::V6) == Some(parsed.dst);
     if is_self {
-        // 本节点目的交栈（allow-peer-access 本机 UDP 交付
-        // 未实现，栈无监听 socket 时自然丢弃）。
-        return UdpExitDecision::NotConsumed;
+        // 本节点目的不走 exit：allow-peer-access 开启时已
+        // 在 classify_udp_peer_access 消费，未开启交栈
+        // （栈无 UDP 监听 socket 时自然丢弃）。
+        return UdpForwardDecision::NotConsumed;
     }
     let in_advertise_routes = advertise_route_nets
         .iter()
         .any(|net| net.contains(parsed.dst));
     if !advertise_exit_node && !in_advertise_routes {
-        return UdpExitDecision::NotConsumed;
+        return UdpForwardDecision::NotConsumed;
     }
     // 目的已有具体 peer 路由（peer 地址/accept-routes 子网）：
     // 应经 peer 转发而非本机出口。
@@ -4722,22 +4843,21 @@ fn classify_udp_exit(
         .iter()
         .any(|(net, _)| net.prefix > 0 && net.contains(parsed.dst));
     if has_peer_route && !in_advertise_routes {
-        return UdpExitDecision::NotConsumed;
+        return UdpForwardDecision::NotConsumed;
     }
     // 禁止借 exit 摸到本机回环/广播/组播/未指定地址：
-    // 回环目的等于绕过 allow-peer-access 访问本机服务。
-    let dst_blocked = parsed.dst.is_loopback()
-        || parsed.dst.is_unspecified()
-        || parsed.dst.is_multicast()
-        || parsed.dst == IpAddr::V4(Ipv4Addr::BROADCAST);
-    if dst_blocked || parsed.src.is_unspecified() {
-        return UdpExitDecision::Dropped;
+    // 回环目的等于绕过 allow-peer-access 访问本机服务；
+    // 源为被禁地址同样丢弃（伪造源）。
+    if is_blocked_udp_addr(parsed.dst)
+        || is_blocked_udp_addr(parsed.src)
+    {
+        return UdpForwardDecision::Dropped;
     }
-    if parsed.payload.len() > MAX_UDP_EXIT_PAYLOAD {
-        return UdpExitDecision::Dropped;
+    if parsed.payload.len() > MAX_UDP_FORWARD_PAYLOAD {
+        return UdpForwardDecision::Dropped;
     }
-    UdpExitDecision::Forward {
-        key: UdpExitKey {
+    UdpForwardDecision::Forward {
+        key: UdpForwardKey {
             peer_key,
             src: parsed.src,
             src_port: parsed.src_port,
@@ -4749,39 +4869,45 @@ fn classify_udp_exit(
     }
 }
 
-/// 单个 UDP exit flow 任务：真实 socket connect 到目的，
+/// 单个 UDP 转发 flow 任务：真实 socket connect 到目的
+/// （exit 为真实目的、allow-peer 为回环同端口），
 /// 双向转发；idle 超时/错误/引擎回收（rx 关闭）时退出并
 /// 通知引擎清表。回复 try_send 进引擎事件通道，满则丢包。
-async fn udp_exit_flow_task(
-    key: UdpExitKey,
+async fn udp_forward_flow_task(
+    key: UdpForwardKey,
     flow_id: u64,
     target: SocketAddr,
     mut rx: mpsc::Receiver<Vec<u8>>,
     event_tx: mpsc::Sender<EngineEvent>,
 ) {
-    let bind: SocketAddr = if target.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
+    // allow-peer 本机交付目标为回环：socket 同样绑回环，
+    // 源地址确定为回环临时端口且不对外暴露；exit 目标
+    // 绑通配由内核选源。
+    let bind: SocketAddr = match (target.is_ipv6(), target.ip().is_loopback())
+    {
+        (true, true) => "[::1]:0".parse().unwrap(),
+        (true, false) => "[::]:0".parse().unwrap(),
+        (false, true) => "127.0.0.1:0".parse().unwrap(),
+        (false, false) => "0.0.0.0:0".parse().unwrap(),
     };
     let socket = match tokio::net::UdpSocket::bind(bind).await {
         Ok(socket) => socket,
         Err(_) => {
             let _ = event_tx
-                .try_send(EngineEvent::UdpExitClosed { key, flow_id });
+                .try_send(EngineEvent::UdpForwardClosed { key, flow_id });
             return;
         }
     };
     if socket.connect(target).await.is_err() {
         let _ = event_tx
-            .try_send(EngineEvent::UdpExitClosed { key, flow_id });
+            .try_send(EngineEvent::UdpForwardClosed { key, flow_id });
         return;
     }
-    let mut buf = vec![0u8; MAX_UDP_EXIT_PAYLOAD + 1];
+    let mut buf = vec![0u8; MAX_UDP_FORWARD_PAYLOAD + 1];
     let mut last_activity = Instant::now();
     loop {
         let idle_left =
-            UDP_EXIT_IDLE.saturating_sub(last_activity.elapsed());
+            UDP_FORWARD_IDLE.saturating_sub(last_activity.elapsed());
         if idle_left.is_zero() {
             break;
         }
@@ -4799,7 +4925,7 @@ async fn udp_exit_flow_task(
             }
             recv = socket.recv(&mut buf) => {
                 match recv {
-                    Ok(n) if n <= MAX_UDP_EXIT_PAYLOAD => {
+                    Ok(n) if n <= MAX_UDP_FORWARD_PAYLOAD => {
                         last_activity = Instant::now();
                         let packet = build_udp_ip_packet(
                             key.dst,
@@ -4810,7 +4936,7 @@ async fn udp_exit_flow_task(
                         );
                         if !packet.is_empty() {
                             let _ = event_tx.try_send(
-                                EngineEvent::UdpExitReply { key, packet },
+                                EngineEvent::UdpForwardReply { key, packet },
                             );
                         }
                     }
@@ -4827,7 +4953,7 @@ async fn udp_exit_flow_task(
         }
     }
     let _ = event_tx
-        .try_send(EngineEvent::UdpExitClosed { key, flow_id });
+        .try_send(EngineEvent::UdpForwardClosed { key, flow_id });
 }
 
 fn ip_packet_dst(packet: &[u8]) -> Option<IpAddr> {
@@ -5080,7 +5206,7 @@ mod magicsock_tests {
 }
 
 #[cfg(test)]
-mod udp_exit_tests {
+mod udp_forward_tests {
     use super::*;
 
     fn v4_packet(
@@ -5102,7 +5228,7 @@ mod udp_exit_tests {
     fn classify(
         packet: &[u8],
         advertise_exit_node: bool,
-    ) -> UdpExitDecision {
+    ) -> UdpForwardDecision {
         classify_udp_exit(
             packet,
             [7u8; 32],
@@ -5119,7 +5245,7 @@ mod udp_exit_tests {
         let packet =
             v4_packet("100.64.0.2", 53000, "8.8.8.8", 53, b"query");
         match classify(&packet, true) {
-            UdpExitDecision::Forward {
+            UdpForwardDecision::Forward {
                 key,
                 target,
                 payload,
@@ -5153,7 +5279,7 @@ mod udp_exit_tests {
             b"v6query",
         );
         match classify(&packet, true) {
-            UdpExitDecision::Forward { target, payload, .. } => {
+            UdpForwardDecision::Forward { target, payload, .. } => {
                 assert_eq!(target.port(), 53);
                 assert!(target.is_ipv6());
                 assert_eq!(payload, b"v6query");
@@ -5181,15 +5307,15 @@ mod udp_exit_tests {
             v4_packet("100.64.0.2", 1000, "127.0.0.1", 53, b"x");
         assert!(matches!(
             classify(&packet, true),
-            UdpExitDecision::Dropped
+            UdpForwardDecision::Dropped
         ));
         // 超限 payload 丢弃。
-        let big = vec![0u8; MAX_UDP_EXIT_PAYLOAD + 1];
+        let big = vec![0u8; MAX_UDP_FORWARD_PAYLOAD + 1];
         let packet =
             v4_packet("100.64.0.2", 1000, "8.8.8.8", 53, &big);
         assert!(matches!(
             classify(&packet, true),
-            UdpExitDecision::Dropped
+            UdpForwardDecision::Dropped
         ));
         // 分片包丢弃。
         let mut packet =
@@ -5197,7 +5323,7 @@ mod udp_exit_tests {
         packet[6] |= 0x20; // MF
         assert!(matches!(
             classify(&packet, true),
-            UdpExitDecision::Dropped
+            UdpForwardDecision::Dropped
         ));
         // checksum 损坏丢弃。
         let mut packet =
@@ -5206,21 +5332,21 @@ mod udp_exit_tests {
         packet[last] ^= 0xff;
         assert!(matches!(
             classify(&packet, true),
-            UdpExitDecision::Dropped
+            UdpForwardDecision::Dropped
         ));
         // 本节点目的交栈。
         let packet =
             v4_packet("100.64.0.2", 1000, "100.64.0.1", 53, b"x");
         assert!(matches!(
             classify(&packet, true),
-            UdpExitDecision::NotConsumed
+            UdpForwardDecision::NotConsumed
         ));
         // 未 advertise exit 交栈。
         let packet =
             v4_packet("100.64.0.2", 1000, "8.8.8.8", 53, b"x");
         assert!(matches!(
             classify(&packet, false),
-            UdpExitDecision::NotConsumed
+            UdpForwardDecision::NotConsumed
         ));
         // 目的已有具体 peer 路由交栈。
         let routes = vec![(
@@ -5239,7 +5365,7 @@ mod udp_exit_tests {
                 &[],
                 &routes,
             ),
-            UdpExitDecision::NotConsumed
+            UdpForwardDecision::NotConsumed
         ));
         // advertise-routes 命中才转发，未命中交栈。
         let nets = vec![IpNet::parse("192.168.50.0/24").unwrap()];
@@ -5255,7 +5381,7 @@ mod udp_exit_tests {
                 &nets,
                 &[],
             ),
-            UdpExitDecision::Forward { .. }
+            UdpForwardDecision::Forward { .. }
         ));
         let packet =
             v4_packet("100.64.0.2", 1000, "8.8.8.8", 53, b"x");
@@ -5269,7 +5395,7 @@ mod udp_exit_tests {
                 &nets,
                 &[],
             ),
-            UdpExitDecision::NotConsumed
+            UdpForwardDecision::NotConsumed
         ));
     }
 
@@ -5310,7 +5436,7 @@ mod udp_exit_tests {
                 let _ = echo.send_to(&buf[..n], from).await;
             }
         });
-        let key = UdpExitKey {
+        let key = UdpForwardKey {
             peer_key: [7u8; 32],
             src: "100.64.0.2".parse().unwrap(),
             src_port: 53000,
@@ -5320,7 +5446,7 @@ mod udp_exit_tests {
         let (event_tx, mut event_rx) =
             mpsc::channel::<EngineEvent>(16);
         let (tx, rx) = mpsc::channel::<Vec<u8>>(4);
-        let task = tokio::spawn(udp_exit_flow_task(
+        let task = tokio::spawn(udp_forward_flow_task(
             key, 1, echo_addr, rx, event_tx,
         ));
         tx.send(b"ping-exit".to_vec()).await.unwrap();
@@ -5332,7 +5458,7 @@ mod udp_exit_tests {
         .expect("回复超时")
         .expect("事件通道关闭");
         match event {
-            EngineEvent::UdpExitReply { key: reply_key, packet } => {
+            EngineEvent::UdpForwardReply { key: reply_key, packet } => {
                 assert_eq!(reply_key, key);
                 match parse_udp_packet(&packet) {
                     UdpParse::Parsed(parsed) => {
@@ -5348,7 +5474,7 @@ mod udp_exit_tests {
                     _ => panic!("回复包应可解析"),
                 }
             }
-            _ => panic!("应为 UdpExitReply"),
+            _ => panic!("应为 UdpForwardReply"),
         }
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), task)
@@ -5368,37 +5494,315 @@ mod udp_exit_tests {
         engine.inbound_tx = Some(event_tx);
         // 预填满 flow 表（哑 flow，最旧者 src_port=1）。
         let base = Instant::now();
-        for i in 0..MAX_UDP_EXIT_FLOWS {
+        for i in 0..MAX_UDP_FORWARD_FLOWS {
             let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
             // 泄漏 rx 保持 flow 存活至测试结束（进程内）。
             std::mem::forget(_rx);
-            engine.udp_exit_flows.insert(
-                UdpExitKey {
+            engine.udp_forward_flows.insert(
+                UdpForwardKey {
                     peer_key: [7u8; 32],
                     src: "100.64.0.2".parse().unwrap(),
                     src_port: (i + 1) as u16,
                     dst: "192.0.2.1".parse().unwrap(),
                     dst_port: 53,
                 },
-                UdpExitFlow {
+                UdpForwardFlow {
                     id: (i + 1) as u64,
                     tx,
                     last_seen: base + Duration::from_millis(i as u64),
                 },
             );
         }
-        assert_eq!(engine.udp_exit_flows.len(), MAX_UDP_EXIT_FLOWS);
+        assert_eq!(engine.udp_forward_flows.len(), MAX_UDP_FORWARD_FLOWS);
         // 新 flow 入表：总数仍封顶，最旧被淘汰。
         let packet =
             v4_packet("100.64.0.2", 60000, "192.0.2.53", 53, b"x");
-        assert!(engine.try_forward_udp_exit([7u8; 32], &packet));
-        assert_eq!(engine.udp_exit_flows.len(), MAX_UDP_EXIT_FLOWS);
-        assert!(!engine.udp_exit_flows.keys().any(|k| {
+        assert!(engine.try_forward_udp_inbound([7u8; 32], &packet));
+        assert_eq!(engine.udp_forward_flows.len(), MAX_UDP_FORWARD_FLOWS);
+        assert!(!engine.udp_forward_flows.keys().any(|k| {
             k.src_port == 1 && k.dst_port == 53
         }));
         assert!(engine
-            .udp_exit_flows
+            .udp_forward_flows
             .keys()
             .any(|k| k.src_port == 60000));
+    }
+
+    fn classify_peer(
+        packet: &[u8],
+        allow_peer_access: bool,
+    ) -> UdpForwardDecision {
+        classify_udp_peer_access(
+            packet,
+            [7u8; 32],
+            Some("100.64.0.1".parse().unwrap()),
+            Some("fd7a:115c:a1e0::1".parse().unwrap()),
+            allow_peer_access,
+        )
+    }
+
+    #[test]
+    fn peer_access_classify_forward_and_drops() {
+        // 本节点目的转回环同端口，key.dst 保留 tailnet IP
+        // 供回复合成（peer 看到源为本节点 tailnet IP）。
+        let packet =
+            v4_packet("100.64.0.2", 53000, "100.64.0.1", 53, b"query");
+        match classify_peer(&packet, true) {
+            UdpForwardDecision::Forward {
+                key,
+                target,
+                payload,
+            } => {
+                assert_eq!(target, "127.0.0.1:53".parse().unwrap());
+                assert_eq!(
+                    key.dst,
+                    "100.64.0.1".parse::<IpAddr>().unwrap()
+                );
+                assert_eq!(key.dst_port, 53);
+                assert_eq!(payload, b"query");
+            }
+            _ => panic!("应为 Forward"),
+        }
+        // v6 本节点目的转 [::1] 同端口。
+        let packet = build_udp_ip_packet(
+            "fd7a:115c:a1e0::2".parse().unwrap(),
+            53000,
+            "fd7a:115c:a1e0::1".parse().unwrap(),
+            123,
+            b"v6query",
+        );
+        match classify_peer(&packet, true) {
+            UdpForwardDecision::Forward { target, .. } => {
+                assert_eq!(target, "[::1]:123".parse().unwrap());
+            }
+            _ => panic!("v6 应为 Forward"),
+        }
+        // 未开启 allow-peer-access：交回（栈丢弃）。
+        let packet =
+            v4_packet("100.64.0.2", 53000, "100.64.0.1", 53, b"x");
+        assert!(matches!(
+            classify_peer(&packet, false),
+            UdpForwardDecision::NotConsumed
+        ));
+        // 非本节点目的交 exit 分类。
+        let packet =
+            v4_packet("100.64.0.2", 53000, "8.8.8.8", 53, b"x");
+        assert!(matches!(
+            classify_peer(&packet, true),
+            UdpForwardDecision::NotConsumed
+        ));
+        // 回环/广播/组播/未指定目的丢弃（不绕过开关摸本机）。
+        for dst in ["127.0.0.1", "255.255.255.255", "224.0.0.1", "0.0.0.0"]
+        {
+            let packet = v4_packet("100.64.0.2", 53000, dst, 53, b"x");
+            assert!(
+                matches!(
+                    classify_peer(&packet, true),
+                    UdpForwardDecision::Dropped
+                ),
+                "dst {dst} 应丢弃"
+            );
+        }
+        for dst in ["::1", "ff02::1", "::"] {
+            let packet = build_udp_ip_packet(
+                "fd7a:115c:a1e0::2".parse().unwrap(),
+                53000,
+                dst.parse().unwrap(),
+                53,
+                b"x",
+            );
+            assert!(
+                matches!(
+                    classify_peer(&packet, true),
+                    UdpForwardDecision::Dropped
+                ),
+                "dst {dst} 应丢弃"
+            );
+        }
+        // 伪造源丢弃：回环/广播/组播/未指定/冒充本节点。
+        for src in [
+            "127.0.0.1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "0.0.0.0",
+            "100.64.0.1",
+        ] {
+            let packet = v4_packet(src, 53000, "100.64.0.1", 53, b"x");
+            assert!(
+                matches!(
+                    classify_peer(&packet, true),
+                    UdpForwardDecision::Dropped
+                ),
+                "src {src} 应丢弃"
+            );
+        }
+        // 超限 payload / 分片 / checksum 损坏（目的本节点）丢弃。
+        let big = vec![0u8; MAX_UDP_FORWARD_PAYLOAD + 1];
+        let packet =
+            v4_packet("100.64.0.2", 53000, "100.64.0.1", 53, &big);
+        assert!(matches!(
+            classify_peer(&packet, true),
+            UdpForwardDecision::Dropped
+        ));
+        let mut packet =
+            v4_packet("100.64.0.2", 53000, "100.64.0.1", 53, b"x");
+        packet[6] |= 0x20; // MF
+        assert!(matches!(
+            classify_peer(&packet, true),
+            UdpForwardDecision::Dropped
+        ));
+        let mut packet =
+            v4_packet("100.64.0.2", 53000, "100.64.0.1", 53, b"x");
+        let last = packet.len() - 1;
+        packet[last] ^= 0xff;
+        assert!(matches!(
+            classify_peer(&packet, true),
+            UdpForwardDecision::Dropped
+        ));
+        // TCP 包交栈（入站 TCP 监听路径不受影响）。
+        let mut packet =
+            v4_packet("100.64.0.2", 53000, "100.64.0.1", 80, b"x");
+        packet[9] = 6;
+        assert!(matches!(
+            classify_peer(&packet, true),
+            UdpForwardDecision::NotConsumed
+        ));
+    }
+
+    fn peer_engine(
+        allow_peer_access: bool,
+    ) -> (TsEngine, mpsc::Receiver<EngineEvent>) {
+        let mut cfg = NodeConfig::default();
+        cfg.auth_key = "test-key".into();
+        cfg.allow_peer_access = allow_peer_access;
+        let sink: EventSink = Arc::new(|_, _| {});
+        let mut engine = TsEngine::new(cfg, sink).unwrap();
+        engine.netmap.self_node = Some(PeerNode {
+            addresses: vec![
+                IpNet::parse("100.64.0.1/32").unwrap(),
+                IpNet::parse("fd7a:115c:a1e0::1/128").unwrap(),
+            ],
+            ..PeerNode::default()
+        });
+        let (event_tx, event_rx) = mpsc::channel::<EngineEvent>(16);
+        engine.inbound_tx = Some(event_tx);
+        (engine, event_rx)
+    }
+
+    #[test]
+    fn peer_access_disabled_not_consumed() {
+        let (mut engine, _event_rx) = peer_engine(false);
+        let packet =
+            v4_packet("100.64.0.2", 53000, "100.64.0.1", 53, b"x");
+        assert!(!engine.try_forward_udp_inbound([7u8; 32], &packet));
+        assert!(engine.udp_forward_flows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_access_engine_loopback_echo() {
+        // 环境预检：UDP loopback 不可用（沙箱限制）时跳过。
+        if let Ok(probe) =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await
+        {
+            let addr = probe.local_addr().unwrap();
+            let mut b = [0u8; 8];
+            let ok = probe.send_to(b"ping", addr).await.is_ok()
+                && tokio::time::timeout(
+                    Duration::from_millis(500),
+                    probe.recv_from(&mut b),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+            if !ok {
+                eprintln!("UDP loopback 不可用，跳过 peer echo 测试");
+                return;
+            }
+        }
+        // 本机 UDP echo 服务（回环同端口交付目标）。
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = echo.recv_from(&mut buf).await
+                else {
+                    break;
+                };
+                // 本机服务看到的源应为回环临时端口。
+                assert!(from.ip().is_loopback());
+                let _ = echo.send_to(&buf[..n], from).await;
+            }
+        });
+        let (mut engine, mut event_rx) = peer_engine(true);
+        // 同一 4 元组连发两包：复用同一 flow、两次回复
+        // 源均为本节点 tailnet IP:同端口。
+        for payload in [b"first".as_slice(), b"second".as_slice()] {
+            let packet = v4_packet(
+                "100.64.0.2",
+                53000,
+                "100.64.0.1",
+                echo_port,
+                payload,
+            );
+            assert!(engine.try_forward_udp_inbound([7u8; 32], &packet));
+            assert_eq!(engine.udp_forward_flows.len(), 1);
+            let event = tokio::time::timeout(
+                Duration::from_secs(2),
+                event_rx.recv(),
+            )
+            .await
+            .expect("回复超时")
+            .expect("事件通道关闭");
+            match event {
+                EngineEvent::UdpForwardReply { packet, .. } => {
+                    match parse_udp_packet(&packet) {
+                        UdpParse::Parsed(parsed) => {
+                            assert_eq!(
+                                parsed.src,
+                                "100.64.0.1".parse::<IpAddr>().unwrap()
+                            );
+                            assert_eq!(parsed.src_port, echo_port);
+                            assert_eq!(
+                                parsed.dst,
+                                "100.64.0.2".parse::<IpAddr>().unwrap()
+                            );
+                            assert_eq!(parsed.dst_port, 53000);
+                            assert_eq!(parsed.payload, payload);
+                        }
+                        _ => panic!("回复包应可解析"),
+                    }
+                }
+                _ => panic!("应为 UdpForwardReply"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_access_does_not_steal_outbound_reply() {
+        let (mut engine, _event_rx) = peer_engine(true);
+        // 栈内出站 UDP 会话：dst 100.64.0.2:53，本地端口
+        // 首个分配为 49152。
+        let mut stack = WgStack::new(
+            Some("100.64.0.1".parse().unwrap()),
+            None,
+            1280,
+        );
+        stack
+            .open_udp(7, "100.64.0.2".parse().unwrap(), 53)
+            .unwrap();
+        engine.stack = Some(stack);
+        // 回包元组对应出站会话：交栈，不建 flow。
+        let packet =
+            v4_packet("100.64.0.2", 53, "100.64.0.1", 49152, b"answer");
+        assert!(!engine.try_forward_udp_inbound([7u8; 32], &packet));
+        assert!(engine.udp_forward_flows.is_empty());
+        // 同目的端口但源端口不同：peer 主动入站，正常交付。
+        let packet =
+            v4_packet("100.64.0.2", 9999, "100.64.0.1", 49152, b"hello");
+        assert!(engine.try_forward_udp_inbound([7u8; 32], &packet));
+        assert_eq!(engine.udp_forward_flows.len(), 1);
     }
 }

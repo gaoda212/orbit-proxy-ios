@@ -4,8 +4,8 @@ import Foundation
 /// 一键诊断等功能，只借鉴功能形态，独立实现）。
 ///
 /// 本文件只含可单测的纯逻辑与记录存储：STUN 探测、泄漏
-/// 测试域名查询等网络动作由 Tunnel/App 层执行后把观测
-/// 结果喂进来分类/汇总，避免 Core 假装已完成探测。
+/// 测试域名查询等网络动作在 Core/NetworkProbes.swift
+/// 执行后把观测结果喂进来分类/汇总，避免假装已完成探测。
 
 // MARK: - DNS 结果来源记录
 
@@ -192,10 +192,137 @@ public struct DNSLeakAssessment: Equatable, Sendable {
     public var reasons: [String]
 }
 
+/// 泄漏测试服务观测到的一个解析器（权威服务器记录的
+/// 查询来源）。countryName/asn 由服务返回，可能缺失。
+public struct ObservedResolver: Equatable, Sendable {
+    public var ip: String
+    public var countryName: String?
+    public var asn: String?
+    public init(ip: String, countryName: String? = nil,
+                asn: String? = nil) {
+        self.ip = ip
+        self.countryName = countryName
+        self.asn = asn
+    }
+}
+
 /// 泄漏判定纯逻辑：观测到的解析器集合（泄漏测试服务
 /// 返回）与预期解析器（配置上游/代理出口侧解析器）、
 /// 已知本地 ISP 解析器比对。观测动作由上层执行。
+///
+/// 判定保守原则：公共 anycast 上游（1.1.1.1/8.8.8.8 等）
+/// 的出口解析器 IP 本就与配置 IP 不同，单凭 IP 不一致
+/// 不能断言泄漏——须有本地 ISP 命中（泄漏）、服务商
+/// ASN 匹配（未发现泄漏）或国家与出口不一致（可能
+/// 泄漏）等证据，否则如实「无法判定」并列观测值。
 public enum DNSLeakChecker {
+
+    /// 完整判定（主动探测喂入）。
+    public static func assess(
+        observed: [ObservedResolver],
+        expectedResolvers: [String],
+        expectedProviderKeywords: [String] = [],
+        knownLocalResolvers: [String] = [],
+        expectedCountryName: String? = nil,
+        expectedExactMatch: Bool = false)
+        -> DNSLeakAssessment {
+        guard !observed.isEmpty else {
+            return DNSLeakAssessment(
+                verdict: .inconclusive,
+                reasons: ["未观测到解析器（泄漏测试未完成、"
+                          + "被拦截或查询被 Fake-IP 合成）"])
+        }
+        let observedIPs = Set(observed.map(\.ip))
+        let localHits = observedIPs.intersection(
+            Set(knownLocalResolvers))
+        if !localHits.isEmpty {
+            return DNSLeakAssessment(
+                verdict: .leak,
+                reasons: ["观测到本地 ISP 解析器："
+                          + localHits.sorted()
+                              .joined(separator: ", ")])
+        }
+        let expected = Set(expectedResolvers)
+        let unexpected = observedIPs.subtracting(expected)
+        if !expected.isEmpty, unexpected.isEmpty {
+            return DNSLeakAssessment(
+                verdict: .noLeak,
+                reasons: ["解析器与配置上游一致"])
+        }
+        // 服务商 ASN 匹配：anycast 出口 IP 不同但归属
+        // 预期服务商，视为走了配置上游。
+        let keywords = expectedProviderKeywords
+            .map { $0.lowercased() }.filter { !$0.isEmpty }
+        if !keywords.isEmpty,
+           observed.allSatisfy({ resolver in
+               guard let asn = resolver.asn?.lowercased()
+               else { return false }
+               return keywords.contains { asn.contains($0) }
+           }) {
+            return DNSLeakAssessment(
+                verdict: .noLeak,
+                reasons: ["解析器归属预期服务商（"
+                          + keywords.joined(separator: "/")
+                          + "），出口 IP 与配置 IP 不同属 "
+                          + "anycast 正常现象"])
+        }
+        if expectedExactMatch, !expected.isEmpty,
+           !unexpected.isEmpty {
+            return DNSLeakAssessment(
+                verdict: .leak,
+                reasons: ["观测到预期外解析器："
+                          + unexpected.sorted()
+                              .joined(separator: ", ")
+                          + "（预期精确匹配 "
+                          + expected.sorted()
+                              .joined(separator: ", ") + "）"])
+        }
+        if let expectedCountryName {
+            let countries = Set(observed.compactMap(
+                \.countryName))
+            if !countries.isEmpty {
+                let mismatched = countries.filter {
+                    $0.caseInsensitiveCompare(
+                        expectedCountryName) != .orderedSame
+                }
+                if mismatched.isEmpty {
+                    // 同国不等于证明无泄漏（本地 ISP 也
+                    // 可能同国），只报「未发现泄漏证据」
+                    // 并在理由里写清依据。
+                    return DNSLeakAssessment(
+                        verdict: .noLeak,
+                        reasons: ["解析器所在国家与代理出口"
+                                  + "一致（\(expectedCountryName)），"
+                                  + "未发现泄漏证据"])
+                }
+                return DNSLeakAssessment(
+                    verdict: .possibleLeak,
+                    reasons: ["解析器国家（"
+                              + mismatched.sorted()
+                                  .joined(separator: ", ")
+                              + "）与代理出口（"
+                              + expectedCountryName
+                              + "）不一致；若上游为境外公共"
+                              + " DNS 属预期则可忽略"])
+            }
+        }
+        if !expected.isEmpty, !unexpected.isEmpty {
+            return DNSLeakAssessment(
+                verdict: .inconclusive,
+                reasons: ["观测解析器与配置上游 IP 不一致（"
+                          + unexpected.sorted()
+                              .joined(separator: ", ")
+                          + "），但公共 anycast/转发上游的"
+                          + "出口 IP 本就不同，无国家/ASN "
+                          + "证据时无法判定是否泄漏"])
+        }
+        return DNSLeakAssessment(
+            verdict: .inconclusive,
+            reasons: ["无预期解析器/国家可比对，仅记录观测结果"])
+    }
+
+    /// 兼容旧签名：转调完整判定（国家按序配对，
+    /// 数量不符时只取首个国家作全体观测值）。
     public static func assess(
         observedResolvers: [String],
         expectedResolvers: [String],
@@ -203,53 +330,20 @@ public enum DNSLeakChecker {
         observedCountries: [String] = [],
         expectedCountry: String? = nil)
         -> DNSLeakAssessment {
-        let observed = Set(observedResolvers)
-        guard !observed.isEmpty else {
-            return DNSLeakAssessment(
-                verdict: .inconclusive,
-                reasons: ["未观测到解析器（泄漏测试未完成或被拦截）"])
+        let observed = observedResolvers.enumerated().map {
+            index, ip in
+            ObservedResolver(
+                ip: ip,
+                countryName: observedCountries.count
+                    == observedResolvers.count
+                    ? observedCountries[index]
+                    : observedCountries.first)
         }
-        var reasons: [String] = []
-        let localHits = observed.intersection(
-            Set(knownLocalResolvers))
-        if !localHits.isEmpty {
-            reasons.append(
-                "观测到本地 ISP 解析器："
-                + localHits.sorted().joined(separator: ", "))
-            return DNSLeakAssessment(verdict: .leak,
-                                     reasons: reasons)
-        }
-        let expected = Set(expectedResolvers)
-        if !expected.isEmpty {
-            let unexpected = observed.subtracting(expected)
-            if unexpected.isEmpty {
-                reasons.append("解析器与配置上游一致")
-                return DNSLeakAssessment(verdict: .noLeak,
-                                         reasons: reasons)
-            }
-            reasons.append(
-                "观测到预期外解析器："
-                + unexpected.sorted().joined(separator: ", "))
-            return DNSLeakAssessment(verdict: .possibleLeak,
-                                     reasons: reasons)
-        }
-        if let expectedCountry, !observedCountries.isEmpty {
-            let mismatched = Set(observedCountries)
-                .subtracting([expectedCountry])
-            if mismatched.isEmpty {
-                reasons.append("解析器所在国家与代理出口一致")
-                return DNSLeakAssessment(verdict: .noLeak,
-                                         reasons: reasons)
-            }
-            reasons.append(
-                "解析器国家（\(mismatched.sorted().joined(separator: ", "))）"
-                + "与代理出口（\(expectedCountry)）不一致")
-            return DNSLeakAssessment(verdict: .possibleLeak,
-                                     reasons: reasons)
-        }
-        return DNSLeakAssessment(
-            verdict: .inconclusive,
-            reasons: ["无预期解析器/国家可比对，仅记录观测结果"])
+        return assess(
+            observed: observed,
+            expectedResolvers: expectedResolvers,
+            knownLocalResolvers: knownLocalResolvers,
+            expectedCountryName: expectedCountry)
     }
 }
 
@@ -280,7 +374,13 @@ public struct NetworkDiagnosticInput: Sendable {
     public var dnsElapsedMs: Int?
     public var dnsSource: DNSResolutionSource?
     public var dnsLeak: DNSLeakAssessment?
+    /// 泄漏探测证据行（观测解析器/失败原因，主动探测
+    /// 喂入；与判定理由一并展示）。
+    public var dnsLeakDetail: String?
     public var natType: NATType?
+    /// STUN 探测证据行（映射地址/服务器/映射与过滤
+    /// 行为/失败原因；NAT 未知时靠它说明测到了什么）。
+    public var natDetail: String?
     public var ipv6LeakDetected: Bool?
     public var captivePortalSuspected: Bool?
     public init() {}
@@ -342,9 +442,18 @@ public enum NetworkDiagnostics {
             case .leak: status = .fail
             case .inconclusive: status = .unknown
             }
-            add("DNS 泄漏", status,
-                leak.verdict.rawValue + "："
-                + leak.reasons.joined(separator: "；"))
+            var detail = leak.verdict.rawValue + "："
+                + leak.reasons.joined(separator: "；")
+            if let evidence = input.dnsLeakDetail,
+               !evidence.isEmpty {
+                detail += "（" + evidence + "）"
+            }
+            add("DNS 泄漏", status, detail)
+        } else if let evidence = input.dnsLeakDetail,
+                  !evidence.isEmpty {
+            // 探测跑过但无判定（失败/取消）：如实标未测
+            // 并说明原因，不冒充通过。
+            add("DNS 泄漏", .unknown, evidence)
         } else {
             add("DNS 泄漏", .unknown, "未测")
         }
@@ -358,7 +467,15 @@ public enum NetworkDiagnostics {
                 status = .fail
             case .unknown: status = .unknown
             }
-            add("NAT 类型", status, nat.rawValue)
+            var detail = nat.rawValue
+            if let evidence = input.natDetail,
+               !evidence.isEmpty {
+                detail += "（" + evidence + "）"
+            }
+            add("NAT 类型", status, detail)
+        } else if let evidence = input.natDetail,
+                  !evidence.isEmpty {
+            add("NAT 类型", .unknown, evidence)
         } else {
             add("NAT 类型", .unknown, "未测")
         }

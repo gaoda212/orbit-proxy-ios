@@ -30,7 +30,7 @@ struct LogView: View {
     /// 滚动即冻结自动刷新，列表不再在手指下跳动/重排；
     /// 点顶部横幅恢复 live 并立即刷新一次。
     @State private var liveFrozen = false
-    @State private var exportText: String?
+    @State private var exportItem: ExportTextItem?
 
     private var failedCount: Int { traffic.failedCount }
 
@@ -231,9 +231,7 @@ struct LogView: View {
                     if segment == 1, !logPaused { refreshLogs() }
                 }
             }
-            .sheet(item: Binding(
-                get: { exportText.map { ExportTextItem(text: $0) } },
-                set: { exportText = $0?.text })) { item in
+            .sheet(item: $exportItem) { item in
                 NavigationStack {
                     ScrollView {
                         Text(item.text)
@@ -252,7 +250,7 @@ struct LogView: View {
                             }
                         }
                         ToolbarItem(placement: .topBarTrailing) {
-                            Button("完成") { exportText = nil }
+                            Button("完成") { exportItem = nil }
                         }
                     }
                 }
@@ -419,10 +417,11 @@ struct LogView: View {
                     // 最多 5000 条日志，是日志页卡顿重灾区。
                     Button {
                         Task {
-                            exportText = await Task.detached(
+                            let text = await Task.detached(
                                 priority: .utility) {
                                 OrbitLog.exportText()
                             }.value
+                            exportItem = ExportTextItem(text: text)
                         }
                     } label: {
                         Label("导出", systemImage: "square.and.arrow.up")
@@ -455,7 +454,9 @@ struct LogView: View {
                                tint: .gray)
             } else {
                 ForEach(logs.prefix(logRenderLimit)) { entry in
-                    logRow(entry)
+                    // Equatable 行：3 秒轮询新增日志时，
+                    // 未变的 200 行不重算 body。
+                    LogEntryRow(entry: entry).equatable()
                 }
                 if logs.count > logRenderLimit {
                     Button {
@@ -478,14 +479,40 @@ struct LogView: View {
         }
     }
 
-    private static let logTimeFormatter: DateFormatter = {
+    @State private var logRefreshInFlight = false
+
+    /// 后台读日志文件并解码（最多 2000 行 JSON），
+    /// 主线程只在内容变化时赋值，避免轮询全页重绘。
+    private func refreshLogs() {
+        // 在途合并：onAppear/下拉/轮询/工具栏可重叠触发，
+        // 不并发重复读+解码最多 2000 行日志文件。
+        guard !logRefreshInFlight else { return }
+        logRefreshInFlight = true
+        Task {
+            let loaded = await Task.detached(priority: .utility) {
+                OrbitLog.loadEntries()
+            }.value
+            logRefreshInFlight = false
+            if loaded != logEntries {
+                logEntries = loaded
+                logEntriesVersion += 1
+            }
+        }
+    }
+}
+
+/// 运行日志单行（Equatable，见列表处说明）。
+private struct LogEntryRow: View, Equatable {
+    let entry: OrbitLog.Entry
+
+    private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .none
         f.timeStyle = .medium
         return f
     }()
 
-    private func logRow(_ entry: OrbitLog.Entry) -> some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text(entry.level.rawValue.uppercased())
@@ -496,7 +523,7 @@ struct LogView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(Self.logTimeFormatter.string(from: entry.time))
+                Text(Self.timeFormatter.string(from: entry.time))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -525,26 +552,14 @@ struct LogView: View {
         case .error: return OrbitTheme.danger
         }
     }
-
-    /// 后台读日志文件并解码（最多 2000 行 JSON），
-    /// 主线程只在内容变化时赋值，避免轮询全页重绘。
-    private func refreshLogs() {
-        Task {
-            let loaded = await Task.detached(priority: .utility) {
-                OrbitLog.loadEntries()
-            }.value
-            if loaded != logEntries {
-                logEntries = loaded
-                logEntriesVersion += 1
-            }
-        }
-    }
 }
 
-/// 导出文本 sheet 的 Identifiable 包装。
+/// 导出文本 sheet 的 Identifiable 包装。id 用 UUID：
+/// 旧实现 id 含 text.hashValue，Binding get 每次 body
+/// 求值都把整份导出文本（可达数千行）哈希一遍。
 private struct ExportTextItem: Identifiable {
+    let id = UUID()
     let text: String
-    var id: String { "\(text.count)-\(text.hashValue)" }
 }
 
 /// 单条请求详情。

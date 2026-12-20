@@ -39,7 +39,7 @@ struct ProfileView: View {
         // externalResources（扫全部规则找远程引用）4 次。
         let errors = state.issues.lazy.filter { $0.level == .error }.count
         let warnings = state.issues.count - errors
-        let resources = externalResources
+        let resources = memoizedResources
         return NavigationStack {
             List {
                 summarySection(errors: errors, warnings: warnings)
@@ -207,7 +207,11 @@ struct ProfileView: View {
 
     private func issuesSection(errors: Int) -> some View {
         Section {
-            ForEach(Array(state.issues.enumerated()), id: \.offset) { _, issue in
+            // 校验问题可达数千条（整份坏配置逐行报错）：
+            // 只渲染前 50 条，其余以一行计数收尾，
+            // 不让配置页列表被问题行淹没/卡住。
+            ForEach(Array(state.issues.prefix(50).enumerated()),
+                    id: \.offset) { _, issue in
                 Label {
                     Text(issue.line > 0 ? "第 \(issue.line) 行：\(issue.message)" : issue.message)
                         .font(.footnote)
@@ -217,6 +221,11 @@ struct ProfileView: View {
                         .foregroundStyle(issue.level == .error ? OrbitTheme.danger
                                                                : OrbitTheme.warning)
                 }
+            }
+            if state.issues.count > 50 {
+                Text("其余 \(state.issues.count - 50) 条未显示，修正上方问题后重新校验。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         } header: {
             OrbitSectionHeader(title: "校验报告",
@@ -895,6 +904,26 @@ struct ProfileView: View {
         } footer: {
             Text("刷新 RULE-SET / DOMAIN-SET 与 policy-path 订阅缓存；运行中的隧道需重启连接后才应用新缓存。清单只显示主机与文件名，不展示完整链接。")
         }
+    }
+
+    /// 远程资源清单备忘：清单要扫全部规则找远程引用，
+    /// body 却会因刷新状态/快照等无关发布重算；
+    /// 配置版本不变时直接复用（缓存盒写入不触发发布）。
+    private final class ResourcesCache {
+        var version = -1
+        var value: [String] = []
+    }
+
+    @State private var resourcesCache = ResourcesCache()
+
+    private var memoizedResources: [String] {
+        if resourcesCache.version == state.profileVersion {
+            return resourcesCache.value
+        }
+        let value = externalResources
+        resourcesCache.version = state.profileVersion
+        resourcesCache.value = value
+        return value
     }
 
     /// 外部资源清单（只显示主机与文件名，不展示完整链接防泄漏）。

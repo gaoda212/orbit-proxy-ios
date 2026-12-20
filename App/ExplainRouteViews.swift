@@ -14,8 +14,10 @@ import SwiftUI
 //   TemporaryRuleStore.add 的解析校验与时长钳制。
 // - RuleHitCountsView：RuleHitCountStore 计数展示 + 重置。
 // - DNSSourceSummaryView：DNSResolutionLog 来源汇总 + 最近记录。
-// - OneTapDiagnostics：把现有观测喂给 NetworkDiagnostics
-//   生成一键诊断报告（无数据源的项保持 unknown「未测」）。
+// - OneTapDiagnostics：把现有观测 + 主动探测结果
+//   （Core/NetworkProbes 的 STUN / DNS 泄漏，诊断页
+//   点「一键诊断」时跑）喂给 NetworkDiagnostics 生成
+//   报告（无数据源/探测过期的项保持 unknown「未测」）。
 //
 // 视觉：主/次按钮走 orbitPrimaryButton / orbitSecondaryButton
 // （液态玻璃，低版本材质回退），行内小按钮走 OrbitCapsuleButton
@@ -271,16 +273,23 @@ enum DNSSourceSummary {
 // MARK: - 纯逻辑：一键诊断报告组装
 
 /// 把界面现有观测组装成 NetworkDiagnostics 输入。
-/// 没有数据源的项（泄漏/NAT/IPv6/强制门户）保持 nil，
+/// 主动探测（STUN/DNS 泄漏）结果新鲜时喂入 NAT/泄漏
+/// 两项（含证据行）；失败/取消只喂证据行、状态保持
+/// unknown。没有数据源的项（IPv6/强制门户）保持 nil，
 /// 报告如实标「未测」，不冒充通过。DNS 只采信新鲜记录，
 /// 过期记录不冒充当前解析状态。
 enum OneTapDiagnostics {
     static let dnsFreshness: TimeInterval = 600
+    /// 主动探测结果有效期：网络切换后旧结论会误导，
+    /// 过期即回「未测」，需重新点一键诊断。
+    static let probeFreshness: TimeInterval = 600
 
     static func report(vpnConnected: Bool,
                        outboundNode: String?,
                        nodeLatencyMs: Int?,
                        latestDNS: DNSResolutionRecord?,
+                       stun: STUNProbeResult? = nil,
+                       dnsLeak: DNSLeakProbeResult? = nil,
                        now: Date = Date())
         -> NetworkDiagnosticReport {
         var input = NetworkDiagnosticInput()
@@ -293,6 +302,21 @@ enum OneTapDiagnostics {
                <= dnsFreshness {
             input.dnsElapsedMs = latestDNS.elapsedMs
             input.dnsSource = latestDNS.source
+        }
+        if let stun,
+           now.timeIntervalSince(stun.finishedAt)
+               <= probeFreshness {
+            // 全部服务器无响应时 natType=.blocked 且
+            // status=.failed：分类是真观测，照常喂入，
+            // 证据行列明试过的服务器供人判断。
+            input.natType = stun.natType
+            input.natDetail = stun.detailLine
+        }
+        if let dnsLeak,
+           now.timeIntervalSince(dnsLeak.finishedAt)
+               <= probeFreshness {
+            input.dnsLeak = dnsLeak.assessment
+            input.dnsLeakDetail = dnsLeak.detailLine
         }
         return NetworkDiagnostics.report(input)
     }

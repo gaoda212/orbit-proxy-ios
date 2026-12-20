@@ -92,6 +92,9 @@ struct HomeView: View {
             // 页面不可见停呼吸光晕，避免后台常驻动画合成。
             .onDisappear { haloPhase = false }
             .onChange(of: outboundMode) { newMode in
+                // onAppear 同步别处改过的值时不回写一遍。
+                guard SharedConfig.outboundMode() != newMode.rawValue
+                else { return }
                 SharedConfig.saveOutboundMode(newMode.rawValue)
             }
             .sheet(isPresented: $showNewNode) {
@@ -472,7 +475,15 @@ struct HomeView: View {
             }
             .padding(12)
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .liquidGlassCapsule(interactive: true)
+            // 本行已在大连接卡的玻璃层内，不再叠第二层玻璃
+            // （玻璃叠玻璃逐帧双重模糊合成）；平涂底 + 细描边
+            // 分隔层级即可，玻璃只留卡体/电源/分段控件。
+            .background(RoundedRectangle(cornerRadius: 16,
+                                         style: .continuous)
+                .fill(Color.primary.opacity(0.06)))
+            .overlay(RoundedRectangle(cornerRadius: 16,
+                                      style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("当前节点 \(state.currentNodeName)，点按切换")

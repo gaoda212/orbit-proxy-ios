@@ -27,19 +27,39 @@ struct SectionEntriesView: View {
     /// 且 filtered/count 反复求值；配置变化时才重算。
     @State private var entries: [ProfileTextEditor.Entry] = []
 
+    /// 过滤结果备忘（同规则页）：body 无关发布不重过滤
+    /// 全部条目（域名映射等段可达数千条）。
+    private final class FilterCache {
+        var version = -1
+        var search = ""
+        var value: [ProfileTextEditor.Entry] = []
+    }
+
+    @State private var filterCache = FilterCache()
+    @State private var entriesVersion = 0
+
     private func reloadEntries() {
         entries = ProfileTextEditor.entries(
             in: section, text: state.profileText)
+        entriesVersion += 1
     }
 
     /// 当前搜索筛选结果；body 展示与 onDelete 下标共用同一口径，
     /// 避免 body 局部变量在 delete(at:) 中不可见。
     private var filtered: [ProfileTextEditor.Entry] {
-        searchText.isEmpty
+        if filterCache.version == entriesVersion,
+           filterCache.search == searchText {
+            return filterCache.value
+        }
+        let value = searchText.isEmpty
             ? entries
             : entries.filter {
                 $0.content.localizedCaseInsensitiveContains(searchText)
             }
+        filterCache.version = entriesVersion
+        filterCache.search = searchText
+        filterCache.value = value
+        return value
     }
 
     var body: some View {
@@ -84,7 +104,8 @@ struct SectionEntriesView: View {
                 Button {
                     showNew = true
                 } label: {
-                    Image(systemName: "plus.circle.fill")
+                    // 与各一级页右上新增入口同尺寸（40pt 玻璃圆）。
+                    OrbitGlassPlusLabel(tint: tint)
                 }
                 .accessibilityLabel("新增\(title)")
             }
@@ -319,7 +340,30 @@ struct ScriptEditorListView: View {
 
 struct RewriteEditorListView: View {
     @EnvironmentObject var state: AppState
+
+    /// 三类重写计数备忘：旧实现 body 内对整份配置文本
+    /// 全文扫描解析 3 遍只为数条数；配置版本不变复用。
+    private final class CountsCache {
+        var version = -1
+        var value = (url: 0, header: 0, body: 0)
+    }
+
+    @State private var countsCache = CountsCache()
+
+    private var counts: (url: Int, header: Int, body: Int) {
+        if countsCache.version == state.profileVersion {
+            return countsCache.value
+        }
+        let value = (url: count("URL Rewrite"),
+                     header: count("Header Rewrite"),
+                     body: count("Body Rewrite"))
+        countsCache.version = state.profileVersion
+        countsCache.value = value
+        return value
+    }
+
     var body: some View {
+        let counts = counts
         List {
             Section {
                 NavigationLink {
@@ -331,7 +375,7 @@ struct RewriteEditorListView: View {
                 } label: {
                     detailLabel("URL 重写", systemImage: "link",
                                 tint: .teal,
-                                count: count("URL Rewrite"))
+                                count: counts.url)
                 }
                 NavigationLink {
                     SectionEntriesView(
@@ -342,7 +386,7 @@ struct RewriteEditorListView: View {
                 } label: {
                     detailLabel("Header 重写",
                                 systemImage: "text.badge.plus", tint: .teal,
-                                count: count("Header Rewrite"))
+                                count: counts.header)
                 }
                 NavigationLink {
                     SectionEntriesView(
@@ -353,7 +397,7 @@ struct RewriteEditorListView: View {
                 } label: {
                     detailLabel("Body 重写",
                                 systemImage: "doc.text.magnifyingglass",
-                                tint: .teal, count: count("Body Rewrite"))
+                                tint: .teal, count: counts.body)
                 }
             } header: {
                 OrbitSectionHeader(title: "重写",
@@ -462,7 +506,7 @@ struct PanelEditorListView: View {
                 Button {
                     showNew = true
                 } label: {
-                    Image(systemName: "plus.circle.fill")
+                    OrbitGlassPlusLabel(tint: .pink)
                 }
                 .accessibilityLabel("新增信息面板条目")
             }

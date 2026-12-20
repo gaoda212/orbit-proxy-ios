@@ -108,6 +108,17 @@ struct DiagnosticsView: View {
     @State private var hitCountTotal = 0
     @State private var temporaryRuleCount = 0
     @State private var showHitResetConfirm = false
+    /// 主动探测结果（点「一键诊断」才跑，见
+    /// Core/NetworkProbes；10 分钟后过期回「未测」）。
+    @State private var stunResult: STUNProbeResult?
+    @State private var dnsLeakResult: DNSLeakProbeResult?
+    @State private var probeStage: String?
+    @State private var probeTask: Task<Void, Never>?
+    /// 自有泄漏探测服务（可选；留空用 bash.ws）。
+    @AppStorage("orbit.dnsLeak.customTriggerDomain")
+    private var customTriggerDomain = ""
+    @AppStorage("orbit.dnsLeak.customResultURLTemplate")
+    private var customResultURLTemplate = ""
 
     private var dnsConfig: DNSConfig {
         DNSConfig.parse(general: state.profile.general)
@@ -188,6 +199,11 @@ struct DiagnosticsView: View {
                  + "彻底清零。")
         }
         .onAppear { recomputeHitLines() }
+        .onDisappear {
+            probeTask?.cancel()
+            probeTask = nil
+            probeStage = nil
+        }
         .onChange(of: traffic.records) { _ in recomputeHitLines() }
         .onChange(of: state.profileText) { _ in recomputeHitLines() }
         .task {
@@ -574,7 +590,9 @@ struct DiagnosticsView: View {
     /// 一键诊断结论区：结论行（Network OK / 问题数）+
     /// NetworkDiagnostics 逐项检查（VPN/延迟/DNS/泄漏/NAT/
     /// IPv6/强制门户，无数据源标「未测」）+ 既有问题清单
-    /// （配置错误/请求失败/DNS 错误日志）+ 重新诊断按钮。
+    /// （配置错误/请求失败/DNS 错误日志）。点「一键诊断」
+    /// 主动跑 STUN NAT 探测与 DNS 泄漏探测（走当前网络
+    /// 路径）并把结果喂入报告；探测只在点按时运行。
     @ViewBuilder
     private func networkSummarySection(
         dns: [OrbitLog.Entry]) -> some View {
@@ -583,7 +601,9 @@ struct DiagnosticsView: View {
             vpnConnected: vpn.isOn,
             outboundNode: state.currentNodeName,
             nodeLatencyMs: state.currentLatency,
-            latestDNS: dnsRecords.first)
+            latestDNS: dnsRecords.first,
+            stun: stunResult,
+            dnsLeak: dnsLeakResult)
         let failedChecks = report.checks
             .filter { $0.status == .fail }.count
         let issueCount = problems.count + failedChecks
@@ -603,7 +623,11 @@ struct DiagnosticsView: View {
                     Text(healthy ? "Network OK" : "发现问题")
                         .font(.headline)
                     Text(healthy
-                         ? "连接、配置与 DNS 暂无异常记录"
+                         && stunResult == nil
+                         && dnsLeakResult == nil
+                         ? "连接、配置与 DNS 暂无异常记录；"
+                           + "NAT 与 DNS 泄漏点「一键诊断」"
+                           + "主动探测"
                          : report.summaryLine)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -614,17 +638,64 @@ struct DiagnosticsView: View {
                     }
                 }
                 Spacer()
-                OrbitCapsuleButton(title: "重新诊断",
-                                   systemImage: "stethoscope",
-                                   prominent: true,
-                                   tint: OrbitTheme.success) {
-                    refresh()
+                if probeStage != nil {
+                    OrbitCapsuleButton(
+                        title: "取消",
+                        systemImage: "xmark",
+                        prominent: false,
+                        tint: OrbitTheme.danger) {
+                        probeTask?.cancel()
+                    }
+                } else {
+                    OrbitCapsuleButton(
+                        title: "一键诊断",
+                        systemImage: "stethoscope",
+                        prominent: true,
+                        tint: OrbitTheme.success) {
+                        runOneTapDiagnostics()
+                    }
                 }
             }
             .padding(.vertical, 4)
+            if let probeStage {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(probeStage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityLabel(probeStage)
+            }
             ForEach(Array(report.checks.enumerated()),
                     id: \.offset) { _, check in
                 DiagnosticCheckRowView(check: check)
+            }
+            DisclosureGroup {
+                TextField("自有探测域名，如 leak.example.com",
+                          text: $customTriggerDomain)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    .font(.system(.footnote,
+                                  design: .monospaced))
+                TextField("结果 URL 模板（含 {id}），如 "
+                          + "https://example.com/leak/{id}",
+                          text: $customResultURLTemplate)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    .font(.system(.footnote,
+                                  design: .monospaced))
+                Text("两项都填则用自有服务（权威域名记录来"
+                     + "查询的解析器，结果返回 bash.ws 同格式"
+                     + " JSON），不再联系 bash.ws；留空用 "
+                     + "bash.ws。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } label: {
+                Label("DNS 泄漏探测服务",
+                      systemImage: "server.rack")
+                    .font(.subheadline.weight(.medium))
             }
         } header: {
             OrbitSectionHeader(title: "一键诊断",
@@ -634,9 +705,70 @@ struct DiagnosticsView: View {
                                    : OrbitTheme.warning)
         } footer: {
             Text("结论基于当前连接状态、节点延迟与最近 DNS "
-                 + "解析记录；泄漏/NAT/IPv6/强制门户暂无探测"
-                 + "数据源，如实标「未测」。每 2 秒自动刷新，"
-                 + "也可点「重新诊断」立即重测。")
+                 + "解析记录；点「一键诊断」另行主动探测："
+                 + "STUN 测 NAT 类型与映射地址、唯一子域名"
+                 + "测 DNS 泄漏，均走当前网络路径（VPN 开时"
+                 + "经隧道按规则分流），结果 10 分钟内有效。"
+                 + "泄漏探测会把随机子域名交给探测服务"
+                 + "（默认 bash.ws），只在点按时运行；IPv6/"
+                 + "强制门户暂无探测数据源，如实标「未测」。")
+        }
+    }
+
+    /// 一键诊断主动探测：先 STUN（映射地址经 GeoIP 得
+    /// 出口国家），再 DNS 泄漏（预期上游取当前配置，
+    /// 出口国家喂判定）。顺序跑避免两类探测互相干扰，
+    /// 全程可取消；旧结果先清，避免误读为本次结论。
+    private func runOneTapDiagnostics() {
+        refresh()
+        probeTask?.cancel()
+        stunResult = nil
+        dnsLeakResult = nil
+        let config = dnsConfig
+        let vpnConnected = vpn.isOn
+        let triggerDomain = customTriggerDomain
+        let resultTemplate = customResultURLTemplate
+        probeStage = "正在探测 NAT 类型（STUN）…"
+        probeTask = Task {
+            let stun = await STUNProbe.run()
+            if Task.isCancelled {
+                probeStage = nil
+                return
+            }
+            stunResult = stun
+            probeStage = "正在探测 DNS 泄漏（唯一子域名）…"
+            var leakConfig = DNSLeakProbeConfig()
+            leakConfig.customTriggerDomain =
+                triggerDomain.isEmpty ? nil : triggerDomain
+            leakConfig.customResultURLTemplate =
+                resultTemplate.isEmpty ? nil : resultTemplate
+            let upstreamDescriptions =
+                config.servers.map(\.host)
+                + config.tcpServers.map(\.host)
+                + config.dohURLs.compactMap(\.host)
+                + config.dotEndpoints.map { $0.host }
+                + config.doqEndpoints.map { $0.host }
+                + config.doh3Endpoints.map { $0.host }
+            let expectations = DNSLeakProbe.expectations(
+                upstreamDescriptions: upstreamDescriptions)
+            leakConfig.expectedResolvers =
+                expectations.resolverIPs
+            leakConfig.expectedProviderKeywords =
+                expectations.providerKeywords
+            if vpnConnected, let mappedIP = stun.mapped?.ip,
+               let code = GeoIPStore.shared.current?
+                   .countryCode(forIP: mappedIP) {
+                leakConfig.expectedCountryName =
+                    DNSLeakProbe.countryName(forCode: code)
+            }
+            let leak = await DNSLeakProbe.run(
+                config: leakConfig)
+            if !Task.isCancelled {
+                dnsLeakResult = leak
+            }
+            probeStage = nil
+            probeTask = nil
+            refresh()
         }
     }
 

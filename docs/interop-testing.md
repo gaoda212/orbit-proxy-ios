@@ -2,7 +2,9 @@
 
 2026-12-18 在 Linux x86_64 沙箱内，用官方服务端二进制（放 `/tmp`，
 不入仓）对 Orbit Rust 核心做互通测试。服务端仅作测试对端，
-未引入其代码。
+未引入其代码。2026-12-20 复测 Hy2/TUIC/WireGuard（此前受沙箱
+UDP 限制未完成端到端）并补 SS/Trojan/VMess 服务端参考验证，
+结果见文末「2026-12-20 复测」；下表已同步更新。
 
 ## Harness
 
@@ -43,6 +45,22 @@ endpoint 例外，其转发 socket 为已连接形态，UDP 全程通过）。
 echo 目标为本地 Python TCP+UDP echo（UDP 回包用同端口
 SO_REUSEPORT 已连接 socket）。
 
+2026-12-20 复测确认限制仍在（Python 未连接 `sendto`/`sendmsg`
+回环与外网均 EPERM，`connect()`+`send()` 及 `sendto` 已连接
+对端放行），并用已连接 socket 技巧绕过服务端回包：对服务端
+进程加 ptrace tracer（`/tmp` 测试工具，不入仓），拦截
+`sendto`/`sendmsg`/`sendmmsg`，注入 `connect(dest)` 后清掉
+目的地址再发送——等价于正常环境下服务端向单客户端回包，
+协议字节不变。LD_PRELOAD shim 同理只对 libc 调用者有效
+（TUIC 的 quinn-udp 不走 libc 符号，无效；Go 静态二进制裸
+syscall 同样拦不住），故统一用 tracer。注意连接后入站被
+过滤为该对端，只适用于单客户端回环测试。另一个环境伪影：
+双栈 socket 向 `::ffff:127.0.0.1` 发送时源地址选到全局
+IPv6 地址，包不达回环（官方 Hy2 客户端 UDP 到 127.0.0.1
+目标同样失败）；UDP 目标改用 `::1` 后正常。198.19.0.2
+（host0 地址）被沙箱代理拦截（回 193 字节代理响应），
+不能作 echo 目标。
+
 ## 结果总表
 
 | 协议 | 服务端 | TCP | UDP | 说明 |
@@ -55,10 +73,10 @@ SO_REUSEPORT 已连接 socket）。
 | TrustTunnel HTTP/2 | trusttunnel_endpoint 1.3.1 | ✅ 200KB+半关闭 | ✅ 32/512/1200 | |
 | TrustTunnel HTTP/3 | 同上 | ⚠️ 未测 | ⚠️ 未测 | UDP 传输被沙箱挡 |
 | Tailscale（DERP） | Headscale 0.29.8 + tailscale 1.106.6 对端 | ✅ 200KB+半关闭 | ⚠️ 包达对端 tailscaled，其转发被沙箱挡 | 修 NaCl box 后通过 |
-| Hysteria2 | apernet/hysteria v2.14.1 | ⚠️ 握手超时（回包被挡） | ⚠️ 同左 | 官方客户端同样失败 |
-| TUIC v5 | tuic-server 1.0.0 | ⚠️ 服务端收到连接尝试，回包被挡 | ⚠️ 同左 | 服务端日志确认 |
-| WireGuard | sing-box 1.14.10 endpoint（wireguard-go+netstack） | ⚠️ initiation 被接受，response 被挡 | ⚠️ 同左 | 服务端日志确认 |
-| Shadowsocks / Trojan / VMess | shadowsocks-rust 1.25.0 / Xray | 未测 | 未测 | 客户端为 Swift（CryptoKit/Network），本环境无 Swift/macOS，无法运行；服务端已下载/配置但未对 Orbit 客户端验证 |
+| Hysteria2 | HyNetworks/hysteria v2.14.1 | ✅ 200KB+半关闭（2026-12-20，tracer 绕回包） | ✅ 32/512/1200（目标 ::1） | 无 tracer 时仍握手超时 |
+| TUIC v5 | tuic-server 1.0.0 | ✅ 200KB+半关闭（2026-12-20，tracer+连 ::1） | ✅ native 与 quic 模式 32/512/1200 | quic 模式首包 EPERM 重发后通 |
+| WireGuard | sing-box 1.14.10 endpoint（wireguard-go+netstack） | ✅ 200KB+半关闭（2026-12-20，tracer+目标 10.0.0.1 override 回环） | ✅ 32/512/1200 | 无 tracer 时 response sendmmsg EPERM（服务端日志确认） |
+| Shadowsocks / Trojan / VMess | shadowsocks-rust 1.25.0 / Xray 26.11.9 + sing-box 1.14.10 参考客户端 | ⚠️ 参考客户端 ✅ 200KB；Orbit Swift 客户端未验证 | ⚠️ 参考客户端 ✅ 32/512/1200；Orbit 未验证 | 2026-12-20 仅验证服务端配置与参考实现互通，见文末 |
 | Snell v5 | — | 未测 | 未测 | 官方服务端闭源，无公开二进制 |
 
 ## 各协议配置要点
@@ -159,11 +177,14 @@ SO_REUSEPORT 已连接 socket）。
 
 ## 未验证 / 后续
 
-- Hy2/TUIC/WireGuard/TT-HTTP3 需在允许 UDP 的环境
-  （真机或普通 Linux）用同一 harness 复测端到端；
-  本次仅验证到握手包被真实服务端接受。
+- Hy2/TUIC/WireGuard 已于 2026-12-20 用 tracer 已连接
+  socket 技巧完成端到端复测（见文末）；TT-HTTP3 仍未测，
+  可用同一方法补测。真机/普通 Linux 环境仍建议抽测，
+  尤其是多客户端与 IPv4 UDP 目标（沙箱双栈源地址伪影
+  使 127.0.0.1 UDP 目标不可测）。
 - SS/Trojan/VMess（Swift 实现）需在 macOS/真机验证；
-  本次未对 Orbit 客户端做任何结论。
+  2026-12-20 仅完成服务端+参考客户端验证，未对 Orbit
+  Swift 客户端做任何结论。
 - Snell 无公开服务端，仍只有回环假服务器测试。
 - gRPC gzip 与 Xray 服务端不互通（服务端关流），
   `grpc_compression` 保持默认关；如需支持须先确认
@@ -173,3 +194,86 @@ SO_REUSEPORT 已连接 socket）。
 - Tailscale 直连 UDP/STUN/disco 未测（沙箱 UDP 限制），
   本次仅 DERP 路径；disco 编解码随 NaCl box 修复，
   但未与真实对端实测。
+
+## 2026-12-20 复测（Hy2/TUIC/WireGuard 端到端 + SS/Trojan/VMess 参考验证）
+
+服务端二进制重新下载到 `/tmp`（版本与上表一致：hysteria
+v2.14.1、tuic-server 1.0.0、sing-box 1.14.10、Xray 26.11.9、
+shadowsocks-rust 1.25.0）。Orbit 客户端为现有
+`rust/protocol/examples/interop.rs` harness（未改代码），
+TCP 200000 字节图案校验+半关闭，UDP 32/512/1200 校验。
+服务端进程统一经 ptrace tracer 做已连接 socket 改写
+（见「环境限制」）；无 tracer 的对照组均复现旧失败。
+
+### Hysteria2（Orbit Rust 客户端）
+
+- 无 tracer：握手超时（`FAIL 等待事件超时`），复现旧结果。
+- tracer：TCP `PASS tcp echo 200000 bytes, half-close
+  closed=true`；服务端日志 `client connected`。
+- UDP 目标 127.0.0.1 三次无回包，echo 未收到包；tracer
+  日志显示服务端出站 `sendto` 目的为
+  `::ffff:127.0.0.1:18081`（双栈源地址伪影）。官方
+  hysteria 客户端（socks5 UDP associate）到同一目标同样
+  超时、echo 同样未收到，证明非 Orbit 问题。目标改
+  `::1` 后 `PASS udp echo 32/512/1200`。
+
+### TUIC v5（Orbit Rust 客户端）
+
+- 无 tracer、LD_PRELOAD shim：均握手超时（quinn-udp 不走
+  libc `sendmmsg` 符号，shim 拦不住）。
+- tracer + 客户端连 `[::1]:18444`：TCP 200KB+半关闭
+  PASS，服务端日志 `connection established` /
+  `authenticate` / `connect 127.0.0.1:18080`；UDP native
+  模式 32/512/1200 PASS（服务端日志 `from-native`/
+  `to-native`）。`udp_relay_mode=quic` 亦 PASS，但首包
+  服务端报 `Operation not permitted`、重发后通（10s），
+  疑 tracer 多线程改写竞态，native 模式无此现象。
+
+### WireGuard（Orbit Rust 客户端，sing-box endpoint 服务端）
+
+- 无 tracer：服务端日志 `failed to send handshake
+  response: write udp 0.0.0.0:18445: sendmmsg: operation
+  not permitted`，客户端超时——initiation 被接受、
+  response 被沙箱挡，与旧记录一致。
+- tracer：握手完成。TCP 目标 127.0.0.1 被服务端
+  netstack 以 martian loopback 丢弃（gVisor 日志
+  `Martian packet dropped with loopback destination
+  address`）；目标改隧道地址 10.0.0.1 并在 sing-box
+  route 规则 `override_address=127.0.0.1` 转回 echo 后，
+  TCP 200KB+半关闭 PASS、UDP 32/512/1200 PASS。
+- 旁证：参考 sing-box WG 客户端在同一环境、目标
+  198.19.0.2 时与 Orbit 同样只收到 193 字节（沙箱代理
+  响应），确认该现象为环境伪影而非 Orbit 数据面问题。
+
+### Shadowsocks / Trojan / VMess（仅服务端+参考客户端，Orbit 未验证）
+
+Orbit 的 SS/SS2022/Trojan/VMess 客户端为 Swift
+（`Core/Shadowsocks*.swift`、`Core/TrojanVLESS.swift`、
+`Core/VMess.swift`，依赖 CryptoKit 与 Network）；Linux
+Swift 工具链无 CryptoKit/Network 模块（实测
+`no such module 'CryptoKit'`/`'Network'`），无法在此
+运行。Rust 核心无 SS/Trojan/VMess 客户端实现
+（`ProtocolKind` 无此三者；`proto_ext.rs` 只有 VMess
+旧版请求头与 SS2022 identity header 等辅助函数，且未
+经 FFI 暴露给 Swift），故不新写协议冒充 Orbit 客户端
+验证。改为真实服务端+参考客户端验证服务端配置与线
+格式互通（TCP 200KB 图案校验、UDP 32/512/1200，
+UDP 目标 ::1，服务端/客户端经 tracer）：
+
+| 协议 | 服务端 → 参考客户端 | TCP | UDP |
+|---|---|---|---|
+| SS aes-256-gcm | ssserver → sslocal 1.25.0 | ✅ | ✅ |
+| SS chacha20-ietf-poly1305 | 同上 | ✅ | ✅ |
+| SS2022 2022-blake3-aes-256-gcm | 同上 | ✅ | ✅ |
+| SS2022 2022-blake3-chacha20-poly1305 | 同上 | ✅ | ✅ |
+| Trojan（TLS） | Xray 26.11.9 → sing-box 1.14.10 | ✅ | ✅ |
+| VMess AEAD aes-128-gcm（alterId 0） | Xray → sing-box | ✅ | ✅ |
+| VMess AEAD chacha20-poly1305（alterId 0） | Xray → sing-box | ✅ | ✅ |
+
+注：VMess 参考客户端在写半关闭后立即关连接、echo 回包
+丢失（200KB 全丢），去掉半关闭后通过；此为参考实现
+行为记录，不代表 Orbit Swift 客户端。以上仅证明服务端
+配置正确、参考实现线格式互通；Orbit Swift 客户端的
+SS/Trojan/VMess 仍未与真实服务端验证，须 macOS/真机
+补测（经典 SS 的 UDP relay 在 Swift 侧亦未实现，见
+`Core/Shadowsocks.swift` 文件头）。

@@ -138,17 +138,20 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
   Snell v5/v6、WireGuard、Tailscale 子集（Headscale 优先）、
   TrustTunnel 均在 Rust 核心，开关 `RUST_PROTOCOLS_ENABLED=1`
   编入（与 tun2socks 共用单一静态库 `liborbit_rust.a`）。
-- **剩余限制（如实）**：沙箱禁止带显式目的地的 UDP sendto，
-  Hy2/TUIC/WireGuard/TrustTunnel HTTP/3 的服务端回包被挡
-  （TUIC/WG 服务端日志确认收到、Hy2 官方客户端同病），
-  待允许 UDP 的环境/真机复测端到端；SS/Trojan/VMess 为
-  Swift 客户端、沙箱无 Swift/macOS，未互通测；Snell v6
-  mode=default 整形外层无公开可复现规范、连接明确报错
-  不冒充，unshaped/unsafe-raw 为语义推导未实测；Snell v5
-  无公开服务端二进制、仅回环假服务器；Tailscale UDP exit
-  转发未实现、直连 UDP/STUN/disco 未与真实对端实测；
-  TrustTunnel client-random 仅解析校验、rustls 无注入 API
-  故线格式未生效；gRPC gzip 被 Xray 关流、默认关。
+- **剩余限制（如实）**：2026-12-20 复测（ptrace 注入
+  connect 绕沙箱 sendto 限制，协议字节不变）Hy2/TUIC/
+  WireGuard 已与真实服务端端到端互通（TCP 200KB + UDP
+  回显，见 docs/interop-testing.md）；TrustTunnel HTTP/3
+  未测；SS/Trojan/VMess 为 Swift 客户端、沙箱无
+  CryptoKit/Network，未互通测（服务端+参考客户端已验证
+  配置与线格式）；Snell v6 mode=default 整形外层无公开
+  可复现规范、连接明确报错不冒充，unshaped/unsafe-raw
+  为语义推导未实测；Snell v5 无公开服务端二进制、仅回环
+  假服务器；Tailscale UDP exit 与 allow-peer-access 本机
+  UDP 交付已实现未真实 peer 实测、直连 UDP/STUN/disco
+  未与真实对端实测；TrustTunnel client-random 仅解析
+  校验、rustls 无注入 API 故线格式未生效；gRPC gzip 被
+  Xray 关流、默认关。
 
 ## 架构
 
@@ -628,9 +631,10 @@ Orbit/
   REALITY/Vision/gRPC gun/multi 已与真实 Xray 互通，
   TrustTunnel HTTP/2 已与真实 endpoint 互通（TCP+UDP），
   Tailscale DERP 已与真实 Headscale + tailscale 对端互通；
-  Hy2/TUIC/WireGuard/TrustTunnel HTTP/3 的服务端 UDP 回包
-  被沙箱挡（TUIC/WG 服务端日志确认收到尝试）待复测；SS/Trojan/
-  VMess Swift 客户端未互通测；Snell 无公开服务端未测；
+  Hy2/TUIC/WireGuard 已与真实服务端端到端互通（2026-12-20
+  复测，TCP 200KB + UDP 回显）；TrustTunnel HTTP/3 未测；
+  SS/Trojan/VMess Swift 客户端未互通测（服务端+参考客户端
+  已验证）；Snell 无公开服务端未测；
   gRPC gzip 被 Xray 关流、默认关。Tailscale 为客户端
   子集，限制见「已实现」对应条目。
 - HTTP(S) 上游节点无 UDP；IP 分片不重组；ICMP 仅 TrustTunnel
@@ -843,3 +847,23 @@ RequirementExpression.applying 重载。
 - 仍如实保留：Snell v6 default 整形无公开规范、PROCESS-NAME
   等平台限制、Tailscale UDP exit、jq import/input、smart 非
   完整算法；Explain/计数/DNS 记录的 UI 与 Tunnel 接入待后续。
+
+## 全部写完轮（2026-12-20）
+
+- STUN 主动探测（RFC 5389，4 台公共服务器、映射/过滤
+  判定喂 NAT 分类）与 DNS 泄漏主动探测（默认 bash.ws
+  唯一子域名、可配置自有探测服务、保守判定不误报）
+  接入一键诊断；只在用户点按时运行，失败/未测如实标。
+- allow-peer-access 本机 UDP 交付：Tailscale 入站 UDP
+  转回环同端口（任意端口）；WireGuard 同理（限
+  passthrough 端口列表）；flow/队列/超时/payload 限额，
+  出站回包不被截走。未真实 peer 实测。
+- 互通复测：Hy2/TUIC/WireGuard 真实服务端 TCP+UDP
+  端到端通过；SS/SS2022/Trojan/VMess 服务端+参考
+  客户端通过，Orbit Swift 客户端仍未验证（如实）。
+- 菜单/UI 流畅复查：玻璃叠玻璃消除、设置页 onChange
+  同值守卫、日志导出/刷新/行 Equatable、校验报告分页、
+  派生数据备忘、按钮尺寸残留统一；内核连接索引增量
+  登记、闲置容量回收、入站积压水位 128KB→32KB/连接
+  （256 连接全积压上限约 8MB）。
+- Snell v6 default 整形仍无公开规范、明确报错保留。

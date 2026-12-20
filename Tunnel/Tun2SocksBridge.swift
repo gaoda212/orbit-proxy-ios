@@ -739,10 +739,10 @@ final class TunConnection: ByteStream, @unchecked Sendable {
     private var writableWaiter: CheckedContinuation<Void, Error>?
 
     /// 入站积压超此值暂停内核读事件（窗口关闭背压），排空到低水位恢复。
-    /// 128KB/连接：256 连接全积压时约 32MB 仍偏高，但 Relay
-    /// 正常排空下积压远低于此；水位是背压触发点而非常驻占用。
-    private static let pauseThreshold = 128 * 1024
-    private static let resumeThreshold = 32 * 1024
+    /// 32KB/连接：256 连接全积压上限约 8MB，与内核缓冲叠加后
+    /// 仍在 Tunnel 约 50MB 限额内留有余量（此前 128KB 全积压约 32MB）。
+    private static let pauseThreshold = 32 * 1024
+    private static let resumeThreshold = 8 * 1024
     /// receive 合并交付上限：多块小数据合并为一次上游 send，
     /// 减少 TLS 记录/队列块数量；单块时零拷贝原样交付。
     private static let coalesceLimit = 64 * 1024

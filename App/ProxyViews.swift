@@ -33,6 +33,10 @@ struct ProxyListView: View {
     @State private var editError: String?
     @State private var hideUnreachable = false
     @State private var showNodeManager = false
+    /// 测速模式名缓存：body 每逢发布重算，不再每次读
+    /// UserDefaults + 建 FormatStyle；出现时刷新一次。
+    @State private var latencyModeName =
+        SharedConfig.latencyMode().displayName
 
     var body: some View {
         Group {
@@ -180,7 +184,7 @@ struct ProxyListView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "clock")
                                 .foregroundStyle(.secondary)
-                            Text("上次测速：\(at.formatted(date: .omitted, time: .standard))（模式：\(SharedConfig.latencyMode().displayName)）")
+                            Text("上次测速：\(orbitTimeString(at))（模式：\(latencyModeName)）")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -264,7 +268,11 @@ struct ProxyListView: View {
                     .accessibilityLabel("新增节点、导入节点、订阅导入或新增策略组")
                 }
             }
-            .onAppear { state.refreshLatencies() }
+            .onAppear {
+                state.refreshLatencies()
+                latencyModeName =
+                    SharedConfig.latencyMode().displayName
+            }
             .sheet(item: $detailNode) { node in
                 NodeDetailView(node: node)
                     .environmentObject(state)
