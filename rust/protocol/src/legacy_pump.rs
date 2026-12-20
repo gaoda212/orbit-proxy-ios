@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::chain::BoxStream;
 use crate::config::{NodeConfig, ProtocolKind};
-use crate::quic_client::{Event, EventSink, StreamCmd};
+use crate::quic_client::{Event, EventSink, SocketFactory, StreamCmd};
 
 const READ_CHUNK: usize = 32 * 1024;
 
@@ -41,6 +41,15 @@ pub async fn connect(
     host: &str,
     port: u16,
 ) -> Result<BoxStream, String> {
+    connect_with_factory(cfg, host, port, None).await
+}
+
+pub async fn connect_with_factory(
+    cfg: &NodeConfig,
+    host: &str,
+    port: u16,
+    socket_factory: Option<SocketFactory>,
+) -> Result<BoxStream, String> {
     match cfg.protocol {
         ProtocolKind::Ss => {
             crate::shadowsocks::connect_stream(cfg, &ss_cfg(cfg), host, port)
@@ -64,7 +73,15 @@ pub async fn connect(
             )
             .await
         }
-        _ => Err("legacy_pump 仅分派 ss/trojan/vmess".into()),
+        ProtocolKind::Anytls
+        | ProtocolKind::H2connect
+        | ProtocolKind::Naive
+        | ProtocolKind::Ssh
+        | ProtocolKind::Ssr => {
+            crate::extra::connect_stream(cfg, host, port, socket_factory)
+                .await
+        }
+        _ => Err("legacy_pump 不分派该协议".into()),
     }
 }
 
@@ -74,9 +91,29 @@ pub async fn run_tcp(
     cfg: NodeConfig,
     target_host: String,
     target_port: u16,
-    mut rx: mpsc::Receiver<StreamCmd>,
+    rx: mpsc::Receiver<StreamCmd>,
 ) {
-    let mut stream = match connect(&cfg, &target_host, target_port).await {
+    run_tcp_with_factory(sink, conn_id, cfg, target_host, target_port, rx, None)
+        .await
+}
+
+pub async fn run_tcp_with_factory(
+    sink: EventSink,
+    conn_id: u64,
+    cfg: NodeConfig,
+    target_host: String,
+    target_port: u16,
+    mut rx: mpsc::Receiver<StreamCmd>,
+    socket_factory: Option<SocketFactory>,
+) {
+    let mut stream = match connect_with_factory(
+        &cfg,
+        &target_host,
+        target_port,
+        socket_factory,
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             sink(conn_id, Event::Error(e));
@@ -160,6 +197,7 @@ enum UdpKind {
     Ss(crate::shadowsocks::SsUdp),
     Trojan(crate::trojan_vmess::TrojanUdp),
     Vmess(crate::trojan_vmess::VmessUdp),
+    Extra(crate::extra::ExtraUdp),
 }
 
 impl UdpKind {
@@ -173,6 +211,7 @@ impl UdpKind {
             UdpKind::Ss(u) => u.send_to(host, port, data).await,
             UdpKind::Trojan(u) => u.send_to(host, port, data).await,
             UdpKind::Vmess(u) => u.send_to(host, port, data).await,
+            UdpKind::Extra(u) => u.send_to(host, port, data).await,
         }
     }
     async fn recv(&self) -> Result<(String, u16, Vec<u8>), String> {
@@ -180,6 +219,7 @@ impl UdpKind {
             UdpKind::Ss(u) => u.recv().await,
             UdpKind::Trojan(u) => u.recv().await,
             UdpKind::Vmess(u) => u.recv().await,
+            UdpKind::Extra(u) => u.recv().await,
         }
     }
 }
@@ -208,7 +248,16 @@ pub async fn run_udp(
                 .await
                 .map(UdpKind::Vmess)
         }
-        _ => Err("legacy_pump 仅分派 ss/trojan/vmess".into()),
+        ProtocolKind::Anytls
+        | ProtocolKind::H2connect
+        | ProtocolKind::Naive
+        | ProtocolKind::Ssh
+        | ProtocolKind::Ssr => {
+            crate::extra::open_udp(&cfg, &target_host, target_port)
+                .await
+                .map(UdpKind::Extra)
+        }
+        _ => Err("legacy_pump UDP 不分派该协议".into()),
     };
     let udp = match udp {
         Ok(u) => u,

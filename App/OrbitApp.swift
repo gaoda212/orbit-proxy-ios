@@ -27,9 +27,18 @@ struct OrbitApp: App {
                 .onOpenURL { url in
                     handleDeepLink(url)
                 }
-                .onAppear { drainPendingImports() }
+                .onAppear {
+                    drainPendingImports()
+                    catchUpCron(reason: "launch")
+                }
                 .onChange(of: scenePhase) { phase in
-                    if phase == .active { drainPendingImports() }
+                    if phase == .active {
+                        drainPendingImports()
+                        // wake-system 补跑：回前台检查错过
+                        // 的 cron（与启动双触发时由调度器
+                        // 5 秒合并 + lastRun 到期判定去重）。
+                        catchUpCron(reason: "foreground")
+                    }
                 }
         }
     }
@@ -37,6 +46,16 @@ struct OrbitApp: App {
 
 
 extension OrbitApp {
+    /// App 启动/回前台补跑错过的 cron 脚本（含
+    /// wake-system；通知不保证唤醒挂起的 App，
+    /// 这是可靠的补跑时机）。
+    func catchUpCron(reason: String) {
+        Task {
+            await state.scriptScheduler.catchUpMissedCron(
+                reason: reason)
+        }
+    }
+
     /// 深链导入：clash:// / clashmeta:// / flclash://
     /// install-config?url=...、pipe://add?subscription=...、
     /// orbit://add?module|profile|subscription=<url>。

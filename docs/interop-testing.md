@@ -379,3 +379,96 @@ socket、endpoint 经 tracer。
 
 `cargo test --workspace` 全过（144 项，含新增 plugin
 编解码/解析单测 4 项）。
+
+## 2026-12-20 AnyTLS / h2-connect / SSH / MASQUE / Naive / SSR / ShadowQUIC
+
+本轮把 AnyTLS、h2-connect、Naive、SSH、SSR 分派迁入
+Rust（`extra.rs` / `ssh.rs`，Swift 保留回退），用
+`examples/interop.rs` harness（TCP 200000 字节回显+半
+关闭、UDP 32/512/1200）对自搭真实服务端实测。UDP
+服务端经 ptrace tracer、QUIC 客户端经
+`ORBIT_INTEROP_UDP_PEER` 已连接 socket（沙箱限制，
+见前文）；换 QUIC/UDP 客户端须重启服务端。
+
+### 服务端
+
+| 协议 | 服务端 |
+|---|---|
+| AnyTLS | anytls-go v0.0.13 官方二进制；sing-box 1.14.10 anytls 入站 |
+| Naive | sing-box 1.14.10 naive 入站（TCP+UDP 同端口） |
+| h2-connect | 自写 Go 服务端（golang.org/x/net/http2 v0.65.0，扩展 CONNECT 需 `GODEBUG=http2xconnect=1`）；sing-box HTTP 入站不是 h2 CONNECT 服务端（协商 h2 后说 HTTP/1.1），不可作证据 |
+| SSH | OpenSSH 9.6p1 sshd（Ubuntu 包解包，Banner 开启） |
+| MASQUE | vcarus/volto v2.8.1（Basic auth、capsule 回退） |
+| SSR | shadowsocksrr/shadowsocksr manyuser 分支（ShadowsocksR 3.4.0，Python 3 兼容补丁仅测试副本；`--forbidden-ip` 放行回环目标） |
+| ShadowQUIC | 官方 spongebob888/shadowquic v0.4.16 二进制仅核对 `--help`/规范，未做参考对互通 |
+
+### 结果（Orbit Rust 客户端）
+
+| 协议/传输 | TCP 200KB | UDP 32/512/1200 | 备注 |
+|---|---|---|---|
+| AnyTLS → anytls-go | ✅ | — | 半关闭 Closed 未在 harness 等待内到达，约 5s 偏慢，未深究 |
+| AnyTLS → sing-box（reuse） | ✅ | ✅ IPv4+IPv6（UoT v2） | 错误密码明确失败（early eof） |
+| Naive https → sing-box | ✅ 半关闭✅ | 不支持（明确报错/策略） | padding 前 8 次读写 |
+| Naive quic → sing-box | ✅ 半关闭✅ | 同上 | 见下方 H3 CONNECT bug |
+| h2-connect → Go x/net | ✅ 半关闭✅ | ✅ CONNECT-UDP capsule IPv4+IPv6 | 错误密码 HTTP 407 明确失败 |
+| SSH → OpenSSH | ✅ 半关闭✅ | 不支持 | 密码、ed25519/ECDSA P-256/P-384/RSA 私钥、正确指纹均✅；错误指纹明确失败 |
+| MASQUE → volto | ✅ 半关闭✅ | ✅ CONNECT-UDP IPv4+IPv6 | 见下方 MLKEM 与 H3 CONNECT bug |
+| SSR origin/plain aes-256-cfb | ✅ 半关闭✅ | ✅ | 非 origin/plain（auth_aes128_md5+tls1.2_ticket_auth）连接前明确报错，不静默降级 |
+| ShadowQUIC | ❌ 未实现 | ❌ 未实现 | 命令层有公开规范（PROTOCOL.typ），但认证依赖 JLS（ClientHello 随机数派生+SNI 伪装回落），JLS 客户端未完成，明确报错不冒充兼容 |
+
+### 本轮发现并修复的真 bug
+
+- **H3 经典 CONNECT 伪头**：h3 crate 0.0.8 对经典
+  CONNECT 仍发 `:scheme https` + `:path /`，违反
+  RFC 9114 §4.4，严格服务端（volto、sing-box naive）
+  以 H3_MESSAGE_ERROR 重置。MASQUE TCP 与 Naive QUIC
+  改走自写原始 H3 CONNECT（`masque::classic_connect`，
+  最小 QPACK 编解码含 Huffman）。
+- **MASQUE 后量子密钥交换**：volto 只接受后量子混合
+  组，Orbit 此前握手 NO_SHARED_GROUP。rustls 新增
+  X25519MLKEM768 组（ml-kem + x25519-dalek），volto
+  日志确认 `group=X25519MLKEM768`。注意：仅
+  `tls_client::provider_for` 路径带此组，Hy2/TUIC/
+  DoH3/DoQ 等直用 ring provider 的路径未带。
+- **AnyTLS UoT v2 死锁**：sing-box 读到 UoT 请求头后
+  才 SYNACK，客户端等 SYNACK 才发请求头会超时。UDP
+  流改为 SYN+地址+UoT 头同包发出、不等 SYNACK。
+  Swift 回退的旧 UoT 形式（目标 "udp":0、每包带地址）
+  同步改为 UoT v2；Swift settings 补 `padding-md5`
+  （不做 scheme 整形、忽略下发更新，线格式合法）。
+- **AnyTLS SYNACK 错误被吞**：带 data 的 SYNACK 是
+  打开失败原因，Rust/Swift 此前都当成功，现明确报错。
+- **SSH aes128-gcm 对齐与 nonce**：加密部分
+  `1+payload+padding` 对齐 16（明文阶段含长度字段
+  对齐 8）；GCM nonce 计数从启用加密起算而非全局
+  包序号。OpenSSH 实测暴露，Rust/Swift 同步修复。
+  Swift SSH 另修窗口为 0 时越窗发送、banner 包跳过。
+- **Naive Swift 回退线格式错误**：旧实现发 HTTP/1.1
+  CONNECT 裸流，与真实 Naive（HTTP/2/3 CONNECT +
+  padding）不互通，改为明确报错需 Rust 库。
+- **SSR UDP Swift 静默降级**：非 origin/plain 此前
+  静默转 SS UDP，现明确报错。
+- **MASQUE IPv6 目标路径**：CONNECT-UDP 路径未
+  percent-encode IPv6 冒号，现与 h2-connect 共用
+  编码；MASQUE 补 socket factory 传递、错误传播、
+  capsule 双向回退、证书 pin 传递。
+- **masque/naive+quic 带 underlying-proxy**：此前
+  QUIC 直拨会静默忽略前置，现配置校验明确报错
+  （需 UDP 中继面）。
+
+### 未测/限制
+
+- ShadowQUIC JLS 未实现（见上）；官方参考对未跑。
+- SSR 插件（auth_*、http_simple、tls1.2_ticket_auth
+  等）未实现，明确报错；仅 origin/plain 实测。
+- SSH ML-KEM KEX（mlkem768x25519-sha256）已实现但
+  OpenSSH 9.6 只协商 curve25519，未真实验证。
+- AnyTLS 半关闭/约 5s 偏慢未深究；reuse 多流并发
+  未在单进程内实测（harness 每进程一连接）。
+- Swift 回退路径无法在 Linux 编译/运行验证，仅按
+  Rust 实测结论同步修复，不声称 Swift 已互通。
+- Naive padding=false 对 sing-box 入站未测（服务端
+  可能按策略要求 padding）。
+
+`cargo test -p orbit-protocol` 全过。未打包、未改
+README。

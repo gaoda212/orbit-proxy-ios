@@ -1,4 +1,6 @@
-//! underlying-proxy 链式建连（Rust 协议侧）：
+//! underlying-proxy 链式建连（Rust 协议侧）+ shadow-tls
+//! 传输包装（dial 到节点服务器时按配置先做 shadow-tls
+//! v2/v3 握手，见 shadow_tls.rs）：
 //! TCP 类协议（Snell / VLESS REALITY / TrustTunnel H2）
 //! 建连时先经前置节点连到目标 host:port，再在该字节流上
 //! 做自身握手。前置支持 socks5 / http CONNECT / snell /
@@ -24,13 +26,23 @@ impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
 const MAX_DEPTH: usize = 4;
 
 /// 连接到 target_host:target_port：无 underlying 时直连，
-/// 有则经前置节点链式建连。
+/// 有则经前置节点链式建连。目标为节点服务器本身且配置
+/// 启用 shadow-tls 时，在所得流上先做 shadow-tls 握手
+/// 再交付（内层协议无感知）；前置节点自身的 shadow-tls
+/// 在其 connect_stream/dial 递归中同样生效。
 pub async fn dial_tcp(
     cfg: &NodeConfig,
     target_host: &str,
     target_port: u16,
 ) -> Result<BoxStream, String> {
-    dial_tcp_depth(cfg, target_host, target_port, 0).await
+    let stream = dial_tcp_depth(cfg, target_host, target_port, 0).await?;
+    if cfg.shadow_tls_enabled()
+        && target_host == cfg.host
+        && target_port == cfg.port
+    {
+        return crate::shadow_tls::wrap_stream(stream, cfg).await;
+    }
+    Ok(stream)
 }
 
 fn dial_tcp_depth<'a>(
@@ -100,10 +112,18 @@ async fn connect_via(
         }
         ProtocolKind::Ss
         | ProtocolKind::Trojan
-        | ProtocolKind::Vmess => {
+        | ProtocolKind::Vmess
+        | ProtocolKind::Anytls
+        | ProtocolKind::H2connect
+        | ProtocolKind::Naive
+        | ProtocolKind::Ssh
+        | ProtocolKind::Ssr => {
             crate::legacy_pump::connect(via, target_host, target_port)
                 .await
         }
+        ProtocolKind::Shadowquic => Err(
+            "shadowquic 未实现（JLS 认证未完成），不能作前置".into(),
+        ),
         ProtocolKind::Hysteria2
         | ProtocolKind::Tuic
         | ProtocolKind::Masque

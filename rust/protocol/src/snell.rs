@@ -1229,7 +1229,16 @@ fn reuse_pool() -> &'static std::sync::Mutex<
 }
 
 fn pool_key(cfg: &NodeConfig) -> String {
-    format!("{}:{}:{}", cfg.host, cfg.port, cfg.psk.len())
+    // shadow-tls 参数不同即不同包装流，须进池 key 防串话。
+    format!(
+        "{}:{}:{}:{}:{}:{}",
+        cfg.host,
+        cfg.port,
+        cfg.psk.len(),
+        cfg.shadow_tls_password,
+        cfg.shadow_tls_sni,
+        cfg.shadow_tls_version
+    )
 }
 
 fn pool_take(cfg: &NodeConfig) -> Option<SnellStream> {

@@ -344,7 +344,7 @@ struct ScriptEditorListView: View {
             title: "脚本", section: "Script",
             systemImage: "curlybraces", tint: .purple,
             example: "AdBlock = type=http-request, pattern=^https://ads\\.example\\.com, script-path=https://example.com/adblock.js, requires-body=false",
-            footer: "type 支持 http-request/http-response/cron/generic/rule/dns；engine=auto/jsc/webview（webview 在隧道扩展进程无 WebKit，自动回退 JavaScriptCore 并记日志）。开关可临时禁用脚本。")
+            footer: "type 支持 http-request/http-response/cron/generic/rule/dns；http 类 pattern 只跑首个命中脚本。engine=auto/jsc/webview（webview 在隧道扩展进程无 WebKit，回退 JavaScriptCore 并记日志；JSC 至多 2 会话并行，超出排队）。cron 写 wake-system=true 排唤醒通知，App 启动/回前台补跑错过的触发。开关可临时禁用脚本。")
     }
 }
 
@@ -381,7 +381,7 @@ struct RewriteEditorListView: View {
                         title: "URL 重写", section: "URL Rewrite",
                         systemImage: "link", tint: .teal,
                         example: "^https?://example\\.com/old https://example.com/new 302",
-                        footer: "格式：URL正则 替换地址 动作（302/307/reject/reject-200 等）。")
+                        footer: "格式：URL正则 替换地址 动作（302/307/reject/reject-200 等）。替换地址支持 $1 捕获与 {{{GATEWAY_ADDRESS}}}（当前默认网关，取不到时占位保留）。")
                 } label: {
                     detailLabel("URL 重写", systemImage: "link",
                                 tint: .teal,

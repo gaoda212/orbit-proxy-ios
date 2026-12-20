@@ -281,3 +281,34 @@ final class MITMHostnameTests: XCTestCase {
             host: "api.example.com", config: profile.mitm))
     }
 }
+
+/// URL Rewrite {{{GATEWAY_ADDRESS}}} 占位（手册）。
+final class GatewayPlaceholderTests: XCTestCase {
+    func testGatewayPlaceholderExpanded() {
+        let engine = URLRewriteEngine(rules: [
+            URLRewriteRule(
+                pattern: #"^http://router\.local/(.*)$"#,
+                replacement: "http://{{{GATEWAY_ADDRESS}}}/$1",
+                action: "302", raw: "gw"),
+        ])
+        XCTAssertEqual(
+            engine.decide(url: "http://router.local/admin",
+                          gatewayAddress: "192.168.1.1"),
+            .redirect(statusCode: 302,
+                      location: "http://192.168.1.1/admin",
+                      rule: "gw"))
+    }
+
+    func testGatewayPlaceholderKeptWhenUnknown() {
+        XCTAssertEqual(
+            URLRewriteEngine.expandGatewayPlaceholder(
+                "http://{{{GATEWAY_ADDRESS}}}/",
+                gatewayAddress: nil),
+            "http://{{{GATEWAY_ADDRESS}}}/")
+        XCTAssertEqual(
+            URLRewriteEngine.expandGatewayPlaceholder(
+                "http://example.com/",
+                gatewayAddress: "192.168.1.1"),
+            "http://example.com/")
+    }
+}

@@ -3346,8 +3346,16 @@ async fn acquire_mux_session(
     mux: usize,
 ) -> Result<Option<MuxSessionStream>, String> {
     let key = format!(
-        "{}|{}|{}|{}|{}|{}",
-        cfg.host, cfg.port, tls, host, path, cfg.skip_cert_verify
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        cfg.host,
+        cfg.port,
+        tls,
+        host,
+        path,
+        cfg.skip_cert_verify,
+        cfg.shadow_tls_password,
+        cfg.shadow_tls_sni,
+        cfg.shadow_tls_version
     );
     {
         let mut pools = mux_pools().lock().unwrap();

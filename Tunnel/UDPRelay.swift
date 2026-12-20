@@ -470,7 +470,7 @@ final class UDPRelay {
             logger.log(category: "reject",
                        "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .http, .https, .ssh, .shadowquic:
+        case .http, .https, .ssh, .shadowquic, .naive:
             // udp-policy-not-supported-behaviour：
             // REJECT（默认）丢弃，DIRECT 改直连。
             let behaviour = (engine.profile.general[
@@ -488,7 +488,7 @@ final class UDPRelay {
         case .direct, .socks5, .socks5TLS, .ss, .trojan, .vless,
              .vmess, .hysteria2, .tuic, .snell, .wireguard,
              .tailscale, .trusttunnel, .anytls, .h2Connect,
-             .masque, .ssr, .naive:
+             .masque, .ssr:
             break
         }
         // 节点参数 udp-relay/udp=false 表示该节点不中继 UDP，
@@ -671,7 +671,24 @@ final class UDPRelay {
                                              targetPort: targetPort,
                                              onPayload: onPayload,
                                              onFailure: onFailure)
+        case .ssr where RustProtocols.shouldUseRust(node: node):
+            session = try RustQUICUDPSession(node: node,
+                                             targetHost: targetHost,
+                                             targetPort: targetPort,
+                                             onPayload: onPayload,
+                                             onFailure: onFailure)
         case .ssr:
+            // Swift 回退同 TCP：非 origin/plain 明确报错，
+            // 不静默按 SS UDP 处理（旧实现漏检）。
+            let ssrProto = (node.option("protocol") ?? "origin")
+                .lowercased()
+            let ssrObfs = (node.option("obfs") ?? "plain")
+                .lowercased()
+            guard ssrProto == "origin", ssrObfs == "plain" else {
+                throw Upstream.UpstreamError.badNode(
+                    "SSR protocol=\(ssrProto) obfs=\(ssrObfs) 未实现"
+                    + "（节点 \(node.name)，仅 origin/plain）")
+            }
             let ssNode = ProxyNode(
                 name: node.name, kind: .ss, host: node.host,
                 port: node.port, username: node.username,
@@ -681,6 +698,14 @@ final class UDPRelay {
                 targetPort: targetPort, queue: queue,
                 logger: logger, onPayload: onPayload,
                 onFailure: onFailure)
+        case .h2Connect where RustProtocols.shouldUseRust(node: node):
+            try Upstream.validateUDPNode(
+                node: node, targetPort: Int(targetPort))
+            session = try RustQUICUDPSession(node: node,
+                                             targetHost: targetHost,
+                                             targetPort: targetPort,
+                                             onPayload: onPayload,
+                                             onFailure: onFailure)
         case .h2Connect:
             try Upstream.validateUDPNode(
                 node: node, targetPort: Int(targetPort))
@@ -688,6 +713,12 @@ final class UDPRelay {
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, logger: logger,
                 onPayload: onPayload, onFailure: onFailure)
+        case .anytls where RustProtocols.shouldUseRust(node: node):
+            session = try RustQUICUDPSession(node: node,
+                                             targetHost: targetHost,
+                                             targetPort: targetPort,
+                                             onPayload: onPayload,
+                                             onFailure: onFailure)
         case .anytls:
             session = AnyTLSUDPSession(
                 node: node, targetHost: targetHost,
@@ -1653,9 +1684,10 @@ final class StreamProxyUDPSession: UDPSessionBase {
     }
 }
 
-/// AnyTLS UDP over TCP（UoT）：流目标为特殊地址 "udp"，
-/// 每包 SOCKS 地址 + uint16 长度 + 载荷（sing-box UoT v1
-/// 兼容形；未与真实服务端互通验证）。
+/// AnyTLS UDP over TCP（sing-box UoT v2 connect 模式，
+/// Rust 路径已与 sing-box 互通验证）：流目标
+/// sp.v2.udp-over-tcp.arpa:0，首包 [0x01][SOCKS 地址]，
+/// 之后双向 [uint16 BE 长度][载荷]。
 final class AnyTLSUDPSession: UDPSessionBase {
     private let node: ProxyNode
     private let targetHost: String
@@ -1680,10 +1712,16 @@ final class AnyTLSUDPSession: UDPSessionBase {
         Task { [weak self] in
             guard let self else { return }
             do {
+                var uotHeader = Data([0x01])
+                uotHeader.append(ExtraProtocols.socksAddress(
+                    host: self.targetHost,
+                    port: Int(self.targetPort)))
                 let stream = try await ExtraProtocols
                     .connectAnyTLS(
-                        node: self.node, targetHost: "udp",
-                        targetPort: 0, timeout: 10)
+                        node: self.node,
+                        targetHost: "sp.v2.udp-over-tcp.arpa",
+                        targetPort: 0, timeout: 10,
+                        initialPayload: uotHeader)
                 self.lock.lock()
                 if self.cancelled {
                     self.lock.unlock()
@@ -1713,8 +1751,7 @@ final class AnyTLSUDPSession: UDPSessionBase {
 
     private func sendPacket(_ stream: any ByteStream,
                             _ payload: Data) async throws {
-        var packet = ExtraProtocols.socksAddress(
-            host: targetHost, port: Int(targetPort))
+        var packet = Data()
         packet.append(UInt8(payload.count >> 8))
         packet.append(UInt8(payload.count & 0xFF))
         packet.append(payload)
@@ -1785,40 +1822,20 @@ final class AnyTLSUDPSession: UDPSessionBase {
     }
 
     private func receiveLoop(_ stream: any ByteStream) async throws {
+        // UoT v2 回包：[uint16 BE 长度][载荷] 重复。
         var buffer = Data()
         while let chunk = try await stream.receive() {
             buffer.append(chunk)
-            parse: while true {
-                guard buffer.count >= 4 else { break }
-                let atyp = buffer[buffer.startIndex]
-                let addressLength: Int
-                switch atyp {
-                case 0x01: addressLength = 4
-                case 0x04: addressLength = 16
-                case 0x03:
-                    // 头不完整等下一块；旧实现 return 会静默
-                    // 结束整个接收循环（会话假死不报错）。
-                    guard buffer.count >= 2 else { break parse }
-                    addressLength = 1
-                        + Int(buffer[buffer.startIndex + 1])
-                default:
-                    throw Upstream.UpstreamError.handshakeFailed(
-                        "anytls UoT 地址类型异常 \(atyp)")
-                }
-                let headerLength = 1 + addressLength + 2 + 2
-                guard buffer.count >= headerLength else { break }
-                let lengthIndex = buffer.startIndex
-                    + headerLength - 2
-                let length = Int(buffer[lengthIndex]) << 8
-                    | Int(buffer[lengthIndex + 1])
-                guard buffer.count >= headerLength + length
-                else { break }
+            while buffer.count >= 2 {
+                let length = Int(buffer[buffer.startIndex]) << 8
+                    | Int(buffer[buffer.startIndex + 1])
+                guard buffer.count >= 2 + length else { break }
                 let payload = Data(buffer[
-                    (buffer.startIndex + headerLength)..<(buffer.startIndex + headerLength + length)])
-                buffer.removeFirst(headerLength + length)
+                    (buffer.startIndex + 2)..<(buffer.startIndex + 2 + length)])
+                buffer.removeFirst(2 + length)
                 onPayload(payload)
             }
-            if buffer.count > 65536 {
+            if buffer.count > 65536 + 2 {
                 throw Upstream.UpstreamError.handshakeFailed(
                     "anytls UoT 缓冲溢出")
             }

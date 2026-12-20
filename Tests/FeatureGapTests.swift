@@ -341,3 +341,105 @@ final class FeatureGapTests: XCTestCase {
             "example.com:8443", host: "example.com", port: 443))
     }
 }
+
+/// wake-system App 补跑计划/排程去重 + 备份合并明细文案。
+final class WakeCatchUpAuditTests: XCTestCase {
+
+    private func profile(_ text: String) -> Profile {
+        SurgeParser.parse(text).profile
+    }
+
+    func testMissedRunsCatchUpPlan() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = calendar.date(from: DateComponents(
+            year: 2026, month: 12, day: 20, hour: 10,
+            minute: 30))!
+        let p = profile("""
+        [Script]
+        wake = type=cron, cronexp="0 9 * * *", script-path=w.js, wake-system=true
+        plain = type=cron, cronexp="0 9 * * *", script-path=p.js
+        future = type=cron, cronexp="0 23 * * *", script-path=f.js
+        [Rule]
+        FINAL,DIRECT
+        """)
+        // wake 上次运行在昨天 9 点后：今天 9 点错过，应补跑；
+        // plain 无记录以 now-1h 为界，9 点在界外不补；
+        // future 今天未到点不补。
+        let yesterday = calendar.date(byAdding: .day, value: -1,
+                                      to: now)!
+        let missed = WakeSystemScheduler.missedRuns(
+            profile: p,
+            lastRun: { $0 == "wake" ? yesterday : nil },
+            now: now, calendar: calendar)
+        XCTAssertEqual(missed.map(\.scriptName), ["wake"])
+        XCTAssertTrue(missed[0].wakeSystem)
+        XCTAssertEqual(
+            calendar.component(.hour, from: missed[0].dueDate), 9)
+        // 刚运行过：无错过。
+        XCTAssertTrue(WakeSystemScheduler.missedRuns(
+            profile: p, lastRun: { _ in now },
+            now: now, calendar: calendar).isEmpty)
+    }
+
+    func testWakePlansDedupAndLease() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let after = calendar.date(from: DateComponents(
+            year: 2026, month: 12, day: 20, hour: 10,
+            minute: 30))!
+        let p = profile("""
+        [Script]
+        wake = type=cron, cronexp="0 9 * * *", script-path=w.js, wake-system=true
+        wake = type=cron, cronexp="0 10 * * *", script-path=w2.js, wake-system=true
+        [Rule]
+        FINAL,DIRECT
+        """)
+        // 同名只保留首条计划（identifier 相同）。
+        let plans = WakeSystemScheduler.plans(
+            profile: p, after: after, calendar: calendar)
+        XCTAssertEqual(plans.count, 1)
+        XCTAssertEqual(plans[0].identifier,
+                       "orbit.wake-system.wake")
+
+        // 排程签名租约：同签名短时间内第二次领取失败
+        // （Tunnel/App 去重），签名变化或租约过期可领取。
+        let suite = "orbit.test.wake.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(
+            UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let signature = WakeSystemScheduler
+            .scheduleSignature(plans: plans)
+        XCTAssertTrue(WakeSystemScheduler.claimScheduleLease(
+            signature: signature, now: after,
+            defaults: defaults))
+        XCTAssertFalse(WakeSystemScheduler.claimScheduleLease(
+            signature: signature,
+            now: after.addingTimeInterval(10),
+            defaults: defaults))
+        XCTAssertTrue(WakeSystemScheduler.claimScheduleLease(
+            signature: signature + ";other",
+            now: after.addingTimeInterval(10),
+            defaults: defaults))
+        XCTAssertTrue(WakeSystemScheduler.claimScheduleLease(
+            signature: signature + ";other",
+            now: after.addingTimeInterval(
+                WakeSystemScheduler.scheduleLeaseInterval + 10),
+            defaults: defaults))
+    }
+
+    func testBackupMergeSummaryDetail() {
+        var detail = OrbitBackupMergeDetail()
+        detail.addedProfiles = ["新配置"]
+        detail.renamedProfiles = ["主配置（备份）"]
+        detail.addedSelections = 2
+        var report = OrbitBackupRestoreReport(
+            profileCount: 3, activeProfileName: "主配置",
+            moduleCount: 1, selectionCount: 2,
+            outboundMode: "rule")
+        report.mergeDetail = detail
+        XCTAssertTrue(report.summary.contains("新增配置：新配置"))
+        XCTAssertTrue(report.summary.contains("改名保留"))
+        XCTAssertTrue(report.summary.contains("补入 2 个"))
+    }
+}

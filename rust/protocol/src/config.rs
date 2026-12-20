@@ -18,6 +18,12 @@ pub enum ProtocolKind {
     Ss,
     Trojan,
     Vmess,
+    Anytls,
+    H2connect,
+    Naive,
+    Ssh,
+    Ssr,
+    Shadowquic,
     /// 仅作 underlying-proxy 前置（SOCKS5 / HTTP CONNECT）。
     Socks5,
     Http,
@@ -275,10 +281,55 @@ pub struct NodeConfig {
     pub vmess_security: String,
     #[serde(default)]
     pub alter_id: u32,
+    // MARK: AnyTLS / h2-connect / Naive / SSH / SSR / ShadowQUIC
+    // （extra.rs / ssh.rs；Swift 实现保留作未编入 Rust 时回退）
+    /// SSR protocol（origin/auth_aes128_*/auth_chain_* 等）；
+    /// 非 origin 明确报错，不静默按 SS 处理。
+    #[serde(default)]
+    pub ssr_protocol: String,
+    /// SSR obfs（plain/http_simple/tls1.2_ticket_auth 等）；
+    /// 非 plain 明确报错。
+    #[serde(default)]
+    pub ssr_obfs: String,
+    #[serde(default)]
+    pub ssr_protocol_param: String,
+    #[serde(default)]
+    pub ssr_obfs_param: String,
+    /// AnyTLS 空闲会话回收秒（0=默认 60）。
+    #[serde(default)]
+    pub anytls_idle_timeout: u64,
+    /// Naive padding 开关（默认开；关时不发 padding 头，
+    /// 按普通 HTTP CONNECT 互通）。
+    #[serde(default = "default_true")]
+    pub naive_padding: bool,
+    /// SSH 私钥文本（OpenSSH 格式未加密，Keystore 解出后传入）。
+    #[serde(default)]
+    pub ssh_private_key: String,
+    /// SSH 主机指纹（SHA256:base64，可逗号多值）。
+    #[serde(default)]
+    pub ssh_fingerprint: String,
+    /// SSH 主机公钥 blob（base64，host-key 参数）。
+    #[serde(default)]
+    pub ssh_host_key: String,
+    /// SSH 空闲 keepalive 间隔秒（0=默认 180，负数由 Swift 拦截）。
+    #[serde(default)]
+    pub ssh_idle_timeout: u64,
     /// underlying-proxy 前置节点（嵌套配置，深度上限 4，
     /// 见 chain.rs）。TCP 类 Rust 协议经前置建连。
     #[serde(default)]
     pub underlying: Option<Box<NodeConfig>>,
+    // MARK: shadow-tls（Surge shadow-tls-* 参数，传输层
+    // 包装：chain::dial_tcp 建连到节点服务器后先做
+    // shadow-tls 握手，内层协议在包装流上运行）
+    /// shadow-tls-password；空 = 未启用。
+    #[serde(default)]
+    pub shadow_tls_password: String,
+    /// shadow-tls-sni：握手 SNI（v3 必填；v2 空 = 不发 SNI）。
+    #[serde(default)]
+    pub shadow_tls_sni: String,
+    /// shadow-tls-version：0 = 未声明（Surge 缺省 2）、2、3。
+    #[serde(default)]
+    pub shadow_tls_version: u32,
 }
 
 fn default_true() -> bool {
@@ -318,6 +369,7 @@ impl NodeConfig {
                 ))
             }
         }
+        self.validate_shadow_tls()?;
         match self.protocol {
             ProtocolKind::Hysteria2 => {
                 if self.password.is_empty() {
@@ -528,7 +580,76 @@ impl NodeConfig {
                     other => return Err(format!("vmess transport={other} 未实现")),
                 }
             }
+            ProtocolKind::Anytls => {
+                if self.password.is_empty() {
+                    return Err("anytls 节点缺少 password".into());
+                }
+            }
+            ProtocolKind::H2connect => {}
+            ProtocolKind::Naive => {
+                match self.transport.to_ascii_lowercase().as_str() {
+                    "" | "https" | "tcp" | "quic" => {}
+                    other => {
+                        return Err(format!(
+                            "naive transport={other} 未实现（支持 https/quic）"
+                        ))
+                    }
+                }
+            }
+            ProtocolKind::Ssh => {
+                if self.username.is_empty() {
+                    return Err("ssh 节点缺少 username".into());
+                }
+                if self.password.is_empty()
+                    && self.ssh_private_key.is_empty()
+                {
+                    return Err(
+                        "ssh 节点缺少 password/private-key".into(),
+                    );
+                }
+            }
+            ProtocolKind::Ssr => {
+                if self.ss_method.is_empty() {
+                    return Err("ssr 节点缺少 encrypt-method".into());
+                }
+                if self.password.is_empty() {
+                    return Err("ssr 节点缺少 password".into());
+                }
+                let proto = if self.ssr_protocol.is_empty() {
+                    "origin"
+                } else {
+                    self.ssr_protocol.as_str()
+                };
+                let obfs = if self.ssr_obfs.is_empty() {
+                    "plain"
+                } else {
+                    self.ssr_obfs.as_str()
+                };
+                if !proto.eq_ignore_ascii_case("origin")
+                    || !obfs.eq_ignore_ascii_case("plain")
+                {
+                    return Err(format!(
+                        "SSR protocol={proto} obfs={obfs} 未实现（仅 origin/plain 与 SS 线格式相同；auth_*/http_simple/tls1.2_ticket_auth 等插件未实现，不静默降级）"
+                    ));
+                }
+            }
+            ProtocolKind::Shadowquic => {
+                return Err(
+                    "shadowquic 未实现：协议命令层有公开规范（PROTOCOL.typ），但认证依赖 JLS（TLS ClientHello 随机数派生认证 + SNI 伪装回落），本实现尚未完成 JLS 客户端，不冒充兼容"
+                        .into(),
+                );
+            }
             ProtocolKind::Socks5 | ProtocolKind::Http => {}
+        }
+        if self.underlying.is_some()
+            && (self.protocol == ProtocolKind::Masque
+                || (self.protocol == ProtocolKind::Naive
+                    && self.transport.eq_ignore_ascii_case("quic")))
+        {
+            return Err(
+                "masque/naive+quic 主节点带 underlying-proxy 链式未实现（QUIC 需 UDP 中继面），不静默忽略前置"
+                    .into(),
+            );
         }
         if let Some(underlying) = &self.underlying {
             underlying.validate()?;
@@ -544,6 +665,94 @@ impl NodeConfig {
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    /// 是否启用 shadow-tls 包装。
+    pub fn shadow_tls_enabled(&self) -> bool {
+        !self.shadow_tls_password.is_empty()
+    }
+
+    /// 生效的 shadow-tls 版本（未声明按 Surge 缺省 2）。
+    pub fn shadow_tls_version_effective(&self) -> u32 {
+        if self.shadow_tls_version == 0 {
+            2
+        } else {
+            self.shadow_tls_version
+        }
+    }
+
+    fn validate_shadow_tls(&self) -> Result<(), String> {
+        if !self.shadow_tls_enabled() {
+            if !self.shadow_tls_sni.is_empty()
+                || self.shadow_tls_version != 0
+            {
+                return Err(
+                    "shadow-tls-sni/shadow-tls-version 需配合 shadow-tls-password"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        match self.shadow_tls_version {
+            0 | 2 | 3 => {}
+            other => {
+                return Err(format!(
+                    "shadow-tls-version={other} 未实现（支持 2/3，缺省 2）"
+                ))
+            }
+        }
+        // Surge 手册：shadow-tls 是 TCP 包装，不能与 QUIC/
+        // WireGuard/Tailscale 组合，配置出现明确报错。
+        match self.protocol {
+            ProtocolKind::Hysteria2
+            | ProtocolKind::Tuic
+            | ProtocolKind::Masque
+            | ProtocolKind::Wireguard
+            | ProtocolKind::Tailscale => {
+                return Err(
+                    "shadow-tls 不能与 QUIC/WireGuard/Tailscale 协议组合（TCP 包装层）"
+                        .into(),
+                );
+            }
+            ProtocolKind::Trusttunnel
+                if matches!(
+                    self.tt_protocol.to_ascii_lowercase().as_str(),
+                    "http3" | "h3"
+                ) =>
+            {
+                return Err(
+                    "shadow-tls 不能与 trusttunnel http3 组合（QUIC），请用 http2"
+                        .into(),
+                );
+            }
+            ProtocolKind::Naive
+                if self.transport.eq_ignore_ascii_case("quic") =>
+            {
+                return Err(
+                    "shadow-tls 不能与 naive quic 组合（QUIC），请用 https 传输"
+                        .into(),
+                );
+            }
+            ProtocolKind::Shadowquic => {
+                return Err(
+                    "shadow-tls 不能与 shadowquic 组合（QUIC）".into(),
+                );
+            }
+            _ => {}
+        }
+        let sni = self.shadow_tls_sni.trim();
+        if self.shadow_tls_version_effective() == 3 && sni.is_empty() {
+            return Err(
+                "shadow-tls v3 节点缺少 shadow-tls-sni（Surge 手册必填）"
+                    .into(),
+            );
+        }
+        if !sni.is_empty() && !valid_shadow_sni(sni) {
+            return Err(format!(
+                "shadow-tls-sni={sni} 不是有效主机名（应为借用站点域名，非 IP 字面量）"
+            ));
         }
         Ok(())
     }
@@ -599,4 +808,24 @@ pub fn parse_pin_sha256(raw: &str) -> Option<[u8; 32]> {
         out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
+}
+
+/// shadow-tls-sni 形态校验：DNS 主机名（字母/数字/连字符/
+/// 点），不接受 IP 字面量（SNI 选站与证书校验都按域名）。
+pub fn valid_shadow_sni(sni: &str) -> bool {
+    if sni.len() > 253 || sni.starts_with('.') || sni.ends_with('.') {
+        return false;
+    }
+    if sni.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    sni.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
 }

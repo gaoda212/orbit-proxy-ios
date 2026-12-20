@@ -265,7 +265,7 @@ struct SectionSearchView: View {
                 title: "URL 重写", section: "URL Rewrite",
                 systemImage: "link", tint: .teal,
                 example: "^https?://example\\.com/old https://example.com/new 302",
-                footer: "格式：URL正则 替换地址 动作（302/307/reject/reject-200 等）。")
+                footer: "格式：URL正则 替换地址 动作（302/307/reject/reject-200 等）。替换地址支持 $1 捕获与 {{{GATEWAY_ADDRESS}}}（当前默认网关，取不到时占位保留）。")
         case "Header Rewrite":
             SectionEntriesView(
                 title: "Header 重写", section: "Header Rewrite",

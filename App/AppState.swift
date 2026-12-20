@@ -216,6 +216,33 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 从共享存储重载全部状态（备份恢复后调用）：
+    /// 配置库/激活配置/模块/策略组选择/快照与落盘
+    /// 内容对齐并重新解析，无需重启 App。profileText
+    /// 同值时 didSet 不触发，显式 reparse 兜底。
+    func reloadFromSharedStorage() {
+        if let existing = SharedConfig.loadProfileLibrary(),
+           let active = existing.active {
+            library = existing
+            profiles = existing.profiles
+            activeProfileID = existing.activeID
+            modules = SharedConfig.loadModules()
+            selections = SharedConfig.loadSelections()
+            allSnapshots = SharedConfig.loadSnapshots()
+            reloadSnapshotsForActiveProfile()
+            if profileText != active.text {
+                profileText = active.text
+            } else {
+                reparse()
+            }
+        } else {
+            modules = SharedConfig.loadModules()
+            selections = SharedConfig.loadSelections()
+            reparse()
+        }
+        log("已从共享存储重载配置/模块/选择（备份恢复后）")
+    }
+
     // MARK: - 多配置切换
 
     func switchProfile(id: String) {

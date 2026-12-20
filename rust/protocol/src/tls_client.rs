@@ -133,7 +133,141 @@ fn provider_for(opts: &TlsOptions) -> Arc<rustls::crypto::CryptoProvider> {
     if opts.client_random.is_some() {
         provider.secure_random = &CRAFTED_RANDOM;
     }
+    // X25519MLKEM768 置于 kx_groups 首位：部分服务端
+    // （如 volto MASQUE）只接受后量子混合组，ring 默认
+    // provider 无此组时握手 NO_SHARED_GROUP（实测）。
+    // 其余组保留，普通服务端仍可协商经典组。
+    let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> =
+        vec![&X25519_MLKEM768];
+    groups.extend(provider.kx_groups.iter().copied());
+    provider.kx_groups = groups;
     Arc::new(provider)
+}
+
+// MARK: - X25519MLKEM768（draft-ietf-tls-ecdhe-mlkem）
+//
+// ring 无 ML-KEM，用已有 ml-kem + x25519-dalek 实现
+// rustls SupportedKxGroup：client share =
+// ML-KEM768 encapsulation key(1184) || X25519(32)，
+// server share = ML-KEM ciphertext(1088) || X25519(32)，
+// shared secret = ML-KEM ss(32) || X25519 ss(32)。
+
+#[derive(Debug)]
+struct X25519MlKem768;
+
+static X25519_MLKEM768: X25519MlKem768 = X25519MlKem768;
+
+struct ActiveX25519MlKem768 {
+    mlkem_dk: <ml_kem::MlKem768 as ml_kem::KemCore>::DecapsulationKey,
+    x_secret: x25519_dalek::StaticSecret,
+    pub_key: Vec<u8>,
+}
+
+impl rustls::crypto::SupportedKxGroup for X25519MlKem768 {
+    fn start(
+        &self,
+    ) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error>
+    {
+        use ml_kem::{EncodedSizeUser, KemCore};
+        let mut rng = rand_core::OsRng;
+        let (dk, ek) = ml_kem::MlKem768::generate(&mut rng);
+        let x_secret = x25519_dalek::StaticSecret::from(
+            <[u8; 32]>::try_from(crate::random_bytes(32).as_slice())
+                .unwrap(),
+        );
+        let x_public = x25519_dalek::PublicKey::from(&x_secret);
+        let mut pub_key = ek.as_bytes().to_vec();
+        pub_key.extend_from_slice(x_public.as_bytes());
+        Ok(Box::new(ActiveX25519MlKem768 {
+            mlkem_dk: dk,
+            x_secret,
+            pub_key,
+        }))
+    }
+    fn ffdhe_group(
+        &self,
+    ) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::X25519MLKEM768
+    }
+    fn usable_for_version(
+        &self,
+        version: rustls::ProtocolVersion,
+    ) -> bool {
+        version == rustls::ProtocolVersion::TLSv1_3
+    }
+}
+
+impl rustls::crypto::ActiveKeyExchange for ActiveX25519MlKem768 {
+    fn complete(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+        if peer_pub_key.len() != 1088 + 32 {
+            return Err(rustls::Error::PeerMisbehaved(
+                rustls::PeerMisbehaved::InvalidKeyShare,
+            ));
+        }
+        use kem::Decapsulate;
+        let ct = ml_kem::Ciphertext::<ml_kem::MlKem768>::try_from(
+            &peer_pub_key[..1088],
+        )
+        .map_err(|_| {
+            rustls::Error::PeerMisbehaved(
+                rustls::PeerMisbehaved::InvalidKeyShare,
+            )
+        })?;
+        let mlkem_ss = self.mlkem_dk.decapsulate(&ct).map_err(|_| {
+            rustls::Error::PeerMisbehaved(
+                rustls::PeerMisbehaved::InvalidKeyShare,
+            )
+        })?;
+        let mut x_bytes = [0u8; 32];
+        x_bytes.copy_from_slice(&peer_pub_key[1088..]);
+        let x_ss = self.x_secret.diffie_hellman(
+            &x25519_dalek::PublicKey::from(x_bytes),
+        );
+        let mut secret = mlkem_ss.to_vec();
+        secret.extend_from_slice(x_ss.as_bytes());
+        Ok(rustls::crypto::SharedSecret::from(secret))
+    }
+    fn hybrid_component(
+        &self,
+    ) -> Option<(rustls::NamedGroup, &[u8])> {
+        // 经典半部可单独被选中（HRR 降级到 X25519）。
+        Some((rustls::NamedGroup::X25519, &self.pub_key[1184..]))
+    }
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+        if peer_pub_key.len() != 32 {
+            return Err(rustls::Error::PeerMisbehaved(
+                rustls::PeerMisbehaved::InvalidKeyShare,
+            ));
+        }
+        let mut x_bytes = [0u8; 32];
+        x_bytes.copy_from_slice(peer_pub_key);
+        let x_ss = self.x_secret.diffie_hellman(
+            &x25519_dalek::PublicKey::from(x_bytes),
+        );
+        Ok(rustls::crypto::SharedSecret::from(
+            x_ss.as_bytes().to_vec(),
+        ))
+    }
+    fn pub_key(&self) -> &[u8] {
+        &self.pub_key
+    }
+    fn ffdhe_group(
+        &self,
+    ) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+    fn group(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::X25519MLKEM768
+    }
 }
 
 #[derive(Debug)]

@@ -148,6 +148,19 @@ public final class NetworkInfoProvider: @unchecked Sendable {
         lock.unlock()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
+            // 默认网关（NWPath.gateways）：URL Rewrite 的
+            // {{{GATEWAY_ADDRESS}}} 与 $network.v4
+            // .primaryRouter 共用。优先 IPv4 网关；
+            // VPN 已开时 path 可能含隧道网关，App 侧
+            // 快照经 App Group 共享给 Tunnel 兜底，
+            // 取不到时保持旧值不清空（refresh 同理）。
+            if let gateway = Self.gatewayAddress(from: path) {
+                self.lock.lock()
+                if self.snapshot.primaryRouter != gateway {
+                    self.snapshot.primaryRouter = gateway
+                }
+                self.lock.unlock()
+            }
             let type: String?
             if path.usesInterfaceType(.wifi) {
                 type = "WIFI"
@@ -207,7 +220,11 @@ public final class NetworkInfoProvider: @unchecked Sendable {
             if let primary = Self.primaryIPv4() {
                 self.snapshot.primaryAddress = primary.address
                 self.snapshot.primaryInterface = primary.interface
-                self.snapshot.primaryRouter = primary.router
+                // primaryRouter 由 NWPath.gateways 填充，
+                // 不用恒 nil 的 primary.router 覆盖。
+                if let router = primary.router {
+                    self.snapshot.primaryRouter = router
+                }
             }
             self.snapshot.fetchedAt = Date()
             let updated = self.snapshot
@@ -262,8 +279,33 @@ public final class NetworkInfoProvider: @unchecked Sendable {
         #endif
     }
 
+    /// NWPath 的默认网关地址：gateways 列表优先取
+    /// IPv4，其次 IPv6/主机名。无网关（蜂窝直连等）
+    /// 返回 nil，调用方保持旧值/占位不展开。
+    public static func gatewayAddress(from path: NWPath)
+        -> String? {
+        var fallback: String?
+        for gateway in path.gateways {
+            guard case .hostPort(let host, _) = gateway
+            else { continue }
+            switch host {
+            case .ipv4(let address):
+                return address.rawValue
+                    .map(String.init).joined(separator: ".")
+            case .ipv6(let address):
+                if fallback == nil { fallback = "\(address)" }
+            case .name(let name, _):
+                if fallback == nil { fallback = name }
+            @unknown default:
+                continue
+            }
+        }
+        return fallback
+    }
+
     /// 主 IPv4（getifaddrs 取 en0/pdp_ip0 等非回环地址；
-    /// 路由器地址 iOS 无公开 API，nil）。
+    /// 路由器地址由 NWPath.gateways 另行填充，见
+    /// startMonitoring，此处恒 nil 不覆盖）。
     public static func primaryIPv4()
         -> (address: String, interface: String, router: String?)?
     {

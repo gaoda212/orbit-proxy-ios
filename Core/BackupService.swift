@@ -62,7 +62,32 @@ public struct OrbitBackupRestoreReport: Equatable, Sendable {
         if let activeProfileName { parts.append("激活「\(activeProfileName)」") }
         parts.append("\(moduleCount) 个模块")
         parts.append("\(selectionCount) 个策略组选择")
-        return parts.joined(separator: "、")
+        if let detail = mergeDetail {
+            // 合并明细进结果文案（界面直接展示，用户能
+            // 看到哪些是新增/跳过/改名保留，而非只有总数）。
+            func names(_ label: String, _ list: [String]) {
+                if !list.isEmpty {
+                    parts.append("\(label)：\(list.joined(separator: "、"))")
+                }
+            }
+            names("新增配置", detail.addedProfiles)
+            names("同名异文改名保留", detail.renamedProfiles)
+            names("同名同文跳过", detail.skippedProfiles)
+            names("新增模块", detail.addedModules)
+            names("模块改名保留", detail.renamedModules)
+            names("模块跳过", detail.skippedModules)
+            if detail.addedSelections > 0 {
+                parts.append("补入 \(detail.addedSelections) 个策略组选择")
+            }
+            if detail.addedProfiles.isEmpty,
+               detail.renamedProfiles.isEmpty,
+               detail.addedModules.isEmpty,
+               detail.renamedModules.isEmpty,
+               detail.addedSelections == 0 {
+                parts.append("与当前内容无差异，未新增")
+            }
+        }
+        return parts.joined(separator: "；")
     }
 }
 
@@ -306,8 +331,8 @@ public struct OrbitBackupPackage: Codable, Equatable, Sendable {
     }
 
     /// 恢复到共享存储并通知运行中的 Tunnel 热重载。
-    /// 注意：App 进程内 AppState 的内存副本不会自动刷新，
-    /// 界面层需提示重启 App（或接线 AppState 重载方法后调用）。
+    /// App 界面层恢复后调用 AppState.reloadFromSharedStorage()
+    /// 刷新内存副本（无需重启 App 查看列表）。
     /// mode=.merge 时先与当前状态合并再整体落盘。
     @discardableResult
     public func apply(mode: OrbitBackupRestoreMode = .replace)

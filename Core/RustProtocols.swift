@@ -24,10 +24,124 @@ enum RustProtocols {
 
     static var notCompiledError: Upstream.UpstreamError {
         .badNode("Rust 协议库未编译进本构建（Vision/Hysteria2/TUIC/"
-            + "Snell/WireGuard/Tailscale/TrustTunnel 需以 "
+            + "Snell/WireGuard/Tailscale/TrustTunnel/shadow-tls 需以 "
             + "RUST_PROTOCOLS_ENABLED=1 构建，"
             + "见 README「Rust 核心」）")
     }
+
+    // MARK: shadow-tls（Surge shadow-tls-* 传输包装）
+
+    /// 节点是否带 shadow-tls 参数（任一非空即视为启用意图，
+    /// 密码缺失等不一致由 validateShadowTLS 明确报错）。
+    static func hasShadowTLS(node: ProxyNode) -> Bool {
+        ["shadow-tls-password", "shadow-tls-sni",
+         "shadow-tls-version"].contains {
+            !(node.option($0) ?? "").isEmpty
+        }
+    }
+
+    /// shadow-tls 参数校验（与 Rust config.rs 同规则）：
+    /// 密码必填、version 2/3（缺省 2）、v3 须 shadow-tls-sni
+    /// 为借用站点域名；QUIC/WireGuard/Tailscale 等不能组合
+    /// 的协议明确报错。实现为 Rust 自研 TLS 1.3 客户端
+    /// （rust/protocol/src/shadow_tls.rs），系统 TLS 无
+    /// session_id 注入 API，Swift 路径不冒充。
+    static func validateShadowTLS(node: ProxyNode) throws {
+        guard hasShadowTLS(node: node) else { return }
+        guard let password = node.option("shadow-tls-password"),
+              !password.isEmpty else {
+            throw Upstream.UpstreamError.badNode(
+                "节点 \(node.name) shadow-tls-sni/shadow-tls-version "
+                + "需配合 shadow-tls-password")
+        }
+        let versionRaw = node.option("shadow-tls-version") ?? ""
+        let version = versionRaw.isEmpty ? 2 : Int(versionRaw)
+        guard let version, [2, 3].contains(version) else {
+            throw Upstream.UpstreamError.badNode(
+                "节点 \(node.name) shadow-tls-version=\(versionRaw) "
+                + "未实现（支持 2/3，缺省 2）")
+        }
+        switch node.kind {
+        case .ss, .trojan, .vmess, .snell, .trusttunnel,
+             .anytls, .h2Connect, .naive, .ssh, .ssr,
+             .socks5, .http:
+            break
+        case .vless where isReality(node: node):
+            break
+        case .vless:
+            throw Upstream.UpstreamError.badNode(
+                "shadow-tls 节点 \(node.name) 为非 REALITY VLESS，"
+                + "未实现（shadow-tls 包装仅支持 TCP 型 Rust "
+                + "协议经 Rust）")
+        default:
+            throw Upstream.UpstreamError.badNode(
+                "shadow-tls 不能与 \(node.kind.rawValue) 组合"
+                + "（节点 \(node.name)，TCP 包装层；仅支持 TCP 型 "
+                + "Rust 协议）")
+        }
+        if node.kind == .naive,
+           (node.option("transport") ?? "").lowercased() == "quic" {
+            throw Upstream.UpstreamError.badNode(
+                "shadow-tls 不能与 naive quic 组合"
+                + "（节点 \(node.name)，QUIC），请用 https 传输")
+        }
+        if node.kind == .trusttunnel {
+            let proto = (node.option("protocol")
+                ?? node.option("upstream-protocol") ?? "").lowercased()
+            if ["http3", "h3"].contains(proto)
+                || node.boolOption("h3") {
+                throw Upstream.UpstreamError.badNode(
+                    "shadow-tls 不能与 trusttunnel http3 组合"
+                    + "（节点 \(node.name)，QUIC），请用 http2")
+            }
+        }
+        let sni = (node.option("shadow-tls-sni") ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if version == 3, sni.isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "shadow-tls v3 节点 \(node.name) 缺少 "
+                + "shadow-tls-sni（Surge 手册必填）")
+        }
+        if !sni.isEmpty, !isValidShadowSNI(sni) {
+            throw Upstream.UpstreamError.badNode(
+                "节点 \(node.name) shadow-tls-sni=\(sni) 不是有效"
+                + "主机名（应为借用站点域名，非 IP 字面量）")
+        }
+    }
+
+    private static func isValidShadowSNI(_ sni: String) -> Bool {
+        guard sni.count <= 253, !sni.hasPrefix("."),
+              !sni.hasSuffix("."),
+              !ProxyAddress.isIPLiteral(sni) else { return false }
+        return sni.split(separator: ".").allSatisfy { label in
+            !label.isEmpty && label.count <= 63
+                && !label.hasPrefix("-") && !label.hasSuffix("-")
+                && label.allSatisfy {
+                    $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-")
+                }
+        }
+    }
+
+    /// shadow-tls 参数写入 Rust NodeConfig 字典。
+    /// skip-cert-verify（通用字段）同时作用于 shadow-tls
+    /// 握手借用站点证书校验。
+    private static func fillShadowTLS(node: ProxyNode,
+                                      dict: inout [String: Any]) throws {
+        try validateShadowTLS(node: node)
+        guard hasShadowTLS(node: node) else { return }
+        dict["shadow_tls_password"] =
+            node.option("shadow-tls-password") ?? ""
+        dict["shadow_tls_sni"] = (node.option("shadow-tls-sni") ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if let raw = node.option("shadow-tls-version"),
+           !raw.isEmpty, let version = Int(raw) {
+            dict["shadow_tls_version"] = version
+        }
+    }
+
+    private static let shadowTLSOptions: Set<String> = [
+        "shadow-tls-password", "shadow-tls-sni", "shadow-tls-version",
+    ]
 
     // MARK: VLESS flow / REALITY 校验
 
@@ -154,10 +268,30 @@ enum RustProtocols {
     /// 回退 Swift 实现，不静默丢参数。
     static func shouldUseRust(node: ProxyNode) -> Bool {
         guard isCompiledIn else { return false }
+        // shadow-tls 节点必须走 Rust（自研 TLS 1.3 客户端）；
+        // 与 Swift 独有参数的组合由 configDict 明确报错，
+        // 不回退 Swift 路径静默丢 shadow-tls。
+        if hasShadowTLS(node: node) {
+            return [.ss, .trojan, .vmess, .anytls, .h2Connect,
+                    .naive, .ssh, .ssr].contains(node.kind)
+        }
         switch node.kind {
         case .ss:
             // plugin（simple-obfs http/tls、v2ray-plugin ws/wss）
             // 已在 Rust 实现并真实测通，走 Rust。
+            return true
+        case .anytls, .h2Connect, .naive, .ssh, .ssr:
+            // Rust 实现（extra.rs/ssh.rs）已与真实服务端互通
+            // 验证（见 docs/interop-testing.md）；Swift 独有
+            // 参数（client-cert/ECH/指纹伪装/接口绑定）时
+            // 回退 Swift，不静默丢参数。
+            for key in ["client-cert", "ech-config",
+                        "server-cert-verify-name",
+                        "client-fingerprint", "interface"] {
+                if let value = node.option(key), !value.isEmpty {
+                    return false
+                }
+            }
             return true
         case .trojan, .vmess:
             for key in ["ws-headers", "client-cert",
@@ -222,6 +356,7 @@ enum RustProtocols {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
         }
+        try fillShadowTLS(node: node, dict: &dict)
         // 通用保留参数（不影响协议执行，允许出现）。
         let commonAllowed: Set<String> = [
             "sni", "skip-cert-verify", "alpn", "udp-relay", "test-url",
@@ -363,7 +498,7 @@ enum RustProtocols {
                 "reuse", "udp-port", "mode", "tfo", "udp-relay",
                 "test-url", "password", "username",
                 "underlying-proxy",
-            ]
+            ].union(shadowTLSOptions)
             try rejectUnknownOptions(node: node, allowed: allowed)
             if node.boolOption("tfo") {
                 throw Upstream.UpstreamError.badNode(
@@ -440,11 +575,23 @@ enum RustProtocols {
             dict["port_hopping_interval"] = node
                 .option("port-hopping-interval")
                 .flatMap(Int.init) ?? 0
+            if let pin = node.option(
+                "server-cert-fingerprint-sha256")
+                ?? node.option("pinsha256"), !pin.isEmpty {
+                dict["pin_sha256"] = pin
+            }
+            if let path = node.option("path"), !path.isEmpty {
+                throw Upstream.UpstreamError.badNode(
+                    "masque 节点 \(node.name) path=\(path) 未实现"
+                    + "（CONNECT-UDP 用标准 well-known 路径）")
+            }
             try rejectUnknownOptions(
                 node: node,
                 allowed: commonAllowed.union([
                     "port-hopping", "port-hopping-interval",
-                ]))
+                    "server-cert-fingerprint-sha256", "pinsha256",
+                    "path", "underlying-proxy",
+                ]).union(shadowTLSOptions))
         case .trusttunnel:
             dict["protocol"] = "trusttunnel"
             try fillTrustTunnelConfig(node: node, dict: &dict,
@@ -496,7 +643,7 @@ enum RustProtocols {
                 "service-name", "servicename", "path", "mode",
                 "multi-mode", "multimode", "compression",
                 "grpc-compression",
-            ])
+            ]).union(shadowTLSOptions)
             try rejectUnknownOptions(node: node, allowed: allowed)
         case .ss:
             // Rust SS/SS2022/legacy（shadowsocks.rs）；plugin
@@ -522,7 +669,7 @@ enum RustProtocols {
                 allowed: commonAllowed.union([
                     "encrypt-method", "plugin", "plugin-opts",
                     "plugin_opts", "udp", "underlying-proxy",
-                ]))
+                ]).union(shadowTLSOptions))
         case .trojan, .vmess:
             // Rust Trojan/VMess（trojan_vmess.rs）：tcp/ws/grpc。
             dict["protocol"] = node.kind == .trojan
@@ -584,7 +731,149 @@ enum RustProtocols {
                     "underlying-proxy", "encrypt-method",
                     "security-cipher", "cipher", "alter-id",
                     "alterid", "aid", "tls", "vmess-aead",
+                ]).union(shadowTLSOptions))
+        case .anytls:
+            dict["protocol"] = "anytls"
+            guard let password = node.password
+                    ?? node.option("password"), !password.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "anytls 节点 \(node.name) 缺少 password")
+            }
+            dict["password"] = password
+            dict["reuse"] = node.boolOption("reuse")
+            if let raw = node.option("idle-session-timeout"),
+               !raw.isEmpty {
+                guard let secs = Int(raw), secs >= 0 else {
+                    throw Upstream.UpstreamError.badNode(
+                        "anytls 节点 \(node.name) "
+                        + "idle-session-timeout 无效：\(raw)")
+                }
+                dict["anytls_idle_timeout"] = secs
+            }
+            for key in ["idle-session-check-interval",
+                        "min-idle-session"] {
+                if let value = node.option(key), !value.isEmpty {
+                    throw Upstream.UpstreamError.badNode(
+                        "anytls 节点 \(node.name) \(key)=\(value) "
+                        + "未实现（会话池按需建连+空闲回收）")
+                }
+            }
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "reuse", "idle-session-timeout",
+                    "idle-session-check-interval", "min-idle-session",
+                    "underlying-proxy",
+                ]).union(shadowTLSOptions))
+        case .h2Connect:
+            dict["protocol"] = "h2connect"
+            dict["username"] = node.username
+                ?? node.option("username") ?? ""
+            dict["password"] = node.password
+                ?? node.option("password") ?? ""
+            if let path = node.option("path"), !path.isEmpty {
+                throw Upstream.UpstreamError.badNode(
+                    "h2-connect 节点 \(node.name) path=\(path) 未实现"
+                    + "（CONNECT-UDP 用标准 well-known 路径）")
+            }
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "path", "underlying-proxy",
                 ]))
+        case .naive:
+            dict["protocol"] = "naive"
+            dict["username"] = node.username
+                ?? node.option("username") ?? ""
+            dict["password"] = node.password
+                ?? node.option("password") ?? ""
+            dict["transport"] = (node.option("transport")
+                ?? "").lowercased()
+            dict["naive_padding"] = try Upstream.parseBoolOption(
+                node: node, key: "padding") ?? true
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "transport", "padding", "underlying-proxy",
+                ]).union(shadowTLSOptions))
+        case .ssh:
+            dict["protocol"] = "ssh"
+            guard let username = node.username
+                    ?? node.option("username"), !username.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "ssh 节点 \(node.name) 缺少 username")
+            }
+            dict["username"] = username
+            dict["password"] = node.password
+                ?? node.option("password") ?? ""
+            if let passphrase = node.option(
+                "private-key-passphrase"), !passphrase.isEmpty {
+                throw Upstream.UpstreamError.badNode(
+                    "ssh 节点 \(node.name) private-key-passphrase "
+                    + "未实现（加密私钥未支持，请用未加密私钥）")
+            }
+            if let keyName = node.option("private-key"),
+               !keyName.isEmpty {
+                let profile = Upstream.keystoreProfileSnapshot()
+                guard let item = Keystore.item(
+                    named: keyName, profile: profile),
+                      let pem = Data(base64Encoded: item.base64)
+                else {
+                    throw Upstream.UpstreamError.badNode(
+                        "ssh private-key=\(keyName) 在 [Keystore] "
+                        + "中未找到（节点 \(node.name)）")
+                }
+                dict["ssh_private_key"] = String(
+                    decoding: pem, as: UTF8.self)
+            }
+            dict["ssh_fingerprint"] =
+                node.option("server-fingerprint") ?? ""
+            dict["ssh_host_key"] = node.option("host-key") ?? ""
+            if let raw = node.option("idle-timeout"), !raw.isEmpty {
+                guard let secs = Int(raw), secs >= 0 else {
+                    throw Upstream.UpstreamError.badNode(
+                        "ssh 节点 \(node.name) idle-timeout 无效：\(raw)")
+                }
+                dict["ssh_idle_timeout"] = secs
+            }
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "private-key", "private-key-passphrase",
+                    "host-key", "server-fingerprint", "idle-timeout",
+                    "underlying-proxy",
+                ]).union(shadowTLSOptions))
+        case .ssr:
+            dict["protocol"] = "ssr"
+            guard let method = node.option("encrypt-method"),
+                  !method.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "ssr 节点 \(node.name) 缺少 encrypt-method")
+            }
+            guard let password = node.password
+                    ?? node.option("password"), !password.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "ssr 节点 \(node.name) 缺少 password")
+            }
+            dict["ss_method"] = method.lowercased()
+            dict["password"] = password
+            dict["ssr_protocol"] = (node.option("protocol")
+                ?? "origin").lowercased()
+            dict["ssr_obfs"] = (node.option("obfs")
+                ?? "plain").lowercased()
+            dict["ssr_protocol_param"] =
+                node.option("protocol-param") ?? ""
+            dict["ssr_obfs_param"] = node.option("obfs-param") ?? ""
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "encrypt-method", "protocol", "protocol-param",
+                    "obfs", "obfs-param", "udp", "underlying-proxy",
+                ]).union(shadowTLSOptions))
+        case .shadowquic:
+            throw Upstream.UpstreamError.badNode(
+                "shadowquic 节点 \(node.name) 未实现：命令层有公开"
+                + "规范，但 JLS 认证客户端未完成，不冒充兼容")
         default:
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 类型 \(node.kind.rawValue) 不是 Rust 协议")
@@ -602,7 +891,8 @@ enum RustProtocols {
                 throw Upstream.UpstreamError.badNode(
                     "underlying-proxy 链过深/成环（节点 \(node.name)）")
             }
-            guard [.snell, .trusttunnel, .vless, .ss, .trojan, .vmess].contains(node.kind)
+            guard [.snell, .trusttunnel, .vless, .ss, .trojan, .vmess,
+                   .anytls, .h2Connect, .naive, .ssh, .ssr].contains(node.kind)
             else {
                 throw Upstream.UpstreamError.badNode(
                     "\(node.kind.rawValue) 节点 \(node.name) "
@@ -646,8 +936,12 @@ enum RustProtocols {
             if let password = node.password, !password.isEmpty {
                 dict["password"] = password
             }
+            // 前置节点自身带 shadow-tls：Rust chain 在拨号到
+            // 前置服务器时先做 shadow-tls 握手。
+            try fillShadowTLS(node: node, dict: &dict)
             return dict
-        case .snell, .trusttunnel, .ss, .trojan, .vmess:
+        case .snell, .trusttunnel, .ss, .trojan, .vmess,
+             .anytls, .h2Connect, .naive, .ssh, .ssr:
             return try configDict(node: node, depth: depth)
         case .vless where isReality(node: node):
             return try configDict(node: node, depth: depth)
@@ -958,7 +1252,7 @@ enum RustProtocols {
             "anti-dpi", "client-random-prefix",
             "client-random-auth-key", "tls-profile",
             "subscription-url", "underlying-proxy",
-        ])
+        ]).union(shadowTLSOptions)
         try rejectUnknownOptions(node: node, allowed: allowed)
         guard let username = node.username
                 ?? node.option("username"), !username.isEmpty else {
@@ -1132,7 +1426,15 @@ enum RustProtocols {
                     + "构建才可连接（当前构建未编入 Rust 协议库）")
             }
         default:
-            break
+            if hasShadowTLS(node: node) {
+                do { _ = try configJSON(node: node) }
+                catch { issues.append("\(error)") }
+                if !isCompiledIn {
+                    issues.append("shadow-tls 节点 \(node.name) 需 "
+                        + "RUST_PROTOCOLS_ENABLED=1 构建才可连接"
+                        + "（当前构建未编入 Rust 协议库）")
+                }
+            }
         }
         return issues
     }
@@ -1166,6 +1468,12 @@ enum RustProtocols {
         guard (1...65535).contains(targetPort) else {
             throw Upstream.UpstreamError.badNode(
                 "目标端口无效：\(targetPort)")
+        }
+        if hasShadowTLS(node: node) {
+            throw Upstream.UpstreamError.badNode(
+                "shadow-tls 节点 \(node.name) 不支持 UDP 中继"
+                + "（TCP 包装层），请改用 TCP 或去掉 "
+                + "shadow-tls-password")
         }
         let json = try configJSON(node: node)
         guard isCompiledIn else { throw notCompiledError }

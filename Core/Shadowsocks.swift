@@ -19,7 +19,7 @@ import CryptoKit
 // - 线格式：[salt][AEAD(len)][AEAD(payload)]...，len 为 2 字节大端、
 //   上限 0x3FFF；nonce 为 12 字节小端计数器，每次加密（len 与 payload 各一次）递增。
 // - 首个 payload 以目标地址头（ATYP+地址+端口，SOCKS 风格）开头。
-// - 仅 TCP；UDP relay 未实现（本地代理本身也只处理 TCP）。
+// - 本文件仅 TCP；UDP relay 在 Tunnel/UDPRelay.swift（Rust 优先）。
 
 enum Shadowsocks {
 

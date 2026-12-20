@@ -514,3 +514,59 @@ final class ScriptEngineExecutionTests: XCTestCase {
         XCTAssertTrue(result.errors.isEmpty)
     }
 }
+
+/// pattern 首个匹配（手册）+ engine 并行上限门。
+final class ScriptFirstMatchParallelTests: XCTestCase {
+
+    private func rule(name: String, type: String,
+                      pattern: String?,
+                      requiresBody: Bool = false) -> ScriptRule {
+        ScriptRule(name: name, type: type, pattern: pattern,
+                   scriptPath: "x.js", requiresBody: requiresBody,
+                   cronExpression: nil, options: [:], raw: name)
+    }
+
+    func testOnlyFirstMatchingScriptRuns() {
+        var profile = Profile()
+        profile.scripts = [
+            rule(name: "First", type: "http-request",
+                 pattern: #"api\.example\.com"#),
+            rule(name: "Second", type: "http-request",
+                 pattern: #"api\.example\.com"#,
+                 requiresBody: true),
+            rule(name: "RespFirst", type: "http-response",
+                 pattern: #"api\.example\.com"#),
+            rule(name: "RespSecond", type: "http-response",
+                 pattern: #"example\.com"#),
+        ]
+        let engine = ScriptEngine(profile: profile)
+        let url = "https://api.example.com/v1"
+        XCTAssertEqual(
+            engine.matchingScripts(type: "http-request", url: url)
+                .map(\.name), ["First"])
+        XCTAssertEqual(
+            engine.matchingScripts(type: "http-response", url: url)
+                .map(\.name), ["RespFirst"])
+        // requires-body 只看首个命中脚本。
+        XCTAssertFalse(engine.needsRequestBody(url: url))
+    }
+
+    func testSessionGateParallelLimitAndQueueTimeout() async {
+        XCTAssertEqual(ScriptEngine.maxParallelJSCSessions, 2)
+        let gate = ScriptEngine.SessionGate(
+            limit: ScriptEngine.maxParallelJSCSessions)
+        let first = await gate.acquire(timeout: 1)
+        let second = await gate.acquire(timeout: 1)
+        XCTAssertTrue(first)
+        XCTAssertTrue(second)
+        // 第三个会话排队超过 timeout 未开始 -> 超时完成。
+        let third = await gate.acquire(timeout: 0.2)
+        XCTAssertFalse(third)
+        // 释放一个名额后可再进入。
+        gate.release()
+        let fourth = await gate.acquire(timeout: 1)
+        XCTAssertTrue(fourth)
+        gate.release()
+        gate.release()
+    }
+}

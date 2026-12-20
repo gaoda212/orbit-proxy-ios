@@ -7,8 +7,8 @@ import Foundation
 ///
 /// 协议参数落点（与 Models / SurgeParser 的 options 约定一致）：
 /// - ss：password 存 ProxyNode.password，加密方法存 options["encrypt-method"]；
-///   query 参数（如 plugin / plugin-opts）原样存入 options——插件本身暂不支持执行，
-///   仅保留，带插件的节点上层连接大概率失败，界面可据 options["plugin"] 标注。
+///   query 参数（如 plugin / plugin-opts）原样存入 options——simple-obfs/
+///   v2ray-plugin 由 Rust 执行，其余插件连接时明确报错。
 /// - trojan：password 存 ProxyNode.password，options 含 sni / skip-cert-verify 等。
 /// - vless：options 含 uuid / tls / sni / ws / ws-path / ws-headers（形如
 ///   "Host:cdn.example.com"）/ flow；security=reality 时另置 options["reality"]="true"

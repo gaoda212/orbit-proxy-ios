@@ -227,6 +227,13 @@ public struct CronExpression: Equatable, Sendable {
 /// - Tunnel 扩展不能注册 BGTask，也没有常驻定时器，故 cron 只能在 App 侧跑；
 ///   VPN 开着但 App 被杀时 cron 不执行。
 /// - 错过的触发不逐个补跑：唤醒时每个脚本最多补跑一次（合并错过次数）。
+/// - wake-system=true 的 cron 另由 Core WakeSystemScheduler
+///   在下次触发时刻排静默本地通知（Tunnel 启动与 App
+///   配置变化/补跑后都排，同 identifier + 签名租约去重）；
+///   iOS 不保证通知唤醒挂起的 App，故 App 启动/回前台/
+///   BG 唤醒时统一走 catchUpMissedCron 检查错过并补跑，
+///   已投递的唤醒通知只作线索消费、不单独触发运行
+///   （到期判定以 lastRun 为准，防双跑）。
 ///
 /// 接线（协调者负责）：
 /// 1. project.yml 的 App Info.plist 加
@@ -254,6 +261,13 @@ final class ScriptScheduler: ObservableObject {
     @Published private(set) var panelResults: [String: ScriptRunResult] = [:]
 
     private var engine = ScriptEngine(profile: Profile())
+    /// 最近一次 configure 的配置（补跑后重排 wake-system 用）。
+    private var currentProfile = Profile()
+    /// 补跑在途标记 + 最近一次补跑时刻：启动时 onAppear
+    /// 与 scenePhase=.active 双触发、Timer 与回前台并发
+    /// 时合并为一次（lastRun 到期判定是第二道防线）。
+    private var catchUpInFlight = false
+    private var lastCatchUpAt = Date.distantPast
     private var cronRules: [ScriptRule] = []
     private var genericRules: [ScriptRule] = []
     private var eventRules: [ScriptRule] = []
@@ -272,6 +286,11 @@ final class ScriptScheduler: ObservableObject {
 
     /// 配置更新：重建 cron/generic 列表、重置 Timer、提交后台刷新请求。
     func configure(profile: Profile) {
+        // wake-system 相关字段是否变化（configure 随每次
+        // 编辑 reparse 调用，无变化不重复排通知/算计划）。
+        let wakeChanged = Self.wakeFingerprint(currentProfile)
+            != Self.wakeFingerprint(profile)
+        currentProfile = profile
         engine.update(profile: profile)
         cronRules = profile.scripts.filter { $0.type.lowercased() == "cron" }
         genericRules = profile.scripts.filter { $0.type.lowercased() == "generic" }
@@ -286,6 +305,52 @@ final class ScriptScheduler: ObservableObject {
         }
         rescheduleTimer()
         Self.submitBackgroundRefresh(nextFire: nextFireDates.values.min())
+        // App 侧同步排 wake-system 唤醒通知（与 Tunnel
+        // 启动排程同 identifier + 签名租约去重，见 Core）；
+        // 仅 wake 相关字段变化时排，避免编辑时反复 churn。
+        if wakeChanged {
+            WakeSystemScheduler.schedule(profile: profile)
+        }
+    }
+
+    private static func wakeFingerprint(
+        _ profile: Profile) -> [String] {
+        profile.scripts
+            .filter { $0.type.lowercased() == "cron" }
+            .map { "\($0.name)|\($0.cronExpression ?? "")|"
+                + "\(ScriptEngine.wantsWakeSystem($0))" }
+    }
+
+    /// 补跑错过的 cron：App 启动、回前台、Timer 到期、
+    /// BG 唤醒统一入口。消费已投递唤醒通知（线索）->
+    /// 跑全部到期脚本（每脚本至多一次）-> 重排 Timer /
+    /// wake-system 通知 / BG 请求。5 秒内重复调用合并
+    /// （启动双触发）；force 跳过合并（BG/Timer 用）。
+    func catchUpMissedCron(reason: String,
+                           force: Bool = false) async {
+        let now = Date()
+        guard !catchUpInFlight,
+              force || now.timeIntervalSince(lastCatchUpAt) >= 5
+        else { return }
+        catchUpInFlight = true
+        lastCatchUpAt = now
+        defer { catchUpInFlight = false }
+        let delivered = await withCheckedContinuation {
+            (continuation: CheckedContinuation<[String], Never>) in
+            WakeSystemScheduler.consumeDelivered {
+                continuation.resume(returning: $0)
+            }
+        }
+        if !delivered.isEmpty {
+            logHandler("wake-system 唤醒通知已投递："
+                + delivered.joined(separator: ", ")
+                + "（\(reason) 时检查补跑）")
+        }
+        await runDueScripts(now: Date())
+        rescheduleTimer()
+        WakeSystemScheduler.schedule(profile: currentProfile)
+        Self.submitBackgroundRefresh(
+            nextFire: nextFireDates.values.min())
     }
 
     /// 全部 generic 脚本（界面列出供手动运行）。
@@ -397,9 +462,8 @@ final class ScriptScheduler: ObservableObject {
                           repeats: false) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
-                await self.runDueScripts(now: Date())
-                self.rescheduleTimer()
-                Self.submitBackgroundRefresh(nextFire: self.nextFireDates.values.min())
+                await self.catchUpMissedCron(
+                    reason: "timer", force: true)
             }
         }
         // .common 模式：界面滚动等 runloop 模式切换时不丢触发。
@@ -409,15 +473,27 @@ final class ScriptScheduler: ObservableObject {
 
     /// 跑全部到期 cron 脚本：上次运行（或从未运行则以一小时前为界，
     /// 避免首次配置就补跑很久以前的触发）之后存在触发点即跑一次。
+    /// 与 Core WakeSystemScheduler.missedRuns 同口径
+    /// （此处用 App 侧 CronExpression，支持 JAN/MON 名）。
+    /// 运行前先把 lastRun 记为 now 占位：BG 唤醒的临时
+    /// scheduler 与前台实例并发检查时，另一方看到的
+    /// 下一触发点已在未来，不会双跑；代价是运行中途
+    /// App 被杀时本次不补（脚本可能已部分执行，宁可
+    /// 不重跑有副作用的脚本）。
     private func runDueScripts(now: Date) async {
+        var seen: Set<String> = []
         for rule in cronRules {
-            guard let expression = rule.cronExpression.flatMap(CronExpression.parse)
+            guard seen.insert(rule.name).inserted,
+                  let expression = rule.cronExpression.flatMap(CronExpression.parse)
             else { continue }
             let lastRun = Self.lastRun(scriptName: rule.name)
                 ?? now.addingTimeInterval(-3600)
             guard let due = expression.nextDate(after: lastRun), due <= now
             else { continue }
-            logHandler("cron 脚本 \(rule.name) 到期（应于 \(due) 触发），开始运行")
+            Self.recordLastRun(scriptName: rule.name, at: now)
+            let wake = ScriptEngine.wantsWakeSystem(rule)
+                ? "（wake-system）" : ""
+            logHandler("cron 脚本 \(rule.name)\(wake) 到期（应于 \(due) 触发），开始补跑/运行")
             await run(rule: rule)
         }
     }
@@ -484,8 +560,8 @@ final class ScriptScheduler: ObservableObject {
                 .map { SurgeParser.parse($0).profile } ?? Profile()
             let scheduler = ScriptScheduler()
             scheduler.configure(profile: profile)
-            await scheduler.runDueScripts(now: Date())
-            submitBackgroundRefresh(nextFire: scheduler.nextFireDates.values.min())
+            await scheduler.catchUpMissedCron(
+                reason: "background-refresh", force: true)
             complete(success: !Task.isCancelled)
         }
         task.expirationHandler = {

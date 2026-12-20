@@ -185,16 +185,15 @@ ech-config 映射 Hy2/TUIC。新增 Tests/FeatureGapTests.swift。
 2. 协议互通未验证：AnyTLS（含 reuse）、h2-connect
    CONNECT-UDP、SSH mlkem768、MASQUE、Naive padding、
    SSR 非 origin/plain、shadowquic、Snell v6。
-   shadow-tls 与 Swift TLS ech-config 为平台限制
-   （系统 TLS 无 session_id/ECHConfigList 注入 API），
-   明确报错不冒充；shadow-tls 需自研 TLS 1.3 客户端
-   （Rust 核心方向）才可实现。
+   shadow-tls v2/v3 已 Rust 自研 TLS 1.3 实现（回环假
+   服务端通过，未真实服务端测）；Swift TLS ech-config
+   仍平台限制，ech-config 已映射 Rust QUIC ECH。
 3. UI 未挂载：RequestDetailActions（cURL/HAR）、复制
    Proxy Line 长按菜单、仪表盘卡片编辑、Live Activity、
    Control Center、Share Extension、备份合并模式入口
    （Core 已有 apply(mode:.merge)，App 界面未接）、
-   wake-system 的 App 侧补跑（Core 计划+通知排程已接
-   Tunnel 启动，iOS 本地通知不保证唤醒挂起的 App）。
+   wake-system App 侧补跑已接（启动/前台合并补跑+
+   双进程排程租约去重；iOS 通知不保证唤醒挂起 App）。
 4. 未逐项核对：URL Rewrite GATEWAY_ADDRESS、Panel
    icon 显示、Keystore wireguard-private-key（feature-
    matrix 记已接线，未复核）、脚本 pattern 首个匹配/

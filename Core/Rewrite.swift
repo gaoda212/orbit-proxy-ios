@@ -9,7 +9,10 @@ import Foundation
 // 语义约定（与 Surge 对齐处已标注，Surge 未公开细节处为本实现的选择）：
 // - URL Rewrite 按配置顺序逐条匹配，首个命中即生效；正则无效或动作未知的
 //   规则在构造时跳过（Parser 已对未知动作给出 warning）。
-// - 302/307 的 replacement 支持 $1…$9（及 $0、${n}、$$）捕获引用；
+// - 302/307 的 replacement 支持 $1…$9（及 $0、${n}、$$）捕获引用，
+//   及手册占位 {{{GATEWAY_ADDRESS}}}（当前出口默认网关，
+//   经 NetworkInfoProvider 的 NWPath.gateways 取得；
+//   取不到时占位原样保留并记日志，不假装已替换）；
 //   只替换正则命中的那一段 URL，未命中的前后缀保留（与 Surge 一致，
 //   因此想整段替换的 pattern 通常以 .* 结尾）。
 // - reject 系的 replacement 是占位符（如 - 或 _），忽略不用：
@@ -284,7 +287,13 @@ public struct URLRewriteEngine {
     }
 
     /// 对完整 URL（如 https://example.com/path?q=1）做决策，首个命中生效。
-    public func decide(url: String) -> URLRewriteDecision {
+    /// gatewayAddress 注入点（测试/调用方已知网关时）；
+    /// nil 时读 NetworkInfoProvider 当前快照的
+    /// primaryRouter（NWPath.gateways，App/Tunnel
+    /// startMonitoring 后填充，App 快照经 App Group 共享）。
+    public func decide(url: String,
+                       gatewayAddress: String? = nil)
+        -> URLRewriteDecision {
         // LocalAPI /v1/features/rewrite 开关（默认开）。
         guard SharedConfig.featureEnabled("rewrite") else {
             return .noMatch
@@ -296,8 +305,12 @@ public struct URLRewriteEngine {
             guard let m = c.regex.firstMatch(in: url, range: full) else { continue }
             switch c.rule.action.lowercased() {
             case "302", "307":
-                let location = Self.expand(replacement: c.rule.replacement,
-                                           match: m, in: nsURL)
+                let location = Self.expand(
+                    replacement: c.rule.replacement,
+                    match: m, in: nsURL,
+                    gatewayAddress: gatewayAddress
+                        ?? NetworkInfoProvider.shared
+                            .current().primaryRouter)
                 return .redirect(statusCode: c.rule.action == "307" ? 307 : 302,
                                  location: location, rule: c.rule.raw)
             case "reject": return .reject(rule: c.rule.raw)
@@ -313,15 +326,44 @@ public struct URLRewriteEngine {
     }
 
     /// 一次性便捷入口（每次重新编译正则；热路径请持有引擎实例复用）。
-    public static func decide(url: String, rules: [URLRewriteRule]) -> URLRewriteDecision {
-        URLRewriteEngine(rules: rules).decide(url: url)
+    public static func decide(url: String, rules: [URLRewriteRule],
+                              gatewayAddress: String? = nil)
+        -> URLRewriteDecision {
+        URLRewriteEngine(rules: rules).decide(
+            url: url, gatewayAddress: gatewayAddress)
+    }
+
+    /// 手册占位符原文。
+    public static let gatewayPlaceholder = "{{{GATEWAY_ADDRESS}}}"
+
+    /// 展开 {{{GATEWAY_ADDRESS}}}：有网关地址则替换
+    /// 全部出现；无地址原样保留（调用方日志可见，
+    /// 不静默生成错误 Location）。
+    public static func expandGatewayPlaceholder(
+        _ text: String, gatewayAddress: String?) -> String {
+        guard text.contains(gatewayPlaceholder) else {
+            return text
+        }
+        guard let gatewayAddress, !gatewayAddress.isEmpty
+        else {
+            OrbitLog.info(.mitm,
+                "URL Rewrite 含 {{{GATEWAY_ADDRESS}}} 但当前"
+                + "默认网关未知（NWPath.gateways 为空），占位保留")
+            return text
+        }
+        return text.replacingOccurrences(
+            of: gatewayPlaceholder, with: gatewayAddress)
     }
 
     /// 展开 replacement 中的 $ 引用，并拼回未命中的 URL 前后缀。
     /// 支持 $0（整段命中）、$1…$9、${n}、$$（字面 $）；引用不存在的组
     /// 或未参与匹配的组展开为空串；孤立的 $（后跟非数字/非 {/非 $）原样保留。
     static func expand(replacement: String, match: NSTextCheckingResult,
-                       in nsURL: NSString) -> String {
+                       in nsURL: NSString,
+                       gatewayAddress: String? = nil) -> String {
+        // 先展开网关占位（其文本不含 $，与捕获引用互不干扰）。
+        let replacement = expandGatewayPlaceholder(
+            replacement, gatewayAddress: gatewayAddress)
         var expanded = ""
         var i = replacement.startIndex
         while i < replacement.endIndex {

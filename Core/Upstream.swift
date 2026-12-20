@@ -160,6 +160,8 @@ enum Upstream {
                 }
             }
         }
+        // shadow-tls 参数一致性（密码/version/sni/协议组合）。
+        try RustProtocols.validateShadowTLS(node: node)
     }
 
     /// Trojan/VLESS/VMess UDP 建连前的同步校验（options 白名单、
@@ -176,6 +178,12 @@ enum Upstream {
         guard try udpRelayEnabled(node: node) else {
             throw UpstreamError.badNode(
                 "节点 \(node.name) 配置 udp-relay=false，不中继 UDP")
+        }
+        if RustProtocols.hasShadowTLS(node: node) {
+            throw UpstreamError.badNode(
+                "shadow-tls 节点 \(node.name) 不支持 UDP 中继"
+                + "（TCP 包装层），请改用 TCP 或去掉 "
+                + "shadow-tls-password")
         }
         guard let host = node.host, let port = node.port,
               !host.isEmpty, (1...65535).contains(port) else {
@@ -328,23 +336,26 @@ enum Upstream {
                 "节点 \(node.name) 配了 client-cert 但连接不是 "
                 + "TLS，客户端证书无处呈现")
         }
+        if RustProtocols.hasShadowTLS(node: node) {
+            // shadow-tls 由 Rust 自研 TLS 1.3 客户端实现
+            // （系统 TLS 无 session_id 注入 API），支持的
+            // 节点在 connect() 已分派 Rust、不经本 dial；
+            // 走到这里说明协议组合未实现或 Rust 库未编入，
+            // 明确报错，不静默直连/丢包装。
+            try RustProtocols.validateShadowTLS(node: node)
+            guard RustProtocols.isCompiledIn else {
+                throw RustProtocols.notCompiledError
+            }
+            throw UpstreamError.badNode(
+                "shadow-tls 节点 \(node.name)"
+                + "（\(node.kind.rawValue)）未实现该组合"
+                + "（支持 ss/trojan/vmess/snell/trusttunnel/"
+                + "VLESS+REALITY 经 Rust），不静默直连")
+        }
         let underlyingName = node.option("underlying-proxy")?
             .trimmingCharacters(in: .whitespaces) ?? ""
         if underlyingName.isEmpty
             || underlyingName.uppercased() == "DIRECT" {
-            if node.option("shadow-tls-password") != nil {
-                // 平台限制：shadow-tls v3 需 TLS 客户端自定
-                // ClientHello session_id（28B 随机+4B HMAC）
-                // 且 transcript 按改后报文计算；NWConnection/
-                // SecureTransport 均无 session_id 注入 API，
-                // 线缆改写会破坏 Finished 校验。需自研 TLS
-                // 1.3 客户端（Rust 核心方向）才可实现，
-                // 不冒充、不静默直连。
-                throw UpstreamError.badNode(
-                    "shadow-tls 在 Swift TLS 路径为平台限制"
-                    + "（系统 TLS 无 session_id 注入 API，"
-                    + "节点 \(node.name)），不静默直连")
-            }
             if node.option("ech-config") != nil {
                 // 平台限制：Network.framework 无公开 API
                 // 注入 ECHConfigList（仅系统实验性 ECH
@@ -636,6 +647,29 @@ enum Upstream {
             throw UpstreamError.badNode(
                 "目标无效：\(targetHost):\(targetPort)")
         }
+        if RustProtocols.hasShadowTLS(node: node) {
+            // shadow-tls 节点走 Rust 自研 TLS 1.3 客户端：
+            // 参数先校验、未编入 Rust 库明确报错；支持的
+            // 协议在下方 switch 中经 RustProtocols 分派
+            // （ss/trojan/vmess 由 shouldUseRust 判定，
+            // snell/trusttunnel/VLESS+REALITY 本就走 Rust）。
+            try RustProtocols.validateShadowTLS(node: node)
+            guard RustProtocols.isCompiledIn else {
+                throw RustProtocols.notCompiledError
+            }
+            switch node.kind {
+            case .ss, .trojan, .vmess, .snell, .trusttunnel,
+                 .anytls, .h2Connect, .naive, .ssh, .ssr:
+                break
+            case .vless where RustProtocols.isReality(node: node):
+                break
+            default:
+                throw UpstreamError.badNode(
+                    "shadow-tls 节点 \(node.name)"
+                    + "（\(node.kind.rawValue)）未实现该组合"
+                    + "（仅支持 TCP 型 Rust 协议）")
+            }
+        }
         switch node.kind {
         case .direct:
             return NWConnectionStream(try await tcpConnect(host: targetHost, port: targetPort, timeout: timeout))
@@ -790,20 +824,40 @@ enum Upstream {
             }
             return BufferedByteStream(base: stream,
                                       initial: reader.buffer)
+        case .anytls where RustProtocols.shouldUseRust(node: node):
+            return try await RustProtocols.connectTCP(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
         case .anytls:
             return try await ExtraProtocols.connectAnyTLS(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .h2Connect where RustProtocols.shouldUseRust(node: node):
+            return try await RustProtocols.connectTCP(
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)
         case .h2Connect:
             return try await ExtraProtocols.connectH2(
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)
+        case .naive where RustProtocols.shouldUseRust(node: node):
+            return try await RustProtocols.connectTCP(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
         case .naive:
             return try await ExtraProtocols.connectNaive(
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)
+        case .ssh where RustProtocols.shouldUseRust(node: node):
+            return try await RustProtocols.connectTCP(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
         case .ssh:
             return try await SSHClient.connect(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .ssr where RustProtocols.shouldUseRust(node: node):
+            return try await RustProtocols.connectTCP(
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)
         case .ssr:
@@ -826,7 +880,8 @@ enum Upstream {
                 targetPort: targetPort, timeout: timeout)
         case .shadowquic:
             throw UpstreamError.badNode(
-                "shadowquic 线格式无公开稳定规范，未实现"
+                "shadowquic 未实现：命令层有公开规范，但 JLS "
+                + "认证客户端未完成，不冒充兼容"
                 + "（节点 \(node.name)）")
         }
     }

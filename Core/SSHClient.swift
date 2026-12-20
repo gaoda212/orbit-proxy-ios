@@ -123,9 +123,13 @@ final class SSHStream: ByteStream, @unchecked Sendable {
 
     private func sendPacket(_ payload: Data) async throws {
         // packet_length(4) padding_length(1) payload padding [tag]
-        let blockSize = 16
-        var padding = blockSize
-            - ((4 + 1 + payload.count) % blockSize)
+        // AEAD 时对齐加密部分（1+payload+padding）到 16，
+        // 明文阶段对齐含长度总长到 8（真实 sshd 实测，
+        // 与 Rust ssh.rs 同步）。
+        let (blockSize, base) = encrypted
+            ? (16, 1 + payload.count)
+            : (8, 4 + 1 + payload.count)
+        var padding = blockSize - (base % blockSize)
         if padding < 4 { padding += blockSize }
         var packet = Data()
         let length = 1 + payload.count + padding
@@ -202,7 +206,7 @@ final class SSHStream: ByteStream, @unchecked Sendable {
             let packet = try await receivePacket()
             guard let type = packet.first else { continue }
             switch type {
-            case 2, 3, 4: // ignore/debug/unimplemented
+            case 2, 3, 4, 53: // ignore/debug/unimplemented/banner
                 continue
             case 80: // global request
                 var cursor = Cursor(data: packet)
@@ -344,6 +348,9 @@ final class SSHStream: ByteStream, @unchecked Sendable {
         recvIV = derive(0x42, length: 12) // 'B'
         sendKey = SymmetricKey(data: derive(0x43, length: 16)) // 'C'
         recvKey = SymmetricKey(data: derive(0x44, length: 16)) // 'D'
+        // aes-gcm nonce 计数从首个加密包起算，不是全局序号。
+        sendSeq = 0
+        recvSeq = 0
         encrypted = true
         // 服务请求 ssh-userauth。
         var service = Data([5])
@@ -489,8 +496,14 @@ final class SSHStream: ByteStream, @unchecked Sendable {
             lock.lock()
             let window = Int(remoteWindow)
             lock.unlock()
+            if window <= 0 {
+                // 远端窗口为 0 时等待 window adjust，
+                // 不越窗发送（旧实现 max(1,window) 违规）。
+                try await Task.sleep(nanoseconds: 10_000_000)
+                continue
+            }
             let size = min(data.count - offset,
-                           Int(remoteMaxPacket), max(1, window))
+                           Int(remoteMaxPacket), window)
             var packet = Data([94]) // channel data
             packet.append(Self.uint32(remoteChannel))
             packet.append(Self.string(
@@ -500,9 +513,6 @@ final class SSHStream: ByteStream, @unchecked Sendable {
             remoteWindow -= UInt32(size)
             lock.unlock()
             offset += size
-            if window <= 0 {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
         }
     }
 

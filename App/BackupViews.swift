@@ -11,8 +11,8 @@ import UniformTypeIdentifiers
 // Core/BackupService.swift 的 OrbitBackupPackage）。
 // 恢复流程统一为：下载/读取 -> 解码校验 -> 预览确认 ->
 // 本地留安全副本 -> 写入共享存储并通知 Tunnel 热重载。
-// AppState 内存副本不自动刷新，恢复后提示重启 App 查看列表
-// （隧道已按恢复内容生效）；接线 AppState 重载方法后可去掉提示。
+// 恢复后调用 AppState.reloadFromSharedStorage() 刷新
+// 内存副本，列表立即对齐（隧道同时热重载生效）。
 // WebDAV 密码只存 Keychain，配置（无密码）存 App Group。
 
 /// 本地文件导出文档（JSON）。
@@ -131,6 +131,10 @@ struct BackupSettingsView: View {
             if let pendingRestore {
                 Text("来源：\(pendingRestore.source)\n"
                      + pendingRestore.package.summary
+                     + "\n合并恢复：备份并入当前，同名同文跳过、"
+                     + "同名异文改名保留两份，当前激活配置与"
+                     + "出站模式不变，选择只补缺失。"
+                     + "\n覆盖恢复：以备份替换当前全部。"
                      + "\n恢复前会自动在本地留一份当前状态的安全副本。")
             }
         }
@@ -580,9 +584,12 @@ struct BackupSettingsView: View {
         do {
             let safety = try BackupService.saveLocalSafetyCopy()
             let report = try pending.package.apply(mode: mode)
-            state.log("已从\(pending.source)恢复备份：\(report.summary)")
-            message = "恢复完成：\(report.summary)。运行中的隧道已按"
-                + "恢复内容热重载；配置/模块列表请重启 App 后查看。"
+            state.reloadFromSharedStorage()
+            state.log("已从\(pending.source)恢复备份"
+                + "（\(mode == .merge ? "合并" : "覆盖")）：\(report.summary)")
+            message = "恢复完成（\(mode == .merge ? "合并" : "覆盖")）："
+                + "\(report.summary)。配置/模块列表已刷新，"
+                + "运行中的隧道已按恢复内容热重载。"
                 + "恢复前状态已留本地安全副本（\(safety.lastPathComponent)）。"
         } catch {
             message = "恢复失败，当前配置未改动："

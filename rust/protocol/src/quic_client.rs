@@ -445,6 +445,8 @@ impl Manager {
             }
             ProtocolKind::Masque => {
                 let sink = self.inner.sink.clone();
+                let factory =
+                    self.inner.socket_factory.lock().unwrap().clone();
                 self.runtime.as_ref().unwrap().spawn(async move {
                     crate::masque::run_tcp(
                         sink,
@@ -453,6 +455,7 @@ impl Manager {
                         target_host_owned,
                         target_port,
                         rx,
+                        factory,
                     )
                     .await;
                 });
@@ -475,20 +478,34 @@ impl Manager {
             }
             ProtocolKind::Ss
             | ProtocolKind::Trojan
-            | ProtocolKind::Vmess => {
+            | ProtocolKind::Vmess
+            | ProtocolKind::Anytls
+            | ProtocolKind::H2connect
+            | ProtocolKind::Naive
+            | ProtocolKind::Ssh
+            | ProtocolKind::Ssr => {
                 let sink = self.inner.sink.clone();
+                let factory =
+                    self.inner.socket_factory.lock().unwrap().clone();
                 self.runtime.as_ref().unwrap().spawn(async move {
-                    crate::legacy_pump::run_tcp(
+                    crate::legacy_pump::run_tcp_with_factory(
                         sink,
                         conn_id,
                         cfg,
                         target_host_owned,
                         target_port,
                         rx,
+                        factory,
                     )
                     .await;
                 });
                 return Ok(());
+            }
+            ProtocolKind::Shadowquic => {
+                return Err(
+                    "shadowquic 未实现（JLS 认证未完成，见 config 校验）"
+                        .into(),
+                );
             }
             ProtocolKind::Socks5 | ProtocolKind::Http => {
                 return Err(
@@ -534,6 +551,14 @@ impl Manager {
         target_port: u16,
     ) -> Result<(), String> {
         let cfg = NodeConfig::parse(cfg_json)?;
+        if cfg.shadow_tls_enabled() {
+            // shadow-tls 是 TCP 包装层，UDP 无对应线格式：
+            // 明确报错，不静默直连 UDP。
+            return Err(
+                "shadow-tls 节点不支持 UDP 中继（TCP 包装层），请改用 TCP 或去掉 shadow-tls-password"
+                    .into(),
+            );
+        }
         {
             let mut generic = self.inner.generic_udp.lock().unwrap();
             if generic.len() >= MAX_UDP_SESSIONS / 2 {
@@ -656,6 +681,8 @@ impl Manager {
                 );
                 let sink = self.inner.sink.clone();
                 let target_host = target_host.to_string();
+                let factory =
+                    self.inner.socket_factory.lock().unwrap().clone();
                 self.runtime.as_ref().unwrap().spawn(async move {
                     crate::masque::run_udp(
                         sink,
@@ -664,6 +691,7 @@ impl Manager {
                         target_host,
                         target_port,
                         rx,
+                        factory,
                     )
                     .await;
                 });
@@ -694,7 +722,12 @@ impl Manager {
             }
             ProtocolKind::Ss
             | ProtocolKind::Trojan
-            | ProtocolKind::Vmess => {
+            | ProtocolKind::Vmess
+            | ProtocolKind::Anytls
+            | ProtocolKind::H2connect
+            | ProtocolKind::Naive
+            | ProtocolKind::Ssh
+            | ProtocolKind::Ssr => {
                 let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
                 self.inner.generic_udp.lock().unwrap().insert(
                     conn_id,
@@ -714,6 +747,12 @@ impl Manager {
                     .await;
                 });
                 return Ok(());
+            }
+            ProtocolKind::Shadowquic => {
+                return Err(
+                    "shadowquic 未实现（JLS 认证未完成，见 config 校验）"
+                        .into(),
+                );
             }
             ProtocolKind::Socks5 | ProtocolKind::Http => {
                 return Err(
@@ -1114,8 +1153,14 @@ async fn dial_addr(
         | ProtocolKind::Vless
         | ProtocolKind::Ss
         | ProtocolKind::Trojan
-        | ProtocolKind::Vmess => {
-            unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC dial")
+        | ProtocolKind::Vmess
+        | ProtocolKind::Anytls
+        | ProtocolKind::H2connect
+        | ProtocolKind::Naive
+        | ProtocolKind::Ssh
+        | ProtocolKind::Ssr
+        | ProtocolKind::Shadowquic => {
+            unreachable!("非 QUIC 协议不走 QUIC dial")
         }
     }
 
@@ -1638,8 +1683,14 @@ async fn open_tcp_stream(
         | ProtocolKind::Vless
         | ProtocolKind::Ss
         | ProtocolKind::Trojan
-        | ProtocolKind::Vmess => {
-            unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC 流")
+        | ProtocolKind::Vmess
+        | ProtocolKind::Anytls
+        | ProtocolKind::H2connect
+        | ProtocolKind::Naive
+        | ProtocolKind::Ssh
+        | ProtocolKind::Ssr
+        | ProtocolKind::Shadowquic => {
+            unreachable!("非 QUIC 协议不走 QUIC 流")
         }
     }
 }
@@ -2148,8 +2199,14 @@ async fn send_udp_datagram(
         | ProtocolKind::Vless
         | ProtocolKind::Ss
         | ProtocolKind::Trojan
-        | ProtocolKind::Vmess => {
-            unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC datagram")
+        | ProtocolKind::Vmess
+        | ProtocolKind::Anytls
+        | ProtocolKind::H2connect
+        | ProtocolKind::Naive
+        | ProtocolKind::Ssh
+        | ProtocolKind::Ssr
+        | ProtocolKind::Shadowquic => {
+            unreachable!("非 QUIC 协议不走 QUIC datagram")
         }
     }
 }
@@ -2276,7 +2333,13 @@ fn dispatch_udp(
         | ProtocolKind::Vless
         | ProtocolKind::Ss
         | ProtocolKind::Trojan
-        | ProtocolKind::Vmess => return,
+        | ProtocolKind::Vmess
+        | ProtocolKind::Anytls
+        | ProtocolKind::H2connect
+        | ProtocolKind::Naive
+        | ProtocolKind::Ssh
+        | ProtocolKind::Ssr
+        | ProtocolKind::Shadowquic => return,
     };
     if let Some(payload) = payload {
         if let Some(conn_id) = state.udp_routes.lock().unwrap().get(&session_id) {

@@ -54,8 +54,8 @@ use crate::reality::{
 use crate::tls_client::IO_TIMEOUT;
 use crate::vision::{encode_addon, VisionDecoder, VisionEncoder};
 
-const GROUP_X25519MLKEM768: u16 = 0x11ec;
-const GROUP_X25519: u16 = 0x001d;
+pub(crate) const GROUP_X25519MLKEM768: u16 = 0x11ec;
+pub(crate) const GROUP_X25519: u16 = 0x001d;
 const HRR_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02,
     0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
@@ -63,14 +63,14 @@ const HRR_RANDOM: [u8; 32] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cipher {
+pub(crate) enum Cipher {
     Aes128Sha256,
     Aes256Sha384,
     ChaChaSha256,
 }
 
 impl Cipher {
-    fn from_id(id: u16) -> Option<Self> {
+    pub(crate) fn from_id(id: u16) -> Option<Self> {
         match id {
             0x1301 => Some(Self::Aes128Sha256),
             0x1302 => Some(Self::Aes256Sha384),
@@ -78,28 +78,28 @@ impl Cipher {
             _ => None,
         }
     }
-    fn hash_len(&self) -> usize {
+    pub(crate) fn hash_len(&self) -> usize {
         match self {
             Self::Aes256Sha384 => 48,
             _ => 32,
         }
     }
-    fn key_len(&self) -> usize {
+    pub(crate) fn key_len(&self) -> usize {
         match self {
             Self::Aes128Sha256 => 16,
             _ => 32,
         }
     }
-    fn hash(&self, data: &[u8]) -> Vec<u8> {
+    pub(crate) fn hash(&self, data: &[u8]) -> Vec<u8> {
         match self {
             Self::Aes256Sha384 => Sha384::digest(data).to_vec(),
             _ => Sha256::digest(data).to_vec(),
         }
     }
-    fn empty_hash(&self) -> Vec<u8> {
+    pub(crate) fn empty_hash(&self) -> Vec<u8> {
         self.hash(&[])
     }
-    fn hkdf_extract(&self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    pub(crate) fn hkdf_extract(&self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
         match self {
             Self::Aes256Sha384 => {
                 let (prk, _) = Hkdf::<Sha384>::extract(Some(salt), ikm);
@@ -111,7 +111,7 @@ impl Cipher {
             }
         }
     }
-    fn hkdf_expand(&self, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    pub(crate) fn hkdf_expand(&self, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
         match self {
             Self::Aes256Sha384 => {
@@ -130,7 +130,7 @@ impl Cipher {
         out
     }
     /// HKDF-Expand-Label(Secret, Label, Context, Length)，RFC 8446 §7.1。
-    fn expand_label(
+    pub(crate) fn expand_label(
         &self,
         secret: &[u8],
         label: &str,
@@ -146,7 +146,7 @@ impl Cipher {
         info.extend_from_slice(context);
         self.hkdf_expand(secret, &info, len)
     }
-    fn derive_secret(
+    pub(crate) fn derive_secret(
         &self,
         secret: &[u8],
         label: &str,
@@ -154,7 +154,7 @@ impl Cipher {
     ) -> Vec<u8> {
         self.expand_label(secret, label, transcript_hash, self.hash_len())
     }
-    fn aead_encrypt(
+    pub(crate) fn aead_encrypt(
         &self,
         key: &[u8],
         nonce: &[u8; 12],
@@ -180,7 +180,7 @@ impl Cipher {
                 .map_err(|_| "AEAD 加密失败".into()),
         }
     }
-    fn aead_decrypt(
+    pub(crate) fn aead_decrypt(
         &self,
         key: &[u8],
         nonce: &[u8; 12],
@@ -206,7 +206,7 @@ impl Cipher {
                 .map_err(|_| "AEAD 解密失败（record 认证不通过）".into()),
         }
     }
-    fn finished_verify_data(
+    pub(crate) fn finished_verify_data(
         &self,
         base_secret: &[u8],
         transcript_hash: &[u8],
@@ -233,16 +233,17 @@ impl Cipher {
 }
 
 /// 一方向的 record 保护状态（secret 派生 key/iv + 序号）。
-struct RecordState {
-    cipher: Cipher,
-    secret: Vec<u8>,
+#[derive(Clone)]
+pub(crate) struct RecordState {
+    pub(crate) cipher: Cipher,
+    pub(crate) secret: Vec<u8>,
     key: Vec<u8>,
     iv: [u8; 12],
     seq: u64,
 }
 
 impl RecordState {
-    fn new(cipher: Cipher, secret: Vec<u8>) -> Self {
+    pub(crate) fn new(cipher: Cipher, secret: Vec<u8>) -> Self {
         let key = cipher.expand_label(&secret, "key", &[], cipher.key_len());
         let iv_vec = cipher.expand_label(&secret, "iv", &[], 12);
         let mut iv = [0u8; 12];
@@ -264,7 +265,7 @@ impl RecordState {
         nonce
     }
     /// 加密一条 TLSInnerPlaintext（content || type），返回完整 record。
-    fn encrypt_record(
+    pub(crate) fn encrypt_record(
         &mut self,
         content_type: u8,
         content: &[u8],
@@ -282,7 +283,7 @@ impl RecordState {
         Ok(header)
     }
     /// 解密一条 application_data record，返回 (content_type, content)。
-    fn decrypt_record(
+    pub(crate) fn decrypt_record(
         &mut self,
         header: &[u8; 5],
         ciphertext: &[u8],
@@ -302,7 +303,7 @@ impl RecordState {
         }
         Ok((plain[end - 1], plain[..end - 1].to_vec()))
     }
-    fn update_secret(&mut self) {
+    pub(crate) fn update_secret(&mut self) {
         let next = self.cipher.expand_label(
             &self.secret,
             "traffic upd",
@@ -314,22 +315,22 @@ impl RecordState {
 }
 
 /// 带缓冲的 record 读取（容忍任意 TCP 分片/粘包）。
-struct RecordReader {
-    buf: Vec<u8>,
+pub(crate) struct RecordReader {
+    pub(crate) buf: Vec<u8>,
     /// 握手阶段读超时；应用数据阶段置 None（长连接空闲
     /// 不应被 15s 读超时杀死，互通实测）。
-    timeout: Option<std::time::Duration>,
+    pub(crate) timeout: Option<std::time::Duration>,
 }
 
 impl RecordReader {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buf: Vec::new(),
             timeout: Some(IO_TIMEOUT),
         }
     }
     /// 读一条完整 record：(header, payload)。EOF 且无残留返回 None。
-    async fn read_record<S>(
+    pub(crate) async fn read_record<S>(
         &mut self,
         stream: &mut S,
     ) -> Result<Option<([u8; 5], Vec<u8>)>, String>
@@ -370,6 +371,27 @@ impl RecordReader {
             }
             self.buf.extend_from_slice(&chunk[..n]);
         }
+    }
+
+    /// 取出缓冲中已完整的 record（不读网络）；无完整 record
+    /// 返回 None。shadow-tls v2 握手后排空已到达的
+    /// NewSessionTicket 等残留 record 时用。
+    pub(crate) fn try_read_buffered(
+        &mut self,
+    ) -> Option<([u8; 5], Vec<u8>)> {
+        if self.buf.len() < 5 {
+            return None;
+        }
+        let len =
+            u16::from_be_bytes([self.buf[3], self.buf[4]]) as usize;
+        if len > 18432 || self.buf.len() < 5 + len {
+            return None;
+        }
+        let mut header = [0u8; 5];
+        header.copy_from_slice(&self.buf[..5]);
+        let payload = self.buf[5..5 + len].to_vec();
+        self.buf.drain(..5 + len);
+        Some((header, payload))
     }
 }
 
@@ -524,12 +546,55 @@ pub struct RealityParams {
     pub alpn: Vec<Vec<u8>>,
 }
 
-struct ClientHelloBuilt {
+/// legacy session_id 构造模式（REALITY 密封 / shadow-tls
+/// v3 HMAC / 普通随机 / HRR 时原样复用 CH1 的 session_id）。
+#[derive(Clone)]
+pub(crate) enum SessionIdMode {
+    Reality { short_id: [u8; 8] },
+    /// shadow-tls v3：前 28 字节随机、末 4 字节为
+    /// HMAC-SHA1(password, ClientHello) 截断（计算时末
+    /// 4 字节置零，见 shadow_tls::session_id_hmac）。
+    ShadowV3 { password: String },
+    Random,
+    Fixed([u8; 32]),
+}
+
+/// 通用 TLS 1.3 ClientHello 参数（REALITY 与 shadow-tls
+/// 共用同一构造器，session_id/SNI/扩展集按模式区分）。
+#[derive(Clone)]
+pub(crate) struct HelloParams {
+    /// None/空 = 不发 SNI 扩展（shadow-tls v2 无 sni 时）。
+    pub(crate) server_name: Option<String>,
+    pub(crate) fingerprint: String,
+    pub(crate) alpn: Vec<Vec<u8>>,
+    pub(crate) session_id: SessionIdMode,
+    /// compress_certificate / delegated_credentials 等
+    /// 「服务端可能据此改变飞行形态」的扩展：REALITY
+    /// 服务端不据此响应可保留；shadow-tls 对端是真实站点，
+    /// 必须关掉，否则可能收到无法解码的压缩证书。
+    pub(crate) browser_extras: bool,
+}
+
+impl RealityParams {
+    pub(crate) fn hello_params(&self) -> HelloParams {
+        HelloParams {
+            server_name: Some(self.server_name.clone()),
+            fingerprint: self.fingerprint.clone(),
+            alpn: self.alpn.clone(),
+            session_id: SessionIdMode::Reality {
+                short_id: self.short_id,
+            },
+            browser_extras: true,
+        }
+    }
+}
+
+pub(crate) struct ClientHelloBuilt {
     /// 完整握手消息（session_id 已密封）。
-    message: Vec<u8>,
-    random: [u8; 32],
-    session_id: [u8; 32],
-    auth_key: [u8; 32],
+    pub(crate) message: Vec<u8>,
+    pub(crate) random: [u8; 32],
+    pub(crate) session_id: [u8; 32],
+    pub(crate) auth_key: [u8; 32],
     x25519_private: [u8; 32],
     x25519_public: [u8; 32],
     hybrid_share: Vec<u8>,
@@ -540,14 +605,34 @@ struct ClientHelloBuilt {
 }
 
 fn build_client_hello(params: &RealityParams) -> Result<ClientHelloBuilt, String> {
+    build_client_hello_generic(
+        &params.hello_params(),
+        Some(&params.public_key),
+    )
+}
+
+/// 通用 ClientHello 构造：reality_public_key 为 Some 时
+/// 派生 REALITY authKey，否则 auth_key 置零（shadow-tls
+/// 不用）。key_share 双份额与 HRR 处理与 REALITY 共用。
+pub(crate) fn build_client_hello_generic(
+    params: &HelloParams,
+    reality_public_key: Option<&[u8; 32]>,
+) -> Result<ClientHelloBuilt, String> {
     let random_vec = crate::random_bytes(32);
     let mut random = [0u8; 32];
     random.copy_from_slice(&random_vec);
     let x25519_private_vec = crate::random_bytes(32);
     let mut x25519_private = [0u8; 32];
     x25519_private.copy_from_slice(&x25519_private_vec);
-    let (x25519_public, auth_key) =
-        client_auth_key(x25519_private, &params.public_key, &random);
+    let (x25519_public, auth_key) = match reality_public_key {
+        Some(public_key) => {
+            client_auth_key(x25519_private, public_key, &random)
+        }
+        None => {
+            let secret = StaticSecret::from(x25519_private);
+            (*PublicKey::from(&secret).as_bytes(), [0u8; 32])
+        }
+    };
     let mut rng = rand_core::OsRng;
     let (mlkem_dk, mlkem_ek) = ml_kem::MlKem768::generate(&mut rng);
     let mut hybrid_share = mlkem_ek.as_bytes().to_vec();
@@ -578,9 +663,9 @@ fn build_client_hello(params: &RealityParams) -> Result<ClientHelloBuilt, String
 /// 构造 ClientHello 握手消息并密封 session_id。
 /// share_groups 为 key_share 携带的组（HRR 时仅被选组）；
 /// cookie 为 HRR cookie 扩展原样回带。
-fn build_hello_message(
+pub(crate) fn build_hello_message(
     built: &mut ClientHelloBuilt,
-    params: &RealityParams,
+    params: &HelloParams,
     share_groups: &[u16],
     cookie: Option<&[u8]>,
 ) -> Result<(Vec<u8>, [u8; 32]), String> {
@@ -593,10 +678,14 @@ fn build_hello_message(
         params.alpn.clone()
     };
     let mut extensions: Vec<(u16, Vec<u8>)> = Vec::new();
+    if let Some(server_name) = params
+        .server_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
     {
         let mut name_list = Vec::new();
         name_list.push(0u8);
-        name_list.extend_from_slice(&vec16(params.server_name.as_bytes()));
+        name_list.extend_from_slice(&vec16(server_name.as_bytes()));
         extensions.push((0, vec16(&name_list)));
     }
     extensions.push((23, Vec::new()));
@@ -630,7 +719,7 @@ fn build_hello_message(
         extensions.push((13, vec16(&body)));
     }
     extensions.push((18, Vec::new()));
-    if profile.delegated_credentials {
+    if profile.delegated_credentials && params.browser_extras {
         // delegated_credentials：支持的签名算法列表。
         let mut body = Vec::new();
         for s in [0x0403u16, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806] {
@@ -692,7 +781,10 @@ fn build_hello_message(
         body.extend_from_slice(&versions);
         extensions.push((43, body));
     }
-    if let Some(algo) = profile.compress_certificate {
+    if let Some(algo) = profile
+        .compress_certificate
+        .filter(|_| params.browser_extras)
+    {
         let mut body = Vec::new();
         body.extend_from_slice(&vec16(&algo.to_be_bytes()));
         // vec16 已含长度；compress_certificate 为 vec16 of u16 列表，
@@ -759,40 +851,74 @@ fn build_hello_message(
         message
     };
 
-    let zero_session = [0u8; 32];
-    let mut message = build(&zero_session, &ext_bytes);
+    // session_id 占位：REALITY 全零（AAD 语义）、shadow
+    // v3 前 28 随机 + 末 4 置零（HMAC 输入语义）、随机/
+    // 固定模式直接用最终值。padding 须在密封前定型，
+    // 否则密封覆盖的报文与上线报文不一致。
+    let placeholder: [u8; 32] = match &params.session_id {
+        SessionIdMode::Reality { .. } => [0u8; 32],
+        SessionIdMode::ShadowV3 { .. } => {
+            let mut id = [0u8; 32];
+            id[..28].copy_from_slice(&crate::random_bytes(28));
+            id
+        }
+        SessionIdMode::Random => {
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&crate::random_bytes(32));
+            id
+        }
+        SessionIdMode::Fixed(id) => *id,
+    };
+    let mut message = build(&placeholder, &ext_bytes);
     if message.len() < 512 {
         let pad_len = 512 - message.len();
         if pad_len >= 4 {
             let mut padded = ext_bytes.clone();
             padded.extend_from_slice(&ext(21, &vec![0u8; pad_len - 4]));
             ext_bytes = padded;
-            message = build(&zero_session, &ext_bytes);
+            message = build(&placeholder, &ext_bytes);
         }
     }
-    let unix_time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0);
-    let plaintext = session_plaintext(unix_time, &params.short_id);
-    let session_id =
-        seal_session_id(&built.auth_key, &built.random, &plaintext, &message)
-            .map_err(|e| e.to_string())?;
+    let session_id = match &params.session_id {
+        SessionIdMode::Reality { short_id } => {
+            let unix_time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(0);
+            let plaintext = session_plaintext(unix_time, short_id);
+            seal_session_id(
+                &built.auth_key,
+                &built.random,
+                &plaintext,
+                &message,
+            )
+            .map_err(|e| e.to_string())?
+        }
+        SessionIdMode::ShadowV3 { password } => {
+            let mut id = placeholder;
+            let tag =
+                crate::shadow_tls::session_id_hmac(password, &message);
+            id[28..].copy_from_slice(&tag);
+            id
+        }
+        SessionIdMode::Random | SessionIdMode::Fixed(_) => placeholder,
+    };
     message[39..71].copy_from_slice(&session_id);
     Ok((message, session_id))
 }
 
-struct ServerHelloParsed {
-    cipher: Cipher,
-    group: u16,
-    key_share: Vec<u8>,
+pub(crate) struct ServerHelloParsed {
+    pub(crate) cipher: Cipher,
+    pub(crate) group: u16,
+    pub(crate) key_share: Vec<u8>,
+    pub(crate) server_random: [u8; 32],
     /// HelloRetryRequest：group 为被选组、key_share 为空、
     /// cookie 为可选 cookie 扩展内容。
-    is_hrr: bool,
-    cookie: Option<Vec<u8>>,
+    pub(crate) is_hrr: bool,
+    pub(crate) cookie: Option<Vec<u8>>,
 }
 
-fn parse_server_hello(
+pub(crate) fn parse_server_hello(
     message: &[u8],
     expected_session: &[u8; 32],
 ) -> Result<ServerHelloParsed, String> {
@@ -812,6 +938,8 @@ fn parse_server_hello(
     };
     let _version = take(&mut pos, 2)?;
     let random = take(&mut pos, 32)?;
+    let mut server_random = [0u8; 32];
+    server_random.copy_from_slice(random);
     let is_hrr = random == HRR_RANDOM;
     let session_len = take(&mut pos, 1)?[0] as usize;
     let session = take(&mut pos, session_len)?;
@@ -895,6 +1023,7 @@ fn parse_server_hello(
     }
     Ok(ServerHelloParsed {
         cipher,
+        server_random,
         group: group.ok_or("ServerHello 缺少 key_share")?,
         key_share: if is_hrr {
             Vec::new()
@@ -907,7 +1036,7 @@ fn parse_server_hello(
 }
 
 /// 由服务端 key_share 计算 ECDHE 共享秘密。
-fn shared_secret(
+pub(crate) fn shared_secret(
     built: &mut ClientHelloBuilt,
     group: u16,
     server_share: &[u8],
@@ -977,13 +1106,13 @@ fn shared_secret(
 
 // MARK: X.509 极简解析（叶子证书 Ed25519 公钥 + signature 字段）
 
-struct DerReader<'a> {
-    data: &'a [u8],
-    pos: usize,
+pub(crate) struct DerReader<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> DerReader<'a> {
-    fn read_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), String> {
+    pub(crate) fn read_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), String> {
         // 返回 (tag, content, whole_tlv)
         let start = self.pos;
         if self.pos + 2 > self.data.len() {
@@ -1624,7 +1753,7 @@ where
         transcript_prefix.extend_from_slice(&server_hello_msg);
         let (message, session_id) = build_hello_message(
             &mut built,
-            params,
+            &params.hello_params(),
             &[sh.group],
             sh.cookie.as_deref(),
         )?;
@@ -1914,7 +2043,7 @@ fn finish_stream_for_spider(
     )
 }
 
-fn parse_ee_alpn(body: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn parse_ee_alpn(body: &[u8]) -> Option<Vec<u8>> {
     if body.len() < 2 {
         return None;
     }
@@ -2859,7 +2988,7 @@ mod tests {
         let mut built = build_client_hello(&params).unwrap();
         let (ch2, _session) = build_hello_message(
             &mut built,
-            &params,
+            &params.hello_params(),
             &[0x0017],
             parsed.cookie.as_deref(),
         )

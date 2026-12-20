@@ -134,17 +134,22 @@ public struct ScriptRunResult: Sendable {
 /// TextEncoder / TextDecoder。
 ///
 /// 执行模型与限制（重要）：
-/// - 所有脚本在一条串行队列上执行（JSContext 非线程安全，且保证
-///   $persistentStore 等共享状态不并发）；每次运行新建 JSContext，互不污染。
-/// - 超时保护是「看门狗 + 回调超时」：时限（脚本选项 timeout 秒，
-///   默认 defaultTimeout）从脚本真正开始执行时起算，不含在串行队列
-///   里的排队时间——排在慢脚本后面不该被误杀。代价：若前一个脚本
-///   死循环占住队列，后续脚本会一直排队等待（调用方不超时放行），
-///   这是「不含排队」的明确取舍，脚本来源需可信。超过时限调用方
-///   立即拿到放行结果。但 JavaScriptCore 公开
-///   API 没有硬中断：若脚本陷入死循环（while(true){}），evaluateScript
-///   无法被强制杀死，会一直占用串行队列与 CPU，后续脚本只能逐个超时放行，
-///   直至扩展被系统因资源超限杀掉。脚本来源需可信。
+/// - engine 并行上限（手册）：JSC 至多 2 个会话并行、
+///   WebView 至多 3 个，超出排队；排队等待超过脚本
+///   timeout 仍未开始的会话按超时完成。本实现每个
+///   会话一条自己的串行队列（JSContext 非线程安全，
+///   同会话的初始执行与 $httpClient/定时器回调串行），
+///   全局 SessionGate 限 2 个 JSC 会话并行。engine=
+///   webview 在本进程不可用、回退 JSC（见 run()），
+///   故同样占 JSC 的 2 个名额，不冒充 WebView 的 3。
+/// - 超时保护是「排队超时 + 看门狗」：排队等待上限
+///   与执行时限同为脚本 timeout（手册口径）；执行
+///   看门狗从真正开始执行时起算。JavaScriptCore 公开
+///   API 没有硬中断：脚本死循环（while(true){}）时
+///   调用方按超时放行，但该会话名额不释放（JS 仍在
+///   占用 CPU/内存，释放会突破并行上限），后续会话
+///   排队至各自超时放行，直至扩展被系统因资源超限
+///   杀掉。脚本来源需可信。
 /// - body 默认 UTF-8 文本：非 UTF-8 的 body 不注入（$request.body 为
 ///   undefined 并记日志）；binary-body-mode=true 时以 Uint8Array
 ///   注入，$done 回写 body 可为字符串或 Uint8Array。
@@ -165,6 +170,11 @@ public final class ScriptEngine: @unchecked Sendable {
     public static let defaultMaxBodyBytes = 1024 * 1024
     /// max-size=-1（不限）时的硬上限，守 Tunnel 约 50 MB。
     public static let hardMaxBodyBytes = 16 * 1024 * 1024
+    /// engine 并行上限（手册）：JSC 至多 2 会话并行。
+    public static let maxParallelJSCSessions = 2
+    /// 手册 WebView 上限 3；本实现 webview 回退 JSC，
+    /// 实际受 maxParallelJSCSessions 约束（见类注释）。
+    public static let maxParallelWebViewSessions = 3
 
     /// 脚本 body 上限：max-size 优先，其次 max-body-size
     /// （旧键）；-1/负值 -> 硬上限，0 -> 0，未写/非法 ->
@@ -199,7 +209,10 @@ public final class ScriptEngine: @unchecked Sendable {
     /// 即时生效用；SharedConfig 创建引擎时注入，弱引用防循环）。
     public weak var ruleEngine: RuleEngine?
 
-    private let queue = DispatchQueue(label: "orbit.scriptengine")
+    /// JSC 会话并行门（上限 maxParallelJSCSessions，
+    /// 超出 FIFO 排队，排队超时按脚本 timeout）。
+    private let sessionGate = SessionGate(
+        limit: ScriptEngine.maxParallelJSCSessions)
     private let lock = NSLock()
     private var profile: Profile
     private var regexCache: [String: NSRegularExpression?] = [:]
@@ -246,15 +259,23 @@ public final class ScriptEngine: @unchecked Sendable {
         return compiled
     }
 
-    /// 指定类型（http-request / http-response）且 pattern 命中 URL 的脚本，
-    /// 按配置顺序。pattern 缺失或正则非法的脚本不命中。
+    /// 指定类型（http-request / http-response）且 pattern
+    /// 命中 URL 的首个脚本（手册：每请求至多一个
+    /// http-request 与一个 http-response 脚本运行，
+    /// 按配置顺序首个启用的命中者胜；被注释禁用的
+    /// 脚本不在 profile.scripts 中）。返回至多一条，
+    /// 数组形态保留给既有调用方（isEmpty/contains）。
+    /// pattern 缺失或正则非法的脚本不命中、跳过看下一条。
     public func matchingScripts(type: String, url: String) -> [ScriptRule] {
-        currentProfile().scripts.filter { rule in
-            guard rule.type.lowercased() == type else { return false }
-            guard let pattern = rule.pattern, !pattern.isEmpty,
-                  let regex = compiledRegex(pattern) else { return false }
-            return RegexSafety.matches(regex, in: url) != nil
+        for rule in currentProfile().scripts {
+            guard rule.type.lowercased() == type,
+                  let pattern = rule.pattern, !pattern.isEmpty,
+                  let regex = compiledRegex(pattern),
+                  RegexSafety.matches(regex, in: url) != nil
+            else { continue }
+            return [rule]
         }
+        return []
     }
 
     /// 是否有命中的 http-request 脚本需要请求体（接线方据此决定是否缓冲 body）。
@@ -269,7 +290,7 @@ public final class ScriptEngine: @unchecked Sendable {
 
     // MARK: http-request / http-response 链
 
-    /// 依次执行命中的 http-request 脚本：$done({}) 放行，
+    /// 执行首个命中的 http-request 脚本（手册首个匹配）：$done({}) 放行，
     /// $done({url,method,headers,body}) 改写后继续下一脚本，
     /// $done({response:{status,headers,body}}) 短路并停止链。
     /// 任一脚本失败/超时：记入 errors 并以当前请求继续（放行语义）。
@@ -321,7 +342,7 @@ public final class ScriptEngine: @unchecked Sendable {
                                    errors: errors, notes: notes)
     }
 
-    /// 依次执行命中的 http-response 脚本：$done({}) 放行，
+    /// 执行首个命中的 http-response 脚本（手册首个匹配）：$done({}) 放行，
     /// $done({status,headers,body}) 或 $done({response:{...}}) 改写响应。
     /// request 为对应请求的快照（脚本里 $request 可用，body 按 requires-body 注入）。
     public func processResponse(_ response: ScriptHTTPResponse,
@@ -536,6 +557,66 @@ public final class ScriptEngine: @unchecked Sendable {
         return result
     }
 
+    /// JSC 会话并行门：至多 limit 个会话并行，超出
+    /// FIFO 排队；等待超过 timeout 返回 false（手册：
+    /// 无法在 timeout 窗口内开始的会话按超时完成）。
+    /// release 把名额直接转交队首等待者（active 不变）。
+    final class SessionGate: @unchecked Sendable {
+        private let limit: Int
+        private let lock = NSLock()
+        private var active = 0
+        private var waiters: [(id: UUID,
+                               continuation:
+                                   CheckedContinuation<Bool, Never>)]
+            = []
+
+        init(limit: Int) { self.limit = max(1, limit) }
+
+        func acquire(timeout: TimeInterval) async -> Bool {
+            let id = UUID()
+            return await withCheckedContinuation { continuation in
+                lock.lock()
+                if active < limit, waiters.isEmpty {
+                    active += 1
+                    lock.unlock()
+                    continuation.resume(returning: true)
+                    return
+                }
+                waiters.append((id, continuation))
+                lock.unlock()
+                DispatchQueue.global(qos: .utility)
+                    .asyncAfter(deadline: .now() + timeout) {
+                        [weak self] in
+                        self?.expire(id: id)
+                    }
+            }
+        }
+
+        private func expire(id: UUID) {
+            lock.lock()
+            guard let index = waiters.firstIndex(
+                where: { $0.id == id }) else {
+                lock.unlock()
+                return
+            }
+            let waiter = waiters.remove(at: index)
+            lock.unlock()
+            waiter.continuation.resume(returning: false)
+        }
+
+        func release() {
+            lock.lock()
+            if waiters.isEmpty {
+                active = max(0, active - 1)
+                lock.unlock()
+            } else {
+                let waiter = waiters.removeFirst()
+                lock.unlock()
+                waiter.continuation.resume(returning: true)
+            }
+        }
+    }
+
     // MARK: - 单次运行
 
     /// $done 参数解析结果（在 JS 队列上从 JSValue 转成 Swift 值）。
@@ -588,6 +669,27 @@ public final class ScriptEngine: @unchecked Sendable {
         var doneCount = 0
         var idleGraceScheduled = false
         weak var idleQueue: DispatchQueue?
+        /// 本会话串行队列：初始执行与全部回调在此串行，
+        /// 保证同一 JSContext 不被并发触碰。
+        let queue = DispatchQueue(label: "orbit.script.session")
+        /// 会话真正结束（已 finish 且 JS 不在执行）时
+        /// 调用一次，释放并行名额。死循环超时 finish
+        /// 时 JS 仍在执行，不释放（见类注释）。
+        var onSessionEnd: (() -> Void)?
+        var slotReleased = false
+
+        func releaseSlotIfEnded() {
+            lock.lock()
+            guard finished, !jsExecuting, !slotReleased else {
+                lock.unlock()
+                return
+            }
+            slotReleased = true
+            let callback = onSessionEnd
+            onSessionEnd = nil
+            lock.unlock()
+            callback?()
+        }
 
         /// 距脚本看门狗截止的剩余秒数（$httpClient 超时钳制用）。
         func remainingTime() -> TimeInterval {
@@ -626,6 +728,7 @@ public final class ScriptEngine: @unchecked Sendable {
             // 不再白下载至 8 MiB 上限；其回调随后被 isFinished 挡住。
             sessions.forEach { $0.invalidateAndCancel() }
             continuation?.resume(returning: outcome)
+            releaseSlotIfEnded()
         }
 
         /// JS 执行段结束时调用：落地挂起的结束，或在无待办异步时
@@ -659,6 +762,9 @@ public final class ScriptEngine: @unchecked Sendable {
                     finishIfStillIdle()
                 }
             }
+            // 超时 force finish 后 JS 终于返回的情形：
+            // 在此释放并行名额。
+            releaseSlotIfEnded()
         }
 
         private func finishIfStillIdle() {
@@ -710,14 +816,28 @@ public final class ScriptEngine: @unchecked Sendable {
         }
         let state = RunState()
         state.timeoutLimit = timeout(for: rule)
-        state.idleQueue = queue
+        state.idleQueue = state.queue
+        // engine 并行上限：至多 2 个 JSC 会话并行，超出
+        // FIFO 排队；排队超过 timeout 仍未开始按超时
+        // 完成（手册）。名额在会话真正结束时释放
+        // （RunState.releaseSlotIfEnded）。
+        let gate = sessionGate
+        guard await gate.acquire(timeout: state.timeoutLimit)
+        else {
+            return RunOutcome(
+                error: "脚本排队超过 timeout"
+                    + "（\(state.timeoutLimit)s）未开始"
+                    + "（并行上限 \(Self.maxParallelJSCSessions)），已放行",
+                timedOut: true)
+        }
+        state.onSessionEnd = { gate.release() }
         return await withCheckedContinuation { continuation in
             state.lock.lock()
             state.continuation = continuation
             state.lock.unlock()
-            // 看门狗不在入队时启动：排队时间不计入 timeout，
-            // execute 真正开始执行时才计时（见类注释取舍）。
-            queue.async { [weak self] in
+            // 执行看门狗在 execute 真正开始时才计时；
+            // 排队等待已由上面的 acquire 超时单独约束。
+            state.queue.async { [weak self] in
                 guard let self else {
                     state.finish(RunOutcome(error: "引擎已释放，已放行"), force: true)
                     return
@@ -729,14 +849,14 @@ public final class ScriptEngine: @unchecked Sendable {
         }
     }
 
-    /// 在串行队列上建 JSContext、注入 API、执行源码。
+    /// 在本会话串行队列上建 JSContext、注入 API、执行源码。
     private func execute(rule: ScriptRule, source: String,
                          request: ScriptHTTPRequest?,
                          response: ScriptHTTPResponse?,
                          globals: [String: Any] = [:],
                          state: RunState) {
         guard !state.isFinished else { return }
-        // 执行开始才启动看门狗（独立队列：JS 死循环占住串行队列时
+        // 执行开始才启动看门狗（独立队列：JS 死循环占住会话队列时
         // 也能按时放行调用方；但杀不掉 JS 本身，见类注释限制）。
         let limit = state.timeoutLimit
         let watchdog = DispatchWorkItem { [weak state] in
@@ -1121,7 +1241,7 @@ public final class ScriptEngine: @unchecked Sendable {
     /// timeout 单位秒，钳制到脚本剩余时限（看门狗先到则取消
     /// 在途请求，回调不再执行）。policy/policy-descriptor
     /// 指定出站策略本实现未支持，明确回调 error，不静默直连。
-    /// 直连网络、不经代理规则；回调回到脚本串行队列执行。
+    /// 直连网络、不经代理规则；回调回到本会话串行队列执行。
     private func injectHTTPClient(into context: JSContext, rule: ScriptRule,
                                   state: RunState) {
         guard let client = JSValue(newObjectIn: context) else { return }
@@ -1215,11 +1335,11 @@ public final class ScriptEngine: @unchecked Sendable {
         state.httpCallbacks[callbackID] = callback   // 防 JSValue 被回收
         state.lock.unlock()
 
-        // 回调统一回到串行队列执行 JS，并做待办计数收尾。
+        // 回调统一回到本会话串行队列执行 JS，并做待办计数收尾。
         let deliver: (String?, [String: Any]?, HTTPClientData?) -> Void = {
-            [weak self, weak state] error, response, data in
-            guard let self, let state else { return }
-            self.queue.async {
+            [weak state] error, response, data in
+            guard let state else { return }
+            state.queue.async {
                 state.lock.lock()
                 let cb = state.httpCallbacks.removeValue(forKey: callbackID)
                 state.httpSessions.removeValue(forKey: callbackID)
@@ -1714,7 +1834,7 @@ public final class ScriptEngine: @unchecked Sendable {
             "v4": [
                 "primaryAddress": primaryAddress ?? NSNull(),
                 "primaryInterface": primaryInterface ?? NSNull(),
-                "primaryRouter": NSNull(),
+                "primaryRouter": snapshot.primaryRouter ?? NSNull(),
             ] as [String: Any],
             "v6": [
                 "primaryAddress": v6Address ?? NSNull(),
@@ -1907,8 +2027,7 @@ public final class ScriptEngine: @unchecked Sendable {
                     results[$0] != nil
                 }
                 _ = members
-                self?.queue.async {
-                    _ = state
+                state?.queue.async {
                     callback?.call(withArguments: [available])
                 }
             }
@@ -1988,14 +2107,14 @@ public final class ScriptEngine: @unchecked Sendable {
                         let rpc = try await LocalAPIRPC.call(
                             method: method, path: path, body: body,
                             timeout: 2)
-                        self?.queue.async {
+                        state?.queue.async {
                             deliver(rpc.status, rpc.json)
                         }
                     } catch {
                         let response = LocalAPI.dispatch(
                             method: method, path: path, body: body,
                             profile: profile, ruleEngine: engine)
-                        self?.queue.async {
+                        state?.queue.async {
                             deliver(response.status, response.json)
                         }
                     }
@@ -2009,7 +2128,7 @@ public final class ScriptEngine: @unchecked Sendable {
 
     /// setTimeout(callback, delayMs, ...args) /
     /// setInterval(callback, delayMs, ...args)，clearTimeout /
-    /// clearInterval 互通取消。回调回到串行队列执行并收到
+    /// clearInterval 互通取消。回调回到会话队列执行并收到
     /// 额外参数；脚本已 $done/超时结束时回调丢弃，interval
     /// 自动停止。只支持函数形式，不支持字符串代码。
     /// interval 计为一个待办：脚本只挂 interval 不 $done 时
@@ -2021,12 +2140,12 @@ public final class ScriptEngine: @unchecked Sendable {
             var schedule: ((Int, TimeInterval, Bool) -> Void)?
         }
         let scheduler = Scheduler()
-        scheduler.schedule = { [weak self, weak state, weak scheduler] id, delay, repeats in
-            guard let self, let state else { return }
+        scheduler.schedule = { [weak state, weak scheduler] id, delay, repeats in
+            guard let state else { return }
             DispatchQueue.global(qos: .utility)
                 .asyncAfter(deadline: .now() + delay) { [weak state] in
                     guard let state else { return }
-                    self.queue.async {
+                    state.queue.async {
                         state.lock.lock()
                         let entry = state.timerCallbacks[id]
                         if !repeats, entry != nil {

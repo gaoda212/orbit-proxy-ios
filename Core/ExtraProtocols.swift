@@ -1,10 +1,13 @@
 import Foundation
 import CryptoKit
 
-/// 手册补齐协议（Swift 实现）：AnyTLS v2、h2-connect
-/// （HTTP/2 CONNECT + CONNECT-UDP）、Naive（naive+https）。
-/// 均按公开规范实现，未与真实服务端互通验证前在
-/// docs/manual-audit.md 如实标注。
+/// 手册补齐协议（Swift 回退实现）：AnyTLS v2、h2-connect
+/// （HTTP/2 CONNECT + CONNECT-UDP）。主实现已迁 Rust
+/// （extra.rs，与真实服务端互通验证见
+/// docs/interop-testing.md）；Swift 路径仅在未编入 Rust
+/// 库或节点带 Swift 独有参数时使用。Naive 的 Swift 旧
+/// 实现（HTTP/1.1 CONNECT 裸流）与真实 Naive 服务端
+/// 线格式不兼容，已改为明确报错，不冒充。
 enum ExtraProtocols {
 
     // MARK: - AnyTLS v2
@@ -18,7 +21,8 @@ enum ExtraProtocols {
     /// 每连接独立会话，流结束即关会话。
     static func connectAnyTLS(node: ProxyNode, targetHost: String,
                               targetPort: Int,
-                              timeout: TimeInterval)
+                              timeout: TimeInterval,
+                              initialPayload: Data? = nil)
         async throws -> any ByteStream {
         guard let host = node.host, let port = node.port,
               let password = node.password, !password.isEmpty
@@ -32,7 +36,8 @@ enum ExtraProtocols {
             do {
                 return try await pooled.openStream(
                     password: password, targetHost: targetHost,
-                    targetPort: targetPort, timeout: timeout)
+                    targetPort: targetPort, timeout: timeout,
+                    initialPayload: initialPayload)
             } catch {
                 // 池中会话已死（服务端关/网络断）：摘除后
                 // 落到新建会话重试一次，不把死会话错误
@@ -44,7 +49,8 @@ enum ExtraProtocols {
                         node: node, host: host, port: port,
                         password: password, targetHost: targetHost,
                         targetPort: targetPort, timeout: timeout,
-                        reuse: true)
+                        reuse: true,
+                        initialPayload: initialPayload)
                 }
                 throw error
             }
@@ -52,13 +58,15 @@ enum ExtraProtocols {
         return try await connectAnyTLSFresh(
             node: node, host: host, port: port,
             password: password, targetHost: targetHost,
-            targetPort: targetPort, timeout: timeout, reuse: reuse)
+            targetPort: targetPort, timeout: timeout, reuse: reuse,
+            initialPayload: initialPayload)
     }
 
     private static func connectAnyTLSFresh(
         node: ProxyNode, host: String, port: Int,
         password: String, targetHost: String, targetPort: Int,
-        timeout: TimeInterval, reuse: Bool)
+        timeout: TimeInterval, reuse: Bool,
+        initialPayload: Data? = nil)
         async throws -> any ByteStream {
         let base = try await Upstream.dial(
             node: node, host: host, port: port, useTLS: true,
@@ -73,7 +81,8 @@ enum ExtraProtocols {
         do {
             return try await session.openStream(
                 password: password, targetHost: targetHost,
-                targetPort: targetPort, timeout: timeout)
+                targetPort: targetPort, timeout: timeout,
+                initialPayload: initialPayload)
         } catch {
             session.close()
             if reuse {
@@ -161,55 +170,16 @@ enum ExtraProtocols {
                              targetPort: Int,
                              timeout: TimeInterval)
         async throws -> any ByteStream {
-        if (node.option("transport") ?? "").lowercased() == "quic" {
-            throw Upstream.UpstreamError.badNode(
-                "naive+quic 未实现（节点 \(node.name)），"
-                + "请改用 naive+https")
-        }
-        guard let host = node.host, let port = node.port else {
-            throw Upstream.UpstreamError.badNode(
-                "naive 节点 \(node.name) 缺少 host/port")
-        }
-        let base = try await Upstream.dial(
-            node: node, host: host, port: port, useTLS: true,
-            tlsServerName: node.option("sni"),
-            skipCertVerify: node.boolOption("skip-cert-verify"),
-            timeout: timeout)
-        let reader = StreamReader(base)
-        do {
-            try await Upstream.withHandshakeDeadline(
-                timeout, onTimeout: { base.cancel() }) {
-                let authority = Self.authority(targetHost, targetPort)
-                var req = "CONNECT \(authority) HTTP/1.1\r\n"
-                    + "Host: \(authority)\r\n"
-                if let u = node.username {
-                    let cred = "\(u):\(node.password ?? "")"
-                    req += "Proxy-Authorization: Basic "
-                        + Data(cred.utf8).base64EncodedString()
-                        + "\r\n"
-                }
-                // NaiveProxy padding：随机长度的 Padding 头。
-                let padding = String(
-                    repeating: "~",
-                    count: Int.random(in: 30...120))
-                req += "Padding: \(padding)\r\n\r\n"
-                try await base.send(Data(req.utf8))
-                let headData = try await reader.readUntil(
-                    Data("\r\n\r\n".utf8), limit: 64 * 1024)
-                let head = String(decoding: headData, as: UTF8.self)
-                let status = head.split(separator: "\r\n").first?
-                    .split(separator: " ").dropFirst().first
-                    .flatMap { Int($0) }
-                guard status == 200 else {
-                    throw Upstream.UpstreamError.handshakeFailed(
-                        "naive CONNECT 失败：\(head.prefix(80))")
-                }
-            }
-        } catch {
-            base.cancel()
-            throw error
-        }
-        return BufferedByteStream(base: base, initial: reader.buffer)
+        // Naive 是 HTTP/2（naive+https）或 HTTP/3
+        // （naive+quic）CONNECT + padding 头 + 前 8 次读写
+        // PaddedData 填充帧（sing-box naive 入站实测）；
+        // Swift 旧实现发 HTTP/1.1 CONNECT 裸流，与真实
+        // 服务端不互通。主实现在 Rust extra.rs，此回退
+        // 路径明确报错，不静默发错线格式。
+        throw Upstream.UpstreamError.badNode(
+            "naive 节点 \(node.name) 需 Rust 协议库"
+            + "（RUST_PROTOCOLS_ENABLED=1 构建）；Swift 回退"
+            + "未实现 Naive 的 HTTP/2/3 CONNECT + padding")
     }
 
     static func authority(_ host: String, _ port: Int) -> String {
@@ -340,7 +310,8 @@ final class AnyTLSSession: @unchecked Sendable {
 
     func openStream(password: String, targetHost: String,
                     targetPort: Int,
-                    timeout: TimeInterval) async throws
+                    timeout: TimeInterval,
+                    initialPayload: Data? = nil) async throws
         -> AnyTLSStream {
         lock.lock()
         if closed {
@@ -366,7 +337,18 @@ final class AnyTLSSession: @unchecked Sendable {
             packet.append(Data(SHA256.hash(
                 data: Data(password.utf8))))
             packet.append(contentsOf: [0, 0]) // padding0 length
-            let settings = Data("v=2\nclient=Orbit\n".utf8)
+            // 默认 padding scheme 的 MD5（与 Rust extra.rs
+            // 一致）；服务端据此决定是否下发新 scheme。
+            // Swift 回退不做 scheme 整形、忽略下发更新，
+            // 线格式仍合法（padding 为可选整形）。
+            let scheme = "stop=8\n0=30-30\n1=100-400\n"
+                + "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n"
+                + "3=9-9,500-1000\n4=500-1000\n5=500-1000\n"
+                + "6=500-1000\n7=500-1000"
+            let md5 = Insecure.MD5.hash(data: Data(scheme.utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            let settings = Data(
+                "v=2\nclient=Orbit\npadding-md5=\(md5)\n".utf8)
             packet.append(Self.frame(cmd: 4, streamID: 0,
                                      payload: settings))
         }
@@ -376,9 +358,21 @@ final class AnyTLSSession: @unchecked Sendable {
             cmd: 2, streamID: streamID,
             payload: ExtraProtocols.socksAddress(
                 host: targetHost, port: targetPort)))
+        if let initialPayload {
+            packet.append(Self.frame(
+                cmd: 2, streamID: streamID,
+                payload: initialPayload))
+        }
         do {
             try await base.send(packet)
-            try await stream.waitOpen(timeout: timeout)
+            // UoT v2：sing-box 读到 UoT 请求头后才 SYNACK，
+            // 带 initialPayload 时不能等 SYNACK（死锁，
+            // Rust 路径实测）；打开错误经后续 receive 暴露。
+            if initialPayload == nil {
+                try await stream.waitOpen(timeout: timeout)
+            } else {
+                stream.markOpen()
+            }
         } catch {
             unregister(streamID: streamID)
             throw error
@@ -456,8 +450,17 @@ final class AnyTLSSession: @unchecked Sendable {
                 let stream = streams[sid]
                 lock.unlock()
                 switch cmd {
-                case 7: // SYNACK
-                    stream?.markOpen()
+                case 7: // SYNACK（带 data = 打开失败原因）
+                    if payload.isEmpty {
+                        stream?.markOpen()
+                    } else if let stream {
+                        stream.finish(error:
+                            Upstream.UpstreamError.handshakeFailed(
+                                "anytls 打开流失败："
+                                + String(decoding: payload,
+                                         as: UTF8.self)))
+                        unregister(streamID: sid)
+                    }
                 case 2: // PSH
                     if let stream {
                         stream.markOpen()
@@ -472,7 +475,7 @@ final class AnyTLSSession: @unchecked Sendable {
                     }
                 case 8: // heartRequest -> heartResponse(9)
                     try? await base.send(Self.frame(
-                        cmd: 9, streamID: 0, payload: payload))
+                        cmd: 9, streamID: sid, payload: payload))
                 case 5: // alert
                     throw Upstream.UpstreamError.handshakeFailed(
                         "anytls alert："

@@ -135,24 +135,41 @@ public struct CronSchedule: Equatable, Sendable {
 /// 平台如实标注：iOS 本地通知不保证唤醒已挂起的 App
 /// 执行代码（无 Notification Service Extension 时更
 /// 只是到点投递）；本实现排通知 + 计划计算，App 侧
-/// ScriptScheduler 收到/启动时仍须补跑到期脚本。
-/// Tunnel 启动时调用 schedule(profile:) 排程（扩展
-/// 进程可排本地通知），App 接线后亦可调用同一 API。
+/// ScriptScheduler 在启动/回前台/后台唤醒时检查错过
+/// 的 cron 并补跑（每脚本至多补跑一次，见
+/// App/ScriptScheduler.catchUpMissedCron）。
+/// Tunnel 启动与 App 配置变化/补跑后都调用
+/// schedule(profile:) 排程：通知 identifier 按脚本名
+/// 固定（orbit.wake-system.<name>），系统对同
+/// identifier 的待投递通知只保留一条；再加 App Group
+/// 内的排程签名租约，同一计划短时间内只由一个进程
+/// 真正 remove/add，另一进程直接跳过——双保险去重，
+/// 两进程并发竞态下最坏也只是同 identifier 互相替换。
 public enum WakeSystemScheduler {
 
     public struct Plan: Equatable, Sendable {
         public let scriptName: String
         public let fireDate: Date
         public var identifier: String {
-            "orbit.wake-system.\(scriptName)"
+            WakeSystemScheduler.identifier(scriptName: scriptName)
         }
     }
 
+    public static func identifier(scriptName: String) -> String {
+        "orbit.wake-system.\(scriptName)"
+    }
+
     /// 全部 wake-system cron 脚本的下次触发计划。
+    /// 同名脚本只保留首条（identifier 相同，后排的会
+    /// 替换先排的，计划层先去重避免无谓 churn）。
     public static func plans(profile: Profile,
                              after: Date = Date(),
                              calendar: Calendar = .current) -> [Plan] {
-        profile.scripts.compactMap { rule in
+        var seen: Set<String> = []
+        return profile.scripts.compactMap { rule in
+            guard seen.insert(rule.name).inserted else {
+                return nil
+            }
             guard rule.type.lowercased() == "cron",
                   ScriptEngine.wantsWakeSystem(rule),
                   let expression = rule.cronExpression,
@@ -164,6 +181,112 @@ public enum WakeSystemScheduler {
         }
     }
 
+    /// 一条错过的 cron 触发（补跑计划）。
+    public struct MissedRun: Equatable, Sendable {
+        public let scriptName: String
+        /// 本应触发的时刻（lastRun 之后第一个触发点）。
+        public let dueDate: Date
+        /// 是否 wake-system 脚本（普通 cron 同样补跑，
+        /// 只是没有唤醒通知；字段供日志区分）。
+        public let wakeSystem: Bool
+    }
+
+    /// 错过触发的补跑计划（纯函数）：全部 cron 脚本中，
+    /// 上次运行（无记录时以 now-1h 为界，避免首次配置
+    /// 补跑远古触发）之后存在 <= now 的触发点者，
+    /// 每脚本至多一条（多次错过合并为一次，与 App 侧
+    /// runDueScripts 同口径）。同名只取首条。
+    public static func missedRuns(
+        profile: Profile,
+        lastRun: (String) -> Date?,
+        now: Date = Date(),
+        calendar: Calendar = .current) -> [MissedRun] {
+        var seen: Set<String> = []
+        return profile.scripts.compactMap { rule in
+            guard rule.type.lowercased() == "cron",
+                  seen.insert(rule.name).inserted,
+                  let expression = rule.cronExpression,
+                  let schedule = CronSchedule(
+                    expression: expression)
+            else { return nil }
+            let boundary = lastRun(rule.name)
+                ?? now.addingTimeInterval(-3600)
+            guard let due = schedule.nextDate(
+                after: boundary, calendar: calendar),
+                  due <= now else { return nil }
+            return MissedRun(
+                scriptName: rule.name, dueDate: due,
+                wakeSystem: ScriptEngine.wantsWakeSystem(rule))
+        }
+    }
+
+    /// 排程签名：计划集合（identifier + 触发时刻）的
+    /// 稳定串，供 App/Tunnel 跨进程去重租约比对。
+    public static func scheduleSignature(
+        plans: [Plan]) -> String {
+        plans.map {
+            "\($0.identifier)@\(Int($0.fireDate.timeIntervalSince1970))"
+        }.sorted().joined(separator: ";")
+    }
+
+    private static let signatureKey =
+        "orbit.wake-system.scheduleSignature"
+    private static let signatureAtKey =
+        "orbit.wake-system.scheduleSignatureAt"
+    /// 同一签名租约有效期：Tunnel 启动与 App 回前台
+    /// 通常相隔数秒；超过则允许重排（同 identifier
+    /// 替换，仍不重复），避免用户清掉通知后永不重排。
+    public static let scheduleLeaseInterval: TimeInterval = 120
+
+    /// 尝试领取排程租约：同签名且租约未过期返回
+    /// false（另一进程刚排过，跳过）；否则记录签名
+    /// 并返回 true。纯逻辑部分可测（注入 defaults）。
+    public static func claimScheduleLease(
+        signature: String, now: Date = Date(),
+        defaults: UserDefaults? = UserDefaults(
+            suiteName: SharedConfig.appGroup)) -> Bool {
+        guard let defaults else { return true }
+        let last = defaults.string(forKey: signatureKey)
+        let at = defaults.double(forKey: signatureAtKey)
+        if last == signature, at > 0,
+           now.timeIntervalSince1970 - at
+               < scheduleLeaseInterval {
+            return false
+        }
+        defaults.set(signature, forKey: signatureKey)
+        defaults.set(now.timeIntervalSince1970,
+                     forKey: signatureAtKey)
+        return true
+    }
+
+    /// 消费已投递的 wake-system 通知：移除之并回传
+    /// 脚本名（App 启动/回前台时调用，作为「曾被唤醒
+    /// 通知触达」的线索；是否补跑仍以 lastRun 到期
+    /// 判定为准，避免通知与补跑双跑）。
+    public static func consumeDelivered(
+        completion: @escaping ([String]) -> Void) {
+        #if canImport(UserNotifications)
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { delivered in
+            let wake = delivered.filter {
+                $0.request.identifier.hasPrefix(
+                    "orbit.wake-system.")
+            }
+            if !wake.isEmpty {
+                center.removeDeliveredNotifications(
+                    withIdentifiers: wake.map(
+                        \.request.identifier))
+            }
+            completion(wake.compactMap {
+                $0.request.content.userInfo[
+                    "orbitWakeSystemScript"] as? String
+            })
+        }
+        #else
+        completion([])
+        #endif
+    }
+
     /// 排程：先清掉旧的 orbit.wake-system.* 待投递通知，
     /// 再按计划逐条排（静默：无声音/横幅文案最小化，
     /// userInfo 带脚本名供 App 补跑识别）。返回计划数。
@@ -171,6 +294,15 @@ public enum WakeSystemScheduler {
     public static func schedule(profile: Profile,
                                 after: Date = Date()) -> Int {
         let plans = plans(profile: profile, after: after)
+        // 与 Tunnel/App 另一进程的排程去重：同签名租约
+        // 内直接跳过（待投递通知已由对方排好）。
+        guard claimScheduleLease(
+            signature: scheduleSignature(plans: plans),
+            now: after) else {
+            OrbitLog.debug(.script,
+                "wake-system 排程与另一进程相同，跳过去重")
+            return plans.count
+        }
         #if canImport(UserNotifications)
         let center = UNUserNotificationCenter.current()
         center.getPendingNotificationRequests { requests in
@@ -188,6 +320,8 @@ public enum WakeSystemScheduler {
                 content.sound = nil
                 content.userInfo = [
                     "orbitWakeSystemScript": plan.scriptName,
+                    "orbitWakeSystemFireAt":
+                        plan.fireDate.timeIntervalSince1970,
                 ]
                 let interval = max(
                     1, plan.fireDate.timeIntervalSinceNow)
