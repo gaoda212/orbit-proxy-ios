@@ -67,21 +67,42 @@ struct BackupSettingsView: View {
         let source: String
     }
 
-    var body: some View {
+    private var restorePresented: Binding<Bool> {
+        Binding(get: { pendingRestore != nil },
+                set: { if !$0 { pendingRestore = nil } })
+    }
+
+    private var restoreMessage: String {
+        guard let pendingRestore else { return "" }
+        var text = "来源：\(pendingRestore.source)\n"
+        text += pendingRestore.package.summary
+        text += "\n合并恢复：备份并入当前，同名同文跳过、"
+        text += "同名异文改名保留两份，当前激活配置与"
+        text += "出站模式不变，选择只补缺失。"
+        text += "\n覆盖恢复：以备份替换当前全部。"
+        text += "\n恢复前会自动在本地留一份当前状态的安全副本。"
+        return text
+    }
+
+    @ViewBuilder
+    private var messageSection: some View {
+        if let message {
+            Section {
+                Text(message)
+                    .font(.footnote)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } header: {
+                OrbitSectionHeader(title: "结果",
+                                   systemImage: "info.circle",
+                                   tint: OrbitTheme.accent)
+            }
+        }
+    }
+
+    private var mainList: some View {
         List {
             overviewSection
-            // 操作结果紧跟概览展示，避免在长列表底部被漏看。
-            if let message {
-                Section {
-                    Text(message)
-                        .font(.footnote)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } header: {
-                    OrbitSectionHeader(title: "结果",
-                                       systemImage: "info.circle",
-                                       tint: OrbitTheme.accent)
-                }
-            }
+            messageSection
             webDAVSection
             iCloudSection
         }
@@ -89,19 +110,16 @@ struct BackupSettingsView: View {
         .navigationTitle("备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { loadFormIfNeeded() }
+    }
+
+    var body: some View {
+        mainList
         .fileExporter(isPresented: $showExporter,
                       document: exportDocument,
                       contentType: .json,
                       defaultFilename: OrbitBackupPackage
                           .timestampedFileName()) { result in
-            switch result {
-            case .success(let url):
-                BackupService.recordLastBackup(source: "本地文件")
-                refreshLastBackup()
-                message = "已导出备份文件：\(url.lastPathComponent)"
-            case .failure(let error):
-                message = "导出失败：\(error.localizedDescription)"
-            }
+            handleExportResult(result)
         }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: [.json]) { result in
@@ -109,34 +127,40 @@ struct BackupSettingsView: View {
         }
         .confirmationDialog(
             "恢复这份备份？",
-            isPresented: Binding(
-                get: { pendingRestore != nil },
-                set: { if !$0 { pendingRestore = nil } }),
+            isPresented: restorePresented,
             titleVisibility: .visible
         ) {
-            Button("合并恢复（保留当前配置）") {
-                if let pendingRestore {
-                    performRestore(pendingRestore, mode: .merge)
-                }
-                pendingRestore = nil
-            }
-            Button("恢复并覆盖当前配置", role: .destructive) {
-                if let pendingRestore {
-                    performRestore(pendingRestore, mode: .replace)
-                }
-                pendingRestore = nil
-            }
-            Button("取消", role: .cancel) { pendingRestore = nil }
+            restoreButtons
         } message: {
+            Text(restoreMessage)
+        }
+    }
+
+    @ViewBuilder
+    private var restoreButtons: some View {
+        Button("合并恢复（保留当前配置）") {
             if let pendingRestore {
-                Text("来源：\(pendingRestore.source)\n"
-                     + pendingRestore.package.summary
-                     + "\n合并恢复：备份并入当前，同名同文跳过、"
-                     + "同名异文改名保留两份，当前激活配置与"
-                     + "出站模式不变，选择只补缺失。"
-                     + "\n覆盖恢复：以备份替换当前全部。"
-                     + "\n恢复前会自动在本地留一份当前状态的安全副本。")
+                performRestore(pendingRestore, mode: .merge)
             }
+            pendingRestore = nil
+        }
+        Button("恢复并覆盖当前配置", role: .destructive) {
+            if let pendingRestore {
+                performRestore(pendingRestore, mode: .replace)
+            }
+            pendingRestore = nil
+        }
+        Button("取消", role: .cancel) { pendingRestore = nil }
+    }
+
+    private func handleExportResult(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            BackupService.recordLastBackup(source: "本地文件")
+            refreshLastBackup()
+            message = "已导出备份文件：\(url.lastPathComponent)"
+        case .failure(let error):
+            message = "导出失败：\(error.localizedDescription)"
         }
     }
 
