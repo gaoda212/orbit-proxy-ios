@@ -21,7 +21,9 @@ final class ProtocolDetectionTests: XCTestCase {
 
     /// STUN 属性 TLV（值自动 4 字节对齐填充）。
     private func attr(_ type: Int, _ value: [UInt8]) -> [UInt8] {
-        var bytes = u16(type) + u16(value.count) + value
+        var bytes: [UInt8] = u16(type)
+        bytes += u16(value.count)
+        bytes += value
         while bytes.count % 4 != 0 { bytes.append(0) }
         return bytes
     }
@@ -29,18 +31,22 @@ final class ProtocolDetectionTests: XCTestCase {
     /// 现代 STUN 消息（magic cookie + 12 字节事务 ID）。
     private func stunMessage(
         type: Int, attributes: [UInt8] = []) -> Data {
-        Data(u16(type) + u16(attributes.count)
-            + u32(STUNCodec.magicCookie)
-            + [UInt8](repeating: 0xAB, count: 12)
-            + attributes)
+        var bytes: [UInt8] = u16(type)
+        bytes += u16(attributes.count)
+        bytes += u32(STUNCodec.magicCookie)
+        bytes += [UInt8](repeating: 0xAB, count: 12)
+        bytes += attributes
+        return Data(bytes)
     }
 
     /// 旧式 RFC 3489 消息（无 cookie，16 字节事务 ID）。
     private func legacySTUNMessage(
         type: Int, attributes: [UInt8] = []) -> Data {
-        Data(u16(type) + u16(attributes.count)
-            + [UInt8](repeating: 0xCD, count: 16)
-            + attributes)
+        var bytes: [UInt8] = u16(type)
+        bytes += u16(attributes.count)
+        bytes += [UInt8](repeating: 0xCD, count: 16)
+        bytes += attributes
+        return Data(bytes)
     }
 
     private func classify(
@@ -69,13 +75,14 @@ final class ProtocolDetectionTests: XCTestCase {
         // XOR-MAPPED-ADDRESS + SOFTWARE + FINGERPRINT。
         var attributes = attr(
             0x0020,
-            [0x00, 0x01] + u16(0x2112 ^ 54321)
+            [UInt8]([0x00, 0x01]) + u16(0x2112 ^ 54321)
                 + [UInt8(203 ^ 0x21), UInt8(0 ^ 0x12),
                    UInt8(113 ^ 0xA4), UInt8(7 ^ 0x42)])
         attributes += attr(0x8022, [UInt8]("test".utf8))
-        let head = u16(0x0101) + u16(attributes.count + 8)
-            + u32(STUNCodec.magicCookie)
-            + [UInt8](repeating: 0x22, count: 12)
+        var head: [UInt8] = u16(0x0101)
+        head += u16(attributes.count + 8)
+        head += u32(STUNCodec.magicCookie)
+        head += [UInt8](repeating: 0x22, count: 12)
         let crc = STUNCodec.crc32(head + attributes)
             ^ 0x5354_554E
         let response = Data(
@@ -101,8 +108,8 @@ final class ProtocolDetectionTests: XCTestCase {
         // Send indication（0x0016）+ XOR-PEER-ADDRESS
         // + DATA；Data indication 类型值 0x0007。
         let peer = attr(
-            0x0012, [0x00, 0x01] + u16(0x1234)
-                + [10, 0, 0, 1])
+            0x0012, [UInt8]([0x00, 0x01]) + u16(0x1234)
+                + [UInt8]([10, 0, 0, 1]))
         let send = stunMessage(
             type: 0x0016,
             attributes: peer + attr(0x0013, [1, 2, 3]))
@@ -133,7 +140,7 @@ final class ProtocolDetectionTests: XCTestCase {
             type: 0x0101,
             attributes: attr(
                 0x0001,
-                [0x00, 0x01] + u16(54321) + [203, 0, 113, 7]))
+                [UInt8]([0x00, 0x01]) + u16(54321) + [UInt8]([203, 0, 113, 7])))
         XCTAssertEqual(classify(success, port: 3478), .stun)
         // 旧式错误响应 + ERROR-CODE(400)。
         let error = legacySTUNMessage(
@@ -188,7 +195,7 @@ final class ProtocolDetectionTests: XCTestCase {
             type: 0x0101,
             attributes: attr(
                 0x0020,
-                [0x00, 0x03] + u16(1234) + [1, 2, 3, 4]))
+                [UInt8]([0x00, 0x03]) + u16(1234) + [UInt8]([1, 2, 3, 4])))
         XCTAssertEqual(classify(badFamily, port: 3478), .udp)
     }
 
@@ -248,9 +255,14 @@ final class ProtocolDetectionTests: XCTestCase {
         first: UInt8, version: UInt32,
         dcid: [UInt8], scid: [UInt8],
         rest: [UInt8]) -> Data {
-        Data([first] + u32(version)
-            + [UInt8(dcid.count)] + dcid
-            + [UInt8(scid.count)] + scid + rest)
+        var bytes: [UInt8] = [first]
+        bytes += u32(version)
+        bytes.append(UInt8(dcid.count))
+        bytes += dcid
+        bytes.append(UInt8(scid.count))
+        bytes += scid
+        bytes += rest
+        return Data(bytes)
     }
 
     func testQUICInitialV1() {
@@ -405,14 +417,19 @@ final class ProtocolDetectionTests: XCTestCase {
 
     /// DNS 查询 example.com A（可换 ID/标志）。
     private func dnsQuery(id: Int, flags: Int) -> Data {
-        var bytes = u16(id) + u16(flags)
-            + u16(1) + u16(0) + u16(0) + u16(0)
+        var bytes: [UInt8] = u16(id)
+        bytes += u16(flags)
+        bytes += u16(1)
+        bytes += u16(0)
+        bytes += u16(0)
+        bytes += u16(0)
         for label in ["example", "com"] {
             bytes.append(UInt8(label.count))
             bytes += [UInt8](label.utf8)
         }
         bytes.append(0)
-        bytes += u16(1) + u16(1)  // QTYPE=A QCLASS=IN
+        bytes += u16(1)  // QTYPE=A
+        bytes += u16(1)  // QCLASS=IN
         return Data(bytes)
     }
 
@@ -430,8 +447,12 @@ final class ProtocolDetectionTests: XCTestCase {
             dnsQuery(id: 0x5A5A, flags: 0x8180))
         response[6] = 0
         response[7] = 1  // ANCOUNT=1
-        response += [0xC0, 0x0C] + u16(1) + u16(1)
-            + u32(300) + u16(4) + [93, 184, 216, 34]
+        response += [UInt8]([0xC0, 0x0C])
+        response += u16(1)
+        response += u16(1)
+        response += u32(300)
+        response += u16(4)
+        response += [UInt8]([93, 184, 216, 34])
         XCTAssertEqual(
             classify(Data(response), port: 443), .udp)
     }
