@@ -223,7 +223,7 @@ public final class DNSRuleEngine: @unchecked Sendable {
     /// 热路径用 evaluateAsync 真查询，不阻塞线程。
     public func evaluate(
         question: DNSRuleQuestion,
-        ruleSetContains: (String, String) -> Bool = { _, _ in false },
+        ruleSetContains: @escaping (String, String) -> Bool = { _, _ in false },
         evaluate: (NamedDNSServer, DNSExchangeOptions)
             -> DNSEvaluatedResponse? = { _, _ in nil }
     ) -> DNSRuleAction {
@@ -246,7 +246,7 @@ public final class DNSRuleEngine: @unchecked Sendable {
     /// 应答后继续后续规则（响应条件/RESPOND）。
     public func evaluateAsync(
         question: DNSRuleQuestion,
-        ruleSetContains: (String, String) -> Bool = { _, _ in false },
+        ruleSetContains: @escaping (String, String) -> Bool = { _, _ in false },
         evaluate: (NamedDNSServer, DNSExchangeOptions) async
             -> DNSEvaluatedResponse?
     ) async -> DNSRuleAction {
