@@ -410,7 +410,25 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 + "\(targetHost):\(dstPort) 经 \(node.name)（\(decision.rule)）"
                 + " decision=\(decisionMs)ms"
                 + " connect=\(Self.elapsedMs(since: connectStart))ms")
-            let relay = Relay(client: conn, upstream: upstream) { [weak self] upload, download, failed in
+            let relay = Relay(
+                client: conn, upstream: upstream,
+                connectionStartedAt: startTime,
+                onDownloadMilestone: { [weak self] isFirstMB, ms in
+                    guard let engine = self?.engine else { return }
+                    if isFirstMB {
+                        engine.recordFirstMegabyte(
+                            node: node.name, host: targetHost,
+                            durationMs: ms)
+                    } else {
+                        engine.recordConnectionFirstByte(
+                            node: node.name, host: targetHost,
+                            latencyMs: ms)
+                    }
+                }) { [weak self] upload, download, failed in
+                if failed, download == 0 {
+                    self?.engine.recordConnectionFailure(
+                        node: node.name, host: targetHost)
+                }
                 TrafficStore.append(TrafficRecord(
                     time: startTime, host: targetHost, port: dstPort,
                     rule: decision.rule, policy: node.name,
@@ -438,6 +456,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
             TrafficStore.append(TrafficRecord(
                 time: startTime, host: targetHost, port: dstPort,
                 rule: decision.rule, policy: node.name, failed: true))
+            engine.recordConnectionFailure(
+                node: node.name, host: targetHost)
             abortConnection(conn)
         }
     }

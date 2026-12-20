@@ -5,9 +5,9 @@ import Foundation
 // 架构（docs/architecture.md）：新协议实现在 Rust workspace
 // （rust/protocol），与 tun2socks 组装成唯一静态库
 // liborbit_rust.a，只链接进 Tunnel Extension。开关
-// RUST_PROTOCOLS_ENABLED=1 时编译进（project.yml），默认关：
-// 默认构建不依赖 Rust 工具链，相关节点连接时明确报错并说明
-// 启用方式，不静默降级。App 进程不链接 Rust 库，故 App 内
+// RUST_PROTOCOLS_ENABLED 默认 1（project.yml）：默认构建即
+// 编入 Rust 协议库；显式设 0 的构建相关节点连接时明确报错
+// 并说明启用方式，不静默降级。App 进程不链接 Rust 库，故 App 内
 // 经代理 HTTP 测速对 hy2/tuic 节点会明确失败（Tunnel 内测速
 // 与转发正常）。
 //
@@ -16,10 +16,22 @@ import Foundation
 // 回调在 Rust runtime 线程触发，只拷贝数据/登记状态。
 
 enum RustProtocols {
+    /// 当前进程是否链接了 Rust FFI（Tunnel 内为 true；
+    /// 主 App 只做配置校验、不链接静态库，为 false）。
     #if RUST_PROTOCOLS_ENABLED
     static let isCompiledIn = true
     #else
     static let isCompiledIn = false
+    #endif
+
+    /// 本构建的 Tunnel 是否编入 Rust 协议库（配置校验用）。
+    /// 主 App 经 ORBIT_RUST_PROTOCOLS_BUNDLED 标记得知同一
+    /// 构建的 Tunnel 能力，避免校验报告误报「未编入」——
+    /// 校验在 App 进程跑、FFI 只在 Tunnel，这是两个问题。
+    #if RUST_PROTOCOLS_ENABLED || ORBIT_RUST_PROTOCOLS_BUNDLED
+    static let isBundled = true
+    #else
+    static let isBundled = false
     #endif
 
     static var notCompiledError: Upstream.UpstreamError {
@@ -147,7 +159,10 @@ enum RustProtocols {
 
     /// 校验 VLESS flow/security 组合，未知/未实现明确报错。
     /// 返回 flow（空字符串表示无 flow）。
-    static func validateVLESS(node: ProxyNode) throws -> String {
+    /// requireFFI=false 供配置校验：只查参数与本构建是否
+    /// 编入（isBundled），不要求当前进程链接 FFI。
+    static func validateVLESS(node: ProxyNode,
+                              requireFFI: Bool = true) throws -> String {
         let flow = (node.option("flow") ?? "")
             .trimmingCharacters(in: .whitespaces).lowercased()
         let security = (node.option("security") ?? "").lowercased()
@@ -177,7 +192,7 @@ enum RustProtocols {
                     "VLESS flow=\(flow) 未实现（节点 \(node.name)，"
                     + "仅支持 xtls-rprx-vision）")
             }
-            guard isCompiledIn else { throw notCompiledError }
+            guard requireFFI ? isCompiledIn : isBundled else { throw notCompiledError }
             return flow
         }
         if !flow.isEmpty {
@@ -197,7 +212,7 @@ enum RustProtocols {
                     "VLESS flow=xtls-rprx-vision 必须配合 TLS"
                     + "（节点 \(node.name)，请设置 security=tls）")
             }
-            guard isCompiledIn else { throw notCompiledError }
+            guard requireFFI ? isCompiledIn : isBundled else { throw notCompiledError }
         }
         return flow
     }
@@ -321,6 +336,14 @@ enum RustProtocols {
     /// NodeConfig 字典（underlying-proxy 嵌套递归用）。
     static func configDict(node: ProxyNode, depth: Int) throws
         -> [String: Any] {
+        // block-quic 值校验（执行在 UDPRelay，不下发 Rust）：
+        // 非法值明确报错，不静默当 auto。
+        if let raw = node.option("block-quic"), !raw.isEmpty,
+           !BlockQUICDecider.isValidPolicyValue(raw) {
+            throw Upstream.UpstreamError.badNode(
+                "节点 \(node.name) block-quic=\(raw) 无效"
+                + "（应为 auto/on/off/adaptive）")
+        }
         // tt:// subscription-only 节点无 host/port，先明确
         // 报拉取未实现，而不是含糊的缺少 host/port。
         if node.kind == .trusttunnel,
@@ -358,9 +381,13 @@ enum RustProtocols {
         }
         try fillShadowTLS(node: node, dict: &dict)
         // 通用保留参数（不影响协议执行，允许出现）。
+        // block-quic 为每策略通用参数（UDP/443 阻断语义在
+        // Tunnel UDPRelay + BlockQUICDecider 执行，不下发
+        // Rust），所有节点类型均可写，值在 validationIssues
+        // 与 configJSON 入口校验。
         let commonAllowed: Set<String> = [
             "sni", "skip-cert-verify", "alpn", "udp-relay", "test-url",
-            "password", "username",
+            "password", "username", "block-quic",
         ]
         switch node.kind {
         case .hysteria2:
@@ -496,7 +523,7 @@ enum RustProtocols {
             let allowed: Set<String> = [
                 "psk", "version", "obfs", "obfs-host", "obfs-uri",
                 "reuse", "udp-port", "mode", "tfo", "udp-relay",
-                "test-url", "password", "username",
+                "test-url", "password", "username", "block-quic",
                 "underlying-proxy",
             ].union(shadowTLSOptions)
             try rejectUnknownOptions(node: node, allowed: allowed)
@@ -963,6 +990,7 @@ enum RustProtocols {
         node: ProxyNode, dict: inout [String: Any]) throws {
         let allowed: Set<String> = [
             "section-name", "test-url", "udp-relay", "underlying-proxy",
+            "block-quic",
             "wg-private-key", "wg-self-ip", "wg-self-ip-v6",
             "wg-dns-server", "wg-mtu", "wg-peers",
             // 以下为已知但未实现的 Surge 段键，单独报错说明。
@@ -1109,7 +1137,7 @@ enum RustProtocols {
         node: ProxyNode, dict: inout [String: Any]) throws {
         let allowed: Set<String> = [
             "section-name", "test-url", "test-timeout", "udp-relay",
-            "underlying-proxy", "interface",
+            "underlying-proxy", "interface", "block-quic",
             "ts-auth-key", "ts-control-url", "ts-hostname",
             "ts-accept-routes", "ts-exit-node", "ts-derp-only",
             "ts-dns-server", "ts-mtu", "ts-prefer-ipv6",
@@ -1413,7 +1441,12 @@ enum RustProtocols {
         var issues: [String] = []
         switch node.kind {
         case .vless:
-            do { _ = try validateVLESS(node: node) }
+            if let raw = node.option("block-quic"), !raw.isEmpty,
+               !BlockQUICDecider.isValidPolicyValue(raw) {
+                issues.append("节点 \(node.name) block-quic=\(raw) "
+                    + "无效（应为 auto/on/off/adaptive）")
+            }
+            do { _ = try validateVLESS(node: node, requireFFI: false) }
             catch {
                 // REALITY 参数无效/未编译 Rust 库时作警告。
                 issues.append("\(error)")
@@ -1421,7 +1454,7 @@ enum RustProtocols {
         case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
             do { _ = try configJSON(node: node) }
             catch { issues.append("\(error)") }
-            if !isCompiledIn {
+            if !isBundled {
                 issues.append("节点 \(node.name) 需 RUST_PROTOCOLS_ENABLED=1 "
                     + "构建才可连接（当前构建未编入 Rust 协议库）")
             }
@@ -1429,7 +1462,7 @@ enum RustProtocols {
             if hasShadowTLS(node: node) {
                 do { _ = try configJSON(node: node) }
                 catch { issues.append("\(error)") }
-                if !isCompiledIn {
+                if !isBundled {
                     issues.append("shadow-tls 节点 \(node.name) 需 "
                         + "RUST_PROTOCOLS_ENABLED=1 构建才可连接"
                         + "（当前构建未编入 Rust 协议库）")

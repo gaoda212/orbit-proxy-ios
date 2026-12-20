@@ -358,6 +358,529 @@ public enum STUNCodec {
     }
 }
 
+// MARK: - UDP 载荷协议判定（PROTOCOL,STUN/QUIC，纯逻辑可单测）
+
+/// UDP 载荷的协议分类结果，rawValue 直接作
+/// RuleMatchContext.protocolName 传给规则引擎
+/// （PROTOCOL,STUN / PROTOCOL,QUIC / PROTOCOL,UDP）。
+/// PROTOCOL,UDP 的伞形匹配（STUN/QUIC 也算 UDP）由
+/// RuleEngine 负责，本分类只给最具体的协议名。
+public enum UDPProtocolKind: String, Equatable, Sendable {
+    case stun = "STUN"
+    case quic = "QUIC"
+    case udp = "UDP"
+}
+
+/// 纯逻辑 UDP 载荷分类：只看首包字节（+目的端口），
+/// 不做任何网络 IO。判定原则宁缺毋滥——误判会让
+/// PROTOCOL,STUN,REJECT 之类规则误杀普通 UDP：
+/// - STUN（RFC 5389）：前两 bit 为 0、magic cookie
+///   命中、message type 的 class/method 合理、length
+///   为 4 的倍数且不超包、属性 TLV 精确遍历到 length
+///   末尾且已知属性形状合理。旧式 RFC 3489 无 cookie，
+///   更严：类型须为旧式已知集合、length 须与包长
+///   精确相等、属性须全部为旧式已知类型（成功/错误
+///   响应还须带映射地址/错误码属性）。
+/// - QUIC long header（RFC 9000/9369）：前两 bit 为 11、
+///   version 为已知版本（v1/v2/草案 ff0000xx）或
+///   Version Negotiation（version=0 且版本列表合理），
+///   DCID/SCID 长度 ≤20 且不超包；Initial 还验 token
+///   与 length varint、Handshake/0-RTT 验 length
+///   varint 不超包、Retry 验 token+16 字节完整性标签
+///   的最小长度。未知 version 不判 QUIC（未来版本
+///   首包会漏判，落回 UDP，不误杀）。
+/// - QUIC short header（1-RTT）：无 version、无 CID
+///   长度，单看字节与任意 01xxxxxx 开头的 UDP 无法
+///   区分，因此只在目的端口 443 时启发式判定（与
+///   block-quic 以 UDP/443 识别 QUIC 的既有假设
+///   一致），且包长 ≥20（首字节+CID+包号+16 字节
+///   AEAD 标签的下限量级），并排除形态精确的 TURN
+///   ChannelData（长度字段与包长精确吻合）与能完整
+///   解析为 DNS 报文的载荷。非 443 端口的 short
+///   header 一律落回 UDP——PROTOCOL,QUIC 主要靠
+///   连接首包的 long header（Initial）命中，后续
+///   short header 包在同一流上通常已由首包决策建
+///   会话；但本分类逐包调用，443 上 short header
+///   仍判 QUIC，保证 REJECT 规则对已建流的后续包
+///   也生效。代价：UDP/443 上 01 开头、≥20 字节的
+///   非 QUIC 流量会被当 QUIC，这是端口启发式的
+///   固有取舍，如实标注于此。
+/// - TURN ChannelData（01 开头、channel 号
+///   0x4000–0x7FFF）不判 STUN：其数据面载荷不是
+///   STUN 消息，且与 QUIC short header 形态重叠，
+///   判 STUN 会误杀；落回 UDP。
+public enum UDPProtocolClassifier {
+
+    public static func classify(
+        _ payload: Data, destinationPort: Int? = nil)
+        -> UDPProtocolKind {
+        // 快路径：10 开头（RTP 等）与非 443 的 01 开头
+        // （short header 不判）直接落 UDP，不拷贝载荷。
+        guard let first = payload.first else { return .udp }
+        switch first & 0xC0 {
+        case 0x80:
+            return .udp
+        case 0x40 where destinationPort != 443:
+            return .udp
+        default:
+            break
+        }
+        let bytes = [UInt8](payload)
+        if isSTUN(bytes) { return .stun }
+        if isQUIC(bytes, destinationPort: destinationPort) {
+            return .quic
+        }
+        return .udp
+    }
+
+    public static func protocolName(
+        _ payload: Data, destinationPort: Int? = nil)
+        -> String {
+        classify(payload, destinationPort: destinationPort)
+            .rawValue
+    }
+
+    public static func isSTUN(_ payload: Data) -> Bool {
+        isSTUN([UInt8](payload))
+    }
+
+    public static func isQUIC(
+        _ payload: Data, destinationPort: Int? = nil)
+        -> Bool {
+        isQUIC([UInt8](payload),
+               destinationPort: destinationPort)
+    }
+
+    // MARK: STUN
+
+    static func isSTUN(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count >= 20, bytes[0] & 0xC0 == 0
+        else { return false }
+        let type = STUNCodec.readU16(bytes, 0)
+        let length = Int(STUNCodec.readU16(bytes, 2))
+        guard length % 4 == 0, 20 + length <= bytes.count
+        else { return false }
+        // class/method 解码（RFC 5389 §6 类型位交错）：
+        // C1 在 bit8、C0 在 bit4，method 其余位拼接。
+        // 例外：TURN Data indication 类型值 0x0007
+        // （method 7、indication），按交错公式会解成
+        // class 0，单独认。
+        let messageClass: Int
+        let method: Int
+        if type == 0x0007 {
+            messageClass = 1
+            method = 0x007
+        } else {
+            messageClass = Int((type >> 4) & 0x1)
+                | Int((type >> 7) & 0x2)
+            method = Int(type & 0x000F)
+                | Int((type >> 1) & 0x0070)
+                | Int((type >> 2) & 0x0F80)
+        }
+        // 已知 method：Binding 001、SharedSecret 002
+        // （旧式）、Allocate 003、Refresh 004、Send 006、
+        // Data 007、CreatePermission 008、ChannelBind
+        // 009、Connect 00A、ConnectionBind 00B、
+        // ConnectionAttempt 00C（TURN-TCP）。
+        let knownMethods: Set<Int> = [
+            0x001, 0x002, 0x003, 0x004, 0x006, 0x007,
+            0x008, 0x009, 0x00A, 0x00B, 0x00C,
+        ]
+        guard knownMethods.contains(method) else {
+            return false
+        }
+        // indication 只出现在 Binding（keepalive）、
+        // Send/Data、ConnectionAttempt；其余 method 的
+        // indication 及 indication 类 method 的成功/
+        // 错误响应都不合理。
+        let indicationMethods: Set<Int> = [
+            0x001, 0x006, 0x007, 0x00C,
+        ]
+        if messageClass == 1 {
+            guard indicationMethods.contains(method)
+            else { return false }
+        } else if method == 0x006 || method == 0x007
+            || method == 0x00C {
+            return false
+        }
+
+        let end = 20 + length
+        if STUNCodec.readU32(bytes, 4)
+            == STUNCodec.magicCookie {
+            return attributesValid(
+                bytes, from: 20, to: end, legacy: false)
+                != nil
+        }
+        // 旧式 RFC 3489：无 cookie，事务 ID 16 字节。
+        // 无强标识，故要求更严（见类型注释）。
+        let legacyTypes: Set<UInt16> = [
+            0x0001, 0x0101, 0x0111,  // Binding
+            0x0002, 0x0102, 0x0112,  // Shared Secret
+        ]
+        guard legacyTypes.contains(type), end == bytes.count,
+              let attrTypes = attributesValid(
+                bytes, from: 20, to: end, legacy: true)
+        else { return false }
+        switch type {
+        case 0x0101:  // Binding 成功须带 MAPPED-ADDRESS
+            return attrTypes.contains(0x0001)
+        case 0x0102:  // Shared Secret 成功须带用户名/密码
+            return attrTypes.contains(0x0006)
+                || attrTypes.contains(0x0007)
+        case 0x0111, 0x0112:  // 错误响应须带 ERROR-CODE
+            return attrTypes.contains(0x0009)
+        default:  // 请求可无属性
+            return true
+        }
+    }
+
+    /// 属性 TLV 精确遍历：每个属性头 4 字节、值按
+    /// 4 字节对齐填充，须恰好走完 [from, to)；已知
+    /// 属性验形状。legacy 时未知属性直接判否（旧式
+    /// 无 cookie 兜底）；现代式未知属性放行（扩展
+    /// 属性不改变「这是 STUN」的事实）。返回出现过
+    /// 的属性类型集合，非法返回 nil。
+    private static func attributesValid(
+        _ bytes: [UInt8], from: Int, to: Int,
+        legacy: Bool) -> Set<UInt16>? {
+        // 旧式已知属性（RFC 3489 §11）。
+        let legacyKnown: Set<UInt16> = [
+            0x0001, 0x0002, 0x0003, 0x0004, 0x0005,
+            0x0006, 0x0007, 0x0008, 0x0009, 0x000A,
+            0x000B,
+        ]
+        var seen: Set<UInt16> = []
+        var offset = from
+        while offset < to {
+            guard offset + 4 <= to else { return nil }
+            let attrType = STUNCodec.readU16(bytes, offset)
+            // 属性类型 0 未分配（全零填充不是 STUN 属性）。
+            guard attrType != 0 else { return nil }
+            let attrLength = Int(
+                STUNCodec.readU16(bytes, offset + 2))
+            let valueStart = offset + 4
+            let padded = ((attrLength + 3) / 4) * 4
+            guard valueStart + padded <= to else {
+                return nil
+            }
+            if legacy, !legacyKnown.contains(attrType) {
+                return nil
+            }
+            guard attributeShapeValid(
+                bytes, type: attrType,
+                valueStart: valueStart, length: attrLength,
+                isLast: valueStart + padded == to)
+            else { return nil }
+            seen.insert(attrType)
+            offset = valueStart + padded
+        }
+        guard offset == to else { return nil }
+        return seen
+    }
+
+    /// 已知属性的值形状；未知属性不验（现代式）。
+    private static func attributeShapeValid(
+        _ bytes: [UInt8], type: UInt16, valueStart: Int,
+        length: Int, isLast: Bool) -> Bool {
+        // 地址类：保留字节 0、family 1→8 字节、
+        // family 2→20 字节（MAPPED / RESPONSE /
+        // SOURCE / CHANGED / REFLECTED-FROM /
+        // XOR-PEER 0012 / XOR-RELAYED 0016 /
+        // XOR-MAPPED 0020 / ALTERNATE-SERVER 8023 /
+        // RESPONSE-ORIGIN 802B / OTHER-ADDRESS 802C）。
+        let addressTypes: Set<UInt16> = [
+            0x0001, 0x0002, 0x0004, 0x0005, 0x000B,
+            0x0012, 0x0016, 0x0020, 0x8023, 0x802B,
+            0x802C,
+        ]
+        if addressTypes.contains(type) {
+            guard length == 8 || length == 20,
+                  bytes[valueStart] == 0 else { return false }
+            switch bytes[valueStart + 1] {
+            case 0x01: return length == 8
+            case 0x02: return length == 20
+            default: return false
+            }
+        }
+        switch type {
+        case 0x0003:  // CHANGE-REQUEST：仅低两位标志
+            return length == 4
+                && STUNCodec.readU32(bytes, valueStart)
+                    & ~UInt32(0x06) == 0
+        case 0x0006:  // USERNAME
+            return (1...513).contains(length)
+        case 0x0008:  // MESSAGE-INTEGRITY（HMAC-SHA1）
+            return length == 20
+        case 0x001C:  // MESSAGE-INTEGRITY-SHA256
+            return length == 32
+        case 0x0009:  // ERROR-CODE：类 3–6、号 <100
+            return length >= 4
+                && (3...6).contains(
+                    Int(bytes[valueStart + 2] & 0x07))
+                && bytes[valueStart + 3] < 100
+        case 0x000A:  // UNKNOWN-ATTRIBUTES：u16 列表
+            return length % 2 == 0
+        case 0x000D, 0x0024, 0x8029, 0x802A:
+            // LIFETIME / PRIORITY 为 4；ICE-CONTROLLED /
+            // ICE-CONTROLLING 为 8，分别处理见下。
+            if type == 0x000D || type == 0x0024 {
+                return length == 4
+            }
+            return length == 8
+        case 0x0017:  // REQUESTED-ADDRESS-FAMILY
+            return length == 4
+                && (bytes[valueStart] == 0x01
+                    || bytes[valueStart] == 0x02)
+        case 0x0018:  // EVEN-PORT
+            return length == 1
+        case 0x0019:  // REQUESTED-TRANSPORT：17=UDP
+            return length == 4
+                && bytes[valueStart] == 17
+        case 0x001A, 0x0025:  // DONT-FRAGMENT / USE-CANDIDATE
+            return length == 0
+        case 0x0022:  // RESERVATION-TOKEN
+            return length == 8
+        case 0x8028:  // FINGERPRINT：4 字节且须为最后
+            // 不验 CRC：CRC 错的仍是 STUN 报文（畸形
+            // 也应被 PROTOCOL,STUN 规则管住），cookie
+            // + TLV 遍历已足够防误判。
+            return length == 4 && isLast
+        default:
+            return true
+        }
+    }
+
+    // MARK: QUIC
+
+    static func isQUIC(
+        _ bytes: [UInt8], destinationPort: Int?) -> Bool {
+        guard let first = bytes.first else { return false }
+        if first & 0xC0 == 0xC0 {
+            return isQUICLongHeader(bytes)
+        }
+        if first & 0xC0 == 0x40 {
+            return isQUICShortHeader(
+                bytes, destinationPort: destinationPort)
+        }
+        return false
+    }
+
+    private static func isQUICLongHeader(
+        _ bytes: [UInt8]) -> Bool {
+        // 首字节 + version(4) + DCID 长度(1) 起码。
+        guard bytes.count >= 6 else { return false }
+        let version = STUNCodec.readU32(bytes, 1)
+        let dcidLength = Int(bytes[5])
+        guard dcidLength <= 20,
+              6 + dcidLength < bytes.count else {
+            return false
+        }
+        let scidLengthOffset = 6 + dcidLength
+        let scidLength = Int(bytes[scidLengthOffset])
+        guard scidLength <= 20,
+              scidLengthOffset + 1 + scidLength
+                <= bytes.count else { return false }
+        var offset = scidLengthOffset + 1 + scidLength
+
+        if version == 0 {
+            // Version Negotiation：其后为 4 字节版本
+            // 列表，至少一个、且都非 0（0 只出现在
+            // VN 包自身的 version 字段）。
+            let remaining = bytes.count - offset
+            guard remaining >= 4, remaining % 4 == 0
+            else { return false }
+            var cursor = offset
+            while cursor < bytes.count {
+                guard STUNCodec.readU32(bytes, cursor) != 0
+                else { return false }
+                cursor += 4
+            }
+            return true
+        }
+
+        let isV2 = version == 0x6B33_43CF
+        let isV1 = version == 0x0000_0001
+        // IETF 草案版本 ff0000xx（xx 为草案号）。
+        let isDraft = version >> 8 == 0xFF00_00
+            && (version & 0xFF) >= 1
+            && (version & 0xFF) <= 0x40
+        guard isV1 || isV2 || isDraft else { return false }
+
+        // 包类型位（bit5–4）：v1 Initial/0-RTT/
+        // Handshake/Retry = 00/01/10/11；v2 重排为
+        // 01/10/11/00（RFC 9369）。草案按 v1。
+        // 首字节低 4 位（保留位+包号长度）被 header
+        // protection 掩盖，不可验、不验。
+        let typeBits = (bytes[0] >> 4) & 0x3
+        enum PacketKind { case initial, zeroRTT, handshake, retry }
+        let kind: PacketKind
+        if isV2 {
+            switch typeBits {
+            case 0x1: kind = .initial
+            case 0x2: kind = .zeroRTT
+            case 0x3: kind = .handshake
+            default: kind = .retry
+            }
+        } else {
+            switch typeBits {
+            case 0x0: kind = .initial
+            case 0x1: kind = .zeroRTT
+            case 0x2: kind = .handshake
+            default: kind = .retry
+            }
+        }
+
+        switch kind {
+        case .retry:
+            // Retry：token（≥1）+ 16 字节完整性标签。
+            return bytes.count - offset >= 17
+        case .initial:
+            // 客户端 Initial 的 DCID 至少 8 字节
+            // （RFC 9000 §7.2）；token 长度 varint +
+            // token + length varint 逐段验不超包。
+            guard dcidLength >= 8,
+                  let token = readVarint(bytes, at: offset)
+            else { return false }
+            offset = token.next
+            guard token.value <= bytes.count - offset
+            else { return false }
+            offset += token.value
+            return lengthFieldValid(bytes, at: offset)
+        case .zeroRTT, .handshake:
+            return lengthFieldValid(bytes, at: offset)
+        }
+    }
+
+    /// length varint（包号+载荷+标签的总长）须合理
+    /// 且不超包；允许小于剩余（coalesced 多包同
+    /// 数据报）。下限 17 = 包号至少 1 + AEAD 标签 16。
+    private static func lengthFieldValid(
+        _ bytes: [UInt8], at offset: Int) -> Bool {
+        guard let length = readVarint(bytes, at: offset)
+        else { return false }
+        return length.value >= 17
+            && length.value <= bytes.count - length.next
+    }
+
+    /// QUIC varint（RFC 9000 §16）：首两 bit 定长度
+    /// 1/2/4/8 字节。值封顶到 Int 安全范围。
+    private static func readVarint(
+        _ bytes: [UInt8], at offset: Int)
+        -> (value: Int, next: Int)? {
+        guard offset < bytes.count else { return nil }
+        let prefix = bytes[offset] >> 6
+        let width = 1 << Int(prefix)
+        guard offset + width <= bytes.count else {
+            return nil
+        }
+        var value = Int(bytes[offset] & 0x3F)
+        for index in 1..<width {
+            value = (value << 8) | Int(bytes[offset + index])
+        }
+        return (value, offset + width)
+    }
+
+    private static func isQUICShortHeader(
+        _ bytes: [UInt8], destinationPort: Int?) -> Bool {
+        // 启发式（见类型注释）：只认 UDP/443。
+        guard destinationPort == 443, bytes.count >= 20
+        else { return false }
+        // TURN ChannelData 精确形态排除：channel 号
+        // 0x4000–0x7FFF 且长度字段与包长精确吻合
+        // （含可选填充时长度可略小于包长，差 <4）。
+        let channel = STUNCodec.readU16(bytes, 0)
+        if (0x4000...0x7FFF).contains(channel) {
+            let dataLength = Int(
+                STUNCodec.readU16(bytes, 2))
+            let trailing = bytes.count - 4 - dataLength
+            if (0...3).contains(trailing) {
+                return false
+            }
+        }
+        // 能完整解析为 DNS 报文的载荷不是 QUIC
+        // （DNS 误发到 443 或 ID 高位恰为 01 时）。
+        if isLikelyDNS(bytes) { return false }
+        return true
+    }
+
+    /// DNS 报文形态判定（仅用于 QUIC short header
+    /// 的误判排除）：头部标志合理、question 段标签
+    /// 可完整解析。只要求形态像，不做完整 DNS 校验。
+    static func isLikelyDNS(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count >= 12 else { return false }
+        let flags = STUNCodec.readU16(bytes, 2)
+        let opcode = (flags >> 11) & 0xF
+        guard opcode <= 5, flags & 0x0040 == 0  // Z 位为 0
+        else { return false }
+        let questionCount = Int(STUNCodec.readU16(bytes, 4))
+        let answerCount = Int(STUNCodec.readU16(bytes, 6))
+        let authorityCount = Int(STUNCodec.readU16(bytes, 8))
+        let additionalCount = Int(
+            STUNCodec.readU16(bytes, 10))
+        guard (1...4).contains(questionCount),
+              answerCount <= 64, authorityCount <= 64,
+              additionalCount <= 64 else { return false }
+        let isResponse = flags & 0x8000 != 0
+        if !isResponse {
+            // 查询：无 answer/authority，additional
+            // 至多 EDNS OPT 一条。
+            guard answerCount == 0, authorityCount == 0,
+                  additionalCount <= 1 else { return false }
+        }
+        var offset = 12
+        for _ in 0..<questionCount {
+            var nameLength = 0
+            while true {
+                guard offset < bytes.count else {
+                    return false
+                }
+                let labelLength = Int(bytes[offset])
+                offset += 1
+                if labelLength == 0 { break }
+                // question 段不用压缩指针；标签 ≤63、
+                // 全名 ≤255、字符为域名常见集。
+                guard labelLength <= 63,
+                      offset + labelLength <= bytes.count
+                else { return false }
+                for index in offset..<(offset + labelLength) {
+                    let byte = bytes[index]
+                    let isAlphanumeric = (0x30...0x39)
+                        .contains(byte)
+                        || (0x41...0x5A).contains(byte)
+                        || (0x61...0x7A).contains(byte)
+                    guard isAlphanumeric || byte == 0x2D
+                        || byte == 0x5F || byte == 0x2A
+                    else { return false }
+                }
+                nameLength += labelLength + 1
+                guard nameLength <= 255 else { return false }
+                offset += labelLength
+            }
+            // QTYPE + QCLASS，QCLASS 为 IN/CH/HS。
+            guard offset + 4 <= bytes.count else {
+                return false
+            }
+            let qtype = STUNCodec.readU16(bytes, offset)
+            let qclass = STUNCodec.readU16(bytes, offset + 2)
+            guard qtype != 0,
+                  qclass == 1 || qclass == 3 || qclass == 4
+            else { return false }
+            offset += 4
+        }
+        if isResponse {
+            return offset <= bytes.count
+        }
+        // 查询：question 后至多一条 EDNS OPT
+        // （根名 + TYPE41 + CLASS + TTL + RDLEN 起码
+        // 11 字节），或恰好结束。
+        if offset == bytes.count { return true }
+        return additionalCount == 1
+            && bytes.count - offset >= 11
+            && bytes[offset] == 0
+            && STUNCodec.readU16(bytes, offset + 1) == 41
+    }
+}
+
 // MARK: - STUN 主动探测
 
 public struct STUNServerEndpoint: Equatable, Sendable {

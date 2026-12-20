@@ -76,24 +76,24 @@ rust/
   58 MB、仅 protocols 约 57 MB、仅 tun2socks 约 24 MB
   （archive 含 std 与全部依赖对象，≠ 最终链接二进制增量；
   链接时 dead-strip 后显著更小，真实增量待 CI/真机链接后测）。
-  因此 QUIC 集成与 tun2socks 相同开关式、默认关：
-  `RUST_PROTOCOLS_ENABLED=1` / `TUN2SOCKS_ENABLED=1`
-  任一开启才构建并链接同一静态库，默认构建不依赖 Rust。
+  因此 Rust 协议库开关默认开（`RUST_PROTOCOLS_ENABLED=1`，
+  默认构建即编入并链接 Tunnel）、tun2socks 内核开关默认关
+  （`TUN2SOCKS_ENABLED=0`）；显式传 0 可关协议库。
 
 ## 模块归属与迁移进度
 
 | 模块 | 当前归属 | 状态 |
 | --- | --- | --- |
 | tun2socks TCP TUN 内核 | Rust | 已 Rust（开关默认关） |
-| XTLS Vision padding | Rust | 已 Rust（批次 B，开关默认关） |
-| REALITY 完整握手 | Rust | 已 Rust（自研 TLS 1.3，开关默认关；回环假服务端验证） |
-| Hysteria2 / TUIC v5 | Rust | 已 Rust（批次 B，开关默认关） |
-| Snell v5（v4 同线格式） | Rust | 已 Rust（批次 C，开关默认关） |
+| XTLS Vision padding | Rust | 已 Rust（批次 B，协议开关默认开） |
+| REALITY 完整握手 | Rust | 已 Rust（自研 TLS 1.3，协议开关默认开；回环假服务端验证） |
+| Hysteria2 / TUIC v5 | Rust | 已 Rust（批次 B，协议开关默认开） |
+| Snell v5（v4 同线格式） | Rust | 已 Rust（批次 C，协议开关默认开） |
 | Snell v6 | Rust 配置面 | 外层整形未确认，连接明确报错（见 snell.rs） |
-| WireGuard | Rust | 已 Rust（批次 C，开关默认关；smoltcp 客户端栈） |
-| Tailscale 客户端子集 | Rust | 已 Rust 子集（批次 D，开关默认关；控制面/DERP/disco/STUN/MagicDNS，限制见 README） |
-| TrustTunnel | Rust | 已 Rust（开关默认关；H2 优先/H3、TCP/UDP/ICMP echo 框架、多 endpoint/subscription） |
-| DoQ（RFC 9250） | Rust | 已 Rust（doq.rs，FFI orbit_doq_query，开关默认关） |
+| WireGuard | Rust | 已 Rust（批次 C，协议开关默认开；smoltcp 客户端栈） |
+| Tailscale 客户端子集 | Rust | 已 Rust 子集（批次 D，协议开关默认开；控制面/DERP/disco/STUN/MagicDNS，限制见 README） |
+| TrustTunnel | Rust | 已 Rust（协议开关默认开；H2 优先/H3、TCP/UDP/ICMP echo 框架、多 endpoint/subscription） |
+| DoQ（RFC 9250） | Rust | 已 Rust（doq.rs，FFI orbit_doq_query，协议开关默认开） |
 | Trojan/VLESS/VMess UDP | Swift/Rust | Trojan UDP ASSOCIATE、VLESS cmd=2、VMess cmd=2 Swift；REALITY UDP Rust |
 | MITM 代理节点再加密 | Swift | SecureTransport 自定义 IO（TLSClientStream） |
 | LocalAPI / $httpAPI | Swift | 进程内分派 + 回环 HTTP 服务 |
@@ -147,7 +147,7 @@ rust/
   按节点配置缓存会话/栈。域名优先隧道内 dns-server 解析。
 - 新增依赖 argon2、chacha20poly1305（MIT OR Apache-2.0），
   smoltcp 增加 socket-udp feature；仍单一 workspace/
-  Cargo.lock/静态库，开关默认关。
+  Cargo.lock/静态库，协议开关默认开。
 
 ## 批次 D 落地说明
 
@@ -171,7 +171,7 @@ rust/
 - 新增依赖 h2（MIT）、tokio-rustls（MIT OR Apache-2.0）、
   xsalsa20poly1305/salsa20（MIT OR Apache-2.0，DERP/disco
   NaCl box）；仍单一 workspace/Cargo.lock/静态库/运行时/
-  FFI 事件模型，开关默认关。FFI ABI 无变化（config JSON
+  FFI 事件模型，协议开关默认开。FFI ABI 无变化（config JSON
   protocol 字段扩值）。
 - 回环测试：假控制面（ts2021+early payload+h2 register/
   map）+ 假 DERP 中继 + 假 peer 引擎端到端；TrustTunnel

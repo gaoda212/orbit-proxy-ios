@@ -8,6 +8,10 @@ import Network
 /// 专用中继端口、仅接受客户端 IP 的包、首包定策略、域名
 /// 目标按名匹配规则、FRAG 非 0 丢弃、QUIC 阻断不适用于
 /// SOCKS5 入站。认证复用 wifi-access-http-auth（user:pass）。
+/// UDP 载荷逐包做 PROTOCOL 判定（STUN/QUIC/UDP，见
+/// UDPProtocolClassifier）并以 protocolName 传规则引擎，
+/// PROTOCOL,STUN,REJECT 之类规则在转发前命中（丢弃该
+/// 数据报）；PROTOCOL,UDP 伞形匹配由 RuleEngine 做。
 final class Socks5Server: @unchecked Sendable {
     private let engine: RuleEngine
     private let queue = DispatchQueue(
@@ -142,8 +146,26 @@ final class Socks5Server: @unchecked Sendable {
                 node: node, targetHost: host, targetPort: port)
             try await stream.send(Self.reply(code: 0x00))
             let key = UUID()
-            let relay = Relay(client: stream, upstream: upstream) {
-                [weak self] upload, download, failed in
+            let connectStartedAt = Date()
+            let relay = Relay(
+                client: stream, upstream: upstream,
+                connectionStartedAt: connectStartedAt,
+                onDownloadMilestone: { [weak self] isFirstMB, ms in
+                    guard let engine = self?.engine else { return }
+                    if isFirstMB {
+                        engine.recordFirstMegabyte(
+                            node: node.name, host: host,
+                            durationMs: ms)
+                    } else {
+                        engine.recordConnectionFirstByte(
+                            node: node.name, host: host,
+                            latencyMs: ms)
+                    }
+                }) { [weak self] upload, download, failed in
+                if failed, download == 0 {
+                    self?.engine.recordConnectionFailure(
+                        node: node.name, host: host)
+                }
                 if let self {
                     self.lock.lock()
                     self.relays.removeValue(forKey: key)
@@ -318,9 +340,15 @@ final class UDPAssociation: @unchecked Sendable {
         guard data.count >= offset + 2 else { return }
         let port = Int(data[offset]) << 8 | Int(data[offset + 1])
         let payload = data[(offset + 2)...]
+        // PROTOCOL 判定：与 TUN UDP 路径同一分类器，
+        // protocolName 传 STUN/QUIC/UDP（不再用
+        // SOCKS5-UDP 这种规则写不出的名字）。
+        let protocolKind = UDPProtocolClassifier.classify(
+            Data(payload), destinationPort: port)
         let decision = engine.decision(
             host: host, port: port,
-            context: RuleMatchContext(protocolName: "SOCKS5-UDP")
+            context: RuleMatchContext(
+                protocolName: protocolKind.rawValue)
                 .withCurrentNetwork())
         let node = decision.node
         guard node.kind != .reject else { return }

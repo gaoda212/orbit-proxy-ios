@@ -122,9 +122,18 @@ public final class RuleEngine: @unchecked Sendable {
     private var loadBalanceSticky: [String: String] = [:]
     /// smart 组平滑加权轮询当前权重（组名 -> 成员名 -> 当前值）。
     private var smartCurrentWeights: [String: [String: Double]] = [:]
-    /// smart 组同目标亲和（组|host -> 成员名）：成员仍在同档
-    /// 容差内时不换出口，避免同站连接 IP 跳变。
-    private var smartSticky: [String: String] = [:]
+    /// smart per-site 记忆（站点键 -> 记忆）：站点键为注册域
+    /// （或 Google/Microsoft/OpenAI 服务键，见 smartSiteKey）。
+    /// 成功/失败/亲和约 1 小时过期，首 MB 基线保留 1 天；
+    /// 表有界（SmartGroupPolicy.siteMemoryLimit），超限淘汰
+    /// 已过期与最旧条目。成员维度记录，跨 smart 组共享。
+    private var smartSiteMemory: [String: SmartSiteMemory] = [:]
+    /// smart 组最近一次选择（组名 -> 成员/时刻）：新站同刻
+    /// 连接复用同一策略，避免同站多出口 IP。
+    private var smartLastPick: [String: (member: String, at: Date)] = [:]
+    /// smart 组最近一轮复测时刻（组名 -> 时刻），固定 5 分钟
+    /// 复测调度由父层计时器驱动，见 smartRetestDue。
+    private var smartLastRetestRound: [String: Date] = [:]
     /// 节点延迟历史统计（EWMA/抖动/连续失败），smart 评分用。
     private var _latencyStats: [String: NodeLatencyStats] = [:]
     /// Explain Route 的 resolve 追踪（仅 explain 期间非 nil）。
@@ -175,7 +184,9 @@ public final class RuleEngine: @unchecked Sendable {
             lock.lock(); defer { lock.unlock() }
             _latencies = newValue
             for (name, value) in newValue {
-                recordLatencySampleLocked(name: name, ms: value)
+                recordLatencySampleLocked(
+                    name: name, ms: Double(value), at: Date(),
+                    isURLTest: true, isRealConnection: false)
             }
         }
     }
@@ -186,22 +197,78 @@ public final class RuleEngine: @unchecked Sendable {
         return _latencyStats
     }
 
-    private func recordLatencySampleLocked(name: String, ms: Int) {
+    /// 时间加权系数：样本间隔越久，旧历史权重衰减越多、
+    /// 新样本权重越大（手册：time-weighted moving average）。
+    /// 下限 0.35 保持高频样本下的既有 EWMA 行为，上限 0.9
+    /// 避免单样本完全抹掉历史。
+    static func timeWeightedAlpha(previous: Date, at: Date) -> Double {
+        let elapsed = max(0, at.timeIntervalSince(previous))
+        let decayed = 1 - exp(-elapsed / 180)
+        return min(0.9, max(0.35, decayed))
+    }
+
+    /// 记录一个延迟样本：真实连接首字节与 URL test 结果
+    /// 进入同一评分（手册语义）。成功样本清除连续失败、
+    /// 大幅削减失败惩罚；平均延迟回落到阈值内时解除
+    /// failed 标记（失败可恢复）。调用方已持锁。
+    func recordLatencySampleLocked(name: String, ms: Double,
+                                   at: Date, isURLTest: Bool,
+                                   isRealConnection: Bool) {
         var stats = _latencyStats[name] ?? NodeLatencyStats()
-        let sample = Double(max(1, ms))
-        if stats.samples == 0 {
+        let sample = max(1, ms)
+        if stats.samples == 0 || stats.ewmaMs <= 0 {
             stats.ewmaMs = sample
             stats.jitterMs = 0
         } else {
+            let alpha = Self.timeWeightedAlpha(
+                previous: stats.updatedAt, at: at)
             let deviation = abs(sample - stats.ewmaMs)
-            stats.jitterMs = stats.jitterMs * 0.65
-                + deviation * 0.35
-            stats.ewmaMs = stats.ewmaMs * 0.65 + sample * 0.35
+            stats.jitterMs = stats.jitterMs * (1 - alpha)
+                + deviation * alpha
+            stats.ewmaMs = stats.ewmaMs * (1 - alpha)
+                + sample * alpha
         }
         stats.samples += 1
+        if isRealConnection { stats.realSamples += 1 }
+        if isURLTest { stats.lastTestedAt = at }
         stats.consecutiveFailures = 0
-        stats.lastMs = ms
-        stats.updatedAt = Date()
+        stats.failurePenaltyMs =
+            stats.decayedFailurePenalty(now: at) * 0.25
+        stats.failurePenaltyAt = at
+        if stats.ewmaMs
+            <= SmartGroupPolicy.failedDelayThresholdMs {
+            stats.isFailed = false
+        }
+        stats.lastMs = Int(sample.rounded())
+        stats.updatedAt = at
+        _latencyStats[name] = stats
+    }
+
+    /// 记录一次失败（真实连接无数据死亡 / URL test 失败）：
+    /// 评分显著变差（失败惩罚 + 平均延迟上抬），连续失败
+    /// 达阈值或平均延迟过大时标记 failed；后续成功样本
+    /// 可恢复（见 recordLatencySampleLocked）。调用方已持锁。
+    func recordFailureLocked(name: String, at: Date,
+                             penaltyMs: Double) {
+        var stats = _latencyStats[name] ?? NodeLatencyStats()
+        stats.consecutiveFailures += 1
+        stats.failurePenaltyMs = min(
+            3000, stats.decayedFailurePenalty(now: at) + penaltyMs)
+        stats.failurePenaltyAt = at
+        if stats.samples > 0, stats.ewmaMs > 0 {
+            stats.ewmaMs = max(stats.ewmaMs * 1.4,
+                               stats.ewmaMs + 400)
+        } else if stats.ewmaMs <= 0 {
+            // 无历史样本的节点死亡：给一个显著差的基线，
+            // 使其在评分与 retry 顺序中靠后而非被当未知优选。
+            stats.ewmaMs = 1500
+        }
+        if stats.consecutiveFailures >= 3
+            || stats.ewmaMs
+                > SmartGroupPolicy.failedDelayThresholdMs {
+            stats.isFailed = true
+        }
+        stats.updatedAt = at
         _latencyStats[name] = stats
     }
     /// GeoIP 数据库，GEOIP 规则据此查国家码（GeoIPStore 加载后注入）。
@@ -342,16 +409,19 @@ public final class RuleEngine: @unchecked Sendable {
     /// 避免调用方「读整表→改→写回」与转发线程并发时互相覆盖。
     public func mergeLatencies(results: [String: Int], testedNames: Set<String>) {
         lock.lock(); defer { lock.unlock() }
+        let now = Date()
         for name in testedNames where results[name] == nil {
             _latencies.removeValue(forKey: name)
-            var stats = _latencyStats[name] ?? NodeLatencyStats()
-            stats.consecutiveFailures += 1
-            stats.updatedAt = Date()
-            _latencyStats[name] = stats
+            // URL test 失败与真实连接失败同评分通道：
+            // 惩罚较无数据死亡轻，但连续失败同样标记 failed。
+            recordFailureLocked(name: name, at: now, penaltyMs: 300)
+            _latencyStats[name]?.lastTestedAt = now
         }
         _latencies.merge(results) { _, new in new }
         for (name, value) in results {
-            recordLatencySampleLocked(name: name, ms: value)
+            recordLatencySampleLocked(
+                name: name, ms: Double(value), at: now,
+                isURLTest: true, isRealConnection: false)
         }
     }
 
@@ -701,7 +771,22 @@ public final class RuleEngine: @unchecked Sendable {
             return Self.ipOrCIDRContains(network: rule.value, ip: sourceIP)
         case "PROTOCOL":
             guard let protocolName = context.protocolName else { return false }
-            return protocolName.uppercased() == rule.value.uppercased()
+            // 手册伞形匹配：PROTOCOL,TCP 同时命中 HTTP/HTTPS/
+            // MTProto；PROTOCOL,UDP 同时命中 QUIC/STUN。
+            // 其余值（STUN/QUIC/MTProto/DOH/DOH3/DOQ/DOT/
+            // DNS）精确匹配（大小写不敏感，手册要求大写，
+            // 宽容不改变命中集合）。
+            let actual = protocolName.uppercased()
+            let wanted = rule.value.uppercased()
+            if actual == wanted { return true }
+            switch wanted {
+            case "TCP":
+                return ["HTTP", "HTTPS", "MTPROTO"].contains(actual)
+            case "UDP":
+                return ["QUIC", "STUN"].contains(actual)
+            default:
+                return false
+            }
         case "SCRIPT":
             if rule.options["requires-resolve"] == "true" {
                 _ = resolvedIP(for: host, rule: rule)
@@ -963,7 +1048,9 @@ public final class RuleEngine: @unchecked Sendable {
     /// url-test：延迟最低；fallback：第一个探活成功；
     /// load-balance：在可用成员（有延迟数据者优先）间轮询，
     /// persistent=true 时同目标主机固定同一成员；
-    /// smart：延迟加权近似（最低延迟优先，容差内按延迟倒数加权轮询）；
+    /// smart：真实连接/URL test 同评分，preferred 集内
+    /// 平滑加权 + per-site 亲和（retry 顺序见
+    /// resolveCandidates）；
     /// subnet：按 SSID/BSSID/TYPE 条件/default 选成员。
     public func resolve(policy: String, depth: Int,
                         targetHost: String? = nil,
@@ -997,33 +1084,7 @@ public final class RuleEngine: @unchecked Sendable {
             }
             return .direct
         }
-        var group = ProxyGroup(
-            name: rawGroup.name, kind: rawGroup.kind,
-            members: members, selected: rawGroup.selected,
-            testURL: rawGroup.testURL, interval: rawGroup.interval,
-            policyPath: rawGroup.policyPath,
-            timeout: rawGroup.timeout, tolerance: rawGroup.tolerance,
-            updateInterval: rawGroup.updateInterval,
-            options: rawGroup.options,
-            conditions: rawGroup.conditions)
-        // 自动组回避：有其它可用成员时避开被标记策略。
-        if [.urlTest, .fallback, .loadBalance, .smart]
-            .contains(group.kind), !_avoidedPolicies.isEmpty {
-            let kept = group.members.filter {
-                !_avoidedPolicies.contains($0)
-            }
-            if !kept.isEmpty {
-                group = ProxyGroup(
-                    name: group.name, kind: group.kind, members: kept,
-                    selected: group.selected, testURL: group.testURL,
-                    interval: group.interval,
-                    policyPath: group.policyPath,
-                    timeout: group.timeout, tolerance: group.tolerance,
-                    updateInterval: group.updateInterval,
-                    options: group.options,
-                    conditions: group.conditions)
-            }
-        }
+        let group = preparedGroupLocked(rawGroup, members: members)
         // 组级 underlying-proxy：成员节点派生为
         // "Name (via Relay)" 并注入链式参数（手册）。
         if let via = rawGroup.options["underlying-proxy"],
@@ -1031,16 +1092,7 @@ public final class RuleEngine: @unchecked Sendable {
             let base = resolveGroup(group, depth: depth,
                                     targetHost: targetHost,
                                     context: context)
-            if base.kind == .direct || base.kind == .reject {
-                return base
-            }
-            var options = base.options
-            options["underlying-proxy"] = via
-            return ProxyNode(
-                name: "\(base.name) (via \(via))", kind: base.kind,
-                host: base.host, port: base.port,
-                username: base.username, password: base.password,
-                options: options)
+            return applyingUnderlyingProxy(base, via: via)
         }
         let resolved = resolveGroup(group, depth: depth,
                                     targetHost: targetHost,
@@ -1052,12 +1104,55 @@ public final class RuleEngine: @unchecked Sendable {
         return resolved
     }
 
+    /// 装配后成员 + 自动组回避过滤，组装可解析的组副本。
+    /// resolve 与 smart 候选 API 共用，保证口径一致。
+    /// 调用方已持锁。
+    func preparedGroupLocked(_ rawGroup: ProxyGroup,
+                             members: [String]) -> ProxyGroup {
+        var kept = members
+        // 自动组回避：有其它可用成员时避开被标记策略。
+        if [.urlTest, .fallback, .loadBalance, .smart]
+            .contains(rawGroup.kind), !_avoidedPolicies.isEmpty {
+            let filtered = members.filter {
+                !_avoidedPolicies.contains($0)
+            }
+            if !filtered.isEmpty { kept = filtered }
+        }
+        return ProxyGroup(
+            name: rawGroup.name, kind: rawGroup.kind,
+            members: kept, selected: rawGroup.selected,
+            testURL: rawGroup.testURL, interval: rawGroup.interval,
+            policyPath: rawGroup.policyPath,
+            timeout: rawGroup.timeout, tolerance: rawGroup.tolerance,
+            updateInterval: rawGroup.updateInterval,
+            options: rawGroup.options,
+            conditions: rawGroup.conditions)
+    }
+
+    /// 组级 underlying-proxy 派生（手册）：节点改名为
+    /// "Name (via Relay)" 并注入链式参数；DIRECT/REJECT
+    /// 不派生。resolve 与候选 API 共用。
+    func applyingUnderlyingProxy(_ node: ProxyNode,
+                                 via: String?) -> ProxyNode {
+        guard let via, node.kind != .direct,
+              node.kind != .reject else { return node }
+        var options = node.options
+        options["underlying-proxy"] = via
+        return ProxyNode(
+            name: "\(node.name) (via \(via))", kind: node.kind,
+            host: node.host, port: node.port,
+            username: node.username, password: node.password,
+            options: options)
+    }
+
     /// 成员装配（手册 Policy Including 顺序）：显式成员 ->
     /// include-other-group -> include-all-proxies -> policy-path
     /// （policy-path 节点已由 RemoteResources 合并进 members，
     /// 此处去重保序）。policy-regex-filter 只作用于纳入成员，
-    /// 不作用于显式成员；exclude-filter 反向过滤；
-    /// policy-priority 按给定正则顺序优先排序。
+    /// 不作用于显式成员；exclude-filter 反向过滤。
+    /// policy-priority 手册格式为 regex:factor 乘数（smart
+    /// 评分时应用，不在此排序）；无 factor 的旧式纯正则
+    /// 列表保留按序优先排序的兼容行为。
     /// DNS 规则 RULE-SET 条件：域名是否属于命名规则集。
     public func ruleSetContains(set: String, host: String) -> Bool {
         guard let subrules = ruleSetSubrules(
@@ -1118,7 +1213,11 @@ public final class RuleEngine: @unchecked Sendable {
         where seen.insert(member).inserted {
             result.append(member)
         }
-        if let priority = group.options["policy-priority"] {
+        // 手册格式 regex:factor 是 smart 评分乘数（见
+        // policyPriorityFactor），不在装配阶段排序；仅当
+        // 全部条目都不是乘数格式时，按旧式纯正则列表排序。
+        if let priority = group.options["policy-priority"],
+           Self.parsePolicyPriority(priority).isEmpty {
             let patterns = priority.split(separator: ";")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
@@ -1219,61 +1318,17 @@ public final class RuleEngine: @unchecked Sendable {
             }
             return nextLoadBalanceMember(group: group.name, pool: pool).node
         case .smart:
-            // 手册：smart 静默忽略嵌套组与内置策略成员。
-            // 评分 = EWMA 延迟 + 0.5×抖动（历史统计，见
-            // recordLatencySampleLocked）；无历史时退化为
-            // 当前延迟。非 Surge Smart 完整算法（其按域名
-            // 学习的历史数据本实现无反馈通道），不冒充。
-            var candidates: [(member: String, node: ProxyNode,
-                              score: Double)] = []
-            var firstUsable: ProxyNode?
-            for m in group.members
-            where _profile.group(named: m) == nil
-                && !["DIRECT", "REJECT", "CELLULAR"]
-                    .contains(m.uppercased()) {
-                let n = resolve(policy: m, depth: depth + 1,
-                                targetHost: targetHost, context: context)
-                guard n.kind != .reject else { continue }
-                if firstUsable == nil { firstUsable = n }
-                if let l = _latencies[n.name] {
-                    let stats = _latencyStats[n.name]
-                    let score = (stats?.ewmaMs ?? Double(l))
-                        + 0.5 * (stats?.jitterMs ?? 0)
-                    candidates.append((m, n, score))
-                }
-            }
-            guard let best = candidates.min(by: { $0.score < $1.score })
-            else { return firstUsable ?? .reject }
-            // 容差（默认 50ms）内视为同档。
-            let tolerance = Double(group.tolerance ?? 50)
-            let tier = candidates.filter {
-                $0.score <= best.score + tolerance
-            }
-            if tier.count == 1 {
-                if let targetHost {
-                    smartSticky[group.name + "|"
-                        + targetHost.lowercased()] = tier[0].member
-                }
-                return tier[0].node
-            }
-            // 同目标亲和：上次成员仍在同档内则不换出口。
-            if let targetHost {
-                let key = group.name + "|" + targetHost.lowercased()
-                if let sticky = smartSticky[key],
-                   let hit = tier.first(where: {
-                       $0.member == sticky }) {
-                    return hit.node
-                }
-                let picked = smoothWeightedPick(
-                    group: group.name, tier: tier)
-                if smartSticky.count > 4096 {
-                    smartSticky.removeAll()
-                }
-                smartSticky[key] = picked.member
-                return picked.node
-            }
-            return smoothWeightedPick(group: group.name,
-                                      tier: tier).node
+            // 手册 Smart：真实连接首字节/URL test 同评分
+            // （时间加权均值 + 抖动 + 丢包惩罚 + 失败惩罚
+            // + UDP 质量 + 首 MB 慢传输），policy-priority
+            // 乘数，近最佳 preferred 集内平滑加权，per-site
+            // 成功/失败记忆与亲和。反馈通道见 record* 方法；
+            // retry 顺序见 resolveCandidates。
+            guard let selection = smartSelectionLocked(
+                group: group, depth: depth,
+                targetHost: targetHost, context: context,
+                now: Date()) else { return .reject }
+            return selection.picked.node
         case .subnet:
             var chosen: String?
             if let ssid = context.ssid {
@@ -1324,10 +1379,10 @@ public final class RuleEngine: @unchecked Sendable {
 
     /// 平滑加权轮询（nginx SWRR）：权重 = 1/评分，
     /// 分布均匀且无突发连选同一成员。调用方已持锁。
-    private func smoothWeightedPick(
+    func smoothWeightedPick(
         group: String,
-        tier: [(member: String, node: ProxyNode, score: Double)]
-    ) -> (member: String, node: ProxyNode) {
+        tier: [SmartScoredMember]
+    ) -> SmartScoredMember {
         var current = smartCurrentWeights[group] ?? [:]
         let weights = tier.map { 1.0 / max(1.0, $0.score) }
         let total = weights.reduce(0, +)
@@ -1345,7 +1400,7 @@ public final class RuleEngine: @unchecked Sendable {
         smartCurrentWeights[group] = current.filter {
             tierMembers.contains($0.key)
         }
-        return (tier[bestIndex].member, tier[bestIndex].node)
+        return tier[bestIndex]
     }
 
     /// URL-REGEX 编译缓存（调用方已持锁）。
@@ -1478,7 +1533,125 @@ extension RuleEngine {
 
 // MARK: - 延迟统计 / Explain Route / 命中计数 / 持久化粘性
 
+/// Smart 组算法常量（Surge 手册公开语义的本实现取值）。
+/// 数据路径/调度层接线时引用此处，避免各处硬编码不一致：
+/// - 复测固定 5 分钟，interval 参数对 smart 无效；
+/// - UDP 无响应 3 秒判静默失败并可 retry；
+/// - 丢包惩罚约 50ms/1%。
+public enum SmartGroupPolicy {
+    /// smart 成员固定复测间隔（秒），忽略组 interval。
+    public static let retestInterval: TimeInterval = 300
+    /// 成员数超过此值时，常规复测轮只测子集
+    /// （最常用 + 最久未测），手动测试测全部。
+    public static let maxMembersPerRetestRound = 12
+    /// UDP 中继无响应判静默失败的等待上限（秒）。
+    public static let udpSilentTimeout: TimeInterval = 3
+    /// 丢包惩罚：每 1% 丢包约加 50ms 评分。
+    public static let packetLossPenaltyMsPerPercent: Double = 50
+    /// per-site 成功/失败/亲和记忆有效期（约 1 小时）。
+    public static let siteMemoryTTL: TimeInterval = 3600
+    /// per-site 首 MB 最快基线有效期（1 天）。
+    public static let firstMegabyteBaselineTTL: TimeInterval = 86400
+    /// 平均延迟超过此值标记 failed，成功样本恢复后解除。
+    public static let failedDelayThresholdMs: Double = 3000
+    /// per-site 记忆表上限（条），超限淘汰过期/最旧。
+    public static let siteMemoryLimit = 2048
+    /// 新站同刻连接复用同一策略的时间窗（秒）。
+    public static let sameMomentWindow: TimeInterval = 2
+}
+
+/// smart 候选（preferred 集 / 健康 retry / failed retry）。
+/// resolveCandidates 与 smartCandidates 返回顺序即 retry
+/// 顺序：首个为本次选中，其后依次为 preferred 其余成员、
+/// 其余健康成员、failed 成员（各档内按评分升序）。
+public struct SmartCandidate: Equatable, Sendable {
+    public enum Tier: String, Equatable, Sendable {
+        /// 近最佳 preferred 集成员。
+        case preferred
+        /// 健康但不在 preferred 集（retry 次序）。
+        case healthy
+        /// 已标记 failed（retry 最后）。
+        case failed
+    }
+    public let member: String
+    public let node: ProxyNode
+    /// 最终评分（越小越好）：基础评分经 per-site 调整与
+    /// policy-priority 乘数后。
+    public let score: Double
+    /// 乘数与 per-site 调整前的基础评分。
+    public let baseScore: Double
+    public let tier: Tier
+    /// 是否为本次选中（恒为返回数组首个）。
+    public let isPicked: Bool
+    public init(member: String, node: ProxyNode, score: Double,
+                baseScore: Double, tier: Tier, isPicked: Bool) {
+        self.member = member
+        self.node = node
+        self.score = score
+        self.baseScore = baseScore
+        self.tier = tier
+        self.isPicked = isPicked
+    }
+}
+
+/// smart 内部评分成员（选择与 retry 排序用）。
+struct SmartScoredMember {
+    var member: String
+    var node: ProxyNode
+    /// 最终评分（per-site 调整 + priority 乘数后）。
+    var score: Double
+    /// 基础评分（调整前）。
+    var baseScore: Double
+    var failed: Bool
+    /// 成员声明顺序，评分并列时稳定排序。
+    var index: Int
+}
+
+/// 常见二级公共后缀（co.uk / com.cn 等）与托管平台
+/// 后缀：注册域 = 后缀再加一节。完整公共后缀表过
+/// 大，此处覆盖常见国家二级后缀与手册点名的托管
+/// 平台（appspot.com 等每站独立，不并入服务键）。
+private let smartTwoLevelPublicSuffixes: Set<String> = [
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.tw", "org.tw", "net.tw", "edu.tw",
+        "com.hk", "org.hk", "net.hk", "edu.hk",
+        "com.au", "net.au", "org.au", "edu.au",
+        "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp",
+        "co.kr", "or.kr", "ne.kr", "ac.kr", "go.kr",
+        "com.br", "com.mx", "co.in", "com.in", "net.in",
+        "co.nz", "org.nz", "net.nz", "com.sg", "com.my",
+        "co.id", "com.ph", "com.vn", "com.tr", "co.za",
+        "com.ar", "com.co", "com.pe", "com.ve", "com.eg",
+        "com.ng", "com.pk", "com.bd", "com.np", "com.kh",
+        "com.mm", "com.lk", "co.th", "com.ua", "com.pl",
+        "github.io", "appspot.com", "web.app",
+        "azurewebsites.net", "herokuapp.com",
+        "netlify.app", "vercel.app", "s3.amazonaws.com",
+        "firebaseapp.com", "blogspot.com",
+]
+
+/// smart per-site 记忆：亲和成员、成功/失败时刻、慢传输
+/// 降级与首 MB 最快基线。时间戳各自按 TTL 判定过期。
+struct SmartSiteMemory {
+    var affinityMember: String?
+    var affinityAt: Date?
+    var successes: [String: Date] = [:]
+    var failures: [String: Date] = [:]
+    var slowDemoted: [String: Date] = [:]
+    var slowStreak: [String: Int] = [:]
+    var firstMegabyteBestMs: Double?
+    var firstMegabyteBestAt: Date?
+    var firstMegabyteBestMember: String?
+    var updatedAt: Date = .distantPast
+}
+
 /// 节点延迟历史统计（smart 评分、诊断展示）。
+/// 基础评分是真实连接首字节延迟与 URL test 结果共用的
+/// 时间加权移动平均（ewmaMs），另加抖动、丢包惩罚、
+/// 失败惩罚、UDP 质量与首 MB 慢传输惩罚。
+/// Codable 自定义解码：新字段缺失时取默认值，旧版本
+/// 持久化数据可直接解码不失败。
 public struct NodeLatencyStats: Codable, Equatable, Sendable {
     public var ewmaMs: Double = 0
     public var jitterMs: Double = 0
@@ -1486,9 +1659,874 @@ public struct NodeLatencyStats: Codable, Equatable, Sendable {
     public var samples: Int = 0
     public var consecutiveFailures: Int = 0
     public var updatedAt: Date = .distantPast
+    /// 真实连接首字节样本数（samples 的子集）。
+    public var realSamples: Int = 0
+    /// TCP 重传/丢包率估计（0...1，EWMA）。
+    public var packetLossRatio: Double = 0
+    /// UDP 响应延迟 EWMA（毫秒），0 表示无样本。
+    public var udpEwmaMs: Double = 0
+    public var udpSamples: Int = 0
+    /// UDP 静默失败连续次数（成功响应清零）。
+    public var udpSilentFailures: Int = 0
+    /// 首 MB 传输耗时 EWMA（毫秒），0 表示无样本。
+    public var firstMegabyteEwmaMs: Double = 0
+    public var firstMegabyteSamples: Int = 0
+    /// 失败惩罚（毫秒）：无数据死亡/测试失败累加，
+    /// 随时间半衰（半衰期 120 秒），成功样本大幅削减。
+    public var failurePenaltyMs: Double = 0
+    public var failurePenaltyAt: Date?
+    /// 平均延迟过大/连续失败标记；成功样本恢复后解除。
+    public var isFailed: Bool = false
+    /// 最近 URL test 时刻（复测子集选择用）。
+    public var lastTestedAt: Date?
+    /// 被 smart 选中的累计次数与最近时刻（最常用成员与
+    /// 当前选择展示用）。
+    public var useCount: Int = 0
+    public var lastUsedAt: Date?
     public init() {}
-    /// smart 评分（越小越好）：EWMA + 半抖动。
-    public var score: Double { ewmaMs + 0.5 * jitterMs }
+
+    private enum CodingKeys: String, CodingKey {
+        case ewmaMs, jitterMs, lastMs, samples
+        case consecutiveFailures, updatedAt, realSamples
+        case packetLossRatio, udpEwmaMs, udpSamples
+        case udpSilentFailures, firstMegabyteEwmaMs
+        case firstMegabyteSamples, failurePenaltyMs
+        case failurePenaltyAt, isFailed, lastTestedAt
+        case useCount, lastUsedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ewmaMs = try c.decodeIfPresent(Double.self, forKey: .ewmaMs) ?? 0
+        jitterMs = try c.decodeIfPresent(Double.self, forKey: .jitterMs) ?? 0
+        lastMs = try c.decodeIfPresent(Int.self, forKey: .lastMs) ?? 0
+        samples = try c.decodeIfPresent(Int.self, forKey: .samples) ?? 0
+        consecutiveFailures = try c.decodeIfPresent(
+            Int.self, forKey: .consecutiveFailures) ?? 0
+        updatedAt = try c.decodeIfPresent(
+            Date.self, forKey: .updatedAt) ?? .distantPast
+        realSamples = try c.decodeIfPresent(
+            Int.self, forKey: .realSamples) ?? 0
+        packetLossRatio = try c.decodeIfPresent(
+            Double.self, forKey: .packetLossRatio) ?? 0
+        udpEwmaMs = try c.decodeIfPresent(
+            Double.self, forKey: .udpEwmaMs) ?? 0
+        udpSamples = try c.decodeIfPresent(
+            Int.self, forKey: .udpSamples) ?? 0
+        udpSilentFailures = try c.decodeIfPresent(
+            Int.self, forKey: .udpSilentFailures) ?? 0
+        firstMegabyteEwmaMs = try c.decodeIfPresent(
+            Double.self, forKey: .firstMegabyteEwmaMs) ?? 0
+        firstMegabyteSamples = try c.decodeIfPresent(
+            Int.self, forKey: .firstMegabyteSamples) ?? 0
+        failurePenaltyMs = try c.decodeIfPresent(
+            Double.self, forKey: .failurePenaltyMs) ?? 0
+        failurePenaltyAt = try c.decodeIfPresent(
+            Date.self, forKey: .failurePenaltyAt)
+        isFailed = try c.decodeIfPresent(
+            Bool.self, forKey: .isFailed) ?? false
+        lastTestedAt = try c.decodeIfPresent(
+            Date.self, forKey: .lastTestedAt)
+        useCount = try c.decodeIfPresent(
+            Int.self, forKey: .useCount) ?? 0
+        lastUsedAt = try c.decodeIfPresent(
+            Date.self, forKey: .lastUsedAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ewmaMs, forKey: .ewmaMs)
+        try c.encode(jitterMs, forKey: .jitterMs)
+        try c.encode(lastMs, forKey: .lastMs)
+        try c.encode(samples, forKey: .samples)
+        try c.encode(consecutiveFailures, forKey: .consecutiveFailures)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encode(realSamples, forKey: .realSamples)
+        try c.encode(packetLossRatio, forKey: .packetLossRatio)
+        try c.encode(udpEwmaMs, forKey: .udpEwmaMs)
+        try c.encode(udpSamples, forKey: .udpSamples)
+        try c.encode(udpSilentFailures, forKey: .udpSilentFailures)
+        try c.encode(firstMegabyteEwmaMs, forKey: .firstMegabyteEwmaMs)
+        try c.encode(firstMegabyteSamples, forKey: .firstMegabyteSamples)
+        try c.encode(failurePenaltyMs, forKey: .failurePenaltyMs)
+        try c.encodeIfPresent(failurePenaltyAt, forKey: .failurePenaltyAt)
+        try c.encode(isFailed, forKey: .isFailed)
+        try c.encodeIfPresent(lastTestedAt, forKey: .lastTestedAt)
+        try c.encode(useCount, forKey: .useCount)
+        try c.encodeIfPresent(lastUsedAt, forKey: .lastUsedAt)
+    }
+
+    /// 失败惩罚按半衰期 120 秒衰减后的当前值。
+    public func decayedFailurePenalty(now: Date) -> Double {
+        guard failurePenaltyMs > 0, let at = failurePenaltyAt
+        else { return failurePenaltyMs }
+        let elapsed = max(0, now.timeIntervalSince(at))
+        return failurePenaltyMs * pow(0.5, elapsed / 120)
+    }
+
+    /// 是否处于 failed 状态：显式标记、平均延迟过大或
+    /// 连续失败达阈值。成功样本可恢复（解除标记并
+    /// 拉低平均延迟）。
+    public var isMarkedFailed: Bool {
+        isFailed || consecutiveFailures >= 3
+            || (samples > 0
+                && ewmaMs > SmartGroupPolicy.failedDelayThresholdMs)
+    }
+
+    /// smart 基础评分（越小越好，未含 policy-priority
+    /// 乘数与 per-site 调整）：时间加权平均延迟 + 半抖动，
+    /// 有 UDP 样本时与 UDP 响应延迟混合，另加丢包惩罚
+    /// （约 50ms/1%）、衰减后的失败惩罚、UDP 静默失败
+    /// 惩罚与首 MB 慢传输惩罚。
+    public func effectiveScore(now: Date = Date()) -> Double {
+        var score = (ewmaMs > 0 ? ewmaMs : udpEwmaMs)
+            + 0.5 * jitterMs
+        if ewmaMs > 0, udpSamples > 0 {
+            score = score * 0.75 + udpEwmaMs * 0.25
+        }
+        score += packetLossRatio * 100 *
+            SmartGroupPolicy.packetLossPenaltyMsPerPercent
+        score += decayedFailurePenalty(now: now)
+        score += 250 * Double(min(udpSilentFailures, 4))
+        if firstMegabyteSamples > 0 {
+            score += min(400, max(0, firstMegabyteEwmaMs - 3000)
+                * 0.05)
+        }
+        return score
+    }
+
+    /// smart 评分（越小越好），effectiveScore 的当前值。
+    public var score: Double { effectiveScore() }
+}
+
+
+// MARK: - Smart 组算法（评分 / per-site / retry / 复测）
+
+extension RuleEngine {
+
+    // MARK: policy-priority 乘数
+
+    /// 解析 policy-priority 手册格式：引号内以 `;` 分隔的
+    /// `regex:factor` 列表（如 "Premium:0.9;Backup:1.3"）。
+    /// factor 必须为正数（手册：零/负数拒绝，此处忽略该
+    /// 条目，配置校验警告由解析层负责）；无 factor 的条目
+    /// 不是乘数格式，不返回。正则本身可含冒号，故取最后
+    /// 一个冒号且其后能解析为正数时才认作 factor。
+    public static func parsePolicyPriority(
+        _ raw: String?) -> [(pattern: String, factor: Double)] {
+        guard let raw else { return [] }
+        var result: [(pattern: String, factor: Double)] = []
+        for entry in raw.split(separator: ";") {
+            let text = entry.trimmingCharacters(in: .whitespaces)
+            guard let colon = text.lastIndex(of: ":"),
+                  colon != text.startIndex else { continue }
+            let factorText = text[text.index(after: colon)...]
+                .trimmingCharacters(in: .whitespaces)
+            guard let factor = Double(factorText), factor > 0,
+                  factor.isFinite else { continue }
+            let pattern = String(text[..<colon])
+                .trimmingCharacters(in: .whitespaces)
+            guard !pattern.isEmpty else { continue }
+            result.append((pattern, factor))
+        }
+        return result
+    }
+
+    /// 成员的 policy-priority 乘数：首个正则命中的条目
+    /// 生效（手册 first matching wins），默认 1.0；小于 1
+    /// 更优先，大于 1 降优先。评分乘以该系数。
+    public static func policyPriorityFactor(
+        member: String, option: String?) -> Double {
+        for (pattern, factor) in parsePolicyPriority(option) {
+            if let regex = RegexSafety.compile(pattern),
+               regex.firstMatch(
+                in: member,
+                range: NSRange(member.startIndex...,
+                               in: member)) != nil {
+                return factor
+            }
+        }
+        return 1
+    }
+
+    /// 同上，走引擎正则缓存（调用方已持锁）。
+    func policyPriorityFactorLocked(member: String,
+                                    option: String?) -> Double {
+        for (pattern, factor) in Self.parsePolicyPriority(option) {
+            if let regex = compiledRegex(pattern),
+               regex.firstMatch(
+                in: member,
+                range: NSRange(member.startIndex...,
+                               in: member)) != nil {
+                return factor
+            }
+        }
+        return 1
+    }
+
+    // MARK: 注册域 / 站点键
+
+
+    /// 注册域近似：www.example.com / api.example.com 同为
+    /// example.com；www.example.co.uk 为 example.co.uk。
+    /// IP 字面量、单标签名原样返回（小写、去尾点/端口）。
+    public static func registeredDomain(forHost host: String) -> String {
+        var h = host.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        if h.hasPrefix("["), let close = h.firstIndex(of: "]") {
+            h = String(h[h.index(after: h.startIndex)..<close])
+        } else if !h.contains("::"),
+                  let colon = h.lastIndex(of: ":"),
+                  h[h.index(after: colon)...]
+                    .allSatisfy({ $0.isNumber }) {
+            h = String(h[..<colon])
+        }
+        while h.hasSuffix(".") { h.removeLast() }
+        if h.isEmpty || GeoIPDatabase.isIPAddress(h) { return h }
+        let labels = h.split(separator: ".").map(String.init)
+        guard labels.count > 2 else { return h }
+        let lastTwo = labels.suffix(2).joined(separator: ".")
+        if smartTwoLevelPublicSuffixes.contains(lastTwo) {
+            return labels.suffix(3).joined(separator: ".")
+        }
+        // 通用兜底：co/com/net/org/ac/gov/edu/ne/or + 两字
+        // 国家码视为二级后缀（如 com.de 之外的新组合）。
+        let secondLevel: Set<String> = [
+            "co", "com", "net", "org", "ac", "gov", "edu",
+            "ne", "or",
+        ]
+        if labels[labels.count - 1].count == 2,
+           secondLevel.contains(labels[labels.count - 2]) {
+            return labels.suffix(3).joined(separator: ".")
+        }
+        return lastTwo
+    }
+
+    /// per-site 记忆键：注册域；手册点名的跨域服务
+    /// （Google/Microsoft/OpenAI）合并为单一站点键，
+    /// 使其全部域名走同一策略。托管平台不在服务内。
+    public static func smartSiteKey(forHost host: String) -> String {
+        let domain = registeredDomain(forHost: host)
+        let label = domain.split(separator: ".").first
+            .map(String.init) ?? domain
+        let google: Set<String> = [
+            "gstatic.com", "googleapis.com", "recaptcha.net",
+            "youtube.com", "googlevideo.com",
+        ]
+        if label == "google" || google.contains(domain) {
+            return "service:google"
+        }
+        let microsoft: Set<String> = [
+            "microsoft.com", "microsoftonline.com", "live.com",
+            "outlook.com", "office.com", "sharepoint.com",
+        ]
+        if microsoft.contains(domain) { return "service:microsoft" }
+        let openAI: Set<String> = [
+            "chatgpt.com", "openai.com", "oaistatic.com",
+            "oaiusercontent.com",
+        ]
+        if openAI.contains(domain) { return "service:openai" }
+        return domain
+    }
+
+    // MARK: per-site 记忆存取（调用方已持锁）
+
+    /// 取站点记忆并清掉已过期字段（成功/失败/亲和/慢
+    /// 降级按 siteMemoryTTL，首 MB 基线按 1 天）。
+    func siteMemoryLocked(key: String, now: Date) -> SmartSiteMemory {
+        var memory = smartSiteMemory[key] ?? SmartSiteMemory()
+        let cutoff = now.addingTimeInterval(
+            -SmartGroupPolicy.siteMemoryTTL)
+        memory.successes = memory.successes.filter { $0.value > cutoff }
+        memory.failures = memory.failures.filter { $0.value > cutoff }
+        memory.slowDemoted = memory.slowDemoted.filter {
+            $0.value > cutoff
+        }
+        if let at = memory.affinityAt, at <= cutoff {
+            memory.affinityMember = nil
+            memory.affinityAt = nil
+        }
+        if let at = memory.firstMegabyteBestAt,
+           at <= now.addingTimeInterval(
+            -SmartGroupPolicy.firstMegabyteBaselineTTL) {
+            memory.firstMegabyteBestMs = nil
+            memory.firstMegabyteBestAt = nil
+            memory.firstMegabyteBestMember = nil
+        }
+        return memory
+    }
+
+    /// 写回站点记忆并保持表有界：超限先淘汰全部字段已
+    /// 过期的条目，仍超限淘汰最旧的四分之一。
+    func storeSiteMemoryLocked(key: String,
+                               memory: SmartSiteMemory,
+                               now: Date) {
+        var memory = memory
+        memory.updatedAt = now
+        smartSiteMemory[key] = memory
+        guard smartSiteMemory.count
+                > SmartGroupPolicy.siteMemoryLimit else { return }
+        let cutoff = now.addingTimeInterval(
+            -SmartGroupPolicy.siteMemoryTTL)
+        smartSiteMemory = smartSiteMemory.filter {
+            $0.value.updatedAt > cutoff
+        }
+        if smartSiteMemory.count
+            > SmartGroupPolicy.siteMemoryLimit {
+            let sorted = smartSiteMemory.sorted {
+                $0.value.updatedAt < $1.value.updatedAt
+            }
+            for (oldKey, _) in sorted.prefix(
+                smartSiteMemory.count / 4) {
+                smartSiteMemory.removeValue(forKey: oldKey)
+            }
+        }
+    }
+
+    /// 记录站点成功（可选同时设亲和）。调用方已持锁。
+    func recordSiteSuccessLocked(node: String, host: String?,
+                                 at: Date, setAffinity: Bool) {
+        guard let host, !host.isEmpty else { return }
+        let key = Self.smartSiteKey(forHost: host)
+        var memory = siteMemoryLocked(key: key, now: at)
+        memory.successes[node] = at
+        if setAffinity {
+            memory.affinityMember = node
+            memory.affinityAt = at
+        }
+        storeSiteMemoryLocked(key: key, memory: memory, now: at)
+    }
+
+    /// 记录站点失败：该成员对本站降级；真实连接死亡时
+    /// 一并清除其亲和（手册：备用连接接管后，原策略不
+    /// 再凭旧记录保留本站位置）。调用方已持锁。
+    func recordSiteFailureLocked(node: String, host: String?,
+                                 at: Date, clearAffinity: Bool) {
+        guard let host, !host.isEmpty else { return }
+        let key = Self.smartSiteKey(forHost: host)
+        var memory = siteMemoryLocked(key: key, now: at)
+        memory.failures[node] = at
+        if clearAffinity, memory.affinityMember == node {
+            memory.affinityMember = nil
+            memory.affinityAt = nil
+        }
+        storeSiteMemoryLocked(key: key, memory: memory, now: at)
+    }
+
+    // MARK: 数据路径反馈通道（公开 record API）
+
+    /// 真实 TCP 连接首字节到达：延迟进入与 URL test 相同
+    /// 的时间加权评分，并记本站成功/亲和。数据路径在
+    /// 收到首字节时调用，latencyMs 为建连到首字节耗时。
+    public func recordConnectionFirstByte(
+        node: String, host: String? = nil,
+        latencyMs: Double, at: Date = Date()) {
+        guard !node.isEmpty, latencyMs > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        recordLatencySampleLocked(
+            name: node, ms: latencyMs, at: at,
+            isURLTest: false, isRealConnection: true)
+        recordSiteSuccessLocked(node: node, host: host, at: at,
+                                setAffinity: true)
+    }
+
+    /// 真实连接在收到任何数据前死亡：评分显著变差、
+    /// 记本站失败并清除亲和，供 retry 换策略。
+    public func recordConnectionFailure(
+        node: String, host: String? = nil, at: Date = Date()) {
+        guard !node.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        recordFailureLocked(name: node, at: at, penaltyMs: 600)
+        recordSiteFailureLocked(node: node, host: host, at: at,
+                                clearAffinity: true)
+    }
+
+    /// UDP 中继收到响应：响应延迟进入评分（与 TCP 混合），
+    /// 清除静默失败计数，记本站成功（不设亲和，避免
+    /// DNS 类 UDP 流量劫持 TCP 站点亲和）。
+    public func recordUDPResponse(
+        node: String, host: String? = nil,
+        latencyMs: Double, at: Date = Date()) {
+        guard !node.isEmpty, latencyMs > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        var stats = _latencyStats[node] ?? NodeLatencyStats()
+        let sample = max(1, latencyMs)
+        if stats.udpSamples == 0 || stats.udpEwmaMs <= 0 {
+            stats.udpEwmaMs = sample
+        } else {
+            let alpha = Self.timeWeightedAlpha(
+                previous: stats.updatedAt, at: at)
+            stats.udpEwmaMs = stats.udpEwmaMs * (1 - alpha)
+                + sample * alpha
+        }
+        stats.udpSamples += 1
+        stats.udpSilentFailures = 0
+        stats.updatedAt = at
+        _latencyStats[node] = stats
+        recordSiteSuccessLocked(node: node, host: host, at: at,
+                                setAffinity: false)
+    }
+
+    /// UDP 中继静默失败：SmartGroupPolicy.udpSilentTimeout
+    /// （3 秒）内无任何响应数据时由数据路径调用，评分
+    /// 受罚且本站降级，便于尽早 retry 其它策略。
+    public func recordUDPSilentFailure(
+        node: String, host: String? = nil, at: Date = Date()) {
+        guard !node.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var stats = _latencyStats[node] ?? NodeLatencyStats()
+        stats.udpSilentFailures += 1
+        stats.updatedAt = at
+        _latencyStats[node] = stats
+        recordSiteFailureLocked(node: node, host: host, at: at,
+                                clearAffinity: false)
+    }
+
+    /// TCP 重传/丢包率观测（ratio 为 0...1）：评分加
+    /// 约 50ms/1% 惩罚。数据路径按连接或周期上报。
+    public func recordPacketLoss(
+        node: String, ratio: Double, at: Date = Date()) {
+        guard !node.isEmpty, ratio.isFinite else { return }
+        lock.lock(); defer { lock.unlock() }
+        var stats = _latencyStats[node] ?? NodeLatencyStats()
+        let clamped = min(1, max(0, ratio))
+        if stats.packetLossRatio == 0 {
+            stats.packetLossRatio = clamped
+        } else {
+            stats.packetLossRatio = stats.packetLossRatio * 0.65
+                + clamped * 0.35
+        }
+        stats.updatedAt = at
+        _latencyStats[node] = stats
+    }
+
+    /// 首 MB 传输耗时（TCP）：节点级 EWMA 进入评分；
+    /// per-site 与本站近 1 天最快基线比较，持续数倍
+    /// 更慢（连续 2 次达 3 倍）则本站降级该成员、新
+    /// 连接改走其它策略（已打开连接不受影响）。若换
+    /// 另一成员同样慢，判定站点本身慢：重置基线并
+    /// 解除降级，不再归责于先前成员。
+    public func recordFirstMegabyte(
+        node: String, host: String? = nil,
+        durationMs: Double, at: Date = Date()) {
+        guard !node.isEmpty, durationMs > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        var stats = _latencyStats[node] ?? NodeLatencyStats()
+        if stats.firstMegabyteSamples == 0
+            || stats.firstMegabyteEwmaMs <= 0 {
+            stats.firstMegabyteEwmaMs = durationMs
+        } else {
+            let alpha = Self.timeWeightedAlpha(
+                previous: stats.updatedAt, at: at)
+            stats.firstMegabyteEwmaMs =
+                stats.firstMegabyteEwmaMs * (1 - alpha)
+                + durationMs * alpha
+        }
+        stats.firstMegabyteSamples += 1
+        stats.updatedAt = at
+        _latencyStats[node] = stats
+        guard let host, !host.isEmpty else { return }
+        let key = Self.smartSiteKey(forHost: host)
+        var memory = siteMemoryLocked(key: key, now: at)
+        if let best = memory.firstMegabyteBestMs {
+            if durationMs <= best * 1.5 {
+                if durationMs < best {
+                    memory.firstMegabyteBestMs = durationMs
+                    memory.firstMegabyteBestAt = at
+                    memory.firstMegabyteBestMember = node
+                }
+                memory.slowStreak[node] = 0
+                memory.slowDemoted.removeValue(forKey: node)
+            } else if durationMs >= best * 3 {
+                let othersDemoted = memory.slowDemoted.keys
+                    .contains { $0 != node }
+                if othersDemoted {
+                    // 另一成员同样慢：站点本身慢，重置基线
+                    // 并解除全部慢传输降级。
+                    memory.firstMegabyteBestMs = durationMs
+                    memory.firstMegabyteBestAt = at
+                    memory.firstMegabyteBestMember = node
+                    memory.slowDemoted.removeAll()
+                    memory.slowStreak.removeAll()
+                } else {
+                    let streak = (memory.slowStreak[node] ?? 0) + 1
+                    memory.slowStreak[node] = streak
+                    if streak >= 2 {
+                        memory.slowDemoted[node] = at
+                        if memory.affinityMember == node {
+                            memory.affinityMember = nil
+                            memory.affinityAt = nil
+                        }
+                    }
+                }
+            } else {
+                memory.slowStreak[node] = 0
+            }
+        } else {
+            memory.firstMegabyteBestMs = durationMs
+            memory.firstMegabyteBestAt = at
+            memory.firstMegabyteBestMember = node
+            memory.slowStreak[node] = 0
+        }
+        memory.successes[node] = at
+        if memory.slowDemoted[node] == nil {
+            memory.affinityMember = node
+            memory.affinityAt = at
+        }
+        storeSiteMemoryLocked(key: key, memory: memory, now: at)
+    }
+
+    /// URL test 结果进入与真实连接相同的评分；latencyMs
+    /// 为 nil 表示测试失败（惩罚并可能标记 failed，
+    /// 后续成功恢复）。同时维护 latencies 表与复测时刻。
+    public func recordURLTestResult(
+        node: String, latencyMs: Int?, at: Date = Date()) {
+        guard !node.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        if let latencyMs {
+            _latencies[node] = latencyMs
+            recordLatencySampleLocked(
+                name: node, ms: Double(latencyMs), at: at,
+                isURLTest: true, isRealConnection: false)
+        } else {
+            _latencies.removeValue(forKey: node)
+            recordFailureLocked(name: node, at: at, penaltyMs: 300)
+            _latencyStats[node]?.lastTestedAt = at
+        }
+    }
+
+    // MARK: smart 选择核心
+
+    /// smart 成员是否可参与（手册：嵌套组与内置策略
+    /// 静默忽略）。
+    func isSmartMemberLocked(_ member: String) -> Bool {
+        _profile.group(named: member) == nil
+            && !["DIRECT", "REJECT", "CELLULAR"]
+                .contains(member.uppercased())
+    }
+
+    /// smart 选择：评分 -> preferred 集 -> per-site 亲和 /
+    /// 新站同刻复用 / 平滑加权 -> retry 顺序。
+    /// 返回 nil 表示无可用成员。调用方已持锁；每次调用
+    /// 消费一次选择（推进轮询/亲和/使用计数），与
+    /// resolve 语义一致。
+    func smartSelectionLocked(
+        group: ProxyGroup, depth: Int, targetHost: String?,
+        context: RuleMatchContext, now: Date
+    ) -> (picked: SmartScoredMember,
+          ordered: [SmartScoredMember],
+          preferred: Set<String>)? {
+        let siteKey = targetHost.flatMap {
+            $0.isEmpty ? nil : Self.smartSiteKey(forHost: $0)
+        }
+        let memory = siteKey.map {
+            siteMemoryLocked(key: $0, now: now)
+        }
+        let tolerance = Double(group.tolerance ?? 50)
+        var scored: [SmartScoredMember] = []
+        var knownRawScores: [Double] = []
+        for (index, member) in group.members.enumerated()
+        where isSmartMemberLocked(member) {
+            let node = resolve(policy: member, depth: depth + 1,
+                               targetHost: targetHost,
+                               context: context)
+            guard node.kind != .reject else { continue }
+            let stats = _latencyStats[node.name]
+            let latency = _latencies[node.name]
+            let known = (stats.map {
+                $0.samples > 0 || $0.udpSamples > 0
+                    || $0.consecutiveFailures > 0
+                    || $0.udpSilentFailures > 0
+                    || $0.firstMegabyteSamples > 0
+                    || $0.packetLossRatio > 0
+            } ?? false) || latency != nil
+            var base = stats?.effectiveScore(now: now) ?? 0
+            if (stats?.ewmaMs ?? 0) <= 0,
+               (stats?.udpEwmaMs ?? 0) <= 0 {
+                // 只有丢包/首 MB 等惩罚项、无延迟基线时，
+                // 以当前延迟或默认 300ms 为基线，避免
+                // 惩罚项单独构成虚低评分。
+                base += Double(latency ?? 300)
+            }
+            if known { knownRawScores.append(base) }
+            // per-site 调整：本站近期失败或慢传输降级者
+            // 大幅降优先（仍可 retry，不直接剔除）。
+            var siteAdjustment = 0.0
+            if let memory {
+                if memory.failures[member] != nil {
+                    siteAdjustment += 800
+                }
+                if memory.slowDemoted[member] != nil {
+                    siteAdjustment += 800
+                }
+            }
+            let factor = policyPriorityFactorLocked(
+                member: member,
+                option: group.options["policy-priority"])
+            scored.append(SmartScoredMember(
+                member: member, node: node,
+                score: (base + siteAdjustment) * factor,
+                baseScore: base,
+                failed: stats?.isMarkedFailed ?? false,
+                index: index))
+            // 未知成员暂存 factor 于 score 占位，待已知
+            // 最佳确定后按探索分重算（见下）。
+            if !known {
+                scored[scored.count - 1].baseScore = -factor
+            }
+        }
+        guard !scored.isEmpty else { return nil }
+        // 未知成员探索分：已知最佳 + 容差，使其进入
+        // preferred 集边缘获得真实流量反馈，而非永不
+        // 被选或盲目优选；全未知时评分均为 0 按声明序。
+        if knownRawScores.isEmpty {
+            for i in scored.indices {
+                scored[i].score = 0
+                scored[i].baseScore = 0
+            }
+        } else {
+            let explore = (knownRawScores.min() ?? 0) + tolerance
+            for i in scored.indices where scored[i].baseScore < 0 {
+                let factor = -scored[i].baseScore
+                scored[i].baseScore = explore
+                scored[i].score = explore * factor
+            }
+        }
+        let healthy = scored.filter { !$0.failed }
+        let bestHealthy = healthy.map(\.score).min()
+        // preferred 集：健康且接近最佳（容差与相对 10%
+        // 取大者）。
+        var preferred: Set<String> = []
+        if let bestHealthy {
+            let margin = max(tolerance, bestHealthy * 0.1)
+            preferred = Set(healthy.filter {
+                $0.score <= bestHealthy + margin
+            }.map(\.member))
+        }
+        // 明显更快的门槛：亲和/同刻复用成员只要不比
+        // 最佳慢出此幅度就保留，避免同站出口跳变；
+        // 单次慢响应只经 EWMA 小幅影响评分，不搬站。
+        let clearlyFasterMargin = bestHealthy.map {
+            max(150, $0 * 0.5)
+        } ?? 0
+        func reusable(_ candidate: SmartScoredMember) -> Bool {
+            guard !candidate.failed, let bestHealthy,
+                  memory?.failures[candidate.member] == nil,
+                  memory?.slowDemoted[candidate.member] == nil
+            else { return false }
+            return candidate.score
+                <= bestHealthy + clearlyFasterMargin
+        }
+        var picked: SmartScoredMember?
+        // 1) per-site 亲和：本站正在用的策略优先保留，
+        //    除非另一策略明显更快或本站已失败/降级。
+        if let affinity = memory?.affinityMember,
+           let hit = scored.first(where: { $0.member == affinity }),
+           reusable(hit) {
+            picked = hit
+        }
+        // 2) 新站同刻连接复用本组刚选的策略。
+        if picked == nil, siteKey != nil,
+           memory?.affinityMember == nil,
+           (memory?.successes.isEmpty ?? true),
+           (memory?.failures.isEmpty ?? true),
+           let last = smartLastPick[group.name],
+           now.timeIntervalSince(last.at)
+               <= SmartGroupPolicy.sameMomentWindow,
+           let hit = scored.first(where: {
+               $0.member == last.member
+           }), reusable(hit) {
+            picked = hit
+        }
+        // 3) preferred 集内平滑加权（权重 1/评分）。
+        if picked == nil, !preferred.isEmpty {
+            let tier = scored.filter {
+                preferred.contains($0.member)
+            }
+            picked = tier.count == 1
+                ? tier[0]
+                : smoothWeightedPick(group: group.name, tier: tier)
+        }
+        // 4) 全部 failed：选评分最不差者，retry 其余。
+        if picked == nil {
+            picked = scored.min {
+                ($0.score, $0.index) < ($1.score, $1.index)
+            }
+        }
+        guard let picked else { return nil }
+        // retry 顺序：选中 -> preferred 其余 -> 其余健康
+        // -> failed，各档评分升序、声明序稳定。
+        func byScore(_ a: SmartScoredMember,
+                     _ b: SmartScoredMember) -> Bool {
+            (a.score, a.index) < (b.score, b.index)
+        }
+        let rest = scored.filter { $0.member != picked.member }
+        let ordered = [picked]
+            + rest.filter {
+                preferred.contains($0.member)
+            }.sorted(by: byScore)
+            + rest.filter {
+                !$0.failed && !preferred.contains($0.member)
+            }.sorted(by: byScore)
+            + rest.filter { $0.failed }.sorted(by: byScore)
+        // 消费本次选择：亲和、同刻复用、使用计数。
+        if let siteKey {
+            var updated = memory ?? SmartSiteMemory()
+            updated.affinityMember = picked.member
+            updated.affinityAt = now
+            storeSiteMemoryLocked(key: siteKey, memory: updated,
+                                  now: now)
+        }
+        smartLastPick[group.name] = (picked.member, now)
+        var stats = _latencyStats[picked.node.name]
+            ?? NodeLatencyStats()
+        stats.useCount += 1
+        stats.lastUsedAt = now
+        _latencyStats[picked.node.name] = stats
+        return (picked, ordered, preferred)
+    }
+
+    // MARK: 候选 / retry API
+
+    /// smart 组候选详情（preferred/healthy/failed 分档与
+    /// 评分），顺序即 retry 顺序、首个为本次选中。
+    /// 注意：调用消费一次选择（与 resolve 相同），数据
+    /// 路径应直接用首个候选建连、失败依次 retry 其余，
+    /// 不要再单独 resolve。非 smart 组或无可用成员
+    /// 返回 nil。
+    public func smartCandidates(
+        group name: String, targetHost: String? = nil,
+        context: RuleMatchContext = .none) -> [SmartCandidate]? {
+        lock.lock(); defer { lock.unlock() }
+        guard let rawGroup = _profile.group(named: name),
+              rawGroup.kind == .smart,
+              _groupOverrides[rawGroup.name] == nil else {
+            return nil
+        }
+        let members = assembledMembers(of: rawGroup)
+        guard !members.isEmpty else { return nil }
+        let group = preparedGroupLocked(rawGroup, members: members)
+        guard let selection = smartSelectionLocked(
+            group: group, depth: 0, targetHost: targetHost,
+            context: context, now: Date()) else { return nil }
+        let via = rawGroup.options["underlying-proxy"]
+        return selection.ordered.map { candidate in
+            SmartCandidate(
+                member: candidate.member,
+                node: applyingUnderlyingProxy(candidate.node,
+                                             via: via),
+                score: candidate.score,
+                baseScore: candidate.baseScore,
+                tier: candidate.failed
+                    ? .failed
+                    : (selection.preferred.contains(candidate.member)
+                        ? .preferred : .healthy),
+                isPicked: candidate.member
+                    == selection.picked.member)
+        }
+    }
+
+    /// 策略的 retry 候选节点列表：smart 组返回选中 +
+    /// preferred 其余 + 其余健康 + failed 的有序列表，
+    /// 数据路径建连失败/无数据死亡时依次换下一个并
+    /// 回报 recordConnectionFailure；其它策略返回
+    /// [resolve(...)] 单元素，保持既有 resolve 兼容。
+    /// 调用消费一次选择，不要与 resolve 重复调用。
+    public func resolveCandidates(
+        policy: String, targetHost: String? = nil,
+        context: RuleMatchContext = .none) -> [ProxyNode] {
+        if let candidates = smartCandidates(
+            group: policy, targetHost: targetHost,
+            context: context) {
+            return candidates.map(\.node)
+        }
+        return [resolve(policy: policy, depth: 0,
+                        targetHost: targetHost, context: context)]
+    }
+
+    // MARK: 固定 5 分钟复测（调度接线）
+
+    /// smart 组本轮应复测的成员：固定 5 分钟一轮
+    /// （SmartGroupPolicy.retestInterval，组 interval
+    /// 参数无效，由调度层计时并在到期时调用本方法 +
+    /// markSmartRetestRound）。成员超过 12 个的常规轮
+    /// 只测子集：最常用一半 + 最久未测补齐；manual
+    /// 为 true 时测全部。非 smart 组返回空。
+    public func smartRetestMembers(
+        group name: String, manual: Bool = false,
+        now: Date = Date()) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        guard let rawGroup = _profile.group(named: name),
+              rawGroup.kind == .smart else { return [] }
+        let members = assembledMembers(of: rawGroup)
+            .filter { isSmartMemberLocked($0) }
+        let limit = SmartGroupPolicy.maxMembersPerRetestRound
+        guard !manual, members.count > limit else { return members }
+        var chosen: Set<String> = []
+        let mostUsed = members.sorted {
+            let a = _latencyStats[$0], b = _latencyStats[$1]
+            if (a?.useCount ?? 0) != (b?.useCount ?? 0) {
+                return (a?.useCount ?? 0) > (b?.useCount ?? 0)
+            }
+            return (a?.lastUsedAt ?? .distantPast)
+                > (b?.lastUsedAt ?? .distantPast)
+        }
+        for member in mostUsed.prefix(limit / 2) {
+            chosen.insert(member)
+        }
+        let leastRecent = members.sorted {
+            (_latencyStats[$0]?.lastTestedAt ?? .distantPast)
+                < (_latencyStats[$1]?.lastTestedAt ?? .distantPast)
+        }
+        for member in leastRecent where chosen.count < limit {
+            chosen.insert(member)
+        }
+        return members.filter { chosen.contains($0) }
+    }
+
+    /// smart 组是否到固定 5 分钟复测时间（从未复测或
+    /// 距上轮已满 retestInterval）。调度层轮询/计时后
+    /// 测 smartRetestMembers 并 markSmartRetestRound。
+    public func smartRetestDue(
+        group name: String, now: Date = Date()) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard _profile.group(named: name)?.kind == .smart
+        else { return false }
+        guard let last = smartLastRetestRound[name] else {
+            return true
+        }
+        return now.timeIntervalSince(last)
+            >= SmartGroupPolicy.retestInterval
+    }
+
+    /// 标记 smart 组已完成一轮复测（调度层测完调用）。
+    public func markSmartRetestRound(
+        group name: String, at: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        smartLastRetestRound[name] = at
+    }
+
+    /// smart 组当前选择展示：近 1 小时最常用成员
+    /// （手册：展示的是近期最常用者，不代表每条新
+    /// 连接都走它）。无近期使用返回 nil。
+    public func smartCurrentSelection(
+        group name: String, now: Date = Date()) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard let rawGroup = _profile.group(named: name),
+              rawGroup.kind == .smart else { return nil }
+        let cutoff = now.addingTimeInterval(
+            -SmartGroupPolicy.siteMemoryTTL)
+        return assembledMembers(of: rawGroup)
+            .filter { isSmartMemberLocked($0) }
+            .filter {
+                (_latencyStats[$0]?.lastUsedAt ?? .distantPast)
+                    > cutoff
+            }
+            .max {
+                (_latencyStats[$0]?.useCount ?? 0)
+                    < (_latencyStats[$1]?.useCount ?? 0)
+            }
+    }
 }
 
 struct TemporaryRuleEntry {

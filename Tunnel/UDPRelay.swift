@@ -8,6 +8,15 @@ import CryptoKit
 // 数据路径：NEPacketTunnelFlow 读到的 IP 包经 PacketFlowPump 交给
 // UDPRelay，按规则决策分流：
 // - UDP/53 → DNSService（拦截处理，见 DNSService.swift 文件头）；
+//   但载荷被判定为 STUN/QUIC（PROTOCOL 判定，见
+//   Core/NetworkProbes.swift 的 UDPProtocolClassifier）时不进
+//   DNS 拦截，按普通 UDP 决策转发，使 PROTOCOL,STUN,REJECT
+//   之类规则在转发前命中；
+// - PROTOCOL 判定：决策前按载荷分类 STUN/QUIC/UDP 并以
+//   protocolName 传规则引擎（PROTOCOL,UDP 伞形匹配由
+//   RuleEngine 做）；block-quic 只作用于判定为 QUIC 的
+//   UDP/443（STUN over UDP/443 不被误阻断），且规则已
+//   REJECT 时以规则为准（日志记规则而非 block-quic）；
 // - DIRECT → NWConnection UDP 直连目标，响应封装回 IP/UDP 包写回 TUN；
 // - SOCKS5 → UDP ASSOCIATE（TCP 控制连接保活 + UDP 中继封装 RFC 1928）；
 // - Shadowsocks → UDP AEAD（SIP004：每包随机 salt + 地址头 + 载荷整体
@@ -360,10 +369,21 @@ final class UDPRelay {
             return
         }
 
-        // DNS 拦截：所有 UDP/53 交 DNSService（含应用自选的 8.8.8.8 等，
+        // PROTOCOL 判定（决策前）：STUN/QUIC/UDP 分类，
+        // protocolName 传规则引擎。逐包判定，443 上
+        // QUIC short header 启发式见分类器注释。
+        let protocolKind = UDPProtocolClassifier.classify(
+            segment.payload,
+            destinationPort: Int(segment.destinationPort))
+
+        // DNS 拦截：UDP/53 交 DNSService（含应用自选的 8.8.8.8 等，
         // 防止绕过规则/DoH/Fake-IP）。取舍：本想经代理节点发出的 DNS
         // 查询也会被拦截，改为按 dns-server/DoH 配置解析（见 DNSService）。
-        if segment.destinationPort == 53 {
+        // 例外：载荷判定为 STUN/QUIC 的不是 DNS 查询，不拦截，
+        // 走普通 UDP 决策，使 PROTOCOL,STUN/QUIC 规则能命中
+        // （含 REJECT 在转发前丢弃）；普通 DNS 载荷判定为 UDP，
+        // 路径不变。
+        if segment.destinationPort == 53, protocolKind == .udp {
             bump { $0.dnsPackets += 1 }
             handleDNS(parsed: parsed, segment: segment,
                       inboundBytes: inboundBytes)
@@ -373,7 +393,8 @@ final class UDPRelay {
         enqueue { [weak self] in
             guard let self else { return }
             self.releaseInboundSlot(bytes: inboundBytes)
-            self.forwardUDP(parsed: parsed, segment: segment)
+            self.forwardUDP(parsed: parsed, segment: segment,
+                            protocolKind: protocolKind)
         }
     }
 
@@ -414,7 +435,8 @@ final class UDPRelay {
     }
 
     /// 在 queue 上执行：决策 + 会话查找/创建 + 发送。
-    private func forwardUDP(parsed: ParsedIPPacket, segment: UDPSegment) {
+    private func forwardUDP(parsed: ParsedIPPacket, segment: UDPSegment,
+                            protocolKind: UDPProtocolKind) {
         guard running else { return }
 
         // 目的为假 IP 时先还原域名，按域名决策并把域名交给代理端解析；
@@ -436,7 +458,7 @@ final class UDPRelay {
         let decision = engine.decision(
             host: targetHost, port: Int(segment.destinationPort),
             context: RuleMatchContext(
-                protocolName: "UDP",
+                protocolName: protocolKind.rawValue,
                 inboundPort: Int(segment.destinationPort),
                 sourceIP: parsed.sourceString,
                 sourcePort: Int(segment.sourcePort))
@@ -447,13 +469,22 @@ final class UDPRelay {
         // auto/on/off/adaptive）。
         // MITM auto-quic-block（默认 true）：MITM 目标的
         // QUIC 恒阻断，即使 block-quic=always-allow。
-        let mitmAutoBlock = segment.destinationPort == 443
+        let mitmAutoBlock = protocolKind == .quic
+            && segment.destinationPort == 443
             && engine.profile.mitm.options["auto-quic-block"]?
                 .lowercased() != "false"
             && MITMHostnameMatcher.shouldIntercept(
                 host: targetHost, port: 443,
                 config: engine.profile.mitm)
-        if segment.destinationPort == 443,
+        // 顺序：规则决策在先——PROTOCOL,QUIC,REJECT 已
+        // REJECT 时走下方 REJECT 分支（日志记命中规则），
+        // block-quic 不抢；block-quic 只阻断判定为 QUIC
+        // 的 UDP/443，STUN/普通 UDP over 443 不误阻断。
+        // 显式 PROTOCOL,QUIC,DIRECT 仍受 block-quic
+        // 全局开关约束（既有语义不变）。
+        if protocolKind == .quic,
+           segment.destinationPort == 443,
+           node.kind != .reject,
            mitmAutoBlock
             || BlockQUICDecider.shared.shouldBlock(
             host: targetHost, node: node,
@@ -542,10 +573,21 @@ final class UDPRelay {
         sessions[key] = session
         session.start()
         session.send(payload: segment.payload)
+        // Smart UDP 静默失败：3 秒无响应记一次惩罚
+        // （会话已结束/已响应则不记）。
+        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.running,
+                  let current = self.sessions[key],
+                  current === session,
+                  !session.hasRespondedForSmart else { return }
+            self.engine.recordUDPSilentFailure(
+                node: node.name, host: targetHost)
+        }
         bump { $0.udpForwarded += 1 }
         OrbitLog.debug(.connection,
             "UDP 新会话 \(parsed.sourceString):\(segment.sourcePort) -> "
-            + "\(targetHost):\(segment.destinationPort) 经 \(node.name)（\(decision.rule)）")
+            + "\(targetHost):\(segment.destinationPort) 经 \(node.name)"
+            + "（\(decision.rule)，PROTOCOL=\(protocolKind.rawValue)）")
     }
 
     private func makeSession(key: SessionKey, node: ProxyNode,
@@ -555,8 +597,12 @@ final class UDPRelay {
         // 响应回调：回 queue 更新活跃时间并封装回包。
         // 身份校验：回调只认自己这个会话实例，旧会话的迟到回调
         // 不得误杀/冒充同 key 的新会话（holder 在建会话后回填）。
-        final class SessionHolder { weak var session: UDPSessionBase? }
+        final class SessionHolder {
+            weak var session: UDPSessionBase?
+            var responded = false
+        }
         let holder = SessionHolder()
+        let sessionStartedAt = Date()
         let onPayload: (Data) -> Void = { [weak self] payload in
             guard let self else { return }
             // 回包背压：上游洪泛而 queue 积压时丢弃新响应，
@@ -577,6 +623,15 @@ final class UDPRelay {
                       let session = self.sessions[key],
                       session === holder.session else { return }
                 session.lastActivity = Date()
+                if !holder.responded {
+                    holder.responded = true
+                    session.hasRespondedForSmart = true
+                    // Smart UDP 反馈：首响应延迟进入评分。
+                    self.engine.recordUDPResponse(
+                        node: node.name, host: targetHost,
+                        latencyMs: Date().timeIntervalSince(
+                            sessionStartedAt) * 1000)
+                }
                 self.emitResponse(payload: payload,
                                   fromAddress: parsed.destinationAddress,
                                   fromPort: segment.destinationPort,
@@ -771,6 +826,8 @@ final class UDPRelay {
 class UDPSessionBase {
     /// 最后活跃时间，只在 UDPRelay 的 queue 上读写。
     var lastActivity = Date()
+    /// Smart UDP 反馈：是否已收到首响应（queue 上读写）。
+    var hasRespondedForSmart = false
     let onPayload: (Data) -> Void
     let onFailure: (String) -> Void
 

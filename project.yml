@@ -116,6 +116,15 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(ORBIT_BUNDLE_ID)
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # 主 App 不链接 Rust 静态库（只在 Tunnel），但配置
+        # 校验在 App 进程跑：用 bundled 标记告知校验层同一
+        # 构建的 Tunnel 已编入 Rust 协议库，避免误报未编入。
+        # 与 Tunnel 共用 RUST_PROTOCOLS_ENABLED 开关（默认
+        # 1；命令行显式传 0 时两边一致关闭）。
+        RUST_PROTOCOLS_ENABLED: "1"
+        ORBIT_RUST_BUNDLED_FLAGS_0: ""
+        ORBIT_RUST_BUNDLED_FLAGS_1: "-DORBIT_RUST_PROTOCOLS_BUNDLED"
+        OTHER_SWIFT_FLAGS: "$(inherited) $(ORBIT_RUST_BUNDLED_FLAGS_$(RUST_PROTOCOLS_ENABLED))"
   Tunnel:
     type: app-extension
     platform: iOS
@@ -142,8 +151,9 @@ targets:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
     # Rust 核心（单一 workspace / 单一静态库 liborbit_rust.a，
-    # 见 docs/architecture.md）可选集成，默认关：
-    # 默认构建不依赖 Rust 工具链。两个开关独立控制编入部分：
+    # 见 docs/architecture.md）：Rust 协议库默认编入
+    # （RUST_PROTOCOLS_ENABLED=1），tun2socks 内核默认关。
+    # 两个开关独立控制编入部分：
     #   TUN2SOCKS_ENABLED=1       smoltcp TCP TUN 内核
     #   RUST_PROTOCOLS_ENABLED=1  Vision/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel 协议
     # 任一开启时构建脚本以对应 cargo features 编译门面 crate
@@ -151,7 +161,7 @@ targets:
     #   xcodebuild TUN2SOCKS_ENABLED=1 RUST_PROTOCOLS_ENABLED=1 ...
     # 运行时还可用配置 [General] tun2socks=false 关闭内核。
     preBuildScripts:
-      - name: Build Rust core static library (optional)
+      - name: Build Rust core static library
         basedOnDependencyAnalysis: false
         script: |
           if [ "$TUN2SOCKS_ENABLED" != "1" ] && [ "$RUST_PROTOCOLS_ENABLED" != "1" ]; then
@@ -210,7 +220,7 @@ targets:
         # 脚本需写 rust/target 并访问 ~/.cargo，关用户脚本沙箱。
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         TUN2SOCKS_ENABLED: "0"
-        RUST_PROTOCOLS_ENABLED: "0"
+        RUST_PROTOCOLS_ENABLED: "1"
         TUN2SOCKS_SWIFT_FLAGS_0: ""
         TUN2SOCKS_SWIFT_FLAGS_1: "-DTUN2SOCKS_ENABLED"
         RUST_PROTOCOLS_SWIFT_FLAGS_0: ""

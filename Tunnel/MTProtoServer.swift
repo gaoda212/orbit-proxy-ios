@@ -1,0 +1,601 @@
+import Foundation
+import Network
+
+/// [MTProto] 内置服务端：本机 Telegram 客户端以 MTProto proxy
+/// 方式连入（127.0.0.1:port + secret），服务端做 Obfuscated2
+/// 握手校验、按 init 内的 DC ID 选 DC endpoint、经规则引擎
+/// 决策后用 Upstream.connect 转发到 DC，双向 AES-256-CTR
+/// 解密/加密。纯逻辑（配置/secret/握手/DC 选择）在
+/// Core/MTProtoCore.swift，本文件只管监听与连接生命周期。
+///
+/// 语义与边界：
+/// - 未配置 [MTProto] / enabled=false：不监听，静默。
+/// - 配置无效（含 ee FakeTLS secret）：记 error 日志、不监听；
+///   热重载时配置变无效/被删除则停掉旧监听，不让旧 secret
+///   继续服务。
+/// - interface 通配（0.0.0.0 等）在 iOS 改绑 127.0.0.1
+///   （见 MTProtoServerConfig.bindHost）。
+/// - 握手失败（secret/tag/DC 错误）直接断开、不回任何字节。
+/// - 规则决策以 DC endpoint 的 IP:port 为目标、protocolName
+///   为 "MTProto"；REJECT 直接断开且不换其它 DC 地址绕行。
+/// - 直连 DC 前先发 transport 标识（abridged 0xef /
+///   intermediate 系 4 字节 tag），再转发解密后的载荷流；
+///   上游->客户端不带 tag，直接加密回送。
+/// - dc-config-url 配置后：启动先用持久缓存/内置快照立即
+///   监听，缓存缺失或超过 30 天时后台非阻塞拉取更新，
+///   成功后换入并持久化到 App Group 容器；失败保留旧配置。
+///   拉取走 URLSession（不经规则引擎选节点），在隧道内其
+///   流量路径由系统决定，见集成说明。
+/// - 连接数有界（128）、握手 10 秒超时、单块转发有界
+///   （NWConnectionStream 每块至多 64KB），守扩展内存上限。
+final class MTProtoServer: @unchecked Sendable {
+    private let engine: RuleEngine
+    private let queue = DispatchQueue(
+        label: "orbit.mtproto", attributes: .concurrent)
+    private let lock = NSLock()
+    /// 串行化 start/reload 的配置应用，避免并发重启竞态。
+    private let applyLock = NSLock()
+    private let selector = MTProtoDCSelector()
+    private let rateLogger = RateLimitedLogger()
+
+    private var listener: NWListener?
+    private var appliedConfig: MTProtoServerConfig?
+    /// 已应用的 dc-config-url（与 selector 当前来源对应）。
+    private var appliedDCConfigURL: URL?
+    /// 当前 selector 配置对应的缓存拉取时间（nil = 内置快照
+    /// 或尚无缓存），用于 30 天过期判定。
+    private var dcConfigFetchedAt: Date?
+    private var lastDCFetchAttempt: [String: Date] = [:]
+    private var dcUpdateTask: Task<Void, Never>?
+    /// 代际号：stop/重启后旧连接与旧 listener 回调据此失效。
+    private var generation = 0
+    private var activeIDs: Set<UUID> = []
+    private var pendingClients: [UUID: NWConnection] = [:]
+    private var relays: [UUID: Relay] = [:]
+
+    static let maxConcurrentConnections = 128
+    static let handshakeTimeout: TimeInterval = 10
+    /// 单连接最多尝试的 DC endpoint 数（失败轮换上限）。
+    static let maxEndpointAttempts = 6
+    static let dcFetchSizeLimit = 1024 * 1024
+    /// DC 配置拉取失败后的重试间隔（进程内）。
+    static let dcFetchRetryInterval: TimeInterval = 3600
+
+    init(engine: RuleEngine) { self.engine = engine }
+
+    var isRunning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return listener != nil
+    }
+
+    /// 当前监听端点描述（未运行时 nil），供诊断展示。
+    var listeningEndpoint: String? {
+        lock.lock(); defer { lock.unlock() }
+        guard listener != nil, let config = appliedConfig
+        else { return nil }
+        return "\(config.bindHost):\(config.port)"
+    }
+
+    // MARK: - 生命周期
+
+    /// 隧道启动时调用：配置了 [MTProto] 才监听。
+    func startIfConfigured() { applyCurrentConfig() }
+
+    /// 配置热重载后调用：配置未变则不动监听（仅检查 DC
+    /// 配置是否到期更新）；变了则重启监听并断开旧连接；
+    /// 配置被删除/禁用/变无效则停掉监听。
+    func reloadIfNeeded() { applyCurrentConfig() }
+
+    func stop() {
+        stopInternal()
+        lock.lock()
+        let task = dcUpdateTask
+        dcUpdateTask = nil
+        appliedDCConfigURL = nil
+        dcConfigFetchedAt = nil
+        lock.unlock()
+        task?.cancel()
+    }
+
+    private func applyCurrentConfig() {
+        applyLock.lock()
+        defer { applyLock.unlock() }
+        let parsed: MTProtoServerConfig?
+        do {
+            parsed = try MTProtoServerConfig.parse(
+                profile: engine.profile)
+        } catch {
+            OrbitLog.error(.profile, "\(error)，MTProto 服务端未启动")
+            stopInternal()
+            return
+        }
+        guard let config = parsed else {
+            if isRunning {
+                OrbitLog.info(.connection,
+                              "MTProto 服务端已停（配置已删除或禁用）")
+            }
+            stopInternal()
+            return
+        }
+        lock.lock()
+        let unchanged = listener != nil && appliedConfig == config
+        lock.unlock()
+        if unchanged {
+            maybeUpdateDCConfig(config: config)
+            return
+        }
+        restart(with: config)
+        maybeUpdateDCConfig(config: config)
+    }
+
+    private func restart(with config: MTProtoServerConfig) {
+        stopInternal()
+        prepareDCConfig(for: config)
+        for warning in config.warnings {
+            OrbitLog.warn(.profile, "[MTProto] \(warning)")
+        }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(
+            host: NWEndpoint.Host(config.bindHost),
+            port: NWEndpoint.Port(rawValue: UInt16(config.port))!)
+        let newListener: NWListener
+        do {
+            newListener = try NWListener(using: params)
+        } catch {
+            OrbitLog.error(
+                .connection,
+                "MTProto 监听创建失败 "
+                + "\(config.bindHost):\(config.port)：\(error)")
+            return
+        }
+        lock.lock()
+        generation += 1
+        let gen = generation
+        listener = newListener
+        appliedConfig = config
+        lock.unlock()
+        newListener.newConnectionHandler = { [weak self] conn in
+            guard let self else { conn.cancel(); return }
+            self.accept(client: conn, config: config, generation: gen)
+        }
+        newListener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                OrbitLog.info(
+                    .connection,
+                    "MTProto 服务端已监听 "
+                    + "\(config.bindHost):\(config.port)"
+                    + "（secret 模式 \(config.secret.mode.rawValue)）")
+            case .failed(let error):
+                OrbitLog.error(
+                    .connection,
+                    "MTProto 监听失败 "
+                    + "\(config.bindHost):\(config.port)：\(error)")
+                self.lock.lock()
+                if self.generation == gen {
+                    self.listener = nil
+                    self.appliedConfig = nil
+                }
+                self.lock.unlock()
+            case .waiting(let error):
+                OrbitLog.warn(
+                    .connection,
+                    "MTProto 监听等待中 "
+                    + "\(config.bindHost):\(config.port)：\(error)")
+            default:
+                break
+            }
+        }
+        newListener.start(queue: queue)
+    }
+
+    /// 停监听并断开全部连接（握手中的与已转发的）。
+    /// Relay 的 onFinish 仍会回调记流量，finishOnce 以
+    /// activeIDs 集合保证计数不重复扣减。
+    private func stopInternal() {
+        lock.lock()
+        generation += 1
+        let oldListener = listener
+        listener = nil
+        appliedConfig = nil
+        let pending = Array(pendingClients.values)
+        pendingClients.removeAll()
+        let activeRelays = Array(relays.values)
+        relays.removeAll()
+        activeIDs.removeAll()
+        lock.unlock()
+        oldListener?.cancel()
+        pending.forEach { $0.cancel() }
+        activeRelays.forEach { $0.close() }
+    }
+
+    private func isCurrent(generation gen: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return generation == gen && listener != nil
+    }
+
+    // MARK: - 连接处理
+
+    private func accept(client: NWConnection,
+                        config: MTProtoServerConfig,
+                        generation gen: Int) {
+        let id = UUID()
+        lock.lock()
+        let overLimit = activeIDs.count
+            >= Self.maxConcurrentConnections
+        if !overLimit {
+            activeIDs.insert(id)
+            pendingClients[id] = client
+        }
+        lock.unlock()
+        if overLimit {
+            rateLogger.log(
+                category: "mtproto-over-limit",
+                level: .warn, orbitCategory: .memory,
+                "MTProto 并发连接达上限 "
+                + "\(Self.maxConcurrentConnections)，拒绝新连接")
+            client.cancel()
+            return
+        }
+        client.start(queue: queue)
+        Task { [weak self] in
+            await self?.handle(client: client, id: id,
+                               config: config, generation: gen)
+        }
+    }
+
+    /// 连接收尾（幂等）：释放名额与待处理登记。
+    private func finishOnce(id: UUID) {
+        lock.lock()
+        activeIDs.remove(id)
+        pendingClients.removeValue(forKey: id)
+        relays.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    private func handle(client: NWConnection, id: UUID,
+                        config: MTProtoServerConfig,
+                        generation gen: Int) async {
+        let stream = NWConnectionStream(client)
+        let reader = StreamReader(stream)
+        let handshake: MTProtoHandshake
+        do {
+            let initData = try await Upstream.withHandshakeDeadline(
+                Self.handshakeTimeout,
+                onTimeout: { client.cancel() }
+            ) {
+                try await reader.readExact(
+                    MTProtoObfuscated2.initLength)
+            }
+            handshake = try MTProtoObfuscated2.accept(
+                initData: initData, secret: config.secret)
+        } catch {
+            // secret/tag/DC 错误或超时：直接断开，不回显。
+            rateLogger.log(
+                category: "mtproto-handshake",
+                level: .debug, orbitCategory: .connection,
+                "MTProto 握手失败已断开：\(error)")
+            client.cancel()
+            finishOnce(id: id)
+            return
+        }
+        guard isCurrent(generation: gen) else {
+            client.cancel()
+            finishOnce(id: id)
+            return
+        }
+
+        let candidates = selector.orderedCandidates(
+            dcID: handshake.dcID, isMedia: handshake.isMedia,
+            ipv6Enabled: config.ipv6Enabled)
+        guard !candidates.isEmpty else {
+            rateLogger.log(
+                category: "mtproto-no-endpoint",
+                level: .warn, orbitCategory: .connection,
+                "\(MTProtoError.noEndpoint(dc: handshake.dcID, media: handshake.isMedia))，已断开")
+            client.cancel()
+            finishOnce(id: id)
+            return
+        }
+
+        let (sourceIP, sourcePort) = Self.remoteEndpoint(client)
+        var lastError: Error?
+        for (attempt, endpoint) in candidates
+            .prefix(Self.maxEndpointAttempts).enumerated() {
+            guard isCurrent(generation: gen) else {
+                client.cancel()
+                finishOnce(id: id)
+                return
+            }
+            let decision = engine.decision(
+                host: endpoint.ip, port: endpoint.port,
+                context: RuleMatchContext(
+                    protocolName: "MTProto",
+                    inboundPort: config.port,
+                    sourceIP: sourceIP,
+                    sourcePort: sourcePort)
+                    .withCurrentNetwork(),
+                // 同一客户端连接的轮换重试不重复计规则命中。
+                countHit: attempt == 0)
+            let node = decision.node
+            if node.kind == .reject {
+                // REJECT 是策略决定，不换其它 DC 地址绕行。
+                rateLogger.log(
+                    category: "mtproto-reject",
+                    level: .debug, orbitCategory: .rule,
+                    "MTProto DC\(handshake.dcID) "
+                    + "\(endpoint.ip):\(endpoint.port) "
+                    + "命中 REJECT（\(decision.rule)），已断开")
+                client.cancel()
+                finishOnce(id: id)
+                return
+            }
+            do {
+                let upstream = try await Upstream.connect(
+                    node: node, targetHost: endpoint.ip,
+                    targetPort: endpoint.port, timeout: 10)
+                guard isCurrent(generation: gen) else {
+                    upstream.cancel()
+                    client.cancel()
+                    finishOnce(id: id)
+                    return
+                }
+                // 先发 transport 标识，DC 据此识别 framing；
+                // 随后 Relay 转发解密后的载荷流。
+                try await upstream.send(
+                    handshake.transport.upstreamPrefix)
+                selector.recordSuccess(endpoint)
+                let clientStream = MTProtoClientStream(
+                    base: BufferedByteStream(
+                        base: stream,
+                        initial: reader.takeBuffered()),
+                    handshake: handshake)
+                let startTime = Date()
+                let relay = Relay(
+                    client: clientStream, upstream: upstream,
+                    connectionStartedAt: startTime,
+                    onDownloadMilestone: { [weak self] isFirstMB, ms in
+                        guard let engine = self?.engine else { return }
+                        if isFirstMB {
+                            engine.recordFirstMegabyte(
+                                node: node.name, host: endpoint.ip,
+                                durationMs: ms)
+                        } else {
+                            engine.recordConnectionFirstByte(
+                                node: node.name, host: endpoint.ip,
+                                latencyMs: ms)
+                        }
+                    }
+                ) { [weak self] upload, download, failed in
+                    if failed, download == 0 {
+                        self?.engine.recordConnectionFailure(
+                            node: node.name, host: endpoint.ip)
+                    }
+                    TrafficStore.append(TrafficRecord(
+                        time: startTime, host: endpoint.ip,
+                        port: endpoint.port, rule: decision.rule,
+                        policy: node.name, upload: upload,
+                        download: download, failed: failed))
+                    self?.finishOnce(id: id)
+                }
+                lock.lock()
+                relays[id] = relay
+                pendingClients.removeValue(forKey: id)
+                lock.unlock()
+                OrbitLog.debug(
+                    .connection,
+                    "MTProto DC\(handshake.rawDCID) "
+                    + "\(handshake.transport.rawValue) -> "
+                    + "\(endpoint.ip):\(endpoint.port) "
+                    + "via \(node.name)（\(decision.rule)）")
+                relay.start()
+                return
+            } catch {
+                // 建连/首发失败：记轮换状态，试下一个候选。
+                // 注意经代理节点时 connect 成功不代表 DC 已
+                // 接受，首包后失败只能由客户端重试触发轮换。
+                selector.recordFailure(endpoint)
+                lastError = error
+                continue
+            }
+        }
+        rateLogger.log(
+            category: "mtproto-connect-failed",
+            level: .warn, orbitCategory: .connection,
+            "MTProto DC\(handshake.rawDCID) 全部候选连接失败"
+            + "（\(min(candidates.count, Self.maxEndpointAttempts)) 个）："
+            + "\(lastError.map { "\($0)" } ?? "未知错误")")
+        client.cancel()
+        finishOnce(id: id)
+    }
+
+    private static func remoteEndpoint(_ client: NWConnection)
+        -> (ip: String?, port: Int?) {
+        if case .hostPort(let host, let port) = client.endpoint {
+            return ("\(host)", Int(port.rawValue))
+        }
+        return (nil, nil)
+    }
+}
+
+// MARK: - DC 配置缓存与后台更新
+
+extension MTProtoServer {
+    /// App Group 容器内的 DC 配置缓存文件（与 TrafficStore
+    /// 等共享文件同目录；无容器时仅内存使用）。
+    private var dcCacheURL: URL? {
+        SharedConfig.containerURL?
+            .appendingPathComponent("mtproto-dc-config-cache.json")
+    }
+
+    /// 配置应用时准备 DC 配置来源：URL 未变则保持现状；
+    /// 变了则先加载该 URL 的持久缓存（过期也先用，优于
+    /// 内置快照），无缓存用内置快照；未配置 URL 回到内置。
+    private func prepareDCConfig(for config: MTProtoServerConfig) {
+        lock.lock()
+        let urlChanged = appliedDCConfigURL != config.dcConfigURL
+        lock.unlock()
+        guard urlChanged else { return }
+        lock.lock()
+        appliedDCConfigURL = config.dcConfigURL
+        dcConfigFetchedAt = nil
+        lock.unlock()
+        guard let url = config.dcConfigURL else {
+            selector.update(config: .builtin)
+            return
+        }
+        if let cache = loadDCCache(), cache.url == url.absoluteString,
+           let cached = try? cache.decodedConfig(),
+           cached.hasUsableCandidate(
+               ipv6Enabled: config.ipv6Enabled) {
+            selector.update(config: cached)
+            lock.lock()
+            dcConfigFetchedAt = cache.fetchedAt
+            lock.unlock()
+            OrbitLog.info(
+                .connection,
+                "MTProto DC 配置已加载缓存（\(cached.endpoints.count) "
+                + "个 endpoint，拉取于 \(cache.fetchedAt)）")
+        } else {
+            selector.update(config: .builtin)
+        }
+    }
+
+    /// 缓存缺失/超过 30 天时后台拉取（非阻塞监听与连接）；
+    /// 同一 URL 失败后 1 小时内不重试，防热重载刷请求。
+    private func maybeUpdateDCConfig(config: MTProtoServerConfig) {
+        guard let url = config.dcConfigURL else { return }
+        lock.lock()
+        let fetchedAt = dcConfigFetchedAt
+        let alreadyUpdating = dcUpdateTask != nil
+        let lastAttempt = lastDCFetchAttempt[url.absoluteString]
+        lock.unlock()
+        let stale = fetchedAt.map {
+            Date().timeIntervalSince($0) >= MTProtoDCConfigCache.maxAge
+        } ?? true
+        guard stale, !alreadyUpdating else { return }
+        if let lastAttempt,
+           Date().timeIntervalSince(lastAttempt)
+               < Self.dcFetchRetryInterval {
+            return
+        }
+        let ipv6Enabled = config.ipv6Enabled
+        // 持锁创建并登记任务，避免任务极快完成时其收尾
+        // 先把 dcUpdateTask 置空、随后被已完成任务覆盖，
+        // 导致后续更新被误判为进行中。
+        lock.lock()
+        lastDCFetchAttempt[url.absoluteString] = Date()
+        dcUpdateTask = Task { [weak self] in
+            await self?.fetchDCConfig(url: url,
+                                      ipv6Enabled: ipv6Enabled)
+            guard let self else { return }
+            self.lock.lock()
+            self.dcUpdateTask = nil
+            self.lock.unlock()
+        }
+        lock.unlock()
+    }
+
+    private func fetchDCConfig(url: URL, ipv6Enabled: Bool) async {
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 15
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (bytes, response) = try await URLSession.shared
+                .bytes(for: request)
+            if let http = response as? HTTPURLResponse,
+               http.statusCode != 200 {
+                throw MTProtoError.invalidDCConfig(
+                    "HTTP \(http.statusCode)")
+            }
+            var data = Data()
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count > Self.dcFetchSizeLimit {
+                    throw MTProtoError.invalidDCConfig(
+                        "响应超过 \(Self.dcFetchSizeLimit) 字节上限")
+                }
+            }
+            let fetched = try MTProtoDCConfig.parse(jsonData: data)
+            guard fetched.hasUsableCandidate(
+                ipv6Enabled: ipv6Enabled) else {
+                throw MTProtoError.invalidDCConfig(
+                    "无可用 endpoint（全部被过滤）")
+            }
+            // 配置已切换/服务端已停时不换入、不落盘，避免
+            // 旧 URL 的结果覆盖当前来源。
+            lock.lock()
+            let stillApplied = appliedDCConfigURL == url
+            if stillApplied { dcConfigFetchedAt = Date() }
+            lock.unlock()
+            guard stillApplied else { return }
+            selector.update(config: fetched)
+            saveDCCache(MTProtoDCConfigCache(
+                url: url.absoluteString, fetchedAt: Date(),
+                json: String(decoding: data, as: UTF8.self)))
+            OrbitLog.info(
+                .connection,
+                "MTProto DC 配置已更新（\(fetched.endpoints.count) "
+                + "个 endpoint，跳过 \(fetched.skippedCount) 条无效）")
+        } catch {
+            if Task.isCancelled { return }
+            rateLogger.log(
+                category: "mtproto-dc-config",
+                level: .warn, orbitCategory: .connection,
+                "MTProto DC 配置更新失败，保留现有配置：\(error)")
+        }
+    }
+
+    private func loadDCCache() -> MTProtoDCConfigCache? {
+        guard let url = dcCacheURL,
+              let data = try? Data(contentsOf: url) else { return nil }
+        return MTProtoDCConfigCache.decode(data)
+    }
+
+    private func saveDCCache(_ cache: MTProtoDCConfigCache) {
+        guard let url = dcCacheURL else {
+            OrbitLog.warnOnce(
+                "mtproto-dc-cache-no-container", .connection,
+                "MTProto DC 配置无 App Group 容器可持久化，"
+                + "本次仅内存使用")
+            return
+        }
+        do {
+            try cache.encoded().write(to: url, options: .atomic)
+        } catch {
+            OrbitLog.warn(
+                .connection,
+                "MTProto DC 配置缓存写入失败：\(error)")
+        }
+    }
+}
+
+// MARK: - 客户端侧加解密流
+
+/// 把客户端连接包成明文字节流供 Relay 使用：receive 解密
+/// 客户端->上游，send 加密上游->客户端。半关闭透传底层。
+private final class MTProtoClientStream: ByteStream,
+    @unchecked Sendable {
+    private let base: any ByteStream
+    private let handshake: MTProtoHandshake
+
+    init(base: any ByteStream, handshake: MTProtoHandshake) {
+        self.base = base
+        self.handshake = handshake
+    }
+
+    func send(_ data: Data) async throws {
+        try await base.send(handshake.encryptToClient(data))
+    }
+
+    func receive() async throws -> Data? {
+        guard let chunk = try await base.receive() else { return nil }
+        return handshake.decryptFromClient(chunk)
+    }
+
+    func cancel() { base.cancel() }
+
+    func closeWrite() async { await base.closeWrite() }
+}

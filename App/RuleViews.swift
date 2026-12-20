@@ -494,7 +494,7 @@ struct RuleEditorView: View {
         case "GEOIP": return "国家码，如 CN"
         case "IP-ASN": return "ASN 号，如 13335"
         case "DEST-PORT", "SRC-PORT", "IN-PORT": return "端口，如 443"
-        case "PROTOCOL": return "TCP / UDP / ICMP"
+        case "PROTOCOL": return "TCP / UDP / QUIC / STUN / MTProto / HTTP / HTTPS"
         case "USER-AGENT": return "UA 通配，如 *MicroMessenger*"
         case "URL-REGEX": return "URL 正则"
         case "RULE-SET", "DOMAIN-SET": return "规则集订阅 URL"

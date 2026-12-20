@@ -11,6 +11,23 @@ import Foundation
 ///   mask.icloud.com 恒阻断。
 public final class BlockQUICDecider: @unchecked Sendable {
     public static let shared = BlockQUICDecider()
+
+    /// 每策略 block-quic 合法值（手册 auto/on/off/adaptive；
+    /// true/false 为旧配置兼容形）。校验层用它对非法值明确
+    /// 报错，不把拼写错误静默当 auto。
+    public static func isValidPolicyValue(_ raw: String) -> Bool {
+        ["auto", "on", "off", "adaptive", "true", "false"]
+            .contains(raw.trimmingCharacters(in: .whitespaces)
+                .lowercased())
+    }
+
+    /// [General] block-quic 合法值。
+    public static func isValidGeneralValue(_ raw: String) -> Bool {
+        ["per-policy", "all-proxy", "all", "always-allow",
+         "true", "false"]
+            .contains(raw.trimmingCharacters(in: .whitespaces)
+                .lowercased())
+    }
     private let lock = NSLock()
     private var firstBlocked: [String: Date] = [:]
     private var tcpArrived: [String: Date] = [:]
@@ -37,7 +54,7 @@ public final class BlockQUICDecider: @unchecked Sendable {
             return true
         }
         let mode = (general["block-quic"] ?? "per-policy")
-            .lowercased()
+            .trimmingCharacters(in: .whitespaces).lowercased()
         switch mode {
         case "always-allow":
             return false
@@ -47,7 +64,7 @@ public final class BlockQUICDecider: @unchecked Sendable {
             return node.kind != .direct
         default: // per-policy
             let perPolicy = (node.option("block-quic") ?? "auto")
-                .lowercased()
+                .trimmingCharacters(in: .whitespaces).lowercased()
             switch perPolicy {
             case "on", "true":
                 return true

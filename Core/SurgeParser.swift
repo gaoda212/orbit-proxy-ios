@@ -1764,8 +1764,25 @@ public enum SurgeParser {
             dfs(g.name)
         }
 
+        // block-quic 值校验（[General] 与每策略）：非法值
+        // 明确报错，不静默当 auto/per-policy。执行语义在
+        // BlockQUICDecider + UDPRelay（UDP/443 阻断）。
+        if let raw = p.general["block-quic"], !raw.isEmpty,
+           !BlockQUICDecider.isValidGeneralValue(raw) {
+            issues.append(.init(level: .error, line: 0,
+                message: "[General] block-quic=\(raw) 无效"
+                    + "（应为 per-policy/all-proxy/all/always-allow）"))
+        }
         // 协议选项校验：未实现/不安全组合明确警告，不静默。
         for node in p.proxies {
+            if let raw = node.option("block-quic"), !raw.isEmpty,
+               !BlockQUICDecider.isValidPolicyValue(raw),
+               ![.vless, .hysteria2, .tuic, .snell, .wireguard,
+                 .tailscale, .trusttunnel].contains(node.kind) {
+                issues.append(.init(level: .error, line: 0,
+                    message: "节点 \(node.name) block-quic=\(raw) "
+                        + "无效（应为 auto/on/off/adaptive）"))
+            }
             if node.kind == .vmess {
                 let method = (node.option("encrypt-method") ?? "").lowercased()
                 if method == "none" {
@@ -1860,11 +1877,17 @@ public enum SurgeParser {
                         message: "URL-REGEX 仅普通 HTTP 请求有完整 URL，CONNECT/UDP/DNS/TUN 路径不命中：\(r.raw)"))
                 }
             case "PROTOCOL":
-                let supported = ["HTTP", "HTTPS", "TCP", "UDP", "DOH"]
+                // 手册 PROTOCOL 值集：TCP 伞形含 HTTP/HTTPS/
+                // MTProto，UDP 伞形含 QUIC/STUN（RuleEngine
+                // 伞形匹配）；STUN/QUIC 由 UDP 载荷分类判定
+                // （Core/NetworkProbes UDPProtocolClassifier）。
+                let supported = ["HTTP", "HTTPS", "TCP", "UDP",
+                                 "QUIC", "STUN", "MTPROTO", "DOH",
+                                 "DOH3", "DOQ", "DOT", "DNS"]
                 if !supported.contains(r.value.uppercased()) {
                     issues.append(.init(
                         level: .warning, line: 0,
-                        message: "PROTOCOL,\(r.value) 当前路径无法判定（支持 HTTP/HTTPS/TCP/UDP/DOH），永不命中：\(r.raw)"))
+                        message: "PROTOCOL,\(r.value) 不是手册 PROTOCOL 值（支持 HTTP/HTTPS/TCP/UDP/QUIC/STUN/MTProto/DOH/DOH3/DOQ/DOT/DNS），永不命中：\(r.raw)"))
                 }
             case "DEST-PORT", "SRC-PORT", "IN-PORT":
                 if !RuleEngine.isValidPortExpression(r.value) {
@@ -1902,8 +1925,28 @@ public enum SurgeParser {
         for (_, subs) in p.rulesetSections {
             for r in subs { validateRule(r) }
         }
-        // 服务端/网关段落平台说明（原文保留，不冒充已运行）。
+        // 服务端/网关段落：[MTProto] 内置服务端已实现
+        // （Tunnel/MTProtoServer，Obfuscated2 + DC 选择 +
+        // 规则决策转发），配置有效不再警告、无效给具体
+        // 错误；其余段落平台说明（原文保留，不冒充已运行）。
         for (section, _) in p.serverSections {
+            if section == "mtproto" {
+                do {
+                    if let config = try MTProtoServerConfig.parse(
+                        profile: p) {
+                        for warning in config.warnings {
+                            issues.append(.init(
+                                level: .warning, line: 0,
+                                message: "[MTProto] \(warning)"))
+                        }
+                    }
+                } catch {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "\(error)"))
+                }
+                continue
+            }
             let note: String
             switch section {
             case "dhcp":
@@ -1912,8 +1955,6 @@ public enum SurgeParser {
                 note = "[Ponte] 设备间访问需双端 Ponte 服务，本实现未提供，已保留原文不生效"
             case "snell server":
                 note = "[Snell Server] 内置服务端未运行（iOS 扩展监听局域网受限），已保留原文"
-            case "mtproto":
-                note = "[MTProto] 内置服务端未运行，已保留原文"
             default:
                 note = "[\(section)] 已保留原文"
             }
@@ -1966,9 +2007,10 @@ public enum SurgeParser {
         for g in p.groups {
             switch g.kind {
             case .smart:
-                issues.append(.init(
-                    level: .warning, line: 0,
-                    message: "smart 组 \(g.name) 以 EWMA 延迟+抖动评分选优，不等同 Surge Smart 的完整算法"))
+                // Smart 算法已按手册语义实现（真实连接首字节
+                // 时间加权评分/失败惩罚/per-site 记忆/retry
+                // 顺序，见 RuleEngine），不再逐组刷警告。
+                break
             case .subnet:
                 for condition in g.conditions.keys {
                     let upper = condition.uppercased()

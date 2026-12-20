@@ -69,6 +69,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var proxyServer: LocalProxyServer?
     private var localAPIServer: LocalAPIServer?
     private var socks5Server: Socks5Server?
+    /// [MTProto] 内置服务端（配置了才监听）。
+    private var mtprotoServer: MTProtoServer?
     /// App↔Tunnel 跨进程 LocalAPI RPC 服务。
     private var localAPIRPCServer: LocalAPIRPCServer?
     /// TUN 包泵 + UDP 中继（stopTunnel 时停止并释放）。
@@ -123,6 +125,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let socks5 = Socks5Server(engine: engine)
         socks5.startIfEnabled()
         socks5Server = socks5
+        // [MTProto] 内置服务端：本机 Telegram 客户端连入，
+        // 经规则决策转发到 DC（PROTOCOL,MTProto 可命中）。
+        let mtproto = MTProtoServer(engine: engine)
+        mtproto.startIfConfigured()
+        mtprotoServer = mtproto
         // 本地 HTTP API（[General] http-api = key@127.0.0.1:port）。
         // http-api-tls=true 时以 MITM CA 为 127.0.0.1 签发
         // 的叶子证书做 TLS 监听；identity 签发失败则不
@@ -361,6 +368,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         localAPIServer = nil
         socks5Server?.stop()
         socks5Server = nil
+        mtprotoServer?.stop()
+        mtprotoServer = nil
         localAPIRPCServer?.stop()
         localAPIRPCServer = nil
         LocalAPI.registerTunnelContext(LocalAPI.Context(),
@@ -405,7 +414,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 否则等满一个 interval。逐组串行测（组内并发），控制扩展内存与连接数。
     private static func latencyLoop(engine: RuleEngine, groups: [ProxyGroup]) async {
         func interval(of group: ProxyGroup) -> TimeInterval {
-            TimeInterval(max(60, group.interval ?? 600))
+            // 手册：Smart 组固定 5 分钟复测，interval 参数
+            // 对 smart 无效。
+            if group.kind == .smart { return 300 }
+            return TimeInterval(max(60, group.interval ?? 600))
         }
         var nextDue: [String: Date] = [:]
         for group in groups {
@@ -609,6 +621,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         engine.selections = selections
         engine.outboundMode = SharedConfig.outboundMode()
         engine.applyTemporaryRules(TemporaryRuleStore.load())
+        // [MTProto] 配置热重载：未变不动监听，删除/禁用/
+        // 变无效停监听（不让旧 secret 继续服务）。
+        mtprotoServer?.reloadIfNeeded()
         if let server = proxyServer {
             if !result.profile.scripts.isEmpty {
                 let adapter = ScriptHookAdapter(profile: result.profile)

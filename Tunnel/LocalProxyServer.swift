@@ -654,8 +654,26 @@ final class LocalProxyServer {
                 }
 
                 let relayKey = UUID()
-                let relay = Relay(client: clientStream, upstream: upstream,
-                                  initialUpload: initialUpload) { [weak self] upload, download, failed in
+                let relay = Relay(
+                    client: clientStream, upstream: upstream,
+                    initialUpload: initialUpload,
+                    connectionStartedAt: startTime,
+                    onDownloadMilestone: { [weak self] isFirstMB, ms in
+                        guard let engine = self?.engine else { return }
+                        if isFirstMB {
+                            engine.recordFirstMegabyte(
+                                node: node.name, host: request.host,
+                                durationMs: ms)
+                        } else {
+                            engine.recordConnectionFirstByte(
+                                node: node.name, host: request.host,
+                                latencyMs: ms)
+                        }
+                    }) { [weak self] upload, download, failed in
+                    if failed, download == 0 {
+                        self?.engine.recordConnectionFailure(
+                            node: node.name, host: request.host)
+                    }
                     ActiveRequestRegistry.shared.unregister(
                         id: relayKey.uuidString)
                     if let self {
@@ -1104,6 +1122,13 @@ final class Relay: @unchecked Sendable {
     private let client: any ByteStream
     private let upstream: any ByteStream
     private let onFinish: (Int64, Int64, Bool) -> Void
+    /// Smart 反馈里程碑：首字节 / 首 MB 到达时回调
+    /// (isFirstMegabyte, 自 connectionStartedAt 起毫秒)。
+    /// 只在两个时刻各触发一次，热路径仅整数比较。
+    private let connectionStartedAt: Date
+    private let onDownloadMilestone: ((Bool, Double) -> Void)?
+    private var reportedFirstByte = false
+    private var reportedFirstMegabyte = false
     private let lock = NSLock()
     private var upload: Int64
     private var download: Int64 = 0
@@ -1114,10 +1139,14 @@ final class Relay: @unchecked Sendable {
     private static let halfCloseGraceSeconds: UInt64 = 30
 
     init(client: any ByteStream, upstream: any ByteStream, initialUpload: Int64 = 0,
+         connectionStartedAt: Date = Date(),
+         onDownloadMilestone: ((Bool, Double) -> Void)? = nil,
          onFinish: @escaping (Int64, Int64, Bool) -> Void) {
         self.client = client
         self.upstream = upstream
         self.upload = initialUpload
+        self.connectionStartedAt = connectionStartedAt
+        self.onDownloadMilestone = onDownloadMilestone
         self.onFinish = onFinish
     }
 
@@ -1146,7 +1175,26 @@ final class Relay: @unchecked Sendable {
                 try await dst.send(data)
                 lock.lock()
                 if isUpload { upload += Int64(data.count) } else { download += Int64(data.count) }
+                var milestones: [Bool] = []
+                if !isUpload, onDownloadMilestone != nil {
+                    if !reportedFirstByte {
+                        reportedFirstByte = true
+                        milestones.append(false)
+                    }
+                    if !reportedFirstMegabyte,
+                       download >= 1_048_576 {
+                        reportedFirstMegabyte = true
+                        milestones.append(true)
+                    }
+                }
                 lock.unlock()
+                if let onDownloadMilestone, !milestones.isEmpty {
+                    let elapsedMs = Date()
+                        .timeIntervalSince(connectionStartedAt) * 1000
+                    for isFirstMegabyte in milestones {
+                        onDownloadMilestone(isFirstMegabyte, elapsedMs)
+                    }
+                }
             }
             // 正常 EOF：半关闭对端写方向，让另一方向发完剩余数据，
             // 不立即拆连接（旧行为会截断响应尾部）。

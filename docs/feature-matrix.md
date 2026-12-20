@@ -38,15 +38,16 @@
 | always-real-ip | 本次补齐 | Fake-IP 下命中域名真实解析 |
 | hijack-dns | 本次补齐 | UDP/53 恒拦截，该键作显式声明 |
 | ipv6 防泄漏开关 | 已实现 | 默认关 |
-| block-quic | 本次补齐 | all / all-proxy / per-policy（近似非 DIRECT）丢弃 UDP/443 |
+| block-quic | 本次补齐 | [General] per-policy/all-proxy/all/always-allow + 每策略 auto/on/off/adaptive（snell/tailscale 等全部节点可写，值校验）；只阻断判定为 QUIC 的 UDP/443，STUN/普通 UDP over 443 不误阻断 |
 | proxy-test-url / internet-test-url / test-timeout | 本次补齐 | 测速 URL/超时解析顺序接入 |
 | skip-proxy | 本次补齐 | NEProxySettings exceptionList |
 | loglevel | 本次补齐 | verbose/trace→debug、notify/info→info、warning→warn、error→error；OrbitLog 全局分级过滤（内存环/NSLog/落盘，error 恒记录）；App/Tunnel 按配置应用，设置页可改，LocalAPI /v1/loglevel 可查/临时改；Core 内散落 NSLog 已全量迁移 OrbitLog 分级（warnOnce 限频热路径）；App/Tunnel 层 NSLog 已全量迁移 OrbitLog 分级（逐请求类 debug、失败限流） |
 | tun2socks 开关（本实现特有） | 已实现 | Rust 内核默认关 |
-| RUST_PROTOCOLS_ENABLED 开关（本实现特有） | 本次补齐 | Vision/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel Rust 协议默认关，与 tun2socks 共用单一静态库，见 architecture.md |
+| RUST_PROTOCOLS_ENABLED 开关（本实现特有） | 本次补齐 | Rust 协议库默认编入（project.yml 默认 1），与 tun2socks 共用单一静态库只链接 Tunnel；主 App 经 bundled 标记校验不误报未编入，显式传 0 才关闭，见 architecture.md |
 | geoip-db-url / asn-db-url | 本次补齐 | 内置 DB-IP Country/ASN Lite（CC BY 4.0，CI 下载打包，mmap）；用户 URL 可覆盖并按间隔更新，=none 关闭，=bundled 强制内置 |
 | SSID Setting 段 | 本次补齐 | 手册形 `SSID:MyHome suspend=true` / `SSID:Office dns-server=…,encrypted-dns-server=off` + 旧形裸名；命中参数覆盖 [General]（DNS 启动时生效，切网重启隧道重应用），suspend=true 决策直连；SSID 经 NEHotspotNetwork 后台刷新 + App Group 共享给 Tunnel，未取得优雅降级（见 subnet 行 entitlement 说明） |
-| Ponte / Port Forwarding / DHCP / Snell Server / MTProto | 平台限制/暂缓 | iOS 扩展无法监听局域网服务/做 DHCP；服务端类功能不在代理客户端范围 |
+| Ponte / Port Forwarding / DHCP / Snell Server | 平台限制/暂缓 | iOS 扩展无法监听局域网服务/做 DHCP |
+| [MTProto] 内置服务端 | 本次补齐 | Obfuscated2 握手（dd/裸 secret，ee FakeTLS 明确不支持）、DC 选择/失败轮换、dc-config-url 缓存 30 天更新、规则决策转发（PROTOCOL,MTProto）、interface 通配 iOS 改绑 127.0.0.1；未真机 Telegram 实测 |
 | Keystore 段 | 本次补齐 | `type=p12, base64=, password=` / 旧形裸 base64 / openssh-private-key / wireguard-private-key 解析；https 及 trojan/vless/vmess TLS 节点 `client-cert=<名>` 接线（NWConnection sec_identity + SecureTransport SSLSetCertificate，含 underlying-proxy 路径；配置了却导入失败明确报错不静默）；[MITM] `ca-keystore-name`（优先 ca-p12）、`server-certificates=host:名`、`client-cert` 上行 mTLS；WireGuard `private-key-keystore-name` 接线；identity 缓存防重复导入；节点编辑器有 client-cert 入口；未真机 mTLS 实测 |
 
 ## [Proxy] 节点协议
@@ -60,7 +61,7 @@
 | ss plugin（simple-obfs http/tls、v2ray-plugin websocket） | 本次补齐 | v2ray-plugin ws（tls/host/path，mux 须 0，mode=quic 明确报错）；SIP003 插件无 UDP 线格式，UDP 使用明确报错；未与真实 obfs/v2ray-plugin 服务端实测 |
 | Trojan（TLS / WS / gRPC） | 本次补齐 | TCP + UDP ASSOCIATE（cmd=0x03，逐报地址头+长度）；udp-relay=false 明确拒绝；Rust 实现已与真实 Xray 互通（TLS TCP+UDP） |
 | VLESS（TCP/TLS/WS/gRPC） | 本次补齐 | TCP + UDP（无 flow 时 cmd=2、2 字节长度分帧）；Vision 的 UDP 走 XUDP（Mux.Cool，见下行）；udp443 变体本地策略 |
-| VLESS flow=xtls-rprx-vision | 本次补齐 | padding 编解码 Rust 实现，需 RUST_PROTOCOLS_ENABLED=1 编入（默认关）；**已与真实 Xray-core 26.11.9 互通**：REALITY+Vision TCP 200KB 回显 + 半关闭通过；UDP 经 XUDP（`v1.mux.cool:9527` + Vision padding + Mux.Cool 帧）被 Xray 接受并路由到 UDP 目标，freedom 转发回包被沙箱 UDP 限制挡住，待允许 UDP 的环境复测回显 |
+| VLESS flow=xtls-rprx-vision | 本次补齐 | padding 编解码 Rust 实现，默认构建编入 Rust 协议库；**已与真实 Xray-core 26.11.9 互通**：REALITY+Vision TCP 200KB 回显 + 半关闭通过；UDP 经 XUDP（`v1.mux.cool:9527` + Vision padding + Mux.Cool 帧）被 Xray 接受并路由到 UDP 目标，freedom 转发回包被沙箱 UDP 限制挡住，待允许 UDP 的环境复测回显 |
 | VLESS REALITY | 本次补齐 | Rust 自研 TLS 1.3 完整握手（X25519MLKEM768+X25519 双份额、session_id 密封、Ed25519 证书 HMAC+CertificateVerify+Finished、三套件 record、pbk/sid/spx/fp、Vision 对接）+ UDP（cmd=2 同连接）；需开关编入；fp 画像近似改进（套件/组/sigalgs/GREASE/扩展乱序等，非 uTLS 复刻）；HelloRetryRequest 已实现（被选组+cookie 重发 CH2，session 重密封）；REALITY+gRPC 组合已实现（gun/multi/gzip）；**已与真实 Xray-core 26.11.9 互通**：Vision / 无 flow / gRPC gun / gRPC multi 四种 TCP 均 200KB 回显 + 半关闭通过；gRPC gzip 被 Xray 直接关流（不接受 gzip 编码），`grpc_compression` 默认关；无 flow UDP cmd=2 被接受、转发被沙箱挡 |
 | Hysteria2 | 本次补齐 | Rust QUIC（需开关编入）：HTTP/3 认证/TCP/UDP 分片重组/Salamander+Gecko obfs/端口跳跃/pinSHA256；Brutal 固定速率拥塞（丢包补偿，cc=brutal 或 upload 带宽）；ECH GREASE + ech-config-list 真 ECH（自研 HPKE）；**已与真实 apernet/hysteria v2.14.1 端到端互通**（2026-12-20 复测，ptrace 注入 connect 绕沙箱 sendto 限制）：TCP 200KB + UDP 回显通过（UDP 目标 ::1；127.0.0.1 目标官方客户端同失败，环境伪影） |
 | TUIC v5 | 本次补齐 | Rust QUIC（需开关编入）：exporter 认证/TCP/UDP native+quic 双模式/分片重组/Heartbeat；reduce-rtt 启用 0-RTT early data + 会话票据缓存（重放风险自担）；ECH 同 Hy2；**已与真实 tuic-server 1.0.0 端到端互通**（2026-12-20 复测）：TCP 200KB + UDP native/quic 双模式回显通过 |
@@ -85,7 +86,7 @@
 | url-test（interval/tolerance/timeout） | 已实现 | TCP/经代理 HTTP 两种测速模式本次补齐 |
 | fallback | 已实现 | |
 | load-balance（persistent） | 本次补齐 | 可用成员轮询；persistent 同目标固定成员经 App Group 跨进程持久化（24h 过期、上限 4096 条淘汰最旧），重启/App 与 Tunnel 间保持 |
-| smart | 本次补齐 | EWMA 延迟 + 0.5×抖动评分（测速历史统计）、容差同档平滑加权轮询（SWRR）、同目标亲和不跳出口；非 Surge Smart 完整算法（无按域名学习反馈通道），校验警告 |
+| smart | 本次补齐 | 时间加权评分（真实连接首字节/URL test 同评分、抖动、丢包 50ms/1%、policy-priority 乘数）、preferred 集+平滑加权、健康/失败 retry 顺序、失败/过慢标 failed 可恢复、UDP 响应/静默失败反馈、per-site（注册域）成功/失败记忆与亲和、首 MB 慢传输降级、固定 5 分钟复测；数据路径已接反馈，校验不再逐组警告 |
 | subnet / ssid | 本次补齐 | SSID/BSSID/TYPE/default 条件 + SUBNET 规则（SSID:/BSSID:/TYPE:）；SSID/BSSID 经 NEHotspotNetwork.fetchCurrent 后台刷新、App Group 共享、决策上下文与 $network 共用；平台条件：需 Access Wi-Fi Information entitlement（须 Apple Developer 后台开启 capability 并重签 profile，仅改 entitlements 会安装失败，故默认未内置，设置页有说明）+ 精确位置/VPN 已安装等任一；未满足时 nil 优雅降级不命中；ROUTER/MCCMNC 无公开 API 不命中（校验提示）；设置页展示当前 SSID/BSSID/类型与刷新 |
 | 组嵌套、环检测 | 本次补齐 | 配置期报错 + 运行时深度上限 |
 | policy-regex-filter | 本次补齐 | 组解析时按正则过滤成员，过滤为空保留原成员 |
@@ -102,7 +103,7 @@
 | IP-ASN（含 UNKNOWN） | 本次补齐 | 需 asn-db-url ASN MMDB |
 | DEST-PORT（范围/比较表达式） | 本次补齐 | |
 | SRC-PORT / IN-PORT / SRC-IP | 本次补齐 | HTTP/UDP/DNS/TUN 路径按可得上下文填充 |
-| PROTOCOL（HTTP/HTTPS/TCP/UDP/DOH） | 本次补齐 | QUIC/STUN/DOQ 等无法判定不命中并警告 |
+| PROTOCOL（HTTP/HTTPS/TCP/UDP/QUIC/STUN/MTProto/DOH/DOH3/DOQ/DOT/DNS） | 本次补齐 | UDP 载荷分类判定 STUN（RFC5389/3489）/QUIC（long header 验版、short header 仅 443 启发式）；TCP 伞形含 HTTP/HTTPS/MTProto、UDP 伞形含 QUIC/STUN；SOCKS5 UDP 同分类 |
 | USER-AGENT | 本次补齐 | 仅 HTTP 代理路径且客户端带 UA |
 | URL-REGEX | 本次补齐 | 仅普通 HTTP 完整 URL |
 | PROCESS-NAME / DEVICE-NAME / MAC-ADDRESS | 平台限制 | iOS 无公开 API，永不命中 + 校验警告 |

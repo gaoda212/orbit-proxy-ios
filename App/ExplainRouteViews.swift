@@ -544,12 +544,12 @@ struct ExplainRouteView: View {
     @EnvironmentObject var state: AppState
     @State private var host = ""
     @State private var port = "443"
-    @State private var transportIndex = 0  // 0 TCP / 1 UDP
+    @State private var transportIndex = 0  // TCP/UDP/STUN/QUIC
     @State private var result: RouteExplanation?
     @State private var isRunning = false
 
     private var transport: String {
-        transportIndex == 0 ? "TCP" : "UDP"
+        ["TCP", "UDP", "STUN", "QUIC"][min(max(transportIndex, 0), 3)]
     }
     private var parsed: ExplainRouteInput.Parsed? {
         ExplainRouteInput.parse(host: host, port: port)
@@ -580,6 +580,10 @@ struct ExplainRouteView: View {
                               systemImage: "arrow.left.arrow.right"),
                         .init(title: "UDP",
                               systemImage: "bolt.horizontal"),
+                        .init(title: "STUN",
+                              systemImage: "phone.connection"),
+                        .init(title: "QUIC",
+                              systemImage: "bolt.fill"),
                     ],
                     selection: $transportIndex,
                     tint: OrbitTheme.accent)

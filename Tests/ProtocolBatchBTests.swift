@@ -60,8 +60,10 @@ final class VisionConfigTests: XCTestCase {
         let result = SurgeParser.parse(profile)
         let node = result.profile.proxy(named: "VL")
         XCTAssertEqual(node?.option("flow"), "xtls-rprx-vision")
-        // 未编译 Rust 库时校验给出警告（非静默）；已编译则无此警告。
-        if !RustProtocols.isCompiledIn {
+        // 本构建未编入 Rust 库时校验给出警告（非静默）；
+        // 默认构建编入（isBundled，App 校验进程不链接 FFI
+        // 也不误报）。
+        if !RustProtocols.isBundled {
             XCTAssertTrue(result.issues.contains {
                 $0.message.contains("RUST_PROTOCOLS_ENABLED")
             })
@@ -84,11 +86,14 @@ final class VisionConfigTests: XCTestCase {
             "sid": "a1b2", "fp": "chrome",
             "flow": "xtls-rprx-vision",
         ])
-        // 参数合法：已编译 Rust 库时校验通过并返回 flow；
-        // 未编译时明确报未编译（不静默降级）。
-        if RustProtocols.isCompiledIn {
-            XCTAssertEqual(try! RustProtocols.validateVLESS(node: node),
-                           "xtls-rprx-vision")
+        // 参数合法：当前进程链接 FFI 时校验通过并返回 flow；
+        // 未链接时明确报未编译（不静默降级）。配置校验走
+        // requireFFI=false，只看本构建是否编入。
+        if RustProtocols.isBundled {
+            XCTAssertEqual(
+                try! RustProtocols.validateVLESS(
+                    node: node, requireFFI: false),
+                "xtls-rprx-vision")
         } else {
             XCTAssertThrowsError(
                 try RustProtocols.validateVLESS(node: node)) {
