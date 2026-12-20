@@ -520,12 +520,12 @@ enum RustProtocols {
                     "snell 节点 \(node.name) 缺少 psk")
             }
             dict["psk"] = psk
-            let allowed: Set<String> = [
+            let allowed: Set<String> = Set([
                 "psk", "version", "obfs", "obfs-host", "obfs-uri",
                 "reuse", "udp-port", "mode", "tfo", "udp-relay",
                 "test-url", "password", "username", "block-quic",
                 "underlying-proxy",
-            ].union(shadowTLSOptions)
+            ]).union(shadowTLSOptions)
             try rejectUnknownOptions(node: node, allowed: allowed)
             if node.boolOption("tfo") {
                 throw Upstream.UpstreamError.badNode(
