@@ -38,7 +38,7 @@ jobs:
         run: cargo test --workspace --all-features --locked
 
   build:
-    runs-on: macos-15-intel
+    runs-on: [self-hosted, macOS, X64]
     env:
       TUN2SOCKS_ENABLED: ${{ inputs.enable_tun2socks && '1' || '0' }}
       RUST_PROTOCOLS_ENABLED: '1'
