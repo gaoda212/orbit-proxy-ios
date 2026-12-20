@@ -117,18 +117,25 @@ struct ProxyQualityView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var traffic: TrafficState
 
+    /// 按策略聚合请求/失败数。ViewBuilder 里不能写 for 循环，
+    /// 聚合放计算属性；只读已发布的内存记录，不做 IO。
+    private var stats: [String: (total: Int, failed: Int)] {
+        var result: [String: (total: Int, failed: Int)] = [:]
+        for record in traffic.records {
+            var entry = result[record.policy] ?? (0, 0)
+            entry.total += 1
+            if record.failed { entry.failed += 1 }
+            result[record.policy] = entry
+        }
+        return result
+    }
+
     var body: some View {
         // 延迟/记录都用已发布的内存状态：旧实现每次 body 重算
         // 都同步读 UserDefaults + flock 读文件解码 500 条记录，
         // 且逐节点 filter 全部记录（O(节点×记录)），滑动即卡。
         let latencies = state.latencies
-        var stats: [String: (total: Int, failed: Int)] = [:]
-        for record in traffic.records {
-            var entry = stats[record.policy] ?? (0, 0)
-            entry.total += 1
-            if record.failed { entry.failed += 1 }
-            stats[record.policy] = entry
-        }
+        let stats = stats
         List {
             if state.profile.proxies.isEmpty {
                 EmptyStateView(systemImage: "gauge.with.dots.needle.50percent",

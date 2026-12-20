@@ -11,6 +11,10 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 
 ## 当前状态（2026-12-20）
 
+- **编译修复**：节点质量页 `ProxyQualityView` 的请求/失败
+  聚合 for 循环移出 `body`（ViewBuilder 不允许控制流语句），
+  改为计算属性；全仓已排查 body/@ViewBuilder 内同类
+  for/while，无其它残留（其余均在普通函数或 .task 闭包）。
 - **编译修复**：`DNSService.handle` 的可选入站端口传给
   非可选 `resolve` 时以 53 兜底解包；全仓已排查
   `inboundPort`/`sourcePort` 同类可选传参，无其它残留。
