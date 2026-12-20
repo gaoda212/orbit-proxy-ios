@@ -77,9 +77,9 @@ struct OrbitControlWidget: ControlWidget {
                 "Orbit",
                 isOn: isOn,
                 action: OrbitControlToggleIntent()
-            ) {
-                Label(isOn ? "Orbit 已连接" : "Orbit 未连接",
-                      systemImage: isOn
+            ) { on in
+                Label(on ? "Orbit 已连接" : "Orbit 未连接",
+                      systemImage: on
                           ? "shield.fill" : "shield.slash")
             }
             .tint(Color.indigo)
