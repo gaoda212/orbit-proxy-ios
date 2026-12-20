@@ -16,8 +16,8 @@ import Foundation
 /// 含 @format "\(...)" 形）与日期函数（now/todate/fromdate/
 /// gmtime/localtime/mktime/strptime/strftime/strflocaltime）。
 /// 未实现（明确报错、规则不生效，不假装）：$__loc__/
-/// input/inputs（单 body 无输入流）、模块 import/include、
-/// as 解构模式（as [$a] / as {$a}）。
+/// input/inputs（单 body 无输入流）、模块 import/include。
+/// as 解构模式（as [$a, [$b]] / as {$a, k: [$c]}，含 ?// 备选模式）已实现。
 /// 求值有步数与输出数上限，防恶意表达式卡死 Tunnel。
 public enum JQEngine {
     public enum JQError: Error, Equatable, CustomStringConvertible {
@@ -425,6 +425,14 @@ private struct JSONValueParser {
 
 // MARK: - AST
 
+/// as 绑定模式：$x / [$a, [$b]] / {$a, k: [$c]} / 备选 ?//。
+indirect enum JQPattern {
+    case variable(String)
+    case array([JQPattern])
+    case object([(String, JQPattern)])
+    case alternative([JQPattern])
+}
+
 indirect enum JQExpr {
     case identity
     case literal(JQValue)
@@ -446,13 +454,13 @@ indirect enum JQExpr {
     case ifElse([(JQExpr, JQExpr)], JQExpr?)
     case tryCatch(JQExpr, JQExpr?)
     case optional(JQExpr)                    // expr?
-    case bind(JQExpr, String, JQExpr)        // expr as $x | body
+    case bind(JQExpr, JQPattern, JQExpr)        // expr as $x | body
     case call(String, [JQExpr])              // 内置函数（参数为表达式）
     /// def name(params): body; rest。params 为 (名, 是否 $值参数)；
     /// 裸名参数是过滤器闭包（在调用点环境求值）。
     case define(String, [(String, Bool)], JQExpr, JQExpr)
-    case reduce(JQExpr, String, JQExpr, JQExpr)
-    case foreach(JQExpr, String, JQExpr, JQExpr, JQExpr?)
+    case reduce(JQExpr, JQPattern, JQExpr, JQExpr)
+    case foreach(JQExpr, JQPattern, JQExpr, JQExpr, JQExpr?)
     case format(String)                      // @csv 等
 }
 
@@ -780,12 +788,10 @@ private struct JQParser {
         var left = try parseComma()
         // expr as $x | body
         if matchIdent("as") {
-            guard case .variable(let name)? = advance() else {
-                throw JQEngine.JQError.parse("as 后需 $变量")
-            }
+            let pattern = try parsePattern()
             try expectSymbol("|")
             let body = try parsePipe()
-            return .bind(left, name, body)
+            return .bind(left, pattern, body)
         }
         if matchSymbol("|") {
             let right = try parsePipe()
@@ -834,12 +840,7 @@ private struct JQParser {
             throw JQEngine.JQError.parse(
                 "\(foreach ? "foreach" : "reduce") 后缺 as")
         }
-        if current == .symbol("[") || current == .symbol("{") {
-            throw JQEngine.JQError.unsupported("as 解构模式")
-        }
-        guard case .variable(let name)? = advance() else {
-            throw JQEngine.JQError.parse("as 后需 $变量")
-        }
+        let name = try parsePattern()
         try expectSymbol("(")
         let initial = try parsePipe()
         try expectSymbol(";")
@@ -852,6 +853,64 @@ private struct JQParser {
         return foreach
             ? .foreach(source, name, initial, update, extract)
             : .reduce(source, name, initial, update)
+    }
+
+    /// as 模式：$x / [模式, ...] / {$a, k: 模式, "k": 模式}，
+    /// 顶层可 ?// 备选（前一模式匹配失败时试下一模式）。
+    mutating func parsePattern() throws -> JQPattern {
+        var alternatives = [try parseSinglePattern()]
+        while matchSymbol("?//") {
+            alternatives.append(try parseSinglePattern())
+        }
+        return alternatives.count == 1
+            ? alternatives[0] : .alternative(alternatives)
+    }
+
+    mutating func parseSinglePattern() throws -> JQPattern {
+        if case .variable(let name)? = current {
+            pos += 1
+            return .variable(name)
+        }
+        if matchSymbol("[") {
+            var items: [JQPattern] = []
+            if !matchSymbol("]") {
+                while true {
+                    items.append(try parsePattern())
+                    if matchSymbol(",") { continue }
+                    try expectSymbol("]")
+                    break
+                }
+            }
+            return .array(items)
+        }
+        if matchSymbol("{") {
+            var entries: [(String, JQPattern)] = []
+            if !matchSymbol("}") {
+                while true {
+                    if case .variable(let name)? = current {
+                        pos += 1
+                        entries.append((name, .variable(name)))
+                    } else if case .ident(let key)? = current {
+                        pos += 1
+                        try expectSymbol(":")
+                        entries.append((key, try parsePattern()))
+                    } else if case .stringParts(let parts)? = current,
+                              parts.count == 1, parts[0].1 == nil {
+                        pos += 1
+                        try expectSymbol(":")
+                        entries.append((parts[0].0, try parsePattern()))
+                    } else {
+                        throw JQEngine.JQError.parse(
+                            "对象模式应为 $变量 或 键: 模式")
+                    }
+                    if matchSymbol(",") { continue }
+                    try expectSymbol("}")
+                    break
+                }
+            }
+            return .object(entries)
+        }
+        throw JQEngine.JQError.parse("as 后需 $变量或解构模式")
     }
 
     mutating func parseComma() throws -> JQExpr {
@@ -1207,6 +1266,50 @@ final class JQEvaluator {
     var functions: [String: JQFunctionDef] = [:]
     init(context: JQContext) { self.context = context }
 
+    /// 把值按 as 模式绑定进变量表。数组模式要求数组（缺位为
+    /// null）、对象模式要求对象（缺键为 null），类型不符抛
+    /// runtime 错误；?// 备选逐个尝试、全部失败抛最后一个。
+    func bindPattern(_ pattern: JQPattern, value: JQValue,
+                     into variables: inout [String: JQValue]) throws {
+        switch pattern {
+        case .variable(let name):
+            variables[name] = value
+        case .array(let items):
+            guard case .array(let elements) = value else {
+                throw JQEngine.JQError.runtime(
+                    "无法用数组模式解构 \(value.typeName)")
+            }
+            for (i, item) in items.enumerated() {
+                try bindPattern(
+                    item,
+                    value: i < elements.count ? elements[i] : .null,
+                    into: &variables)
+            }
+        case .object(let entries):
+            guard case .object(let pairs) = value else {
+                throw JQEngine.JQError.runtime(
+                    "无法用对象模式解构 \(value.typeName)")
+            }
+            for (key, sub) in entries {
+                let found = pairs.first { $0.0 == key }?.1 ?? .null
+                try bindPattern(sub, value: found, into: &variables)
+            }
+        case .alternative(let options):
+            var lastError: Error?
+            for option in options {
+                var trial = variables
+                do {
+                    try bindPattern(option, value: value, into: &trial)
+                    variables = trial
+                    return
+                } catch {
+                    lastError = error
+                }
+            }
+            if let lastError { throw lastError }
+        }
+    }
+
     func eval(_ expr: JQExpr, input: JQValue,
               variables: [String: JQValue]) throws -> [JQValue] {
         try context.tick()
@@ -1394,7 +1497,7 @@ final class JQEvaluator {
             for value in try eval(source, input: input,
                                   variables: variables) {
                 var bound = variables
-                bound[name] = value
+                try bindPattern(name, value: value, into: &bound)
                 outputs += try eval(body, input: input,
                                     variables: bound)
             }
@@ -1426,7 +1529,7 @@ final class JQEvaluator {
                 var next: [JQValue] = []
                 for state in states {
                     var bound = variables
-                    bound[name] = item
+                    try bindPattern(name, value: item, into: &bound)
                     let outputs = try eval(
                         update, input: state, variables: bound)
                     next.append(outputs.last ?? .null)
@@ -1450,7 +1553,7 @@ final class JQEvaluator {
                 var next: [JQValue] = []
                 for state in states {
                     var bound = variables
-                    bound[name] = item
+                    try bindPattern(name, value: item, into: &bound)
                     next += try eval(update, input: state,
                                      variables: bound)
                 }
@@ -1463,7 +1566,8 @@ final class JQEvaluator {
                     if let extract {
                         // extract 可见本轮 $x（jq 语义实测）。
                         var bound = variables
-                        bound[name] = item
+                        try bindPattern(name, value: item,
+                                        into: &bound)
                         outputs += try eval(
                             extract, input: state,
                             variables: bound)

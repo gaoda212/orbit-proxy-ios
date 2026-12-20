@@ -19,11 +19,14 @@ struct SettingsView: View {
     @State private var showRejectErrorPage = true
     @State private var rpcMessage: String?
 
-    private var appVersion: String {
+    /// 版本号进程内不变，只查一次 Bundle。
+    private static let cachedVersion: String = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         return "\(version ?? "0.1.0") (\(build ?? "1"))"
-    }
+    }()
+
+    private var appVersion: String { Self.cachedVersion }
 
     var body: some View {
         NavigationStack {
@@ -310,6 +313,17 @@ struct MITMSettingsView: View {
     @EnvironmentObject var state: AppState
     /// Tunnel 已发布的 MITM CA 证书（DER）；nil 表示尚未生成。
     @State private var caDER: Data?
+    /// 指纹与导出文件在刷新时算一次：旧实现 body 内每次
+    /// 求值都做 SHA-256 并把 .cer 写一遍临时文件，
+    /// 主线程 IO 随每次发布重复执行。
+    @State private var caFingerprint: String?
+    @State private var caFileURL: URL?
+
+    private func refreshCA() {
+        caDER = SharedConfig.loadMITMCACertificateDER()
+        caFingerprint = caDER.map(Self.fingerprint)
+        caFileURL = caDER.flatMap(Self.writeCAFile)
+    }
 
     var body: some View {
         List {
@@ -321,7 +335,7 @@ struct MITMSettingsView: View {
         }
         .orbitListStyle(accent: OrbitTheme.accent)
         .navigationTitle("MITM CA 证书")
-        .onAppear { caDER = SharedConfig.loadMITMCACertificateDER() }
+        .onAppear { refreshCA() }
     }
 
     // MARK: - MITM CA
@@ -373,7 +387,7 @@ struct MITMSettingsView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(OrbitTheme.success)
                 }
-                Text("SHA-256 指纹：\(Self.fingerprint(caDER))")
+                Text("SHA-256 指纹：\(caFingerprint ?? "")")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
                     .lineSpacing(2)
@@ -383,7 +397,7 @@ struct MITMSettingsView: View {
                                                  style: .continuous)
                         .fill(Color.secondary.opacity(0.08)))
                     .textSelection(.enabled)
-                if let fileURL = Self.writeCAFile(caDER) {
+                if let fileURL = caFileURL {
                     ShareLink(item: fileURL) {
                         OrbitIconLabel(title: "导出 CA 证书（.cer）",
                                        systemImage: "square.and.arrow.up",
@@ -407,7 +421,7 @@ struct MITMSettingsView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Button {
-                caDER = SharedConfig.loadMITMCACertificateDER()
+                refreshCA()
             } label: {
                 OrbitIconLabel(title: "刷新 CA 状态",
                                systemImage: "arrow.clockwise", tint: .blue)
@@ -483,10 +497,14 @@ struct AboutView: View {
 
     /// 内置数据署名（CC BY 4.0 等许可证要求，见
     /// Resources/Data/LICENSES.md，随数据打包）。
+    /// 是否打包进程内不变，查一次缓存（body 不再查文件系统）。
+    private static let geoIPBundled =
+        BundledData.url(for: .geoIPCountry) != nil
+
     private var dataSourcesSection: some View {
         Section {
             LabeledContent("GeoIP / ASN 库",
-                           value: BundledData.url(for: .geoIPCountry) != nil
+                           value: Self.geoIPBundled
                                ? "DB-IP Lite（内置）" : "未打包")
             Text("IP Geolocation by DB-IP (db-ip.com)，"
                  + "licensed under CC BY 4.0。")
@@ -610,7 +628,7 @@ struct AutomationSettingsView: View {
         Section {
             HStack(spacing: 10) {
                 OrbitIconBadge(systemImage: "rectangle.3.group.fill",
-                               tint: .pink, size: 30)
+                               tint: .pink)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Orbit 小组件")
                         .font(.subheadline.weight(.medium))
@@ -635,7 +653,7 @@ struct AutomationSettingsView: View {
         Section {
             HStack(spacing: 10) {
                 OrbitIconBadge(systemImage: "bolt.fill",
-                               tint: .orange, size: 30)
+                               tint: .orange)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("快捷指令")
                         .font(.subheadline.weight(.medium))

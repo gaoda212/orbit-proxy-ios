@@ -33,6 +33,9 @@ final class LocalProxyServer {
     /// 防止连接洪泛把扩展撑爆被系统杀。
     static let maxConcurrentConnections = 256
     private var activeConnections = 0
+    /// 高频失败限流日志（连接/脚本失败随请求出现，
+    /// 防 OrbitLog 落盘 IO 放大；静态供 static 转发路径共用）。
+    private static let rateLogger = RateLimitedLogger()
 
     private func rewriteEngines(for profile: Profile)
         -> (url: URLRewriteEngine, header: HeaderRewriteEngine,
@@ -48,7 +51,7 @@ final class LocalProxyServer {
         let body = BodyRewriteEngine(rules: profile.bodyRewrites)
         for raw in url.invalidRules + header.invalidRules
             + mapLocal.invalidRules + body.invalidRules {
-            NSLog("[Orbit] 重写规则正则无效，已跳过：\(raw)")
+            OrbitLog.warn(.profile, "重写规则正则无效，已跳过：\(raw)")
         }
         engineCache = (profile, url, header, mapLocal, body)
         return (url, header, mapLocal, body)
@@ -67,7 +70,7 @@ final class LocalProxyServer {
             do {
                 _ = try caStore.ensureCA()
             } catch {
-                NSLog("[Orbit] MITM CA 预生成失败：\(error)")
+                OrbitLog.error(.mitm, "MITM CA 预生成失败：\(error)")
             }
         }
     }
@@ -113,7 +116,9 @@ final class LocalProxyServer {
             self.handle(client: conn)
         }
         listener.stateUpdateHandler = { state in
-            if case .failed(let e) = state { NSLog("[Orbit] 本地代理监听失败：\(e)") }
+            if case .failed(let e) = state {
+                OrbitLog.error(.connection, "本地代理监听失败：\(e)")
+            }
         }
         listener.start(queue: queue)
         self.listener = listener
@@ -141,7 +146,7 @@ final class LocalProxyServer {
         params.requiredLocalEndpoint = .hostPort(
             host: "0.0.0.0", port: NWEndpoint.Port(rawValue: port)!)
         guard let wifi = try? NWListener(using: params) else {
-            NSLog("[Orbit] Wi-Fi 访问监听创建失败 :\(port)")
+            OrbitLog.error(.connection, "Wi-Fi 访问监听创建失败 :\(port)")
             return
         }
         wifi.newConnectionHandler = { [weak self] conn in
@@ -150,7 +155,7 @@ final class LocalProxyServer {
         }
         wifi.start(queue: queue)
         wifiListener = wifi
-        NSLog("[Orbit] Wi-Fi 访问代理已监听 0.0.0.0:\(port)")
+        OrbitLog.info(.connection, "Wi-Fi 访问代理已监听 0.0.0.0:\(port)")
     }
 
     private func connectionEnded() {
@@ -232,7 +237,8 @@ final class LocalProxyServer {
                     let rewrite = engines.url.decide(url: request.target)
                     if let synthetic = rewrite.syntheticResponse() {
                         let payload = synthetic.serialized()
-                        NSLog("[Orbit] URL Rewrite 命中 \(request.target)：\(rewrite.matchedRule ?? "")")
+                        OrbitLog.debug(.rule,
+                            "URL Rewrite 命中 \(request.target)：\(rewrite.matchedRule ?? "")")
                         try? await clientStream.send(payload)
                         TrafficStore.append(TrafficRecord(
                             time: startTime, host: request.host, port: request.port,
@@ -247,7 +253,7 @@ final class LocalProxyServer {
                 if !request.isConnect,
                    let mapped = engines.mapLocal.decide(url: request.target) {
                     let payload = mapped.response.serialized()
-                    NSLog("[Orbit] Map Local 命中 \(request.target)：\(mapped.rule)")
+                    OrbitLog.debug(.rule, "Map Local 命中 \(request.target)：\(mapped.rule)")
                     try? await clientStream.send(payload)
                     TrafficStore.append(TrafficRecord(
                         time: startTime, host: request.host, port: request.port,
@@ -275,7 +281,10 @@ final class LocalProxyServer {
                             body: collected)
                         effectiveRest = Data()
                     } catch {
-                        NSLog("[Orbit] 请求体收集失败 \(request.target)：\(error)")
+                        Self.rateLogger.log(
+                            category: "body-collect-fail", level: .warn,
+                            orbitCategory: .connection,
+                            "请求体收集失败 \(request.target)：\(error)")
                         try? await clientStream.send(Data(
                             "HTTP/1.1 413 Payload Too Large\r\n\r\n".utf8))
                         client.cancel(); return
@@ -319,7 +328,8 @@ final class LocalProxyServer {
                                 download: Int64(payload.count), failed: false))
                             client.cancel(); return
                         case .abort(let reason):
-                            NSLog("[Orbit] 脚本中断请求 \(request.target)：\(reason)")
+                            OrbitLog.debug(.script,
+                                "脚本中断请求 \(request.target)：\(reason)")
                             try? await clientStream.send(Data(
                                 "HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
                             client.cancel(); return
@@ -356,7 +366,10 @@ final class LocalProxyServer {
                             }
                         }
                     } catch {
-                        NSLog("[Orbit] http-request 脚本失败，放行：\(error)")
+                        Self.rateLogger.log(
+                            category: "http-request-script-fail",
+                            level: .warn, orbitCategory: .script,
+                            "http-request 脚本失败，放行：\(error)")
                     }
                 }
 
@@ -384,8 +397,8 @@ final class LocalProxyServer {
                           let to = HTTPProxyRequest.splitHostPort(
                             rewrite.to, defaultPort: -1)
                     else { continue }
-                    NSLog("[Orbit] IP Rewrite \(request.host)"
-                          + " -> \(rewrite.to)")
+                    OrbitLog.debug(.rule,
+                        "IP Rewrite \(request.host) -> \(rewrite.to)")
                     request.host = to.0
                     if to.1 != -1 { request.port = to.1 }
                     break
@@ -407,7 +420,8 @@ final class LocalProxyServer {
                 let node = decision.node
                 BlockQUICDecider.shared.noteTCP(host: request.host)
                 recordContext = (request.host, request.port, decision.rule, node.name)
-                NSLog("[Orbit] \(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
+                OrbitLog.debug(.connection,
+                    "\(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
                 if node.kind == .reject {
                     // REJECT 族语义：自动升级 DROP、错误页、
                     // TINYGIF/DICT/200 合成响应（明文 HTTP）；
@@ -478,7 +492,10 @@ final class LocalProxyServer {
                                 download: result.download, failed: result.failed))
                         }
                     } catch {
-                        NSLog("[Orbit] MITM 启动失败（\(request.host)），回退透传：\(error)")
+                        Self.rateLogger.log(
+                            category: "mitm-start-fail", level: .warn,
+                            orbitCategory: .mitm,
+                            "MITM 启动失败（\(request.host)），回退透传：\(error)")
                     }
                     if let splice {
                         lock.lock(); terminators[terminatorKey] = terminator; lock.unlock()
@@ -528,7 +545,8 @@ final class LocalProxyServer {
                 } else if node.kind == .http || node.kind == .https {
                     // Header Rewrite（http-request 阶段）先作用于请求头。
                     var effectiveHead = request.head
-                    if engines.header.hasRules(phase: .request),
+                    if engines.header.hasRules(phase: .request,
+                                          url: request.target),
                        var parsed = HTTPHead.parse(Data(request.head.utf8)) {
                         parsed.headers = engines.header.apply(
                             phase: .request, url: request.target, headers: parsed.headers)
@@ -569,7 +587,8 @@ final class LocalProxyServer {
                     upstreamRef = upstream
                     // Header Rewrite（http-request 阶段）后改 origin-form。
                     var effectiveHead = request.head
-                    if engines.header.hasRules(phase: .request),
+                    if engines.header.hasRules(phase: .request,
+                                          url: request.target),
                        var parsed = HTTPHead.parse(Data(request.head.utf8)) {
                         parsed.headers = engines.header.apply(
                             phase: .request, url: request.target, headers: parsed.headers)
@@ -587,11 +606,15 @@ final class LocalProxyServer {
                 // 响应阶段处理（普通 HTTP）：仅当 Body/Header Rewrite
                 // 或 http-response 脚本命中该 URL 时才走缓冲/组帧
                 // 路径并关连接；否则流式 Relay 保 keep-alive。
+                // Header Rewrite 必须按 URL 命中判断（hasRules
+                // phase:url:），不能只看「配了任意响应头规则」
+                // 就把全部响应拖进缓冲路径。
                 // Upgrade 请求（WebSocket 等）不缓冲，走 Relay 原始转发。
                 let responseWorkNeeded =
                     engines.body.matches(phase: "http-response",
                                          url: request.target)
-                    || engines.header.hasRules(phase: .response)
+                    || engines.header.hasRules(phase: .response,
+                                               url: request.target)
                     || (scriptHook?.mitmHasResponseScripts(
                         url: request.target) ?? false)
                 let isUpgradeRequest = request.head.lowercased()
@@ -613,7 +636,10 @@ final class LocalProxyServer {
                             requestBodyPreview: collectedRequestBody
                                 .flatMap { String(data: $0, encoding: .utf8) }))
                     } catch {
-                        NSLog("[Orbit] 响应体改写转发失败 \(request.target)：\(error)")
+                        Self.rateLogger.log(
+                            category: "buffered-response-fail",
+                            level: .warn, orbitCategory: .connection,
+                            "响应体改写转发失败 \(request.target)：\(error)")
                         TrafficStore.append(TrafficRecord(
                             time: startTime, host: request.host,
                             port: request.port, rule: decision.rule,
@@ -649,7 +675,10 @@ final class LocalProxyServer {
                 }
                 relay.start()
             } catch {
-                NSLog("[Orbit] 代理连接失败：\(error)")
+                Self.rateLogger.log(
+                    category: "proxy-connect-fail", level: .warn,
+                    orbitCategory: .connection,
+                    "代理连接失败：\(error)")
                 if let ctx = recordContext {
                     TrafficStore.append(TrafficRecord(time: startTime, host: ctx.host,
                                                       port: ctx.port, rule: ctx.rule,
@@ -848,7 +877,10 @@ final class LocalProxyServer {
                     } catch let error as Upstream.UpstreamError {
                         throw error
                     } catch {
-                        NSLog("[Orbit] http-response 脚本失败，放行：\(error)")
+                        rateLogger.log(
+                            category: "http-response-script-fail",
+                            level: .warn, orbitCategory: .script,
+                            "http-response 脚本失败，放行：\(error)")
                     }
                 }
                 var total = Int64(0)
@@ -888,7 +920,10 @@ final class LocalProxyServer {
                 } catch let error as Upstream.UpstreamError {
                     throw error
                 } catch {
-                    NSLog("[Orbit] http-response 脚本失败，放行：\(error)")
+                    rateLogger.log(
+                        category: "http-response-script-fail",
+                        level: .warn, orbitCategory: .script,
+                        "http-response 脚本失败，放行：\(error)")
                 }
             }
             head.remove("Transfer-Encoding")

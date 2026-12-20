@@ -9,7 +9,7 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 保留 Swift（平台必须）。配置语法兼容 Surge 风格 profile，
 已有配置可直接迁移。仅供学习与自用研究。
 
-## 当前状态（2026-12-19）
+## 当前状态（2026-12-20）
 
 - **编译修复**：策略节点行延迟胶囊去掉重复 `.equatable()`
   （`EquatableView` 本身不再可 equatable）；段落编辑器筛选
@@ -403,7 +403,7 @@ Orbit/
   保存）；interactive-login 已接线（AuthURL 经日志/错误信息
   呈现、轮询注册）；allow-peer-access、advertise-routes/
   advertise-exit-node 已接线（Hostinfo RoutableIPs + 入站
-  TCP 转发本机/真实目标），但 **UDP exit 转发未实现**；
+  TCP 转发本机/真实目标），UDP exit 转发已实现（flow 上限/回环丢弃，未真实 peer 实测）；
   underlying-proxy 明确报错；magicsock 非完整（路径评分/
   候选排序/NAT 分类/birthday probing 已补强，无
   UPnP/NAT-PMP、peer relay）；无 Tailnet Lock、本地 ACL
@@ -613,10 +613,10 @@ Orbit/
   明确报错不冒充；unshaped/unsafe-raw 实验性未实测）、
   Snell v5 QUIC Proxy Mode（无公开规范）、v2ray-plugin
   mode=quic/mux!=0 与其余 ss 插件、QUIC/WG/Tailscale 的
-  underlying-proxy（需 UDP 中继面）、jq 的 def/reduce/
-  foreach/import/@format/input/日期函数、WebView 脚本
+  underlying-proxy（需 UDP 中继面）、jq 的 import/include/
+  input/inputs（单 body 无输入流）、WebView 脚本
   引擎（扩展进程平台限制、回退 JSC）、QUIC MITM 解密、
-  Tailscale UDP exit 转发、TrustTunnel client-random
+  TrustTunnel client-random
   线格式（rustls 无注入 API）均未实现/未生效，配置中出现
   会明确报错或如实标注，不静默降级。
 - Vision/Hysteria2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel 需

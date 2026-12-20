@@ -185,7 +185,7 @@ final class VPNManager: ObservableObject {
     }
 
     private func logOnDemand(_ enabled: Bool) {
-        NSLog("[Orbit] On Demand \(enabled ? "已启用" : "已停用")")
+        OrbitLog.info(.system, "On Demand \(enabled ? "已启用" : "已停用")")
     }
 
     func toggle() async {

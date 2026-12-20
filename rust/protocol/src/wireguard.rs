@@ -34,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blake2::digest::{Digest as _, FixedOutput, KeyInit as BlakeKeyInit};
 use blake2::{Blake2s256, Blake2sMac};
-use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
 use tokio::sync::mpsc;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -870,18 +870,31 @@ impl PeerCrypto {
         if !session.confirmed {
             return Err("wireguard responder 会话待 key confirmation".into());
         }
+        // 单次分配原地加密：此前 padded Vec + sealed Vec +
+        // msg Vec 三次分配/两次拷贝；现在直接在 msg 尾部
+        // 组装填充明文并 encrypt_in_place_detached，tag 写
+        // 预留尾部，线格式不变。
         let padded_len = ip_packet.len().div_ceil(16) * 16;
-        let mut padded = ip_packet.to_vec();
-        padded.resize(padded_len, 0);
         let counter = session.send_counter;
         session.send_counter += 1;
-        let sealed = aead_seal(&session.send_key, counter, &padded, &[]);
-        let mut msg = Vec::with_capacity(16 + sealed.len());
-        msg.push(MSG_TRANSPORT);
-        msg.extend_from_slice(&[0, 0, 0]);
-        msg.extend_from_slice(&session.remote_index.to_le_bytes());
-        msg.extend_from_slice(&counter.to_le_bytes());
-        msg.extend_from_slice(&sealed);
+        let remote_index = session.remote_index;
+        let send_key = session.send_key;
+        let mut msg = vec![0u8; 16 + padded_len + 16];
+        msg[0] = MSG_TRANSPORT;
+        msg[4..8].copy_from_slice(&remote_index.to_le_bytes());
+        msg[8..16].copy_from_slice(&counter.to_le_bytes());
+        msg[16..16 + ip_packet.len()].copy_from_slice(ip_packet);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&send_key));
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&counter.to_le_bytes());
+        let tag = cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&nonce),
+                &[],
+                &mut msg[16..16 + padded_len],
+            )
+            .expect("chacha seal");
+        msg[16 + padded_len..].copy_from_slice(&tag);
         self.apply_client_id(&mut msg);
         self.last_send = Some(Instant::now());
         Ok(msg)
@@ -1343,7 +1356,22 @@ impl WgStack {
 
     /// 推进栈：返回 (待加密内层包, 事件)。
     pub fn poll(&mut self) -> (Vec<Vec<u8>>, Vec<StackEvent>) {
+        let mut packets = Vec::new();
         let mut events = Vec::new();
+        self.poll_into(&mut packets, &mut events);
+        (packets, events)
+    }
+
+    /// poll 的缓冲复用版：packets/events 由调用方持有并
+    /// 跨轮复用容量，稳态每轮 poll 零分配（事件/包本身
+    /// 的 Vec 除外）。引擎热路径用此版。
+    pub fn poll_into(
+        &mut self,
+        packets: &mut Vec<Vec<u8>>,
+        events: &mut Vec<StackEvent>,
+    ) {
+        packets.clear();
+        events.clear();
         // 先把 pending_send 灌入 socket 发送缓冲。
         let mut ids = std::mem::take(&mut self.scratch_ids);
         ids.clear();
@@ -1514,7 +1542,7 @@ impl WgStack {
         // 再 poll 一次把刚灌入/ACK 包吐出。
         let now = self.now();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
-        (std::mem::take(&mut self.device.tx), events)
+        packets.extend(self.device.tx.drain(..));
     }
 }
 
@@ -1617,6 +1645,9 @@ pub struct WgEngine {
     next_dns: u64,
     /// listen-port 服务端 socket（入站握手/漫游 endpoint）。
     listen_socket: Option<Arc<tokio::net::UdpSocket>>,
+    /// poll_into 复用缓冲（容量跨轮保留）。
+    poll_packets: Vec<Vec<u8>>,
+    poll_events: Vec<StackEvent>,
 }
 
 impl WgEngine {
@@ -1694,11 +1725,25 @@ impl WgEngine {
             dns_pending: HashMap::new(),
             next_dns: 0,
             listen_socket: None,
+            poll_packets: Vec::new(),
+            poll_events: Vec::new(),
         })
     }
 
-    fn allowed_lists(&self) -> Vec<Vec<IpNet>> {
-        self.peers.iter().map(|p| p.allowed.clone()).collect()
+    /// 最长前缀选 peer：直接迭代 peers 的 allowed 表，
+    /// 不再每包 clone 全部 allowed-ips 列表（热路径）。
+    fn route_peer_idx(&self, dst: IpAddr) -> Option<usize> {
+        let mut best: Option<(u8, usize)> = None;
+        for (i, peer) in self.peers.iter().enumerate() {
+            for net in &peer.allowed {
+                if net.contains(dst)
+                    && best.map(|(p, _)| net.prefix > p).unwrap_or(true)
+                {
+                    best = Some((net.prefix, i));
+                }
+            }
+        }
+        best.map(|(_, i)| i)
     }
 
     async fn ensure_socket(
@@ -1782,7 +1827,7 @@ impl WgEngine {
         let Some(dst) = ip_packet_dst(&packet) else {
             return;
         };
-        let Some(peer_idx) = route_peer(&self.allowed_lists(), dst) else {
+        let Some(peer_idx) = self.route_peer_idx(dst) else {
             // 无 allowed-ips 路由：丢弃不直连（与 Surge 一致）。
             return;
         };
@@ -1917,7 +1962,7 @@ impl WgEngine {
                                 .unwrap_or(false);
                         if !is_self {
                             if let Some(next) =
-                                route_peer(&self.allowed_lists(), dst)
+                                self.route_peer_idx(dst)
                             {
                                 if next != peer_idx {
                                     self.send_ip_packet(packet).await;
@@ -1940,11 +1985,13 @@ impl WgEngine {
     }
 
     async fn poll_stack(&mut self) {
-        let (packets, events) = self.stack.poll();
-        for packet in packets {
+        let mut packets = std::mem::take(&mut self.poll_packets);
+        let mut events = std::mem::take(&mut self.poll_events);
+        self.stack.poll_into(&mut packets, &mut events);
+        for packet in packets.drain(..) {
             self.send_ip_packet(packet).await;
         }
-        for event in events {
+        for event in events.drain(..) {
             match event {
                 StackEvent::TcpConnected { id } => {
                     self.tcp_connected.insert(id, true);
@@ -2026,6 +2073,8 @@ impl WgEngine {
                 }
             }
         }
+        self.poll_packets = packets;
+        self.poll_events = events;
     }
 
     async fn start_connect(
@@ -2047,7 +2096,7 @@ impl WgEngine {
             .iter()
             .find_map(|d| d.parse::<IpAddr>().ok())
         {
-            if route_peer(&self.allowed_lists(), dns_ip).is_none() {
+            if self.route_peer_idx(dns_ip).is_none() {
                 (self.sink)(
                     conn_id,
                     Event::Error(format!(
@@ -2097,7 +2146,7 @@ impl WgEngine {
         port: u16,
         is_tcp: bool,
     ) {
-        if route_peer(&self.allowed_lists(), ip).is_none() {
+        if self.route_peer_idx(ip).is_none() {
             (self.sink)(
                 conn_id,
                 Event::Error(format!(

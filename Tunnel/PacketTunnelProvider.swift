@@ -117,8 +117,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         socks5Server = socks5
         // 本地 HTTP API（[General] http-api = key@127.0.0.1:port）。
         if engine.profile.generalBool("http-api-tls") {
-            NSLog("[Orbit] http-api-tls：本地 API 仍以 HTTP "
-                  + "监听回环（TLS 监听未实现，不冒充）")
+            OrbitLog.warn(.system,
+                "http-api-tls：本地 API 仍以 HTTP "
+                + "监听回环（TLS 监听未实现，不冒充）")
         }
         if let api = LocalAPIServer.parse(
             engine.profile.general["http-api"]
@@ -129,12 +130,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             do {
                 try apiServer.start(port: api.port)
                 localAPIServer = apiServer
-                NSLog("[Orbit] 本地 HTTP API 已启动 127.0.0.1:\(api.port)")
+                OrbitLog.info(.system, "本地 HTTP API 已启动 127.0.0.1:\(api.port)")
             } catch {
-                NSLog("[Orbit] 本地 HTTP API 启动失败：\(error)")
+                OrbitLog.error(.system, "本地 HTTP API 启动失败：\(error)")
             }
         } else if engine.profile.general["http-api"] != nil {
-            NSLog("[Orbit] http-api 配置无效（需 key@127.0.0.1:port），未启动")
+            OrbitLog.warn(.profile,
+                "http-api 配置无效（需 key@127.0.0.1:port），未启动")
         }
 
         // DNS 服务 + UDP 中继 + 包泵：先建好并持有，网络设置生效后
@@ -151,8 +153,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ? Tun2SocksBridge(engine: engine, dnsService: dnsService)
             : nil
         if Tun2SocksBridge.isCompiledIn {
-            NSLog("[Orbit] tun2socks 内核已编译进构建，"
-                  + (bridge != nil ? "TCP TUN 转发启用" : "配置已关闭 TCP TUN 转发"))
+            OrbitLog.info(.system,
+                "tun2socks 内核已编译进构建，"
+                + (bridge != nil ? "TCP TUN 转发启用" : "配置已关闭 TCP TUN 转发"))
         }
         let pump = PacketFlowPump(flow: packetFlow, relay: relay,
                                   tcpBridge: bridge)
@@ -225,9 +228,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             networkPrefixLength: 7),
             ]
             settings.ipv6Settings = ipv6
-            NSLog("[Orbit] IPv6 防泄漏已启用（v6 TCP "
-                  + (bridge != nil ? "经 tun2socks 内核转发" : "将被丢弃，应用回退 IPv4")
-                  + "）")
+            OrbitLog.info(.system,
+                "IPv6 防泄漏已启用（v6 TCP "
+                + (bridge != nil ? "经 tun2socks 内核转发" : "将被丢弃，应用回退 IPv4")
+                + "）")
         }
 
         // DNS：配置了 DNS 相关键时指向虚拟 DNS 地址由 DNSService 处理；
@@ -237,10 +241,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let dns = NEDNSSettings(servers: dnsServers)
         dns.matchDomains = [""]   // 匹配所有域名
         settings.dnsSettings = dns
-        NSLog("[Orbit] DNS 设置：NEDNSSettings=\(dnsServers)，"
-              + "上游=\(dnsService.config.servers.map { "\($0.host):\($0.port)" })，"
-              + "DoH=\(dnsService.config.dohURL?.absoluteString ?? "无")，"
-              + "Fake-IP=\(dnsService.fakeIPPool != nil ? dnsService.config.fakeIPRange : "关")")
+        // DoH 只记主机，不记完整 URL（防 query/凭据进日志）。
+        OrbitLog.info(.dns,
+            "DNS 设置：NEDNSSettings=\(dnsServers)，"
+            + "上游=\(dnsService.config.servers.map { "\($0.host):\($0.port)" })，"
+            + "DoH=\(dnsService.config.dohURL?.host ?? "无")，"
+            + "Fake-IP=\(dnsService.fakeIPPool != nil ? dnsService.config.fakeIPRange : "关")")
 
         // 系统 HTTP/HTTPS 代理 → 扩展内本地代理（TCP 的主数据路径）。
         let proxy = NEProxySettings()
@@ -261,7 +267,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 .filter { !$0.isEmpty }
             if !exceptions.isEmpty {
                 proxy.exceptionList = exceptions
-                NSLog("[Orbit] skip-proxy 例外 \(exceptions.count) 项")
+                OrbitLog.info(.profile, "skip-proxy 例外 \(exceptions.count) 项")
             }
         }
         settings.proxySettings = proxy
@@ -271,22 +277,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             .trimmingCharacters(in: .whitespaces), !mode.isEmpty {
             if mode == "2" {
                 settings.proxySettings = nil
-                NSLog("[Orbit] compatibility-mode=2：仅 VIF，"
-                      + "不设置系统代理")
+                OrbitLog.info(.system,
+                    "compatibility-mode=2：仅 VIF，不设置系统代理")
             } else if mode != "0" {
-                NSLog("[Orbit] compatibility-mode=\(mode)："
-                      + "iOS 公开 API 下按默认模式运行")
+                OrbitLog.warn(.system,
+                    "compatibility-mode=\(mode)："
+                    + "iOS 公开 API 下按默认模式运行")
             }
         }
         if (engine.profile.general["hide-vpn-icon"] ?? "")
             .lowercased() == "true" {
-            NSLog("[Orbit] hide-vpn-icon：iOS 无公开 API 隐藏"
-                  + "VPN 图标，已忽略")
+            OrbitLog.warn(.system,
+                "hide-vpn-icon：iOS 无公开 API 隐藏 VPN 图标，已忽略")
         }
 
         setTunnelNetworkSettings(settings) { [weak self] error in
             if let error {
-                NSLog("[Orbit] 设置隧道网络失败：\(error)")
+                OrbitLog.error(.system, "设置隧道网络失败：\(error)")
                 server.stop()
                 pump.stop()
                 dnsService.invalidate()
@@ -295,7 +302,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if self?.dnsService === dnsService { self?.dnsService = nil }
                 if self?.proxyServer === server { self?.proxyServer = nil }
             } else {
-                NSLog("[Orbit] 隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
+                OrbitLog.info(.system,
+                    "隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
                 pump.start()
                 self?.startLatencyLoop(engine: engine)
             }
@@ -328,6 +336,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         localAPIRPCServer = nil
         LocalAPI.registerTunnelContext(LocalAPI.Context(),
                                        engine: nil)
+        // 断开清除 clearOnDisconnect 临时规则：共享存储落盘
+        // （下次启动不再载入）+ 运行中引擎同步移除（防热重载
+        // 前残留生效）；未标记的临时规则保留至到期。
+        let clearedStored = TemporaryRuleStore
+            .clearOnDisconnectRules()
+        let clearedEngine = engine?
+            .clearTemporaryRulesOnDisconnect() ?? 0
+        if clearedStored > 0 || clearedEngine > 0 {
+            OrbitLog.info(.rule,
+                "断开清除临时规则：存储 \(clearedStored) 条，"
+                + "引擎 \(clearedEngine) 条")
+        }
         engine = nil
         NetworkInfoProvider.shared.stopMonitoring()
         CFNotificationCenterRemoveEveryObserver(
@@ -384,7 +404,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 engine.mergeLatencies(results: results,
                                       testedNames: Set(nodes.map(\.name)))
                 LatencyTester.updateLatencies(results, testedNames: Set(nodes.map(\.name)))
-                NSLog("[Orbit] 测速 \(group.name)：\(results.count)/\(nodes.count) 可达")
+                OrbitLog.info(.node,
+                    "测速 \(group.name)：\(results.count)/\(nodes.count) 可达")
                 nextDue[group.name] = Date().addingTimeInterval(interval(of: group))
             }
         }
@@ -558,6 +579,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         selections.merge(SharedConfig.loadSelections()) { _, new in new }
         engine.selections = selections
         engine.outboundMode = SharedConfig.outboundMode()
+        engine.applyTemporaryRules(TemporaryRuleStore.load())
         if let server = proxyServer {
             if !result.profile.scripts.isEmpty {
                 let adapter = ScriptHookAdapter(profile: result.profile)

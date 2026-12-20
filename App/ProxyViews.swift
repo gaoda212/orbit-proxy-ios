@@ -6,10 +6,13 @@ import UIKit
 /// 地区标识（国旗/协议图标）、延迟 ms + 延迟条、点选切换
 /// （select 组）、组头与右上「全部测速」、搜索、按延迟排序、
 /// 节点详情。
-/// 菜单口径：右上大玻璃「+」只管新增/导入（新增节点/导入
-/// 节点/订阅导入/新增策略组，名称 = 目标页标题）；「管理
-/// 节点」是批量删除不是新增，只在顶部提示条留一个入口，
-/// 不与「+」重复。每行可见铅笔编辑钮 + 左滑（编辑/删除）+
+/// 菜单口径（对照 Surge/FlClash：新增与整理分离）：
+/// 右上大玻璃「+」只管新增/导入（新增节点/导入节点/订阅
+/// 导入/新增策略组，名称 = 目标页标题）；左上菜单管对已有
+/// 节点的整理（排序/隐藏不可达/管理节点多选删除）；右上
+/// 「全部测速」测全部节点，组头「测速」只测本组，行内
+/// 「测速」只测单节点，三者同名不同范围已改名消歧。
+/// 每行可见铅笔编辑钮 + 左滑（编辑/删除）+
 /// 长按菜单三处口径一致；表单/详情走 sheet，列表 push 只
 /// 发生在 embedded 复用时由宿主页承担。
 /// embedded=true 时不自带 NavigationStack，供首页/配置页 push 复用。
@@ -53,9 +56,49 @@ struct ProxyListView: View {
         var groupByName: [String: ProxyGroup]
         var membersByGroup: [String: [String]]
         var resolvedByGroup: [String: String]
+        /// 子策略组成员的预计出口（行内不再逐行解析）。
+        var resolvedByMember: [String: String]
     }
 
+    /// 派生数据备忘：body 会因日志、撤销提示、测速状态等
+    /// 与列表内容无关的发布而重算，键不变时直接复用上次
+    /// 结果（字典构建 + 全组排序 + 出口解析只在配置/延迟/
+    /// 选择/搜索/排序真正变化时重做）。缓存盒是引用类型，
+    /// body 内写入不触发发布。
+    private final class DerivedCache {
+        var key: DerivedKey?
+        var value: Derived?
+    }
+
+    private struct DerivedKey: Equatable {
+        var profileVersion: Int
+        var latenciesVersion: Int
+        var selectionsVersion: Int
+        var searchText: String
+        var sortByLatency: Bool
+        var hideUnreachable: Bool
+    }
+
+    @State private var derivedCache = DerivedCache()
+
     private var derived: Derived {
+        let key = DerivedKey(
+            profileVersion: state.profileVersion,
+            latenciesVersion: state.latenciesVersion,
+            selectionsVersion: state.selectionsVersion,
+            searchText: searchText,
+            sortByLatency: sortByLatency,
+            hideUnreachable: hideUnreachable)
+        if derivedCache.key == key, let cached = derivedCache.value {
+            return cached
+        }
+        let value = computeDerived()
+        derivedCache.key = key
+        derivedCache.value = value
+        return value
+    }
+
+    private func computeDerived() -> Derived {
         let groups = filteredGroups
         var nodeByName = Dictionary(
             state.profile.proxies.map { ($0.name, $0) },
@@ -70,17 +113,27 @@ struct ProxyListView: View {
             uniquingKeysWith: { first, _ in first })
         var membersByGroup: [String: [String]] = [:]
         var resolvedByGroup: [String: String] = [:]
+        var resolvedByMember: [String: String] = [:]
+        let allGroupNames = Set(state.profile.groups.map(\.name))
         for group in groups {
-            membersByGroup[group.name] = sortedMembers(group)
+            let members = sortedMembers(group, groupNames: allGroupNames)
+            membersByGroup[group.name] = members
             resolvedByGroup[group.name] =
                 state.resolvedNodeName(policy: group.name)
+            for member in members where groupByName[member] != nil {
+                if resolvedByMember[member] == nil {
+                    resolvedByMember[member] =
+                        state.resolvedNodeName(policy: member)
+                }
+            }
         }
         return Derived(groups: groups,
                        nodes: sortedNodes(filteredNodes),
                        nodeByName: nodeByName,
                        groupByName: groupByName,
                        membersByGroup: membersByGroup,
-                       resolvedByGroup: resolvedByGroup)
+                       resolvedByGroup: resolvedByGroup,
+                       resolvedByMember: resolvedByMember)
     }
 
     private var content: some View {
@@ -143,18 +196,29 @@ struct ProxyListView: View {
             .searchable(text: $searchText, prompt: "搜索节点或策略组")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
+                    // 左上菜单 = 对已有节点的整理：排序、过滤、
+                    // 管理节点（多选删除）。新增/导入只在右上
+                    // 「+」，两边不重复（见文件头菜单口径）。
                     Menu {
                         Picker("排序", selection: $sortByLatency) {
                             Text("配置顺序").tag(false)
                             Text("延迟优先").tag(true)
                         }
                         Toggle("隐藏不可达", isOn: $hideUnreachable)
+                        Divider()
+                        Button {
+                            showNodeManager = true
+                        } label: {
+                            Label("管理节点",
+                                  systemImage: "checklist")
+                        }
+                        .disabled(state.profile.proxies.isEmpty)
                     } label: {
-                        Image(systemName: sortByLatency
+                        Image(systemName: sortByLatency || hideUnreachable
                               ? "arrow.up.arrow.down.circle.fill"
                               : "arrow.up.arrow.down")
                     }
-                    .accessibilityLabel("排序方式")
+                    .accessibilityLabel("排序、隐藏不可达与管理节点")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     if state.isTestingLatencies {
@@ -332,12 +396,12 @@ struct ProxyListView: View {
                 .padding(.horizontal, 12)
                 .frame(height: OrbitButtonMetrics.capsuleHeight)
             } else {
-                OrbitCapsuleButton(title: "全部测速",
+                OrbitCapsuleButton(title: "测速",
                                    systemImage: "speedometer",
                                    prominent: true, tint: .teal) {
                     Task { await state.testGroup(group) }
                 }
-                .accessibilityLabel("全部测速策略组 \(group.name)")
+                .accessibilityLabel("测速策略组 \(group.name) 的全部成员")
             }
             Menu {
                 if group.kind == .select {
@@ -352,12 +416,10 @@ struct ProxyListView: View {
                     Label("删除策略组", systemImage: "trash")
                 }
             } label: {
+                // 组头每组一枚：平涂胶囊与测速钮同尺寸同底，
+                // 不逐组上玻璃（滚动合成成本，见 UIHelpers）。
                 Image(systemName: "ellipsis")
-                    .font(.footnote.weight(.semibold))
-                    .padding(.horizontal, 12)
-                    .frame(height: OrbitButtonMetrics.capsuleHeight)
-                    .foregroundStyle(OrbitTheme.accent)
-                    .liquidGlassCapsule(interactive: true)
+                    .orbitCapsuleLabel()
             }
             .accessibilityLabel("更多操作，策略组 \(group.name)")
         }
@@ -420,7 +482,7 @@ struct ProxyListView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     } else if subgroup != nil {
-                        Text("策略组 → \(state.resolvedNodeName(policy: member))")
+                        Text("策略组 → \(data.resolvedByMember[member] ?? member)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -445,13 +507,13 @@ struct ProxyListView: View {
                                 tint: .teal) {
                     editingNode = node
                 }
-                .offset(x: 6)
+                .offset(x: 10)
             } else if let subgroup {
                 OrbitIconButton(systemImage: "pencil",
                                 label: "编辑策略组 \(member)") {
                     editingGroup = subgroup
                 }
-                .offset(x: 6)
+                .offset(x: 10)
             }
         }
         .swipeActions(edge: .trailing) {
@@ -547,7 +609,7 @@ struct ProxyListView: View {
                                 tint: .teal) {
                     editingNode = node
                 }
-                .offset(x: 6)
+                .offset(x: 10)
             }
         }
         .contextMenu { nodeActions(node) }
@@ -650,12 +712,12 @@ struct ProxyListView: View {
         }
     }
 
-    private func sortedMembers(_ group: ProxyGroup) -> [String] {
+    private func sortedMembers(_ group: ProxyGroup,
+                               groupNames: Set<String>) -> [String] {
         var members = searchText.isEmpty || group.name.localizedCaseInsensitiveContains(searchText)
             ? group.members
             : group.members.filter { $0.localizedCaseInsensitiveContains(searchText) }
         if hideUnreachable, !state.latencies.isEmpty {
-            let groupNames = Set(state.profile.groups.map(\.name))
             members = members.filter {
                 $0 == "DIRECT" || $0 == "REJECT"
                     || state.latencies[$0] != nil
@@ -685,16 +747,20 @@ struct NodeDetailView: View {
     @Environment(\.dismiss) private var dismiss
     let node: ProxyNode
     @State private var showEditor = false
+    /// 非敏感参数在 init 时算一次：body 会随延迟发布重算，
+    /// 不再每次过滤 + 排序参数表。
+    private let visibleOptions: [(key: String, value: String)]
 
-    private var visibleOptions: [(key: String, value: String)] {
-        let sensitive = ["password", "uuid", "psk", "token",
+    init(node: ProxyNode) {
+        self.node = node
+        let sensitive: Set<String> = ["password", "uuid", "psk", "token",
                          "private-key", "preshared-key",
                          "wg-private-key", "wg-peers",
                          "ts-auth-key", "ts-machine-key",
                          "ts-node-key", "ts-disco-key",
                          "certificate", "subscription-url",
                          "client-random-auth-key"]
-        return node.options
+        visibleOptions = node.options
             .filter { !sensitive.contains($0.key.lowercased()) }
             .sorted { $0.key < $1.key }
             .map { (key: $0.key, value: $0.value) }

@@ -1076,39 +1076,64 @@ pub fn client_random_with_prefix(
     random
 }
 
-/// 经 TrustTunnel 节点建连到目标（underlying 前置用）。
-pub struct TtStream {
-    send: SendHalf,
+/// TrustTunnel 流读半部：只持有 RecvHalf + 会话保活引用。
+/// 与写半部无共享锁/状态，underlying-proxy 链式建连时
+/// 读阻塞不堵写（见 chain::StreamAdapter）。
+pub struct TtReadHalf {
     recv: RecvHalf,
     _session: Arc<Session>,
 }
 
-impl crate::chain::ChunkStream for TtStream {
+/// TrustTunnel 流写半部：只持有 SendHalf + 会话保活引用。
+pub struct TtWriteHalf {
+    send: SendHalf,
+    _session: Arc<Session>,
+}
+
+/// 经 TrustTunnel 节点建连到目标（underlying 前置用）。
+pub struct TtStream {
+    read: TtReadHalf,
+    write: TtWriteHalf,
+}
+
+impl TtStream {
+    pub fn split(self) -> (TtReadHalf, TtWriteHalf) {
+        (self.read, self.write)
+    }
+}
+
+impl crate::chain::ChunkReadHalf for TtReadHalf {
     fn read_chunk(
         &mut self,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<Vec<u8>>, String>,
+                    Output = Result<Option<Bytes>, String>,
                 > + Send
                 + '_,
         >,
     > {
         Box::pin(async move {
             match self.recv.recv_data().await? {
-                Some(bytes) if !bytes.is_empty() => {
-                    Ok(Some(bytes.to_vec()))
-                }
-                Some(_) => Ok(Some(Vec::new())),
+                // Bytes 原样交付，零拷贝（此前 to_vec 拷贝一遍）。
+                Some(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
+                Some(_) => Ok(Some(Bytes::new())),
                 None => Ok(None),
             }
         })
     }
+}
+
+impl crate::chain::ChunkWriteHalf for TtWriteHalf {
     fn write_all<'a>(
         &'a mut self,
         data: &'a [u8],
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+        Box<
+            dyn std::future::Future<Output = Result<(), String>>
+                + Send
+                + 'a,
+        >,
     > {
         Box::pin(async move {
             self.send
@@ -1118,8 +1143,9 @@ impl crate::chain::ChunkStream for TtStream {
     }
     fn close_write(
         &mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = ()> + Send + '_>,
+    > {
         Box::pin(async move {
             let _ = self.send.send_data(Bytes::new(), true).await;
         })
@@ -1137,9 +1163,14 @@ pub async fn connect_stream(
         .open_connect(&authority(target_host, target_port), USER_AGENT)
         .await?;
     Ok(TtStream {
-        send,
-        recv,
-        _session: session,
+        read: TtReadHalf {
+            recv,
+            _session: session.clone(),
+        },
+        write: TtWriteHalf {
+            send,
+            _session: session,
+        },
     })
 }
 

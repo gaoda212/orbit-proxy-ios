@@ -100,13 +100,14 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 tun2socksBridgeOnWritable,
                 tun2socksBridgeOnClosed)
             guard kernel != nil else {
-                NSLog("[Orbit] tun2socks 内核创建失败，TCP TUN 转发不可用")
+                OrbitLog.error(.system,
+                    "tun2socks 内核创建失败，TCP TUN 转发不可用")
                 return
             }
             running = true
             setAccepting(true)
             startStatsTimerLocked()
-            NSLog("[Orbit] tun2socks 内核已启动（TCP TUN 转发）")
+            OrbitLog.info(.system, "tun2socks 内核已启动（TCP TUN 转发）")
         }
         #endif
     }
@@ -139,7 +140,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
             relays.removeAll()
         }
         relaysToClose.forEach { $0.close() }
-        NSLog("[Orbit] tun2socks 内核已停止")
+        OrbitLog.info(.system, "tun2socks 内核已停止")
         #endif
     }
 
@@ -237,7 +238,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 logger.log(category: "tun2socks-full",
                            "tun2socks 连接数达上限，新 TCP 连接被丢弃（客户端将重传）")
             case -100:
-                NSLog("[Orbit] tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
+                OrbitLog.error(.system,
+                    "tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
                 running = false
                 setAccepting(false)
                 return
@@ -265,15 +267,17 @@ final class Tun2SocksBridge: @unchecked Sendable {
             let moved = stats.packetsIn != self.lastSampledPacketsIn
             self.lastSampledPacketsIn = stats.packetsIn
             guard active || moved else { return }
-            NSLog("[Orbit] tun2socks stats resident=%.1fMB conns=%llu peak=%llu "
-                  + "in=%llu/%lluB out=%llu/%lluB data=%lluB send=%lluB "
-                  + "droppedFull=%llu malformed=%llu",
-                  Self.residentMemoryMB(),
-                  stats.currentConnections, stats.peakConnections,
-                  stats.packetsIn, stats.bytesIn,
-                  stats.packetsOut, stats.bytesOut,
-                  stats.dataBytesToHost, stats.sendBytesAccepted,
-                  stats.droppedFull, stats.droppedMalformed)
+            OrbitLog.info(.memory, String(
+                format: "tun2socks stats resident=%.1fMB conns=%llu "
+                    + "peak=%llu in=%llu/%lluB out=%llu/%lluB "
+                    + "data=%lluB send=%lluB droppedFull=%llu "
+                    + "malformed=%llu",
+                Self.residentMemoryMB(),
+                stats.currentConnections, stats.peakConnections,
+                stats.packetsIn, stats.bytesIn,
+                stats.packetsOut, stats.bytesOut,
+                stats.dataBytesToHost, stats.sendBytesAccepted,
+                stats.droppedFull, stats.droppedMalformed))
         }
         timer.resume()
         statsTimer = timer
@@ -379,8 +383,9 @@ final class Tun2SocksBridge: @unchecked Sendable {
         let node = decision.node
         let decisionMs = Self.elapsedMs(since: decisionStart)
         if node.kind == .reject {
-            NSLog("[Orbit] TCP REJECT \(targetHost):\(dstPort)（\(decision.rule)）"
-                  + " stage=rule-reject decision=\(decisionMs)ms")
+            OrbitLog.debug(.rule,
+                "TCP REJECT \(targetHost):\(dstPort)（\(decision.rule)）"
+                + " stage=rule-reject decision=\(decisionMs)ms")
             TrafficStore.append(TrafficRecord(
                 time: startTime, host: targetHost, port: dstPort,
                 rule: decision.rule, policy: node.name, failed: true))
@@ -400,10 +405,11 @@ final class Tun2SocksBridge: @unchecked Sendable {
                     rule: decision.rule, policy: node.name, failed: true))
                 return
             }
-            NSLog("[Orbit] TCP 新连接 \(srcDescription) -> "
-                  + "\(targetHost):\(dstPort) 经 \(node.name)（\(decision.rule)）"
-                  + " decision=\(decisionMs)ms"
-                  + " connect=\(Self.elapsedMs(since: connectStart))ms")
+            OrbitLog.debug(.connection,
+                "TCP 新连接 \(srcDescription) -> "
+                + "\(targetHost):\(dstPort) 经 \(node.name)（\(decision.rule)）"
+                + " decision=\(decisionMs)ms"
+                + " connect=\(Self.elapsedMs(since: connectStart))ms")
             let relay = Relay(client: conn, upstream: upstream) { [weak self] upload, download, failed in
                 TrafficStore.append(TrafficRecord(
                     time: startTime, host: targetHost, port: dstPort,
@@ -422,10 +428,13 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 relay.start()
             }
         } catch {
-            NSLog("[Orbit] TCP 上游建连失败 \(targetHost):\(dstPort) "
-                  + "经 \(node.name)：\(error)"
-                  + " stage=upstream-connect decision=\(decisionMs)ms"
-                  + " connect=\(Self.elapsedMs(since: connectStart))ms")
+            logger.log(
+                category: "tun2socks-connect-fail", level: .warn,
+                orbitCategory: .node,
+                "TCP 上游建连失败 \(targetHost):\(dstPort) "
+                + "经 \(node.name)：\(error)"
+                + " stage=upstream-connect decision=\(decisionMs)ms"
+                + " connect=\(Self.elapsedMs(since: connectStart))ms")
             TrafficStore.append(TrafficRecord(
                 time: startTime, host: targetHost, port: dstPort,
                 rule: decision.rule, policy: node.name, failed: true))
@@ -519,7 +528,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
         guard running, let kernel else { return }
         let delayMs = tun2socks_poll(kernel, Self.nowMs())
         if delayMs == -100 {
-            NSLog("[Orbit] tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
+            OrbitLog.error(.system,
+                "tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
             running = false
             setAccepting(false)
             pollTimer?.cancel()

@@ -1,6 +1,6 @@
 # Orbit 功能矩阵
 
-更新：2026-12-19（Core 功能补齐轮：jq def/reduce/foreach/@format/日期、smart 评分、load-balance persistent 跨进程、Explain Route/临时规则/命中计数/DNS 溯源/诊断 Core 逻辑；此前 2026-12-18 功能补齐轮 + 真实服务端互通轮：REALITY/Vision/gRPC、TrustTunnel、Tailscale 已与真实服务端互通，详见 [interop-testing.md](interop-testing.md)；Snell v6 证据链见 [snell-v6.md](snell-v6.md)）。参照 Surge 公开手册（manual.nssurge.com）的功能描述与
+更新：2026-12-20（全部写完轮：Explain Route/临时规则/命中计数/DNS 来源界面与 Tunnel 记录、Tailscale UDP exit、chain 拆半部、菜单/滑动流畅、jq 解构；此前 2026-12-19 Core 功能补齐轮：jq def/reduce/foreach/@format/日期、smart 评分、load-balance persistent 跨进程、Explain Route/临时规则/命中计数/DNS 溯源/诊断 Core 逻辑；此前 2026-12-18 功能补齐轮 + 真实服务端互通轮：REALITY/Vision/gRPC、TrustTunnel、Tailscale 已与真实服务端互通，详见 [interop-testing.md](interop-testing.md)；Snell v6 证据链见 [snell-v6.md](snell-v6.md)）。参照 Surge 公开手册（manual.nssurge.com）的功能描述与
 配置格式做互操作自研，未复制专有代码、图标或文案。
 
 状态说明：
@@ -41,7 +41,7 @@
 | block-quic | 本次补齐 | all / all-proxy / per-policy（近似非 DIRECT）丢弃 UDP/443 |
 | proxy-test-url / internet-test-url / test-timeout | 本次补齐 | 测速 URL/超时解析顺序接入 |
 | skip-proxy | 本次补齐 | NEProxySettings exceptionList |
-| loglevel | 本次补齐 | verbose/trace→debug、notify/info→info、warning→warn、error→error；OrbitLog 全局分级过滤（内存环/NSLog/落盘，error 恒记录）；App/Tunnel 按配置应用，设置页可改，LocalAPI /v1/loglevel 可查/临时改；Core 内散落 NSLog 已全量迁移 OrbitLog 分级（warnOnce 限频热路径）；App/Tunnel 层 NSLog 尚待迁移（仍全量输出） |
+| loglevel | 本次补齐 | verbose/trace→debug、notify/info→info、warning→warn、error→error；OrbitLog 全局分级过滤（内存环/NSLog/落盘，error 恒记录）；App/Tunnel 按配置应用，设置页可改，LocalAPI /v1/loglevel 可查/临时改；Core 内散落 NSLog 已全量迁移 OrbitLog 分级（warnOnce 限频热路径）；App/Tunnel 层 NSLog 已全量迁移 OrbitLog 分级（逐请求类 debug、失败限流） |
 | tun2socks 开关（本实现特有） | 已实现 | Rust 内核默认关 |
 | RUST_PROTOCOLS_ENABLED 开关（本实现特有） | 本次补齐 | Vision/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel Rust 协议默认关，与 tun2socks 共用单一静态库，见 architecture.md |
 | geoip-db-url / asn-db-url | 本次补齐 | 内置 DB-IP Country/ASN Lite（CC BY 4.0，CI 下载打包，mmap）；用户 URL 可覆盖并按间隔更新，=none 关闭，=bundled 强制内置 |
@@ -69,7 +69,7 @@
 | Snell v5（v4 同线格式） | 本次补齐 | Rust（需开关编入）：Argon2id+AES-128-GCM 帧/padding swap、connect/reuse 连接池（60s 空闲、每节点 8 条）/UDP-over-TCP、obfs=http；QUIC Proxy Mode 无公开可复现规范未实现（QUIC 走 UDP-over-TCP）；官方服务端闭源无公开二进制，未与真实 snell-server 实测（仅回环假服务器） |
 | Snell v6 | 部分实现（实验性） | unshaped/unsafe-raw 按公开语义推导实现+单元测试，未与真实 v6 服务端实测；default 整形外层无公开可复现规范，连接明确报错不冒充兼容；证据链见 docs/snell-v6.md |
 | WireGuard | 本次补齐 | Rust（需开关编入）：Noise IKpsk2/cookie/rekey/keepalive/allowed-ips、smoltcp 客户端栈 TCP+UDP、隧道内 DNS；allow-peer-access 入站 TCP 转发本机同端口；listen-port 服务端模式（入站握手响应、endpoint 漫游、peer 间转发、回环测试）；underlying-proxy/prefer-ipv6 明确报错（WG 需 UDP 中继面）；private-key-keystore-name 已接线；真实 peer 互通未完成：sing-box 1.14.10 wireguard-go endpoint 已接受 Orbit initiation 并发出 response、response 被沙箱 UDP 限制挡住，待允许 UDP 的环境复测 TCP/UDP 端到端 |
-| Tailscale（客户端子集） | 本次补齐 | Rust（需开关编入）：auth-key 注册/netmap 增量/DERP 中继/disco+STUN 直连尝试/MagicDNS/出口节点/子网路由，优先兼容 Headscale；身份密钥 App Group 持久化；interactive-login（AuthURL 轮询注册，URL 经日志/错误信息呈现）；allow-peer-access/advertise-routes/advertise-exit-node 已接线（Hostinfo RoutableIPs 通告 + any_ip 终结 + 入站 TCP 转发本机同端口/真实目的，validate_config 拦截已移除）；UDP exit 转发未实现（rust 层）；magicsock 路径评分/候选排序/NAT 分类/birthday probing 补强（非完整 magicsock）；**已与真实 Headscale 0.29.8 + tailscale 1.106.6 对端互通**（DERP 路径）：注册/netmap/DERP 中继/WG 握手/TCP 200KB + 半关闭通过；UDP 包已达对端 tailscaled、其转发被沙箱挡；直连 UDP/STUN/disco 未与真实对端实测；UDP exit 转发未实现 |
+| Tailscale（客户端子集） | 本次补齐 | Rust（需开关编入）：auth-key 注册/netmap 增量/DERP 中继/disco+STUN 直连尝试/MagicDNS/出口节点/子网路由，优先兼容 Headscale；身份密钥 App Group 持久化；interactive-login（AuthURL 轮询注册，URL 经日志/错误信息呈现）；allow-peer-access/advertise-routes/advertise-exit-node 已接线（Hostinfo RoutableIPs 通告 + any_ip 终结 + 入站 TCP 转发本机同端口/真实目的，validate_config 拦截已移除）；UDP exit 转发已实现（flow≤128、队列 16、60s 回收、payload≤2048B、回环/广播/组播目的丢弃，未真实 peer 实测）；magicsock 路径评分/候选排序/NAT 分类/birthday probing 补强（非完整 magicsock）；**已与真实 Headscale 0.29.8 + tailscale 1.106.6 对端互通**（DERP 路径）：注册/netmap/DERP 中继/WG 握手/TCP 200KB + 半关闭通过；UDP 包已达对端 tailscaled、其转发被沙箱挡；直连 UDP/STUN/disco 与 UDP exit 未与真实对端实测 |
 | TrustTunnel | 本次补齐 | Rust（需开关编入）：H2 优先/H3、Basic 认证/_check/TCP/_udp2 UDP、tt:// 深链；多 endpoint 故障转移 + subscription-url 拉取；ICMP echo 转发框架（_icmp 流）；anti-dpi 随机长度填充头；client-random-prefix/mask 解析校验与互斥校验（rustls 无 client_random 注入 API，线格式未生效，如实标注）；TLS 指纹伪装明确报错；**已与真实 trusttunnel_endpoint 1.3.1 互通**：HTTP/2 TCP 200KB + 半关闭、UDP 32/512/1200 回显均通过；HTTP/3 未测（UDP 传输被沙箱挡） |
 | 节点参数 test-url / underlying-proxy / interface 等 | 本次补齐 | underlying-proxy 链式代理：Swift 协议经前置节点建连再握手；TCP 型 Rust 协议（snell/trusttunnel/REALITY）经 Rust chain（前置 socks5/http/snell/trusttunnel/REALITY，嵌套深度上限 4）；QUIC/WG/Tailscale 主节点或前置需 UDP 中继面明确报错；REALITY/VLESS 前置已改拆分读写半部（互通轮修复共锁死锁），Snell/TrustTunnel 前置仍走 StreamAdapter（rust/protocol/src/chain.rs）、同类死锁风险待 rust 轮拆分读写半部后复测；interface 平台限制保留 |
 | policy-path 订阅（节点行/URI/base64/Clash YAML） | 本次补齐 | 含各协议 URI 与 [WireGuard]/[Tailscale] 段；Clash YAML proxies 子集解析（ss/trojan/vless/vmess/hy2/tuic/snell/wg/http/socks5） |
@@ -126,7 +126,7 @@
 | [URL Rewrite] 302/307/reject 系 | 已实现 | 正则安全防护本次补齐 |
 | [Header Rewrite] add/del/replace | 已实现 | 普通 HTTP 请求 + 响应两阶段（响应规则命中走缓冲组帧路径）+ MITM 两阶段；Core 新增 hasRules(phase:url:) 供上层按 URL 判断是否缓冲（Tunnel 接入后可避免任意响应规则导致全部响应缓冲） |
 | [Body Rewrite] 正则替换 | 本次补齐 | 普通 HTTP + MITM，UTF-8、4 MiB 上限 |
-| [Body Rewrite] jq | 本次补齐 | 自研 jq 引擎（Core/JQEngine）：管道/逗号流/赋值与更新赋值/替代 //、数组对象构造与插值、if/try/as 绑定、常用内置函数（map/select/with_entries/test/sub/gsub/sort_by/group_by/del/getpath/setpath/recurse/walk 等）；无输出/出错保留原文；步数/输出上限防爆；def 自定义函数（$值参数/过滤器闭包/递归/按元数重载）、reduce/foreach、@format（text/json/html/uri/csv/tsv/sh/base64/base64d，含 @format 插值形）、日期函数（now/todate/fromdate/gmtime/localtime/mktime/strptime/strftime/strflocaltime）已补齐（语义对照 jq 1.7）；不支持 import/include、input/inputs（单 body 无输入流）、as 解构模式（明确报错不生效）；数字统一 Double（大整数精度受限） |
+| [Body Rewrite] jq | 本次补齐 | 自研 jq 引擎（Core/JQEngine）：管道/逗号流/赋值与更新赋值/替代 //、数组对象构造与插值、if/try/as 绑定、常用内置函数（map/select/with_entries/test/sub/gsub/sort_by/group_by/del/getpath/setpath/recurse/walk 等）；无输出/出错保留原文；步数/输出上限防爆；def 自定义函数（$值参数/过滤器闭包/递归/按元数重载）、reduce/foreach、@format（text/json/html/uri/csv/tsv/sh/base64/base64d，含 @format 插值形）、日期函数（now/todate/fromdate/gmtime/localtime/mktime/strptime/strftime/strflocaltime）已补齐（语义对照 jq 1.7）；as 解构模式已补齐（[$a,[$b]]/{$a,k:[$c]}/字符串键/?// 备选，类型不符报错）；不支持 import/include、input/inputs（单 body 无输入流）；数字统一 Double（大整数精度受限） |
 | [Map Local] text/tiny-gif/base64/file | 本次补齐 | 普通 HTTP + MITM；file 上限 8 MiB |
 | [IP Rewrite] | 本次补齐 | 目标地址改写（from = to / from -> to），普通 HTTP 路径生效 |
 | force-http-engine-hosts | 本次补齐 | 命中主机强制 MITM 路径（仍需 CA 信任） |
@@ -212,11 +212,11 @@
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
-| Explain Route | 本次补齐（Core） | RuleEngine.explain(host/port/TCP·UDP)：命中规则、是否临时规则、策略组展开路径、实际出站、是否需 DNS/缓存命中/解析 IP，与 decision 同一求值路径、不计命中不发通知；App 输入界面待接入 |
-| 临时规则（1 分钟–24 小时/断开清除） | 本次补齐（Core） | 排在配置规则前、引擎求值时查到期（长驻 Tunnel 即时失效）；TemporaryRuleStore.add 钳制时长并校验原文，clearOnDisconnect 标记 + Store/Engine 清除 API；Tunnel 断开时调用清除、App 时长预设界面待接入 |
-| 规则命中计数持久化+重置 | 本次补齐（Core） | decision 真实流量路径计数（预览传 countHit=false），App Group 持久化、跨进程取最大值合并、每 16 次落盘、flush/reset API；App 展示待接入 |
-| DNS 结果来源与耗时记录 | 本次补齐（Core 逻辑） | DNSResolutionRecord/Log：来源 cache/hosts/FakeIP/明文/DoH/DoT/DoQ/脚本/REJECT + 上游 + 耗时，环形 500 条跨进程存储与按来源汇总；Tunnel DNSService 逐应答记录待接入（本轮未改 Tunnel） |
-| 泄漏测试/NAT 类型/一键诊断 | 本次补齐（Core 逻辑） | NATClassifier（RFC 3489 观测分类）、DNSLeakChecker（观测解析器与预期/本地 ISP/国家比对判定）、NetworkDiagnostics 报告汇总（未测如实标 unknown）；STUN/泄漏域名等探测动作待 Tunnel/App 接入，不冒充已探测 |
+| Explain Route | 本次补齐 | RuleEngine.explain(host/port/TCP·UDP)：命中规则、是否临时规则、策略组展开路径、实际出站、是否需 DNS/缓存命中/解析 IP，与 decision 同一求值路径、不计命中不发通知；App 输入界面已接入（host/port/TCP-UDP、URL 粘贴容忍、后台求值） |
+| 临时规则（1 分钟–24 小时/断开清除） | 本次补齐 | 排在配置规则前、引擎求值时查到期（长驻 Tunnel 即时失效）；TemporaryRuleStore.add 钳制时长并校验原文，clearOnDisconnect 标记 + Store/Engine 清除 API；Tunnel 断开双清（存储+引擎）、热重载即时生效、App 时长预设界面已接入 |
+| 规则命中计数持久化+重置 | 本次补齐 | decision 真实流量路径计数（预览传 countHit=false），App Group 持久化、跨进程取最大值合并、每 16 次落盘、flush/reset API；App 展示已接入（诊断 Top5/规则行徽标/全表搜索/重置确认） |
+| DNS 结果来源与耗时记录 | 本次补齐 | DNSResolutionRecord/Log：来源 cache/hosts/FakeIP/明文/DoH/DoT/DoQ/脚本/REJECT + 上游 + 耗时，环形 500 条跨进程存储与按来源汇总；Tunnel DNSService 逐应答记录已接入（内存环 256、后台批量落盘、上游只记 host[:port]）；App 来源汇总/最近记录已接入 |
+| 泄漏测试/NAT 类型/一键诊断 | 本次补齐（Core+界面） | NATClassifier（RFC 3489 观测分类）、DNSLeakChecker（观测解析器与预期/本地 ISP/国家比对判定）、NetworkDiagnostics 报告汇总（未测如实标 unknown）；一键诊断结论区已接入（只喂真实观测、无数据源如实标未测）；STUN/泄漏域名主动探测未接入，不冒充已探测 |
 
 ## UI 与菜单（2026-12-18）
 

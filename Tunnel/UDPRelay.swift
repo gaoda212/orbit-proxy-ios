@@ -41,7 +41,11 @@ import CryptoKit
 // 回调也投递到同一队列；DNS 异步处理完成后回队列写包。
 
 /// 限流日志：同一类别 10 秒最多一条，附带被抑制条数，避免刷屏
-/// （TCP 丢弃、REJECT 等高频事件）。
+/// （TCP 丢弃、REJECT 等高频事件）。统一走 OrbitLog 分级：
+/// 策略性丢弃（REJECT/QUIC 阻断）与畸形包为 debug（默认不落盘），
+/// 容量上限为 warn/.memory，其余失败为 warn；调用方可显式指定
+/// 级别/分类。限流在 OrbitLog 之前，被抑制时不构造消息、
+/// 不做脱敏与落盘 IO，守扩展内存/CPU。
 final class RateLimitedLogger: @unchecked Sendable {
     private let lock = NSLock()
     private var lastLog: [String: Date] = [:]
@@ -50,7 +54,16 @@ final class RateLimitedLogger: @unchecked Sendable {
 
     init(interval: TimeInterval = 10) { self.interval = interval }
 
+    /// 旧调用（仅类别字符串）：按类别名映射分级。
     func log(category: String, _ message: @autoclosure () -> String) {
+        let grading = Self.grading(for: category)
+        log(category: category, level: grading.level,
+            orbitCategory: grading.category, message())
+    }
+
+    func log(category: String, level: OrbitLog.Level,
+             orbitCategory: OrbitLog.Category,
+             _ message: @autoclosure () -> String) {
         let now = Date()
         lock.lock()
         if let last = lastLog[category], now.timeIntervalSince(last) < interval {
@@ -63,7 +76,29 @@ final class RateLimitedLogger: @unchecked Sendable {
         suppressed[category] = 0
         lock.unlock()
         let suffix = count > 0 ? "（另抑制 \(count) 条同类日志）" : ""
-        NSLog("[Orbit] \(message())\(suffix)")
+        OrbitLog.log(level, orbitCategory, "\(message())\(suffix)")
+    }
+
+    private static func grading(
+        for category: String
+    ) -> (level: OrbitLog.Level, category: OrbitLog.Category) {
+        switch category {
+        case "reject", "block-quic":
+            return (.debug, .rule)
+        case "tcp-drop", "other-proto", "malformed",
+             "tun2socks-self", "tun2socks-input":
+            return (.debug, .connection)
+        case "fake-ip-unknown", "dns-over-limit",
+             "tun2socks-fake-ip":
+            return (.warn, .dns)
+        case let name where name.hasPrefix("unsupported-")
+            || name.hasPrefix("udp-relay-"):
+            return (.warn, .node)
+        case let name where name.hasSuffix("-full"):
+            return (.warn, .memory)
+        default:
+            return (.warn, .connection)
+        }
     }
 }
 
@@ -133,7 +168,7 @@ final class UDPRelay {
             timer.setEventHandler { [weak self] in self?.cleanupIdleSessions() }
             timer.resume()
             self.cleanupTimer = timer
-            NSLog("[Orbit] UDP 中继已启动")
+            OrbitLog.info(.connection, "UDP 中继已启动")
         }
     }
 
@@ -145,7 +180,7 @@ final class UDPRelay {
             for session in sessions.values { session.cancel() }
             sessions.removeAll()
         }
-        NSLog("[Orbit] UDP 中继已停止：\(countersSnapshot())")
+        OrbitLog.info(.connection, "UDP 中继已停止：\(countersSnapshot())")
     }
 
     func countersSnapshot() -> UDPRelayCounters {
@@ -380,8 +415,9 @@ final class UDPRelay {
         session.start()
         session.send(payload: segment.payload)
         bump { $0.udpForwarded += 1 }
-        NSLog("[Orbit] UDP 新会话 \(parsed.sourceString):\(segment.sourcePort) -> "
-              + "\(targetHost):\(segment.destinationPort) 经 \(node.name)（\(decision.rule)）")
+        OrbitLog.debug(.connection,
+            "UDP 新会话 \(parsed.sourceString):\(segment.sourcePort) -> "
+            + "\(targetHost):\(segment.destinationPort) 经 \(node.name)（\(decision.rule)）")
     }
 
     private func makeSession(key: SessionKey, node: ProxyNode,
@@ -529,7 +565,8 @@ final class UDPRelay {
             session.cancel()
         }
         if !idle.isEmpty {
-            NSLog("[Orbit] UDP 会话空闲清理 \(idle.count) 个，剩余 \(sessions.count)")
+            OrbitLog.debug(.connection,
+                "UDP 会话空闲清理 \(idle.count) 个，剩余 \(sessions.count)")
         }
     }
 }
@@ -1176,7 +1213,7 @@ final class PacketFlowPump {
         relay.start()
         tcpBridge?.start()
         readLoop()
-        NSLog("[Orbit] TUN 包泵已启动")
+        OrbitLog.info(.system, "TUN 包泵已启动")
     }
 
     func stop() {
@@ -1189,7 +1226,7 @@ final class PacketFlowPump {
         tcpBridge?.onPacket = nil
         tcpBridge?.stop()
         relay.stop()
-        NSLog("[Orbit] TUN 包泵已停止")
+        OrbitLog.info(.system, "TUN 包泵已停止")
     }
 
     private var isRunning: Bool {

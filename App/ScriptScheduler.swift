@@ -265,7 +265,7 @@ final class ScriptScheduler: ObservableObject {
     /// 上次运行时间存 App Group（后台唤醒时判断哪些脚本到期）。
     private static let lastRunKeyPrefix = "scriptLastRun."
 
-    init(logHandler: @escaping (String) -> Void = { NSLog("[Orbit][Script] \($0)") }) {
+    init(logHandler: @escaping (String) -> Void = { OrbitLog.info(.script, $0) }) {
         self.logHandler = logHandler
         engine.logHandler = logHandler
     }
@@ -460,7 +460,7 @@ final class ScriptScheduler: ObservableObject {
         } catch {
             // 模拟器/未声明 Info.plist 时 submit 抛错：记日志不中断，
             // 前台 Timer 仍可工作。
-            NSLog("[Orbit][Script] 后台刷新请求提交失败：\(error.localizedDescription)"
+            OrbitLog.error(.script, "后台刷新请求提交失败：\(error.localizedDescription)"
                   + "（检查 Info.plist 的 BGTaskSchedulerPermittedIdentifiers 与 fetch 后台模式）")
         }
     }

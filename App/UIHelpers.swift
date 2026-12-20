@@ -34,8 +34,10 @@ enum OrbitTheme {
 
 // MARK: - 按钮尺寸规范（全 App 唯一口径，禁止各写各的）
 //
-// 四档：主按钮（整行主操作）高 50 / 次按钮（整行次操作）高 44 /
-// 胶囊按钮（行内/组头小操作）高 32 / 图标按钮 36×36。
+// 五档：主按钮（整行主操作）高 50 / 次按钮（整行次操作）高 44 /
+// 分段控件高 44 / 胶囊按钮（行内/组头小操作）高 32 /
+// 图标按钮视觉 36×36、命中区 44×44。列表行图标徽标统一 28，
+// 卡片头徽标 48、空状态 64 属层级尺寸，不与行内混用。
 // 字号：主/次 .body semibold，胶囊 .footnote semibold；
 // 内边距：主/次水平 16，胶囊水平 12；圆角：主/次 14，胶囊全圆。
 // 文字一律 lineLimit(1)，胶囊 fixedSize 防挤压竖排。
@@ -45,8 +47,13 @@ enum OrbitTheme {
 enum OrbitButtonMetrics {
     static let primaryHeight: CGFloat = 50
     static let secondaryHeight: CGFloat = 44
+    static let segmentedHeight: CGFloat = 44
     static let capsuleHeight: CGFloat = 32
     static let iconSize: CGFloat = 36
+    /// 图标按钮命中区（视觉圆仍为 iconSize）。
+    static let iconHitSize: CGFloat = 44
+    /// 列表行图标徽标统一尺寸。
+    static let rowBadgeSize: CGFloat = 28
     static let cornerRadius: CGFloat = 14
 }
 
@@ -65,6 +72,23 @@ extension View {
             .lineLimit(1)
             .frame(maxWidth: .infinity, minHeight: OrbitButtonMetrics.secondaryHeight)
             .liquidGlassButtonStyle()
+    }
+
+    /// 胶囊菜单标签：与 OrbitCapsuleButton 同尺寸（高 32、
+    /// footnote semibold、水平内边距 12）、同平涂底，供
+    /// Menu 的 label 使用（Menu 不能直接套 OrbitCapsuleButton）。
+    /// 列表内不再逐个上 liquidGlassCapsule：每块玻璃都是一次
+    /// 模糊合成，组头/过滤行数量一多滑动就掉帧；玻璃只留
+    /// 大连接卡、分段控件、工具栏与整行主次按钮等关键层。
+    func orbitCapsuleLabel(tint: Color = OrbitTheme.accent) -> some View {
+        font(.footnote.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 12)
+            .frame(height: OrbitButtonMetrics.capsuleHeight)
+            .foregroundStyle(tint)
+            .background(Capsule().fill(tint.opacity(0.14)))
+            .contentShape(Capsule())
     }
 }
 
@@ -122,9 +146,13 @@ struct OrbitIconButton: View {
         .buttonStyle(.plain)
         .foregroundStyle(tint ?? OrbitTheme.accent)
         // 同胶囊按钮：列表行内图标钮用平涂圆底，不逐行上玻璃。
-        // 尺寸规范不变：36×36。
+        // 视觉圆 36×36，命中区放大到 44×44（不改变行布局，
+        // overlay 场景下圆心位置由调用处 offset 对齐）。
         .background(Circle().fill(
             (tint ?? OrbitTheme.accent).opacity(0.12)))
+        .frame(width: OrbitButtonMetrics.iconHitSize,
+               height: OrbitButtonMetrics.iconHitSize)
+        .contentShape(Rectangle())
         .accessibilityLabel(label)
     }
 }
@@ -258,7 +286,7 @@ func latencyColor(_ ms: Int) -> Color {
 struct OrbitIconBadge: View {
     let systemImage: String
     var tint: Color = OrbitTheme.accent
-    var size: CGFloat = 28
+    var size: CGFloat = OrbitButtonMetrics.rowBadgeSize
 
     var body: some View {
         Image(systemName: systemImage)
@@ -993,7 +1021,8 @@ struct OrbitGlassSegmentedControl: View {
                     }
                     .foregroundStyle(selection == index
                                      ? Color.white : Color.primary)
-                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .frame(maxWidth: .infinity,
+                           minHeight: OrbitButtonMetrics.segmentedHeight)
                     .background {
                         if selection == index {
                             Capsule().fill(tint.gradient)

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 请求页是活动与日志的唯一管理入口：请求记录（搜索/成败过滤/
 /// 详情/清空，含累计流量清零）与运行日志两个分段，设置页不再重复；
@@ -57,9 +58,62 @@ struct LogView: View {
         }
     }
 
+    /// 过滤结果备忘：body 会因 AppState 无关发布（日志、
+    /// 测速状态等）重算，键不变时不重过滤 500 条记录 /
+    /// 2000 条日志；且只算当前分段的那一份，另一分段
+    /// 不再陪跑（旧实现两份都算）。
+    private final class FilterCache {
+        var recordsKey: RecordsKey?
+        var records: [TrafficRecord] = []
+        var logsKey: LogsKey?
+        var logs: [OrbitLog.Entry] = []
+    }
+
+    private struct RecordsKey: Equatable {
+        var version: Int
+        var search: String
+        var resultFilter: Int
+    }
+
+    private struct LogsKey: Equatable {
+        var version: Int
+        var search: String
+        var level: String?
+        var category: String?
+    }
+
+    @State private var filterCache = FilterCache()
+    @State private var logEntriesVersion = 0
+
+    private var memoizedRecords: [TrafficRecord] {
+        let key = RecordsKey(version: traffic.recordsVersion,
+                             search: searchText,
+                             resultFilter: resultFilter)
+        if filterCache.recordsKey == key { return filterCache.records }
+        let value = filteredRecords
+        filterCache.recordsKey = key
+        filterCache.records = value
+        return value
+    }
+
+    private var memoizedLogs: [OrbitLog.Entry] {
+        let key = LogsKey(version: logEntriesVersion,
+                          search: searchText,
+                          level: logLevelFilter?.rawValue,
+                          category: logCategoryFilter?.rawValue)
+        if filterCache.logsKey == key { return filterCache.logs }
+        let value = filteredLogEntries
+        filterCache.logsKey = key
+        filterCache.logs = value
+        return value
+    }
+
     private var content: some View {
-        // 过滤只算一遍（旧实现 body 内求值 3 次 × 500/2000 条）。
-        content(records: filteredRecords, logs: filteredLogEntries)
+        if segment == 0 {
+            content(records: memoizedRecords, logs: [])
+        } else {
+            content(records: [], logs: memoizedLogs)
+        }
     }
 
     private func content(records: [TrafficRecord],
@@ -68,6 +122,8 @@ struct LogView: View {
                 Section {
                     OrbitGlassSegmentedControl(
                         items: [
+                            // 请求记录徽标 = 失败数（红色警示），
+                            // 运行日志徽标 = 总条数。
                             .init(title: "请求记录",
                                   systemImage: "arrow.up.arrow.down.circle",
                                   badge: failedCount),
@@ -207,6 +263,7 @@ struct LogView: View {
                 Button("清空日志", role: .destructive) {
                     OrbitLog.clear()
                     logEntries = []
+                    logEntriesVersion += 1
                 }
                 Button("取消", role: .cancel) {}
             }
@@ -266,7 +323,8 @@ struct LogView: View {
                     } label: {
                         Text("显示更多（已显示 \(recordRenderLimit) / \(records.count)）")
                             .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity,
+                                   minHeight: OrbitButtonMetrics.secondaryHeight)
                     }
                 }
             }
@@ -335,14 +393,8 @@ struct LogView: View {
                     } label: {
                         Label(logLevelFilter?.rawValue ?? "级别",
                               systemImage: "line.3.horizontal.decrease.circle")
-                            .font(.footnote.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 12)
-                            .frame(height: OrbitButtonMetrics.capsuleHeight)
+                            .orbitCapsuleLabel()
                     }
-                    .foregroundStyle(OrbitTheme.accent)
-                    .liquidGlassCapsule(interactive: true)
                     Menu {
                         Button("全部分类") { logCategoryFilter = nil }
                         ForEach(OrbitLog.Category.allCases, id: \.self) { cat in
@@ -351,14 +403,8 @@ struct LogView: View {
                     } label: {
                         Label(logCategoryFilter?.rawValue ?? "分类",
                               systemImage: "tag")
-                            .font(.footnote.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 12)
-                            .frame(height: OrbitButtonMetrics.capsuleHeight)
+                            .orbitCapsuleLabel()
                     }
-                    .foregroundStyle(OrbitTheme.accent)
-                    .liquidGlassCapsule(interactive: true)
                     Spacer()
                 }
                 HStack(spacing: 8) {
@@ -380,14 +426,8 @@ struct LogView: View {
                         }
                     } label: {
                         Label("导出", systemImage: "square.and.arrow.up")
-                            .font(.footnote.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 12)
-                            .frame(height: OrbitButtonMetrics.capsuleHeight)
+                            .orbitCapsuleLabel()
                     }
-                    .foregroundStyle(OrbitTheme.accent)
-                    .liquidGlassCapsule(interactive: true)
                     OrbitCapsuleButton(title: "清空", systemImage: "trash",
                                        tint: OrbitTheme.danger) {
                         showLogClearConfirm = true
@@ -423,7 +463,8 @@ struct LogView: View {
                     } label: {
                         Text("显示更多（已显示 \(logRenderLimit) / \(logs.count)）")
                             .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity,
+                                   minHeight: OrbitButtonMetrics.secondaryHeight)
                     }
                 }
             }
@@ -462,9 +503,18 @@ struct LogView: View {
             Text(entry.message)
                 .font(.system(.footnote, design: .monospaced))
                 .lineSpacing(2)
-                .textSelection(.enabled)
         }
         .padding(.vertical, 2)
+        // 不逐行 textSelection（每行一个可选文本视图是
+        // 200 行列表滑动的重灾区）；长按复制单条，
+        // 整份导出走上方「导出」。
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = entry.message
+            } label: {
+                Label("复制日志", systemImage: "doc.on.doc")
+            }
+        }
     }
 
     private func levelColor(_ level: OrbitLog.Level) -> Color {
@@ -483,7 +533,10 @@ struct LogView: View {
             let loaded = await Task.detached(priority: .utility) {
                 OrbitLog.loadEntries()
             }.value
-            if loaded != logEntries { logEntries = loaded }
+            if loaded != logEntries {
+                logEntries = loaded
+                logEntriesVersion += 1
+            }
         }
     }
 }
@@ -491,7 +544,7 @@ struct LogView: View {
 /// 导出文本 sheet 的 Identifiable 包装。
 private struct ExportTextItem: Identifiable {
     let text: String
-    var id: String { String(text.count) }
+    var id: String { "\(text.count)-\(text.hashValue)" }
 }
 
 /// 单条请求详情。

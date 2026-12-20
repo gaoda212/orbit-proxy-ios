@@ -32,6 +32,11 @@ import Network
 //      在隧道外解析。注意这意味着 DNS 上游本身不经代理节点——与 Surge
 //      dns-server 的语义一致（需要防污染请用 DoH 或 Fake-IP）。
 //
+// 5. 每条应答（含 REJECT 静默丢弃）记录 DNSResolutionRecord
+//    供诊断溯源（来源/上游/耗时/答案）：热路径只入内存环形
+//    缓冲，后台限频批量落盘 DNSResolutionLog（见下方常量），
+//    不在查询路径做文件/UserDefaults IO。
+//
 // 与现有路径的冲突与开关：默认（fake-ip 关、无 DoH）时本服务只是把
 // 原本进入 TUN 后被丢弃的 DNS 包转发到配置的 dns-server 并回填响应，
 // 修复 MVP 下「非系统代理流量 DNS 黑洞」的问题，不改变系统 HTTP 代理
@@ -79,6 +84,163 @@ final class DNSService {
     private var inFlight = 0
     private var droppedOverLimit = 0
     private var lastDropLog = Date.distantPast
+    /// 高频失败限流日志（上游/Host/脚本失败随查询出现）。
+    private let rateLogger = RateLimitedLogger()
+
+    // MARK: DNS 解析记录（诊断溯源，热路径限频）
+
+    /// 待落盘记录环形缓冲上限：超限丢最旧并计数。
+    /// 每条记录仅域名/类型/来源/上游/至多 8 个答案/耗时，
+    /// 256 条常驻远小于 1MB，守扩展约 50MB 上限。
+    static let resolutionLogPendingCapacity = 256
+    /// 单次落盘批量与间隔：DNSResolutionLog.record 为
+    /// 全量读-改-写（环形上限 500），逐条同步调用会把
+    /// 查询热路径拖进 UserDefaults IO；故后台 utility 队列
+    /// 每 2 秒至多落盘 64 条，突发查询先入环形缓冲排队，
+    /// 持续洪泛时丢最旧（计数，停止时汇总 debug 日志）。
+    static let resolutionLogFlushBatch = 64
+    static let resolutionLogFlushInterval: TimeInterval = 2
+    private let resolutionLogLock = NSLock()
+    private var pendingResolutionRecords: [DNSResolutionRecord] = []
+    private var resolutionLogFlushScheduled = false
+    private var resolutionLogStopped = false
+    private var droppedResolutionRecords = 0
+    private let resolutionLogQueue = DispatchQueue(
+        label: "com.example.orbit.dns-resolution-log",
+        qos: .utility)
+
+    /// 一次解析的结局：应答报文（nil = 静默丢弃）+ 溯源。
+    /// source 为 nil 表示无可归因来源（如上游未配置的
+    /// SERVFAIL），不记记录，避免误标来源。
+    private struct ResolutionOutcome {
+        var response: Data?
+        var source: DNSResolutionSource?
+        var upstream: String?
+        init(_ response: Data?,
+             source: DNSResolutionSource? = nil,
+             upstream: String? = nil) {
+            self.response = response
+            self.source = source
+            self.upstream = upstream
+        }
+    }
+
+    /// 上游查询成功结果（报文 + 实际命中的上游溯源）。
+    private struct UpstreamResult {
+        var data: Data
+        var source: DNSResolutionSource
+        var upstream: String
+    }
+
+    /// 上游全部失败：携带最后尝试的上游溯源，
+    /// 供 SERVFAIL 应答仍可记录来源/上游/耗时。
+    private struct UpstreamFailure: Error, CustomStringConvertible {
+        var underlying: Error
+        var source: DNSResolutionSource?
+        var upstream: String?
+        var description: String { "\(underlying)" }
+    }
+
+    /// 上游描述：仅 host[:port]，不含 URL path/query/凭据。
+    private static func upstreamDescription(host: String,
+                                            port: Int?) -> String {
+        let wrapped = host.contains(":") && !host.hasPrefix("[")
+            ? "[\(host)]" : host
+        return port.map { "\(wrapped):\($0)" } ?? wrapped
+    }
+
+    private static func queryTypeName(_ type: UInt16) -> String {
+        switch type {
+        case DNSRecordType.a: return "A"
+        case DNSRecordType.ns: return "NS"
+        case DNSRecordType.cname: return "CNAME"
+        case DNSRecordType.soa: return "SOA"
+        case DNSRecordType.ptr: return "PTR"
+        case DNSRecordType.mx: return "MX"
+        case DNSRecordType.txt: return "TXT"
+        case DNSRecordType.aaaa: return "AAAA"
+        case DNSRecordType.srv: return "SRV"
+        case DNSRecordType.svcb: return "SVCB"
+        case DNSRecordType.https: return "HTTPS"
+        case DNSRecordType.any: return "ANY"
+        default: return "TYPE\(type)"
+        }
+    }
+
+    /// 记录一条应答（handle 单点调用）：只做答案抽取
+    /// （至多 8 条）+ 入环形缓冲，落盘在后台限频进行。
+    private func recordResolution(domain: String,
+                                  queryType: UInt16,
+                                  outcome: ResolutionOutcome,
+                                  startedAt: DispatchTime) {
+        guard let source = outcome.source else { return }
+        let answers = outcome.response
+            .flatMap { try? DNSPacket.parse($0) }?
+            .answers.prefix(8)
+            .map { $0.ipString ?? Self.queryTypeName($0.type) }
+            ?? []
+        let elapsedMs = Int(
+            (DispatchTime.now().uptimeNanoseconds
+                - startedAt.uptimeNanoseconds) / 1_000_000)
+        let record = DNSResolutionRecord(
+            domain: String(domain.prefix(253)),
+            queryType: Self.queryTypeName(queryType),
+            source: source,
+            upstream: outcome.upstream.map {
+                String($0.prefix(128))
+            },
+            answers: answers,
+            elapsedMs: elapsedMs)
+        resolutionLogLock.lock()
+        if resolutionLogStopped {
+            droppedResolutionRecords += 1
+            resolutionLogLock.unlock()
+            return
+        }
+        pendingResolutionRecords.append(record)
+        if pendingResolutionRecords.count
+            > Self.resolutionLogPendingCapacity {
+            let overflow = pendingResolutionRecords.count
+                - Self.resolutionLogPendingCapacity
+            pendingResolutionRecords.removeFirst(overflow)
+            droppedResolutionRecords += overflow
+        }
+        let shouldSchedule = !resolutionLogFlushScheduled
+        if shouldSchedule { resolutionLogFlushScheduled = true }
+        resolutionLogLock.unlock()
+        if shouldSchedule { scheduleResolutionLogFlush() }
+    }
+
+    private func scheduleResolutionLogFlush() {
+        resolutionLogQueue.asyncAfter(
+            deadline: .now() + Self.resolutionLogFlushInterval
+        ) { [weak self] in
+            self?.flushResolutionRecords()
+        }
+    }
+
+    /// 后台批量落盘一波（至多 flushBatch 条）；
+    /// 仍有积压则隔一个间隔再排一波，形成限频。
+    private func flushResolutionRecords() {
+        resolutionLogLock.lock()
+        resolutionLogFlushScheduled = false
+        let batch = Array(pendingResolutionRecords
+            .prefix(Self.resolutionLogFlushBatch))
+        pendingResolutionRecords.removeFirst(batch.count)
+        resolutionLogLock.unlock()
+        // 落盘在锁外：record 内部有跨进程文件协调锁，
+        // 不得与缓冲锁嵌套。
+        for record in batch {
+            DNSResolutionLog.record(record)
+        }
+        resolutionLogLock.lock()
+        let shouldReschedule = !pendingResolutionRecords.isEmpty
+            && !resolutionLogStopped
+            && !resolutionLogFlushScheduled
+        if shouldReschedule { resolutionLogFlushScheduled = true }
+        resolutionLogLock.unlock()
+        if shouldReschedule { scheduleResolutionLogFlush() }
+    }
 
     /// 尝试占一个并发槽；满返回 false。
     private func acquireSlot() -> Bool {
@@ -103,7 +265,7 @@ final class DNSService {
         }
         gateLock.unlock()
         if shouldLog {
-            NSLog("[Orbit] \(message)（累计丢弃 \(suppressed) 个）")
+            OrbitLog.warn(.dns, "\(message)（累计丢弃 \(suppressed) 个）")
         }
     }
 
@@ -132,7 +294,8 @@ final class DNSService {
         if config.fakeIPEnabled {
             self.fakeIPPool = FakeIPPool(cidr: config.fakeIPRange)
             if fakeIPPool == nil {
-                NSLog("[Orbit] fake-ip-range 非法：\(config.fakeIPRange)，Fake-IP 已禁用")
+                OrbitLog.error(.dns,
+                    "fake-ip-range 非法：\(config.fakeIPRange)，Fake-IP 已禁用")
             }
         } else {
             self.fakeIPPool = nil
@@ -144,7 +307,7 @@ final class DNSService {
         sessionConfig.connectionProxyDictionary = [:]
         self.dohSession = URLSession(configuration: sessionConfig)
         for issue in config.issues {
-            NSLog("[Orbit] DNS 配置：\(issue)")
+            OrbitLog.warn(.dns, "DNS 配置：\(issue)")
         }
     }
 
@@ -166,9 +329,13 @@ final class DNSService {
     // MARK: 查询处理
 
     /// 处理一个 DNS 查询报文，返回响应报文；返回 nil 表示丢弃（畸形包）。
+    /// 逐应答记录解析溯源（来源/上游/耗时）：resolve 只产出
+    /// 结局，此处单点计时并入环形缓冲（落盘后台限频）。
+    /// 畸形包/响应包/无问题段无域名可记，不记录。
     func handle(query: Data, sourceIP: String? = nil,
                 sourcePort: Int? = nil,
                 inboundPort: Int? = 53) async -> Data? {
+        let startedAt = DispatchTime.now()
         guard query.count <= Self.maxQueryBytes else {
             logDropRateLimited("DNS 查询过大（\(query.count) 字节），丢弃")
             return nil
@@ -183,7 +350,9 @@ final class DNSService {
         do {
             message = try DNSPacket.parse(query)
         } catch {
-            NSLog("[Orbit] DNS 查询解析失败，丢弃：\(error)")
+            rateLogger.log(category: "dns-malformed", level: .warn,
+                           orbitCategory: .dns,
+                           "DNS 查询解析失败，丢弃：\(error)")
             return nil
         }
         guard !message.isResponse else { return nil }   // 不处理响应包
@@ -194,7 +363,25 @@ final class DNSService {
         // 多问题查询极罕见且上游多不支持；仍原样转发，由上游裁决，
         // 但规则/Fake-IP 只看第一个问题（下方逻辑天然如此）。
         let domain = question.name.lowercased()
+        let outcome = await resolve(
+            query: query, message: message, domain: domain,
+            question: question, sourceIP: sourceIP,
+            sourcePort: sourcePort, inboundPort: inboundPort)
+        recordResolution(domain: domain, queryType: question.type,
+                         outcome: outcome, startedAt: startedAt)
+        return outcome.response
+    }
 
+    /// 解析主体：各应答路径返回结局（报文 + 来源/上游溯源），
+    /// 由 handle 统一记录。来源映射：缓存 .cache、[Host] 本地
+    /// 映射/预定义 .hosts、Fake-IP .fakeIP、脚本地址 .script、
+    /// 规则拒绝 .rejected、上游按实际传输（明文/DoH/DoH3/
+    /// DoT/DoQ）记 upstream*；上游全部失败的 SERVFAIL 记
+    /// 最后尝试的上游（无上游可归因时不记录）。
+    private func resolve(query: Data, message: DNSMessage,
+                         domain: String, question: DNSQuestion,
+                         sourceIP: String?, sourcePort: Int?,
+                         inboundPort: Int) async -> ResolutionOutcome {
         // Pipe [DNS Rule]：REJECT/PREDEFINED 直接应答，
         // ROUTE 指定命名服务器上游，优先于 Host/Fake-IP。
         if let dnsRuleEngine {
@@ -207,28 +394,48 @@ final class DNSService {
                 })
             switch action {
             case .reject(let drop, _):
-                if drop { return nil }
-                return try? DNSPacket.makeErrorResponse(
-                    query: query,
-                    responseCode: DNSResponseCode.nameError)
+                if drop {
+                    return ResolutionOutcome(nil, source: .rejected)
+                }
+                return ResolutionOutcome(
+                    try? DNSPacket.makeErrorResponse(
+                        query: query,
+                        responseCode: DNSResponseCode.nameError),
+                    source: .rejected)
             case .predefined(let rcode, _):
                 let code: UInt8 = rcode.uppercased() == "NXDOMAIN"
                     ? DNSResponseCode.nameError
                     : DNSResponseCode.noError
-                return try? DNSPacket.makeErrorResponse(
-                    query: query, responseCode: code)
+                // 预定义为本地合成应答：NXDOMAIN 归拒绝，
+                // 其余归本地映射（无上游）。
+                return ResolutionOutcome(
+                    try? DNSPacket.makeErrorResponse(
+                        query: query, responseCode: code),
+                    source: code == DNSResponseCode.nameError
+                        ? .rejected : .hosts)
             case .route(let server, _):
                 if let endpoint = dnsRuleEngine.servers[server]?
                     .address {
                     do {
-                        return try await queryUpstream(
+                        let result = try await queryUpstream(
                             query: query, expectedID: message.id,
                             serverOverrides: [endpoint])
+                        return ResolutionOutcome(
+                            result.data, source: result.source,
+                            upstream: result.upstream)
                     } catch {
-                        NSLog("[Orbit] DNS 规则服务器 \(server) 查询失败：\(error)")
-                        return try? DNSPacket.makeErrorResponse(
-                            query: query,
-                            responseCode: DNSResponseCode.serverFailure)
+                        rateLogger.log(
+                            category: "dns-rule-route-fail",
+                            level: .warn, orbitCategory: .dns,
+                            "DNS 规则服务器 \(server) 查询失败：\(error)")
+                        let failure = error as? UpstreamFailure
+                        return ResolutionOutcome(
+                            try? DNSPacket.makeErrorResponse(
+                                query: query,
+                                responseCode:
+                                    DNSResponseCode.serverFailure),
+                            source: failure?.source,
+                            upstream: failure?.upstream)
                     }
                 }
             case .respond, .unhandled:
@@ -239,10 +446,10 @@ final class DNSService {
         // [Host] 本地映射优先于规则/Fake-IP：固定 IP 直接应答，
         // 别名/指定服务器/DNS 脚本走各自解析路径。
         if let hostResolution = hostMatcher.resolve(host: domain) {
-            if let response = await resolveHostMapping(
+            if let outcome = await resolveHostMapping(
                 hostResolution, query: query, domain: domain,
                 questionType: question.type, messageID: message.id) {
-                return response
+                return outcome
             }
             // 映射解析失败已在内部记日志，落回正常规则路径不静默。
         }
@@ -259,11 +466,17 @@ final class DNSService {
             let variant = RejectUpgradeTracker.shared
                 .effectiveVariant(decision.node.rejectVariant,
                                   host: domain)
-            NSLog("[Orbit] DNS 拒绝 \(domain)（\(decision.rule)，\(variant.policyName)）")
+            OrbitLog.debug(.dns,
+                "DNS 拒绝 \(domain)（\(decision.rule)，\(variant.policyName)）")
             // REJECT-DROP 静默丢弃查询；其余 NXDOMAIN 快速失败。
-            if variant == .drop { return nil }
-            return try? DNSPacket.makeErrorResponse(
-                query: query, responseCode: DNSResponseCode.nameError)
+            if variant == .drop {
+                return ResolutionOutcome(nil, source: .rejected)
+            }
+            return ResolutionOutcome(
+                try? DNSPacket.makeErrorResponse(
+                    query: query,
+                    responseCode: DNSResponseCode.nameError),
+                source: .rejected)
         }
 
         // Fake-IP：仅对非 DIRECT 决策发假 IP（见文件头说明）；
@@ -276,10 +489,14 @@ final class DNSService {
             switch question.type {
             case DNSRecordType.a:
                 let fakeIP = pool.fakeIP(forDomain: domain)
-                return try? DNSPacket.makeFakeIPResponse(query: query,
-                                                         fakeIPv4: fakeIP)
+                return ResolutionOutcome(
+                    try? DNSPacket.makeFakeIPResponse(
+                        query: query, fakeIPv4: fakeIP),
+                    source: .fakeIP)
             case DNSRecordType.aaaa, DNSRecordType.https, DNSRecordType.svcb:
-                return try? DNSPacket.makeEmptyResponse(query: query)
+                return ResolutionOutcome(
+                    try? DNSPacket.makeEmptyResponse(query: query),
+                    source: .fakeIP)
             default:
                 break   // 其它类型落到上游转发
             }
@@ -291,14 +508,15 @@ final class DNSService {
         if let cached = cachedResponse(key: cacheKey, id: message.id,
                                        query: query) {
             maybePrefetch(key: cacheKey, domain: domain)
-            return cached
+            return ResolutionOutcome(cached, source: .cache)
         }
         // 上游转发：加密 DNS（DoH/DoT/DoQ）优先且不降级；否则明文。
         do {
-            let response = try await queryUpstream(query: query,
+            let result = try await queryUpstream(query: query,
                                            expectedID: message.id)
-            storeCache(key: cacheKey, response: response, query: query)
-            if let message = try? DNSPacket.parse(response),
+            storeCache(key: cacheKey, response: result.data,
+                       query: query)
+            if let message = try? DNSPacket.parse(result.data),
                let answer = message.answers.first(where: {
                    $0.type == DNSRecordType.a && $0.rdata.count == 4
                }) {
@@ -306,50 +524,80 @@ final class DNSService {
                     .joined(separator: ".")
                 engine.recordResolvedIP(domain: domain, ip: ip)
             }
-            return response
+            return ResolutionOutcome(result.data,
+                                     source: result.source,
+                                     upstream: result.upstream)
         } catch {
-            NSLog("[Orbit] DNS 查询 \(domain) 上游全部失败：\(error)")
+            rateLogger.log(
+                category: "dns-upstream-all-fail", level: .warn,
+                orbitCategory: .dns,
+                "DNS 查询 \(domain) 上游全部失败：\(error)")
             // SERVFAIL 让客户端快速失败/重试，好过静默丢弃等超时。
-            return try? DNSPacket.makeErrorResponse(
-                query: query, responseCode: DNSResponseCode.serverFailure)
+            let failure = error as? UpstreamFailure
+            return ResolutionOutcome(
+                try? DNSPacket.makeErrorResponse(
+                    query: query,
+                    responseCode: DNSResponseCode.serverFailure),
+                source: failure?.source,
+                upstream: failure?.upstream)
         }
     }
 
-    /// [Host] 映射解析；成功返回响应，失败返回 nil 落回正常路径。
+    /// [Host] 映射解析；成功返回结局（含溯源：固定 IP/脚本
+    /// 地址为本地来源，别名/指定服务器/脚本指定服务器按实际
+    /// 上游传输记），失败返回 nil 落回正常路径。
     private func resolveHostMapping(_ resolution: HostResolution,
                                     query: Data, domain: String,
                                     questionType: UInt16,
-                                    messageID: UInt16) async -> Data? {
+                                    messageID: UInt16)
+        async -> ResolutionOutcome? {
         switch resolution {
         case .fixedIP(let ip):
-            NSLog("[Orbit] [Host] \(domain) -> \(ip)")
-            return try? DNSPacket.makeAddressResponse(query: query, ip: ip)
+            // 固定 IP 无效时构造失败：返回 nil 落回正常路径
+            // （与原行为一致，不静默丢弃）。
+            guard let response = try? DNSPacket.makeAddressResponse(
+                query: query, ip: ip) else { return nil }
+            OrbitLog.debug(.dns, "[Host] \(domain) -> \(ip)")
+            return ResolutionOutcome(response, source: .hosts)
         case .alias(let alias, let servers):
             do {
                 let aliasQuery = try DNSPacket.makeQueryLike(query,
                                                              name: alias)
-                let response = try await queryUpstream(
+                let result = try await queryUpstream(
                     query: aliasQuery, expectedID: messageID,
                     serverOverrides: servers.isEmpty ? nil : servers)
-                NSLog("[Orbit] [Host] \(domain) 别名 \(alias)")
-                return try DNSPacket.replacingQuestion(in: response,
-                                                       withQuery: query)
+                OrbitLog.debug(.dns, "[Host] \(domain) 别名 \(alias)")
+                return ResolutionOutcome(
+                    try DNSPacket.replacingQuestion(
+                        in: result.data, withQuery: query),
+                    source: result.source, upstream: result.upstream)
             } catch {
-                NSLog("[Orbit] [Host] 别名解析失败 \(domain) -> \(alias)：\(error)")
+                rateLogger.log(
+                    category: "dns-host-alias-fail", level: .warn,
+                    orbitCategory: .dns,
+                    "[Host] 别名解析失败 \(domain) -> \(alias)：\(error)")
                 return nil
             }
         case .servers(let servers):
             do {
-                return try await queryUpstream(
+                let result = try await queryUpstream(
                     query: query, expectedID: messageID,
                     serverOverrides: servers)
+                return ResolutionOutcome(
+                    result.data, source: result.source,
+                    upstream: result.upstream)
             } catch {
-                NSLog("[Orbit] [Host] 指定服务器解析失败 \(domain)：\(error)")
+                rateLogger.log(
+                    category: "dns-host-server-fail", level: .warn,
+                    orbitCategory: .dns,
+                    "[Host] 指定服务器解析失败 \(domain)：\(error)")
                 return nil
             }
         case .script(let name):
             guard let scriptEngine else {
-                NSLog("[Orbit] [Host] DNS 脚本 \(name) 无引擎，落回正常解析")
+                OrbitLog.warnOnce(
+                    "dns-host-script-no-engine-\(name)", .dns,
+                    "[Host] DNS 脚本 \(name) 无引擎，落回正常解析")
                 return nil
             }
             let result = await scriptEngine.runDNSScript(name: name,
@@ -361,26 +609,39 @@ final class DNSService {
                     // 继续找类型匹配的地址。
                     if let parsed = try? DNSPacket.parse(response),
                        !parsed.answers.isEmpty {
-                        NSLog("[Orbit] [Host] \(domain) 脚本 \(name) -> \(address)")
-                        return response
+                        OrbitLog.debug(.dns,
+                            "[Host] \(domain) 脚本 \(name) -> \(address)")
+                        return ResolutionOutcome(response,
+                                                 source: .script)
                     }
                 }
             }
             if !result.servers.isEmpty {
                 do {
-                    return try await queryUpstream(
+                    let upstreamResult = try await queryUpstream(
                         query: query, expectedID: messageID,
                         serverOverrides: result.servers)
+                    return ResolutionOutcome(
+                        upstreamResult.data,
+                        source: upstreamResult.source,
+                        upstream: upstreamResult.upstream)
                 } catch {
-                    NSLog("[Orbit] [Host] 脚本指定服务器解析失败 \(domain)：\(error)")
+                    rateLogger.log(
+                        category: "dns-host-script-server-fail",
+                        level: .warn, orbitCategory: .dns,
+                        "[Host] 脚本指定服务器解析失败 \(domain)：\(error)")
                     return nil
                 }
             }
             if !result.addresses.isEmpty {
                 // 脚本给了地址但与查询类型不匹配：NODATA。
-                return try? DNSPacket.makeEmptyResponse(query: query)
+                guard let response = try? DNSPacket
+                    .makeEmptyResponse(query: query)
+                else { return nil }
+                return ResolutionOutcome(response, source: .script)
             }
-            NSLog("[Orbit] [Host] DNS 脚本 \(name) 未给出结果，落回正常解析")
+            OrbitLog.debug(.dns,
+                "[Host] DNS 脚本 \(name) 未给出结果，落回正常解析")
             return nil
         }
     }
@@ -388,41 +649,84 @@ final class DNSService {
     /// 上游查询统一入口：serverOverrides 非空时只用指定服务器
     /// （https DoH 或明文端点混合，逐个尝试）；否则按配置
     /// DoH 列表 / 明文列表。显式上游全部无效时抛错不降级。
+    /// 成功返回实际命中的上游溯源；全部失败抛 UpstreamFailure
+    /// （携带最后尝试的上游，供 SERVFAIL 记录）。
     private func queryUpstream(query: Data, expectedID: UInt16,
                                serverOverrides: [String]? = nil)
-        async throws -> Data {
+        async throws -> UpstreamResult {
         if let overrides = serverOverrides {
             var lastError: Error?
+            var lastAttempt: (source: DNSResolutionSource,
+                              upstream: String)?
             for server in overrides {
                 do {
                     if server.lowercased().hasPrefix("https://"),
-                       let url = URL(string: server) {
-                        return try await queryDoH(url: url, query: query,
-                                                  expectedID: expectedID)
+                       let url = URL(string: server),
+                       let host = url.host {
+                        let upstream = Self.upstreamDescription(
+                            host: host, port: url.port)
+                        lastAttempt = (.upstreamDoH, upstream)
+                        return UpstreamResult(
+                            data: try await queryDoH(
+                                url: url, query: query,
+                                expectedID: expectedID),
+                            source: .upstreamDoH, upstream: upstream)
                     }
                     if let url = URL(string: server),
                        let host = url.host {
                         switch url.scheme?.lowercased() {
                         case "h3":
-                            return try await RustDNS.queryDoH3(
-                                host: host, port: url.port ?? 443,
-                                path: url.path.isEmpty
-                                    ? "/dns-query" : url.path,
-                                query: query, expectedID: expectedID)
+                            let port = url.port ?? 443
+                            let upstream = Self.upstreamDescription(
+                                host: host, port: port)
+                            lastAttempt = (.upstreamDoH, upstream)
+                            return UpstreamResult(
+                                data: try await RustDNS.queryDoH3(
+                                    host: host, port: port,
+                                    path: url.path.isEmpty
+                                        ? "/dns-query" : url.path,
+                                    query: query,
+                                    expectedID: expectedID),
+                                source: .upstreamDoH,
+                                upstream: upstream)
                         case "tls":
-                            return try await queryDoT(
-                                host: host, port: url.port ?? 853,
-                                query: query, expectedID: expectedID)
+                            let port = url.port ?? 853
+                            let upstream = Self.upstreamDescription(
+                                host: host, port: port)
+                            lastAttempt = (.upstreamDoT, upstream)
+                            return UpstreamResult(
+                                data: try await queryDoT(
+                                    host: host, port: port,
+                                    query: query,
+                                    expectedID: expectedID),
+                                source: .upstreamDoT,
+                                upstream: upstream)
                         case "quic":
-                            return try await RustDNS.queryDoQ(
-                                host: host, port: url.port ?? 853,
-                                query: query, expectedID: expectedID)
+                            let port = url.port ?? 853
+                            let upstream = Self.upstreamDescription(
+                                host: host, port: port)
+                            lastAttempt = (.upstreamDoQ, upstream)
+                            return UpstreamResult(
+                                data: try await RustDNS.queryDoQ(
+                                    host: host, port: port,
+                                    query: query,
+                                    expectedID: expectedID),
+                                source: .upstreamDoQ,
+                                upstream: upstream)
                         case "tcp":
-                            return try await queryTCP(
-                                server: DNSServerEndpoint(
-                                    host: host,
-                                    port: UInt16(url.port ?? 53)),
-                                query: query, expectedID: expectedID)
+                            let port = url.port ?? 53
+                            let upstream = Self.upstreamDescription(
+                                host: host, port: port)
+                            lastAttempt = (.upstreamPlain, upstream)
+                            return UpstreamResult(
+                                data: try await queryTCP(
+                                    server: DNSServerEndpoint(
+                                        host: host,
+                                        port: UInt16(port)),
+                                    query: query,
+                                    expectedID: expectedID),
+                                source: .upstreamPlain,
+                                upstream: upstream)
                         default:
                             break
                         }
@@ -437,9 +741,17 @@ final class DNSService {
                         expectedID: expectedID)
                 } catch {
                     lastError = error
+                    if let failure = error as? UpstreamFailure,
+                       let source = failure.source,
+                       let upstream = failure.upstream {
+                        lastAttempt = (source, upstream)
+                    }
                 }
             }
-            throw lastError ?? DNSError.noUpstream
+            throw UpstreamFailure(
+                underlying: lastError ?? DNSError.noUpstream,
+                source: lastAttempt?.source,
+                upstream: lastAttempt?.upstream)
         }
         if !config.dohURLs.isEmpty
             || !config.doh3Endpoints.isEmpty
@@ -450,58 +762,104 @@ final class DNSService {
             // （tcp:// 为手册明文 TCP 形式，排最后），
             // 全部失败才抛错；不降级到未配置的明文。
             var lastError: Error?
+            var lastAttempt: (source: DNSResolutionSource,
+                              upstream: String)?
             for url in config.dohURLs {
+                let upstream = Self.upstreamDescription(
+                    host: url.host ?? "?", port: url.port)
+                lastAttempt = (.upstreamDoH, upstream)
                 do {
-                    return try await queryDoH(url: url, query: query,
-                                              expectedID: expectedID)
+                    return UpstreamResult(
+                        data: try await queryDoH(
+                            url: url, query: query,
+                            expectedID: expectedID),
+                        source: .upstreamDoH, upstream: upstream)
                 } catch {
                     lastError = error
-                    NSLog("[Orbit] DoH \(url.host ?? "?") 失败：\(error)，尝试下一个")
+                    rateLogger.log(
+                        category: "dns-doh-fail", level: .warn,
+                        orbitCategory: .dns,
+                        "DoH \(url.host ?? "?") 失败：\(error)，尝试下一个")
                 }
             }
             for endpoint in config.doh3Endpoints {
+                let upstream = Self.upstreamDescription(
+                    host: endpoint.host, port: endpoint.port)
+                lastAttempt = (.upstreamDoH, upstream)
                 do {
-                    return try await RustDNS.queryDoH3(
-                        host: endpoint.host, port: endpoint.port,
-                        path: endpoint.path, query: query,
-                        expectedID: expectedID)
+                    return UpstreamResult(
+                        data: try await RustDNS.queryDoH3(
+                            host: endpoint.host, port: endpoint.port,
+                            path: endpoint.path, query: query,
+                            expectedID: expectedID),
+                        source: .upstreamDoH, upstream: upstream)
                 } catch {
                     lastError = error
-                    NSLog("[Orbit] DoH3 \(endpoint.host) 失败：\(error)，尝试下一个")
+                    rateLogger.log(
+                        category: "dns-doh3-fail", level: .warn,
+                        orbitCategory: .dns,
+                        "DoH3 \(endpoint.host) 失败：\(error)，尝试下一个")
                 }
             }
             for endpoint in config.dotEndpoints {
+                let upstream = Self.upstreamDescription(
+                    host: endpoint.host, port: endpoint.port)
+                lastAttempt = (.upstreamDoT, upstream)
                 do {
-                    return try await queryDoT(host: endpoint.host,
-                                              port: endpoint.port,
-                                              query: query,
-                                              expectedID: expectedID)
+                    return UpstreamResult(
+                        data: try await queryDoT(
+                            host: endpoint.host,
+                            port: endpoint.port, query: query,
+                            expectedID: expectedID),
+                        source: .upstreamDoT, upstream: upstream)
                 } catch {
                     lastError = error
-                    NSLog("[Orbit] DoT \(endpoint.host) 失败：\(error)，尝试下一个")
+                    rateLogger.log(
+                        category: "dns-dot-fail", level: .warn,
+                        orbitCategory: .dns,
+                        "DoT \(endpoint.host) 失败：\(error)，尝试下一个")
                 }
             }
             for endpoint in config.doqEndpoints {
+                let upstream = Self.upstreamDescription(
+                    host: endpoint.host, port: endpoint.port)
+                lastAttempt = (.upstreamDoQ, upstream)
                 do {
-                    return try await RustDNS.queryDoQ(
-                        host: endpoint.host, port: endpoint.port,
-                        query: query, expectedID: expectedID)
+                    return UpstreamResult(
+                        data: try await RustDNS.queryDoQ(
+                            host: endpoint.host, port: endpoint.port,
+                            query: query, expectedID: expectedID),
+                        source: .upstreamDoQ, upstream: upstream)
                 } catch {
                     lastError = error
-                    NSLog("[Orbit] DoQ \(endpoint.host) 失败：\(error)，尝试下一个")
+                    rateLogger.log(
+                        category: "dns-doq-fail", level: .warn,
+                        orbitCategory: .dns,
+                        "DoQ \(endpoint.host) 失败：\(error)，尝试下一个")
                 }
             }
             for server in config.tcpServers {
+                let upstream = Self.upstreamDescription(
+                    host: server.host, port: Int(server.port))
+                lastAttempt = (.upstreamPlain, upstream)
                 do {
-                    return try await queryTCP(
-                        server: server, query: query,
-                        expectedID: expectedID)
+                    return UpstreamResult(
+                        data: try await queryTCP(
+                            server: server, query: query,
+                            expectedID: expectedID),
+                        source: .upstreamPlain, upstream: upstream)
                 } catch {
                     lastError = error
-                    NSLog("[Orbit] DNS-TCP \(server.host) 失败：\(error)，尝试下一个")
+                    rateLogger.log(
+                        category: "dns-tcp-fail", level: .warn,
+                        orbitCategory: .dns,
+                        "DNS-TCP \(server.host) 失败：\(error)，尝试下一个")
                 }
             }
-            throw lastError ?? DNSError.noUpstream
+            throw UpstreamFailure(
+                underlying: lastError ?? DNSError.noUpstream,
+                source: lastAttempt?.source,
+                upstream: lastAttempt?.upstream)
         }
         if config.upstreamConfigured, config.servers.isEmpty {
             throw DNSError.noUpstream
@@ -516,36 +874,60 @@ final class DNSService {
     /// 全部 TCP 失败但有截断响应时把截断响应交回客户端。
     private func queryPlainWithTCFallback(servers: [DNSServerEndpoint],
                                           query: Data,
-                                          expectedID: UInt16) async throws -> Data {
+                                          expectedID: UInt16)
+        async throws -> UpstreamResult {
         var lastError: Error?
-        var truncatedFallback: Data?
+        var lastServer: DNSServerEndpoint?
+        var truncatedFallback: UpstreamResult?
         for server in servers {
+            lastServer = server
+            let upstream = Self.upstreamDescription(
+                host: server.host, port: Int(server.port))
             do {
                 let response = try await queryUDP(
                     server: server, query: query, expectedID: expectedID)
                 guard DNSPacket.isTruncated(response) else {
-                    return response
+                    return UpstreamResult(data: response,
+                                          source: .upstreamPlain,
+                                          upstream: upstream)
                 }
-                NSLog("[Orbit] DNS 上游 \(server.host):\(server.port) "
-                      + "响应 TC 截断，改 TCP 重查")
-                truncatedFallback = response
+                OrbitLog.debug(.dns,
+                    "DNS 上游 \(server.host):\(server.port) "
+                    + "响应 TC 截断，改 TCP 重查")
+                truncatedFallback = UpstreamResult(
+                    data: response, source: .upstreamPlain,
+                    upstream: upstream)
                 do {
-                    return try await queryTCP(
-                        server: server, query: query,
-                        expectedID: expectedID)
+                    return UpstreamResult(
+                        data: try await queryTCP(
+                            server: server, query: query,
+                            expectedID: expectedID),
+                        source: .upstreamPlain, upstream: upstream)
                 } catch {
                     lastError = error
-                    NSLog("[Orbit] DNS TCP 重查 "
-                          + "\(server.host):\(server.port) 失败：\(error)，"
-                          + "尝试下一个上游")
+                    rateLogger.log(
+                        category: "dns-tcp-requery-fail",
+                        level: .warn, orbitCategory: .dns,
+                        "DNS TCP 重查 "
+                        + "\(server.host):\(server.port) 失败：\(error)，"
+                        + "尝试下一个上游")
                 }
             } catch {
                 lastError = error
-                NSLog("[Orbit] DNS 上游 \(server.host):\(server.port) 失败：\(error)")
+                rateLogger.log(
+                    category: "dns-plain-fail", level: .warn,
+                    orbitCategory: .dns,
+                    "DNS 上游 \(server.host):\(server.port) 失败：\(error)")
             }
         }
         if let truncatedFallback { return truncatedFallback }
-        throw lastError ?? DNSError.noUpstream
+        throw UpstreamFailure(
+            underlying: lastError ?? DNSError.noUpstream,
+            source: .upstreamPlain,
+            upstream: lastServer.map {
+                Self.upstreamDescription(host: $0.host,
+                                         port: Int($0.port))
+            })
     }
 
     /// 凭假 IP 还原域名（UDPRelay 连接还原接口的转发）。
@@ -650,9 +1032,10 @@ final class DNSService {
                         after: refreshQuery.startIndex)])
                 : 0
             do {
-                let response = try await self.queryUpstream(
+                // 预取不是客户端应答，不记解析记录。
+                let result = try await self.queryUpstream(
                     query: refreshQuery, expectedID: expectedID)
-                self.storeCache(key: key, response: response,
+                self.storeCache(key: key, response: result.data,
                                 query: refreshQuery)
                 self.cacheLock.lock()
                 self.prefetchCount += 1
@@ -710,6 +1093,27 @@ final class DNSService {
 
     func invalidate() {
         dohSession.invalidateAndCancel()
+        // 断开前同步落盘最近一批记录（至多 flushBatch 条，
+        // 控制停止耗时）；更旧积压丢弃并计数汇总。
+        // 已排期的后台 flush 之后触发时缓冲为空、无操作。
+        resolutionLogLock.lock()
+        resolutionLogStopped = true
+        resolutionLogFlushScheduled = false
+        let batch = Array(pendingResolutionRecords
+            .suffix(Self.resolutionLogFlushBatch))
+        droppedResolutionRecords += pendingResolutionRecords.count
+            - batch.count
+        pendingResolutionRecords.removeAll()
+        let dropped = droppedResolutionRecords
+        resolutionLogLock.unlock()
+        for record in batch {
+            DNSResolutionLog.record(record)
+        }
+        if dropped > 0 {
+            OrbitLog.debug(.dns,
+                "DNS 解析记录限频丢弃累计 \(dropped) 条"
+                + "（环形缓冲上限 \(Self.resolutionLogPendingCapacity)）")
+        }
     }
 
     // MARK: 上游查询

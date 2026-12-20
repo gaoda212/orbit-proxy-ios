@@ -6,6 +6,8 @@ import Foundation
 /// $request.headers 本就是字典语义），回写时以脚本字典为准整体替换。
 final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
     let engine: ScriptEngine
+    /// 脚本错误随请求高频出现时限流，防日志落盘放大。
+    private let rateLogger = RateLimitedLogger()
 
     init(profile: Profile) {
         engine = ScriptEngine(profile: profile)
@@ -33,7 +35,10 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
                                         headers: Self.dict(message.headers),
                                         body: message.body)
         let result = await engine.processRequest(request)
-        for e in result.errors { NSLog("[Orbit] 脚本：\(e)") }
+        for e in result.errors {
+            rateLogger.log(category: "script-error", level: .warn,
+                           orbitCategory: .script, "脚本：\(e)")
+        }
         if let short = result.shortCircuitResponse {
             return .respond(MITMHTTPMessage(url: message.url,
                                             statusCode: short.status,
@@ -56,7 +61,10 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
                                           headers: Self.dict(message.headers),
                                           body: message.body)
         let result = await engine.processResponse(response, request: request)
-        for e in result.errors { NSLog("[Orbit] 脚本：\(e)") }
+        for e in result.errors {
+            rateLogger.log(category: "script-error", level: .warn,
+                           orbitCategory: .script, "脚本：\(e)")
+        }
         var out = message
         out.statusCode = result.response.status
         out.headers = Self.list(result.response.headers)

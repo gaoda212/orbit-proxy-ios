@@ -2,7 +2,9 @@ import SwiftUI
 import NetworkExtension
 
 /// 首页只做连接（学 Hiddify/SFI：大连接钮 + 当前节点卡 +
-/// 模式分段，导入在右上 +，见 docs/design-reference.md）。
+/// 模式分段，见 docs/design-reference.md）。右上「+」是
+/// 策略页新增/导入的同名同序快捷入口（空状态时不必先切
+/// Tab），主入口在策略页；诊断只有一个入口（下方一行）。
 /// 状态 → 电源 → 当前节点卡（点按进策略切换）→ 规则/全局/
 /// 直连 → 速率波形；无节点给订阅导入/新增节点；下方只留
 /// 诊断一行。不再堆快捷宫格/摘要/最近请求（与各 Tab 重复）。
@@ -45,20 +47,22 @@ struct HomeView: View {
             .navigationTitle("Orbit")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
+                    // 与策略页「+」同名同序（新增/导入/订阅），
+                    // 两处菜单肌肉记忆一致。
                     Menu {
-                        Button { showSubscriptionImport = true } label: {
-                            Label("订阅导入", systemImage: "arrow.down.circle")
+                        Button { showNewNode = true } label: {
+                            Label("新增节点", systemImage: "plus")
                         }
                         Button { showImportNodes = true } label: {
                             Label("导入节点", systemImage: "link.badge.plus")
                         }
-                        Button { showNewNode = true } label: {
-                            Label("新增节点", systemImage: "plus")
+                        Button { showSubscriptionImport = true } label: {
+                            Label("订阅导入", systemImage: "arrow.down.circle")
                         }
                     } label: {
                         OrbitGlassPlusLabel(tint: OrbitTheme.accent)
                     }
-                    .accessibilityLabel("订阅导入、导入节点或新增节点")
+                    .accessibilityLabel("新增节点、导入节点或订阅导入")
                 }
             }
             .refreshable {
@@ -105,11 +109,6 @@ struct HomeView: View {
         }
     }
 
-    private var hasTailnet: Bool {
-        state.profile.proxies.contains { $0.kind == .tailscale }
-            || !state.profile.tailscaleSections.isEmpty
-    }
-
     /// 无节点空状态（Hiddify/SFI 式）：首页只给两个动作，
     /// 不让用户先去别的 Tab 找入口。
     private var emptyNodesSection: some View {
@@ -139,7 +138,7 @@ struct HomeView: View {
         Section {
             NavigationLink { DiagnosticsView() } label: {
                 HStack(spacing: 10) {
-                    OrbitIconBadge(systemImage: "stethoscope", tint: .orange, size: 30)
+                    OrbitIconBadge(systemImage: "stethoscope", tint: .orange)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("诊断").font(.subheadline.weight(.semibold))
                         Text("连接、DNS、内存与引擎状态")
@@ -172,7 +171,7 @@ struct HomeView: View {
                 statusHeader
                 powerButton
                 connectionInfo
-                if hasTailnet { tailnetRow }
+                if state.hasTailnet { tailnetRow }
                 VStack(alignment: .leading, spacing: 6) {
                     OutboundModeSegmented(profile: state.profile,
                                           mode: $outboundMode)
@@ -415,8 +414,8 @@ struct HomeView: View {
     /// （无控制面状态数据源）。
     @ViewBuilder
     private var tailnetRow: some View {
-        let nodes = state.profile.proxies.filter { $0.kind == .tailscale }
-        let sections = state.profile.tailscaleSections
+        // 节点名清单由 AppState 在 reparse 时缓存，body
+        // 随流量每 2 秒重算时不再过滤全部节点。
         Group {
             HStack(spacing: 10) {
                 OrbitIconBadge(
@@ -424,7 +423,7 @@ struct HomeView: View {
                     tint: vpn.isOn ? OrbitTheme.success : .teal, size: 24)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Tailnet").font(.subheadline)
-                    Text(tailnetNames(nodes: nodes, sections: sections))
+                    Text(state.tailnetNames)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -442,18 +441,9 @@ struct HomeView: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(
-                "Tailnet \(tailnetNames(nodes: nodes, sections: sections))，"
+                "Tailnet \(state.tailnetNames)，"
                 + (vpn.isOn ? "隧道运行中" : "已配置，未连接"))
         }
-    }
-
-    private func tailnetNames(nodes: [ProxyNode],
-                              sections: [TailscaleSection]) -> String {
-        let names = nodes.map(\.name)
-            + sections.map(\.name).filter { name in
-                !nodes.contains { $0.name == name }
-            }
-        return names.joined(separator: "、")
     }
 
     /// 当前节点卡（Hiddify 式）：一整行点按进策略页切换，
@@ -463,7 +453,7 @@ struct HomeView: View {
             HStack(spacing: 12) {
                 NodeRegionBadge(
                     name: state.currentNodeName,
-                    kind: state.profile.proxy(named: state.currentNodeName)?.kind,
+                    kind: state.nodeKind(named: state.currentNodeName),
                     selected: vpn.isOn, size: 40).equatable()
                 VStack(alignment: .leading, spacing: 2) {
                     Text(state.currentNodeName)

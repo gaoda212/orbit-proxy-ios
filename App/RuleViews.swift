@@ -4,6 +4,9 @@ import SwiftUI
 /// 按配置顺序展示，搜索、按类型/策略筛选，新增/编辑/删除、
 /// 拖拽排序（即匹配顺序）、启用开关（禁用行保留在配置中）。
 /// 数据源为配置文本 [Rule] 段条目（含禁用行），保存校验后热重载。
+/// 顶部工具区直达 Explain Route / 临时规则（时长预设）/
+/// 规则命中计数（ExplainRouteViews.swift），规则行内显示
+/// 该条命中次数（RuleHitCountStore，后台载入）。
 struct RuleListView: View {
     @EnvironmentObject var state: AppState
     @State private var searchText = ""
@@ -31,6 +34,28 @@ struct RuleListView: View {
     @State private var rowModels: [RuleRowModel] = []
     @State private var policies: [String] = []
     @State private var types: [String] = []
+    /// 命中计数（规则原文 -> 次数）与临时规则条数：
+    /// 后台载入，行内只做字典查表，不在 body 解码。
+    @State private var hitCounts: [String: Int] = [:]
+    @State private var hitCountTotal = 0
+    @State private var temporaryRuleCount = 0
+
+    private func loadToolData() {
+        Task {
+            let loaded = await Task.detached(priority: .utility) {
+                let counts = RuleHitCountStore.load()
+                return (counts, RuleHitCountSummary.total(counts),
+                        TemporaryRuleStore.load().count)
+            }.value
+            if loaded.0 != hitCounts { hitCounts = loaded.0 }
+            if loaded.1 != hitCountTotal {
+                hitCountTotal = loaded.1
+            }
+            if loaded.2 != temporaryRuleCount {
+                temporaryRuleCount = loaded.2
+            }
+        }
+    }
 
     private func reloadEntries() {
         let parsed = ProfileTextEditor.entries(
@@ -80,6 +105,47 @@ struct RuleListView: View {
     var body: some View {
         let filtered = filteredModels
         return List {
+            // 路由与规则工具（与诊断页同一组入口/界面）；
+            // 搜索/筛选时隐藏，让结果占满列表。
+            if !isFiltering {
+            Section {
+                NavigationLink {
+                    ExplainRouteView()
+                } label: {
+                    OrbitToolLinkRow(
+                        title: "Explain Route",
+                        subtitle: "输入域名/IP，看命中规则与实际出站",
+                        systemImage: "arrow.triangle.branch",
+                        tint: OrbitTheme.accent)
+                }
+                NavigationLink {
+                    TemporaryRulesEditorView()
+                } label: {
+                    OrbitToolLinkRow(
+                        title: "临时规则",
+                        subtitle: temporaryRuleCount > 0
+                            ? "\(temporaryRuleCount) 条生效中"
+                            : "1 分钟–24 小时，到期自动失效",
+                        systemImage: "clock.badge",
+                        tint: .orange)
+                }
+                NavigationLink {
+                    RuleHitCountsView()
+                } label: {
+                    OrbitToolLinkRow(
+                        title: "规则命中计数",
+                        subtitle: hitCounts.isEmpty
+                            ? "暂无计数"
+                            : "共命中 \(hitCountTotal) 次",
+                        systemImage: "chart.bar.fill",
+                        tint: .blue)
+                }
+            } header: {
+                OrbitSectionHeader(title: "工具",
+                                   systemImage: "wrench.and.screwdriver",
+                                   tint: OrbitTheme.accent)
+            }
+            }
             if entries.isEmpty {
                 EmptyStateView(systemImage: "list.bullet.rectangle",
                                title: "没有规则",
@@ -114,7 +180,10 @@ struct RuleListView: View {
             }
         }
         .orbitListStyle(accent: .blue)
-        .onAppear { reloadEntries() }
+        .onAppear {
+            reloadEntries()
+            loadToolData()
+        }
         .onChange(of: state.profileText) { _ in reloadEntries() }
         .navigationTitle("规则")
         .searchable(text: $searchText, prompt: "搜索类型、域名或策略")
@@ -292,6 +361,20 @@ struct RuleListView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
+                    // 命中计数徽标（键为规则原文，与隧道
+                    // decision 计入口径一致；0 次不显示）。
+                    if let hitCount = hitCounts[entry.content],
+                       hitCount > 0 {
+                        Text("命中 \(hitCount)")
+                            .font(.caption2.monospacedDigit()
+                                .weight(.semibold))
+                            .foregroundStyle(OrbitTheme.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(
+                                OrbitTheme.accent.opacity(0.12)))
+                            .fixedSize()
+                    }
                 }
                 if !value.isEmpty {
                     Text(value)
@@ -360,7 +443,7 @@ struct RuleListView: View {
             .tint(.blue)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("第 \(index + 1) 条，\(type) \(value)，策略 \(policy)\(entry.enabled ? "" : "，已禁用")")
+        .accessibilityLabel("第 \(index + 1) 条，\(type) \(value)，策略 \(policy)\(entry.enabled ? "" : "，已禁用")\(hitCounts[entry.content].map { "，命中 \($0) 次" } ?? "")")
     }
 
     private func typeColor(_ type: String) -> Color {

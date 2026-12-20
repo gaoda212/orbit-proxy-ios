@@ -307,6 +307,15 @@ final class SwiftCompletionTests: XCTestCase {
                                 "2"), ["\"big\""])
         XCTAssertEqual(try eval(". as $x | [$x, $x]", "5"),
                        ["[5,5]"])
+        XCTAssertEqual(try eval(". as [$a, [$b]] | $a + $b", "[1,[2]]"),
+                       ["3"])
+        XCTAssertEqual(try eval(". as {$a, k: [$c]} | [$a, $c]",
+                                "{\"a\":1,\"k\":[3]}"), ["[1,3]"])
+        XCTAssertEqual(try eval(". as {$x} ?// [$x] | $x", "[9]"), ["9"])
+        XCTAssertEqual(try eval(
+            "reduce .[] as [$a, $b] (0; . + $a * $b)",
+            "[[2,3],[4,5]]"), ["26"])
+        XCTAssertThrowsError(try eval(". as [$a] | $a", "5"))
         XCTAssertEqual(try eval("del(.ads)", "{\"ads\":1,\"keep\":2}"),
                        ["{\"keep\":2}"])
         XCTAssertEqual(try eval("[.. | numbers]", "{\"a\":[1,{\"b\":2}]}"),

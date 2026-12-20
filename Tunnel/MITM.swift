@@ -110,6 +110,10 @@ public extension MITMScriptHook {
     }
 }
 
+/// MITM 高频失败限流日志（会话/脚本/上游失败随请求出现，
+/// 防 OrbitLog 落盘 IO 放大；文件级单例供各 MITM 类共用）。
+private let mitmRateLogger = RateLimitedLogger()
+
 /// 一次 MITM 会话的上下文（CONNECT 时刻的配置快照）。
 struct MITMContext {
     var host: String
@@ -682,8 +686,11 @@ final class MITMCAStore: @unchecked Sendable {
             p12 = item.base64
             passphrase = item.password
         } else if let caKeystoreName, !caKeystoreName.isEmpty {
-            NSLog("[Orbit] MITM ca-keystore-name=\(caKeystoreName) "
-                  + "在 [Keystore] 中不存在或非 p12，回退 ca-p12/本地 CA")
+            // configure 随连接调用：同名只记一次防刷屏。
+            OrbitLog.warnOnce(
+                "mitm-ca-keystore-\(caKeystoreName)", .mitm,
+                "MITM ca-keystore-name=\(caKeystoreName) "
+                + "在 [Keystore] 中不存在或非 p12，回退 ca-p12/本地 CA")
         }
         let serverCerts = Self.parseServerCertificates(
             mitm.options["server-certificates"])
@@ -758,7 +765,8 @@ final class MITMCAStore: @unchecked Sendable {
             } catch let MITMError.keychain(status, _) where status == errSecMissingEntitlement
                         && effectiveAccessGroup != nil {
                 // keychain-access-groups entitlement 未声明：回退自身 group 重试一次。
-                NSLog("[Orbit] MITM CA 共享 access group 不可用（entitlement 缺失），回退扩展自身 Keychain")
+                OrbitLog.warn(.mitm,
+                    "MITM CA 共享 access group 不可用（entitlement 缺失），回退扩展自身 Keychain")
                 effectiveAccessGroup = nil
                 usedSharedAccessGroup = false
                 result = try ensureCALocked()
@@ -785,10 +793,12 @@ final class MITMCAStore: @unchecked Sendable {
         let key: SecKey
         if let existingKey {
             key = existingKey
-            NSLog("[Orbit] MITM CA 证书缺失，以已有密钥重签（需重新安装信任）")
+            OrbitLog.warn(.mitm,
+                "MITM CA 证书缺失，以已有密钥重签（需重新安装信任）")
         } else {
             if existingCert != nil {
-                NSLog("[Orbit] MITM CA 私钥缺失，整套重建（需重新安装信任）")
+                OrbitLog.warn(.mitm,
+                    "MITM CA 私钥缺失，整套重建（需重新安装信任）")
                 try deleteCACert()
             }
             key = try generateCAKey()
@@ -858,12 +868,14 @@ final class MITMCAStore: @unchecked Sendable {
             cachedIssuerNameDER = X509Builder.subjectNameDER(certDER: der)
             cachedCASource = sourceID
             leafCache.removeAll()
-            NSLog("[Orbit] MITM 已导入配置 CA（ca-p12），"
-                  + "叶子证书将由该 CA 签发；请确保设备已信任该 CA")
+            OrbitLog.info(.mitm,
+                "MITM 已导入配置 CA（ca-p12），"
+                + "叶子证书将由该 CA 签发；请确保设备已信任该 CA")
             return (cert, der, ski)
         } catch {
             failedImportSource = sourceID
-            NSLog("[Orbit] MITM ca-p12 导入失败，回退本地自签 CA：\(error)")
+            OrbitLog.warn(.mitm,
+                "MITM ca-p12 导入失败，回退本地自签 CA：\(error)")
             return nil
         }
     }
@@ -996,9 +1008,12 @@ final class MITMCAStore: @unchecked Sendable {
                     return base
                 }
             }
-            NSLog("[Orbit] MITM server-certificates "
-                  + "\(normalized):\(serverCertName) 导入失败，"
-                  + "回退 CA 签发叶子")
+            OrbitLog.warnOnce(
+                "mitm-server-cert-\(normalized):\(serverCertName)",
+                .mitm,
+                "MITM server-certificates "
+                + "\(normalized):\(serverCertName) 导入失败，"
+                + "回退 CA 签发叶子")
         }
         lock.lock()
         if let hit = leafCache[normalized], hit.expiry > Date() {
@@ -1472,7 +1487,10 @@ final class MITMTerminator: @unchecked Sendable {
                 let wasAccepted = self.accepted
                 self.lock.unlock()
                 if !wasAccepted {
-                    NSLog("[Orbit] MITM \(self.context.host) 等待 TLS 握手超时，回收")
+                    mitmRateLogger.log(
+                        category: "mitm-handshake-timeout",
+                        level: .warn, orbitCategory: .mitm,
+                        "MITM \(self.context.host) 等待 TLS 握手超时，回收")
                     self.finish(MITMResult(upload: 0, download: 0, failed: true))
                     self.cancel()
                 }
@@ -1543,7 +1561,10 @@ final class MITMTerminator: @unchecked Sendable {
             // 路径；握手失败/超时按会话失败回收。
             let alpn = await Self.waitTLSReady(conn, queue: queue)
             guard let alpn else {
-                NSLog("[Orbit] MITM \(self.context.host) TLS 握手失败或超时")
+                mitmRateLogger.log(
+                    category: "mitm-handshake-fail", level: .warn,
+                    orbitCategory: .mitm,
+                    "MITM \(self.context.host) TLS 握手失败或超时")
                 conn.cancel()
                 self.finish(MITMResult(upload: 0, download: 0,
                                        failed: true))
@@ -1551,7 +1572,7 @@ final class MITMTerminator: @unchecked Sendable {
                 return
             }
             if let alpnValue = alpn {
-                NSLog("[Orbit] MITM \(self.context.host) ALPN=\(alpnValue)")
+                OrbitLog.debug(.mitm, "MITM \(self.context.host) ALPN=\(alpnValue)")
             }
             let session = MITMSession(
                 context: self.context,
@@ -2261,7 +2282,10 @@ final class MITMSession: @unchecked Sendable {
             }
         } catch {
             failed = true
-            NSLog("[Orbit] MITM \(context.host):\(context.port) 会话失败：\(error)")
+            mitmRateLogger.log(
+                category: "mitm-session-fail", level: .warn,
+                orbitCategory: .mitm,
+                "MITM \(context.host):\(context.port) 会话失败：\(error)")
         }
         closeUpstream()
         client.cancel()
@@ -2305,19 +2329,20 @@ final class MITMSession: @unchecked Sendable {
                 ? !head.wantsClose
                 : head.wantsKeepAlive
             var url = buildURL(target: target)
-            NSLog("[Orbit] MITM \(method) \(url)")
+            OrbitLog.debug(.mitm, "MITM \(method) \(url)")
 
             // URL Rewrite：命中即合成响应并关连接（请求 body 未读，不保活）。
             let decision = urlEngine.decide(url: url)
             if let synthetic = decision.syntheticResponse() {
-                NSLog("[Orbit] MITM URL Rewrite 命中：\(decision.matchedRule ?? "")")
+                OrbitLog.debug(.rule,
+                    "MITM URL Rewrite 命中：\(decision.matchedRule ?? "")")
                 try await client.send(synthetic.serialized())
                 return
             }
 
             // Map Local：命中直接合成响应并关连接，不发上游。
             if let mapped = mapLocalEngine.decide(url: url) {
-                NSLog("[Orbit] MITM Map Local 命中：\(mapped.rule)")
+                OrbitLog.debug(.rule, "MITM Map Local 命中：\(mapped.rule)")
                 try await client.send(mapped.response.serialized())
                 return
             }
@@ -2379,7 +2404,10 @@ final class MITMSession: @unchecked Sendable {
                 do {
                     action = try await hook.mitmProcessRequest(message)
                 } catch {
-                    NSLog("[Orbit] MITM 请求脚本失败 \(url)：\(error)")
+                    mitmRateLogger.log(
+                        category: "mitm-request-script-fail",
+                        level: .warn, orbitCategory: .script,
+                        "MITM 请求脚本失败 \(url)：\(error)")
                     try await sendError(statusCode: 502, reason: "Bad Gateway")
                     return
                 }
@@ -2443,7 +2471,10 @@ final class MITMSession: @unchecked Sendable {
                     bodyConsumed: bodyConsumed, method: method,
                     isFirstRequest: requestCount == 1)
             } catch {
-                NSLog("[Orbit] MITM 上游转发失败 \(url)：\(error)")
+                mitmRateLogger.log(
+                    category: "mitm-upstream-fail", level: .warn,
+                    orbitCategory: .mitm,
+                    "MITM 上游转发失败 \(url)：\(error)")
                 try? await sendError(statusCode: 502, reason: "Bad Gateway")
                 return
             }
@@ -2517,7 +2548,8 @@ final class MITMSession: @unchecked Sendable {
             } catch {
                 closeUpstream()
                 if canRetry && attempt == 1 {
-                    NSLog("[Orbit] MITM 上游复用连接失效，重连重发 \(method) \(context.host)")
+                    OrbitLog.debug(.mitm,
+                        "MITM 上游复用连接失效，重连重发 \(method) \(context.host)")
                     continue
                 }
                 throw error
@@ -2581,7 +2613,10 @@ final class MITMSession: @unchecked Sendable {
             do {
                 action = try await hook.mitmProcessResponse(message)
             } catch {
-                NSLog("[Orbit] MITM 响应脚本失败 \(url)：\(error)")
+                mitmRateLogger.log(
+                category: "mitm-response-script-fail",
+                level: .warn, orbitCategory: .script,
+                "MITM 响应脚本失败 \(url)：\(error)")
                 try await sendError(statusCode: 502, reason: "Bad Gateway")
                 return false
             }
@@ -3245,7 +3280,8 @@ final class MITMSession: @unchecked Sendable {
             h2Draining = true
             let active = h2Streams.count
             h2Lock.unlock()
-            NSLog("[Orbit] MITM h2 收到 GOAWAY，排空 \(active) 条 stream")
+            OrbitLog.debug(.mitm,
+                "MITM h2 收到 GOAWAY，排空 \(active) 条 stream")
 
         case HTTP2FrameType.rstStream:
             guard frame.streamID != 0, frame.payload.count == 4 else {
@@ -3479,7 +3515,10 @@ final class MITMSession: @unchecked Sendable {
                 fields: fields, streamID: stream.id)
         } catch let error as HTTP2ProtocolError {
             if case .stream(let id, let code, let message) = error {
-                NSLog("[Orbit] MITM h2 stream \(id) 请求头非法：\(message)")
+                mitmRateLogger.log(
+                    category: "mitm-h2-bad-head", level: .warn,
+                    orbitCategory: .mitm,
+                    "MITM h2 stream \(id) 请求头非法：\(message)")
                 await h2SendRST(streamID: id, code: code)
             }
             h2RemoveStream(stream.id)
@@ -3488,7 +3527,7 @@ final class MITMSession: @unchecked Sendable {
         h2Lock.lock()
         stream.head = head
         h2Lock.unlock()
-        NSLog("[Orbit] MITM h2 \(head.method) \(head.url)")
+        OrbitLog.debug(.mitm, "MITM h2 \(head.method) \(head.url)")
         if head.headers.contains(where: {
             $0.name == "expect"
                 && $0.value.lowercased() == "100-continue"
@@ -3559,8 +3598,11 @@ final class MITMSession: @unchecked Sendable {
             return
         }
         if let declared, received > declared {
-            NSLog("[Orbit] MITM h2 stream \(frame.streamID) "
-                  + "请求体超过 Content-Length")
+            mitmRateLogger.log(
+                category: "mitm-h2-body-overflow", level: .warn,
+                orbitCategory: .mitm,
+                "MITM h2 stream \(frame.streamID) "
+                + "请求体超过 Content-Length")
             await h2SendRST(streamID: frame.streamID,
                             code: HTTP2ErrorCode.protocolError)
             stream.bodyQueue.fail("超过 Content-Length")
@@ -3720,8 +3762,9 @@ final class MITMSession: @unchecked Sendable {
             // 请求体后台丢弃（客户端可能仍在发）。
             let decision = urlEngine.decide(url: url)
             if let synthetic = decision.syntheticResponse() {
-                NSLog("[Orbit] MITM h2 URL Rewrite 命中："
-                      + "\(decision.matchedRule ?? "")")
+                OrbitLog.debug(.rule,
+                    "MITM h2 URL Rewrite 命中："
+                    + "\(decision.matchedRule ?? "")")
                 h2DiscardRemainingBody(stream)
                 try await h2SendSyntheticData(
                     streamID: stream.id, method: method,
@@ -3729,7 +3772,7 @@ final class MITMSession: @unchecked Sendable {
                 return
             }
             if let mapped = mapLocalEngine.decide(url: url) {
-                NSLog("[Orbit] MITM h2 Map Local 命中：\(mapped.rule)")
+                OrbitLog.debug(.rule, "MITM h2 Map Local 命中：\(mapped.rule)")
                 h2DiscardRemainingBody(stream)
                 try await h2SendSyntheticData(
                     streamID: stream.id, method: method,
@@ -3869,8 +3912,9 @@ final class MITMSession: @unchecked Sendable {
                                 trailers: trailers))
                     } catch {
                         if !Task.isCancelled {
-                            NSLog("[Orbit] MITM h2 stream "
-                                  + "\(stream.id) 请求泵结束：\(error)")
+                            OrbitLog.debug(.mitm,
+                                "MITM h2 stream "
+                                + "\(stream.id) 请求泵结束：\(error)")
                             upstream.cancel()
                         }
                     }
@@ -4023,7 +4067,10 @@ final class MITMSession: @unchecked Sendable {
         } catch {
             h2DiscardRemainingBody(stream)
             if Task.isCancelled { return }
-            NSLog("[Orbit] MITM h2 stream \(stream.id) 处理失败：\(error)")
+            mitmRateLogger.log(
+                category: "mitm-h2-stream-fail", level: .warn,
+                orbitCategory: .mitm,
+                "MITM h2 stream \(stream.id) 处理失败：\(error)")
             sessionFailed = true
             h2Lock.lock()
             let started = stream.responseStarted

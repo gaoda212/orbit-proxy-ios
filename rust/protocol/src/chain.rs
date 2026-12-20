@@ -8,11 +8,10 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::Mutex;
+use bytes::Bytes;
 
 use crate::config::{NodeConfig, ProtocolKind};
 use crate::tls_client::{tcp_connect, IO_TIMEOUT};
@@ -76,7 +75,8 @@ async fn connect_via(
             let stream =
                 crate::snell::connect_stream(via, target_host, target_port)
                     .await?;
-            Ok(Box::pin(StreamAdapter::new(stream)))
+            let (read, write) = stream.split();
+            Ok(Box::pin(StreamAdapter::new(read, write)))
         }
         ProtocolKind::Vless => {
             let stream = crate::reality_tls::connect_vless_stream(
@@ -95,7 +95,8 @@ async fn connect_via(
                 target_port,
             )
             .await?;
-            Ok(Box::pin(StreamAdapter::new(stream)))
+            let (read, write) = stream.split();
+            Ok(Box::pin(StreamAdapter::new(read, write)))
         }
         ProtocolKind::Hysteria2
         | ProtocolKind::Tuic
@@ -278,9 +279,12 @@ async fn http_connect(
     }
 }
 
-// MARK: - 异步流适配器（Snell/Reality/TrustTunnel 流 -> AsyncRead/Write）
+// MARK: - 异步流适配器（Snell/TrustTunnel 流 -> AsyncRead/Write）
 
 /// 块式字节流接口（read_chunk/write_all/close_write）。
+/// 保留给尚未拆半部的流（REALITY 已有原生 AsyncRead/Write
+/// 半部，不经此适配）；新接入的 underlying 前置应实现
+/// 下面的拆分半部，避免读写共锁。
 pub trait ChunkStream: Send + 'static {
     fn read_chunk(
         &mut self,
@@ -294,27 +298,68 @@ pub trait ChunkStream: Send + 'static {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
+/// 拆分后的读半部：只持有解密/接收侧状态（Snell decoder、
+/// TrustTunnel RecvHalf）。read_chunk 返回 Bytes，半部内部
+/// 已有 Bytes 时零拷贝交付（TrustTunnel h2/h3 DATA）。
+pub trait ChunkReadHalf: Send + 'static {
+    fn read_chunk(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, String>> + Send + '_>>;
+}
+
+/// 拆分后的写半部：只持有加密/发送侧状态（Snell encoder、
+/// TrustTunnel SendHalf），与读半部无共享锁、无共享可变状态。
+pub trait ChunkWriteHalf: Send + 'static {
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+    fn close_write(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// 把 ChunkStream 适配为 AsyncRead+AsyncWrite（h2 客户端、
-/// TLS 握手、链式建连共用）。内部 Arc<Mutex> + owned
-/// future，避免自引用借用。
-pub struct StreamAdapter<T: ChunkStream> {
-    inner: Arc<Mutex<T>>,
-    read_buf: Vec<u8>,
+/// 单次 poll_write 拷贝上限：poll_write 的 buf 是借用，写入
+/// future 必须 owned，故拷贝不可避免；分片到 64KiB 把单次
+/// 拷贝/驻留内存封顶，也让大写与读方向更细粒度交错。
+const WRITE_CHUNK: usize = 64 * 1024;
+
+/// 把拆分读写半部适配为 AsyncRead+AsyncWrite。
+///
+/// 此前实现是 Arc<Mutex<整流>>：poll_read 的 future 持锁
+/// 等待对端数据期间，poll_write 拿不到锁——上层协议
+/// （TLS/h2 握手、双向转发）先等写完成才继续读时即死锁，
+/// 至少也是写方向被读方向无限期堵住。现在读写半部各自
+/// 独立所有：future 运行时把对应半部移入 future、完成时
+/// 归还（Option 取放），全程无锁，读阻塞不影响写、
+/// 写阻塞不影响读。
+pub struct StreamAdapter<R: ChunkReadHalf, W: ChunkWriteHalf> {
+    read_half: Option<R>,
+    write_half: Option<W>,
+    read_buf: Bytes,
     read_pos: usize,
-    read_fut: Option<BoxFuture<Result<Option<Vec<u8>>, String>>>,
-    write_fut: Option<BoxFuture<Result<(), String>>>,
+    read_fut: Option<BoxFuture<(R, Result<Option<Bytes>, String>)>>,
+    write_fut: Option<BoxFuture<(W, Result<(), String>)>>,
     write_len: usize,
-    shutdown_fut: Option<BoxFuture<()>>,
+    shutdown_fut: Option<BoxFuture<(W, ())>>,
     eof: bool,
 }
 
-impl<T: ChunkStream> StreamAdapter<T> {
-    pub fn new(inner: T) -> Self {
+// 半部只经 Option 取放移入/移出 future，从不做 pin 投影，
+// 故 adapter 可安全 Unpin（与半部自身是否 Unpin 无关）。
+impl<R: ChunkReadHalf, W: ChunkWriteHalf> Unpin
+    for StreamAdapter<R, W>
+{
+}
+
+impl<R: ChunkReadHalf, W: ChunkWriteHalf> StreamAdapter<R, W> {
+    pub fn new(read_half: R, write_half: W) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(inner)),
-            read_buf: Vec::new(),
+            read_half: Some(read_half),
+            write_half: Some(write_half),
+            read_buf: Bytes::new(),
             read_pos: 0,
             read_fut: None,
             write_fut: None,
@@ -325,88 +370,117 @@ impl<T: ChunkStream> StreamAdapter<T> {
     }
 }
 
-impl<T: ChunkStream> AsyncRead for StreamAdapter<T> {
+impl<R: ChunkReadHalf, W: ChunkWriteHalf> AsyncRead
+    for StreamAdapter<R, W>
+{
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         if self.read_pos < self.read_buf.len() {
-            let n = (self.read_buf.len() - self.read_pos).min(buf.remaining());
-            buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
+            let n = (self.read_buf.len() - self.read_pos)
+                .min(buf.remaining());
+            buf.put_slice(
+                &self.read_buf[self.read_pos..self.read_pos + n],
+            );
             self.read_pos += n;
+            if self.read_pos == self.read_buf.len() {
+                // 释放已消费块的引用，Bytes 底层缓冲及时回收。
+                self.read_buf = Bytes::new();
+                self.read_pos = 0;
+            }
             return Poll::Ready(Ok(()));
         }
         if self.eof {
             return Poll::Ready(Ok(()));
         }
         if self.read_fut.is_none() {
-            let inner = self.inner.clone();
+            let Some(mut half) = self.read_half.take() else {
+                // 半部只可能在 read_fut 内，此处不可达；防御性 EOF。
+                self.eof = true;
+                return Poll::Ready(Ok(()));
+            };
             self.read_fut = Some(Box::pin(async move {
-                let mut guard = inner.lock().await;
-                guard.read_chunk().await
+                let result = half.read_chunk().await;
+                (half, result)
             }));
         }
         let fut = self.read_fut.as_mut().unwrap();
         match fut.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(Some(data))) => {
+            Poll::Ready((half, result)) => {
                 self.read_fut = None;
-                if data.is_empty() {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
+                self.read_half = Some(half);
+                match result {
+                    Ok(Some(data)) => {
+                        if data.is_empty() {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        self.read_buf = data;
+                        self.read_pos = 0;
+                        self.poll_read(cx, buf)
+                    }
+                    Ok(None) => {
+                        self.eof = true;
+                        Poll::Ready(Ok(()))
+                    }
+                    Err(e) => Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        e,
+                    ))),
                 }
-                self.read_buf = data;
-                self.read_pos = 0;
-                self.poll_read(cx, buf)
-            }
-            Poll::Ready(Ok(None)) => {
-                self.read_fut = None;
-                self.eof = true;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(e)) => {
-                self.read_fut = None;
-                Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e,
-                )))
             }
         }
     }
 }
 
-impl<T: ChunkStream> AsyncWrite for StreamAdapter<T> {
+impl<R: ChunkReadHalf, W: ChunkWriteHalf> AsyncWrite
+    for StreamAdapter<R, W>
+{
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.shutdown_fut.is_some() {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stream adapter 已半关闭写方向",
+            )));
+        }
         if self.write_fut.is_none() {
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            let inner = self.inner.clone();
-            let data = buf.to_vec();
-            self.write_len = data.len();
+            let Some(mut half) = self.write_half.take() else {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stream adapter 写半部不可用",
+                )));
+            };
+            let take = buf.len().min(WRITE_CHUNK);
+            let data = buf[..take].to_vec();
+            self.write_len = take;
             self.write_fut = Some(Box::pin(async move {
-                let mut guard = inner.lock().await;
-                guard.write_all(&data).await
+                let result = half.write_all(&data).await;
+                (half, result)
             }));
         }
         let fut = self.write_fut.as_mut().unwrap();
         match fut.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => {
+            Poll::Ready((half, result)) => {
                 self.write_fut = None;
-                Poll::Ready(Ok(self.write_len))
-            }
-            Poll::Ready(Err(e)) => {
-                self.write_fut = None;
-                Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e,
-                )))
+                self.write_half = Some(half);
+                match result {
+                    Ok(()) => Poll::Ready(Ok(self.write_len)),
+                    Err(e) => Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        e,
+                    ))),
+                }
             }
         }
     }
@@ -422,18 +496,32 @@ impl<T: ChunkStream> AsyncWrite for StreamAdapter<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // 先排空在途写，再半关闭（写半部同一所有者串行）。
+        if self.write_fut.is_some() {
+            let fut = self.write_fut.as_mut().unwrap();
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready((half, _)) => {
+                    self.write_fut = None;
+                    self.write_half = Some(half);
+                }
+            }
+        }
         if self.shutdown_fut.is_none() {
-            let inner = self.inner.clone();
+            let Some(mut half) = self.write_half.take() else {
+                return Poll::Ready(Ok(()));
+            };
             self.shutdown_fut = Some(Box::pin(async move {
-                let mut guard = inner.lock().await;
-                guard.close_write().await
+                half.close_write().await;
+                (half, ())
             }));
         }
         let fut = self.shutdown_fut.as_mut().unwrap();
         match fut.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => {
+            Poll::Ready((half, ())) => {
                 self.shutdown_fut = None;
+                self.write_half = Some(half);
                 Poll::Ready(Ok(()))
             }
         }
@@ -557,5 +645,106 @@ mod tests {
         let mut buf = [0u8; 4];
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"pong");
+    }
+
+    /// 回归：读半部阻塞等待对端数据时，写方向必须能独立
+    /// 完成。旧 Arc<Mutex<整流>> 实现下读 future 持锁，
+    /// 写会一直等到读返回（上层等写才发数据时即死锁）。
+    #[tokio::test]
+    async fn adapter_write_not_blocked_by_pending_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct BlockingRead {
+            released: std::sync::Arc<AtomicBool>,
+        }
+        impl ChunkReadHalf for BlockingRead {
+            fn read_chunk(
+                &mut self,
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<Option<Bytes>, String>,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                let released = self.released.clone();
+                Box::pin(async move {
+                    while !released.load(Ordering::SeqCst) {
+                        tokio::time::sleep(
+                            std::time::Duration::from_millis(1),
+                        )
+                        .await;
+                    }
+                    Ok(Some(Bytes::from_static(b"reply")))
+                })
+            }
+        }
+        struct FlagWrite {
+            released: std::sync::Arc<AtomicBool>,
+            written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+        impl ChunkWriteHalf for FlagWrite {
+            fn write_all<'a>(
+                &'a mut self,
+                data: &'a [u8],
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<(), String>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let released = self.released.clone();
+                let written = self.written.clone();
+                let data = data.to_vec();
+                Box::pin(async move {
+                    written.lock().unwrap().extend_from_slice(&data);
+                    released.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+            fn close_write(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>
+            {
+                Box::pin(async {})
+            }
+        }
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        let written =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = StreamAdapter::new(
+            BlockingRead {
+                released: released.clone(),
+            },
+            FlagWrite {
+                released,
+                written: written.clone(),
+            },
+        );
+        let (mut read_half, mut write_half) = tokio::io::split(adapter);
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 5];
+            read_half.read_exact(&mut buf).await.unwrap();
+            buf
+        });
+        // 让读 future 先进入阻塞等待，再写：写必须不被堵。
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            write_half.write_all(b"request"),
+        )
+        .await
+        .expect("写被 pending 读堵住（共锁死锁回归）")
+        .unwrap();
+        let buf = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf, b"reply");
+        assert_eq!(&*written.lock().unwrap(), b"request");
     }
 }

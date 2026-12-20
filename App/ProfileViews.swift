@@ -29,23 +29,27 @@ struct ProfileView: View {
     @State private var showURLImport = false
     @State private var renameText = ""
 
-    private var errorCount: Int { state.issues.filter { $0.level == .error }.count }
-    private var warningCount: Int { state.issues.filter { $0.level == .warning }.count }
     private var activeProfileName: String {
         state.profiles.first { $0.id == state.activeProfileID }?.name ?? "当前配置"
     }
 
     var body: some View {
-        NavigationStack {
+        // 校验计数与远程资源清单在 body 入口各算一遍：
+        // 旧实现 errorCount 在摘要/校验区被求值 5 次、
+        // externalResources（扫全部规则找远程引用）4 次。
+        let errors = state.issues.lazy.filter { $0.level == .error }.count
+        let warnings = state.issues.count - errors
+        let resources = externalResources
+        return NavigationStack {
             List {
-                summarySection
+                summarySection(errors: errors, warnings: warnings)
                 if !state.issues.isEmpty {
-                    issuesSection
+                    issuesSection(errors: errors)
                 }
                 librarySection
                 contentSection
                 importExportSection
-                resourcesSection
+                resourcesSection(resources: resources)
                 dangerSection
             }
             .orbitListStyle(accent: .blue)
@@ -140,14 +144,24 @@ struct ProfileView: View {
     private func handleImport(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if let text = try? String(contentsOf: url, encoding: .utf8) {
-                state.profileText = text
-                state.log("已导入配置文件 \(url.lastPathComponent)")
-                importMessage = "已导入并保存：\(url.lastPathComponent)"
-            } else {
-                importMessage = "导入失败：无法以 UTF-8 读取该文件。"
+            // 文件读取放后台（大配置不卡主线程），
+            // security-scoped 访问在读取线程内开关。
+            Task {
+                let text = await Task.detached(priority: .utility) {
+                    () -> String? in
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                    }
+                    return try? String(contentsOf: url, encoding: .utf8)
+                }.value
+                if let text {
+                    state.profileText = text
+                    state.log("已导入配置文件 \(url.lastPathComponent)")
+                    importMessage = "已导入并保存：\(url.lastPathComponent)"
+                } else {
+                    importMessage = "导入失败：无法以 UTF-8 读取该文件。"
+                }
             }
         case .failure(let error):
             importMessage = "导入失败：\(error.localizedDescription)"
@@ -156,20 +170,20 @@ struct ProfileView: View {
 
     // MARK: - 当前配置摘要与校验报告
 
-    private var summarySection: some View {
+    private func summarySection(errors: Int, warnings: Int) -> some View {
         Section {
             HStack(spacing: 14) {
-                OrbitIconBadge(systemImage: errorCount > 0
+                OrbitIconBadge(systemImage: errors > 0
                                    ? "exclamationmark.triangle.fill"
                                    : "checkmark.seal.fill",
-                               tint: errorCount > 0 ? OrbitTheme.warning
-                                                    : OrbitTheme.success,
+                               tint: errors > 0 ? OrbitTheme.warning
+                                                : OrbitTheme.success,
                                size: 48)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(errorCount > 0 ? "配置有 \(errorCount) 个错误" : "配置校验通过")
+                    Text(errors > 0 ? "配置有 \(errors) 个错误" : "配置校验通过")
                         .font(.headline)
                     Text("\(activeProfileName) · \(state.profile.proxies.count) 节点 · \(state.profile.groups.count) 策略组 · \(state.profile.rules.count) 规则"
-                         + (warningCount > 0 ? " · \(warningCount) 警告" : ""))
+                         + (warnings > 0 ? " · \(warnings) 警告" : ""))
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -178,8 +192,8 @@ struct ProfileView: View {
             }
             .padding(16)
             .frame(maxWidth: 760, alignment: .leading)
-            .orbitCard(tint: (errorCount > 0 ? OrbitTheme.warning
-                                             : OrbitTheme.success).opacity(0.25))
+            .orbitCard(tint: (errors > 0 ? OrbitTheme.warning
+                                         : OrbitTheme.success).opacity(0.25))
             .frame(maxWidth: .infinity)
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             .listRowBackground(Color.clear)
@@ -191,7 +205,7 @@ struct ProfileView: View {
         }
     }
 
-    private var issuesSection: some View {
+    private func issuesSection(errors: Int) -> some View {
         Section {
             ForEach(Array(state.issues.enumerated()), id: \.offset) { _, issue in
                 Label {
@@ -208,8 +222,8 @@ struct ProfileView: View {
             OrbitSectionHeader(title: "校验报告",
                                systemImage: "exclamationmark.triangle.fill",
                                count: state.issues.count,
-                               tint: errorCount > 0 ? OrbitTheme.danger
-                                                    : OrbitTheme.warning)
+                               tint: errors > 0 ? OrbitTheme.danger
+                                                : OrbitTheme.warning)
         }
     }
 
@@ -243,11 +257,22 @@ struct ProfileView: View {
             ForEach(state.snapshots.prefix(3)) { snapshot in
                 snapshotRow(snapshot)
             }
+            if state.snapshots.count > 3 {
+                NavigationLink {
+                    SnapshotListView()
+                } label: {
+                    entryLabel("版本快照",
+                               subtitle: "全部 \(state.snapshots.count) 个，可恢复或删除",
+                               systemImage: "clock.arrow.circlepath",
+                               tint: .indigo,
+                               count: state.snapshots.count)
+                }
+            }
         } header: {
             OrbitSectionHeader(title: "配置库", systemImage: "doc.on.doc.fill",
                                tint: .blue)
         } footer: {
-            Text("点按配置切换，左滑或长按可重命名、复制、删除，托管配置还可更新；点按模块编辑内容。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照只显示最近 3 个。新建配置点右上角 +，导入在下方「导入导出」。")
+            Text("点按配置切换，左滑或长按可重命名、复制、删除，托管配置还可更新；点按模块编辑内容。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照在此显示最近 3 个，全部在「版本快照」页。新建配置点右上角 +，导入在下方「导入导出」。")
         }
     }
 
@@ -388,7 +413,7 @@ struct ProfileView: View {
     private func moduleRow(_ module: InstalledModule) -> some View {
         HStack(spacing: 10) {
             OrbitIconBadge(systemImage: "puzzlepiece.extension",
-                           tint: module.enabled ? .purple : .gray, size: 30)
+                           tint: module.enabled ? .purple : .gray)
             VStack(alignment: .leading, spacing: 2) {
                 Text(module.name)
                     .font(.subheadline.weight(.medium))
@@ -482,7 +507,7 @@ struct ProfileView: View {
     private func snapshotRow(_ snapshot: ProfileSnapshot) -> some View {
         HStack(spacing: 10) {
             OrbitIconBadge(systemImage: "clock.arrow.circlepath",
-                           tint: .indigo, size: 28)
+                           tint: .indigo)
             VStack(alignment: .leading, spacing: 2) {
                 Text(snapshot.label)
                     .font(.subheadline.weight(.medium))
@@ -690,15 +715,15 @@ struct ProfileView: View {
 
             subheader("规则工具")
             NavigationLink {
-                TemporaryRulesView()
+                TemporaryRulesEditorView()
             } label: {
                 entryLabel("临时规则", subtitle: "限时规则，优先于 [Rule]",
                            systemImage: "clock.badge", tint: .orange)
             }
             NavigationLink {
-                WhichRuleView()
+                ExplainRouteView()
             } label: {
-                entryLabel("规则查询", subtitle: "查询域名命中的规则与策略",
+                entryLabel("Explain Route", subtitle: "查询域名命中的规则与策略",
                            systemImage: "magnifyingglass", tint: .blue)
             }
             NavigationLink {
@@ -725,7 +750,7 @@ struct ProfileView: View {
                                systemImage: "square.grid.3x3.fill",
                                tint: .blue)
         } footer: {
-            Text("编辑当前配置「\(activeProfileName)」，保存后热重载；节点与策略组在「策略」页编辑。MITM CA 证书在「设置 > MITM CA 证书」安装与信任。")
+            Text("编辑当前配置「\(activeProfileName)」，保存后热重载；「策略」磁贴跳转策略页编辑节点与策略组，其余磁贴编辑对应段落。MITM CA 证书在「设置 > MITM CA 证书」安装与信任。")
         }
     }
 
@@ -738,7 +763,7 @@ struct ProfileView: View {
                 showSubscriptionImport = true
             } label: {
                 entryLabel("订阅导入", subtitle: "链接拉取节点，可合并或生成新配置",
-                           systemImage: "link.badge.plus", tint: .teal)
+                           systemImage: "arrow.down.circle", tint: .teal)
             }
             .buttonStyle(.plain)
             NavigationLink {
@@ -814,14 +839,14 @@ struct ProfileView: View {
 
     // MARK: - 远程资源
 
-    private var resourcesSection: some View {
+    private func resourcesSection(resources: [String]) -> some View {
         Section {
-            if externalResources.isEmpty {
+            if resources.isEmpty {
                 emptyRow(systemImage: "tray", tint: .teal,
                          title: "暂无远程资源",
                          message: "配置里引用 RULE-SET / DOMAIN-SET、policy-path 或远程脚本后显示在这里。")
             }
-            ForEach(externalResources, id: \.self) { resource in
+            ForEach(resources, id: \.self) { resource in
                 Label(resource, systemImage: "link")
                     .font(.footnote)
                     .lineLimit(1)
@@ -845,7 +870,7 @@ struct ProfileView: View {
             .orbitSecondaryButton()
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
-            .disabled(state.isRefreshingResources || externalResources.isEmpty)
+            .disabled(state.isRefreshingResources || resources.isEmpty)
             if let at = state.lastResourceRefreshAt {
                 LabeledContent("上次刷新",
                                value: at.formatted(date: .omitted, time: .standard))
@@ -864,8 +889,8 @@ struct ProfileView: View {
         } header: {
             OrbitSectionHeader(title: "远程资源",
                                systemImage: "arrow.triangle.2.circlepath",
-                               count: externalResources.isEmpty
-                                   ? nil : externalResources.count,
+                               count: resources.isEmpty
+                                   ? nil : resources.count,
                                tint: .teal)
         } footer: {
             Text("刷新 RULE-SET / DOMAIN-SET 与 policy-path 订阅缓存；运行中的隧道需重启连接后才应用新缓存。清单只显示主机与文件名，不展示完整链接。")
@@ -978,7 +1003,7 @@ struct ProfileView: View {
     private func emptyRow(systemImage: String, tint: Color,
                           title: String, message: String) -> some View {
         HStack(spacing: 10) {
-            OrbitIconBadge(systemImage: systemImage, tint: tint, size: 30)
+            OrbitIconBadge(systemImage: systemImage, tint: tint)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.subheadline.weight(.medium))
@@ -990,6 +1015,65 @@ struct ProfileView: View {
             Spacer()
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// 全部版本快照（配置库只显示最近 3 个，此页可恢复/删除
+/// 任意一个；恢复前会自动再留一份快照）。
+struct SnapshotListView: View {
+    @EnvironmentObject var state: AppState
+    @State private var restoring: ProfileSnapshot?
+
+    var body: some View {
+        List {
+            if state.snapshots.isEmpty {
+                EmptyStateView(systemImage: "clock.arrow.circlepath",
+                               title: "暂无快照",
+                               message: "编辑保存前自动留存，每份配置最多 30 个。",
+                               tint: .indigo)
+            }
+            ForEach(state.snapshots) { snapshot in
+                HStack(spacing: 10) {
+                    OrbitIconBadge(systemImage: "clock.arrow.circlepath",
+                                   tint: .indigo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(snapshot.label)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Text(snapshot.createdAt.formatted(
+                            date: .abbreviated, time: .standard))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    OrbitCapsuleButton(title: "恢复") {
+                        restoring = snapshot
+                    }
+                }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        state.deleteSnapshot(snapshot)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                }
+            }
+        }
+        .orbitListStyle(accent: .indigo)
+        .navigationTitle("版本快照")
+        .confirmationDialog("恢复到该快照？",
+                            isPresented: Binding(
+                                get: { restoring != nil },
+                                set: { if !$0 { restoring = nil } }),
+                            titleVisibility: .visible) {
+            Button("恢复快照", role: .destructive) {
+                if let restoring { state.restoreSnapshot(restoring) }
+                restoring = nil
+            }
+            Button("取消", role: .cancel) { restoring = nil }
+        } message: {
+            Text("当前配置将被快照内容覆盖；恢复前会自动留一份新快照，可再恢复回来。运行中的隧道需重启连接生效。")
+        }
     }
 }
 
@@ -1005,16 +1089,28 @@ struct ProfileEditView: View {
     @State private var scrollToLine: Int?
 
     private var isDirty: Bool { draft != state.profileText }
-    private var draftResult: SurgeParser.Result { SurgeParser.parse(draft) }
-    private var draftErrors: Int { draftResult.issues.filter { $0.level == .error }.count }
+    /// 校验结果缓存：打字时防抖 250ms 后解析一次。
+    /// 旧实现 draftResult 是计算属性，body 内被求值多次，
+    /// 每次按键全量解析整份配置数遍，编辑大配置必卡。
+    @State private var draftIssues: [ProfileIssue] = []
+    @State private var draftErrorCount = 0
+    @State private var draftLineCount = 1
+
+    private func revalidate() {
+        let result = SurgeParser.parse(draft)
+        draftIssues = result.issues
+        draftErrorCount = result.issues.lazy
+            .filter { $0.level == .error }.count
+        draftLineCount = 1 + draft.utf8.lazy.filter { $0 == 10 }.count
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Label("\(draft.components(separatedBy: .newlines).count) 行",
+                Label("\(draftLineCount) 行",
                       systemImage: "text.alignleft")
-                if draftErrors > 0 {
-                    Label("\(draftErrors) 个错误", systemImage: "xmark.circle.fill")
+                if draftErrorCount > 0 {
+                    Label("\(draftErrorCount) 个错误", systemImage: "xmark.circle.fill")
                         .foregroundStyle(.red)
                 } else {
                     Label("校验通过", systemImage: "checkmark.circle.fill")
@@ -1044,9 +1140,9 @@ struct ProfileEditView: View {
             CodeEditorView(text: $draft, scrollToLine: $scrollToLine)
                 .background(Color(uiColor: .systemBackground))
 
-            if !draftResult.issues.isEmpty {
+            if !draftIssues.isEmpty {
                 Divider()
-                List(Array(draftResult.issues.enumerated()), id: \.offset) { _, issue in
+                List(Array(draftIssues.enumerated()), id: \.offset) { _, issue in
                     Button {
                         if issue.line > 0 { scrollToLine = issue.line }
                     } label: {
@@ -1101,7 +1197,10 @@ struct ProfileEditView: View {
                 Button("还原") { showDiscardConfirm = true }
                     .disabled(!isDirty)
                 Button("保存") {
-                    if draftErrors > 0 {
+                    // 保存判定同步解析一次（防抖缓存可能滞后
+                    // 最后几次按键），不拿旧结果放行/拦截。
+                    revalidate()
+                    if draftErrorCount > 0 {
                         showSaveWithErrors = true
                     } else {
                         save()
@@ -1111,18 +1210,36 @@ struct ProfileEditView: View {
                 .disabled(!isDirty)
             }
         }
-        .onAppear { if draft.isEmpty { draft = state.profileText } }
+        .onAppear {
+            if draft.isEmpty { draft = state.profileText }
+            revalidate()
+        }
+        .task(id: draft) {
+            // 打字防抖校验：停手 250ms 后解析一次。
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if !Task.isCancelled { revalidate() }
+        }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: ProfileView.importTypes) { result in
             if case .success(let url) = result {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let text = try? String(contentsOf: url, encoding: .utf8) {
-                    draft = text
+                Task {
+                    let text = await Task.detached(priority: .utility) {
+                        () -> String? in
+                        let scoped = url
+                            .startAccessingSecurityScopedResource()
+                        defer {
+                            if scoped {
+                                url.stopAccessingSecurityScopedResource()
+                            }
+                        }
+                        return try? String(contentsOf: url,
+                                           encoding: .utf8)
+                    }.value
+                    if let text { draft = text }
                 }
             }
         }
-        .confirmationDialog("配置仍有 \(draftErrors) 个错误，仍要保存？",
+        .confirmationDialog("配置仍有 \(draftErrorCount) 个错误，仍要保存？",
                             isPresented: $showSaveWithErrors, titleVisibility: .visible) {
             Button("仍要保存", role: .destructive) { save() }
             Button("取消", role: .cancel) {}
@@ -1144,7 +1261,7 @@ struct ProfileEditView: View {
 
     private func save() {
         state.profileText = draft
-        state.log("配置已保存（\(draftErrors) 个错误）")
+        state.log("配置已保存（\(draftErrorCount) 个错误）")
         dismiss()
     }
 }
@@ -1251,6 +1368,12 @@ struct ModuleImportView: View {
     }
 
     var body: some View {
+        // 元数据在 body 入口解析一次：旧实现 footer 与参数区
+        // 多次求值，每次按键重解析整段模块文本数遍。
+        content(metadata: metadata)
+    }
+
+    private func content(metadata: ModuleMetadata) -> some View {
         NavigationStack {
             Form {
                 Section {
@@ -1667,19 +1790,30 @@ struct CodeEditorView: UIViewRepresentable {
         weak var editor: UITextView?
         weak var gutter: UITextView?
         var isEditing = false
+        private var highlightWork: DispatchWorkItem?
+        private var lastGutterCount = -1
 
         init(_ parent: CodeEditorView) { self.parent = parent }
 
         func textViewDidChange(_ textView: UITextView) {
-            isEditing = true
             parent.text = textView.text
-            // 重高亮但保留光标位置。
-            let selection = textView.selectedRange
-            textView.attributedText = CodeEditorView.highlight(
-                textView.text)
-            textView.selectedRange = selection
-            refreshGutter()
-            isEditing = false
+            // 全文重高亮 + 行号重建防抖 150ms：逐键全量
+            // 高亮大配置时打字必卡；停手后一次补齐，
+            // 期间新输入的字符暂为默认色。
+            highlightWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let editor = self.editor else { return }
+                self.isEditing = true
+                let selection = editor.selectedRange
+                editor.attributedText = CodeEditorView.highlight(
+                    editor.text)
+                editor.selectedRange = selection
+                self.refreshGutter()
+                self.isEditing = false
+            }
+            highlightWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.15, execute: work)
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1688,10 +1822,15 @@ struct CodeEditorView: UIViewRepresentable {
 
         func refreshGutter() {
             guard let editor, let gutter else { return }
-            let count = editor.text
-                .components(separatedBy: "\n").count
-            gutter.text = (1...max(count, 1))
-                .map(String.init).joined(separator: "\n")
+            // 行数没变不重建行号文本（千行配置每次按键
+            // 拼一遍 1...N 字符串纯属浪费）。
+            let count = 1 + editor.text.utf8.lazy
+                .filter { $0 == 10 }.count
+            if count != lastGutterCount {
+                lastGutterCount = count
+                gutter.text = (1...max(count, 1))
+                    .map(String.init).joined(separator: "\n")
+            }
             gutter.contentOffset = editor.contentOffset
         }
 

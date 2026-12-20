@@ -34,7 +34,7 @@ final class Socks5Server: @unchecked Sendable {
         params.requiredLocalEndpoint = .hostPort(
             host: "0.0.0.0", port: NWEndpoint.Port(rawValue: port)!)
         guard let listener = try? NWListener(using: params) else {
-            NSLog("[Orbit] SOCKS5 监听创建失败 :\(port)")
+            OrbitLog.error(.connection, "SOCKS5 监听创建失败 :\(port)")
             return
         }
         listener.newConnectionHandler = { [weak self] conn in
@@ -43,7 +43,7 @@ final class Socks5Server: @unchecked Sendable {
         }
         listener.start(queue: queue)
         self.listener = listener
-        NSLog("[Orbit] SOCKS5 入站已监听 0.0.0.0:\(port)")
+        OrbitLog.info(.connection, "SOCKS5 入站已监听 0.0.0.0:\(port)")
     }
 
     func stop() {
@@ -242,6 +242,8 @@ final class Socks5Server: @unchecked Sendable {
 /// （关联建立后以丢包表达并记日志）。
 final class UDPAssociation: @unchecked Sendable {
     private let engine: RuleEngine
+    /// 高频失败（UDP 转发）限流日志，防落盘 IO 放大。
+    private let rateLogger = RateLimitedLogger()
     private let queue = DispatchQueue(
         label: "orbit.socks5.udp", qos: .userInitiated)
     private var listener: NWListener?
@@ -327,6 +329,7 @@ final class UDPAssociation: @unchecked Sendable {
                           port: port, replyTo: conn,
                           header: Data(data[..<(offset + 2)]))
         } else {
+            let logger = rateLogger
             Task {
                 do {
                     let session = try await Upstream.connectUDP(
@@ -340,8 +343,10 @@ final class UDPAssociation: @unchecked Sendable {
                     }
                     session.cancel()
                 } catch {
-                    NSLog("[Orbit] SOCKS5 UDP 经 \(node.name) 失败："
-                          + "\(error)")
+                    logger.log(
+                        category: "socks5-udp-fail", level: .warn,
+                        orbitCategory: .node,
+                        "SOCKS5 UDP 经 \(node.name) 失败：\(error)")
                 }
             }
         }

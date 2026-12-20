@@ -4,9 +4,11 @@ import SwiftUI
 //
 // 本文件包含（唯一主入口：首页下方「诊断」push 进入；
 // 设置/请求页不再设诊断入口，请求页只管记录与日志管理）：
-// - DiagnosticsView：诊断二级页，概览（出站模式 / 近 60 秒流量图 /
-//   订阅用量 / DNS 与 Fake-IP / 规则命中行号 / 脚本日志）+
-//   连接、请求、DNS、日志四个实时分段。
+// - DiagnosticsView：诊断二级页，概览（一键诊断结论 / 路由与
+//   规则工具入口 / 出站模式 / 近 60 秒流量图 / 订阅用量 /
+//   DNS 来源汇总与 Fake-IP / 规则命中行号与计数 / 脚本日志）+
+//   连接、请求、DNS、日志四个实时分段。Explain Route、临时
+//   规则、命中计数全表、DNS 来源全表在 ExplainRouteViews.swift。
 // - OutboundModeCard：规则 / 全局 / 直连三模式切换卡
 //   （模型与判定在 Core/OutboundMode.swift，持久化走既有
 //   SharedConfig.outboundMode，与设置页 Picker 同一存储）。
@@ -97,6 +99,15 @@ struct DiagnosticsView: View {
     /// 规则命中行号缓存（规则原文 -> 行号）：定位要全文
     /// 扫描，旧实现概览 8 行每行每次 body 各扫一遍。
     @State private var hitLineCache: [String: Int] = [:]
+    /// DNS 来源记录与汇总（后台载入、预计算，body 不解码/
+    /// 不分组；无变化不赋值，防 2 秒轮询整页重绘）。
+    @State private var dnsRecords: [DNSResolutionRecord] = []
+    @State private var dnsSummaryRows: [DNSSourceSummaryRow] = []
+    /// 规则命中计数 Top 行与总数（同上，后台预计算）。
+    @State private var hitCountRows: [RuleHitCountRow] = []
+    @State private var hitCountTotal = 0
+    @State private var temporaryRuleCount = 0
+    @State private var showHitResetConfirm = false
 
     private var dnsConfig: DNSConfig {
         DNSConfig.parse(general: state.profile.general)
@@ -163,6 +174,19 @@ struct DiagnosticsView: View {
             }
         }
         .refreshable { refresh() }
+        .confirmationDialog(
+            "重置全部命中计数？",
+            isPresented: $showHitResetConfirm,
+            titleVisibility: .visible) {
+            Button("重置", role: .destructive) {
+                resetHitCounts()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("已保存的计数立即清零；运行中的隧道内存计数"
+                 + "可能在下次落盘时合并回来，重启连接后"
+                 + "彻底清零。")
+        }
         .onAppear { recomputeHitLines() }
         .onChange(of: traffic.records) { _ in recomputeHitLines() }
         .onChange(of: state.profileText) { _ in recomputeHitLines() }
@@ -178,13 +202,40 @@ struct DiagnosticsView: View {
 
     private func refresh() {
         state.refreshTraffic()
-        // 日志文件读取+解码放后台，无变化不赋值（防轮询重绘）。
+        // 日志/DNS 来源/命中计数/临时规则的读取+解码+汇总
+        // 全部放后台预计算，无变化不赋值（防轮询重绘）。
         Task {
             let loaded = await Task.detached(priority: .utility) {
-                OrbitLog.loadEntries(limit: 500)
+                let logs = OrbitLog.loadEntries(limit: 500)
+                let records = DNSResolutionLog.load()
+                let counts = RuleHitCountStore.load()
+                return (logs, records,
+                        DNSSourceSummary.rows(records),
+                        RuleHitCountSummary.rows(counts, limit: 5),
+                        RuleHitCountSummary.total(counts),
+                        TemporaryRuleStore.load().count)
             }.value
-            if loaded != logEntries { logEntries = loaded }
+            if loaded.0 != logEntries { logEntries = loaded.0 }
+            if loaded.1 != dnsRecords { dnsRecords = loaded.1 }
+            if loaded.2 != dnsSummaryRows {
+                dnsSummaryRows = loaded.2
+            }
+            if loaded.3 != hitCountRows {
+                hitCountRows = loaded.3
+            }
+            if loaded.4 != hitCountTotal {
+                hitCountTotal = loaded.4
+            }
+            if loaded.5 != temporaryRuleCount {
+                temporaryRuleCount = loaded.5
+            }
         }
+    }
+
+    private func resetHitCounts() {
+        RuleHitCountStore.save([:])
+        hitCountRows = []
+        hitCountTotal = 0
     }
 
     /// 重算最近 8 条命中的行号缓存（记录/配置变化时调用，
@@ -212,6 +263,56 @@ struct DiagnosticsView: View {
         // 一键结论（借鉴 Reka 诊断的 Network OK / 问题清单）：
         // 先给结论，再往下看细节卡。
         networkSummarySection(dns: dns)
+        // 路由与规则工具：一级入口直达 Explain Route /
+        // 临时规则 / 命中计数 / DNS 来源（ExplainRouteViews）。
+        Section {
+            NavigationLink {
+                ExplainRouteView()
+            } label: {
+                OrbitToolLinkRow(
+                    title: "Explain Route",
+                    subtitle: "输入域名/IP，看命中规则与实际出站",
+                    systemImage: "arrow.triangle.branch",
+                    tint: OrbitTheme.accent)
+            }
+            NavigationLink {
+                TemporaryRulesEditorView()
+            } label: {
+                OrbitToolLinkRow(
+                    title: "临时规则",
+                    subtitle: temporaryRuleCount > 0
+                        ? "\(temporaryRuleCount) 条生效中"
+                        : "1 分钟–24 小时，到期自动失效",
+                    systemImage: "clock.badge",
+                    tint: .orange)
+            }
+            NavigationLink {
+                RuleHitCountsView()
+            } label: {
+                OrbitToolLinkRow(
+                    title: "规则命中计数",
+                    subtitle: hitCountTotal > 0
+                        ? "共命中 \(hitCountTotal) 次"
+                        : "暂无计数",
+                    systemImage: "chart.bar.fill",
+                    tint: .blue)
+            }
+            NavigationLink {
+                DNSSourceSummaryView()
+            } label: {
+                OrbitToolLinkRow(
+                    title: "DNS 来源",
+                    subtitle: dnsRecords.isEmpty
+                        ? "暂无解析来源记录"
+                        : "最近 \(dnsRecords.count) 条解析",
+                    systemImage: "network",
+                    tint: .teal)
+            }
+        } header: {
+            OrbitSectionHeader(title: "路由与规则工具",
+                               systemImage: "wrench.and.screwdriver",
+                               tint: OrbitTheme.accent)
+        }
         // 四瓷砖直达（借鉴 Reka Tools 顶部瓷砖的组织方式，
         // 只借鉴信息层级）：最近请求/连接/DNS 结果/日志。
         Section {
@@ -312,6 +413,26 @@ struct DiagnosticsView: View {
 
         Section {
             DNSConfigRows(config: config)
+            // DNS 来源汇总（DNSResolutionLog）：次数/占比/
+            // 平均耗时；无记录时如实空状态，不编造。
+            if dnsSummaryRows.isEmpty {
+                Text("暂无 DNS 来源记录，开启连接并产生域名解析后，"
+                     + "这里按缓存/Host/Fake-IP/上游等来源汇总。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(dnsSummaryRows) { row in
+                    DNSSourceSummaryRowView(row: row)
+                }
+                NavigationLink {
+                    DNSSourceSummaryView()
+                } label: {
+                    OrbitToolLinkRow(
+                        title: "全部 DNS 来源与最近解析",
+                        subtitle: "最近 \(dnsRecords.count) 条记录",
+                        systemImage: "list.bullet",
+                        tint: .teal)
+                }
+            }
             if dns.isEmpty {
                 Text("暂无 DNS 日志，开启连接并产生域名解析后会出现在这里。")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -351,6 +472,49 @@ struct DiagnosticsView: View {
         } footer: {
             Text("行号为命中规则在当前配置文本 [Rule] 段中的位置；"
                  + "规则集展开或模块注入的规则无对应行，显示「行号未知」。")
+        }
+
+        // 规则命中计数 Top 5（RuleHitCountStore）+ 重置；
+        // 全表在「路由与规则工具 > 规则命中计数」。
+        Section {
+            if hitCountRows.isEmpty {
+                Text("暂无命中计数，开启连接并产生流量后，"
+                     + "命中最多的规则会出现在这里。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(hitCountRows) { row in
+                    RuleHitCountRowView(row: row)
+                }
+                NavigationLink {
+                    RuleHitCountsView()
+                } label: {
+                    OrbitToolLinkRow(
+                        title: "全部命中计数",
+                        subtitle: "共命中 \(hitCountTotal) 次",
+                        systemImage: "chart.bar.fill",
+                        tint: .blue)
+                }
+            }
+        } header: {
+            HStack(spacing: 8) {
+                OrbitSectionHeader(title: "规则命中计数",
+                                   systemImage: "chart.bar.fill",
+                                   count: hitCountTotal > 0
+                                       ? hitCountTotal : nil,
+                                   tint: .blue)
+                Spacer()
+                if !hitCountRows.isEmpty {
+                    OrbitCapsuleButton(title: "重置",
+                                       systemImage: "trash",
+                                       tint: OrbitTheme.danger) {
+                        showHitResetConfirm = true
+                    }
+                }
+            }
+        } footer: {
+            Text("计数由隧道真实流量累计；Explain Route 求值"
+                 + "不计入。重置后运行中的隧道内存计数可能合并"
+                 + "回来，重启连接后彻底清零。")
         }
 
         Section {
@@ -407,39 +571,72 @@ struct DiagnosticsView: View {
         return problems
     }
 
+    /// 一键诊断结论区：结论行（Network OK / 问题数）+
+    /// NetworkDiagnostics 逐项检查（VPN/延迟/DNS/泄漏/NAT/
+    /// IPv6/强制门户，无数据源标「未测」）+ 既有问题清单
+    /// （配置错误/请求失败/DNS 错误日志）+ 重新诊断按钮。
     @ViewBuilder
     private func networkSummarySection(
         dns: [OrbitLog.Entry]) -> some View {
         let problems = networkProblems(dns: dns)
+        let report = OneTapDiagnostics.report(
+            vpnConnected: vpn.isOn,
+            outboundNode: state.currentNodeName,
+            nodeLatencyMs: state.currentLatency,
+            latestDNS: dnsRecords.first)
+        let failedChecks = report.checks
+            .filter { $0.status == .fail }.count
+        let issueCount = problems.count + failedChecks
+        // 隧道未连接同时出现在 problems 与检查项里，
+        // 结论只报「有问题」，明细逐条看，不重复计数误导。
+        let healthy = issueCount == 0
         Section {
             HStack(spacing: 10) {
-                Image(systemName: problems.isEmpty
+                Image(systemName: healthy
                       ? "checkmark.seal.fill"
                       : "exclamationmark.triangle.fill")
                     .font(.title3)
-                    .foregroundStyle(problems.isEmpty
+                    .foregroundStyle(healthy
                                      ? OrbitTheme.success
                                      : OrbitTheme.warning)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(problems.isEmpty ? "Network OK"
-                                          : "发现 \(problems.count) 项问题")
+                    Text(healthy ? "Network OK" : "发现问题")
                         .font(.headline)
-                    Text(problems.isEmpty
+                    Text(healthy
                          ? "连接、配置与 DNS 暂无异常记录"
-                         : problems.joined(separator: "；"))
+                         : report.summaryLine)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if !problems.isEmpty {
+                        Text(problems.joined(separator: "；"))
+                            .font(.caption)
+                            .foregroundStyle(OrbitTheme.warning)
+                    }
                 }
                 Spacer()
+                OrbitCapsuleButton(title: "重新诊断",
+                                   systemImage: "stethoscope",
+                                   prominent: true,
+                                   tint: OrbitTheme.success) {
+                    refresh()
+                }
             }
             .padding(.vertical, 4)
-            .accessibilityElement(children: .combine)
+            ForEach(Array(report.checks.enumerated()),
+                    id: \.offset) { _, check in
+                DiagnosticCheckRowView(check: check)
+            }
         } header: {
             OrbitSectionHeader(title: "一键诊断",
                                systemImage: "stethoscope",
-                               tint: problems.isEmpty
+                               tint: healthy
                                    ? OrbitTheme.success
                                    : OrbitTheme.warning)
+        } footer: {
+            Text("结论基于当前连接状态、节点延迟与最近 DNS "
+                 + "解析记录；泄漏/NAT/IPv6/强制门户暂无探测"
+                 + "数据源，如实标「未测」。每 2 秒自动刷新，"
+                 + "也可点「重新诊断」立即重测。")
         }
     }
 

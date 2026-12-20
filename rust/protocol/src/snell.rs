@@ -165,22 +165,28 @@ impl FrameEncoder {
         let mut out = Vec::with_capacity(
             SALT_LEN + payload.len() + frames * (HEADER_LEN + 2 * TAG_LEN + 0x200),
         );
+        self.encode_into(&mut out, payload);
+        out
+    }
+
+    /// 编码并追加到已有缓冲：每帧直接在 out 尾部原地组装
+    /// 加密，不再每帧分配独立 Vec 再 extend 拷贝一遍。
+    pub fn encode_into(&mut self, out: &mut Vec<u8>, payload: &[u8]) {
         if self.first {
             out.extend_from_slice(&self.salt);
         }
         if payload.is_empty() {
-            out.extend_from_slice(&self.encode_frame(&[]));
+            self.encode_frame_into(out, &[]);
             self.first = false;
-            return out;
+            return;
         }
         for chunk in payload.chunks(MAX_PAYLOAD) {
-            out.extend_from_slice(&self.encode_frame(chunk));
+            self.encode_frame_into(out, chunk);
             self.first = false;
         }
-        out
     }
 
-    fn encode_frame(&mut self, payload: &[u8]) -> Vec<u8> {
+    fn encode_frame_into(&mut self, out: &mut Vec<u8>, payload: &[u8]) {
         let pad_len = if !self.shaped {
             0
         } else if self.first {
@@ -188,28 +194,49 @@ impl FrameEncoder {
         } else {
             (crate::random_u32() % 64) as usize
         };
-        self.encode_frame_with_padding(payload, pad_len)
+        self.encode_frame_with_padding_into(out, payload, pad_len);
     }
 
     /// 固定 padding 长度编码（测试向量用）。
-    /// 单次分配 + 原地加密：布局 seal(头) || padding || seal(payload)，
-    /// 与原多 Vec 拼接的线格式逐字节一致（padding 随机内容除外）。
     pub fn encode_frame_with_padding(
         &mut self,
         payload: &[u8],
         pad_len: usize,
     ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            HEADER_LEN + TAG_LEN + pad_len + payload.len() + TAG_LEN,
+        );
+        self.encode_frame_with_padding_into(&mut out, payload, pad_len);
+        out
+    }
+
+    /// 单次分配 + 原地加密：布局 seal(头) || padding ||
+    /// seal(payload)，与原多 Vec 拼接的线格式逐字节一致
+    /// （padding 随机内容除外）。追加模式下直接在 out 尾部
+    /// resize 出帧空间原地组装，零额外分配/拷贝。
+    fn encode_frame_with_padding_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        payload: &[u8],
+        pad_len: usize,
+    ) {
         let header_len = HEADER_LEN + TAG_LEN;
-        let payload_off = header_len + pad_len;
-        let mut out = vec![0u8; payload_off + payload.len() + TAG_LEN];
-        out[0] = 0x04;
-        out[3..5].copy_from_slice(&(pad_len as u16).to_be_bytes());
-        out[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-        let tag = self.seal_in_place(&mut out[..HEADER_LEN]);
-        out[HEADER_LEN..header_len].copy_from_slice(&tag);
+        let frame_off = out.len();
+        let payload_off = frame_off + header_len + pad_len;
+        out.resize(payload_off + payload.len() + TAG_LEN, 0);
+        out[frame_off] = 0x04;
+        out[frame_off + 3..frame_off + 5]
+            .copy_from_slice(&(pad_len as u16).to_be_bytes());
+        out[frame_off + 5..frame_off + 7]
+            .copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        let tag = self.seal_in_place(&mut out[frame_off..frame_off + HEADER_LEN]);
+        out[frame_off + HEADER_LEN..frame_off + header_len]
+            .copy_from_slice(&tag);
         if pad_len > 0 {
-            getrandom::fill(&mut out[header_len..payload_off])
-                .expect("system CSPRNG unavailable");
+            getrandom::fill(
+                &mut out[frame_off + header_len..payload_off],
+            )
+            .expect("system CSPRNG unavailable");
         }
         out[payload_off..payload_off + payload.len()]
             .copy_from_slice(payload);
@@ -218,10 +245,9 @@ impl FrameEncoder {
         );
         out[payload_off + payload.len()..].copy_from_slice(&tag);
         if self.shaped && pad_len > 0 {
-            let (head, sealed_payload) = out.split_at_mut(payload_off);
+            let (head, sealed_payload) = out[frame_off..].split_at_mut(header_len + pad_len);
             swap_padding(&mut head[header_len..], sealed_payload);
         }
-        out
     }
 }
 
@@ -816,53 +842,142 @@ pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 流编解码：v4/v5 整形帧，或 v6 外层（unshaped/raw）。
-enum SnellCodec {
-    V5 {
-        encoder: FrameEncoder,
-        decoder: FrameDecoder,
-    },
-    V6(V6OuterLayer),
+/// 写侧编解码半部：只持有 encoder（v4/v5 整形帧、v6
+/// unshaped 帧、v6 unsafe-raw 明文、v6 default 未确认）。
+/// 与读半部无共享状态，underlying-proxy 链式建连时读写
+/// 可真正并发（见 chain::StreamAdapter）。
+enum SnellEncoder {
+    Frame(FrameEncoder),
+    Raw,
+    Default(UnconfirmedV6OuterLayer),
 }
 
-impl SnellCodec {
+impl SnellEncoder {
     fn encode(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
         match self {
-            Self::V5 { encoder, .. } => Ok(encoder.encode(payload)),
-            Self::V6(outer) => outer.encode(payload).map_err(|e| e.to_string()),
-        }
-    }
-    fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-        match self {
-            Self::V5 { decoder, .. } => decoder.feed(data),
-            Self::V6(outer) => {
-                // unshaped 解码错误需保留具体原因：直接走内层。
-                match outer {
-                    V6OuterLayer::Unshaped { decoder, .. } => decoder.feed(data),
-                    _ => outer.feed(data).map_err(|e| e.to_string()),
-                }
+            Self::Frame(encoder) => Ok(encoder.encode(payload)),
+            Self::Raw => Ok(payload.to_vec()),
+            Self::Default(inner) => {
+                inner.encode(payload).map_err(|e| e.to_string())
             }
         }
     }
     fn is_raw(&self) -> bool {
-        matches!(self, Self::V6(outer) if outer.is_raw())
+        matches!(self, Self::Raw)
     }
 }
 
-/// 已建立的 snell TCP 流（obfs 头已处理、请求头已发）。
-/// 读写半部为 boxed trait object，underlying-proxy 链式
-/// 建连（chain.rs）可注入任意字节流。
-pub struct SnellStream {
+/// 读侧编解码半部：只持有 decoder。
+enum SnellDecoder {
+    Frame(FrameDecoder),
+    Raw,
+    Default(UnconfirmedV6OuterLayer),
+}
+
+impl SnellDecoder {
+    fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        match self {
+            // unshaped/v5 解码错误保留具体原因：直接走内层。
+            Self::Frame(decoder) => decoder.feed(data),
+            Self::Raw => {
+                if data.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![data.to_vec()])
+                }
+            }
+            Self::Default(inner) => {
+                inner.feed(data).map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+/// 按配置构造拆分的 (decoder, encoder) 半部。
+fn codec_halves(
+    cfg: &NodeConfig,
+) -> Result<(SnellDecoder, SnellEncoder), String> {
+    if cfg.snell_version == 6 {
+        let params = SnellV6Params::from_config(cfg)?;
+        return Ok(match params.mode {
+            SnellV6Mode::Unshaped => (
+                SnellDecoder::Frame(FrameDecoder::with_shaped(
+                    &params.psk,
+                    false,
+                )),
+                SnellEncoder::Frame(FrameEncoder::new_unshaped(
+                    &params.psk,
+                )?),
+            ),
+            SnellV6Mode::UnsafeRaw => {
+                if params.reuse {
+                    return Err(
+                        "snell v6 mode=unsafe-raw 不支持 reuse（明文裸流无零帧半关闭信号）"
+                            .into(),
+                    );
+                }
+                (SnellDecoder::Raw, SnellEncoder::Raw)
+            }
+            SnellV6Mode::Default => (
+                SnellDecoder::Default(UnconfirmedV6OuterLayer::new(
+                    params.clone(),
+                )),
+                SnellEncoder::Default(UnconfirmedV6OuterLayer::new(
+                    params,
+                )),
+            ),
+        });
+    }
+    Ok((
+        SnellDecoder::Frame(FrameDecoder::new(cfg.psk.as_bytes())),
+        SnellEncoder::Frame(FrameEncoder::new(cfg.psk.as_bytes())?),
+    ))
+}
+
+/// Snell 流读半部：传输读端 + decoder + obfs 剥离状态 +
+/// connect_stream 回复剥离后剩余的初始明文。
+pub struct SnellReadHalf {
     read_half: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
-    write_half: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
-    codec: SnellCodec,
+    decoder: SnellDecoder,
     /// obfs=http 时等待剥离响应头。
     obfs_pending: bool,
     obfs_buf: Vec<u8>,
-    /// connect_stream 回复剥离后剩余的初始明文。
     pending: std::collections::VecDeque<Vec<u8>>,
 }
 
+/// Snell 流写半部：传输写端 + encoder。
+pub struct SnellWriteHalf {
+    write_half: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+    encoder: SnellEncoder,
+}
+
+/// 已建立的 snell TCP 流（obfs 头已处理、请求头已发）。
+/// 读写半部独立所有，underlying-proxy 链式建连
+/// （chain.rs）经 split() 后读写并发、无共锁；
+/// 传输半部为 boxed trait object，可注入任意字节流。
+pub struct SnellStream {
+    read: SnellReadHalf,
+    write: SnellWriteHalf,
+}
+
+impl SnellStream {
+    pub fn split(self) -> (SnellReadHalf, SnellWriteHalf) {
+        (self.read, self.write)
+    }
+
+    async fn read_payloads(
+        &mut self,
+    ) -> Result<Option<Vec<Vec<u8>>>, String> {
+        self.read.read_payloads().await
+    }
+
+    async fn write_payload(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        self.write.write_payload(payload).await
+    }
+}
 
 async fn open_stream(
     cfg: &NodeConfig,
@@ -872,15 +987,8 @@ async fn open_stream(
     ensure_connectable(cfg)?;
     let stream = crate::chain::dial_tcp(cfg, &cfg.host, port).await?;
     let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut codec = if cfg.snell_version == 6 {
-        SnellCodec::V6(V6OuterLayer::new(SnellV6Params::from_config(cfg)?)?)
-    } else {
-        SnellCodec::V5 {
-            encoder: FrameEncoder::new(cfg.psk.as_bytes())?,
-            decoder: FrameDecoder::new(cfg.psk.as_bytes()),
-        }
-    };
-    let first = codec.encode(first_plaintext)?;
+    let (decoder, mut encoder) = codec_halves(cfg)?;
+    let first = encoder.encode(first_plaintext)?;
     let obfs = cfg.obfs.eq_ignore_ascii_case("http");
     let mut wire = Vec::new();
     if obfs {
@@ -892,18 +1000,25 @@ async fn open_stream(
         .await
         .map_err(|e| format!("snell 发送请求头失败：{e}"))?;
     Ok(SnellStream {
-        read_half: Box::pin(read_half),
-        write_half: Box::pin(write_half),
-        codec,
-        obfs_pending: obfs,
-        obfs_buf: Vec::new(),
-        pending: Default::default(),
+        read: SnellReadHalf {
+            read_half: Box::pin(read_half),
+            decoder,
+            obfs_pending: obfs,
+            obfs_buf: Vec::new(),
+            pending: Default::default(),
+        },
+        write: SnellWriteHalf {
+            write_half: Box::pin(write_half),
+            encoder,
+        },
     })
 }
 
-impl SnellStream {
+impl SnellReadHalf {
     /// 读一块明文 payload 列表；Ok(None)=对端关闭。
-    async fn read_payloads(&mut self) -> Result<Option<Vec<Vec<u8>>>, String> {
+    async fn read_payloads(
+        &mut self,
+    ) -> Result<Option<Vec<Vec<u8>>>, String> {
         let mut buf = [0u8; 32 * 1024];
         loop {
             let n = self
@@ -914,18 +1029,20 @@ impl SnellStream {
             if n == 0 {
                 return Ok(None);
             }
-            let mut data = &buf[..n];
+            let data = &buf[..n];
             if self.obfs_pending {
                 self.obfs_buf.extend_from_slice(data);
-                let Some(pos) = find_subslice(&self.obfs_buf, b"\r\n\r\n")
+                let Some(pos) =
+                    find_subslice(&self.obfs_buf, b"\r\n\r\n")
                 else {
                     if self.obfs_buf.len() > 64 * 1024 {
                         return Err("snell obfs http 响应头过大".into());
                     }
                     continue;
                 };
-                let head = String::from_utf8_lossy(&self.obfs_buf[..pos])
-                    .into_owned();
+                let head =
+                    String::from_utf8_lossy(&self.obfs_buf[..pos])
+                        .into_owned();
                 if !head.starts_with("HTTP/") {
                     return Err(format!(
                         "snell obfs http 响应头不符：{}",
@@ -938,46 +1055,53 @@ impl SnellStream {
                 if rest.is_empty() {
                     continue;
                 }
-                let payloads = self.codec.feed(&rest)?;
+                let payloads = self.decoder.feed(&rest)?;
                 if !payloads.is_empty() {
                     return Ok(Some(payloads));
                 }
                 continue;
             }
-            let payloads = self.codec.feed(data)?;
+            let payloads = self.decoder.feed(data)?;
             if !payloads.is_empty() {
                 return Ok(Some(payloads));
             }
-            data = &[];
-            let _ = data;
         }
     }
+}
 
-    async fn write_payload(&mut self, payload: &[u8]) -> Result<(), String> {
-        if payload.is_empty() && self.codec.is_raw() {
+impl SnellWriteHalf {
+    async fn write_payload(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        if payload.is_empty() && self.encoder.is_raw() {
             // raw 无零帧：半关闭靠 FIN。
-            use tokio::io::AsyncWriteExt as _;
-            return self
-                .write_half
-                .shutdown()
-                .await
-                .map_err(|e| format!("snell 半关闭失败：{e}"));
+            return self.shutdown_transport().await;
         }
-        let wire = self.codec.encode(payload)?;
+        let wire = self.encoder.encode(payload)?;
         self.write_half
             .write_all(&wire)
             .await
             .map_err(|e| format!("snell 发送失败：{e}"))
     }
+
+    /// 直接半关闭传输写端（非 reuse 时的 FIN）。
+    async fn shutdown_transport(&mut self) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt as _;
+        self.write_half
+            .shutdown()
+            .await
+            .map_err(|e| format!("snell 半关闭失败：{e}"))
+    }
 }
 
-impl crate::chain::ChunkStream for SnellStream {
+impl crate::chain::ChunkReadHalf for SnellReadHalf {
     fn read_chunk(
         &mut self,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<Vec<u8>>, String>,
+                    Output = Result<Option<bytes::Bytes>, String>,
                 > + Send
                 + '_,
         >,
@@ -987,7 +1111,7 @@ impl crate::chain::ChunkStream for SnellStream {
                 if data.is_empty() {
                     return Ok(None);
                 }
-                return Ok(Some(data));
+                return Ok(Some(bytes::Bytes::from(data)));
             }
             match self.read_payloads().await? {
                 None => Ok(None),
@@ -998,24 +1122,32 @@ impl crate::chain::ChunkStream for SnellStream {
                     if first.is_empty() {
                         Ok(None)
                     } else {
-                        Ok(Some(first))
+                        Ok(Some(bytes::Bytes::from(first)))
                     }
                 }
             }
         })
     }
+}
+
+impl crate::chain::ChunkWriteHalf for SnellWriteHalf {
     fn write_all<'a>(
         &'a mut self,
         data: &'a [u8],
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+        Box<
+            dyn std::future::Future<Output = Result<(), String>>
+                + Send
+                + 'a,
+        >,
     > {
         Box::pin(async move { self.write_payload(data).await })
     }
     fn close_write(
         &mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = ()> + Send + '_>,
+    > {
         Box::pin(async move {
             let _ = self.write_payload(&[]).await;
         })
@@ -1046,7 +1178,7 @@ pub async fn connect_stream(
                         REPLY_TUNNEL => {
                             let rest = pending.split_off(1);
                             if !rest.is_empty() {
-                                stream.pending.push_back(rest);
+                                stream.read.pending.push_back(rest);
                             }
                             return Ok(stream);
                         }
@@ -1269,8 +1401,8 @@ pub async fn run_tcp(
                                                 .await;
                                         } else {
                                             let _ = stream
-                                                .write_half
-                                                .shutdown()
+                                                .write
+                                                .shutdown_transport()
                                                 .await;
                                         }
                                     }
@@ -1287,7 +1419,7 @@ pub async fn run_tcp(
                                 if cfg.reuse {
                                     let _ = stream.write_payload(&[]).await;
                                 } else {
-                                    let _ = stream.write_half.shutdown().await;
+                                    let _ = stream.write.shutdown_transport().await;
                                 }
                             }
                         }

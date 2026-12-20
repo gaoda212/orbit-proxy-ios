@@ -21,6 +21,9 @@ final class TrafficState: ObservableObject {
     /// 失败记录数（写入时算一次，角标/页头 O(1) 读取，
     /// 不再每次 body 过滤 500 条）。
     @Published private(set) var failedCount = 0
+    /// 记录版本号：records 每次真正变化 +1。请求页据此
+    /// 备忘过滤结果，无关发布不再重过滤 500 条。
+    private(set) var recordsVersion = 0
 
     /// 角标专用：只在失败数变化时发值。
     var failedCountPublisher: AnyPublisher<Int, Never> {
@@ -31,6 +34,7 @@ final class TrafficState: ObservableObject {
                totals newTotals: (upload: Int64, download: Int64)) {
         if newRecords != records {
             records = newRecords
+            recordsVersion += 1
             failedCount = newRecords.lazy.filter(\.failed).count
         }
         if newTotals.upload != totals.upload
@@ -92,9 +96,22 @@ final class AppState: ObservableObject {
     @Published private(set) var profile = Profile()
     @Published private(set) var issues: [ProfileIssue] = []
     @Published var selections: [String: String] = [:] {
-        didSet { SharedConfig.saveSelections(selections) }
+        didSet {
+            selectionsVersion += 1
+            SharedConfig.saveSelections(selections)
+        }
     }
-    @Published private(set) var logs: [String] = []
+    /// 派生数据版本号（非 @Published，本身不触发重绘）：
+    /// 策略页据此备忘过滤/排序/字典/出口解析结果，日志、
+    /// 撤销提示等无关发布不再让整页重算派生数据。
+    private(set) var profileVersion = 0
+    private(set) var latenciesVersion = 0
+    private(set) var selectionsVersion = 0
+    /// App 内事件日志（内存环形缓冲）。无任何视图直接观察它
+    /// （运行日志页读 OrbitLog 文件），故不做 @Published：
+    /// 否则每次 log()（点选节点、编辑、测速完成）都会让
+    /// 五个 Tab 页全部重算 body，是滑动卡顿的隐形来源。
+    private(set) var logs: [String] = []
     /// 节点延迟（毫秒，节点名 -> 延迟），与 Tunnel 经 App Group 共享。
     @Published private(set) var latencies: [String: Int] = [:]
     /// 上次测速完成时间（共享存储时间戳），界面展示用。
@@ -121,13 +138,41 @@ final class AppState: ObservableObject {
     private var lastTotalsSample: (upload: Int64, download: Int64, at: Date)?
     /// refreshTraffic 在途标记：轮询重叠时合并，避免并发读文件。
     private var trafficRefreshInFlight = false
+    /// 流量代次：清空时 +1，清空前启动的刷新回来后丢弃，
+    /// 不把已清空的记录又写回界面。
+    private var trafficGeneration = 0
+    /// refreshLatencies 在途标记（与流量刷新同理合并轮询）。
+    private var latencyRefreshInFlight = false
     /// resolvedNodeName 备忘（策略名 -> 出口节点）：行渲染高频调用，
     /// 配置/选择/延迟变化时失效（见 reparse/select/延迟更新处）。
     private var resolvedCache: [String: String] = [:]
+    /// 节点名 -> 协议备忘（首页当前节点卡每 2 秒读一次，
+    /// 不再线性扫全部节点；配置变化时失效）。
+    private var nodeKindCache: [String: ProxyNode.Kind] = [:]
+
+    func nodeKind(named name: String) -> ProxyNode.Kind? {
+        if let cached = nodeKindCache[name] { return cached }
+        let kind = profile.proxy(named: name)?.kind
+        if let kind { nodeKindCache[name] = kind }
+        return kind
+    }
     /// 已安装模块（独立开关/订阅更新）。
     @Published private(set) var modules: [InstalledModule] = []
     /// 当前配置的版本快照（最新在前，最多 30 个）。
     @Published private(set) var snapshots: [ProfileSnapshot] = []
+    /// 全部配置的快照（内存缓存）：编辑留快照时不再每次
+    /// 从 UserDefaults 解码全部快照（30 份完整配置文本）。
+    private var allSnapshots: [ProfileSnapshot] = []
+    /// 快照落盘串行队列：JSON 编码（可达 MB 级）移出主线程，
+    /// 串行保证多次编辑的写入顺序不乱。
+    private let snapshotPersistQueue =
+        DispatchQueue(label: "orbit.snapshots.persist", qos: .utility)
+    /// 首页 Tailnet 行缓存（reparse 时算好）：首页 body 每
+    /// 2 秒随流量重算，不再每次过滤全部节点找 tailscale。
+    @Published private(set) var hasTailnet = false
+    @Published private(set) var tailnetNames = ""
+    /// 当前主策略组名缓存（第一个 select 组，reparse 时算好）。
+    @Published private(set) var currentGroupName: String?
     /// 最近一次删除前的配置文本（Undo 用，Pipe 式多选删除撤销）。
     @Published private(set) var undoText: String?
     @Published private(set) var undoLabel: String?
@@ -151,10 +196,10 @@ final class AppState: ObservableObject {
         activeProfileID = library.activeID
         selections = SharedConfig.loadSelections()
         modules = SharedConfig.loadModules()
-        snapshots = SharedConfig.loadSnapshots()
-            .filter { $0.profileID == activeProfileID }
+        allSnapshots = SharedConfig.loadSnapshots()
+        snapshots = allSnapshots.filter { $0.profileID == activeProfileID }
         reparse()
-        refreshLatencies()
+        refreshLatencies(synchronous: true)
         refreshTraffic()
         // SSID 监测：App 取得后经 App Group 共享给 Tunnel。
         NetworkInfoProvider.shared.startMonitoring()
@@ -168,6 +213,7 @@ final class AppState: ObservableObject {
         activeProfileID = library.activeID
         profiles = library.profiles
         SharedConfig.saveProfileLibrary(library)
+        reloadSnapshotsForActiveProfile()
         profileText = target.text
         log("已切换配置：\(target.name)（运行中的隧道需重启连接生效）")
     }
@@ -177,6 +223,7 @@ final class AppState: ObservableObject {
         activeProfileID = library.activeID
         profiles = library.profiles
         SharedConfig.saveProfileLibrary(library)
+        reloadSnapshotsForActiveProfile()
         profileText = created.text
         log("已新建配置：\(created.name)")
     }
@@ -203,6 +250,10 @@ final class AppState: ObservableObject {
         activeProfileID = library.activeID
         profiles = library.profiles
         SharedConfig.saveProfileLibrary(library)
+        // 被删配置的快照一并清理，避免快照库无限累积孤儿。
+        allSnapshots.removeAll { $0.profileID == id }
+        persistSnapshots()
+        reloadSnapshotsForActiveProfile()
         if wasActive, let active = library.active {
             profileText = active.text
         }
@@ -314,6 +365,7 @@ final class AppState: ObservableObject {
             activeProfileID = library.activeID
             profiles = library.profiles
             SharedConfig.saveProfileLibrary(library)
+            reloadSnapshotsForActiveProfile()
             profileText = text
             log("已导入托管配置：\(name)")
             var note = "已导入托管配置「\(name)」"
@@ -478,18 +530,49 @@ final class AppState: ObservableObject {
 
     private func reparse() {
         resolvedCache.removeAll()
+        nodeKindCache.removeAll()
+        profileVersion += 1
         let r = SurgeParser.parse(ModuleStore.effectiveProfileText(base: ProfileInclude.expand(profileText, library: library), modules: modules).text)
         profile = r.profile
         issues = r.issues
         OrbitLog.applyLoglevel(general: profile.general)
         scriptScheduler.configure(profile: profile)
-        // 给没有记录的 select 组补默认选择
-        for g in profile.groups where g.kind == .select && selections[g.name] == nil {
-            selections[g.name] = g.selected ?? g.members.first
+        // 首页/侧边栏缓存：只在真正变化时赋值发布。
+        let tailnetNodes = profile.proxies.filter { $0.kind == .tailscale }
+        let newHasTailnet = !tailnetNodes.isEmpty
+            || !profile.tailscaleSections.isEmpty
+        if newHasTailnet != hasTailnet { hasTailnet = newHasTailnet }
+        let nodeNames = tailnetNodes.map(\.name)
+        let newTailnetNames = (nodeNames + profile.tailscaleSections
+            .map(\.name).filter { !nodeNames.contains($0) })
+            .joined(separator: "、")
+        if newTailnetNames != tailnetNames {
+            tailnetNames = newTailnetNames
+        }
+        let newGroupName = profile.groups
+            .first(where: { $0.kind == .select })?.name
+        if newGroupName != currentGroupName {
+            currentGroupName = newGroupName
+        }
+        // 给没有记录的 select 组补默认选择：先收集再一次赋值，
+        // 避免逐组赋值触发多次 @Published 发布 + 落盘 + 通知。
+        var defaults: [String: String] = [:]
+        for g in profile.groups
+        where g.kind == .select && selections[g.name] == nil {
+            if let member = g.selected ?? g.members.first {
+                defaults[g.name] = member
+            }
+        }
+        if !defaults.isEmpty {
+            var updated = selections
+            for (group, member) in defaults { updated[group] = member }
+            selections = updated
         }
     }
 
     func select(group: String, member: String) {
+        // 点选已选中的成员不重复发布/落盘/记日志。
+        guard selections[group] != member else { return }
         resolvedCache.removeAll()
         selections[group] = member
         log("策略组 \(group) 切换到 \(member)")
@@ -515,6 +598,7 @@ final class AppState: ObservableObject {
     func refreshTraffic() {
         guard !trafficRefreshInFlight else { return }
         trafficRefreshInFlight = true
+        let generation = trafficGeneration
         Task { [weak self] in
             let loaded = await Task.detached(priority: .utility) {
                 (records: Array(TrafficStore.loadRecords().reversed()),
@@ -522,6 +606,8 @@ final class AppState: ObservableObject {
             }.value
             guard let self else { return }
             self.trafficRefreshInFlight = false
+            // 清空后才回来的旧刷新直接丢弃。
+            guard generation == self.trafficGeneration else { return }
             self.applyTraffic(records: loaded.records,
                               totals: loaded.totals)
         }
@@ -561,27 +647,59 @@ final class AppState: ObservableObject {
                                              downloadRate: down))
     }
 
-    /// 清空请求日志与累计流量。
+    /// 清空请求日志与累计流量。删文件带跨进程 flock，
+    /// 放后台线程，主线程只清界面状态。
     func clearTraffic() {
-        TrafficStore.clear()
+        trafficGeneration += 1
         liveRate.reset()
         traffic.apply(records: [], totals: (0, 0))
         lastTotalsSample = nil
-        refreshTraffic()
         log("已清空请求日志与累计流量")
+        Task { [weak self] in
+            await Task.detached(priority: .utility) {
+                TrafficStore.clear()
+            }.value
+            self?.refreshTraffic()
+        }
     }
 
     // MARK: - 节点测速
 
     /// 从共享存储重读延迟表（Tunnel 周期测速会更新它）。
-    func refreshLatencies() {
-        // 轮询高频调用：无变化不赋值，避免 @Published 全页重绘。
-        let loaded = LatencyTester.loadLatencies()
+    /// 轮询高频调用：读 UserDefaults + JSON 解码放后台线程，
+    /// 主线程只比对赋值；无变化不发布。启动时 synchronous
+    /// 同步读一次，避免首帧延迟胶囊闪空。
+    func refreshLatencies(synchronous: Bool = false) {
+        if synchronous {
+            applyLatencies(loaded: LatencyTester.loadLatencies(),
+                           updatedAt: LatencyTester.lastUpdatedAt())
+            return
+        }
+        guard !latencyRefreshInFlight else { return }
+        latencyRefreshInFlight = true
+        let versionAtStart = latenciesVersion
+        Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                (latencies: LatencyTester.loadLatencies(),
+                 updatedAt: LatencyTester.lastUpdatedAt())
+            }.value
+            guard let self else { return }
+            self.latencyRefreshInFlight = false
+            // 期间手动测速已写入更新结果时丢弃旧读数，
+            // 下一轮轮询会再同步 Tunnel 的最新表。
+            guard versionAtStart == self.latenciesVersion else { return }
+            self.applyLatencies(loaded: loaded.latencies,
+                                updatedAt: loaded.updatedAt)
+        }
+    }
+
+    private func applyLatencies(loaded: [String: Int],
+                                updatedAt: Date?) {
         if loaded != latencies {
             latencies = loaded
+            latenciesVersion += 1
             resolvedCache.removeAll()
         }
-        let updatedAt = LatencyTester.lastUpdatedAt()
         if updatedAt != lastLatencyTestAt {
             lastLatencyTestAt = updatedAt
         }
@@ -631,8 +749,17 @@ final class AppState: ObservableObject {
         let results = await LatencyTester.testNodes(nodes, timeout: timeout,
                                                     testURL: testURL)
         let tested = Set(nodes.map(\.name))
-        for name in tested where results[name] == nil { latencies.removeValue(forKey: name) }
-        latencies.merge(results) { _, new in new }
+        // 先改副本再一次赋值：逐个 removeValue/merge 会对
+        // @Published 字典逐次发布，整页 body 跟着重算多次。
+        var updated = latencies
+        for name in tested where results[name] == nil {
+            updated.removeValue(forKey: name)
+        }
+        updated.merge(results) { _, new in new }
+        if updated != latencies {
+            latencies = updated
+            latenciesVersion += 1
+        }
         resolvedCache.removeAll()
         LatencyTester.updateLatencies(results, testedNames: tested)
         lastLatencyTestAt = Date()
@@ -709,11 +836,22 @@ final class AppState: ObservableObject {
     /// 则拒绝提交并返回错误说明（原配置不丢）；通过则写回
     /// profileText（didSet 落盘 + 发热重载通知给 Tunnel）。
     /// 返回 nil 表示成功。
+    /// 上次校验的原始文本错误备忘：连续结构化编辑时旧文本
+    /// 不必每次重解析（新文本解析 + didSet 生效文本解析
+    /// 已是两次，旧文本再解析是第三次）。
+    private var lastValidatedText: String?
+    private var lastValidatedErrors: [String] = []
+
     @discardableResult
     func applyEditedText(_ newText: String, action: String) -> String? {
         guard newText != profileText else { return nil }
-        let oldErrors = SurgeParser.parse(profileText).issues
-            .filter { $0.level == .error }.map(\.message)
+        let oldErrors: [String]
+        if lastValidatedText == profileText {
+            oldErrors = lastValidatedErrors
+        } else {
+            oldErrors = SurgeParser.parse(profileText).issues
+                .filter { $0.level == .error }.map(\.message)
+        }
         var remaining = oldErrors
         var newErrors: [String] = []
         for issue in SurgeParser.parse(newText).issues
@@ -732,6 +870,9 @@ final class AppState: ObservableObject {
             log("\(action)被校验拦截：\(newErrors.first ?? "")")
             return message
         }
+        // 新文本的错误集 = 旧错误集减去已修复项，供下次编辑备忘。
+        lastValidatedText = newText
+        lastValidatedErrors = remaining
         recordSnapshot(label: action)
         profileText = newText
         log("\(action)（已保存，运行中的隧道热重载）")
@@ -833,14 +974,25 @@ final class AppState: ObservableObject {
     // MARK: - 快照 / Undo / 导入审查 / 删除替代（参考 Pipe）
 
     /// 编辑前留快照（同文本不重复，每配置最多 30 个）。
+    /// 只动内存缓存，落盘编码走串行后台队列。
     func recordSnapshot(label: String) {
         let snapshot = ProfileSnapshot(
             profileID: activeProfileID, label: label, text: profileText)
         snapshots = ProfileSnapshot.inserting(snapshot, into: snapshots)
-        var all = SharedConfig.loadSnapshots()
-            .filter { $0.profileID != activeProfileID }
-        all += snapshots
-        SharedConfig.saveSnapshots(all)
+        allSnapshots.removeAll { $0.profileID == activeProfileID }
+        allSnapshots += snapshots
+        persistSnapshots()
+    }
+
+    private func reloadSnapshotsForActiveProfile() {
+        snapshots = allSnapshots.filter { $0.profileID == activeProfileID }
+    }
+
+    private func persistSnapshots() {
+        let all = allSnapshots
+        snapshotPersistQueue.async {
+            SharedConfig.saveSnapshots(all)
+        }
     }
 
     func restoreSnapshot(_ snapshot: ProfileSnapshot) {
@@ -851,10 +1003,8 @@ final class AppState: ObservableObject {
 
     func deleteSnapshot(_ snapshot: ProfileSnapshot) {
         snapshots.removeAll { $0.id == snapshot.id }
-        var all = SharedConfig.loadSnapshots()
-            .filter { $0.profileID != activeProfileID }
-        all += snapshots
-        SharedConfig.saveSnapshots(all)
+        allSnapshots.removeAll { $0.id == snapshot.id }
+        persistSnapshots()
     }
 
     /// 删除类操作前登记 Undo 点。
@@ -937,7 +1087,10 @@ final class AppState: ObservableObject {
     func clearLatencies() {
         LatencyTester.clearLatencies()
         resolvedCache.removeAll()
-        latencies = [:]
+        if !latencies.isEmpty {
+            latencies = [:]
+            latenciesVersion += 1
+        }
         lastLatencyTestAt = nil
         log("已清空延迟数据")
     }
@@ -995,11 +1148,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 当前主策略组名（第一个 select 组），无则 nil。
-    var currentGroupName: String? {
-        profile.groups.first(where: { $0.kind == .select })?.name
-    }
-
     /// 当前预计出口节点名（主策略组解析结果）。
     var currentNodeName: String {
         guard let name = currentGroupName else { return "DIRECT" }
@@ -1011,7 +1159,8 @@ final class AppState: ObservableObject {
 
     /// 当前主策略组（第一个 select 组）选中的节点名，首页展示用。
     var currentPolicyName: String {
-        guard let g = profile.groups.first(where: { $0.kind == .select }) else { return "DIRECT" }
-        return selections[g.name] ?? g.members.first ?? "DIRECT"
+        guard let name = currentGroupName else { return "DIRECT" }
+        return selections[name]
+            ?? profile.group(named: name)?.members.first ?? "DIRECT"
     }
 }

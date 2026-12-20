@@ -461,3 +461,290 @@ final class ConnectionStatsTests: XCTestCase {
         XCTAssertTrue(ConnectionStats.make(records: []).isEmpty)
     }
 }
+
+// MARK: - Explain Route / 临时规则 / 命中计数 / DNS 来源 / 一键诊断
+// （App/ExplainRouteViews.swift 纯逻辑 + Core 诊断 API 对接）
+
+final class ExplainRouteInputTests: XCTestCase {
+
+    func testPlainHostDefaultPort() {
+        XCTAssertEqual(
+            ExplainRouteInput.parse(host: "Example.COM", port: ""),
+            .init(host: "example.com", port: 443))
+        XCTAssertEqual(
+            ExplainRouteInput.parse(host: " example.com. ",
+                                    port: "8443"),
+            .init(host: "example.com", port: 8443))
+    }
+
+    func testPastedURLAndHostPort() {
+        XCTAssertEqual(
+            ExplainRouteInput.parse(
+                host: "https://user@example.com:8080/path?q=1",
+                port: ""),
+            .init(host: "example.com", port: 8080))
+        XCTAssertEqual(
+            ExplainRouteInput.parse(host: "example.com:53",
+                                    port: ""),
+            .init(host: "example.com", port: 53))
+        // 端口框显式填写时优先于内嵌端口。
+        XCTAssertEqual(
+            ExplainRouteInput.parse(host: "example.com:53",
+                                    port: "443"),
+            .init(host: "example.com", port: 443))
+    }
+
+    func testIPLiteralAndBracketIPv6() {
+        XCTAssertEqual(
+            ExplainRouteInput.parse(host: "192.168.1.1",
+                                    port: "80"),
+            .init(host: "192.168.1.1", port: 80))
+        XCTAssertEqual(
+            ExplainRouteInput.parse(host: "[::1]:8080", port: ""),
+            .init(host: "::1", port: 8080))
+        XCTAssertEqual(
+            ExplainRouteInput.parse(host: "::1", port: ""),
+            .init(host: "::1", port: 443))
+    }
+
+    func testInvalidInputs() {
+        XCTAssertNil(ExplainRouteInput.parse(host: "", port: ""))
+        XCTAssertNil(ExplainRouteInput.parse(host: "a b.com",
+                                             port: ""))
+        XCTAssertNil(ExplainRouteInput.parse(host: "example.com",
+                                             port: "0"))
+        XCTAssertNil(ExplainRouteInput.parse(host: "example.com",
+                                             port: "65536"))
+        XCTAssertNil(ExplainRouteInput.parse(host: "example.com",
+                                             port: "https"))
+        XCTAssertNil(ExplainRouteInput.parse(
+            host: "example.com:notaport", port: ""))
+        XCTAssertNotNil(ExplainRouteInput.validationMessage(
+            host: "", port: ""))
+        XCTAssertNotNil(ExplainRouteInput.validationMessage(
+            host: "example.com", port: "99999"))
+        XCTAssertNil(ExplainRouteInput.validationMessage(
+            host: "example.com", port: "443"))
+    }
+}
+
+final class ExplainRoutePresentationTests: XCTestCase {
+
+    private func explanation(
+        isIP: Bool = false, needsDNS: Bool = false,
+        cacheHit: Bool = false, resolvedIP: String? = nil,
+        dnsFailed: Bool = false) -> RouteExplanation {
+        RouteExplanation(
+            host: "example.com", port: 443, transport: "TCP",
+            outboundMode: "rule",
+            matchedRuleRaw: "DOMAIN-SUFFIX,example.com,Proxy",
+            matchedRuleType: "DOMAIN-SUFFIX",
+            matchedPolicy: "Proxy", viaTemporaryRule: false,
+            policyPath: ["Proxy（select）→ HK"],
+            outboundNode: "HK", outboundKind: "socks5",
+            isIPLiteral: isIP, needsDNSResolution: needsDNS,
+            dnsCacheHit: cacheHit, resolvedIP: resolvedIP,
+            dnsFailed: dnsFailed)
+    }
+
+    func testDNSSummaryVariants() {
+        XCTAssertTrue(ExplainRoutePresentation
+            .dnsSummary(explanation(isIP: true))
+            .contains("IP 字面量"))
+        XCTAssertTrue(ExplainRoutePresentation
+            .dnsSummary(explanation(cacheHit: true,
+                                    resolvedIP: "1.2.3.4"))
+            .contains("1.2.3.4"))
+        XCTAssertTrue(ExplainRoutePresentation
+            .dnsSummary(explanation(needsDNS: true))
+            .contains("需要先解析"))
+        XCTAssertTrue(ExplainRoutePresentation
+            .dnsSummary(explanation(dnsFailed: true))
+            .contains("解析失败"))
+        XCTAssertTrue(ExplainRoutePresentation
+            .dnsSummary(explanation())
+            .contains("无需"))
+    }
+
+    func testOutboundModeLabel() {
+        XCTAssertEqual(
+            ExplainRoutePresentation.outboundModeLabel("rule"),
+            "按规则")
+        XCTAssertEqual(
+            ExplainRoutePresentation
+                .outboundModeLabel("global-proxy"),
+            "全局代理")
+        XCTAssertEqual(
+            ExplainRoutePresentation.outboundModeLabel("weird"),
+            "weird")
+    }
+}
+
+final class TemporaryRuleDurationTests: XCTestCase {
+
+    func testPresetLabelsCoverOneMinuteToDay() {
+        let presets = TemporaryRuleStore.durationPresets
+        XCTAssertEqual(presets.first, 60)
+        XCTAssertEqual(presets.last, 24 * 3600)
+        XCTAssertEqual(presets.map {
+            TemporaryRuleDuration.label(seconds: $0)
+        }, ["1 分钟", "5 分钟", "15 分钟", "1 小时",
+            "4 小时", "12 小时", "24 小时"])
+    }
+
+    func testRemainingText() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(
+            TemporaryRuleDuration.remainingText(
+                expiresAt: nil, now: now),
+            "长期有效（手动删除）")
+        XCTAssertEqual(
+            TemporaryRuleDuration.remainingText(
+                expiresAt: now.addingTimeInterval(-1), now: now),
+            "已到期")
+        XCTAssertEqual(
+            TemporaryRuleDuration.remainingText(
+                expiresAt: now.addingTimeInterval(30), now: now),
+            "剩不到 1 分钟")
+        XCTAssertEqual(
+            TemporaryRuleDuration.remainingText(
+                expiresAt: now.addingTimeInterval(10 * 60),
+                now: now),
+            "剩 10 分钟")
+        XCTAssertEqual(
+            TemporaryRuleDuration.remainingText(
+                expiresAt: now.addingTimeInterval(90 * 60),
+                now: now),
+            "剩 1 小时 30 分")
+        XCTAssertEqual(
+            TemporaryRuleDuration.remainingText(
+                expiresAt: now.addingTimeInterval(3600),
+                now: now),
+            "剩 1 小时")
+    }
+}
+
+final class RuleHitCountSummaryTests: XCTestCase {
+
+    func testSortingShareAndLimit() {
+        let counts = ["FINAL,Proxy": 30,
+                      "DOMAIN,a.com,DIRECT": 10,
+                      "DOMAIN,b.com,DIRECT": 10,
+                      "DOMAIN,c.com,REJECT": 0]
+        XCTAssertEqual(RuleHitCountSummary.total(counts), 50)
+        let rows = RuleHitCountSummary.rows(counts)
+        XCTAssertEqual(rows.map(\.raw), [
+            "FINAL,Proxy", "DOMAIN,a.com,DIRECT",
+            "DOMAIN,b.com,DIRECT",
+        ])
+        XCTAssertEqual(rows.first?.share ?? -1, 0.6,
+                       accuracy: 0.0001)
+        XCTAssertEqual(
+            RuleHitCountSummary.rows(counts, limit: 1).count, 1)
+        XCTAssertTrue(RuleHitCountSummary.rows([:]).isEmpty)
+        XCTAssertEqual(RuleHitCountSummary.total([:]), 0)
+    }
+}
+
+final class DNSSourceSummaryTests: XCTestCase {
+
+    func testRowsFromRecords() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let records = [
+            DNSResolutionRecord(domain: "a.com", queryType: "A",
+                                source: .cache, elapsedMs: 2,
+                                timestamp: now),
+            DNSResolutionRecord(domain: "b.com", queryType: "A",
+                                source: .cache, elapsedMs: 4,
+                                timestamp: now),
+            DNSResolutionRecord(domain: "c.com",
+                                queryType: "AAAA",
+                                source: .upstreamDoH,
+                                upstream: "dns.example.com",
+                                elapsedMs: 90, timestamp: now),
+        ]
+        let rows = DNSSourceSummary.rows(records)
+        XCTAssertEqual(rows.map(\.source), [.cache, .upstreamDoH])
+        XCTAssertEqual(rows.first?.count, 2)
+        XCTAssertEqual(rows.first?.averageMs ?? -1, 3,
+                       accuracy: 0.0001)
+        XCTAssertEqual(rows.first?.share ?? -1, 2.0 / 3.0,
+                       accuracy: 0.0001)
+        XCTAssertTrue(DNSSourceSummary.rows([]).isEmpty)
+    }
+
+    func testTitlesCoverAllSources() {
+        let all: [DNSResolutionSource] = [
+            .cache, .hosts, .fakeIP, .upstreamPlain,
+            .upstreamDoH, .upstreamDoT, .upstreamDoQ,
+            .script, .rejected,
+        ]
+        for source in all {
+            XCTAssertFalse(
+                DNSSourceSummary.title(for: source).isEmpty)
+            XCTAssertFalse(
+                DNSSourceSummary.systemImage(for: source)
+                    .isEmpty)
+        }
+        XCTAssertEqual(DNSSourceSummary.title(for: .fakeIP),
+                       "Fake-IP")
+        XCTAssertEqual(DNSSourceSummary.title(for: .rejected),
+                       "规则拒绝")
+    }
+}
+
+final class OneTapDiagnosticsTests: XCTestCase {
+
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testConnectedWithFreshDNS() {
+        let record = DNSResolutionRecord(
+            domain: "a.com", queryType: "A", source: .cache,
+            elapsedMs: 12, timestamp: now)
+        let report = OneTapDiagnostics.report(
+            vpnConnected: true, outboundNode: "HK",
+            nodeLatencyMs: 120, latestDNS: record, now: now)
+        let byName = Dictionary(
+            uniqueKeysWithValues: report.checks.map {
+                ($0.name, $0.status)
+            })
+        XCTAssertEqual(byName["VPN 连接"], .pass)
+        XCTAssertEqual(byName["节点延迟"], .pass)
+        XCTAssertEqual(byName["DNS 解析"], .pass)
+        // 无数据源的项如实未测，不冒充通过。
+        XCTAssertEqual(byName["DNS 泄漏"], .unknown)
+        XCTAssertEqual(byName["NAT 类型"], .unknown)
+        XCTAssertEqual(report.measuredCount, 3)
+        XCTAssertEqual(report.passedCount, 3)
+    }
+
+    func testDisconnectedIgnoresStaleLatencyAndDNS() {
+        let stale = DNSResolutionRecord(
+            domain: "a.com", queryType: "A",
+            source: .upstreamPlain, elapsedMs: 30,
+            timestamp: now.addingTimeInterval(-3600))
+        let report = OneTapDiagnostics.report(
+            vpnConnected: false, outboundNode: "HK",
+            nodeLatencyMs: 120, latestDNS: stale, now: now)
+        let byName = Dictionary(
+            uniqueKeysWithValues: report.checks.map {
+                ($0.name, $0.status)
+            })
+        XCTAssertEqual(byName["VPN 连接"], .fail)
+        XCTAssertEqual(byName["节点延迟"], .unknown)
+        XCTAssertEqual(byName["DNS 解析"], .unknown)
+    }
+
+    func testSlowDNSWarns() {
+        let record = DNSResolutionRecord(
+            domain: "a.com", queryType: "A",
+            source: .upstreamDoH, elapsedMs: 500, timestamp: now)
+        let report = OneTapDiagnostics.report(
+            vpnConnected: true, outboundNode: nil,
+            nodeLatencyMs: nil, latestDNS: record, now: now)
+        XCTAssertEqual(
+            report.checks.first { $0.name == "DNS 解析" }?
+                .status,
+            .warn)
+    }
+}
