@@ -126,10 +126,10 @@ final class SSHStream: ByteStream, @unchecked Sendable {
         // AEAD 时对齐加密部分（1+payload+padding）到 16，
         // 明文阶段对齐含长度总长到 8（真实 sshd 实测，
         // 与 Rust ssh.rs 同步）。
-        let (blockSize, base) = encrypted
+        let (blockSize, alignedBase) = encrypted
             ? (16, 1 + payload.count)
             : (8, 4 + 1 + payload.count)
-        var padding = blockSize - (base % blockSize)
+        var padding = blockSize - (alignedBase % blockSize)
         if padding < 4 { padding += blockSize }
         var packet = Data()
         let length = 1 + payload.count + padding
