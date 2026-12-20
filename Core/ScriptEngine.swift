@@ -139,9 +139,11 @@ public struct ScriptRunResult: Sendable {
 ///   timeout 仍未开始的会话按超时完成。本实现每个
 ///   会话一条自己的串行队列（JSContext 非线程安全，
 ///   同会话的初始执行与 $httpClient/定时器回调串行），
-///   全局 SessionGate 限 2 个 JSC 会话并行。engine=
-///   webview 在本进程不可用、回退 JSC（见 run()），
-///   故同样占 JSC 的 2 个名额，不冒充 WebView 的 3。
+///   全局 SessionGate 限 2 个 JSC 会话并行（进程
+///   全局，多引擎实例共享）。engine=webview 在
+///   主 App 走 WebViewScriptHost 真宿主（独立门
+///   限 3 并行），扩展进程无 WebKit 回退 JSC
+///   并占 JSC 名额、记日志（见 run()）。
 /// - 超时保护是「排队超时 + 看门狗」：排队等待上限
 ///   与执行时限同为脚本 timeout（手册口径）；执行
 ///   看门狗从真正开始执行时起算。JavaScriptCore 公开
@@ -172,8 +174,8 @@ public final class ScriptEngine: @unchecked Sendable {
     public static let hardMaxBodyBytes = 16 * 1024 * 1024
     /// engine 并行上限（手册）：JSC 至多 2 会话并行。
     public static let maxParallelJSCSessions = 2
-    /// 手册 WebView 上限 3；本实现 webview 回退 JSC，
-    /// 实际受 maxParallelJSCSessions 约束（见类注释）。
+    /// 手册 WebView 上限 3：App 进程 WebView 宿主
+    /// 的独立并行门上限（扩展回退 JSC 时占 JSC 门）。
     public static let maxParallelWebViewSessions = 3
 
     /// 脚本 body 上限：max-size 优先，其次 max-body-size
@@ -211,8 +213,16 @@ public final class ScriptEngine: @unchecked Sendable {
 
     /// JSC 会话并行门（上限 maxParallelJSCSessions，
     /// 超出 FIFO 排队，排队超时按脚本 timeout）。
-    private let sessionGate = SessionGate(
+    /// 进程全局而非每引擎一份：App/Tunnel 内多个
+    /// ScriptEngine 实例（MITM/DNS/LocalAPI/调度）
+    /// 若各持一门，总并行会成倍突破手册上限。
+    private static let sharedJSCGate = SessionGate(
         limit: ScriptEngine.maxParallelJSCSessions)
+    /// WebView 会话并行门（手册上限 3，App 进程
+    /// 宿主用；与 JSC 门独立计数）。
+    private static let sharedWebViewGate = SessionGate(
+        limit: ScriptEngine.maxParallelWebViewSessions)
+    private var sessionGate: SessionGate { Self.sharedJSCGate }
     private let lock = NSLock()
     private var profile: Profile
     private var regexCache: [String: NSRegularExpression?] = [:]
@@ -225,6 +235,10 @@ public final class ScriptEngine: @unchecked Sendable {
     public func update(profile: Profile) {
         lock.lock(); defer { lock.unlock() }
         self.profile = profile
+        // 正则缓存只保留新配置仍引用的 pattern，
+        // 防配置反复变更时缓存无界增长（扩展内存）。
+        let live = Set(profile.scripts.compactMap(\.pattern))
+        regexCache = regexCache.filter { live.contains($0.key) }
     }
 
     private func currentProfile() -> Profile {
@@ -251,9 +265,17 @@ public final class ScriptEngine: @unchecked Sendable {
         return RegexSafety.matches(regex, in: url) != nil
     }
 
+    /// pattern 正则缓存上限（条）：超限整表清空
+    /// 重建（pattern 总数受配置大小约束，清空
+    /// 成本低），防异常配置/反复注入撑爆内存。
+    static let maxRegexCacheEntries = 256
+
     private func compiledRegex(_ pattern: String) -> NSRegularExpression? {
         lock.lock(); defer { lock.unlock() }
         if let cached = regexCache[pattern] { return cached }
+        if regexCache.count >= Self.maxRegexCacheEntries {
+            regexCache.removeAll()
+        }
         let compiled = RegexSafety.compile(pattern)
         regexCache[pattern] = compiled
         return compiled
@@ -267,8 +289,9 @@ public final class ScriptEngine: @unchecked Sendable {
     /// 数组形态保留给既有调用方（isEmpty/contains）。
     /// pattern 缺失或正则非法的脚本不命中、跳过看下一条。
     public func matchingScripts(type: String, url: String) -> [ScriptRule] {
+        let wanted = type.lowercased()
         for rule in currentProfile().scripts {
-            guard rule.type.lowercased() == type,
+            guard rule.type.lowercased() == wanted,
                   let pattern = rule.pattern, !pattern.isEmpty,
                   let regex = compiledRegex(pattern),
                   RegexSafety.matches(regex, in: url) != nil
@@ -570,6 +593,11 @@ public final class ScriptEngine: @unchecked Sendable {
                                    CheckedContinuation<Bool, Never>)]
             = []
 
+        /// 等待队列上限：超限立即拒绝（按排队超时
+        /// 放行语义），防请求洪泛时等待者无界堆积
+        /// 占内存。64 远超正常并发（并行上限 2/3）。
+        static let maxWaiters = 64
+
         init(limit: Int) { self.limit = max(1, limit) }
 
         func acquire(timeout: TimeInterval) async -> Bool {
@@ -580,6 +608,11 @@ public final class ScriptEngine: @unchecked Sendable {
                     active += 1
                     lock.unlock()
                     continuation.resume(returning: true)
+                    return
+                }
+                guard waiters.count < Self.maxWaiters else {
+                    lock.unlock()
+                    continuation.resume(returning: false)
                     return
                 }
                 waiters.append((id, continuation))
@@ -779,7 +812,15 @@ public final class ScriptEngine: @unchecked Sendable {
         }
 
         func appendLog(_ line: String) {
-            lock.lock(); logs.append(line); lock.unlock()
+            // 日志有界：至多 500 行、单行截断 2KB，
+            // 防脚本 console.log 洪泛撑爆扩展内存。
+            lock.lock()
+            if logs.count < 500 {
+                logs.append(String(line.prefix(2048)))
+            } else if logs.count == 500 {
+                logs.append("（日志过多，后续已截断）")
+            }
+            lock.unlock()
         }
 
         var isFinished: Bool {
@@ -799,20 +840,27 @@ public final class ScriptEngine: @unchecked Sendable {
                      request: ScriptHTTPRequest?,
                      response: ScriptHTTPResponse?,
                      globals: [String: Any] = [:]) async -> RunOutcome {
-        // engine=webview：WKWebView 无法在 Packet Tunnel
-        // 扩展进程内创建（WebKit 仅主 App 进程可用，扩展
-        // 无 UI 进程与 WebContent 服务连接），隧道脚本
-        // 明确回退 JavaScriptCore 并记日志，不冒充 WebView
-        // 已运行；App 进程 generic/cron 同样走 JSC（桥接
-        // $done/$httpClient 等完整 API 的 WebView 宿主未
-        // 实现，见 feature-matrix 证据与替代方案）。
+        // engine=webview：主 App 进程走 Core 的
+        // WebViewScriptHost（动态 WKWebView，至多
+        // 3 并行）；Packet Tunnel 扩展进程无 WebKit，
+        // 明确回退 JavaScriptCore 并记日志，不冒充
+        // WebView 已运行。binary-body-mode 的
+        // Uint8Array body 桥未做，同样回退 JSC。
         // LocalAPI /v1/features/scripting 开关（默认开）。
         guard SharedConfig.featureEnabled("scripting") else {
             return RunOutcome(error: "脚本功能已被开关关闭，已放行")
         }
         if rule.options["engine"]?.lowercased() == "webview" {
+            if WebViewScriptHost.isAvailable,
+               rule.options["binary-body-mode"] != "true" {
+                return await runWebView(
+                    rule: rule, source: source,
+                    request: request, response: response,
+                    globals: globals)
+            }
             logHandler("[\(rule.name)] engine=webview 在当前进程"
-                + "不可用（扩展进程无 WebKit），回退 JavaScriptCore")
+                + "不可用（扩展进程无 WebKit 或 binary-body-mode），"
+                + "回退 JavaScriptCore")
         }
         let state = RunState()
         state.timeoutLimit = timeout(for: rule)
@@ -847,6 +895,345 @@ public final class ScriptEngine: @unchecked Sendable {
                              state: state)
             }
         }
+    }
+
+    // MARK: - WebView 宿主（App 进程）
+
+    /// engine=webview 在主 App 的真运行：WebView
+    /// 门（至多 3 并行，排队超时按脚本 timeout）
+    /// + WebViewScriptHost；$done/$httpClient/
+    /// $persistentStore/$notification/$surge 动作
+    /// 经收集式桥回原生应用（见宿主文件头）。
+    private func runWebView(
+        rule: ScriptRule, source: String,
+        request: ScriptHTTPRequest?,
+        response: ScriptHTTPResponse?,
+        globals: [String: Any]
+    ) async -> RunOutcome {
+        let limit = timeout(for: rule)
+        let gate = Self.sharedWebViewGate
+        guard await gate.acquire(timeout: limit) else {
+            return RunOutcome(
+                error: "脚本排队超过 timeout（\(limit)s）未开始"
+                    + "（WebView 并行上限 "
+                    + "\(Self.maxParallelWebViewSessions)），已放行",
+                timedOut: true)
+        }
+        defer { gate.release() }
+
+        // bootstrap 全局：与 JSC 注入同名同形。
+        var bootstrap: [String: Any] = [
+            "$argument": rule.options["argument"] ?? "",
+            "$script": ["name": rule.name, "type": rule.type],
+            "$trigger": NSNull(),
+            "$input": NSNull(),
+            "$intent": NSNull(),
+            "$environment": Self.environmentDictionary(),
+            "$network": networkDictionary(),
+        ]
+        for (key, value) in globals
+        where JSONSerialization.isValidJSONObject(
+            [key: value]) {
+            bootstrap[key] = value
+        }
+        // $request/$response：body 文本注入规则与
+        // JSC 一致（requires-body/max-size/UTF-8）。
+        let probeState = RunState()
+        if let request {
+            bootstrap["$request"] = requestDictionary(
+                request, rule: rule, state: probeState)
+        }
+        if let response {
+            bootstrap["$response"] = responseDictionary(
+                response, rule: rule, state: probeState)
+        }
+        guard let bootstrapData = try? JSONSerialization
+                .data(withJSONObject: bootstrap),
+              let bootstrapJSON = String(
+                  data: bootstrapData, encoding: .utf8)
+        else {
+            return RunOutcome(
+                error: "WebView bootstrap 序列化失败，已放行")
+        }
+        let defaultKey = rule.scriptPath
+            ?? rule.options["script-path"] ?? rule.name
+        let result = await WebViewScriptHost.run(
+            source: source, timeout: limit,
+            bootstrapJSON: bootstrapJSON,
+            storeSnapshot: Self.storeSnapshot(),
+            defaultStoreKey: defaultKey)
+        for line in result.logs {
+            logHandler("[\(rule.name)] \(line)")
+        }
+        applyStoreWrites(result.storeWrites,
+                         defaultKey: defaultKey, rule: rule)
+        postNotifications(result.notifications, rule: rule)
+        applySurgeActions(result.surgeActions, rule: rule)
+        if let error = result.error {
+            return RunOutcome(
+                logs: result.logs, error: error,
+                timedOut: result.timedOut)
+        }
+        guard let doneJSON = result.doneJSON else {
+            return RunOutcome(
+                logs: result.logs,
+                error: "脚本结束但未调用 $done，已放行")
+        }
+        return RunOutcome(
+            payload: Self.parseDoneJSON(doneJSON),
+            logs: result.logs)
+    }
+
+    private static func environmentDictionary()
+        -> [String: Any] {
+        let version = ProcessInfo.processInfo
+            .operatingSystemVersion
+        return [
+            "system": "iOS \(version.majorVersion)."
+                + "\(version.minorVersion)."
+                + "\(version.patchVersion)",
+            "surge-version": "Orbit 0.1.0",
+            "surge-build": "1",
+            "language": Locale.current.identifier,
+        ]
+    }
+
+    private func networkDictionary() -> [String: Any] {
+        let snapshot = NetworkInfoProvider.shared.current()
+        let dnsServers = (currentProfile()
+            .general["dns-server"] ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && $0.lowercased() != "system" }
+        return [
+            "wifi": [
+                "ssid": snapshot.ssid ?? NSNull(),
+                "bssid": snapshot.bssid ?? NSNull(),
+                "primaryAddress": NSNull(),
+            ] as [String: Any],
+            "v4": [
+                "primaryAddress": snapshot.primaryAddress
+                    ?? NSNull(),
+                "primaryInterface": snapshot.primaryInterface
+                    ?? NSNull(),
+                "primaryRouter": snapshot.primaryRouter
+                    ?? NSNull(),
+            ] as [String: Any],
+            "v6": [
+                "primaryAddress": NSNull(),
+                "primaryInterface": NSNull(),
+            ] as [String: Any],
+            "dns": dnsServers,
+            "cellular-data": [
+                "carrier": snapshot.cellularCarrier ?? NSNull(),
+                "radio": snapshot.cellularRadio ?? NSNull(),
+                "primaryAddress": NSNull(),
+            ] as [String: Any],
+        ]
+    }
+
+    /// $persistentStore 启动快照（App Group，
+    /// 前缀 scriptStore.）：总量 ≤4 MiB、≤256 键，
+    /// 超限键跳过并记日志（不把大存储全量注入页面）。
+    private static func storeSnapshot() -> [String: String] {
+        guard let defaults = UserDefaults(
+            suiteName: SharedConfig.appGroup) else { return [:] }
+        var snapshot: [String: String] = [:]
+        var totalBytes = 0
+        for (key, value) in defaults.dictionaryRepresentation()
+        where key.hasPrefix("scriptStore.") {
+            guard snapshot.count < 256,
+                  let text = value as? String,
+                  totalBytes + text.utf8.count
+                      <= 4 * 1024 * 1024
+            else { continue }
+            totalBytes += text.utf8.count
+            snapshot[String(key.dropFirst(
+                "scriptStore.".count))] = text
+        }
+        return snapshot
+    }
+
+    /// WebView $persistentStore 写回：校验与 JSC
+    /// 一致（显式 key 无「/」、单值 ≤4 MiB）。
+    private func applyStoreWrites(
+        _ writes: [String: String?],
+        defaultKey: String, rule: ScriptRule) {
+        guard !writes.isEmpty,
+              let defaults = UserDefaults(
+                  suiteName: SharedConfig.appGroup)
+        else { return }
+        for (key, value) in writes.prefix(256) {
+            let effective = key.isEmpty ? defaultKey : key
+            guard effective == defaultKey
+                    || !effective.contains("/")
+            else {
+                logHandler("[\(rule.name)] $persistentStore "
+                    + "key 非法，未写入：\(key)")
+                continue
+            }
+            if let value {
+                guard value.utf8.count <= 4 * 1024 * 1024
+                else {
+                    logHandler("[\(rule.name)] $persistentStore "
+                        + "值超过上限，未写入 key=\(effective)")
+                    continue
+                }
+                defaults.set(value,
+                             forKey: "scriptStore." + effective)
+            } else {
+                defaults.removeObject(
+                    forKey: "scriptStore." + effective)
+            }
+        }
+        _ = defaults.synchronize()
+    }
+
+    private func postNotifications(
+        _ notifications: [[String: String]],
+        rule: ScriptRule) {
+        for item in notifications.prefix(32) {
+            let content = UNMutableNotificationContent()
+            content.title = (item["title"]?.isEmpty == false)
+                ? item["title"]! : rule.name
+            content.subtitle = item["subtitle"] ?? ""
+            content.body = item["body"] ?? ""
+            content.sound = .default
+            var userInfo: [String: Any] = ["script": rule.name]
+            if let url = item["url"], !url.isEmpty {
+                userInfo["url"] = url
+            }
+            content.userInfo = userInfo
+            let request = UNNotificationRequest(
+                identifier: "orbit.script.\(UUID().uuidString)",
+                content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(request) {
+                [weak self] error in
+                if let error {
+                    self?.logHandler(
+                        "[\(rule.name)] 通知发送失败："
+                        + error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func applySurgeActions(
+        _ actions: [[String: String]], rule: ScriptRule) {
+        for action in actions.prefix(32) {
+            switch action["type"] {
+            case "setSelectGroupPolicy":
+                guard let groupName = action["group"],
+                      let policyName = action["policy"],
+                      let group = currentProfile()
+                          .group(named: groupName),
+                      group.members.contains(policyName)
+                        || currentProfile()
+                            .proxy(named: policyName) != nil
+                else { continue }
+                var selections = SharedConfig.loadSelections()
+                selections[groupName] = policyName
+                SharedConfig.saveSelections(selections)
+                ruleEngine?.selections = selections
+                logHandler("[\(rule.name)] 策略组 "
+                    + "\(groupName) -> \(policyName)")
+            case "setOutboundMode":
+                guard let mode = action["mode"]?.lowercased(),
+                      ["rule", "direct", "global-proxy"]
+                          .contains(mode)
+                else { continue }
+                SharedConfig.saveOutboundMode(mode)
+                ruleEngine?.outboundMode = mode
+                logHandler("[\(rule.name)] 出站模式 -> \(mode)")
+            case "setCapture":
+                SharedConfig.saveFeature(
+                    "capture",
+                    enabled: action["enabled"] == "true")
+            case "setRewrite":
+                SharedConfig.saveFeature(
+                    "rewrite",
+                    enabled: action["enabled"] == "true")
+            default:
+                continue
+            }
+        }
+    }
+
+    /// WebView $done JSON -> DonePayload（字段语义
+    /// 与 JSC parseDone 一致；Uint8Array 经 JSON
+    /// 变成数字键对象时按字节还原，上限 16 MiB）。
+    private static func parseDoneJSON(_ text: String)
+        -> DonePayload {
+        var payload = DonePayload()
+        payload.rawDescription = text
+        guard let data = text.data(using: .utf8),
+              let value = try? JSONSerialization.jsonObject(
+                  with: data, options: [.fragmentsAllowed])
+        else { return payload }
+        // JSON 布尔经 JSONSerialization 为 objCType
+        // "c" 的 NSNumber（与数字 0/1 区分）。
+        if let number = value as? NSNumber,
+           String(cString: number.objCType) == "c" {
+            payload.matched = number.boolValue
+            return payload
+        }
+        guard let dict = value as? [String: Any] else {
+            return payload
+        }
+        if let resp = dict["response"] as? [String: Any] {
+            var respBody = (resp["body"] as? String)
+                .map { Data($0.utf8) }
+            if respBody == nil {
+                respBody = bytesFromJSON(resp["body"])
+            }
+            payload.response = ScriptHTTPResponse(
+                status: intValue(resp["status"])
+                    ?? intValue(resp["statusCode"]) ?? 200,
+                headers: stringDictionary(resp["headers"]),
+                body: respBody)
+        }
+        payload.url = dict["url"] as? String
+        payload.method = dict["method"] as? String
+        if dict["headers"] != nil {
+            payload.headers = stringDictionary(dict["headers"])
+        }
+        payload.body = dict["body"] as? String
+        if payload.body == nil {
+            payload.bodyData = bytesFromJSON(dict["body"])
+        }
+        payload.status = intValue(dict["status"])
+            ?? intValue(dict["statusCode"])
+        if let matched = dict["matched"] as? NSNumber {
+            payload.matched = matched.boolValue
+        }
+        payload.addresses = (dict["addresses"] as? [Any])?
+            .compactMap { $0 as? String } ?? []
+        payload.servers = (dict["servers"] as? [Any])?
+            .compactMap { $0 as? String } ?? []
+        payload.panelTitle = dict["title"] as? String
+        payload.panelContent = dict["content"] as? String
+        payload.panelStyle = dict["style"] as? String
+        payload.panelIcon = dict["icon"] as? String
+        payload.panelIconColor = (dict["icon-color"] as? String)
+            ?? (dict["iconColor"] as? String)
+        return payload
+    }
+
+    private static func bytesFromJSON(_ value: Any?)
+        -> Data? {
+        guard let dict = value as? [String: Any],
+              !dict.isEmpty, dict.count <= 16 * 1024 * 1024
+        else { return nil }
+        var bytes = Data(count: dict.count)
+        for (key, item) in dict {
+            guard let index = Int(key),
+                  index >= 0, index < dict.count,
+                  let number = item as? NSNumber
+            else { return nil }
+            bytes[index] = UInt8(
+                truncatingIfNeeded: number.intValue)
+        }
+        return bytes
     }
 
     /// 在本会话串行队列上建 JSContext、注入 API、执行源码。

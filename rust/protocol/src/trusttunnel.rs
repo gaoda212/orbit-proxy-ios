@@ -1238,11 +1238,17 @@ impl crate::chain::ChunkReadHalf for TtReadHalf {
         >,
     > {
         Box::pin(async move {
-            match self.recv.recv_data().await? {
-                // Bytes 原样交付，零拷贝（此前 to_vec 拷贝一遍）。
-                Some(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
-                Some(_) => Ok(Some(Bytes::new())),
-                None => Ok(None),
+            // 空 DATA 帧（非 END_STREAM）直接跳过继续读：
+            // 交给 StreamAdapter 只会 wake+Pending 空转。
+            loop {
+                match self.recv.recv_data().await? {
+                    // Bytes 原样交付，零拷贝（此前 to_vec 拷贝一遍）。
+                    Some(bytes) if !bytes.is_empty() => {
+                        return Ok(Some(bytes))
+                    }
+                    Some(_) => continue,
+                    None => return Ok(None),
+                }
             }
         })
     }

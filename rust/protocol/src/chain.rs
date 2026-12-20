@@ -5,10 +5,12 @@
 //! 建连时先经前置节点连到目标 host:port，再在该字节流上
 //! 做自身握手。前置支持 socks5 / http CONNECT / snell /
 //! vless-reality / trusttunnel，嵌套深度上限 4 防环。
-//! QUIC/WG/Tailscale 前置需 UDP 中继面，配置校验明确报错
-//! （见 config.rs），不静默直连。
+//! QUIC 主节点带 underlying 时 UDP 数据报经 socks5/ss/ssr
+//! 前置中继（open_udp_relay_socket）；其余前置配置校验/
+//! 建连明确报错，不静默直连。
 
 use std::future::Future;
+use std::sync::Arc;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -141,6 +143,15 @@ async fn socks5_connect(
     target_host: &str,
     target_port: u16,
 ) -> Result<(), String> {
+    socks5_auth(stream, via).await?;
+    socks5_request(stream, 0x01, target_host, target_port).await?;
+    Ok(())
+}
+
+async fn socks5_auth(
+    stream: &mut BoxStream,
+    via: &NodeConfig,
+) -> Result<(), String> {
     let has_auth = !via.username.is_empty();
     let greeting: &[u8] = if has_auth {
         &[0x05, 0x02, 0x00, 0x02]
@@ -182,7 +193,18 @@ async fn socks5_connect(
             return Err("socks5 前置认证被拒（用户名/密码错误）".into());
         }
     }
-    let mut request = vec![0x05, 0x01, 0x00];
+    Ok(())
+}
+
+/// SOCKS5 请求（cmd 0x01 CONNECT / 0x03 UDP ASSOCIATE），
+/// 返回 BND 地址（host, port）。
+async fn socks5_request(
+    stream: &mut BoxStream,
+    cmd: u8,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(String, u16), String> {
+    let mut request = vec![0x05, cmd, 0x00];
     if let Ok(ip) = target_host.parse::<std::net::Ipv4Addr>() {
         request.push(0x01);
         request.extend_from_slice(&ip.octets());
@@ -210,7 +232,7 @@ async fn socks5_connect(
         .map_err(|e| format!("socks5 前置 CONNECT 失败：{e}"))?;
     if head[1] != 0x00 {
         return Err(format!(
-            "socks5 前置 CONNECT 被拒（REP={}）",
+            "socks5 前置请求被拒（cmd={cmd:#x} REP={}）",
             head[1]
         ));
     }
@@ -232,7 +254,20 @@ async fn socks5_connect(
         .read_exact(&mut rest)
         .await
         .map_err(|e| format!("socks5 前置响应截断：{e}"))?;
-    Ok(())
+    let (addr_bytes, port_bytes) = rest.split_at(addr_len);
+    let host = match head[3] {
+        0x01 => std::net::Ipv4Addr::new(
+            addr_bytes[0], addr_bytes[1], addr_bytes[2], addr_bytes[3],
+        )
+        .to_string(),
+        0x04 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(addr_bytes);
+            std::net::Ipv6Addr::from(octets).to_string()
+        }
+        _ => String::from_utf8_lossy(addr_bytes).to_string(),
+    };
+    Ok((host, u16::from_be_bytes([port_bytes[0], port_bytes[1]])))
 }
 
 async fn http_connect(
@@ -370,6 +405,7 @@ pub struct StreamAdapter<R: ChunkReadHalf, W: ChunkWriteHalf> {
     write_fut: Option<BoxFuture<(W, Result<(), String>)>>,
     write_len: usize,
     shutdown_fut: Option<BoxFuture<(W, ())>>,
+    shutdown_done: bool,
     eof: bool,
 }
 
@@ -391,6 +427,7 @@ impl<R: ChunkReadHalf, W: ChunkWriteHalf> StreamAdapter<R, W> {
             write_fut: None,
             write_len: 0,
             shutdown_fut: None,
+            shutdown_done: false,
             eof: false,
         }
     }
@@ -470,7 +507,7 @@ impl<R: ChunkReadHalf, W: ChunkWriteHalf> AsyncWrite
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.shutdown_fut.is_some() {
+        if self.shutdown_fut.is_some() || self.shutdown_done {
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "stream adapter 已半关闭写方向",
@@ -512,9 +549,26 @@ impl<R: ChunkReadHalf, W: ChunkWriteHalf> AsyncWrite
     }
 
     fn poll_flush(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // 在途写未完成时 flush 不能报成功（AsyncWrite 契约：
+        // flush 完成意味着此前接受的数据已交付写半部）。
+        if let Some(fut) = self.write_fut.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready((half, result)) => {
+                    self.write_fut = None;
+                    self.write_half = Some(half);
+                    if let Err(e) = result {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            e,
+                        )));
+                    }
+                }
+            }
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -522,6 +576,12 @@ impl<R: ChunkReadHalf, W: ChunkWriteHalf> AsyncWrite
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if self.shutdown_done {
+            // 幂等：重复 shutdown 不得再次 close_write
+            // （Snell 零帧 / TT END_STREAM 重复发送会被对端
+            // 当协议错误或新流数据）。
+            return Poll::Ready(Ok(()));
+        }
         // 先排空在途写，再半关闭（写半部同一所有者串行）。
         if self.write_fut.is_some() {
             let fut = self.write_fut.as_mut().unwrap();
@@ -548,10 +608,304 @@ impl<R: ChunkReadHalf, W: ChunkWriteHalf> AsyncWrite
             Poll::Ready((half, ())) => {
                 self.shutdown_fut = None;
                 self.write_half = Some(half);
+                self.shutdown_done = true;
                 Poll::Ready(Ok(()))
             }
         }
     }
+}
+
+// MARK: - UDP underlying 中继面
+//
+// QUIC 主节点（hy2/tuic/masque/naive+quic）带
+// underlying-proxy 时，QUIC 的 UDP 数据报经前置节点中继，
+// 而不是静默直连。已实现前置：
+// - socks5：UDP ASSOCIATE（RFC 1928），控制连接保活；
+// - ss / ssr：复用 SS UDP 会话（ssr 含 auth_aes128 形态）。
+// 其余前置（http/ssh/snell/trusttunnel/vless/trojan/vmess/
+// anytls/h2/naive/hy2/tuic/wireguard/tailscale/shadowquic）
+// 明确报错。socks5 前置可再带 underlying（TCP 控制连接经
+// dial_tcp 链式）；ss/ssr 前置自身带 underlying 时 SS UDP
+// 层明确报错（不嵌套静默直连）。
+
+/// channel 型 AsyncUdpSocket：quinn 侧 try_send/poll_recv，
+/// 后台泵任务与真实中继（socks5 UDP / SS UDP）对接。
+struct RelayUdpSocket {
+    local: std::net::SocketAddr,
+    outbound: tokio::sync::mpsc::Sender<(std::net::SocketAddr, Vec<u8>)>,
+    inbound: std::sync::Mutex<
+        tokio::sync::mpsc::Receiver<(std::net::SocketAddr, Vec<u8>)>,
+    >,
+}
+
+impl std::fmt::Debug for RelayUdpSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayUdpSocket")
+            .field("local", &self.local)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+struct RelayPoller;
+impl quinn::UdpPoller for RelayPoller {
+    fn poll_writable(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl quinn::AsyncUdpSocket for RelayUdpSocket {
+    fn create_io_poller(
+        self: Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(RelayPoller)
+    }
+    fn try_send(
+        &self,
+        transmit: &quinn::udp::Transmit,
+    ) -> std::io::Result<()> {
+        let segment = transmit.segment_size.unwrap_or(transmit.contents.len());
+        for chunk in transmit.contents.chunks(segment.max(1)) {
+            self.outbound
+                .try_send((transmit.destination, chunk.to_vec()))
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "UDP 中继队列满/已关闭",
+                    )
+                })?;
+        }
+        Ok(())
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut rx = self.inbound.lock().unwrap();
+        match rx.poll_recv(cx) {
+            Poll::Ready(Some((addr, data))) => {
+                let n = data.len().min(bufs[0].len());
+                bufs[0][..n].copy_from_slice(&data[..n]);
+                meta[0] = quinn::udp::RecvMeta {
+                    addr,
+                    len: n,
+                    stride: n,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                Poll::Ready(Ok(1))
+            }
+            Poll::Ready(None) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "UDP 中继已关闭",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        Ok(self.local)
+    }
+}
+
+fn relay_local_addr(target: std::net::SocketAddr) -> std::net::SocketAddr {
+    if target.is_ipv6() {
+        "[::1]:49152".parse().unwrap()
+    } else {
+        "127.0.0.1:49152".parse().unwrap()
+    }
+}
+
+/// SOCKS5 UDP 头编码（RSV+FRAG=0+ATYP/ADDR/PORT）。
+fn socks5_udp_encode(
+    dest: std::net::SocketAddr,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![0, 0, 0];
+    match dest.ip() {
+        std::net::IpAddr::V4(ip) => {
+            out.push(0x01);
+            out.extend_from_slice(&ip.octets());
+        }
+        std::net::IpAddr::V6(ip) => {
+            out.push(0x04);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&dest.port().to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// SOCKS5 UDP 头解码，返回（源地址，载荷）。
+fn socks5_udp_decode(
+    packet: &[u8],
+) -> Option<(std::net::SocketAddr, &[u8])> {
+    if packet.len() < 4 || packet[2] != 0 {
+        return None;
+    }
+    let (ip, used) = match packet[3] {
+        0x01 => {
+            if packet.len() < 10 {
+                return None;
+            }
+            (
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    packet[4], packet[5], packet[6], packet[7],
+                )),
+                8,
+            )
+        }
+        0x04 => {
+            if packet.len() < 22 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&packet[4..20]);
+            (std::net::IpAddr::V6(octets.into()), 20)
+        }
+        _ => return None,
+    };
+    let port = u16::from_be_bytes([packet[used], packet[used + 1]]);
+    Some((
+        std::net::SocketAddr::new(ip, port),
+        &packet[used + 2..],
+    ))
+}
+
+/// 经前置节点打开 UDP 中继 socket（目标为 QUIC 服务器地址，
+/// 仅用于占位 local_addr 与 ss/ssr 泵的默认源地址）。
+pub async fn open_udp_relay_socket(
+    via: &NodeConfig,
+    target: std::net::SocketAddr,
+) -> Result<Arc<dyn quinn::AsyncUdpSocket>, String> {
+    let (out_tx, mut out_rx) =
+        tokio::sync::mpsc::channel::<(std::net::SocketAddr, Vec<u8>)>(256);
+    let (in_tx, in_rx) =
+        tokio::sync::mpsc::channel::<(std::net::SocketAddr, Vec<u8>)>(256);
+    match via.protocol {
+        ProtocolKind::Socks5 => {
+            let mut control = dial_tcp(via, &via.host, via.port).await?;
+            socks5_auth(&mut control, via).await?;
+            let (bnd_host, bnd_port) =
+                socks5_request(&mut control, 0x03, "0.0.0.0", 0).await?;
+            let relay_host = if bnd_host == "0.0.0.0" || bnd_host == "::" {
+                via.host.clone()
+            } else {
+                bnd_host
+            };
+            let relay_addr = crate::dns_cache::lookup(&relay_host, bnd_port)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    format!("socks5 UDP 中继地址解析无结果：{relay_host}")
+                })?;
+            let bind: std::net::SocketAddr = if relay_addr.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let socket = tokio::net::UdpSocket::bind(bind)
+                .await
+                .map_err(|e| format!("UDP 中继本地 socket 失败：{e}"))?;
+            socket
+                .connect(relay_addr)
+                .await
+                .map_err(|e| format!("UDP 中继 connect 失败：{e}"))?;
+            let socket = Arc::new(socket);
+            let send_socket = socket.clone();
+            tokio::spawn(async move {
+                // 控制连接保活：drop 即终止 UDP 关联。
+                let _control = control;
+                while let Some((dest, data)) = out_rx.recv().await {
+                    let packet = socks5_udp_encode(dest, &data);
+                    if send_socket.send(&packet).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    match socket.recv(&mut buf).await {
+                        Ok(n) => {
+                            if let Some((src, payload)) =
+                                socks5_udp_decode(&buf[..n])
+                            {
+                                if in_tx
+                                    .send((src, payload.to_vec()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        ProtocolKind::Ss | ProtocolKind::Ssr => {
+            let udp = if via.protocol == ProtocolKind::Ssr {
+                crate::extra::ssr_open_udp(via).await?
+            } else {
+                let ss = crate::shadowsocks::SsConfig {
+                    method: via.ss_method.clone(),
+                    password: via.password.clone(),
+                    plugin: via.ss_plugin.clone(),
+                    plugin_opts: via.ss_plugin_opts.clone(),
+                };
+                crate::shadowsocks::open_udp(via, &ss).await?
+            };
+            let udp = Arc::new(udp);
+            let send_udp = udp.clone();
+            tokio::spawn(async move {
+                while let Some((dest, data)) = out_rx.recv().await {
+                    if send_udp
+                        .send_to(&dest.ip().to_string(), dest.port(), &data)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                loop {
+                    match udp.recv().await {
+                        Ok((host, port, data)) => {
+                            let src = host
+                                .parse::<std::net::IpAddr>()
+                                .map(|ip| {
+                                    std::net::SocketAddr::new(ip, port)
+                                })
+                                .unwrap_or(target);
+                            if in_tx.send((src, data)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        other => {
+            return Err(format!(
+                "underlying-proxy 前置 {other:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr 前置；不静默直连）"
+            ));
+        }
+    }
+    Ok(Arc::new(RelayUdpSocket {
+        local: relay_local_addr(target),
+        outbound: out_tx,
+        inbound: std::sync::Mutex::new(in_rx),
+    }))
 }
 
 #[cfg(test)]
@@ -772,5 +1126,114 @@ mod tests {
         .unwrap();
         assert_eq!(&buf, b"reply");
         assert_eq!(&*written.lock().unwrap(), b"request");
+    }
+    #[tokio::test]
+    async fn adapter_shutdown_is_idempotent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct EofRead;
+        impl ChunkReadHalf for EofRead {
+            fn read_chunk(&mut self) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, String>> + Send + '_>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        struct CountWrite(std::sync::Arc<AtomicUsize>);
+        impl ChunkWriteHalf for CountWrite {
+            fn write_all<'a>(&'a mut self, _data: &'a [u8]) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn close_write(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }
+        }
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut adapter = StreamAdapter::new(EofRead, CountWrite(count.clone()));
+        adapter.shutdown().await.unwrap();
+        adapter.shutdown().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1, "重复 shutdown 不得重复 close_write");
+        assert!(adapter.write_all(b"x").await.is_err());
+    }
+    #[test]
+    fn socks5_udp_codec_and_quic_underlying_config() {
+        let dest: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let packet = socks5_udp_encode(dest, b"quic-bytes");
+        let (src, payload) = socks5_udp_decode(&packet).unwrap();
+        assert_eq!(src, dest);
+        assert_eq!(payload, b"quic-bytes");
+        assert!(socks5_udp_decode(&[0, 0, 1, 1, 1, 2, 3, 4, 0, 53])
+            .is_none());
+        // hy2 + socks5 前置放行；hy2 + http 前置明确拒绝；
+        // masque + ss 前置放行。
+        let mut hy2 = NodeConfig::default();
+        hy2.protocol = ProtocolKind::Hysteria2;
+        hy2.host = "example.com".into();
+        hy2.port = 443;
+        hy2.password = "pw".into();
+        hy2.underlying = Some(Box::new(socks_cfg(1080)));
+        assert!(hy2.validate().is_ok(), "{:?}", hy2.validate());
+        let mut http = socks_cfg(8080);
+        http.protocol = ProtocolKind::Http;
+        hy2.underlying = Some(Box::new(http));
+        assert!(hy2
+            .validate()
+            .unwrap_err()
+            .contains("UDP 中继未实现"));
+        let mut masque = NodeConfig::default();
+        masque.protocol = ProtocolKind::Masque;
+        masque.host = "example.com".into();
+        masque.port = 443;
+        masque.underlying = Some(Box::new(socks_cfg(1080)));
+        assert!(masque.validate().is_ok(), "{:?}", masque.validate());
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_relay_associate_loopback() {
+        // UDP 中继端点（假 SOCKS5 服务端 UDP 侧）。
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        // TCP 控制面：无认证 + UDP ASSOCIATE。
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            stream.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut request = [0u8; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[1], 0x03, "应为 UDP ASSOCIATE");
+            let mut reply = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+            reply.extend_from_slice(&relay_port.to_be_bytes());
+            stream.write_all(&reply).await.unwrap();
+            // 保活控制连接直到测试结束。
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let via = socks_cfg(proxy_port);
+        let target: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let socket = open_udp_relay_socket(&via, target).await.unwrap();
+        socket
+            .try_send(&quinn::udp::Transmit {
+                destination: target,
+                ecn: None,
+                contents: b"hello-quic",
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            relay.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (src, payload) = socks5_udp_decode(&buf[..n]).unwrap();
+        assert_eq!(src, target);
+        assert_eq!(payload, b"hello-quic");
     }
 }

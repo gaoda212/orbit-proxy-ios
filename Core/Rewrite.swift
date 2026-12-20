@@ -305,12 +305,20 @@ public struct URLRewriteEngine {
             guard let m = c.regex.firstMatch(in: url, range: full) else { continue }
             switch c.rule.action.lowercased() {
             case "302", "307":
+                // 仅 replacement 含占位时才读网络快照：
+                // current() 会合并 App Group 共享快照
+                // （文件 IO），普通重定向热路径不得为
+                // 用不上的网关付这个代价。
+                let gateway = gatewayAddress
+                    ?? (c.rule.replacement
+                            .contains(Self.gatewayPlaceholder)
+                        ? NetworkInfoProvider.shared
+                            .current().primaryRouter
+                        : nil)
                 let location = Self.expand(
                     replacement: c.rule.replacement,
                     match: m, in: nsURL,
-                    gatewayAddress: gatewayAddress
-                        ?? NetworkInfoProvider.shared
-                            .current().primaryRouter)
+                    gatewayAddress: gateway)
                 return .redirect(statusCode: c.rule.action == "307" ? 307 : 302,
                                  location: location, rule: c.rule.raw)
             case "reject": return .reject(rule: c.rule.raw)
@@ -337,22 +345,40 @@ public struct URLRewriteEngine {
     public static let gatewayPlaceholder = "{{{GATEWAY_ADDRESS}}}"
 
     /// 展开 {{{GATEWAY_ADDRESS}}}：有网关地址则替换
-    /// 全部出现；无地址原样保留（调用方日志可见，
-    /// 不静默生成错误 Location）。
+    /// 全部出现；无地址/地址非法原样保留（日志可见，
+    /// 不静默生成错误 Location）。IPv6 网关自动加
+    /// 方括号（占位用于 URL host 位，裸 IPv6 不是
+    /// 合法 URL）；已带方括号的不重复加。网关值来自
+    /// NWPath（可能是主机名形态），含空白/斜杠等
+    /// 会破坏 Location 结构的字符时拒绝展开，防
+    /// 异常路径信息注入重定向头。未知日志 warnOnce，
+    /// 不随每请求刷屏落盘。
     public static func expandGatewayPlaceholder(
         _ text: String, gatewayAddress: String?) -> String {
         guard text.contains(gatewayPlaceholder) else {
             return text
         }
-        guard let gatewayAddress, !gatewayAddress.isEmpty
+        guard let raw = gatewayAddress?
+            .trimmingCharacters(in: .whitespaces),
+              !raw.isEmpty,
+              raw.count <= 255,
+              raw.rangeOfCharacter(
+                from: CharacterSet.whitespacesAndNewlines
+                    .union(CharacterSet(charactersIn: "/\\?#@\"'<>`")))
+                == nil,
+              raw != "0.0.0.0", raw != "::", raw != "[::]"
         else {
-            OrbitLog.info(.mitm,
+            OrbitLog.warnOnce(
+                "gateway-placeholder-unknown", .mitm,
                 "URL Rewrite 含 {{{GATEWAY_ADDRESS}}} 但当前"
-                + "默认网关未知（NWPath.gateways 为空），占位保留")
+                + "默认网关未知或非法（NWPath.gateways 为空），占位保留")
             return text
         }
+        // 含冒号且未加括号 = 裸 IPv6，URL host 位须 [..]。
+        let value = raw.contains(":") && !raw.hasPrefix("[")
+            ? "[\(raw)]" : raw
         return text.replacingOccurrences(
-            of: gatewayPlaceholder, with: gatewayAddress)
+            of: gatewayPlaceholder, with: value)
     }
 
     /// 展开 replacement 中的 $ 引用，并拼回未命中的 URL 前后缀。

@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// jq 引擎（Body Rewrite 的 http-request-jq / http-response-jq）。
 ///
@@ -15,8 +20,13 @@ import Foundation
 /// （@text/@json/@html/@uri/@csv/@tsv/@sh/@base64/@base64d，
 /// 含 @format "\(...)" 形）与日期函数（now/todate/fromdate/
 /// gmtime/localtime/mktime/strptime/strftime/strflocaltime）。
-/// 未实现（明确报错、规则不生效，不假装）：$__loc__/
-/// input/inputs（单 body 无输入流）、模块 import/include。
+/// $__loc__（file=<top-level>，行号恒 1——本引擎
+/// 不保留源码位置）、input（单 body 无后续输入，
+/// 按 jq 语义抛 "break"，try 可捕获）/inputs（空流）/
+/// input_filename（"<stdin>"）已按单输入流语义实现。
+/// 未实现（明确报错、规则不生效，不假装）：
+/// 模块 import/include。env/$ENV 恒为空对象
+/// （不泄漏扩展进程环境变量）。
 /// as 解构模式（as [$a, [$b]] / as {$a, k: [$c]}，含 ?// 备选模式）已实现。
 /// 求值有步数与输出数上限，防恶意表达式卡死 Tunnel。
 public enum JQEngine {
@@ -25,6 +35,15 @@ public enum JQEngine {
         case runtime(String)
         case unsupported(String)
         case limitExceeded(String)
+        /// 原始消息（try/catch 的 catch 输入，
+        /// 与 jq 一致不带前缀）。
+        public var message: String {
+            switch self {
+            case .parse(let m), .runtime(let m),
+                 .unsupported(let m), .limitExceeded(let m):
+                return m
+            }
+        }
         public var description: String {
             switch self {
             case .parse(let m): return "jq 语法错误：\(m)"
@@ -1377,10 +1396,23 @@ final class JQEvaluator {
         case .recurse:
             return Self.recurseValues(input)
         case .variable(let name):
-            guard let value = variables[name] else {
-                throw JQEngine.JQError.runtime("变量 $\(name) 未绑定")
+            if let value = variables[name] {
+                return [value]
             }
-            return [value]
+            // jq 内置变量：$__loc__ / $ENV（空对象，
+            // 不泄漏进程环境）。用户绑定同名优先。
+            switch name {
+            case "__loc__":
+                return [.object([
+                    ("file", .string("<top-level>")),
+                    ("line", .number(1)),
+                ])]
+            case "ENV":
+                return [.object([])]
+            default:
+                throw JQEngine.JQError.runtime(
+                    "变量 $\(name) 未绑定")
+            }
         case .pipe(let left, let right):
             var outputs: [JQValue] = []
             for value in try eval(left, input: input,
@@ -1479,7 +1511,7 @@ final class JQEvaluator {
                 if case .limitExceeded = error { throw error }
                 if let handler {
                     return try eval(handler,
-                                    input: .string(error.description),
+                                    input: .string(error.message),
                                     variables: variables)
                 }
                 return []
@@ -2208,8 +2240,22 @@ extension JQEvaluator {
             guard case .string(let s) = input else {
                 throw JQEngine.JQError.runtime("\(name) 需字符串")
             }
-            return [.string(name == "ascii_downcase"
-                ? s.lowercased() : s.uppercased())]
+            // ascii_* 只动 ASCII 字母（jq 语义），
+            // Unicode 大小写变换会改 İ/ß 等字符。
+            let down = name == "ascii_downcase"
+            return [.string(String(s.unicodeScalars.map {
+                scalar -> Character in
+                if down, scalar.value >= 65, scalar.value <= 90 {
+                    return Character(UnicodeScalar(
+                        scalar.value + 32)!)
+                }
+                if !down, scalar.value >= 97,
+                   scalar.value <= 122 {
+                    return Character(UnicodeScalar(
+                        scalar.value - 32)!)
+                }
+                return Character(scalar)
+            }))]
         case "ltrimstr", "rtrimstr":
             guard case .string(let s) = input,
                   case .string(let prefix) = try firstArg(0) else {
@@ -2640,8 +2686,154 @@ extension JQEvaluator {
             return [.string(try Self.formatDate(
                 broken: broken, format: format,
                 local: name == "strflocaltime"))]
-        case "input", "inputs", "sourceline", "input_filename",
-             "getpath_":
+        case "input":
+            // 单 body 输入流已消费：jq 语义抛 "break"
+            // （try input catch . == "break"）。
+            throw JQEngine.JQError.runtime("break")
+        case "inputs":
+            return []
+        case "input_filename":
+            return [.string("<stdin>")]
+        case "tojson":
+            return [.string(input.jsonText)]
+        case "fromjson":
+            guard case .string(let text) = input else {
+                throw JQEngine.JQError.runtime(
+                    "fromjson 需字符串输入")
+            }
+            return [try JQValue.parseJSON(text)]
+        case "pick":
+            // pick(.a.b, .c)：按路径摘取子集，
+            // 缺失路径补 null（jq 1.7 语义）。
+            var result = JQValue.object([])
+            // 输入为数组时结果为数组（pick(.[0])）。
+            if case .array = input { result = .array([]) }
+            for arg in args {
+                guard let path = try pathComponents(
+                    arg, input: input, variables: variables)
+                else {
+                    throw JQEngine.JQError.runtime(
+                        "pick 参数不是路径")
+                }
+                result = try Self.setPath(
+                    result, path: path,
+                    value: Self.getPath(input, path: path))
+            }
+            return [result]
+        case "bsearch":
+            guard case .array(let items) = input else {
+                throw JQEngine.JQError.runtime(
+                    "bsearch 需数组输入")
+            }
+            let target = try firstArg(0)
+            var low = 0, high = items.count
+            while low < high {
+                let mid = (low + high) / 2
+                if items[mid].compare(to: target) < 0 {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            if low < items.count, items[low] == target {
+                return [.number(Double(low))]
+            }
+            return [.number(Double(-low - 1))]
+        case "combinations":
+            return try evalCombinations(
+                args: args, input: input,
+                variables: variables)
+        case "until", "while":
+            return try evalUntilWhile(
+                name, args: args, input: input,
+                variables: variables)
+        case "repeat":
+            guard args.count == 1 else {
+                throw JQEngine.JQError.runtime("repeat 参数")
+            }
+            // 无界流有界截断：产出 maxOutputs 份，
+            // limit(n; repeat(f)) 取前缀语义成立；
+            // 单独 repeat 不会卡死 Tunnel。
+            let values = try eval(args[0], input: input,
+                                  variables: variables)
+            guard !values.isEmpty else { return [] }
+            var outputs: [JQValue] = []
+            while outputs.count < JQEngine.maxOutputs {
+                outputs += values
+            }
+            return Array(outputs.prefix(JQEngine.maxOutputs))
+        case "infinite":
+            // jq 的 infinite 是 DBL_MAX（非 IEEE inf）。
+            return [.number(Double.greatestFiniteMagnitude)]
+        case "nan":
+            return [.number(Double.nan)]
+        case "isinfinite", "isnan", "isnormal":
+            guard case .number(let n) = input else {
+                throw JQEngine.JQError.runtime(
+                    "\(name) 需数字输入")
+            }
+            switch name {
+            case "isinfinite":
+                return [.bool(n.isInfinite
+                    || abs(n) >= Double
+                        .greatestFiniteMagnitude)]
+            case "isnan":
+                return [.bool(n.isNaN)]
+            default:
+                return [.bool(n.isNormal)]
+            }
+        case "acos", "acosh", "asin", "asinh", "atan",
+             "atanh", "cbrt", "cos", "cosh", "erf", "erfc",
+             "exp", "exp10", "exp2", "expm1", "gamma",
+             "j0", "j1", "lgamma", "log", "log10", "log1p",
+             "log2", "logb", "nearbyint", "rint",
+             "significand", "sin", "sinh", "tan", "tanh",
+             "tgamma", "trunc", "y0", "y1":
+            guard case .number(let n) = input else {
+                throw JQEngine.JQError.runtime(
+                    "\(name) 需数字输入")
+            }
+            return [.number(Self.unaryMath(name, n))]
+        case "frexp", "modf":
+            guard case .number(let n) = input else {
+                throw JQEngine.JQError.runtime(
+                    "\(name) 需数字输入")
+            }
+            if name == "frexp" {
+                if n == 0 || !n.isFinite {
+                    return [.array([.number(n), .number(0)])]
+                }
+                let exponent = Int(floor(log2(abs(n)))) + 1
+                let mantissa = n / pow(2.0, Double(exponent))
+                return [.array([.number(mantissa),
+                                .number(Double(exponent))])]
+            }
+            let integral = n.rounded(.towardZero)
+            return [.array([.number(n - integral),
+                            .number(integral)])]
+        case "pow", "hypot", "atan2", "copysign", "drem",
+             "remainder", "fdim", "fmax", "fmin", "jn", "yn",
+             "ldexp", "scalb", "scalbln", "nextafter",
+             "nexttoward":
+            guard args.count == 2,
+                  case .number(let x) = try firstArg(0),
+                  case .number(let y) = try firstArg(1)
+            else {
+                throw JQEngine.JQError.runtime(
+                    "\(name) 需两个数字参数")
+            }
+            return [.number(Self.binaryMath(name, x, y))]
+        case "fma":
+            guard args.count == 3,
+                  case .number(let x) = try firstArg(0),
+                  case .number(let y) = try firstArg(1),
+                  case .number(let z) = try firstArg(2)
+            else {
+                throw JQEngine.JQError.runtime(
+                    "fma 需三个数字参数")
+            }
+            return [.number(z.addingProduct(x, y))]
+        case "sourceline", "getpath_":
             throw JQEngine.JQError.unsupported(name)
         default:
             // 日期/格式化等未实现函数明确报错
@@ -2736,6 +2928,192 @@ extension JQEvaluator {
         let outputs = try eval(expr, input: transformed,
                                variables: variables)
         return outputs.first ?? .null
+    }
+
+    /// combinations / combinations(n)：笛卡尔积，
+    /// 输出有界（超 maxOutputs 抛 limitExceeded）。
+    func evalCombinations(args: [JQExpr], input: JQValue,
+                          variables: [String: JQValue])
+        throws -> [JQValue] {
+        guard case .array(let items) = input else {
+            throw JQEngine.JQError.runtime(
+                "combinations 需数组输入")
+        }
+        let pools: [[JQValue]]
+        if args.isEmpty {
+            pools = try items.map { item in
+                guard case .array(let pool) = item else {
+                    throw JQEngine.JQError.runtime(
+                        "combinations 元素须为数组")
+                }
+                return pool
+            }
+        } else {
+            guard args.count == 1,
+                  case .number(let n)? = try eval(
+                      args[0], input: input,
+                      variables: variables).first,
+                  n >= 0, n <= 64
+            else {
+                throw JQEngine.JQError.runtime(
+                    "combinations(n) 的 n 无效")
+            }
+            pools = Array(repeating: items, count: Int(n))
+        }
+        var results: [[JQValue]] = [[]]
+        for pool in pools {
+            var next: [[JQValue]] = []
+            for prefix in results {
+                for value in pool {
+                    next.append(prefix + [value])
+                    if next.count > JQEngine.maxOutputs {
+                        throw JQEngine.JQError.limitExceeded(
+                            "combinations 输出过多")
+                    }
+                }
+            }
+            results = next
+            if results.isEmpty { break }
+        }
+        return results.map { .array($0) }
+    }
+
+    /// until(cond; update) / while(cond; update)：
+    /// until 产出首个满足 cond 的状态（迭代有界，
+    /// 超限抛错不给部分结果）；while 产出每个
+    /// 满足 cond 的状态（输出有界截断，与 repeat
+    /// 同为流式有界语义）。
+    func evalUntilWhile(_ name: String, args: [JQExpr],
+                        input: JQValue,
+                        variables: [String: JQValue])
+        throws -> [JQValue] {
+        guard args.count == 2 else {
+            throw JQEngine.JQError.runtime("\(name) 参数")
+        }
+        var states = [input]
+        var outputs: [JQValue] = []
+        var iterations = 0
+        while !states.isEmpty {
+            iterations += 1
+            if iterations > JQEngine.maxOutputs {
+                if name == "until" {
+                    throw JQEngine.JQError.limitExceeded(
+                        "until 迭代超过 \(JQEngine.maxOutputs) 次")
+                }
+                break
+            }
+            var next: [JQValue] = []
+            for state in states {
+                let conditions = try eval(
+                    args[0], input: state,
+                    variables: variables)
+                let satisfied = conditions.contains {
+                    $0.isTruthy
+                }
+                if name == "until" {
+                    if satisfied {
+                        outputs.append(state)
+                    } else {
+                        next += try eval(
+                            args[1], input: state,
+                            variables: variables)
+                    }
+                } else if satisfied {
+                    outputs.append(state)
+                    if outputs.count
+                        >= JQEngine.maxOutputs {
+                        return outputs
+                    }
+                    next += try eval(
+                        args[1], input: state,
+                        variables: variables)
+                }
+            }
+            if name == "until", !outputs.isEmpty {
+                return outputs
+            }
+            states = next
+            if states.count > JQEngine.maxOutputs {
+                throw JQEngine.JQError.limitExceeded(
+                    "\(name) 状态过多")
+            }
+        }
+        return outputs
+    }
+
+    /// jq 一元数学函数（libm）。gamma 即 lgamma
+    /// （jq 历史语义），significand/logb 按 BSD
+    /// 定义手算（现代 libm 已移除）。
+    static func unaryMath(_ name: String, _ n: Double)
+        -> Double {
+        switch name {
+        case "acos": return acos(n)
+        case "acosh": return acosh(n)
+        case "asin": return asin(n)
+        case "asinh": return asinh(n)
+        case "atan": return atan(n)
+        case "atanh": return atanh(n)
+        case "cbrt": return cbrt(n)
+        case "cos": return cos(n)
+        case "cosh": return cosh(n)
+        case "erf": return erf(n)
+        case "erfc": return erfc(n)
+        case "exp": return exp(n)
+        case "exp10": return pow(10, n)
+        case "exp2": return exp2(n)
+        case "expm1": return expm1(n)
+        case "gamma", "lgamma": return lgamma(n)
+        case "j0": return j0(n)
+        case "j1": return j1(n)
+        case "log": return log(n)
+        case "log10": return log10(n)
+        case "log1p": return log1p(n)
+        case "log2": return log2(n)
+        case "logb":
+            if n == 0 {
+                return -Double.greatestFiniteMagnitude
+            }
+            if !n.isFinite { return abs(n) }
+            return floor(log2(abs(n)))
+        case "nearbyint", "rint": return n.rounded()
+        case "significand":
+            if n == 0 || !n.isFinite { return n }
+            return n / pow(2.0, floor(log2(abs(n))))
+        case "sin": return sin(n)
+        case "sinh": return sinh(n)
+        case "tan": return tan(n)
+        case "tanh": return tanh(n)
+        case "tgamma": return tgamma(n)
+        case "trunc": return n.rounded(.towardZero)
+        case "y0": return y0(n)
+        case "y1": return y1(n)
+        default: return .nan
+        }
+    }
+
+    /// jq 二元数学函数（libm）；jn/yn 的第一参
+    /// 为阶数，ldexp/scalb/scalbln 第二参为指数。
+    static func binaryMath(_ name: String,
+                           _ x: Double, _ y: Double)
+        -> Double {
+        switch name {
+        case "pow": return pow(x, y)
+        case "hypot": return hypot(x, y)
+        case "atan2": return atan2(x, y)
+        case "copysign": return copysign(x, y)
+        case "drem", "remainder": return remainder(x, y)
+        case "fdim": return max(x - y, 0)
+        case "fmax": return x.isNaN ? y : (y.isNaN ? x : max(x, y))
+        case "fmin": return x.isNaN ? y : (y.isNaN ? x : min(x, y))
+        case "jn": return jn(Int32(clamping: Int(x)), y)
+        case "yn": return yn(Int32(clamping: Int(x)), y)
+        case "ldexp", "scalb", "scalbln":
+            return x * pow(2.0, y)
+        case "nextafter", "nexttoward":
+            if x == y { return y }
+            return y > x ? x.nextUp : x.nextDown
+        default: return .nan
+        }
     }
 
     func evalAnyAll(_ name: String, args: [JQExpr], input: JQValue,
@@ -2934,17 +3312,29 @@ extension JQEvaluator {
             }
             return s
         }
+        func flagsArg(_ index: Int) throws -> String {
+            // jq 标志参数可为 null（split(re; null)）。
+            guard index < args.count else { return "" }
+            let value = try eval(args[index], input: input,
+                                 variables: variables).first
+            if value == nil || value == .null { return "" }
+            guard case .string(let flags)? = value else {
+                throw JQEngine.JQError.runtime(
+                    "\(name) 标志参数须字符串或 null")
+            }
+            return flags
+        }
         if name == "split" {
             // split/1 是正则分割（jq 语义）；纯字面量请用 /
             let pattern = try stringArg(0)
-            let flags = args.count > 1 ? try stringArg(1) : ""
+            let flags = try flagsArg(1)
             let regex = try Self.makeRegex(pattern, flags: flags)
             return [.array(Self.splitByRegex(text, regex: regex)
                 .map { .string($0) })]
         }
         if name == "splits" {
             let pattern = try stringArg(0)
-            let flags = args.count > 1 ? try stringArg(1) : ""
+            let flags = try flagsArg(1)
             let regex = try Self.makeRegex(pattern, flags: flags)
             return Self.splitByRegex(text, regex: regex)
                 .map { .string($0) }
@@ -2954,9 +3344,9 @@ extension JQEvaluator {
         var replacement: String?
         if name == "sub" || name == "gsub" {
             replacement = try stringArg(1)
-            if args.count > 2 { flags = try stringArg(2) }
-        } else if args.count > 1 {
-            flags = try stringArg(1)
+            flags = try flagsArg(2)
+        } else {
+            flags = try flagsArg(1)
         }
         let regex = try Self.makeRegex(pattern, flags: flags)
         let fullRange = NSRange(text.startIndex..., in: text)
@@ -2965,8 +3355,15 @@ extension JQEvaluator {
             return [.bool(regex.firstMatch(in: text,
                                            range: fullRange) != nil)]
         case "match", "capture":
+            // jq：无 g/p 标志只产出首个匹配，
+            // match(re; "g") 才产出全部。
+            let global = flags.contains("g")
+                || flags.contains("p")
             var outputs: [JQValue] = []
-            for match in regex.matches(in: text, range: fullRange) {
+            let allMatches = regex.matches(
+                in: text, range: fullRange)
+            for match in global ? allMatches
+                : Array(allMatches.prefix(1)) {
                 if name == "capture" {
                     outputs.append(Self.captureObject(
                         match: match, text: text, regex: regex))
@@ -3008,7 +3405,12 @@ extension JQEvaluator {
             case "m": options.insert(.anchorsMatchLines)
             case "s": options.insert(.dotMatchesLineSeparators)
             case "x": options.insert(.allowCommentsAndWhitespace)
-            case "g", "p", "l", "n": break   // g 由函数名决定
+            case "p":
+                // Oniguruma p = s + m（jq match 全局
+                // 语义由调用方按 g/p 判定）。
+                options.insert(.dotMatchesLineSeparators)
+                options.insert(.anchorsMatchLines)
+            case "g", "l", "n": break   // g 由函数名/调用方决定
             default:
                 throw JQEngine.JQError.runtime(
                     "正则标志 \(flag) 未支持")

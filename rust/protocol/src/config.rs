@@ -625,31 +625,70 @@ impl NodeConfig {
                 } else {
                     self.ssr_obfs.as_str()
                 };
-                if !proto.eq_ignore_ascii_case("origin")
-                    || !obfs.eq_ignore_ascii_case("plain")
-                {
+                // 已实现：protocol origin / auth_sha1_v4 /
+                // auth_aes128_md5 / auth_aes128_sha1，obfs
+                // plain / http_simple / http_post（均可带
+                // _compatible 后缀，客户端行为相同）。其余
+                // （auth_chain_*、tls1.2_ticket_auth、
+                // random_head 等）明确报错，不静默降级。
+                let proto_norm = proto
+                    .to_ascii_lowercase()
+                    .trim_end_matches("_compatible")
+                    .to_string();
+                let obfs_norm = obfs
+                    .to_ascii_lowercase()
+                    .trim_end_matches("_compatible")
+                    .to_string();
+                let proto_ok = matches!(
+                    proto_norm.as_str(),
+                    "origin"
+                        | "auth_sha1_v4"
+                        | "auth_aes128_md5"
+                        | "auth_aes128_sha1"
+                );
+                let obfs_ok = matches!(
+                    obfs_norm.as_str(),
+                    "plain" | "http_simple" | "http_post"
+                );
+                if !proto_ok || !obfs_ok {
                     return Err(format!(
-                        "SSR protocol={proto} obfs={obfs} 未实现（仅 origin/plain 与 SS 线格式相同；auth_*/http_simple/tls1.2_ticket_auth 等插件未实现，不静默降级）"
+                        "SSR protocol={proto} obfs={obfs} 未实现（已实现 protocol origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1 + obfs plain/http_simple/http_post；auth_chain_*/tls1.2_ticket_auth/random_head 等未实现，不静默降级）"
                     ));
                 }
             }
             ProtocolKind::Shadowquic => {
                 return Err(
-                    "shadowquic 未实现：协议命令层有公开规范（PROTOCOL.typ），但认证依赖 JLS（TLS ClientHello 随机数派生认证 + SNI 伪装回落），本实现尚未完成 JLS 客户端，不冒充兼容"
+                    "shadowquic 未实现：命令层有公开规范（官方 PROTOCOL.typ），但其明确把认证交给 JLS，而 JLS 算法未规范化、仅存在于 rustls-jls/quinn-jls fork crate；本工程单 TLS/QUIC 栈（rustls+quinn）无法在不引入第二套 fork 栈的前提下实现，不冒充兼容"
                         .into(),
                 );
             }
             ProtocolKind::Socks5 | ProtocolKind::Http => {}
         }
-        if self.underlying.is_some()
-            && (self.protocol == ProtocolKind::Masque
-                || (self.protocol == ProtocolKind::Naive
-                    && self.transport.eq_ignore_ascii_case("quic")))
-        {
-            return Err(
-                "masque/naive+quic 主节点带 underlying-proxy 链式未实现（QUIC 需 UDP 中继面），不静默忽略前置"
-                    .into(),
-            );
+        // QUIC 主节点（hy2/tuic/masque/naive+quic）带
+        // underlying：UDP 数据报经 socks5/ss/ssr 前置中继
+        // （chain::open_udp_relay_socket）；其他前置无 UDP
+        // 中继面，明确报错，不静默直连/忽略前置。
+        let quic_main = matches!(
+            self.protocol,
+            ProtocolKind::Hysteria2
+                | ProtocolKind::Tuic
+                | ProtocolKind::Masque
+        ) || (self.protocol == ProtocolKind::Naive
+            && self.transport.eq_ignore_ascii_case("quic"));
+        if quic_main {
+            if let Some(underlying) = &self.underlying {
+                if !matches!(
+                    underlying.protocol,
+                    ProtocolKind::Socks5
+                        | ProtocolKind::Ss
+                        | ProtocolKind::Ssr
+                ) {
+                    return Err(format!(
+                        "QUIC 主节点 underlying 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr 前置），不静默直连",
+                        underlying.protocol
+                    ));
+                }
+            }
         }
         if let Some(underlying) = &self.underlying {
             underlying.validate()?;
@@ -659,7 +698,7 @@ impl NodeConfig {
                 | ProtocolKind::Wireguard
                 | ProtocolKind::Tailscale => {
                     return Err(
-                        "underlying-proxy 前置为 QUIC/WireGuard/Tailscale 协议时链式 TCP 未实现（需 UDP 中继面）；请改用 socks5/http/snell/vless-reality/trusttunnel 前置"
+                        "underlying-proxy 前置为 QUIC/WireGuard/Tailscale 协议时链式未实现（其 UDP 会话模型未接中继面）；请改用 socks5/http/snell/vless-reality/trusttunnel 前置（QUIC 主节点可用 socks5/ss/ssr 前置走 UDP 中继）"
                             .into(),
                     );
                 }

@@ -1014,8 +1014,12 @@ struct NodeManagerView: View {
                         }
                         Spacer()
                         KindBadge(text: node.kind.rawValue)
-                        LatencyPill(ms: state.latencies[node.name])
+                        LatencyPill(ms: state.latencies[node.name]).equatable()
                     }
+                    .contentShape(Rectangle())
+                    // 管理页长按同样可复制 Proxy 行（与策略页
+                    // 节点行同名同口径），不必退回策略页找。
+                    .contextMenu { CopyProxyLineMenuItems(node: node) }
                     .tag(node.name)
                 }
             }

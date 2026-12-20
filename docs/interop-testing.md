@@ -472,3 +472,103 @@ Rust（`extra.rs` / `ssh.rs`，Swift 保留回退），用
 
 `cargo test -p orbit-protocol` 全过。未打包、未改
 README。
+
+## 2026-12-20 剩余协议审计补齐（Snell/TT 半部、SSR 插件、SSH ML-KEM、UDP underlying、ShadowQUIC 证据）
+
+本节取代上文三处旧结论：Snell/TrustTunnel underlying
+共锁风险（已拆分）、SSR 插件未实现（部分已实现）、
+masque/naive+quic 带 underlying 明确报错（socks5/ss/ssr
+前置已可中继）。仅改 `rust/` 与本文件，未打包、未推送。
+
+### Snell / TrustTunnel chain 读写半部
+
+- 现状核实：`SnellStream::split()`（`SnellReadHalf` /
+  `SnellWriteHalf`）、`TtStream::split()`（`TtReadHalf` /
+  `TtWriteHalf`）与 `chain::StreamAdapter<R, W>` 独立读写
+  半部此前已落地，无旧式整流共锁；回归测试
+  `adapter_write_not_blocked_by_pending_read` 覆盖读挂起
+  时写不阻塞。
+- 本轮审计修复：`StreamAdapter::poll_shutdown` 幂等
+  （重复 shutdown 不再重发 Snell 零帧 / TT END_STREAM，
+  shutdown 后写明确 BrokenPipe）；`poll_flush` 等待在途
+  写完成并传播错误；TrustTunnel 读半部跳过空 DATA 帧
+  （此前返回空 chunk 使适配层空转）。
+
+### SSR 非 origin/plain 插件
+
+- 已实现（`extra.rs` + `shadowsocks.rs` 明文变换钩子）：
+  protocol `origin` / `auth_sha1_v4` / `auth_aes128_md5` /
+  `auth_aes128_sha1`，obfs `plain` / `http_simple` /
+  `http_post`，均可带 `_compatible` 后缀；分层为
+  obfs(encrypt(protocol(明文)))，UDP 只走 protocol 形态
+  （auth_aes128 带 uid+HMAC 尾，auth_sha1_v4 UDP 无变换）。
+  `protocol_param` 的 `uid:key` 多用户形态已支持；
+  `obfs_param` 多 host 取首个、`#` 后自定义头已支持。
+- 线格式按 ShadowsocksR 公开协议行为独立实现（参考实现
+  Apache-2.0，仅核对字段布局，未搬代码；GPL 代码未用）。
+- 仍未实现、配置校验明确报错：`auth_chain_a/b`、
+  `tls1.2_ticket_auth` / `tls1.2_ticket_fastauth`、
+  `random_head` 及未知组合；SSR + SS2022 方法组合明确
+  报错。Swift 回退路径本轮未改（任务范围仅 rust/），
+  非 origin/plain 在 Swift 侧仍明确报错。
+- 验证：单元测试锁定 http 首包格式、auth_aes128 首包
+  MAC 与回程帧分片解码、auth_sha1_v4 帧与回程、UDP
+  形态与配置校验矩阵。**无真实 SSR 服务端互通结论**，
+  需真实服务端（或参考实现服务端）复测后才算互通。
+
+### SSH mlkem768x25519-sha256
+
+- 审计发现真 bug：共享秘密此前为 ML-KEM SS 与 X25519 SS
+  的 64 字节拼接；规范为 `K = SHA256(K_PQ || K_CL)`
+  （32B），份额布局（客户端 1184+32、服务端 1088+32）
+  本就正确。此前与 OpenSSH ≥9.9 服务端协商必失败，
+  curve25519 回退掩盖了问题。已修复并以单测锁定派生
+  顺序与长度；另补 X25519 全零共享秘密（小阶公钥）拒绝。
+- 本机 OpenSSH 9.6p1 不支持该 KEX，**真实服务端未验**，
+  需 OpenSSH ≥9.9 服务端复测。
+
+### UDP underlying 中继面
+
+- 此前 hy2/tuic 主节点带 underlying 时 QUIC 实际忽略
+  前置直连（静默降级）；现 `chain::open_udp_relay_socket`
+  提供 channel 型 `AsyncUdpSocket`，QUIC 数据报经前置
+  中继：socks5 前置走 UDP ASSOCIATE（控制连接保活，
+  可再带 underlying 链式 TCP），ss/ssr 前置复用 SS UDP
+  会话（ssr 含 auth_aes128 形态）。hy2/tuic（salamander/
+  gecko/端口跳跃叠在中继之上）与 masque/naive+quic
+  均已接线；配置校验放行上述组合。
+- 其余前置（http/ssh/snell/trusttunnel/vless/trojan/
+  vmess/anytls/h2/naive/hy2/tuic/wireguard/tailscale/
+  shadowquic）无 UDP 中继面，配置校验/建连明确报错，
+  不静默直连。ss/ssr 前置自身再带 underlying 时 SS UDP
+  层明确报错（不嵌套）。SS UDP 主节点带 underlying
+  仍明确报错（未改造 SsUdp 底层 socket）。
+- 验证：假 SOCKS5 服务端回环测 ASSOCIATE 握手与中继
+  包头线上格式、编解码与配置矩阵单测；沙箱 UDP 限制
+  下未做真实 QUIC 经中继端到端互通，需真机/真实节点
+  复测。
+
+### ShadowQUIC / JLS 证据更新（仍不实现）
+
+- 官方仓库 `PROTOCOL.typ` 只定义命令层（TCP Connect
+  0x01、UDP Associate datagram 0x03 / unistream 0x04、
+  SunnyQUIC auth 0x05、扩展 0xFF），并明确写
+  ShadowQUIC 本身不提供认证、认证由 JLS 提供；
+  JLS 的 ClientHello/ServerHello random 派生与校验
+  算法**未在公开规范中定义**。
+- JLS 实际仅存在于 fork crate `rustls-jls`（官方
+  Cargo.toml 用 1.3.8）与 `quinn-jls` / `quinn-proto-jls`
+  （0.4.1）。采用即引入第二套 TLS/QUIC 栈，与本工程
+  单栈架构（rustls+quinn 一套）冲突，iOS 隧道约 50MB
+  内存上限下体积/内存代价亦大；现有 rustls 不暴露
+  ServerHello random，无法仅靠注入 ClientHello random
+  完成双向校验。靠逆向 fork 源码不属于公开规范实现。
+- 结论维持：配置校验明确报错不冒充兼容（报错文案已
+  更新为上述证据）。实现前置条件：JLS 算法公开规范化，
+  或架构上接受 fork 栈并同步依赖许可证清单。
+
+### 测试
+
+`cargo test`（rust/ workspace 全量）167 项全过
+（orbit-protocol 单测 111 + 集成 37、tun2socks 19），
+0 失败。既有 4 条 trojan_vmess 未用函数警告与本轮无关。

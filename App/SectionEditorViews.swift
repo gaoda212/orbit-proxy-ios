@@ -540,12 +540,18 @@ struct PanelEditorListView: View {
     @ViewBuilder
     private func panelRow(_ panel: PanelRule) -> some View {
         let result = state.scriptScheduler.panelResults[panel.name]
-        // Panel icon：脚本 $done({icon, icon-color}) 优先，
-        // 其次静态条目 icon=/icon-color=，无效符号回退默认。
+        // Panel icon：脚本 $done({icon, icon-color}) 非空时
+        // 优先，其次静态条目 icon=/icon-color=；脚本回空串
+        // 不冲掉静态图标，无效符号/颜色回退默认（解析与
+        // 缓存见 OrbitPanelIcon，滚动时不逐行查符号表）。
         let iconName = OrbitPanelIcon.systemImage(
-            result?.panelIcon ?? panel.options["icon"])
+            OrbitPanelIcon.resolvedRaw(
+                script: result?.panelIcon,
+                staticValue: panel.options["icon"]))
         let iconTint = OrbitPanelIcon.color(
-            result?.panelIconColor ?? panel.options["icon-color"])
+            OrbitPanelIcon.resolvedRaw(
+                script: result?.panelIconColor,
+                staticValue: panel.options["icon-color"]))
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 10) {
                 OrbitIconBadge(systemImage: iconName,

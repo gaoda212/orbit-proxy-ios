@@ -344,6 +344,14 @@ struct ChannelInfo {
     remote_max_packet: u32,
 }
 
+/// mlkem768x25519-sha256 混合共享秘密：SHA256(ML-KEM SS || X25519 SS)。
+fn mlkem768x25519_shared_secret(mlkem_ss: &[u8], x25519_ss: &[u8]) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(mlkem_ss);
+    hasher.update(x25519_ss);
+    hasher.finalize().into()
+}
+
 async fn kex(conn: &mut SshConn, cfg: &NodeConfig) -> Result<Vec<u8>, String> {
     let client_version = "SSH-2.0-Orbit";
     {
@@ -459,19 +467,26 @@ async fn kex(conn: &mut SshConn, cfg: &NodeConfig) -> Result<Vec<u8>, String> {
         x_bytes.copy_from_slice(&server_public[1088..]);
         let x_ss =
             x_secret.diffie_hellman(&x25519_dalek::PublicKey::from(x_bytes));
-        let mut out = mlkem_ss.to_vec();
-        out.extend_from_slice(x_ss.as_bytes());
-        out
+        if !x_ss.was_contributory() {
+            return Err("SSH X25519 共享秘密全零（小阶公钥）".into());
+        }
+        // mlkem768x25519-sha256 规范：K = SHA256(K_PQ || K_CL)
+        // （32B），不是 64B 拼接直接作共享秘密；此前拼接形态
+        // 与 OpenSSH >=9.9 服务端协商必失败（交换哈希/密钥派生
+        // 全错），curve25519 回退掩盖了此 bug。
+        mlkem768x25519_shared_secret(&mlkem_ss, x_ss.as_bytes()).to_vec()
     } else {
         if server_public.len() != 32 {
             return Err("SSH curve25519 服务端份额长度无效".into());
         }
         let mut x_bytes = [0u8; 32];
         x_bytes.copy_from_slice(&server_public);
-        x_secret
-            .diffie_hellman(&x25519_dalek::PublicKey::from(x_bytes))
-            .as_bytes()
-            .to_vec()
+        let x_ss = x_secret
+            .diffie_hellman(&x25519_dalek::PublicKey::from(x_bytes));
+        if !x_ss.was_contributory() {
+            return Err("SSH X25519 共享秘密全零（小阶公钥）".into());
+        }
+        x_ss.as_bytes().to_vec()
     };
     let mut hash_input = Vec::new();
     hash_input.extend_from_slice(&ssh_string(client_version.as_bytes()));
@@ -1275,5 +1290,26 @@ impl ChunkWriteHalf for SshWriteHalf {
                 let _ = self.writer.lock().await.send_packet(&eof).await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mlkem768x25519_shared_secret_is_sha256_of_concat() {
+        // 固定向量：SHA256(0x01*32 || 0x02*32)，顺序不可交换。
+        let got = mlkem768x25519_shared_secret(&[1u8; 32], &[2u8; 32]);
+        let mut hasher = sha2::Sha256::new();
+        hasher.update([1u8; 32]);
+        hasher.update([2u8; 32]);
+        assert_eq!(got, <[u8; 32]>::from(hasher.finalize()));
+        assert_ne!(
+            got,
+            mlkem768x25519_shared_secret(&[2u8; 32], &[1u8; 32])
+        );
+        // 长度必须 32（mpint 编码与密钥派生按此），非 64 拼接。
+        assert_eq!(got.len(), 32);
     }
 }

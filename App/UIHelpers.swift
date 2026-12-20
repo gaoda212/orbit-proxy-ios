@@ -110,7 +110,12 @@ struct OrbitCapsuleButton: View {
                 }
                 Text(title)
             }
-            .font(.footnote.weight(.semibold))
+            // 字号随档位：胶囊档 footnote；空状态借次按钮档
+            // 高度时同步升到 body，与整行次按钮同口径，
+            // 不出现「44 高、footnote 小字」的尺寸不一致。
+            .font(height >= OrbitButtonMetrics.secondaryHeight
+                  ? .body.weight(.semibold)
+                  : .footnote.weight(.semibold))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 12)
@@ -758,49 +763,159 @@ struct OrbitShowMoreButton: View {
     }
 }
 
+/// 长按菜单「复制节点行 / 复制节点名称」共用件：策略页
+/// 节点行、首页当前节点卡、节点详情、节点管理、节点质量
+/// 五处同名同口径（复制的是 [Proxy] 段的 Surge 行，
+/// 即 SubscriptionImport.surgeLine 的输出，可直接粘回配置）。
+/// 调用处把它放进 .contextMenu / Menu 即可，不再各写一份。
+struct CopyProxyLineMenuItems: View {
+    let node: ProxyNode
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string =
+                SubscriptionImport.surgeLine(for: node)
+        } label: {
+            Label("复制节点行", systemImage: "doc.on.clipboard")
+        }
+        Button {
+            UIPasteboard.general.string = node.name
+        } label: {
+            Label("复制节点名称", systemImage: "doc.on.doc")
+        }
+    }
+}
+
 /// Panel icon 解析：Surge [Panel] icon= / 脚本 $done({icon})
 /// 给的是 SF Symbol 名，icon-color 为 #RRGGBB 或颜色名。
 /// 无效符号名回退默认图标，避免空白方块；颜色解析失败回退粉色。
 enum OrbitPanelIcon {
-    static func systemImage(_ raw: String?) -> String {
-        guard let raw else { return "rectangle.on.rectangle" }
-        let name = raw.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty,
-              UIImage(systemName: name) != nil else {
-            return "rectangle.on.rectangle"
+    static let fallbackImage = "rectangle.on.rectangle"
+
+    /// 脚本结果与静态条目的优先级：脚本 $done 给了非空值
+    /// 才覆盖静态 icon=/icon-color=。脚本回空串时旧实现
+    /// 直接用空串、把静态图标冲掉显示默认图，这里修掉。
+    static func resolvedRaw(script: String?,
+                            staticValue: String?) -> String? {
+        for candidate in [script, staticValue] {
+            if let candidate,
+               !candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                   .isEmpty {
+                return candidate
+            }
         }
-        return name
+        return nil
+    }
+
+    /// 符号名校验缓存：UIImage(systemName:) 每行每次 body
+    /// 都查一遍系统符号表，Panel 多时滚动白白烧 CPU；
+    /// 结果按原始串缓存（上限保护同 NodeRegion）。
+    private static var imageCache: [String: String] = [:]
+    private static let imageCacheLock = NSLock()
+
+    static func systemImage(_ raw: String?) -> String {
+        guard let raw else { return fallbackImage }
+        imageCacheLock.lock()
+        let cached = imageCache[raw]
+        imageCacheLock.unlock()
+        if let cached { return cached }
+        let resolved = resolveSystemImage(raw)
+        imageCacheLock.lock()
+        if imageCache.count > 512 { imageCache.removeAll() }
+        imageCache[raw] = resolved
+        imageCacheLock.unlock()
+        return resolved
+    }
+
+    private static func resolveSystemImage(_ raw: String) -> String {
+        // 模块里常见 icon="bolt.fill" 带引号、首尾空格；
+        // 静态条目解析已去引号，脚本 $done 不一定。
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.count >= 2,
+           (name.hasPrefix("\"") && name.hasSuffix("\""))
+            || (name.hasPrefix("'") && name.hasSuffix("'")) {
+            name = String(name.dropFirst().dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !name.isEmpty else { return fallbackImage }
+        if UIImage(systemName: name) != nil { return name }
+        // 低版本系统缺 .fill 变体时退到描边版，不整图回退默认。
+        if name.hasSuffix(".fill") {
+            let outline = String(name.dropLast(".fill".count))
+            if UIImage(systemName: outline) != nil { return outline }
+        }
+        return fallbackImage
+    }
+
+    /// icon-color -> RGBA 分量（0...1）。支持颜色名、
+    /// #RGB / #RRGGBB / #RRGGBBAA（CSS 序，alpha 在末位）、
+    /// 0xRRGGBB、rgb(r,g,b) / rgba(r,g,b,a)；解析失败 nil。
+    /// 纯函数便于单测，color(_:) 只做分量 -> Color 与回退。
+    static func rgbaComponents(
+        _ raw: String?
+    ) -> (red: Double, green: Double, blue: Double, alpha: Double)? {
+        guard let raw else { return nil }
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if value.count >= 2,
+           (value.hasPrefix("\"") && value.hasSuffix("\""))
+            || (value.hasPrefix("'") && value.hasSuffix("'")) {
+            value = String(value.dropFirst().dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !value.isEmpty else { return nil }
+        let named: [String: (Double, Double, Double)] = [
+            "red": (1, 0.23, 0.19), "orange": (1, 0.58, 0),
+            "yellow": (1, 0.8, 0), "green": (0.2, 0.78, 0.35),
+            "mint": (0, 0.78, 0.75), "teal": (0.19, 0.69, 0.78),
+            "cyan": (0.2, 0.78, 0.95), "blue": (0, 0.48, 1),
+            "indigo": (0.35, 0.34, 0.84), "purple": (0.69, 0.32, 0.87),
+            "pink": (1, 0.18, 0.33), "brown": (0.64, 0.45, 0.34),
+            "gray": (0.56, 0.56, 0.58), "grey": (0.56, 0.56, 0.58),
+            "black": (0, 0, 0), "white": (1, 1, 1),
+        ]
+        if let rgb = named[value] {
+            return (rgb.0, rgb.1, rgb.2, 1)
+        }
+        if value.hasPrefix("rgb") {
+            let inner = value.drop { $0 != "(" }.dropFirst()
+                .prefix { $0 != ")" }
+            let parts = inner.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 3 || parts.count == 4,
+                  let r = Double(parts[0]), let g = Double(parts[1]),
+                  let b = Double(parts[2]) else { return nil }
+            let alpha = parts.count == 4
+                ? (Double(parts[3]) ?? 1) : 1
+            return (min(max(r, 0), 255) / 255,
+                    min(max(g, 0), 255) / 255,
+                    min(max(b, 0), 255) / 255,
+                    min(max(alpha, 0), 1))
+        }
+        var hex = value
+        if hex.hasPrefix("#") { hex = String(hex.dropFirst()) }
+        if hex.hasPrefix("0x") { hex = String(hex.dropFirst(2)) }
+        if hex.count == 3 {
+            hex = hex.map { "\($0)\($0)" }.joined()
+        }
+        guard hex.count == 6 || hex.count == 8,
+              let number = UInt64(hex, radix: 16) else { return nil }
+        if hex.count == 8 {
+            // #RRGGBBAA：旧实现按 AARRGGBB 移位，颜色整体错位。
+            return (Double((number >> 24) & 0xFF) / 255,
+                    Double((number >> 16) & 0xFF) / 255,
+                    Double((number >> 8) & 0xFF) / 255,
+                    Double(number & 0xFF) / 255)
+        }
+        return (Double((number >> 16) & 0xFF) / 255,
+                Double((number >> 8) & 0xFF) / 255,
+                Double(number & 0xFF) / 255, 1)
     }
 
     static func color(_ raw: String?) -> Color {
-        guard let raw else { return .pink }
-        let value = raw.trimmingCharacters(in: .whitespaces)
-            .lowercased()
-        switch value {
-        case "red": return .red
-        case "orange": return .orange
-        case "yellow": return .yellow
-        case "green": return .green
-        case "mint": return .mint
-        case "teal": return .teal
-        case "cyan": return .cyan
-        case "blue": return .blue
-        case "indigo": return .indigo
-        case "purple": return .purple
-        case "pink": return .pink
-        case "brown": return .brown
-        case "gray", "grey": return .gray
-        default: break
-        }
-        let hex = value.hasPrefix("#") ? String(value.dropFirst())
-                                       : value
-        guard hex.count == 6 || hex.count == 8,
-              let number = UInt64(hex, radix: 16) else { return .pink }
-        let shift: UInt64 = hex.count == 8 ? 8 : 0
-        return Color(
-            red: Double((number >> (16 + shift)) & 0xFF) / 255,
-            green: Double((number >> (8 + shift)) & 0xFF) / 255,
-            blue: Double((number >> shift) & 0xFF) / 255)
+        guard let rgba = rgbaComponents(raw) else { return .pink }
+        return Color(red: rgba.red, green: rgba.green,
+                     blue: rgba.blue, opacity: rgba.alpha)
     }
 }
 
@@ -1114,6 +1229,26 @@ struct OrbitGlassSegmentedControl: View {
         .padding(4)
         .liquidGlassCapsule(tint: tint.opacity(0.22), interactive: true)
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// 工具栏次级图标标签（首页编辑、策略排序等）：与右上
+/// 玻璃「+」同为图标档 36×36 圆，避免同一工具栏一侧
+/// 36 玻璃圆、一侧裸小图标的尺寸不一致；次级用淡着色
+/// 玻璃 + 主题色符号，主操作「+」保持实心白符号。
+struct OrbitToolbarIconLabel: View {
+    let systemImage: String
+    var tint: Color = OrbitTheme.accent
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: OrbitButtonMetrics.iconSize,
+                   height: OrbitButtonMetrics.iconSize)
+            .liquidGlassCircle(tint: tint.opacity(0.35),
+                               interactive: true)
+            .accessibilityHidden(true)
     }
 }
 

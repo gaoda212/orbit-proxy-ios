@@ -57,7 +57,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | block-quic per-policy/all-proxy/all/always-allow、每策略 auto/on/off/adaptive | Core/BlockQUIC.swift（新）、UDPRelay | 🔧 | adaptive 状态机 LRU 200、tether.edge.apple/mask.icloud.com 恒阻断、noteTCP |
 | udp-policy-not-supported-behaviour=DIRECT | UDPRelay | 🔧 | 不支持 UDP 时换 DIRECT 节点 |
 | 分享链接 anytls/ssh/socks5+tls/http(s)/trojan-go/naive/shadowquic/ssr | Core/NodeURIExtra.swift（新） | 🔧 | http(s) 带 path 拒绝、ssh 内嵌私钥拒绝、hk 指纹、TLS 参数映射 sni/peer/insecure/alpn/pinSHA256/vcn、fp 未知值报错 |
-| 复制 Proxy Line 长按菜单 | — | ❌ | 未做 |
+| 复制 Proxy Line 长按菜单 | App/ | 🔧 | 五处统一（2026-12-20） |
 | Snell v6 | docs/snell-v6.md | ⚠️ | 公开规范不足，实验性部分实现不冒充 |
 | external 策略 | — | ⛔ | Mac only |
 
@@ -144,7 +144,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | sing-box JSON 导入 | Core/NodeURIExtra.swift SingBoxImport | 🔧 | outbounds 转节点（tls/reality/transport 映射） |
 | 导入审查/快照 ≤30/Undo/Test All/用最快/隐藏不可达 | App/NodeEditorViews.swift 等 | ✅ | 审计前已有 |
 | clash:// / flclash:// / pipe:// / orbit:// 深链 | App/OrbitApp.swift、project.yml | 🔧 | install-config?url=、add?subscription= 等 |
-| Live Activity / Control Center 控件 / Share Extension | — | ❌ | 未做（Widget/App Intents 审计前已有基础） |
+| Live Activity / Control Center 控件 / Share Extension | Widget/ ShareExtension/ | 🔧 | 已实现（2026-12-20） |
 | 诊断五分段、订阅用量、规则命中行号 | App/DiagnosticsViews.swift | ✅ | 审计前已有 |
 
 ## 八、FlClash
@@ -155,7 +155,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | override scripts | OverrideStore.apply | 🔧 | JS 接收 profileText 返回变换文本，失败保留原文记日志 |
 | 连接/请求/DNS/日志 Live views | DiagnosticsViews | ✅ | 审计前已有 |
 | 备份 WebDAV/本地/iCloud | Core/BackupService.swift | 🔧 | 恢复合并模式 apply(mode:.merge)：配置/模块同名同文跳过、异文改名保留两份、选择只补缺失、激活/出站模式保留当前，明细报告；App 界面入口未接（App/ 不在本线范围） |
-| 仪表盘卡片可编辑 | — | ❌ | 未做 |
+| 仪表盘卡片可编辑 | App/HomeView.swift | 🔧 | 显隐+排序持久化（2026-12-20） |
 | QR 导入 | App | ✅ | 审计前已有 |
 
 ## 九、内置数据与体积

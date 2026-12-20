@@ -218,9 +218,11 @@ struct ProxyListView: View {
                         }
                         .disabled(state.profile.proxies.isEmpty)
                     } label: {
-                        Image(systemName: sortByLatency || hideUnreachable
-                              ? "arrow.up.arrow.down.circle.fill"
-                              : "arrow.up.arrow.down")
+                        OrbitToolbarIconLabel(
+                            systemImage: sortByLatency || hideUnreachable
+                                ? "arrow.up.arrow.down.circle.fill"
+                                : "arrow.up.arrow.down",
+                            tint: .teal)
                     }
                     .accessibilityLabel("排序、隐藏不可达与管理节点")
                 }
@@ -665,12 +667,8 @@ struct ProxyListView: View {
         } label: {
             Label("测速", systemImage: "speedometer")
         }
-        Button {
-            UIPasteboard.general.string =
-                SubscriptionImport.surgeLine(for: node)
-        } label: {
-            Label("复制节点行", systemImage: "doc.on.clipboard")
-        }
+        // 长按复制 Proxy 行（与首页/详情/管理/质量同名同口径）。
+        CopyProxyLineMenuItems(node: node)
         Button {
             detailNode = node
         } label: {

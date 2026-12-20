@@ -169,6 +169,9 @@ struct ProxyQualityView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    .contentShape(Rectangle())
+                    // 长按复制 Proxy 行，与策略页节点行同口径。
+                    .contextMenu { CopyProxyLineMenuItems(node: node) }
                 }
                 if state.profile.proxies.count > renderLimit {
                     OrbitShowMoreButton(

@@ -84,6 +84,29 @@ pub struct SsConfig {
     pub plugin_opts: String,
 }
 
+/// 明文层变换（SSR protocol 插件用）：pre_encrypt 在加密前
+/// 变换明文流（首块含地址头），post_decrypt 在解密后逆变换；
+/// udp_* 变换单个数据报明文（地址头+载荷）。set_key_iv 在
+/// 首包构造时告知主密钥与发送 IV/salt（auth 类插件的
+/// HMAC 键材料）；UDP 场景只告知主密钥（iv 为空）。
+pub trait PlainTransform: Send {
+    fn set_key_iv(&mut self, key: &[u8], iv: &[u8]);
+    fn pre_encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String>;
+    fn post_decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String>;
+    fn udp_pre_encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(data.to_vec())
+    }
+    fn udp_post_decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(data.to_vec())
+    }
+    /// 单次 pre_encrypt 输入上限（变换后须能装入一个 AEAD 分块）。
+    fn max_input_chunk(&self) -> usize {
+        usize::MAX
+    }
+}
+
+pub type BoxPlainTransform = Box<dyn PlainTransform>;
+
 /// 建立经 ss 节点到 host:port 的 TCP 隧道流。
 ///
 /// 经 `crate::chain::dial_tcp(cfg, &cfg.host, cfg.port)` 建连
@@ -121,7 +144,7 @@ pub async fn connect_stream(
             }
         }
     }
-    let mut inner = match pooled {
+    let inner = match pooled {
         Some(stream) => stream,
         None => {
             let raw =
@@ -133,8 +156,41 @@ pub async fn connect_stream(
             }
         }
     };
-    let (initial, encoder, decoder) =
-        build_initial(&prepared, &address_header);
+    finish_connect(inner, &prepared, &address_header, None).await
+}
+
+/// 在已建好的传输流上建立 ss 隧道（SSR obfs 包装传输 +
+/// protocol 明文变换用）。inner 须已连到节点服务器；
+/// transform 为 None 即普通 ss 线格式。
+pub async fn connect_stream_over(
+    ss: &SsConfig,
+    host: &str,
+    port: u16,
+    inner: BoxStream,
+    transform: Option<BoxPlainTransform>,
+) -> Result<BoxStream, String> {
+    let prepared = prepare(ss)?;
+    if transform.is_some() && matches!(prepared, Prepared::Ss2022 { .. }) {
+        return Err(
+            "SSR protocol 插件与 SS2022 方法不组合（SSR 线格式无 2022 头）"
+                .into(),
+        );
+    }
+    let address_header = encode_address(host, port)?;
+    finish_connect(inner, &prepared, &address_header, transform).await
+}
+
+async fn finish_connect(
+    mut inner: BoxStream,
+    prepared: &Prepared,
+    address_header: &[u8],
+    mut transform: Option<BoxPlainTransform>,
+) -> Result<BoxStream, String> {
+    let (initial, encoder, decoder) = build_initial(
+        prepared,
+        address_header,
+        transform.as_deref_mut(),
+    )?;
     tokio::time::timeout(
         crate::tls_client::IO_TIMEOUT,
         inner.write_all(&initial),
@@ -142,7 +198,9 @@ pub async fn connect_stream(
     .await
     .map_err(|_| "ss 首包发送超时".to_string())?
     .map_err(|e| format!("ss 首包发送失败：{e}"))?;
-    Ok(Box::pin(SsStream::new(inner, encoder, decoder)))
+    Ok(Box::pin(SsStream::new(
+        inner, encoder, decoder, transform,
+    )))
 }
 
 /// 打开 ss UDP 中继会话（连到 cfg.host:cfg.port，域名经系统
@@ -152,7 +210,30 @@ pub async fn open_udp(
     cfg: &NodeConfig,
     ss: &SsConfig,
 ) -> Result<SsUdp, String> {
+    open_udp_transform(cfg, ss, None).await
+}
+
+/// 带明文变换的 ss UDP（SSR protocol 插件 UDP 形态）。
+pub async fn open_udp_transform(
+    cfg: &NodeConfig,
+    ss: &SsConfig,
+    mut transform: Option<BoxPlainTransform>,
+) -> Result<SsUdp, String> {
     let prepared = prepare(ss)?;
+    if transform.is_some() && matches!(prepared, Prepared::Ss2022 { .. }) {
+        return Err(
+            "SSR protocol 插件与 SS2022 方法不组合（SSR 线格式无 2022 头）"
+                .into(),
+        );
+    }
+    if let Some(transform) = transform.as_deref_mut() {
+        let key = match &prepared {
+            Prepared::Aead { master_key, .. } => master_key.clone(),
+            Prepared::Legacy { key, .. } => key.clone(),
+            Prepared::Ss2022 { .. } => Vec::new(),
+        };
+        transform.set_key_iv(&key, &[]);
+    }
     // 插件只包装 TCP（SIP003 tcp_only）：UDP 直连节点端口，
     // 与 shadowsocks-rust 服务端行为一致；插件名/模式仍校验，
     // 未知插件明确报错不静默直连。
@@ -187,6 +268,7 @@ pub async fn open_udp(
     Ok(SsUdp {
         socket,
         inner: UdpInner::from_prepared(&prepared),
+        transform: transform.map(std::sync::Mutex::new),
     })
 }
 
@@ -198,6 +280,7 @@ pub async fn open_udp(
 pub struct SsUdp {
     socket: tokio::net::UdpSocket,
     inner: UdpInner,
+    transform: Option<std::sync::Mutex<BoxPlainTransform>>,
 }
 
 impl SsUdp {
@@ -208,7 +291,11 @@ impl SsUdp {
         data: &[u8],
     ) -> Result<(), String> {
         let address_header = encode_address(host, port)?;
-        let packet = self.inner.encode(&address_header, data)?;
+        let packet = self.inner.encode(
+            &address_header,
+            data,
+            self.transform.as_ref(),
+        )?;
         let sent = self
             .socket
             .send(&packet)
@@ -230,7 +317,7 @@ impl SsUdp {
             .recv(&mut buf)
             .await
             .map_err(|e| format!("ss UDP 接收失败：{e}"))?;
-        self.inner.decode(&buf[..n])
+        self.inner.decode(&buf[..n], self.transform.as_ref())
     }
 }
 
@@ -496,7 +583,7 @@ fn decode_address(data: &[u8]) -> Result<(String, u16, usize), String> {
 // FIPS 197）独立实现。仅供本模块协议派生使用。
 
 /// MD5（RFC 1321）。
-fn md5(input: &[u8]) -> [u8; 16] {
+pub(crate) fn md5(input: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
         5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
@@ -572,7 +659,7 @@ fn md5(input: &[u8]) -> [u8; 16] {
 
 /// EVP_BytesToKey（无 salt、迭代 1 次）：D_i = MD5(D_{i-1} ||
 /// password)，拼接截断到 key_len。
-fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
+pub(crate) fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     let mut derived = Vec::with_capacity(key_len + 16);
     let mut previous: Vec<u8> = Vec::new();
     while derived.len() < key_len {
@@ -586,7 +673,7 @@ fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
 }
 
 /// SHA1（RFC 3174）。
-fn sha1(input: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1(input: &[u8]) -> [u8; 20] {
     let mut msg = input.to_vec();
     let bit_len = (input.len() as u64).wrapping_mul(8);
     msg.push(0x80);
@@ -646,7 +733,7 @@ fn sha1(input: &[u8]) -> [u8; 20] {
 }
 
 /// HMAC-SHA1（RFC 2104，分组长度 64 字节）。
-fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+pub(crate) fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
         key_block[..20].copy_from_slice(&sha1(key));
@@ -661,6 +748,77 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
     outer.extend(key_block.iter().map(|b| b ^ 0x5c));
     outer.extend_from_slice(&inner_hash);
     sha1(&outer)
+}
+
+/// HMAC-MD5（RFC 2104，分组长度 64 字节；SSR auth_aes128_md5 用）。
+pub(crate) fn hmac_md5(key: &[u8], message: &[u8]) -> [u8; 16] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..16].copy_from_slice(&md5(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    inner.extend(key_block.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(message);
+    let inner_hash = md5(&inner);
+    let mut outer = Vec::with_capacity(64 + 16);
+    outer.extend(key_block.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&inner_hash);
+    md5(&outer)
+}
+
+/// CRC-32/ISO-HDLC（SSR auth_sha1_v4 头校验用）。
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Adler-32（RFC 1950；SSR auth_sha1_v4 包校验用）。
+pub(crate) fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+/// 标准 base64 编码（带 padding；SSR auth 密钥材料用）。
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.len();
+        let mut value = 0u32;
+        for i in 0..3 {
+            value = (value << 8) | *chunk.get(i).unwrap_or(&0) as u32;
+        }
+        out.push(TABLE[(value >> 18) as usize & 63] as char);
+        out.push(TABLE[(value >> 12) as usize & 63] as char);
+        out.push(if n > 1 {
+            TABLE[(value >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if n > 2 {
+            TABLE[value as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// SIP004 子密钥 = HKDF-SHA1(主密钥, salt, info="ss-subkey")。
@@ -1099,7 +1257,7 @@ fn aes_mix_columns(state: &mut [u8; 16], inverse: bool) {
 }
 
 /// AES-128/192/256 加密一个 16 字节块（state 列主序）。
-fn aes_block_encrypt(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
+pub(crate) fn aes_block_encrypt(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
     let (round_keys, rounds) = aes_expand_key(key);
     let mut state = *block;
     aes_add_round_key(&mut state, &round_keys, 0);
@@ -1981,7 +2139,8 @@ fn udp_identity_headers(
 fn build_initial(
     prepared: &Prepared,
     address_header: &[u8],
-) -> (Vec<u8>, Encoder, Decoder) {
+    transform: Option<&mut (dyn PlainTransform + '_)>,
+) -> Result<(Vec<u8>, Encoder, Decoder), String> {
     match prepared {
         Prepared::Aead { method, master_key } => {
             let salt = crate::random_bytes(method.key_len);
@@ -1996,9 +2155,14 @@ fn build_initial(
                 nonce: 0,
                 max_chunk: AEAD_MAX_CHUNK,
             };
-            let chunk = encoder
-                .encode(address_header)
-                .expect("ss 首包加密");
+            let plain = match transform {
+                Some(transform) => {
+                    transform.set_key_iv(master_key, &salt);
+                    transform.pre_encrypt(address_header)?
+                }
+                None => address_header.to_vec(),
+            };
+            let chunk = encoder.encode(&plain)?;
             let mut wire = salt;
             wire.extend_from_slice(&chunk);
             let decoder = Decoder::Aead {
@@ -2009,7 +2173,7 @@ fn build_initial(
                 key: None,
                 nonce: 0,
             };
-            (wire, encoder, decoder)
+            Ok((wire, encoder, decoder))
         }
         Prepared::Ss2022 { method, chain } => {
             let salt = crate::random_bytes(method.key_len);
@@ -2044,13 +2208,20 @@ fn build_initial(
                 key: None,
                 nonce: 0,
             };
-            (wire, encoder, decoder)
+            Ok((wire, encoder, decoder))
         }
         Prepared::Legacy { spec, key } => {
             let iv = crate::random_bytes(spec.iv_len);
             let mut cipher =
                 LegacyCipher::new(*spec, key.clone(), iv.clone());
-            let encrypted = cipher.process(address_header, true);
+            let plain = match transform {
+                Some(transform) => {
+                    transform.set_key_iv(key, &iv);
+                    transform.pre_encrypt(address_header)?
+                }
+                None => address_header.to_vec(),
+            };
+            let encrypted = cipher.process(&plain, true);
             let mut wire = iv;
             wire.extend_from_slice(&encrypted);
             let decoder = Decoder::Legacy {
@@ -2058,7 +2229,7 @@ fn build_initial(
                 key: key.clone(),
                 cipher: None,
             };
-            (wire, Encoder::Legacy(cipher), decoder)
+            Ok((wire, Encoder::Legacy(cipher), decoder))
         }
     }
 }
@@ -2110,6 +2281,9 @@ struct SsStream {
     inner: BoxStream,
     encoder: Encoder,
     decoder: Decoder,
+    transform: Option<BoxPlainTransform>,
+    /// plain 是否已过 post_decrypt（防重复变换同一块）。
+    plain_transformed: bool,
     wire: Vec<u8>,
     plain: Vec<u8>,
     plain_pos: usize,
@@ -2124,11 +2298,18 @@ struct SsStream {
 }
 
 impl SsStream {
-    fn new(inner: BoxStream, encoder: Encoder, decoder: Decoder) -> Self {
+    fn new(
+        inner: BoxStream,
+        encoder: Encoder,
+        decoder: Decoder,
+        transform: Option<BoxPlainTransform>,
+    ) -> Self {
         Self {
             inner,
             encoder,
             decoder,
+            transform,
+            plain_transformed: false,
             wire: Vec::new(),
             plain: Vec::new(),
             plain_pos: 0,
@@ -2181,6 +2362,36 @@ impl AsyncRead for SsStream {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         loop {
+            if this.transform.is_some()
+                && !this.plain_transformed
+                && this.plain_pos == 0
+                && !this.plain.is_empty()
+            {
+                let decrypted = std::mem::take(&mut this.plain);
+                match this
+                    .transform
+                    .as_deref_mut()
+                    .expect("transform")
+                    .post_decrypt(&decrypted)
+                {
+                    Ok(plain) => {
+                        // 变换后为空（auth 帧未齐）：继续读密文，
+                        // 不能把空当 EOF。
+                        this.plain_transformed = !plain.is_empty();
+                        this.plain = plain;
+                        if this.plain.is_empty() {
+                            // 落到下方读更多密文（decoder.step
+                            // 对空 wire 返回 false）。
+                        }
+                    }
+                    Err(e) => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e,
+                        )));
+                    }
+                }
+            }
             if this.plain_pos < this.plain.len() {
                 let n = (this.plain.len() - this.plain_pos)
                     .min(buf.remaining());
@@ -2191,6 +2402,7 @@ impl AsyncRead for SsStream {
                 if this.plain_pos == this.plain.len() {
                     this.plain.clear();
                     this.plain_pos = 0;
+                    this.plain_transformed = false;
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -2260,8 +2472,28 @@ impl AsyncWrite for SsStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = buf.len().min(self.encoder.max_chunk());
-        match self.encoder.encode(&buf[..take]) {
+        let max_input = self
+            .transform
+            .as_deref()
+            .map(|t| t.max_input_chunk())
+            .unwrap_or(usize::MAX);
+        let take = buf
+            .len()
+            .min(self.encoder.max_chunk())
+            .min(max_input.max(1));
+        let plain = match self.transform.as_deref_mut() {
+            Some(transform) => match transform.pre_encrypt(&buf[..take]) {
+                Ok(plain) => plain,
+                Err(e) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        e,
+                    )));
+                }
+            },
+            None => buf[..take].to_vec(),
+        };
+        match self.encoder.encode(&plain) {
             Ok(wire) => {
                 self.write_buf = wire;
                 self.write_pos = 0;
@@ -3615,6 +3847,19 @@ impl ReplayWindow {
     }
 }
 
+fn udp_post_transform(
+    transform: Option<&std::sync::Mutex<BoxPlainTransform>>,
+    plain: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    match transform {
+        Some(transform) => transform
+            .lock()
+            .map_err(|_| "ss UDP 变换锁中毒".to_string())?
+            .udp_post_decrypt(&plain),
+        None => Ok(plain),
+    }
+}
+
 enum UdpInner {
     Aead {
         method: Method,
@@ -3667,7 +3912,23 @@ impl UdpInner {
         &self,
         address_header: &[u8],
         payload: &[u8],
+        transform: Option<&std::sync::Mutex<BoxPlainTransform>>,
     ) -> Result<Vec<u8>, String> {
+        // 明文变换（SSR UDP）：地址头+载荷整体变换后加密；
+        // SS2022 已在 open 阶段拒绝组合，此处不处理。
+        let transformed;
+        let (address_header, payload) = match transform {
+            Some(transform) => {
+                let mut plain = address_header.to_vec();
+                plain.extend_from_slice(payload);
+                transformed = transform
+                    .lock()
+                    .map_err(|_| "ss UDP 变换锁中毒".to_string())?
+                    .udp_pre_encrypt(&plain)?;
+                (&[][..], &transformed[..])
+            }
+            None => (address_header, payload),
+        };
         match self {
             UdpInner::Aead { method, master_key } => {
                 let salt = crate::random_bytes(method.key_len);
@@ -3763,6 +4024,7 @@ impl UdpInner {
     fn decode(
         &self,
         datagram: &[u8],
+        transform: Option<&std::sync::Mutex<BoxPlainTransform>>,
     ) -> Result<(String, u16, Vec<u8>), String> {
         match self {
             UdpInner::Aead { method, master_key } => {
@@ -3786,6 +4048,7 @@ impl UdpInner {
                     sealed,
                     "UDP 响应",
                 )?;
+                let plain = udp_post_transform(transform, plain)?;
                 let (host, port, consumed) = decode_address(&plain)?;
                 Ok((host, port, plain[consumed..].to_vec()))
             }
@@ -3927,6 +4190,7 @@ impl UdpInner {
                     iv.to_vec(),
                 );
                 let plain = cipher.process(encrypted, false);
+                let plain = udp_post_transform(transform, plain)?;
                 let (host, port, consumed) = decode_address(&plain)?;
                 Ok((host, port, plain[consumed..].to_vec()))
             }

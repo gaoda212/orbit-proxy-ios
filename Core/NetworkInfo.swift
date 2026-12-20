@@ -39,6 +39,13 @@ public struct NetworkSnapshot: Codable, Equatable, Sendable {
     public var primaryAddress: String?
     public var primaryInterface: String?
     public var primaryRouter: String?
+    /// primaryRouter 的取得时刻（NWPath 更新时写）。
+    /// 与 fetchedAt 分开：网关由路径监控填充、SSID
+    /// 由 fetchCurrent 填充，两进程合并时网关按此
+    /// 时刻判新旧，不被另一侧较新的空刷新抹掉，
+    /// 换网后的新网关也能胜过旧快照。旧版共享
+    /// 快照无此键，解码为 nil（视为最旧）。
+    public var gatewayUpdatedAt: Date?
     public var fetchedAt: Date
 
     public init(ssid: String? = nil, bssid: String? = nil,
@@ -48,6 +55,7 @@ public struct NetworkSnapshot: Codable, Equatable, Sendable {
                 primaryAddress: String? = nil,
                 primaryInterface: String? = nil,
                 primaryRouter: String? = nil,
+                gatewayUpdatedAt: Date? = nil,
                 fetchedAt: Date = .distantPast) {
         self.ssid = ssid
         self.bssid = bssid
@@ -57,6 +65,7 @@ public struct NetworkSnapshot: Codable, Equatable, Sendable {
         self.primaryAddress = primaryAddress
         self.primaryInterface = primaryInterface
         self.primaryRouter = primaryRouter
+        self.gatewayUpdatedAt = gatewayUpdatedAt
         self.fetchedAt = fetchedAt
     }
 
@@ -64,7 +73,8 @@ public struct NetworkSnapshot: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case ssid, bssid, networkType, cellularCarrier, cellularRadio
-        case primaryAddress, primaryInterface, primaryRouter, fetchedAt
+        case primaryAddress, primaryInterface, primaryRouter
+        case gatewayUpdatedAt, fetchedAt
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -82,6 +92,8 @@ public struct NetworkSnapshot: Codable, Equatable, Sendable {
             String.self, forKey: .primaryInterface)
         primaryRouter = try c.decodeIfPresent(
             String.self, forKey: .primaryRouter)
+        gatewayUpdatedAt = try c.decodeIfPresent(
+            Date.self, forKey: .gatewayUpdatedAt)
         fetchedAt = try c.decodeIfPresent(
             Date.self, forKey: .fetchedAt) ?? .distantPast
     }
@@ -116,19 +128,78 @@ public final class NetworkInfoProvider: @unchecked Sendable {
         lock.lock()
         var current = snapshot
         lock.unlock()
-        if let shared = SharedConfig.loadNetworkSnapshot(),
-           shared.fetchedAt > current.fetchedAt {
-            current = shared
-            lock.lock()
-            if shared.fetchedAt > snapshot.fetchedAt {
-                snapshot = shared
+        if let shared = SharedConfig.loadNetworkSnapshot() {
+            // 逐字段合并而非整包替换：App/Tunnel 两进程
+            // 各自刷新，任一侧的 primaryRouter 可能为
+            // nil（NWPath.gateways 当时为空）或 SSID 为
+            // nil（无 entitlement），整包替换会让较新
+            // 的空字段抹掉另一侧已取得的网关/SSID，
+            // {{{GATEWAY_ADDRESS}}} 随之无故不展开。
+            let merged = Self.merged(local: current,
+                                     shared: shared)
+            if merged != current {
+                current = merged
+                lock.lock()
+                snapshot = Self.merged(local: snapshot,
+                                       shared: shared)
+                lock.unlock()
             }
-            lock.unlock()
         }
         if Date().timeIntervalSince(current.fetchedAt) > cacheTTL {
             refresh()
         }
         return current
+    }
+
+    /// 快照合并：以 fetchedAt 较新者为基底，基底为
+    /// nil 的字段用另一侧补齐；fetchedAt 取较新值。
+    /// 纯函数（可测）：网关/SSID 任一侧取得后不被
+    /// 另一侧的空刷新抹掉。
+    public static func merged(local: NetworkSnapshot,
+                              shared: NetworkSnapshot)
+        -> NetworkSnapshot {
+        var base = shared.fetchedAt > local.fetchedAt
+            ? shared : local
+        let other = shared.fetchedAt > local.fetchedAt
+            ? local : shared
+        // ssid/bssid 不补齐：较新快照的 nil 是「已离开
+        // 该 Wi-Fi」的权威信号，补齐旧值会误判 subnet
+        // 条件。网关/主地址无此语义，任一侧取得即保留
+        // 至有更新的非空值。
+        if base.networkType == nil {
+            base.networkType = other.networkType
+        }
+        if base.cellularCarrier == nil {
+            base.cellularCarrier = other.cellularCarrier
+        }
+        if base.cellularRadio == nil {
+            base.cellularRadio = other.cellularRadio
+        }
+        if base.primaryAddress == nil {
+            base.primaryAddress = other.primaryAddress
+        }
+        if base.primaryInterface == nil {
+            base.primaryInterface = other.primaryInterface
+        }
+        // 网关按 gatewayUpdatedAt 判新旧（与 fetchedAt
+        // 独立）：较新者胜；一侧为空时取非空侧。
+        let localGatewayAt = local.gatewayUpdatedAt
+            ?? .distantPast
+        let sharedGatewayAt = shared.gatewayUpdatedAt
+            ?? .distantPast
+        if sharedGatewayAt > localGatewayAt,
+           shared.primaryRouter != nil {
+            base.primaryRouter = shared.primaryRouter
+            base.gatewayUpdatedAt = shared.gatewayUpdatedAt
+        } else if local.primaryRouter != nil {
+            base.primaryRouter = local.primaryRouter
+            base.gatewayUpdatedAt = local.gatewayUpdatedAt
+        } else {
+            base.primaryRouter = shared.primaryRouter
+            base.gatewayUpdatedAt = shared.gatewayUpdatedAt
+        }
+        base.fetchedAt = max(local.fetchedAt, shared.fetchedAt)
+        return base
     }
 
     /// 测试/注入用：直接设置快照。
@@ -156,10 +227,30 @@ public final class NetworkInfoProvider: @unchecked Sendable {
             // 取不到时保持旧值不清空（refresh 同理）。
             if let gateway = Self.gatewayAddress(from: path) {
                 self.lock.lock()
-                if self.snapshot.primaryRouter != gateway {
+                let changed = self.snapshot.primaryRouter
+                    != gateway
+                if changed {
                     self.snapshot.primaryRouter = gateway
+                    self.snapshot.gatewayUpdatedAt = Date()
                 }
+                let toShare = changed ? self.snapshot : nil
                 self.lock.unlock()
+                // 网关变化即共享给另一进程（Tunnel 侧
+                // path 可能只有隧道网关，App 侧的物理
+                // 网关是 {{{GATEWAY_ADDRESS}}} 的正解）；
+                // 只在变化时落盘，不随路径抖动刷 IO。
+                if let toShare {
+                    if let shared = SharedConfig
+                        .loadNetworkSnapshot() {
+                        SharedConfig.saveNetworkSnapshot(
+                            Self.merged(local: toShare,
+                                        shared: shared))
+                    } else {
+                        SharedConfig.saveNetworkSnapshot(toShare)
+                    }
+                    OrbitLog.debug(.system,
+                        "默认网关更新：\(gateway)")
+                }
             }
             let type: String?
             if path.usesInterfaceType(.wifi) {
@@ -227,8 +318,19 @@ public final class NetworkInfoProvider: @unchecked Sendable {
                 }
             }
             self.snapshot.fetchedAt = Date()
-            let updated = self.snapshot
+            var updated = self.snapshot
             self.lock.unlock()
+            // 落盘前与共享快照合并：本进程网关为空/
+            // 较旧时不得抹掉另一进程已取得的网关。
+            if let shared = SharedConfig
+                .loadNetworkSnapshot() {
+                updated = Self.merged(local: updated,
+                                      shared: shared)
+                self.lock.lock()
+                self.snapshot = Self.merged(
+                    local: self.snapshot, shared: shared)
+                self.lock.unlock()
+            }
             SharedConfig.saveNetworkSnapshot(updated)
             if network == nil {
                 OrbitLog.debug(
@@ -290,12 +392,18 @@ public final class NetworkInfoProvider: @unchecked Sendable {
             else { continue }
             switch host {
             case .ipv4(let address):
-                return address.rawValue
+                let text = address.rawValue
                     .map(String.init).joined(separator: ".")
+                if text != "0.0.0.0" { return text }
             case .ipv6(let address):
-                if fallback == nil { fallback = "\(address)" }
+                let text = "\(address)"
+                if fallback == nil, text != "::" {
+                    fallback = text
+                }
             case .name(let name, _):
-                if fallback == nil { fallback = name }
+                if fallback == nil, !name.isEmpty {
+                    fallback = name
+                }
             @unknown default:
                 continue
             }

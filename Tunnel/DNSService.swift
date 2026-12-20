@@ -60,6 +60,9 @@ final class DNSService {
     private let hostMatcher: HostMatcher
     private let scriptEngine: ScriptEngine?
     private let dohSession: URLSession
+    /// skip-cert-verification 专用 DoH 会话（仅配置
+    /// 显式要求时使用，默认会话仍严格校验）。
+    private let dohSkipCertSession: URLSession
     /// 单个上游 UDP 服务器的查询超时（秒）。列表逐个尝试，
     /// 总耗时上限 ≈ 服务器数 × 该值，配置多个服务器时注意。
     private let upstreamTimeout: TimeInterval = 2.5
@@ -306,6 +309,9 @@ final class DNSService {
         // 不走系统代理：扩展内本地代理是给系统流量用的，DoH 直连上游。
         sessionConfig.connectionProxyDictionary = [:]
         self.dohSession = URLSession(configuration: sessionConfig)
+        self.dohSkipCertSession = URLSession(
+            configuration: sessionConfig,
+            delegate: SkipCertDelegate(), delegateQueue: nil)
         for issue in config.issues {
             OrbitLog.warn(.dns, "DNS 配置：\(issue)")
         }
@@ -383,43 +389,103 @@ final class DNSService {
                          sourceIP: String?, sourcePort: Int?,
                          inboundPort: Int) async -> ResolutionOutcome {
         // Pipe [DNS Rule]：REJECT/PREDEFINED 直接应答，
-        // ROUTE 指定命名服务器上游，优先于 Host/Fake-IP。
+        // ROUTE 指定命名服务器上游，EVALUATE 真查询
+        // 保存响应后继续（响应条件/RESPOND），优先于
+        // Host/Fake-IP。ROUTE-OPTIONS 累积的选项在
+        // unhandled 时透传到下方普通路径。
+        var ruleOptions = DNSExchangeOptions()
         if let dnsRuleEngine {
-            let action = dnsRuleEngine.evaluate(
+            let action = await dnsRuleEngine.evaluateAsync(
                 question: DNSRuleQuestion(name: domain,
                                       qtype: question.type),
                 ruleSetContains: { [weak engine] set, host in
                     engine?.ruleSetContains(set: set, host: host)
                         ?? false
+                },
+                evaluate: { [weak self] server, options in
+                    // EVALUATE 真查询闭包：向命名服务器
+                    // 发真实上游查询（选项 ECS/timeout/
+                    // rewrite-ttl 一并应用），失败返回
+                    // nil（响应条件不命中、RESPOND 无
+                    // 保存响应继续后续规则），记限频日志。
+                    guard let self else { return nil }
+                    do {
+                        let result = try await self
+                            .queryNamedServer(
+                                server, options: options,
+                                query: query,
+                                expectedID: message.id)
+                        OrbitLog.debug(.dns,
+                            "[DNS Rule] EVALUATE \(domain) 经 "
+                            + "\(server.name)（\(result.upstream)）")
+                        return DNSEvaluatedResponse.summarize(
+                            payload: result.data,
+                            upstream: result.upstream)
+                            .map { summary in
+                                var summary = summary
+                                summary.source = result.source
+                                return summary
+                            }
+                    } catch {
+                        self.rateLogger.log(
+                            category: "dns-rule-evaluate-fail",
+                            level: .warn, orbitCategory: .dns,
+                            "[DNS Rule] EVALUATE \(domain) 经 "
+                            + "\(server.name) 查询失败：\(error)")
+                        return nil
+                    }
                 })
             switch action {
             case .reject(let drop, _):
                 if drop {
                     return ResolutionOutcome(nil, source: .rejected)
                 }
+                // 手册 REJECT = REFUSED（非 NXDOMAIN）。
                 return ResolutionOutcome(
                     try? DNSPacket.makeErrorResponse(
                         query: query,
-                        responseCode: DNSResponseCode.nameError),
+                        responseCode: DNSResponseCode.refused),
                     source: .rejected)
-            case .predefined(let rcode, _):
-                let code: UInt8 = rcode.uppercased() == "NXDOMAIN"
-                    ? DNSResponseCode.nameError
-                    : DNSResponseCode.noError
-                // 预定义为本地合成应答：NXDOMAIN 归拒绝，
-                // 其余归本地映射（无上游）。
+            case .predefined(let rcode, let answers):
+                let code = UInt8(clamping:
+                    DNSRuleEngine.rcodeNumber(rcode) ?? 0)
+                // answer= 给出 A/AAAA 地址时合成地址
+                // 应答（类型不匹配给 NODATA）；无
+                // answer 时按 rcode 合成空应答。
+                if !answers.isEmpty, code == 0,
+                   let response = try? DNSPacket
+                       .makeAddressResponse(
+                           query: query, ips: answers) {
+                    return ResolutionOutcome(
+                        response, source: .hosts)
+                }
+                if !answers.isEmpty {
+                    rateLogger.log(
+                        category: "dns-rule-predefined-answer",
+                        level: .warn, orbitCategory: .dns,
+                        "[DNS Rule] PREDEFINED answer 无效"
+                        + "或 rcode 非 NOERROR：\(answers)，"
+                        + "按 rcode=\(rcode) 应答")
+                }
                 return ResolutionOutcome(
                     try? DNSPacket.makeErrorResponse(
                         query: query, responseCode: code),
                     source: code == DNSResponseCode.nameError
+                        || code == DNSResponseCode.refused
                         ? .rejected : .hosts)
-            case .route(let server, _):
-                if let endpoint = dnsRuleEngine.servers[server]?
-                    .address {
+            case .route(let server, let options):
+                if let named = dnsRuleEngine.servers[server] {
                     do {
-                        let result = try await queryUpstream(
-                            query: query, expectedID: message.id,
-                            serverOverrides: [endpoint])
+                        let result = try await queryNamedServer(
+                            named, options: options,
+                            query: query,
+                            expectedID: message.id)
+                        if !options.disableCache {
+                            storeCache(
+                                key: "\(domain)|\(question.type)",
+                                response: result.data,
+                                query: query)
+                        }
                         return ResolutionOutcome(
                             result.data, source: result.source,
                             upstream: result.upstream)
@@ -438,7 +504,57 @@ final class DNSService {
                             upstream: failure?.upstream)
                     }
                 }
-            case .respond, .unhandled:
+                rateLogger.log(
+                    category: "dns-rule-route-undefined",
+                    level: .warn, orbitCategory: .dns,
+                    "[DNS Rule] ROUTE 服务器未定义：\(server)，"
+                    + "落回普通解析")
+            case .respond(_, let response):
+                if let payload = response?.payload {
+                    return ResolutionOutcome(
+                        payload,
+                        source: response?.source ?? .hosts,
+                        upstream: response?.upstream)
+                }
+                rateLogger.log(
+                    category: "dns-rule-respond-no-payload",
+                    level: .warn, orbitCategory: .dns,
+                    "[DNS Rule] RESPOND 保存响应无报文"
+                    + "（超限丢弃），SERVFAIL")
+                return ResolutionOutcome(
+                    try? DNSPacket.makeErrorResponse(
+                        query: query,
+                        responseCode:
+                            DNSResponseCode.serverFailure),
+                    source: response?.source,
+                    upstream: response?.upstream)
+            case .unhandled(let options):
+                ruleOptions = options
+            }
+        }
+
+        // dns-strategy：ipv4_only/ipv6_only 对异族
+        // 地址查询回 NODATA（显式 [DNS Rule] 已在
+        // 上方优先处理）；prefer_* 只影响双栈竞速
+        // 排序，单查询无可排序对象，记一次日志
+        // 不假装生效。
+        if let dnsRuleEngine {
+            switch dnsRuleEngine.strategy {
+            case "ipv4_only"
+                where question.type == DNSRecordType.aaaa,
+                 "ipv6_only"
+                where question.type == DNSRecordType.a:
+                return ResolutionOutcome(
+                    try? DNSPacket.makeEmptyResponse(
+                        query: query),
+                    source: .hosts,
+                    upstream: "dns-strategy")
+            case "prefer_ipv4", "prefer_ipv6":
+                OrbitLog.warnOnce(
+                    "dns-strategy-prefer", .dns,
+                    "dns-strategy=\(dnsRuleEngine.strategy) "
+                    + "仅影响双栈竞速排序，单查询按原样转发")
+            default:
                 break
             }
         }
@@ -513,17 +629,26 @@ final class DNSService {
         // DNS 缓存命中直接应答（改写 ID）；近过期时后台预取
         // 刷新（不阻塞本次应答，见 DNSPrefetchPlanner）。
         let cacheKey = "\(domain)|\(question.type)"
-        if let cached = cachedResponse(key: cacheKey, id: message.id,
+        if !ruleOptions.disableCache,
+           let cached = cachedResponse(key: cacheKey, id: message.id,
                                        query: query) {
             maybePrefetch(key: cacheKey, domain: domain)
             return ResolutionOutcome(cached, source: .cache)
         }
         // 上游转发：加密 DNS（DoH/DoT/DoQ）优先且不降级；否则明文。
+        // ROUTE-OPTIONS 累积选项在此应用（ECS/timeout/
+        // rewrite-ttl/disable-cache）。
         do {
-            let result = try await queryUpstream(query: query,
-                                           expectedID: message.id)
-            storeCache(key: cacheKey, response: result.data,
-                       query: query)
+            let result = try await queryWithOptions(
+                ruleOptions, query: query,
+                expectedID: message.id) { [self] effective in
+                try await queryUpstream(query: effective,
+                                        expectedID: message.id)
+            }
+            if !ruleOptions.disableCache {
+                storeCache(key: cacheKey, response: result.data,
+                           query: query)
+            }
             if let message = try? DNSPacket.parse(result.data),
                let answer = message.answers.first(where: {
                    $0.type == DNSRecordType.a && $0.rdata.count == 4
@@ -754,13 +879,161 @@ final class DNSService {
         return results
     }
 
+    /// [DNS Rule] 命名服务器真查询（ROUTE/EVALUATE
+    /// 共用）：应用交换选项、skip-cert-verification
+    /// 与 domain-resolver（服务器主机名先经指定
+    /// 解析服务器查 A 记录再替换为 IP，一层防环）。
+    private func queryNamedServer(
+        _ server: NamedDNSServer,
+        options: DNSExchangeOptions,
+        query: Data, expectedID: UInt16)
+        async throws -> UpstreamResult {
+        let address = try await resolvedServerAddress(server)
+        return try await queryWithOptions(
+            options, query: query, expectedID: expectedID
+        ) { [self] effective in
+            try await queryUpstream(
+                query: effective, expectedID: expectedID,
+                serverOverrides: [address],
+                skipCertVerification:
+                    server.skipCertVerification)
+        }
+    }
+
+    /// domain-resolver 解析：地址主机为域名时经
+    /// 解析服务器查其 A 记录并替换；IP 字面量/
+    /// system/无解析器原样返回。解析失败抛错
+    /// （不静默改走系统解析泄漏/绕过指定路径）。
+    private func resolvedServerAddress(
+        _ server: NamedDNSServer) async throws -> String {
+        guard let resolverName = server.domainResolver,
+              !server.isSystem,
+              let dnsRuleEngine,
+              var resolver = dnsRuleEngine.servers[resolverName],
+              resolverName != server.name
+        else { return server.address }
+        // 提取主机名（URL 或 host[:port] 端点）。
+        let host: String?
+        if server.address.contains("://") {
+            host = URL(string: server.address)?.host
+        } else {
+            host = DNSConfig.parseEndpoint(server.address)?.host
+        }
+        guard let host, IPAddressFormat.bytes(host) == nil
+        else { return server.address }
+        // 解析器自身不再递归 domain-resolver（防环，
+        // 配置环在引擎 issues 已报告）。
+        resolver.domainResolver = nil
+        let probeID = UInt16.random(in: 0...UInt16.max)
+        let probe = try DNSPacket.makeQuery(
+            id: probeID, name: host, type: DNSRecordType.a)
+        let result = try await queryNamedServer(
+            resolver, options: DNSExchangeOptions(),
+            query: probe, expectedID: probeID)
+        guard let message = try? DNSPacket.parse(result.data),
+              let ip = message.answers
+                  .compactMap(\.ipString).first
+        else {
+            throw DNSError.badResponse(
+                "domain-resolver \(resolverName) 未能解析"
+                + "服务器主机 \(host)")
+        }
+        OrbitLog.debug(.dns,
+            "[DNS Server] \(server.name) 主机 \(host) 经 "
+            + "\(resolverName) 解析为 \(ip)")
+        if server.address.contains("://"),
+           var components = URLComponents(
+               string: server.address) {
+            // URLComponents.host 不带方括号（string
+            // 生成时自动为 IPv6 加括号）。
+            components.host = ip
+            if let rebuilt = components.string {
+                return rebuilt
+            }
+            throw DNSError.badResponse(
+                "服务器地址重组失败：\(server.name)")
+        }
+        if let endpoint = DNSConfig.parseEndpoint(server.address) {
+            return endpoint.port == 53
+                ? ip : "\(ip):\(endpoint.port)"
+        }
+        return ip
+    }
+
+    /// 应用 DNS 交换选项后执行查询：ECS 写入/删除、
+    /// timeout 竞速（钳制 0.1...30s，超时抛错；
+    /// 底层连接由其自身超时回收）、rewrite-ttl。
+    /// disable-cache 由调用方处理（不入缓存）。
+    private func queryWithOptions(
+        _ options: DNSExchangeOptions,
+        query: Data, expectedID: UInt16,
+        operation: @escaping (Data) async throws
+            -> UpstreamResult)
+        async throws -> UpstreamResult {
+        var effective = query
+        if options.removeClientSubnet {
+            guard let stripped = DNSPacket
+                .applyingClientSubnet(effective, subnet: nil)
+            else {
+                throw DNSError.badResponse(
+                    "remove-client-subnet 处理失败（报文畸形）")
+            }
+            effective = stripped
+        }
+        if let subnet = options.clientSubnet {
+            guard let withECS = DNSPacket
+                .applyingClientSubnet(effective, subnet: subnet)
+            else {
+                throw DNSError.badResponse(
+                    "client-subnet 非法：\(subnet)")
+            }
+            effective = withECS
+        }
+        let result: UpstreamResult
+        if let timeout = options.timeout, timeout > 0 {
+            let clamped = min(max(timeout, 0.1), 30)
+            result = try await withThrowingTaskGroup(
+                of: UpstreamResult.self
+            ) { group in
+                group.addTask { try await operation(effective) }
+                group.addTask {
+                    try await Task.sleep(
+                        nanoseconds: UInt64(
+                            clamped * 1_000_000_000))
+                    throw DNSError.timeout(
+                        "DNS 规则 timeout=\(clamped)s")
+                }
+                guard let first = try await group.next()
+                else { throw DNSError.noUpstream }
+                group.cancelAll()
+                return first
+            }
+        } else {
+            result = try await operation(effective)
+        }
+        if let ttl = options.rewriteTTL {
+            if let rewritten = DNSPacket.rewritingTTL(
+                result.data, ttl: ttl) {
+                return UpstreamResult(
+                    data: rewritten, source: result.source,
+                    upstream: result.upstream)
+            }
+            rateLogger.log(
+                category: "dns-rewrite-ttl-fail",
+                level: .warn, orbitCategory: .dns,
+                "rewrite-ttl 处理失败（应答畸形），原样返回")
+        }
+        return result
+    }
+
     /// 上游查询统一入口：serverOverrides 非空时只用指定服务器
     /// （https DoH 或明文端点混合，逐个尝试）；否则按配置
     /// DoH 列表 / 明文列表。显式上游全部无效时抛错不降级。
     /// 成功返回实际命中的上游溯源；全部失败抛 UpstreamFailure
     /// （携带最后尝试的上游，供 SERVFAIL 记录）。
     private func queryUpstream(query: Data, expectedID: UInt16,
-                               serverOverrides: [String]? = nil)
+                               serverOverrides: [String]? = nil,
+                               skipCertVerification: Bool = false)
         async throws -> UpstreamResult {
         if let overrides = serverOverrides {
             var lastError: Error?
@@ -799,7 +1072,9 @@ final class DNSService {
                         return UpstreamResult(
                             data: try await queryDoH(
                                 url: url, query: query,
-                                expectedID: expectedID),
+                                expectedID: expectedID,
+                                skipCertVerification:
+                                    skipCertVerification),
                             source: .upstreamDoH, upstream: upstream)
                     }
                     if let url = URL(string: server),
@@ -828,7 +1103,9 @@ final class DNSService {
                                 data: try await queryDoT(
                                     host: host, port: port,
                                     query: query,
-                                    expectedID: expectedID),
+                                    expectedID: expectedID,
+                                    skipCertVerification:
+                                        skipCertVerification),
                                 source: .upstreamDoT,
                                 upstream: upstream)
                         case "quic":
@@ -902,7 +1179,9 @@ final class DNSService {
                     return UpstreamResult(
                         data: try await queryDoH(
                             url: url, query: query,
-                            expectedID: expectedID),
+                            expectedID: expectedID,
+                            skipCertVerification: config
+                                .encryptedSkipCertVerification),
                         source: .upstreamDoH, upstream: upstream)
                 } catch {
                     lastError = error
@@ -940,7 +1219,9 @@ final class DNSService {
                         data: try await queryDoT(
                             host: endpoint.host,
                             port: endpoint.port, query: query,
-                            expectedID: expectedID),
+                            expectedID: expectedID,
+                            skipCertVerification: config
+                                .encryptedSkipCertVerification),
                         source: .upstreamDoT, upstream: upstream)
                 } catch {
                     lastError = error
@@ -1180,10 +1461,13 @@ final class DNSService {
 
     /// DoT（RFC 7858）：TLS 连接 + 2 字节长度前缀 DNS 报文。
     private func queryDoT(host: String, port: Int, query: Data,
-                          expectedID: UInt16) async throws -> Data {
+                          expectedID: UInt16,
+                          skipCertVerification: Bool = false)
+        async throws -> Data {
         let conn = try await Upstream.tcpConnect(
             host: host, port: port, useTLS: true, tlsServerName: host,
-            skipCertVerify: false, tlsALPN: ["dot"])
+            skipCertVerify: skipCertVerification,
+            tlsALPN: ["dot"])
         defer { conn.cancel() }
         let stream = NWConnectionStream(conn)
         var framed = Data([UInt8(query.count >> 8),
@@ -1223,6 +1507,7 @@ final class DNSService {
 
     func invalidate() {
         dohSession.invalidateAndCancel()
+        dohSkipCertSession.invalidateAndCancel()
         // 断开前同步落盘最近一批记录（至多 flushBatch 条，
         // 控制停止耗时）；更旧积压丢弃并计数汇总。
         // 已排期的后台 flush 之后触发时缓冲为空、无操作。
@@ -1407,7 +1692,9 @@ final class DNSService {
     /// DoH 查询（RFC 8484）：POST application/dns-message。
     /// 不做 GET + ?dns= 形式（POST 无长度限制且不进日志/缓存键）。
     private func queryDoH(url: URL, query: Data,
-                          expectedID: UInt16) async throws -> Data {
+                          expectedID: UInt16,
+                          skipCertVerification: Bool = false)
+        async throws -> Data {
         // RFC 8484 建议 DoH 请求 ID 置 0 以利缓存，许多服务端回 ID=0；
         // 发出前清零、收到后回填客户端 ID，避免严格校验误杀。
         var dohQuery = query
@@ -1423,7 +1710,9 @@ final class DNSService {
         request.setValue("application/dns-message",
                          forHTTPHeaderField: "Accept")
         request.timeoutInterval = dohTimeout
-        let (data, response) = try await dohSession.data(for: request)
+        let session = skipCertVerification
+            ? dohSkipCertSession : dohSession
+        let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw DNSError.httpStatus(http.statusCode)
         }
@@ -1445,5 +1734,29 @@ final class DNSService {
                 UInt8(expectedID & 0xFF)
         }
         return result
+    }
+
+    /// skip-cert-verification 的 DoH 信任代理：仅
+    /// 接受服务器信任挑战（配置显式要求时），其余
+    /// 挑战走默认处理。
+    private final class SkipCertDelegate: NSObject,
+        URLSessionDelegate {
+        func urlSession(
+            _ session: URLSession,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (
+                URLSession.AuthChallengeDisposition,
+                URLCredential?) -> Void) {
+            if challenge.protectionSpace
+                .authenticationMethod
+                == NSURLAuthenticationMethodServerTrust,
+               let trust = challenge.protectionSpace
+                   .serverTrust {
+                completionHandler(.useCredential,
+                                  URLCredential(trust: trust))
+            } else {
+                completionHandler(.performDefaultHandling, nil)
+            }
+        }
     }
 }

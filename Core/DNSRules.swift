@@ -60,7 +60,11 @@ public enum DNSRuleAction: Equatable, Sendable {
     case route(server: String, options: DNSExchangeOptions)
     case reject(drop: Bool, noDrop: Bool)
     case predefined(rcode: String, answers: [String])
-    case respond(tag: String?)
+    /// 返回 EVALUATE 已保存的响应（payload 为完整
+    /// DNS 应答报文，调用方直接回客户端；payload
+    /// 为 nil 表示保存时超限被丢弃，调用方应
+    /// SERVFAIL 并记日志，不得假装已应答）。
+    case respond(tag: String?, response: DNSEvaluatedResponse?)
     /// 无规则命中：走 dns-final 或普通服务器竞速。
     case unhandled(options: DNSExchangeOptions)
 }
@@ -75,13 +79,42 @@ public struct DNSRuleQuestion: Sendable {
     }
 }
 
-/// EVALUATE 得到的响应摘要（供响应条件匹配）。
-public struct DNSEvaluatedResponse: Sendable {
+/// EVALUATE 得到的响应摘要（供响应条件匹配）+
+/// 完整应答报文（供 RESPOND 直接回客户端）。
+public struct DNSEvaluatedResponse: Equatable, Sendable {
     public var rcode: Int
     public var addresses: [String]
-    public init(rcode: Int, addresses: [String]) {
+    /// 完整 DNS 应答报文；超限保存时被引擎丢弃为 nil。
+    public var payload: Data?
+    /// 实际查询的上游描述（溯源日志用，无凭据）。
+    public var upstream: String?
+    /// 溯源分类（RESPOND 应答记录用）。
+    public var source: DNSResolutionSource?
+    public init(rcode: Int, addresses: [String],
+                payload: Data? = nil,
+                upstream: String? = nil,
+                source: DNSResolutionSource? = nil) {
         self.rcode = rcode
         self.addresses = addresses
+        self.payload = payload
+        self.upstream = upstream
+        self.source = source
+    }
+
+    /// 从完整应答报文构造摘要：rcode + 至多 32 条
+    /// A/AAAA 地址（有界，防大应答放大内存）。
+    public static func summarize(payload: Data,
+                                 upstream: String? = nil)
+        -> DNSEvaluatedResponse? {
+        guard let message = try? DNSPacket.parse(payload),
+              message.isResponse else { return nil }
+        let addresses = message.answers
+            .compactMap(\.ipString)
+            .prefix(32)
+        return DNSEvaluatedResponse(
+            rcode: Int(message.responseCode),
+            addresses: Array(addresses),
+            payload: payload, upstream: upstream)
     }
 }
 
@@ -102,6 +135,12 @@ public final class DNSRuleEngine: @unchecked Sendable {
         finalServer = profile.generalValue("dns-final")
         if let s = profile.generalValue("dns-strategy") {
             strategy = s.lowercased()
+            if !["as_is", "prefer_ipv4", "prefer_ipv6",
+                 "ipv4_only", "ipv6_only"].contains(strategy) {
+                issues.append(
+                    "dns-strategy 未知值：\(s)，按 as_is 处理")
+                strategy = "as_is"
+            }
         }
         parseServers(profile.unknownSections["DNS Server"] ?? [])
         ruleLines = profile.unknownSections["DNS Rule"] ?? []
@@ -168,106 +207,269 @@ public final class DNSRuleEngine: @unchecked Sendable {
         }
     }
 
-    /// 求值一条查询。evaluate 闭包执行 EVALUATE 的实际查询
-    /// （返回响应摘要）；routeSetContains 供 RULE-SET 条件。
+    /// 单条查询最多执行的 EVALUATE 次数：防规则
+    /// 写成大量 EVALUATE 把一次客户端查询放大成
+    /// 无界上游查询（内存/带宽）。超限后 EVALUATE
+    /// 行跳过并记日志，后续规则照常求值。
+    public static let maxEvaluatesPerQuery = 16
+    /// 保存的 EVALUATE 应答报文总上限（字节）：
+    /// 超限只留摘要（响应条件仍可匹配），RESPOND
+    /// 的 payload 为 nil 由调用方 SERVFAIL。
+    public static let maxSavedPayloadBytes = 256 * 1024
+
+    /// 求值一条查询（同步版）。evaluate 闭包执行
+    /// EVALUATE 的实际查询（返回响应摘要+报文）；
+    /// routeSetContains 供 RULE-SET 条件。Tunnel
+    /// 热路径用 evaluateAsync 真查询，不阻塞线程。
     public func evaluate(
         question: DNSRuleQuestion,
         ruleSetContains: (String, String) -> Bool = { _, _ in false },
         evaluate: (NamedDNSServer, DNSExchangeOptions)
             -> DNSEvaluatedResponse? = { _, _ in nil }
     ) -> DNSRuleAction {
-        var accumulated = DNSExchangeOptions()
-        var tagged: [String: DNSEvaluatedResponse] = [:]
-        var anonymous: DNSEvaluatedResponse?
-        for line in ruleLines {
-            let parts = SurgeParser.splitTopLevel(line)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.count >= 2 else { continue }
-            // 定位动作：最后一个非选项段或已知动作词。
-            let parsed = parseLine(parts)
-            guard let parsed else { continue }
-            let binding = parsed.options["response-tag"]
-                ?? parsed.options["match-response"]
-            let boundResponse: DNSEvaluatedResponse?
-            if let binding, binding != "true" {
-                boundResponse = tagged[binding]
-            } else if parsed.options["match-response"] == "true"
-                        || parsed.needsResponse {
-                boundResponse = anonymous
-            } else {
-                boundResponse = nil
-            }
-            if parsed.needsResponse, boundResponse == nil,
-               parsed.action != "RESPOND" {
-                continue
-            }
-            guard conditionMatches(
-                parsed.condition, question: question,
-                response: boundResponse,
-                ruleSetContains: ruleSetContains)
-            else { continue }
-            var options = accumulated
-            options.merge(parsed.exchange)
-            switch parsed.action {
-            case "ROUTE-OPTIONS":
-                accumulated = options
-                continue
-            case "EVALUATE":
-                guard let name = parsed.options["server"],
-                      let server = servers[name] else { continue }
-                let response = evaluate(server, options)
-                if let tag = parsed.options["tag"] {
-                    if let response { tagged[tag] = response }
+        let session = Evaluation(
+            engine: self, question: question,
+            ruleSetContains: ruleSetContains)
+        var step = session.advance()
+        while case .needEvaluate(let server, let options)
+            = step {
+            step = session.provide(evaluate(server, options))
+        }
+        guard case .done(let action) = step else {
+            return .unhandled(options: DNSExchangeOptions())
+        }
+        return action
+    }
+
+    /// 求值一条查询（异步版）：EVALUATE 时 await
+    /// 调用方闭包做真查询（命名服务器上游），拿到
+    /// 应答后继续后续规则（响应条件/RESPOND）。
+    public func evaluateAsync(
+        question: DNSRuleQuestion,
+        ruleSetContains: (String, String) -> Bool = { _, _ in false },
+        evaluate: (NamedDNSServer, DNSExchangeOptions) async
+            -> DNSEvaluatedResponse?
+    ) async -> DNSRuleAction {
+        let session = Evaluation(
+            engine: self, question: question,
+            ruleSetContains: ruleSetContains)
+        var step = session.advance()
+        while case .needEvaluate(let server, let options)
+            = step {
+            step = session.provide(
+                await evaluate(server, options))
+        }
+        guard case .done(let action) = step else {
+            return .unhandled(options: DNSExchangeOptions())
+        }
+        return action
+    }
+
+    /// 求值状态机：同步/异步驱动共用同一套规则
+    /// 语义，避免两份实现漂移。advance 推进到下
+    /// 一个 EVALUATE 或终局；provide 喂回查询
+    /// 结果后继续。单查询单实例，不跨线程共享。
+    final class Evaluation {
+        enum Step {
+            case needEvaluate(NamedDNSServer,
+                              DNSExchangeOptions)
+            case done(DNSRuleAction)
+        }
+
+        private let engine: DNSRuleEngine
+        private let question: DNSRuleQuestion
+        private let ruleSetContains: (String, String) -> Bool
+        private var index = 0
+        private var accumulated = DNSExchangeOptions()
+        private var tagged: [String: DNSEvaluatedResponse] = [:]
+        private var anonymous: DNSEvaluatedResponse?
+        private var pendingTag: String??
+        private var evaluateCount = 0
+        private var savedPayloadBytes = 0
+
+        init(engine: DNSRuleEngine,
+             question: DNSRuleQuestion,
+             ruleSetContains: @escaping (String, String) -> Bool) {
+            self.engine = engine
+            self.question = question
+            self.ruleSetContains = ruleSetContains
+        }
+
+        func provide(_ response: DNSEvaluatedResponse?)
+            -> Step {
+            if let pending = pendingTag {
+                pendingTag = nil
+                let bounded = boundedResponse(response)
+                if let tag = pending {
+                    if let bounded { tagged[tag] = bounded }
+                    else { tagged.removeValue(forKey: tag) }
                 } else {
-                    anonymous = response
+                    anonymous = bounded
                 }
-                accumulated = options
-                continue
-            case "RESPOND":
-                if let binding, binding != "true" {
-                    return .respond(tag: binding)
-                }
-                return .respond(tag: nil)
-            case "REJECT", "REJECT-DROP":
-                let noDrop = parsed.options["no-drop"] == "true"
-                var drop = parsed.action == "REJECT-DROP"
-                    || parsed.options["method"] == "drop"
-                if !drop, !noDrop {
-                    // 30 秒内同规则拒绝超过 50 次改为丢弃。
-                    lock.lock()
-                    let now = Date()
-                    var stamps = (rejectCounts[line] ?? [])
-                        .filter { now.timeIntervalSince($0) < 30 }
-                    stamps.append(now)
-                    rejectCounts[line] = stamps
-                    if stamps.count > 50 { drop = true }
-                    lock.unlock()
-                }
-                return .reject(drop: drop, noDrop: noDrop)
-            case "PREDEFINED":
-                let rcode = parsed.options["rcode"] ?? "NOERROR"
-                return .predefined(
-                    rcode: rcode.uppercased(),
-                    answers: parsed.answers)
-            case "ROUTE":
-                if let name = parsed.options["server"] {
-                    return .route(server: name, options: options)
-                }
-                continue
-            default:
-                // 服务器名动作。
-                if servers[parsed.action] != nil {
-                    return .route(server: parsed.action,
-                                  options: options)
-                }
-                issues.append("[DNS Rule] 未知动作 \(parsed.action)")
-                continue
             }
+            return advance()
         }
-        if let finalServer, servers[finalServer] != nil {
-            return .route(server: finalServer, options: accumulated)
+
+        /// payload 有界保存：单包 >64KiB 或累计超
+        /// 上限时只留摘要。
+        private func boundedResponse(
+            _ response: DNSEvaluatedResponse?)
+            -> DNSEvaluatedResponse? {
+            guard var response else { return nil }
+            if let payload = response.payload {
+                if payload.count > 64 * 1024
+                    || savedPayloadBytes + payload.count
+                        > DNSRuleEngine.maxSavedPayloadBytes {
+                    OrbitLog.warnOnce(
+                        "dns-evaluate-payload-dropped", .dns,
+                        "[DNS Rule] EVALUATE 应答过大，"
+                        + "只保存摘要（RESPOND 将 SERVFAIL）")
+                    response.payload = nil
+                } else {
+                    savedPayloadBytes += payload.count
+                }
+            }
+            if response.addresses.count > 32 {
+                response.addresses = Array(
+                    response.addresses.prefix(32))
+            }
+            return response
         }
-        return .unhandled(options: accumulated)
+
+        func advance() -> Step {
+            while index < engine.ruleLines.count {
+                let line = engine.ruleLines[index]
+                index += 1
+                let parts = SurgeParser.splitTopLevel(line)
+                    .map { $0.trimmingCharacters(
+                        in: .whitespaces) }
+                guard parts.count >= 2,
+                      let parsed = engine.parseLine(parts)
+                else { continue }
+                let binding = parsed.options["response-tag"]
+                    ?? parsed.options["match-response"]
+                let boundResponse: DNSEvaluatedResponse?
+                if let binding, binding != "true" {
+                    boundResponse = tagged[binding]
+                } else if parsed.options["match-response"]
+                            == "true" || parsed.needsResponse {
+                    boundResponse = anonymous
+                } else {
+                    boundResponse = nil
+                }
+                if parsed.needsResponse,
+                   boundResponse == nil,
+                   parsed.action != "RESPOND" {
+                    continue
+                }
+                guard engine.conditionMatches(
+                    parsed.condition, question: question,
+                    response: boundResponse,
+                    ruleSetContains: ruleSetContains)
+                else { continue }
+                var options = accumulated
+                options.merge(parsed.exchange)
+                switch parsed.action {
+                case "ROUTE-OPTIONS":
+                    accumulated = options
+                    continue
+                case "EVALUATE":
+                    guard let name = parsed.options["server"],
+                          let server = engine.servers[name]
+                    else {
+                        OrbitLog.warnOnce(
+                            "dns-evaluate-no-server-\(line.prefix(64))",
+                            .dns,
+                            "[DNS Rule] EVALUATE 引用的服务器"
+                            + "未定义：\(parsed.options["server"] ?? "(缺 server=)")，已跳过")
+                        continue
+                    }
+                    guard evaluateCount
+                            < DNSRuleEngine
+                                .maxEvaluatesPerQuery else {
+                        OrbitLog.warnOnce(
+                            "dns-evaluate-cap", .dns,
+                            "[DNS Rule] 单查询 EVALUATE 超过"
+                            + " \(DNSRuleEngine.maxEvaluatesPerQuery) 次，后续 EVALUATE 跳过")
+                        continue
+                    }
+                    evaluateCount += 1
+                    accumulated = options
+                    pendingTag = .some(parsed.options["tag"])
+                    return .needEvaluate(server, options)
+                case "RESPOND":
+                    // 无已保存响应时不假装应答：跳过本行
+                    // 继续后续规则（通常落 FINAL/默认）。
+                    guard let boundResponse else {
+                        OrbitLog.warnOnce(
+                            "dns-respond-no-saved-\(line.prefix(64))",
+                            .dns,
+                            "[DNS Rule] RESPOND 无已保存响应"
+                            + "（EVALUATE 未执行或失败），继续后续规则")
+                        continue
+                    }
+                    return .done(.respond(
+                        tag: (binding != nil && binding != "true")
+                            ? binding : nil,
+                        response: boundResponse))
+                case "REJECT", "REJECT-DROP":
+                    let noDrop = parsed.options["no-drop"]
+                        == "true"
+                    var drop = parsed.action == "REJECT-DROP"
+                        || parsed.options["method"] == "drop"
+                    if !drop, !noDrop {
+                        // 30 秒内同规则拒绝超过 50 次改为丢弃。
+                        engine.lock.lock()
+                        let now = Date()
+                        var stamps = (engine.rejectCounts[line]
+                            ?? []).filter {
+                                now.timeIntervalSince($0) < 30
+                            }
+                        stamps.append(now)
+                        // 拒绝计数表有界：规则数本身
+                        // ≤1024，单表时间戳窗口内清理。
+                        if engine.rejectCounts.count > 1024 {
+                            engine.rejectCounts.removeAll()
+                        }
+                        engine.rejectCounts[line] = stamps
+                        if stamps.count > 50 { drop = true }
+                        engine.lock.unlock()
+                    }
+                    return .done(.reject(drop: drop,
+                                         noDrop: noDrop))
+                case "PREDEFINED":
+                    let rcode = parsed.options["rcode"]
+                        ?? "NOERROR"
+                    return .done(.predefined(
+                        rcode: rcode.uppercased(),
+                        answers: parsed.answers))
+                case "ROUTE":
+                    if let name = parsed.options["server"] {
+                        return .done(.route(
+                            server: name, options: options))
+                    }
+                    continue
+                default:
+                    // 服务器名动作。
+                    if engine.servers[parsed.action] != nil {
+                        return .done(.route(
+                            server: parsed.action,
+                            options: options))
+                    }
+                    OrbitLog.warnOnce(
+                        "dns-rule-unknown-action-\(parsed.action.prefix(64))",
+                        .dns,
+                        "[DNS Rule] 未知动作 \(parsed.action)，已跳过")
+                    continue
+                }
+            }
+            if let finalServer = engine.finalServer,
+               engine.servers[finalServer] != nil {
+                return .done(.route(server: finalServer,
+                                    options: accumulated))
+            }
+            return .done(.unhandled(options: accumulated))
+        }
     }
 
     // MARK: - 行解析

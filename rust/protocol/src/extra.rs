@@ -1,6 +1,7 @@
 //! AnyTLS v2 / h2-connect（HTTP/2 CONNECT + CONNECT-UDP）/
 //! Naive（naive+https HTTP/2、naive+quic HTTP/3）/ SSR
-//! origin-plain 的 Rust 客户端（自 Swift ExtraProtocols 迁移，
+//! （origin/auth_sha1_v4/auth_aes128_* + plain/http_simple/
+//! http_post）的 Rust 客户端（自 Swift ExtraProtocols 迁移，
 //! 与真实服务端互通验证见 docs/interop-testing.md）。
 //!
 //! 与旧 Swift 实现的差异（均为实测发现的真 bug 修复，Swift
@@ -135,16 +136,7 @@ pub async fn connect_stream(
             naive_connect(cfg, host, port, socket_factory).await
         }
         ProtocolKind::Ssh => crate::ssh::connect_stream(cfg, host, port).await,
-        ProtocolKind::Ssr => {
-            // origin/plain 已在 config 校验放行，线格式即 SS。
-            let ss = crate::shadowsocks::SsConfig {
-                method: cfg.ss_method.clone(),
-                password: cfg.password.clone(),
-                plugin: String::new(),
-                plugin_opts: String::new(),
-            };
-            crate::shadowsocks::connect_stream(cfg, &ss, host, port).await
-        }
+        ProtocolKind::Ssr => ssr_connect(cfg, host, port).await,
         other => Err(format!("extra 不分派 {other:?}")),
     }
 }
@@ -193,15 +185,7 @@ pub async fn open_udp(
             Ok(ExtraUdp::H2(h2_open_udp(cfg, host, port).await?))
         }
         ProtocolKind::Ssr => {
-            let ss = crate::shadowsocks::SsConfig {
-                method: cfg.ss_method.clone(),
-                password: cfg.password.clone(),
-                plugin: String::new(),
-                plugin_opts: String::new(),
-            };
-            Ok(ExtraUdp::Ssr(
-                crate::shadowsocks::open_udp(cfg, &ss).await?,
-            ))
+            Ok(ExtraUdp::Ssr(ssr_open_udp(cfg).await?))
         }
         ProtocolKind::Naive => Err(
             "naive UDP 未实现（NaiveProxy 无 UDP 中继线格式）".into(),
@@ -1734,6 +1718,750 @@ async fn anytls_open_udp(
     })
 }
 
+// MARK: - SSR protocol / obfs 插件
+//
+// 线格式按 ShadowsocksR 公开协议行为独立实现（参考实现
+// Apache-2.0，仅核对字段布局，未搬代码）：
+// - protocol（明文层，加密前/解密后）：origin /
+//   auth_sha1_v4 / auth_aes128_md5 / auth_aes128_sha1。
+// - obfs（传输层，加密后）：plain / http_simple / http_post
+//   （首包头数据 %xx 编码进请求行，响应剥 HTTP 头）。
+// auth_chain_* / tls1.2_ticket_auth / random_head 未实现，
+// 配置校验明确报错。
+
+fn ssr_normalize(raw: &str, default: &str) -> String {
+    let value = if raw.is_empty() { default } else { raw };
+    value
+        .to_ascii_lowercase()
+        .trim_end_matches("_compatible")
+        .to_string()
+}
+
+fn ssr_ss_cfg(cfg: &NodeConfig) -> crate::shadowsocks::SsConfig {
+    crate::shadowsocks::SsConfig {
+        method: cfg.ss_method.clone(),
+        password: cfg.password.clone(),
+        plugin: String::new(),
+        plugin_opts: String::new(),
+    }
+}
+
+fn ssr_transform(
+    cfg: &NodeConfig,
+) -> Result<Option<crate::shadowsocks::BoxPlainTransform>, String> {
+    let proto = ssr_normalize(&cfg.ssr_protocol, "origin");
+    match proto.as_str() {
+        "origin" => Ok(None),
+        "auth_sha1_v4" => Ok(Some(Box::new(AuthSha1V4::new()))),
+        "auth_aes128_md5" => Ok(Some(Box::new(AuthAes128::new(
+            true,
+            cfg.ssr_protocol_param.clone(),
+        )))),
+        "auth_aes128_sha1" => Ok(Some(Box::new(AuthAes128::new(
+            false,
+            cfg.ssr_protocol_param.clone(),
+        )))),
+        other => Err(format!("SSR protocol={other} 未实现")),
+    }
+}
+
+async fn ssr_connect(
+    cfg: &NodeConfig,
+    host: &str,
+    port: u16,
+) -> Result<BoxStream, String> {
+    let obfs = ssr_normalize(&cfg.ssr_obfs, "plain");
+    let raw = crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
+    let transport: BoxStream = match obfs.as_str() {
+        "plain" => raw,
+        "http_simple" | "http_post" => {
+            let (read, write) = tokio::io::split(raw);
+            let read_half = HttpObfsReadHalf {
+                inner: Box::pin(read),
+                header_done: false,
+                buf: Vec::new(),
+            };
+            let write_half = HttpObfsWriteHalf::new(
+                Box::pin(write),
+                obfs == "http_post",
+                cfg,
+            );
+            Box::pin(StreamAdapter::new(read_half, write_half))
+        }
+        other => return Err(format!("SSR obfs={other} 未实现")),
+    };
+    crate::shadowsocks::connect_stream_over(
+        &ssr_ss_cfg(cfg),
+        host,
+        port,
+        transport,
+        ssr_transform(cfg)?,
+    )
+    .await
+}
+
+pub(crate) async fn ssr_open_udp(
+    cfg: &NodeConfig,
+) -> Result<crate::shadowsocks::SsUdp, String> {
+    // obfs 只包装 TCP；UDP 只走 protocol 插件形态。
+    crate::shadowsocks::open_udp_transform(
+        cfg,
+        &ssr_ss_cfg(cfg),
+        ssr_transform(cfg)?,
+    )
+    .await
+}
+
+/// 地址头长度（auth 首包 datalen 计算用）；无法解析按 30。
+fn ssr_head_size(buf: &[u8]) -> usize {
+    match buf.first() {
+        Some(1) => 7,
+        Some(3) => buf
+            .get(1)
+            .map(|len| 2 + *len as usize + 2)
+            .unwrap_or(30),
+        Some(4) => 19,
+        _ => 30,
+    }
+}
+
+fn ssr_random_below(limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let bytes = crate::random_bytes(2);
+    (u16::from_be_bytes([bytes[0], bytes[1]]) as usize) % limit
+}
+
+// MARK: SSR http_simple / http_post obfs
+
+struct HttpObfsReadHalf {
+    inner: Pin<Box<dyn tokio::io::AsyncRead + Send>>,
+    header_done: bool,
+    buf: Vec<u8>,
+}
+
+impl ChunkReadHalf for HttpObfsReadHalf {
+    fn read_chunk(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, String>> + Send + '_>>
+    {
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt as _;
+            loop {
+                if self.header_done {
+                    if !self.buf.is_empty() {
+                        return Ok(Some(Bytes::from(std::mem::take(
+                            &mut self.buf,
+                        ))));
+                    }
+                    let mut chunk = vec![0u8; 32 * 1024];
+                    let n = self
+                        .inner
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|e| format!("SSR obfs 读取失败：{e}"))?;
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    chunk.truncate(n);
+                    return Ok(Some(Bytes::from(chunk)));
+                }
+                if let Some(pos) = self
+                    .buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                {
+                    self.header_done = true;
+                    let rest = self.buf.split_off(pos + 4);
+                    self.buf = rest;
+                    continue;
+                }
+                if self.buf.len() > 64 * 1024 {
+                    return Err("SSR http obfs 响应头过大".into());
+                }
+                let mut chunk = vec![0u8; 8192];
+                let n = self
+                    .inner
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| format!("SSR obfs 读取失败：{e}"))?;
+                if n == 0 {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(
+                        "SSR http obfs 响应头未完整即关闭".into()
+                    );
+                }
+                self.buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+    }
+}
+
+struct HttpObfsWriteHalf {
+    inner: Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+    sent_header: bool,
+    post: bool,
+    host_header: String,
+    custom_body: Option<String>,
+}
+
+impl HttpObfsWriteHalf {
+    fn new(
+        inner: Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+        post: bool,
+        cfg: &NodeConfig,
+    ) -> Self {
+        // obfs_param 形如 host1,host2[#自定义头行]；取首个
+        // host（服务端校验 Host 在其 obfs_param 列表内）。
+        let param = if cfg.ssr_obfs_param.is_empty() {
+            cfg.host.clone()
+        } else {
+            cfg.ssr_obfs_param.clone()
+        };
+        let (hosts, custom_body) = match param.split_once('#') {
+            Some((hosts, body)) => (
+                hosts.to_string(),
+                Some(
+                    body.replace("\\n", "\r\n")
+                        .replace('\n', "\r\n"),
+                ),
+            ),
+            None => (param, None),
+        };
+        let host = hosts
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let host_header = if cfg.port == 80 {
+            host
+        } else {
+            format!("{host}:{}", cfg.port)
+        };
+        Self {
+            inner,
+            sent_header: false,
+            post,
+            host_header,
+            custom_body,
+        }
+    }
+
+    fn first_packet(&self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(if self.post {
+            b"POST /"
+        } else {
+            b"GET /"
+        });
+        for byte in data {
+            out.extend_from_slice(format!("%{byte:02x}").as_bytes());
+        }
+        out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        out.extend_from_slice(self.host_header.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        if let Some(body) = &self.custom_body {
+            out.extend_from_slice(body.as_bytes());
+            out.extend_from_slice(b"\r\n\r\n");
+        } else {
+            out.extend_from_slice(
+                b"User-Agent: Mozilla/5.0 (Windows NT 6.3; WOW64; rv:40.0) Gecko/20100101 Firefox/40.0\r\n\
+                  Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n\
+                  Accept-Language: en-US,en;q=0.8\r\n\
+                  Accept-Encoding: gzip, deflate\r\n",
+            );
+            if self.post {
+                let boundary: String = crate::random_bytes(32)
+                    .iter()
+                    .map(|b| {
+                        const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+                        CHARS[(*b as usize) % CHARS.len()] as char
+                    })
+                    .collect();
+                out.extend_from_slice(
+                    format!(
+                        "Content-Type: multipart/form-data; boundary={boundary}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            out.extend_from_slice(
+                b"DNT: 1\r\nConnection: keep-alive\r\n\r\n",
+            );
+        }
+        out
+    }
+}
+
+impl ChunkWriteHalf for HttpObfsWriteHalf {
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt as _;
+            if self.sent_header {
+                self.inner
+                    .write_all(data)
+                    .await
+                    .map_err(|e| format!("SSR obfs 发送失败：{e}"))
+            } else {
+                self.sent_header = true;
+                let packet = self.first_packet(data);
+                self.inner
+                    .write_all(&packet)
+                    .await
+                    .map_err(|e| format!("SSR obfs 发送失败：{e}"))
+            }
+        })
+    }
+    fn close_write(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = self.inner.shutdown().await;
+        })
+    }
+}
+
+// MARK: SSR auth_sha1_v4
+
+struct AuthSha1V4 {
+    key: Vec<u8>,
+    iv: Vec<u8>,
+    sent_header: bool,
+    recv_buf: Vec<u8>,
+    client_id: [u8; 4],
+    connection_id: u32,
+}
+
+impl AuthSha1V4 {
+    fn new() -> Self {
+        let mut client_id = [0u8; 4];
+        client_id.copy_from_slice(&crate::random_bytes(4));
+        let conn = crate::random_bytes(4);
+        Self {
+            key: Vec::new(),
+            iv: Vec::new(),
+            sent_header: false,
+            recv_buf: Vec::new(),
+            client_id,
+            connection_id: u32::from_le_bytes([
+                conn[0], conn[1], conn[2], conn[3],
+            ]) & 0x00FF_FFFF,
+        }
+    }
+
+    fn rnd_data(buf_size: usize) -> Vec<u8> {
+        if buf_size > 1200 {
+            return vec![1];
+        }
+        let len = if buf_size > 400 {
+            ssr_random_below(256)
+        } else {
+            ssr_random_below(512)
+        };
+        let mut out = Vec::new();
+        if len < 128 {
+            out.push((len + 1) as u8);
+        } else {
+            out.push(255);
+            out.extend_from_slice(&((len + 3) as u16).to_be_bytes());
+        }
+        out.extend(crate::random_bytes(len));
+        out
+    }
+
+    fn pack_data(buf: &[u8]) -> Vec<u8> {
+        let mut data = Self::rnd_data(buf.len());
+        data.extend_from_slice(buf);
+        let data_len = (data.len() + 8) as u16;
+        let crc = crate::shadowsocks::crc32(&data_len.to_be_bytes())
+            & 0xFFFF;
+        let mut out = data_len.to_be_bytes().to_vec();
+        out.extend_from_slice(&(crc as u16).to_le_bytes());
+        out.extend_from_slice(&data);
+        let adler = crate::shadowsocks::adler32(&out);
+        out.extend_from_slice(&adler.to_le_bytes());
+        out
+    }
+
+    fn pack_auth_data(&self, buf: &[u8]) -> Vec<u8> {
+        let mut data = Self::rnd_data(buf.len());
+        data.extend_from_slice(buf);
+        let data_len = (data.len() + 16) as u16;
+        let mut crc_input = data_len.to_be_bytes().to_vec();
+        crc_input.extend_from_slice(b"auth_sha1_v4");
+        crc_input.extend_from_slice(&self.key);
+        let crc = crate::shadowsocks::crc32(&crc_input);
+        let mut out = data_len.to_be_bytes().to_vec();
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data);
+        let mut mac_key = self.iv.clone();
+        mac_key.extend_from_slice(&self.key);
+        let mac = crate::shadowsocks::hmac_sha1(&mac_key, &out);
+        out.extend_from_slice(&mac[..10]);
+        out
+    }
+}
+
+impl crate::shadowsocks::PlainTransform for AuthSha1V4 {
+    fn set_key_iv(&mut self, key: &[u8], iv: &[u8]) {
+        self.key = key.to_vec();
+        self.iv = iv.to_vec();
+    }
+    fn max_input_chunk(&self) -> usize {
+        8100
+    }
+    fn pre_encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut rest = data;
+        if !self.sent_header {
+            self.sent_header = true;
+            let head = ssr_head_size(data);
+            let take = data.len().min(head + ssr_random_below(32));
+            let mut auth = Vec::new();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(0);
+            auth.extend_from_slice(&now.to_le_bytes());
+            auth.extend_from_slice(&self.client_id);
+            auth.extend_from_slice(
+                &self.connection_id.wrapping_add(1).to_le_bytes(),
+            );
+            auth.extend_from_slice(&data[..take]);
+            out.extend(self.pack_auth_data(&auth));
+            rest = &data[take..];
+        }
+        while rest.len() > 8100 {
+            out.extend(Self::pack_data(&rest[..8100]));
+            rest = &rest[8100..];
+        }
+        out.extend(Self::pack_data(rest));
+        Ok(out)
+    }
+    fn post_decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        self.recv_buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        while self.recv_buf.len() > 4 {
+            let crc = (crate::shadowsocks::crc32(&self.recv_buf[..2])
+                & 0xFFFF) as u16;
+            if crc.to_le_bytes() != self.recv_buf[2..4] {
+                return Err(
+                    "SSR auth_sha1_v4 回程 CRC 不符（密码/协议可能不正确）"
+                        .into(),
+                );
+            }
+            let length =
+                u16::from_be_bytes([self.recv_buf[0], self.recv_buf[1]])
+                    as usize;
+            if !(7..8192).contains(&length) {
+                return Err("SSR auth_sha1_v4 回程长度非法".into());
+            }
+            if length > self.recv_buf.len() {
+                break;
+            }
+            let adler =
+                crate::shadowsocks::adler32(&self.recv_buf[..length - 4]);
+            if adler.to_le_bytes() != self.recv_buf[length - 4..length] {
+                return Err("SSR auth_sha1_v4 回程 Adler32 不符".into());
+            }
+            let pos_byte = self.recv_buf[4] as usize;
+            let pos = if pos_byte < 255 {
+                pos_byte + 4
+            } else {
+                u16::from_be_bytes([
+                    self.recv_buf[5],
+                    self.recv_buf[6],
+                ]) as usize
+                    + 4
+            };
+            if pos > length - 4 {
+                return Err("SSR auth_sha1_v4 回程填充长度非法".into());
+            }
+            out.extend_from_slice(&self.recv_buf[pos..length - 4]);
+            self.recv_buf.drain(..length);
+        }
+        Ok(out)
+    }
+}
+
+// MARK: SSR auth_aes128_md5 / auth_aes128_sha1
+
+struct AuthAes128 {
+    md5: bool,
+    protocol_param: String,
+    key: Vec<u8>,
+    iv: Vec<u8>,
+    user_key: Option<Vec<u8>>,
+    user_id: Option<[u8; 4]>,
+    sent_header: bool,
+    recv_buf: Vec<u8>,
+    pack_id: u32,
+    recv_id: u32,
+    client_id: [u8; 4],
+    connection_id: u32,
+}
+
+impl AuthAes128 {
+    fn new(md5: bool, protocol_param: String) -> Self {
+        let mut client_id = [0u8; 4];
+        client_id.copy_from_slice(&crate::random_bytes(4));
+        let conn = crate::random_bytes(4);
+        Self {
+            md5,
+            protocol_param,
+            key: Vec::new(),
+            iv: Vec::new(),
+            user_key: None,
+            user_id: None,
+            sent_header: false,
+            recv_buf: Vec::new(),
+            pack_id: 1,
+            recv_id: 1,
+            client_id,
+            connection_id: u32::from_le_bytes([
+                conn[0], conn[1], conn[2], conn[3],
+            ]) & 0x00FF_FFFF,
+        }
+    }
+
+    fn salt(&self) -> &'static [u8] {
+        if self.md5 {
+            b"auth_aes128_md5"
+        } else {
+            b"auth_aes128_sha1"
+        }
+    }
+
+    fn hash(&self, data: &[u8]) -> Vec<u8> {
+        if self.md5 {
+            crate::shadowsocks::md5(data).to_vec()
+        } else {
+            crate::shadowsocks::sha1(data).to_vec()
+        }
+    }
+
+    fn hmac(&self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        if self.md5 {
+            crate::shadowsocks::hmac_md5(key, data).to_vec()
+        } else {
+            crate::shadowsocks::hmac_sha1(key, data).to_vec()
+        }
+    }
+
+    /// 解析 protocol_param 的 uid:key（多用户）；无则随机 uid +
+    /// 主密钥作 user_key。
+    fn ensure_user(&mut self) {
+        if self.user_key.is_some() {
+            return;
+        }
+        if let Some((uid, key)) = self.protocol_param.split_once(':') {
+            if let Ok(uid) = uid.trim().parse::<u32>() {
+                self.user_key = Some(self.hash(key.as_bytes()));
+                self.user_id = Some(uid.to_le_bytes());
+                return;
+            }
+        }
+        let mut uid = [0u8; 4];
+        uid.copy_from_slice(&crate::random_bytes(4));
+        self.user_id = Some(uid);
+        self.user_key = Some(self.key.clone());
+    }
+
+    fn rnd_data(buf_size: usize) -> Vec<u8> {
+        let len = if buf_size > 1200 {
+            ssr_random_below(32)
+        } else if buf_size > 400 {
+            ssr_random_below(256)
+        } else {
+            ssr_random_below(512)
+        };
+        let mut out = Vec::new();
+        if len < 128 {
+            out.push((len + 1) as u8);
+            out.extend(crate::random_bytes(len));
+        } else {
+            out.push(255);
+            out.extend_from_slice(&((len + 1) as u16).to_le_bytes());
+            out.extend(crate::random_bytes(len - 2));
+        }
+        out
+    }
+
+    fn pack_data(&mut self, buf: &[u8]) -> Vec<u8> {
+        let mut data = Self::rnd_data(buf.len());
+        data.extend_from_slice(buf);
+        let data_len = (data.len() + 8) as u16;
+        let mut mac_key = self.user_key.clone().unwrap_or_default();
+        mac_key.extend_from_slice(&self.pack_id.to_le_bytes());
+        let mac = self.hmac(&mac_key, &data_len.to_le_bytes());
+        let mut out = data_len.to_le_bytes().to_vec();
+        out.extend_from_slice(&mac[..2]);
+        out.extend_from_slice(&data);
+        let tail = self.hmac(&mac_key, &out);
+        out.extend_from_slice(&tail[..4]);
+        self.pack_id = self.pack_id.wrapping_add(1);
+        out
+    }
+
+    fn pack_auth_data(&mut self, auth_data: &[u8], buf: &[u8]) -> Vec<u8> {
+        self.ensure_user();
+        let user_key = self.user_key.clone().unwrap_or_default();
+        let uid = self.user_id.unwrap_or([0; 4]);
+        let rnd_len = if buf.len() > 400 {
+            ssr_random_below(512)
+        } else {
+            ssr_random_below(1024)
+        };
+        let data_len = 7 + 4 + 16 + 4 + buf.len() + rnd_len + 4;
+        let mut head = auth_data.to_vec();
+        head.extend_from_slice(&(data_len as u16).to_le_bytes());
+        head.extend_from_slice(&(rnd_len as u16).to_le_bytes());
+        // head 恰 16B：AES-128-CBC(iv=0) 单块加密，密钥为
+        // EVP_BytesToKey(base64(user_key) || salt, 16)。
+        let mut password =
+            crate::shadowsocks::base64_encode(&user_key).into_bytes();
+        password.extend_from_slice(self.salt());
+        let aes_key =
+            crate::shadowsocks::evp_bytes_to_key(&password, 16);
+        let mut block = [0u8; 16];
+        block.copy_from_slice(&head[..16]);
+        let encrypted =
+            crate::shadowsocks::aes_block_encrypt(&aes_key, &block);
+        let mut data = uid.to_vec();
+        data.extend_from_slice(&encrypted);
+        let mut mac_key = self.iv.clone();
+        mac_key.extend_from_slice(&self.key);
+        let mac = self.hmac(&mac_key, &data);
+        data.extend_from_slice(&mac[..4]);
+        let check_head = crate::random_bytes(1);
+        let check_mac = self.hmac(&mac_key, &check_head);
+        let mut out = check_head;
+        out.extend_from_slice(&check_mac[..6]);
+        out.extend_from_slice(&data);
+        out.extend(crate::random_bytes(rnd_len));
+        out.extend_from_slice(buf);
+        let tail = self.hmac(&user_key, &out);
+        out.extend_from_slice(&tail[..4]);
+        out
+    }
+}
+
+impl crate::shadowsocks::PlainTransform for AuthAes128 {
+    fn set_key_iv(&mut self, key: &[u8], iv: &[u8]) {
+        self.key = key.to_vec();
+        self.iv = iv.to_vec();
+    }
+    fn max_input_chunk(&self) -> usize {
+        8100
+    }
+    fn pre_encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut rest = data;
+        if !self.sent_header {
+            self.sent_header = true;
+            let head = ssr_head_size(data);
+            let take = data.len().min(head + ssr_random_below(32));
+            let mut auth = Vec::new();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(0);
+            auth.extend_from_slice(&now.to_le_bytes());
+            auth.extend_from_slice(&self.client_id);
+            auth.extend_from_slice(
+                &self.connection_id.wrapping_add(1).to_le_bytes(),
+            );
+            out.extend(self.pack_auth_data(&auth, &data[..take]));
+            rest = &data[take..];
+        }
+        while rest.len() > 8100 {
+            let chunk = rest[..8100].to_vec();
+            out.extend(self.pack_data(&chunk));
+            rest = &rest[8100..];
+        }
+        let tail = rest.to_vec();
+        out.extend(self.pack_data(&tail));
+        Ok(out)
+    }
+    fn post_decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        self.ensure_user();
+        let user_key = self.user_key.clone().unwrap_or_default();
+        self.recv_buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        while self.recv_buf.len() > 4 {
+            let mut mac_key = user_key.clone();
+            mac_key.extend_from_slice(&self.recv_id.to_le_bytes());
+            let mac = self.hmac(&mac_key, &self.recv_buf[..2]);
+            if mac[..2] != self.recv_buf[2..4] {
+                return Err(
+                    "SSR auth_aes128 回程 MAC 不符（密码/协议可能不正确）"
+                        .into(),
+                );
+            }
+            let length = u16::from_le_bytes([
+                self.recv_buf[0],
+                self.recv_buf[1],
+            ]) as usize;
+            if !(7..8192).contains(&length) {
+                return Err("SSR auth_aes128 回程长度非法".into());
+            }
+            if length > self.recv_buf.len() {
+                break;
+            }
+            let tail = self.hmac(&mac_key, &self.recv_buf[..length - 4]);
+            if tail[..4] != self.recv_buf[length - 4..length] {
+                return Err("SSR auth_aes128 回程校验不符".into());
+            }
+            self.recv_id = self.recv_id.wrapping_add(1);
+            let pos_byte = self.recv_buf[4] as usize;
+            let pos = if pos_byte < 255 {
+                pos_byte + 4
+            } else {
+                u16::from_le_bytes([
+                    self.recv_buf[5],
+                    self.recv_buf[6],
+                ]) as usize
+                    + 4
+            };
+            if pos > length - 4 {
+                return Err("SSR auth_aes128 回程填充长度非法".into());
+            }
+            out.extend_from_slice(&self.recv_buf[pos..length - 4]);
+            self.recv_buf.drain(..length);
+        }
+        Ok(out)
+    }
+    fn udp_pre_encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        self.ensure_user();
+        let user_key = self.user_key.clone().unwrap_or_default();
+        let mut out = data.to_vec();
+        out.extend_from_slice(&self.user_id.unwrap_or([0; 4]));
+        let mac = self.hmac(&user_key, &out);
+        out.extend_from_slice(&mac[..4]);
+        Ok(out)
+    }
+    fn udp_post_decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        if data.len() < 4 {
+            return Err("SSR auth_aes128 UDP 回程过短".into());
+        }
+        let (body, mac) = data.split_at(data.len() - 4);
+        // 服务端 UDP 回程以主密钥签（非 user_key）。
+        if self.hmac(&self.key, body)[..4] != *mac {
+            return Err("SSR auth_aes128 UDP 回程 MAC 不符".into());
+        }
+        Ok(body.to_vec())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1783,5 +2511,96 @@ mod tests {
         assert_eq!(scheme.stop, 8);
         assert_eq!(scheme.padding0_len(), 30);
         assert_eq!(scheme.md5_hex().len(), 32);
+    }
+    #[test]
+    fn ssr_http_obfs_first_packet_and_config() {
+        let mut cfg = NodeConfig::default();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = 8388;
+        cfg.ssr_obfs_param = "example.com,other.example".into();
+        let write = HttpObfsWriteHalf::new(
+            Box::pin(tokio::io::sink()),
+            false,
+            &cfg,
+        );
+        let packet = write.first_packet(&[0x01, 0x7f, 0x00]);
+        let text = String::from_utf8_lossy(&packet);
+        assert!(text.starts_with("GET /%01%7f%00 HTTP/1.1\r\n"));
+        assert!(text.contains("Host: example.com:8388\r\n"));
+        assert!(text.ends_with("\r\n\r\n"));
+        // 配置校验：已实现组合放行，未实现明确报错。
+        let mut node = NodeConfig::default();
+        node.protocol = ProtocolKind::Ssr;
+        node.host = "127.0.0.1".into();
+        node.port = 8388;
+        node.ss_method = "aes-256-cfb".into();
+        node.password = "pw".into();
+        node.ssr_protocol = "auth_aes128_md5".into();
+        node.ssr_obfs = "http_simple".into();
+        assert!(node.validate().is_ok(), "{:?}", node.validate());
+        node.ssr_protocol = "auth_chain_a".into();
+        assert!(node.validate().unwrap_err().contains("未实现"));
+        node.ssr_protocol = "origin".into();
+        node.ssr_obfs = "tls1.2_ticket_auth".into();
+        assert!(node.validate().unwrap_err().contains("未实现"));
+    }
+
+    #[test]
+    fn ssr_auth_aes128_pack_and_post_decrypt() {
+        use crate::shadowsocks::PlainTransform as _;
+        let key = crate::shadowsocks::evp_bytes_to_key(b"pw", 32);
+        let iv = vec![7u8; 16];
+        let mut client = AuthAes128::new(true, String::new());
+        client.set_key_iv(&key, &iv);
+        // 首包：check_head(1)+mac(6)+uid(4)+aes头(16)+mac(4)+rnd+addr+tail(4)
+        let addr = [1u8, 127, 0, 0, 1, 0, 80];
+        let wire = client.pre_encrypt(&addr).unwrap();
+        let mut mac_key = iv.clone();
+        mac_key.extend_from_slice(&key);
+        let check = crate::shadowsocks::hmac_md5(&mac_key, &wire[..1]);
+        assert_eq!(&check[..6], &wire[1..7]);
+        let auth_mac =
+            crate::shadowsocks::hmac_md5(&mac_key, &wire[7..27]);
+        assert_eq!(&auth_mac[..4], &wire[27..31]);
+        // 服务端回程 pack_data（pack_id=1，user_key=主密钥）：
+        // 手工构造后 client post_decrypt 应还原载荷（分片喂入）。
+        let mut server = AuthAes128::new(true, String::new());
+        server.set_key_iv(&key, &iv);
+        server.ensure_user();
+        server.user_key = Some(key.clone());
+        let frame = server.pack_data(b"hello-ssr");
+        let mut out = Vec::new();
+        for byte in frame.iter() {
+            out.extend(client.post_decrypt(&[*byte]).unwrap());
+        }
+        assert_eq!(out, b"hello-ssr");
+        // UDP 形态：pre 带 uid+mac，post 以主密钥验。
+        let udp = client.udp_pre_encrypt(b"payload").unwrap();
+        assert_eq!(udp.len(), 7 + 4 + 4);
+        let mut resp = b"reply".to_vec();
+        let mac = crate::shadowsocks::hmac_md5(&key, &resp);
+        resp.extend_from_slice(&mac[..4]);
+        assert_eq!(client.udp_post_decrypt(&resp).unwrap(), b"reply");
+    }
+
+    #[test]
+    fn ssr_auth_sha1_v4_pack_and_post_decrypt() {
+        use crate::shadowsocks::PlainTransform as _;
+        let key = crate::shadowsocks::evp_bytes_to_key(b"pw", 32);
+        let mut client = AuthSha1V4::new();
+        client.set_key_iv(&key, &[3u8; 16]);
+        let wire = client
+            .pre_encrypt(&[1, 127, 0, 0, 1, 0, 80])
+            .unwrap();
+        // 首帧长度字段覆盖 auth 帧，尾随空 pack_data 帧。
+        let auth_len =
+            u16::from_be_bytes([wire[0], wire[1]]) as usize;
+        assert!(auth_len < wire.len());
+        let frame = AuthSha1V4::pack_data(b"hello-v4");
+        let mut out = Vec::new();
+        for chunk in frame.chunks(3) {
+            out.extend(client.post_decrypt(chunk).unwrap());
+        }
+        assert_eq!(out, b"hello-v4");
     }
 }

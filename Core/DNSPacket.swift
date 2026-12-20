@@ -519,6 +519,188 @@ extension DNSPacket {
     }
 }
 
+extension DNSPacket {
+    /// 记录段遍历：返回每条资源记录的
+    /// (起始偏移, type, ttl偏移, rdata范围, 结束偏移)。
+    /// 畸形/越界返回 nil。计数有界（报文 ≤64KiB
+    /// 由调用方保证，此处再钳制记录数）。
+    static func recordRanges(_ bytes: [UInt8])
+        -> [(start: Int, type: UInt16, ttlOffset: Int,
+             rdata: Range<Int>, end: Int)]? {
+        guard bytes.count >= 12, bytes.count <= 65535
+        else { return nil }
+        func u16(_ offset: Int) -> Int {
+            Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
+        }
+        let qd = u16(4), total = u16(6) + u16(8) + u16(10)
+        guard qd <= 16, total <= 1024 else { return nil }
+        var offset = 12
+        func skipName() -> Bool {
+            var hops = 0
+            while offset < bytes.count {
+                let len = Int(bytes[offset])
+                if len == 0 { offset += 1; return true }
+                if len & 0xC0 == 0xC0 {
+                    guard offset + 1 < bytes.count
+                    else { return false }
+                    offset += 2
+                    return true
+                }
+                guard len & 0xC0 == 0 else { return false }
+                offset += 1 + len
+                hops += 1
+                guard hops <= 128 else { return false }
+            }
+            return false
+        }
+        for _ in 0..<qd {
+            guard skipName(), offset + 4 <= bytes.count
+            else { return nil }
+            offset += 4
+        }
+        var records: [(start: Int, type: UInt16,
+                       ttlOffset: Int, rdata: Range<Int>,
+                       end: Int)] = []
+        for _ in 0..<total {
+            let start = offset
+            guard skipName(), offset + 10 <= bytes.count
+            else { return nil }
+            let type = UInt16(u16(offset))
+            let rdlen = u16(offset + 8)
+            let rdataStart = offset + 10
+            guard rdataStart + rdlen <= bytes.count
+            else { return nil }
+            records.append((
+                start: start, type: type,
+                ttlOffset: offset + 4,
+                rdata: rdataStart..<(rdataStart + rdlen),
+                end: rdataStart + rdlen))
+            offset = rdataStart + rdlen
+        }
+        return records
+    }
+
+    /// rewrite-ttl：把应答/权威/附加段所有资源
+    /// 记录 TTL 改为指定值（OPT 的 TTL 是 EDNS
+    /// 标志位，不改）。畸形报文返回 nil。
+    public static func rewritingTTL(_ data: Data,
+                                    ttl: UInt32) -> Data? {
+        var bytes = [UInt8](data)
+        guard let records = recordRanges(bytes)
+        else { return nil }
+        for record in records where record.type != 41 {
+            bytes[record.ttlOffset] = UInt8(ttl >> 24)
+            bytes[record.ttlOffset + 1] =
+                UInt8((ttl >> 16) & 0xFF)
+            bytes[record.ttlOffset + 2] =
+                UInt8((ttl >> 8) & 0xFF)
+            bytes[record.ttlOffset + 3] =
+                UInt8(ttl & 0xFF)
+        }
+        return Data(bytes)
+    }
+
+    /// client-subnet / remove-client-subnet：
+    /// subnet 非 nil 时在查询 EDNS OPT 中写入
+    /// ECS 选项（RFC 7871，替换已有 ECS）；
+    /// subnet 为 nil 时仅删除已有 ECS（保留 OPT
+    /// 及其它选项）。无 OPT 且需写入时追加
+    /// OPT（UDP 1232）。子网非法/报文畸形返回 nil。
+    public static func applyingClientSubnet(
+        _ query: Data, subnet: String?) -> Data? {
+        let bytes = [UInt8](query)
+        guard let records = recordRanges(bytes)
+        else { return nil }
+        // 构造 ECS 选项字节（删除模式为 nil）。
+        var ecsOption: [UInt8]?
+        if let subnet {
+            let parts = subnet.split(
+                separator: "/", maxSplits: 1).map(String.init)
+            guard let address = IPAddressFormat
+                    .bytes(parts[0]),
+                  address.count == 4 || address.count == 16
+            else { return nil }
+            let maxPrefix = address.count * 8
+            let prefix = parts.count == 2
+                ? Int(parts[1]) : maxPrefix
+            guard let prefix, prefix >= 0,
+                  prefix <= maxPrefix else { return nil }
+            let keptBytes = (prefix + 7) / 8
+            var truncated = Array(address.prefix(keptBytes))
+            // 前缀尾字节的非前缀位清零（RFC 7871）。
+            if prefix % 8 != 0, !truncated.isEmpty {
+                let mask = UInt8(0xFF << (8 - prefix % 8))
+                truncated[truncated.count - 1] &= mask
+            }
+            let family: UInt16 = address.count == 4 ? 1 : 2
+            let optionData: [UInt8] = [
+                UInt8(family >> 8), UInt8(family & 0xFF),
+                UInt8(prefix), 0,
+            ] + truncated
+            ecsOption = [0, 8,
+                         UInt8(optionData.count >> 8),
+                         UInt8(optionData.count & 0xFF)]
+                + optionData
+        }
+        let arCount = Int(bytes[10]) << 8 | Int(bytes[11])
+        // OPT 在附加段：记录表尾部 arCount 条中找。
+        let additionalStart = records.count - arCount
+        var optIndex: Int?
+        if arCount > 0, additionalStart >= 0 {
+            for index in additionalStart..<records.count
+            where records[index].type == 41 {
+                optIndex = index
+                break
+            }
+        }
+        guard let optIndex else {
+            // 无 OPT：删除模式原样返回；写入模式追加。
+            guard let ecsOption else { return query }
+            var out = bytes
+            out[10] = UInt8((arCount + 1) >> 8)
+            out[11] = UInt8((arCount + 1) & 0xFF)
+            out += [0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0,
+                    UInt8(ecsOption.count >> 8),
+                    UInt8(ecsOption.count & 0xFF)]
+            out += ecsOption
+            guard out.count <= 4096 else { return nil }
+            return Data(out)
+        }
+        let opt = records[optIndex]
+        // 过滤 OPT rdata 中已有 ECS（code 8）选项。
+        var keptOptions: [UInt8] = []
+        var cursor = opt.rdata.lowerBound
+        while cursor + 4 <= opt.rdata.upperBound {
+            let code = Int(bytes[cursor]) << 8
+                | Int(bytes[cursor + 1])
+            let length = Int(bytes[cursor + 2]) << 8
+                | Int(bytes[cursor + 3])
+            guard cursor + 4 + length <= opt.rdata.upperBound
+            else { return nil }
+            if code != 8 {
+                keptOptions += bytes[
+                    cursor..<(cursor + 4 + length)]
+            }
+            cursor += 4 + length
+        }
+        if let ecsOption { keptOptions += ecsOption }
+        // 重组：OPT 前段 + 新 OPT 头（保留原 class/
+        // ttl 即 UDP 大小与 EDNS 标志）+ 选项 + OPT
+        // 后段。OPT 名通常为根（1 字节），原样保留
+        // 其名+type+class+ttl 共 (rdata-2-...) 前缀。
+        let optHeader = bytes[opt.start..<(opt.rdata.lowerBound - 2)]
+        var out: [UInt8] = []
+        out += bytes[0..<opt.start]
+        out += optHeader
+        out += [UInt8(keptOptions.count >> 8),
+                UInt8(keptOptions.count & 0xFF)]
+        out += keptOptions
+        out += bytes[opt.end...]
+        guard out.count <= 4096 else { return nil }
+        return Data(out)
+    }
+}
+
 public struct DNSConfig {
     public var servers: [DNSServerEndpoint] = []
     public var dohURL: URL?

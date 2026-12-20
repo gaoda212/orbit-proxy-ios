@@ -1,0 +1,813 @@
+import Foundation
+
+/// engine=webview 的 App 侧宿主（Core 内实现，
+/// App 与 Tunnel 共用同一份 Core 源码）。
+///
+/// 为什么动态加载 WKWebView 而不 import WebKit：
+/// Core 同时编入主 App 与 Packet Tunnel 扩展，
+/// WebKit 在应用扩展中不可用（扩展 API 限制），
+/// 直接 import 会让 Tunnel 目标编译/链接失败。
+/// 故运行时以 NSClassFromString 取 WKWebView 类，
+/// 经 ObjC IMP 调用 loadHTMLString /
+/// evaluateJavaScript；扩展进程（.appex）直接
+/// 判定不可用，调用方回退 JavaScriptCore 并
+/// 记日志，不冒充 WebView 已运行。
+///
+/// 桥接模型（无 WKScriptMessageHandler——动态
+/// 类无法静态遵循其协议）：页面内 shim 把
+/// $done / console / $notification /
+/// $persistentStore 写 / $surge 动作收集到
+/// window.__orbit，$httpClient 请求入队；原生
+/// 侧在主线程以 30ms 间隔轮询 __orbitPoll()
+/// 取走增量，$httpClient 由原生 URLSession
+/// 真发（绕开页面 CORS，响应上限 8 MiB 流式
+/// 截断）后以 __orbitDeliver 回调页面。
+/// $persistentStore 以启动快照注入、结束写回
+/// （调用方负责快照/写回与校验）。
+///
+/// 有界：源码 ≤2 MiB、轮询结果 ≤4 MiB、日志
+/// ≤500 行、$httpClient 总请求 ≤32、单响应
+/// ≤8 MiB、整体受脚本 timeout 约束；超时或
+/// 完成即 stopLoading 并释放 WebView（至多
+/// 3 个并行由 ScriptEngine 的 WebView 门约束）。
+/// WebView 不挂窗口（Core 无 UIKit 依赖）：
+/// DOM/定时器/Promise 可用，后台节流由系统
+/// 决定，超时语义与 JSC 一致（放行）。
+public enum WebViewScriptHost {
+
+    public struct Result: Sendable {
+        public var logs: [String] = []
+        /// $done 参数的 JSON 文本（未调用为 nil）。
+        public var doneJSON: String?
+        public var error: String?
+        public var timedOut = false
+        /// $persistentStore 写回：key -> 值（nil=删除）。
+        public var storeWrites: [String: String?] = [:]
+        /// $notification.post 收集（title/subtitle/body/url）。
+        public var notifications: [[String: String]] = []
+        /// $surge 动作收集（type + 参数），调用方应用。
+        public var surgeActions: [[String: String]] = []
+    }
+
+    public static let maxSourceBytes = 2 * 1024 * 1024
+    public static let maxPollBytes = 4 * 1024 * 1024
+    public static let maxHTTPRequests = 32
+    public static let maxHTTPResponseBytes = 8 * 1024 * 1024
+
+    /// 当前进程是否可创建 WKWebView：主 App 且
+    /// WebKit 类存在。扩展进程恒 false。
+    public static var isAvailable: Bool {
+        Bundle.main.bundleURL.pathExtension != "appex"
+            && NSClassFromString("WKWebView") != nil
+    }
+
+    /// 运行一段脚本。bootstrap 为注入全局变量的
+    /// JSON 对象文本（$argument/$script/$request
+    /// 等，键为全局名）；storeSnapshot 为
+    /// $persistentStore 启动快照；defaultStoreKey
+    /// 为 read/write 省略 key 时的缺省 key。
+    public static func run(
+        source: String, timeout: TimeInterval,
+        bootstrapJSON: String,
+        storeSnapshot: [String: String],
+        defaultStoreKey: String
+    ) async -> Result {
+        guard isAvailable else {
+            return Result(
+                error: "WebView 宿主在当前进程不可用")
+        }
+        guard source.utf8.count <= maxSourceBytes else {
+            return Result(
+                error: "脚本源码超过 WebView 宿主上限"
+                    + "（\(maxSourceBytes / 1024) KiB）")
+        }
+        let html = makeHTML(
+            source: source, bootstrapJSON: bootstrapJSON,
+            storeSnapshot: storeSnapshot,
+            defaultStoreKey: defaultStoreKey)
+        return await Session(html: html, timeout: timeout)
+            .run()
+    }
+
+    // MARK: - 页面构造
+
+    private static func makeHTML(
+        source: String, bootstrapJSON: String,
+        storeSnapshot: [String: String],
+        defaultStoreKey: String
+    ) -> String {
+        let storeJSON = jsonText(storeSnapshot) ?? "{}"
+        let defaultKeyJSON = jsonText(defaultStoreKey)
+            ?? "\"\""
+        // 源码中的 </script 会提前结束 script 块：
+        // 转义为 <\/script（JS 字符串内等价，代码
+        // 位出现该序列本身即非法 JS）。
+        let safeSource = source.replacingOccurrences(
+            of: "</script", with: "<\\/script",
+            options: .caseInsensitive)
+        let safeBootstrap = bootstrapJSON
+            .replacingOccurrences(of: "</script",
+                                  with: "<\\/script",
+                                  options: .caseInsensitive)
+        return """
+        <!DOCTYPE html><html><head><meta charset="utf-8">
+        </head><body><script>
+        \(shimJS)
+        window.__orbitStore = \(storeJSON);
+        window.__orbitDefaultKey = \(defaultKeyJSON);
+        (function(){var b = \(safeBootstrap);
+          for (var k in b) { window[k] = b[k]; }})();
+        try {
+        \(safeSource)
+        } catch (e) {
+          window.__orbit.error =
+            String((e && e.stack) || e);
+        }
+        </script></body></html>
+        """
+    }
+
+    private static func jsonText(_ value: Any) -> String? {
+        guard JSONSerialization.isValidJSONObject(value)
+                || value is String,
+              let data = try? JSONSerialization.data(
+                  withJSONObject: value,
+                  options: [.fragmentsAllowed])
+        else { return nil }
+        return String(data: data, encoding: .utf8)?
+            .replacingOccurrences(of: "</script",
+                                  with: "<\\/script",
+                                  options: .caseInsensitive)
+    }
+
+    /// 页面 shim：收集式桥（见文件头）。日志/请求
+    /// 队列均有界，超限丢弃并记一条截断日志。
+    private static let shimJS = #"""
+    window.__orbit = {logs: [], done: null, hasDone: false,
+      error: null, storeWrites: {}, notifications: [],
+      surgeActions: [], httpQueue: [], httpCallbacks: {},
+      httpSeq: 0, logTruncated: false};
+    (function() {
+      var O = window.__orbit;
+      function logLine(args) {
+        if (O.logs.length >= 500) {
+          if (!O.logTruncated) {
+            O.logTruncated = true;
+            O.logs.push("(日志过多，后续已截断)");
+          }
+          return;
+        }
+        var parts = [];
+        for (var i = 0; i < args.length; i++) {
+          var a = args[i];
+          parts.push(typeof a === "string" ? a
+            : (function(){ try {
+                return JSON.stringify(a);
+              } catch (e) { return String(a); } })());
+        }
+        O.logs.push(parts.join(" ").slice(0, 2048));
+      }
+      ["log", "info", "warn", "error", "debug"].forEach(
+        function(level) {
+          console[level] = function() { logLine(arguments); };
+        });
+      window.$done = function(value) {
+        if (O.hasDone) {
+          logLine(["重复 $done 已忽略（只认第一次）"]);
+          return;
+        }
+        O.hasDone = true;
+        try {
+          O.done = JSON.stringify(
+            value === undefined ? null : value);
+        } catch (e) {
+          O.error = "$done 参数不可序列化：" + e;
+        }
+      };
+      window.$notification = {
+        post: function(title, subtitle, body, options) {
+          if (O.notifications.length >= 32) { return; }
+          O.notifications.push({
+            title: String(title || ""),
+            subtitle: String(subtitle || ""),
+            body: String(body || ""),
+            url: options && options.url
+              ? String(options.url) : ""});
+        }
+      };
+      function storeKey(key) {
+        if (key === undefined || key === null || key === "") {
+          return window.__orbitDefaultKey;
+        }
+        return String(key);
+      }
+      window.$persistentStore = {
+        read: function(key) {
+          var k = storeKey(key);
+          if (k in O.storeWrites) {
+            return O.storeWrites[k];
+          }
+          var v = window.__orbitStore[k];
+          return v === undefined ? null : v;
+        },
+        write: function(value, key) {
+          var k = storeKey(key);
+          if (value === null || value === undefined) {
+            O.storeWrites[k] = null;
+            return true;
+          }
+          var text = typeof value === "string" ? value
+            : (typeof value === "object"
+               ? JSON.stringify(value) : String(value));
+          if (text.length > 4 * 1024 * 1024) { return false; }
+          O.storeWrites[k] = text;
+          return true;
+        },
+        remove: function(key) {
+          O.storeWrites[storeKey(key)] = null;
+          return true;
+        }
+      };
+      window.$surge = {
+        setSelectGroupPolicy: function(group, policy) {
+          O.surgeActions.push({type: "setSelectGroupPolicy",
+            group: String(group || ""),
+            policy: String(policy || "")});
+          return true;
+        },
+        setOutboundMode: function(mode) {
+          O.surgeActions.push({type: "setOutboundMode",
+            mode: String(mode || "")});
+          return true;
+        },
+        setHTTPCaptureEnabled: function(enabled) {
+          O.surgeActions.push({type: "setCapture",
+            enabled: enabled ? "true" : "false"});
+          return true;
+        },
+        setRewriteEnabled: function(enabled) {
+          O.surgeActions.push({type: "setRewrite",
+            enabled: enabled ? "true" : "false"});
+          return true;
+        },
+        logbook: function() { return []; },
+        selectGroupDetails: function() {
+          return {groups: [], decisions: {}};
+        }
+      };
+      window.$utils = {
+        geoip: function() { return null; },
+        ipasn: function() { return null; },
+        ipaso: function() { return null; },
+        ungzip: function() { return null; }
+      };
+      window.$httpAPI = function() {
+        var cb = arguments[arguments.length - 1];
+        if (typeof cb === "function") {
+          cb("$httpAPI 在 WebView 宿主未桥接", null, null);
+        }
+      };
+      function http(method) {
+        return function(options, callback) {
+          if (typeof callback !== "function") {
+            logLine(["$httpClient." + method.toLowerCase()
+              + " 缺少 callback，已忽略"]);
+            return;
+          }
+          if (O.httpSeq >= 32) {
+            callback("$httpClient 请求数超过上限 32",
+                     null, null);
+            return;
+          }
+          var opts = typeof options === "string"
+            ? {url: options} : (options || {});
+          var id = ++O.httpSeq;
+          O.httpCallbacks[id] = {
+            callback: callback,
+            binary: !!opts["binary-mode"]};
+          var body = opts.body;
+          var bodyText = null;
+          if (body !== undefined && body !== null) {
+            bodyText = typeof body === "string" ? body
+              : JSON.stringify(body);
+          }
+          O.httpQueue.push({id: id, method: method,
+            url: String(opts.url || opts.URL || ""),
+            headers: opts.headers || {},
+            body: bodyText,
+            timeout: Number(opts.timeout) || 0,
+            insecure: !!opts.insecure,
+            autoRedirect: opts["auto-redirect"] !== false});
+        };
+      }
+      window.$httpClient = {
+        get: http("GET"), post: http("POST"),
+        put: http("PUT"), delete: http("DELETE"),
+        head: http("HEAD"), patch: http("PATCH"),
+        options: http("OPTIONS")
+      };
+      window.__orbitDeliver = function(id, error, response,
+                                       dataBase64) {
+        var entry = O.httpCallbacks[id];
+        delete O.httpCallbacks[id];
+        if (!entry) { return; }
+        var data = null;
+        if (dataBase64 !== null && dataBase64 !== undefined) {
+          var raw = atob(dataBase64);
+          if (entry.binary) {
+            data = new Uint8Array(raw.length);
+            for (var i = 0; i < raw.length; i++) {
+              data[i] = raw.charCodeAt(i);
+            }
+          } else {
+            try {
+              data = decodeURIComponent(escape(raw));
+            } catch (e) { data = raw; }
+          }
+        }
+        entry.callback(error, response, data);
+      };
+      window.__orbitPoll = function() {
+        var payload = {
+          logs: O.logs, hasDone: O.hasDone, done: O.done,
+          error: O.error, storeWrites: O.storeWrites,
+          notifications: O.notifications,
+          surgeActions: O.surgeActions,
+          httpQueue: O.httpQueue,
+          pendingHTTP: Object.keys(O.httpCallbacks).length};
+        O.logs = []; O.notifications = [];
+        O.surgeActions = []; O.httpQueue = [];
+        O.storeWrites = {};
+        return JSON.stringify(payload);
+      };
+      window.addEventListener("error", function(event) {
+        if (!O.error) {
+          O.error = String(event.message || event.error || "");
+        }
+      });
+    })();
+    """#
+
+    // MARK: - 会话（主线程）
+
+    @MainActor
+    private final class Session {
+        private let html: String
+        private let timeout: TimeInterval
+        private var webView: NSObject?
+        private var httpTaskCount = 0
+
+        init(html: String, timeout: TimeInterval) {
+            self.html = html
+            self.timeout = min(max(timeout, 0.1), 120)
+        }
+
+        func run() async -> Result {
+            var result = Result()
+            guard let cls = NSClassFromString("WKWebView")
+                    as? NSObject.Type else {
+                result.error = "WKWebView 类不可用"
+                return result
+            }
+            let view = cls.init()
+            webView = view
+            defer {
+                _ = view.perform(Selector("stopLoading"))
+                webView = nil
+            }
+            loadHTML(view)
+            let deadline = Date().addingTimeInterval(timeout)
+            var idlePolls = 0
+            while Date() < deadline {
+                try? await Task.sleep(
+                    nanoseconds: 30_000_000)
+                guard let payload = await poll(view) else {
+                    idlePolls += 1
+                    // 页面尚未就绪/JS 长任务占住：
+                    // 持续轮询至超时，不误判结束。
+                    continue
+                }
+                idlePolls = 0
+                result.logs += payload.logs
+                if result.logs.count > 500 {
+                    result.logs = Array(result.logs.prefix(500))
+                }
+                for (key, value) in payload.storeWrites {
+                    result.storeWrites[key] = .some(value)
+                }
+                result.notifications += payload.notifications
+                result.surgeActions += payload.surgeActions
+                for request in payload.httpQueue {
+                    httpTaskCount += 1
+                    guard httpTaskCount
+                            <= WebViewScriptHost
+                                .maxHTTPRequests else {
+                        await deliver(
+                            view, id: request.id,
+                            error: "$httpClient 请求数超过上限",
+                            response: nil, data: nil)
+                        continue
+                    }
+                    // 串行真发：脚本并行发出的请求逐个
+                    // 完成回调，语义不丢；总时限由
+                    // deadline 与单请求超时共同约束。
+                    let remaining = deadline
+                        .timeIntervalSinceNow
+                    guard remaining > 0 else { break }
+                    let outcome = await HTTPFetcher.fetch(
+                        request,
+                        timeout: min(
+                            request.timeout > 0
+                                ? request.timeout : 30,
+                            remaining))
+                    await deliver(
+                        view, id: request.id,
+                        error: outcome.error,
+                        response: outcome.response,
+                        data: outcome.data)
+                }
+                if let error = payload.error, !error.isEmpty {
+                    result.error = "JS 异常：\(error)"
+                    return result
+                }
+                if payload.hasDone {
+                    result.doneJSON = payload.done
+                    return result
+                }
+                _ = idlePolls
+            }
+            // 超时前最后取一次增量日志/写回。
+            if let payload = await poll(view) {
+                result.logs += payload.logs
+                for (key, value) in payload.storeWrites {
+                    result.storeWrites[key] = .some(value)
+                }
+                result.notifications += payload.notifications
+                result.surgeActions += payload.surgeActions
+                if payload.hasDone {
+                    result.doneJSON = payload.done
+                    return result
+                }
+            }
+            result.timedOut = true
+            result.error = "脚本超时（\(timeout)s），已放行"
+            return result
+        }
+
+        private struct PollPayload {
+            var logs: [String] = []
+            var hasDone = false
+            var done: String?
+            var error: String?
+            var storeWrites: [String: String?] = [:]
+            var notifications: [[String: String]] = []
+            var surgeActions: [[String: String]] = []
+            var httpQueue: [HTTPFetcher.Request] = []
+        }
+
+        private func poll(_ view: NSObject) async
+            -> PollPayload? {
+            guard let value = await evaluate(
+                    view, "window.__orbitPoll ? "
+                        + "window.__orbitPoll() : null"),
+                  let text = value as? String,
+                  text.utf8.count
+                    <= WebViewScriptHost.maxPollBytes,
+                  let data = text.data(using: .utf8),
+                  let object = try? JSONSerialization
+                      .jsonObject(with: data)
+                      as? [String: Any]
+            else { return nil }
+            var payload = PollPayload()
+            payload.logs = (object["logs"] as? [Any])?
+                .compactMap { $0 as? String } ?? []
+            payload.hasDone = object["hasDone"] as? Bool
+                ?? false
+            payload.done = object["done"] as? String
+            payload.error = object["error"] as? String
+            if let writes = object["storeWrites"]
+                as? [String: Any] {
+                for (key, value) in writes {
+                    payload.storeWrites[key] =
+                        .some(value as? String)
+                }
+            }
+            payload.notifications = Self.stringDicts(
+                object["notifications"])
+            payload.surgeActions = Self.stringDicts(
+                object["surgeActions"])
+            if let queue = object["httpQueue"] as? [[String: Any]] {
+                payload.httpQueue = queue.compactMap {
+                    HTTPFetcher.Request(json: $0)
+                }
+            }
+            return payload
+        }
+
+        private static func stringDicts(_ value: Any?)
+            -> [[String: String]] {
+            guard let array = value as? [[String: Any]]
+            else { return [] }
+            return array.prefix(32).map { dict in
+                dict.reduce(into: [String: String]()) {
+                    if let text = $1.value as? String {
+                        $0[$1.key] = String(text.prefix(2048))
+                    }
+                }
+            }
+        }
+
+        private func deliver(_ view: NSObject, id: Int,
+                             error: String?,
+                             response: [String: Any]?,
+                             data: Data?) async {
+            let errorJSON = Self.jsonLiteral(error)
+            let responseJSON = response.flatMap {
+                Self.jsonText($0)
+            } ?? "null"
+            let dataJSON = Self.jsonLiteral(
+                data?.base64EncodedString())
+            _ = await evaluate(
+                view,
+                "window.__orbitDeliver(\(id), \(errorJSON), "
+                    + "\(responseJSON), \(dataJSON))")
+        }
+
+        private static func jsonLiteral(_ value: String?)
+            -> String {
+            guard let value else { return "null" }
+            return jsonText(value) ?? "null"
+        }
+
+        private static func jsonText(_ value: Any) -> String? {
+            WebViewScriptHost.jsonText(value)
+        }
+
+        // MARK: 动态 WKWebView 调用
+
+        private func loadHTML(_ view: NSObject) {
+            let selector = Selector("loadHTMLString:baseURL:")
+            guard view.responds(to: selector) else { return }
+            typealias IMP = @convention(c) (
+                AnyObject, Selector, NSString, NSURL?) -> Void
+            let imp = view.method(for: selector)
+            unsafeBitCast(imp, to: IMP.self)(
+                view, selector, html as NSString, nil)
+        }
+
+        /// evaluateJavaScript 动态调用；JS 死循环时
+        /// completion 永不回调，以 1 秒竞速放弃本次
+        /// 轮询（continuation 由超时侧恢复，迟到
+        /// 回调被 OnceBox 挡住）。
+        private func evaluate(_ view: NSObject,
+                              _ script: String) async -> Any? {
+            let selector = Selector(
+                "evaluateJavaScript:completionHandler:")
+            guard view.responds(to: selector) else {
+                return nil
+            }
+            return await withCheckedContinuation {
+                continuation in
+                let once = OnceBox(continuation)
+                typealias Block = @convention(block)
+                    (Any?, NSError?) -> Void
+                typealias IMP = @convention(c) (
+                    AnyObject, Selector, NSString, Block)
+                    -> Void
+                let block: Block = { value, _ in
+                    once.resume(value)
+                }
+                let imp = view.method(for: selector)
+                unsafeBitCast(imp, to: IMP.self)(
+                    view, selector, script as NSString, block)
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 1) {
+                    once.resume(nil)
+                }
+            }
+        }
+
+        private final class OnceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation:
+                CheckedContinuation<Any?, Never>?
+            init(_ continuation:
+                    CheckedContinuation<Any?, Never>) {
+                self.continuation = continuation
+            }
+            func resume(_ value: Any?) {
+                lock.lock()
+                let pending = continuation
+                continuation = nil
+                lock.unlock()
+                pending?.resume(returning: value)
+            }
+        }
+    }
+
+    // MARK: - $httpClient 原生转发（流式限长）
+
+    private enum HTTPFetcher {
+        struct Request {
+            var id: Int
+            var method: String
+            var url: String
+            var headers: [String: String]
+            var body: String?
+            var timeout: TimeInterval
+            var insecure: Bool
+            var autoRedirect: Bool
+
+            init?(json: [String: Any]) {
+                guard let id = (json["id"] as? NSNumber)?
+                        .intValue,
+                      let method = json["method"] as? String,
+                      let url = json["url"] as? String
+                else { return nil }
+                self.id = id
+                self.method = method
+                self.url = url
+                self.headers = (json["headers"]
+                    as? [String: Any])?.reduce(
+                        into: [String: String]()) {
+                    if let text = $1.value as? String {
+                        $0[$1.key] = text
+                    }
+                } ?? [:]
+                self.body = json["body"] as? String
+                self.timeout = (json["timeout"] as? NSNumber)?
+                    .doubleValue ?? 0
+                self.insecure = json["insecure"] as? Bool
+                    ?? false
+                self.autoRedirect = json["autoRedirect"]
+                    as? Bool ?? true
+            }
+        }
+
+        struct Outcome {
+            var error: String?
+            var response: [String: Any]?
+            var data: Data?
+        }
+
+        static func fetch(_ request: Request,
+                          timeout: TimeInterval) async
+            -> Outcome {
+            guard let url = URL(string: request.url),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https"
+            else {
+                return Outcome(error: "无效的 URL（仅支持 http/https）")
+            }
+            var urlRequest = URLRequest(
+                url: url,
+                timeoutInterval: max(timeout, 0.1))
+            urlRequest.httpMethod = request.method
+            for (key, value) in request.headers {
+                urlRequest.setValue(
+                    value, forHTTPHeaderField: key)
+            }
+            if let body = request.body,
+               request.method != "GET",
+               request.method != "HEAD" {
+                urlRequest.httpBody = Data(body.utf8)
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest =
+                max(timeout, 0.1)
+            config.timeoutIntervalForResource =
+                max(timeout, 0.1)
+            config.connectionProxyDictionary = [:]
+            return await withCheckedContinuation {
+                continuation in
+                let delegate = Delegate(
+                    insecure: request.insecure,
+                    autoRedirect: request.autoRedirect
+                ) { outcome in
+                    continuation.resume(returning: outcome)
+                }
+                let session = URLSession(
+                    configuration: config, delegate: delegate,
+                    delegateQueue: nil)
+                delegate.session = session
+                session.dataTask(with: urlRequest).resume()
+            }
+        }
+
+        private final class Delegate: NSObject,
+            URLSessionDataDelegate {
+            private let insecure: Bool
+            private let autoRedirect: Bool
+            private let completion: (Outcome) -> Void
+            private var buffer = Data()
+            private var httpResponse: HTTPURLResponse?
+            private var finished = false
+            private let lock = NSLock()
+            weak var session: URLSession?
+
+            init(insecure: Bool, autoRedirect: Bool,
+                 completion: @escaping (Outcome) -> Void) {
+                self.insecure = insecure
+                self.autoRedirect = autoRedirect
+                self.completion = completion
+            }
+
+            private func finish(_ outcome: Outcome) {
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                lock.unlock()
+                session?.invalidateAndCancel()
+                completion(outcome)
+            }
+
+            func urlSession(
+                _ session: URLSession,
+                task: URLSessionTask,
+                willPerformHTTPRedirection
+                    response: HTTPURLResponse,
+                newRequest request: URLRequest,
+                completionHandler: @escaping
+                    (URLRequest?) -> Void) {
+                completionHandler(autoRedirect ? request : nil)
+            }
+
+            func urlSession(
+                _ session: URLSession,
+                didReceive challenge:
+                    URLAuthenticationChallenge,
+                completionHandler: @escaping (
+                    URLSession.AuthChallengeDisposition,
+                    URLCredential?) -> Void) {
+                if insecure,
+                   challenge.protectionSpace
+                       .authenticationMethod
+                       == NSURLAuthenticationMethodServerTrust,
+                   let trust = challenge.protectionSpace
+                       .serverTrust {
+                    completionHandler(
+                        .useCredential,
+                        URLCredential(trust: trust))
+                } else {
+                    completionHandler(
+                        .performDefaultHandling, nil)
+                }
+            }
+
+            func urlSession(
+                _ session: URLSession,
+                dataTask: URLSessionDataTask,
+                didReceive response: URLResponse,
+                completionHandler: @escaping (
+                    URLSession.ResponseDisposition) -> Void) {
+                httpResponse = response as? HTTPURLResponse
+                completionHandler(.allow)
+            }
+
+            func urlSession(
+                _ session: URLSession,
+                dataTask: URLSessionDataTask,
+                didReceive data: Data) {
+                lock.lock()
+                buffer += data
+                let over = buffer.count
+                    > WebViewScriptHost.maxHTTPResponseBytes
+                lock.unlock()
+                if over {
+                    finish(Outcome(
+                        error: "$httpClient 响应超过 "
+                            + "\(WebViewScriptHost.maxHTTPResponseBytes / 1024 / 1024) MiB 上限"))
+                }
+            }
+
+            func urlSession(
+                _ session: URLSession, task: URLSessionTask,
+                didCompleteWithError error: Error?) {
+                if let error {
+                    finish(Outcome(
+                        error: error.localizedDescription))
+                    return
+                }
+                var headers: [String: String] = [:]
+                if let httpResponse {
+                    for (key, value) in httpResponse
+                        .allHeaderFields {
+                        headers[String(describing: key)] =
+                            String(describing: value)
+                    }
+                }
+                let status = httpResponse?.statusCode ?? 0
+                finish(Outcome(
+                    response: [
+                        "status": status,
+                        "statusCode": status,
+                        "headers": headers,
+                    ],
+                    data: buffer))
+            }
+        }
+    }
+}

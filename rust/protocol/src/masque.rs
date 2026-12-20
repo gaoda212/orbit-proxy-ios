@@ -121,8 +121,27 @@ pub async fn dial_quic(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let endpoint = match &socket_factory {
-        Some(factory) => {
+    // underlying 前置：QUIC 数据报经 socks5/ss/ssr UDP 中继。
+    let relay_socket = match &cfg.underlying {
+        Some(underlying) => Some(
+            crate::chain::open_udp_relay_socket(underlying, addr)
+                .await?,
+        ),
+        None => None,
+    };
+    let endpoint = match (&relay_socket, &socket_factory) {
+        (Some(socket), _) => {
+            let runtime = quinn::default_runtime()
+                .ok_or_else(|| "quinn runtime 不可用".to_string())?;
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                socket.clone(),
+                runtime,
+            )
+            .map_err(|e| format!("masque QUIC endpoint 失败：{e}"))?
+        }
+        (None, Some(factory)) => {
             let runtime = quinn::default_runtime()
                 .ok_or_else(|| "quinn runtime 不可用".to_string())?;
             quinn::Endpoint::new_with_abstract_socket(
@@ -133,7 +152,7 @@ pub async fn dial_quic(
             )
             .map_err(|e| format!("masque QUIC endpoint 失败：{e}"))?
         }
-        None => quinn::Endpoint::client(bind)
+        (None, None) => quinn::Endpoint::client(bind)
             .map_err(|e| format!("masque QUIC endpoint 失败：{e}"))?,
     };
     let conn = tokio::time::timeout(

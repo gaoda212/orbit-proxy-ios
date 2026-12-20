@@ -5,11 +5,93 @@ import NetworkExtension
 /// 首页只做连接（学 Hiddify/SFI：大连接钮 + 当前节点卡 +
 /// 模式分段，见 docs/design-reference.md）。右上「+」是
 /// 策略页新增/导入的同名同序快捷入口（空状态时不必先切
-/// Tab），主入口在策略页；诊断只有一个入口（下方一行）。
+/// Tab），主入口在策略页；左上滑杆「编辑首页」管可选
+/// 卡片（Tailnet/速率/波形/诊断）显隐与拖拽排序。
 /// 状态 → 电源 → 当前节点卡（点按进策略切换）→ 规则/全局/
-/// 直连 → 速率波形；无节点给订阅导入/新增节点；下方只留
-/// 诊断一行。不再堆快捷宫格/摘要/最近请求（与各 Tab 重复）。
+/// 直连 → 可选卡片（按用户顺序）；无节点给订阅导入/新增
+/// 节点。不再堆快捷宫格/摘要/最近请求（与各 Tab 重复）。
 /// 页面可见时每 2 秒刷新流量与延迟。
+
+/// 首页仪表盘可选卡片（连接核心：状态/电源/当前节点/模式
+/// 始终在卡顶，不参与排序与隐藏）。顺序与显隐只存本机
+/// UserDefaults，不进配置文本，换配置不丢布局。
+enum OrbitHomeCard: String, CaseIterable, Identifiable {
+    case rate
+    case waveform
+    case tailnet
+    case diagnostics
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .rate: return "速率与累计流量"
+        case .waveform: return "流量波形"
+        case .tailnet: return "Tailnet 状态"
+        case .diagnostics: return "诊断入口"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .rate: return "arrow.up.arrow.down"
+        case .waveform: return "waveform.path.ecg"
+        case .tailnet: return "point.3.connected.trianglepath.dotted"
+        case .diagnostics: return "stethoscope"
+        }
+    }
+}
+
+/// 卡片顺序的编解码/归一/移动（纯函数，单测覆盖）：
+/// 持久化为逗号分隔 rawValue；未知值丢弃、重复去重、
+/// 缺失的卡片按默认序补到末尾（新版本加卡不丢旧布局）。
+enum OrbitHomeCardLayout {
+    /// 默认序沿用旧版自上而下：Tailnet 行、速率、波形、诊断。
+    static var defaultOrder: [OrbitHomeCard] {
+        [.tailnet, .rate, .waveform, .diagnostics]
+    }
+
+    static func normalize(_ rawValues: [String]) -> [OrbitHomeCard] {
+        var seen = Set<OrbitHomeCard>()
+        var order: [OrbitHomeCard] = []
+        for raw in rawValues {
+            guard let card = OrbitHomeCard(rawValue: raw),
+                  seen.insert(card).inserted else { continue }
+            order.append(card)
+        }
+        for card in defaultOrder where !seen.contains(card) {
+            order.append(card)
+        }
+        return order
+    }
+
+    static func decode(_ stored: String) -> [OrbitHomeCard] {
+        normalize(stored.split(separator: ",").map(String.init))
+    }
+
+    static func encode(_ order: [OrbitHomeCard]) -> String {
+        normalize(order.map(\.rawValue)).map(\.rawValue)
+            .joined(separator: ",")
+    }
+
+    /// 与 SwiftUI List.onMove 相同的移动语义（自实现以便
+    /// 纯函数单测，不依赖 SwiftUI 的 Array 扩展）。
+    static func reorder(_ order: [OrbitHomeCard],
+                        fromOffsets: IndexSet,
+                        toOffset: Int) -> [OrbitHomeCard] {
+        var result = order
+        let moving = fromOffsets.sorted().map { result[$0] }
+        for index in fromOffsets.sorted(by: >) {
+            result.remove(at: index)
+        }
+        let removedBefore = fromOffsets.filter { $0 < toOffset }.count
+        let destination = min(max(toOffset - removedBefore, 0),
+                              result.count)
+        result.insert(contentsOf: moving, at: destination)
+        return result
+    }
+}
+
 struct HomeView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var traffic: TrafficState
@@ -32,7 +114,23 @@ struct HomeView: View {
     @AppStorage("orbit.home.showTailnet") private var showTailnet = true
     @AppStorage("orbit.home.showDiagnostics")
     private var showDiagnostics = true
+    /// 可选卡片顺序（逗号分隔，见 OrbitHomeCardLayout）；
+    /// 显隐沿用上面四个既有键，老用户布局不重置。
+    @AppStorage("orbit.home.cardOrder") private var cardOrderRaw = ""
     @State private var showHomeEditor = false
+
+    private var cardOrder: [OrbitHomeCard] {
+        OrbitHomeCardLayout.decode(cardOrderRaw)
+    }
+
+    private func isVisible(_ card: OrbitHomeCard) -> Bool {
+        switch card {
+        case .rate: return showRate
+        case .waveform: return showWaveform
+        case .tailnet: return showTailnet && state.hasTailnet
+        case .diagnostics: return showDiagnostics
+        }
+    }
 
     private var isBusy: Bool {
         vpn.status == .connecting || vpn.status == .reasserting
@@ -50,9 +148,6 @@ struct HomeView: View {
                 if state.profile.proxies.isEmpty {
                     emptyNodesSection
                 }
-                if showDiagnostics {
-                    diagnosticsLinkSection
-                }
             }
             .orbitListStyle(accent: vpn.isOn ? OrbitTheme.success
                                              : OrbitTheme.accent)
@@ -60,7 +155,8 @@ struct HomeView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { showHomeEditor = true } label: {
-                        Image(systemName: "slider.horizontal.3")
+                        OrbitToolbarIconLabel(
+                            systemImage: "slider.horizontal.3")
                     }
                     .accessibilityLabel("编辑首页卡片")
                 }
@@ -134,39 +230,31 @@ struct HomeView: View {
     }
 
     /// 编辑首页卡片（sheet 表单，右上「完成」关闭，与
-    /// 全 App 表单口径一致）：只管显隐，不改连接行为。
+    /// 全 App 表单口径一致）：开关管显隐，点「排序」后
+    /// 拖动右侧手柄改顺序；两者即时持久化，不改连接行为。
     private var homeEditorSheet: some View {
         NavigationStack {
             List {
                 Section {
-                    Toggle(isOn: $showRate) {
-                        OrbitIconLabel(title: "速率与累计流量",
-                                       systemImage: "arrow.up.arrow.down",
-                                       tint: OrbitTheme.download)
+                    ForEach(cardOrder) { card in
+                        Toggle(isOn: visibilityBinding(card)) {
+                            OrbitIconLabel(title: card.title,
+                                           systemImage: card.systemImage,
+                                           tint: cardTint(card))
+                        }
                     }
-                    Toggle(isOn: $showWaveform) {
-                        OrbitIconLabel(title: "流量波形",
-                                       systemImage: "waveform.path.ecg",
-                                       tint: OrbitTheme.accent)
-                    }
-                    Toggle(isOn: $showTailnet) {
-                        OrbitIconLabel(
-                            title: "Tailnet 状态",
-                            systemImage:
-                                "point.3.connected.trianglepath.dotted",
-                            tint: .teal)
-                    }
-                    Toggle(isOn: $showDiagnostics) {
-                        OrbitIconLabel(title: "诊断入口",
-                                       systemImage: "stethoscope",
-                                       tint: .orange)
+                    .onMove { offsets, destination in
+                        cardOrderRaw = OrbitHomeCardLayout.encode(
+                            OrbitHomeCardLayout.reorder(
+                                cardOrder, fromOffsets: offsets,
+                                toOffset: destination))
                     }
                 } header: {
                     OrbitSectionHeader(title: "首页卡片",
                                        systemImage: "rectangle.on.rectangle",
                                        tint: OrbitTheme.accent)
                 } footer: {
-                    Text("电源按钮、当前节点与出站模式为连接核心，始终显示；隐藏诊断入口后仍可在此重新打开。")
+                    Text("开关控制显隐；点右上「排序」后拖动手柄调整顺序，首页按此顺序排列。电源按钮、当前节点与出站模式为连接核心，始终显示；隐藏诊断入口后仍可在此重新打开。")
                 }
                 Section {
                     Button {
@@ -174,8 +262,10 @@ struct HomeView: View {
                         showWaveform = true
                         showTailnet = true
                         showDiagnostics = true
+                        cardOrderRaw = OrbitHomeCardLayout.encode(
+                            OrbitHomeCardLayout.defaultOrder)
                     } label: {
-                        Label("恢复默认显示",
+                        Label("恢复默认显示与顺序",
                               systemImage: "arrow.counterclockwise")
                             .lineLimit(1)
                     }
@@ -185,12 +275,35 @@ struct HomeView: View {
             .navigationTitle("编辑首页")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    EditButton()
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { showHomeEditor = false }
                 }
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+        }
+    }
+
+    private func cardTint(_ card: OrbitHomeCard) -> Color {
+        switch card {
+        case .rate: return OrbitTheme.download
+        case .waveform: return OrbitTheme.accent
+        case .tailnet: return .teal
+        case .diagnostics: return .orange
+        }
+    }
+
+    private func visibilityBinding(
+        _ card: OrbitHomeCard
+    ) -> Binding<Bool> {
+        switch card {
+        case .rate: return $showRate
+        case .waveform: return $showWaveform
+        case .tailnet: return $showTailnet
+        case .diagnostics: return $showDiagnostics
         }
     }
 
@@ -219,24 +332,40 @@ struct HomeView: View {
         }
     }
 
-    private var diagnosticsLinkSection: some View {
-        Section {
-            NavigationLink { DiagnosticsView() } label: {
-                HStack(spacing: 10) {
-                    OrbitIconBadge(systemImage: "stethoscope", tint: .orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("诊断").font(.subheadline.weight(.semibold))
-                        Text("连接、DNS、内存与引擎状态")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+    /// 诊断入口行：与速率/波形/Tailnet 同为可选卡片，
+    /// 在连接卡内按用户顺序排列（旧版是卡外独立分区，
+    /// 无法参与排序）；整行可点、图标徽标同行语言。
+    private var diagnosticsRow: some View {
+        NavigationLink { DiagnosticsView() } label: {
+            HStack(spacing: 10) {
+                OrbitIconBadge(systemImage: "stethoscope", tint: .orange,
+                               size: OrbitButtonMetrics.rowBadgeSize)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("诊断").font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("连接、DNS、内存与引擎状态")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                .contentShape(Rectangle())
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("诊断，连接、DNS、内存与引擎状态")
+    }
+
+    /// 一张可选卡片的渲染（显隐与顺序由编辑首页控制）。
+    @ViewBuilder
+    private func homeCard(_ card: OrbitHomeCard) -> some View {
+        switch card {
+        case .rate: rateRow
+        case .waveform: waveform
+        case .tailnet: tailnetRow
+        case .diagnostics: diagnosticsRow
         }
     }
 
@@ -256,7 +385,6 @@ struct HomeView: View {
                 statusHeader
                 powerButton
                 connectionInfo
-                if showTailnet, state.hasTailnet { tailnetRow }
                 VStack(alignment: .leading, spacing: 6) {
                     OutboundModeSegmented(profile: state.profile,
                                           mode: $outboundMode)
@@ -264,11 +392,15 @@ struct HomeView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-                if showRate || showWaveform {
+                // 可选卡片按用户排序渲染（编辑首页拖拽），
+                // 隐藏的不占位；首张可见卡片前一条分隔线。
+                let visibleCards = cardOrder.filter(isVisible)
+                if !visibleCards.isEmpty {
                     Divider()
+                    ForEach(visibleCards) { card in
+                        homeCard(card)
+                    }
                 }
-                if showRate { rateRow }
-                if showWaveform { waveform }
                 if let error = vpn.lastError {
                     errorBanner(error)
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -576,18 +708,13 @@ struct HomeView: View {
             // 内置策略无节点行时只给复制名称。
             if let node = state.profile.proxies.first(
                 where: { $0.name == state.currentNodeName }) {
+                CopyProxyLineMenuItems(node: node)
+            } else {
                 Button {
-                    UIPasteboard.general.string =
-                        SubscriptionImport.surgeLine(for: node)
+                    UIPasteboard.general.string = state.currentNodeName
                 } label: {
-                    Label("复制节点行",
-                          systemImage: "doc.on.clipboard")
+                    Label("复制节点名称", systemImage: "doc.on.doc")
                 }
-            }
-            Button {
-                UIPasteboard.general.string = state.currentNodeName
-            } label: {
-                Label("复制节点名称", systemImage: "doc.on.doc")
             }
             Button { showHomeEditor = true } label: {
                 Label("编辑首页", systemImage: "slider.horizontal.3")

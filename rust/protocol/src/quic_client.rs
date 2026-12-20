@@ -1035,22 +1035,33 @@ async fn dial_addr(
     let factory = inner.socket_factory.lock().unwrap().clone();
     let hopping = port_hopping_range(cfg);
     let endpoint = if factory.is_some()
+        || cfg.underlying.is_some()
         || hopping.is_some()
         || cfg.obfs.eq_ignore_ascii_case("salamander")
         || cfg.obfs.eq_ignore_ascii_case("gecko")
     {
-        let raw: Arc<dyn quinn::AsyncUdpSocket> = match &factory {
-            Some(factory) => factory(),
+        // underlying 前置优先于测试 factory：QUIC 数据报经
+        // socks5/ss/ssr 前置 UDP 中继，不静默直连。
+        let raw: Arc<dyn quinn::AsyncUdpSocket> =
+            if let Some(underlying) = &cfg.underlying {
+                crate::chain::open_udp_relay_socket(underlying, addr)
+                    .await?
+            } else {
+                match &factory {
+                    Some(factory) => factory(),
             None => {
                 let std_sock = std::net::UdpSocket::bind(bind)
                     .map_err(|e| format!("UDP socket 绑定失败：{e}"))?;
                 let runtime = quinn::default_runtime()
                     .ok_or_else(|| "quinn runtime 不可用".to_string())?;
                 runtime
-                    .wrap_udp_socket(std_sock)
-                    .map_err(|e| format!("UDP socket 包装失败：{e}"))?
-            }
-        };
+                        .wrap_udp_socket(std_sock)
+                        .map_err(|e| {
+                            format!("UDP socket 包装失败：{e}")
+                        })?
+                    }
+                }
+            };
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
             if cfg.obfs.eq_ignore_ascii_case("gecko") {
                 Arc::new(GeckoSocket::new(Arc::new(SalamanderSocket::new(
