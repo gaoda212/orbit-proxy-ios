@@ -366,7 +366,7 @@ final class DNSService {
         let outcome = await resolve(
             query: query, message: message, domain: domain,
             question: question, sourceIP: sourceIP,
-            sourcePort: sourcePort, inboundPort: inboundPort)
+            sourcePort: sourcePort, inboundPort: inboundPort ?? 53)
         recordResolution(domain: domain, queryType: question.type,
                          outcome: outcome, startedAt: startedAt)
         return outcome.response

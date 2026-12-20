@@ -11,6 +11,9 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
 
 ## 当前状态（2026-12-20）
 
+- **编译修复**：`DNSService.handle` 的可选入站端口传给
+  非可选 `resolve` 时以 53 兜底解包；全仓已排查
+  `inboundPort`/`sourcePort` 同类可选传参，无其它残留。
 - **编译修复**：策略节点行延迟胶囊去掉重复 `.equatable()`
   （`EquatableView` 本身不再可 equatable）；段落编辑器筛选
   结果提为计算属性，列表展示与滑动删除共用同一口径，删除
