@@ -37,7 +37,7 @@ jobs:
     runs-on: macos-15-intel
     env:
       TUN2SOCKS_ENABLED: ${{ inputs.enable_tun2socks && '1' || '0' }}
-      RUST_PROTOCOLS_ENABLED: ${{ inputs.enable_rust_protocols && '1' || '0' }}
+      RUST_PROTOCOLS_ENABLED: '1'
       PACKAGE_IPA: ${{ inputs.package_ipa && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
