@@ -6,6 +6,9 @@ import Security
 #if canImport(Darwin)
 import Darwin
 #endif
+#if canImport(MachO)
+import MachO
+#endif
 
 /// 防破解 / 盗版验证与敏感数据加密（App 与 Tunnel 共用）。
 ///
@@ -720,7 +723,7 @@ public enum IntegrityGuard {
             found += inserted.split(separator: ":")
                 .map(String.init)
         }
-        #if canImport(Darwin)
+        #if canImport(MachO)
         var roots = [Bundle.main.bundleURL.path]
         if Bundle.main.bundleURL.pathExtension == "appex" {
             roots.append(Bundle.main.bundleURL
