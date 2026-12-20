@@ -111,7 +111,7 @@ public final class NetworkInfoProvider: @unchecked Sendable {
     private var snapshot = NetworkSnapshot.unknown
     private var lastRefreshAttempt = Date.distantPast
     private var refreshing = false
-    private var pathMonitor: NWPathMonitor?
+    private var pathMonitor: Network.NWPathMonitor?
     private let monitorQueue = DispatchQueue(
         label: "orbit.networkinfo", qos: .utility)
     /// 缓存有效期：超过则同步读取时触发后台刷新（仍返回旧值）。
@@ -214,7 +214,7 @@ public final class NetworkInfoProvider: @unchecked Sendable {
     public func startMonitoring() {
         lock.lock()
         guard pathMonitor == nil else { lock.unlock(); return }
-        let monitor = NWPathMonitor()
+        let monitor = Network.NWPathMonitor()
         pathMonitor = monitor
         lock.unlock()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -384,7 +384,7 @@ public final class NetworkInfoProvider: @unchecked Sendable {
     /// NWPath 的默认网关地址：gateways 列表优先取
     /// IPv4，其次 IPv6/主机名。无网关（蜂窝直连等）
     /// 返回 nil，调用方保持旧值/占位不展开。
-    public static func gatewayAddress(from path: NWPath)
+    public static func gatewayAddress(from path: Network.NWPath)
         -> String? {
         var fallback: String?
         for gateway in path.gateways {
