@@ -70,8 +70,8 @@ final class ProtocolDetectionTests: XCTestCase {
         var attributes = attr(
             0x0020,
             [0x00, 0x01] + u16(0x2112 ^ 54321)
-                + [203 ^ 0x21, 0 ^ 0x12, 113 ^ 0xA4,
-                   7 ^ 0x42])
+                + [UInt8(203 ^ 0x21), UInt8(0 ^ 0x12),
+                   UInt8(113 ^ 0xA4), UInt8(7 ^ 0x42)])
         attributes += attr(0x8022, [UInt8]("test".utf8))
         let head = u16(0x0101) + u16(attributes.count + 8)
             + u32(STUNCodec.magicCookie)
