@@ -19,6 +19,10 @@ on:
         type: boolean
         default: true
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
 jobs:
   rust-kernel:
     name: Rust core tests
@@ -120,3 +124,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
             RUST_PROTOCOLS_ENABLED="$RUST_PROTOCOLS_ENABLED"
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name 
+
