@@ -547,7 +547,8 @@ struct TrafficRecordRow: View, Equatable {
                     .foregroundStyle(record.failed ? OrbitTheme.danger
                                                    : OrbitTheme.success)
             }
-            .frame(width: 32, height: 32)
+            .frame(width: OrbitButtonMetrics.rowBadgeSize,
+                   height: OrbitButtonMetrics.rowBadgeSize)
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 4) {

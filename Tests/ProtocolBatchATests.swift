@@ -550,7 +550,7 @@ final class VMessTests: XCTestCase {
         XCTAssertEqual(
             hexString(VMess.kdf(key: VMess.cmdKey(uuid: uuid),
                                 path: [Data("AES Auth ID Encryption".utf8)])),
-            "a6abd0384ce12ce0d2eac8be79af59aa8490ebd904a762f0a2aef7ebbcb71c72")
+            "dc12105ad83e8d0f2b07e1e8ad02a66d87d21397b754f93269e7ffb435e2ec94")
         XCTAssertEqual(VMess.fnv1a32(Data("hello".utf8)), 0x4F9F2CAB)
     }
 

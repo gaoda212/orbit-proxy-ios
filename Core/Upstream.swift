@@ -681,6 +681,11 @@ enum Upstream {
             }
             return BufferedByteStream(base: stream, initial: reader.buffer)
         case .ss:
+            if RustProtocols.shouldUseRust(node: node) {
+                return try await RustProtocols.connectTCP(
+                    node: node, targetHost: targetHost,
+                    targetPort: targetPort, timeout: timeout)
+            }
             // plugin（simple-obfs http/tls 支持，其余明确报错）与
             // 2022 方法分派都在 Shadowsocks.connect 内处理。
             return try await Shadowsocks.connect(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
@@ -693,6 +698,11 @@ enum Upstream {
             }
             // 传输 tcp/ws/grpc 由 ProxyTransport 校验，未知明确报错。
             _ = try ProxyTransport.kind(node: node)
+            if RustProtocols.shouldUseRust(node: node) {
+                return try await RustProtocols.connectTCP(
+                    node: node, targetHost: targetHost,
+                    targetPort: targetPort, timeout: timeout)
+            }
             return try await TrojanVLESS.connectTrojan(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
         case .vmess:
             try validateStreamNodeOptions(node: node)
@@ -702,6 +712,11 @@ enum Upstream {
                     "VMess security=\(security) 未实现（节点 \(node.name)）")
             }
             _ = try ProxyTransport.kind(node: node)
+            if RustProtocols.shouldUseRust(node: node) {
+                return try await RustProtocols.connectTCP(
+                    node: node, targetHost: targetHost,
+                    targetPort: targetPort, timeout: timeout)
+            }
             return try await VMess.connect(node: node, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
         case .vless:
             try validateStreamNodeOptions(node: node)

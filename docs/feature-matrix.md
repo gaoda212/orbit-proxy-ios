@@ -55,16 +55,16 @@
 | --- | --- | --- |
 | direct / reject 族（REJECT/TINYGIF/DICT/200/DROP/NO-DROP） | 本次补齐 | 变体全程保留（策略名/节点别名 reject-drop/reject-no-drop）；明文 HTTP：错误页（show-error-page-for-reject 可关，设置页开关）/1px GIF/{} JSON/200 空/静默断开；CONNECT 非 DROP 回 403、DROP 断开；DNS 非 DROP NXDOMAIN、DROP 静默丢弃；REJECT/TINYGIF 同主机 30s 内 50 次自动升级 DROP，NO-DROP 永不升级；URL Rewrite 增 reject-tinygif/reject-array 别名 |
 | http / https / socks5（含 UDP ASSOCIATE） | 已实现 | |
-| Shadowsocks AEAD + UDP | 已实现 | 旧流加密本次补齐：aes-*-cfb/ctr、chacha20(-ietf)、salsa20、rc4-md5（无完整性，仅兼容）；UDP 仅 AEAD/2022；Swift 客户端未与真实服务端互通测（沙箱无 Swift/macOS） |
-| Shadowsocks 2022（SIP022）TCP+UDP | 本次补齐 | 三方法；自研 BLAKE3；多用户 iPSK（SIP023）TCP/UDP identity headers 已实现（ChaCha 方法规范不支持明确报错）；Swift 客户端未与真实服务端（含多用户）互通测 |
+| Shadowsocks AEAD + UDP | 已实现 | 旧流加密本次补齐：aes-*-cfb/ctr、chacha20(-ietf)、salsa20、rc4-md5（无完整性，仅兼容）；UDP 仅 AEAD/2022；Rust 实现已与真实 shadowsocks-rust 1.25.0 互通（aes-256-gcm TCP+UDP，2026-12-20）；Swift 回退路径保留 |
+| Shadowsocks 2022（SIP022）TCP+UDP | 本次补齐 | 三方法；自研 BLAKE3；多用户 iPSK（SIP023）TCP/UDP identity headers 已实现（ChaCha 方法规范不支持明确报错）；Rust 实现已与真实 shadowsocks-rust 互通（2022-blake3-aes-256-gcm TCP+UDP）；iPSK 多用户未真实互通测 |
 | ss plugin（simple-obfs http/tls、v2ray-plugin websocket） | 本次补齐 | v2ray-plugin ws（tls/host/path，mux 须 0，mode=quic 明确报错）；SIP003 插件无 UDP 线格式，UDP 使用明确报错；未与真实 obfs/v2ray-plugin 服务端实测 |
-| Trojan（TLS / WS / gRPC） | 本次补齐 | TCP + UDP ASSOCIATE（cmd=0x03，逐报地址头+长度）；udp-relay=false 明确拒绝；Swift 客户端未与真实服务端互通测 |
+| Trojan（TLS / WS / gRPC） | 本次补齐 | TCP + UDP ASSOCIATE（cmd=0x03，逐报地址头+长度）；udp-relay=false 明确拒绝；Rust 实现已与真实 Xray 互通（TLS TCP+UDP） |
 | VLESS（TCP/TLS/WS/gRPC） | 本次补齐 | TCP + UDP（无 flow 时 cmd=2、2 字节长度分帧）；Vision 的 UDP 走 XUDP（Mux.Cool，见下行）；udp443 变体本地策略 |
 | VLESS flow=xtls-rprx-vision | 本次补齐 | padding 编解码 Rust 实现，需 RUST_PROTOCOLS_ENABLED=1 编入（默认关）；**已与真实 Xray-core 26.11.9 互通**：REALITY+Vision TCP 200KB 回显 + 半关闭通过；UDP 经 XUDP（`v1.mux.cool:9527` + Vision padding + Mux.Cool 帧）被 Xray 接受并路由到 UDP 目标，freedom 转发回包被沙箱 UDP 限制挡住，待允许 UDP 的环境复测回显 |
 | VLESS REALITY | 本次补齐 | Rust 自研 TLS 1.3 完整握手（X25519MLKEM768+X25519 双份额、session_id 密封、Ed25519 证书 HMAC+CertificateVerify+Finished、三套件 record、pbk/sid/spx/fp、Vision 对接）+ UDP（cmd=2 同连接）；需开关编入；fp 画像近似改进（套件/组/sigalgs/GREASE/扩展乱序等，非 uTLS 复刻）；HelloRetryRequest 已实现（被选组+cookie 重发 CH2，session 重密封）；REALITY+gRPC 组合已实现（gun/multi/gzip）；**已与真实 Xray-core 26.11.9 互通**：Vision / 无 flow / gRPC gun / gRPC multi 四种 TCP 均 200KB 回显 + 半关闭通过；gRPC gzip 被 Xray 直接关流（不接受 gzip 编码），`grpc_compression` 默认关；无 flow UDP cmd=2 被接受、转发被沙箱挡 |
 | Hysteria2 | 本次补齐 | Rust QUIC（需开关编入）：HTTP/3 认证/TCP/UDP 分片重组/Salamander+Gecko obfs/端口跳跃/pinSHA256；Brutal 固定速率拥塞（丢包补偿，cc=brutal 或 upload 带宽）；ECH GREASE + ech-config-list 真 ECH（自研 HPKE）；**已与真实 apernet/hysteria v2.14.1 端到端互通**（2026-12-20 复测，ptrace 注入 connect 绕沙箱 sendto 限制）：TCP 200KB + UDP 回显通过（UDP 目标 ::1；127.0.0.1 目标官方客户端同失败，环境伪影） |
 | TUIC v5 | 本次补齐 | Rust QUIC（需开关编入）：exporter 认证/TCP/UDP native+quic 双模式/分片重组/Heartbeat；reduce-rtt 启用 0-RTT early data + 会话票据缓存（重放风险自担）；ECH 同 Hy2；**已与真实 tuic-server 1.0.0 端到端互通**（2026-12-20 复测）：TCP 200KB + UDP native/quic 双模式回显通过 |
-| VMess（AEAD alterId=0 / 旧版 MD5 alterId!=0，TCP/TLS/WS/gRPC） | 本次补齐 | aes-128-gcm/chacha20-poly1305/none；alterId!=0 走 HMAC-MD5 认证+AES-CFB 指令段/响应头；UDP cmd=2；Swift 客户端未与真实服务端互通测 |
+| VMess（AEAD alterId=0 / 旧版 MD5 alterId!=0，TCP/TLS/WS/gRPC） | 本次补齐 | aes-128-gcm/chacha20-poly1305/none；alterId!=0 走 HMAC-MD5 认证+AES-CFB 指令段/响应头；UDP cmd=2；Rust 实现已与真实 Xray 互通（AEAD aes/chacha TCP、aes UDP）；AEAD KDF 递归 HMAC 已修正（旧简单链 invalid user） |
 | gRPC gun/multiMode 传输 | 本次补齐 | 手写 HTTP/2+HPACK（Swift）与 Rust h2；multiMode（TunMulti/MultiHunk）、自定义 tun\|tunmulti 路径、gzip 压缩协商/解压；**gun/multi 已与真实 Xray-core 26.11.9 互通**（REALITY+gRPC，TCP 200KB + 半关闭）；gzip 被 Xray 关流、默认关，仅对端明确支持时开启 |
 | Snell v5（v4 同线格式） | 本次补齐 | Rust（需开关编入）：Argon2id+AES-128-GCM 帧/padding swap、connect/reuse 连接池（60s 空闲、每节点 8 条）/UDP-over-TCP、obfs=http；QUIC Proxy Mode 无公开可复现规范未实现（QUIC 走 UDP-over-TCP）；官方服务端闭源无公开二进制，未与真实 snell-server 实测（仅回环假服务器） |
 | Snell v6 | 部分实现（实验性） | unshaped/unsafe-raw 按公开语义推导实现+单元测试，未与真实 v6 服务端实测；default 整形外层无公开可复现规范，连接明确报错不冒充兼容；证据链见 docs/snell-v6.md |
@@ -204,7 +204,7 @@
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | RULE-SET/DOMAIN-SET/policy-path/脚本远程缓存刷新 | 已实现 | 手动刷新后运行中 Tunnel 需重启 |
-| HTTP 捕获与请求查看器 | 本次补齐 | 请求日志列表/过滤/详情 + body 预览字段（截断 4K，缓冲路径填充）；完整抓包暂缓 |
+| HTTP 捕获与请求查看器 | 本次补齐 | 请求日志列表/过滤/详情 + body 预览（截断 4K，缓冲路径填充，详情页展示）+ 复制为 cURL / 分享脱敏 HAR（请求详情「导出」）；完整抓包暂缓 |
 | HTTP API / CLI / 跨进程 RPC | 本次补齐 | [General] http-api 回环 API（X-Key）与 $httpAPI、App↔Tunnel RPC（App Group 邮箱文件 + Darwin 通知，单槽串行、UUID 匹配、去重、30s 过期丢弃）共用同一 dispatch 与实时上下文；设置页 DNS 刷新/配置重载走 RPC；隧道未运行时超时如实报错；iOS 无 CLI |
 | 诊断/测速工具 | 已实现 | 节点测速、远程资源刷新、校验报告 |
 

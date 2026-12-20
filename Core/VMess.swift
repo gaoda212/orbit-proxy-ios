@@ -251,17 +251,37 @@ enum VMess {
         return Data(Insecure.MD5.hash(data: uuid + suffix))
     }
 
-    /// VMess AEAD KDF：HMAC-SHA256 链。
-    /// s0 = HMAC(key="VMess AEAD KDF", msg=key)；
-    /// si = HMAC(key=s(i-1), msg=path[i])。
+    /// VMess AEAD KDF（递归 HMAC，真实服务端互通验证）：
+    /// F0(m) = HMAC-SHA256(key="VMess AEAD KDF", msg=m)；
+    /// F(i+1)(m) = HMAC_{F(i)}(key=path[i], msg=m)，其中
+    /// HMAC_F 是以 F 为哈希函数的 HMAC 构造（块长 64）。
+    /// 结果 = F_last(key)。不是简单 HMAC 链——旧实现与
+    /// 真实 Xray/sing-box 不互通（invalid user）。
     static func kdf(key: Data, path: [Data]) -> Data {
-        var current = Data(HMAC<SHA256>.authenticationCode(
-            for: key, using: SymmetricKey(data: Data("VMess AEAD KDF".utf8))))
-        for component in path {
-            current = Data(HMAC<SHA256>.authenticationCode(
-                for: component, using: SymmetricKey(data: current)))
+        func eval(levels: ArraySlice<Data>, msg: Data) -> Data {
+            guard let last = levels.last else {
+                return Data(HMAC<SHA256>.authenticationCode(
+                    for: msg,
+                    using: SymmetricKey(
+                        data: Data("VMess AEAD KDF".utf8))))
+            }
+            var keyBlock = [UInt8](repeating: 0, count: 64)
+            if last.count > 64 {
+                let digest = [UInt8](SHA256.hash(data: last))
+                keyBlock.replaceSubrange(0..<32, with: digest)
+            } else {
+                keyBlock.replaceSubrange(
+                    0..<last.count, with: [UInt8](last))
+            }
+            var inner = Data(keyBlock.map { $0 ^ 0x36 })
+            inner += msg
+            let innerHash = eval(levels: levels.dropLast(),
+                                 msg: inner)
+            var outer = Data(keyBlock.map { $0 ^ 0x5c })
+            outer += innerHash
+            return eval(levels: levels.dropLast(), msg: outer)
         }
-        return current
+        return eval(levels: path[...], msg: key)
     }
 
     /// EAuID：16 字节 AES-128-ECB 加密的 AuthID 明文。

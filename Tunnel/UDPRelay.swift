@@ -473,12 +473,27 @@ final class UDPRelay {
                                        targetHost: targetHost, targetPort: targetPort,
                                        queue: queue, logger: logger,
                                        onPayload: onPayload, onFailure: onFailure)
+        case .ss where RustProtocols.shouldUseRust(node: node):
+            session = try RustQUICUDPSession(node: node,
+                                             targetHost: targetHost,
+                                             targetPort: targetPort,
+                                             onPayload: onPayload,
+                                             onFailure: onFailure)
         case .ss:
             session = try ShadowsocksUDPSession(node: node, targetHost: targetHost,
                                                 targetPort: targetPort,
                                                 queue: queue, logger: logger,
                                                 onPayload: onPayload,
                                                 onFailure: onFailure)
+        case .trojan, .vmess
+            where RustProtocols.shouldUseRust(node: node):
+            try Upstream.validateUDPNode(node: node,
+                                         targetPort: Int(targetPort))
+            session = try RustQUICUDPSession(node: node,
+                                             targetHost: targetHost,
+                                             targetPort: targetPort,
+                                             onPayload: onPayload,
+                                             onFailure: onFailure)
         case .trojan, .vmess:
             // 同步预检：配置错误在此失败并限流日志，
             // 不为每个数据报反复建会话。
@@ -1460,6 +1475,8 @@ final class AnyTLSUDPSession: UDPSessionBase {
     private var stream: (any ByteStream)?
     private var cancelled = false
     private var pending: [Data] = []
+    private var sendTail: Task<Void, Never>?
+    private let logger = RateLimitedLogger()
 
     init(node: ProxyNode, targetHost: String, targetPort: UInt16,
          onPayload: @escaping (Data) -> Void,
@@ -1479,12 +1496,19 @@ final class AnyTLSUDPSession: UDPSessionBase {
                         node: self.node, targetHost: "udp",
                         targetPort: 0, timeout: 10)
                 self.lock.lock()
+                if self.cancelled {
+                    self.lock.unlock()
+                    stream.cancel()
+                    return
+                }
                 self.stream = stream
                 let queued = self.pending
                 self.pending = []
                 self.lock.unlock()
+                // 排队包与后续 send 共用串行链，避免建连完成
+                // 瞬间新包插队到旧包前面（UoT 是流，顺序即语义）。
                 for payload in queued {
-                    try await self.sendPacket(stream, payload)
+                    self.enqueueSend(payload, stream: stream)
                 }
                 try await self.receiveLoop(stream)
             } catch {
@@ -1509,27 +1533,73 @@ final class AnyTLSUDPSession: UDPSessionBase {
     }
 
     override func send(payload: Data) {
+        // UoT 长度字段 uint16：超长直接丢弃，旧实现移位
+        // 截断会把长度写错、整条流帧错位。
+        guard payload.count <= 65535 else {
+            logger.log(category: "anytls-udp-oversize",
+                       "anytls UDP 载荷超 65535 字节，丢弃数据报")
+            return
+        }
         lock.lock()
-        let stream = self.stream
-        if stream == nil, pending.count < 64 {
-            pending.append(payload)
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        // 与其它 UDP 会话同一背压口径：占发送槽（上限 128），
+        // 满则丢弃。旧实现每包裸 Task，上游黑洞时任务与
+        // 载荷无界堆积（守 Tunnel 约 50MB），且并发 send
+        // 帧顺序无保证。
+        guard acquireSendSlot() else {
+            lock.unlock()
+            logger.log(category: "anytls-udp-send-full",
+                       "anytls UDP 在途发送达上限，丢弃数据报")
+            return
+        }
+        guard let stream else {
+            if pending.count < 64 {
+                pending.append(payload)
+            } else {
+                releaseSendSlot()
+                logger.log(category: "anytls-udp-pending-full",
+                           "anytls UDP 建连未完成且排队已满，丢弃数据报")
+            }
+            lock.unlock()
+            return
         }
         lock.unlock()
-        guard let stream else { return }
-        Task { [weak self] in
+        enqueueSend(payload, stream: stream)
+    }
+
+    /// 串行发送链（调用方已占发送槽，完成后释放）。
+    private func enqueueSend(_ payload: Data,
+                             stream: any ByteStream) {
+        lock.lock()
+        let previous = sendTail
+        let task = Task { [weak self] in
+            await previous?.value
             do {
                 try await self?.sendPacket(stream, payload)
             } catch {
-                self?.onFailure("anytls UDP 发送失败：\(error)")
+                if let self, !self.isCancelled {
+                    self.onFailure("anytls UDP 发送失败：\(error)")
+                }
             }
+            self?.releaseSendSlot()
         }
+        sendTail = task
+        lock.unlock()
+    }
+
+    private var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
     }
 
     private func receiveLoop(_ stream: any ByteStream) async throws {
         var buffer = Data()
         while let chunk = try await stream.receive() {
             buffer.append(chunk)
-            while true {
+            parse: while true {
                 guard buffer.count >= 4 else { break }
                 let atyp = buffer[buffer.startIndex]
                 let addressLength: Int
@@ -1537,7 +1607,9 @@ final class AnyTLSUDPSession: UDPSessionBase {
                 case 0x01: addressLength = 4
                 case 0x04: addressLength = 16
                 case 0x03:
-                    guard buffer.count >= 2 else { return }
+                    // 头不完整等下一块；旧实现 return 会静默
+                    // 结束整个接收循环（会话假死不报错）。
+                    guard buffer.count >= 2 else { break parse }
                     addressLength = 1
                         + Int(buffer[buffer.startIndex + 1])
                 default:
@@ -1569,7 +1641,11 @@ final class AnyTLSUDPSession: UDPSessionBase {
         cancelled = true
         let stream = self.stream
         self.stream = nil
+        // 排队包随取消丢弃并归还发送槽，不等建连完成。
+        let queuedCount = pending.count
+        pending.removeAll()
         lock.unlock()
+        for _ in 0..<queuedCount { releaseSendSlot() }
         stream?.cancel()
     }
 }

@@ -377,7 +377,8 @@ struct RuleListView: View {
             Text("\(index + 1)")
                 .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 30, height: 30)
+                .frame(width: OrbitButtonMetrics.rowBadgeSize,
+                       height: OrbitButtonMetrics.rowBadgeSize)
                 .background(Circle().fill(Color.secondary.opacity(0.10)))
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {

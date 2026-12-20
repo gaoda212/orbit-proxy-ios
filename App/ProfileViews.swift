@@ -724,16 +724,18 @@ struct ProfileView: View {
 
             subheader("规则工具")
             NavigationLink {
+                ExplainRouteView()
+            } label: {
+                entryLabel("Explain Route",
+                           subtitle: "输入域名/IP，看命中规则与实际出站",
+                           systemImage: "arrow.triangle.branch",
+                           tint: OrbitTheme.accent)
+            }
+            NavigationLink {
                 TemporaryRulesEditorView()
             } label: {
                 entryLabel("临时规则", subtitle: "限时规则，优先于 [Rule]",
                            systemImage: "clock.badge", tint: .orange)
-            }
-            NavigationLink {
-                ExplainRouteView()
-            } label: {
-                entryLabel("Explain Route", subtitle: "查询域名命中的规则与策略",
-                           systemImage: "magnifyingglass", tint: .blue)
             }
             NavigationLink {
                 OverrideLayerView()

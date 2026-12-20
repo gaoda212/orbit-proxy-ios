@@ -115,10 +115,20 @@ struct OverrideLayerView: View {
 
 struct ProxyQualityView: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var traffic: TrafficState
 
     var body: some View {
-        let latencies = LatencyTester.loadLatencies()
-        let records = TrafficStore.loadRecords()
+        // 延迟/记录都用已发布的内存状态：旧实现每次 body 重算
+        // 都同步读 UserDefaults + flock 读文件解码 500 条记录，
+        // 且逐节点 filter 全部记录（O(节点×记录)），滑动即卡。
+        let latencies = state.latencies
+        var stats: [String: (total: Int, failed: Int)] = [:]
+        for record in traffic.records {
+            var entry = stats[record.policy] ?? (0, 0)
+            entry.total += 1
+            if record.failed { entry.failed += 1 }
+            stats[record.policy] = entry
+        }
         List {
             if state.profile.proxies.isEmpty {
                 EmptyStateView(systemImage: "gauge.with.dots.needle.50percent",
@@ -128,14 +138,12 @@ struct ProxyQualityView: View {
             }
             Section {
                 ForEach(state.profile.proxies) { node in
-                    let nodeRecords = records.filter {
-                        $0.policy == node.name
-                    }
-                    let failures = nodeRecords.filter(\.failed).count
-                    let quality = nodeRecords.isEmpty
+                    let entry = stats[node.name] ?? (0, 0)
+                    let failures = entry.failed
+                    let quality = entry.total == 0
                         ? 0.0
                         : 1.0 - Double(failures)
-                            / Double(nodeRecords.count)
+                            / Double(entry.total)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(node.name)
@@ -149,7 +157,7 @@ struct ProxyQualityView: View {
                         ProgressView(value: quality)
                             .tint(quality > 0.8 ? .green
                                   : quality > 0.5 ? .orange : .red)
-                        Text("请求 \(nodeRecords.count) · 失败 \(failures)")
+                        Text("请求 \(entry.total) · 失败 \(failures)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -289,27 +297,58 @@ struct SectionSearchView: View {
     }
 }
 
-/// 请求详情动作：Copy as cURL / Share HAR（脱敏）。
+/// 请求详情动作：Copy as cURL / Share HAR（脱敏：不含请求头、
+/// body 与凭据，只含主机/端口/规则/策略/字节数）。
+/// 入口在「请求 > 请求详情 > 导出」。
 enum RequestDetailActions {
+    /// 记录只有主机/端口（CONNECT 语义）：443 按 https、
+    /// 80 按 http，其余按 https 拼 URL（curl 经本地代理
+    /// 发 CONNECT 复现分流，不保证与原请求方法/路径一致）。
+    static func url(for record: TrafficRecord) -> String {
+        let scheme = record.port == 80 ? "http" : "https"
+        let host = record.host.contains(":")
+            && !record.host.hasPrefix("[")
+            ? "[\(record.host)]" : record.host
+        return "\(scheme)://\(host):\(record.port)/"
+    }
+
     static func curl(for record: TrafficRecord) -> String {
-        "curl -x http://127.0.0.1:6152 "
-            + "https://\(record.host):\(record.port)/"
+        // 单引号包裹并转义内部单引号，主机名含特殊字符
+        // 时粘贴到终端也不会被 shell 拆词/执行。
+        let quoted = url(for: record)
+            .replacingOccurrences(of: "'", with: "'\\''")
+        return "curl -x http://127.0.0.1:6152 '\(quoted)'"
     }
 
     static func har(for records: [TrafficRecord]) -> String {
+        let formatter = ISO8601DateFormatter()
         let entries = records.map { record in
             [
-                "startedDateTime": ISO8601DateFormatter()
-                    .string(from: record.time),
+                "startedDateTime": formatter.string(from: record.time),
+                "time": 0,
                 "request": [
                     "method": "CONNECT",
-                    "url": "https://\(record.host):\(record.port)/",
+                    "url": url(for: record),
+                    "httpVersion": "HTTP/1.1",
                     "headers": [] as [[String: String]],
+                    "queryString": [] as [[String: String]],
+                    "headersSize": -1,
+                    "bodySize": Int(record.upload),
                 ] as [String: Any],
                 "response": [
                     "status": record.failed ? 502 : 200,
+                    "statusText": record.failed ? "Bad Gateway" : "OK",
+                    "httpVersion": "HTTP/1.1",
                     "headers": [] as [[String: String]],
+                    "content": [
+                        "size": Int(record.download),
+                        "mimeType": "application/octet-stream",
+                    ] as [String: Any],
+                    "headersSize": -1,
+                    "bodySize": Int(record.download),
                 ] as [String: Any],
+                "cache": [:] as [String: Any],
+                "timings": ["send": 0, "wait": 0, "receive": 0],
                 "comment": "\(record.rule) → \(record.policy)",
             ] as [String: Any]
         }
@@ -321,8 +360,8 @@ enum RequestDetailActions {
             ] as [String: Any],
         ]
         let data = (try? JSONSerialization.data(
-            withJSONObject: har, options: [.prettyPrinted]))
-            ?? Data()
+            withJSONObject: har,
+            options: [.prettyPrinted, .sortedKeys])) ?? Data()
         return String(decoding: data, as: UTF8.self)
     }
 }

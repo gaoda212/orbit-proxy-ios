@@ -15,6 +15,9 @@ pub enum ProtocolKind {
     Trusttunnel,
     Masque,
     Vless,
+    Ss,
+    Trojan,
+    Vmess,
     /// 仅作 underlying-proxy 前置（SOCKS5 / HTTP CONNECT）。
     Socks5,
     Http,
@@ -249,6 +252,28 @@ pub struct NodeConfig {
     /// gRPC gzip 压缩协商（grpc-encoding: gzip）。
     #[serde(default)]
     pub grpc_compression: bool,
+    // MARK: SS / Trojan / VMess（Rust 迁移，shadowsocks.rs /
+    // trojan_vmess.rs；Swift 实现保留作未编入 Rust 时回退）
+    /// SS encrypt-method（aes-256-gcm / 2022-blake3-* 等）。
+    #[serde(default)]
+    pub ss_method: String,
+    #[serde(default)]
+    pub ss_plugin: String,
+    #[serde(default)]
+    pub ss_plugin_opts: String,
+    /// Trojan/VMess 传输细节：ws 路径/Host 头。
+    #[serde(default)]
+    pub ws_path: String,
+    #[serde(default)]
+    pub ws_host: String,
+    /// Trojan/VMess security：""/none/tls。
+    #[serde(default)]
+    pub security: String,
+    /// VMess 加密：aes-128-gcm/chacha20-poly1305/none。
+    #[serde(default)]
+    pub vmess_security: String,
+    #[serde(default)]
+    pub alter_id: u32,
     /// underlying-proxy 前置节点（嵌套配置，深度上限 4，
     /// 见 chain.rs）。TCP 类 Rust 协议经前置建连。
     #[serde(default)]
@@ -466,6 +491,40 @@ impl NodeConfig {
                             "vless REALITY transport={other} 未实现（支持 tcp/grpc）"
                         ))
                     }
+                }
+            }
+            ProtocolKind::Ss => {
+                if self.ss_method.is_empty() {
+                    return Err("ss 节点缺少 encrypt-method".into());
+                }
+                if self.password.is_empty() {
+                    return Err("ss 节点缺少 password".into());
+                }
+            }
+            ProtocolKind::Trojan => {
+                if self.password.is_empty() {
+                    return Err("trojan 节点缺少 password".into());
+                }
+                match self.security.to_ascii_lowercase().as_str() {
+                    "" | "none" | "tls" => {}
+                    other => return Err(format!("trojan security={other} 未实现")),
+                }
+                match self.transport.to_ascii_lowercase().as_str() {
+                    "" | "tcp" | "ws" | "grpc" | "gun" => {}
+                    other => return Err(format!("trojan transport={other} 未实现")),
+                }
+            }
+            ProtocolKind::Vmess => {
+                if parse_uuid(&self.uuid).is_none() {
+                    return Err("vmess 节点缺少有效 uuid".into());
+                }
+                match self.security.to_ascii_lowercase().as_str() {
+                    "" | "none" | "tls" => {}
+                    other => return Err(format!("vmess security={other} 未实现")),
+                }
+                match self.transport.to_ascii_lowercase().as_str() {
+                    "" | "tcp" | "ws" | "grpc" | "gun" => {}
+                    other => return Err(format!("vmess transport={other} 未实现")),
                 }
             }
             ProtocolKind::Socks5 | ProtocolKind::Http => {}

@@ -98,6 +98,12 @@ async fn connect_via(
             let (read, write) = stream.split();
             Ok(Box::pin(StreamAdapter::new(read, write)))
         }
+        ProtocolKind::Ss
+        | ProtocolKind::Trojan
+        | ProtocolKind::Vmess => {
+            crate::legacy_pump::connect(via, target_host, target_port)
+                .await
+        }
         ProtocolKind::Hysteria2
         | ProtocolKind::Tuic
         | ProtocolKind::Masque

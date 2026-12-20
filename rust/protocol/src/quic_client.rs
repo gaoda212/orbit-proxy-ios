@@ -422,6 +422,46 @@ impl Manager {
                 });
                 return Ok(());
             }
+            ProtocolKind::Ss
+            | ProtocolKind::Trojan
+            | ProtocolKind::Vmess => {
+                let sink = self.inner.sink.clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::legacy_pump::run_tcp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host_owned,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+            ProtocolKind::Ss
+            | ProtocolKind::Trojan
+            | ProtocolKind::Vmess => {
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Channel(tx),
+                );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::legacy_pump::run_udp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
             ProtocolKind::Socks5 | ProtocolKind::Http => {
                 return Err(
                     "socks5/http 节点仅作 underlying-proxy 前置，不直接分派"
@@ -613,6 +653,29 @@ impl Manager {
                 let target_host = target_host.to_string();
                 self.runtime.as_ref().unwrap().spawn(async move {
                     crate::reality_tls::run_udp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+            ProtocolKind::Ss
+            | ProtocolKind::Trojan
+            | ProtocolKind::Vmess => {
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Channel(tx),
+                );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::legacy_pump::run_udp(
                         sink,
                         conn_id,
                         cfg,
@@ -1007,7 +1070,10 @@ async fn dial_addr(
         | ProtocolKind::Masque
         | ProtocolKind::Socks5
         | ProtocolKind::Http
-        | ProtocolKind::Vless => {
+        | ProtocolKind::Vless
+        | ProtocolKind::Ss
+        | ProtocolKind::Trojan
+        | ProtocolKind::Vmess => {
             unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC dial")
         }
     }
@@ -1508,7 +1574,10 @@ async fn open_tcp_stream(
         | ProtocolKind::Masque
         | ProtocolKind::Socks5
         | ProtocolKind::Http
-        | ProtocolKind::Vless => {
+        | ProtocolKind::Vless
+        | ProtocolKind::Ss
+        | ProtocolKind::Trojan
+        | ProtocolKind::Vmess => {
             unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC 流")
         }
     }
@@ -2015,7 +2084,10 @@ async fn send_udp_datagram(
         | ProtocolKind::Masque
         | ProtocolKind::Socks5
         | ProtocolKind::Http
-        | ProtocolKind::Vless => {
+        | ProtocolKind::Vless
+        | ProtocolKind::Ss
+        | ProtocolKind::Trojan
+        | ProtocolKind::Vmess => {
             unreachable!("snell/wireguard/tailscale/trusttunnel 不走 QUIC datagram")
         }
     }
@@ -2117,7 +2189,10 @@ fn dispatch_udp(
         | ProtocolKind::Masque
         | ProtocolKind::Socks5
         | ProtocolKind::Http
-        | ProtocolKind::Vless => return,
+        | ProtocolKind::Vless
+        | ProtocolKind::Ss
+        | ProtocolKind::Trojan
+        | ProtocolKind::Vmess => return,
     };
     if let Some(payload) = payload {
         if let Some(conn_id) = state.udp_routes.lock().unwrap().get(&session_id) {

@@ -1,0 +1,3679 @@
+//! Shadowsocks 客户端（Rust 迁移线 A）：
+//! - SIP004 AEAD：aes-128-gcm / aes-192-gcm / aes-256-gcm /
+//!   chacha20-ietf-poly1305。主密钥 EVP_BytesToKey(MD5)，每方向
+//!   随机 salt（长度 = 密钥长度），子密钥
+//!   HKDF-SHA1(主密钥, salt, info="ss-subkey")；TCP 分块
+//!   [AEAD(2B 大端长度)][AEAD(payload)]，payload 上限 0x3FFF，
+//!   nonce 为 12B 小端计数器逐次 seal/open 递增；UDP 单包
+//!   salt + AEAD(地址头 || payload)，nonce=0。
+//! - SIP022（2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm /
+//!   2022-blake3-chacha20-poly1305）：PSK 为 base64 固定长度原始
+//!   密钥，子密钥 BLAKE3 derive_key("shadowsocks 2022 session
+//!   subkey", PSK || salt)；TCP 固定头 type/timestamp/变量头长度
+//!   + 变量头 地址/padding，响应校验时间戳 ±30s 与请求 salt
+//!   回显，chunk 上限 0xFFFF；UDP 会话化（session ID / packet
+//!   ID、滑动窗口防重放，AES 方法 separate header 为 AES 单块
+//!   加密，ChaCha 方法为随机 24B nonce + XChaCha20-Poly1305）。
+//! - SIP023 多用户 iPSK（password 形如 "iPSK0:...:uPSK"）：
+//!   TCP identity headers 与 UDP identity headers 均实现；
+//!   ChaCha 方法 identity header 为 AES 块、规范不支持，配置
+//!   出现明确报错。
+//! - 旧流加密：aes-*-cfb / aes-*-ctr / chacha20 / chacha20-ietf /
+//!   salsa20 / rc4-md5（IV 明文前缀 + 流加密，无完整性，仅兼容
+//!   旧节点），TCP 与 UDP 均实现。
+//! - plugin（simple-obfs / v2ray-plugin 等 SIP003 插件）本模块
+//!   未实现：plugin / plugin_opts 非空一律明确报错，不静默忽略
+//!   （插件包装后置，集成时在传输层另行接入）。
+//!
+//! 依赖取向：不新增 crate。Cargo.lock 无 blake3 / sha1 / md5，
+//! 故 MD5、SHA1(+HMAC/HKDF)、BLAKE3（hash/derive_key）、AES
+//! 单块、base64 解码均在本文件内按公开规范自研（线格式与
+//! Core/Shadowsocks.swift、Shadowsocks2022.swift 一致），正确性
+//! 由文件内单元测试的公开向量锁定。AEAD 本体用既有 aes-gcm /
+//! chacha20poly1305 依赖。
+//!
+//! 未与真实 ss-server 互通实测；回环假服务器按上述线格式
+//! 脚本化验证（见文件末 tests）。
+
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes128Gcm, Aes256Gcm};
+use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305, XNonce};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use crate::chain::BoxStream;
+use crate::config::NodeConfig;
+
+const TAG_LEN: usize = 16;
+/// SIP004 TCP payload 分块上限。
+const AEAD_MAX_CHUNK: usize = 0x3FFF;
+/// SIP022 TCP payload 分块上限。
+const SS2022_MAX_CHUNK: usize = 0xFFFF;
+/// 旧流加密单次写入分片上限（封顶单次加密缓冲）。
+const LEGACY_MAX_CHUNK: usize = 16 * 1024;
+/// SIP022 时间戳容忍偏差（秒，防重放）。
+const TIMESTAMP_TOLERANCE_SECS: i64 = 30;
+/// SIP022 padding 上限（规范 0..=900）。
+const MAX_PADDING: usize = 900;
+
+/// Shadowsocks 节点参数（集成层由节点配置填充）。
+#[derive(Debug, Clone, Default)]
+pub struct SsConfig {
+    /// encrypt-method，如 "aes-256-gcm" / "2022-blake3-aes-128-gcm"。
+    pub method: String,
+    /// AEAD/旧流加密为口令原文；SS2022 为 base64 PSK（可为
+    /// SIP023 冒号分隔的 iPSK 链）。
+    pub password: String,
+    /// SIP003 plugin 名；非空明确报错（见文件头）。
+    pub plugin: String,
+    /// plugin 选项；非空明确报错（见文件头）。
+    pub plugin_opts: String,
+}
+
+/// 建立经 ss 节点到 host:port 的 TCP 隧道流。
+///
+/// 经 `crate::chain::dial_tcp(cfg, &cfg.host, cfg.port)` 建连
+/// （支持 underlying-proxy 前置链），写出 salt + 加密地址头
+/// （SS2022 为 salt + identity headers + 固定/变量头，旧流
+/// 加密为 IV + 加密地址头）后返回。ss 无握手确认：密码/方法
+/// 错误要到首包解密失败或服务端断开时才在读方向暴露。
+pub async fn connect_stream(
+    cfg: &crate::config::NodeConfig,
+    ss: &SsConfig,
+    host: &str,
+    port: u16,
+) -> Result<crate::chain::BoxStream, String> {
+    let prepared = prepare(ss)?;
+    let address_header = encode_address(host, port)?;
+    let mut inner =
+        crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
+    let (initial, encoder, decoder) =
+        build_initial(&prepared, &address_header);
+    tokio::time::timeout(
+        crate::tls_client::IO_TIMEOUT,
+        inner.write_all(&initial),
+    )
+    .await
+    .map_err(|_| "ss 首包发送超时".to_string())?
+    .map_err(|e| format!("ss 首包发送失败：{e}"))?;
+    Ok(Box::pin(SsStream::new(inner, encoder, decoder)))
+}
+
+/// 打开 ss UDP 中继会话（连到 cfg.host:cfg.port，域名经系统
+/// 解析）。UDP 经 underlying-proxy 前置未实现，配置出现明确
+/// 报错，不静默直连。
+pub async fn open_udp(
+    cfg: &NodeConfig,
+    ss: &SsConfig,
+) -> Result<SsUdp, String> {
+    let prepared = prepare(ss)?;
+    if cfg.underlying.is_some() {
+        return Err(
+            "ss UDP 经 underlying-proxy 前置未实现（需 UDP 中继面）；\
+             请去掉 underlying-proxy 或改用 TCP"
+                .into(),
+        );
+    }
+    if cfg.host.is_empty() || cfg.port == 0 {
+        return Err("ss 节点缺少 host/port".into());
+    }
+    let mut addrs =
+        tokio::net::lookup_host((cfg.host.as_str(), cfg.port))
+            .await
+            .map_err(|e| {
+                format!("ss 节点 {} 解析失败：{e}", cfg.host)
+            })?;
+    let addr = addrs
+        .next()
+        .ok_or_else(|| format!("ss 节点 {} 无解析结果", cfg.host))?;
+    let bind: &str = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let socket = tokio::net::UdpSocket::bind(bind)
+        .await
+        .map_err(|e| format!("ss UDP 本地绑定失败：{e}"))?;
+    socket
+        .connect(addr)
+        .await
+        .map_err(|e| format!("ss UDP 连接 {addr} 失败：{e}"))?;
+    Ok(SsUdp {
+        socket,
+        inner: UdpInner::from_prepared(&prepared),
+    })
+}
+
+/// ss UDP 会话：send_to 发一个数据报到目标，recv 收一个响应
+/// 数据报并返回其源地址（host, port, payload）。SS2022 为
+/// 会话化编解码（packet ID 递增、响应重放窗口校验）；AEAD /
+/// 旧流加密为无状态单包编解码。解码校验失败（密码错误、
+/// 时间戳超限、重放等）以 Err 返回，由调用方决定是否继续收。
+pub struct SsUdp {
+    socket: tokio::net::UdpSocket,
+    inner: UdpInner,
+}
+
+impl SsUdp {
+    pub async fn send_to(
+        &self,
+        host: &str,
+        port: u16,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let address_header = encode_address(host, port)?;
+        let packet = self.inner.encode(&address_header, data)?;
+        let sent = self
+            .socket
+            .send(&packet)
+            .await
+            .map_err(|e| format!("ss UDP 发送失败：{e}"))?;
+        if sent != packet.len() {
+            return Err(format!(
+                "ss UDP 发送不完整：{sent}/{} 字节",
+                packet.len()
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn recv(&self) -> Result<(String, u16, Vec<u8>), String> {
+        let mut buf = vec![0u8; 65535];
+        let n = self
+            .socket
+            .recv(&mut buf)
+            .await
+            .map_err(|e| format!("ss UDP 接收失败：{e}"))?;
+        self.inner.decode(&buf[..n])
+    }
+}
+
+// MARK: - 方法与配置准备
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CipherKind {
+    Aes128,
+    Aes192,
+    Aes256,
+    ChaCha,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Method {
+    key_len: usize,
+    cipher: CipherKind,
+    is2022: bool,
+}
+
+fn parse_method(raw: &str) -> Option<Method> {
+    let m = |key_len, cipher, is2022| {
+        Some(Method {
+            key_len,
+            cipher,
+            is2022,
+        })
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aes-128-gcm" => m(16, CipherKind::Aes128, false),
+        "aes-192-gcm" => m(24, CipherKind::Aes192, false),
+        "aes-256-gcm" => m(32, CipherKind::Aes256, false),
+        "chacha20-ietf-poly1305" | "chacha20-poly1305" => {
+            m(32, CipherKind::ChaCha, false)
+        }
+        "2022-blake3-aes-128-gcm" => {
+            m(16, CipherKind::Aes128, true)
+        }
+        "2022-blake3-aes-256-gcm" => {
+            m(32, CipherKind::Aes256, true)
+        }
+        "2022-blake3-chacha20-poly1305"
+        | "2022-blake3-chacha20-ietf-poly1305" => {
+            m(32, CipherKind::ChaCha, true)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyKind {
+    AesCfb,
+    AesCtr,
+    ChaCha20,
+    ChaCha20Ietf,
+    Salsa20,
+    Rc4Md5,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LegacySpec {
+    kind: LegacyKind,
+    key_len: usize,
+    iv_len: usize,
+}
+
+fn parse_legacy(raw: &str) -> Option<LegacySpec> {
+    let s = |kind, key_len, iv_len| {
+        Some(LegacySpec {
+            kind,
+            key_len,
+            iv_len,
+        })
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aes-128-cfb" => s(LegacyKind::AesCfb, 16, 16),
+        "aes-192-cfb" => s(LegacyKind::AesCfb, 24, 16),
+        "aes-256-cfb" => s(LegacyKind::AesCfb, 32, 16),
+        "aes-128-ctr" => s(LegacyKind::AesCtr, 16, 16),
+        "aes-192-ctr" => s(LegacyKind::AesCtr, 24, 16),
+        "aes-256-ctr" => s(LegacyKind::AesCtr, 32, 16),
+        "chacha20" => s(LegacyKind::ChaCha20, 32, 8),
+        "chacha20-ietf" => {
+            s(LegacyKind::ChaCha20Ietf, 32, 12)
+        }
+        "salsa20" => s(LegacyKind::Salsa20, 32, 8),
+        "rc4-md5" => s(LegacyKind::Rc4Md5, 16, 16),
+        _ => None,
+    }
+}
+
+/// 校验配置并派生密钥材料（建连前完成，配置错误不发包）。
+enum Prepared {
+    Aead {
+        method: Method,
+        master_key: Vec<u8>,
+    },
+    Ss2022 {
+        method: Method,
+        /// SIP023 PSK 链，末段为 uPSK；单段即普通 PSK。
+        chain: Vec<Vec<u8>>,
+    },
+    Legacy {
+        spec: LegacySpec,
+        key: Vec<u8>,
+    },
+}
+
+fn prepare(ss: &SsConfig) -> Result<Prepared, String> {
+    if !ss.plugin.trim().is_empty() || !ss.plugin_opts.trim().is_empty() {
+        let plugin = if ss.plugin.trim().is_empty() {
+            "(未填 plugin 名)"
+        } else {
+            ss.plugin.trim()
+        };
+        return Err(format!(
+            "ss plugin {plugin} 在 Rust 实现中未实现（simple-obfs / \
+             v2ray-plugin 等 SIP003 插件包装后置）；请去掉 plugin \
+             配置或改用无插件节点"
+        ));
+    }
+    if ss.method.trim().is_empty() {
+        return Err("ss 节点缺少 encrypt-method".into());
+    }
+    if ss.password.is_empty() {
+        return Err("ss 节点缺少 password".into());
+    }
+    if let Some(spec) = parse_legacy(&ss.method) {
+        let key = evp_bytes_to_key(ss.password.as_bytes(), spec.key_len);
+        return Ok(Prepared::Legacy { spec, key });
+    }
+    let method = parse_method(&ss.method).ok_or_else(|| {
+        format!(
+            "ss encrypt-method 不支持：{}（支持 aes-128/192/256-gcm、\
+             chacha20-ietf-poly1305、2022-blake3-aes-128/256-gcm、\
+             2022-blake3-chacha20-poly1305、旧流加密 aes-*-cfb/ctr、\
+             chacha20、chacha20-ietf、salsa20、rc4-md5）",
+            ss.method.trim()
+        )
+    })?;
+    if method.is2022 {
+        let chain = parse_psk_chain(&ss.password, method.key_len)?;
+        if chain.len() > 1 && method.cipher == CipherKind::ChaCha {
+            return Err(
+                "ss 2022 ChaCha 方法不支持多用户 iPSK（SIP023 identity \
+                 header 为 AES 块）"
+                    .into(),
+            );
+        }
+        Ok(Prepared::Ss2022 { method, chain })
+    } else {
+        let master_key =
+            evp_bytes_to_key(ss.password.as_bytes(), method.key_len);
+        Ok(Prepared::Aead { method, master_key })
+    }
+}
+
+/// SIP023 PSK 链：冒号分隔 "iPSK0:...:uPSK"，每段 base64 且
+/// 恰 key_len 字节，最多 8 段。
+fn parse_psk_chain(
+    raw: &str,
+    key_len: usize,
+) -> Result<Vec<Vec<u8>>, String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.is_empty() || parts.len() > 8 {
+        return Err("ss 2022 PSK 链段数非法（SIP023 最多 8 段）".into());
+    }
+    parts
+        .iter()
+        .map(|part| {
+            let decoded = base64_decode(part.trim()).map_err(|_| {
+                format!(
+                    "ss 2022 PSK 不是合法 base64（须为 {key_len} 字节\
+                     密钥的 base64 编码）"
+                )
+            })?;
+            if decoded.len() != key_len {
+                return Err(format!(
+                    "ss 2022 PSK 长度应为 {key_len} 字节，实际解码 \
+                     {} 字节",
+                    decoded.len()
+                ));
+            }
+            Ok(decoded)
+        })
+        .collect()
+}
+
+// MARK: - 地址头（SOCKS 风格 ATYP）
+
+/// 编码 ATYP + 地址 + 端口（大端）：IPv4=0x01、域名=0x03、
+/// IPv6=0x04。host 可带方括号（IPv6 字面量）。
+fn encode_address(host: &str, port: u16) -> Result<Vec<u8>, String> {
+    let h = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let mut out = Vec::new();
+    if let Ok(ip) = h.parse::<Ipv4Addr>() {
+        out.push(0x01);
+        out.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = h.parse::<Ipv6Addr>() {
+        out.push(0x04);
+        out.extend_from_slice(&ip.octets());
+    } else {
+        let bytes = h.as_bytes();
+        if bytes.is_empty() || bytes.len() > 255 {
+            return Err(format!("ss 目标主机名无效：{host}"));
+        }
+        out.push(0x03);
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+    out.extend_from_slice(&port.to_be_bytes());
+    Ok(out)
+}
+
+/// 解码地址头，返回 (host, port, 消耗字节数)。
+fn decode_address(data: &[u8]) -> Result<(String, u16, usize), String> {
+    let atyp = *data
+        .first()
+        .ok_or_else(|| "ss 地址头为空".to_string())?;
+    let (host, addr_len) = match atyp {
+        0x01 => {
+            if data.len() < 1 + 4 + 2 {
+                return Err("ss 地址头截断（IPv4）".into());
+            }
+            (
+                Ipv4Addr::new(data[1], data[2], data[3], data[4])
+                    .to_string(),
+                4,
+            )
+        }
+        0x04 => {
+            if data.len() < 1 + 16 + 2 {
+                return Err("ss 地址头截断（IPv6）".into());
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&data[1..17]);
+            (Ipv6Addr::from(octets).to_string(), 16)
+        }
+        0x03 => {
+            if data.len() < 2 {
+                return Err("ss 地址头截断（域名长度）".into());
+            }
+            let len = data[1] as usize;
+            if len == 0 || data.len() < 2 + len + 2 {
+                return Err("ss 地址头截断（域名）".into());
+            }
+            let host = std::str::from_utf8(&data[2..2 + len])
+                .map_err(|_| "ss 地址头域名非 UTF-8".to_string())?
+                .to_string();
+            return Ok((
+                host,
+                u16::from_be_bytes([data[2 + len], data[3 + len]]),
+                2 + len + 2,
+            ));
+        }
+        other => {
+            return Err(format!("ss 地址头 ATYP 未知：{other}"));
+        }
+    };
+    let port_at = 1 + addr_len;
+    Ok((
+        host,
+        u16::from_be_bytes([data[port_at], data[port_at + 1]]),
+        port_at + 2,
+    ))
+}
+
+// MARK: - 自研密码原语（MD5 / SHA1 / HKDF / BLAKE3 / AES 单块 / base64）
+//
+// Cargo.lock 无 md5 / sha1 / blake3 crate 且不新增依赖，故按
+// 公开规范（RFC 1321 / RFC 3174 / RFC 5869 / BLAKE3 论文 /
+// FIPS 197）独立实现。仅供本模块协议派生使用。
+
+/// MD5（RFC 1321）。
+fn md5(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+        0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+        0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+        0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+        0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+        0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+        0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+        0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
+        (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let sum = a
+                .wrapping_add(f)
+                .wrapping_add(K[i])
+                .wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+/// EVP_BytesToKey（无 salt、迭代 1 次）：D_i = MD5(D_{i-1} ||
+/// password)，拼接截断到 key_len。
+fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
+    let mut derived = Vec::with_capacity(key_len + 16);
+    let mut previous: Vec<u8> = Vec::new();
+    while derived.len() < key_len {
+        let mut input = previous.clone();
+        input.extend_from_slice(password);
+        previous = md5(&input).to_vec();
+        derived.extend_from_slice(&previous);
+    }
+    derived.truncate(key_len);
+    derived
+}
+
+/// SHA1（RFC 3174）。
+fn sha1(input: &[u8]) -> [u8; 20] {
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h: [u32; 5] = [
+        0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0,
+    ];
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16])
+                .rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) =
+            (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for i in 0..5 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+/// HMAC-SHA1（RFC 2104，分组长度 64 字节）。
+fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..20].copy_from_slice(&sha1(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    inner.extend(key_block.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(message);
+    let inner_hash = sha1(&inner);
+    let mut outer = Vec::with_capacity(64 + 20);
+    outer.extend(key_block.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&inner_hash);
+    sha1(&outer)
+}
+
+/// SIP004 子密钥 = HKDF-SHA1(主密钥, salt, info="ss-subkey")。
+fn hkdf_sha1_subkey(master_key: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
+    // Extract：PRK = HMAC-SHA1(salt, 主密钥)
+    let prk = hmac_sha1(salt, master_key);
+    // Expand：T(i) = HMAC-SHA1(PRK, T(i-1) || info || i)
+    let mut output = Vec::with_capacity(key_len + 20);
+    let mut previous: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while output.len() < key_len {
+        let mut input = previous.clone();
+        input.extend_from_slice(b"ss-subkey");
+        input.push(counter);
+        previous = hmac_sha1(&prk, &input).to_vec();
+        output.extend_from_slice(&previous);
+        counter += 1;
+    }
+    output.truncate(key_len);
+    output
+}
+
+// MARK: BLAKE3（hash / derive_key 模式，keyed 模式不需要）
+
+mod blake3 {
+    const IV: [u32; 8] = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    ];
+    const MSG_PERMUTATION: [usize; 16] =
+        [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    const CHUNK_START: u32 = 1;
+    const CHUNK_END: u32 = 2;
+    const PARENT: u32 = 4;
+    const ROOT: u32 = 8;
+    const DERIVE_KEY_CONTEXT: u32 = 32;
+    const DERIVE_KEY_MATERIAL: u32 = 64;
+
+    /// 普通哈希，输出 out_len 字节（XOF）。
+    pub fn hash(input: &[u8], out_len: usize) -> Vec<u8> {
+        output(input, IV, 0).root_bytes(out_len)
+    }
+
+    /// derive_key 模式：先以 DERIVE_KEY_CONTEXT 哈希 context
+    /// 字符串得到 context key，再以 DERIVE_KEY_MATERIAL 哈希
+    /// key material。context 须为硬编码应用专属字符串。
+    pub fn derive_key(
+        context: &str,
+        key_material: &[u8],
+        out_len: usize,
+    ) -> Vec<u8> {
+        let context_key =
+            output(context.as_bytes(), IV, DERIVE_KEY_CONTEXT)
+                .root_bytes(32);
+        let mut key_words = [0u32; 8];
+        for i in 0..8 {
+            key_words[i] = u32::from_le_bytes([
+                context_key[i * 4],
+                context_key[i * 4 + 1],
+                context_key[i * 4 + 2],
+                context_key[i * 4 + 3],
+            ]);
+        }
+        output(key_material, key_words, DERIVE_KEY_MATERIAL)
+            .root_bytes(out_len)
+    }
+
+    /// 一个节点的输出对象：压缩函数输入参数打包，chaining
+    /// value 与 root 输出都由它推导。
+    struct Output {
+        input_cv: [u32; 8],
+        block: [u8; 64],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    }
+
+    impl Output {
+        fn chaining_value(&self) -> [u32; 8] {
+            let words = compress(
+                &self.input_cv,
+                &self.block,
+                self.counter,
+                self.block_len,
+                self.flags,
+            );
+            let mut cv = [0u32; 8];
+            cv.copy_from_slice(&words[..8]);
+            cv
+        }
+
+        fn root_bytes(&self, out_len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(out_len + 64);
+            let mut output_counter: u64 = 0;
+            while out.len() < out_len {
+                let words = compress(
+                    &self.input_cv,
+                    &self.block,
+                    output_counter,
+                    self.block_len,
+                    self.flags | ROOT,
+                );
+                for word in words {
+                    out.extend_from_slice(&word.to_le_bytes());
+                }
+                output_counter += 1;
+            }
+            out.truncate(out_len);
+            out
+        }
+    }
+
+    /// 整棵树的根输出对象：输入按 1024 字节 chunk 切分，左到
+    /// 右合并（非末尾 chunk 的 CV 入栈，栈深由已合并 chunk
+    /// 总数的二进制尾随零决定，官方增量合并规则）。
+    fn output(input: &[u8], key_words: [u32; 8], flags: u32) -> Output {
+        let chunks: Vec<&[u8]> = if input.is_empty() {
+            vec![&[]]
+        } else {
+            input.chunks(1024).collect()
+        };
+        let mut stack: Vec<[u32; 8]> = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let chunk_output =
+                chunk_output(chunk, index as u64, key_words, flags);
+            if index == chunks.len() - 1 {
+                let mut result = chunk_output;
+                while let Some(left) = stack.pop() {
+                    result = parent_output(
+                        &left,
+                        &result.chaining_value(),
+                        key_words,
+                        flags,
+                    );
+                }
+                return result;
+            }
+            let mut cv = chunk_output.chaining_value();
+            let mut total_chunks = index + 1;
+            while total_chunks & 1 == 0 {
+                let left = stack.pop().expect("blake3 stack");
+                cv = parent_output(&left, &cv, key_words, flags)
+                    .chaining_value();
+                total_chunks >>= 1;
+            }
+            stack.push(cv);
+        }
+        unreachable!("chunks 非空")
+    }
+
+    fn chunk_output(
+        chunk: &[u8],
+        counter: u64,
+        key_words: [u32; 8],
+        flags: u32,
+    ) -> Output {
+        let blocks: Vec<&[u8]> = if chunk.is_empty() {
+            vec![&[]]
+        } else {
+            chunk.chunks(64).collect()
+        };
+        let mut cv = key_words;
+        for (index, block) in blocks.iter().enumerate() {
+            let mut block_flags = flags;
+            if index == 0 {
+                block_flags |= CHUNK_START;
+            }
+            let mut padded = [0u8; 64];
+            padded[..block.len()].copy_from_slice(block);
+            if index == blocks.len() - 1 {
+                return Output {
+                    input_cv: cv,
+                    block: padded,
+                    counter,
+                    block_len: block.len() as u32,
+                    flags: block_flags | CHUNK_END,
+                };
+            }
+            let words =
+                compress(&cv, &padded, counter, 64, block_flags);
+            cv.copy_from_slice(&words[..8]);
+        }
+        unreachable!("blocks 非空")
+    }
+
+    fn parent_output(
+        left_cv: &[u32; 8],
+        right_cv: &[u32; 8],
+        key_words: [u32; 8],
+        flags: u32,
+    ) -> Output {
+        let mut block = [0u8; 64];
+        for (i, word) in left_cv.iter().chain(right_cv.iter()).enumerate()
+        {
+            block[i * 4..i * 4 + 4]
+                .copy_from_slice(&word.to_le_bytes());
+        }
+        Output {
+            input_cv: key_words,
+            block,
+            counter: 0,
+            block_len: 64,
+            flags: flags | PARENT,
+        }
+    }
+
+    /// 压缩函数：7 轮 G 函数，消息字每轮按固定置换重排。
+    fn compress(
+        cv: &[u32; 8],
+        block: &[u8; 64],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    ) -> [u32; 16] {
+        let mut message = [0u32; 16];
+        for i in 0..16 {
+            message[i] = u32::from_le_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        let mut state: [u32; 16] = [
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+            IV[0], IV[1], IV[2], IV[3],
+            counter as u32,
+            (counter >> 32) as u32,
+            block_len,
+            flags,
+        ];
+        for _ in 0..7 {
+            g(&mut state, 0, 4, 8, 12, message[0], message[1]);
+            g(&mut state, 1, 5, 9, 13, message[2], message[3]);
+            g(&mut state, 2, 6, 10, 14, message[4], message[5]);
+            g(&mut state, 3, 7, 11, 15, message[6], message[7]);
+            g(&mut state, 0, 5, 10, 15, message[8], message[9]);
+            g(&mut state, 1, 6, 11, 12, message[10], message[11]);
+            g(&mut state, 2, 7, 8, 13, message[12], message[13]);
+            g(&mut state, 3, 4, 9, 14, message[14], message[15]);
+            let mut permuted = [0u32; 16];
+            for i in 0..16 {
+                permuted[i] = message[MSG_PERMUTATION[i]];
+            }
+            message = permuted;
+        }
+        let mut out = [0u32; 16];
+        for i in 0..8 {
+            out[i] = state[i] ^ state[i + 8];
+            out[i + 8] = state[i + 8] ^ cv[i];
+        }
+        out
+    }
+
+    fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize,
+         x: u32, y: u32) {
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(x);
+        s[d] = (s[d] ^ s[a]).rotate_right(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(12);
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(y);
+        s[d] = (s[d] ^ s[a]).rotate_right(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(7);
+    }
+}
+
+/// SIP022 会话子密钥：BLAKE3 derive_key，输出截取 key_len。
+fn ss2022_session_subkey(
+    psk: &[u8],
+    salt: &[u8],
+    key_len: usize,
+) -> Vec<u8> {
+    let mut material = Vec::with_capacity(psk.len() + salt.len());
+    material.extend_from_slice(psk);
+    material.extend_from_slice(salt);
+    blake3::derive_key(
+        "shadowsocks 2022 session subkey",
+        &material,
+        key_len,
+    )
+}
+
+// MARK: AES 单块（FIPS 197，ECB 语义）
+//
+// 仅供协议规定的单块场景（SS2022 UDP separate header、
+// SIP023 identity header、旧流加密 CFB/CTR keystream）。
+// S-box 由 GF(2^8) 求逆 + 仿射变换在编译期生成。
+
+const fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut result: u8 = 0;
+    while b != 0 {
+        if b & 1 != 0 {
+            result ^= a;
+        }
+        a = if a & 0x80 != 0 { (a << 1) ^ 0x1B } else { a << 1 };
+        b >>= 1;
+    }
+    result
+}
+
+const fn gf_inverse(a: u8) -> u8 {
+    if a == 0 {
+        return 0;
+    }
+    let mut result: u8 = 1;
+    let mut base = a;
+    let mut exponent: u32 = 254;
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            result = gf_mul(result, base);
+        }
+        base = gf_mul(base, base);
+        exponent >>= 1;
+    }
+    result
+}
+
+const AES_SBOX: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let inv = gf_inverse(i as u8);
+        let mut s = inv;
+        let mut rot = 1u32;
+        while rot <= 4 {
+            s ^= (inv << rot) | (inv >> (8 - rot));
+            rot += 1;
+        }
+        table[i] = s ^ 0x63;
+        i += 1;
+    }
+    table
+};
+
+const AES_INV_SBOX: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[AES_SBOX[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+fn aes_expand_key(key: &[u8]) -> (Vec<[u8; 4]>, usize) {
+    debug_assert!(matches!(key.len(), 16 | 24 | 32));
+    let nk = key.len() / 4;
+    let rounds = nk + 6;
+    let mut words: Vec<[u8; 4]> = (0..nk)
+        .map(|i| [key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]])
+        .collect();
+    let mut rcon: u8 = 1;
+    for i in nk..(4 * (rounds + 1)) {
+        let mut temp = words[i - 1];
+        if i % nk == 0 {
+            temp = [
+                AES_SBOX[temp[1] as usize] ^ rcon,
+                AES_SBOX[temp[2] as usize],
+                AES_SBOX[temp[3] as usize],
+                AES_SBOX[temp[0] as usize],
+            ];
+            rcon = gf_mul(rcon, 2);
+        } else if nk > 6 && i % nk == 4 {
+            temp = temp.map(|b| AES_SBOX[b as usize]);
+        }
+        let prev = words[i - nk];
+        words.push([
+            prev[0] ^ temp[0],
+            prev[1] ^ temp[1],
+            prev[2] ^ temp[2],
+            prev[3] ^ temp[3],
+        ]);
+    }
+    (words, rounds)
+}
+
+fn aes_add_round_key(
+    state: &mut [u8; 16],
+    round_keys: &[[u8; 4]],
+    round: usize,
+) {
+    for column in 0..4 {
+        for row in 0..4 {
+            state[row + 4 * column] ^=
+                round_keys[round * 4 + column][row];
+        }
+    }
+}
+
+fn aes_shift_rows(state: &mut [u8; 16], inverse: bool) {
+    let old = *state;
+    for row in 0..4 {
+        for column in 0..4 {
+            let source = if inverse {
+                (column + 4 - row) % 4
+            } else {
+                (column + row) % 4
+            };
+            state[row + 4 * column] = old[row + 4 * source];
+        }
+    }
+}
+
+fn aes_mix_columns(state: &mut [u8; 16], inverse: bool) {
+    for column in 0..4 {
+        let a = [
+            state[4 * column],
+            state[1 + 4 * column],
+            state[2 + 4 * column],
+            state[3 + 4 * column],
+        ];
+        let mixed = if inverse {
+            [
+                gf_mul(a[0], 14) ^ gf_mul(a[1], 11)
+                    ^ gf_mul(a[2], 13) ^ gf_mul(a[3], 9),
+                gf_mul(a[0], 9) ^ gf_mul(a[1], 14)
+                    ^ gf_mul(a[2], 11) ^ gf_mul(a[3], 13),
+                gf_mul(a[0], 13) ^ gf_mul(a[1], 9)
+                    ^ gf_mul(a[2], 14) ^ gf_mul(a[3], 11),
+                gf_mul(a[0], 11) ^ gf_mul(a[1], 13)
+                    ^ gf_mul(a[2], 9) ^ gf_mul(a[3], 14),
+            ]
+        } else {
+            [
+                gf_mul(a[0], 2) ^ gf_mul(a[1], 3) ^ a[2] ^ a[3],
+                a[0] ^ gf_mul(a[1], 2) ^ gf_mul(a[2], 3) ^ a[3],
+                a[0] ^ a[1] ^ gf_mul(a[2], 2) ^ gf_mul(a[3], 3),
+                gf_mul(a[0], 3) ^ a[1] ^ a[2] ^ gf_mul(a[3], 2),
+            ]
+        };
+        for row in 0..4 {
+            state[row + 4 * column] = mixed[row];
+        }
+    }
+}
+
+/// AES-128/192/256 加密一个 16 字节块（state 列主序）。
+fn aes_block_encrypt(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    let (round_keys, rounds) = aes_expand_key(key);
+    let mut state = *block;
+    aes_add_round_key(&mut state, &round_keys, 0);
+    for round in 1..rounds {
+        for byte in state.iter_mut() {
+            *byte = AES_SBOX[*byte as usize];
+        }
+        aes_shift_rows(&mut state, false);
+        aes_mix_columns(&mut state, false);
+        aes_add_round_key(&mut state, &round_keys, round);
+    }
+    for byte in state.iter_mut() {
+        *byte = AES_SBOX[*byte as usize];
+    }
+    aes_shift_rows(&mut state, false);
+    aes_add_round_key(&mut state, &round_keys, rounds);
+    state
+}
+
+/// AES-128/192/256 解密一个 16 字节块。
+fn aes_block_decrypt(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    let (round_keys, rounds) = aes_expand_key(key);
+    let mut state = *block;
+    aes_add_round_key(&mut state, &round_keys, rounds);
+    for round in (1..rounds).rev() {
+        aes_shift_rows(&mut state, true);
+        for byte in state.iter_mut() {
+            *byte = AES_INV_SBOX[*byte as usize];
+        }
+        aes_add_round_key(&mut state, &round_keys, round);
+        aes_mix_columns(&mut state, true);
+    }
+    aes_shift_rows(&mut state, true);
+    for byte in state.iter_mut() {
+        *byte = AES_INV_SBOX[*byte as usize];
+    }
+    aes_add_round_key(&mut state, &round_keys, 0);
+    state
+}
+
+/// base64 解码：标准与 URL-safe 字母表均可，padding 可省略；
+/// 长度 % 4 == 1 或含非法字符报错。
+fn base64_decode(raw: &str) -> Result<Vec<u8>, String> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'=' {
+        end -= 1;
+    }
+    if bytes.len() - end > 2 || end % 4 == 1 {
+        return Err("base64 长度非法".into());
+    }
+    let mut out = Vec::with_capacity(end * 3 / 4 + 3);
+    let mut acc: u32 = 0;
+    let mut acc_bits: u32 = 0;
+    for &byte in &bytes[..end] {
+        let v = value(byte).ok_or("base64 含非法字符")?;
+        acc = (acc << 6) | v;
+        acc_bits += 6;
+        if acc_bits >= 8 {
+            acc_bits -= 8;
+            out.push((acc >> acc_bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+// MARK: - AEAD 原语
+
+/// nonce：12 字节小端计数器（低 8 字节为计数器，其余为 0）。
+fn nonce_bytes(counter: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[..8].copy_from_slice(&counter.to_le_bytes());
+    nonce
+}
+
+/// AEAD seal，返回 ciphertext || tag（16 字节），无 AAD。
+fn aead_seal(
+    cipher: CipherKind,
+    key: &[u8],
+    nonce: &[u8; 12],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    let payload = Payload {
+        msg: plaintext,
+        aad: &[],
+    };
+    let result = match cipher {
+        CipherKind::Aes128 => Aes128Gcm::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .encrypt(nonce.into(), payload),
+        // aes-gcm crate 只导出 128/256 别名，192 走自研
+        // AES-GCM（GHASH + CTR，见 aes_gcm_manual）。
+        CipherKind::Aes192 => {
+            return Ok(aes_gcm_seal_manual(key, nonce, plaintext))
+        }
+        CipherKind::Aes256 => Aes256Gcm::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .encrypt(nonce.into(), payload),
+        CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .encrypt(nonce.into(), payload),
+    };
+    result.map_err(|_| "ss AEAD 加密失败".to_string())
+}
+
+/// AEAD open（ciphertext || tag），tag 校验失败报错。
+fn aead_open(
+    cipher: CipherKind,
+    key: &[u8],
+    nonce: &[u8; 12],
+    sealed: &[u8],
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    if sealed.len() < TAG_LEN {
+        return Err(format!("ss {what}过短"));
+    }
+    let payload = Payload {
+        msg: sealed,
+        aad: &[],
+    };
+    let result = match cipher {
+        CipherKind::Aes128 => Aes128Gcm::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .decrypt(nonce.into(), payload),
+        CipherKind::Aes192 => {
+            return aes_gcm_open_manual(key, nonce, sealed, what)
+        }
+        CipherKind::Aes256 => Aes256Gcm::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .decrypt(nonce.into(), payload),
+        CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .decrypt(nonce.into(), payload),
+    };
+    result.map_err(|_| {
+        format!("ss {what}解密校验失败（密码或 encrypt-method 可能不正确）")
+    })
+}
+
+/// 自研 AES-GCM（NIST SP 800-38D，无 AAD）：aes-gcm crate
+/// 只导出 Aes128Gcm/Aes256Gcm 别名，aes-192-gcm 走此路径
+/// （基于本文件 AES 单块）。与 crate 实现的等价性由单元
+/// 测试以 128/256 密钥交叉验证。
+fn aes_gcm_seal_manual(
+    key: &[u8],
+    nonce: &[u8; 12],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let ciphertext = aes_gcm_ctr(key, nonce, plaintext);
+    let tag = aes_gcm_tag(key, nonce, &ciphertext);
+    let mut out = ciphertext;
+    out.extend_from_slice(&tag);
+    out
+}
+
+fn aes_gcm_open_manual(
+    key: &[u8],
+    nonce: &[u8; 12],
+    sealed: &[u8],
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    if sealed.len() < TAG_LEN {
+        return Err(format!("ss {what}过短"));
+    }
+    let (ciphertext, tag) = sealed.split_at(sealed.len() - TAG_LEN);
+    let expected = aes_gcm_tag(key, nonce, ciphertext);
+    let mut diff = 0u8;
+    for i in 0..TAG_LEN {
+        diff |= expected[i] ^ tag[i];
+    }
+    if diff != 0 {
+        return Err(format!(
+            "ss {what}解密校验失败（密码或 encrypt-method 可能不正确）"
+        ));
+    }
+    Ok(aes_gcm_ctr(key, nonce, ciphertext))
+}
+
+/// GCM CTR：计数器块 nonce || counter32（大端），明文块从
+/// counter=2 起。
+fn aes_gcm_ctr(key: &[u8], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter: u32 = 2;
+    for chunk in data.chunks(16) {
+        let mut block = [0u8; 16];
+        block[..12].copy_from_slice(nonce);
+        block[12..].copy_from_slice(&counter.to_be_bytes());
+        counter = counter.wrapping_add(1);
+        let keystream = aes_block_encrypt(key, &block);
+        out.extend(
+            chunk
+                .iter()
+                .zip(keystream.iter())
+                .map(|(a, b)| a ^ b),
+        );
+    }
+    out
+}
+
+fn aes_gcm_tag(
+    key: &[u8],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+) -> [u8; 16] {
+    let h = aes_block_encrypt(key, &[0u8; 16]);
+    // GHASH：AAD 为空，输入为密文块（尾块补零）+ 长度块
+    // [aad_bits=0 || ct_bits]。
+    let mut y: u128 = 0;
+    let h128 = u128::from_be_bytes(h);
+    for chunk in ciphertext.chunks(16) {
+        let mut block = [0u8; 16];
+        block[..chunk.len()].copy_from_slice(chunk);
+        y = gf128_mul(y ^ u128::from_be_bytes(block), h128);
+    }
+    let len_block = (ciphertext.len() as u128 * 8) as u128;
+    y = gf128_mul(y ^ len_block, h128);
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+    let mask = aes_block_encrypt(key, &j0);
+    let s = y.to_be_bytes();
+    let mut tag = [0u8; 16];
+    for i in 0..16 {
+        tag[i] = s[i] ^ mask[i];
+    }
+    tag
+}
+
+/// GF(2^128) 乘法（GCM 约定：位反射表示，约简多项式
+/// x^128 + x^7 + x^2 + x + 1）。
+fn gf128_mul(x: u128, y: u128) -> u128 {
+    const R: u128 = 0xE100_0000_0000_0000_0000_0000_0000_0000;
+    let mut z: u128 = 0;
+    let mut v = y;
+    for i in 0..128 {
+        if (x >> (127 - i)) & 1 == 1 {
+            z ^= v;
+        }
+        if v & 1 == 1 {
+            v = (v >> 1) ^ R;
+        } else {
+            v >>= 1;
+        }
+    }
+    z
+}
+
+/// XChaCha20-Poly1305 seal（SS2022 ChaCha UDP，24B nonce）。
+fn xchacha_seal(
+    key: &[u8],
+    nonce: &[u8; 24],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    XChaCha20Poly1305::new_from_slice(key)
+        .map_err(|e| e.to_string())?
+        .encrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad: &[],
+            },
+        )
+        .map_err(|_| "ss 2022 UDP 加密失败".to_string())
+}
+
+fn xchacha_open(
+    key: &[u8],
+    nonce: &[u8; 24],
+    sealed: &[u8],
+) -> Result<Vec<u8>, String> {
+    if sealed.len() < TAG_LEN {
+        return Err("ss 2022 UDP 响应过短".into());
+    }
+    XChaCha20Poly1305::new_from_slice(key)
+        .map_err(|e| e.to_string())?
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: sealed,
+                aad: &[],
+            },
+        )
+        .map_err(|_| {
+            "ss 2022 UDP 响应解密校验失败（PSK 或 encrypt-method \
+             可能不正确）"
+                .to_string()
+        })
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// SIP022 时间戳须在 ±30 秒内（防重放）。
+fn validate_timestamp(bytes: &[u8], now: u64) -> Result<(), String> {
+    if bytes.len() != 8 {
+        return Err("ss 2022 时间戳长度异常".into());
+    }
+    let mut seconds: u64 = 0;
+    for &byte in bytes {
+        seconds = (seconds << 8) | byte as u64;
+    }
+    let diff = (now as i64).abs_diff(seconds as i64);
+    if diff > TIMESTAMP_TOLERANCE_SECS as u64 {
+        return Err(format!(
+            "ss 2022 时间戳偏差 {diff} 秒超过 30 秒（疑似重放或时钟不同步）"
+        ));
+    }
+    Ok(())
+}
+
+// MARK: - 旧流加密 cipher
+
+/// 旧流加密器（加密 = 解密 XOR keystream；CFB 需反馈密文）。
+struct LegacyCipher {
+    spec: LegacySpec,
+    key: Vec<u8>,
+    iv: Vec<u8>,
+    keystream: Vec<u8>,
+    offset: usize,
+    counter: u64,
+    /// CFB 当前块已产生的密文字节（跨 process 累积，满 16
+    /// 字节即下一块反馈寄存器）。
+    cfb_feedback: Vec<u8>,
+    rc4_state: [u8; 256],
+    rc4_i: usize,
+    rc4_j: usize,
+}
+
+impl LegacyCipher {
+    fn new(spec: LegacySpec, key: Vec<u8>, iv: Vec<u8>) -> Self {
+        let mut rc4_state = [0u8; 256];
+        for (i, slot) in rc4_state.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        if spec.kind == LegacyKind::Rc4Md5 {
+            let mut material = key.clone();
+            material.extend_from_slice(&iv);
+            let session_key = md5(&material);
+            let mut j = 0usize;
+            for i in 0..256 {
+                j = (j + rc4_state[i] as usize
+                    + session_key[i % session_key.len()] as usize)
+                    & 0xFF;
+                rc4_state.swap(i, j);
+            }
+        }
+        Self {
+            spec,
+            key,
+            iv,
+            keystream: Vec::new(),
+            offset: 0,
+            counter: 0,
+            cfb_feedback: Vec::new(),
+            rc4_state,
+            rc4_i: 0,
+            rc4_j: 0,
+        }
+    }
+
+    fn process(&mut self, data: &[u8], encrypting: bool) -> Vec<u8> {
+        if self.spec.kind == LegacyKind::AesCfb {
+            return self.process_cfb(data, encrypting);
+        }
+        let mut out = vec![0u8; data.len()];
+        for (index, &byte) in data.iter().enumerate() {
+            if self.offset >= self.keystream.len() {
+                self.keystream = self.next_keystream_block();
+                self.offset = 0;
+            }
+            out[index] = byte ^ self.keystream[self.offset];
+            self.offset += 1;
+        }
+        out
+    }
+
+    /// CFB128：keystream = AES(prev ciphertext block)。
+    fn process_cfb(&mut self, data: &[u8], encrypting: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut index = 0;
+        while index < data.len() {
+            if self.offset >= self.keystream.len() {
+                let mut block = [0u8; 16];
+                block.copy_from_slice(&self.iv[..16]);
+                self.keystream =
+                    aes_block_encrypt(&self.key, &block).to_vec();
+                self.offset = 0;
+            }
+            let take = (16 - self.offset).min(data.len() - index);
+            let mut block_out = Vec::with_capacity(take);
+            for i in 0..take {
+                block_out
+                    .push(data[index + i] ^ self.keystream[self.offset + i]);
+            }
+            // 反馈：加密用输出密文，解密用输入密文。跨调用分片
+            // 时累积本块已产生的全部密文字节，满 16 即下一块
+            // 反馈寄存器（分片边界非 16 倍数时不失步）。
+            if encrypting {
+                self.cfb_feedback.extend_from_slice(&block_out);
+            } else {
+                self.cfb_feedback
+                    .extend_from_slice(&data[index..index + take]);
+            }
+            if self.cfb_feedback.len() == 16 {
+                self.iv = std::mem::take(&mut self.cfb_feedback);
+            }
+            out.extend_from_slice(&block_out);
+            self.offset += take;
+            index += take;
+        }
+        out
+    }
+
+    fn next_keystream_block(&mut self) -> Vec<u8> {
+        match self.spec.kind {
+            LegacyKind::AesCtr => {
+                // CTR：IV 作 128 位大端计数器 + counter。
+                let mut block = [0u8; 16];
+                block.copy_from_slice(&self.iv[..16]);
+                let mut carry = self.counter;
+                let mut position = 15isize;
+                while carry > 0 && position >= 0 {
+                    let sum = block[position as usize] as u64
+                        + (carry & 0xFF);
+                    block[position as usize] = sum as u8;
+                    carry = (carry >> 8) + (sum >> 8);
+                    position -= 1;
+                }
+                self.counter += 1;
+                aes_block_encrypt(&self.key, &block).to_vec()
+            }
+            LegacyKind::ChaCha20 => {
+                let counter = self.counter;
+                self.counter += 1;
+                chacha_block(&self.key, &self.iv, counter, false)
+            }
+            LegacyKind::ChaCha20Ietf => {
+                let counter = self.counter;
+                self.counter += 1;
+                chacha_block(&self.key, &self.iv, counter, true)
+            }
+            LegacyKind::Salsa20 => {
+                let counter = self.counter;
+                self.counter += 1;
+                salsa_block(&self.key, &self.iv, counter)
+            }
+            LegacyKind::Rc4Md5 => {
+                let mut out = vec![0u8; 1024];
+                for slot in out.iter_mut() {
+                    self.rc4_i = (self.rc4_i + 1) & 0xFF;
+                    self.rc4_j = (self.rc4_j
+                        + self.rc4_state[self.rc4_i] as usize)
+                        & 0xFF;
+                    self.rc4_state.swap(self.rc4_i, self.rc4_j);
+                    let sum = (self.rc4_state[self.rc4_i] as usize
+                        + self.rc4_state[self.rc4_j] as usize)
+                        & 0xFF;
+                    *slot = self.rc4_state[sum];
+                }
+                out
+            }
+            LegacyKind::AesCfb => vec![0u8; 16],
+        }
+    }
+}
+
+fn le_words(data: &[u8]) -> Vec<u32> {
+    data.chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn words_to_bytes(words: &[u32; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(7);
+}
+
+/// ChaCha20 块：ietf=true 为 12B nonce + 32 位计数器，
+/// 否则为原始 8B nonce + 64 位计数器。
+fn chacha_block(
+    key: &[u8],
+    nonce: &[u8],
+    counter: u64,
+    ietf: bool,
+) -> Vec<u8> {
+    let mut state: [u32; 16] = [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    state[4..12].copy_from_slice(&le_words(key));
+    if ietf {
+        state[12] = counter as u32;
+        state[13..16].copy_from_slice(&le_words(nonce));
+    } else {
+        state[12] = counter as u32;
+        state[13] = (counter >> 32) as u32;
+        state[14..16].copy_from_slice(&le_words(nonce));
+    }
+    let initial = state;
+    for _ in 0..10 {
+        quarter_round(&mut state, 0, 4, 8, 12);
+        quarter_round(&mut state, 1, 5, 9, 13);
+        quarter_round(&mut state, 2, 6, 10, 14);
+        quarter_round(&mut state, 3, 7, 11, 15);
+        quarter_round(&mut state, 0, 5, 10, 15);
+        quarter_round(&mut state, 1, 6, 11, 12);
+        quarter_round(&mut state, 2, 7, 8, 13);
+        quarter_round(&mut state, 3, 4, 9, 14);
+    }
+    for i in 0..16 {
+        state[i] = state[i].wrapping_add(initial[i]);
+    }
+    words_to_bytes(&state)
+}
+
+/// Salsa20 块（8B nonce + 64 位计数器）。
+fn salsa_block(key: &[u8], nonce: &[u8], counter: u64) -> Vec<u8> {
+    let k = le_words(key);
+    let n = le_words(nonce);
+    let mut s: [u32; 16] = [
+        0x61707865, k[0], k[1], k[2],
+        k[3], 0x3320646e, n[0], n[1],
+        counter as u32, (counter >> 32) as u32,
+        0x79622d32, k[4], k[5], k[6],
+        k[7], 0x6b206574,
+    ];
+    let initial = s;
+    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        s[b] ^= s[a].wrapping_add(s[d]).rotate_left(7);
+        s[c] ^= s[b].wrapping_add(s[a]).rotate_left(9);
+        s[d] ^= s[c].wrapping_add(s[b]).rotate_left(13);
+        s[a] ^= s[d].wrapping_add(s[c]).rotate_left(18);
+    }
+    for _ in 0..10 {
+        qr(&mut s, 0, 4, 8, 12);
+        qr(&mut s, 5, 9, 13, 1);
+        qr(&mut s, 10, 14, 2, 6);
+        qr(&mut s, 15, 3, 7, 11);
+        qr(&mut s, 0, 1, 2, 3);
+        qr(&mut s, 5, 6, 7, 4);
+        qr(&mut s, 10, 11, 8, 9);
+        qr(&mut s, 15, 12, 13, 14);
+    }
+    for i in 0..16 {
+        s[i] = s[i].wrapping_add(initial[i]);
+    }
+    words_to_bytes(&s)
+}
+
+// MARK: - TCP 编解码状态机
+
+/// 发送侧编码器（首包已由 build_initial 发出）。
+enum Encoder {
+    Aead {
+        method: Method,
+        key: Vec<u8>,
+        nonce: u64,
+        max_chunk: usize,
+    },
+    Legacy(LegacyCipher),
+}
+
+impl Encoder {
+    fn max_chunk(&self) -> usize {
+        match self {
+            Encoder::Aead { max_chunk, .. } => *max_chunk,
+            Encoder::Legacy(_) => LEGACY_MAX_CHUNK,
+        }
+    }
+
+    /// 加密一个分块（调用方保证 data.len() <= max_chunk()）。
+    fn encode(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        match self {
+            Encoder::Aead {
+                method,
+                key,
+                nonce,
+                ..
+            } => {
+                let len_bytes = (data.len() as u16).to_be_bytes();
+                let mut out = aead_seal(
+                    method.cipher,
+                    key,
+                    &nonce_bytes(*nonce),
+                    &len_bytes,
+                )?;
+                *nonce += 1;
+                out.extend(aead_seal(
+                    method.cipher,
+                    key,
+                    &nonce_bytes(*nonce),
+                    data,
+                )?);
+                *nonce += 1;
+                Ok(out)
+            }
+            Encoder::Legacy(cipher) => Ok(cipher.process(data, true)),
+        }
+    }
+}
+
+/// 接收侧解码阶段（AEAD / SS2022）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Salt,
+    /// SS2022 响应固定头。
+    FixedHeader,
+    Length,
+    Payload(usize),
+}
+
+/// 接收侧解码器：从 wire 缓冲推进一格，容忍任意 TCP 分片。
+enum Decoder {
+    Aead {
+        method: Method,
+        /// SIP004 为主密钥，SIP022 为 uPSK。
+        base_key: Vec<u8>,
+        /// SS2022 请求 salt（响应固定头回显校验用）。
+        request_salt: Vec<u8>,
+        stage: Stage,
+        key: Option<Vec<u8>>,
+        nonce: u64,
+    },
+    Legacy {
+        spec: LegacySpec,
+        key: Vec<u8>,
+        cipher: Option<LegacyCipher>,
+    },
+}
+
+impl Decoder {
+    /// 对端关闭时是否恰好停在帧边界（干净 EOF）。wire 为尚未
+    /// 消费的密文字节数。
+    fn at_boundary(&self, wire_len: usize) -> bool {
+        if wire_len != 0 {
+            return false;
+        }
+        match self {
+            Decoder::Aead { stage, .. } => {
+                // Salt 阶段 0 字节 = 服务端未发任何数据就关闭，
+                // 按正常关闭处理（上层结束连接）。
+                matches!(stage, Stage::Salt | Stage::Length)
+            }
+            Decoder::Legacy { .. } => true,
+        }
+    }
+
+    /// 推进一格：消耗 wire 前缀，解密明文追加到 plain。
+    /// 返回是否消耗了字节（false = 需要更多密文）。
+    fn step(
+        &mut self,
+        wire: &mut Vec<u8>,
+        plain: &mut Vec<u8>,
+    ) -> Result<bool, String> {
+        match self {
+            Decoder::Legacy { spec, key, cipher } => {
+                if cipher.is_none() {
+                    if wire.len() < spec.iv_len {
+                        return Ok(false);
+                    }
+                    let iv: Vec<u8> = wire.drain(..spec.iv_len).collect();
+                    *cipher = Some(LegacyCipher::new(
+                        *spec,
+                        key.clone(),
+                        iv,
+                    ));
+                    return Ok(true);
+                }
+                if wire.is_empty() {
+                    return Ok(false);
+                }
+                let chunk = std::mem::take(wire);
+                let decrypted = cipher
+                    .as_mut()
+                    .expect("legacy cipher")
+                    .process(&chunk, false);
+                plain.extend_from_slice(&decrypted);
+                Ok(true)
+            }
+            Decoder::Aead {
+                method,
+                base_key,
+                request_salt,
+                stage,
+                key,
+                nonce,
+            } => match *stage {
+                Stage::Salt => {
+                    if wire.len() < method.key_len {
+                        return Ok(false);
+                    }
+                    let salt: Vec<u8> =
+                        wire.drain(..method.key_len).collect();
+                    *key = Some(if method.is2022 {
+                        ss2022_session_subkey(
+                            base_key,
+                            &salt,
+                            method.key_len,
+                        )
+                    } else {
+                        hkdf_sha1_subkey(
+                            base_key,
+                            &salt,
+                            method.key_len,
+                        )
+                    });
+                    *stage = if method.is2022 {
+                        Stage::FixedHeader
+                    } else {
+                        Stage::Length
+                    };
+                    Ok(true)
+                }
+                Stage::FixedHeader => {
+                    // type(1) + timestamp(8) + 请求 salt 回显
+                    // (key_len) + 首个载荷长度(2)
+                    let plain_len = 1 + 8 + method.key_len + 2;
+                    let need = plain_len + TAG_LEN;
+                    if wire.len() < need {
+                        return Ok(false);
+                    }
+                    let sealed: Vec<u8> = wire.drain(..need).collect();
+                    let head = aead_open(
+                        method.cipher,
+                        key.as_deref().expect("recv key"),
+                        &nonce_bytes(*nonce),
+                        &sealed,
+                        "2022 响应固定头",
+                    )?;
+                    *nonce += 1;
+                    if head.len() != plain_len || head[0] != 1 {
+                        return Err("ss 2022 响应头 type 不符".into());
+                    }
+                    validate_timestamp(&head[1..9], now_secs())?;
+                    if head[9..9 + method.key_len] != request_salt[..] {
+                        return Err(
+                            "ss 2022 响应头请求 salt 回显不符（疑似重放）"
+                                .into(),
+                        );
+                    }
+                    let len = u16::from_be_bytes([
+                        head[plain_len - 2],
+                        head[plain_len - 1],
+                    ]) as usize;
+                    *stage = Stage::Payload(len);
+                    Ok(true)
+                }
+                Stage::Length => {
+                    let need = 2 + TAG_LEN;
+                    if wire.len() < need {
+                        return Ok(false);
+                    }
+                    let sealed: Vec<u8> = wire.drain(..need).collect();
+                    let len_bytes = aead_open(
+                        method.cipher,
+                        key.as_deref().expect("recv key"),
+                        &nonce_bytes(*nonce),
+                        &sealed,
+                        "长度块",
+                    )?;
+                    *nonce += 1;
+                    if len_bytes.len() != 2 {
+                        return Err("ss 长度块解密异常".into());
+                    }
+                    let len =
+                        u16::from_be_bytes([len_bytes[0], len_bytes[1]])
+                            as usize;
+                    if !method.is2022 && len > AEAD_MAX_CHUNK {
+                        return Err(format!(
+                            "ss payload 长度超限：{len}（密码或方法可能不正确）"
+                        ));
+                    }
+                    *stage = Stage::Payload(len);
+                    Ok(true)
+                }
+                Stage::Payload(len) => {
+                    let need = len + TAG_LEN;
+                    if wire.len() < need {
+                        return Ok(false);
+                    }
+                    let sealed: Vec<u8> = wire.drain(..need).collect();
+                    let decrypted = aead_open(
+                        method.cipher,
+                        key.as_deref().expect("recv key"),
+                        &nonce_bytes(*nonce),
+                        &sealed,
+                        "payload 块",
+                    )?;
+                    *nonce += 1;
+                    if decrypted.len() != len {
+                        return Err("ss payload 解密长度不符".into());
+                    }
+                    plain.extend_from_slice(&decrypted);
+                    *stage = Stage::Length;
+                    Ok(true)
+                }
+            },
+        }
+    }
+}
+
+/// SIP023 TCP identity headers：每 iPSK 一层 16B，
+/// subkey=BLAKE3-derive("shadowsocks 2022 identity subkey",
+/// iPSK||salt)，明文=BLAKE3(nextPSK)[:16]，AES 单块加密。
+fn tcp_identity_headers(chain: &[Vec<u8>], salt: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if chain.len() <= 1 {
+        return out;
+    }
+    for i in 0..chain.len() - 1 {
+        let mut material = chain[i].clone();
+        material.extend_from_slice(salt);
+        let subkey = blake3::derive_key(
+            "shadowsocks 2022 identity subkey",
+            &material,
+            chain[i].len(),
+        );
+        let hash = blake3::hash(&chain[i + 1], 16);
+        let mut plain = [0u8; 16];
+        plain.copy_from_slice(&hash);
+        out.extend_from_slice(&aes_block_encrypt(&subkey, &plain));
+    }
+    out
+}
+
+/// SIP023 UDP identity headers：明文 =
+/// BLAKE3(nextPSK)[:16] XOR (sessionID||packetID)，以 iPSK
+/// 本身 AES 单块加密。
+fn udp_identity_headers(
+    chain: &[Vec<u8>],
+    separate_plain: &[u8; 16],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    if chain.len() <= 1 {
+        return out;
+    }
+    for i in 0..chain.len() - 1 {
+        let hash = blake3::hash(&chain[i + 1], 16);
+        let mut plain = [0u8; 16];
+        for j in 0..16 {
+            plain[j] = hash[j] ^ separate_plain[j];
+        }
+        out.extend_from_slice(&aes_block_encrypt(&chain[i], &plain));
+    }
+    out
+}
+
+/// 构造首包字节与收发状态机。SS2022 无初始载荷时 padding
+/// 必须非零，取 1..=64 随机（探测防护要求首包一次写出，
+/// 调用方 write_all 整个 initial）。
+fn build_initial(
+    prepared: &Prepared,
+    address_header: &[u8],
+) -> (Vec<u8>, Encoder, Decoder) {
+    match prepared {
+        Prepared::Aead { method, master_key } => {
+            let salt = crate::random_bytes(method.key_len);
+            let send_key = hkdf_sha1_subkey(
+                master_key,
+                &salt,
+                method.key_len,
+            );
+            let mut encoder = Encoder::Aead {
+                method: *method,
+                key: send_key,
+                nonce: 0,
+                max_chunk: AEAD_MAX_CHUNK,
+            };
+            let chunk = encoder
+                .encode(address_header)
+                .expect("ss 首包加密");
+            let mut wire = salt;
+            wire.extend_from_slice(&chunk);
+            let decoder = Decoder::Aead {
+                method: *method,
+                base_key: master_key.clone(),
+                request_salt: Vec::new(),
+                stage: Stage::Salt,
+                key: None,
+                nonce: 0,
+            };
+            (wire, encoder, decoder)
+        }
+        Prepared::Ss2022 { method, chain } => {
+            let salt = crate::random_bytes(method.key_len);
+            let padding =
+                1 + (crate::random_bytes(1)[0] as usize % 64);
+            let wire = build_ss2022_initial(
+                *method,
+                chain,
+                address_header,
+                &salt,
+                padding,
+                now_secs(),
+            );
+            let upsk = chain.last().expect("psk chain");
+            let send_key = ss2022_session_subkey(
+                upsk,
+                &salt,
+                method.key_len,
+            );
+            let encoder = Encoder::Aead {
+                method: *method,
+                key: send_key,
+                // 固定头 nonce=0、变量头 nonce=1，后续 chunk 从 2 起。
+                nonce: 2,
+                max_chunk: SS2022_MAX_CHUNK,
+            };
+            let decoder = Decoder::Aead {
+                method: *method,
+                base_key: upsk.clone(),
+                request_salt: salt,
+                stage: Stage::Salt,
+                key: None,
+                nonce: 0,
+            };
+            (wire, encoder, decoder)
+        }
+        Prepared::Legacy { spec, key } => {
+            let iv = crate::random_bytes(spec.iv_len);
+            let mut cipher =
+                LegacyCipher::new(*spec, key.clone(), iv.clone());
+            let encrypted = cipher.process(address_header, true);
+            let mut wire = iv;
+            wire.extend_from_slice(&encrypted);
+            let decoder = Decoder::Legacy {
+                spec: *spec,
+                key: key.clone(),
+                cipher: None,
+            };
+            (wire, Encoder::Legacy(cipher), decoder)
+        }
+    }
+}
+
+/// SS2022 首包：salt + identity headers + AEAD(固定头) +
+/// AEAD(变量头)。固定头 type=0/timestamp/变量头长度；变量头
+/// 地址头 + padding 长度 + padding。
+fn build_ss2022_initial(
+    method: Method,
+    chain: &[Vec<u8>],
+    address_header: &[u8],
+    salt: &[u8],
+    padding_len: usize,
+    timestamp: u64,
+) -> Vec<u8> {
+    debug_assert!(padding_len <= MAX_PADDING);
+    let upsk = chain.last().expect("psk chain");
+    let key = ss2022_session_subkey(upsk, salt, method.key_len);
+    let mut variable = address_header.to_vec();
+    variable.extend_from_slice(&(padding_len as u16).to_be_bytes());
+    if padding_len > 0 {
+        variable.extend(crate::random_bytes(padding_len));
+    }
+    let mut fixed = vec![0u8]; // type = client stream
+    fixed.extend_from_slice(&timestamp.to_be_bytes());
+    fixed.extend_from_slice(&(variable.len() as u16).to_be_bytes());
+    let mut wire = salt.to_vec();
+    wire.extend(tcp_identity_headers(chain, salt));
+    wire.extend(
+        aead_seal(method.cipher, &key, &nonce_bytes(0), &fixed)
+            .expect("ss2022 固定头加密"),
+    );
+    wire.extend(
+        aead_seal(method.cipher, &key, &nonce_bytes(1), &variable)
+            .expect("ss2022 变量头加密"),
+    );
+    wire
+}
+
+// MARK: - TCP 流（AsyncRead + AsyncWrite）
+
+/// ss 隧道流：读方向流式解密分块，写方向加密分块。
+/// 缓冲有界：wire 只累积到下一帧所需长度（最大
+/// 0xFFFF+16）再加一次内层读（16KiB）；plain 至多一个
+/// payload 分块；写缓冲至多一个加密分块，上一分块未排空前
+/// poll_write 返回 Pending（背压）。半关闭：poll_shutdown
+/// 排空写缓冲后对内层流 shutdown，读方向不受影响。
+struct SsStream {
+    inner: BoxStream,
+    encoder: Encoder,
+    decoder: Decoder,
+    wire: Vec<u8>,
+    plain: Vec<u8>,
+    plain_pos: usize,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    /// 机会性 flush 时的写错误：数据已被 poll_write 接受，
+    /// 错误延迟到下一次 poll_write/flush/shutdown 报告，
+    /// 避免调用方重试导致重复发送。
+    write_error: Option<(std::io::ErrorKind, String)>,
+    eof: bool,
+    write_closed: bool,
+}
+
+impl SsStream {
+    fn new(inner: BoxStream, encoder: Encoder, decoder: Decoder) -> Self {
+        Self {
+            inner,
+            encoder,
+            decoder,
+            wire: Vec::new(),
+            plain: Vec::new(),
+            plain_pos: 0,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            write_error: None,
+            eof: false,
+            write_closed: false,
+        }
+    }
+
+    /// 尽量排空写缓冲。Ready(Ok) = 已排空；Pending = 内层
+    /// 背压（waker 已注册）；Ready(Err) = 内层写错误。
+    fn flush_write_buf(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.inner)
+                .poll_write(cx, &self.write_buf[self.write_pos..])
+            {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "ss 内层流写返回 0",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.write_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    fn take_write_error(&mut self) -> Option<std::io::Error> {
+        self.write_error
+            .take()
+            .map(|(kind, msg)| std::io::Error::new(kind, msg))
+    }
+}
+
+impl AsyncRead for SsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.plain_pos < this.plain.len() {
+                let n = (this.plain.len() - this.plain_pos)
+                    .min(buf.remaining());
+                buf.put_slice(
+                    &this.plain[this.plain_pos..this.plain_pos + n],
+                );
+                this.plain_pos += n;
+                if this.plain_pos == this.plain.len() {
+                    this.plain.clear();
+                    this.plain_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if this.eof {
+                return Poll::Ready(Ok(()));
+            }
+            match this.decoder.step(&mut this.wire, &mut this.plain) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        e,
+                    )));
+                }
+            }
+            // 需要更多密文。
+            let mut tmp = [0u8; 16 * 1024];
+            let mut read_buf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf)
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let n = read_buf.filled().len();
+                    if n == 0 {
+                        if this.decoder.at_boundary(this.wire.len()) {
+                            this.eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "ss 连接被截断（残留 {} 字节密文）",
+                                this.wire.len()
+                            ),
+                        )));
+                    }
+                    this.wire.extend_from_slice(&tmp[..n]);
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.write_closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "ss 流已半关闭写方向",
+            )));
+        }
+        if let Some(e) = self.take_write_error() {
+            return Poll::Ready(Err(e));
+        }
+        // 背压：上一加密分块未排空前不接受新数据。
+        match self.flush_write_buf(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(self.encoder.max_chunk());
+        match self.encoder.encode(&buf[..take]) {
+            Ok(wire) => {
+                self.write_buf = wire;
+                self.write_pos = 0;
+            }
+            Err(e) => {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e,
+                )));
+            }
+        }
+        // 机会性 flush：错误延迟报告（数据已被接受）。
+        if let Poll::Ready(Err(e)) = self.flush_write_buf(cx) {
+            self.write_error = Some((e.kind(), e.to_string()));
+        }
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(e) = self.take_write_error() {
+            return Poll::Ready(Err(e));
+        }
+        match self.flush_write_buf(cx) {
+            Poll::Ready(Ok(())) => {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(e) = self.take_write_error() {
+            return Poll::Ready(Err(e));
+        }
+        match self.flush_write_buf(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(result) => {
+                self.write_closed = true;
+                Poll::Ready(result)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+// MARK: - UDP 编解码
+
+/// 滑动窗口重放过滤（WireGuard 风格，窗口 1024 个 packet ID）。
+struct ReplayWindow {
+    highest: Option<u64>,
+    seen: HashSet<u64>,
+}
+
+impl ReplayWindow {
+    const WINDOW_SIZE: u64 = 1024;
+
+    fn new() -> Self {
+        Self {
+            highest: None,
+            seen: HashSet::new(),
+        }
+    }
+
+    /// 返回是否接受（未见过且在窗口内）；接受时记录。
+    fn check_and_record(&mut self, packet_id: u64) -> bool {
+        let Some(highest) = self.highest else {
+            self.highest = Some(packet_id);
+            self.seen.insert(packet_id);
+            return true;
+        };
+        if packet_id > highest {
+            self.highest = Some(packet_id);
+            self.seen.insert(packet_id);
+            if packet_id >= Self::WINDOW_SIZE {
+                let floor = packet_id - Self::WINDOW_SIZE;
+                self.seen.retain(|&id| id > floor);
+            }
+            return true;
+        }
+        if highest - packet_id >= Self::WINDOW_SIZE {
+            return false;
+        }
+        self.seen.insert(packet_id)
+    }
+}
+
+enum UdpInner {
+    Aead {
+        method: Method,
+        master_key: Vec<u8>,
+    },
+    Ss2022 {
+        method: Method,
+        chain: Vec<Vec<u8>>,
+        client_session_id: [u8; 8],
+        next_packet_id: AtomicU64,
+        /// 服务端会话重放窗口：session ID -> 窗口。会话数
+        /// 上限 64，超限清空（防伪造 session ID 撑爆内存；
+        /// 代价是旧会话重放窗口重置，服务端会话轮换时本就
+        /// 产生新 session ID）。
+        server_windows: Mutex<HashMap<[u8; 8], ReplayWindow>>,
+    },
+    Legacy {
+        spec: LegacySpec,
+        key: Vec<u8>,
+    },
+}
+
+impl UdpInner {
+    fn from_prepared(prepared: &Prepared) -> Self {
+        match prepared {
+            Prepared::Aead { method, master_key } => UdpInner::Aead {
+                method: *method,
+                master_key: master_key.clone(),
+            },
+            Prepared::Ss2022 { method, chain } => {
+                let mut client_session_id = [0u8; 8];
+                client_session_id
+                    .copy_from_slice(&crate::random_bytes(8));
+                UdpInner::Ss2022 {
+                    method: *method,
+                    chain: chain.clone(),
+                    client_session_id,
+                    next_packet_id: AtomicU64::new(0),
+                    server_windows: Mutex::new(HashMap::new()),
+                }
+            }
+            Prepared::Legacy { spec, key } => UdpInner::Legacy {
+                spec: *spec,
+                key: key.clone(),
+            },
+        }
+    }
+
+    fn encode(
+        &self,
+        address_header: &[u8],
+        payload: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        match self {
+            UdpInner::Aead { method, master_key } => {
+                let salt = crate::random_bytes(method.key_len);
+                let subkey = hkdf_sha1_subkey(
+                    master_key,
+                    &salt,
+                    method.key_len,
+                );
+                let mut plain = address_header.to_vec();
+                plain.extend_from_slice(payload);
+                let sealed = aead_seal(
+                    method.cipher,
+                    &subkey,
+                    &nonce_bytes(0),
+                    &plain,
+                )?;
+                let mut packet = salt;
+                packet.extend_from_slice(&sealed);
+                Ok(packet)
+            }
+            UdpInner::Ss2022 {
+                method,
+                chain,
+                client_session_id,
+                next_packet_id,
+                ..
+            } => {
+                let packet_id =
+                    next_packet_id.fetch_add(1, Ordering::Relaxed);
+                // 主头：type=0 + timestamp + padding 长度 0 +
+                // 地址头。
+                let mut main_header = vec![0u8];
+                main_header
+                    .extend_from_slice(&now_secs().to_be_bytes());
+                main_header.extend_from_slice(&[0, 0]);
+                main_header.extend_from_slice(address_header);
+                let upsk = chain.last().expect("psk chain");
+                if method.cipher == CipherKind::ChaCha {
+                    let mut body = client_session_id.to_vec();
+                    body.extend_from_slice(&packet_id.to_be_bytes());
+                    body.extend_from_slice(&main_header);
+                    body.extend_from_slice(payload);
+                    let mut nonce = [0u8; 24];
+                    nonce.copy_from_slice(&crate::random_bytes(24));
+                    let sealed = xchacha_seal(upsk, &nonce, &body)?;
+                    let mut packet = nonce.to_vec();
+                    packet.extend_from_slice(&sealed);
+                    return Ok(packet);
+                }
+                let mut separate_plain = [0u8; 16];
+                separate_plain[..8]
+                    .copy_from_slice(client_session_id);
+                separate_plain[8..]
+                    .copy_from_slice(&packet_id.to_be_bytes());
+                // SIP023：separate header 以首个 iPSK 加密（无
+                // iPSK 时即 uPSK），identity headers 位于其与
+                // body 之间；body 以 uPSK 派生子密钥加密，
+                // nonce = separate header 明文 [4..16]。
+                let separate_encrypted =
+                    aes_block_encrypt(&chain[0], &separate_plain);
+                let subkey = ss2022_session_subkey(
+                    upsk,
+                    client_session_id,
+                    method.key_len,
+                );
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&separate_plain[4..16]);
+                let mut plain = main_header;
+                plain.extend_from_slice(payload);
+                let sealed =
+                    aead_seal(method.cipher, &subkey, &nonce, &plain)?;
+                let mut packet = separate_encrypted.to_vec();
+                packet.extend(udp_identity_headers(
+                    chain,
+                    &separate_plain,
+                ));
+                packet.extend_from_slice(&sealed);
+                Ok(packet)
+            }
+            UdpInner::Legacy { spec, key } => {
+                let iv = crate::random_bytes(spec.iv_len);
+                let mut cipher =
+                    LegacyCipher::new(*spec, key.clone(), iv.clone());
+                let mut plain = address_header.to_vec();
+                plain.extend_from_slice(payload);
+                let mut packet = iv;
+                packet.extend(cipher.process(&plain, true));
+                Ok(packet)
+            }
+        }
+    }
+
+    fn decode(
+        &self,
+        datagram: &[u8],
+    ) -> Result<(String, u16, Vec<u8>), String> {
+        match self {
+            UdpInner::Aead { method, master_key } => {
+                if datagram.len() <= method.key_len + TAG_LEN {
+                    return Err(format!(
+                        "ss UDP 响应过短：{} 字节",
+                        datagram.len()
+                    ));
+                }
+                let (salt, sealed) =
+                    datagram.split_at(method.key_len);
+                let subkey = hkdf_sha1_subkey(
+                    master_key,
+                    salt,
+                    method.key_len,
+                );
+                let plain = aead_open(
+                    method.cipher,
+                    &subkey,
+                    &nonce_bytes(0),
+                    sealed,
+                    "UDP 响应",
+                )?;
+                let (host, port, consumed) = decode_address(&plain)?;
+                Ok((host, port, plain[consumed..].to_vec()))
+            }
+            UdpInner::Ss2022 {
+                method,
+                chain,
+                client_session_id,
+                server_windows,
+                ..
+            } => {
+                let upsk = chain.last().expect("psk chain");
+                let (server_session_id, packet_id, main_header) =
+                    if method.cipher == CipherKind::ChaCha {
+                        if datagram.len() <= 24 + TAG_LEN {
+                            return Err(format!(
+                                "ss 2022 UDP 响应过短：{} 字节",
+                                datagram.len()
+                            ));
+                        }
+                        let mut nonce = [0u8; 24];
+                        nonce.copy_from_slice(&datagram[..24]);
+                        let body = xchacha_open(
+                            upsk,
+                            &nonce,
+                            &datagram[24..],
+                        )?;
+                        if body.len() < 16 {
+                            return Err(
+                                "ss 2022 UDP 响应 body 过短".into()
+                            );
+                        }
+                        let mut session = [0u8; 8];
+                        session.copy_from_slice(&body[..8]);
+                        let packet_id = u64::from_be_bytes(
+                            body[8..16].try_into().expect("8 bytes"),
+                        );
+                        (session, packet_id, body[16..].to_vec())
+                    } else {
+                        if datagram.len() <= 16 + TAG_LEN {
+                            return Err(format!(
+                                "ss 2022 UDP 响应过短：{} 字节",
+                                datagram.len()
+                            ));
+                        }
+                        // 服务端 separate header 以 uPSK 加密
+                        // （SIP023 响应侧无 identity headers）。
+                        let mut separate_encrypted = [0u8; 16];
+                        separate_encrypted
+                            .copy_from_slice(&datagram[..16]);
+                        let separate_plain =
+                            aes_block_decrypt(upsk, &separate_encrypted);
+                        let mut session = [0u8; 8];
+                        session.copy_from_slice(&separate_plain[..8]);
+                        let packet_id = u64::from_be_bytes(
+                            separate_plain[8..16]
+                                .try_into()
+                                .expect("8 bytes"),
+                        );
+                        let subkey = ss2022_session_subkey(
+                            upsk,
+                            &session,
+                            method.key_len,
+                        );
+                        let mut nonce = [0u8; 12];
+                        nonce.copy_from_slice(&separate_plain[4..16]);
+                        let main_header = aead_open(
+                            method.cipher,
+                            &subkey,
+                            &nonce,
+                            &datagram[16..],
+                            "2022 UDP 响应",
+                        )?;
+                        (session, packet_id, main_header)
+                    };
+                // 主头：type(1) + timestamp(8) + client session
+                // ID(8) + padding 长度(2) + padding + 地址头 +
+                // 载荷。
+                if main_header.len() < 1 + 8 + 8 + 2 {
+                    return Err("ss 2022 UDP 响应主头过短".into());
+                }
+                if main_header[0] != 1 {
+                    return Err(format!(
+                        "ss 2022 UDP 响应 type 不符：{}",
+                        main_header[0]
+                    ));
+                }
+                validate_timestamp(&main_header[1..9], now_secs())?;
+                if main_header[9..17] != client_session_id[..] {
+                    return Err(
+                        "ss 2022 UDP 响应 client session ID 回显不符"
+                            .into(),
+                    );
+                }
+                let padding_len = u16::from_be_bytes([
+                    main_header[17],
+                    main_header[18],
+                ]) as usize;
+                if padding_len > MAX_PADDING
+                    || main_header.len() < 19 + padding_len
+                {
+                    return Err(format!(
+                        "ss 2022 UDP 响应 padding 长度非法：{padding_len}"
+                    ));
+                }
+                let rest = &main_header[19 + padding_len..];
+                let (host, port, consumed) = decode_address(rest)?;
+                // 全部校验通过后才更新重放窗口（规范要求）。
+                {
+                    let mut windows =
+                        server_windows.lock().expect("replay lock");
+                    if !windows.contains_key(&server_session_id)
+                        && windows.len() >= 64
+                    {
+                        windows.clear();
+                    }
+                    let window = windows
+                        .entry(server_session_id)
+                        .or_insert_with(ReplayWindow::new);
+                    if !window.check_and_record(packet_id) {
+                        return Err(format!(
+                            "ss 2022 UDP 响应 packet ID 重放或超出窗口：\
+                             {packet_id}"
+                        ));
+                    }
+                }
+                Ok((host, port, rest[consumed..].to_vec()))
+            }
+            UdpInner::Legacy { spec, key } => {
+                if datagram.len() <= spec.iv_len {
+                    return Err(format!(
+                        "ss UDP 响应过短：{} 字节",
+                        datagram.len()
+                    ));
+                }
+                let (iv, encrypted) = datagram.split_at(spec.iv_len);
+                let mut cipher = LegacyCipher::new(
+                    *spec,
+                    key.clone(),
+                    iv.to_vec(),
+                );
+                let plain = cipher.process(encrypted, false);
+                let (host, port, consumed) = decode_address(&plain)?;
+                Ok((host, port, plain[consumed..].to_vec()))
+            }
+        }
+    }
+}
+
+// MARK: - 测试
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn ss_cfg(method: &str, password: &str) -> SsConfig {
+        SsConfig {
+            method: method.into(),
+            password: password.into(),
+            plugin: String::new(),
+            plugin_opts: String::new(),
+        }
+    }
+
+    fn node_cfg(port: u16) -> NodeConfig {
+        let mut cfg = NodeConfig::default();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = port;
+        cfg
+    }
+
+    // MARK: 密码原语向量
+
+    #[test]
+    fn md5_sha1_vectors() {
+        assert_eq!(
+            hex(&md5(b"abc")),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(
+            hex(&md5(b"")),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+        // 跨分组（>55 字节触发双块填充）。
+        assert_eq!(
+            hex(&md5(
+                b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            )),
+            "cb838c0b6221441c539e190be8b0b21b"
+        );
+        assert_eq!(
+            hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(&sha1(b"")),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+    }
+
+    #[test]
+    fn evp_and_hkdf_vectors() {
+        // EVP_BytesToKey("password")：MD5 链拼接截断。
+        assert_eq!(
+            hex(&evp_bytes_to_key(b"password", 32)),
+            "5f4dcc3b5aa765d61d8327deb882cf99\
+             2b95990a9151374abd8ff8c5a7a0fe08"
+        );
+        assert_eq!(
+            hex(&evp_bytes_to_key(b"password", 16)),
+            "5f4dcc3b5aa765d61d8327deb882cf99"
+        );
+        // HKDF-SHA1 子密钥：master=EVP("password",32)，
+        // salt=0..32，info="ss-subkey"。
+        let master = evp_bytes_to_key(b"password", 32);
+        let salt: Vec<u8> = (0..32).collect();
+        assert_eq!(
+            hex(&hkdf_sha1_subkey(&master, &salt, 32)),
+            "ee187aed3f87574907a39db98606f60a\
+             526114831288097cac66054b33a9464f"
+        );
+        let master16 = evp_bytes_to_key(b"password", 16);
+        let salt16: Vec<u8> = (0..16).collect();
+        assert_eq!(
+            hex(&hkdf_sha1_subkey(&master16, &salt16, 16)),
+            "ed2a618d9490d1701de885d82aa80616"
+        );
+    }
+
+    #[test]
+    fn blake3_vectors() {
+        assert_eq!(
+            hex(&blake3::hash(b"", 32)),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+        assert_eq!(
+            hex(&blake3::hash(b"abc", 32)),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
+        assert_eq!(
+            hex(&blake3::hash(&[0, 1, 2], 32)),
+            "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f"
+        );
+        // 多 chunk 树形合并（官方向量输入模式 i % 251）。
+        let pattern2049: Vec<u8> =
+            (0..2049).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            hex(&blake3::hash(&pattern2049, 32)),
+            "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+        );
+        let pattern1025: Vec<u8> =
+            (0..1025).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            hex(&blake3::hash(&pattern1025, 32)),
+            "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+        );
+        // derive_key 模式。
+        assert_eq!(
+            hex(&blake3::derive_key("hashandcipher 2026 demo", b"abc", 32)),
+            "45cb405836ce1e1dbbf591b1fec1dceedfe9993494575140b0a5a9eac6cb47c5"
+        );
+        // SS2022 会话子密钥：PSK=0..16、salt=16..32。
+        let psk: Vec<u8> = (0..16).collect();
+        let salt: Vec<u8> = (16..32).collect();
+        assert_eq!(
+            hex(&ss2022_session_subkey(&psk, &salt, 32)),
+            "bc32fb8d5205f7b84f9691dfb9f04ff344ce477c416be1d79c419b9e2c04c3e9"
+        );
+    }
+
+    #[test]
+    fn aes_block_vectors() {
+        let plain: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        ];
+        let key128: Vec<u8> = (0..16).collect();
+        let cipher128 = aes_block_encrypt(&key128, &plain);
+        assert_eq!(hex(&cipher128), "69c4e0d86a7b0430d8cdb78070b4c55a");
+        assert_eq!(aes_block_decrypt(&key128, &cipher128), plain);
+        let key256: Vec<u8> = (0..32).collect();
+        let cipher256 = aes_block_encrypt(&key256, &plain);
+        assert_eq!(hex(&cipher256), "8ea2b7ca516745bfeafc49904b496089");
+        assert_eq!(aes_block_decrypt(&key256, &cipher256), plain);
+        let key192: Vec<u8> = (0..24).collect();
+        let cipher192 = aes_block_encrypt(&key192, &plain);
+        assert_eq!(hex(&cipher192), "dda97ca4864cdfe06eaf70a0ec0d7191");
+        assert_eq!(aes_block_decrypt(&key192, &cipher192), plain);
+    }
+
+
+    #[test]
+    fn aes_gcm_manual_matches_crate() {
+        // 自研 AES-GCM（aes-192-gcm 路径）以 128/256 密钥与
+        // aes-gcm crate 交叉验证，含空明文与非整块明文。
+        for (cipher, key_len) in
+            [(CipherKind::Aes128, 16), (CipherKind::Aes256, 32)]
+        {
+            let key: Vec<u8> = (0..key_len as u8).collect();
+            let nonce = nonce_bytes(7);
+            for plaintext in [&b""[..], b"hello", &[0xABu8; 100][..]] {
+                let via_crate =
+                    aead_seal(cipher, &key, &nonce, plaintext).unwrap();
+                let manual =
+                    aes_gcm_seal_manual(&key, &nonce, plaintext);
+                assert_eq!(via_crate, manual);
+                assert_eq!(
+                    aes_gcm_open_manual(&key, &nonce, &via_crate, "t")
+                        .unwrap(),
+                    plaintext
+                );
+            }
+        }
+        // 192 密钥自洽 + 篡改检测。
+        let key192: Vec<u8> = (0..24).collect();
+        let sealed =
+            aead_seal(CipherKind::Aes192, &key192, &nonce_bytes(0), b"ping")
+                .unwrap();
+        assert_eq!(
+            aead_open(CipherKind::Aes192, &key192, &nonce_bytes(0), &sealed, "t")
+                .unwrap(),
+            b"ping"
+        );
+        let mut tampered = sealed.clone();
+        tampered[0] ^= 1;
+        assert!(aead_open(
+            CipherKind::Aes192,
+            &key192,
+            &nonce_bytes(0),
+            &tampered,
+            "t"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn base64_and_address() {
+        assert_eq!(
+            base64_decode("AAECAwQFBgcICQoLDA0ODw==").unwrap(),
+            (0..16).collect::<Vec<u8>>()
+        );
+        // 无 padding / URL-safe。
+        assert_eq!(
+            base64_decode("AAECAwQFBgcICQoLDA0ODw").unwrap(),
+            (0..16).collect::<Vec<u8>>()
+        );
+        assert!(base64_decode("A").is_err());
+        assert!(base64_decode("AB*=").is_err());
+
+        let v4 = encode_address("127.0.0.1", 443).unwrap();
+        assert_eq!(v4, vec![1, 127, 0, 0, 1, 0x01, 0xBB]);
+        let (host, port, used) = decode_address(&v4).unwrap();
+        assert_eq!((host.as_str(), port, used), ("127.0.0.1", 443, 7));
+
+        let domain = encode_address("example.com", 53).unwrap();
+        assert_eq!(domain[0], 3);
+        assert_eq!(domain[1], 11);
+        let (host, port, used) = decode_address(&domain).unwrap();
+        assert_eq!(
+            (host.as_str(), port, used),
+            ("example.com", 53, domain.len())
+        );
+
+        let v6 = encode_address("[::1]", 8388).unwrap();
+        assert_eq!(v6[0], 4);
+        let (host, port, used) = decode_address(&v6).unwrap();
+        assert_eq!((host.as_str(), port, used), ("::1", 8388, 19));
+
+        assert!(encode_address("", 80).is_err());
+        assert!(decode_address(&[9, 1, 2]).is_err());
+        assert!(decode_address(&[3, 5, b'a']).is_err());
+    }
+
+    #[test]
+    fn config_errors() {
+        // plugin 非空明确报错。
+        let mut cfg = ss_cfg("aes-256-gcm", "pw");
+        cfg.plugin = "obfs-local".into();
+        cfg.plugin_opts = "obfs=http".into();
+        let err = prepare(&cfg).err().expect("plugin 应报错");
+        assert!(err.contains("plugin"), "{err}");
+        // 未知方法。
+        let err = prepare(&ss_cfg("aes-256-gcmx", "pw"))
+            .err()
+            .expect("未知方法应报错");
+        assert!(err.contains("不支持"), "{err}");
+        // SS2022 PSK 非 base64 / 长度不符。
+        assert!(prepare(&ss_cfg("2022-blake3-aes-128-gcm", "pw")).is_err());
+        assert!(prepare(&ss_cfg(
+            "2022-blake3-aes-128-gcm",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        ))
+        .is_err());
+        // ChaCha + iPSK 链报错；AES + iPSK 链可接受。
+        let psk16 = "AAECAwQFBgcICQoLDA0ODw==";
+        assert!(prepare(&ss_cfg(
+            "2022-blake3-chacha20-poly1305",
+            &format!("{psk16}:{psk16}")
+        ))
+        .is_err());
+        assert!(prepare(&ss_cfg(
+            "2022-blake3-aes-128-gcm",
+            &format!("{psk16}:{psk16}")
+        ))
+        .is_ok());
+        // 空 password / method。
+        assert!(prepare(&ss_cfg("aes-256-gcm", "")).is_err());
+        assert!(prepare(&ss_cfg("", "pw")).is_err());
+    }
+
+    #[test]
+    fn ss2022_header_codec() {
+        // 首包头编解码：固定头/变量头可被独立解析，identity
+        // headers 长度 = (chain-1)*16。
+        let method = parse_method("2022-blake3-aes-128-gcm").unwrap();
+        let ipsk: Vec<u8> = (0..16).collect();
+        let upsk: Vec<u8> = (16..32).collect();
+        let chain = vec![ipsk, upsk.clone()];
+        let salt: Vec<u8> = (32..48).collect();
+        let addr = encode_address("example.com", 443).unwrap();
+        let ts = 1_700_000_000u64;
+        let wire =
+            build_ss2022_initial(method, &chain, &addr, &salt, 5, ts);
+        assert_eq!(&wire[..16], &salt[..]);
+        assert_eq!(
+            &wire[16..32],
+            &tcp_identity_headers(&chain, &salt)[..]
+        );
+        let key = ss2022_session_subkey(&upsk, &salt, 16);
+        let fixed = aead_open(
+            method.cipher,
+            &key,
+            &nonce_bytes(0),
+            &wire[32..32 + 11 + TAG_LEN],
+            "固定头",
+        )
+        .unwrap();
+        assert_eq!(fixed[0], 0);
+        assert_eq!(
+            u64::from_be_bytes(fixed[1..9].try_into().unwrap()),
+            ts
+        );
+        let var_len =
+            u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+        assert_eq!(var_len, addr.len() + 2 + 5);
+        let variable = aead_open(
+            method.cipher,
+            &key,
+            &nonce_bytes(1),
+            &wire[32 + 11 + TAG_LEN..],
+            "变量头",
+        )
+        .unwrap();
+        assert_eq!(&variable[..addr.len()], &addr[..]);
+        assert_eq!(
+            u16::from_be_bytes([
+                variable[addr.len()],
+                variable[addr.len() + 1]
+            ]),
+            5
+        );
+        // 时间戳校验。
+        assert!(validate_timestamp(&ts.to_be_bytes(), ts + 30).is_ok());
+        assert!(validate_timestamp(&ts.to_be_bytes(), ts + 31).is_err());
+    }
+
+    #[test]
+    fn replay_window() {
+        let mut window = ReplayWindow::new();
+        assert!(window.check_and_record(10));
+        assert!(!window.check_and_record(10));
+        assert!(window.check_and_record(9));
+        assert!(!window.check_and_record(9));
+        assert!(window.check_and_record(2000));
+        // 滑出窗口的旧 ID 拒绝。
+        assert!(!window.check_and_record(10));
+        assert!(window.check_and_record(1500));
+    }
+
+    // MARK: AEAD TCP 回环假服务器
+
+
+    async fn read_aead_chunk(
+        stream: &mut tokio::net::TcpStream,
+        method: Method,
+        recv_key: &[u8],
+        nonce: &mut u64,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut len_sealed = [0u8; 2 + TAG_LEN];
+        stream.read_exact(&mut len_sealed).await?;
+        let len_bytes = aead_open(
+            method.cipher,
+            recv_key,
+            &nonce_bytes(*nonce),
+            &len_sealed,
+            "len",
+        )
+        .map_err(std::io::Error::other)?;
+        *nonce += 1;
+        let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+        let mut sealed = vec![0u8; len + TAG_LEN];
+        stream.read_exact(&mut sealed).await?;
+        let plain = aead_open(
+            method.cipher,
+            recv_key,
+            &nonce_bytes(*nonce),
+            &sealed,
+            "payload",
+        )
+        .map_err(std::io::Error::other)?;
+        *nonce += 1;
+        Ok(plain)
+    }
+
+    /// 假 ss 服务端（SIP004）：校验首 chunk 地址头，累积
+    /// payload 到 expected 字节（或客户端半关闭 EOF）后以
+    /// 自身 salt + 分块 echo 回去。
+    async fn aead_echo_server(
+        listener: tokio::net::TcpListener,
+        method_name: &'static str,
+        password: &'static str,
+        expected: usize,
+    ) {
+        let method = parse_method(method_name).unwrap();
+        let master = evp_bytes_to_key(password.as_bytes(), method.key_len);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut salt = vec![0u8; method.key_len];
+        stream.read_exact(&mut salt).await.unwrap();
+        let recv_key =
+            hkdf_sha1_subkey(&master, &salt, method.key_len);
+        let mut nonce = 0u64;
+        let addr = read_aead_chunk(&mut stream, method, &recv_key, &mut nonce).await.unwrap();
+        assert_eq!(addr, encode_address("127.0.0.1", 443).unwrap());
+        let mut accumulated = Vec::new();
+        while accumulated.len() < expected {
+            match read_aead_chunk(&mut stream, method, &recv_key, &mut nonce).await {
+                Ok(chunk) => accumulated.extend_from_slice(&chunk),
+                Err(_) => break, // 客户端半关闭
+            }
+        }
+        let send_salt = crate::random_bytes(method.key_len);
+        let send_key =
+            hkdf_sha1_subkey(&master, &send_salt, method.key_len);
+        let mut wire = send_salt;
+        let mut send_nonce = 0u64;
+        for chunk in accumulated.chunks(AEAD_MAX_CHUNK) {
+            wire.extend(
+                aead_seal(
+                    method.cipher,
+                    &send_key,
+                    &nonce_bytes(send_nonce),
+                    &(chunk.len() as u16).to_be_bytes(),
+                )
+                .unwrap(),
+            );
+            send_nonce += 1;
+            wire.extend(
+                aead_seal(
+                    method.cipher,
+                    &send_key,
+                    &nonce_bytes(send_nonce),
+                    chunk,
+                )
+                .unwrap(),
+            );
+            send_nonce += 1;
+        }
+        stream.write_all(&wire).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aead_tcp_echo_all_methods() {
+        for method_name in [
+            "aes-128-gcm",
+            "aes-192-gcm",
+            "aes-256-gcm",
+            "chacha20-ietf-poly1305",
+        ] {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(aead_echo_server(
+                listener,
+                method_name,
+                "password",
+                usize::MAX,
+            ));
+            let mut stream = connect_stream(
+                &node_cfg(port),
+                &ss_cfg(method_name, "password"),
+                "127.0.0.1",
+                443,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            // 半关闭后仍可读响应。
+            stream.shutdown().await.unwrap();
+            let mut buf = [0u8; 4];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_exact(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf, b"ping", "{method_name}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn aead_tcp_large_payload() {
+        // 跨多个 0x3FFF 分块的双向大载荷。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload: Vec<u8> =
+            (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let server = tokio::spawn(aead_echo_server(
+            listener,
+            "aes-256-gcm",
+            "password",
+            payload.len(),
+        ));
+        let mut stream = connect_stream(
+            &node_cfg(port),
+            &ss_cfg("aes-256-gcm", "password"),
+            "127.0.0.1",
+            443,
+        )
+        .await
+        .unwrap();
+        stream.write_all(&payload).await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_exact(&mut echoed),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(echoed, payload);
+        server.await.unwrap();
+    }
+
+    // MARK: SS2022 TCP 回环假服务器
+
+    /// 假 ss2022 服务端：校验固定/变量头（type、时间戳、
+    /// 地址、padding），读一个 chunk 后按响应格式 echo。
+    /// identity_len 为 SIP023 identity headers 字节数。
+    async fn ss2022_echo_server(
+        listener: tokio::net::TcpListener,
+        method_name: &'static str,
+        password: &'static str,
+    ) {
+        let method = parse_method(method_name).unwrap();
+        let chain = parse_psk_chain(password, method.key_len).unwrap();
+        let upsk = chain.last().unwrap().clone();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut salt = vec![0u8; method.key_len];
+        stream.read_exact(&mut salt).await.unwrap();
+        if chain.len() > 1 {
+            let mut identity = vec![0u8; (chain.len() - 1) * 16];
+            stream.read_exact(&mut identity).await.unwrap();
+            assert_eq!(identity, tcp_identity_headers(&chain, &salt));
+        }
+        let recv_key =
+            ss2022_session_subkey(&upsk, &salt, method.key_len);
+        let mut fixed_sealed = vec![0u8; 11 + TAG_LEN];
+        stream.read_exact(&mut fixed_sealed).await.unwrap();
+        let fixed = aead_open(
+            method.cipher,
+            &recv_key,
+            &nonce_bytes(0),
+            &fixed_sealed,
+            "固定头",
+        )
+        .unwrap();
+        assert_eq!(fixed[0], 0);
+        validate_timestamp(&fixed[1..9], now_secs()).unwrap();
+        let var_len =
+            u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+        let mut var_sealed = vec![0u8; var_len + TAG_LEN];
+        stream.read_exact(&mut var_sealed).await.unwrap();
+        let variable = aead_open(
+            method.cipher,
+            &recv_key,
+            &nonce_bytes(1),
+            &var_sealed,
+            "变量头",
+        )
+        .unwrap();
+        let (host, port, used) = decode_address(&variable).unwrap();
+        assert_eq!((host.as_str(), port), ("example.com", 443));
+        let padding_len =
+            u16::from_be_bytes([variable[used], variable[used + 1]])
+                as usize;
+        assert!((1..=900).contains(&padding_len));
+        assert_eq!(variable.len(), used + 2 + padding_len);
+        // 后续 chunk（nonce 从 2 起）。
+        let mut nonce = 2u64;
+        let mut len_sealed = [0u8; 2 + TAG_LEN];
+        stream.read_exact(&mut len_sealed).await.unwrap();
+        let len_bytes = aead_open(
+            method.cipher,
+            &recv_key,
+            &nonce_bytes(nonce),
+            &len_sealed,
+            "len",
+        )
+        .unwrap();
+        nonce += 1;
+        let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]])
+            as usize;
+        let mut sealed = vec![0u8; len + TAG_LEN];
+        stream.read_exact(&mut sealed).await.unwrap();
+        let payload = aead_open(
+            method.cipher,
+            &recv_key,
+            &nonce_bytes(nonce),
+            &sealed,
+            "payload",
+        )
+        .unwrap();
+        assert_eq!(payload, b"ping");
+        // 响应：salt + AEAD(固定头 type=1/ts/请求 salt 回显/
+        // 载荷长度) + AEAD(载荷)。
+        let send_salt = crate::random_bytes(method.key_len);
+        let send_key =
+            ss2022_session_subkey(&upsk, &send_salt, method.key_len);
+        let mut fixed = vec![1u8];
+        fixed.extend_from_slice(&now_secs().to_be_bytes());
+        fixed.extend_from_slice(&salt);
+        fixed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        let mut wire = send_salt;
+        wire.extend(
+            aead_seal(method.cipher, &send_key, &nonce_bytes(0), &fixed)
+                .unwrap(),
+        );
+        wire.extend(
+            aead_seal(
+                method.cipher,
+                &send_key,
+                &nonce_bytes(1),
+                &payload,
+            )
+            .unwrap(),
+        );
+        stream.write_all(&wire).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ss2022_tcp_echo() {
+        // (method, password)：aes-128 / aes-256 / chacha /
+        // aes-128 + SIP023 iPSK 链。
+        let psk16 = "AAECAwQFBgcICQoLDA0ODw==";
+        let psk32 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let cases: [(&str, String); 4] = [
+            ("2022-blake3-aes-128-gcm", psk16.into()),
+            ("2022-blake3-aes-256-gcm", psk32.into()),
+            ("2022-blake3-chacha20-poly1305", psk32.into()),
+            (
+                "2022-blake3-aes-128-gcm",
+                format!("{psk16}:{psk16}"),
+            ),
+        ];
+        for (method_name, password) in cases {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // password 需 'static 给假服务器：泄漏测试字符串可接受。
+            let password_static: &'static str =
+                Box::leak(password.clone().into_boxed_str());
+            let method_static: &'static str =
+                Box::leak(method_name.to_string().into_boxed_str());
+            let server = tokio::spawn(ss2022_echo_server(
+                listener,
+                method_static,
+                password_static,
+            ));
+            let mut stream = connect_stream(
+                &node_cfg(port),
+                &ss_cfg(method_name, &password),
+                "example.com",
+                443,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_exact(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf, b"ping", "{method_name}");
+            server.await.unwrap();
+        }
+    }
+
+    // MARK: 旧流加密 TCP 回环
+
+    #[tokio::test]
+    async fn legacy_tcp_echo() {
+        for method_name in
+            ["aes-128-cfb", "aes-256-ctr", "chacha20", "salsa20", "rc4-md5"]
+        {
+            let spec = parse_legacy(method_name).unwrap();
+            let key = evp_bytes_to_key(b"password", spec.key_len);
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server_key = key.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut iv = vec![0u8; spec.iv_len];
+                stream.read_exact(&mut iv).await.unwrap();
+                let mut cipher =
+                    LegacyCipher::new(spec, server_key.clone(), iv);
+                // 地址头(7) + "ping"(4)，流式累积解密。
+                let mut plain = Vec::new();
+                let mut tmp = [0u8; 64];
+                while plain.len() < 11 {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    plain.extend(cipher.process(&tmp[..n], false));
+                }
+                assert_eq!(
+                    &plain[..7],
+                    &encode_address("127.0.0.1", 443).unwrap()[..]
+                );
+                assert_eq!(&plain[7..11], b"ping");
+                let send_iv = crate::random_bytes(spec.iv_len);
+                let mut send_cipher = LegacyCipher::new(
+                    spec,
+                    server_key,
+                    send_iv.clone(),
+                );
+                let mut wire = send_iv;
+                wire.extend(send_cipher.process(b"pong", true));
+                stream.write_all(&wire).await.unwrap();
+            });
+            let mut stream = connect_stream(
+                &node_cfg(port),
+                &ss_cfg(method_name, "password"),
+                "127.0.0.1",
+                443,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut buf = [0u8; 4];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_exact(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf, b"pong", "{method_name}");
+            server.await.unwrap();
+        }
+    }
+
+    // MARK: UDP 回环
+
+    #[tokio::test]
+    async fn aead_udp_echo() {
+        for method_name in ["aes-256-gcm", "chacha20-ietf-poly1305"] {
+            let method = parse_method(method_name).unwrap();
+            let master =
+                evp_bytes_to_key(b"password", method.key_len);
+            let socket =
+                tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let (salt, sealed) = buf[..n].split_at(method.key_len);
+                let subkey =
+                    hkdf_sha1_subkey(&master, salt, method.key_len);
+                let plain = aead_open(
+                    method.cipher,
+                    &subkey,
+                    &nonce_bytes(0),
+                    sealed,
+                    "udp",
+                )
+                .unwrap();
+                let (host, port, used) =
+                    decode_address(&plain).unwrap();
+                assert_eq!((host.as_str(), port), ("example.com", 53));
+                assert_eq!(&plain[used..], b"query");
+                // 原样 echo（地址头 + payload）。
+                let send_salt = crate::random_bytes(method.key_len);
+                let send_key = hkdf_sha1_subkey(
+                    &master,
+                    &send_salt,
+                    method.key_len,
+                );
+                let mut packet = send_salt;
+                packet.extend(
+                    aead_seal(
+                        method.cipher,
+                        &send_key,
+                        &nonce_bytes(0),
+                        &plain,
+                    )
+                    .unwrap(),
+                );
+                socket.connect(peer).await.unwrap();
+                socket.send(&packet).await.unwrap();
+            });
+            let udp = open_udp(
+                &node_cfg(port),
+                &ss_cfg(method_name, "password"),
+            )
+            .await
+            .unwrap();
+            udp.send_to("example.com", 53, b"query").await.unwrap();
+            let (host, port, payload) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                udp.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                (host.as_str(), port, payload.as_slice()),
+                ("example.com", 53, b"query".as_slice()),
+                "{method_name}"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ss2022_udp_echo() {
+        let psk16 = "AAECAwQFBgcICQoLDA0ODw==";
+        let psk32 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let cases: [(&str, String); 3] = [
+            ("2022-blake3-aes-128-gcm", psk16.into()),
+            // SIP023 iPSK 链（UDP identity headers）。
+            (
+                "2022-blake3-aes-128-gcm",
+                format!("{psk16}:{psk16}"),
+            ),
+            ("2022-blake3-chacha20-poly1305", psk32.into()),
+        ];
+        for (method_name, password) in cases {
+            let method = parse_method(method_name).unwrap();
+            let chain =
+                parse_psk_chain(&password, method.key_len).unwrap();
+            let upsk = chain.last().unwrap().clone();
+            let socket =
+                tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let datagram = &buf[..n];
+                // 解码客户端数据报，取出 client session ID 与
+                // 主头，校验后构造响应。
+                let (client_session, main_header) =
+                    if method.cipher == CipherKind::ChaCha {
+                        let mut nonce = [0u8; 24];
+                        nonce.copy_from_slice(&datagram[..24]);
+                        let body = xchacha_open(
+                            &upsk,
+                            &nonce,
+                            &datagram[24..],
+                        )
+                        .unwrap();
+                        let mut session = [0u8; 8];
+                        session.copy_from_slice(&body[..8]);
+                        assert_eq!(
+                            u64::from_be_bytes(
+                                body[8..16].try_into().unwrap()
+                            ),
+                            0
+                        );
+                        (session, body[16..].to_vec())
+                    } else {
+                        let mut separate_encrypted = [0u8; 16];
+                        separate_encrypted
+                            .copy_from_slice(&datagram[..16]);
+                        // separate header 以首个 iPSK 加密。
+                        let separate_plain = aes_block_decrypt(
+                            &chain[0],
+                            &separate_encrypted,
+                        );
+                        let mut session = [0u8; 8];
+                        session.copy_from_slice(&separate_plain[..8]);
+                        assert_eq!(
+                            u64::from_be_bytes(
+                                separate_plain[8..16]
+                                    .try_into()
+                                    .unwrap()
+                            ),
+                            0
+                        );
+                        let identity_len = (chain.len() - 1) * 16;
+                        assert_eq!(
+                            &datagram[16..16 + identity_len],
+                            &udp_identity_headers(
+                                &chain,
+                                &separate_plain
+                            )[..]
+                        );
+                        let subkey = ss2022_session_subkey(
+                            &upsk,
+                            &session,
+                            method.key_len,
+                        );
+                        let mut nonce = [0u8; 12];
+                        nonce.copy_from_slice(&separate_plain[4..16]);
+                        let main = aead_open(
+                            method.cipher,
+                            &subkey,
+                            &nonce,
+                            &datagram[16 + identity_len..],
+                            "udp",
+                        )
+                        .unwrap();
+                        (session, main)
+                    };
+                // 主头：type=0 + ts + padding 长度 0 + 地址 + 载荷。
+                assert_eq!(main_header[0], 0);
+                validate_timestamp(&main_header[1..9], now_secs())
+                    .unwrap();
+                assert_eq!(&main_header[9..11], &[0, 0]);
+                let (host, port, used) =
+                    decode_address(&main_header[11..]).unwrap();
+                assert_eq!((host.as_str(), port), ("example.com", 53));
+                assert_eq!(&main_header[11 + used..], b"query");
+                // 响应主头：type=1 + ts + client session 回显 +
+                // padding 长度 0 + 地址 + 载荷。
+                let server_session = [9u8; 8];
+                let mut response_main = vec![1u8];
+                response_main
+                    .extend_from_slice(&now_secs().to_be_bytes());
+                response_main.extend_from_slice(&client_session);
+                response_main.extend_from_slice(&[0, 0]);
+                response_main.extend_from_slice(
+                    &encode_address("example.com", 53).unwrap(),
+                );
+                response_main.extend_from_slice(b"answer");
+                let packet = if method.cipher == CipherKind::ChaCha {
+                    let mut body = server_session.to_vec();
+                    body.extend_from_slice(&0u64.to_be_bytes());
+                    body.extend_from_slice(&response_main);
+                    let mut nonce = [0u8; 24];
+                    nonce.copy_from_slice(&crate::random_bytes(24));
+                    let mut packet = nonce.to_vec();
+                    packet.extend(
+                        xchacha_seal(&upsk, &nonce, &body).unwrap(),
+                    );
+                    packet
+                } else {
+                    let mut separate_plain = [0u8; 16];
+                    separate_plain[..8]
+                        .copy_from_slice(&server_session);
+                    // packet ID = 0，后 8 字节已为零。
+                    let subkey = ss2022_session_subkey(
+                        &upsk,
+                        &server_session,
+                        method.key_len,
+                    );
+                    let mut nonce = [0u8; 12];
+                    nonce.copy_from_slice(&separate_plain[4..16]);
+                    let mut packet =
+                        aes_block_encrypt(&upsk, &separate_plain)
+                            .to_vec();
+                    packet.extend(
+                        aead_seal(
+                            method.cipher,
+                            &subkey,
+                            &nonce,
+                            &response_main,
+                        )
+                        .unwrap(),
+                    );
+                    packet
+                };
+                socket.connect(peer).await.unwrap();
+                socket.send(&packet).await.unwrap();
+            });
+            let udp = open_udp(
+                &node_cfg(port),
+                &ss_cfg(method_name, &password),
+            )
+            .await
+            .unwrap();
+            udp.send_to("example.com", 53, b"query").await.unwrap();
+            let (host, port, payload) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                udp.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                (host.as_str(), port, payload.as_slice()),
+                ("example.com", 53, b"answer".as_slice()),
+                "{method_name}"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_udp_echo() {
+        let spec = parse_legacy("aes-128-cfb").unwrap();
+        let key = evp_bytes_to_key(b"password", spec.key_len);
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let server_key = key.clone();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+            let (iv, encrypted) = buf[..n].split_at(spec.iv_len);
+            let mut cipher = LegacyCipher::new(
+                spec,
+                server_key.clone(),
+                iv.to_vec(),
+            );
+            let plain = cipher.process(encrypted, false);
+            let (host, port, used) = decode_address(&plain).unwrap();
+            assert_eq!((host.as_str(), port), ("example.com", 53));
+            assert_eq!(&plain[used..], b"query");
+            let send_iv = crate::random_bytes(spec.iv_len);
+            let mut send_cipher =
+                LegacyCipher::new(spec, server_key, send_iv.clone());
+            let mut packet = send_iv;
+            packet.extend(send_cipher.process(&plain, true));
+            socket.connect(peer).await.unwrap();
+                socket.send(&packet).await.unwrap();
+        });
+        let udp = open_udp(
+            &node_cfg(port),
+            &ss_cfg("aes-128-cfb", "password"),
+        )
+        .await
+        .unwrap();
+        udp.send_to("example.com", 53, b"query").await.unwrap();
+        let (host, port, payload) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            udp.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (host.as_str(), port, payload.as_slice()),
+            ("example.com", 53, b"query".as_slice())
+        );
+        server.await.unwrap();
+    }
+}

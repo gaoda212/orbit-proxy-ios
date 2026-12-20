@@ -83,14 +83,20 @@ final class VPNManager: ObservableObject {
             m.isEnabled = true
             manager = m
         }
-        applyOnDemandRules(to: manager)
-        applyGeneralNetworkOptions(to: manager)
+        // 生效配置只解析一次：effectiveProfileText 含读共享
+        // 存储 + 模块合并，SurgeParser 全量解析大配置不便宜，
+        // 且本类在主线程，旧实现下面两个 apply 各解析一遍。
+        let general = SurgeParser.parse(
+            SharedConfig.effectiveProfileText()).profile.general
+        applyOnDemandRules(to: manager, general: general)
+        applyGeneralNetworkOptions(to: manager, general: general)
         try await manager?.saveToPreferences()
         try await manager?.loadFromPreferences()
     }
 
     /// 把当前期望的 On Demand 状态写入 manager（不保存）。
-    private func applyOnDemandRules(to manager: NETunnelProviderManager?) {
+    private func applyOnDemandRules(to manager: NETunnelProviderManager?,
+                                    general: [String: String]) {
         guard let manager else { return }
         manager.isOnDemandEnabled = onDemandEnabled
         if onDemandEnabled {
@@ -100,13 +106,11 @@ final class VPNManager: ObservableObject {
             // [General] on-demand-ssid / on-demand-domain 细则：
             // 配置了 SSID 时仅匹配 SSID 连接（并加域名规则），
             // 否则任意接口连接。
-            let profile = SurgeParser.parse(
-                SharedConfig.effectiveProfileText()).profile
-            let ssids = (profile.general["on-demand-ssid"] ?? "")
+            let ssids = (general["on-demand-ssid"] ?? "")
                 .split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
-            let domains = (profile.general["on-demand-domain"] ?? "")
+            let domains = (general["on-demand-domain"] ?? "")
                 .split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
@@ -140,12 +144,11 @@ final class VPNManager: ObservableObject {
     /// [General] include-all-networks 等（iOS 14+ NETunnel-
     /// ProviderProtocol 属性；后四者须配合 include-all-networks）。
     private func applyGeneralNetworkOptions(
-        to manager: NETunnelProviderManager?) {
+        to manager: NETunnelProviderManager?,
+        general: [String: String]) {
         guard let manager,
               let proto = manager.protocolConfiguration
                 as? NETunnelProviderProtocol else { return }
-        let general = SurgeParser.parse(
-            SharedConfig.effectiveProfileText()).profile.general
         func flag(_ key: String) -> Bool {
             (general[key] ?? "").trimmingCharacters(
                 in: .whitespaces).lowercased() == "true"

@@ -277,3 +277,29 @@ UDP 目标 ::1，服务端/客户端经 tracer）：
 SS/Trojan/VMess 仍未与真实服务端验证，须 macOS/真机
 补测（经典 SS 的 UDP relay 在 Swift 侧亦未实现，见
 `Core/Shadowsocks.swift` 文件头）。
+
+
+## 2026-12-20 SS/Trojan/VMess 迁 Rust 后真实互通
+
+SS/SS2022（`rust/protocol/src/shadowsocks.rs`）、Trojan/VMess
+（`rust/protocol/src/trojan_vmess.rs`）已迁 Rust 核心，经
+Manager 事件模型分派（legacy_pump），Swift 侧编入 Rust 时
+优先走 Rust（ss plugin/ws 自定义头/client-cert 等回退
+Swift）。同一 interop harness、真实服务端、ptrace tracer
+绕沙箱 UDP sendto 限制（协议字节不变），UDP 目标 ::1：
+
+| 协议 | 服务端 | TCP 200KB+半关闭 | UDP 32/512/1200 |
+|---|---|---|---|
+| SS aes-256-gcm | shadowsocks-rust 1.25.0 ssserver | ✅ | ✅ |
+| SS2022 2022-blake3-aes-256-gcm | 同上 | ✅ | ✅ |
+| Trojan TLS | Xray-core 26.11.9 | ✅ | ✅ |
+| VMess AEAD aes-128-gcm alterId=0 | Xray-core 26.11.9 | ✅ | ✅ |
+| VMess AEAD chacha20-poly1305 alterId=0 | Xray-core 26.11.9 | ✅ | — |
+
+修复真 bug：VMess AEAD KDF 是递归 HMAC
+（F0(m)=HMAC-SHA256("VMess AEAD KDF",m)，
+F(i+1)(m)=HMAC_{F(i)}(path[i],m)），旧 Swift/Rust 简单
+HMAC 链被真实服务端以 invalid user 拒绝；Rust 与 Swift
+两处均已修正并更新向量。未测：SS plugin、Trojan/VMess
+WS/gRPC over TLS 与真实服务端、VMess alterId!=0 真实
+服务端（回环假服务器已测）。

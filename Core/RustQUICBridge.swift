@@ -159,7 +159,9 @@ final class RustQUICManager: @unchecked Sendable {
         }
     }
 
-    private func removeTCP(_ connID: UInt64) {
+    // internal：RustTCPStream.cancel() 也要移除，否则字典
+    // 永久持有已取消的流（每连接泄漏一份，隧道长驻无界增长）。
+    func removeTCP(_ connID: UInt64) {
         lock.lock(); tcpSessions.removeValue(forKey: connID); lock.unlock()
     }
 
@@ -251,6 +253,13 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
     private var connectWaiter: ((Result<Void, Error>) -> Void)?
     private var connectResult: Result<Void, Error>?
     private var receiveQueue: [Data] = []
+    private var receiveHead = 0
+    private var receiveBytes = 0
+    /// 接收队列字节上限：Rust 侧持续投递 Data 事件，Swift
+    /// 消费者（本地客户端慢）跟不上时旧实现无界堆积，守
+    /// Tunnel 约 50MB 须封顶；超限断开该连接并如实报错，
+    /// 好过扩展被系统因内存杀掉连带全部连接。
+    private static let maxReceiveBytes = 512 * 1024
     private var receiveWaiter: CheckedContinuation<Data?, Error>?
     private var writableWaiter: CheckedContinuation<Void, Never>?
     private var closed = false
@@ -338,14 +347,28 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
 
     func deliver(_ data: Data) {
         lock.lock()
+        if closed || failure != nil {
+            lock.unlock()
+            return
+        }
         if let waiter = receiveWaiter {
             receiveWaiter = nil
             lock.unlock()
             waiter.resume(returning: data)
-        } else {
-            receiveQueue.append(data)
-            lock.unlock()
+            return
         }
+        if receiveBytes + data.count > Self.maxReceiveBytes {
+            lock.unlock()
+            OrbitLog.warn(.memory,
+                "Rust 协议流接收队列超 \(Self.maxReceiveBytes) 字节，断开该连接防扩展内存溢出")
+            sc_proto_cancel(handle, connID)
+            manager?.removeTCP(connID)
+            markError("接收缓冲溢出（本地消费过慢），连接已断开")
+            return
+        }
+        receiveQueue.append(data)
+        receiveBytes += data.count
+        lock.unlock()
     }
 
     func markClosed() {
@@ -411,8 +434,20 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
     func receive() async throws -> Data? {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
             lock.lock()
-            if !receiveQueue.isEmpty {
-                let data = receiveQueue.removeFirst()
+            if receiveHead < receiveQueue.count {
+                // 头索引出队 + 摊销压实，避免 removeFirst 的
+                // O(n) 搬移在高频小块下放大 CPU。
+                let data = receiveQueue[receiveHead]
+                receiveHead += 1
+                receiveBytes -= data.count
+                if receiveHead >= receiveQueue.count {
+                    receiveQueue.removeAll(keepingCapacity: true)
+                    receiveHead = 0
+                } else if receiveHead >= 64,
+                          receiveHead * 2 >= receiveQueue.count {
+                    receiveQueue.removeFirst(receiveHead)
+                    receiveHead = 0
+                }
                 lock.unlock()
                 cont.resume(returning: data)
             } else if let failure {
@@ -431,6 +466,7 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
 
     func cancel() {
         sc_proto_cancel(handle, connID)
+        manager?.removeTCP(connID)
         markClosed()
     }
 

@@ -142,9 +142,9 @@ PacketTunnelProvider/NE、Keychain/证书、JavaScriptCore、通知
   connect 绕沙箱 sendto 限制，协议字节不变）Hy2/TUIC/
   WireGuard 已与真实服务端端到端互通（TCP 200KB + UDP
   回显，见 docs/interop-testing.md）；TrustTunnel HTTP/3
-  未测；SS/Trojan/VMess 为 Swift 客户端、沙箱无
-  CryptoKit/Network，未互通测（服务端+参考客户端已验证
-  配置与线格式）；Snell v6 mode=default 整形外层无公开
+  未测；SS/SS2022/Trojan/VMess 已迁 Rust 核心并与真实
+  服务端端到端互通（2026-12-20，TCP 200KB + UDP 回显，
+  Swift 实现保留作未编入 Rust/plugin 等路径回退）；Snell v6 mode=default 整形外层无公开
   可复现规范、连接明确报错不冒充，unshaped/unsafe-raw
   为语义推导未实测；Snell v5 无公开服务端二进制、仅回环
   假服务器；Tailscale UDP exit 与 allow-peer-access 本机
@@ -283,15 +283,17 @@ Orbit/
 - Shadowsocks AEAD（aes-128/192/256-gcm、chacha20-ietf-poly1305，
   EVP_BytesToKey + 手工 HKDF-SHA1 子密钥），含 UDP AEAD（SIP004）；
   旧流加密 aes-*-cfb/ctr、chacha20(-ietf)、salsa20、rc4-md5
-  兼容（无完整性；UDP 仅 AEAD/2022）。Swift 客户端未与真实
-  服务端互通测（沙箱无 Swift/macOS，见互通记录）。
+  兼容（无完整性；UDP 仅 AEAD/2022）。Rust 实现已与真实
+  shadowsocks-rust 1.25.0 互通（aes-256-gcm TCP+UDP）。
 - Shadowsocks 2022（SIP022）：2022-blake3-aes-128-gcm /
   2022-blake3-aes-256-gcm / 2022-blake3-chacha20-poly1305，
   TCP + UDP 会话化中继；BLAKE3 自研（CryptoKit 无 BLAKE3，
   derive_key 子密钥、时间戳 ±30 秒与 salt 回显防重放、UDP
   滑动窗口防重放）。PSK 须为固定长度密钥的 base64；多用户
   iPSK（SIP023）TCP/UDP identity headers 已实现（ChaCha
-  方法规范不支持、明确报错）；未与真实服务端互通测。
+  方法规范不支持、明确报错）；Rust 实现已与真实
+  shadowsocks-rust 1.25.0 互通（2022-blake3-aes-256-gcm
+  TCP+UDP）。
 - ss plugin：simple-obfs http/tls 模式（Surge 写法 obfs=/
   obfs-host= 与 SIP003 plugin=/plugin-opts= 均可）与
   v2ray-plugin websocket（tls/host/path，mux 须 0，
@@ -300,8 +302,8 @@ Orbit/
   simple-obfs 公开行为实现；未与真实 obfs/v2ray-plugin
   服务端互通实测。
 - Trojan（TLS + SNI + SHA224 握手，TCP / WebSocket / gRPC +
-  UDP ASSOCIATE，cmd=0x03 逐报地址头+长度）；Swift 客户端
-  未与真实服务端互通测。VLESS（TCP / TLS / WebSocket /
+  UDP ASSOCIATE，cmd=0x03 逐报地址头+长度）；Rust 实现
+  已与真实 Xray-core 26.11.9 互通（TLS TCP+UDP）。VLESS（TCP / TLS / WebSocket /
   gRPC + UDP：无 flow 时 cmd=2 长度分帧，flow=xtls-rprx-vision
   时 UDP 走 XUDP/Mux.Cool；Vision padding 在 Rust 实现、
   需开关编入，见「Rust 核心」）。REALITY+Vision 与
@@ -313,8 +315,10 @@ Orbit/
   仅建议 TLS 内使用）；AEAD（alterId=0）与旧版
   alterId != 0（HMAC-MD5 认证 + AES-CFB 指令段/响应头）
   均已实现；配置行与 vmess://（base64 JSON 及 authority
-  形态）解析、订阅合并；UDP cmd=2。Swift 客户端未与
-  真实服务端互通测。
+  形态）解析、订阅合并；UDP cmd=2。Rust 实现已与真实
+  Xray-core 26.11.9 互通（AEAD aes-128-gcm/chacha20-
+  poly1305 TCP、aes UDP）；AEAD KDF 为递归 HMAC（旧
+  Swift/Rust 简单 HMAC 链已修正）。
 - gRPC 传输（gun/multi）：手写 HTTP/2 客户端 + HPACK
   （含 Huffman/动态表）+ Hunk/MultiHunk 消息帧，流控
   窗口管理；serviceName 可配（默认 GunService），
@@ -633,8 +637,8 @@ Orbit/
   Tailscale DERP 已与真实 Headscale + tailscale 对端互通；
   Hy2/TUIC/WireGuard 已与真实服务端端到端互通（2026-12-20
   复测，TCP 200KB + UDP 回显）；TrustTunnel HTTP/3 未测；
-  SS/Trojan/VMess Swift 客户端未互通测（服务端+参考客户端
-  已验证）；Snell 无公开服务端未测；
+  SS/SS2022/Trojan/VMess Rust 客户端已与真实服务端
+  互通（TCP+UDP）；Snell 无公开服务端未测；
   gRPC gzip 被 Xray 关流、默认关。Tailscale 为客户端
   子集，限制见「已实现」对应条目。
 - HTTP(S) 上游节点无 UDP；IP 分片不重组；ICMP 仅 TrustTunnel
@@ -657,8 +661,8 @@ Orbit/
   `$httpClient` 直连不经规则；cron 后台不保证准点；普通 HTTP
   响应脚本缓冲时 keep-alive 受限；smart 组为延迟加权近似、
   subnet/SSID 类条件需 Access Wi-Fi Information entitlement
-  与真机权限验证；Body Rewrite jq 不支持 def/reduce 等
-  （见上）。
+  与真机权限验证；Body Rewrite jq 不支持 import/include/
+  input/inputs，数字统一 Double（大整数精度受限）。
 - Widget/App Intents 已接线，签名与 App Group 配置需真机验证。
 - 规则集/订阅手动刷新只更新缓存，运行中的 Tunnel 需重启或等
   启动时后台刷新才生效。
@@ -726,8 +730,7 @@ FINAL,Proxy
 
 1. 互通复测：在允许 UDP 的环境/真机用同一 harness 复测
    Hy2/TUIC/WireGuard/TrustTunnel HTTP/3 端到端与
-   XUDP/cmd=2 UDP 回显；在 macOS/真机验证 SS/Trojan/VMess
-   Swift 客户端；Snell 待公开服务端；DoT/DoQ/DoH3 公共
+   XUDP/cmd=2 UDP 回显；Snell 待公开服务端；DoT/DoQ/DoH3 公共
    解析器实测。CI 默认 + 双开关保持全绿。
 2. 真机实测（内存/电量/弱网、h2 MITM、mTLS/Keystore、
    SSID 条件）→ Rust 内核默认启用评估。

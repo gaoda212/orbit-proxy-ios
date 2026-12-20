@@ -147,6 +147,31 @@ enum RustProtocols {
         return out
     }
 
+    /// SS/Trojan/VMess 是否走 Rust 实现：编入 Rust 库且
+    /// 节点不依赖 Swift 独有路径（ss plugin、ws 自定义头、
+    /// client-cert、header-type 伪装）时走 Rust（已与真实
+    /// 服务端互通验证，见 docs/interop-testing.md）；否则
+    /// 回退 Swift 实现，不静默丢参数。
+    static func shouldUseRust(node: ProxyNode) -> Bool {
+        guard isCompiledIn else { return false }
+        switch node.kind {
+        case .ss:
+            return (node.option("plugin") ?? "").isEmpty
+        case .trojan, .vmess:
+            for key in ["ws-headers", "client-cert",
+                        "header-type", "shadow-tls-password",
+                        "ech-config", "server-cert-fingerprint-sha256",
+                        "client-fingerprint", "interface"] {
+                if let value = node.option(key), !value.isEmpty {
+                    return false
+                }
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
     // MARK: Hy2 / TUIC 配置 JSON（传 Rust，严格未知字段校验）
 
     /// 把节点 options 转成 Rust NodeConfig JSON；未知参数明确报错。
@@ -460,6 +485,93 @@ enum RustProtocols {
                 "grpc-compression",
             ])
             try rejectUnknownOptions(node: node, allowed: allowed)
+        case .ss:
+            // Rust SS/SS2022/legacy（shadowsocks.rs）；plugin
+            // 节点由 Upstream 路由回 Swift（simple-obfs 等）。
+            dict["protocol"] = "ss"
+            guard let method = node.option("encrypt-method"),
+                  !method.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "ss 节点 \(node.name) 缺少 encrypt-method")
+            }
+            guard let password = node.password
+                    ?? node.option("password"), !password.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "ss 节点 \(node.name) 缺少 password")
+            }
+            dict["ss_method"] = method.lowercased()
+            dict["password"] = password
+            dict["ss_plugin"] = node.option("plugin") ?? ""
+            dict["ss_plugin_opts"] = node.option("plugin-opts")
+                ?? node.option("plugin_opts") ?? ""
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "encrypt-method", "plugin", "plugin-opts",
+                    "plugin_opts", "udp", "underlying-proxy",
+                ]))
+        case .trojan, .vmess:
+            // Rust Trojan/VMess（trojan_vmess.rs）：tcp/ws/grpc。
+            dict["protocol"] = node.kind == .trojan
+                ? "trojan" : "vmess"
+            if node.kind == .trojan {
+                guard let password = node.password
+                        ?? node.option("password"),
+                      !password.isEmpty else {
+                    throw Upstream.UpstreamError.badNode(
+                        "trojan 节点 \(node.name) 缺少 password")
+                }
+                dict["password"] = password
+            } else {
+                guard let uuid = node.option("uuid") ?? node.username,
+                      TrojanVLESS.parseUUID(uuid) != nil else {
+                    throw Upstream.UpstreamError.badNode(
+                        "vmess 节点 \(node.name) 缺少有效 uuid")
+                }
+                dict["uuid"] = uuid
+                dict["vmess_security"] = (node.option("encrypt-method")
+                    ?? node.option("security-cipher")
+                    ?? node.option("cipher") ?? "").lowercased()
+                let alterRaw = node.option("alter-id")
+                    ?? node.option("alterid") ?? node.option("aid")
+                    ?? "0"
+                guard let alter = Int(alterRaw),
+                      (0...65535).contains(alter) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "vmess 节点 \(node.name) alter-id 无效")
+                }
+                dict["alter_id"] = alter
+            }
+            dict["security"] = (node.option("security") ?? "")
+                .lowercased()
+            let transport = (node.option("transport")
+                ?? node.option("type") ?? "tcp").lowercased()
+            dict["transport"] = transport
+            dict["ws_path"] = node.option("ws-path")
+                ?? node.option("path") ?? ""
+            dict["ws_host"] = node.option("host") ?? ""
+            if transport == "grpc" || transport == "gun" {
+                let grpc = try GRPCConfig.parse(node: node)
+                dict["grpc_service_name"] =
+                    node.option("grpc-service-name")
+                    ?? node.option("service-name")
+                    ?? node.option("servicename")
+                    ?? node.option("path") ?? ""
+                dict["grpc_mode"] = grpc.multiMode ? "multi" : "gun"
+                dict["grpc_compression"] = grpc.compression
+            }
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "uuid", "security", "transport", "type", "ws",
+                    "ws-path", "path", "host", "grpc",
+                    "grpc-service-name", "service-name",
+                    "servicename", "mode", "multi-mode", "multimode",
+                    "compression", "grpc-compression", "udp",
+                    "underlying-proxy", "encrypt-method",
+                    "security-cipher", "cipher", "alter-id",
+                    "alterid", "aid", "tls", "vmess-aead",
+                ]))
         default:
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 类型 \(node.kind.rawValue) 不是 Rust 协议")
@@ -477,7 +589,7 @@ enum RustProtocols {
                 throw Upstream.UpstreamError.badNode(
                     "underlying-proxy 链过深/成环（节点 \(node.name)）")
             }
-            guard [.snell, .trusttunnel, .vless].contains(node.kind)
+            guard [.snell, .trusttunnel, .vless, .ss, .trojan, .vmess].contains(node.kind)
             else {
                 throw Upstream.UpstreamError.badNode(
                     "\(node.kind.rawValue) 节点 \(node.name) "
@@ -522,7 +634,7 @@ enum RustProtocols {
                 dict["password"] = password
             }
             return dict
-        case .snell, .trusttunnel:
+        case .snell, .trusttunnel, .ss, .trojan, .vmess:
             return try configDict(node: node, depth: depth)
         case .vless where isReality(node: node):
             return try configDict(node: node, depth: depth)
@@ -531,7 +643,7 @@ enum RustProtocols {
                 "underlying-proxy 前置节点 \(node.name)"
                 + "（\(node.kind.rawValue)）链式未实现"
                 + "（节点 \(mainNode.name)；支持 socks5/http/"
-                + "snell/trusttunnel/REALITY 前置）")
+                + "snell/trusttunnel/ss/trojan/vmess/REALITY 前置）")
         }
     }
 

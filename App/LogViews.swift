@@ -565,6 +565,7 @@ private struct ExportTextItem: Identifiable {
 /// 单条请求详情。
 struct TrafficRecordDetailView: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var copiedCurl = false
     let record: TrafficRecord
 
     var body: some View {
@@ -663,6 +664,38 @@ struct TrafficRecordDetailView: View {
                                        systemImage: "chart.bar.fill",
                                        tint: OrbitTheme.download)
                 }
+                if let preview = record.requestBodyPreview,
+                   !preview.isEmpty {
+                    bodyPreviewSection(title: "请求 Body 预览",
+                                       preview: preview)
+                }
+                if let preview = record.responseBodyPreview,
+                   !preview.isEmpty {
+                    bodyPreviewSection(title: "响应 Body 预览",
+                                       preview: preview)
+                }
+                Section {
+                    Button {
+                        UIPasteboard.general.string =
+                            RequestDetailActions.curl(for: record)
+                        copiedCurl = true
+                    } label: {
+                        Label(copiedCurl ? "已复制 cURL" : "复制为 cURL",
+                              systemImage: copiedCurl
+                                  ? "checkmark" : "terminal")
+                    }
+                    ShareLink(
+                        item: RequestDetailActions.har(for: [record])) {
+                        Label("分享 HAR",
+                              systemImage: "square.and.arrow.up")
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "导出",
+                                       systemImage: "square.and.arrow.up",
+                                       tint: .orange)
+                } footer: {
+                    Text("cURL 经本地代理（127.0.0.1:6152）复现分流；HAR 已脱敏，不含请求头、body 与凭据。记录只有主机/端口，原请求方法与路径不在记录中。")
+                }
             }
             .orbitListStyle(accent: .orange)
             .navigationTitle("请求详情")
@@ -672,6 +705,21 @@ struct TrafficRecordDetailView: View {
                     Button("完成") { dismiss() }
                 }
             }
+        }
+    }
+
+    /// body 预览（记录时已截断 4KB，仅缓冲路径有）：等宽
+    /// 可选文本，长按可复制；不做语法高亮避免详情页重算。
+    private func bodyPreviewSection(title: String,
+                                    preview: String) -> some View {
+        Section {
+            Text(preview)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+        } header: {
+            OrbitSectionHeader(title: title,
+                               systemImage: "doc.text",
+                               tint: .orange)
         }
     }
 }
