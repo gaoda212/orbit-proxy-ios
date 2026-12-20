@@ -203,6 +203,17 @@ final class AppState: ObservableObject {
         refreshTraffic()
         // SSID 监测：App 取得后经 App Group 共享给 Tunnel。
         NetworkInfoProvider.shared.startMonitoring()
+        // 启动完整性校验点：白名单未配置只记录；不匹配时
+        // 限制导入类敏感功能（见 importSubscription 等），
+        // 不崩溃、不拦截连接，设置页可改/清空白名单恢复。
+        let integrity = IntegrityGuard.checkpoint(.launch)
+        if integrity.verdict.restrictsSensitiveFeatures {
+            log("完整性校验未通过："
+                + integrity.verdict.reasons
+                    .joined(separator: "；")
+                + "。订阅/节点/托管配置导入已受限，"
+                + "见「设置 > 完整性与防破解」")
+        }
     }
 
     // MARK: - 多配置切换
@@ -344,6 +355,8 @@ final class AppState: ObservableObject {
     /// 可后续更新）。Surge 手册未定义签名规范，不冒充验签；
     /// 以头 URL 一致性 + SHA-256 指纹（可锁定）做完整性校验。
     func importManagedProfile(urlString: String) async -> String {
+        if let block = IntegrityGuard.sensitiveBlockReason(
+            action: "托管配置导入") { return block }
         let url = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let text = try await RemoteResources.downloadText(urlString: url)
@@ -797,6 +810,8 @@ final class AppState: ObservableObject {
     func importSubscription(urlString: String, merge: Bool) async -> String {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "请先粘贴订阅链接。" }
+        if let block = IntegrityGuard.sensitiveBlockReason(
+            action: "订阅导入") { return block }
         guard !isImportingSubscription else { return "正在导入，请稍候。" }
         isImportingSubscription = true
         defer { isImportingSubscription = false }
@@ -884,6 +899,8 @@ final class AppState: ObservableObject {
     /// 并把新节点加入第一个 select 组（无则新建 Proxy 组）。
     /// 返回结果说明。
     func importNodes(fromText text: String) -> String {
+        if let block = IntegrityGuard.sensitiveBlockReason(
+            action: "节点导入") { return block }
         let nodes = NodeURI.parseSubscription(text: text)
         guard !nodes.isEmpty else {
             return "没有解析出节点。支持 ss:// trojan:// vless:// "

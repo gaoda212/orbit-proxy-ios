@@ -21,9 +21,13 @@
 //! - 旧流加密：aes-*-cfb / aes-*-ctr / chacha20 / chacha20-ietf /
 //!   salsa20 / rc4-md5（IV 明文前缀 + 流加密，无完整性，仅兼容
 //!   旧节点），TCP 与 UDP 均实现。
-//! - plugin（simple-obfs / v2ray-plugin 等 SIP003 插件）本模块
-//!   未实现：plugin / plugin_opts 非空一律明确报错，不静默忽略
-//!   （插件包装后置，集成时在传输层另行接入）。
+//! - SIP003 plugin（传输层包装）：simple-obfs http/tls
+//!   （obfs-local / obfs / simple-obfs，opts obfs/obfs-host/
+//!   obfs-uri）与 v2ray-plugin websocket（opts mode=websocket、
+//!   tls、host、path、mux；服务端强制 Mux.Cool 帧，mux 取值
+//!   不影响线格式，恒按 Mux.Cool 单会话封装）；其余插件/模式
+//!   明确报错。插件只包装 TCP：UDP 按 SIP003 tcp_only 语义
+//!   直连节点端口（shadowsocks-rust 服务端同此行为）。
 //!
 //! 依赖取向：不新增 crate。Cargo.lock 无 blake3 / sha1 / md5，
 //! 故 MD5、SHA1(+HMAC/HKDF)、BLAKE3（hash/derive_key）、AES
@@ -32,8 +36,9 @@
 //! 由文件内单元测试的公开向量锁定。AEAD 本体用既有 aes-gcm /
 //! chacha20poly1305 依赖。
 //!
-//! 未与真实 ss-server 互通实测；回环假服务器按上述线格式
-//! 脚本化验证（见文件末 tests）。
+//! 已与真实 shadowsocks-rust ssserver（含 obfs-server /
+//! v2ray-plugin 服务端）互通实测，见 docs/interop-testing.md；
+//! 回环假服务器按上述线格式脚本化验证（见文件末 tests）。
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -71,9 +76,10 @@ pub struct SsConfig {
     /// AEAD/旧流加密为口令原文；SS2022 为 base64 PSK（可为
     /// SIP023 冒号分隔的 iPSK 链）。
     pub password: String,
-    /// SIP003 plugin 名；非空明确报错（见文件头）。
+    /// SIP003 plugin 名（obfs-local / v2ray-plugin 等，
+    /// 可带分号参数，见文件头）。
     pub plugin: String,
-    /// plugin 选项；非空明确报错（见文件头）。
+    /// plugin 选项（分号分隔 key=value，见文件头）。
     pub plugin_opts: String,
 }
 
@@ -91,9 +97,14 @@ pub async fn connect_stream(
     port: u16,
 ) -> Result<crate::chain::BoxStream, String> {
     let prepared = prepare(ss)?;
+    let plugin = parse_plugin(ss, &cfg.host)?;
     let address_header = encode_address(host, port)?;
-    let mut inner =
+    let raw =
         crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
+    let mut inner = match plugin {
+        Some(plugin) => wrap_plugin(cfg, raw, plugin).await?,
+        None => raw,
+    };
     let (initial, encoder, decoder) =
         build_initial(&prepared, &address_header);
     tokio::time::timeout(
@@ -114,6 +125,10 @@ pub async fn open_udp(
     ss: &SsConfig,
 ) -> Result<SsUdp, String> {
     let prepared = prepare(ss)?;
+    // 插件只包装 TCP（SIP003 tcp_only）：UDP 直连节点端口，
+    // 与 shadowsocks-rust 服务端行为一致；插件名/模式仍校验，
+    // 未知插件明确报错不静默直连。
+    let _ = parse_plugin(ss, &cfg.host)?;
     if cfg.underlying.is_some() {
         return Err(
             "ss UDP 经 underlying-proxy 前置未实现（需 UDP 中继面）；\
@@ -297,18 +312,6 @@ enum Prepared {
 }
 
 fn prepare(ss: &SsConfig) -> Result<Prepared, String> {
-    if !ss.plugin.trim().is_empty() || !ss.plugin_opts.trim().is_empty() {
-        let plugin = if ss.plugin.trim().is_empty() {
-            "(未填 plugin 名)"
-        } else {
-            ss.plugin.trim()
-        };
-        return Err(format!(
-            "ss plugin {plugin} 在 Rust 实现中未实现（simple-obfs / \
-             v2ray-plugin 等 SIP003 插件包装后置）；请去掉 plugin \
-             配置或改用无插件节点"
-        ));
-    }
     if ss.method.trim().is_empty() {
         return Err("ss 节点缺少 encrypt-method".into());
     }
@@ -2286,6 +2289,782 @@ impl AsyncWrite for SsStream {
     }
 }
 
+// MARK: - SIP003 plugin（simple-obfs / v2ray-plugin）
+//
+// 线格式按真实服务端行为实现并经互通实测（见
+// docs/interop-testing.md）：simple-obfs 0.0.5 obfs-server、
+// v2ray-plugin 1.5.0 server。只参考公开协议行为，不搬代码。
+
+/// 解析后的插件包装方式。
+enum SsPlugin {
+    ObfsHttp { host: String, uri: String },
+    ObfsTls { host: String },
+    V2rayWs { tls: bool, host: String, path: String },
+}
+
+/// SIP003 选项切分：分号分隔，\; \= \\ 反斜杠转义。
+fn split_plugin_opts(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == ';' {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    parts.push(current);
+    parts
+}
+
+/// 解析 plugin / plugin_opts。无插件返回 None；未知插件、
+/// 模式明确报错。plugin 值本身可带参数
+/// （obfs-local;obfs=http;obfs-host=x）。
+fn parse_plugin(
+    ss: &SsConfig,
+    node_host: &str,
+) -> Result<Option<SsPlugin>, String> {
+    let raw = ss.plugin.trim();
+    if raw.is_empty() {
+        if ss.plugin_opts.trim().is_empty() {
+            return Ok(None);
+        }
+        return Err(
+            "ss 配置有 plugin-opts 但缺 plugin 名".into(),
+        );
+    }
+    let mut parts = split_plugin_opts(raw);
+    let name = parts.remove(0).trim().to_ascii_lowercase();
+    let mut opts: HashMap<String, String> = HashMap::new();
+    let mut flags: HashSet<String> = HashSet::new();
+    let mut absorb = |list: Vec<String>| {
+        for part in list {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            match part.split_once('=') {
+                Some((k, v)) => {
+                    opts.insert(
+                        k.trim().to_ascii_lowercase(),
+                        v.trim().to_string(),
+                    );
+                }
+                None => {
+                    flags.insert(part.to_ascii_lowercase());
+                }
+            }
+        }
+    };
+    absorb(parts);
+    absorb(split_plugin_opts(&ss.plugin_opts));
+    let host_of = |keys: &[&str]| -> String {
+        for key in keys {
+            if let Some(v) = opts.get(*key) {
+                if !v.is_empty() {
+                    return v.clone();
+                }
+            }
+        }
+        node_host.to_string()
+    };
+    match name.as_str() {
+        "obfs-local" | "obfs" | "simple-obfs" => {
+            let mode = opts
+                .get("obfs")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "http".into());
+            let host = host_of(&["obfs-host", "host"]);
+            if host.is_empty() {
+                return Err("ss obfs 缺少 obfs-host".into());
+            }
+            match mode.as_str() {
+                "http" => {
+                    let mut uri = opts
+                        .get("obfs-uri")
+                        .cloned()
+                        .unwrap_or_else(|| "/".into());
+                    if !uri.starts_with('/') {
+                        uri = format!("/{uri}");
+                    }
+                    Ok(Some(SsPlugin::ObfsHttp { host, uri }))
+                }
+                "tls" => Ok(Some(SsPlugin::ObfsTls { host })),
+                other => Err(format!(
+                    "ss obfs 模式 {other} 未实现（支持 http/tls）"
+                )),
+            }
+        }
+        "v2ray-plugin" | "v2ray" => {
+            let mode = opts
+                .get("mode")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "websocket".into());
+            if mode != "websocket" && mode != "ws" {
+                return Err(format!(
+                    "v2ray-plugin mode={mode} 未实现（仅 websocket）"
+                ));
+            }
+            // mux 取值不影响线格式：v2ray-plugin 服务端恒按
+            // Mux.Cool 解帧（mux=0 的裸字节流会被服务端以
+            // invalid metalen 拒绝，实测确认），故恒封装
+            // Mux.Cool 单会话；mux 仅是客户端连接池参数。
+            let tls = flags.contains("tls")
+                || matches!(
+                    opts.get("tls")
+                        .map(|s| s.to_ascii_lowercase())
+                        .as_deref(),
+                    Some("true" | "1" | "yes")
+                );
+            let host = host_of(&["host"]);
+            if host.is_empty() {
+                return Err("v2ray-plugin 缺少 host".into());
+            }
+            let mut path = opts
+                .get("path")
+                .cloned()
+                .unwrap_or_else(|| "/".into());
+            if !path.starts_with('/') {
+                path = format!("/{path}");
+            }
+            Ok(Some(SsPlugin::V2rayWs { tls, host, path }))
+        }
+        other => Err(format!(
+            "ss plugin {other} 未实现（支持 simple-obfs http/tls、\
+             v2ray-plugin websocket）"
+        )),
+    }
+}
+
+/// 把插件包装到已建连的传输流上（v2ray 含 TLS/WS 握手）。
+async fn wrap_plugin(
+    cfg: &NodeConfig,
+    raw: BoxStream,
+    plugin: SsPlugin,
+) -> Result<BoxStream, String> {
+    match plugin {
+        SsPlugin::ObfsHttp { host, uri } => Ok(Box::pin(
+            PluginStream::new(raw, ObfsState::new(ObfsMode::Http { host, uri })),
+        )),
+        SsPlugin::ObfsTls { host } => Ok(Box::pin(
+            PluginStream::new(raw, ObfsState::new(ObfsMode::Tls { host })),
+        )),
+        SsPlugin::V2rayWs { tls, host, path } => {
+            let stream: BoxStream = if tls {
+                let opts = crate::tls_client::TlsOptions {
+                    skip_cert_verify: cfg.skip_cert_verify,
+                    pin_sha256: None,
+                    cert_der: None,
+                    alpn: vec![b"http/1.1".to_vec()],
+                };
+                Box::pin(
+                    crate::tls_client::tls_wrap(raw, &host, &opts)
+                        .await?,
+                )
+            } else {
+                raw
+            };
+            let ws = crate::trojan_vmess::ws_connect(
+                stream, &host, &path,
+            )
+            .await?;
+            Ok(Box::pin(PluginStream::new(ws, MuxState::new())))
+        }
+    }
+}
+
+/// 插件流通用骨架：写方向编码进 write_buf 后排空（背压语义
+/// 与 SsStream 一致），读方向增量解码到 plain 队列。
+struct PluginStream<S> {
+    inner: BoxStream,
+    state: S,
+    wire: Vec<u8>,
+    plain: Vec<u8>,
+    plain_pos: usize,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    write_error: Option<(std::io::ErrorKind, String)>,
+    eof: bool,
+    write_closed: bool,
+}
+
+trait PluginState {
+    /// 编码一次写（take 字节数由 max_write 决定）；shutdown
+    /// 前的收尾帧（如 Mux End）由 finish 产生。
+    fn encode(&mut self, data: &[u8], out: &mut Vec<u8>);
+    fn finish(&mut self, _out: &mut Vec<u8>) {}
+    /// 从 wire 增量解码到 plain；Ok(true)=有进展，
+    /// Ok(false)=需要更多字节。eof 时 wire 残留的判定由
+    /// at_boundary 决定（true=干净结束）。
+    fn decode(
+        &mut self,
+        wire: &mut Vec<u8>,
+        plain: &mut Vec<u8>,
+    ) -> Result<bool, String>;
+    fn at_boundary(&self, wire_len: usize) -> bool {
+        wire_len == 0
+    }
+    /// 协议层已结束（如 Mux End）：读方向报 EOF，不等内层关。
+    fn finished(&self) -> bool {
+        false
+    }
+}
+
+impl<S> PluginStream<S> {
+    fn new(inner: BoxStream, state: S) -> Self {
+        Self {
+            inner,
+            state,
+            wire: Vec::new(),
+            plain: Vec::new(),
+            plain_pos: 0,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            write_error: None,
+            eof: false,
+            write_closed: false,
+        }
+    }
+
+    fn flush_write_buf(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.inner)
+                .poll_write(cx, &self.write_buf[self.write_pos..])
+            {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "ss plugin 内层流写返回 0",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.write_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    fn take_write_error(&mut self) -> Option<std::io::Error> {
+        self.write_error
+            .take()
+            .map(|(kind, msg)| std::io::Error::new(kind, msg))
+    }
+}
+
+impl<S: PluginState + Unpin> AsyncRead for PluginStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.plain_pos < this.plain.len() {
+                let n = (this.plain.len() - this.plain_pos)
+                    .min(buf.remaining());
+                buf.put_slice(
+                    &this.plain[this.plain_pos..this.plain_pos + n],
+                );
+                this.plain_pos += n;
+                if this.plain_pos == this.plain.len() {
+                    this.plain.clear();
+                    this.plain_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if this.eof {
+                return Poll::Ready(Ok(()));
+            }
+            match this.state.decode(&mut this.wire, &mut this.plain)
+            {
+                Ok(true) => continue,
+                Ok(false) => {
+                    if this.state.finished() {
+                        this.eof = true;
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        e,
+                    )));
+                }
+            }
+            let mut tmp = [0u8; 16 * 1024];
+            let mut read_buf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf)
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let n = read_buf.filled().len();
+                    if n == 0 {
+                        if this.state.at_boundary(this.wire.len()) {
+                            this.eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "ss plugin 连接被截断（残留 {} 字节）",
+                                this.wire.len()
+                            ),
+                        )));
+                    }
+                    this.wire.extend_from_slice(&tmp[..n]);
+                }
+            }
+        }
+    }
+}
+
+impl<S: PluginState + Unpin> AsyncWrite for PluginStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.write_closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "ss plugin 流已半关闭写方向",
+            )));
+        }
+        if let Some(e) = this.take_write_error() {
+            return Poll::Ready(Err(e));
+        }
+        match this.flush_write_buf(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // 单次接受上限封顶编码缓冲（守隧道内存）。
+        let take = buf.len().min(32 * 1024);
+        this.state.encode(&buf[..take], &mut this.write_buf);
+        if let Poll::Ready(Err(e)) = this.flush_write_buf(cx) {
+            this.write_error = Some((e.kind(), e.to_string()));
+        }
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(e) = this.take_write_error() {
+            return Poll::Ready(Err(e));
+        }
+        match this.flush_write_buf(cx) {
+            Poll::Ready(Ok(())) => {
+                Pin::new(&mut this.inner).poll_flush(cx)
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(e) = this.take_write_error() {
+            return Poll::Ready(Err(e));
+        }
+        if !this.write_closed {
+            // 先排空待发，再追加收尾帧（Mux End）一并排空。
+            match this.flush_write_buf(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+            this.state.finish(&mut this.write_buf);
+            this.write_closed = true;
+        }
+        match this.flush_write_buf(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+// MARK: simple-obfs
+
+enum ObfsMode {
+    Http { host: String, uri: String },
+    Tls { host: String },
+}
+
+struct ObfsState {
+    mode: ObfsMode,
+    sent_first: bool,
+    /// http：响应头已剥离；tls：握手记录已剥离（见 decode）。
+    recv_ready: bool,
+    /// tls 接收阶段：0=等 ServerHello，1=等 CCS/Finished，
+    /// 2=数据记录。
+    tls_stage: u8,
+}
+
+impl ObfsState {
+    fn new(mode: ObfsMode) -> Self {
+        Self {
+            mode,
+            sent_first: false,
+            recv_ready: false,
+            tls_stage: 0,
+        }
+    }
+}
+
+/// simple-obfs http 首包请求头（形态与 obfs-local 一致；
+/// Content-Length 为首包载荷长度）。
+fn obfs_http_request(host: &str, uri: &str, payload_len: usize) -> Vec<u8> {
+    let key = crate::snell::base64_encode(&crate::random_bytes(16));
+    format!(
+        "GET {uri} HTTP/1.1\r\nHost: {host}\r\n\
+         User-Agent: curl/7.30.1\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n\
+         Content-Length: {payload_len}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// simple-obfs tls 首包：伪造 ClientHello，载荷装进 session
+/// ticket 扩展（0023），其后 SNI 等扩展形态与 obfs-local
+/// 一致。ticket 载荷上限由调用方保证记录长度 fits u16。
+fn obfs_tls_client_hello(host: &str, payload: &[u8]) -> Vec<u8> {
+    let mut ext = Vec::new();
+    // session ticket = 首包载荷。
+    ext.extend_from_slice(&[0x00, 0x23]);
+    ext.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    ext.extend_from_slice(payload);
+    // SNI。
+    let host_b = host.as_bytes();
+    ext.extend_from_slice(&[0x00, 0x00]);
+    ext.extend_from_slice(&((host_b.len() + 5) as u16).to_be_bytes());
+    ext.extend_from_slice(&((host_b.len() + 3) as u16).to_be_bytes());
+    ext.push(0);
+    ext.extend_from_slice(&(host_b.len() as u16).to_be_bytes());
+    ext.extend_from_slice(host_b);
+    // ec point formats / supported groups / signature algorithms
+    // / encrypt-then-mac / extended master secret。
+    ext.extend_from_slice(&[0x00, 0x0b, 0x00, 0x04, 0x03, 0x01, 0x00, 0x02]);
+    ext.extend_from_slice(&[
+        0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x1d, 0x00, 0x17,
+        0x00, 0x19, 0x00, 0x18,
+    ]);
+    ext.extend_from_slice(&[
+        0x00, 0x0d, 0x00, 0x20, 0x00, 0x1e, 0x06, 0x01, 0x06, 0x02,
+        0x06, 0x03, 0x05, 0x01, 0x05, 0x02, 0x05, 0x03, 0x04, 0x01,
+        0x04, 0x02, 0x04, 0x03, 0x03, 0x01, 0x03, 0x02, 0x03, 0x03,
+        0x02, 0x01, 0x02, 0x02, 0x02, 0x03,
+    ]);
+    ext.extend_from_slice(&[0x00, 0x16, 0x00, 0x00]);
+    ext.extend_from_slice(&[0x00, 0x17, 0x00, 0x00]);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    // random：4 字节时间戳 + 28 字节随机（与 obfs-local 同形）。
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    body.extend_from_slice(&ts.to_be_bytes());
+    body.extend_from_slice(&crate::random_bytes(28));
+    body.push(32);
+    body.extend_from_slice(&crate::random_bytes(32));
+    // cipher suites（与 obfs-local 同表）。
+    let ciphers: &[u8] = &[
+        0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9f, 0xcc, 0xa9, 0xcc, 0xa8,
+        0xcc, 0xaa, 0xc0, 0x2b, 0xc0, 0x2f, 0x00, 0x9e, 0xc0, 0x24,
+        0xc0, 0x28, 0x00, 0x6b, 0xc0, 0x23, 0xc0, 0x27, 0x00, 0x67,
+        0xc0, 0x0a, 0xc0, 0x14, 0x00, 0x39, 0xc0, 0x09, 0xc0, 0x13,
+        0x00, 0x33, 0x00, 0x9d, 0x00, 0x9c, 0x00, 0x3d, 0x00, 0x3c,
+        0x00, 0x35, 0x00, 0x2f, 0x00, 0xff,
+    ];
+    body.extend_from_slice(&(ciphers.len() as u16).to_be_bytes());
+    body.extend_from_slice(ciphers);
+    body.extend_from_slice(&[0x01, 0x00]); // compression: null
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+
+    let mut out = Vec::with_capacity(body.len() + 9);
+    out.extend_from_slice(&[0x16, 0x03, 0x01]);
+    out.extend_from_slice(&((body.len() + 4) as u16).to_be_bytes());
+    out.push(0x01);
+    out.extend_from_slice(&[
+        (body.len() >> 16) as u8,
+        (body.len() >> 8) as u8,
+        body.len() as u8,
+    ]);
+    out.extend_from_slice(&body);
+    out
+}
+
+impl PluginState for ObfsState {
+    fn encode(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        match &self.mode {
+            ObfsMode::Http { host, uri } => {
+                if !self.sent_first {
+                    self.sent_first = true;
+                    out.extend_from_slice(&obfs_http_request(
+                        host,
+                        uri,
+                        data.len(),
+                    ));
+                }
+                out.extend_from_slice(data);
+            }
+            ObfsMode::Tls { host } => {
+                let mut rest = data;
+                if !self.sent_first {
+                    self.sent_first = true;
+                    // ticket 载荷封顶，保证 ClientHello 记录
+                    // 长度 fits u16 且不超 TLS 记录上限。
+                    let take = rest.len().min(8 * 1024);
+                    out.extend_from_slice(&obfs_tls_client_hello(
+                        host,
+                        &rest[..take],
+                    ));
+                    rest = &rest[take..];
+                }
+                // 后续 application data 记录，2048 分片
+                // （与 obfs-local 一致）。
+                for chunk in rest.chunks(2048) {
+                    out.extend_from_slice(&[0x17, 0x03, 0x03]);
+                    out.extend_from_slice(
+                        &(chunk.len() as u16).to_be_bytes(),
+                    );
+                    out.extend_from_slice(chunk);
+                }
+            }
+        }
+    }
+
+    fn decode(
+        &mut self,
+        wire: &mut Vec<u8>,
+        plain: &mut Vec<u8>,
+    ) -> Result<bool, String> {
+        match self.mode {
+            ObfsMode::Http { .. } => {
+                if self.recv_ready {
+                    if wire.is_empty() {
+                        return Ok(false);
+                    }
+                    plain.extend_from_slice(wire);
+                    wire.clear();
+                    return Ok(true);
+                }
+                // 剥离首个 HTTP 响应头（到 \r\n\r\n 为止）。
+                let end = wire
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| i + 4);
+                match end {
+                    Some(end) => {
+                        wire.drain(..end);
+                        self.recv_ready = true;
+                        Ok(true)
+                    }
+                    None => {
+                        if wire.len() > 16 * 1024 {
+                            return Err(
+                                "obfs http 响应头过长".into()
+                            );
+                        }
+                        Ok(false)
+                    }
+                }
+            }
+            ObfsMode::Tls { .. } => {
+                // TLS 记录流：ServerHello(0x16) 与 CCS(0x14)
+                // 剥离，其后 Finished(0x16)/application
+                // data(0x17) 记录载荷即数据。
+                if wire.len() < 5 {
+                    return Ok(false);
+                }
+                let len =
+                    u16::from_be_bytes([wire[3], wire[4]]) as usize;
+                if len > 18 * 1024 {
+                    return Err(format!(
+                        "obfs tls 记录过长：{len}"
+                    ));
+                }
+                if wire.len() < 5 + len {
+                    return Ok(false);
+                }
+                let record_type = wire[0];
+                let payload: Vec<u8> =
+                    wire.drain(..5 + len).skip(5).collect();
+                match (self.tls_stage, record_type) {
+                    (0, 0x16) => self.tls_stage = 1,
+                    (1, 0x14) => {}
+                    (1, 0x16) | (_, 0x17) => {
+                        self.tls_stage = 2;
+                        self.recv_ready = true;
+                        plain.extend_from_slice(&payload);
+                    }
+                    (2, 0x16) => {
+                        plain.extend_from_slice(&payload)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "obfs tls 记录类型意外：{record_type:#04x}"
+                        ));
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn at_boundary(&self, wire_len: usize) -> bool {
+        // http 未剥头就 EOF = 截断；tls 残留半个记录 = 截断；
+        // 其余干净结束（服务端可能不发响应头直接关）。
+        wire_len == 0 && (self.recv_ready || matches!(self.mode, ObfsMode::Tls { .. }) && self.tls_stage > 0)
+    }
+}
+
+// MARK: v2ray-plugin Mux.Cool
+
+/// Mux.Cool 单会话封装（session id=1）：首帧 New（目标
+/// 127.0.0.1:0，服务端转发到 ss 后端不看目标），后续 Keep，
+/// shutdown 发 End。帧格式：[2B meta len][meta][2B data
+/// len][data]（option bit0 置位时带数据段）。
+struct MuxState {
+    sent_new: bool,
+    ended: bool,
+}
+
+impl MuxState {
+    fn new() -> Self {
+        Self {
+            sent_new: false,
+            ended: false,
+        }
+    }
+}
+
+fn mux_frame(status: u8, data: Option<&[u8]>, out: &mut Vec<u8>) {
+    let mut meta = vec![0x00, 0x01, status, 0x00];
+    if status == 1 {
+        // New：network=tcp，port=0，addr=127.0.0.1。
+        meta.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 127, 0, 0, 1]);
+    }
+    if data.is_some() {
+        meta[3] = 0x01;
+    }
+    out.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    out.extend_from_slice(&meta);
+    if let Some(data) = data {
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+    }
+}
+
+impl PluginState for MuxState {
+    fn encode(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        // 数据段长度 u16，分片封顶 16KB 守内存。
+        for chunk in data.chunks(16 * 1024) {
+            let status = if self.sent_new { 2 } else { 1 };
+            self.sent_new = true;
+            mux_frame(status, Some(chunk), out);
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        if self.sent_new && !self.ended {
+            self.ended = true;
+            mux_frame(3, None, out);
+        }
+    }
+
+    fn decode(
+        &mut self,
+        wire: &mut Vec<u8>,
+        plain: &mut Vec<u8>,
+    ) -> Result<bool, String> {
+        if self.ended {
+            wire.clear();
+            return Ok(false);
+        }
+        if wire.len() < 2 {
+            return Ok(false);
+        }
+        let meta_len =
+            u16::from_be_bytes([wire[0], wire[1]]) as usize;
+        if meta_len < 4 || meta_len > 1024 {
+            return Err(format!(
+                "v2ray mux meta 长度非法：{meta_len}"
+            ));
+        }
+        if wire.len() < 2 + meta_len {
+            return Ok(false);
+        }
+        let status = wire[2 + 2];
+        let option = wire[2 + 3];
+        let mut pos = 2 + meta_len;
+        let mut data_len = 0usize;
+        if option & 0x01 != 0 {
+            if wire.len() < pos + 2 {
+                return Ok(false);
+            }
+            data_len =
+                u16::from_be_bytes([wire[pos], wire[pos + 1]])
+                    as usize;
+            pos += 2;
+            if wire.len() < pos + data_len {
+                return Ok(false);
+            }
+        }
+        let payload: Vec<u8> =
+            wire.drain(..pos + data_len).skip(pos).collect();
+        match status {
+            // New / Keep：数据交付；KeepAlive(4) 忽略。
+            1 | 2 => plain.extend_from_slice(&payload),
+            3 => self.ended = true,
+            4 => {}
+            other => {
+                return Err(format!(
+                    "v2ray mux status 未知：{other}"
+                ));
+            }
+        }
+        Ok(true)
+    }
+
+    fn at_boundary(&self, wire_len: usize) -> bool {
+        wire_len == 0
+    }
+
+    fn finished(&self) -> bool {
+        self.ended
+    }
+}
+
 // MARK: - UDP 编解码
 
 /// 滑动窗口重放过滤（WireGuard 风格，窗口 1024 个 packet ID）。
@@ -2876,13 +3655,144 @@ mod tests {
     }
 
     #[test]
-    fn config_errors() {
-        // plugin 非空明确报错。
+    fn plugin_parse_variants() {
         let mut cfg = ss_cfg("aes-256-gcm", "pw");
+        // 无插件。
+        assert!(parse_plugin(&cfg, "h").unwrap().is_none());
+        // plugin 值带参数 + 转义分号。
+        cfg.plugin = "obfs-local;obfs=tls;obfs-host=example.com".into();
+        assert!(matches!(
+            parse_plugin(&cfg, "h").unwrap(),
+            Some(SsPlugin::ObfsTls { host }) if host == "example.com"
+        ));
+        // v2ray tls flag + mux 任意值。
+        cfg.plugin = "v2ray-plugin".into();
+        cfg.plugin_opts = "tls;host=example.com;path=/ws;mux=4".into();
+        assert!(matches!(
+            parse_plugin(&cfg, "h").unwrap(),
+            Some(SsPlugin::V2rayWs { tls: true, path, .. })
+                if path == "/ws"
+        ));
+        // mode=quic 明确报错；只有 opts 无名报错。
+        cfg.plugin_opts = "mode=quic".into();
+        assert!(parse_plugin(&cfg, "h").is_err());
+        cfg.plugin = String::new();
+        assert!(parse_plugin(&cfg, "h").is_err());
+    }
+
+    #[test]
+    fn plugin_obfs_http_codec() {
+        let mut state = ObfsState::new(ObfsMode::Http {
+            host: "example.com".into(),
+            uri: "/".into(),
+        });
+        let mut out = Vec::new();
+        state.encode(b"hello", &mut out);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("GET / HTTP/1.1\r\nHost: example.com\r\n"));
+        assert!(text.contains("Content-Length: 5\r\n\r\nhello"));
+        // 第二次写裸字节。
+        let mut out2 = Vec::new();
+        state.encode(b"world", &mut out2);
+        assert_eq!(out2, b"world");
+        // 响应头剥离（分片到达）。
+        let mut wire =
+            b"HTTP/1.1 101 Switching Protocols\r\nServer: nginx\r\n\r"
+                .to_vec();
+        let mut plain = Vec::new();
+        assert!(!state.decode(&mut wire, &mut plain).unwrap());
+        wire.extend_from_slice(b"\nDATA");
+        assert!(state.decode(&mut wire, &mut plain).unwrap());
+        assert!(state.decode(&mut wire, &mut plain).unwrap());
+        assert_eq!(plain, b"DATA");
+    }
+
+    #[test]
+    fn plugin_obfs_tls_codec() {
+        let mut state = ObfsState::new(ObfsMode::Tls {
+            host: "example.com".into(),
+        });
+        let mut out = Vec::new();
+        state.encode(b"first-payload", &mut out);
+        // ClientHello 记录，ticket 扩展含载荷，SNI 含域名。
+        assert_eq!(&out[..3], &[0x16, 0x03, 0x01]);
+        let record_len =
+            u16::from_be_bytes([out[3], out[4]]) as usize;
+        assert_eq!(out.len(), 5 + record_len);
+        assert!(out
+            .windows(b"first-payload".len())
+            .any(|w| w == b"first-payload"));
+        assert!(out
+            .windows(b"example.com".len())
+            .any(|w| w == b"example.com"));
+        // 后续 appdata 记录。
+        let mut out2 = Vec::new();
+        state.encode(b"second", &mut out2);
+        assert_eq!(&out2[..5], &[0x17, 0x03, 0x03, 0x00, 0x06]);
+        assert_eq!(&out2[5..], b"second");
+        // 服务端首飞：ServerHello + CCS + Finished(载荷) +
+        // appdata，逐记录解码。
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x04, 2, 0, 0, 0]);
+        wire.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 1]);
+        wire.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x03]);
+        wire.extend_from_slice(b"abc");
+        wire.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x02]);
+        wire.extend_from_slice(b"de");
+        let mut plain = Vec::new();
+        while state.decode(&mut wire, &mut plain).unwrap() {}
+        assert_eq!(plain, b"abcde");
+    }
+
+    #[test]
+    fn plugin_mux_codec() {
+        let mut state = MuxState::new();
+        let mut out = Vec::new();
+        state.encode(b"hello", &mut out);
+        // New 帧：meta len 12，session 1，status 1，option 1，
+        // tcp 127.0.0.1:0，data len 5。
+        assert_eq!(
+            &out[..16],
+            &[
+                0x00, 0x0c, 0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00,
+                0x01, 127, 0, 0, 1, 0x00, 0x05
+            ]
+        );
+        assert_eq!(&out[16..], b"hello");
+        let mut out2 = Vec::new();
+        state.encode(b"world", &mut out2);
+        assert_eq!(&out2[..8], &[0, 4, 0, 1, 2, 1, 0, 5]);
+        let mut fin = Vec::new();
+        state.finish(&mut fin);
+        assert_eq!(fin, vec![0, 4, 0, 1, 3, 0]);
+        // 解码 Keep + End（分片到达）。
+        let mut recv = MuxState::new();
+        let mut wire = out2.clone();
+        wire.extend_from_slice(&[0, 4, 0, 1, 3, 0]);
+        let mut plain = Vec::new();
+        let mut partial = wire[..3].to_vec();
+        assert!(!recv.decode(&mut partial, &mut plain).unwrap());
+        let mut wire = wire;
+        while recv.decode(&mut wire, &mut plain).unwrap() {}
+        assert_eq!(plain, b"world");
+        assert!(recv.finished());
+    }
+
+    #[test]
+    fn config_errors() {
+        // 未知 plugin 明确报错；已知 plugin 解析通过。
+        let mut cfg = ss_cfg("aes-256-gcm", "pw");
+        cfg.plugin = "unknown-plugin".into();
+        let err = parse_plugin(&cfg, "example.com")
+            .err()
+            .expect("未知 plugin 应报错");
+        assert!(err.contains("plugin"), "{err}");
         cfg.plugin = "obfs-local".into();
         cfg.plugin_opts = "obfs=http".into();
-        let err = prepare(&cfg).err().expect("plugin 应报错");
-        assert!(err.contains("plugin"), "{err}");
+        assert!(matches!(
+            parse_plugin(&cfg, "example.com").unwrap(),
+            Some(SsPlugin::ObfsHttp { .. })
+        ));
         // 未知方法。
         let err = prepare(&ss_cfg("aes-256-gcmx", "pw"))
             .err()

@@ -1042,8 +1042,9 @@ struct OrbitGlassSegmentedControl: View {
     }
 }
 
-/// 右上角大玻璃圆形「+」标签（策略/配置页新增入口）：
-/// 40pt 着色玻璃圆 + 粗白加号，比系统小图标醒目得多。
+/// 右上角玻璃圆形「+」标签（策略/配置页新增入口）：
+/// 图标档 36×36 着色玻璃圆 + 粗白加号（按钮五档口径，
+/// 工具栏命中区由系统放大），比系统小图标醒目。
 struct OrbitGlassPlusLabel: View {
     var tint: Color = OrbitTheme.accent
 
@@ -1051,7 +1052,8 @@ struct OrbitGlassPlusLabel: View {
         Image(systemName: "plus")
             .font(.system(size: 18, weight: .bold))
             .foregroundStyle(.white)
-            .frame(width: 40, height: 40)
+            .frame(width: OrbitButtonMetrics.iconSize,
+                   height: OrbitButtonMetrics.iconSize)
             .liquidGlassCircle(tint: tint, interactive: true)
             .shadow(color: tint.opacity(0.35), radius: 7, y: 3)
             .accessibilityHidden(true)

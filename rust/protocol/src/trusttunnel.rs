@@ -23,7 +23,8 @@
 //! - TLS 指纹伪装（Chrome mimicry）未实现：tls-profile 非
 //!   boringssl/none 时 Swift 配置面明确报错。
 //!
-//! 未与真实 TrustTunnel endpoint 互通实测；回环假服务器
+//! 已与真实 trusttunnel_endpoint 1.3.1 互通实测（H2/H3
+//! TCP/UDP，见 docs/interop-testing.md）；回环假服务器
 //! 测试覆盖 H2/H3 CONNECT、UDP 帧、407、_check。
 
 use std::collections::HashMap;

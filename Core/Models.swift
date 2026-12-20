@@ -530,4 +530,14 @@ extension Profile {
         general[key.lowercased()]?
             .trimmingCharacters(in: .whitespaces)
     }
+
+    /// [General] udp-priority（Surge 手册：布尔，默认 true；
+    /// 高负载、包处理延迟时优先处理 UDP 包，又称游戏模式）。
+    /// 缺省即开，只有显式 false/0/no/off 才关；非法值由
+    /// SurgeParser 归一时警告并删除（回到默认开）。
+    /// 消费方：Tunnel/UDPRelay 入包调度（同批 UDP 先于
+    /// TCP 交 tun2socks、UDP 队列 QoS 提升）。
+    public var udpPriority: Bool {
+        generalBool("udp-priority", default: true)
+    }
 }

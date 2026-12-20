@@ -71,7 +71,7 @@ IPv6 地址，包不达回环（官方 Hy2 客户端 UDP 到 127.0.0.1
 | VLESS+REALITY+gRPC multi | Xray-core 26.11.9 | ✅ 200KB+半关闭 | — | |
 | VLESS+REALITY+gRPC gzip | Xray-core 26.11.9 | ❌ 服务端直接关流 | — | Xray gRPC 不接受 gzip 编码，默认关即可 |
 | TrustTunnel HTTP/2 | trusttunnel_endpoint 1.3.1 | ✅ 200KB+半关闭 | ✅ 32/512/1200 | |
-| TrustTunnel HTTP/3 | 同上 | ⚠️ 未测 | ⚠️ 未测 | UDP 传输被沙箱挡 |
+| TrustTunnel HTTP/3 | 同上 | ✅ 200KB（半关闭 Closed 不达，见文末） | ✅ 32/512/1200 | 2026-12-20 tracer 复测 |
 | Tailscale（DERP） | Headscale 0.29.8 + tailscale 1.106.6 对端 | ✅ 200KB+半关闭 | ⚠️ 包达对端 tailscaled，其转发被沙箱挡 | 修 NaCl box 后通过 |
 | Hysteria2 | HyNetworks/hysteria v2.14.1 | ✅ 200KB+半关闭（2026-12-20，tracer 绕回包） | ✅ 32/512/1200（目标 ::1） | 无 tracer 时仍握手超时 |
 | TUIC v5 | tuic-server 1.0.0 | ✅ 200KB+半关闭（2026-12-20，tracer+连 ::1） | ✅ native 与 quic 模式 32/512/1200 | quic 模式首包 EPERM 重发后通 |
@@ -177,9 +177,9 @@ IPv6 地址，包不达回环（官方 Hy2 客户端 UDP 到 127.0.0.1
 
 ## 未验证 / 后续
 
-- Hy2/TUIC/WireGuard 已于 2026-12-20 用 tracer 已连接
-  socket 技巧完成端到端复测（见文末）；TT-HTTP3 仍未测，
-  可用同一方法补测。真机/普通 Linux 环境仍建议抽测，
+- Hy2/TUIC/WireGuard、TT-HTTP3 已于 2026-12-20 用
+  tracer 已连接 socket 技巧完成端到端复测（见文末）。
+  真机/普通 Linux 环境仍建议抽测，
   尤其是多客户端与 IPv4 UDP 目标（沙箱双栈源地址伪影
   使 127.0.0.1 UDP 目标不可测）。
 - SS/Trojan/VMess（Swift 实现）需在 macOS/真机验证；
@@ -300,6 +300,82 @@ Swift）。同一 interop harness、真实服务端、ptrace tracer
 （F0(m)=HMAC-SHA256("VMess AEAD KDF",m)，
 F(i+1)(m)=HMAC_{F(i)}(path[i],m)），旧 Swift/Rust 简单
 HMAC 链被真实服务端以 invalid user 拒绝；Rust 与 Swift
-两处均已修正并更新向量。未测：SS plugin、Trojan/VMess
-WS/gRPC over TLS 与真实服务端、VMess alterId!=0 真实
-服务端（回环假服务器已测）。
+两处均已修正并更新向量。未测：VMess alterId!=0 真实
+服务端（回环假服务器已测）。SS plugin、Trojan/VMess
+WS/gRPC、TrustTunnel HTTP/3 已于同日补测，见下节。
+
+## 2026-12-20 SS plugin / Trojan·VMess WS·gRPC / TrustTunnel H3
+
+同一 harness 与 tracer 方法。服务端：shadowsocks-rust
+1.25.0 ssserver + simple-obfs 0.0.5 obfs-server（Ubuntu
+包）/ v2ray-plugin 1.5.0；Xray-core 26.11.9；TrustTunnel
+endpoint 1.3.1。TCP 200000 字节图案+半关闭，UDP
+32/512/1200（SS/Trojan/VMess 目标 ::1，TrustTunnel 目标
+127.0.0.1——endpoint 向 ::1 转发 UDP 在沙箱内不通，H2
+同病，非协议问题）。
+
+### SS plugin（Rust 新实现，shadowsocks.rs）
+
+此前 plugin 非空明确报错；本轮实现 simple-obfs http/tls
+与 v2ray-plugin websocket 后实测（aes-256-gcm）：
+
+| plugin | 服务端形态 | TCP | UDP |
+|---|---|---|---|
+| obfs-local obfs=http;obfs-host=example.com | ssserver --plugin obfs-server | ✅ | ✅ |
+| obfs-local obfs=tls;obfs-host=example.com | 同上 | ✅ | ✅ |
+| v2ray-plugin host/path/mux=1（ws） | ssserver --plugin v2ray-plugin | ✅ | ✅ |
+| v2ray-plugin tls;host/path/mux=0（wss） | 同上 + 自签证书 | ✅ | ✅ |
+
+要点：
+
+- simple-obfs http：首包前加 HTTP Upgrade 请求头
+  （Content-Length=首包长度），剥离服务端 101 响应头后
+  裸流。tls：首包装进伪造 ClientHello 的 session ticket
+  扩展（SNI=obfs-host），后续 2048 分片 application
+  data 记录；接收剥离 ServerHello/CCS，假 Finished 与
+  appdata 记录载荷即数据。
+- v2ray-plugin 服务端恒按 Mux.Cool 解帧：mux=0 的裸
+  WebSocket 字节流被服务端以 `invalid metalen` 拒绝
+  （sslocal+mux=0 实测）。故客户端恒封装 Mux.Cool 单
+  会话（New 目标 127.0.0.1:0、Keep、End），mux 取值
+  不影响线格式。注意 Swift 侧 ShadowsocksPlugin 的
+  v2ray 实现要求 mux=0 且发裸 WS 帧，与真实
+  v2ray-plugin 服务端不互通，待 Swift 侧同步（本轮
+  范围外）。
+- UDP 按 SIP003 tcp_only 直连节点端口（ssserver 同
+  端口 UDP 监听），四种组合均通。tracer 会把服务端
+  UDP 监听 socket connect 到首个客户端，后续不同源
+  端口的 UDP 测试须重启服务端（环境伪影，非协议）。
+
+### Trojan / VMess WS 与 gRPC over TLS（Xray 26.11.9）
+
+| 组合 | TCP 200KB+半关闭 | UDP 32/512/1200 |
+|---|---|---|
+| Trojan ws+tls | ✅ | ✅ |
+| Trojan grpc+tls（serviceName） | ✅ | ✅ |
+| VMess AEAD aes-128-gcm ws+tls | ✅ | ✅ |
+| VMess AEAD aes-128-gcm grpc+tls | ✅ | ✅ |
+
+无 bug 发现（首轮 UDP 512 失败为测试 echo 的
+SO_REUSEPORT 回包 socket 抢包未读，修 echo 后全过；
+与 Orbit 无关）。gRPC/VMess 建连约 1.1s（Trojan ws
+约 30ms），未深究。
+
+### TrustTunnel HTTP/3（endpoint 1.3.1）
+
+H3 客户端此前已实现（quinn+h3），本轮首次真实服务端
+实测：endpoint 须 `[listen_protocols.quic]`（非 http3）
+才监听 UDP。客户端经 ORBIT_INTEROP_UDP_PEER 已连接
+socket、endpoint 经 tracer。
+
+- TCP ✅ 200KB；UDP ✅ 32/512/1200。
+- 半关闭：客户端 finish() 成功发出 FIN，但 endpoint
+  不把 FIN 传播到目标 TCP、也不关 CONNECT 响应流，
+  harness 等 Closed 5s 超时（closed=false）。目标先
+  关闭时 Closed 及时到达。判断为 endpoint 半关闭
+  语义，客户端无误；真机长连接靠 Cancel/超时回收。
+- tracer 同样把 endpoint UDP socket 钉在首个 QUIC
+  客户端，换客户端须重启 endpoint。
+
+`cargo test --workspace` 全过（144 项，含新增 plugin
+编解码/解析单测 4 项）。

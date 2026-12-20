@@ -5,6 +5,7 @@ import UserNotifications
 struct OrbitApp: App {
     @StateObject private var state = AppState()
     @StateObject private var vpn = VPNManager()
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         // cron 脚本后台任务必须在启动完成前注册。
@@ -25,6 +26,10 @@ struct OrbitApp: App {
                 .tint(OrbitTheme.accent)
                 .onOpenURL { url in
                     handleDeepLink(url)
+                }
+                .onAppear { drainPendingImports() }
+                .onChange(of: scenePhase) { phase in
+                    if phase == .active { drainPendingImports() }
                 }
         }
     }
@@ -54,6 +59,33 @@ extension OrbitApp {
         Task {
             _ = await state.importSubscription(
                 urlString: target, merge: false)
+        }
+    }
+}
+
+extension OrbitApp {
+    /// 消费分享扩展写入 App Group 的待导入队列：
+    /// 订阅链接合并导入（保留现有规则）、节点链接合并进
+    /// 当前配置、完整配置文件替换当前配置。逐条顺序处理，
+    /// 结果写入日志；队列先清空，失败不自动重试。
+    func drainPendingImports() {
+        let items = SharedConfig.drainPendingImports()
+        guard !items.isEmpty else { return }
+        Task {
+            for item in items {
+                let result: String
+                switch item.kind {
+                case .subscriptionURL:
+                    result = await state.importSubscription(
+                        urlString: item.payload, merge: true)
+                case .nodeLinks:
+                    result = state.importNodes(fromText: item.payload)
+                case .profileText:
+                    state.profileText = item.payload
+                    result = "已导入分享的配置文件（替换当前配置）。"
+                }
+                OrbitLog.info(.system, "分享导入：\(result)")
+            }
         }
     }
 }

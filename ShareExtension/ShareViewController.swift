@@ -1,0 +1,333 @@
+import UIKit
+import UniformTypeIdentifiers
+
+/// Orbit 分享扩展：接收从其它 App 分享的订阅链接、
+/// 节点分享链接、配置文件（文本/文件），分类后写入
+/// App Group 待导入队列，并提示用户打开 Orbit 完成导入。
+///
+/// 设计约束：
+/// - 扩展不编入 Core（牵连过多、内存预算小），队列格式
+///   与 Core/SharedConfig.swift 的 PendingImport 是跨进程
+///   契约：键 "orbit.pendingImports"、JSON 数组、字段
+///   id/kind/payload/createdAt（Unix 秒）必须保持一致，
+///   改格式时两处同步修改。
+/// - 扩展内不做网络拉取、不解析节点、不改配置：只分类
+///   入队，真正的导入（审查/合并/报错）在主 App 前台
+///   消费队列时完成，失败结果用户能在 App 内看到。
+/// - 分享扩展无法可靠地直接拉起主 App（无公开 API），
+///   故只提示打开 Orbit，不用 responder chain 私有技巧。
+
+// MARK: - 队列镜像（与 Core PendingImport 字段一致）
+
+private struct PendingImportMirror: Codable {
+    var id: String
+    var kind: String // subscriptionURL / nodeLinks / profileText
+    var payload: String
+    var createdAt: Double
+}
+
+private enum ShareImportQueue {
+    static let key = "orbit.pendingImports"
+    // 与 SharedConfig.maxPendingImports /
+    // maxPendingImportPayloadBytes 保持一致。
+    static let maxItems = 10
+    static let maxPayloadBytes = 2_000_000
+
+    /// App Group 由本扩展 bundle id 推导：去掉 .share 后缀
+    /// 得主 App id，再加 group. 前缀（与 Signing.xcconfig
+    /// 的 ORBIT_APP_GROUP 默认推导一致）。
+    static var appGroup: String {
+        var id = Bundle.main.bundleIdentifier ?? "com.example.orbit.share"
+        for suffix in [".share", ".tunnel", ".widget", ".tests"]
+        where id.hasSuffix(suffix) {
+            id = String(id.dropLast(suffix.count))
+            break
+        }
+        return "group.\(id)"
+    }
+
+    enum EnqueueResult {
+        case queued
+        case duplicate
+        case queueFull
+        case tooLarge
+        case unavailable
+    }
+
+    static func enqueue(kind: String, payload: String) -> EnqueueResult {
+        guard payload.utf8.count <= maxPayloadBytes else {
+            return .tooLarge
+        }
+        guard let defaults = UserDefaults(suiteName: appGroup) else {
+            return .unavailable
+        }
+        var queue: [PendingImportMirror] = []
+        if let data = defaults.data(forKey: key),
+           let decoded = try? JSONDecoder().decode(
+               [PendingImportMirror].self, from: data) {
+            queue = decoded
+        }
+        if queue.contains(where: {
+            $0.kind == kind && $0.payload == payload
+        }) {
+            return .duplicate
+        }
+        guard queue.count < maxItems else { return .queueFull }
+        queue.append(PendingImportMirror(
+            id: UUID().uuidString, kind: kind, payload: payload,
+            createdAt: Date().timeIntervalSince1970))
+        guard let data = try? JSONEncoder().encode(queue) else {
+            return .unavailable
+        }
+        defaults.set(data, forKey: key)
+        return .queued
+    }
+}
+
+// MARK: - 内容分类
+
+private enum ShareContentClassifier {
+    /// 节点分享链接 scheme（与 Core/NodeURI 支持口径一致）。
+    static let nodeSchemes: Set<String> = [
+        "ss", "ssr", "trojan", "vless", "vmess", "hysteria",
+        "hysteria2", "hy2", "tuic", "snell", "wireguard",
+        "socks", "socks5", "http-proxy", "https-proxy",
+    ]
+
+    /// 返回 (kind, payload)；无法识别返回 nil。
+    /// URL 项优先于文本项（Safari 分享常同时带两者）。
+    static func classify(url: URL?, text: String?)
+        -> (kind: String, payload: String)? {
+        if let url {
+            if let scheme = url.scheme?.lowercased(),
+               nodeSchemes.contains(scheme) {
+                return ("nodeLinks", url.absoluteString)
+            }
+            if url.isFileURL {
+                if let fileText = try? String(
+                    contentsOf: url, encoding: .utf8) {
+                    return classifyText(fileText)
+                }
+                return nil
+            }
+            if url.scheme == "http" || url.scheme == "https" {
+                return ("subscriptionURL", url.absoluteString)
+            }
+            // orbit:// clash:// 等深链里嵌的订阅地址也接受。
+            if let components = URLComponents(
+                url: url, resolvingAgainstBaseURL: false),
+               let target = components.queryItems?.first(where: {
+                   ["url", "subscription", "profile", "module"]
+                       .contains($0.name)
+               })?.value,
+               target.hasPrefix("http://")
+                || target.hasPrefix("https://") {
+                return ("subscriptionURL", target)
+            }
+        }
+        if let text {
+            return classifyText(text)
+        }
+        return nil
+    }
+
+    static func classifyText(_ raw: String)
+        -> (kind: String, payload: String)? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let lower = text.lowercased()
+        // 完整配置文件：段落式配置或 Clash YAML。
+        if lower.contains("[proxy]") || lower.contains("[general]")
+            || lower.contains("[rule]") || lower.contains("[proxy group]")
+            || lower.contains("\nproxies:") || lower.hasPrefix("proxies:") {
+            return ("profileText", text)
+        }
+        // 单行 http(s) 链接视为订阅链接。
+        if !text.contains(where: \.isWhitespace),
+           text.hasPrefix("http://") || text.hasPrefix("https://") {
+            return ("subscriptionURL", text)
+        }
+        // 含节点链接 / 整段 base64 订阅 / 节点行：交给主 App
+        // 的 importNodes 解析，这里只做粗筛避免误收普通文本。
+        let hasNodeLink = nodeSchemes.contains {
+            lower.contains("\($0)://")
+        }
+        if hasNodeLink || isLikelyBase64Subscription(text) {
+            return ("nodeLinks", text)
+        }
+        return nil
+    }
+
+    private static func isLikelyBase64Subscription(
+        _ text: String) -> Bool {
+        let compact = text.filter { !$0.isWhitespace }
+        guard compact.count >= 40,
+              compact.allSatisfy({
+                  $0.isLetter || $0.isNumber
+                      || $0 == "+" || $0 == "/" || $0 == "="
+                      || $0 == "-" || $0 == "_"
+              }),
+              let data = Data(base64Encoded: compact),
+              let decoded = String(data: data, encoding: .utf8)
+        else { return false }
+        let lower = decoded.lowercased()
+        return nodeSchemes.contains { lower.contains("\($0)://") }
+    }
+}
+
+// MARK: - 视图控制器（系统材质卡片，液态玻璃语义）
+
+final class ShareViewController: UIViewController {
+    private let titleLabel = UILabel()
+    private let messageLabel = UILabel()
+    private let doneButton = UIButton(type: .system)
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        buildUI()
+        Task { await processSharedItems() }
+    }
+
+    private func buildUI() {
+        view.backgroundColor = .clear
+        let blur = UIVisualEffectView(
+            effect: UIBlurEffect(style: .systemMaterial))
+        blur.layer.cornerRadius = 24
+        blur.layer.cornerCurve = .continuous
+        blur.clipsToBounds = true
+        blur.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(blur)
+
+        let icon = UIImageView(image: UIImage(
+            systemName: "shield.fill"))
+        icon.tintColor = .systemIndigo
+        icon.contentMode = .scaleAspectFit
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 36).isActive = true
+
+        titleLabel.text = "导入到 Orbit"
+        titleLabel.font = .preferredFont(forTextStyle: .headline)
+        titleLabel.textAlignment = .center
+        messageLabel.text = "正在处理分享内容…"
+        messageLabel.font = .preferredFont(forTextStyle: .subheadline)
+        messageLabel.textColor = .secondaryLabel
+        messageLabel.textAlignment = .center
+        messageLabel.numberOfLines = 0
+
+        var config = UIButton.Configuration.filled()
+        config.title = "完成"
+        config.cornerStyle = .capsule
+        doneButton.configuration = config
+        doneButton.addTarget(self, action: #selector(finish),
+                             for: .touchUpInside)
+
+        let stack = UIStackView(arrangedSubviews: [
+            icon, titleLabel, messageLabel, doneButton,
+        ])
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        blur.contentView.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            blur.centerXAnchor.constraint(
+                equalTo: view.centerXAnchor),
+            blur.centerYAnchor.constraint(
+                equalTo: view.centerYAnchor),
+            blur.leadingAnchor.constraint(
+                greaterThanOrEqualTo: view.leadingAnchor,
+                constant: 24),
+            blur.trailingAnchor.constraint(
+                lessThanOrEqualTo: view.trailingAnchor,
+                constant: -24),
+            blur.widthAnchor.constraint(
+                lessThanOrEqualToConstant: 360),
+            stack.topAnchor.constraint(
+                equalTo: blur.contentView.topAnchor, constant: 24),
+            stack.bottomAnchor.constraint(
+                equalTo: blur.contentView.bottomAnchor, constant: -24),
+            stack.leadingAnchor.constraint(
+                equalTo: blur.contentView.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(
+                equalTo: blur.contentView.trailingAnchor, constant: -24),
+            doneButton.widthAnchor.constraint(
+                greaterThanOrEqualToConstant: 160),
+        ])
+    }
+
+    @objc private func finish() {
+        extensionContext?.completeRequest(returningItems: nil)
+    }
+
+    private func show(_ message: String) {
+        messageLabel.text = message
+    }
+
+    private func processSharedItems() async {
+        let providers = (extensionContext?.inputItems
+            as? [NSExtensionItem])?
+            .flatMap { $0.attachments ?? [] } ?? []
+        var sharedURL: URL?
+        var sharedText: String?
+        for provider in providers {
+            if sharedURL == nil,
+               provider.hasItemConformingToTypeIdentifier(
+                   UTType.url.identifier),
+               let item = try? await provider.loadItem(
+                   forTypeIdentifier: UTType.url.identifier),
+               let url = item as? URL {
+                sharedURL = url
+            } else if sharedText == nil,
+                      provider.hasItemConformingToTypeIdentifier(
+                          UTType.plainText.identifier),
+                      let item = try? await provider.loadItem(
+                          forTypeIdentifier: UTType.plainText.identifier) {
+                if let text = item as? String {
+                    sharedText = text
+                } else if let data = item as? Data {
+                    sharedText = String(data: data, encoding: .utf8)
+                }
+            } else if sharedText == nil,
+                      provider.hasItemConformingToTypeIdentifier(
+                          UTType.data.identifier),
+                      let item = try? await provider.loadItem(
+                          forTypeIdentifier: UTType.data.identifier),
+                      let data = item as? Data {
+                sharedText = String(data: data, encoding: .utf8)
+            }
+        }
+
+        guard let classified = ShareContentClassifier.classify(
+            url: sharedURL, text: sharedText) else {
+            show("没有识别出可导入的内容。\n"
+                 + "支持订阅链接、节点分享链接与配置文件。")
+            return
+        }
+        let kindTitle: String
+        switch classified.kind {
+        case "subscriptionURL": kindTitle = "订阅链接"
+        case "profileText": kindTitle = "配置文件"
+        default: kindTitle = "节点链接"
+        }
+        switch ShareImportQueue.enqueue(
+            kind: classified.kind, payload: classified.payload) {
+        case .queued:
+            show("\(kindTitle)已加入待导入队列。\n"
+                 + "打开 Orbit 后会自动完成导入。")
+        case .duplicate:
+            show("这条\(kindTitle)已在待导入队列中。\n"
+                 + "打开 Orbit 后会自动完成导入。")
+        case .queueFull:
+            show("待导入队列已满。\n"
+                 + "请先打开 Orbit 处理已有内容，再重新分享。")
+        case .tooLarge:
+            show("内容过大，无法通过分享导入。\n"
+                 + "请在 Orbit 内通过文件或链接导入。")
+        case .unavailable:
+            show("无法写入共享存储（App Group 未配置）。\n"
+                 + "请检查签名配置后重试。")
+        }
+    }
+}

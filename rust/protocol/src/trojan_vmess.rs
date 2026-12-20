@@ -666,7 +666,7 @@ impl ChunkWriteHalf for WsWriteHalf {
 
 /// WS 握手（101 + Sec-WebSocket-Accept 校验）后返回字节流；
 /// 握手响应同包多读的字节保留为首批帧数据。
-async fn ws_connect(
+pub(crate) async fn ws_connect(
     mut stream: BoxStream,
     host_header: &str,
     path: &str,

@@ -137,14 +137,16 @@ struct DiagnosticsView: View {
         let config = dnsConfig
         return List {
             Section {
-                Picker("诊断视图", selection: $segment) {
-                    Text("概览").tag(0)
-                    Text("连接").tag(1)
-                    Text("请求").tag(2)
-                    Text("DNS").tag(3)
-                    Text("日志").tag(4)
-                }
-                .pickerStyle(.segmented)
+                // 分段档统一走 OrbitGlassSegmentedControl
+                // （高 44，与请求页/出站模式同口径），不用
+                // 原生 segmented Picker 的系统小高度。
+                OrbitGlassSegmentedControl(
+                    items: [.init(title: "概览"),
+                            .init(title: "连接"),
+                            .init(title: "请求"),
+                            .init(title: "DNS"),
+                            .init(title: "日志")],
+                    selection: $segment, tint: .teal)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 6, leading: 16,
                                           bottom: 2, trailing: 16))
@@ -439,15 +441,6 @@ struct DiagnosticsView: View {
                 ForEach(dnsSummaryRows) { row in
                     DNSSourceSummaryRowView(row: row)
                 }
-                NavigationLink {
-                    DNSSourceSummaryView()
-                } label: {
-                    OrbitToolLinkRow(
-                        title: "全部 DNS 来源与最近解析",
-                        subtitle: "最近 \(dnsRecords.count) 条记录",
-                        systemImage: "list.bullet",
-                        tint: .teal)
-                }
             }
             if dns.isEmpty {
                 Text("暂无 DNS 日志，开启连接并产生域名解析后会出现在这里。")
@@ -500,15 +493,6 @@ struct DiagnosticsView: View {
             } else {
                 ForEach(hitCountRows) { row in
                     RuleHitCountRowView(row: row)
-                }
-                NavigationLink {
-                    RuleHitCountsView()
-                } label: {
-                    OrbitToolLinkRow(
-                        title: "全部命中计数",
-                        subtitle: "共命中 \(hitCountTotal) 次",
-                        systemImage: "chart.bar.fill",
-                        tint: .blue)
                 }
             }
         } header: {

@@ -14,7 +14,7 @@ public enum SharedConstants {
         guard let id = Bundle.main.bundleIdentifier, !id.isEmpty else {
             return "com.example.orbit"
         }
-        for suffix in [".tunnel", ".widget", ".tests"] where id.hasSuffix(suffix) {
+        for suffix in [".tunnel", ".widget", ".share", ".tests"] where id.hasSuffix(suffix) {
             return String(id.dropLast(suffix.count))
         }
         return id

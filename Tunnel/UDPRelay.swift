@@ -39,6 +39,17 @@ import CryptoKit
 //
 // 线程模型：会话表与状态 confined 在串行队列 queue 上；NWConnection
 // 回调也投递到同一队列；DNS 异步处理完成后回队列写包。
+//
+// udp-priority（[General]，手册默认 true，游戏模式）：高负载、
+// 包处理延迟时优先处理 UDP。落地两处：PacketFlowPump 同一批
+// 包里 UDP 先于 TCP 交 tun2socks（批内稳定序，UDP 之间不乱序）；
+// 本类队列工作以 .userInteractive QoS 投递（关时 .default），
+// 与 TCP/本地代理队列竞争 CPU 时 UDP 先跑。热重载后至多
+// 1 秒内生效（优先级缓存节流，避免逐包拷贝 Profile）。
+// 背压：入包与回包投递队列均有界（包数+字节双上限，与
+// Tun2SocksBridge 同口径 1024 包/4MB），超限丢弃新数据报
+// （UDP 允许丢包）——旧实现 queue.async 无界，洪泛时载荷
+// 拷贝无限堆积，是 Tunnel 约 50MB 上限的残留风险。
 
 /// 限流日志：同一类别 10 秒最多一条，附带被抑制条数，避免刷屏
 /// （TCP 丢弃、REJECT 等高频事件）。统一走 OrbitLog 分级：
@@ -115,6 +126,12 @@ struct UDPRelayCounters {
     var responsePackets = 0
     var dnsOverLimitDropped = 0
     var sendOverLimitDropped = 0
+    /// 入包投递队列超限丢弃（有界背压，见文件头）。
+    var inboundOverLimitDropped = 0
+    /// 回包投递队列超限丢弃（同上）。
+    var responseOverLimitDropped = 0
+    /// udp-priority 生效时被提前到同批 TCP 之前的 UDP 包数。
+    var udpPrioritizedPackets = 0
 }
 
 final class UDPRelay {
@@ -125,8 +142,24 @@ final class UDPRelay {
 
     private let engine: RuleEngine
     private let dnsService: DNSService
-    private let queue = DispatchQueue(label: "com.example.orbit.udp-relay")
+    private let queue: DispatchQueue
     private let logger = RateLimitedLogger()
+
+    // udp-priority 缓存：engine.profile 每次访问拷贝整份
+    // Profile，逐包读太贵；1 秒节流刷新，热重载至多迟 1 秒。
+    private let priorityLock = NSLock()
+    private var cachedUDPPriority = true
+    private var priorityCheckedAt = Date.distantPast
+
+    // 入包/回包投递队列背压（包数+字节双上限，锁保护，
+    // 任意线程占槽、queue 上执行时释放）。
+    private static let maxPendingPackets = 1024
+    private static let maxPendingBytes = 4 * 1024 * 1024
+    private let pendingLock = NSLock()
+    private var pendingInboundPackets = 0
+    private var pendingInboundBytes = 0
+    private var pendingResponsePackets = 0
+    private var pendingResponseBytes = 0
 
     private struct SessionKey: Hashable {
         let sourceAddress: [UInt8]
@@ -155,6 +188,80 @@ final class UDPRelay {
     init(engine: RuleEngine, dnsService: DNSService) {
         self.engine = engine
         self.dnsService = dnsService
+        // 队列 QoS 按启动时配置定基线；热重载改开关后，
+        // 逐个工作项的 QoS（见 enqueue）即时跟随缓存值。
+        let priority = engine.profile.udpPriority
+        self.cachedUDPPriority = priority
+        self.queue = DispatchQueue(
+            label: "com.example.orbit.udp-relay",
+            qos: priority ? .userInteractive : .default)
+    }
+
+    /// 当前是否启用 udp-priority（1 秒节流读 Profile，
+    /// PacketFlowPump 每批调用一次）。
+    func udpPriorityEnabled() -> Bool {
+        priorityLock.lock()
+        let now = Date()
+        if now.timeIntervalSince(priorityCheckedAt) < 1 {
+            let cached = cachedUDPPriority
+            priorityLock.unlock()
+            return cached
+        }
+        priorityCheckedAt = now
+        priorityLock.unlock()
+        let value = engine.profile.udpPriority
+        priorityLock.lock()
+        cachedUDPPriority = value
+        priorityLock.unlock()
+        return value
+    }
+
+    /// 占入包槽；满返回 false（调用方丢弃并计数）。
+    private func acquireInboundSlot(bytes: Int) -> Bool {
+        pendingLock.lock(); defer { pendingLock.unlock() }
+        guard pendingInboundPackets < Self.maxPendingPackets,
+              pendingInboundBytes + bytes <= Self.maxPendingBytes
+        else { return false }
+        pendingInboundPackets += 1
+        pendingInboundBytes += bytes
+        return true
+    }
+
+    private func releaseInboundSlot(bytes: Int) {
+        pendingLock.lock(); defer { pendingLock.unlock() }
+        pendingInboundPackets = max(0, pendingInboundPackets - 1)
+        pendingInboundBytes = max(0, pendingInboundBytes - bytes)
+    }
+
+    /// 占回包槽；满返回 false（调用方丢弃该响应数据报）。
+    private func acquireResponseSlot(bytes: Int) -> Bool {
+        pendingLock.lock(); defer { pendingLock.unlock() }
+        guard pendingResponsePackets < Self.maxPendingPackets,
+              pendingResponseBytes + bytes <= Self.maxPendingBytes
+        else { return false }
+        pendingResponsePackets += 1
+        pendingResponseBytes += bytes
+        return true
+    }
+
+    private func releaseResponseSlot(bytes: Int) {
+        pendingLock.lock(); defer { pendingLock.unlock() }
+        pendingResponsePackets = max(0, pendingResponsePackets - 1)
+        pendingResponseBytes = max(0, pendingResponseBytes - bytes)
+    }
+
+    /// 向串行队列投递，QoS 跟随 udp-priority：
+    /// 开=.userInteractive（游戏模式抢占 CPU），关=.default。
+    private func enqueue(_ work: @escaping () -> Void) {
+        queue.async(qos: udpPriorityEnabled()
+                        ? .userInteractive : .default,
+                    execute: work)
+    }
+
+    /// PacketFlowPump 批内重排计数（UDP 提前于 TCP 的包数）。
+    func notePrioritizedPackets(_ count: Int) {
+        guard count > 0 else { return }
+        bump { $0.udpPrioritizedPackets += count }
     }
 
     // MARK: 生命周期
@@ -168,7 +275,9 @@ final class UDPRelay {
             timer.setEventHandler { [weak self] in self?.cleanupIdleSessions() }
             timer.resume()
             self.cleanupTimer = timer
-            OrbitLog.info(.connection, "UDP 中继已启动")
+            OrbitLog.info(.connection,
+                "UDP 中继已启动（udp-priority="
+                + "\(self.udpPriorityEnabled() ? "开" : "关")）")
         }
     }
 
@@ -238,25 +347,44 @@ final class UDPRelay {
             return
         }
 
+        // 入包背压：投递队列有界，洪泛时丢弃新数据报，
+        // 不让载荷拷贝在 queue 上无限堆积（见文件头）。
+        let inboundBytes = segment.payload.count
+        guard acquireInboundSlot(bytes: inboundBytes) else {
+            bump { $0.inboundOverLimitDropped += 1 }
+            logger.log(category: "udp-inbound-full",
+                       "UDP 入包队列达上限，丢弃数据报 "
+                       + "\(parsed.sourceString) -> "
+                       + "\(parsed.destinationString):"
+                       + "\(segment.destinationPort)")
+            return
+        }
+
         // DNS 拦截：所有 UDP/53 交 DNSService（含应用自选的 8.8.8.8 等，
         // 防止绕过规则/DoH/Fake-IP）。取舍：本想经代理节点发出的 DNS
         // 查询也会被拦截，改为按 dns-server/DoH 配置解析（见 DNSService）。
         if segment.destinationPort == 53 {
             bump { $0.dnsPackets += 1 }
-            handleDNS(parsed: parsed, segment: segment)
+            handleDNS(parsed: parsed, segment: segment,
+                      inboundBytes: inboundBytes)
             return
         }
 
-        queue.async { [weak self] in
-            self?.forwardUDP(parsed: parsed, segment: segment)
+        enqueue { [weak self] in
+            guard let self else { return }
+            self.releaseInboundSlot(bytes: inboundBytes)
+            self.forwardUDP(parsed: parsed, segment: segment)
         }
     }
 
-    private func handleDNS(parsed: ParsedIPPacket, segment: UDPSegment) {
+    private func handleDNS(parsed: ParsedIPPacket, segment: UDPSegment,
+                           inboundBytes: Int) {
         let query = segment.payload
         // 在 queue 上做在途计数，超限不 spawn Task 直接丢弃。
-        queue.async { [weak self] in
-            guard let self, self.running else { return }
+        enqueue { [weak self] in
+            guard let self else { return }
+            self.releaseInboundSlot(bytes: inboundBytes)
+            guard self.running else { return }
             guard self.inFlightDNS < self.maxInFlightDNS else {
                 self.bump { $0.dnsOverLimitDropped += 1 }
                 self.logger.log(
@@ -271,7 +399,7 @@ final class UDPRelay {
                     sourcePort: Int(segment.sourcePort),
                     inboundPort: Int(segment.destinationPort))
                 guard let self else { return }
-                self.queue.async { [weak self] in
+                self.enqueue { [weak self] in
                     guard let self else { return }
                     self.inFlightDNS = max(0, self.inFlightDNS - 1)
                     guard self.running, let response else { return }
@@ -431,8 +559,21 @@ final class UDPRelay {
         let holder = SessionHolder()
         let onPayload: (Data) -> Void = { [weak self] payload in
             guard let self else { return }
-            self.queue.async { [weak self] in
-                guard let self, self.running,
+            // 回包背压：上游洪泛而 queue 积压时丢弃新响应，
+            // 不让 NWConnection 接收循环把载荷无限堆进队列。
+            guard self.acquireResponseSlot(bytes: payload.count)
+            else {
+                self.bump { $0.responseOverLimitDropped += 1 }
+                self.logger.log(
+                    category: "udp-response-full",
+                    "UDP 回包队列达上限，丢弃响应数据报 "
+                    + "\(targetHost):\(targetPort)")
+                return
+            }
+            self.enqueue { [weak self] in
+                guard let self else { return }
+                self.releaseResponseSlot(bytes: payload.count)
+                guard self.running,
                       let session = self.sessions[key],
                       session === holder.session else { return }
                 session.lastActivity = Date()
@@ -445,7 +586,7 @@ final class UDPRelay {
         }
         let onFailure: (String) -> Void = { [weak self] reason in
             guard let self else { return }
-            self.queue.async { [weak self] in
+            self.enqueue { [weak self] in
                 guard let self,
                       let session = self.sessions[key],
                       session === holder.session else { return }
@@ -1249,13 +1390,55 @@ final class PacketFlowPump {
         return running
     }
 
+    /// 只看 IP 头协议号判 UDP（不做完整解析）：IPv4 协议
+    /// 字节在偏移 9；IPv6 Next Header 在偏移 6，带扩展头
+    /// 的包判非 UDP 按原序走（完整解析在 UDPRelay 内）。
+    private static func isUDPPacket(_ packet: Data) -> Bool {
+        guard let first = packet.first else { return false }
+        switch first >> 4 {
+        case 4:
+            return packet.count > 9
+                && packet[packet.startIndex + 9] == 17
+        case 6:
+            return packet.count > 6
+                && packet[packet.startIndex + 6] == 17
+        default:
+            return false
+        }
+    }
+
     /// readPackets 是完成回调式 API：每批处理完再发起下一批读取。
     /// protocols 为每包的地址族（AF_INET/AF_INET6）；本实现以包内
     /// 版本字段为准解析，不依赖该数组，仅作一致性参考。
     private func readLoop() {
         flow.readPackets { [weak self] packets, _ in
             guard let self, self.isRunning else { return }
-            for packet in packets {
+            // udp-priority（默认开，游戏模式）：同批 UDP 先于
+            // TCP 处理，避免大批 TCP 包进 tun2socks 的同步
+            // 处理把游戏/语音 UDP 压在批尾；批内稳定序，
+            // UDP 之间、TCP 之间均不乱序。关时严格原序。
+            var ordered = packets
+            if packets.count > 1, self.relay.udpPriorityEnabled() {
+                var udp: [Data] = []
+                var rest: [Data] = []
+                udp.reserveCapacity(packets.count)
+                var sawRestBeforeUDP = false
+                var prioritized = 0
+                for packet in packets {
+                    if Self.isUDPPacket(packet) {
+                        udp.append(packet)
+                        if sawRestBeforeUDP { prioritized += 1 }
+                    } else {
+                        rest.append(packet)
+                        sawRestBeforeUDP = true
+                    }
+                }
+                if prioritized > 0 {
+                    ordered = udp + rest
+                    self.relay.notePrioritizedPackets(prioritized)
+                }
+            }
+            for packet in ordered {
                 // TCP 包先交 tun2socks 内核终结（启用时）；桥接返回
                 // false（非 TCP/未运行）才走 UDP 中继原路径。
                 if let tcpBridge = self.tcpBridge,

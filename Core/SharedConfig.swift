@@ -6,6 +6,14 @@ import Darwin
 
 
 /// App 与 Tunnel 扩展通过 App Group 共享配置文本与策略组选择。
+///
+/// 敏感字段（配置文本、配置库、模块、快照、待导入队列、
+/// Tailscale 身份私钥）经 OrbitSecureStore 做 AES-GCM
+/// 加密后落盘（密钥存共享 Keychain，见 IntegrityGuard.swift）；
+/// 旧明文在读取时自动迁移为密文。共享 Keychain 组不可用
+/// 时回退旧明文格式保功能；密文解不开时保留备份副本
+/// （<key>.undecryptableBackup）并返回空，绝不静默覆盖。
+/// 策略组选择、MITM CA 公开证书等非敏感项仍明文。
 public enum SharedConfig {
     /// TODO: 改成你自己的 App Group（需与 entitlements、Apple Developer 后台一致）。
     public static let appGroup = SharedConstants.appGroup
@@ -28,6 +36,80 @@ public enum SharedConfig {
     private static let profileLibraryKey = "profileLibrary"
     private static let modulesKey = "installedModules"
     private static let snapshotsKey = "profileSnapshots"
+    private static let pendingImportsKey = "orbit.pendingImports"
+
+    // MARK: - 敏感数据加密落盘（见文件头说明）
+
+    /// 加密写入；密钥永久不可用时执行 plaintextFallback
+    /// 按旧格式存；暂不可用（未首次解锁）时本次不写、
+    /// 保留原数据并记日志。返回是否已落盘。
+    @discardableResult
+    private static func writeSensitive(
+        _ plain: Data, forKey key: String,
+        plaintextFallback: () -> Void
+    ) -> Bool {
+        switch OrbitSecureStore.seal(plain) {
+        case .sealed(let sealed):
+            defaults?.set(sealed, forKey: key)
+            return true
+        case .plaintextFallback:
+            plaintextFallback()
+            return true
+        case .deferWrite:
+            OrbitLog.warnOnce(
+                "secure-defer-\(key)", .system,
+                "数据密钥暂不可用（设备未首次解锁？），"
+                + "本次未写入 \(key)，保留原数据")
+            return false
+        }
+    }
+
+    /// 读取敏感 Data：密文解密；旧明文原样返回并
+    /// （migrateLegacy 时）顺手迁移为密文；密文解不开
+    /// 时保留备份副本并返回 nil。
+    private static func readSensitiveData(
+        forKey key: String, migrateLegacy: Bool = true
+    ) -> Data? {
+        guard let stored = defaults?.data(forKey: key)
+        else { return nil }
+        switch OrbitSecureStore.open(stored) {
+        case .plain(let plain):
+            return plain
+        case .notSealed:
+            if migrateLegacy {
+                // 已是明文存量：能加密则迁移，不能则原样保留。
+                writeSensitive(stored, forKey: key) {}
+            }
+            return stored
+        case .failed:
+            preserveUndecryptable(stored, key: key)
+            return nil
+        }
+    }
+
+    private static var preservedKeys = Set<String>()
+    private static let preserveLock = NSLock()
+
+    /// 密文解不开（密钥丢失/损坏）时把原密文另存备份键，
+    /// 避免上层把空结果当新配置覆盖掉唯一副本；每键
+    /// 每进程只记一次 error。
+    private static func preserveUndecryptable(
+        _ stored: Data, key: String
+    ) {
+        let backupKey = key + ".undecryptableBackup"
+        if defaults?.data(forKey: backupKey) != stored {
+            defaults?.set(stored, forKey: backupKey)
+        }
+        preserveLock.lock()
+        let first = preservedKeys.insert(key).inserted
+        preserveLock.unlock()
+        if first {
+            OrbitLog.error(
+                .system,
+                "敏感数据 \(key) 解密失败（数据密钥缺失或损坏），"
+                + "原密文已保留在 \(backupKey)，本次按空数据处理")
+        }
+    }
 
     /// 跨进程热重载通知名（Darwin notification，App -> Tunnel）。
     public static let profileChangedNotification =
@@ -43,48 +125,71 @@ public enum SharedConfig {
     }
 
     public static func saveProfileText(_ text: String) {
-        defaults?.set(text, forKey: profileKey)
+        // 配置文本含节点密码与订阅链接，加密落盘；
+        // 旧明文格式为 String，加密后为 Data。
+        writeSensitive(Data(text.utf8), forKey: profileKey) {
+            defaults?.set(text, forKey: profileKey)
+        }
         postProfileChangedNotification()
     }
     public static func loadProfileText() -> String? {
-        defaults?.string(forKey: profileKey)
+        if defaults?.data(forKey: profileKey) != nil {
+            guard let data = readSensitiveData(
+                forKey: profileKey) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+        guard let legacy = defaults?.string(forKey: profileKey)
+        else { return nil }
+        // 旧明文迁移为密文（密钥不可用时原样保留）。
+        writeSensitive(Data(legacy.utf8), forKey: profileKey) {}
+        return legacy
     }
-    /// 多配置库（JSON）；激活配置文本同时经 saveProfileText 同步。
+    /// 多配置库（JSON，含各配置文本与订阅来源 URL，加密落盘）；
+    /// 激活配置文本同时经 saveProfileText 同步。
     public static func saveProfileLibrary(_ library: ProfileLibrary) {
         if let data = try? JSONEncoder().encode(library) {
-            defaults?.set(data, forKey: profileLibraryKey)
+            writeSensitive(data, forKey: profileLibraryKey) {
+                defaults?.set(data, forKey: profileLibraryKey)
+            }
         }
     }
     public static func loadProfileLibrary() -> ProfileLibrary? {
-        guard let data = defaults?.data(forKey: profileLibraryKey),
+        guard let data = readSensitiveData(
+                forKey: profileLibraryKey),
               var library = try? JSONDecoder().decode(
                   ProfileLibrary.self, from: data) else { return nil }
         library.normalize()
         return library
     }
 
-    /// 已安装模块（独立开关/订阅更新）；生效配置由 ModuleStore 合并。
+    /// 已安装模块（独立开关/订阅更新，含模块订阅 URL 与
+    /// 脚本内容，加密落盘）；生效配置由 ModuleStore 合并。
     public static func saveModules(_ modules: [InstalledModule]) {
         if let data = try? JSONEncoder().encode(modules) {
-            defaults?.set(data, forKey: modulesKey)
+            writeSensitive(data, forKey: modulesKey) {
+                defaults?.set(data, forKey: modulesKey)
+            }
         }
     }
     public static func loadModules() -> [InstalledModule] {
-        guard let data = defaults?.data(forKey: modulesKey) else { return [] }
+        guard let data = readSensitiveData(forKey: modulesKey)
+        else { return [] }
         return (try? JSONDecoder().decode(
             [InstalledModule].self, from: data)) ?? []
     }
-    /// 配置版本快照（全部配置共用一表，按 profileID 过滤）。
+    /// 配置版本快照（全部配置共用一表，按 profileID 过滤；
+    /// 含完整配置文本，加密落盘）。
     public static func loadSnapshots() -> [ProfileSnapshot] {
-        guard let data = defaults?.data(forKey: snapshotsKey) else {
-            return []
-        }
+        guard let data = readSensitiveData(forKey: snapshotsKey)
+        else { return [] }
         return (try? JSONDecoder().decode(
             [ProfileSnapshot].self, from: data)) ?? []
     }
     public static func saveSnapshots(_ snapshots: [ProfileSnapshot]) {
         if let data = try? JSONEncoder().encode(snapshots) {
-            defaults?.set(data, forKey: snapshotsKey)
+            writeSensitive(data, forKey: snapshotsKey) {
+                defaults?.set(data, forKey: snapshotsKey)
+            }
         }
     }
 
@@ -107,11 +212,25 @@ public enum SharedConfig {
         nodeName: String
     ) -> (machine: String, node: String, disco: String)? {
         let key = "tailscaleIdentity.\(nodeName)"
+        // 身份含私钥，加密落盘（JSON Data）；旧明文为字典。
+        if defaults?.data(forKey: key) != nil {
+            guard let data = readSensitiveData(forKey: key),
+                  let stored = try? JSONDecoder().decode(
+                      [String: String].self, from: data),
+                  let machine = stored["machine"],
+                  let node = stored["node"],
+                  let disco = stored["disco"] else { return nil }
+            return (machine, node, disco)
+        }
         guard let stored = defaults?.dictionary(forKey: key)
                 as? [String: String],
               let machine = stored["machine"],
               let node = stored["node"],
               let disco = stored["disco"] else { return nil }
+        // 旧明文字典迁移为密文（密钥不可用时原样保留）。
+        if let data = try? JSONEncoder().encode(stored) {
+            writeSensitive(data, forKey: key) {}
+        }
         return (machine, node, disco)
     }
 
@@ -130,9 +249,14 @@ public enum SharedConfig {
         }
         let identity = (machine: randomKey(), node: randomKey(),
                         disco: randomKey())
-        defaults?.set(["machine": identity.machine,
-                       "node": identity.node,
-                       "disco": identity.disco], forKey: key)
+        let stored = ["machine": identity.machine,
+                      "node": identity.node,
+                      "disco": identity.disco]
+        if let data = try? JSONEncoder().encode(stored) {
+            writeSensitive(data, forKey: key) {
+                defaults?.set(stored, forKey: key)
+            }
+        }
         return identity
     }
 
@@ -230,6 +354,71 @@ public enum SharedConfig {
         defaults?.set(enabled, forKey: "orbit.feature.\(feature)")
     }
 
+    // MARK: - 待导入队列（ShareExtension 写，主 App 打开时消费）
+
+    /// 队列上限：分享扩展内存与 App Group UserDefaults
+    /// 都不适合囤大文本，超限拒绝入队并由扩展提示用户。
+    public static let maxPendingImports = 10
+    public static let maxPendingImportPayloadBytes = 2_000_000
+
+    /// 全部待导入项（按入队顺序，旧→新）。
+    /// 队列含订阅链接/节点链接，App 侧写入时加密；
+    /// 分享扩展不编入 Core、仍写明文 JSON，故读取兼容
+    /// 明文且不在读取时迁移（避免与扩展并发写互相覆盖），
+    /// 下次 App 侧保存队列时自动变密文。
+    public static func loadPendingImports() -> [PendingImport] {
+        guard let data = readSensitiveData(
+                forKey: pendingImportsKey,
+                migrateLegacy: false) else { return [] }
+        return (try? JSONDecoder().decode(
+            [PendingImport].self, from: data)) ?? []
+    }
+
+    /// 入队一条待导入项。同 kind+payload 已在队列中时
+    /// 视为成功（重复分享不重复导入）；队列满或 payload
+    /// 超限返回 false，调用方应提示用户先打开 Orbit 处理。
+    @discardableResult
+    public static func enqueuePendingImport(
+        _ item: PendingImport) -> Bool {
+        guard item.payload.utf8.count
+                <= maxPendingImportPayloadBytes else { return false }
+        var queue = loadPendingImports()
+        if queue.contains(where: {
+            $0.kind == item.kind && $0.payload == item.payload
+        }) {
+            return true
+        }
+        guard queue.count < maxPendingImports else { return false }
+        queue.append(item)
+        return savePendingImports(queue)
+    }
+
+    /// 取出并清空队列（主 App 前台时消费）。
+    /// 先清空再处理：导入失败不自动重试，避免坏数据
+    /// 每次打开 App 都重复报错；结果经日志/界面反馈。
+    public static func drainPendingImports() -> [PendingImport] {
+        let queue = loadPendingImports()
+        if !queue.isEmpty {
+            defaults?.removeObject(forKey: pendingImportsKey)
+        }
+        return queue
+    }
+
+    public static func removePendingImport(id: String) {
+        let queue = loadPendingImports().filter { $0.id != id }
+        _ = savePendingImports(queue)
+    }
+
+    private static func savePendingImports(
+        _ queue: [PendingImport]) -> Bool {
+        guard let data = try? JSONEncoder().encode(queue)
+        else { return false }
+        // 密钥暂不可用时不落盘，队列未保存须如实返回 false。
+        return writeSensitive(data, forKey: pendingImportsKey) {
+            defaults?.set(data, forKey: pendingImportsKey)
+        }
+    }
+
     /// Tunnel 侧：读配置并构建规则引擎。无配置时返回仅 DIRECT 的空引擎。
     /// 远程资源（RULE-SET / DOMAIN-SET / policy-path）：先同步应用缓存让引擎
     /// 立即可用，再后台异步刷新过期/缺失项，刷新后重新应用到同一引擎
@@ -298,6 +487,41 @@ public enum SharedConfig {
         errors += await GeoIPStore.shared.refresh(profile: profile, force: true)
         errors += await GeoIPStore.asnShared.refresh(profile: profile, force: true)
         return errors
+    }
+}
+
+/// 一条待导入项（分享扩展写入 App Group，主 App 消费）。
+///
+/// 存储格式（App Group UserDefaults 键 "orbit.pendingImports"，
+/// JSON 数组）是跨进程契约：ShareExtension 不编入 Core，
+/// 其 ShareViewController 内有一份字段完全一致的镜像结构，
+/// 改字段时两处必须同步。createdAt 用 Unix 秒（Double）
+/// 而非 Date，避免两边 JSON 日期策略不一致。
+/// App 侧保存队列时整表 AES-GCM 加密（见 loadPendingImports
+/// 说明）；扩展写入的明文队列主 App 仍可读。
+public struct PendingImport: Codable, Identifiable, Equatable {
+    public enum Kind: String, Codable {
+        /// http(s) 订阅链接：主 App 拉取后合并导入。
+        case subscriptionURL
+        /// 节点分享链接或整段订阅文本：合并进当前配置。
+        case nodeLinks
+        /// 完整配置文件文本：替换当前配置。
+        case profileText
+    }
+
+    public var id: String
+    public var kind: Kind
+    public var payload: String
+    public var createdAt: Double
+
+    public init(id: String = UUID().uuidString,
+                kind: Kind,
+                payload: String,
+                createdAt: Double = Date().timeIntervalSince1970) {
+        self.id = id
+        self.kind = kind
+        self.payload = payload
+        self.createdAt = createdAt
     }
 }
 

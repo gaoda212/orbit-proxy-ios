@@ -722,21 +722,9 @@ struct ProfileView: View {
                            count: state.profile.ssidSettings.count)
             }
 
+            // Explain Route / 临时规则唯一主入口在
+            // 「首页 > 诊断 > 路由与规则工具」，此处不重复。
             subheader("规则工具")
-            NavigationLink {
-                ExplainRouteView()
-            } label: {
-                entryLabel("Explain Route",
-                           subtitle: "输入域名/IP，看命中规则与实际出站",
-                           systemImage: "arrow.triangle.branch",
-                           tint: OrbitTheme.accent)
-            }
-            NavigationLink {
-                TemporaryRulesEditorView()
-            } label: {
-                entryLabel("临时规则", subtitle: "限时规则，优先于 [Rule]",
-                           systemImage: "clock.badge", tint: .orange)
-            }
             NavigationLink {
                 OverrideLayerView()
             } label: {

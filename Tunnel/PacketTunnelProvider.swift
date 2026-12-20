@@ -84,6 +84,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
+        // 连接前完整性校验点（签名/白名单/调试器/注入/越狱）：
+        // 只记录与提示，永不拦截连接，避免误伤自签导致断网；
+        // 白名单不匹配时限制的是 App 内导入类敏感功能。
+        _ = IntegrityGuard.checkpoint(.tunnelStart)
         let engine = SharedConfig.makeEngine()
         self.engine = engine
         // SSID/网络类型监测：subnet 组、[SSID Setting]、

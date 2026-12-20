@@ -278,6 +278,24 @@ public enum SurgeParser {
                 profile.general.removeValue(forKey: old)
             }
         }
+        // udp-priority（手册：布尔，默认 true，游戏模式）：
+        // 归一为 true/false；非法值警告并删除，回到默认开，
+        // 不让拼写错误静默改变调度行为。缺省不写键。
+        if let raw = profile.general["udp-priority"] {
+            switch raw.trimmingCharacters(in: .whitespaces)
+                .lowercased() {
+            case "true", "1", "yes", "on":
+                profile.general["udp-priority"] = "true"
+            case "false", "0", "no", "off":
+                profile.general["udp-priority"] = "false"
+            default:
+                profile.general.removeValue(forKey: "udp-priority")
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "udp-priority 值非法「\(raw)」，已忽略"
+                        + "（默认 true，高负载时优先处理 UDP）"))
+            }
+        }
         if let raw = profile.general["dns-server"] {
             var plain: [String] = []
             var encrypted: [String] = []

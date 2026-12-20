@@ -18,6 +18,7 @@ struct SettingsView: View {
     @State private var loglevel: String = "notify"
     @State private var showRejectErrorPage = true
     @State private var rpcMessage: String?
+    @State private var integritySummary = "未配置（只记录）"
 
     /// 版本号进程内不变，只查一次 Bundle。
     private static let cachedVersion: String = {
@@ -48,6 +49,8 @@ struct SettingsView: View {
                 showRejectErrorPage = state.profile.general[
                     "show-error-page-for-reject"]?.lowercased()
                     != "false"
+                integritySummary = IntegrityGuard
+                    .currentReport().verdict.summary
             }
             .confirmationDialog("清空延迟数据？",
                                 isPresented: $showClearLatencyConfirm,
@@ -292,6 +295,22 @@ struct SettingsView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(state.profile.general["http-api"] == nil
                                          ? .secondary : OrbitTheme.success)
+                }
+            }
+            NavigationLink {
+                IntegritySettingsView()
+            } label: {
+                HStack {
+                    OrbitIconLabel(title: "完整性与防破解",
+                                   systemImage: "checkmark.shield",
+                                   tint: OrbitTheme.accent)
+                    Spacer()
+                    Text(integritySummary)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(
+                            integritySummary.hasPrefix("不匹配")
+                            || integritySummary.hasPrefix("白名单")
+                            ? OrbitTheme.warning : .secondary)
                 }
             }
         } header: {
@@ -682,5 +701,270 @@ struct AutomationSettingsView: View {
             OrbitSectionHeader(title: "快捷指令与 Siri",
                                systemImage: "bolt.fill", tint: .orange)
         }
+    }
+}
+
+/// 完整性与防破解二级页：当前签名、白名单编辑
+/// （Team ID / Bundle ID，逗号分隔多个）、环境检测、
+/// 数据加密状态。白名单为空只记录不拦截；不匹配只
+/// 限制订阅/节点/托管配置导入，本页永远可改可清空，
+/// 是自签换证书/Bundle ID 后的恢复入口。
+struct IntegritySettingsView: View {
+    @State private var report = IntegrityGuard.currentReport()
+    @State private var teamIDsText = ""
+    @State private var bundleIDsText = ""
+    @State private var denyAttach = false
+    @State private var message: String?
+    @State private var encryptionStatus = "检测中…"
+
+    var body: some View {
+        List {
+            identitySection
+            allowlistSection
+            environmentSection
+            encryptionSection
+        }
+        .orbitListStyle(accent: OrbitTheme.accent)
+        .navigationTitle("完整性与防破解")
+        .onAppear { reload() }
+    }
+
+    private func reload() {
+        report = IntegrityGuard.currentReport()
+        teamIDsText = report.allowlist.teamIDs
+            .joined(separator: ", ")
+        bundleIDsText = report.allowlist.bundleIDs
+            .joined(separator: ", ")
+        denyAttach = report.allowlist.denyDebuggerAttach
+        encryptionStatus = OrbitSecureStore.statusDescription
+    }
+
+    private var identitySection: some View {
+        Section {
+            LabeledContent {
+                Text(report.identity.teamID.map {
+                    $0.isEmpty ? "无（未签名/模拟器）" : $0
+                } ?? "未能读取")
+                    .foregroundStyle(.secondary).monospaced()
+            } label: {
+                OrbitIconLabel(title: "当前 Team ID",
+                               systemImage: "person.badge.key",
+                               tint: OrbitTheme.accent)
+            }
+            LabeledContent {
+                Text(report.identity.mainBundleID)
+                    .foregroundStyle(.secondary).monospaced()
+            } label: {
+                OrbitIconLabel(title: "当前 Bundle ID",
+                               systemImage: "app.badge",
+                               tint: OrbitTheme.accent)
+            }
+            LabeledContent {
+                Text(report.identity.identitySource
+                     + (report.identity.hasProvisioningProfile
+                        ? " · 带描述文件" : " · 无描述文件"))
+                    .foregroundStyle(.secondary)
+            } label: {
+                OrbitIconLabel(title: "签名信息来源",
+                               systemImage: "signature",
+                               tint: .gray)
+            }
+            LabeledContent {
+                Text(report.verdict.summary)
+                    .foregroundStyle(
+                        report.verdict
+                            .restrictsSensitiveFeatures
+                        ? OrbitTheme.warning : .secondary)
+            } label: {
+                OrbitIconLabel(title: "白名单状态",
+                               systemImage: "checkmark.shield",
+                               tint: OrbitTheme.accent)
+            }
+            ForEach(report.verdict.reasons, id: \.self) { reason in
+                Text(reason)
+                    .font(.footnote)
+                    .foregroundStyle(OrbitTheme.warning)
+            }
+        } header: {
+            OrbitSectionHeader(title: "当前签名",
+                               systemImage: "checkmark.shield",
+                               tint: OrbitTheme.accent)
+        }
+    }
+
+    private var allowlistSection: some View {
+        Section {
+            TextField("Team ID（多个用逗号分隔）",
+                      text: $teamIDsText)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.characters)
+                .monospaced()
+            TextField("Bundle ID（多个用逗号分隔）",
+                      text: $bundleIDsText)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .monospaced()
+            Button {
+                if let team = report.identity.teamID,
+                   !team.isEmpty {
+                    teamIDsText = team
+                }
+                bundleIDsText = report.identity.mainBundleID
+                message = "已填入当前签名，点「保存白名单」生效。"
+            } label: {
+                Label("用当前签名填充",
+                      systemImage: "doc.on.doc")
+                    .lineLimit(1)
+            }
+            Button {
+                IntegrityGuard.saveAllowlist(
+                    IntegrityGuard.Allowlist(
+                        teamIDs: split(teamIDsText),
+                        bundleIDs: split(bundleIDsText),
+                        denyDebuggerAttach: denyAttach))
+                reload()
+                message = report.allowlist.isEmpty
+                    ? "白名单已清空：只记录，不拦截任何功能。"
+                    : "白名单已保存，当前状态："
+                      + report.verdict.summary
+            } label: {
+                Label("保存白名单", systemImage: "lock.shield")
+                    .lineLimit(1)
+            }
+            Button(role: .destructive) {
+                IntegrityGuard.clearAllowlist()
+                reload()
+                message = "用户白名单已清空，恢复只记录不拦截"
+                    + "（内置白名单如有则不受影响）。"
+            } label: {
+                Label("清空白名单", systemImage: "trash")
+                    .lineLimit(1)
+            }
+            Toggle(isOn: $denyAttach) {
+                OrbitIconLabel(
+                    title: "反调试（PT_DENY_ATTACH）",
+                    systemImage: "ant.slash", tint: .orange)
+            }
+            .onChange(of: denyAttach) { enabled in
+                // reload() 回填已存值也会触发此处：与已存值
+                // 相同则跳过，避免进页面就误报已开启。
+                guard enabled
+                        != report.allowlist.denyDebuggerAttach
+                else { return }
+                var list = report.allowlist
+                list.denyDebuggerAttach = enabled
+                IntegrityGuard.saveAllowlist(list)
+                report = IntegrityGuard.currentReport()
+                message = enabled
+                    ? "已开启：重启 App 后 Xcode 无法附加调试"
+                      + "本进程；关闭此开关并重启恢复。"
+                    : "已关闭：重启 App 后恢复可调试。"
+            }
+            if let message {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            OrbitSectionHeader(title: "签名白名单",
+                               systemImage: "list.bullet.rectangle",
+                               tint: OrbitTheme.accent)
+        } footer: {
+            Text("防误伤设计：白名单为空时只记录日志、不拦截"
+                 + "任何功能，换证书、换 Bundle ID、模拟器调试"
+                 + "都不受影响。填了白名单后若签名不匹配，"
+                 + "只限制订阅导入、节点导入与托管配置导入，"
+                 + "不崩溃、不拦截 VPN 连接，本页随时可改或"
+                 + "清空恢复。自签换证书/Bundle ID 前先更新"
+                 + "或清空白名单；模拟器构建 Team ID 为空，"
+                 + "模拟器内不执行限制。校验全在本机完成，"
+                 + "结果只进运行日志，不联网上报。")
+        }
+    }
+
+    private var environmentSection: some View {
+        Section {
+            LabeledContent {
+                Text(report.debuggerAttached
+                     ? "已附加" : "未检测到")
+                    .foregroundStyle(.secondary)
+            } label: {
+                OrbitIconLabel(title: "调试器",
+                               systemImage: "ant", tint: .orange)
+            }
+            LabeledContent {
+                Text(report.injectedLibraries.isEmpty
+                     ? "未检测到"
+                     : "\(report.injectedLibraries.count) 个")
+                    .foregroundStyle(.secondary)
+            } label: {
+                OrbitIconLabel(title: "注入库",
+                               systemImage: "syringe",
+                               tint: .orange)
+            }
+            ForEach(report.injectedLibraries, id: \.self) { path in
+                Text(path)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent {
+                Text(report.jailbreakIndicators.isEmpty
+                     ? "未检测到"
+                     : report.jailbreakIndicators
+                        .joined(separator: "、"))
+                    .foregroundStyle(.secondary)
+            } label: {
+                OrbitIconLabel(title: "越狱环境",
+                               systemImage: "lock.open",
+                               tint: .orange)
+            }
+            Button {
+                report = IntegrityGuard.checkpoint(.settings)
+                message = "已重新检测，结果已写入运行日志。"
+            } label: {
+                Label("重新检测", systemImage: "arrow.clockwise")
+                    .lineLimit(1)
+            }
+        } header: {
+            OrbitSectionHeader(title: "环境检测（只提示）",
+                               systemImage: "eye",
+                               tint: .orange)
+        } footer: {
+            Text("调试器、注入库与越狱迹象只提示和记日志，"
+                 + "永不拦截功能：本人 Xcode 调试、越狱机"
+                 + "自用都不受影响。")
+        }
+    }
+
+    private var encryptionSection: some View {
+        Section {
+            LabeledContent {
+                Text(encryptionStatus)
+                    .foregroundStyle(.secondary)
+            } label: {
+                OrbitIconLabel(title: "配置与订阅加密",
+                               systemImage: "lock.doc",
+                               tint: OrbitTheme.accent)
+            }
+        } header: {
+            OrbitSectionHeader(title: "数据保护",
+                               systemImage: "lock.doc",
+                               tint: OrbitTheme.accent)
+        } footer: {
+            Text("配置文本、配置库、模块、快照、待导入队列与 "
+                 + "Tailscale 身份私钥以 AES-GCM 加密存入 "
+                 + "App Group，密钥只存共享 Keychain"
+                 + "（仅本机、首次解锁后可用）；旧明文数据"
+                 + "读取时自动迁移。共享 Keychain 组不可用"
+                 + "（如重签改动 entitlement）时回退明文"
+                 + "保功能并在日志中说明。")
+        }
+    }
+
+    private func split(_ text: String) -> [String] {
+        text.split(whereSeparator: {
+            $0 == "," || $0 == "，" || $0 == "\n"
+                || $0 == " "
+        }).map(String.init)
     }
 }

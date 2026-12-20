@@ -104,7 +104,7 @@ struct SectionEntriesView: View {
                 Button {
                     showNew = true
                 } label: {
-                    // 与各一级页右上新增入口同尺寸（40pt 玻璃圆）。
+                    // 与各一级页右上新增入口同尺寸（36pt 玻璃圆（图标档））。
                     OrbitGlassPlusLabel(tint: tint)
                 }
                 .accessibilityLabel("新增\(title)")
@@ -846,6 +846,12 @@ struct GeneralSettingsEditorView: View {
         ("include-device-communication", "包含设备通信"),
         ("tun2socks", "Rust tun2socks 内核"),
     ]
+    /// 手册/引擎默认开的开关：缺省即开（见 load/save）。
+    /// udp-priority 默认 true（游戏模式：高负载时优先
+    /// 处理 UDP 包），tun2socks 默认启用 Rust 内核。
+    private static let defaultOnToggleKeys: Set<String> = [
+        "tun2socks", "udp-priority",
+    ]
     @State private var blockQUIC: String = "per-policy"
 
     var body: some View {
@@ -890,6 +896,8 @@ struct GeneralSettingsEditorView: View {
             } header: {
                 OrbitSectionHeader(title: "开关", systemImage: "switch.2",
                                    tint: .teal)
+            } footer: {
+                Text("「UDP 优先」与「Rust tun2socks 内核」默认开：UDP 优先（游戏模式）在高负载、包处理延迟时优先处理 UDP 包，关闭后按到达顺序处理。")
             }
             Section {
                 Button {
@@ -957,8 +965,17 @@ struct GeneralSettingsEditorView: View {
             values[field.key] = state.profile.general[field.key] ?? ""
         }
         for field in Self.toggleFields {
-            toggles[field.key] = ["true", "1", "yes"].contains(
-                (state.profile.general[field.key] ?? "").lowercased())
+            // 默认开的键（tun2socks、udp-priority 手册默认
+            // true）：缺省显示开，显式 false 才关；其余缺省关。
+            let raw = state.profile.general[field.key]?
+                .lowercased()
+            if Self.defaultOnToggleKeys.contains(field.key) {
+                toggles[field.key] = !["false", "0", "no", "off"]
+                    .contains(raw ?? "")
+            } else {
+                toggles[field.key] = ["true", "1", "yes", "on"]
+                    .contains(raw ?? "")
+            }
         }
         blockQUIC = state.profile.general["block-quic"]
             ?? "per-policy"
@@ -982,10 +999,11 @@ struct GeneralSettingsEditorView: View {
             value: blockQUIC == "per-policy" ? "" : blockQUIC,
             text: newText)
         for field in Self.toggleFields {
-            // tun2socks 默认开：关时写 false，开时删键恢复默认。
+            // 默认开的键（tun2socks/udp-priority）：关时写
+            // false，开时删键恢复默认，不写冗余 true。
             let on = toggles[field.key] ?? false
             let value: String
-            if field.key == "tun2socks" {
+            if Self.defaultOnToggleKeys.contains(field.key) {
                 value = on ? "" : "false"
             } else {
                 value = on ? "true" : ""

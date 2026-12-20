@@ -155,6 +155,8 @@ struct LogView: View {
                                 Image(systemName: "play.circle")
                                     .foregroundStyle(OrbitTheme.accent)
                             }
+                            .frame(minHeight:
+                                OrbitButtonMetrics.secondaryHeight)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -270,12 +272,13 @@ struct LogView: View {
     @ViewBuilder
     private func requestSections(_ records: [TrafficRecord]) -> some View {
         Section {
-            Picker("结果", selection: $resultFilter) {
-                Text("全部").tag(0)
-                Text("成功").tag(1)
-                Text("失败").tag(2)
-            }
-            .pickerStyle(.segmented)
+            // 分段档统一 44（OrbitGlassSegmentedControl），
+            // 与页顶请求/日志分段同口径。
+            OrbitGlassSegmentedControl(
+                items: [.init(title: "全部"),
+                        .init(title: "成功"),
+                        .init(title: "失败")],
+                selection: $resultFilter, tint: .orange)
             HStack(spacing: 14) {
                 Label("↑ \(formatBytes(traffic.totals.upload))", systemImage: "arrow.up")
                     .foregroundStyle(OrbitTheme.upload)

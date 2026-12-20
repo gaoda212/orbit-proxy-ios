@@ -1,6 +1,7 @@
 import Foundation
 import NetworkExtension
 import Combine
+import ActivityKit
 
 /// 管理 Packet Tunnel 的安装与启停（NETunnelProviderManager）。
 @MainActor
@@ -21,6 +22,11 @@ final class VPNManager: ObservableObject {
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
+    /// Live Activity 速率采样：上次累计流量与采样时刻，
+    /// 差分得字节/秒（与首页 LiveRate 同口径的累计源）。
+    private var lastTrafficSample: (upload: Int64, download: Int64,
+                                    date: Date)?
+    private var liveActivityTimer: Timer?
 
     init() {
         observer = NotificationCenter.default.addObserver(
@@ -39,6 +45,7 @@ final class VPNManager: ObservableObject {
             connectedSince = nil
         }
         status = newStatus
+        syncLiveActivity()
     }
 
     var isOn: Bool { status == .connected || status == .connecting || status == .reasserting }
@@ -203,6 +210,136 @@ final class VPNManager: ObservableObject {
         } catch {
             // 常见原因：无 NetworkExtension entitlement / 未付费开发者账号 / 用户拒绝授权。
             lastError = "启停失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - Live Activity 接线（iOS 16.1+）
+//
+// 状态变化时启动/更新/结束活动；连接期间每 30 秒采样
+// 累计流量差分刷新速率。App 被挂起后定时器停转，活动
+// 按 staleDate 过期变灰，不假装实时（无 APNs 推送）。
+// 活动实例不缓存 id：每次从系统 activities 列表取，
+// App 重启后也能接管/清理遗留活动。
+
+extension VPNManager {
+    private func syncLiveActivity() {
+        guard #available(iOS 16.1, *) else { return }
+        if isOn {
+            startLiveActivityTimerIfNeeded()
+            Task { await upsertLiveActivity() }
+        } else {
+            liveActivityTimer?.invalidate()
+            liveActivityTimer = nil
+            lastTrafficSample = nil
+            Task { await endLiveActivities() }
+        }
+    }
+
+    private func startLiveActivityTimerIfNeeded() {
+        guard liveActivityTimer == nil else { return }
+        let timer = Timer(timeInterval: 30, repeats: true) {
+            [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isOn else { return }
+                if #available(iOS 16.1, *) {
+                    await self.upsertLiveActivity()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        liveActivityTimer = timer
+    }
+
+    @available(iOS 16.1, *)
+    private func liveActivityState()
+        -> OrbitActivityAttributes.ContentState {
+        let totals = TrafficStore.totals()
+        let now = Date()
+        var uploadRate: Double = 0
+        var downloadRate: Double = 0
+        if let last = lastTrafficSample {
+            let elapsed = now.timeIntervalSince(last.date)
+            if elapsed > 0.5 {
+                uploadRate = Double(max(0, totals.upload - last.upload))
+                    / elapsed
+                downloadRate = Double(
+                    max(0, totals.download - last.download)) / elapsed
+            }
+        }
+        lastTrafficSample = (totals.upload, totals.download, now)
+        let profile = OrbitIntentSupport.currentProfile()
+        let node = OrbitIntentSupport.currentNodeName(
+            profile: profile,
+            selections: SharedConfig.loadSelections(),
+            latencies: LatencyTester.loadLatencies())
+        return OrbitActivityAttributes.ContentState(
+            connected: status == .connected,
+            statusText: statusText,
+            modeTitle: OrbitIntentSupport.modeTitle(
+                SharedConfig.outboundMode()),
+            nodeName: node,
+            uploadRate: uploadRate,
+            downloadRate: downloadRate,
+            updatedAt: now)
+    }
+
+    @available(iOS 16.1, *)
+    private func upsertLiveActivity() async {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled
+        else { return }
+        let state = liveActivityState()
+        if let activity = Activity<OrbitActivityAttributes>
+            .activities.first {
+            await update(activity, with: state)
+            return
+        }
+        let attributes = OrbitActivityAttributes(
+            startedAt: connectedSince ?? Date())
+        do {
+            if #available(iOS 16.2, *) {
+                _ = try Activity.request(
+                    attributes: attributes,
+                    content: ActivityContent(
+                        state: state,
+                        staleDate: Date().addingTimeInterval(120)),
+                    pushType: nil)
+            } else {
+                _ = try Activity.request(
+                    attributes: attributes,
+                    contentState: state,
+                    pushType: nil)
+            }
+        } catch {
+            OrbitLog.warn(.system,
+                          "Live Activity 启动失败：\(error.localizedDescription)")
+        }
+    }
+
+    @available(iOS 16.1, *)
+    private func update(
+        _ activity: Activity<OrbitActivityAttributes>,
+        with state: OrbitActivityAttributes.ContentState
+    ) async {
+        if #available(iOS 16.2, *) {
+            await activity.update(ActivityContent(
+                state: state,
+                staleDate: Date().addingTimeInterval(120)))
+        } else {
+            await activity.update(using: state)
+        }
+    }
+
+    @available(iOS 16.1, *)
+    private func endLiveActivities() async {
+        for activity in Activity<OrbitActivityAttributes>.activities {
+            if #available(iOS 16.2, *) {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            } else {
+                await activity.end(
+                    using: activity.contentState,
+                    dismissalPolicy: .immediate)
+            }
         }
     }
 }

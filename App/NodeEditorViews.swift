@@ -553,8 +553,27 @@ struct GroupEditorView: View {
         (.subnet, "网络条件 subnet"),
     ]
 
+    /// 成员名 -> 徽标文案（节点协议 / 策略组）：一次 body
+    /// 建字典，行内查表。旧实现每行 proxy(named:) +
+    /// group(named:) 两次线性扫，成员/节点多时 O(n²) 卡顿。
+    private var memberBadges: [String: String] {
+        var badges: [String: String] = [:]
+        for group in state.profile.groups {
+            badges[group.name] = "策略组"
+        }
+        for node in state.profile.proxies {
+            badges[node.name] = node.kind.rawValue
+        }
+        // 内置策略与 proxy(named:) 同口径。
+        badges["DIRECT"] = badges["DIRECT"] ?? "direct"
+        badges["REJECT"] = badges["REJECT"] ?? "reject"
+        badges["CELLULAR"] = badges["CELLULAR"] ?? "cellular"
+        return badges
+    }
+
     var body: some View {
-        NavigationStack {
+        let badges = memberBadges
+        return NavigationStack {
             Form {
                 Section {
                     OrbitEditorHeader(
@@ -599,10 +618,8 @@ struct GroupEditorView: View {
                             HStack {
                                 Text(member).lineLimit(1)
                                 Spacer()
-                                if let node = state.profile.proxy(named: member) {
-                                    KindBadge(text: node.kind.rawValue)
-                                } else if state.profile.group(named: member) != nil {
-                                    KindBadge(text: "策略组")
+                                if let badge = badges[member] {
+                                    KindBadge(text: badge)
                                 }
                             }
                         }

@@ -427,5 +427,15 @@ struct OrbitWidget: Widget {
 
 @main
 struct OrbitWidgetBundle: WidgetBundle {
-    var body: some Widget { OrbitWidget() }
+    var body: some Widget {
+        OrbitWidget()
+        // Live Activity（iOS 16.1+）与控制中心控件（iOS 18+）
+        // 按系统版本注册，低版本部署目标下自动跳过。
+        if #available(iOS 16.1, *) {
+            OrbitLiveActivity()
+        }
+        if #available(iOS 18.0, *) {
+            OrbitControlWidget()
+        }
+    }
 }

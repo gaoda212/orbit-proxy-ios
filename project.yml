@@ -21,6 +21,11 @@ targets:
     sources:
       - App
       - Core
+      # Live Activity 的 ActivityAttributes 必须在请求方
+      # （App/VPNManager）与渲染方（Widget 扩展）间同一份
+      # 定义，故单独把此文件编入主 App；文件只依赖系统
+      # 框架，不牵连其余 Widget 源码。
+      - path: Widget/LiveActivity.swift
     resources:
       # 内置数据（DB-IP Country/ASN Lite、geosite、CN 域名表）：
       # 二进制不进仓库，CI 构建前由 scripts/fetch_bundled_data.py
@@ -66,6 +71,9 @@ targets:
         embed: true
       - target: OrbitWidget
         embed: true
+      - target: ShareExtension
+        embed: true
+      - sdk: ActivityKit.framework
       - sdk: JavaScriptCore.framework
       - sdk: UserNotifications.framework
       - sdk: BackgroundTasks.framework
@@ -75,6 +83,11 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Orbit
+        # Live Activity（灵动岛/锁屏，iOS 16.1+）：连接状态/
+        # 模式/节点/速率。FrequentUpdates 允许连接期间较
+        # 频繁地刷新速率，用户可在系统设置中关闭。
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -224,6 +237,8 @@ targets:
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework
       - sdk: NetworkExtension.framework
+      - sdk: ActivityKit.framework
+      - sdk: AppIntents.framework
     entitlements:
       path: Widget/Widget.entitlements
     info:
@@ -234,6 +249,36 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ORBIT_BUNDLE_ID).widget
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      # 分享扩展只做分类 + 写 App Group 待导入队列，
+      # 不编入 Core（内存预算与牵连），队列格式与
+      # Core/SharedConfig.swift 的 PendingImport 为
+      # 跨进程契约，见 ShareViewController 注释。
+      - ShareExtension
+    entitlements:
+      path: ShareExtension/ShareExtension.entitlements
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Orbit
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              # 订阅/节点链接（网页 URL 或文本）、
+              # 配置文件文本与单个配置文件。
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsFileWithMaxCount: 1
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ORBIT_BUNDLE_ID).share
         SKIP_INSTALL: YES
         TARGETED_DEVICE_FAMILY: "1,2"
   OrbitTests:
@@ -254,6 +299,7 @@ schemes:
         Orbit: all
         OrbitWidget: all
         Tunnel: all
+        ShareExtension: all
     test:
       targets:
         - OrbitTests

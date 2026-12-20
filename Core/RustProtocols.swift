@@ -148,7 +148,7 @@ enum RustProtocols {
     }
 
     /// SS/Trojan/VMess 是否走 Rust 实现：编入 Rust 库且
-    /// 节点不依赖 Swift 独有路径（ss plugin、ws 自定义头、
+    /// 节点不依赖 Swift 独有路径（ws 自定义头、
     /// client-cert、header-type 伪装）时走 Rust（已与真实
     /// 服务端互通验证，见 docs/interop-testing.md）；否则
     /// 回退 Swift 实现，不静默丢参数。
@@ -156,7 +156,9 @@ enum RustProtocols {
         guard isCompiledIn else { return false }
         switch node.kind {
         case .ss:
-            return (node.option("plugin") ?? "").isEmpty
+            // plugin（simple-obfs http/tls、v2ray-plugin ws/wss）
+            // 已在 Rust 实现并真实测通，走 Rust。
+            return true
         case .trojan, .vmess:
             for key in ["ws-headers", "client-cert",
                         "header-type", "shadow-tls-password",
