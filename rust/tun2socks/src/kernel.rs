@@ -327,6 +327,8 @@ struct Conn {
     /// 是否已向宿主发过 NewConnection。
     announced: bool,
     announced_ms: i64,
+    /// listen 备用创建时间（闲置回收用）。
+    created_ms: i64,
     eof_emitted: bool,
     read_paused: bool,
     /// 宿主有未被接受的 send 数据，缓冲腾空时需发 Writable。
@@ -373,6 +375,19 @@ impl Kernel {
         on_event: Box<dyn FnMut(Event)>,
         on_packet: Box<dyn FnMut(&[u8], u8)>,
     ) -> Kernel {
+        // 配置钳制：宿主误传极端值时守住内存上限
+        // （256 连接 × (16+32)KB ≈ 12MB 的设计预算；
+        // 钳制后最坏 512 × (64+128)KB 仍由 max_connections
+        // 与缓冲乘积决定，默认值不变）。
+        let mut config = config;
+        config.mtu = config.mtu.clamp(576, 9000);
+        config.rx_buffer_size =
+            config.rx_buffer_size.clamp(4096, 64 * 1024);
+        config.tx_buffer_size =
+            config.tx_buffer_size.clamp(4096, 128 * 1024);
+        config.max_connections = config.max_connections.clamp(1, 512);
+        config.syn_received_timeout_ms =
+            config.syn_received_timeout_ms.clamp(1_000, 120_000);
         let mut device = TunDevice {
             rx: VecDeque::new(),
             tx: Vec::new(),
@@ -465,7 +480,7 @@ impl Kernel {
             Peek::Tcp(p) => p,
         };
         if peek.syn && !peek.ack {
-            match self.prepare_for_syn(&peek) {
+            match self.prepare_for_syn(&peek, now_ms) {
                 Ok(()) => {}
                 Err(result) => {
                     if result == InputResult::DroppedFull {
@@ -502,6 +517,7 @@ impl Kernel {
     /// 返回下一次 poll 的建议延迟毫秒数；None 表示无需定时器。
     pub fn poll(&mut self, now_ms: i64) -> Option<i64> {
         self.pump(now_ms, ScanScope::Full);
+        self.reclaim_idle_spares(now_ms);
         self.trim_idle_capacities();
         let now = Instant::from_millis(now_ms);
         let mut delay = self
@@ -595,7 +611,11 @@ impl Kernel {
     // MARK: - 内部
 
     /// SYN 到达前确保有可接受它的 listen socket，并做上限/去重判断。
-    fn prepare_for_syn(&mut self, peek: &TcpPeek) -> Result<(), InputResult> {
+    fn prepare_for_syn(
+        &mut self,
+        peek: &TcpPeek,
+        now_ms: i64,
+    ) -> Result<(), InputResult> {
         // 同四元组已有连接（SYN 重传或端口复用）：
         if let Some(&i) = self
             .tuple_index
@@ -630,12 +650,12 @@ impl Kernel {
         });
         if !has_spare {
             self.evict_oldest_spare_if_needed();
-            self.create_listen_socket(peek.dst_port);
+            self.create_listen_socket(peek.dst_port, now_ms);
         }
         Ok(())
     }
 
-    fn create_listen_socket(&mut self, port: u16) {
+    fn create_listen_socket(&mut self, port: u16, now_ms: i64) {
         let mut sock = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; self.config.rx_buffer_size]),
             tcp::SocketBuffer::new(vec![0u8; self.config.tx_buffer_size]),
@@ -666,6 +686,7 @@ impl Kernel {
             listen_port: port,
             announced: false,
             announced_ms: 0,
+            created_ms: now_ms,
             eof_emitted: false,
             read_paused: false,
             want_writable: false,
@@ -758,6 +779,34 @@ impl Kernel {
                 ScanScope::Full => ScanScope::Full,
                 ScanScope::One(idx) => ScanScope::One(idx),
             };
+        }
+    }
+
+    /// 回收闲置 listen 备用 socket：每个备用预分配
+    /// rx+tx 缓冲（默认 48KB），端口 churn 后长期闲置
+    /// 的备用纯占内存。闲置 >120s 的备用在 poll 时
+    /// 释放（下条同端口 SYN 会重建，正确性不受影响）。
+    fn reclaim_idle_spares(&mut self, now_ms: i64) {
+        const SPARE_IDLE_MS: i64 = 120_000;
+        let mut idx = 0;
+        let mut removed = false;
+        while idx < self.conns.len() {
+            let conn = &self.conns[idx];
+            if !conn.announced
+                && now_ms - conn.created_ms > SPARE_IDLE_MS
+                && self.sockets.get::<tcp::Socket>(conn.handle).state()
+                    == tcp::State::Listen
+            {
+                let handle = conn.handle;
+                self.sockets.remove(handle);
+                self.conns.remove(idx);
+                removed = true;
+            } else {
+                idx += 1;
+            }
+        }
+        if removed {
+            self.rebuild_indexes();
         }
     }
 
@@ -894,9 +943,16 @@ impl Kernel {
                     if !sock.can_recv() {
                         break;
                     }
+                    // Data Vec 从包缓冲池取（容量复用；
+                    // 所有权交宿主后不回池，池靠 tx/rx
+                    // 回包持续补充）。
+                    let pool = self.device.pool.clone();
                     match sock.recv(|buf| {
                         let n = buf.len().min(DATA_CHUNK);
-                        (n, buf[..n].to_vec())
+                        let mut data = pool_take(&pool);
+                        data.clear();
+                        data.extend_from_slice(&buf[..n]);
+                        (n, data)
                     }) {
                         Ok(data) if !data.is_empty() => {
                             self.stats.data_bytes_to_host += data.len() as u64;

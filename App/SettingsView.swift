@@ -2,7 +2,7 @@ import SwiftUI
 import CryptoKit
 
 /// 设置页只放系统项，顺序固定：连接偏好 > 证书与自动化 >
-/// 数据与导入 > 当前网络与维护 > 关于。MITM CA 证书、本地 API
+/// 数据 > 当前网络与维护 > 关于。MITM CA 证书、本地 API
 /// 与自动化、备份与恢复、关于 Orbit 为 push 二级页。
 /// 活动类不在此重复：请求记录/运行日志/累计流量与清空在「请求」，
 /// 诊断只有一个主入口（首页下方「诊断」），远程资源刷新在
@@ -254,12 +254,12 @@ struct SettingsView: View {
             }
             .disabled(state.latencies.isEmpty)
         } header: {
-            OrbitSectionHeader(title: "数据与导入",
+            OrbitSectionHeader(title: "数据",
                                systemImage: "externaldrive.fill",
                                tint: .blue)
         } footer: {
             Text("请求记录、运行日志与累计流量（含清空）在「请求」页；"
-                 + "出站模式在首页切换；诊断在首页下方。")
+                 + "出站模式在首页切换；诊断入口在首页，可在「编辑首页」中显隐。")
         }
     }
 
@@ -760,6 +760,15 @@ struct IntegritySettingsView: View {
                                tint: OrbitTheme.accent)
             }
             LabeledContent {
+                Text(report.identity.signingIdentifier
+                     ?? "未能读取")
+                    .foregroundStyle(.secondary).monospaced()
+            } label: {
+                OrbitIconLabel(title: "签名标识",
+                               systemImage: "seal",
+                               tint: .gray)
+            }
+            LabeledContent {
                 Text(report.identity.identitySource
                      + (report.identity.hasProvisioningProfile
                         ? " · 带描述文件" : " · 无描述文件"))
@@ -951,8 +960,9 @@ struct IntegritySettingsView: View {
                                systemImage: "lock.doc",
                                tint: OrbitTheme.accent)
         } footer: {
-            Text("配置文本、配置库、模块、快照、待导入队列与 "
-                 + "Tailscale 身份私钥以 AES-GCM 加密存入 "
+            Text("配置文本、配置库、模块、快照、待导入队列、"
+                 + "覆盖层与 Tailscale 身份私钥以 AES-GCM "
+                 + "加密存入 "
                  + "App Group，密钥只存共享 Keychain"
                  + "（仅本机、首次解锁后可用）；旧明文数据"
                  + "读取时自动迁移。共享 Keychain 组不可用"

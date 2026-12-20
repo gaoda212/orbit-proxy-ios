@@ -332,26 +332,37 @@ public enum DNSPacket {
     /// 地址记录；类型不匹配返回 NODATA（NOERROR 空应答）。
     public static func makeAddressResponse(query: Data, ip: String,
                                            ttl: UInt32 = 60) throws -> Data {
+        try makeAddressResponse(query: query, ips: [ip], ttl: ttl)
+    }
+
+    /// [Host] 多地址应答：按查询类型过滤 v4/v6，匹配的全部
+    /// 作为应答记录（手册多地址语义）；无一匹配返回 NODATA；
+    /// 任一地址无效整体抛错（配置错误不静默丢弃）。
+    public static func makeAddressResponse(query: Data, ips: [String],
+                                           ttl: UInt32 = 60) throws -> Data {
         let message = try parse(query)
         guard let question = message.questions.first else {
             throw DNSPacketError.tooShort("查询无问题段")
         }
-        guard let bytes = IPAddressFormat.bytes(ip) else {
-            throw DNSPacketError.badLabel("固定 IP 无效：\(ip)")
+        var answers: [DNSRecord] = []
+        for ip in ips {
+            guard let bytes = IPAddressFormat.bytes(ip) else {
+                throw DNSPacketError.badLabel("固定 IP 无效：\(ip)")
+            }
+            let matches = (question.type == DNSRecordType.a
+                           && bytes.count == 4)
+                || (question.type == DNSRecordType.aaaa
+                    && bytes.count == 16)
+            if matches {
+                answers.append(DNSRecord(
+                    name: question.name, type: question.type,
+                    recordClass: question.queryClass, ttl: ttl,
+                    rdata: Data(bytes)))
+            }
         }
-        let matches = (question.type == DNSRecordType.a && bytes.count == 4)
-            || (question.type == DNSRecordType.aaaa && bytes.count == 16)
-        guard matches else {
-            return try makeResponse(query: query, message: message,
-                                    responseCode: DNSResponseCode.noError,
-                                    answers: [])
-        }
-        let answer = DNSRecord(name: question.name, type: question.type,
-                               recordClass: question.queryClass, ttl: ttl,
-                               rdata: Data(bytes))
         return try makeResponse(query: query, message: message,
                                 responseCode: DNSResponseCode.noError,
-                                answers: [answer])
+                                answers: answers)
     }
 
     /// 以原查询为模板换问题名（[Host] 别名解析用）：保留 ID、flags、

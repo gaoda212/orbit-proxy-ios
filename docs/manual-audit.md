@@ -32,9 +32,9 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | allow-wifi/hotspot-access、wifi-access-http-port 6152、wifi-access-http-auth | Tunnel/LocalProxyServer.swift | 🔧 | 全接口绑定/第二监听器、Basic 407、proxy-restricted-to-lan（默认 true）来源校验 |
 | wifi-access-socks5-port 6153 | Tunnel/Socks5Server.swift（新） | 🔧 | SOCKS5 入站 CONNECT + UDP ASSOCIATE（专用中继端口、FRAG 丢弃、首包定策略） |
 | http-api / external-controller-access 别名 | PacketTunnelProvider | 🔧 | 别名接线 |
-| http-api-tls | PacketTunnelProvider | ❌ | 未实现，记日志不冒充 |
+| http-api-tls | Tunnel/LocalAPIServer.swift、PacketTunnelProvider | 🔧 | MITM CA 为 127.0.0.1 签叶子做 TLS 监听；签发失败不启动 API、不降级明文；客户端须信任 Orbit MITM CA，未真机验证 |
 | show-error-page-for-reject 默认 false | LocalProxyServer | 🔧 | 旧默认 true 修正 |
-| geoip 自动更新开关、udp-priority、force-http-engine-hosts | — | ⚠️ | 键已入表单；引擎消费未逐项接线 |
+| geoip 自动更新开关、udp-priority、force-http-engine-hosts | Core/GeoIP.swift、Tunnel/UDPRelay.swift、Tunnel/LocalProxyServer.swift | 🔧 | disable-geoip-db-auto-update 消费（自动刷新只用缓存/内置，手动 force 仍下载）；udp-priority 此前已接线；force-http-engine-hosts 改 Host List 语义（-排除首命中/:port/通配） |
 
 ## 二、协议与分享链接（Surge）
 
@@ -42,14 +42,14 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 |---|---|---|---|
 | http/https、socks5、ss/ss2022、snell v1–5、vmess、trojan、tuic、hysteria2、vless（Vision/gRPC）、wireguard、tailscale、trust-tunnel | Core/Upstream.swift 等 | ✅ | 审计前已有，含 REALITY 完整握手 |
 | socks5-tls | Upstream | 🔧 | TLS+SOCKS5 握手分派 |
-| h2-connect | Core/ExtraProtocols.swift（新） | 🔧 | 最小 HTTP/2 CONNECT 客户端（HPACK、DATA 转发、PING/GOAWAY/RST）；CONNECT-UDP 未做 |
-| anytls v2 | ExtraProtocols、Tunnel/UDPRelay.swift | 🔧 | sha256 认证、帧协议、心跳、UDP over TCP；会话复用（reuse）未做，如实标注 |
+| h2-connect | Core/ExtraProtocols.swift | 🔧 | HTTP/2 CONNECT + CONNECT-UDP（RFC 9298 扩展 CONNECT + RFC 9297 capsule、窗口补回、UDPRelay 接线，udp-relay=true 才启用）；未与真实服务端互通验证 |
+| anytls v2 | ExtraProtocols、Tunnel/UDPRelay.swift | 🔧 | sha256 认证、帧协议、心跳、UDP over TCP；reuse=true 会话池多路复用（64 流/会话、空闲 60s 回收、死会话摘除重试）；未与真实服务端互通验证 |
 | ssh | Core/SSHClient.swift（新） | 🔧 | curve25519-sha256 + aes128-gcm、密码/私钥（Keystore openssh ed25519/ecdsa/rsa）认证、主机签名与 server-fingerprint 校验、direct-tcpip、idle-timeout；mlkem768 未实现（协商 curve25519） |
 | masque（RFC 9298/9297） | rust/protocol/src/masque.rs（新） | 🔧 | HTTP/3 CONNECT + CONNECT-UDP、Basic 认证、port-hopping 轮换；h3 crate API 为推测，CI 首查 |
 | naive | ExtraProtocols | 🔧 | naive+https HTTPS CONNECT + Padding 头；naive+quic 明确报错 |
 | ssr | Upstream | ⚠️ | origin/plain 复用 SS 核心；其余 protocol/obfs 明确报错 |
 | shadowquic | Upstream | ❌ | 无公开稳定规范，明确报错不静默 |
-| shadow-tls v2/v3、ech-config（Swift TLS） | Upstream | ❌ | 明确报错不静默（旧为静默忽略） |
+| shadow-tls v2/v3、ech-config（Swift TLS） | Upstream、Core/RustProtocols.swift | ⛔/🔧 | 平台限制：系统 TLS 无 session_id/ECHConfigList 注入 API（shadow-tls v3 需自定 session_id 且 transcript 按改后报文，线缆改写破坏 Finished），Swift 路径明确报错不静默；ech-config 已映射 Hy2/TUIC Rust QUIC ECH（给了即启用、不可用失败不降级） |
 | client-fingerprint | Upstream/NodeURIExtra | ⚠️ | 接受并映射（fp chrome→chromium-155 等），不伪装 ClientHello |
 | sni=off、server-cert-verify-name、server-cert-fingerprint-sha256 | Upstream.tcpConnect | 🔧 | pin 校验、verify-name 策略校验、sni=off 处理 |
 | 通用参数 interface/allow-other-interface/hybrid/tfo/tos/ecn/ip-version、SSID cellular-fallback/wifi-assist/all-hybrid | Upstream.applyGenericParams | 🔧 | interface 映射、multipath handover、fast open、serviceClass 近似；ecn/ip-version 无 API 注释说明 |
@@ -80,7 +80,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | 内联 [Ruleset 名]、嵌套深度 8 + 环检测 | SurgeParser/RuleEngine/RemoteResources | 🔧 | 内置 > 内联 > 外部解析顺序 |
 | GEOIP,REGION | RuleEngine | 🔧 | context.regionCode 或 general direct-region |
 | CELLULAR 内置策略 | Core/Models.swift | 🔧 | kind.direct + interface=cellular |
-| [Host] 固定 IP/通配/别名/server:/script:/DOMAIN-SET:/RULE-SET: | Core/DNSPacket.swift HostMatcher | ✅ | 审计前大部已有；server:system/多地址未逐项复核 |
+| [Host] 固定 IP/通配/别名/server:/script:/DOMAIN-SET:/RULE-SET: | Core/HostMapping.swift、Tunnel/DNSService.swift | 🔧 | 多地址固定 IP（v4/v6 混写按 qtype 过滤全给）；server:system/syslib/force-syslib 系统解析（getaddrinfo+5s 超时）；.local 默认系统解析；别名/脚本指定 server:system 同样生效 |
 | [IP Rewrite] CIDR = reject/drop（reflect 无效果） | Models.IPRewriteRule、LocalProxyServer | 🔧 | 旧 from→to 改写语义错误，修正为手册语义（旧写法保留 .rewrite 兼容） |
 
 ## 四、MITM / 重写 / 脚本 / Panel / Keystore / SSID
@@ -90,7 +90,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | [MITM] 无 enable 键、hostname 出现即启用 | SurgeParser.parseMITM | 🔧 | 旧要求 enable=true，修正 |
 | hostname Host List 按序首命中、裸名仅 443、:port/:0、<ip-address>/<simple-hostname> | Core/BuiltinRulesets.swift HostList、Core/Rewrite.swift | 🔧 | 旧排除恒优先，修正为首命中 |
 | hostname-disabled、client-source-address、auto-quic-block（默认 true） | SurgeParser/Rewrite/UDPRelay/LocalProxyServer | 🔧 | 解析 + 来源 CIDR 首命中 + MITM 目标 QUIC 恒阻断 |
-| [URL Rewrite] header/302/307/reject 系、[Header/Body Rewrite]、[Map Local] | Core/Rewrite.swift | ✅ | 审计前已有；GATEWAY_ADDRESS 占位、Map Local 15MB/update-interval 未逐项复核 |
+| [URL Rewrite] header/302/307/reject 系、[Header/Body Rewrite]、[Map Local] | Core/Rewrite.swift、Core/MapLocalStore.swift | 🔧 | Map Local 远程 file（下载缓存、update-interval 默认 86400/0 同默认/负值禁用自动、同 URL 首行间隔、15MB 上限、扩展名 MIME、后台+手动刷新）；GATEWAY_ADDRESS 占位仍未核对 |
 | [Panel] title/content/style/script-name/update-interval、$input/$trigger | Core/ScriptEngine.swift | ⚠️ | icon/icon-color UI 显示未核对 |
 | [Keystore] type 缺省（有 password→p12、无→openssh-private-key） | Core/ProfileInclude.swift | 🔧 | 默认类型修正；wireguard-private-key 消费未核对 |
 | [SSID Setting] SSID:/BSSID:/ROUTER:/TYPE: + 参数 | Models/SurgeParser | ✅ | 审计前已有 |
@@ -100,7 +100,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | $httpClient policy/policy-descriptor/auto-cookie/full-header-mode | ScriptEngine | 🔧 | 经本地代理 + 临时规则锁定目标、DIRECT 直连 |
 | $persistentStore 缺省 key=script-path、key 无 /、4MB 上限、null 删除 | ScriptEngine | 🔧 | 校验补齐 |
 | $notification.post options | ScriptEngine | 🔧 | action/text/sound/auto-dismiss 入 userInfo |
-| wake-system、debug 重读、max-size、pattern 首个匹配、engine 并行上限 | — | ⚠️ | 未逐项核对 |
+| wake-system、debug 重读、max-size、pattern 首个匹配、engine 并行上限 | Core/ScriptEngine.swift、Core/ScriptStore.swift、Core/CronSchedule.swift | 🔧 | max-size（默认 1MB、-1 硬上限 16MB、响应超限跳过透传/请求超限终止连接）；debug（本地直读重读、远程后台重拉、console.log 镜像 notes）；wake-system（Core cron 计划+静默通知排程，Tunnel 启动接线；App 补跑与 iOS 唤醒保证见平台标注）；script-update-interval=-1 禁用自动更新修正；pattern/engine 上限未逐项核对 |
 
 ## 五、HTTP API / MCP（Surge）
 
@@ -154,7 +154,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | 覆盖层 custom rules/proxies/groups（订阅更新不丢） | Core/OverrideLayer.swift（新）、App/ManualAuditViews.swift OverrideLayerView | 🔧 | 独立存储，SharedConfig.effectiveProfileText 合并（规则插顶部、节点/组追加） |
 | override scripts | OverrideStore.apply | 🔧 | JS 接收 profileText 返回变换文本，失败保留原文记日志 |
 | 连接/请求/DNS/日志 Live views | DiagnosticsViews | ✅ | 审计前已有 |
-| 备份 WebDAV/本地/iCloud | Core/BackupService.swift | ✅ | 审计前已有；恢复覆盖/合并选项未逐项复核 |
+| 备份 WebDAV/本地/iCloud | Core/BackupService.swift | 🔧 | 恢复合并模式 apply(mode:.merge)：配置/模块同名同文跳过、异文改名保留两份、选择只补缺失、激活/出站模式保留当前，明细报告；App 界面入口未接（App/ 不在本线范围） |
 | 仪表盘卡片可编辑 | — | ❌ | 未做 |
 | QR 导入 | App | ✅ | 审计前已有 |
 
@@ -169,24 +169,36 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 
 ## 十、未完项与风险（不如实标注即冒充）
 
-1. 全部修改未编译验证。CI 首查高风险点：Rust h3 0.0.8 API
-   （`Protocol::CONNECT_UDP`、`enable_extended_connect`、
-   `stream.id().into_inner()`、SendStream send_data/finish）；
-   Swift NWParameters(tls:nil,tcp:)、SecTrust 证书链、
-   SSH/AnyTLS/H2 流、Socks5Server UDP 端口轮询、
-   ScriptEngine 闭包捕获、LocalAPI 大 switch 类型推断。
-2. 协议互通未验证：AnyTLS（reuse 未做）、h2-connect
+功能差距轮（2026-12-20）已补：http-api-tls、h2-connect
+CONNECT-UDP、anytls reuse、[Host] server:system/多地址、
+Map Local 远程 file/update-interval/15MB、脚本
+wake-system/debug/max-size、备份恢复合并、geoip 自动
+更新开关消费、force-http-engine-hosts Host List 语义、
+ech-config 映射 Hy2/TUIC。新增 Tests/FeatureGapTests.swift。
+本地仅 swiftc -parse 验证，未编译/未跑测试/未真机验证。
+
+1. 全部修改未编译验证（本地无 iOS SDK）。高风险点：
+   Rust h3 API、Swift NWParameters(tls:tcp:)、SecTrust、
+   SSH/AnyTLS/H2 流、Socks5Server、ScriptEngine 闭包、
+   LocalAPI 大 switch、http-api-tls identity 监听、
+   getaddrinfo 系统解析、UNUserNotificationCenter 排程。
+2. 协议互通未验证：AnyTLS（含 reuse）、h2-connect
    CONNECT-UDP、SSH mlkem768、MASQUE、Naive padding、
-   SSR 非 origin/plain、shadowquic、shadow-tls、
-   ech-config Swift TLS、http-api-tls、Snell v6。
-3. UI 未挂载：RequestDetailActions（cURL/HAR）需接诊断页
-   请求详情；复制 Proxy Line 长按菜单未做；仪表盘卡片
-   编辑、Live Activity、Control Center、Share Extension 未做。
-4. 未逐项核对：[Host] server:system/多地址、URL Rewrite
-   GATEWAY_ADDRESS、Map Local 15MB/update-interval、
-   Panel icon 显示、Keystore wireguard-private-key、
-   脚本 wake-system/debug/max-size、备份恢复合并选项、
-   geoip 自动更新/udp-priority/force-http-engine-hosts 消费。
+   SSR 非 origin/plain、shadowquic、Snell v6。
+   shadow-tls 与 Swift TLS ech-config 为平台限制
+   （系统 TLS 无 session_id/ECHConfigList 注入 API），
+   明确报错不冒充；shadow-tls 需自研 TLS 1.3 客户端
+   （Rust 核心方向）才可实现。
+3. UI 未挂载：RequestDetailActions（cURL/HAR）、复制
+   Proxy Line 长按菜单、仪表盘卡片编辑、Live Activity、
+   Control Center、Share Extension、备份合并模式入口
+   （Core 已有 apply(mode:.merge)，App 界面未接）、
+   wake-system 的 App 侧补跑（Core 计划+通知排程已接
+   Tunnel 启动，iOS 本地通知不保证唤醒挂起的 App）。
+4. 未逐项核对：URL Rewrite GATEWAY_ADDRESS、Panel
+   icon 显示、Keystore wireguard-private-key（feature-
+   matrix 记已接线，未复核）、脚本 pattern 首个匹配/
+   engine 并行上限。
 5. Mac 专属（gateway/DHCP/process 规则/CLI/Dashboard/Ponte/
    Port Forwarding 局域网监听/Snell Server/MTProto/external）
    iOS 多不可行，解析保留、校验警告，不假装可用。

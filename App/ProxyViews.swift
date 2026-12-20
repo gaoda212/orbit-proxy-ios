@@ -657,7 +657,7 @@ struct ProxyListView: View {
             Button {
                 duplicateNode(node)
             } label: {
-                Label("复制节点", systemImage: "doc.on.doc")
+                Label("复制为新节点", systemImage: "doc.on.doc")
             }
         }
         Button {
@@ -699,7 +699,7 @@ struct ProxyListView: View {
         let newText = ProfileTextEditor.insert(
             line: SubscriptionImport.surgeLine(for: copy),
             into: "Proxy", text: state.profileText)
-        editError = state.applyEditedText(newText, action: "复制节点")
+        editError = state.applyEditedText(newText, action: "复制为新节点")
     }
 
     // MARK: - 过滤与排序
@@ -755,6 +755,7 @@ struct NodeDetailView: View {
     @Environment(\.dismiss) private var dismiss
     let node: ProxyNode
     @State private var showEditor = false
+    @State private var copiedLine = false
     /// 非敏感参数在 init 时算一次：body 会随延迟发布重算，
     /// 不再每次过滤 + 排序参数表。
     private let visibleOptions: [(key: String, value: String)]
@@ -853,9 +854,35 @@ struct NodeDetailView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    if node.kind != .direct && node.kind != .reject {
-                        Button("编辑节点") { showEditor = true }
+                    Menu {
+                        Button {
+                            UIPasteboard.general.string =
+                                SubscriptionImport.surgeLine(for: node)
+                            copiedLine = true
+                        } label: {
+                            Label(copiedLine ? "已复制节点行"
+                                              : "复制节点行",
+                                  systemImage: copiedLine
+                                      ? "checkmark"
+                                      : "doc.on.clipboard")
+                        }
+                        Button {
+                            UIPasteboard.general.string = node.name
+                        } label: {
+                            Label("复制节点名称",
+                                  systemImage: "doc.on.doc")
+                        }
+                        if node.kind != .direct
+                            && node.kind != .reject {
+                            Button { showEditor = true } label: {
+                                Label("编辑节点",
+                                      systemImage: "pencil")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
+                    .accessibilityLabel("节点操作")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }

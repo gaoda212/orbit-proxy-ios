@@ -241,12 +241,17 @@ enum RustProtocols {
                 "upload-bandwidth", "up", "down", "pinsha256",
                 "pin-sha256", "port-range", "port-hopping", "cc",
                 "congestion-controller", "congestion-control",
-                "ech", "ech-config-list",
+                "ech", "ech-config-list", "ech-config",
             ])
             try rejectUnknownOptions(node: node, allowed: allowed)
-            dict["ech"] = try Upstream.parseBoolOption(
-                node: node, key: "ech") ?? false
-            dict["ech_config_list"] = node.option("ech-config-list") ?? ""
+            // Surge ech-config（ECHConfigList base64）与
+            // Clash ech-config-list 同义映射；给了 config
+            // 即启用 ECH（手册：不可用则失败不降级明文）。
+            let echConfig = node.option("ech-config-list")
+                ?? node.option("ech-config") ?? ""
+            dict["ech"] = try (Upstream.parseBoolOption(
+                node: node, key: "ech") ?? !echConfig.isEmpty)
+            dict["ech_config_list"] = echConfig
             if let obfs = node.option("obfs"), !obfs.isEmpty {
                 dict["obfs"] = obfs.lowercased()
                 dict["obfs_password"] = node.option("obfs-password") ?? ""
@@ -303,12 +308,18 @@ enum RustProtocols {
                 "heartbeat", "cc", "congestion-controller",
                 "congestion-control",
                 "disable-sni", "reduce-rtt", "ech", "ech-config-list",
+                "ech-config",
             ])
             dict["zero_rtt"] = try Upstream.parseBoolOption(
                 node: node, key: "reduce-rtt") ?? false
-            dict["ech"] = try Upstream.parseBoolOption(
-                node: node, key: "ech") ?? false
-            dict["ech_config_list"] = node.option("ech-config-list") ?? ""
+            // Surge ech-config（ECHConfigList base64）与
+            // Clash ech-config-list 同义映射；给了 config
+            // 即启用 ECH（手册：不可用则失败不降级明文）。
+            let echConfig = node.option("ech-config-list")
+                ?? node.option("ech-config") ?? ""
+            dict["ech"] = try (Upstream.parseBoolOption(
+                node: node, key: "ech") ?? !echConfig.isEmpty)
+            dict["ech_config_list"] = echConfig
             try rejectUnknownOptions(node: node, allowed: allowed)
             if node.boolOption("disable-sni") {
                 // TUIC disable-sni：不发 SNI。Rust 侧以空 sni +

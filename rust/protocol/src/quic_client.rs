@@ -9,8 +9,12 @@
 //!
 //! 0-RTT：未启用。TUIC 认证 token 依赖 TLS exporter（0-RTT 阶段
 //! 不可用），Hy2 认证请求重放风险需服务端配合；如实标注，不假装。
-//! 带宽：down 经 Hysteria-CC-RX 广告，cc 可选 cubic/bbr；
-//! Brutal 固定速率拥塞未实现（quinn 无此算法），up_bps 仅记录。
+//! 带宽：down 经 Hysteria-CC-RX 广告，cc 可选
+//! cubic/bbr/reno/brutal（Brutal 固定速率+丢包补偿，
+//! 窗口有界，见 Brutal）。Hy2 port_range 端口跳跃：
+//! 建连随机选端口 + 连接中途按 interval 换目的端口
+//! （PortHoppingSocket 在 UDP 层改写，QUIC 连接 ID
+//! 不变、quinn 视角对端地址恒定）。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -34,6 +38,10 @@ pub(crate) const SEND_QUEUE_CHUNKS: usize = 16;
 /// 本地代理另有连接，1024 留足余量。
 const MAX_STREAMS: usize = 1024;
 const MAX_UDP_SESSIONS: usize = 1024;
+/// 节点级缓存上限：配置频繁变更/多节点轮换时旧连接与
+/// 引擎不无界累积（每引擎含完整协议栈状态）。
+const MAX_SHARED_CONNS: usize = 16;
+const MAX_ENGINES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -159,6 +167,35 @@ impl Manager {
 
     fn shared_conn(&self, cfg: NodeConfig, key: String) -> Arc<SharedConn> {
         let mut conns = self.inner.conns.lock().unwrap();
+        if !conns.contains_key(&key) && conns.len() >= MAX_SHARED_CONNS {
+            // 先清已断开/未建连的，再按 last_used 淘汰最旧
+            // （在用连接 Arc 由流持有，移出缓存不中断）。
+            conns.retain(|_, shared| {
+                shared
+                    .state
+                    .try_lock()
+                    .map(|guard| {
+                        guard.as_ref().is_some_and(|s| {
+                            s.conn.close_reason().is_none()
+                        })
+                    })
+                    .unwrap_or(true)
+            });
+            while conns.len() >= MAX_SHARED_CONNS {
+                let oldest = conns
+                    .iter()
+                    .min_by_key(|(_, shared)| {
+                        *shared.last_used.lock().unwrap()
+                    })
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(oldest) => {
+                        conns.remove(&oldest);
+                    }
+                    None => break,
+                }
+            }
+        }
         conns
             .entry(key.clone())
             .or_insert_with(|| {
@@ -186,6 +223,13 @@ impl Manager {
             }
             self.inner.wg_engines.lock().unwrap().remove(key);
         }
+        {
+            let mut engines = self.inner.wg_engines.lock().unwrap();
+            engines.retain(|_, tx| !tx.is_closed());
+            if engines.len() >= MAX_ENGINES {
+                return Err("wireguard 引擎数达上限".into());
+            }
+        }
         let engine =
             crate::wireguard::WgEngine::new(cfg, self.inner.sink.clone())?;
         let (tx, rx) = mpsc::channel::<crate::wireguard::WgCmd>(256);
@@ -211,6 +255,13 @@ impl Manager {
                 return Ok(tx);
             }
             self.inner.ts_engines.lock().unwrap().remove(key);
+        }
+        {
+            let mut engines = self.inner.ts_engines.lock().unwrap();
+            engines.retain(|_, tx| !tx.is_closed());
+            if engines.len() >= MAX_ENGINES {
+                return Err("tailscale 引擎数达上限".into());
+            }
         }
         let engine =
             crate::tailscale::TsEngine::new(cfg, self.inner.sink.clone())?;
@@ -432,29 +483,6 @@ impl Manager {
                         conn_id,
                         cfg,
                         target_host_owned,
-                        target_port,
-                        rx,
-                    )
-                    .await;
-                });
-                return Ok(());
-            }
-            ProtocolKind::Ss
-            | ProtocolKind::Trojan
-            | ProtocolKind::Vmess => {
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-                self.inner.generic_udp.lock().unwrap().insert(
-                    conn_id,
-                    GenericUdpSender::Channel(tx),
-                );
-                let sink = self.inner.sink.clone();
-                let target_host = target_host.to_string();
-                self.runtime.as_ref().unwrap().spawn(async move {
-                    crate::legacy_pump::run_udp(
-                        sink,
-                        conn_id,
-                        cfg,
-                        target_host,
                         target_port,
                         rx,
                     )
@@ -966,7 +994,9 @@ async fn dial_addr(
         "0.0.0.0:0".parse().unwrap()
     };
     let factory = inner.socket_factory.lock().unwrap().clone();
+    let hopping = port_hopping_range(cfg);
     let endpoint = if factory.is_some()
+        || hopping.is_some()
         || cfg.obfs.eq_ignore_ascii_case("salamander")
         || cfg.obfs.eq_ignore_ascii_case("gecko")
     {
@@ -996,6 +1026,17 @@ async fn dial_addr(
             } else {
                 raw
             };
+        // 端口跳跃最外层：只改写目的/源端口，不碰载荷，
+        // 与 obfs 变换正交。
+        let socket: Arc<dyn quinn::AsyncUdpSocket> = match hopping {
+            Some((start, end)) => Arc::new(PortHoppingSocket::new(
+                socket,
+                start,
+                end,
+                hop_interval(cfg),
+            )),
+            None => socket,
+        };
         let runtime = quinn::default_runtime()
             .ok_or_else(|| "quinn runtime 不可用".to_string())?;
         quinn::Endpoint::new_with_abstract_socket(
@@ -1266,7 +1307,22 @@ impl quinn::congestion::ControllerFactory for BrutalConfig {
     }
 }
 
+/// Brutal 窗口上限：rate×RTT 在高带宽高 RTT 时可达
+/// 上百 MB 在途数据，扩展内存下封顶 16MiB（pacing
+/// 速率不变，窗口只限突发在途量）。
+const BRUTAL_MAX_WINDOW: u64 = 16 * 1024 * 1024;
+
 impl Brutal {
+    /// acked/lost 衰减：累计值永不衰减时早期丢包会
+    /// 永久抬高补偿率。总量超 16MiB 时双双减半，
+    /// 等效滑动窗口统计。
+    fn decay(&mut self) {
+        if self.acked + self.lost > 16 * 1024 * 1024 {
+            self.acked /= 2;
+            self.lost /= 2;
+        }
+    }
+
     fn effective_rate(&self) -> u64 {
         let total = self.acked + self.lost;
         if total == 0 || self.lost == 0 {
@@ -1289,6 +1345,7 @@ impl quinn::congestion::Controller for Brutal {
     ) {
         self.acked += bytes;
         self.rtt = rtt.get();
+        self.decay();
     }
     fn on_congestion_event(
         &mut self,
@@ -1298,6 +1355,7 @@ impl quinn::congestion::Controller for Brutal {
         lost_bytes: u64,
     ) {
         self.lost += lost_bytes;
+        self.decay();
     }
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.mtu = new_mtu;
@@ -1305,7 +1363,8 @@ impl quinn::congestion::Controller for Brutal {
     fn window(&self) -> u64 {
         let rtt_secs = self.rtt.as_secs_f64().max(0.01);
         let window = (self.effective_rate() as f64 * rtt_secs) as u64;
-        window.max(self.mtu as u64 * 10)
+        window
+            .clamp(self.mtu as u64 * 10, BRUTAL_MAX_WINDOW)
     }
     fn metrics(&self) -> quinn::congestion::ControllerMetrics {
         let mut metrics = quinn::congestion::ControllerMetrics::default();
@@ -1317,7 +1376,9 @@ impl quinn::congestion::Controller for Brutal {
         Box::new(self.clone())
     }
     fn initial_window(&self) -> u64 {
-        self.window()
+        // 初始窗口不整窗突发：封顶 256KiB，pacing 随后
+        // 按速率放行。
+        self.window().min(256 * 1024)
     }
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
@@ -2102,8 +2163,16 @@ struct Reassembly {
 struct FragState {
     total: u8,
     parts: HashMap<u8, Vec<u8>>,
+    bytes: usize,
     created: Instant,
 }
+
+/// 分片重组上限：单数据报至多 64 片 / 256KiB，pending
+/// 至多 256 组。此前 frag_count 可声明 255、每片近
+/// 64KiB，单组即可囤积十余 MB。
+const MAX_FRAG_COUNT: u8 = 64;
+const MAX_REASSEMBLED_BYTES: usize = 256 * 1024;
+const MAX_PENDING_FRAGS: usize = 256;
 
 impl Reassembly {
     /// 喂入一片；齐了返回完整 payload。frag_count<=1 直接返回。
@@ -2118,10 +2187,17 @@ impl Reassembly {
         if frag_count <= 1 {
             return Some(payload);
         }
+        if frag_count > MAX_FRAG_COUNT
+            || payload.len() > MAX_REASSEMBLED_BYTES
+        {
+            return None;
+        }
         // 顺带清理过期分片（>10 秒），防内存堆积。
         self.pending
             .retain(|_, s| s.created.elapsed() < Duration::from_secs(10));
-        if self.pending.len() > 1024 {
+        if self.pending.len() >= MAX_PENDING_FRAGS
+            && !self.pending.contains_key(&(session, packet))
+        {
             return None;
         }
         let entry = self
@@ -2130,10 +2206,18 @@ impl Reassembly {
             .or_insert_with(|| FragState {
                 total: frag_count,
                 parts: HashMap::new(),
+                bytes: 0,
                 created: Instant::now(),
             });
         if entry.total != frag_count || frag_id >= frag_count {
             return None;
+        }
+        if !entry.parts.contains_key(&frag_id) {
+            entry.bytes += payload.len();
+            if entry.bytes > MAX_REASSEMBLED_BYTES {
+                self.pending.remove(&(session, packet));
+                return None;
+            }
         }
         entry.parts.insert(frag_id, payload);
         if entry.parts.len() == frag_count as usize {
@@ -2198,6 +2282,145 @@ fn dispatch_udp(
         if let Some(conn_id) = state.udp_routes.lock().unwrap().get(&session_id) {
             (inner.sink)(*conn_id, Event::UdpData(Bytes::from(payload)));
         }
+    }
+}
+
+// MARK: - Hy2 端口跳跃（连接中途换目的端口）
+
+/// Hy2 port_range 有效时返回 (start, end)（start<end
+/// 才跳跃；单端口无意义）。
+fn port_hopping_range(cfg: &NodeConfig) -> Option<(u16, u16)> {
+    if cfg.protocol != ProtocolKind::Hysteria2 {
+        return None;
+    }
+    match cfg.port_range {
+        Some([start, end]) if start < end => Some((start, end)),
+        _ => None,
+    }
+}
+
+fn hop_interval(cfg: &NodeConfig) -> Duration {
+    let secs = if cfg.port_hopping_interval == 0 {
+        30
+    } else {
+        cfg.port_hopping_interval.clamp(1, 3600)
+    };
+    Duration::from_secs(secs)
+}
+
+/// 窗口序号 -> 端口（splitmix64 哈希 seed^window，
+/// 范围内伪随机且相邻窗口大概率不同端口）。
+fn hop_port(seed: u64, window: u64, start: u16, end: u16) -> u16 {
+    let mut z = seed ^ window.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let span = (end - start) as u64 + 1;
+    start + (z % span) as u16
+}
+
+/// UDP 层端口跳跃：发送时把目的端口改写为当前窗口
+/// 端口，接收时把源端口（在跳跃范围内）改写回建连
+/// 端口。服务端在整个范围内监听、按 QUIC 连接 ID
+/// 识别连接；quinn 只看到恒定对端地址，不触发路径
+/// 验证/迁移。无锁热路径：端口由单调时钟窗口纯函数
+/// 决定，canonical 端口首包写入后只读。
+#[derive(Debug)]
+pub struct PortHoppingSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    start: u16,
+    end: u16,
+    interval: Duration,
+    seed: u64,
+    started: Instant,
+    canonical: Mutex<Option<u16>>,
+}
+
+impl PortHoppingSocket {
+    pub fn new(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        start: u16,
+        end: u16,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            inner,
+            start,
+            end,
+            interval,
+            seed: ((crate::random_u32() as u64) << 32)
+                | crate::random_u32() as u64,
+            started: Instant::now(),
+            canonical: Mutex::new(None),
+        }
+    }
+
+    fn current_port(&self) -> u16 {
+        let window = (self.started.elapsed().as_millis()
+            / self.interval.as_millis().max(1)) as u64;
+        hop_port(self.seed, window, self.start, self.end)
+    }
+}
+
+impl quinn::AsyncUdpSocket for PortHoppingSocket {
+    fn create_io_poller(
+        self: Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(
+        &self,
+        transmit: &quinn::udp::Transmit,
+    ) -> std::io::Result<()> {
+        {
+            let mut canonical = self.canonical.lock().unwrap();
+            if canonical.is_none() {
+                *canonical = Some(transmit.destination.port());
+            }
+        }
+        let mut destination = transmit.destination;
+        destination.set_port(self.current_port());
+        let wrapped = quinn::udp::Transmit {
+            destination,
+            ecn: transmit.ecn,
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        };
+        self.inner.try_send(&wrapped)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.inner.poll_recv(cx, bufs, meta) {
+            std::task::Poll::Ready(Ok(count)) => {
+                if let Some(canonical) =
+                    *self.canonical.lock().unwrap()
+                {
+                    for item in meta.iter_mut().take(count) {
+                        let port = item.addr.port();
+                        if (self.start..=self.end).contains(&port) {
+                            item.addr.set_port(canonical);
+                        }
+                    }
+                }
+                std::task::Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
     }
 }
 
@@ -2379,6 +2602,9 @@ impl GeckoReassembly {
         }
         let pad_len = u16::from_be_bytes([frame[3], frame[4]]) as usize;
         if frame.len() < 5 + pad_len {
+            return None;
+        }
+        if frame.len() - 5 - pad_len > 2048 {
             return None;
         }
         let chunk = frame[5 + pad_len..].to_vec();
@@ -2860,6 +3086,28 @@ mod gecko_hpke_tests {
     }
 
     #[test]
+    fn port_hopping_ports_in_range_and_rotate() {
+        let ports: Vec<u16> = (0..64)
+            .map(|w| hop_port(42, w, 20000, 20100))
+            .collect();
+        assert!(ports.iter().all(|p| (20000..=20100).contains(p)));
+        let distinct: std::collections::HashSet<u16> =
+            ports.into_iter().collect();
+        assert!(distinct.len() > 32, "窗口间应轮换端口");
+        // 配置门控：仅 Hy2 + 真范围。
+        let mut cfg = NodeConfig::default();
+        cfg.protocol = ProtocolKind::Hysteria2;
+        cfg.port_range = Some([20000, 20100]);
+        assert_eq!(port_hopping_range(&cfg), Some((20000, 20100)));
+        cfg.port_range = Some([20000, 20000]);
+        assert_eq!(port_hopping_range(&cfg), None);
+        cfg.protocol = ProtocolKind::Tuic;
+        cfg.port_range = Some([20000, 20100]);
+        assert_eq!(port_hopping_range(&cfg), None);
+        assert_eq!(hop_interval(&cfg), Duration::from_secs(30));
+    }
+
+    #[test]
     fn brutal_window_scales_with_rate() {
         let brutal = Brutal {
             rate_bps: 10 * 1024 * 1024,
@@ -2870,5 +3118,27 @@ mod gecko_hpke_tests {
         };
         use quinn::congestion::Controller;
         assert!(brutal.window() > 1_000_000);
+        // 高带宽高 RTT 窗口封顶、初始窗口不整窗突发。
+        let huge = Brutal {
+            rate_bps: 1024 * 1024 * 1024,
+            rtt: Duration::from_secs(1),
+            acked: 0,
+            lost: 0,
+            mtu: 1200,
+        };
+        assert_eq!(huge.window(), BRUTAL_MAX_WINDOW);
+        assert!(huge.initial_window() <= 256 * 1024);
+        // 丢包补偿随衰减回落，不永久抬高。
+        let mut lossy = Brutal {
+            rate_bps: 10 * 1024 * 1024,
+            rtt: Duration::from_millis(100),
+            acked: 8 * 1024 * 1024,
+            lost: 8 * 1024 * 1024,
+            mtu: 1200,
+        };
+        let before = lossy.effective_rate();
+        lossy.decay();
+        assert!(lossy.acked + lossy.lost <= 16 * 1024 * 1024);
+        assert_eq!(lossy.effective_rate(), before);
     }
 }

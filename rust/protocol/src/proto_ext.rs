@@ -7,7 +7,7 @@
 //! - Shadowsocks 2022 多用户 iPSK（SIP023 identity headers，
 //!   TCP/UDP 两式）；
 //! - ss v2ray-plugin websocket 模式参数解析与 WS 帧编解码
-//!   （SIP003 插件公开选项语义；mux=smux 未实现明确报错，
+//!   （SIP003 插件公开选项语义；mux>1 多路复用池，
 //!   mode=quic 明确报错）；
 //! - simple-obfs UDP：SIP003 插件为 TCP 隧道，obfs 无 UDP
 //!   线格式规范，UDP 走插件时明确报错（见 obfs_udp_error）。
@@ -1061,6 +1061,7 @@ pub fn grpc_encode_message(message: &[u8], compress: bool) -> Vec<u8> {
 /// 增量 gRPC 消息解码器：处理 compressed flag（gzip 解压）。
 pub struct GrpcMessageDecoder {
     buf: Vec<u8>,
+    pos: usize,
     pub max_message: usize,
 }
 
@@ -1074,259 +1075,234 @@ impl GrpcMessageDecoder {
     pub fn new() -> Self {
         Self {
             buf: Vec::new(),
-            max_message: 16 * 1024 * 1024,
+            pos: 0,
+            // 单消息上限 4MiB（此前 16MiB，多流并发时
+            // 是扩展内存风险；gRPC 代理块远小于此）。
+            max_message: 4 * 1024 * 1024,
         }
     }
 
     /// 返回完整消息的 Hunk 数据块列表（multi 一条消息多块）。
-    pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    pub fn feed(
+        &mut self,
+        data: &[u8],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        if self.pos > 0 && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        if self.buf.len() - self.pos + data.len()
+            > self.max_message + 5
+        {
+            return Err("gRPC 消息缓冲过大".into());
+        }
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
-        while self.buf.len() >= 5 {
-            let compressed = self.buf[0];
-            if compressed > 1 {
-                return Err(format!(
-                    "gRPC compressed flag 无效：{compressed}"
-                ));
+        loop {
+            let avail = &self.buf[self.pos..];
+            if avail.len() < 5 {
+                break;
             }
-            let len = u32::from_be_bytes(self.buf[1..5].try_into().unwrap())
-                as usize;
+            let flag = avail[0];
+            let len =
+                u32::from_be_bytes(avail[1..5].try_into().unwrap())
+                    as usize;
             if len > self.max_message {
                 return Err(format!("gRPC 消息过大：{len}"));
             }
-            if self.buf.len() < 5 + len {
+            if avail.len() < 5 + len {
                 break;
             }
-            let payload: Vec<u8> = self.buf.drain(..5 + len).skip(5).collect();
-            let message = if compressed == 1 {
-                gzip_decompress(&payload, self.max_message)?
-            } else {
-                payload
+            let payload = avail[5..5 + len].to_vec();
+            self.pos += 5 + len;
+            let message = match flag {
+                0 => payload,
+                1 => gzip_decompress(&payload, self.max_message)?,
+                other => {
+                    return Err(format!(
+                        "gRPC compressed flag 未知：{other}"
+                    ))
+                }
             };
             out.extend(grpc_decode_hunk(&message)?);
+        }
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
         }
         Ok(out)
     }
 }
 
-// MARK: - VMess alterId!=0 旧版 MD5 认证（V2Fly 公开文档）
 
-pub const VMESS_CMD_KEY_SUFFIX: &[u8] =
-    b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
-const VMESS_NEXT_ID_SUFFIX: &[u8] =
-    b"16167dc8-16b6-4e6d-b8bb-65dd68113a81";
-const VMESS_NEXT_ID_RETRY_SUFFIX: &[u8] =
-    b"533eff8a-4113-4b10-b5ce-0f5d76b98cd2";
+// MARK: - VMess legacy（MD5 认证，alterId>0）
 
+/// CmdKey = MD5(UUID || "c48619fe-8f02-49e0-b9e9-edf763e17e21")。
 pub fn vmess_cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
-    let mut data = uuid.to_vec();
-    data.extend_from_slice(VMESS_CMD_KEY_SUFFIX);
-    md5(&data)
+    let mut material = uuid.to_vec();
+    material.extend_from_slice(b"c48619fe-8f02-49e0-b9e9-edf763e17e21");
+    md5(&material)
 }
 
-/// alter ID 链：next = MD5(prev || 固定后缀)，与 prev 相同
-/// 时追加重试后缀再哈希（公开派生算法）。
+/// alter UUID 链：next = MD5(prev ||
+/// "16167dc8-16b6-4e6d-b8bb-65dd68113a81")，逐个链式派生。
 pub fn vmess_alter_ids(uuid: &[u8; 16], count: u16) -> Vec<[u8; 16]> {
     let mut out = Vec::with_capacity(count as usize);
     let mut prev = *uuid;
     for _ in 0..count {
-        let mut data = prev.to_vec();
-        data.extend_from_slice(VMESS_NEXT_ID_SUFFIX);
-        let mut next = md5(&data);
-        while next == prev {
-            data.extend_from_slice(VMESS_NEXT_ID_RETRY_SUFFIX);
-            next = md5(&data);
-        }
-        out.push(next);
-        prev = next;
+        let mut material = prev.to_vec();
+        material
+            .extend_from_slice(b"16167dc8-16b6-4e6d-b8bb-65dd68113a81");
+        prev = md5(&material);
+        out.push(prev);
     }
     out
 }
 
-/// 旧版请求头：HMAC-MD5(alterUUID, timestamp_be64) ||
-/// AES-128-CFB(key=CmdKey(alterUUID), iv=MD5(ts*4)) 加密的
-/// 指令段。alter_id=0 时用主 UUID（仍是 MD5 模式；AEAD
-/// 模式由上层在 alterId=0 时选用，二者不可混用）。
-/// 随机挑选 alter ID 由调用方决定（index 参数）。
+fn vmess_legacy_iv(timestamp: u64) -> [u8; 16] {
+    let ts = timestamp.to_be_bytes();
+    let mut material = Vec::with_capacity(32);
+    for _ in 0..4 {
+        material.extend_from_slice(&ts);
+    }
+    md5(&material)
+}
+
+/// legacy 请求头：auth(16) || AES-128-CFB(instruction)，
+/// auth=HMAC-MD5(alterUUID, ts_be64)，key=CmdKey(alterUUID)，
+/// iv=MD5(ts_be64 ×4)。
 pub fn vmess_legacy_request_header(
     uuid: &[u8; 16],
     alter_id: u16,
     alter_index: usize,
-    timestamp_secs: u64,
+    timestamp: u64,
     instruction: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let ids = vmess_alter_ids(uuid, alter_id);
-    let effective = if alter_id == 0 {
-        *uuid
-    } else {
-        *ids.get(alter_index % ids.len())
-            .ok_or("vmess alterId 索引无效")?
-    };
-    let ts_bytes = timestamp_secs.to_be_bytes();
-    let auth = hmac_md5(&effective, &ts_bytes);
-    let key = vmess_cmd_key(&effective);
-    let mut iv_material = Vec::with_capacity(32);
-    for _ in 0..4 {
-        iv_material.extend_from_slice(&ts_bytes);
-    }
-    let iv = md5(&iv_material);
-    let mut cipher = AesCfb128::new(&key, &iv)?;
-    let sealed = cipher.encrypt(instruction);
-    let mut out = Vec::with_capacity(16 + sealed.len());
-    out.extend_from_slice(&auth);
-    out.extend_from_slice(&sealed);
+    let alter = vmess_alter_ids(uuid, alter_id)
+        .get(alter_index)
+        .copied()
+        .ok_or("vmess alter_index 超出 alter_id 范围")?;
+    let mut out =
+        hmac_md5(&alter, &timestamp.to_be_bytes()).to_vec();
+    let mut cipher = AesCfb128::new(
+        &vmess_cmd_key(&alter),
+        &vmess_legacy_iv(timestamp),
+    )?;
+    out.extend_from_slice(&cipher.encrypt(instruction));
     Ok(out)
 }
 
-/// 服务端视角校验/解密旧版请求头（测试与互操作验证用）：
-/// 在 ±30s 窗口与 alter ID 集合内匹配认证，返回指令段。
-/// 指令段长度由调用方按地址字段解析确定（此处整段解密）。
+/// 解 legacy 请求头（服务端/测试视角）：在 primary +
+/// alter 链与 ±120s 时间窗内匹配 auth，解出指令段。
 pub fn vmess_legacy_open_request_header(
     uuid: &[u8; 16],
     alter_id: u16,
-    now_secs: u64,
+    now: u64,
     wire: &[u8],
     instruction_len: usize,
 ) -> Result<Vec<u8>, String> {
     if wire.len() < 16 + instruction_len {
-        return Err("vmess 旧版请求头截断".into());
+        return Err("vmess legacy 请求头截断".into());
     }
     let mut candidates = vec![*uuid];
     candidates.extend(vmess_alter_ids(uuid, alter_id));
     for candidate in &candidates {
-        for delta in -30i64..=30 {
-            let ts = (now_secs as i64 + delta) as u64;
-            if hmac_md5(candidate, &ts.to_be_bytes()).as_slice() == &wire[..16] {
-                let key = vmess_cmd_key(candidate);
-                let mut iv_material = Vec::with_capacity(32);
-                for _ in 0..4 {
-                    iv_material.extend_from_slice(&ts.to_be_bytes());
-                }
-                let iv = md5(&iv_material);
-                let mut cipher = AesCfb128::new(&key, &iv)?;
-                return Ok(cipher.decrypt(&wire[16..16 + instruction_len]));
+        for delta in -120i64..=120 {
+            let ts = (now as i64 + delta) as u64;
+            if hmac_md5(candidate, &ts.to_be_bytes()).as_slice()
+                == &wire[..16]
+            {
+                let mut cipher = AesCfb128::new(
+                    &vmess_cmd_key(candidate),
+                    &vmess_legacy_iv(ts),
+                )?;
+                return Ok(cipher
+                    .decrypt(&wire[16..16 + instruction_len]));
             }
         }
     }
-    Err("vmess 旧版 MD5 认证失败（uuid/alterId/时钟不符）".into())
+    Err("vmess legacy auth 不匹配（uuid/alterId/时钟）".into())
 }
 
-/// MD5 模式响应派生：key=MD5(请求 bodyKey)、iv=MD5(请求
-/// bodyIV)，响应头以 AES-128-CFB 加密（与数据段分块的
-/// body 加密相互独立，响应头 4B + cmd 内容）。
+/// legacy 响应 key/iv：(MD5(body_key), MD5(body_iv))。
 pub fn vmess_legacy_response_key_iv(
-    request_body_key: &[u8; 16],
-    request_body_iv: &[u8; 16],
+    body_key: &[u8; 16],
+    body_iv: &[u8; 16],
 ) -> ([u8; 16], [u8; 16]) {
-    (md5(request_body_key), md5(request_body_iv))
+    (md5(body_key), md5(body_iv))
 }
 
 pub fn vmess_legacy_seal_response_header(
-    request_body_key: &[u8; 16],
-    request_body_iv: &[u8; 16],
+    body_key: &[u8; 16],
+    body_iv: &[u8; 16],
     content: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let (key, iv) = vmess_legacy_response_key_iv(request_body_key, request_body_iv);
+    let (key, iv) = vmess_legacy_response_key_iv(body_key, body_iv);
     Ok(AesCfb128::new(&key, &iv)?.encrypt(content))
 }
 
-/// 解响应头：先解 4B 定长头得 cmd 长度，再解 cmd 内容。
-/// 数据不足返回 Ok(None)；返回 (内容, 消费字节)。
+/// 解 legacy 响应头：content[3] 为指令长度，总长
+/// 4+content[3]；不完整返回 Ok(None)。
 pub fn vmess_legacy_open_response_header(
-    request_body_key: &[u8; 16],
-    request_body_iv: &[u8; 16],
+    body_key: &[u8; 16],
+    body_iv: &[u8; 16],
     wire: &[u8],
 ) -> Result<Option<(Vec<u8>, usize)>, String> {
     if wire.len() < 4 {
         return Ok(None);
     }
-    let (key, iv) = vmess_legacy_response_key_iv(request_body_key, request_body_iv);
-    let mut cipher = AesCfb128::new(&key, &iv)?;
-    let head = cipher.decrypt(&wire[..4]);
-    let cmd_len = head[3] as usize;
-    if wire.len() < 4 + cmd_len {
+    let (key, iv) = vmess_legacy_response_key_iv(body_key, body_iv);
+    let head = AesCfb128::new(&key, &iv)?.decrypt(&wire[..4]);
+    let total = 4 + head[3] as usize;
+    if wire.len() < total {
         return Ok(None);
     }
-    let rest = cipher.decrypt(&wire[4..4 + cmd_len]);
-    let mut content = head;
-    content.extend_from_slice(&rest);
-    Ok(Some((content, 4 + cmd_len)))
+    let content = AesCfb128::new(&key, &iv)?.decrypt(&wire[..total]);
+    Ok(Some((content, total)))
 }
 
-// MARK: - Shadowsocks 2022 多用户 iPSK（SIP023）
+// MARK: - SS2022 SIP023 identity headers
 
-/// 解析 `iPSK0:iPSK1:...:uPSK` 密码链（各段 base64 PSK）。
-/// 单段即普通 SIP022。ChaCha 方法不支持 SIP023（identity
-/// header 为 AES 块），调用方须校验。
+/// 解析 iPSK 链（冒号分隔 base64，每段 key_len 字节）。
 pub fn ss2022_parse_psk_chain(
-    password: &str,
+    raw: &str,
     key_len: usize,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let mut out = Vec::new();
-    for part in password.split(':') {
-        let decoded = crate::snell::base64_decode(part.trim())
-            .ok_or("ss 2022 PSK 不是合法 base64")?;
-        if decoded.len() != key_len {
+    let mut chain = Vec::new();
+    for part in raw.split(':') {
+        let key = crate::snell::base64_decode(part.trim())
+            .ok_or("ss2022 PSK 不是合法 base64")?;
+        if key.len() != key_len {
             return Err(format!(
-                "ss 2022 PSK 长度应为 {key_len} 字节，实际 {} 字节",
-                decoded.len()
+                "ss2022 PSK 长度应为 {key_len} 字节，实际 {}",
+                key.len()
             ));
         }
-        out.push(decoded);
+        chain.push(key);
     }
-    if out.is_empty() {
-        return Err("ss 2022 PSK 为空".into());
+    if chain.is_empty() {
+        return Err("ss2022 PSK 为空".into());
     }
-    Ok(out)
+    Ok(chain)
 }
 
-/// TCP identity headers：位于 salt 与首个 AEAD chunk 之间，
-/// 每 iPSK 一块 16B：
-/// subkey = BLAKE3-derive("shadowsocks 2022 identity subkey",
-/// iPSKn || salt)，明文 = BLAKE3(iPSKn+1)[..16]，AES 块加密。
 pub fn ss2022_tcp_identity_headers(
-    psk_chain: &[Vec<u8>],
+    chain: &[Vec<u8>],
     salt: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if psk_chain.len() < 2 {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
-    for i in 0..psk_chain.len() - 1 {
-        let mut material = psk_chain[i].clone();
+    for i in 0..chain.len().saturating_sub(1) {
+        let mut material = chain[i].clone();
         material.extend_from_slice(salt);
         let subkey = blake3_derive_key(
             "shadowsocks 2022 identity subkey",
             &material,
-            psk_chain[i].len(),
+            chain[i].len(),
         );
-        let hash = blake3_hash(&psk_chain[i + 1]);
+        let hash = blake3_hash(&chain[i + 1]);
         let mut plain = [0u8; 16];
         plain.copy_from_slice(&hash[..16]);
         out.extend_from_slice(&aes_encrypt_block(&subkey, &plain)?);
-    }
-    Ok(out)
-}
-
-/// UDP identity headers：位于 separate header 与 AEAD body
-/// 之间，明文 = BLAKE3(nextPSK)[..16] XOR session_id||packet_id
-/// （16B），以 iPSKn 本身 AES 块加密。separate header 须以
-/// 首个 iPSK 加密（调用方处理）。
-pub fn ss2022_udp_identity_headers(
-    psk_chain: &[Vec<u8>],
-    session_id_packet_id: &[u8; 16],
-) -> Result<Vec<u8>, String> {
-    if psk_chain.len() < 2 {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for i in 0..psk_chain.len() - 1 {
-        let hash = blake3_hash(&psk_chain[i + 1]);
-        let mut plain = [0u8; 16];
-        for j in 0..16 {
-            plain[j] = hash[j] ^ session_id_packet_id[j];
-        }
-        out.extend_from_slice(&aes_encrypt_block(&psk_chain[i], &plain)?);
     }
     Ok(out)
 }
@@ -1340,9 +1316,28 @@ pub fn ss2022_tcp_identity_open(
 ) -> Result<[u8; 16], String> {
     let mut material = ipsk.to_vec();
     material.extend_from_slice(salt);
-    let subkey =
-        blake3_derive_key("shadowsocks 2022 identity subkey", &material, ipsk.len());
+    let subkey = blake3_derive_key(
+        "shadowsocks 2022 identity subkey",
+        &material,
+        ipsk.len(),
+    );
     aes_decrypt_block(&subkey, header)
+}
+
+pub fn ss2022_udp_identity_headers(
+    chain: &[Vec<u8>],
+    separate_plain: &[u8; 16],
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for i in 0..chain.len().saturating_sub(1) {
+        let hash = blake3_hash(&chain[i + 1]);
+        let mut plain = [0u8; 16];
+        for j in 0..16 {
+            plain[j] = hash[j] ^ separate_plain[j];
+        }
+        out.extend_from_slice(&aes_encrypt_block(&chain[i], &plain)?);
+    }
+    Ok(out)
 }
 
 // MARK: - ss v2ray-plugin（websocket 模式）
@@ -1352,20 +1347,22 @@ pub struct V2rayPluginOptions {
     pub host: String,
     pub path: String,
     pub tls: bool,
-    pub mux: bool,
+    /// mux 会话上限：0/1 单会话，>1 多路复用池容量。
+    pub mux: usize,
 }
 
 /// 解析 SIP003 plugin-opts（`tls;host=x;path=/y;mux=0`，
 /// `\;`/`\=`/`\\` 转义）。mode 仅 websocket；quic 明确报错。
-/// mux>0 需要 smux 多路复用层，未实现明确报错（mux=0/关
-/// 时为纯 WS 字节流，与 v2ray-plugin 服务端 mux=0 互通；
-/// 服务端默认 mux=1 时须服务端同步设 mux=0）。
-pub fn parse_v2ray_plugin_opts(raw: &str) -> Result<V2rayPluginOptions, String> {
+/// mux=0/1 单会话 Mux.Cool，mux>1 多条连接共享一条
+/// WS（shadowsocks::MuxPool 多 session 分发）。
+pub fn parse_v2ray_plugin_opts(
+    raw: &str,
+) -> Result<V2rayPluginOptions, String> {
     let mut opts = V2rayPluginOptions {
         host: String::new(),
         path: "/".into(),
         tls: false,
-        mux: false,
+        mux: 1,
     };
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -1392,7 +1389,9 @@ pub fn parse_v2ray_plugin_opts(raw: &str) -> Result<V2rayPluginOptions, String> 
             continue;
         }
         let (key, value) = match part.split_once('=') {
-            Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim().to_string()),
+            Some((k, v)) => {
+                (k.trim().to_ascii_lowercase(), v.trim().to_string())
+            }
             None => (part.to_ascii_lowercase(), String::new()),
         };
         match key.as_str() {
@@ -1414,22 +1413,19 @@ pub fn parse_v2ray_plugin_opts(raw: &str) -> Result<V2rayPluginOptions, String> 
                 }
             }
             "mux" => {
-                let n: i64 = value.parse().map_err(|_| {
+                let n: usize = value.parse().map_err(|_| {
                     format!("v2ray-plugin mux 值无效：{value}")
                 })?;
-                if n > 0 {
-                    return Err(
-                        "v2ray-plugin mux>0（smux 多路复用）未实现，请设 mux=0 并同步服务端"
-                            .into(),
-                    );
+                if n > 256 {
+                    return Err(format!(
+                        "v2ray-plugin mux={n} 过大（上限 256）"
+                    ));
                 }
-                opts.mux = false;
+                opts.mux = n;
             }
             "loglevel" | "server" | "fast-open" => {}
             other => {
-                return Err(format!(
-                    "v2ray-plugin 选项 {other} 未实现"
-                ));
+                return Err(format!("v2ray-plugin 选项 {other} 未实现"));
             }
         }
     }
@@ -1437,7 +1433,11 @@ pub fn parse_v2ray_plugin_opts(raw: &str) -> Result<V2rayPluginOptions, String> 
 }
 
 /// WebSocket 客户端握手请求（RFC 6455）。
-pub fn ws_client_handshake(host: &str, path: &str, key_b64: &str) -> Vec<u8> {
+pub fn ws_client_handshake(
+    host: &str,
+    path: &str,
+    key_b64: &str,
+) -> Vec<u8> {
     format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Key: {key_b64}\r\n\
@@ -1447,7 +1447,9 @@ pub fn ws_client_handshake(host: &str, path: &str, key_b64: &str) -> Vec<u8> {
 }
 
 /// 校验 WS 101 响应头并返回头后剩余字节偏移。
-pub fn ws_validate_handshake(response_head: &[u8]) -> Result<usize, String> {
+pub fn ws_validate_handshake(
+    response_head: &[u8],
+) -> Result<usize, String> {
     let text = String::from_utf8_lossy(response_head);
     let Some(end) = text.find("\r\n\r\n") else {
         return Err("websocket 握手响应头不完整".into());
@@ -1482,10 +1484,15 @@ pub fn ws_encode_frame(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     out
 }
 
+/// WS 单帧上限（与 trojan_vmess 一致）：16MiB/流在
+/// 多流并发时是扩展内存风险，1MiB 足够代理帧。
+const WS_MAX_FRAME: usize = 1024 * 1024;
+
 /// WS 帧增量解码（服务端帧通常无掩码；ping 自动产出 pong
-/// 待发帧，close 标记）。
+/// 待发帧，close 标记）。游标推进，不每帧 drain 搬移。
 pub struct WsFrameDecoder {
     buf: Vec<u8>,
+    pos: usize,
     pub closed: bool,
     pub pending_pongs: Vec<Vec<u8>>,
 }
@@ -1500,55 +1507,75 @@ impl WsFrameDecoder {
     pub fn new() -> Self {
         Self {
             buf: Vec::new(),
+            pos: 0,
             closed: false,
             pending_pongs: Vec::new(),
         }
     }
 
-    pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    pub fn feed(
+        &mut self,
+        data: &[u8],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        if self.pos > 0 && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        if self.buf.len() - self.pos + data.len() > WS_MAX_FRAME + 14 {
+            return Err("websocket 缓冲过大".into());
+        }
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
         loop {
-            if self.buf.len() < 2 {
+            let avail = &self.buf[self.pos..];
+            if avail.len() < 2 {
                 break;
             }
-            let opcode = self.buf[0] & 0x0f;
-            let masked = self.buf[1] & 0x80 != 0;
-            let mut len = (self.buf[1] & 0x7f) as usize;
-            let mut pos = 2usize;
+            let opcode = avail[0] & 0x0f;
+            let masked = avail[1] & 0x80 != 0;
+            let mut len = (avail[1] & 0x7f) as usize;
+            let mut hdr = 2usize;
             if len == 126 {
-                if self.buf.len() < pos + 2 {
+                if avail.len() < hdr + 2 {
                     break;
                 }
-                len = u16::from_be_bytes([self.buf[pos], self.buf[pos + 1]]) as usize;
-                pos += 2;
+                len =
+                    u16::from_be_bytes([avail[hdr], avail[hdr + 1]])
+                        as usize;
+                hdr += 2;
             } else if len == 127 {
-                if self.buf.len() < pos + 8 {
+                if avail.len() < hdr + 8 {
                     break;
                 }
                 let value = u64::from_be_bytes(
-                    self.buf[pos..pos + 8].try_into().unwrap(),
+                    avail[hdr..hdr + 8].try_into().unwrap(),
                 );
-                if value > 16 * 1024 * 1024 {
+                if value > WS_MAX_FRAME as u64 {
                     return Err("websocket 帧过大".into());
                 }
                 len = value as usize;
-                pos += 8;
+                hdr += 8;
+            }
+            if len > WS_MAX_FRAME {
+                return Err("websocket 帧过大".into());
             }
             let mask = if masked {
-                if self.buf.len() < pos + 4 {
+                if avail.len() < hdr + 4 {
                     break;
                 }
-                let m: [u8; 4] = self.buf[pos..pos + 4].try_into().unwrap();
-                pos += 4;
+                let m: [u8; 4] =
+                    avail[hdr..hdr + 4].try_into().unwrap();
+                hdr += 4;
                 Some(m)
             } else {
                 None
             };
-            if self.buf.len() < pos + len {
+            if avail.len() < hdr + len {
                 break;
             }
-            let mut payload: Vec<u8> = self.buf.drain(..pos + len).skip(pos).collect();
+            let start = self.pos + hdr;
+            let mut payload = self.buf[start..start + len].to_vec();
+            self.pos = start + len;
             if let Some(mask) = mask {
                 for (i, byte) in payload.iter_mut().enumerate() {
                     *byte ^= mask[i % 4];
@@ -1558,13 +1585,22 @@ impl WsFrameDecoder {
                 0x1 | 0x2 | 0x0 => out.push(payload),
                 0x8 => self.closed = true,
                 0x9 => {
-                    // pong（客户端帧须掩码；掩码用随机数由调用方
-                    // 编码时提供——此处存明文载荷标记）。
-                    self.pending_pongs.push(payload);
+                    // pong 待发封顶：ping 洪泛不囤积。
+                    if self.pending_pongs.len() < 16 {
+                        self.pending_pongs.push(payload);
+                    }
                 }
                 0xA => {}
-                other => return Err(format!("websocket opcode 未知：{other}")),
+                other => {
+                    return Err(format!(
+                        "websocket opcode 未知：{other}"
+                    ))
+                }
             }
+        }
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
         }
         Ok(out)
     }
@@ -1768,7 +1804,9 @@ mod tests {
         assert_eq!(opts.host, "example.com");
         assert_eq!(opts.path, "/ws");
         assert!(parse_v2ray_plugin_opts("mode=quic").is_err());
-        assert!(parse_v2ray_plugin_opts("mux=1").is_err());
+        assert_eq!(parse_v2ray_plugin_opts("mux=4").unwrap().mux, 4);
+        assert!(parse_v2ray_plugin_opts("mux=999").is_err());
+        assert!(parse_v2ray_plugin_opts("mux=-1").is_err());
         let frame = ws_encode_frame(b"hello", [1, 2, 3, 4]);
         let mut decoder = WsFrameDecoder::new();
         assert_eq!(decoder.feed(&frame).unwrap(), vec![b"hello".to_vec()]);

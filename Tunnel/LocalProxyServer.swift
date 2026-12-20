@@ -699,19 +699,11 @@ final class LocalProxyServer {
     /// [MITM] hostname 内（仍需 CA 信任）。
     static func forceHTTPEngine(host: String, port: Int,
                                 profile: Profile) -> Bool {
-        let raw = profile.general["force-http-engine-hosts"] ?? ""
-        for item in raw.split(separator: ",") {
-            let entry = item.trimmingCharacters(in: .whitespaces)
-                .lowercased()
-            if entry == host.lowercased()
-                || entry == "\(host.lowercased()):\(port)"
-                || (entry.hasPrefix("*.")
-                    && host.lowercased().hasSuffix(
-                        String(entry.dropFirst()))) {
-                return true
-            }
-        }
-        return false
+        // Host List 语义：通配、-排除首命中、:port/:0、
+        // <ip-address>/<simple-hostname>（Core HostList）。
+        HostList.matches(
+            profile.general["force-http-engine-hosts"] ?? "",
+            host: host, port: port)
     }
 
     /// 客户端源端口（IN-PORT/SRC-PORT 规则用）；取不到 nil。

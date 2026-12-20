@@ -1,4 +1,6 @@
-import NetworkExtension
+import Network
+import Security
+import SecurityExtension
 import Foundation
 import CoreFoundation
 
@@ -104,6 +106,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let server = LocalProxyServer(engine: engine)
         // 脚本引擎：MITM 解密路径经适配层调用；远程脚本后台预取到缓存，
         // 热路径只读缓存。无脚本配置时不创建，零开销。
+        // wake-system cron：排静默唤醒通知（见 Core
+        // CronSchedule 平台标注；App 补跑到期脚本）。
+        WakeSystemScheduler.schedule(profile: engine.profile)
         if !engine.profile.scripts.isEmpty {
             let adapter = ScriptHookAdapter(profile: engine.profile)
             server.scriptHook = adapter
@@ -120,23 +125,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         socks5.startIfEnabled()
         socks5Server = socks5
         // 本地 HTTP API（[General] http-api = key@127.0.0.1:port）。
-        if engine.profile.generalBool("http-api-tls") {
-            OrbitLog.warn(.system,
-                "http-api-tls：本地 API 仍以 HTTP "
-                + "监听回环（TLS 监听未实现，不冒充）")
-        }
+        // http-api-tls=true 时以 MITM CA 为 127.0.0.1 签发
+        // 的叶子证书做 TLS 监听；identity 签发失败则不
+        // 启动 API（不降级明文冒充 TLS）。
         if let api = LocalAPIServer.parse(
             engine.profile.general["http-api"]
                 ?? engine.profile.general[
                     "external-controller-access"]) {
-            let apiServer = LocalAPIServer(
-                profile: engine.profile, ruleEngine: engine, key: api.key)
-            do {
-                try apiServer.start(port: api.port)
-                localAPIServer = apiServer
-                OrbitLog.info(.system, "本地 HTTP API 已启动 127.0.0.1:\(api.port)")
-            } catch {
-                OrbitLog.error(.system, "本地 HTTP API 启动失败：\(error)")
+            var tlsIdentity: sec_identity_t?
+            var tlsFailed = false
+            if engine.profile.generalBool("http-api-tls") {
+                let caStore = MITMCAStore()
+                caStore.configure(profile: engine.profile,
+                                  mitm: engine.profile.mitm)
+                do {
+                    tlsIdentity = try caStore.leafIdentity(
+                        forHost: "127.0.0.1")
+                } catch {
+                    tlsFailed = true
+                    OrbitLog.error(.system,
+                        "http-api-tls 证书签发失败，本地 API "
+                        + "未启动（不降级明文）：\(error)")
+                }
+            }
+            if !tlsFailed {
+                let apiServer = LocalAPIServer(
+                    profile: engine.profile, ruleEngine: engine,
+                    key: api.key, tlsIdentity: tlsIdentity)
+                do {
+                    try apiServer.start(port: api.port)
+                    localAPIServer = apiServer
+                    OrbitLog.info(.system,
+                        "本地 HTTP API 已启动 "
+                        + "\(apiServer.usesTLS ? "https" : "http")"
+                        + "://127.0.0.1:\(api.port)")
+                } catch {
+                    OrbitLog.error(.system,
+                        "本地 HTTP API 启动失败：\(error)")
+                }
             }
         } else if engine.profile.general["http-api"] != nil {
             OrbitLog.warn(.profile,

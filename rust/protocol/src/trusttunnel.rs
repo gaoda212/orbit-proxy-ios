@@ -17,7 +17,9 @@
 //!   TUN 路径 ICMP 包由 UDPRelay 识别后走此入口。
 //! - 多 endpoint addresses 故障转移、subscription-url 拉取
 //!   （JSON addresses/hostname）、anti-dpi 随机填充头、
-//!   client-random 前缀头已实现（TLS 指纹伪装仍未实现）。
+//!   client-random-prefix/auth-key 已按线格式注入 TLS
+//!   ClientHello random（H2/H3 均可，见 tls_client
+//!   CraftedRandom；TLS 指纹伪装仍未实现）。
 //! - 健康检查：会话建立后 CONNECT _check 探活（规范 §8），
 //!   407 视为认证失败并丢弃会话。
 //! - TLS 指纹伪装（Chrome mimicry）未实现：tls-profile 非
@@ -86,12 +88,31 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
                 .into(),
         );
     }
-    if !cfg.tt_client_random_auth_key.is_empty()
-        && parse_hex(&cfg.tt_client_random_auth_key).is_none()
-    {
-        return Err(
-            "trusttunnel client-random-auth-key 应为 hex 编码密钥".into(),
-        );
+    if !cfg.tt_client_random_auth_key.is_empty() {
+        match parse_hex(&cfg.tt_client_random_auth_key) {
+            Some(key) if key.len() >= 16 => {}
+            Some(_) => {
+                return Err(
+                    "trusttunnel client-random-auth-key 至少 16 字节（32 hex）"
+                        .into(),
+                )
+            }
+            None => {
+                return Err(
+                    "trusttunnel client-random-auth-key 应为 hex 编码密钥"
+                        .into(),
+                )
+            }
+        }
+        // 派生绑定 SNI：host 为 IP 且未设 sni 时无 SNI 可绑。
+        if cfg.sni.is_empty()
+            && cfg.host.parse::<std::net::IpAddr>().is_ok()
+        {
+            return Err(
+                "trusttunnel client-random-auth-key 需要 SNI（host 为 IP 时请设 sni）"
+                    .into(),
+            );
+        }
     }
     // ALPN 若显式配置必须与传输一致，不静默改写。
     let expect = if is_http3(cfg) { "h3" } else { "h2" };
@@ -455,6 +476,8 @@ enum SessionKind {
 #[derive(Default)]
 pub struct SessionCache {
     slots: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Arc<Session>>>>>>,
+    /// LRU 顺序（旧->新），硬上限淘汰用。
+    order: Mutex<std::collections::VecDeque<String>>,
     /// 测试注入：内存 UDP socket 工厂（H3 回环）。
     socket_factory:
         Mutex<Option<crate::quic_client::SocketFactory>>,
@@ -484,13 +507,34 @@ impl SessionCache {
             // 超限先清已关闭/空闲槽（在用会话 Arc 由使用者持有，
             // 移出缓存不影响其存活）。
             const MAX_TT_SESSIONS: usize = 8;
-            if slots.len() >= MAX_TT_SESSIONS && !slots.contains_key(key) {
-                slots.retain(|_, slot| match slot.try_lock() {
-                    Ok(guard) => guard
-                        .as_ref()
-                        .is_some_and(|s| !s.closed.load(Ordering::SeqCst)),
-                    Err(_) => true,
-                });
+            // 硬上限：先清已关闭/空槽，仍满则按 LRU 淘汰
+            // 最旧槽（在用会话 Arc 由使用者持有，移出缓存
+            // 不中断其流；下次该节点建连重拨）。此前只清
+            // 死槽，8 个活会话后再加新节点会无界累积。
+            if !slots.contains_key(key) {
+                if slots.len() >= MAX_TT_SESSIONS {
+                    slots.retain(|_, slot| match slot.try_lock() {
+                        Ok(guard) => guard.as_ref().is_some_and(|s| {
+                            !s.closed.load(Ordering::SeqCst)
+                        }),
+                        Err(_) => true,
+                    });
+                }
+                let mut order = self.order.lock().unwrap();
+                order.retain(|k| slots.contains_key(k));
+                while slots.len() >= MAX_TT_SESSIONS {
+                    match order.pop_front() {
+                        Some(oldest) => {
+                            slots.remove(&oldest);
+                        }
+                        None => break,
+                    }
+                }
+            }
+            {
+                let mut order = self.order.lock().unwrap();
+                order.retain(|k| k != key);
+                order.push_back(key.to_string());
             }
             slots
                 .entry(key.to_string())
@@ -561,7 +605,62 @@ fn tls_options(cfg: &NodeConfig) -> TlsOptions {
         } else {
             b"h2".to_vec()
         }],
+        // 每次 dial 现算 crafted random（前半/未掩码位
+        // 每连接随机）；validate_config 已保证可解析。
+        client_random: crafted_client_random(cfg).ok().flatten(),
     }
+}
+
+/// 按 client-random-prefix/auth-key 构造本连接的 TLS
+/// client_random（32B）；两者皆空返回 None（真随机）。
+/// auth-key 线格式（TrustTunnel CONFIGURATION.md）：
+/// 前 16B 随机，后 16B =
+/// AES-128-ECB(key=SHA256(SNI)[0:16],
+///   plain=HKDF-SHA256(secret=auth_key, salt=random[0:16],
+///   info="", L=16))。
+pub fn crafted_client_random(
+    cfg: &NodeConfig,
+) -> Result<Option<[u8; 32]>, String> {
+    let mut random = [0u8; 32];
+    random.copy_from_slice(&crate::random_bytes(32));
+    if let Some((prefix, mask)) =
+        parse_client_random_prefix(&cfg.tt_client_random_prefix)?
+    {
+        return Ok(Some(client_random_with_prefix(
+            &prefix, &mask, random,
+        )));
+    }
+    if cfg.tt_client_random_auth_key.is_empty() {
+        return Ok(None);
+    }
+    let auth_key = parse_hex(&cfg.tt_client_random_auth_key)
+        .ok_or("trusttunnel client-random-auth-key 应为 hex")?;
+    Ok(Some(client_random_with_auth_key(
+        &auth_key,
+        cfg.server_name(),
+        random,
+    )?))
+}
+
+/// auth-key 派生（纯函数，random 前 16B 作 salt 保留）。
+pub fn client_random_with_auth_key(
+    auth_key: &[u8],
+    sni: &str,
+    mut random: [u8; 32],
+) -> Result<[u8; 32], String> {
+    use sha2::Digest;
+    let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(
+        Some(&random[..16]),
+        auth_key,
+    );
+    let mut okm = [0u8; 16];
+    hkdf.expand(&[], &mut okm)
+        .map_err(|_| "trusttunnel HKDF expand 失败".to_string())?;
+    let sni_hash = sha2::Sha256::digest(sni.as_bytes());
+    let sealed =
+        crate::proto_ext::aes_encrypt_block(&sni_hash[..16], &okm)?;
+    random[16..].copy_from_slice(&sealed);
+    Ok(random)
 }
 
 async fn dial_session(
@@ -651,11 +750,24 @@ async fn fetch_subscription(cfg: &NodeConfig) -> Result<Vec<String>, String> {
         .write_all(request.as_bytes())
         .await
         .map_err(|e| format!("subscription 请求失败：{e}"))?;
+    // 有界读取：subscription JSON 上限 256KiB，防对端
+    // 无限流耗尽扩展内存（此前 read_to_end 无界）。
+    const MAX_SUBSCRIPTION_BYTES: usize = 256 * 1024;
     let mut raw = Vec::new();
-    tokio::time::timeout(IO_TIMEOUT, stream.read_to_end(&mut raw))
-        .await
-        .map_err(|_| "subscription 读取超时".to_string())?
-        .map_err(|e| format!("subscription 读取失败：{e}"))?;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk))
+            .await
+            .map_err(|_| "subscription 读取超时".to_string())?
+            .map_err(|e| format!("subscription 读取失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > MAX_SUBSCRIPTION_BYTES {
+            return Err("subscription 响应过大".into());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
     let text = String::from_utf8_lossy(&raw);
     let body = text
         .split_once("\r\n\r\n")
@@ -679,6 +791,8 @@ async fn fetch_subscription(cfg: &NodeConfig) -> Result<Vec<String>, String> {
             }
         }
     }
+    // endpoint 列表封顶，防超长列表逐个拨号拖死建连。
+    addresses.truncate(64);
     if addresses.is_empty() {
         if let Some(hostname) = json.get("hostname").and_then(|v| v.as_str())
         {
@@ -768,6 +882,15 @@ async fn dial_h3(
             format!("trusttunnel QUIC endpoint 失败：{e}")
         })?,
     };
+    // crafted client_random：QUIC 握手全程持锁 armed
+    // （ClientHello 在 driver 任务里生成，guard 须活到
+    // 连接建立）。
+    let _cr_guard = match opts.client_random {
+        Some(random) => {
+            Some(crate::tls_client::arm_client_random(random).await)
+        }
+        None => None,
+    };
     let conn = tokio::time::timeout(
         IO_TIMEOUT,
         endpoint
@@ -831,9 +954,9 @@ impl Session {
                 .collect();
             builder = builder.header("x-padding", padding);
         }
-        // client-random-prefix/auth-key 作用于 TLS ClientHello
-        // random 字段，rustls 无此 API（见 validate_config 与
-        // 文件头限制）；不再以 x-client-random 头冒充。
+        // client-random-prefix/auth-key 已在 TLS 握手层
+        // 注入 ClientHello random（tls_options），CONNECT
+        // 头不携带。
         builder.body(())
             .map_err(|e| format!("构造 CONNECT 请求失败：{e}"))
     }
@@ -1063,8 +1186,8 @@ pub fn parse_hex(raw: &str) -> Option<Vec<u8>> {
 }
 
 /// 按 prefix/mask 构造 TLS client_random（32B）：mask 置位
-/// 比特取前缀，其余保留随机。rustls 当前无注入 API，本
-/// 函数供自研 TLS 路径/测试使用；连接路径限制见文件头。
+/// 比特取前缀，其余保留随机。经 tls_client
+/// CraftedRandom 注入 rustls ClientHello。
 pub fn client_random_with_prefix(
     prefix: &[u8],
     mask: &[u8],
@@ -1328,9 +1451,21 @@ pub async fn run_udp(
         };
         let session = cache.get(cfg, &cfg_key).await?;
         let mux = session.udp_mux().await?;
+        // 路由表有界 + 端口分配不覆盖在用路由（此前
+        // next_port 回绕后 insert 会静默覆盖旧会话路由）。
+        const MAX_UDP_ROUTES: usize = 256;
         let src_port = {
+            let routes = mux.routes.lock().unwrap();
+            if routes.len() >= MAX_UDP_ROUTES {
+                Err::<u16, String>(
+                    "trusttunnel UDP 会话数达上限".into(),
+                )?;
+            }
             let mut next = mux.next_port.lock().unwrap();
-            let port = *next;
+            let mut port = *next;
+            while routes.contains_key(&port) {
+                port = if port >= 65535 { 49152 } else { port + 1 };
+            }
             *next = if port >= 65535 { 49152 } else { port + 1 };
             port
         };
@@ -1447,4 +1582,58 @@ async fn run_icmp(
         }
     }
     reader.abort();
+}
+
+#[cfg(test)]
+mod client_random_tests {
+    use super::*;
+
+    #[test]
+    fn auth_key_derivation_vector() {
+        // 独立计算（Python hmac/hashlib + openssl AES-128-ECB）：
+        // auth=00..0f，SNI=example.com，random 前半 00..0f，
+        // HKDF okm=7e9ffb56…，AES 后半=7effc9da…。
+        let auth: Vec<u8> = (0..16).collect();
+        let random: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let out =
+            client_random_with_auth_key(&auth, "example.com", random)
+                .unwrap();
+        assert_eq!(&out[..16], &random[..16], "前半保留随机 salt");
+        assert_eq!(
+            out[16..],
+            [
+                0x7e, 0xff, 0xc9, 0xda, 0x76, 0xab, 0x55, 0x4b, 0xd2,
+                0x5e, 0xb4, 0x06, 0xcb, 0xcc, 0x18, 0x37
+            ]
+        );
+        // SNI 绑定：换 SNI 后半必变。
+        let other =
+            client_random_with_auth_key(&auth, "other.example", random)
+                .unwrap();
+        assert_ne!(out[16..], other[16..]);
+    }
+
+    #[test]
+    fn crafted_prefix_and_validation() {
+        let mut cfg = NodeConfig::default();
+        cfg.host = "example.com".into();
+        cfg.port = 443;
+        cfg.username = "u".into();
+        cfg.password = "p".into();
+        cfg.tt_client_random_prefix = "a0b0/f0f0".into();
+        let random = crafted_client_random(&cfg).unwrap().unwrap();
+        assert_eq!(random[0] & 0xF0, 0xA0);
+        assert_eq!(random[1] & 0xF0, 0xB0);
+        // auth-key 短于 16B / IP host 无 SNI 明确报错。
+        cfg.tt_client_random_prefix.clear();
+        cfg.tt_client_random_auth_key = "00112233".into();
+        assert!(validate_config(&cfg).is_err());
+        cfg.tt_client_random_auth_key =
+            "00112233445566778899aabbccddeeff".into();
+        assert!(validate_config(&cfg).is_ok());
+        cfg.host = "192.0.2.1".into();
+        assert!(validate_config(&cfg).is_err());
+        cfg.sni = "example.com".into();
+        assert!(validate_config(&cfg).is_ok());
+    }
 }

@@ -12,8 +12,10 @@ enum ExtraProtocols {
     /// AnyTLS：TLS 内先发 sha256(password) + padding0 长度，
     /// 再 cmdSettings(v=2) + cmdSYN + cmdPSH(SOCKS 地址)；
     /// 帧头 cmd(1) streamId(4 BE) length(2 BE)。
-    /// reuse=true 时手册语义为会话复用多路复用；本实现每连接
-    /// 独立会话（功能等价、连接数更多），如实标注。
+    /// reuse=true 时同节点多连接复用一条 TLS 会话多路
+    /// 复用（streamId 递增、帧分发、空闲 60s 回收、单
+    /// 会话上限 64 流，满则新建会话）；reuse 未写/false
+    /// 每连接独立会话，流结束即关会话。
     static func connectAnyTLS(node: ProxyNode, targetHost: String,
                               targetPort: Int,
                               timeout: TimeInterval)
@@ -24,24 +26,62 @@ enum ExtraProtocols {
             throw Upstream.UpstreamError.badNode(
                 "anytls 节点 \(node.name) 缺少 host/port/password")
         }
+        let reuse = node.boolOption("reuse")
+        if reuse, let pooled = AnyTLSSessionPool.shared
+            .acquire(node: node, password: password) {
+            do {
+                return try await pooled.openStream(
+                    password: password, targetHost: targetHost,
+                    targetPort: targetPort, timeout: timeout)
+            } catch {
+                // 池中会话已死（服务端关/网络断）：摘除后
+                // 落到新建会话重试一次，不把死会话错误
+                // 直接抛给用户。
+                AnyTLSSessionPool.shared.remove(pooled, node: node,
+                                                password: password)
+                if pooled.isClosed {
+                    return try await connectAnyTLSFresh(
+                        node: node, host: host, port: port,
+                        password: password, targetHost: targetHost,
+                        targetPort: targetPort, timeout: timeout,
+                        reuse: true)
+                }
+                throw error
+            }
+        }
+        return try await connectAnyTLSFresh(
+            node: node, host: host, port: port,
+            password: password, targetHost: targetHost,
+            targetPort: targetPort, timeout: timeout, reuse: reuse)
+    }
+
+    private static func connectAnyTLSFresh(
+        node: ProxyNode, host: String, port: Int,
+        password: String, targetHost: String, targetPort: Int,
+        timeout: TimeInterval, reuse: Bool)
+        async throws -> any ByteStream {
         let base = try await Upstream.dial(
             node: node, host: host, port: port, useTLS: true,
             tlsServerName: node.option("sni"),
             skipCertVerify: node.boolOption("skip-cert-verify"),
             timeout: timeout)
-        let stream = AnyTLSStream(base: base)
+        let session = AnyTLSSession(base: base, pooled: reuse)
+        if reuse {
+            AnyTLSSessionPool.shared.store(
+                session, node: node, password: password)
+        }
         do {
-            try await Upstream.withHandshakeDeadline(
-                timeout, onTimeout: { base.cancel() }) {
-                try await stream.open(password: password,
-                                      targetHost: targetHost,
-                                      targetPort: targetPort)
-            }
+            return try await session.openStream(
+                password: password, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
         } catch {
-            base.cancel()
+            session.close()
+            if reuse {
+                AnyTLSSessionPool.shared.remove(
+                    session, node: node, password: password)
+            }
             throw error
         }
-        return stream
     }
 
     // MARK: - h2-connect
@@ -76,6 +116,40 @@ enum ExtraProtocols {
             throw error
         }
         return stream
+    }
+
+    /// h2-connect 的 UDP：CONNECT-UDP（RFC 9298，扩展
+    /// CONNECT :protocol=connect-udp + capsule 协议
+    /// RFC 9297 数据报封装，context ID 0）。需节点
+    /// udp-relay=true（手册默认 false，上层把关）。
+    static func connectH2UDP(node: ProxyNode, targetHost: String,
+                             targetPort: Int,
+                             timeout: TimeInterval)
+        async throws -> any ProxyUDPSession {
+        guard let host = node.host, let port = node.port else {
+            throw Upstream.UpstreamError.badNode(
+                "h2-connect 节点 \(node.name) 缺少 host/port")
+        }
+        let base = try await Upstream.dial(
+            node: node, host: host, port: port, useTLS: true,
+            tlsServerName: node.option("sni"),
+            skipCertVerify: node.boolOption("skip-cert-verify"),
+            tlsALPN: ["h2"], timeout: timeout)
+        let session = H2ConnectUDPSession(base: base)
+        do {
+            try await Upstream.withHandshakeDeadline(
+                timeout, onTimeout: { base.cancel() }) {
+                try await session.open(
+                    authority: Self.authority(host, port),
+                    targetHost: targetHost, targetPort: targetPort,
+                    username: node.username,
+                    password: node.password)
+            }
+        } catch {
+            base.cancel()
+            throw error
+        }
+        return session
     }
 
     // MARK: - Naive
@@ -168,22 +242,92 @@ enum ExtraProtocols {
     }
 }
 
-// MARK: - AnyTLS stream
+// MARK: - AnyTLS 会话（多路复用）
 
-final class AnyTLSStream: ByteStream, @unchecked Sendable {
-    private let base: any ByteStream
-    private let reader: StreamReader
-    private let streamID: UInt32 = 1
-    private var pending = Data()
-    private var finished = false
+/// AnyTLS 会话池：reuse=true 的同节点会话按
+/// name|host|port|sni|skip|sha256(password) 索引，
+/// 每 key 可多条（单会话 64 流上限满时新建）。
+final class AnyTLSSessionPool: @unchecked Sendable {
+    static let shared = AnyTLSSessionPool()
     private let lock = NSLock()
+    private var sessions: [String: [AnyTLSSession]] = [:]
 
-    init(base: any ByteStream) {
-        self.base = base
-        self.reader = StreamReader(base)
+    static func key(node: ProxyNode, password: String) -> String {
+        let digest = SHA256.hash(data: Data(password.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return [node.name, node.host ?? "",
+                String(node.port ?? 0), node.option("sni") ?? "",
+                node.boolOption("skip-cert-verify") ? "1" : "0",
+                digest].joined(separator: "|")
     }
 
-    private func frame(cmd: UInt8, payload: Data) -> Data {
+    func acquire(node: ProxyNode,
+                 password: String) -> AnyTLSSession? {
+        lock.lock(); defer { lock.unlock() }
+        let key = Self.key(node: node, password: password)
+        sessions[key] = (sessions[key] ?? []).filter {
+            !$0.isClosed
+        }
+        return sessions[key]?.first {
+            $0.streamCount < AnyTLSSession.maxStreams
+        }
+    }
+
+    func store(_ session: AnyTLSSession, node: ProxyNode,
+               password: String) {
+        lock.lock(); defer { lock.unlock() }
+        sessions[Self.key(node: node, password: password),
+                 default: []].append(session)
+    }
+
+    func remove(_ session: AnyTLSSession, node: ProxyNode,
+                password: String) {
+        lock.lock(); defer { lock.unlock() }
+        let key = Self.key(node: node, password: password)
+        sessions[key]?.removeAll { $0 === session }
+        if sessions[key]?.isEmpty == true {
+            sessions.removeValue(forKey: key)
+        }
+    }
+}
+
+/// 一条 AnyTLS TLS 会话：帧读泵按 streamId 分发到各
+/// AnyTLSStream；alert/读错误关整会话并唤醒全部流。
+final class AnyTLSSession: @unchecked Sendable {
+    static let maxStreams = 64
+    static let idleTimeout: TimeInterval = 60
+
+    private let base: any ByteStream
+    private let reader: StreamReader
+    private let pooled: Bool
+    private let lock = NSLock()
+    private var streams: [UInt32: AnyTLSStream] = [:]
+    private var nextStreamID: UInt32 = 1
+    private var authenticated = false
+    private var closed = false
+    private var readerTask: Task<Void, Never>?
+
+    init(base: any ByteStream, pooled: Bool) {
+        self.base = base
+        self.reader = StreamReader(base)
+        self.pooled = pooled
+        readerTask = Task { [weak self] in
+            await self?.readLoop()
+        }
+    }
+
+    var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
+
+    var streamCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return streams.count
+    }
+
+    static func frame(cmd: UInt8, streamID: UInt32,
+                      payload: Data) -> Data {
         var out = Data([cmd])
         out.append(contentsOf: [24, 16, 8, 0].map {
             UInt8((streamID >> $0) & 0xFF)
@@ -194,104 +338,306 @@ final class AnyTLSStream: ByteStream, @unchecked Sendable {
         return out
     }
 
-    func open(password: String, targetHost: String,
-              targetPort: Int) async throws {
-        var packet = Data(SHA256.hash(data: Data(password.utf8)))
-        packet.append(contentsOf: [0, 0]) // padding0 length
-        // cmdSettings=4（streamId 0）
-        let settings = Data("v=2\nclient=Orbit\n".utf8)
-        var settingsFrame = Data([4, 0, 0, 0, 0])
-        settingsFrame.append(UInt8(settings.count >> 8))
-        settingsFrame.append(UInt8(settings.count & 0xFF))
-        settingsFrame.append(settings)
-        packet.append(settingsFrame)
-        packet.append(frame(cmd: 1, payload: Data())) // SYN
-        packet.append(frame(
-            cmd: 2,
+    func openStream(password: String, targetHost: String,
+                    targetPort: Int,
+                    timeout: TimeInterval) async throws
+        -> AnyTLSStream {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            throw Upstream.UpstreamError.handshakeFailed(
+                "anytls 会话已关闭")
+        }
+        guard streams.count < Self.maxStreams else {
+            lock.unlock()
+            throw Upstream.UpstreamError.handshakeFailed(
+                "anytls 会话流数达上限 \(Self.maxStreams)")
+        }
+        let streamID = nextStreamID
+        nextStreamID += 1
+        let stream = AnyTLSStream(session: self, streamID: streamID)
+        streams[streamID] = stream
+        let needsAuth = !authenticated
+        authenticated = true
+        lock.unlock()
+
+        var packet = Data()
+        if needsAuth {
+            packet.append(Data(SHA256.hash(
+                data: Data(password.utf8))))
+            packet.append(contentsOf: [0, 0]) // padding0 length
+            let settings = Data("v=2\nclient=Orbit\n".utf8)
+            packet.append(Self.frame(cmd: 4, streamID: 0,
+                                     payload: settings))
+        }
+        packet.append(Self.frame(cmd: 1, streamID: streamID,
+                                 payload: Data())) // SYN
+        packet.append(Self.frame(
+            cmd: 2, streamID: streamID,
             payload: ExtraProtocols.socksAddress(
                 host: targetHost, port: targetPort)))
-        try await base.send(packet)
-        // 等待 SYNACK(7) / 首个 PSH(2) / alert(5)；
-        // serverSettings(10)/updatePaddingScheme(6)/waste(0)
-        // 跳过。v1 服务端无 SYNACK，首个 PSH 即视为通。
-        while true {
-            let (cmd, _, payload) = try await readFrame()
-            switch cmd {
-            case 7: return // SYNACK
-            case 2:
-                lock.lock(); pending.append(payload); lock.unlock()
-                return
-            case 5:
-                throw Upstream.UpstreamError.handshakeFailed(
-                    "anytls 服务端 alert："
-                    + String(decoding: payload, as: UTF8.self))
-            case 3:
-                throw Upstream.UpstreamError.handshakeFailed(
-                    "anytls 服务端关闭流（认证或目标失败）")
-            default:
-                continue
+        do {
+            try await base.send(packet)
+            try await stream.waitOpen(timeout: timeout)
+        } catch {
+            unregister(streamID: streamID)
+            throw error
+        }
+        return stream
+    }
+
+    func sendFrame(cmd: UInt8, streamID: UInt32,
+                   payload: Data) async throws {
+        if isClosed {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "anytls 会话已关闭")
+        }
+        try await base.send(Self.frame(
+            cmd: cmd, streamID: streamID, payload: payload))
+    }
+
+    func unregister(streamID: UInt32) {
+        lock.lock()
+        streams.removeValue(forKey: streamID)
+        let empty = streams.isEmpty
+        lock.unlock()
+        if empty {
+            if pooled {
+                scheduleIdleClose()
+            } else {
+                close()
             }
         }
     }
 
-    private func readFrame() async throws
-        -> (cmd: UInt8, streamID: UInt32, payload: Data) {
-        let head = [UInt8](try await reader.readExact(7))
-        let sid = UInt32(head[1]) << 24 | UInt32(head[2]) << 16
-            | UInt32(head[3]) << 8 | UInt32(head[4])
-        let length = Int(head[5]) << 8 | Int(head[6])
-        let payload = length > 0
-            ? try await reader.readExact(length) : Data()
-        return (head[0], sid, payload)
+    private func scheduleIdleClose() {
+        Task { [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(Self.idleTimeout * 1e9))
+            guard let self, self.streamCount == 0 else { return }
+            self.close()
+        }
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        let current = Array(streams.values)
+        streams.removeAll()
+        lock.unlock()
+        for stream in current { stream.finish(error: nil) }
+        base.cancel()
+    }
+
+    private func failAll(_ error: Error) {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        let current = Array(streams.values)
+        streams.removeAll()
+        lock.unlock()
+        for stream in current { stream.finish(error: error) }
+        base.cancel()
+    }
+
+    private func readLoop() async {
+        do {
+            while true {
+                let head = [UInt8](try await reader.readExact(7))
+                let cmd = head[0]
+                let sid = UInt32(head[1]) << 24
+                    | UInt32(head[2]) << 16
+                    | UInt32(head[3]) << 8 | UInt32(head[4])
+                let length = Int(head[5]) << 8 | Int(head[6])
+                let payload = length > 0
+                    ? try await reader.readExact(length) : Data()
+                lock.lock()
+                let stream = streams[sid]
+                lock.unlock()
+                switch cmd {
+                case 7: // SYNACK
+                    stream?.markOpen()
+                case 2: // PSH
+                    if let stream {
+                        stream.markOpen()
+                        if !payload.isEmpty {
+                            stream.deliver(payload)
+                        }
+                    }
+                case 3: // FIN
+                    if let stream {
+                        stream.finish(error: nil)
+                        unregister(streamID: sid)
+                    }
+                case 8: // heartRequest -> heartResponse(9)
+                    try? await base.send(Self.frame(
+                        cmd: 9, streamID: 0, payload: payload))
+                case 5: // alert
+                    throw Upstream.UpstreamError.handshakeFailed(
+                        "anytls alert："
+                        + String(decoding: payload, as: UTF8.self))
+                default:
+                    continue // waste/settings/padding scheme
+                }
+            }
+        } catch {
+            // 主动 close() 取消 base 也会走到这里；
+            // failAll 对已关闭会话是 no-op。
+            failAll(error)
+        }
+    }
+}
+
+/// AnyTLS 单流句柄（ByteStream）：数据队列 + 打开等待。
+final class AnyTLSStream: ByteStream, @unchecked Sendable {
+    // 强引用会话（非池化时靠流句柄保活；FIN/cancel/
+    // alert 时会话摘除流登记，环随之断开）。
+    private let session: AnyTLSSession?
+    private let streamID: UInt32
+    private let lock = NSLock()
+    private var queue: [Data] = []
+    private var finished = false
+    private var failure: Error?
+    private var opened = false
+    private var openWaiter: CheckedContinuation<Void, Error>?
+    private var receiveWaiter:
+        CheckedContinuation<Data?, Error>?
+
+    init(session: AnyTLSSession, streamID: UInt32) {
+        self.session = session
+        self.streamID = streamID
+    }
+
+    func waitOpen(timeout: TimeInterval) async throws {
+        // 超时竞速：到期以错误唤醒（流随后被注销）。
+        let timer = Task { [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(max(0.1, timeout) * 1e9))
+            self?.finish(error: Upstream.UpstreamError
+                .handshakeFailed("anytls 打开流超时"))
+        }
+        defer { timer.cancel() }
+        try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if opened {
+                lock.unlock()
+                cont.resume()
+            } else if let failure {
+                lock.unlock()
+                cont.resume(throwing: failure)
+            } else if finished {
+                lock.unlock()
+                cont.resume(throwing: Upstream.UpstreamError
+                    .handshakeFailed(
+                        "anytls 服务端关闭流（认证或目标失败）"))
+            } else {
+                openWaiter = cont
+                lock.unlock()
+            }
+        }
+    }
+
+    func markOpen() {
+        lock.lock()
+        opened = true
+        let waiter = openWaiter
+        openWaiter = nil
+        lock.unlock()
+        waiter?.resume()
+    }
+
+    func deliver(_ data: Data) {
+        lock.lock()
+        if let waiter = receiveWaiter {
+            receiveWaiter = nil
+            lock.unlock()
+            waiter.resume(returning: data)
+        } else {
+            queue.append(data)
+            lock.unlock()
+        }
+    }
+
+    func finish(error: Error?) {
+        lock.lock()
+        if finished { lock.unlock(); return }
+        finished = true
+        if let error { failure = error }
+        let open = openWaiter
+        openWaiter = nil
+        let receive = receiveWaiter
+        receiveWaiter = nil
+        let queued = queue
+        lock.unlock()
+        if let open {
+            if let error {
+                open.resume(throwing: error)
+            } else {
+                open.resume(throwing: Upstream.UpstreamError
+                    .handshakeFailed(
+                        "anytls 服务端关闭流（认证或目标失败）"))
+            }
+        }
+        if let receive {
+            if !queued.isEmpty {
+                receive.resume(returning: queued[0])
+                lock.lock()
+                queue = Array(queued.dropFirst())
+                lock.unlock()
+            } else if let error {
+                receive.resume(throwing: error)
+            } else {
+                receive.resume(returning: nil)
+            }
+        }
     }
 
     func send(_ data: Data) async throws {
+        guard let session else {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "anytls 会话已释放")
+        }
         var offset = 0
         while offset < data.count {
-            let chunk = data[offset..<min(offset + 16384, data.count)]
-            try await base.send(frame(cmd: 2, payload: Data(chunk)))
+            let chunk = data[offset..<min(offset + 16384,
+                                           data.count)]
+            try await session.sendFrame(
+                cmd: 2, streamID: streamID, payload: Data(chunk))
             offset += chunk.count
         }
     }
 
     func receive() async throws -> Data? {
-        lock.lock()
-        if !pending.isEmpty {
-            let out = pending
-            pending = Data()
-            lock.unlock()
-            return out
-        }
-        if finished { lock.unlock(); return nil }
-        lock.unlock()
-        while true {
-            let (cmd, sid, payload) = try await readFrame()
-            switch cmd {
-            case 2 where sid == streamID:
-                return payload.isEmpty ? try await receive() : payload
-            case 3 where sid == streamID:
-                lock.lock(); finished = true; lock.unlock()
-                return nil
-            case 8: // heartRequest -> heartResponse(9)
-                var pong = Data([9, 0, 0, 0, 0, 0, 0])
-                pong[5] = UInt8(payload.count >> 8)
-                pong[6] = UInt8(payload.count & 0xFF)
-                pong.append(payload)
-                try? await base.send(pong)
-            case 5:
-                throw Upstream.UpstreamError.handshakeFailed(
-                    "anytls alert："
-                    + String(decoding: payload, as: UTF8.self))
-            default:
-                continue // waste/settings/padding scheme 等
+        try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if !queue.isEmpty {
+                let out = queue.removeFirst()
+                lock.unlock()
+                cont.resume(returning: out)
+            } else if finished {
+                let error = failure
+                lock.unlock()
+                if let error {
+                    cont.resume(throwing: error)
+                } else {
+                    cont.resume(returning: nil)
+                }
+            } else {
+                receiveWaiter = cont
+                lock.unlock()
             }
         }
     }
 
-    func cancel() { base.cancel() }
+    func cancel() {
+        finish(error: nil)
+        session?.unregister(streamID: streamID)
+    }
 
     func closeWrite() async {
-        try? await base.send(frame(cmd: 3, payload: Data()))
+        try? await session?.sendFrame(
+            cmd: 3, streamID: streamID, payload: Data())
     }
 }
 
@@ -591,5 +937,386 @@ final class H2ConnectStream: ByteStream, @unchecked Sendable {
             }
         }
         return nil
+    }
+}
+
+// MARK: - CONNECT-UDP 会话（RFC 9298/9297）
+
+/// HTTP/2 CONNECT-UDP：扩展 CONNECT 建立后，UDP 数据报
+/// 以 Datagram Capsule（type 0x00 + length + context ID
+/// varint 0 + 载荷）装在 DATA 帧里双向传输；capsule 可
+/// 跨 DATA 帧拆分/合并，接收侧缓冲解析。未知 capsule
+/// 类型/非 0 context 按 length 跳过。
+final class H2ConnectUDPSession: ProxyUDPSession, @unchecked Sendable {
+    private let base: any ByteStream
+    private let reader: StreamReader
+    private let streamID: UInt32 = 1
+    private let lock = NSLock()
+    private var capsuleBuffer = Data()
+    private var queue: [Data] = []
+    private var finished = false
+    private var failure: Error?
+    private var waiter: CheckedContinuation<Data?, Error>?
+    private var sendWindow = 65535
+    private var readerTask: Task<Void, Never>?
+
+    init(base: any ByteStream) {
+        self.base = base
+        self.reader = StreamReader(base)
+    }
+
+    // MARK: capsule / varint 编解码（可测纯函数）
+
+    static func encodeVarint(_ value: UInt64) -> Data {
+        if value < 64 {
+            return Data([UInt8(value)])
+        } else if value < 16384 {
+            let v = UInt16(value) | 0x4000
+            return Data([UInt8(v >> 8), UInt8(v & 0xFF)])
+        } else if value < 1_073_741_824 {
+            let v = UInt32(value) | 0x8000_0000
+            return Data([24, 16, 8, 0].map {
+                UInt8((v >> $0) & 0xFF)
+            })
+        } else {
+            let v = value | 0xC000_0000_0000_0000
+            return Data([56, 48, 40, 32, 24, 16, 8, 0].map {
+                UInt8((v >> $0) & 0xFF)
+            })
+        }
+    }
+
+    /// 解码 varint；数据不足返回 nil（等下一块）。
+    static func decodeVarint(_ bytes: [UInt8], at offset: Int)
+        -> (value: UInt64, length: Int)? {
+        guard offset < bytes.count else { return nil }
+        let length = 1 << (bytes[offset] >> 6)
+        guard offset + length <= bytes.count else { return nil }
+        var value = UInt64(bytes[offset] & 0x3F)
+        for i in 1..<length {
+            value = (value << 8) | UInt64(bytes[offset + i])
+        }
+        return (value, length)
+    }
+
+    static func encodeDatagramCapsule(_ payload: Data) -> Data {
+        var body = encodeVarint(0) // context ID 0
+        body.append(payload)
+        var out = encodeVarint(0) // capsule type DATAGRAM
+        out.append(encodeVarint(UInt64(body.count)))
+        out.append(body)
+        return out
+    }
+
+    /// 从缓冲解析全部完整 capsule，返回 (context 0 数据报
+    /// 列表, 剩余未完整字节)。
+    static func parseCapsules(_ buffer: Data)
+        -> (datagrams: [Data], rest: Data) {
+        let bytes = [UInt8](buffer)
+        var offset = 0
+        var datagrams: [Data] = []
+        while let type = decodeVarint(bytes, at: offset),
+              let length = decodeVarint(
+                bytes, at: offset + type.length) {
+            let headerLength = type.length + length.length
+            let total = headerLength + Int(length.value)
+            guard offset + total <= bytes.count else { break }
+            let bodyStart = offset + headerLength
+            let bodyEnd = offset + total
+            if type.value == 0,
+               let context = decodeVarint(bytes, at: bodyStart),
+               bodyStart + context.length <= bodyEnd,
+               context.value == 0 {
+                datagrams.append(Data(
+                    bytes[(bodyStart + context.length)..<bodyEnd]))
+            }
+            offset += total
+        }
+        return (datagrams, Data(bytes[offset...]))
+    }
+
+    static func connectUDPPath(targetHost: String,
+                               targetPort: Int) -> String {
+        let host = targetHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let encoded = host.addingPercentEncoding(
+            withAllowedCharacters: .alphanumerics
+                .union(CharacterSet(charactersIn: "-._~")))
+            ?? host
+        return "/.well-known/masque/udp/\(encoded)/\(targetPort)/"
+    }
+
+    // MARK: 打开与收发
+
+    private func frame(type: UInt8, flags: UInt8,
+                       streamID: UInt32, payload: Data) -> Data {
+        var out = Data([
+            UInt8(payload.count >> 16), UInt8(payload.count >> 8),
+            UInt8(payload.count & 0xFF), type, flags,
+        ])
+        out.append(contentsOf: [24, 16, 8, 0].map {
+            UInt8((streamID >> $0) & 0xFF)
+        })
+        out.append(payload)
+        return out
+    }
+
+    func open(authority: String, targetHost: String,
+              targetPort: Int, username: String?,
+              password: String?) async throws {
+        var packet = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
+        // SETTINGS_ENABLE_CONNECT_PROTOCOL(0x08)=1 宣告
+        // 本端接受扩展 CONNECT。
+        packet.append(frame(
+            type: 0x04, flags: 0, streamID: 0,
+            payload: Data([0, 0x08, 0, 0, 0, 1])))
+        let increment = Data([0, 0x0F, 0x42, 0x40])
+        packet.append(frame(type: 0x08, flags: 0, streamID: 0,
+                            payload: increment))
+        packet.append(frame(type: 0x08, flags: 0,
+                            streamID: streamID, payload: increment))
+        var headers = Data()
+        headers += H2ConnectStream.literal(
+            nameIndex: 2, value: "CONNECT")
+        headers += H2ConnectStream.literal(
+            name: ":protocol", value: "connect-udp")
+        headers += H2ConnectStream.literal(
+            nameIndex: 6, value: "https") // :scheme
+        headers += H2ConnectStream.literal(
+            nameIndex: 1, value: authority) // :authority
+        headers += H2ConnectStream.literal(
+            nameIndex: 4,
+            value: Self.connectUDPPath(targetHost: targetHost,
+                                       targetPort: targetPort))
+        headers += H2ConnectStream.literal(
+            name: "capsule-protocol", value: "?1")
+        if let username {
+            let cred = "\(username):\(password ?? "")"
+            headers += H2ConnectStream.literal(
+                name: "proxy-authorization",
+                value: "Basic "
+                    + Data(cred.utf8).base64EncodedString())
+        }
+        packet.append(frame(type: 0x01, flags: 0x04,
+                            streamID: streamID, payload: headers))
+        try await base.send(packet)
+        // 等响应头（期间处理 SETTINGS/PING），2xx 后起读泵。
+        while true {
+            let (type, flags, sid, payload) = try await readFrame()
+            switch type {
+            case 0x04 where flags & 0x01 == 0:
+                try await base.send(frame(
+                    type: 0x04, flags: 0x01, streamID: 0,
+                    payload: Data()))
+            case 0x06 where flags & 0x01 == 0:
+                try await base.send(frame(
+                    type: 0x06, flags: 0x01, streamID: 0,
+                    payload: payload))
+            case 0x01 where sid == streamID:
+                let status = H2ConnectStream.parseStatus(payload)
+                guard let status, (200...299).contains(status)
+                else {
+                    throw Upstream.UpstreamError.handshakeFailed(
+                        "h2 CONNECT-UDP 状态 \(status ?? -1)"
+                        + "（服务端可能未启用扩展 CONNECT）")
+                }
+                if flags & 0x01 != 0 {
+                    throw Upstream.UpstreamError.handshakeFailed(
+                        "h2 CONNECT-UDP 响应即结束流")
+                }
+                readerTask = Task { [weak self] in
+                    await self?.readLoop()
+                }
+                return
+            case 0x07:
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "h2 CONNECT-UDP GOAWAY")
+            case 0x03 where sid == streamID:
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "h2 CONNECT-UDP RST_STREAM")
+            default:
+                continue
+            }
+        }
+    }
+
+    private func readFrame() async throws
+        -> (type: UInt8, flags: UInt8, streamID: UInt32,
+            payload: Data) {
+        let head = [UInt8](try await reader.readExact(9))
+        let length = Int(head[0]) << 16 | Int(head[1]) << 8
+            | Int(head[2])
+        guard length <= 1_048_576 else {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "h2 帧过大 \(length)")
+        }
+        let sid = (UInt32(head[5]) << 24 | UInt32(head[6]) << 16
+            | UInt32(head[7]) << 8 | UInt32(head[8]))
+            & 0x7FFF_FFFF
+        var payload = length > 0
+            ? try await reader.readExact(length) : Data()
+        if (head[3] == 0x00 || head[3] == 0x01),
+           head[4] & 0x08 != 0, let padLength = payload.first {
+            payload = payload.dropFirst()
+                .dropLast(min(Int(padLength),
+                              max(0, payload.count - 1)))
+        }
+        if head[3] == 0x01, head[4] & 0x20 != 0 {
+            payload = payload.dropFirst(5)
+        }
+        return (head[3], head[4], sid, Data(payload))
+    }
+
+    private func readLoop() async {
+        do {
+            while true {
+                let (type, flags, sid, payload) =
+                    try await readFrame()
+                switch type {
+                case 0x00 where sid == streamID: // DATA
+                    // 补回接收窗口（连接+流），长会话不枯竭。
+                    if !payload.isEmpty {
+                        let increment = Data([
+                            UInt8(payload.count >> 24),
+                            UInt8(payload.count >> 16),
+                            UInt8(payload.count >> 8),
+                            UInt8(payload.count & 0xFF)])
+                        try? await base.send(frame(
+                            type: 0x08, flags: 0, streamID: 0,
+                            payload: increment))
+                        try? await base.send(frame(
+                            type: 0x08, flags: 0,
+                            streamID: streamID, payload: increment))
+                    }
+                    lock.lock()
+                    capsuleBuffer.append(payload)
+                    let parsed = Self.parseCapsules(capsuleBuffer)
+                    capsuleBuffer = parsed.rest
+                    if capsuleBuffer.count > 1_048_576 {
+                        lock.unlock()
+                        throw Upstream.UpstreamError
+                            .handshakeFailed(
+                                "CONNECT-UDP capsule 缓冲溢出")
+                    }
+                    queue.append(contentsOf: parsed.datagrams)
+                    let pending = waiter
+                    waiter = nil
+                    let first = queue.isEmpty
+                        ? nil : queue.removeFirst()
+                    lock.unlock()
+                    if let pending, let first {
+                        pending.resume(returning: first)
+                    } else if let pending {
+                        lock.lock(); waiter = pending; lock.unlock()
+                    }
+                    if flags & 0x01 != 0 {
+                        finish(error: nil)
+                        return
+                    }
+                case 0x01 where sid == streamID:
+                    if flags & 0x01 != 0 {
+                        finish(error: nil)
+                        return
+                    }
+                case 0x04 where flags & 0x01 == 0:
+                    try? await base.send(frame(
+                        type: 0x04, flags: 0x01, streamID: 0,
+                        payload: Data()))
+                case 0x06 where flags & 0x01 == 0:
+                    try? await base.send(frame(
+                        type: 0x06, flags: 0x01, streamID: 0,
+                        payload: payload))
+                case 0x08:
+                    if payload.count == 4 {
+                        let bytes = [UInt8](payload)
+                        let increment = Int(bytes[0] & 0x7F) << 24
+                            | Int(bytes[1]) << 16
+                            | Int(bytes[2]) << 8 | Int(bytes[3])
+                        lock.lock()
+                        sendWindow += increment
+                        lock.unlock()
+                    }
+                case 0x03 where sid == streamID, 0x07:
+                    finish(error: nil)
+                    return
+                default:
+                    continue
+                }
+            }
+        } catch {
+            finish(error: error)
+        }
+    }
+
+    private func finish(error: Error?) {
+        lock.lock()
+        if finished { lock.unlock(); return }
+        finished = true
+        if let error { failure = error }
+        let pending = waiter
+        waiter = nil
+        let first = queue.isEmpty ? nil : queue.removeFirst()
+        lock.unlock()
+        if let pending {
+            if let first {
+                pending.resume(returning: first)
+            } else if let error {
+                pending.resume(throwing: error)
+            } else {
+                pending.resume(returning: nil)
+            }
+        }
+    }
+
+    func sendDatagram(_ payload: Data) async throws {
+        let capsule = Self.encodeDatagramCapsule(payload)
+        var offset = 0
+        while offset < capsule.count {
+            lock.lock()
+            let window = sendWindow
+            let closed = finished
+            lock.unlock()
+            if closed {
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "CONNECT-UDP 会话已关闭")
+            }
+            let size = min(16384, capsule.count - offset,
+                           max(1, window))
+            try await base.send(frame(
+                type: 0x00, flags: 0, streamID: streamID,
+                payload: Data(capsule[offset..<(offset + size)])))
+            lock.lock(); sendWindow -= size; lock.unlock()
+            offset += size
+            if window <= 0 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+    }
+
+    func receiveDatagram() async throws -> Data? {
+        try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if !queue.isEmpty {
+                let out = queue.removeFirst()
+                lock.unlock()
+                cont.resume(returning: out)
+            } else if finished {
+                let error = failure
+                lock.unlock()
+                if let error {
+                    cont.resume(throwing: error)
+                } else {
+                    cont.resume(returning: nil)
+                }
+            } else {
+                waiter = cont
+                lock.unlock()
+            }
+        }
+    }
+
+    func cancel() {
+        finish(error: nil)
+        base.cancel()
     }
 }

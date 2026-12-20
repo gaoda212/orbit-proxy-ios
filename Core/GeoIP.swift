@@ -1205,8 +1205,26 @@ public final class GeoIPStore {
     /// mmap 校验解析 → 原子换入缓存 → mmap 当前库，全程不整载内存。
     /// 失败：保留旧缓存与旧库（无旧库时回退内置），返回错误列表
     /// （空表示成功/无需刷新），错误不含完整 URL。
+    /// disable-geoip-db-auto-update（ASN 库对应
+    /// disable-asn-db-auto-update）：true 时自动刷新不
+    /// 下载，只用缓存/内置；手动 force 仍可下载。
+    public static func autoUpdateDisabled(profile: Profile,
+                                          configKey: String) -> Bool {
+        let key = configKey == "asn-db-url"
+            ? "disable-asn-db-auto-update"
+            : "disable-geoip-db-auto-update"
+        return profile.generalBool(key)
+    }
+
     public func refresh(profile: Profile, force: Bool = false,
                         directory: URL? = nil) async -> [String] {
+        if !force, Self.autoUpdateDisabled(
+            profile: profile, configKey: configKey) {
+            _ = loadCached(profile: profile, directory: directory)
+            recordStatus("\(label) 自动更新已禁用"
+                + "（disable-geoip-db-auto-update），使用缓存/内置库")
+            return []
+        }
         switch configuredSource(profile: profile) {
         case .disabled:
             setCurrent(nil)

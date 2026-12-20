@@ -39,6 +39,12 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
             rateLogger.log(category: "script-error", level: .warn,
                            orbitCategory: .script, "脚本：\(e)")
         }
+        for note in result.notes {
+            OrbitLog.info(.script, "debug notes：\(note)")
+        }
+        if result.terminate {
+            return .abort("请求体超过脚本 max-size")
+        }
         if let short = result.shortCircuitResponse {
             return .respond(MITMHTTPMessage(url: message.url,
                                             statusCode: short.status,
@@ -64,6 +70,9 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
         for e in result.errors {
             rateLogger.log(category: "script-error", level: .warn,
                            orbitCategory: .script, "脚本：\(e)")
+        }
+        for note in result.notes {
+            OrbitLog.info(.script, "debug notes：\(note)")
         }
         var out = message
         out.statusCode = result.response.status

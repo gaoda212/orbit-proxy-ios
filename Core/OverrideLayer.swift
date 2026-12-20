@@ -18,8 +18,11 @@ public struct OverrideLayer: Codable, Equatable, Sendable {
 public enum OverrideStore {
     private static let key = "orbit.overrideLayer"
     public static func load() -> OverrideLayer {
-        guard let data = UserDefaults(
-            suiteName: SharedConfig.appGroup)?.data(forKey: key),
+        // 覆盖层含节点行（密码）与 override script，
+        // 与配置文本同级敏感：AES-GCM 加密落盘，
+        // 旧明文 JSON 读取时自动迁移（见 SharedConfig）。
+        guard let data = SharedConfig.readSensitiveData(
+                forKey: key),
               let layer = try? JSONDecoder().decode(
                 OverrideLayer.self, from: data)
         else { return OverrideLayer() }
@@ -28,8 +31,10 @@ public enum OverrideStore {
     public static func save(_ layer: OverrideLayer) {
         guard let data = try? JSONEncoder().encode(layer)
         else { return }
-        UserDefaults(suiteName: SharedConfig.appGroup)?
-            .set(data, forKey: key)
+        SharedConfig.writeSensitive(data, forKey: key) {
+            UserDefaults(suiteName: SharedConfig.appGroup)?
+                .set(data, forKey: key)
+        }
     }
 
     /// 把覆盖层合并进配置文本（规则顶部、节点/组追加）。

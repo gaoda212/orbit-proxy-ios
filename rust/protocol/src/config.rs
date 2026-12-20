@@ -52,8 +52,9 @@ pub struct NodeConfig {
     pub host: String,
     #[serde(default)]
     pub port: u16,
-    /// Hysteria2 端口跳跃范围 [start, end]（含端点）；连接时在
-    /// 范围内随机选端口。连接中途跳跃未实现（见 README）。
+    /// Hysteria2 端口跳跃范围 [start, end]（含端点）；建连
+    /// 随机选端口，连接中途按 port_hopping_interval
+    /// （0=30s）换目的端口（quic_client PortHoppingSocket）。
     #[serde(default)]
     pub port_range: Option<[u16; 2]>,
     #[serde(default)]
@@ -77,12 +78,12 @@ pub struct NodeConfig {
     #[serde(default)]
     pub obfs_password: String,
     /// 带宽（bytes/s），0=未知。down 经 Hysteria-CC-RX 广告；
-    /// 本地发送整形（Brutal）未实现，见 README。
+    /// up 作 Brutal 固定速率（cc=brutal 或 cc 空且 up>0）。
     #[serde(default)]
     pub up_bps: u64,
     #[serde(default)]
     pub down_bps: u64,
-    /// 拥塞控制：""/"cubic"/"bbr"；其余明确报错。
+    /// 拥塞控制：""/"cubic"/"bbr"/"reno"/"brutal"；其余报错。
     #[serde(default)]
     pub cc: String,
     /// ECH：true 时 GREASE；ech_config_list 非空时真 ECH。
@@ -563,8 +564,8 @@ impl NodeConfig {
         }
     }
 
-    /// 连接用端口：port_range 存在时在范围内随机选（端口跳跃的
-    /// 建连侧实现；已建立连接不中途跳跃）。
+    /// 连接用端口：port_range 存在时在范围内随机选（此为
+    /// quinn 视角的恒定对端端口，中途跳跃在 UDP 层改写）。
     pub fn connect_port(&self) -> u16 {
         if let Some([start, end]) = self.port_range {
             let span = (end - start) as u32 + 1;

@@ -319,13 +319,9 @@ struct LogView: View {
                     .buttonStyle(.plain)
                 }
                 if records.count > recordRenderLimit {
-                    Button {
+                    OrbitShowMoreButton(shown: recordRenderLimit,
+                                        total: records.count) {
                         recordRenderLimit += 100
-                    } label: {
-                        Text("显示更多（已显示 \(recordRenderLimit) / \(records.count)）")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity,
-                                   minHeight: OrbitButtonMetrics.secondaryHeight)
                     }
                 }
             }
@@ -462,13 +458,9 @@ struct LogView: View {
                     LogEntryRow(entry: entry).equatable()
                 }
                 if logs.count > logRenderLimit {
-                    Button {
+                    OrbitShowMoreButton(shown: logRenderLimit,
+                                        total: logs.count) {
                         logRenderLimit += 200
-                    } label: {
-                        Text("显示更多（已显示 \(logRenderLimit) / \(logs.count)）")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity,
-                                   minHeight: OrbitButtonMetrics.secondaryHeight)
                     }
                 }
             }

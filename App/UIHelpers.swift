@@ -98,6 +98,8 @@ struct OrbitCapsuleButton: View {
     var systemImage: String? = nil
     var prominent = false
     var tint: Color? = nil
+    /// 默认胶囊档 32；空状态主行动传次按钮档 44（大目标好点）。
+    var height: CGFloat = OrbitButtonMetrics.capsuleHeight
     let action: () -> Void
 
     var body: some View {
@@ -112,7 +114,7 @@ struct OrbitCapsuleButton: View {
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 12)
-            .frame(height: OrbitButtonMetrics.capsuleHeight)
+            .frame(height: height)
         }
         .buttonStyle(.plain)
         .foregroundStyle(prominent ? Color.white : (tint ?? OrbitTheme.accent))
@@ -708,13 +710,16 @@ struct EmptyStateView: View {
             if actionTitle != nil || secondaryActionTitle != nil {
                 HStack(spacing: 10) {
                     if let actionTitle, let action {
-                        OrbitCapsuleButton(title: actionTitle,
-                                           prominent: true,
-                                           action: action)
+                        OrbitCapsuleButton(
+                            title: actionTitle, prominent: true,
+                            height: OrbitButtonMetrics.secondaryHeight,
+                            action: action)
                     }
                     if let secondaryActionTitle, let secondaryAction {
-                        OrbitCapsuleButton(title: secondaryActionTitle,
-                                           action: secondaryAction)
+                        OrbitCapsuleButton(
+                            title: secondaryActionTitle,
+                            height: OrbitButtonMetrics.secondaryHeight,
+                            action: secondaryAction)
                     }
                 }
                 .padding(.top, 4)
@@ -725,7 +730,77 @@ struct EmptyStateView: View {
         .padding(.horizontal, 16)
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
-        .accessibilityElement(children: .combine)
+        // 有行动按钮时不能 combine：否则 VoiceOver 把按钮
+        // 并进一段文字、无法单独聚焦激活。
+        .accessibilityElement(children: (actionTitle != nil
+            || secondaryActionTitle != nil) ? .contain : .combine)
+    }
+}
+
+/// 「显示更多」整行次按钮（高 44）：长列表分页展开统一口径，
+/// 请求/日志/规则/段落条目/节点质量共用，不再各写一份。
+struct OrbitShowMoreButton: View {
+    let shown: Int
+    let total: Int
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text("显示更多（已显示 \(shown) / \(total)）")
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity,
+                       minHeight: OrbitButtonMetrics.secondaryHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(OrbitTheme.accent)
+        .accessibilityLabel("显示更多，已显示 \(shown) 条，共 \(total) 条")
+    }
+}
+
+/// Panel icon 解析：Surge [Panel] icon= / 脚本 $done({icon})
+/// 给的是 SF Symbol 名，icon-color 为 #RRGGBB 或颜色名。
+/// 无效符号名回退默认图标，避免空白方块；颜色解析失败回退粉色。
+enum OrbitPanelIcon {
+    static func systemImage(_ raw: String?) -> String {
+        guard let raw else { return "rectangle.on.rectangle" }
+        let name = raw.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty,
+              UIImage(systemName: name) != nil else {
+            return "rectangle.on.rectangle"
+        }
+        return name
+    }
+
+    static func color(_ raw: String?) -> Color {
+        guard let raw else { return .pink }
+        let value = raw.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        switch value {
+        case "red": return .red
+        case "orange": return .orange
+        case "yellow": return .yellow
+        case "green": return .green
+        case "mint": return .mint
+        case "teal": return .teal
+        case "cyan": return .cyan
+        case "blue": return .blue
+        case "indigo": return .indigo
+        case "purple": return .purple
+        case "pink": return .pink
+        case "brown": return .brown
+        case "gray", "grey": return .gray
+        default: break
+        }
+        let hex = value.hasPrefix("#") ? String(value.dropFirst())
+                                       : value
+        guard hex.count == 6 || hex.count == 8,
+              let number = UInt64(hex, radix: 16) else { return .pink }
+        let shift: UInt64 = hex.count == 8 ? 8 : 0
+        return Color(
+            red: Double((number >> (16 + shift)) & 0xFF) / 255,
+            green: Double((number >> (8 + shift)) & 0xFF) / 255,
+            blue: Double((number >> shift) & 0xFF) / 255)
     }
 }
 

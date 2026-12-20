@@ -81,8 +81,13 @@ extension OrbitApp {
                 case .nodeLinks:
                     result = state.importNodes(fromText: item.payload)
                 case .profileText:
-                    state.profileText = item.payload
-                    result = "已导入分享的配置文件（替换当前配置）。"
+                    if let block = IntegrityGuard.sensitiveBlockReason(
+                        action: "分享配置导入") {
+                        result = block
+                    } else {
+                        state.profileText = item.payload
+                        result = "已导入分享的配置文件（替换当前配置）。"
+                    }
                 }
                 OrbitLog.info(.system, "分享导入：\(result)")
             }

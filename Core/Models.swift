@@ -199,11 +199,16 @@ public struct MapLocalRule: Codable, Identifiable, Equatable, Sendable {
     public let data: String?
     public let statusCode: Int
     public let headers: [String: String]
+    /// 远程 file 的重拉间隔秒（nil/0 默认 86400，负值禁用
+    /// 自动更新）；本地文件/其它 data-type 无效（手册）。
+    public let updateInterval: Int?
     public let raw: String
     public init(pattern: String, dataType: String, data: String?,
-                statusCode: Int, headers: [String: String], raw: String) {
+                statusCode: Int, headers: [String: String],
+                updateInterval: Int? = nil, raw: String) {
         self.pattern = pattern; self.dataType = dataType; self.data = data
-        self.statusCode = statusCode; self.headers = headers; self.raw = raw
+        self.statusCode = statusCode; self.headers = headers
+        self.updateInterval = updateInterval; self.raw = raw
     }
 }
 

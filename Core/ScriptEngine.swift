@@ -58,14 +58,21 @@ public struct ScriptRequestResult: Sendable {
     public var matchedScripts: [String]
     /// 跳过/失败原因（无缓存、超时、JS 异常等）；失败一律放行原请求。
     public var errors: [String]
+    /// debug=true 脚本的 console.log 镜像（请求 notes 语义）。
+    public var notes: [String]
+    /// 请求体超过 max-size：手册语义为终止连接（接线方 abort）。
+    public var terminate: Bool
 
     public init(request: ScriptHTTPRequest,
                 shortCircuitResponse: ScriptHTTPResponse? = nil,
-                matchedScripts: [String] = [], errors: [String] = []) {
+                matchedScripts: [String] = [], errors: [String] = [],
+                notes: [String] = [], terminate: Bool = false) {
         self.request = request
         self.shortCircuitResponse = shortCircuitResponse
         self.matchedScripts = matchedScripts
         self.errors = errors
+        self.notes = notes
+        self.terminate = terminate
     }
 }
 
@@ -74,12 +81,16 @@ public struct ScriptResponseResult: Sendable {
     public var response: ScriptHTTPResponse
     public var matchedScripts: [String]
     public var errors: [String]
+    /// debug=true 脚本的 console.log 镜像（请求 notes 语义）。
+    public var notes: [String]
 
     public init(response: ScriptHTTPResponse,
-                matchedScripts: [String] = [], errors: [String] = []) {
+                matchedScripts: [String] = [], errors: [String] = [],
+                notes: [String] = []) {
         self.response = response
         self.matchedScripts = matchedScripts
         self.errors = errors
+        self.notes = notes
     }
 }
 
@@ -150,6 +161,33 @@ public final class ScriptEngine: @unchecked Sendable {
     public static let defaultTimeout: TimeInterval = 10
     /// $httpClient 响应体上限（字节），超限回调 error。
     public static let maxHTTPClientBytes = 8 * 1024 * 1024
+    /// max-size 未写时的默认 body 上限（手册 iOS 1 MB）。
+    public static let defaultMaxBodyBytes = 1024 * 1024
+    /// max-size=-1（不限）时的硬上限，守 Tunnel 约 50 MB。
+    public static let hardMaxBodyBytes = 16 * 1024 * 1024
+
+    /// 脚本 body 上限：max-size 优先，其次 max-body-size
+    /// （旧键）；-1/负值 -> 硬上限，0 -> 0，未写/非法 ->
+    /// 默认 1 MB。
+    public static func bodyLimit(for rule: ScriptRule) -> Int {
+        for key in ["max-size", "max-body-size"] {
+            if let raw = rule.options[key], let value = Int(raw) {
+                if value < 0 { return hardMaxBodyBytes }
+                return min(value, hardMaxBodyBytes)
+            }
+        }
+        return defaultMaxBodyBytes
+    }
+
+    public static func isDebug(_ rule: ScriptRule) -> Bool {
+        ["true", "1", "yes"].contains(
+            (rule.options["debug"] ?? "").lowercased())
+    }
+
+    public static func wantsWakeSystem(_ rule: ScriptRule) -> Bool {
+        ["true", "1", "yes"].contains(
+            (rule.options["wake-system"] ?? "").lowercased())
+    }
 
     /// 脚本日志出口（console.log / 引擎警告）。在脚本队列或任意线程调用，
     /// 实现方需自行保证线程安全。默认走 OrbitLog（受 loglevel 过滤）。
@@ -239,14 +277,29 @@ public final class ScriptEngine: @unchecked Sendable {
         var current = request
         var matched: [String] = []
         var errors: [String] = []
+        var notes: [String] = []
         for rule in matchingScripts(type: "http-request", url: current.url) {
+            // max-size：请求体超限终止连接（手册），不跑脚本。
+            if rule.requiresBody, let body = current.body,
+               body.count > Self.bodyLimit(for: rule) {
+                errors.append("脚本 \(rule.name) 请求体 \(body.count) 字节超过 max-size=\(Self.bodyLimit(for: rule))，终止连接")
+                return ScriptRequestResult(
+                    request: current, matchedScripts: matched,
+                    errors: errors, notes: notes, terminate: true)
+            }
             guard let source = ScriptStore.source(for: rule) else {
                 errors.append("脚本 \(rule.name) 无可用源码（远程未缓存或本地文件不存在），已跳过")
                 continue
             }
+            kickDebugRefresh(rule)
             matched.append(rule.name)
             let outcome = await run(rule: rule, source: source,
                                     request: current, response: nil)
+            if Self.isDebug(rule) {
+                notes.append(contentsOf: outcome.logs.map {
+                    "[\(rule.name)] \($0)"
+                })
+            }
             if let error = outcome.error {
                 errors.append("脚本 \(rule.name)：\(error)")
                 continue
@@ -255,7 +308,8 @@ public final class ScriptEngine: @unchecked Sendable {
             if let shortCircuit = payload.response {
                 return ScriptRequestResult(request: current,
                                            shortCircuitResponse: shortCircuit,
-                                           matchedScripts: matched, errors: errors)
+                                           matchedScripts: matched, errors: errors,
+                                           notes: notes)
             }
             if let url = payload.url { current.url = url }
             if let method = payload.method { current.method = method }
@@ -264,7 +318,7 @@ public final class ScriptEngine: @unchecked Sendable {
             else if let body = payload.body { current.body = Data(body.utf8) }
         }
         return ScriptRequestResult(request: current, matchedScripts: matched,
-                                   errors: errors)
+                                   errors: errors, notes: notes)
     }
 
     /// 依次执行命中的 http-response 脚本：$done({}) 放行，
@@ -275,14 +329,27 @@ public final class ScriptEngine: @unchecked Sendable {
         var current = response
         var matched: [String] = []
         var errors: [String] = []
+        var notes: [String] = []
         for rule in matchingScripts(type: "http-response", url: request.url) {
+            // max-size：响应体超限跳过脚本、透传原响应（手册）。
+            if rule.requiresBody, let body = current.body,
+               body.count > Self.bodyLimit(for: rule) {
+                errors.append("脚本 \(rule.name) 响应体 \(body.count) 字节超过 max-size=\(Self.bodyLimit(for: rule))，已跳过透传")
+                continue
+            }
             guard let source = ScriptStore.source(for: rule) else {
                 errors.append("脚本 \(rule.name) 无可用源码（远程未缓存或本地文件不存在），已跳过")
                 continue
             }
+            kickDebugRefresh(rule)
             matched.append(rule.name)
             let outcome = await run(rule: rule, source: source,
                                     request: request, response: current)
+            if Self.isDebug(rule) {
+                notes.append(contentsOf: outcome.logs.map {
+                    "[\(rule.name)] \($0)"
+                })
+            }
             if let error = outcome.error {
                 errors.append("脚本 \(rule.name)：\(error)")
                 continue
@@ -298,7 +365,19 @@ public final class ScriptEngine: @unchecked Sendable {
             else if let body = payload.body { current.body = Data(body.utf8) }
         }
         return ScriptResponseResult(response: current, matchedScripts: matched,
-                                    errors: errors)
+                                    errors: errors, notes: notes)
+    }
+
+    /// debug=true 且远程脚本：热路径不阻塞下载，后台强制
+    /// 重拉，下次运行即新源码（本地脚本每次直读文件，
+    /// 天然重读）。手册 debug 重读仅本地，此为远程的
+    /// 等价近似并如实标注。
+    private func kickDebugRefresh(_ rule: ScriptRule) {
+        guard Self.isDebug(rule),
+              let path = rule.scriptPath,
+              ScriptStore.isRemote(path) else { return }
+        Task { _ = await ScriptStore.ensureSource(
+            for: rule, forceDownload: true) }
     }
 
     // MARK: cron / generic
@@ -312,7 +391,8 @@ public final class ScriptEngine: @unchecked Sendable {
     /// 带 $trigger / $input 的独立运行（Panel、event、手动触发）。
     public func runStandalone(rule: ScriptRule, trigger: String?,
                               input: [String: Any]?) async -> ScriptRunResult {
-        guard let source = await ScriptStore.ensureSource(for: rule) else {
+        guard let source = await ScriptStore.ensureSource(
+            for: rule, forceDownload: Self.isDebug(rule)) else {
             return ScriptRunResult(
                 scriptName: rule.name,
                 error: "无可用源码（远程下载失败且无缓存，或本地文件不存在）")
@@ -426,7 +506,8 @@ public final class ScriptEngine: @unchecked Sendable {
         -> (addresses: [String], servers: [String]) {
         guard let rule = currentProfile().scripts.first(where: {
             $0.name == name && $0.type.lowercased() == "dns"
-        }), let source = await ScriptStore.ensureSource(for: rule) else {
+        }), let source = await ScriptStore.ensureSource(
+            for: rule, forceDownload: Self.isDebug(rule)) else {
             return ([], [])
         }
         let outcome = await run(rule: rule, source: source,
@@ -804,8 +885,7 @@ public final class ScriptEngine: @unchecked Sendable {
         guard rule.requiresBody,
               rule.options["binary-body-mode"] == "true",
               let body else { return }
-        if let raw = rule.options["max-body-size"],
-           let limit = Int(raw), limit > 0, body.count > limit { return }
+        if body.count > Self.bodyLimit(for: rule) { return }
         let base64 = body.base64EncodedString()
         context.evaluateScript(
             "(function(){var b=atob('\\(base64)');"
@@ -817,9 +897,9 @@ public final class ScriptEngine: @unchecked Sendable {
     private func injectableBody(_ body: Data?, rule: ScriptRule,
                                 state: RunState, label: String) -> String? {
         guard rule.requiresBody, let body else { return nil }
-        if let raw = rule.options["max-body-size"], let limit = Int(raw),
-           limit > 0, body.count > limit {
-            let line = "\(label)体 \(body.count) 字节超过 max-body-size=\(limit)，未注入 body"
+        let limit = Self.bodyLimit(for: rule)
+        if body.count > limit {
+            let line = "\(label)体 \(body.count) 字节超过 max-size=\(limit)，未注入 body"
             state.appendLog(line)
             logHandler("[\(rule.name)] \(line)")
             return nil

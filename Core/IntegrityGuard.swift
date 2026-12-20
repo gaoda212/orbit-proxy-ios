@@ -51,6 +51,9 @@ public enum IntegrityGuard {
         public var identitySource: String
         /// 是否带 embedded.mobileprovision（App Store 构建无）。
         public var hasProvisioningProfile: Bool
+        /// 描述文件中的 Team ID（辅证；与代码签名目录
+        /// 不一致只提示不限制，见 Report.environmentWarnings）。
+        public var provisioningTeamID: String?
     }
 
     /// 用户白名单（设置页编辑，存 App Group + HMAC 防篡改）。
@@ -69,6 +72,24 @@ public enum IntegrityGuard {
             self.teamIDs = teamIDs
             self.bundleIDs = bundleIDs
             self.denyDebuggerAttach = denyDebuggerAttach
+        }
+
+        // 旧版本 JSON 可能缺字段（如 denyDebuggerAttach
+        // 引入前）：缺字段按默认值解码，不能误判为
+        // 「数据损坏/被篡改」限制导入。
+        private enum CodingKeys: String, CodingKey {
+            case teamIDs, bundleIDs, denyDebuggerAttach
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(
+                keyedBy: CodingKeys.self)
+            teamIDs = try container.decodeIfPresent(
+                [String].self, forKey: .teamIDs) ?? []
+            bundleIDs = try container.decodeIfPresent(
+                [String].self, forKey: .bundleIDs) ?? []
+            denyDebuggerAttach = try container.decodeIfPresent(
+                Bool.self, forKey: .denyDebuggerAttach) ?? false
         }
     }
 
@@ -125,6 +146,24 @@ public enum IntegrityGuard {
         /// 环境类警告（只提示不拦截）。
         public var environmentWarnings: [String] {
             var warnings: [String] = []
+            // 签名标识通常等于 Bundle ID（Tunnel 为
+            // <主 ID>.tunnel）；不一致可能是重打包换了
+            // Bundle ID，也可能是个别自签工具改了标识，
+            // 只提示不限制，避免误伤自签。
+            if let identifier = identity.signingIdentifier,
+               identifier != identity.bundleID,
+               identifier != identity.mainBundleID {
+                warnings.append(
+                    "签名标识 \(identifier) 与 Bundle ID "
+                    + "\(identity.mainBundleID) 不一致")
+            }
+            if let team = identity.teamID, !team.isEmpty,
+               let provisionTeam = identity.provisioningTeamID,
+               provisionTeam.uppercased() != team.uppercased() {
+                warnings.append(
+                    "描述文件 Team ID \(provisionTeam) 与代码"
+                    + "签名 Team ID \(team) 不一致")
+            }
             if debuggerAttached {
                 warnings.append("检测到调试器附加（P_TRACED）")
             }
@@ -231,9 +270,10 @@ public enum IntegrityGuard {
             + "VPN 连接与其它功能不受影响。"
     }
 
-    private static func verdict(identity: SigningIdentity,
-                                allowlist: Allowlist,
-                                tampered: Bool) -> Verdict {
+    /// 纯判定逻辑（internal 供单测覆盖各分支）。
+    static func verdict(identity: SigningIdentity,
+                        allowlist: Allowlist,
+                        tampered: Bool) -> Verdict {
         if tampered { return .allowlistTampered }
         let teams = Set((builtInAllowTeamIDs + allowlist.teamIDs)
             .map { $0.uppercased() })
@@ -333,20 +373,17 @@ public enum IntegrityGuard {
             }
             return (list, false)
         }
-        // 无 HMAC：保存时密钥不可用会留 unsigned 标记，
-        // 密钥恢复后补签；无标记又无 HMAC 视为被篡改
-        // （正常保存路径不会产生这种状态）。
-        if defaults?.bool(forKey: allowlistUnsignedKey) == true {
-            if OrbitSecureStore.hmac(data) != nil {
-                saveAllowlist(list)
-            }
-            return (list, false)
-        }
         if list.isEmpty && !list.denyDebuggerAttach {
             return (list, false)
         }
-        // 密钥不可用时无法区分「旧版无 HMAC」与篡改，
-        // 不误伤；密钥可用则判定篡改。
+        // 无 HMAC 且白名单非空：保存时密钥不可用会留
+        // unsigned 标记，但标记本身也可被外部伪造，
+        // 故只在密钥仍不可用（无法验签）时按未篡改
+        // 处理不误伤；密钥一旦可用，无 HMAC 即判定
+        // 篡改、绝不自动补签（否则删 HMAC + 伪造
+        // unsigned 标记即可绕过）。误伤场景仅限
+        // 「密钥不可用时保存、后来 entitlement 修复」，
+        // 设置页重新保存/清空即可恢复，只限制导入。
         return (list, OrbitSecureStore.hmac(data) != nil)
     }
 
@@ -415,7 +452,8 @@ public enum IntegrityGuard {
             teamID: teamID,
             signingIdentifier: codeDirectory.identifier,
             identitySource: source,
-            hasProvisioningProfile: provision != nil)
+            hasProvisioningProfile: provision != nil,
+            provisioningTeamID: provision?.teamID)
         cachedIdentity = identity
         return identity
     }
@@ -481,7 +519,7 @@ public enum IntegrityGuard {
         return result
     }
 
-    private static func extractPlist(
+    static func extractPlist(
         from data: Data
     ) -> [String: Any]? {
         guard let start = data.range(
@@ -495,23 +533,30 @@ public enum IntegrityGuard {
             as? [String: Any]
     }
 
-    private struct CodeDirectoryInfo {
+    struct CodeDirectoryInfo {
         var parsed = false
         var teamID: String?
         var identifier: String?
     }
 
-    /// 解析自身可执行文件 Mach-O 的 LC_CODE_SIGNATURE：
-    /// SuperBlob -> 主 CodeDirectory -> teamOffset /
-    /// identOffset 字符串。全部偏移做边界检查，任何
-    /// 异常都返回 parsed=false（未知），绝不崩溃。
     private static func parseCodeDirectory()
         -> CodeDirectoryInfo {
-        var info = CodeDirectoryInfo()
         guard let executable = Bundle.main.executableURL,
               let data = try? Data(
                 contentsOf: executable,
-                options: .mappedIfSafe) else { return info }
+                options: .mappedIfSafe)
+        else { return CodeDirectoryInfo() }
+        return parseCodeDirectory(data: data)
+    }
+
+    /// 解析 Mach-O 的 LC_CODE_SIGNATURE：SuperBlob ->
+    /// 主 CodeDirectory -> teamOffset / identOffset
+    /// 字符串。全部偏移做边界检查，任何异常都返回
+    /// parsed=false（未知），绝不崩溃。internal 供
+    /// 单测以合成 Mach-O 覆盖正常/截断/伪造输入。
+    static func parseCodeDirectory(data: Data)
+        -> CodeDirectoryInfo {
+        var info = CodeDirectoryInfo()
         func be32(_ offset: Int) -> UInt32? {
             guard offset >= 0, offset + 4 <= data.count
             else { return nil }
@@ -694,8 +739,11 @@ public enum IntegrityGuard {
             if path.hasPrefix("/System/")
                 || path.hasPrefix("/usr/lib/")
                 || path.hasPrefix("/Developer/")
-                || rootVariants.contains(
-                    where: { path.hasPrefix($0) }) {
+                || rootVariants.contains(where: {
+                    // 带目录边界，避免同前缀兄弟目录误认
+                    // 为自身 bundle 内库。
+                    path == $0 || path.hasPrefix($0 + "/")
+                }) {
                 continue
             }
             if !found.contains(path) { found.append(path) }
@@ -719,8 +767,12 @@ public enum IntegrityGuard {
             "/Applications/Zebra.app",
             "/Applications/Filza.app",
             "/Library/MobileSubstrate/MobileSubstrate.dylib",
+            "/Library/MobileSubstrate/DynamicLibraries",
             "/usr/lib/libhooker.dylib",
+            "/usr/lib/libsubstrate.dylib",
             "/usr/lib/substrate/SubstrateInserter.dylib",
+            "/var/jb/Applications/Sileo.app",
+            "/var/jb/usr/lib/libhooker.dylib",
             "/bin/bash",
             "/usr/sbin/sshd",
             "/etc/apt",
@@ -761,8 +813,11 @@ public enum OrbitSecureStore {
         case plain(Data)
         /// 不是本格式密文（旧明文数据）。
         case notSealed
-        /// 是密文但解不开（密钥缺失/损坏/暂不可用）。
+        /// 是密文但解不开（密钥缺失/损坏/被篡改）。
         case failed
+        /// 是密文但密钥暂不可用（设备未首次解锁）：
+        /// 调用方按空处理但不要当损坏备份/覆盖原密文。
+        case temporarilyUnavailable
     }
 
     private static let magic = Data("ORB1".utf8)
@@ -774,11 +829,10 @@ public enum OrbitSecureStore {
     public static func seal(_ plain: Data) -> SealResult {
         switch dataKey() {
         case .available(let key):
-            guard let combined = try? AES.GCM.seal(
-                plain, using: key).combined else {
+            guard let sealed = seal(plain, key: key) else {
                 return .deferWrite
             }
-            return .sealed(magic + combined)
+            return .sealed(sealed)
         case .permanentlyUnavailable:
             return .plaintextFallback
         case .temporarilyUnavailable:
@@ -786,32 +840,76 @@ public enum OrbitSecureStore {
         }
     }
 
-    public static func open(_ stored: Data) -> OpenResult {
-        guard isSealed(stored) else { return .notSealed }
-        guard case .available(let key) = dataKey(),
-              let box = try? AES.GCM.SealedBox(
-                combined: stored.dropFirst(magic.count)),
-              let plain = try? AES.GCM.open(box, using: key)
-        else { return .failed }
-        return .plain(plain)
+    /// 纯加密（显式密钥，internal 供单测）。
+    static func seal(_ plain: Data,
+                     key: SymmetricKey) -> Data? {
+        guard let combined = try? AES.GCM.seal(
+            plain, using: key).combined else { return nil }
+        return magic + combined
     }
 
-    /// 白名单 HMAC（与数据密钥同源）；密钥不可用返回 nil。
+    /// 纯解密（显式密钥）；非本格式或解不开返回 nil。
+    static func openSealed(_ stored: Data,
+                           key: SymmetricKey) -> Data? {
+        guard isSealed(stored),
+              let box = try? AES.GCM.SealedBox(
+                combined: stored.dropFirst(magic.count))
+        else { return nil }
+        return try? AES.GCM.open(box, using: key)
+    }
+
+    public static func open(_ stored: Data) -> OpenResult {
+        guard isSealed(stored) else { return .notSealed }
+        switch dataKey() {
+        case .available(let key):
+            guard let plain = openSealed(stored, key: key)
+            else { return .failed }
+            return .plain(plain)
+        case .temporarilyUnavailable:
+            return .temporarilyUnavailable
+        case .permanentlyUnavailable:
+            return .failed
+        }
+    }
+
+    /// 白名单 HMAC（与数据密钥同源、域分离前缀避免
+    /// 与其它用途混淆）；密钥不可用返回 nil。
     static func hmac(_ data: Data) -> Data? {
         guard case .available(let key) = dataKey() else {
             return nil
         }
-        return Data(HMAC<SHA256>.authenticationCode(
-            for: data, using: key))
+        return hmac(data, key: key)
+    }
+
+    static func hmac(_ data: Data,
+                     key: SymmetricKey) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(
+            for: hmacInput(data), using: key))
     }
 
     /// nil = 密钥不可用无法验证（调用方不按篡改处理）。
+    /// 兼容域分离引入前的旧 HMAC（无前缀），下次保存
+    /// 自动换新格式，不误判存量白名单被篡改。
     static func verifyHMAC(_ data: Data, mac: Data) -> Bool? {
         guard case .available(let key) = dataKey() else {
             return nil
         }
+        return verifyHMAC(data, mac: mac, key: key)
+    }
+
+    static func verifyHMAC(_ data: Data, mac: Data,
+                           key: SymmetricKey) -> Bool {
+        if HMAC<SHA256>.isValidAuthenticationCode(
+            mac, authenticating: hmacInput(data),
+            using: key) {
+            return true
+        }
         return HMAC<SHA256>.isValidAuthenticationCode(
             mac, authenticating: data, using: key)
+    }
+
+    private static func hmacInput(_ data: Data) -> Data {
+        Data("orbit.allowlist.v1:".utf8) + data
     }
 
     /// 设置页状态说明（会触发密钥解析/生成）。
@@ -852,8 +950,16 @@ public enum OrbitSecureStore {
             return .permanentlyUnavailable(permanentFailure)
         }
         #if canImport(Security)
-        let groups = candidateAccessGroups()
+        let access = candidateAccessGroups()
+        let groups = access.shared
         guard !groups.isEmpty else {
+            // 首次解锁前探针被拒不等于 entitlement 缺失：
+            // 按暂不可用处理，解锁后重试，不能把整个
+            // 进程生命周期误判为永久明文回退。
+            if access.probeTemporarilyUnavailable {
+                return .temporarilyUnavailable(
+                    "设备未首次解锁")
+            }
             return markPermanent(
                 "共享 Keychain 组不可用"
                 + "（keychain-access-groups entitlement 缺失或被重签改动）")
@@ -870,6 +976,38 @@ public enum OrbitSecureStore {
                 continue
             case .corrupt:
                 return markPermanent("数据密钥损坏")
+            }
+        }
+        // 旧版本可能把密钥写进描述文件声明的非共享组
+        // （App 默认组等，Tunnel 读不到）：只读迁移到
+        // 共享组后继续用同一把密钥，避免存量密文作废。
+        for group in access.legacy {
+            switch loadKey(accessGroup: group) {
+            case .found(let key):
+                let raw = key.withUnsafeBytes { Data($0) }
+                var migrated = false
+                for shared in groups {
+                    let status = addKey(
+                        raw, accessGroup: shared)
+                    if status == errSecSuccess
+                        || status == errSecDuplicateItem {
+                        migrated = true
+                        break
+                    }
+                }
+                cachedKey = key
+                OrbitLog.info(.system,
+                              migrated
+                              ? "数据密钥已从非共享 Keychain "
+                                + "组迁移到共享组"
+                              : "数据密钥位于非共享 Keychain "
+                                + "组且迁移失败，本进程继续"
+                                + "使用该密钥")
+                return .available(key)
+            case .temporarilyUnavailable(let reason):
+                return .temporarilyUnavailable(reason)
+            case .notFound, .missingEntitlement, .corrupt:
+                continue
             }
         }
         // 不存在则生成并写入第一个可写的候选组；
@@ -927,40 +1065,64 @@ public enum OrbitSecureStore {
         return .permanentlyUnavailable(reason)
     }
 
-    /// 候选共享组：描述文件声明的 keychain-access-groups
-    /// 优先；无描述文件（App Store 构建）时由默认组前缀
-    /// 推导 <Team 前缀>.<App Group>。只认共享组：默认组
-    /// 若不是共享组（重签改了 entitlement）不用，避免
-    /// App/Tunnel 各存一把密钥互解不开。
-    private static func candidateAccessGroups() -> [String] {
-        var groups: [String] = []
+    private struct AccessGroups {
+        /// 可写共享组（密钥只写这里，App/Tunnel 共读）。
+        var shared: [String] = []
+        /// 描述文件声明的非共享组：只读迁移旧密钥用，
+        /// 绝不往里写新密钥（Tunnel 读不到会各存一把）。
+        var legacy: [String] = []
+        /// 探针因设备未首次解锁被拒（暂不可用）。
+        var probeTemporarilyUnavailable = false
+    }
+
+    /// 候选组：共享组恒为 <前缀>.<App Group>。描述文件
+    /// 声明的 keychain-access-groups 可能含默认组或
+    /// <前缀>.* 通配，必须过滤到共享组才可写；无描述
+    /// 文件（App Store 构建）时由默认组前缀推导。
+    private static func candidateAccessGroups()
+        -> AccessGroups {
+        var access = AccessGroups()
+        let sharedSuffix = "." + SharedConfig.appGroup
         if let provision = IntegrityGuard.provisioningInfo() {
-            groups += provision.keychainAccessGroups
-        }
-        if let defaultGroup = probeDefaultAccessGroup() {
-            // 默认组形如 <前缀>.<Bundle ID> 或
-            // <前缀>.group.<Bundle ID>（entitlement 首组
-            // 即共享组时）；共享组恒为 <前缀>.<App Group>。
-            if let dot = defaultGroup.firstIndex(of: ".") {
-                let prefix = String(defaultGroup[..<dot])
-                let shared = prefix + "."
-                    + SharedConfig.appGroup
-                if !groups.contains(shared) {
-                    groups.append(shared)
+            for group in provision.keychainAccessGroups
+            where !group.contains("*") {
+                if group.hasSuffix(sharedSuffix) {
+                    if !access.shared.contains(group) {
+                        access.shared.append(group)
+                    }
+                } else if !access.legacy.contains(group) {
+                    access.legacy.append(group)
                 }
             }
-            if defaultGroup.hasSuffix(
-                "." + SharedConfig.appGroup),
-               !groups.contains(defaultGroup) {
-                groups.append(defaultGroup)
+        }
+        let probe = probeDefaultAccessGroup()
+        access.probeTemporarilyUnavailable =
+            probe.temporarilyUnavailable
+        if let defaultGroup = probe.group {
+            // 默认组形如 <前缀>.<Bundle ID> 或
+            // <前缀>.group.<Bundle ID>（entitlement 首组
+            // 即共享组时）。
+            if let dot = defaultGroup.firstIndex(of: ".") {
+                let prefix = String(defaultGroup[..<dot])
+                let shared = prefix + sharedSuffix
+                if !access.shared.contains(shared) {
+                    access.shared.append(shared)
+                }
+            }
+            if defaultGroup.hasSuffix(sharedSuffix),
+               !access.shared.contains(defaultGroup) {
+                access.shared.append(defaultGroup)
             }
         }
-        return groups
+        return access
     }
 
     /// 探默认 Keychain 组：写一条临时项读其
-    /// kSecAttrAccessGroup 后删除。失败返回 nil。
-    private static func probeDefaultAccessGroup() -> String? {
+    /// kSecAttrAccessGroup 后删除。设备未首次解锁时
+    /// temporarilyUnavailable=true，与 entitlement
+    /// 缺失的永久失败区分。
+    private static func probeDefaultAccessGroup()
+        -> (group: String?, temporarilyUnavailable: Bool) {
         #if canImport(Security)
         let service = SharedConstants.mainBundleID
             + ".keychain-probe"
@@ -997,11 +1159,14 @@ public enum OrbitSecureStore {
         }
         guard status == errSecSuccess,
               let attributes = item as? [String: Any]
-        else { return nil }
-        return attributes[kSecAttrAccessGroup as String]
-            as? String
+        else {
+            return (nil,
+                    status == errSecInteractionNotAllowed)
+        }
+        return (attributes[kSecAttrAccessGroup as String]
+                    as? String, false)
         #else
-        return nil
+        return (nil, false)
         #endif
     }
 

@@ -23,6 +23,117 @@ pub struct TlsOptions {
     pub pin_sha256: Option<[u8; 32]>,
     pub cert_der: Option<Vec<u8>>,
     pub alpn: Vec<Vec<u8>>,
+    /// 自定义 TLS client_random（TrustTunnel
+    /// client-random-prefix/auth-key 线格式）。rustls 无直接
+    /// API，经自定义 CryptoProvider.secure_random 注入，
+    /// 见下方 CraftedRandom；Some 时建连必须经 tls_wrap 或
+    /// arm_client_random 持锁完成握手。
+    pub client_random: Option<[u8; 32]>,
+}
+
+// MARK: - client_random 注入（自定义 SecureRandom）
+//
+// rustls 0.23 ClientHelloInput::new 的 secure_random 填充
+// 顺序（Cargo.lock 锁定版本，client/hs.rs）：
+// - TCP/TLS1.3：fill(32)=legacy session_id，fill(2)=GREASE
+//   种子，fill(32)=client_random；
+// - QUIC：session_id 为空，fill(2)，fill(32)=client_random。
+// 故状态机按首个填充长度区分：首填 32 为 TCP（跳过，
+// 第二个 32 才是 random），首填 2 为 QUIC（下一个 32
+// 即 random）。其余填充一律走 ring 真随机，绝不复用
+// crafted 字节充当密钥材料。
+// 全局单槽 + 建连锁：crafted random 只在握手窗口内
+// armed，持锁串行化此类建连（会话建立低频，可接受），
+// 避免并发握手串话。guard drop 即 disarm，失败路径
+// 不残留。
+
+struct PendingRandom {
+    random: [u8; 32],
+    /// 0=未见填充，1=已跳过 session_id（TCP），2=已注入。
+    stage: u8,
+}
+
+static PENDING_RANDOM: std::sync::Mutex<Option<PendingRandom>> =
+    std::sync::Mutex::new(None);
+static CLIENT_RANDOM_DIAL_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[derive(Debug)]
+struct CraftedRandom;
+
+impl rustls::crypto::SecureRandom for CraftedRandom {
+    fn fill(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(), rustls::crypto::GetRandomFailed> {
+        {
+            let mut pending = PENDING_RANDOM.lock().unwrap();
+            if let Some(state) = pending.as_mut() {
+                match (state.stage, buf.len()) {
+                    // TCP 首填 32 = session_id：真随机填充，
+                    // 仅推进状态。
+                    (0, 32) => state.stage = 1,
+                    // QUIC 首填 2 = GREASE 种子：真随机，
+                    // 下一个 32 即 random。
+                    (0, 2) => state.stage = 1,
+                    // TCP 的 GREASE 种子（stage 已为 1）。
+                    (1, 2) => {}
+                    (1, 32) => {
+                        buf.copy_from_slice(&state.random);
+                        state.stage = 2;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ring::rand::SecureRandom::fill(
+            &ring::rand::SystemRandom::new(),
+            buf,
+        )
+        .map_err(|_| rustls::crypto::GetRandomFailed)
+    }
+}
+
+static CRAFTED_RANDOM: CraftedRandom = CraftedRandom;
+
+/// 持锁 armed 一个 crafted client_random，直到 guard
+/// drop（握手完成/失败）。QUIC 建连（TrustTunnel H3）
+/// 在 connect 前 arm、连接建立后 drop。
+pub struct ClientRandomGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for ClientRandomGuard {
+    fn drop(&mut self) {
+        *PENDING_RANDOM.lock().unwrap() = None;
+    }
+}
+
+pub async fn arm_client_random(random: [u8; 32]) -> ClientRandomGuard {
+    let lock = CLIENT_RANDOM_DIAL_LOCK.lock().await;
+    *PENDING_RANDOM.lock().unwrap() = Some(PendingRandom {
+        random,
+        stage: 0,
+    });
+    ClientRandomGuard { _lock: lock }
+}
+
+/// crafted random 是否已被握手消费（测试/诊断用）。
+pub fn client_random_consumed() -> bool {
+    PENDING_RANDOM
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.stage == 2)
+}
+
+fn provider_for(opts: &TlsOptions) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    if opts.client_random.is_some() {
+        provider.secure_random = &CRAFTED_RANDOM;
+    }
+    Arc::new(provider)
 }
 
 #[derive(Debug)]
@@ -141,9 +252,8 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
 }
 
 pub fn build_rustls_config(opts: &TlsOptions) -> Arc<rustls::ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let builder =
+        rustls::ClientConfig::builder_with_provider(provider_for(opts))
     .with_safe_default_protocol_versions()
     .expect("TLS versions");
     let mut config = if opts.skip_cert_verify {
@@ -227,6 +337,11 @@ where
     let name = rustls::pki_types::ServerName::try_from(server_name)
         .map_err(|_| format!("TLS server name 无效：{server_name}"))?
         .to_owned();
+    // crafted client_random：握手全程持锁 armed。
+    let _guard = match opts.client_random {
+        Some(random) => Some(arm_client_random(random).await),
+        None => None,
+    };
     tokio::time::timeout(IO_TIMEOUT, connector.connect(name, tcp))
         .await
         .map_err(|_| format!("TLS 握手超时：{server_name}"))?
@@ -383,5 +498,64 @@ pub fn try_decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
         }
         out.extend_from_slice(&data[pos..pos + size]);
         pos += size + 2; // 跳过块尾 CRLF
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::crypto::SecureRandom as _;
+
+    /// 线格式验证：抓真实 ClientHello 字节，random 字段
+    /// （record 头 5 + handshake 头 4 + legacy version 2
+    /// 之后 32 字节）须等于 crafted 值；session_id 不得
+    /// 等于 crafted（状态机没把 session_id 当 random）。
+    #[tokio::test]
+    async fn crafted_client_random_on_wire() {
+        // QUIC 填充顺序模拟：fill(2) 后 fill(32) 注入。
+        {
+            let crafted = [0xA5u8; 32];
+            let _guard = arm_client_random(crafted).await;
+            let mut two = [0u8; 2];
+            CRAFTED_RANDOM.fill(&mut two).unwrap();
+            let mut buf = [0u8; 32];
+            CRAFTED_RANDOM.fill(&mut buf).unwrap();
+            assert_eq!(buf, crafted);
+            assert!(client_random_consumed());
+        }
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut filled = 0;
+            while filled < 128 {
+                let n = stream.read(&mut buf[filled..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            buf.truncate(filled);
+            buf
+        });
+        let crafted: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let opts = TlsOptions {
+            skip_cert_verify: true,
+            alpn: vec![b"h2".to_vec()],
+            client_random: Some(crafted),
+            ..Default::default()
+        };
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // 服务端只抓包不握手，客户端必然失败；只看线字节。
+        let _ = tls_wrap(tcp, "example.com", &opts).await;
+        let hello = server.await.unwrap();
+        assert_eq!(hello[0], 22, "TLS handshake record");
+        assert_eq!(hello[5], 1, "ClientHello");
+        assert_eq!(&hello[11..43], &crafted[..], "client_random");
+        let sid_len = hello[43] as usize;
+        assert_eq!(sid_len, 32);
+        assert_ne!(&hello[44..76], &crafted[..], "session_id 独立随机");
     }
 }

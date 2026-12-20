@@ -411,9 +411,9 @@ final class SwiftCompletionTests: XCTestCase {
         XCTAssertEqual(matcher.resolve(host: "x.ads.example.com"),
                        .servers(["https://doh.example/dns-query"]))
         XCTAssertEqual(matcher.resolve(host: "tracker.example.net"),
-                       .fixedIP("10.0.0.10"))
+                       .fixedIPs(["10.0.0.10"]))
         XCTAssertEqual(matcher.resolve(host: "plain.example.com"),
-                       .fixedIP("10.0.0.11"))
+                       .fixedIPs(["10.0.0.11"]))
         XCTAssertNil(matcher.resolve(host: "other.example.org"))
 
         // RemoteResources 收集 Host 集合 URL

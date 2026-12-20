@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 规则页（可编辑，参考 Clash/Hiddify 规则管理）：
 /// 按配置顺序展示，搜索、按类型/策略筛选，新增/编辑/删除、
@@ -37,6 +38,10 @@ struct RuleListView: View {
     /// 命中计数（规则原文 -> 次数）：后台载入，
     /// 行内只做字典查表，不在 body 解码。
     @State private var hitCounts: [String: Int] = [:]
+    /// 渲染上限：规则可达数千条，全量进 List 滑动卡；
+    /// 先渲染 200 条，底部逐页展开（同请求/日志口径）。
+    /// 搜索/筛选变化时重置；排序拖拽只作用于已展开范围。
+    @State private var renderLimit = 200
 
     private func loadToolData() {
         Task {
@@ -144,11 +149,17 @@ struct RuleListView: View {
                 }
             } else {
                 Section {
-                    ForEach(filtered) { model in
+                    ForEach(filtered.prefix(renderLimit)) { model in
                         ruleRow(model)
                     }
                     .onMove(perform: isFiltering ? nil : moveRules)
                     .onDelete(perform: deleteRules)
+                    if filtered.count > renderLimit {
+                        OrbitShowMoreButton(shown: renderLimit,
+                                            total: filtered.count) {
+                            renderLimit += 200
+                        }
+                    }
                 } header: {
                     OrbitSectionHeader(title: "规则",
                                        systemImage: "list.bullet.rectangle",
@@ -165,6 +176,9 @@ struct RuleListView: View {
             loadToolData()
         }
         .onChange(of: state.profileText) { _ in reloadEntries() }
+        .onChange(of: searchText) { _ in renderLimit = 200 }
+        .onChange(of: policyFilter) { _ in renderLimit = 200 }
+        .onChange(of: typeFilter) { _ in renderLimit = 200 }
         .navigationTitle("规则")
         .searchable(text: $searchText, prompt: "搜索类型、域名或策略")
         .toolbar {
@@ -392,12 +406,18 @@ struct RuleListView: View {
                 Label("编辑规则", systemImage: "pencil")
             }
             Button {
+                UIPasteboard.general.string = entry.content
+            } label: {
+                Label("复制规则行", systemImage: "doc.on.clipboard")
+            }
+            Button {
                 let newText = ProfileTextEditor.insert(
                     line: entry.content, into: "Rule",
                     text: state.profileText)
-                editError = state.applyEditedText(newText, action: "复制规则")
+                editError = state.applyEditedText(
+                    newText, action: "复制为新规则")
             } label: {
-                Label("复制规则", systemImage: "doc.on.doc")
+                Label("复制为新规则", systemImage: "doc.on.doc")
             }
             Button(role: .destructive) {
                 if let newText = ProfileTextEditor.delete(

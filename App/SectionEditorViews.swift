@@ -37,6 +37,9 @@ struct SectionEntriesView: View {
 
     @State private var filterCache = FilterCache()
     @State private var entriesVersion = 0
+    /// 渲染上限（域名映射等段可达数千条）：先 200 条，
+    /// 底部逐页展开；搜索变化重置（同规则页口径）。
+    @State private var renderLimit = 200
 
     private func reloadEntries() {
         entries = ProfileTextEditor.entries(
@@ -79,12 +82,18 @@ struct SectionEntriesView: View {
                                actionTitle: "清除搜索") { searchText = "" }
             } else {
                 Section {
-                    ForEach(filtered) { entry in
+                    ForEach(filtered.prefix(renderLimit)) { entry in
                         entryRow(entry)
                     }
                     .onMove(perform: (allowReorder && searchText.isEmpty)
                             ? move : nil)
                     .onDelete(perform: delete)
+                    if filtered.count > renderLimit {
+                        OrbitShowMoreButton(shown: renderLimit,
+                                            total: filtered.count) {
+                            renderLimit += 200
+                        }
+                    }
                 } header: {
                     OrbitSectionHeader(title: title, systemImage: systemImage,
                                        count: filtered.count, tint: tint)
@@ -96,6 +105,7 @@ struct SectionEntriesView: View {
         .orbitListStyle(accent: tint)
         .onAppear { reloadEntries() }
         .onChange(of: state.profileText) { _ in reloadEntries() }
+        .onChange(of: searchText) { _ in renderLimit = 200 }
         .navigationTitle(title)
         .searchable(text: $searchText, prompt: "搜索")
         .toolbar {
@@ -179,7 +189,7 @@ struct SectionEntriesView: View {
             Button {
                 UIPasteboard.general.string = entry.content
             } label: {
-                Label("复制", systemImage: "doc.on.doc")
+                Label("复制条目行", systemImage: "doc.on.clipboard")
             }
             Button(role: .destructive) {
                 if let newText = ProfileTextEditor.delete(
@@ -530,10 +540,17 @@ struct PanelEditorListView: View {
     @ViewBuilder
     private func panelRow(_ panel: PanelRule) -> some View {
         let result = state.scriptScheduler.panelResults[panel.name]
+        // Panel icon：脚本 $done({icon, icon-color}) 优先，
+        // 其次静态条目 icon=/icon-color=，无效符号回退默认。
+        let iconName = OrbitPanelIcon.systemImage(
+            result?.panelIcon ?? panel.options["icon"])
+        let iconTint = OrbitPanelIcon.color(
+            result?.panelIconColor ?? panel.options["icon-color"])
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 10) {
-                OrbitIconBadge(systemImage: "rectangle.on.rectangle",
-                               tint: .pink, size: 30)
+                OrbitIconBadge(systemImage: iconName,
+                               tint: iconTint,
+                               size: OrbitButtonMetrics.rowBadgeSize)
                 Text(result?.panelTitle ?? panel.title ?? panel.name)
                     .font(.headline)
                     .lineLimit(1)
@@ -555,23 +572,49 @@ struct PanelEditorListView: View {
                 Text(content)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 40)
+                    .padding(.leading, 38)
             }
             if let error = result?.error {
                 Label("脚本失败：\(error)",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(OrbitTheme.danger)
-                    .padding(.leading, 40)
+                    .padding(.leading, 38)
             }
             if let scriptName = panel.scriptName {
                 Text("脚本：\(scriptName)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 40)
+                    .padding(.leading, 38)
             }
         }
         .padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .contextMenu {
+            if let content = result?.panelContent ?? panel.content {
+                Button {
+                    UIPasteboard.general.string = content
+                } label: {
+                    Label("复制面板内容",
+                          systemImage: "doc.on.clipboard")
+                }
+            }
+            Button {
+                UIPasteboard.general.string = panel.raw
+            } label: {
+                Label("复制条目行", systemImage: "doc.on.doc")
+            }
+            if panel.scriptName != nil {
+                Button {
+                    Task {
+                        _ = await state.scriptScheduler.runPanel(
+                            panel: panel, profile: state.profile)
+                    }
+                } label: {
+                    Label("刷新面板", systemImage: "arrow.clockwise")
+                }
+            }
+        }
     }
 }
 

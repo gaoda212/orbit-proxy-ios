@@ -188,8 +188,8 @@ final class ManualGapTests: XCTestCase {
         FINAL,DIRECT
         """)
         let matcher = HostMatcher(mappings: p.hosts)
-        XCTAssertEqual(matcher.resolve(host: "example.com"), .fixedIP("1.2.3.4"))
-        XCTAssertEqual(matcher.resolve(host: "a.dev"), .fixedIP("6.7.8.9"))
+        XCTAssertEqual(matcher.resolve(host: "example.com"), .fixedIPs(["1.2.3.4"]))
+        XCTAssertEqual(matcher.resolve(host: "a.dev"), .fixedIPs(["6.7.8.9"]))
         XCTAssertNil(matcher.resolve(host: "dev"))
         XCTAssertEqual(matcher.resolve(host: "foo.com"),
                        .alias("bar.com", servers: []))

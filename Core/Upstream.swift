@@ -234,10 +234,14 @@ enum Upstream {
             }
             _ = try TrojanVLESS.validateVLESSUDP(
                 node: node, targetPort: targetPort)
+        case .h2Connect:
+            // CONNECT-UDP（RFC 9298）；udp-relay 需显式
+            // true 已由 udpRelayEnabled 把关。
+            break
         default:
             throw UpstreamError.badNode(
                 "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发"
-                + "（本入口仅 trojan/vless/vmess）")
+                + "（本入口仅 trojan/vless/vmess/h2-connect）")
         }
     }
 
@@ -329,14 +333,27 @@ enum Upstream {
         if underlyingName.isEmpty
             || underlyingName.uppercased() == "DIRECT" {
             if node.option("shadow-tls-password") != nil {
+                // 平台限制：shadow-tls v3 需 TLS 客户端自定
+                // ClientHello session_id（28B 随机+4B HMAC）
+                // 且 transcript 按改后报文计算；NWConnection/
+                // SecureTransport 均无 session_id 注入 API，
+                // 线缆改写会破坏 Finished 校验。需自研 TLS
+                // 1.3 客户端（Rust 核心方向）才可实现，
+                // 不冒充、不静默直连。
                 throw UpstreamError.badNode(
-                    "shadow-tls 未实现（节点 \(node.name)），"
-                    + "不静默直连")
+                    "shadow-tls 在 Swift TLS 路径为平台限制"
+                    + "（系统 TLS 无 session_id 注入 API，"
+                    + "节点 \(node.name)），不静默直连")
             }
             if node.option("ech-config") != nil {
+                // 平台限制：Network.framework 无公开 API
+                // 注入 ECHConfigList（仅系统实验性 ECH
+                // 开关、无 config 入参）；Hy2/TUIC 的
+                // ech-config 已映射 Rust QUIC ECH。
                 throw UpstreamError.badNode(
-                    "ech-config 在 Swift TLS 路径未实现"
-                    + "（节点 \(node.name)）")
+                    "ech-config 在 Swift TLS 路径为平台限制"
+                    + "（系统 TLS 无 ECHConfigList 注入 API，"
+                    + "节点 \(node.name)；Hy2/TUIC 可用）")
             }
             let effectiveSNI = (tlsServerName?.lowercased() == "off")
                 ? "" : tlsServerName
@@ -832,6 +849,10 @@ enum Upstream {
                 targetPort: targetPort, timeout: timeout)
         case .vmess:
             return try await VMess.connectUDP(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, timeout: timeout)
+        case .h2Connect:
+            return try await ExtraProtocols.connectH2UDP(
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)
         case .vless:

@@ -1,6 +1,6 @@
 # Orbit 功能矩阵
 
-更新：2026-12-20（收尾轮：STUN/泄漏主动探测、allow-peer-access 本机 UDP、Hy2/TUIC/WG 真实服务端端到端复测、菜单/UI 流畅与内核内存复查；此前全部写完轮：Explain Route/临时规则/命中计数/DNS 来源界面与 Tunnel 记录、Tailscale UDP exit、chain 拆半部、菜单/滑动流畅、jq 解构；此前 2026-12-19 Core 功能补齐轮：jq def/reduce/foreach/@format/日期、smart 评分、load-balance persistent 跨进程、Explain Route/临时规则/命中计数/DNS 溯源/诊断 Core 逻辑；此前 2026-12-18 功能补齐轮 + 真实服务端互通轮：REALITY/Vision/gRPC、TrustTunnel、Tailscale 已与真实服务端互通，详见 [interop-testing.md](interop-testing.md)；Snell v6 证据链见 [snell-v6.md](snell-v6.md)）。参照 Surge 公开手册（manual.nssurge.com）的功能描述与
+更新：2026-12-20（功能差距轮：http-api-tls、h2 CONNECT-UDP、AnyTLS reuse、Host 多地址/server:system、Map Local 远程/update-interval、脚本 wake-system/debug/max-size、备份合并、GeoIP 禁自动更新、force-http-engine-hosts Host List、ech-config 映射 QUIC；此前收尾轮：STUN/泄漏主动探测、allow-peer-access 本机 UDP、Hy2/TUIC/WG 真实服务端端到端复测、菜单/UI 流畅与内核内存复查；此前全部写完轮：Explain Route/临时规则/命中计数/DNS 来源界面与 Tunnel 记录、Tailscale UDP exit、chain 拆半部、菜单/滑动流畅、jq 解构；此前 2026-12-19 Core 功能补齐轮：jq def/reduce/foreach/@format/日期、smart 评分、load-balance persistent 跨进程、Explain Route/临时规则/命中计数/DNS 溯源/诊断 Core 逻辑；此前 2026-12-18 功能补齐轮 + 真实服务端互通轮：REALITY/Vision/gRPC、TrustTunnel、Tailscale 已与真实服务端互通，详见 [interop-testing.md](interop-testing.md)；Snell v6 证据链见 [snell-v6.md](snell-v6.md)）。参照 Surge 公开手册（manual.nssurge.com）的功能描述与
 配置格式做互操作自研，未复制专有代码、图标或文案。
 
 状态说明：
@@ -72,6 +72,8 @@
 | Tailscale（客户端子集） | 本次补齐 | Rust（需开关编入）：auth-key 注册/netmap 增量/DERP 中继/disco+STUN 直连尝试/MagicDNS/出口节点/子网路由，优先兼容 Headscale；身份密钥 App Group 持久化；interactive-login（AuthURL 轮询注册，URL 经日志/错误信息呈现）；allow-peer-access/advertise-routes/advertise-exit-node 已接线（Hostinfo RoutableIPs 通告 + any_ip 终结 + 入站 TCP 转发本机同端口/真实目的 + 本机 UDP 交付（任意端口转回环同端口，flow≤128/队列16/60s/payload≤2048B，出站回包先识别交栈不截走，未真实 peer 实测），validate_config 拦截已移除）；UDP exit 转发已实现（flow≤128、队列 16、60s 回收、payload≤2048B、回环/广播/组播目的丢弃，未真实 peer 实测）；magicsock 路径评分/候选排序/NAT 分类/birthday probing 补强（非完整 magicsock）；**已与真实 Headscale 0.29.8 + tailscale 1.106.6 对端互通**（DERP 路径）：注册/netmap/DERP 中继/WG 握手/TCP 200KB + 半关闭通过；UDP 包已达对端 tailscaled、其转发被沙箱挡；直连 UDP/STUN/disco 与 UDP exit 未与真实对端实测 |
 | TrustTunnel | 本次补齐 | Rust（需开关编入）：H2 优先/H3、Basic 认证/_check/TCP/_udp2 UDP、tt:// 深链；多 endpoint 故障转移 + subscription-url 拉取；ICMP echo 转发框架（_icmp 流）；anti-dpi 随机长度填充头；client-random-prefix/mask 解析校验与互斥校验（rustls 无 client_random 注入 API，线格式未生效，如实标注）；TLS 指纹伪装明确报错；**已与真实 trusttunnel_endpoint 1.3.1 互通**：HTTP/2 TCP 200KB + 半关闭、UDP 32/512/1200 回显均通过；HTTP/3 未测（UDP 传输被沙箱挡） |
 | 节点参数 test-url / underlying-proxy / interface 等 | 本次补齐 | underlying-proxy 链式代理：Swift 协议经前置节点建连再握手；TCP 型 Rust 协议（snell/trusttunnel/REALITY）经 Rust chain（前置 socks5/http/snell/trusttunnel/REALITY，嵌套深度上限 4）；QUIC/WG/Tailscale 主节点或前置需 UDP 中继面明确报错；REALITY/VLESS 前置已改拆分读写半部（互通轮修复共锁死锁），Snell/TrustTunnel 前置仍走 StreamAdapter（rust/protocol/src/chain.rs）、同类死锁风险待 rust 轮拆分读写半部后复测；interface 平台限制保留 |
+| AnyTLS v2 / h2-connect（含 CONNECT-UDP） | 本次补齐 | AnyTLS reuse=true 会话池多路复用（64 流/会话、空闲 60s 回收）；h2-connect UDP 走 CONNECT-UDP（RFC 9298/9297 capsule，udp-relay=true 才启用）；均未与真实服务端互通验证 |
+| shadow-tls / ech-config（Swift TLS） | 平台限制 | 系统 TLS 无 session_id/ECHConfigList 注入 API，明确报错不静默；ech-config 已映射 Hy2/TUIC Rust QUIC ECH |
 | policy-path 订阅（节点行/URI/base64/Clash YAML） | 本次补齐 | 含各协议 URI 与 [WireGuard]/[Tailscale] 段；Clash YAML proxies 子集解析（ss/trojan/vless/vmess/hy2/tuic/snell/wg/http/socks5） |
 | 订阅链接一键导入 UI | 本次补齐 | 生成新配置或合并，链接不进日志 |
 
@@ -113,9 +115,9 @@
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
-| 固定 IP、通配 pattern | 本次补齐 | 首个命中生效 |
+| 固定 IP、通配 pattern | 本次补齐 | 首个命中生效；多地址逗号列表（v4/v6 混写）按查询类型过滤全部应答 |
 | 别名域名 | 本次补齐 | 上游解析别名后换回问题段 |
-| server: 指定上游（含 DoH） | 本次补齐 | |
+| server: 指定上游（含 DoH） | 本次补齐 | 多服务器逗号列表；server:system/syslib/force-syslib 交系统解析器（getaddrinfo，5s 超时），.local 默认系统解析，别名/脚本指定 system 同样生效 |
 | script: DNS 脚本 | 本次补齐 | addresses/servers 两种结果 |
 | RULE-SET:/DOMAIN-SET: 前缀（[Host]） | 本次补齐 | `DOMAIN-SET:<url> = server:…` / `RULE-SET:<url> = 10.0.0.10`；仅域名类条目参与（IP 类忽略）；与 [Rule] 同 URL 共享下载/缓存，Host-only 集合也纳入远程资源；顺序首命中；DNS 动态读引擎 ruleSets，刷新即时生效 |
 
@@ -127,9 +129,9 @@
 | [Header Rewrite] add/del/replace | 已实现 | 普通 HTTP 请求 + 响应两阶段（响应规则命中走缓冲组帧路径）+ MITM 两阶段；Core 新增 hasRules(phase:url:) 供上层按 URL 判断是否缓冲（Tunnel 接入后可避免任意响应规则导致全部响应缓冲） |
 | [Body Rewrite] 正则替换 | 本次补齐 | 普通 HTTP + MITM，UTF-8、4 MiB 上限 |
 | [Body Rewrite] jq | 本次补齐 | 自研 jq 引擎（Core/JQEngine）：管道/逗号流/赋值与更新赋值/替代 //、数组对象构造与插值、if/try/as 绑定、常用内置函数（map/select/with_entries/test/sub/gsub/sort_by/group_by/del/getpath/setpath/recurse/walk 等）；无输出/出错保留原文；步数/输出上限防爆；def 自定义函数（$值参数/过滤器闭包/递归/按元数重载）、reduce/foreach、@format（text/json/html/uri/csv/tsv/sh/base64/base64d，含 @format 插值形）、日期函数（now/todate/fromdate/gmtime/localtime/mktime/strptime/strftime/strflocaltime）已补齐（语义对照 jq 1.7）；as 解构模式已补齐（[$a,[$b]]/{$a,k:[$c]}/字符串键/?// 备选，类型不符报错）；不支持 import/include、input/inputs（单 body 无输入流）；数字统一 Double（大整数精度受限） |
-| [Map Local] text/tiny-gif/base64/file | 本次补齐 | 普通 HTTP + MITM；file 上限 8 MiB |
+| [Map Local] text/tiny-gif/base64/file | 本次补齐 | 普通 HTTP + MITM；file 上限 15 MB（手册值）；file 为 http(s) URL 时下载缓存 + update-interval（默认 86400、0 同默认、负值禁用自动更新、同 URL 首行间隔共享缓存、后台/手动刷新、热路径只读缓存）；file 按扩展名推断 MIME |
 | [IP Rewrite] | 本次补齐 | 目标地址改写（from = to / from -> to），普通 HTTP 路径生效 |
-| force-http-engine-hosts | 本次补齐 | 命中主机强制 MITM 路径（仍需 CA 信任） |
+| force-http-engine-hosts | 本次补齐 | 命中主机强制 MITM 路径（仍需 CA 信任）；Host List 语义（通配、-排除首命中、:port/:0、特殊标记） |
 
 ## [MITM]
 
@@ -161,6 +163,7 @@
 | $notification / $persistentStore / console / setTimeout | 已实现 | |
 | $httpAPI | 本次补齐 | 隧道脚本进程内 dispatch（实时上下文：DNS flush 真清缓存/重载/测速/脚本求值）；App 脚本经 App Group+Darwin RPC 到运行中隧道执行，RPC 不通回退进程内（实时动作 503 如实报错）；端点族：profiles/current+reload、policies+test、policy_groups/select/test/test_results、outbound、traffic、requests/recent、dns+flush、modules（隧道内热重载）、features/mitm|capture|rewrite|scripting（共享开关即时门控）、scripting/evaluate+cron、loglevel、mitm/ca、external_resources；Mac 专属 501、dns_delay 501；回调 (error,{status},json,result) |
 | $intent（快捷指令） | 本次补齐 | App Intents（开关 VPN/状态查询 + App Shortcuts）；隧道脚本内无快捷指令上下文仍 null 并注明 |
+| max-size / debug / wake-system | 本次补齐 | max-size 默认 1MB、-1 硬上限 16MB、响应超限跳过透传/请求超限终止连接；debug 本地重读/远程后台重拉/console.log 镜像 notes；wake-system Core cron 计划+静默通知排程（Tunnel 启动接线，iOS 不保证唤醒挂起 App，App 补跑未接）；script-update-interval=-1 禁用自动更新 |
 | binary-body-mode / 脚本引擎 | 本次补齐 | $request/$response.body 以 Uint8Array 注入，$done 可回 Uint8Array；engine=auto/jsc/webview 已解析：WKWebView 无法在 Packet Tunnel 扩展进程创建（WebKit 仅主 App 进程，扩展无 WebContent 服务），隧道脚本 engine=webview 明确日志回退 JavaScriptCore 不冒充；App 侧完整 $done/$httpClient 桥接 WebView 宿主未实现（替代：JSC + 超时看门狗 + 串行队列） |
 | JS 死循环硬中断 | 平台限制 | JavaScriptCore 无公开中断 API，看门狗只放行调用方 |
 
@@ -184,7 +187,7 @@
 | DoH（RFC 8484） | 已实现 | 多服务器本次补齐 |
 | Fake-IP + 域名还原 | 已实现 | |
 | DNS REJECT NXDOMAIN | 已实现 | |
-| GeoIP MMDB 读取/下载/换源失败保留旧库 | 本次补齐 | 状态持久化 + 设置页展示 |
+| GeoIP MMDB 读取/下载/换源失败保留旧库 | 本次补齐 | 状态持久化 + 设置页展示；disable-geoip-db-auto-update 消费（自动刷新只用缓存/内置，手动刷新仍下载） |
 | ASN MMDB | 本次补齐 | 需 asn-db-url |
 | DNS 缓存/统计/预取 | 本次补齐 | 响应缓存（TTL 钳制 5–3600s、2048 条上限、命中/未命中/上游计数）；近过期预取刷新（剩余 TTL ≤ min(30s,20%) 且 TTL≥20s 时后台重查更新缓存，先应答旧值；并发上限 8、同 key 10s 限频、失败保留旧条目）；统计经 LocalAPI /v1/dns 暴露 |
 
@@ -205,6 +208,8 @@
 | --- | --- | --- |
 | RULE-SET/DOMAIN-SET/policy-path/脚本远程缓存刷新 | 已实现 | 手动刷新后运行中 Tunnel 需重启 |
 | HTTP 捕获与请求查看器 | 本次补齐 | 请求日志列表/过滤/详情 + body 预览（截断 4K，缓冲路径填充，详情页展示）+ 复制为 cURL / 分享脱敏 HAR（请求详情「导出」）；完整抓包暂缓 |
+| http-api-tls | 本次补齐 | MITM CA 为 127.0.0.1 签叶子做 TLS 回环监听；签发失败不启动、不降级明文；客户端须信任 Orbit MITM CA，未真机验证 |
+| 备份恢复合并 | 本次补齐 | Core apply(mode:.merge)：配置/模块同名同文跳过、异文改名保留两份、选择只补缺失、激活/出站保留当前；App 界面入口未接 |
 | HTTP API / CLI / 跨进程 RPC | 本次补齐 | [General] http-api 回环 API（X-Key）与 $httpAPI、App↔Tunnel RPC（App Group 邮箱文件 + Darwin 通知，单槽串行、UUID 匹配、去重、30s 过期丢弃）共用同一 dispatch 与实时上下文；设置页 DNS 刷新/配置重载走 RPC；隧道未运行时超时如实报错；iOS 无 CLI |
 | 诊断/测速工具 | 已实现 | 节点测速、远程资源刷新、校验报告 |
 

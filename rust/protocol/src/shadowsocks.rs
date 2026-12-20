@@ -24,8 +24,9 @@
 //! - SIP003 plugin（传输层包装）：simple-obfs http/tls
 //!   （obfs-local / obfs / simple-obfs，opts obfs/obfs-host/
 //!   obfs-uri）与 v2ray-plugin websocket（opts mode=websocket、
-//!   tls、host、path、mux；服务端强制 Mux.Cool 帧，mux 取值
-//!   不影响线格式，恒按 Mux.Cool 单会话封装）；其余插件/模式
+//!   tls、host、path、mux；服务端强制 Mux.Cool 帧，mux=0/1
+//!   单会话，mux>1 多条连接共享一条 WS 多路复用，见
+//!   MuxPool）；其余插件/模式
 //!   明确报错。插件只包装 TCP：UDP 按 SIP003 tcp_only 语义
 //!   直连节点端口（shadowsocks-rust 服务端同此行为）。
 //!
@@ -99,11 +100,38 @@ pub async fn connect_stream(
     let prepared = prepare(ss)?;
     let plugin = parse_plugin(ss, &cfg.host)?;
     let address_header = encode_address(host, port)?;
-    let raw =
-        crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
-    let mut inner = match plugin {
-        Some(plugin) => wrap_plugin(cfg, raw, plugin).await?,
-        None => raw,
+    // mux>1 且无 underlying 前置：优先入多路复用池
+    // （池自建 WS）；池满超限回退单会话直连。
+    let mut pooled: Option<BoxStream> = None;
+    if cfg.underlying.is_none() {
+        if let Some(SsPlugin::V2rayWs {
+            tls,
+            host: ws_host,
+            path,
+            mux,
+        }) = &plugin
+        {
+            if *mux > 1 {
+                if let Some(stream) =
+                    acquire_mux_session(cfg, *tls, ws_host, path, *mux)
+                        .await?
+                {
+                    pooled = Some(Box::pin(stream));
+                }
+            }
+        }
+    }
+    let mut inner = match pooled {
+        Some(stream) => stream,
+        None => {
+            let raw =
+                crate::chain::dial_tcp(cfg, &cfg.host, cfg.port)
+                    .await?;
+            match plugin {
+                Some(plugin) => wrap_plugin(cfg, raw, plugin).await?,
+                None => raw,
+            }
+        }
     };
     let (initial, encoder, decoder) =
         build_initial(&prepared, &address_header);
@@ -2299,7 +2327,7 @@ impl AsyncWrite for SsStream {
 enum SsPlugin {
     ObfsHttp { host: String, uri: String },
     ObfsTls { host: String },
-    V2rayWs { tls: bool, host: String, path: String },
+    V2rayWs { tls: bool, host: String, path: String, mux: usize },
 }
 
 /// SIP003 选项切分：分号分隔，\; \= \\ 反斜杠转义。
@@ -2414,10 +2442,24 @@ fn parse_plugin(
                     "v2ray-plugin mode={mode} 未实现（仅 websocket）"
                 ));
             }
-            // mux 取值不影响线格式：v2ray-plugin 服务端恒按
-            // Mux.Cool 解帧（mux=0 的裸字节流会被服务端以
-            // invalid metalen 拒绝，实测确认），故恒封装
-            // Mux.Cool 单会话；mux 仅是客户端连接池参数。
+            // 服务端恒按 Mux.Cool 解帧（mux=0 的裸字节流
+            // 会被服务端以 invalid metalen 拒绝，实测确认）：
+            // mux=0/1 单会话封装，mux>1 入多路复用池
+            // （一条 WS 多个 session，见 MuxPool）。
+            let mux = match opts.get("mux") {
+                Some(value) => value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| {
+                        format!("v2ray-plugin mux 值无效：{value}")
+                    })?,
+                None => 1,
+            };
+            if mux > MUX_MAX_CAPACITY {
+                return Err(format!(
+                    "v2ray-plugin mux={mux} 过大（上限 {MUX_MAX_CAPACITY}）"
+                ));
+            }
             let tls = flags.contains("tls")
                 || matches!(
                     opts.get("tls")
@@ -2436,7 +2478,7 @@ fn parse_plugin(
             if !path.starts_with('/') {
                 path = format!("/{path}");
             }
-            Ok(Some(SsPlugin::V2rayWs { tls, host, path }))
+            Ok(Some(SsPlugin::V2rayWs { tls, host, path, mux }))
         }
         other => Err(format!(
             "ss plugin {other} 未实现（支持 simple-obfs http/tls、\
@@ -2458,13 +2500,14 @@ async fn wrap_plugin(
         SsPlugin::ObfsTls { host } => Ok(Box::pin(
             PluginStream::new(raw, ObfsState::new(ObfsMode::Tls { host })),
         )),
-        SsPlugin::V2rayWs { tls, host, path } => {
+        SsPlugin::V2rayWs { tls, host, path, mux: _ } => {
             let stream: BoxStream = if tls {
                 let opts = crate::tls_client::TlsOptions {
                     skip_cert_verify: cfg.skip_cert_verify,
                     pin_sha256: None,
                     cert_der: None,
                     alpn: vec![b"http/1.1".to_vec()],
+                    client_random: None,
                 };
                 Box::pin(
                     crate::tls_client::tls_wrap(raw, &host, &opts)
@@ -2969,20 +3012,7 @@ impl MuxState {
 }
 
 fn mux_frame(status: u8, data: Option<&[u8]>, out: &mut Vec<u8>) {
-    let mut meta = vec![0x00, 0x01, status, 0x00];
-    if status == 1 {
-        // New：network=tcp，port=0，addr=127.0.0.1。
-        meta.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 127, 0, 0, 1]);
-    }
-    if data.is_some() {
-        meta[3] = 0x01;
-    }
-    out.extend_from_slice(&(meta.len() as u16).to_be_bytes());
-    out.extend_from_slice(&meta);
-    if let Some(data) = data {
-        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        out.extend_from_slice(data);
-    }
+    mux_frame_sid(1, status, data, out);
 }
 
 impl PluginState for MuxState {
@@ -3062,6 +3092,477 @@ impl PluginState for MuxState {
 
     fn finished(&self) -> bool {
         self.ended
+    }
+}
+
+
+// MARK: v2ray-plugin mux>1 多路复用池（Mux.Cool 多会话）
+//
+// mux=N：最多 N 条 SS 连接共享一条 WebSocket，每条连接
+// 一个 Mux.Cool session id，读方向由池 reader 任务解帧
+// 按 sid 分发到有界通道（16 帧背压），写方向帧级互斥
+// （单帧 ≤16KiB，慢会话只堵一帧时间）。池满时新建
+// 一条 WS（每节点至多 8 个池，超限回退单会话直连）。
+// underlying-proxy 前置时不入池（链路身份不在池键内，
+// 避免串链），走原单会话路径。
+
+const MUX_POOL_MAX_POOLS: usize = 8;
+const MUX_SESSION_QUEUE: usize = 16;
+const MUX_MAX_CAPACITY: usize = 256;
+
+struct MuxPool {
+    writer: tokio::sync::Mutex<
+        tokio::io::WriteHalf<BoxStream>,
+    >,
+    sessions: Mutex<
+        HashMap<
+            u16,
+            tokio::sync::mpsc::Sender<Result<bytes::Bytes, String>>,
+        >,
+    >,
+    next_id: Mutex<u16>,
+    capacity: usize,
+    alive: std::sync::atomic::AtomicBool,
+}
+
+fn mux_pools(
+) -> &'static Mutex<HashMap<String, Vec<std::sync::Arc<MuxPool>>>> {
+    static POOLS: std::sync::OnceLock<
+        Mutex<HashMap<String, Vec<std::sync::Arc<MuxPool>>>>,
+    > = std::sync::OnceLock::new();
+    POOLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl MuxPool {
+    /// 预留一个会话槽；满/已死返回 None。
+    fn reserve(
+        self: &std::sync::Arc<Self>,
+    ) -> Option<MuxSessionStream> {
+        if !self.alive.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.len() >= self.capacity {
+            return None;
+        }
+        let mut next = self.next_id.lock().unwrap();
+        for _ in 0..u16::MAX {
+            let sid = *next;
+            *next = next.wrapping_add(1).max(1);
+            if !sessions.contains_key(&sid) {
+                let (tx, rx) =
+                    tokio::sync::mpsc::channel(MUX_SESSION_QUEUE);
+                sessions.insert(sid, tx);
+                return Some(MuxSessionStream {
+                    pool: self.clone(),
+                    sid,
+                    rx,
+                    read_buf: bytes::Bytes::new(),
+                    read_pos: 0,
+                    sent_new: false,
+                    ended: false,
+                    write_fut: None,
+                    write_len: 0,
+                    shutdown_fut: None,
+                });
+            }
+        }
+        None
+    }
+
+    async fn write_frames(
+        &self,
+        frames: &[u8],
+    ) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut writer = self.writer.lock().await;
+        tokio::time::timeout(
+            crate::tls_client::IO_TIMEOUT,
+            writer.write_all(frames),
+        )
+        .await
+        .map_err(|_| "v2ray mux 发送超时".to_string())?
+        .map_err(|e| format!("v2ray mux 发送失败：{e}"))
+    }
+}
+
+/// 解析一帧 Mux.Cool（不消费）：返回
+/// (sid, status, payload 区间, 消费字节)；不完整 Ok(None)。
+fn mux_try_parse(
+    wire: &[u8],
+) -> Result<Option<(u16, u8, std::ops::Range<usize>, usize)>, String> {
+    if wire.len() < 2 {
+        return Ok(None);
+    }
+    let meta_len = u16::from_be_bytes([wire[0], wire[1]]) as usize;
+    if !(4..=1024).contains(&meta_len) {
+        return Err(format!("v2ray mux meta 长度非法：{meta_len}"));
+    }
+    if wire.len() < 2 + meta_len {
+        return Ok(None);
+    }
+    let sid = u16::from_be_bytes([wire[2], wire[3]]);
+    let status = wire[4];
+    let option = wire[5];
+    let mut pos = 2 + meta_len;
+    let mut data_len = 0usize;
+    if option & 0x01 != 0 {
+        if wire.len() < pos + 2 {
+            return Ok(None);
+        }
+        data_len =
+            u16::from_be_bytes([wire[pos], wire[pos + 1]]) as usize;
+        pos += 2;
+        if wire.len() < pos + data_len {
+            return Ok(None);
+        }
+    }
+    Ok(Some((sid, status, pos..pos + data_len, pos + data_len)))
+}
+
+fn mux_frame_sid(
+    sid: u16,
+    status: u8,
+    data: Option<&[u8]>,
+    out: &mut Vec<u8>,
+) {
+    let mut meta = vec![
+        (sid >> 8) as u8,
+        sid as u8,
+        status,
+        if data.is_some() { 1 } else { 0 },
+    ];
+    if status == 1 {
+        meta.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 127, 0, 0, 1]);
+    }
+    out.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    out.extend_from_slice(&meta);
+    if let Some(data) = data {
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+    }
+}
+
+/// 池 reader：解帧分发；EOF/错误时关闭全部会话并摘池。
+async fn mux_pool_reader(
+    pool: std::sync::Arc<MuxPool>,
+    key: String,
+    mut reader: tokio::io::ReadHalf<BoxStream>,
+) {
+    use tokio::io::AsyncReadExt as _;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    let mut chunk = [0u8; 16 * 1024];
+    let mut failure: Option<String> = None;
+    'outer: loop {
+        // 先解已有缓冲的全部完整帧。
+        loop {
+            match mux_try_parse(&buf[pos..]) {
+                Ok(Some((sid, status, range, consumed))) => {
+                    let payload = bytes::Bytes::copy_from_slice(
+                        &buf[pos + range.start..pos + range.end],
+                    );
+                    pos += consumed;
+                    match status {
+                        1 | 2 => {
+                            let tx = pool
+                                .sessions
+                                .lock()
+                                .unwrap()
+                                .get(&sid)
+                                .cloned();
+                            if let Some(tx) = tx {
+                                // 有界通道满则在此背压整条 WS
+                                // （mux 头阻塞的固有语义）。
+                                if tx.send(Ok(payload)).await.is_err() {
+                                    pool.sessions
+                                        .lock()
+                                        .unwrap()
+                                        .remove(&sid);
+                                }
+                            }
+                        }
+                        3 => {
+                            pool.sessions.lock().unwrap().remove(&sid);
+                        }
+                        4 => {}
+                        other => {
+                            failure = Some(format!(
+                                "v2ray mux status 未知：{other}"
+                            ));
+                            break 'outer;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    failure = Some(e);
+                    break 'outer;
+                }
+            }
+        }
+        if pos > 0 && pos * 2 >= buf.len() {
+            buf.drain(..pos);
+            pos = 0;
+        }
+        if buf.len() - pos > 128 * 1024 {
+            failure = Some("v2ray mux 未完整帧过大".into());
+            break;
+        }
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) => {
+                failure = Some(format!("v2ray mux 读取失败：{e}"));
+                break;
+            }
+        }
+    }
+    pool.alive.store(false, Ordering::SeqCst);
+    let sessions: Vec<_> =
+        pool.sessions.lock().unwrap().drain().collect();
+    if let Some(err) = failure {
+        for (_, tx) in sessions {
+            let _ = tx.try_send(Err(err.clone()));
+        }
+    }
+    // 摘池（Arc 身份比对，避免误删后建的池）。
+    let mut pools = mux_pools().lock().unwrap();
+    if let Some(list) = pools.get_mut(&key) {
+        list.retain(|p| !std::sync::Arc::ptr_eq(p, &pool));
+        if list.is_empty() {
+            pools.remove(&key);
+        }
+    }
+}
+
+/// 取得一条 mux 会话流：优先复用未满池，否则新建 WS
+/// 入池；池数超限返回 Ok(None) 由调用方回退单会话。
+async fn acquire_mux_session(
+    cfg: &NodeConfig,
+    tls: bool,
+    host: &str,
+    path: &str,
+    mux: usize,
+) -> Result<Option<MuxSessionStream>, String> {
+    let key = format!(
+        "{}|{}|{}|{}|{}|{}",
+        cfg.host, cfg.port, tls, host, path, cfg.skip_cert_verify
+    );
+    {
+        let mut pools = mux_pools().lock().unwrap();
+        if let Some(list) = pools.get_mut(&key) {
+            list.retain(|p| p.alive.load(Ordering::SeqCst));
+            for pool in list.iter() {
+                if let Some(stream) = pool.reserve() {
+                    return Ok(Some(stream));
+                }
+            }
+            if list.len() >= MUX_POOL_MAX_POOLS {
+                return Ok(None);
+            }
+        }
+    }
+    // 新建 WS（与单会话路径同一握手）。
+    let raw = crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
+    let stream: BoxStream = if tls {
+        let opts = crate::tls_client::TlsOptions {
+            skip_cert_verify: cfg.skip_cert_verify,
+            pin_sha256: None,
+            cert_der: None,
+            alpn: vec![b"http/1.1".to_vec()],
+            client_random: None,
+        };
+        Box::pin(crate::tls_client::tls_wrap(raw, host, &opts).await?)
+    } else {
+        raw
+    };
+    let ws =
+        crate::trojan_vmess::ws_connect(stream, host, path).await?;
+    let (reader, writer) = tokio::io::split(ws);
+    let pool = std::sync::Arc::new(MuxPool {
+        writer: tokio::sync::Mutex::new(writer),
+        sessions: Mutex::new(HashMap::new()),
+        next_id: Mutex::new(1),
+        capacity: mux.clamp(2, MUX_MAX_CAPACITY),
+        alive: std::sync::atomic::AtomicBool::new(true),
+    });
+    let stream = pool.reserve();
+    {
+        let mut pools = mux_pools().lock().unwrap();
+        pools.entry(key.clone()).or_default().push(pool.clone());
+    }
+    tokio::spawn(mux_pool_reader(pool, key, reader));
+    Ok(stream)
+}
+
+type MuxBoxFuture<T> =
+    Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// 一条 mux 会话的字节流（AsyncRead/Write）。
+struct MuxSessionStream {
+    pool: std::sync::Arc<MuxPool>,
+    sid: u16,
+    rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>,
+    read_buf: bytes::Bytes,
+    read_pos: usize,
+    sent_new: bool,
+    ended: bool,
+    write_fut: Option<MuxBoxFuture<Result<(), String>>>,
+    write_len: usize,
+    shutdown_fut: Option<MuxBoxFuture<()>>,
+}
+
+impl MuxSessionStream {
+    fn encode_write(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 64);
+        for chunk in data.chunks(16 * 1024) {
+            let status = if self.sent_new { 2 } else { 1 };
+            self.sent_new = true;
+            mux_frame_sid(self.sid, status, Some(chunk), &mut out);
+        }
+        out
+    }
+}
+
+impl Drop for MuxSessionStream {
+    fn drop(&mut self) {
+        self.pool.sessions.lock().unwrap().remove(&self.sid);
+        if self.sent_new && !self.ended {
+            // 尽力发 End 释放服务端会话（无 runtime 时跳过，
+            // 服务端随 WS 关闭回收）。
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let pool = self.pool.clone();
+                let sid = self.sid;
+                handle.spawn(async move {
+                    let mut frame = Vec::new();
+                    mux_frame_sid(sid, 3, None, &mut frame);
+                    let _ = pool.write_frames(&frame).await;
+                });
+            }
+        }
+    }
+}
+
+impl AsyncRead for MuxSessionStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.read_pos < self.read_buf.len() {
+            let n = (self.read_buf.len() - self.read_pos)
+                .min(buf.remaining());
+            buf.put_slice(
+                &self.read_buf[self.read_pos..self.read_pos + n],
+            );
+            self.read_pos += n;
+            if self.read_pos == self.read_buf.len() {
+                self.read_buf = bytes::Bytes::new();
+                self.read_pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(
+                std::io::Error::new(std::io::ErrorKind::Other, e),
+            )),
+            Poll::Ready(Some(Ok(data))) => {
+                if data.is_empty() {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.read_buf = data;
+                self.read_pos = 0;
+                self.poll_read(cx, buf)
+            }
+        }
+    }
+}
+
+impl AsyncWrite for MuxSessionStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.ended {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "v2ray mux 会话已结束",
+            )));
+        }
+        if self.write_fut.is_none() {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let take = buf.len().min(32 * 1024);
+            let frames = self.encode_write(&buf[..take]);
+            self.write_len = take;
+            let pool = self.pool.clone();
+            self.write_fut = Some(Box::pin(async move {
+                pool.write_frames(&frames).await
+            }));
+        }
+        let fut = self.write_fut.as_mut().unwrap();
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                self.write_fut = None;
+                Poll::Ready(Ok(self.write_len))
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_fut = None;
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    e,
+                )))
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.write_fut.is_some() {
+            let fut = self.write_fut.as_mut().unwrap();
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => self.write_fut = None,
+            }
+        }
+        if self.shutdown_fut.is_none() {
+            if !self.sent_new || self.ended {
+                self.ended = true;
+                return Poll::Ready(Ok(()));
+            }
+            self.ended = true;
+            let pool = self.pool.clone();
+            let sid = self.sid;
+            self.shutdown_fut = Some(Box::pin(async move {
+                let mut frame = Vec::new();
+                mux_frame_sid(sid, 3, None, &mut frame);
+                let _ = pool.write_frames(&frame).await;
+            }));
+        }
+        let fut = self.shutdown_fut.as_mut().unwrap();
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(()) => {
+                self.shutdown_fut = None;
+                Poll::Ready(Ok(()))
+            }
+        }
     }
 }
 
@@ -3776,6 +4277,128 @@ mod tests {
         while recv.decode(&mut wire, &mut plain).unwrap() {}
         assert_eq!(plain, b"world");
         assert!(recv.finished());
+    }
+
+
+    /// mux>1 池回环：两条会话共享一条 WS（服务端只
+    /// accept 一次），交错收发按 sid 分发不串话；关一条
+    /// 后另一条仍可用。
+    #[tokio::test]
+    async fn v2ray_mux_pool_shares_one_websocket() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // WS 升级握手：读头、算 accept、回 101。
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            let key = text
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap();
+            let digest = ring::digest::digest(
+                &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+                    .as_bytes(),
+            );
+            let accept = crate::snell::base64_encode(digest.as_ref());
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\n\
+                         Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            // 帧循环：WS 解帧 -> mux 解帧 -> 同 sid 回显
+            // （payload 前缀 sid 字节便于断言分发）。
+            let mut ws = crate::proto_ext::WsFrameDecoder::new();
+            let mut mux_buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                for payload in ws.feed(&chunk[..n]).unwrap() {
+                    mux_buf.extend_from_slice(&payload);
+                }
+                loop {
+                    let Some((sid, status, range, consumed)) =
+                        mux_try_parse(&mux_buf).unwrap()
+                    else {
+                        break;
+                    };
+                    let data = mux_buf[range].to_vec();
+                    mux_buf.drain(..consumed);
+                    if status == 1 || status == 2 {
+                        let mut reply = vec![sid as u8];
+                        reply.extend_from_slice(&data);
+                        let mut frame = Vec::new();
+                        mux_frame_sid(sid, 2, Some(&reply), &mut frame);
+                        // 服务端 WS 帧不掩码：手写 binary 帧。
+                        let mut out = vec![0x82u8];
+                        if frame.len() < 126 {
+                            out.push(frame.len() as u8);
+                        } else {
+                            out.push(126);
+                            out.extend_from_slice(
+                                &(frame.len() as u16).to_be_bytes(),
+                            );
+                        }
+                        out.extend_from_slice(&frame);
+                        if stream.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let mut cfg = NodeConfig::default();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = port;
+        let mut a = acquire_mux_session(&cfg, false, "example.com", "/ws", 4)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut b = acquire_mux_session(&cfg, false, "example.com", "/ws", 4)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(a.sid, b.sid);
+        a.write_all(b"alpha").await.unwrap();
+        b.write_all(b"beta").await.unwrap();
+        let mut buf = [0u8; 6];
+        a.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf[1..], b"alpha");
+        assert_eq!(buf[0], a.sid as u8);
+        let mut buf = [0u8; 5];
+        b.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf[1..], b"beta");
+        assert_eq!(buf[0], b.sid as u8);
+        // 关 a 后 b 仍可用（同一 WS 未断）。
+        a.shutdown().await.unwrap();
+        drop(a);
+        b.write_all(b"again").await.unwrap();
+        let mut buf = [0u8; 6];
+        b.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf[1..], b"again");
+        drop(b);
+        server.abort();
     }
 
     #[test]

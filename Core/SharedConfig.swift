@@ -8,7 +8,7 @@ import Darwin
 /// App 与 Tunnel 扩展通过 App Group 共享配置文本与策略组选择。
 ///
 /// 敏感字段（配置文本、配置库、模块、快照、待导入队列、
-/// Tailscale 身份私钥）经 OrbitSecureStore 做 AES-GCM
+/// 覆盖层、Tailscale 身份私钥）经 OrbitSecureStore 做 AES-GCM
 /// 加密后落盘（密钥存共享 Keychain，见 IntegrityGuard.swift）；
 /// 旧明文在读取时自动迁移为密文。共享 Keychain 组不可用
 /// 时回退旧明文格式保功能；密文解不开时保留备份副本
@@ -44,7 +44,7 @@ public enum SharedConfig {
     /// 按旧格式存；暂不可用（未首次解锁）时本次不写、
     /// 保留原数据并记日志。返回是否已落盘。
     @discardableResult
-    private static func writeSensitive(
+    static func writeSensitive(
         _ plain: Data, forKey key: String,
         plaintextFallback: () -> Void
     ) -> Bool {
@@ -67,7 +67,7 @@ public enum SharedConfig {
     /// 读取敏感 Data：密文解密；旧明文原样返回并
     /// （migrateLegacy 时）顺手迁移为密文；密文解不开
     /// 时保留备份副本并返回 nil。
-    private static func readSensitiveData(
+    static func readSensitiveData(
         forKey key: String, migrateLegacy: Bool = true
     ) -> Data? {
         guard let stored = defaults?.data(forKey: key)
@@ -83,6 +83,14 @@ public enum SharedConfig {
             return stored
         case .failed:
             preserveUndecryptable(stored, key: key)
+            return nil
+        case .temporarilyUnavailable:
+            // 设备未首次解锁：原密文完好，本次按空处理，
+            // 不备份、不覆盖，解锁后自然恢复。
+            OrbitLog.warnOnce(
+                "secure-read-defer-\(key)", .system,
+                "数据密钥暂不可用（设备未首次解锁？），"
+                + "本次未读取 \(key)，原密文保留")
             return nil
         }
     }
@@ -461,6 +469,16 @@ public enum SharedConfig {
                 OrbitLog.warn(.system, "ASN 刷新：\(error)")
             }
         }
+        if !MapLocalStore.remoteRules(profile: result.profile).isEmpty {
+            let profile = result.profile
+            Task {
+                let errors = await MapLocalStore.refresh(
+                    profile: profile)
+                for error in errors {
+                    OrbitLog.warn(.profile, "Map Local 刷新：\(error)")
+                }
+            }
+        }
         if !RemoteResources.remoteResourceURLs(profile: result.profile).isEmpty {
             let profile = result.profile
             Task {
@@ -486,6 +504,7 @@ public enum SharedConfig {
         // GeoIP 一并强制刷新：失败保留旧库并写入状态（设置页可见）。
         errors += await GeoIPStore.shared.refresh(profile: profile, force: true)
         errors += await GeoIPStore.asnShared.refresh(profile: profile, force: true)
+        errors += await MapLocalStore.refresh(profile: profile, force: true)
         return errors
     }
 }

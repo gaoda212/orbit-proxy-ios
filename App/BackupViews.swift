@@ -114,9 +114,15 @@ struct BackupSettingsView: View {
                 set: { if !$0 { pendingRestore = nil } }),
             titleVisibility: .visible
         ) {
+            Button("合并恢复（保留当前配置）") {
+                if let pendingRestore {
+                    performRestore(pendingRestore, mode: .merge)
+                }
+                pendingRestore = nil
+            }
             Button("恢复并覆盖当前配置", role: .destructive) {
                 if let pendingRestore {
-                    performRestore(pendingRestore)
+                    performRestore(pendingRestore, mode: .replace)
                 }
                 pendingRestore = nil
             }
@@ -564,10 +570,16 @@ struct BackupSettingsView: View {
         }
     }
 
-    private func performRestore(_ pending: PendingRestore) {
+    private func performRestore(_ pending: PendingRestore,
+                                mode: OrbitBackupRestoreMode) {
+        if let block = IntegrityGuard.sensitiveBlockReason(
+            action: "备份恢复") {
+            message = block
+            return
+        }
         do {
             let safety = try BackupService.saveLocalSafetyCopy()
-            let report = try pending.package.apply()
+            let report = try pending.package.apply(mode: mode)
             state.log("已从\(pending.source)恢复备份：\(report.summary)")
             message = "恢复完成：\(report.summary)。运行中的隧道已按"
                 + "恢复内容热重载；配置/模块列表请重启 App 后查看。"

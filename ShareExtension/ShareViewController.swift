@@ -253,7 +253,10 @@ final class ShareViewController: UIViewController {
             stack.trailingAnchor.constraint(
                 equalTo: blur.contentView.trailingAnchor, constant: -24),
             doneButton.widthAnchor.constraint(
-                greaterThanOrEqualToConstant: 160),
+                greaterThanOrEqualToConstant: 200),
+            // 主按钮档高 50（与主 App 按钮规范一致）。
+            doneButton.heightAnchor.constraint(
+                equalToConstant: 50),
         ])
     }
 

@@ -43,10 +43,15 @@ public enum ScriptStore {
         return url.host != nil
     }
 
-    /// 脚本的刷新间隔：选项 update-interval，非法/未写用默认值。
+    /// 脚本的刷新间隔：script-update-interval 优先，其次
+    /// update-interval；-1（负值）禁用自动更新（手册，
+    /// 首次下载/手动刷新仍可），0/非法/未写用默认值。
     public static func updateInterval(for rule: ScriptRule) -> Int {
-        if let raw = rule.options["update-interval"], let v = Int(raw), v > 0 {
-            return v
+        for key in ["script-update-interval", "update-interval"] {
+            if let raw = rule.options[key], let v = Int(raw) {
+                if v < 0 { return v }
+                if v > 0 { return v }
+            }
         }
         return defaultUpdateInterval
     }
@@ -189,6 +194,7 @@ public enum ScriptStore {
         guard let cached = cachedSource(for: urlString, directory: directory) else {
             return true
         }
+        if interval < 0 { return false }
         let effective = interval > 0 ? interval : defaultUpdateInterval
         return now.timeIntervalSince(cached.fetchedAt) >= TimeInterval(effective)
     }
@@ -233,7 +239,11 @@ public enum ScriptStore {
             guard let path = rule.scriptPath, isRemote(path) else { continue }
             let interval = updateInterval(for: rule)
             if let existing = intervalByPath[path] {
-                intervalByPath[path] = min(existing, interval)
+                // 同 URL 多脚本：任一要求自动更新则按最小正
+                // 间隔刷新；全部 -1 才禁用。
+                intervalByPath[path] = (existing < 0 || interval < 0)
+                    ? max(existing, interval)
+                    : min(existing, interval)
             } else {
                 order.append(path)
                 intervalByPath[path] = interval
@@ -264,13 +274,17 @@ public enum ScriptStore {
     /// 异步取源：本地直读；远程在过期/缺失时先下载（失败回退旧缓存），
     /// 仍无源码返回 nil。cron/generic 执行前用这个，保证拿到最新脚本。
     public static func ensureSource(for rule: ScriptRule,
+                                    forceDownload: Bool = false,
                                     directory: URL? = nil) async -> String? {
         guard let path = rule.scriptPath, !path.isEmpty else { return nil }
         guard isRemote(path) else {
+            // 本地脚本每次直读文件（debug 重读语义天然满足）。
             return source(forPath: path, directory: directory)
         }
-        if isStale(urlString: path, interval: updateInterval(for: rule),
-                   directory: directory),
+        if (forceDownload
+            || isStale(urlString: path,
+                       interval: updateInterval(for: rule),
+                       directory: directory)),
            let url = URL(string: path) {
             _ = await downloadAndStore(url: url, path: path, directory: directory)
         }

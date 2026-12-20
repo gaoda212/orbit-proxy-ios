@@ -452,6 +452,14 @@ final class DNSService {
                 return outcome
             }
             // 映射解析失败已在内部记日志，落回正常规则路径不静默。
+        } else if domain.lowercased().hasSuffix(".local") {
+            // 手册：.local 默认交系统解析（mDNS），不经上游/
+            // Fake-IP；系统解析失败落回正常路径并记日志。
+            if let outcome = await resolveHostMapping(
+                .system, query: query, domain: domain,
+                questionType: question.type, messageID: message.id) {
+                return outcome
+            }
         }
 
         // 规则决策：REJECT 域名直接 NXDOMAIN，不发上游查询。
@@ -552,13 +560,38 @@ final class DNSService {
                                     messageID: UInt16)
         async -> ResolutionOutcome? {
         switch resolution {
-        case .fixedIP(let ip):
+        case .fixedIPs(let ips):
             // 固定 IP 无效时构造失败：返回 nil 落回正常路径
             // （与原行为一致，不静默丢弃）。
             guard let response = try? DNSPacket.makeAddressResponse(
-                query: query, ip: ip) else { return nil }
-            OrbitLog.debug(.dns, "[Host] \(domain) -> \(ip)")
+                query: query, ips: ips) else { return nil }
+            OrbitLog.debug(.dns,
+                "[Host] \(domain) -> \(ips.joined(separator: ", "))")
             return ResolutionOutcome(response, source: .hosts)
+        case .system:
+            // server:system：系统解析器（扩展进程流量绕过
+            // 自身隧道，mDNS/.local 可达）；只合成 A/AAAA
+            // 应答，其它类型返回 nil 落回正常路径。
+            guard questionType == DNSRecordType.a
+                    || questionType == DNSRecordType.aaaa else {
+                return nil
+            }
+            let addresses = await Self.systemResolve(
+                host: domain, questionType: questionType)
+            guard !addresses.isEmpty,
+                  let response = try? DNSPacket.makeAddressResponse(
+                    query: query, ips: addresses) else {
+                rateLogger.log(
+                    category: "dns-host-system-fail", level: .warn,
+                    orbitCategory: .dns,
+                    "[Host] 系统解析失败 \(domain)，落回正常解析")
+                return nil
+            }
+            OrbitLog.debug(.dns,
+                "[Host] \(domain) 系统解析 -> "
+                + addresses.joined(separator: ", "))
+            return ResolutionOutcome(response, source: .hosts,
+                                     upstream: "system")
         case .alias(let alias, let servers):
             do {
                 let aliasQuery = try DNSPacket.makeQueryLike(query,
@@ -646,6 +679,81 @@ final class DNSService {
         }
     }
 
+    /// 系统解析器查询（getaddrinfo，阻塞调用放后台队列 +
+    /// 5 秒超时竞速；超时后迟到结果丢弃，线程自行结束）。
+    /// 按查询类型限定地址族，去重保序，上限 8 条。
+    static func systemResolve(host: String,
+                              questionType: UInt16) async -> [String] {
+        let family: Int32 = questionType == DNSRecordType.aaaa
+            ? AF_INET6 : AF_INET
+        return await withCheckedContinuation { continuation in
+            let box = SystemResolveBox(continuation)
+            DispatchQueue.global(qos: .utility).async {
+                box.resume(Self.systemResolveSync(
+                    host: host, family: family))
+            }
+            DispatchQueue.global(qos: .utility)
+                .asyncAfter(deadline: .now() + 5) {
+                    box.resume([])
+                }
+        }
+    }
+
+    private final class SystemResolveBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation:
+            CheckedContinuation<[String], Never>?
+        init(_ continuation: CheckedContinuation<[String], Never>) {
+            self.continuation = continuation
+        }
+        func resume(_ value: [String]) {
+            lock.lock()
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            pending?.resume(returning: value)
+        }
+    }
+
+    private static func systemResolveSync(host: String,
+                                          family: Int32) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = family
+        hints.ai_socktype = SOCK_STREAM
+        var info: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &info) == 0,
+              let first = info else { return [] }
+        defer { freeaddrinfo(info) }
+        var results: [String] = []
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor, results.count < 8 {
+            defer { cursor = current.pointee.ai_next }
+            guard current.pointee.ai_family == family,
+                  let raw = current.pointee.ai_addr else { continue }
+            var buffer = [CChar](repeating: 0, count: 64)
+            let text: UnsafePointer<CChar>?
+            if family == AF_INET6 {
+                var address = raw.withMemoryRebound(
+                    to: sockaddr_in6.self, capacity: 1) {
+                    $0.pointee.sin6_addr
+                }
+                text = inet_ntop(AF_INET6, &address, &buffer,
+                                 socklen_t(buffer.count))
+            } else {
+                var address = raw.withMemoryRebound(
+                    to: sockaddr_in.self, capacity: 1) {
+                    $0.pointee.sin_addr
+                }
+                text = inet_ntop(AF_INET, &address, &buffer,
+                                 socklen_t(buffer.count))
+            }
+            guard text != nil else { continue }
+            let ip = String(cString: buffer)
+            if !results.contains(ip) { results.append(ip) }
+        }
+        return results
+    }
+
     /// 上游查询统一入口：serverOverrides 非空时只用指定服务器
     /// （https DoH 或明文端点混合，逐个尝试）；否则按配置
     /// DoH 列表 / 明文列表。显式上游全部无效时抛错不降级。
@@ -659,6 +767,28 @@ final class DNSService {
             var lastAttempt: (source: DNSResolutionSource,
                               upstream: String)?
             for server in overrides {
+                if HostMatcher.isSystemServer(server) {
+                    // 别名/脚本指定 server:system：按查询问题名
+                    // 系统解析并合成应答。
+                    guard let parsed = try? DNSPacket.parse(query),
+                          let question = parsed.questions.first
+                    else { continue }
+                    let addresses = await Self.systemResolve(
+                        host: question.name,
+                        questionType: question.type)
+                    if !addresses.isEmpty,
+                       let response = try? DNSPacket
+                        .makeAddressResponse(query: query,
+                                             ips: addresses) {
+                        return UpstreamResult(
+                            data: response, source: .hosts,
+                            upstream: "system")
+                    }
+                    lastAttempt = (.hosts, "system")
+                    lastError = Upstream.UpstreamError
+                        .handshakeFailed("系统解析失败")
+                    continue
+                }
                 do {
                     if server.lowercased().hasPrefix("https://"),
                        let url = URL(string: server),

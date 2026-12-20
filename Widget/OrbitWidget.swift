@@ -271,10 +271,19 @@ struct OrbitWidgetView: View {
     private var statusIcon: some View {
         if #available(iOS 17.0, *) {
             Button(intent: ToggleOrbitWidgetIntent()) {
+                // 图标档 36×36 命中区（小组件内放不下 44，
+                // 至少不再是裸图标小目标）+ 平涂圆底。
                 Image(systemName: entry.connected
                       ? "shield.fill" : "shield.slash")
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(entry.connected
                                      ? Color.green : Color.secondary)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(
+                        (entry.connected ? Color.green
+                                         : Color.secondary)
+                            .opacity(0.14)))
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(entry.connected

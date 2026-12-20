@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import NetworkExtension
 
 /// 首页只做连接（学 Hiddify/SFI：大连接钮 + 当前节点卡 +
@@ -23,6 +24,15 @@ struct HomeView: View {
     /// 与 OutboundModeCard / 设置页一致，见 onChange）。
     @State private var outboundMode: OutboundMode =
         .normalized(SharedConfig.outboundMode())
+    /// 仪表盘卡片可编辑（左上「编辑首页」）：速率行/波形/
+    /// Tailnet 行/诊断行可显隐，电源/当前节点/模式为核心
+    /// 不可隐藏。偏好只存本机 UserDefaults，不进配置文本。
+    @AppStorage("orbit.home.showRate") private var showRate = true
+    @AppStorage("orbit.home.showWaveform") private var showWaveform = true
+    @AppStorage("orbit.home.showTailnet") private var showTailnet = true
+    @AppStorage("orbit.home.showDiagnostics")
+    private var showDiagnostics = true
+    @State private var showHomeEditor = false
 
     private var isBusy: Bool {
         vpn.status == .connecting || vpn.status == .reasserting
@@ -40,12 +50,20 @@ struct HomeView: View {
                 if state.profile.proxies.isEmpty {
                     emptyNodesSection
                 }
-                diagnosticsLinkSection
+                if showDiagnostics {
+                    diagnosticsLinkSection
+                }
             }
             .orbitListStyle(accent: vpn.isOn ? OrbitTheme.success
                                              : OrbitTheme.accent)
             .navigationTitle("Orbit")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showHomeEditor = true } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .accessibilityLabel("编辑首页卡片")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     // 与策略页「+」同名同序（新增/导入/订阅），
                     // 两处菜单肌肉记忆一致。
@@ -109,6 +127,70 @@ struct HomeView: View {
             .sheet(isPresented: $showImportNodes) {
                 ImportNodesView().environmentObject(state)
             }
+            .sheet(isPresented: $showHomeEditor) {
+                homeEditorSheet
+            }
+        }
+    }
+
+    /// 编辑首页卡片（sheet 表单，右上「完成」关闭，与
+    /// 全 App 表单口径一致）：只管显隐，不改连接行为。
+    private var homeEditorSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Toggle(isOn: $showRate) {
+                        OrbitIconLabel(title: "速率与累计流量",
+                                       systemImage: "arrow.up.arrow.down",
+                                       tint: OrbitTheme.download)
+                    }
+                    Toggle(isOn: $showWaveform) {
+                        OrbitIconLabel(title: "流量波形",
+                                       systemImage: "waveform.path.ecg",
+                                       tint: OrbitTheme.accent)
+                    }
+                    Toggle(isOn: $showTailnet) {
+                        OrbitIconLabel(
+                            title: "Tailnet 状态",
+                            systemImage:
+                                "point.3.connected.trianglepath.dotted",
+                            tint: .teal)
+                    }
+                    Toggle(isOn: $showDiagnostics) {
+                        OrbitIconLabel(title: "诊断入口",
+                                       systemImage: "stethoscope",
+                                       tint: .orange)
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "首页卡片",
+                                       systemImage: "rectangle.on.rectangle",
+                                       tint: OrbitTheme.accent)
+                } footer: {
+                    Text("电源按钮、当前节点与出站模式为连接核心，始终显示；隐藏诊断入口后仍可在此重新打开。")
+                }
+                Section {
+                    Button {
+                        showRate = true
+                        showWaveform = true
+                        showTailnet = true
+                        showDiagnostics = true
+                    } label: {
+                        Label("恢复默认显示",
+                              systemImage: "arrow.counterclockwise")
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .orbitListStyle()
+            .navigationTitle("编辑首页")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showHomeEditor = false }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
     }
 
@@ -174,7 +256,7 @@ struct HomeView: View {
                 statusHeader
                 powerButton
                 connectionInfo
-                if state.hasTailnet { tailnetRow }
+                if showTailnet, state.hasTailnet { tailnetRow }
                 VStack(alignment: .leading, spacing: 6) {
                     OutboundModeSegmented(profile: state.profile,
                                           mode: $outboundMode)
@@ -182,9 +264,11 @@ struct HomeView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-                Divider()
-                rateRow
-                waveform
+                if showRate || showWaveform {
+                    Divider()
+                }
+                if showRate { rateRow }
+                if showWaveform { waveform }
                 if let error = vpn.lastError {
                     errorBanner(error)
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -486,6 +570,29 @@ struct HomeView: View {
                 .stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            // 长按复制当前节点的 Proxy 行（与策略页节点行
+            // 长按「复制节点行」同名同口径）；DIRECT 等
+            // 内置策略无节点行时只给复制名称。
+            if let node = state.profile.proxies.first(
+                where: { $0.name == state.currentNodeName }) {
+                Button {
+                    UIPasteboard.general.string =
+                        SubscriptionImport.surgeLine(for: node)
+                } label: {
+                    Label("复制节点行",
+                          systemImage: "doc.on.clipboard")
+                }
+            }
+            Button {
+                UIPasteboard.general.string = state.currentNodeName
+            } label: {
+                Label("复制节点名称", systemImage: "doc.on.doc")
+            }
+            Button { showHomeEditor = true } label: {
+                Label("编辑首页", systemImage: "slider.horizontal.3")
+            }
+        }
         .accessibilityLabel("当前节点 \(state.currentNodeName)，点按切换")
     }
 

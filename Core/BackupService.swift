@@ -54,6 +54,8 @@ public struct OrbitBackupRestoreReport: Equatable, Sendable {
     public var moduleCount: Int
     public var selectionCount: Int
     public var outboundMode: String
+    /// 合并恢复的明细（覆盖恢复时为 nil）。
+    public var mergeDetail: OrbitBackupMergeDetail? = nil
 
     public var summary: String {
         var parts = ["\(profileCount) 份配置"]
@@ -62,6 +64,26 @@ public struct OrbitBackupRestoreReport: Equatable, Sendable {
         parts.append("\(selectionCount) 个策略组选择")
         return parts.joined(separator: "、")
     }
+}
+
+/// 恢复模式：replace 覆盖当前全部；merge 把备份并入
+/// 当前（同名同内容跳过、同名异内容改名保留两份、
+/// 当前激活配置与出站模式不变、策略组选择只补缺失）。
+public enum OrbitBackupRestoreMode: String, Sendable {
+    case replace
+    case merge
+}
+
+/// 合并恢复明细（界面展示/测试断言）。
+public struct OrbitBackupMergeDetail: Equatable, Sendable {
+    public var addedProfiles: [String] = []
+    public var skippedProfiles: [String] = []
+    public var renamedProfiles: [String] = []
+    public var addedModules: [String] = []
+    public var skippedModules: [String] = []
+    public var renamedModules: [String] = []
+    public var addedSelections: Int = 0
+    public init() {}
 }
 
 /// Orbit 备份包（JSON）。formatVersion 只增不改语义；
@@ -190,12 +212,113 @@ public struct OrbitBackupPackage: Codable, Equatable, Sendable {
         }
     }
 
+    /// 把本备份合并进 current，返回合并后整包与明细
+    /// （纯函数，不碰存储，供 apply(mode:.merge) 与测试）。
+    /// 规则：配置按名比对（同名同文跳过、同名异文改名
+    /// 「名（备份）/（备份 2）…」新 id 追加）；模块按名
+    /// 比对同理（同名同文跳过、异文改名新 id 追加，
+    /// 启用状态保留备份值）；选择只补 current 缺失的组；
+    /// 激活配置/出站/测速模式保留 current。
+    public func merging(into current: OrbitBackupPackage)
+        -> (package: OrbitBackupPackage,
+            detail: OrbitBackupMergeDetail) {
+        var detail = OrbitBackupMergeDetail()
+        var result = current
+        // 配置库合并（current 无库时以其激活文本建库）。
+        var library = current.profileLibrary
+            ?? ProfileLibrary(singleName: "当前配置",
+                              text: current.activeProfileText)
+        let incomingProfiles = profileLibrary?.profiles
+            ?? [StoredProfile(name: "恢复的配置",
+                              text: activeProfileText)]
+        for incoming in incomingProfiles {
+            if let existing = library.profiles.first(
+                where: { $0.name == incoming.name }) {
+                if existing.text == incoming.text {
+                    detail.skippedProfiles.append(incoming.name)
+                    continue
+                }
+                var renamed = incoming
+                renamed.id = UUID().uuidString
+                renamed.name = Self.uniqueName(
+                    base: incoming.name + "（备份）",
+                    taken: Set(library.profiles.map(\.name)))
+                library.profiles.append(renamed)
+                detail.renamedProfiles.append(renamed.name)
+            } else {
+                var added = incoming
+                if library.profiles.contains(
+                    where: { $0.id == added.id }) {
+                    added.id = UUID().uuidString
+                }
+                library.profiles.append(added)
+                detail.addedProfiles.append(added.name)
+            }
+        }
+        library.normalize()
+        // normalize 可能改 activeID 仅当其无效；合并保留
+        // current 激活项（id 仍在库中则不变）。
+        result.profileLibrary = library
+        result.activeProfileText = library.active?.text
+            ?? current.activeProfileText
+        // 模块合并。
+        var mergedModules = current.modules
+        for incoming in modules {
+            if let existing = mergedModules.first(
+                where: { $0.name == incoming.name }) {
+                if existing.text == incoming.text {
+                    detail.skippedModules.append(incoming.name)
+                    continue
+                }
+                var renamed = incoming
+                renamed.id = UUID().uuidString
+                renamed.name = Self.uniqueName(
+                    base: incoming.name + "（备份）",
+                    taken: Set(mergedModules.map(\.name)))
+                mergedModules.append(renamed)
+                detail.renamedModules.append(renamed.name)
+            } else {
+                var added = incoming
+                if mergedModules.contains(
+                    where: { $0.id == added.id }) {
+                    added.id = UUID().uuidString
+                }
+                mergedModules.append(added)
+                detail.addedModules.append(added.name)
+            }
+        }
+        result.modules = mergedModules
+        // 选择只补缺失。
+        for (group, policy) in selections
+        where result.selections[group] == nil {
+            result.selections[group] = policy
+            detail.addedSelections += 1
+        }
+        return (result, detail)
+    }
+
+    private static func uniqueName(base: String,
+                                   taken: Set<String>) -> String {
+        if !taken.contains(base) { return base }
+        var index = 2
+        while taken.contains("\(base) \(index)") { index += 1 }
+        return "\(base) \(index)"
+    }
+
     /// 恢复到共享存储并通知运行中的 Tunnel 热重载。
     /// 注意：App 进程内 AppState 的内存副本不会自动刷新，
     /// 界面层需提示重启 App（或接线 AppState 重载方法后调用）。
+    /// mode=.merge 时先与当前状态合并再整体落盘。
     @discardableResult
-    public func apply() throws -> OrbitBackupRestoreReport {
+    public func apply(mode: OrbitBackupRestoreMode = .replace)
+        throws -> OrbitBackupRestoreReport {
         try validate()
+        if mode == .merge {
+            let (merged, detail) = merging(into: .makeCurrent())
+            var report = try merged.apply(mode: .replace)
+            report.mergeDetail = detail
+            return report
+        }
         var activeName: String?
         var count = 1
         if var library = profileLibrary, !library.profiles.isEmpty {

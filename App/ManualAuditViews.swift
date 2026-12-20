@@ -116,6 +116,7 @@ struct OverrideLayerView: View {
 struct ProxyQualityView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var traffic: TrafficState
+    @State private var renderLimit = 100
 
     /// 按策略聚合请求/失败数。ViewBuilder 里不能写 for 循环，
     /// 聚合放计算属性；只读已发布的内存记录，不做 IO。
@@ -144,7 +145,7 @@ struct ProxyQualityView: View {
                                tint: .teal)
             }
             Section {
-                ForEach(state.profile.proxies) { node in
+                ForEach(state.profile.proxies.prefix(renderLimit)) { node in
                     let entry = stats[node.name] ?? (0, 0)
                     let failures = entry.failed
                     let quality = entry.total == 0
@@ -167,6 +168,13 @@ struct ProxyQualityView: View {
                         Text("请求 \(entry.total) · 失败 \(failures)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                }
+                if state.profile.proxies.count > renderLimit {
+                    OrbitShowMoreButton(
+                        shown: renderLimit,
+                        total: state.profile.proxies.count) {
+                        renderLimit += 100
                     }
                 }
             } header: {

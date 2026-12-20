@@ -52,10 +52,13 @@ pub async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
             }
         }
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("解析 {host} 失败：{e}"))?
-        .collect();
+    let mut addrs: Vec<SocketAddr> =
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| format!("解析 {host} 失败：{e}"))?
+            .collect();
+    // 地址列表封顶：拨号逐个尝试，超长列表只拖慢失败路径。
+    addrs.truncate(16);
     if addrs.is_empty() {
         return Err(format!("解析 {host} 无结果"));
     }

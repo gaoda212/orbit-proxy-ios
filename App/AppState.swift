@@ -275,6 +275,8 @@ final class AppState: ObservableObject {
     /// 生效配置 = 基础文本 + 启用模块合并（reparse/Tunnel 同口径）。
     func importModule(text: String, url: String? = nil,
                       arguments: [String: String] = [:]) -> String {
+        if let block = IntegrityGuard.sensitiveBlockReason(
+            action: "模块导入") { return block }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "请先粘贴模块内容或拉取模块链接。" }
         let metadata = ModuleImporter.parseMetadata(trimmed)
@@ -326,6 +328,8 @@ final class AppState: ObservableObject {
 
     /// 订阅更新：重新拉取模块 URL 文本（保留开关与参数）。
     func updateModule(id: String) async -> String {
+        if let block = IntegrityGuard.sensitiveBlockReason(
+            action: "模块更新") { return block }
         guard let module = modules.first(where: { $0.id == id }),
               let url = module.url else {
             return "该模块没有订阅 URL，无法更新。"

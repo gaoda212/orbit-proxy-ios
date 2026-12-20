@@ -1519,6 +1519,7 @@ public enum SurgeParser {
         var data: String?
         var statusCode = 200
         var headers: [String: String] = [:]
+        var updateInterval: Int?
         for token in tokens.dropFirst() {
             guard let eq = token.firstIndex(of: "=") else {
                 issues.append(.init(level: .warning, line: lineNo,
@@ -1537,6 +1538,13 @@ public enum SurgeParser {
                     issues.append(.init(level: .error, line: lineNo,
                                         message: "Map Local status-code 应为 200...999：\(line)"))
                     return nil
+                }
+            case "update-interval":
+                if let value = Int(value) {
+                    updateInterval = value
+                } else {
+                    issues.append(.init(level: .warning, line: lineNo,
+                                        message: "Map Local update-interval 应为整数秒：\(line)"))
                 }
             case "headers", "header":
                 for item in value.split(separator: "|") {
@@ -1563,7 +1571,7 @@ public enum SurgeParser {
         }
         return MapLocalRule(pattern: pattern, dataType: dataType, data: data,
                             statusCode: statusCode, headers: headers,
-                            raw: line)
+                            updateInterval: updateInterval, raw: line)
     }
 
     /// [Body Rewrite] 例：

@@ -381,7 +381,7 @@ struct OrbitToolLinkRow: View {
     var body: some View {
         HStack(spacing: 10) {
             OrbitIconBadge(systemImage: systemImage, tint: tint,
-                           size: 30)
+                           size: OrbitButtonMetrics.rowBadgeSize)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.subheadline.weight(.medium))
                 Text(subtitle)

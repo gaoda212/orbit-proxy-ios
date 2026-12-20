@@ -2,8 +2,12 @@ import Foundation
 
 /// [Host] 本地 DNS 映射的解析结果。
 public enum HostResolution: Equatable, Sendable {
-    /// 固定 IP（v4/v6 字面量）。
-    case fixedIP(String)
+    /// 固定 IP 列表（v4/v6 字面量可混写，逗号分隔；
+    /// 应答时按查询类型过滤，全部给出）。
+    case fixedIPs([String])
+    /// server:system / server:syslib / server:force-syslib：
+    /// 交系统解析器（mDNS/.local/特殊主机名）。
+    case system
     /// 别名域名（可带指定 DNS 服务器列表，server: 追加形式）。
     case alias(String, servers: [String])
     /// 指定上游 DNS 服务器（IP、IP:port 或 https DoH URL）列表。
@@ -15,7 +19,8 @@ public enum HostResolution: Equatable, Sendable {
 /// [Host] 匹配器：按配置顺序首个命中生效；pattern 支持 * / ?
 /// 通配全串匹配（*.google.com 不匹配 google.com，*google.com 匹配）。
 /// value 形式：
-/// - 固定 IP：1.2.3.4 / ::1
+/// - 固定 IP：1.2.3.4 / ::1 / 多地址 1.2.3.4, 5.6.7.8, ::1
+/// - 系统解析：server:system（别名 syslib / force-syslib）
 /// - 别名：bar.com（可写 bar.com server:8.8.8.8 追加指定服务器，
 ///   也兼容 bar.com, server:8.8.8.8）
 /// - 指定服务器：server:8.8.8.8 / server:https://dns.example/dns-query
@@ -127,10 +132,17 @@ public struct HostMatcher: Sendable {
         if lower.hasPrefix("server:") {
             let servers = splitServers(
                 String(value.dropFirst("server:".count)))
+            if servers.count == 1,
+               Self.isSystemServer(servers[0]) {
+                return .system
+            }
             return servers.isEmpty ? nil : .servers(servers)
         }
-        if GeoIPDatabase.isIPAddress(value) {
-            return .fixedIP(value)
+        // 多地址固定 IP：逗号分隔且每项都是 IP 字面量。
+        let addresses = splitServers(value)
+        if !addresses.isEmpty,
+           addresses.allSatisfy({ GeoIPDatabase.isIPAddress($0) }) {
+            return .fixedIPs(addresses)
         }
         // 别名，可带 server: 追加（空格或逗号分隔）。
         var alias = value
@@ -145,6 +157,14 @@ public struct HostMatcher: Sendable {
         }
         guard !alias.isEmpty else { return nil }
         return .alias(alias.lowercased(), servers: servers)
+    }
+
+    /// server: 的系统解析别名（手册：system/syslib 同义，
+    /// force-syslib 强制系统解析库；本实现三者都走系统
+    /// 解析器，扩展内无「OS 配置 DNS」与解析库之分）。
+    public static func isSystemServer(_ server: String) -> Bool {
+        ["system", "syslib", "force-syslib"].contains(
+            server.trimmingCharacters(in: .whitespaces).lowercased())
     }
 
     private static func splitServers(_ text: String) -> [String] {

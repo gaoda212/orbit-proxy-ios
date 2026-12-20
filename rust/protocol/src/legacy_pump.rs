@@ -102,17 +102,47 @@ pub async fn run_tcp(
             cmd = rx.recv(), if write_open => {
                 match cmd {
                     Some(StreamCmd::Data(data)) => {
-                        if let Err(e) = stream.write_all(&data).await {
-                            sink(conn_id, Event::Error(
-                                format!("发送失败：{e}")));
-                            return;
+                        // 批处理：排空已入队写命令一并写出，
+                        // 只 flush 一次；Writable 只在队列
+                        // 排空时发（背压恢复语义不变，减少
+                        // 事件抖动与 flush 次数）。
+                        let mut batch = vec![data];
+                        let mut close_after = false;
+                        while batch.len()
+                            < crate::quic_client::SEND_QUEUE_CHUNKS
+                        {
+                            match rx.try_recv() {
+                                Ok(StreamCmd::Data(extra)) => {
+                                    batch.push(extra)
+                                }
+                                Ok(StreamCmd::CloseWrite) => {
+                                    close_after = true;
+                                    break;
+                                }
+                                Ok(StreamCmd::Cancel) => return,
+                                Err(_) => break,
+                            }
+                        }
+                        for data in &batch {
+                            if let Err(e) =
+                                stream.write_all(data).await
+                            {
+                                sink(conn_id, Event::Error(
+                                    format!("发送失败：{e}")));
+                                return;
+                            }
                         }
                         if let Err(e) = stream.flush().await {
                             sink(conn_id, Event::Error(
                                 format!("发送失败：{e}")));
                             return;
                         }
-                        sink(conn_id, Event::Writable);
+                        if close_after {
+                            write_open = false;
+                            let _ = stream.shutdown().await;
+                        } else if rx.is_empty() {
+                            sink(conn_id, Event::Writable);
+                        }
                     }
                     Some(StreamCmd::CloseWrite) => {
                         write_open = false;

@@ -63,6 +63,7 @@ async fn dial(cfg: &NodeConfig) -> Result<Session, String> {
             &cfg.pin_sha256),
         cert_der: None,
         alpn: vec![b"h3".to_vec()],
+        client_random: None,
     };
     let tls = crate::tls_client::build_rustls_config(&opts);
     let quic_tls =

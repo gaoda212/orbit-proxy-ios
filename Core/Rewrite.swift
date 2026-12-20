@@ -566,10 +566,13 @@ public enum MITMHostnameMatcher {
 
 /// [Map Local] 引擎：URL 正则首个命中即合成响应，不发上游。
 /// data-type：text（UTF-8 文本）、tiny-gif（1x1 透明 GIF）、
-/// base64（解码字节）、file（读本地文件，上限 8 MiB；文件不存在
-/// 或过大时该行不命中并记入 invalidRules 供上层日志）。
-/// 默认 Content-Type：text -> text/plain，base64/file ->
-/// application/octet-stream，tiny-gif -> image/gif；headers 可覆盖。
+/// base64（解码字节）、file（本地文件或 http(s) 远程文件
+/// 缓存，上限 15 MB 手册值；远程只读 MapLocalStore 缓存，
+/// 刷新在后台/手动路径，热路径不发网络请求；无缓存/文件
+/// 不存在/过大时该行不命中）。
+/// 默认 Content-Type：text -> text/plain，tiny-gif ->
+/// image/gif，file 按扩展名推断，base64 ->
+/// application/octet-stream；headers 可覆盖。
 public struct MapLocalEngine {
     private struct Compiled {
         let rule: MapLocalRule
@@ -577,7 +580,7 @@ public struct MapLocalEngine {
     }
     private let compiled: [Compiled]
     public let invalidRules: [String]
-    public static let maxFileBytes = 8 * 1024 * 1024
+    public static let maxFileBytes = MapLocalStore.maxFileBytes
 
     public init(rules: [MapLocalRule]) {
         var ok: [Compiled] = []
@@ -618,6 +621,10 @@ public struct MapLocalEngine {
                 switch c.rule.dataType {
                 case "text": type = "text/plain; charset=utf-8"
                 case "tiny-gif": type = "image/gif"
+                case "file":
+                    type = MapLocalStore.mimeType(
+                        forPath: URL(string: c.rule.data ?? "")?.path
+                            ?? (c.rule.data ?? ""))
                 default: type = "application/octet-stream"
                 }
                 headers.insert(HTTPHeaderField(name: "Content-Type",
@@ -648,6 +655,9 @@ public struct MapLocalEngine {
             return Data(base64Encoded: data)
         case "file":
             guard let path = rule.data, !path.isEmpty else { return nil }
+            if MapLocalStore.isRemote(path) {
+                return MapLocalStore.cachedData(for: path)
+            }
             let url = path.hasPrefix("file://")
                 ? URL(string: path) : URL(fileURLWithPath: path)
             guard let url,

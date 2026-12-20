@@ -305,6 +305,7 @@ async fn connect_transport(
             pin_sha256,
             cert_der,
             alpn,
+            client_random: None,
         };
         let tls_stream = tls_wrap(raw, cfg.server_name(), &opts).await?;
         if transport == Transport::Grpc {
@@ -383,7 +384,7 @@ async fn write_header(
 // MARK: - WebSocket 客户端（手写帧，RFC 6455）
 
 /// 单帧载荷上限（防对端声明超大帧耗尽扩展内存）。
-const WS_MAX_FRAME: usize = 16 * 1024 * 1024;
+const WS_MAX_FRAME: usize = 1024 * 1024;
 /// 发送分帧大小：大写拆成多帧，避免单帧过大被中间件拒绝。
 const WS_SEND_CHUNK: usize = 32 * 1024;
 
@@ -479,6 +480,7 @@ struct WsReadHalf {
     writer: SharedWriteHalf,
     close_sent: Arc<AtomicBool>,
     buf: Vec<u8>,
+    buf_pos: usize,
     queue: VecDeque<Bytes>,
     fragmenting: bool,
     closed: bool,
@@ -517,9 +519,16 @@ impl WsReadHalf {
                 return Ok(None);
             }
             if let Some((fin, opcode, payload, consumed)) =
-                ws_try_parse_frame(&self.buf)?
+                ws_try_parse_frame(&self.buf[self.buf_pos..])?
             {
-                self.buf.drain(..consumed);
+                self.buf_pos += consumed;
+                if self.buf_pos == self.buf.len() {
+                    self.buf.clear();
+                    self.buf_pos = 0;
+                } else if self.buf_pos > 64 * 1024 {
+                    self.buf.drain(..self.buf_pos);
+                    self.buf_pos = 0;
+                }
                 match opcode {
                     // text / binary / continuation：字节流语义下
                     // 分片按序拼接即原流，逐帧交付即可；仅校验
@@ -577,10 +586,10 @@ impl WsReadHalf {
                 .await
                 .map_err(|e| format!("websocket 读取失败：{e}"))?;
             if n == 0 {
-                if !self.buf.is_empty() {
+                if self.buf_pos < self.buf.len() {
                     return Err(format!(
                         "websocket 帧被截断（残留 {} 字节）",
-                        self.buf.len()
+                        self.buf.len() - self.buf_pos
                     ));
                 }
                 if self.fragmenting {
@@ -715,6 +724,7 @@ pub(crate) async fn ws_connect(
         writer: writer.clone(),
         close_sent: close_sent.clone(),
         buf: rest,
+        buf_pos: 0,
         queue: VecDeque::new(),
         fragmenting: false,
         closed: false,

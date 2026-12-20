@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Security
 
 /// 回环本地 HTTP API 服务（[General] http-api）。
 /// 配置格式：http-api = <key>@<host>:<port> 或 <host>:<port>；
@@ -12,12 +13,19 @@ final class LocalAPIServer {
     private let profile: Profile
     private weak var ruleEngine: RuleEngine?
     private let key: String?
+    /// http-api-tls 的服务端 identity（MITM CA 为
+    /// 127.0.0.1 签发的叶子）；nil 为明文 HTTP。
+    private let tlsIdentity: sec_identity_t?
 
-    init(profile: Profile, ruleEngine: RuleEngine?, key: String?) {
+    init(profile: Profile, ruleEngine: RuleEngine?, key: String?,
+         tlsIdentity: sec_identity_t? = nil) {
         self.profile = profile
         self.ruleEngine = ruleEngine
         self.key = key
+        self.tlsIdentity = tlsIdentity
     }
+
+    var usesTLS: Bool { tlsIdentity != nil }
 
     /// 解析 http-api 配置值；nil 表示未配置/无效（调用方记日志）。
     static func parse(_ value: String?) -> (key: String?, port: UInt16)? {
@@ -38,7 +46,26 @@ final class LocalAPIServer {
     }
 
     func start(port: UInt16) throws {
-        let params = NWParameters.tcp
+        let params: NWParameters
+        if let tlsIdentity {
+            // http-api-tls：TLS 监听回环，证书为本地 CA
+            // 签发叶子（客户端须信任 Orbit MITM CA，
+            // 与 MITM 同一信任链）；ALPN http/1.1。
+            let tlsOptions = NWProtocolTLS.Options()
+            let secOptions = tlsOptions.securityProtocolOptions
+            sec_protocol_options_set_min_tls_protocol_version(
+                secOptions, .TLSv12)
+            sec_protocol_options_set_local_identity(
+                secOptions, tlsIdentity)
+            sec_protocol_options_set_peer_authentication_required(
+                secOptions, false)
+            sec_protocol_options_add_tls_application_protocol(
+                secOptions, "http/1.1")
+            params = NWParameters(
+                tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        } else {
+            params = NWParameters.tcp
+        }
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(
             host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)

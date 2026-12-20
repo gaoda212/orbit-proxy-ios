@@ -681,6 +681,13 @@ final class UDPRelay {
                 targetPort: targetPort, queue: queue,
                 logger: logger, onPayload: onPayload,
                 onFailure: onFailure)
+        case .h2Connect:
+            try Upstream.validateUDPNode(
+                node: node, targetPort: Int(targetPort))
+            session = StreamProxyUDPSession(
+                node: node, targetHost: targetHost,
+                targetPort: targetPort, logger: logger,
+                onPayload: onPayload, onFailure: onFailure)
         case .anytls:
             session = AnyTLSUDPSession(
                 node: node, targetHost: targetHost,
@@ -689,8 +696,7 @@ final class UDPRelay {
         default:
             throw Upstream.UpstreamError.badNode(
                 "UDP 不支持节点类型 \(node.kind.rawValue)"
-                + "（h2-connect CONNECT-UDP/naive/socks5-tls"
-                + " UDP 未实现）")
+                + "（naive/socks5-tls UDP 未实现）")
         }
         holder.session = session
         return session
