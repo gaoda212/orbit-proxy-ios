@@ -1,6 +1,5 @@
 import Network
 import Security
-import SecurityExtension
 import Foundation
 import CoreFoundation
 
