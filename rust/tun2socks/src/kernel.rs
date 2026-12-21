@@ -30,13 +30,15 @@
 //!   TIME-WAIT 到期等）在 [`Kernel::poll`] 的全扫中交付，宿主须
 //!   按 poll 返回延迟驱动定时器（契约不变）。
 //! - id / 四元组 / listen 端口都走索引表 O(1) 定位，索引只在连接
-//!   建立/关闭时重建，不在每包路径上维护。
+//!   建立/关闭时增量维护（删除为 swap_remove + 修正被搬者），
+//!   不在每包路径上维护、也无整表重建。
 //! - TUN 包缓冲走有界池复用（rx 喂入与 tx 生成共用），稳态每包
 //!   零分配（Data 事件的 Vec 除外，其所有权交给宿主）。
 //! - 事件/回包的临时 Vec 复用容量，不每轮 pump 新分配；
 //!   突发后闲置的容器/缓冲池容量在 poll 时回收，不常驻
-//!   峰值内存。announce 只增量登记索引，整表重建仅在
-//!   连接删除（下标左移）时发生。
+//!   峰值内存。上传排空后仅当接收队列曾过半才 repoll 发
+//!   窗口更新（否则搭下一包 ACK）；Writable 等发送缓冲
+//!   腾出足够空间才通知，避免逐 ACK 乒乓小 send。
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -172,20 +174,26 @@ const MAX_POOLED_BUFFERS: usize = 96;
 const MAX_POOLED_CAPACITY: usize = 9216;
 
 /// 简单乘法哈希：键是顺序递增的 id 与已编码的四元组，
-/// 不需要 SipHash 的抗碰撞性，省每包哈希成本。
+/// 不需要 SipHash 的抗碰撞性，省每包哈希成本。每轮只做
+/// xor+乘，雪崩混合集中到 finish 做一次 splitmix64
+/// 收尾（hashbrown 取高位做控制字节，收尾保证高位质量；
+/// 旧实现每轮都 xor-shift，四元组键要多付 6 次）。
 #[derive(Default)]
 struct FastHasher(u64);
 impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            self.write_u64(b as u64);
         }
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(n as u64);
     }
     #[inline]
     fn write_u64(&mut self, n: u64) {
         self.0 = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.0 ^= self.0 >> 29;
     }
     #[inline]
     fn write_u128(&mut self, n: u128) {
@@ -198,7 +206,10 @@ impl Hasher for FastHasher {
     }
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
     }
 }
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
@@ -272,7 +283,19 @@ impl TxToken for TunTxToken<'_> {
     {
         let mut buf = pool_take(&self.pool);
         buf.clear();
-        buf.resize(len, 0);
+        if buf.capacity() < len {
+            // clear 后 len=0，reserve_exact(len) 保证
+            // capacity >= len。
+            buf.reserve_exact(len);
+        }
+        // SAFETY: 不清零直接 set_len，省每包一次 memset
+        // （MTU 1500 时约 1.5KB）。smoltcp 的 dispatch_ip
+        // 按 ip 头 + payload 的精确总长调用 consume，
+        // IpRepr/TcpRepr::emit 逐字段写满整个缓冲
+        // （无 options 时头长固定、字段无空洞），f 返回
+        // 后缓冲无未初始化字节。若 f panic，buf 在展开
+        // 中被 drop，Vec<u8> drop 不读元素，安全。
+        unsafe { buf.set_len(len) };
         let result = f(&mut buf);
         self.tx.push(buf);
         result
@@ -337,8 +360,10 @@ struct Conn {
     /// 名额已释放，socket 回收时不得重复发/重复计数。
     closed_emitted: bool,
     read_paused: bool,
-    /// 宿主有未被接受的 send 数据，缓冲腾空时需发 Writable。
-    want_writable: bool,
+    /// 宿主未被接受的 send 字节数（0 = 无待发）。发送
+    /// 缓冲腾出足够空间（见 scan_conn 阈值）时发 Writable；
+    /// 只记字节数不记数据本身，数据仍由宿主持有。
+    want_writable_bytes: usize,
     aborted_by_us: bool,
     prev_state: tcp::State,
     /// 已知四元组（announce 后填），供 SYN 去重/上限判断。
@@ -362,11 +387,19 @@ pub struct Kernel {
     sockets: SocketSet<'static>,
     conns: Vec<Conn>,
     /// id → conns 下标；四元组 → 下标；listen 端口 → 备用下标。
-    /// 结构变化（建/删/announce）后重建，热路径只读。
+    /// 结构变化（建/删/announce）时增量维护，热路径只读。
     id_index: FastMap<u64, usize>,
     tuple_index: FastMap<TupleKey, usize>,
     spare_index: FastMap<u16, usize>,
     announced_count: usize,
+    /// listen 备用 socket 数（未 announce 的 conns）。
+    /// 维护计数使「新端口 SYN 是否需回收最旧备用」
+    /// 免于每 SYN 全扫 conns；只在建/announce/删除时增减。
+    spare_count: usize,
+    /// 本轮全扫中 SYN-RECEIVED 连接的最早回收截止
+    /// （scan_all 开始时清零、scan_conn 更新），poll
+    /// 据此算定时器延迟，免于再单独扫一趟 conns。
+    syn_deadline_min: Option<i64>,
     stats: KernelStats,
     events_scratch: Vec<Event>,
     next_id: u64,
@@ -434,6 +467,8 @@ impl Kernel {
             tuple_index: FastMap::default(),
             spare_index: FastMap::default(),
             announced_count: 0,
+            spare_count: 0,
+            syn_deadline_min: None,
             stats: KernelStats::default(),
             events_scratch: Vec::new(),
             next_id: 1,
@@ -463,20 +498,54 @@ impl Kernel {
             })
     }
 
-    /// 结构变化后重建索引（连接建立/关闭/announce 时调用，
-    /// 不在每包路径上）。
-    fn rebuild_indexes(&mut self) {
-        self.id_index.clear();
-        self.tuple_index.clear();
-        self.spare_index.clear();
-        for (i, conn) in self.conns.iter().enumerate() {
-            self.id_index.insert(conn.id, i);
-            if let (Some((src, sp)), Some((dst, dp))) = (conn.src, conn.dst) {
-                self.tuple_index.insert(tuple_key(src, sp, dst, dp), i);
-            } else if !conn.announced {
-                self.spare_index.entry(conn.listen_port).or_insert(i);
+    /// O(1) 删除一条连接：swap_remove 把末尾连接搬到
+    /// idx，只修正被删者与被搬者的索引项。旧实现
+    /// conns.remove（O(n) memmove）+ 三张索引整表重建
+    /// （O(n) 哈希插入），每条连接关闭都付一遍，连接
+    /// churn 高、并发多时是串行队列上的固定税。
+    /// 调用方注意：idx 处换入的是原末尾连接（全扫时
+    /// 它尚未被扫到，同一 idx 继续扫即可，不漏不重）。
+    fn remove_conn(&mut self, idx: usize) -> Conn {
+        let removed = self.conns.swap_remove(idx);
+        self.sockets.remove(removed.handle);
+        self.id_index.remove(&removed.id);
+        if let (Some((src, sp)), Some((dst, dp))) = (removed.src, removed.dst) {
+            let key = tuple_key(src, sp, dst, dp);
+            if self.tuple_index.get(&key) == Some(&idx) {
+                self.tuple_index.remove(&key);
             }
         }
+        if !removed.announced {
+            self.spare_count -= 1;
+            if self.spare_index.get(&removed.listen_port) == Some(&idx) {
+                self.spare_index.remove(&removed.listen_port);
+                // 同端口可能还有另一个未登记的备用（旧备用
+                // 非 Listen 时新建过）：补登记，免得下条 SYN
+                // 再建一个。此扫描仅在此罕见情形发生。
+                if let Some(repl) = self
+                    .conns
+                    .iter()
+                    .position(|c| !c.announced && c.listen_port == removed.listen_port)
+                {
+                    self.spare_index.insert(removed.listen_port, repl);
+                }
+            }
+        }
+        // 被搬到 idx 的原末尾连接：修正其三张索引项。
+        if idx < self.conns.len() {
+            let moved = &self.conns[idx];
+            self.id_index.insert(moved.id, idx);
+            if let (Some((src, sp)), Some((dst, dp))) = (moved.src, moved.dst) {
+                self.tuple_index
+                    .insert(tuple_key(src, sp, dst, dp), idx);
+            }
+            if !moved.announced
+                && self.spare_index.get(&moved.listen_port) == Some(&self.conns.len())
+            {
+                self.spare_index.insert(moved.listen_port, idx);
+            }
+        }
+        removed
     }
 
     /// 喂入一个 TUN 读到的 IP 包。仅 TCP 包应喂入；其余返回 NotTcp。
@@ -526,8 +595,11 @@ impl Kernel {
     /// 驱动定时器（重传、keep-alive、TIME-WAIT、半开回收），
     /// 返回下一次 poll 的建议延迟毫秒数；None 表示无需定时器。
     pub fn poll(&mut self, now_ms: i64) -> Option<i64> {
+        // 全扫一趟同时完成：事件扫描、闲置备用回收、
+        // SYN-RECEIVED 回收截止收集（见 scan_all）。
+        // 宿主每批包后都调 poll 刷新定时器，旧实现在此
+        // 之外再扫两趟 conns（回收 + 半开截止），纯浪费。
         self.pump(now_ms, ScanScope::Full);
-        self.reclaim_idle_spares(now_ms);
         self.trim_idle_capacities();
         let now = Instant::from_millis(now_ms);
         let mut delay = self
@@ -535,15 +607,9 @@ impl Kernel {
             .poll_delay(now, &self.sockets)
             .map(|d| d.total_millis() as i64);
         // 半开回收是内核自有定时器，smoltcp 的 poll_delay 不包含它。
-        for conn in &self.conns {
-            if conn.announced
-                && self.sockets.get::<tcp::Socket>(conn.handle).state()
-                    == tcp::State::SynReceived
-            {
-                let remain = conn.announced_ms + self.config.syn_received_timeout_ms - now_ms;
-                let remain = remain.max(0);
-                delay = Some(delay.map_or(remain, |d| d.min(remain)));
-            }
+        if let Some(deadline) = self.syn_deadline_min {
+            let remain = (deadline - now_ms).max(0);
+            delay = Some(delay.map_or(remain, |d| d.min(remain)));
         }
         delay
     }
@@ -562,7 +628,7 @@ impl Kernel {
             Ok(n) => {
                 self.stats.send_bytes_accepted += n as u64;
                 if n < data.len() {
-                    self.conns[idx].want_writable = true;
+                    self.conns[idx].want_writable_bytes = data.len() - n;
                 }
                 self.pump(now_ms, ScanScope::One(Some(idx)));
                 Some(n)
@@ -571,7 +637,7 @@ impl Kernel {
                 // InvalidState：SYN-RECEIVED 时数据先由宿主排队，
                 // Established 后经 Writable 通知重试；其余状态视为已关闭。
                 if sock.state() == tcp::State::SynReceived {
-                    self.conns[idx].want_writable = true;
+                    self.conns[idx].want_writable_bytes = data.len();
                     Some(0)
                 } else {
                     None
@@ -638,9 +704,7 @@ impl Kernel {
                 // Closed 通常已在进入 TIME-WAIT 时发过并释放
                 // 名额；若尚未扫描到（状态刚变），在此补发，
                 // 保证恰好一次且在新连接 NewConnection 之前。
-                let handle = self.conns[i].handle;
-                self.sockets.remove(handle);
-                let removed = self.conns.remove(i);
+                let removed = self.remove_conn(i);
                 if removed.announced && !removed.closed_emitted {
                     self.announced_count -= 1;
                     self.stats.connections_closed += 1;
@@ -649,7 +713,6 @@ impl Kernel {
                         reason: CloseReason::Normal,
                     });
                 }
-                self.rebuild_indexes();
             } else {
                 // SYN 重传：直接喂包，smoltcp 会重发 SYN-ACK。
                 return Ok(());
@@ -708,37 +771,32 @@ impl Kernel {
             eof_emitted: false,
             closed_emitted: false,
             read_paused: false,
-            want_writable: false,
+            want_writable_bytes: 0,
             aborted_by_us: false,
             prev_state: tcp::State::Listen,
             src: None,
             dst: None,
         });
+        self.spare_count += 1;
         self.id_index.insert(id, idx);
         self.spare_index.entry(port).or_insert(idx);
     }
 
     fn evict_oldest_spare_if_needed(&mut self) {
-        // 一趟扫描计数并记最旧备用下标，不分配临时 Vec。
-        let mut count = 0usize;
-        let mut oldest: Option<usize> = None;
-        for (i, c) in self.conns.iter().enumerate() {
-            if !c.announced
-                && self.sockets.get::<tcp::Socket>(c.handle).state() == tcp::State::Listen
-            {
-                count += 1;
-                if oldest.is_none() {
-                    oldest = Some(i);
-                }
-            }
+        // 计数未达上限直接返回：旧实现每条新端口 SYN
+        // 都全扫 conns 计数，并发多时白扫。达上限才扫
+        // 一趟找最旧备用（conns 顺序即创建序的大致
+        // 顺序，swap_remove 后不严格，但回收哪一个
+        // 备用不影响正确性）。
+        if self.spare_count < MAX_LISTEN_SPARES {
+            return;
         }
-        if count >= MAX_LISTEN_SPARES {
-            if let Some(idx) = oldest {
-                let handle = self.conns[idx].handle;
-                self.sockets.remove(handle);
-                self.conns.remove(idx);
-                self.rebuild_indexes();
-            }
+        let oldest = self.conns.iter().position(|c| {
+            !c.announced
+                && self.sockets.get::<tcp::Socket>(c.handle).state() == tcp::State::Listen
+        });
+        if let Some(idx) = oldest {
+            self.remove_conn(idx);
         }
     }
 
@@ -801,34 +859,6 @@ impl Kernel {
         }
     }
 
-    /// 回收闲置 listen 备用 socket：每个备用预分配
-    /// rx+tx 缓冲（默认 48KB），端口 churn 后长期闲置
-    /// 的备用纯占内存。闲置 >120s 的备用在 poll 时
-    /// 释放（下条同端口 SYN 会重建，正确性不受影响）。
-    fn reclaim_idle_spares(&mut self, now_ms: i64) {
-        const SPARE_IDLE_MS: i64 = 120_000;
-        let mut idx = 0;
-        let mut removed = false;
-        while idx < self.conns.len() {
-            let conn = &self.conns[idx];
-            if !conn.announced
-                && now_ms - conn.created_ms > SPARE_IDLE_MS
-                && self.sockets.get::<tcp::Socket>(conn.handle).state()
-                    == tcp::State::Listen
-            {
-                let handle = conn.handle;
-                self.sockets.remove(handle);
-                self.conns.remove(idx);
-                removed = true;
-            } else {
-                idx += 1;
-            }
-        }
-        if removed {
-            self.rebuild_indexes();
-        }
-    }
-
     /// 回收突发流量后闲置的容器容量：连接/事件/回包容器
     /// 与包缓冲池只涨不缩时，峰值内存会常驻到扩展被
     /// jetsam（上限约 50MB）；poll（定时器路径、非每包）
@@ -873,17 +903,31 @@ impl Kernel {
     }
 
     /// 全扫全部 socket，生成事件并回收已结束连接。
+    /// 同一趟顺带回收闲置 listen 备用（每备用预分配
+    /// rx+tx 缓冲、默认 48KB，闲置 >120s 释放，下条
+    /// 同端口 SYN 重建）并收集 SYN-RECEIVED 回收截止。
     /// 返回是否需要再 poll 一轮。
     fn scan_all(&mut self, now_ms: i64) -> bool {
+        const SPARE_IDLE_MS: i64 = 120_000;
+        self.syn_deadline_min = None;
         let mut needs_repoll = false;
         let mut idx = 0;
         while idx < self.conns.len() {
+            let conn = &self.conns[idx];
+            if !conn.announced
+                && now_ms - conn.created_ms > SPARE_IDLE_MS
+                && self.sockets.get::<tcp::Socket>(conn.handle).state()
+                    == tcp::State::Listen
+            {
+                self.remove_conn(idx);
+                continue;
+            }
             let (repoll, removed) = self.scan_conn(idx, now_ms);
             needs_repoll |= repoll;
             if !removed {
                 idx += 1;
             }
-            // removed 时 conns 已左移，同一 idx 是下一条连接。
+            // removed 时末尾连接换入同一 idx，继续扫它。
         }
         self.flush_events();
         needs_repoll
@@ -932,6 +976,7 @@ impl Kernel {
         {
             let sock = self.sockets.get::<tcp::Socket>(handle);
             if let (Some(local), Some(remote)) = (sock.local_endpoint(), sock.remote_endpoint()) {
+                self.spare_count -= 1;
                 let conn = &mut self.conns[idx];
                 conn.announced = true;
                 conn.announced_ms = now_ms;
@@ -954,35 +999,74 @@ impl Kernel {
             }
         }
 
+        // 半开回收截止收集（poll 算定时器延迟用，
+        // 免单独扫一趟；定向扫描时更新也无妨，poll
+        // 只读全扫后的值）。
+        if self.conns[idx].announced && state == tcp::State::SynReceived {
+            let deadline =
+                self.conns[idx].announced_ms + self.config.syn_received_timeout_ms;
+            self.syn_deadline_min = Some(
+                self.syn_deadline_min
+                    .map_or(deadline, |d| d.min(deadline)),
+            );
+        }
+
         if self.conns[idx].announced {
             // 排空接收数据（背压暂停时跳过）。
             if !self.conns[idx].read_paused {
+                // 排空前队列占用决定是否需要立即发窗口
+                // 更新 ACK：占用不到缓冲一半时对端已知
+                // 窗口仍大于一半、不会被窗口卡住，更新
+                // 搭下一包的 ACK 即可。旧实现每排空一包
+                // 数据就 repoll 一轮（iface.poll 全扫
+                // 全部 socket）再发一个纯窗口更新 ACK，
+                // 上传稳态每包付 2 次 poll + 2 个 ACK。
+                // 占用过半（含暂停期间填满、恢复后排空）
+                // 才立即 repoll 重开窗口。
+                let (queue_before, capacity) = {
+                    let sock = self.sockets.get::<tcp::Socket>(handle);
+                    (sock.recv_queue(), sock.recv_capacity())
+                };
+                let mut drained = 0usize;
                 loop {
                     let sock = self.sockets.get_mut::<tcp::Socket>(handle);
                     if !sock.can_recv() {
                         break;
                     }
-                    // Data Vec 从包缓冲池取（容量复用；
-                    // 所有权交宿主后不回池，池靠 tx/rx
-                    // 回包持续补充）。
+                    // Data Vec：池中缓冲容量够大才复用；
+                    // 池里多是 MTU 大小的包缓冲，拿来装
+                    // 最大 16KB 的 Data 必然 realloc 且
+                    // 白白耗掉一个包缓冲。容量不够时按
+                    // 精确大小分配（所有权交宿主、不回池）。
                     let pool = self.device.pool.clone();
                     match sock.recv(|buf| {
                         let n = buf.len().min(DATA_CHUNK);
-                        let mut data = pool_take(&pool);
+                        let pooled = {
+                            let mut guard = pool.borrow_mut();
+                            match guard.last() {
+                                Some(b) if b.capacity() >= n => guard.pop(),
+                                _ => None,
+                            }
+                        };
+                        let mut data = pooled
+                            .unwrap_or_else(|| Vec::with_capacity(n));
                         data.clear();
                         data.extend_from_slice(&buf[..n]);
                         (n, data)
                     }) {
                         Ok(data) if !data.is_empty() => {
+                            drained += data.len();
                             self.stats.data_bytes_to_host += data.len() as u64;
                             self.events_scratch.push(Event::Data {
                                 id: self.conns[idx].id,
                                 data,
                             });
-                            needs_repoll = true; // 窗口更新 ACK
                         }
                         _ => break,
                     }
+                }
+                if drained > 0 && queue_before * 2 >= capacity {
+                    needs_repoll = true; // 窗口更新 ACK
                 }
             }
             let sock = self.sockets.get::<tcp::Socket>(handle);
@@ -1002,12 +1086,30 @@ impl Kernel {
                     id: self.conns[idx].id,
                 });
             }
-            // 可写通知。
-            if self.conns[idx].want_writable && sock.can_send() {
-                self.conns[idx].want_writable = false;
-                self.events_scratch.push(Event::Writable {
-                    id: self.conns[idx].id,
-                });
+            // 可写通知：等发送缓冲腾出足够空间再通知，
+            // 而不是一有空位就通知。旧实现每个 ACK 腾出
+            // 一个 MSS 就发 Writable，宿主随即 send 一小
+            // 块并触发一轮 pump（iface.poll 全扫全部
+            // socket）只发出一个包，下载稳态形成
+            // ACK→Writable→小 send→单包 的乒乓。阈值取
+            // min(待发字节, 8KB, tx 缓冲一半)：保证
+            // 缓冲排空时必然达到（不会死等），且一次
+            // 通知至少能装下数个 MSS。窗口关闭等情形下
+            // 空间暂不够只是延迟通知，队列继续被 ACK
+            // 腾空后必然跨过阈值。
+            let want = self.conns[idx].want_writable_bytes;
+            if want > 0 && sock.can_send() {
+                let free = sock.send_capacity() - sock.send_queue();
+                let threshold = want
+                    .min(8 * 1024)
+                    .min(self.config.tx_buffer_size / 2)
+                    .max(1);
+                if free >= threshold || sock.send_queue() == 0 {
+                    self.conns[idx].want_writable_bytes = 0;
+                    self.events_scratch.push(Event::Writable {
+                        id: self.conns[idx].id,
+                    });
+                }
             }
         }
 
@@ -1052,19 +1154,16 @@ impl Kernel {
             }
             // Closed socket 的 RST（如有）已在本轮 pump 的 poll
             // egress 阶段发出，此时移除安全。
-            self.sockets.remove(handle);
-            self.conns.remove(idx);
-            self.rebuild_indexes();
+            self.remove_conn(idx);
             return (needs_repoll, true);
         }
         self.conns[idx].prev_state = state;
         if structure_changed {
             // announce 不改变 conns 下标，只需增量登记四元组
             // 并摘掉该端口的备用登记（本 socket 已不是备用，
-            // 下一条同端口 SYN 要能新建备用）。旧实现每条
-            // 连接建立都整表重建三张索引（O(连接数) 哈希
-            // 插入），连接 churn 高时白白烧串行队列；
-            // 只有删除（下标左移）才需要 rebuild_indexes。
+            // 下一条同端口 SYN 要能新建备用）。连接删除走
+            // remove_conn 的 O(1) swap_remove + 增量修正，
+            // 全程无整表重建。
             let conn = &self.conns[idx];
             if let (Some((src, sp)), Some((dst, dp))) = (conn.src, conn.dst) {
                 self.tuple_index

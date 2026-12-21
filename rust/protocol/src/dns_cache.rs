@@ -30,11 +30,22 @@ struct Entry {
     inserted: Instant,
 }
 
-fn cache() -> &'static Mutex<HashMap<(String, u16), Entry>> {
+/// 两级表 host -> port -> Entry：命中查找可用借用的
+/// &str 做键（host 已是小写时零分配；此前
+/// (host.to_ascii_lowercase(), port) 元组键每次查找
+/// 都分配一个 String）。
+fn cache(
+) -> &'static Mutex<HashMap<String, HashMap<u16, Entry>>> {
     static CACHE: std::sync::OnceLock<
-        Mutex<HashMap<(String, u16), Entry>>,
+        Mutex<HashMap<String, HashMap<u16, Entry>>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn entry_count(
+    guard: &HashMap<String, HashMap<u16, Entry>>,
+) -> usize {
+    guard.values().map(|ports| ports.len()).sum()
 }
 
 /// 解析 host:port 为地址列表（缓存命中直接返回）。
@@ -44,9 +55,19 @@ pub async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     // 主机名大小写不敏感；统一小写做键，避免重复条目。
-    let key = (host.to_ascii_lowercase(), port);
+    // 已是小写（绝大多数配置）时借用原串查找，不分配。
+    let lowered;
+    let key: &str =
+        if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowered = host.to_ascii_lowercase();
+            &lowered
+        } else {
+            host
+        };
     if let Ok(guard) = cache().lock() {
-        if let Some(entry) = guard.get(&key) {
+        if let Some(entry) =
+            guard.get(key).and_then(|ports| ports.get(&port))
+        {
             if entry.inserted.elapsed() < TTL {
                 return Ok(entry.addrs.clone());
             }
@@ -63,22 +84,34 @@ pub async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
         return Err(format!("解析 {host} 无结果"));
     }
     if let Ok(mut guard) = cache().lock() {
-        if guard.len() >= MAX_ENTRIES && !guard.contains_key(&key) {
-            guard.retain(|_, e| e.inserted.elapsed() < TTL);
-            if guard.len() >= MAX_ENTRIES {
+        let exists = guard
+            .get(key)
+            .is_some_and(|ports| ports.contains_key(&port));
+        if entry_count(&guard) >= MAX_ENTRIES && !exists {
+            for ports in guard.values_mut() {
+                ports.retain(|_, e| e.inserted.elapsed() < TTL);
+            }
+            guard.retain(|_, ports| !ports.is_empty());
+            if entry_count(&guard) >= MAX_ENTRIES {
                 // 淘汰最旧写入的一条（128 条线性扫描只发生在
                 // 满表写入时，不在命中热路径上）。
-                if let Some(oldest) = guard
+                let oldest = guard
                     .iter()
-                    .min_by_key(|(_, e)| e.inserted)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest);
+                    .flat_map(|(host, ports)| {
+                        ports.iter().map(move |(port, e)| {
+                            (e.inserted, host.clone(), *port)
+                        })
+                    })
+                    .min_by_key(|(inserted, _, _)| *inserted);
+                if let Some((_, host, port)) = oldest {
+                    if let Some(ports) = guard.get_mut(&host) {
+                        ports.remove(&port);
+                    }
                 }
             }
         }
-        guard.insert(
-            key,
+        guard.entry(key.to_string()).or_default().insert(
+            port,
             Entry {
                 addrs: addrs.clone(),
                 inserted: Instant::now(),
@@ -93,8 +126,18 @@ pub fn invalidate(host: &str, port: u16) {
     if host.parse::<IpAddr>().is_ok() {
         return;
     }
+    let lowered;
+    let key: &str =
+        if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowered = host.to_ascii_lowercase();
+            &lowered
+        } else {
+            host
+        };
     if let Ok(mut guard) = cache().lock() {
-        guard.remove(&(host.to_ascii_lowercase(), port));
+        if let Some(ports) = guard.get_mut(key) {
+            ports.remove(&port);
+        }
     }
 }
 

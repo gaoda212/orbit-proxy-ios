@@ -432,7 +432,10 @@ async fn h2_connect_inner(
 ) -> Result<BoxStream, String> {
     let stream = dial_tls(cfg, vec![b"h2".to_vec()]).await?;
     let (mut send_request, connection) =
-        tokio::time::timeout(IO_TIMEOUT, h2::client::handshake(stream))
+        tokio::time::timeout(
+            IO_TIMEOUT,
+            crate::tls_client::h2_client_builder().handshake(stream),
+        )
             .await
             .map_err(|_| "HTTP/2 握手超时".to_string())?
             .map_err(|e| format!("HTTP/2 握手失败：{e}"))?;
@@ -794,7 +797,10 @@ async fn h2_open_udp(
 ) -> Result<H2Udp, String> {
     let stream = dial_tls(cfg, vec![b"h2".to_vec()]).await?;
     let (mut send_request, connection) =
-        tokio::time::timeout(IO_TIMEOUT, h2::client::handshake(stream))
+        tokio::time::timeout(
+            IO_TIMEOUT,
+            crate::tls_client::h2_client_builder().handshake(stream),
+        )
             .await
             .map_err(|_| "HTTP/2 握手超时".to_string())?
             .map_err(|e| format!("HTTP/2 握手失败：{e}"))?;

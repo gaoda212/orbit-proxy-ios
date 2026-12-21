@@ -25,17 +25,30 @@ async fn query_async(
             .await
             .map_err(|e| format!("DoH3 {e}"))?[0]
     };
-    let roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("TLS 版本：{e}"))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    // TLS 配置进程级缓存：此前每查询克隆整表
+    // webpki-roots 并新建会话恢复缓存。clone 共享
+    // 票据 store，同服务器重复查询可走会话恢复。
+    static TLS: std::sync::OnceLock<
+        Result<rustls::ClientConfig, String>,
+    > = std::sync::OnceLock::new();
+    let tls = TLS
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let mut tls = rustls::ClientConfig::builder_with_provider(
+                Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ),
+            )
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS 版本：{e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            Ok(tls)
+        })
+        .clone()?;
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| format!("TLS 配置失败：{e}"))?;
     let client = quinn::ClientConfig::new(Arc::new(quic_tls));

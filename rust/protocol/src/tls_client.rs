@@ -385,7 +385,64 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
     }
 }
 
+/// ClientConfig 缓存键（client_random 除外，见下）。
+type TlsConfigKey = (bool, Option<[u8; 32]>, Option<Vec<u8>>, Vec<Vec<u8>>);
+
+fn tls_config_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<TlsConfigKey, Arc<rustls::ClientConfig>>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                TlsConfigKey,
+                Arc<rustls::ClientConfig>,
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()))
+}
+
+/// 构造（或复用）rustls ClientConfig。
+///
+/// 此前每次建连新建 config：webpki-roots 整表克隆一遍，且
+/// rustls 默认的会话恢复票据缓存随 config 一起新建——票据
+/// 永远跨不过一次连接，会话恢复实际从未发生。按校验模式
+/// + ALPN 缓存共享 config 后，roots 只建一次、同类连接
+/// 共享票据缓存（TLS1.3 PSK 省证书链传输与校验 CPU，
+/// TLS1.2 恢复省一 RTT）。缓存上限 16 条，超限整体清空
+/// （配置种类本就个位数，清空重建代价可忽略）。
+///
+/// client_random（crafted）不走缓存：其 provider 带全局
+/// armed 状态机，且与 PSK 恢复的交互未经实测，保持原
+/// 每次新建语义。
 pub fn build_rustls_config(opts: &TlsOptions) -> Arc<rustls::ClientConfig> {
+    if opts.client_random.is_none() {
+        let key: TlsConfigKey = (
+            opts.skip_cert_verify,
+            opts.pin_sha256,
+            opts.cert_der.clone(),
+            opts.alpn.clone(),
+        );
+        if let Ok(cache) = tls_config_cache().lock() {
+            if let Some(config) = cache.get(&key) {
+                return config.clone();
+            }
+        }
+        let config = build_rustls_config_uncached(opts);
+        if let Ok(mut cache) = tls_config_cache().lock() {
+            if cache.len() >= 16 {
+                cache.clear();
+            }
+            cache.insert(key, config.clone());
+        }
+        return config;
+    }
+    build_rustls_config_uncached(opts)
+}
+
+fn build_rustls_config_uncached(
+    opts: &TlsOptions,
+) -> Arc<rustls::ClientConfig> {
     let builder =
         rustls::ClientConfig::builder_with_provider(provider_for(opts))
     .with_safe_default_protocol_versions()
@@ -413,6 +470,25 @@ pub fn build_rustls_config(opts: &TlsOptions) -> Arc<rustls::ClientConfig> {
     };
     config.alpn_protocols = opts.alpn.clone();
     Arc::new(config)
+}
+
+/// 数据面 HTTP/2 客户端 builder（h2 CONNECT / Naive /
+/// CONNECT-UDP / gRPC 隧道共用）。
+///
+/// h2 crate 默认流窗口与连接窗口均为 65535：回程吞吐被
+/// 窗口/RTT 封顶（200ms RTT 时约 2.6Mbps），与链路带宽
+/// 无关。流窗口 1MiB、连接窗口 4MiB 后，200ms RTT 下
+/// 单流上限约 40Mbps、连接合计约 160Mbps；窗口是信用额
+/// 度而非预分配，实际缓冲只随对端发送与本地消费速度差
+/// 增长，且各接收点均逐块 release_capacity，连接级
+/// 4MiB 封顶防多流叠加吃满扩展内存。
+/// TrustTunnel 不用此 builder：其规范 §3.1 固定流窗口
+/// 131072（Chrome 指纹），保持原样。
+pub fn h2_client_builder() -> h2::client::Builder {
+    let mut builder = h2::client::Builder::new();
+    builder.initial_window_size(1024 * 1024);
+    builder.initial_connection_window_size(4 * 1024 * 1024);
+    builder
 }
 
 async fn connect_one(
@@ -809,5 +885,34 @@ mod tests {
         let sid_len = hello[43] as usize;
         assert_eq!(sid_len, 32);
         assert_ne!(&hello[44..76], &crafted[..], "session_id 独立随机");
+    }
+
+    #[test]
+    fn rustls_config_cached_and_shared() {
+        let opts = TlsOptions {
+            skip_cert_verify: true,
+            alpn: vec![b"h2".to_vec()],
+            ..Default::default()
+        };
+        let a = build_rustls_config(&opts);
+        let b = build_rustls_config(&opts);
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "同类 opts 应共享 ClientConfig（票据缓存随之共享）"
+        );
+        let other = TlsOptions {
+            alpn: vec![b"http/1.1".to_vec()],
+            ..opts.clone()
+        };
+        assert!(!Arc::ptr_eq(&a, &build_rustls_config(&other)));
+        // crafted client_random 不走缓存。
+        let crafted = TlsOptions {
+            client_random: Some([7u8; 32]),
+            ..opts.clone()
+        };
+        assert!(!Arc::ptr_eq(
+            &build_rustls_config(&crafted),
+            &build_rustls_config(&crafted)
+        ));
     }
 }

@@ -51,7 +51,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
     private var timerRefreshScheduled = false
     /// 同步可读的「是否接受 TCP 包」标志（handleTCPPacket 在任意
     /// 线程调用，不能 queue.sync 读 running 以免阻塞包泵）。
-    private let acceptingLock = NSLock()
+    /// 与入站队列共用 inboundLock：每包只加一次锁。
     private var acceptingPackets = false
     /// 入站包批量队列（任意线程投递、queue 上整批排空）：
     /// 此前每包一个 queue.async 块且无上限，包泵快于内核时
@@ -151,11 +151,11 @@ final class Tun2SocksBridge: @unchecked Sendable {
     func handleTCPPacket(_ packet: Data) -> Bool {
         guard Self.isTCPPacket(packet) else { return false }
         #if TUN2SOCKS_ENABLED
-        acceptingLock.lock()
-        let accepting = acceptingPackets
-        acceptingLock.unlock()
-        guard accepting else { return false }
         inboundLock.lock()
+        guard acceptingPackets else {
+            inboundLock.unlock()
+            return false
+        }
         if pendingPackets.count >= Self.maxPendingPackets
             || pendingBytes + packet.count > Self.maxPendingBytes {
             inboundLock.unlock()
@@ -220,6 +220,11 @@ final class Tun2SocksBridge: @unchecked Sendable {
         inboundLock.lock()
         let batch = pendingPackets
         pendingPackets = []
+        if batch.count >= 32 {
+            // 大批排空后预留容量，免下一批 append 逐级扩容。
+            pendingPackets.reserveCapacity(
+                min(batch.count, Self.maxPendingPackets))
+        }
         pendingBytes = 0
         drainScheduled = false
         inboundLock.unlock()
@@ -474,9 +479,9 @@ final class Tun2SocksBridge: @unchecked Sendable {
     }
 
     private func setAccepting(_ value: Bool) {
-        acceptingLock.lock()
+        inboundLock.lock()
         acceptingPackets = value
-        acceptingLock.unlock()
+        inboundLock.unlock()
     }
 
     /// 经 queue abort 一条连接（回调/Task 上调用均安全）。

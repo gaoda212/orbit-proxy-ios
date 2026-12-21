@@ -55,6 +55,8 @@ final class OnceContinuation<T>: @unchecked Sendable {
 actor AsyncMutex {
     private var locked = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    /// 队首下标（免 removeFirst 的 O(n) 搬移，摊销压实）。
+    private var waiterHead = 0
 
     func acquire() async {
         if !locked { locked = true; return }
@@ -63,10 +65,20 @@ actor AsyncMutex {
     }
 
     func release() {
-        if waiters.isEmpty {
+        if waiterHead >= waiters.count {
             locked = false
         } else {
-            waiters.removeFirst().resume()
+            let waiter = waiters[waiterHead]
+            waiterHead += 1
+            if waiterHead >= waiters.count {
+                waiters.removeAll(keepingCapacity: true)
+                waiterHead = 0
+            } else if waiterHead >= 64,
+                      waiterHead * 2 >= waiters.count {
+                waiters.removeFirst(waiterHead)
+                waiterHead = 0
+            }
+            waiter.resume()
         }
     }
 
@@ -157,44 +169,84 @@ final class NWConnectionStream: ByteStream, @unchecked Sendable {
 /// 握手结束后用 takeBuffered() 交给上层流，避免吞掉同包的隧道数据。
 final class StreamReader: @unchecked Sendable {
     private let stream: any ByteStream
-    private(set) var buffer = Data()
+    /// 底层缓冲 + 队首偏移：消费只推进偏移（摊销压实），
+    /// 此前每次 readExact/readUntil 都 Data(dropFirst)
+    /// 拷贝剩余缓冲（组帧转发 64KB 分片时每片拷贝尾部）。
+    private var storage = Data()
+    private var head = 0
+    /// 已缓冲未消费字节数。
+    var bufferedCount: Int { storage.count - head }
+    /// 兼容旧访问点：未消费部分的切片（共享存储）。
+    var buffer: Data {
+        storage[(storage.startIndex + head)...]
+    }
 
     init(_ stream: any ByteStream) { self.stream = stream }
 
-    /// 精确读 n 字节（对端关闭则抛错）。
-    func readExact(_ n: Int) async throws -> Data {
-        while buffer.count < n {
-            guard let chunk = try await stream.receive() else {
-                throw Upstream.UpstreamError.handshakeFailed("对端关闭（还差 \(n - buffer.count) 字节）")
-            }
-            buffer += chunk
+    private func compactIfNeeded() {
+        if head == storage.count {
+            storage.removeAll(keepingCapacity: true)
+            head = 0
+        } else if head >= 64 * 1024 {
+            storage = Data(storage[(storage.startIndex + head)...])
+            head = 0
         }
-        let out = Data(buffer.prefix(n))
-        buffer = Data(buffer.dropFirst(n))
+    }
+
+    private func consume(_ count: Int) -> Data {
+        let start = storage.startIndex + head
+        let out = Data(storage[start..<(start + count)])
+        head += count
+        compactIfNeeded()
         return out
     }
 
+    /// 精确读 n 字节（对端关闭则抛错）。
+    func readExact(_ n: Int) async throws -> Data {
+        while bufferedCount < n {
+            guard let chunk = try await stream.receive() else {
+                throw Upstream.UpstreamError.handshakeFailed("对端关闭（还差 \(n - bufferedCount) 字节）")
+            }
+            storage += chunk
+        }
+        return consume(n)
+    }
+
     /// 读到分隔符为止（含分隔符），超过 limit 抛错。
+    /// 分隔符搜索从上次未命中位置续扫，不每块重扫全缓冲。
     func readUntil(_ separator: Data, limit: Int) async throws -> Data {
-        while buffer.range(of: separator) == nil {
-            if buffer.count > limit {
+        var searchFrom = 0   // 相对未消费区起点的偏移
+        while true {
+            let view = buffer
+            let searchStart = view.startIndex
+                + min(searchFrom, view.count)
+            if let range = view.range(
+                of: separator,
+                in: searchStart..<view.endIndex) {
+                return consume(
+                    view.distance(from: view.startIndex,
+                                  to: range.upperBound))
+            }
+            if view.count > limit {
                 throw Upstream.UpstreamError.handshakeFailed("响应头过大（超过 \(limit) 字节）")
             }
+            // 下轮只需从尾部 separator.count-1 处续扫
+            // （分隔符可能跨块边界）。
+            searchFrom = max(0, view.count
+                             - max(0, separator.count - 1))
             guard let chunk = try await stream.receive() else {
                 throw Upstream.UpstreamError.handshakeFailed("对端关闭（响应头未读完）")
             }
-            buffer += chunk
+            storage += chunk
         }
-        let end = buffer.range(of: separator)!.upperBound
-        let out = Data(buffer[..<end])
-        buffer = Data(buffer[end...])
-        return out
     }
 
     /// 取走全部已缓冲字节（握手后剩余的隧道数据）。
     func takeBuffered() -> Data {
-        defer { buffer = Data() }
-        return buffer
+        let out = Data(buffer)
+        storage.removeAll(keepingCapacity: false)
+        head = 0
+        return out
     }
 }
 
@@ -274,8 +326,25 @@ enum ProxyAddress {
 
 enum ProxyRandom {
     /// 系统 CSPRNG（salt / WS mask / Sec-WebSocket-Key 用）。
+    /// 按 UInt64 批量取随机数（此前逐字节
+    /// UInt8.random，SS UDP 每包 salt 16-32 次调用）。
     static func bytes(_ count: Int) -> Data {
+        guard count > 0 else { return Data() }
         var rng = SystemRandomNumberGenerator()
-        return Data((0..<count).map { _ in UInt8.random(in: UInt8.min...UInt8.max, using: &rng) })
+        var data = Data(count: count)
+        data.withUnsafeMutableBytes { raw in
+            let buffer = raw.bindMemory(to: UInt8.self)
+            var offset = 0
+            while offset < count {
+                var value = rng.next()
+                let take = min(8, count - offset)
+                for _ in 0..<take {
+                    buffer[offset] = UInt8(value & 0xFF)
+                    value >>= 8
+                    offset += 1
+                }
+            }
+        }
+        return data
     }
 }

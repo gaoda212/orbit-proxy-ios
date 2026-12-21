@@ -351,6 +351,9 @@ final class UDPAssociation: @unchecked Sendable {
         }
     }
     private var sessions: [String: Session] = [:]
+    /// 空闲扫描节流时刻（lock 保护）：此前每数据报
+    /// 全表扫描+filter 分配，会话多时压在收包路径。
+    private var lastSweepAt = Date.distantPast
 
     init(engine: RuleEngine) { self.engine = engine }
 
@@ -726,12 +729,18 @@ final class UDPAssociation: @unchecked Sendable {
         }
     }
 
-    /// 机会式清理空闲会话（每包顺带扫一遍，表上限 256
-    /// 扫描成本可忽略；不另起定时器）。
+    /// 机会式清理空闲会话（5 秒至多扫一遍全表；
+    /// 空闲超时 120 秒，节流不影响回收时效量级）。
     private func sweepIdleSessions(except flowKey: String) {
-        let deadline = Date().addingTimeInterval(
-            -Self.idleTimeout)
+        let now = Date()
         lock.lock()
+        guard now.timeIntervalSince(lastSweepAt) >= 5 else {
+            lock.unlock()
+            return
+        }
+        lastSweepAt = now
+        let deadline = now.addingTimeInterval(
+            -Self.idleTimeout)
         let idle = sessions.values.filter {
             $0.flowKey != flowKey
                 && $0.lastActivity < deadline

@@ -32,7 +32,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use bytes::{Buf, BytesMut};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
@@ -154,31 +155,27 @@ impl Cipher {
     ) -> Vec<u8> {
         self.expand_label(secret, label, transcript_hash, self.hash_len())
     }
-    pub(crate) fn aead_encrypt(
+    /// 原地 AEAD 加密（detached tag），record 热路径用。
+    pub(crate) fn aead_encrypt_in_place(
         &self,
         key: &[u8],
         nonce: &[u8; 12],
-        plaintext: &[u8],
+        buf: &mut [u8],
         aad: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        let payload = Payload {
-            msg: plaintext,
-            aad,
-        };
-        match self {
+    ) -> Result<[u8; 16], String> {
+        let tag = match self {
             Self::Aes128Sha256 => Aes128Gcm::new_from_slice(key)
                 .map_err(|e| e.to_string())?
-                .encrypt(nonce.into(), payload)
-                .map_err(|_| "AEAD 加密失败".into()),
+                .encrypt_in_place_detached(nonce.into(), aad, buf),
             Self::Aes256Sha384 => Aes256Gcm::new_from_slice(key)
                 .map_err(|e| e.to_string())?
-                .encrypt(nonce.into(), payload)
-                .map_err(|_| "AEAD 加密失败".into()),
+                .encrypt_in_place_detached(nonce.into(), aad, buf),
             Self::ChaChaSha256 => ChaCha20Poly1305::new_from_slice(key)
                 .map_err(|e| e.to_string())?
-                .encrypt(nonce.into(), payload)
-                .map_err(|_| "AEAD 加密失败".into()),
+                .encrypt_in_place_detached(nonce.into(), aad, buf),
         }
+        .map_err(|_| "AEAD 加密失败".to_string())?;
+        Ok(tag.as_slice().try_into().expect("AEAD tag 16 字节"))
     }
     pub(crate) fn aead_decrypt(
         &self,
@@ -270,17 +267,41 @@ impl RecordState {
         content_type: u8,
         content: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let mut inner = content.to_vec();
-        inner.push(content_type);
-        let record_len = inner.len() + 16;
-        let mut header = vec![23u8, 0x03, 0x03];
-        header.extend_from_slice(&(record_len as u16).to_be_bytes());
+        let mut out = Vec::with_capacity(5 + content.len() + 1 + 16);
+        self.encrypt_record_into(content_type, content, &mut out)?;
+        Ok(out)
+    }
+
+    /// encrypt_record 的追加版：直接在 out 尾部原地加密
+    /// （单次分配、明文只拷贝一次；此前 inner/header/
+    /// ciphertext 三个 Vec 拼接）。多 record 可拼进同一
+    /// out 一次 write_all。
+    pub(crate) fn encrypt_record_into(
+        &mut self,
+        content_type: u8,
+        content: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let record_len = content.len() + 1 + 16;
+        let mut header = [23u8, 0x03, 0x03, 0, 0];
+        header[3..].copy_from_slice(
+            &(record_len as u16).to_be_bytes(),
+        );
+        out.reserve(5 + record_len);
+        out.extend_from_slice(&header);
+        let start = out.len();
+        out.extend_from_slice(content);
+        out.push(content_type);
         let nonce = self.nonce();
-        let ciphertext =
-            self.cipher.aead_encrypt(&self.key, &nonce, &inner, &header)?;
+        let tag = self.cipher.aead_encrypt_in_place(
+            &self.key,
+            &nonce,
+            &mut out[start..],
+            &header,
+        )?;
         self.seq += 1;
-        header.extend_from_slice(&ciphertext);
-        Ok(header)
+        out.extend_from_slice(&tag);
+        Ok(())
     }
     /// 解密一条 application_data record，返回 (content_type, content)。
     pub(crate) fn decrypt_record(
@@ -289,7 +310,7 @@ impl RecordState {
         ciphertext: &[u8],
     ) -> Result<(u8, Vec<u8>), String> {
         let nonce = self.nonce();
-        let plain =
+        let mut plain =
             self.cipher
                 .aead_decrypt(&self.key, &nonce, ciphertext, header)?;
         self.seq += 1;
@@ -301,7 +322,9 @@ impl RecordState {
         if end == 0 {
             return Err("TLS record 内层明文为空".into());
         }
-        Ok((plain[end - 1], plain[..end - 1].to_vec()))
+        let content_type = plain[end - 1];
+        plain.truncate(end - 1);
+        Ok((content_type, plain))
     }
     pub(crate) fn update_secret(&mut self) {
         let next = self.cipher.expand_label(
@@ -316,7 +339,7 @@ impl RecordState {
 
 /// 带缓冲的 record 读取（容忍任意 TCP 分片/粘包）。
 pub(crate) struct RecordReader {
-    pub(crate) buf: Vec<u8>,
+    pub(crate) buf: BytesMut,
     /// 握手阶段读超时；应用数据阶段置 None（长连接空闲
     /// 不应被 15s 读超时杀死，互通实测）。
     pub(crate) timeout: Option<std::time::Duration>,
@@ -325,7 +348,7 @@ pub(crate) struct RecordReader {
 impl RecordReader {
     pub(crate) fn new() -> Self {
         Self {
-            buf: Vec::new(),
+            buf: BytesMut::new(),
             timeout: Some(IO_TIMEOUT),
         }
     }
@@ -348,19 +371,24 @@ impl RecordReader {
                     let mut header = [0u8; 5];
                     header.copy_from_slice(&self.buf[..5]);
                     let payload = self.buf[5..5 + len].to_vec();
-                    self.buf.drain(..5 + len);
+                    // advance 游标 O(1)，此前 Vec::drain
+                    // 每 record 把残留字节整体 memmove。
+                    self.buf.advance(5 + len);
                     return Ok(Some((header, payload)));
                 }
             }
-            let mut chunk = [0u8; 16384];
+            // 直接读入 buf 空余容量，免栈上 chunk 中转拷贝。
+            if self.buf.capacity() - self.buf.len() < 16384 {
+                self.buf.reserve(16384);
+            }
             let n = match self.timeout {
                 Some(limit) => tokio::time::timeout(
                     limit,
-                    stream.read(&mut chunk),
+                    stream.read_buf(&mut self.buf),
                 )
                 .await
                 .map_err(|_| "读取 TLS record 超时".to_string())?,
-                None => stream.read(&mut chunk).await,
+                None => stream.read_buf(&mut self.buf).await,
             }
             .map_err(|e| format!("读取 TLS record 失败：{e}"))?;
             if n == 0 {
@@ -369,7 +397,6 @@ impl RecordReader {
                 }
                 return Err("TLS record 被截断（对端关闭）".into());
             }
-            self.buf.extend_from_slice(&chunk[..n]);
         }
     }
 
@@ -390,7 +417,7 @@ impl RecordReader {
         let mut header = [0u8; 5];
         header.copy_from_slice(&self.buf[..5]);
         let payload = self.buf[5..5 + len].to_vec();
-        self.buf.drain(..5 + len);
+        self.buf.advance(5 + len);
         Some((header, payload))
     }
 }
@@ -1330,20 +1357,25 @@ pub struct RealityWriteHalf {
 
 impl RealityWriteCore {
     async fn write_all_inner(&self, data: &[u8]) -> Result<(), String> {
-        for chunk in data.chunks(16384) {
-            let record = self
-                .client_state
-                .lock()
-                .unwrap()
-                .encrypt_record(23, chunk)?;
-            let mut tcp = self.tcp_write.lock().await;
-            tokio::time::timeout(IO_TIMEOUT, tcp.write_all(&record))
-                .await
-                .map_err(|_| "发送 REALITY 应用数据超时".to_string())?
-                .map_err(|e| {
-                    format!("发送 REALITY 应用数据失败：{e}")
-                })?;
+        // 全部 record 先拼进一个缓冲再一次 write_all：
+        // 此前每 16KiB 一次 tcp 锁 + timeout 定时器 +
+        // write 系统调用。超时语义由「每 record 15s」
+        // 变为「整批 15s」，调用方单批有界（泵批处理
+        // <=256KiB 量级），不会误杀正常慢写。
+        let mut out = Vec::with_capacity(data.len() + 64);
+        {
+            let mut state = self.client_state.lock().unwrap();
+            for chunk in data.chunks(16384) {
+                state.encrypt_record_into(23, chunk, &mut out)?;
+            }
         }
+        let mut tcp = self.tcp_write.lock().await;
+        tokio::time::timeout(IO_TIMEOUT, tcp.write_all(&out))
+            .await
+            .map_err(|_| "发送 REALITY 应用数据超时".to_string())?
+            .map_err(|e| {
+                format!("发送 REALITY 应用数据失败：{e}")
+            })?;
         Ok(())
     }
 
@@ -2362,7 +2394,7 @@ async fn run_tcp_grpc(
         let (read_half, write_half) = stream.split();
         let io = tokio::io::join(read_half, write_half);
         let (mut send_request, connection) =
-            h2::client::handshake(io)
+            crate::tls_client::h2_client_builder().handshake(io)
                 .await
                 .map_err(|e| format!("gRPC HTTP/2 握手失败：{e}"))?;
         tokio::spawn(async move {

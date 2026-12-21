@@ -100,3 +100,12 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.aes-gcm]
 opt-level = 3
+# tun2socks 内核同理是每包必经路径（窥探/索引/扫描/拷贝），
+# 此前漏了它、一直在 opt-level="s" 下跑。
+[profile.release.package.tun2socks]
+opt-level = 3
+# 自有协议泵/编解码同理每块必经，此前也漏在 "s" 下。
+[profile.release.package.orbit-protocol]
+opt-level = 3
+[profile.release.package.orbit-rust]
+opt-level = 3

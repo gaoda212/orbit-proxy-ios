@@ -194,6 +194,11 @@ public enum TrafficStore {
             return
         }
         pending.append(record)
+        if pending.count > 1024 {
+            // 落盘异常阻塞时丢最旧诊断记录，
+            // 防待写批无界积压占扩展内存。
+            pending.removeFirst(pending.count - 1024)
+        }
         let shouldFlushNow = pending.count >= flushBatchSize
         let shouldSchedule = !flushScheduled && !shouldFlushNow
         if shouldSchedule { flushScheduled = true }

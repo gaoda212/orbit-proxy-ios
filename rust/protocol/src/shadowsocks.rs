@@ -51,9 +51,10 @@ use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305, XNonce};
+use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::chain::BoxStream;
@@ -297,6 +298,7 @@ pub async fn open_udp_transform(
         socket,
         inner: UdpInner::from_prepared(&prepared),
         transform: transform.map(std::sync::Mutex::new),
+        addr_cache: std::sync::Mutex::new(None),
     })
 }
 
@@ -309,6 +311,51 @@ pub struct SsUdp {
     socket: tokio::net::UdpSocket,
     inner: UdpInner,
     transform: Option<std::sync::Mutex<BoxPlainTransform>>,
+    /// 最近目标的地址头缓存：UDP 会话目标通常固定，
+    /// 免每包解析 IP/分配地址头。锁只在同步编码期间持有。
+    addr_cache: std::sync::Mutex<Option<(String, u16, Vec<u8>)>>,
+}
+
+/// SS UDP 接收缓冲池：每包 vec![0u8; 65535] 分配并清零
+/// 64KiB，且 legacy_pump 的 select 每轮重建 recv future
+/// 并 poll，发送轮次也会白付这笔分配+memset。池化复用
+/// 上限 8 个（512KiB 封顶），超限直接释放。
+fn udp_recv_buf_take() -> Vec<u8> {
+    udp_recv_pool()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.pop())
+        .unwrap_or_else(|| vec![0u8; 65535])
+}
+
+fn udp_recv_buf_return(buf: Vec<u8>) {
+    let pool = udp_recv_pool();
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() < 8 {
+            guard.push(buf);
+        }
+    }
+}
+
+/// 接收缓冲守卫：drop 即归还池。legacy_pump 的 select
+/// 在发送分支胜出时丢弃 recv future，缓冲若只是局部
+/// 变量会随之释放、池被逐轮耗空；守卫保证取消路径
+/// 同样归还。
+struct UdpRecvBuf(Vec<u8>);
+
+impl Drop for UdpRecvBuf {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            udp_recv_buf_return(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+fn udp_recv_pool() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<Vec<Vec<u8>>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 impl SsUdp {
@@ -318,12 +365,25 @@ impl SsUdp {
         port: u16,
         data: &[u8],
     ) -> Result<(), String> {
-        let address_header = encode_address(host, port)?;
-        let packet = self.inner.encode(
-            &address_header,
-            data,
-            self.transform.as_ref(),
-        )?;
+        let packet = {
+            let mut cache = self
+                .addr_cache
+                .lock()
+                .map_err(|_| "ss UDP 地址缓存锁中毒".to_string())?;
+            let hit = matches!(
+                cache.as_ref(),
+                Some((h, p, _)) if h == host && *p == port
+            );
+            if !hit {
+                *cache = Some((
+                    host.to_string(),
+                    port,
+                    encode_address(host, port)?,
+                ));
+            }
+            let header = &cache.as_ref().unwrap().2;
+            self.inner.encode(header, data, self.transform.as_ref())?
+        };
         let sent = self
             .socket
             .send(&packet)
@@ -339,13 +399,13 @@ impl SsUdp {
     }
 
     pub async fn recv(&self) -> Result<(String, u16, Vec<u8>), String> {
-        let mut buf = vec![0u8; 65535];
-        let n = self
-            .socket
-            .recv(&mut buf)
-            .await
-            .map_err(|e| format!("ss UDP 接收失败：{e}"))?;
-        self.inner.decode(&buf[..n], self.transform.as_ref())
+        let mut buf = UdpRecvBuf(udp_recv_buf_take());
+        match self.socket.recv(&mut buf.0).await {
+            Ok(n) => {
+                self.inner.decode(&buf.0[..n], self.transform.as_ref())
+            }
+            Err(e) => Err(format!("ss UDP 接收失败：{e}")),
+        }
     }
 }
 
@@ -1457,6 +1517,115 @@ fn aead_open(
     })
 }
 
+/// AEAD 原地 seal：buf 明文就地变密文，返回 tag。
+/// TCP 分块热路径用，免 aead_seal 的整块分配+拷贝。
+fn aead_seal_in_place(
+    cipher: CipherKind,
+    key: &[u8],
+    nonce: &[u8; 12],
+    buf: &mut [u8],
+) -> Result<[u8; TAG_LEN], String> {
+    let tag = match cipher {
+        CipherKind::Aes128 => Aes128Gcm::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .encrypt_in_place_detached(nonce.into(), &[], buf),
+        CipherKind::Aes256 => Aes256Gcm::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .encrypt_in_place_detached(nonce.into(), &[], buf),
+        CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .encrypt_in_place_detached(nonce.into(), &[], buf),
+        CipherKind::Aes192 => {
+            aes_gcm_ctr_in_place(key, nonce, buf);
+            return Ok(aes_gcm_tag(key, nonce, buf));
+        }
+        CipherKind::XChaCha => {
+            let mut xnonce = [0u8; 24];
+            xnonce[..12].copy_from_slice(nonce);
+            XChaCha20Poly1305::new_from_slice(key)
+                .map_err(|e| e.to_string())?
+                .encrypt_in_place_detached(
+                    XNonce::from_slice(&xnonce),
+                    &[],
+                    buf,
+                )
+        }
+    }
+    .map_err(|_| "ss AEAD 加密失败".to_string())?;
+    Ok(tag.as_slice().try_into().expect("AEAD tag 16 字节"))
+}
+
+/// AEAD 原地 open：buf 密文（不含 tag）就地变明文。
+/// tag 校验失败报错；失败时 buf 内容未定义（会话随即
+/// 以错误终止，不再使用）。
+fn aead_open_in_place(
+    cipher: CipherKind,
+    key: &[u8],
+    nonce: &[u8; 12],
+    buf: &mut [u8],
+    tag: &[u8],
+    what: &str,
+) -> Result<(), String> {
+    if tag.len() != TAG_LEN {
+        return Err(format!("ss {what}过短"));
+    }
+    let result = match cipher {
+        CipherKind::Aes128 => Aes128Gcm::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .decrypt_in_place_detached(
+                nonce.into(),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<Aes128Gcm>::from_slice(tag),
+            ),
+        CipherKind::Aes256 => Aes256Gcm::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .decrypt_in_place_detached(
+                nonce.into(),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<Aes256Gcm>::from_slice(tag),
+            ),
+        CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
+            .map_err(|e| e.to_string())?
+            .decrypt_in_place_detached(
+                nonce.into(),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<ChaCha20Poly1305>::from_slice(tag),
+            ),
+        CipherKind::Aes192 => {
+            let expected = aes_gcm_tag(key, nonce, buf);
+            let mut diff = 0u8;
+            for i in 0..TAG_LEN {
+                diff |= expected[i] ^ tag[i];
+            }
+            if diff != 0 {
+                return Err(format!(
+                    "ss {what}解密校验失败（密码或 encrypt-method 可能不正确）"
+                ));
+            }
+            aes_gcm_ctr_in_place(key, nonce, buf);
+            return Ok(());
+        }
+        CipherKind::XChaCha => {
+            let mut xnonce = [0u8; 24];
+            xnonce[..12].copy_from_slice(nonce);
+            XChaCha20Poly1305::new_from_slice(key)
+                .map_err(|e| e.to_string())?
+                .decrypt_in_place_detached(
+                    XNonce::from_slice(&xnonce),
+                    &[],
+                    buf,
+                    aes_gcm::aead::Tag::<XChaCha20Poly1305>::from_slice(tag),
+                )
+        }
+    };
+    result.map_err(|_| {
+        format!("ss {what}解密校验失败（密码或 encrypt-method 可能不正确）")
+    })
+}
+
 /// 自研 AES-GCM（NIST SP 800-38D，无 AAD）：aes-gcm crate
 /// 只导出 Aes128Gcm/Aes256Gcm 别名，aes-192-gcm 走此路径
 /// （基于本文件 AES 单块）。与 crate 实现的等价性由单元
@@ -1499,22 +1668,27 @@ fn aes_gcm_open_manual(
 /// GCM CTR：计数器块 nonce || counter32（大端），明文块从
 /// counter=2 起。
 fn aes_gcm_ctr(key: &[u8], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
+    let mut out = data.to_vec();
+    aes_gcm_ctr_in_place(key, nonce, &mut out);
+    out
+}
+
+fn aes_gcm_ctr_in_place(
+    key: &[u8],
+    nonce: &[u8; 12],
+    data: &mut [u8],
+) {
     let mut counter: u32 = 2;
-    for chunk in data.chunks(16) {
+    for chunk in data.chunks_mut(16) {
         let mut block = [0u8; 16];
         block[..12].copy_from_slice(nonce);
         block[12..].copy_from_slice(&counter.to_be_bytes());
         counter = counter.wrapping_add(1);
         let keystream = aes_block_encrypt(key, &block);
-        out.extend(
-            chunk
-                .iter()
-                .zip(keystream.iter())
-                .map(|(a, b)| a ^ b),
-        );
+        for (byte, ks) in chunk.iter_mut().zip(keystream.iter()) {
+            *byte ^= ks;
+        }
     }
-    out
 }
 
 fn aes_gcm_tag(
@@ -1684,24 +1858,36 @@ impl LegacyCipher {
     }
 
     fn process(&mut self, data: &[u8], encrypting: bool) -> Vec<u8> {
+        let mut out = data.to_vec();
+        self.process_in_place(&mut out, encrypting);
+        out
+    }
+
+    /// 原地流加密/解密（TCP 热路径免整块分配）。
+    fn process_in_place(&mut self, data: &mut [u8], encrypting: bool) {
         if self.spec.kind == LegacyKind::AesCfb {
-            return self.process_cfb(data, encrypting);
+            self.process_cfb_in_place(data, encrypting);
+            return;
         }
-        let mut out = vec![0u8; data.len()];
-        for (index, &byte) in data.iter().enumerate() {
+        for byte in data.iter_mut() {
             if self.offset >= self.keystream.len() {
                 self.keystream = self.next_keystream_block();
                 self.offset = 0;
             }
-            out[index] = byte ^ self.keystream[self.offset];
+            *byte ^= self.keystream[self.offset];
             self.offset += 1;
         }
-        out
     }
 
-    /// CFB128：keystream = AES(prev ciphertext block)。
-    fn process_cfb(&mut self, data: &[u8], encrypting: bool) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len());
+    /// CFB128：keystream = AES(prev ciphertext block)
+    /// （加密反馈输出密文、解密反馈输入密文，须在覆写
+    /// 前取走输入字节；跨调用分片时反馈累积满 16 字节
+    /// 才换寄存器，分片边界非 16 倍数不失步）。
+    fn process_cfb_in_place(
+        &mut self,
+        data: &mut [u8],
+        encrypting: bool,
+    ) {
         let mut index = 0;
         while index < data.len() {
             if self.offset >= self.keystream.len() {
@@ -1712,28 +1898,22 @@ impl LegacyCipher {
                 self.offset = 0;
             }
             let take = (16 - self.offset).min(data.len() - index);
-            let mut block_out = Vec::with_capacity(take);
+            let mut feedback = [0u8; 16];
             for i in 0..take {
-                block_out
-                    .push(data[index + i] ^ self.keystream[self.offset + i]);
+                let input = data[index + i];
+                let output =
+                    input ^ self.keystream[self.offset + i];
+                feedback[i] = if encrypting { output } else { input };
+                data[index + i] = output;
             }
-            // 反馈：加密用输出密文，解密用输入密文。跨调用分片
-            // 时累积本块已产生的全部密文字节，满 16 即下一块
-            // 反馈寄存器（分片边界非 16 倍数时不失步）。
-            if encrypting {
-                self.cfb_feedback.extend_from_slice(&block_out);
-            } else {
-                self.cfb_feedback
-                    .extend_from_slice(&data[index..index + take]);
-            }
+            self.cfb_feedback
+                .extend_from_slice(&feedback[..take]);
             if self.cfb_feedback.len() == 16 {
                 self.iv = std::mem::take(&mut self.cfb_feedback);
             }
-            out.extend_from_slice(&block_out);
             self.offset += take;
             index += take;
         }
-        out
     }
 
     fn next_keystream_block(&mut self) -> Vec<u8> {
@@ -1909,6 +2089,20 @@ impl Encoder {
 
     /// 加密一个分块（调用方保证 data.len() <= max_chunk()）。
     fn encode(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        self.encode_into(data, &mut out)?;
+        Ok(out)
+    }
+
+    /// encode 的复用缓冲版：out 清空后原地加密写入，
+    /// 容量跨分块复用（SsStream 写缓冲），热路径零分配、
+    /// 明文只拷贝一次进写缓冲。
+    fn encode_into(
+        &mut self,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        out.clear();
         match self {
             Encoder::Aead {
                 method,
@@ -1916,24 +2110,35 @@ impl Encoder {
                 nonce,
                 ..
             } => {
-                let len_bytes = (data.len() as u16).to_be_bytes();
-                let mut out = aead_seal(
+                out.reserve(2 + TAG_LEN + data.len() + TAG_LEN);
+                out.extend_from_slice(
+                    &(data.len() as u16).to_be_bytes(),
+                );
+                let tag = aead_seal_in_place(
                     method.cipher,
                     key,
                     &nonce_bytes(*nonce),
-                    &len_bytes,
+                    &mut out[..2],
                 )?;
                 *nonce += 1;
-                out.extend(aead_seal(
+                out.extend_from_slice(&tag);
+                let start = out.len();
+                out.extend_from_slice(data);
+                let tag = aead_seal_in_place(
                     method.cipher,
                     key,
                     &nonce_bytes(*nonce),
-                    data,
-                )?);
+                    &mut out[start..],
+                )?;
                 *nonce += 1;
-                Ok(out)
+                out.extend_from_slice(&tag);
+                Ok(())
             }
-            Encoder::Legacy(cipher) => Ok(cipher.process(data, true)),
+            Encoder::Legacy(cipher) => {
+                out.extend_from_slice(data);
+                cipher.process_in_place(out, true);
+                Ok(())
+            }
         }
     }
 }
@@ -1986,9 +2191,14 @@ impl Decoder {
 
     /// 推进一格：消耗 wire 前缀，解密明文追加到 plain。
     /// 返回是否消耗了字节（false = 需要更多密文）。
+    ///
+    /// wire 为 BytesMut：advance 推进游标 O(1)，此前
+    /// Vec::drain(..need) 每帧把剩余密文整体 memmove，
+    /// 一次读入多帧时近似平方级搬移；解密原地进行，
+    /// 不再 drain-collect 出 sealed 再分配明文。
     fn step(
         &mut self,
-        wire: &mut Vec<u8>,
+        wire: &mut BytesMut,
         plain: &mut Vec<u8>,
     ) -> Result<bool, String> {
         match self {
@@ -1997,7 +2207,7 @@ impl Decoder {
                     if wire.len() < spec.iv_len {
                         return Ok(false);
                     }
-                    let iv: Vec<u8> = wire.drain(..spec.iv_len).collect();
+                    let iv = wire.split_to(spec.iv_len).to_vec();
                     *cipher = Some(LegacyCipher::new(
                         *spec,
                         key.clone(),
@@ -2008,12 +2218,12 @@ impl Decoder {
                 if wire.is_empty() {
                     return Ok(false);
                 }
-                let chunk = std::mem::take(wire);
-                let decrypted = cipher
+                cipher
                     .as_mut()
                     .expect("legacy cipher")
-                    .process(&chunk, false);
-                plain.extend_from_slice(&decrypted);
+                    .process_in_place(wire, false);
+                plain.extend_from_slice(wire);
+                wire.clear();
                 Ok(true)
             }
             Decoder::Aead {
@@ -2028,8 +2238,7 @@ impl Decoder {
                     if wire.len() < method.key_len {
                         return Ok(false);
                     }
-                    let salt: Vec<u8> =
-                        wire.drain(..method.key_len).collect();
+                    let salt = wire.split_to(method.key_len);
                     *key = Some(if method.is2022 {
                         ss2022_session_subkey(
                             base_key,
@@ -2058,29 +2267,32 @@ impl Decoder {
                     if wire.len() < need {
                         return Ok(false);
                     }
-                    let sealed: Vec<u8> = wire.drain(..need).collect();
-                    let head = aead_open(
+                    let mut tag = [0u8; TAG_LEN];
+                    tag.copy_from_slice(&wire[plain_len..need]);
+                    aead_open_in_place(
                         method.cipher,
                         key.as_deref().expect("recv key"),
                         &nonce_bytes(*nonce),
-                        &sealed,
+                        &mut wire[..plain_len],
+                        &tag,
                         "2022 响应固定头",
                     )?;
                     *nonce += 1;
-                    if head.len() != plain_len || head[0] != 1 {
+                    if wire[0] != 1 {
                         return Err("ss 2022 响应头 type 不符".into());
                     }
-                    validate_timestamp(&head[1..9], now_secs())?;
-                    if head[9..9 + method.key_len] != request_salt[..] {
+                    validate_timestamp(&wire[1..9], now_secs())?;
+                    if wire[9..9 + method.key_len] != request_salt[..] {
                         return Err(
                             "ss 2022 响应头请求 salt 回显不符（疑似重放）"
                                 .into(),
                         );
                     }
                     let len = u16::from_be_bytes([
-                        head[plain_len - 2],
-                        head[plain_len - 1],
+                        wire[plain_len - 2],
+                        wire[plain_len - 1],
                     ]) as usize;
+                    wire.advance(need);
                     *stage = Stage::Payload(len);
                     Ok(true)
                 }
@@ -2089,26 +2301,26 @@ impl Decoder {
                     if wire.len() < need {
                         return Ok(false);
                     }
-                    let sealed: Vec<u8> = wire.drain(..need).collect();
-                    let len_bytes = aead_open(
+                    let mut tag = [0u8; TAG_LEN];
+                    tag.copy_from_slice(&wire[2..need]);
+                    aead_open_in_place(
                         method.cipher,
                         key.as_deref().expect("recv key"),
                         &nonce_bytes(*nonce),
-                        &sealed,
+                        &mut wire[..2],
+                        &tag,
                         "长度块",
                     )?;
                     *nonce += 1;
-                    if len_bytes.len() != 2 {
-                        return Err("ss 长度块解密异常".into());
-                    }
                     let len =
-                        u16::from_be_bytes([len_bytes[0], len_bytes[1]])
+                        u16::from_be_bytes([wire[0], wire[1]])
                             as usize;
                     if !method.is2022 && len > AEAD_MAX_CHUNK {
                         return Err(format!(
                             "ss payload 长度超限：{len}（密码或方法可能不正确）"
                         ));
                     }
+                    wire.advance(need);
                     *stage = Stage::Payload(len);
                     Ok(true)
                 }
@@ -2117,19 +2329,19 @@ impl Decoder {
                     if wire.len() < need {
                         return Ok(false);
                     }
-                    let sealed: Vec<u8> = wire.drain(..need).collect();
-                    let decrypted = aead_open(
+                    let mut tag = [0u8; TAG_LEN];
+                    tag.copy_from_slice(&wire[len..need]);
+                    aead_open_in_place(
                         method.cipher,
                         key.as_deref().expect("recv key"),
                         &nonce_bytes(*nonce),
-                        &sealed,
+                        &mut wire[..len],
+                        &tag,
                         "payload 块",
                     )?;
                     *nonce += 1;
-                    if decrypted.len() != len {
-                        return Err("ss payload 解密长度不符".into());
-                    }
-                    plain.extend_from_slice(&decrypted);
+                    plain.extend_from_slice(&wire[..len]);
+                    wire.advance(need);
                     *stage = Stage::Length;
                     Ok(true)
                 }
@@ -2335,7 +2547,7 @@ struct SsStream {
     transform: Option<BoxPlainTransform>,
     /// plain 是否已过 post_decrypt（防重复变换同一块）。
     plain_transformed: bool,
-    wire: Vec<u8>,
+    wire: BytesMut,
     plain: Vec<u8>,
     plain_pos: usize,
     write_buf: Vec<u8>,
@@ -2361,7 +2573,7 @@ impl SsStream {
             decoder,
             transform,
             plain_transformed: false,
-            wire: Vec::new(),
+            wire: BytesMut::new(),
             plain: Vec::new(),
             plain_pos: 0,
             write_buf: Vec::new(),
@@ -2470,9 +2682,13 @@ impl AsyncRead for SsStream {
                     )));
                 }
             }
-            // 需要更多密文。
-            let mut tmp = [0u8; 16 * 1024];
-            let mut read_buf = ReadBuf::new(&mut tmp);
+            // 需要更多密文：直接读入 wire 空余容量
+            // （此前栈上 16KiB tmp 中转再 extend 拷贝）。
+            if this.wire.capacity() - this.wire.len() < 16 * 1024 {
+                this.wire.reserve(16 * 1024);
+            }
+            let spare = this.wire.spare_capacity_mut();
+            let mut read_buf = ReadBuf::uninit(spare);
             match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf)
             {
                 Poll::Pending => return Poll::Pending,
@@ -2492,7 +2708,10 @@ impl AsyncRead for SsStream {
                             ),
                         )));
                     }
-                    this.wire.extend_from_slice(&tmp[..n]);
+                    // SAFETY: poll_read 已把 n 字节写入
+                    // spare 前缀（ReadBuf filled 契约），
+                    // advance_mut 把它们纳入 wire 长度。
+                    unsafe { this.wire.advance_mut(n) };
                 }
             }
         }
@@ -2532,9 +2751,15 @@ impl AsyncWrite for SsStream {
             .len()
             .min(self.encoder.max_chunk())
             .min(max_input.max(1));
-        let plain = match self.transform.as_deref_mut() {
+        // 无变换时直接以借用切片加密进复用写缓冲，
+        // 不再每块 to_vec 明文 + 新分配密文 Vec。
+        let transformed;
+        let plain: &[u8] = match self.transform.as_deref_mut() {
             Some(transform) => match transform.pre_encrypt(&buf[..take]) {
-                Ok(plain) => plain,
+                Ok(plain) => {
+                    transformed = plain;
+                    &transformed
+                }
                 Err(e) => {
                     return Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -2542,11 +2767,13 @@ impl AsyncWrite for SsStream {
                     )));
                 }
             },
-            None => buf[..take].to_vec(),
+            None => &buf[..take],
         };
-        match self.encoder.encode(&plain) {
-            Ok(wire) => {
-                self.write_buf = wire;
+        let Self {
+            encoder, write_buf, ..
+        } = &mut *self;
+        match encoder.encode_into(plain, write_buf) {
+            Ok(()) => {
                 self.write_pos = 0;
             }
             Err(e) => {
@@ -5559,7 +5786,7 @@ mod tests {
             key: None,
             nonce: 0,
         };
-        let mut buf = wire;
+        let mut buf = BytesMut::from(&wire[..]);
         buf.extend_from_slice(&chunk);
         let mut plain = Vec::new();
         while decoder.step(&mut buf, &mut plain).unwrap() {}

@@ -85,110 +85,168 @@ public enum IPPacket {
 
     /// 解析一个完整的 IP 包（TUN 读到的单个包）。
     /// - Parameter verifyHeaderChecksum: 是否校验 IPv4 头校验和（默认校验）。
+    /// 解析不拷贝整包：头字段经 unsafe buffer 读取，
+    /// payload 为原 Data 切片（共享存储）。此前每包
+    /// [UInt8](data) 全拷贝 + payload 再拷贝，UDP
+    /// 热路径每包两次整包拷贝。
     public static func parse(_ data: Data,
                              verifyHeaderChecksum: Bool = true) throws -> ParsedIPPacket {
-        let bytes = [UInt8](data)
-        guard let first = bytes.first else { throw IPPacketError.tooShort("空包") }
+        guard let first = data.first else {
+            throw IPPacketError.tooShort("空包")
+        }
         switch first >> 4 {
-        case 4: return try parseIPv4(bytes, verifyHeaderChecksum: verifyHeaderChecksum)
-        case 6: return try parseIPv6(bytes)
-        default: throw IPPacketError.badVersion(first >> 4)
+        case 4:
+            return try parseIPv4(data,
+                                 verifyHeaderChecksum:
+                                    verifyHeaderChecksum)
+        case 6:
+            return try parseIPv6(data)
+        default:
+            throw IPPacketError.badVersion(first >> 4)
         }
     }
 
-    private static func parseIPv4(_ b: [UInt8],
+    private static func parseIPv4(_ data: Data,
                                   verifyHeaderChecksum: Bool) throws -> ParsedIPPacket {
-        guard b.count >= 20 else { throw IPPacketError.tooShort("IPv4 头 \(b.count) 字节") }
-        let ihl = Int(b[0] & 0x0F) * 4
-        guard ihl >= 20, ihl <= b.count else {
-            throw IPPacketError.badHeaderLength("IHL=\(ihl)，包长 \(b.count)")
+        let base = data.startIndex
+        return try data.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            guard b.count >= 20 else {
+                throw IPPacketError.tooShort(
+                    "IPv4 头 \(b.count) 字节")
+            }
+            let ihl = Int(b[0] & 0x0F) * 4
+            guard ihl >= 20, ihl <= b.count else {
+                throw IPPacketError.badHeaderLength(
+                    "IHL=\(ihl)，包长 \(b.count)")
+            }
+            let totalLength = Int(b[2]) << 8 | Int(b[3])
+            // totalLength 为 0 出现在某些 TSO 场景，
+            // TUN 包不应出现，按无效处理。
+            guard totalLength >= ihl, totalLength <= b.count else {
+                throw IPPacketError.badTotalLength(
+                    "totalLength=\(totalLength)，包长 \(b.count)")
+            }
+            // 分片：MF 标志（flags 低位）或片偏移非 0。
+            let flagsOffset = Int(b[6]) << 8 | Int(b[7])
+            if flagsOffset & 0x2000 != 0
+                || flagsOffset & 0x1FFF != 0 {
+                throw IPPacketError.fragmented
+            }
+            if verifyHeaderChecksum,
+               internetChecksum(
+                   UnsafeBufferPointer(
+                       start: b.baseAddress, count: ihl)) != 0 {
+                throw IPPacketError.badHeaderChecksum
+            }
+            return ParsedIPPacket(
+                version: 4,
+                protocolNumber: b[9],
+                sourceAddress: Array(b[12..<16]),
+                destinationAddress: Array(b[16..<20]),
+                ttl: b[8],
+                payload: data[(base + ihl)..<(base + totalLength)])
         }
-        let totalLength = Int(b[2]) << 8 | Int(b[3])
-        // totalLength 为 0 出现在某些 TSO 场景，TUN 包不应出现，按无效处理。
-        guard totalLength >= ihl, totalLength <= b.count else {
-            throw IPPacketError.badTotalLength("totalLength=\(totalLength)，包长 \(b.count)")
-        }
-        // 分片：MF 标志（flags 低位）或片偏移非 0。
-        let flagsOffset = Int(b[6]) << 8 | Int(b[7])
-        if flagsOffset & 0x2000 != 0 || flagsOffset & 0x1FFF != 0 {
-            throw IPPacketError.fragmented
-        }
-        if verifyHeaderChecksum, internetChecksum(Array(b[0..<ihl])) != 0 {
-            throw IPPacketError.badHeaderChecksum
-        }
-        return ParsedIPPacket(
-            version: 4,
-            protocolNumber: b[9],
-            sourceAddress: Array(b[12..<16]),
-            destinationAddress: Array(b[16..<20]),
-            ttl: b[8],
-            payload: Data(b[ihl..<totalLength]))
     }
 
-    private static func parseIPv6(_ b: [UInt8]) throws -> ParsedIPPacket {
-        guard b.count >= 40 else { throw IPPacketError.tooShort("IPv6 头 \(b.count) 字节") }
-        let payloadLength = Int(b[4]) << 8 | Int(b[5])
-        // payloadLength=0 为巨型包（jumbogram）标记，TUN 场景不支持。
-        guard payloadLength > 0, 40 + payloadLength <= b.count else {
-            throw IPPacketError.badTotalLength("payloadLength=\(payloadLength)，包长 \(b.count)")
-        }
-        let end = 40 + payloadLength
-        var nextHeader = b[6]
-        var offset = 40
-        // 沿扩展头链前进：Hop-by-Hop(0) / Routing(43) / Destination Options(60)
-        // 均为「下一头 1 字节 + 长度 1 字节（以 8 字节为单位，不含首 8 字节）」。
-        while [0, 43, 60].contains(nextHeader) {
-            guard offset + 2 <= end else {
-                throw IPPacketError.tooShort("IPv6 扩展头截断")
+    private static func parseIPv6(_ data: Data) throws -> ParsedIPPacket {
+        let base = data.startIndex
+        return try data.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            guard b.count >= 40 else {
+                throw IPPacketError.tooShort(
+                    "IPv6 头 \(b.count) 字节")
             }
-            let extLength = (Int(b[offset + 1]) + 1) * 8
-            guard offset + extLength <= end else {
-                throw IPPacketError.badTotalLength("IPv6 扩展头越界")
+            let payloadLength = Int(b[4]) << 8 | Int(b[5])
+            // payloadLength=0 为巨型包（jumbogram）
+            // 标记，TUN 场景不支持。
+            guard payloadLength > 0,
+                  40 + payloadLength <= b.count else {
+                throw IPPacketError.badTotalLength(
+                    "payloadLength=\(payloadLength)，包长 \(b.count)")
             }
-            nextHeader = b[offset]
-            offset += extLength
+            let end = 40 + payloadLength
+            var nextHeader = b[6]
+            var offset = 40
+            // 沿扩展头链前进：Hop-by-Hop(0) / Routing(43)
+            // / Destination Options(60) 均为「下一头
+            // 1 字节 + 长度 1 字节（以 8 字节为单位，
+            // 不含首 8 字节）」。
+            while nextHeader == 0 || nextHeader == 43
+                    || nextHeader == 60 {
+                guard offset + 2 <= end else {
+                    throw IPPacketError.tooShort(
+                        "IPv6 扩展头截断")
+                }
+                let extLength = (Int(b[offset + 1]) + 1) * 8
+                guard offset + extLength <= end else {
+                    throw IPPacketError.badTotalLength(
+                        "IPv6 扩展头越界")
+                }
+                nextHeader = b[offset]
+                offset += extLength
+            }
+            if nextHeader == 44 {
+                throw IPPacketError.fragmented
+            }  // Fragment 头
+            // AH(51) / ESP(50) / No Next Header(59)
+            // 等无明文上层载荷可转发。
+            if nextHeader == 50 || nextHeader == 51
+                || nextHeader == 59 {
+                throw IPPacketError
+                    .unsupportedExtensionHeader(nextHeader)
+            }
+            return ParsedIPPacket(
+                version: 6,
+                protocolNumber: nextHeader,
+                sourceAddress: Array(b[8..<24]),
+                destinationAddress: Array(b[24..<40]),
+                ttl: b[7],
+                payload: data[(base + offset)..<(base + end)])
         }
-        if nextHeader == 44 { throw IPPacketError.fragmented }  // Fragment 头
-        // AH(51) / ESP(50) / No Next Header(59) 等无明文上层载荷可转发。
-        if [50, 51, 59].contains(nextHeader) {
-            throw IPPacketError.unsupportedExtensionHeader(nextHeader)
-        }
-        return ParsedIPPacket(
-            version: 6,
-            protocolNumber: nextHeader,
-            sourceAddress: Array(b[8..<24]),
-            destinationAddress: Array(b[24..<40]),
-            ttl: b[7],
-            payload: Data(b[offset..<end]))
     }
 
     /// 从已解析的 IP 包中解析 UDP 段（调用方应先确认 isUDP）。
     /// - Parameter verifyChecksum: 校验 UDP 校验和（含伪首部）。
     public static func parseUDP(_ packet: ParsedIPPacket,
                                 verifyChecksum: Bool = true) throws -> UDPSegment {
-        let b = [UInt8](packet.payload)
-        guard b.count >= 8 else { throw IPPacketError.tooShort("UDP 头 \(b.count) 字节") }
-        let length = Int(b[4]) << 8 | Int(b[5])
-        guard length >= 8, length <= b.count else {
-            throw IPPacketError.badUDPLength("length=\(length)，可用 \(b.count)")
-        }
-        let checksumField = UInt16(b[6]) << 8 | UInt16(b[7])
-        if verifyChecksum {
-            if checksumField == 0 {
-                // IPv4 允许未计算；IPv6 不允许。
-                if packet.version == 6 { throw IPPacketError.badUDPChecksum }
-            } else {
-                let sum = udpChecksum(source: packet.sourceAddress,
-                                      destination: packet.destinationAddress,
-                                      segment: Array(b[0..<length]))
-                if sum != 0 { throw IPPacketError.badUDPChecksum }
+        let payload = packet.payload
+        let base = payload.startIndex
+        return try payload.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            guard b.count >= 8 else {
+                throw IPPacketError.tooShort(
+                    "UDP 头 \(b.count) 字节")
             }
+            let length = Int(b[4]) << 8 | Int(b[5])
+            guard length >= 8, length <= b.count else {
+                throw IPPacketError.badUDPLength(
+                    "length=\(length)，可用 \(b.count)")
+            }
+            let checksumField = UInt16(b[6]) << 8 | UInt16(b[7])
+            if verifyChecksum {
+                if checksumField == 0 {
+                    // IPv4 允许未计算；IPv6 不允许。
+                    if packet.version == 6 {
+                        throw IPPacketError.badUDPChecksum
+                    }
+                } else {
+                    let sum = udpChecksum(
+                        source: packet.sourceAddress,
+                        destination: packet.destinationAddress,
+                        segment: UnsafeBufferPointer(
+                            start: b.baseAddress, count: length))
+                    if sum != 0 {
+                        throw IPPacketError.badUDPChecksum
+                    }
+                }
+            }
+            return UDPSegment(
+                sourcePort: UInt16(b[0]) << 8 | UInt16(b[1]),
+                destinationPort: UInt16(b[2]) << 8 | UInt16(b[3]),
+                payload: payload[(base + 8)..<(base + length)],
+                checksumField: checksumField)
         }
-        return UDPSegment(
-            sourcePort: UInt16(b[0]) << 8 | UInt16(b[1]),
-            destinationPort: UInt16(b[2]) << 8 | UInt16(b[3]),
-            payload: Data(b[8..<length]),
-            checksumField: checksumField)
     }
 
     // MARK: 构造
@@ -209,47 +267,74 @@ public enum IPPacket {
         guard udpLength <= 0xFFFF else {
             throw IPPacketError.badUDPLength("UDP 载荷过大：\(payload.count)")
         }
-        var segment: [UInt8] = [
-            UInt8(sourcePort >> 8), UInt8(sourcePort & 0xFF),
-            UInt8(destinationPort >> 8), UInt8(destinationPort & 0xFF),
-            UInt8(udpLength >> 8), UInt8(udpLength & 0xFF),
-            0, 0,   // 校验和占位，下方回填
-        ]
-        segment += [UInt8](payload)
-        var checksum = udpChecksum(source: sourceAddress,
-                                   destination: destinationAddress,
-                                   segment: segment)
-        if checksum == 0 { checksum = 0xFFFF }   // RFC 768：算得 0 写全 1
-        segment[6] = UInt8(checksum >> 8)
-        segment[7] = UInt8(checksum & 0xFF)
-
+        // 单次分配构造：预留整包容量，写头后 append
+        // 载荷（唯一一次载荷拷贝），校验和就地计算回填。
+        // 此前 segment 数组拷贝 + pseudo 拼接拷贝 +
+        // header+segment 拼接拷贝共三次整包拷贝。
+        let ipHeaderLength = sourceAddress.count == 4 ? 20 : 40
         if sourceAddress.count == 4 {
             let totalLength = 20 + udpLength
             guard totalLength <= 0xFFFF else {
-                throw IPPacketError.badTotalLength("IPv4 包过大：\(totalLength)")
+                throw IPPacketError.badTotalLength(
+                    "IPv4 包过大：\(totalLength)")
             }
-            var header: [UInt8] = [
+        }
+        var packet = Data()
+        packet.reserveCapacity(ipHeaderLength + udpLength)
+        if sourceAddress.count == 4 {
+            let totalLength = 20 + udpLength
+            packet.append(contentsOf: [
                 0x45, 0,    // 版本/IHL、TOS
-                UInt8(totalLength >> 8), UInt8(totalLength & 0xFF),
-                UInt8(identification >> 8), UInt8(identification & 0xFF),
-                0x40, 0,    // DF=1，不分片（超 MTU 由上层避免/丢弃）
+                UInt8(totalLength >> 8),
+                UInt8(totalLength & 0xFF),
+                UInt8(identification >> 8),
+                UInt8(identification & 0xFF),
+                0x40, 0,    // DF=1，不分片
                 ttl, IPProtocolNumber.udp,
                 0, 0,       // 头校验和占位
-            ]
-            header += sourceAddress
-            header += destinationAddress
-            let headerChecksum = internetChecksum(header)
-            header[10] = UInt8(headerChecksum >> 8)
-            header[11] = UInt8(headerChecksum & 0xFF)
-            return Data(header + segment)
+            ] as [UInt8])
         } else {
-            var header: [UInt8] = [0x60, 0, 0, 0]   // 版本 6，流量类/流标签 0
-            header += [UInt8(udpLength >> 8), UInt8(udpLength & 0xFF),
-                       IPProtocolNumber.udp, ttl]
-            header += sourceAddress
-            header += destinationAddress
-            return Data(header + segment)
+            packet.append(contentsOf: [
+                0x60, 0, 0, 0,   // 版本 6，流量类/流标签 0
+                UInt8(udpLength >> 8), UInt8(udpLength & 0xFF),
+                IPProtocolNumber.udp, ttl,
+            ] as [UInt8])
         }
+        packet.append(contentsOf: sourceAddress)
+        packet.append(contentsOf: destinationAddress)
+        packet.append(contentsOf: [
+            UInt8(sourcePort >> 8), UInt8(sourcePort & 0xFF),
+            UInt8(destinationPort >> 8),
+            UInt8(destinationPort & 0xFF),
+            UInt8(udpLength >> 8), UInt8(udpLength & 0xFF),
+            0, 0,   // 校验和占位，下方回填
+        ] as [UInt8])
+        packet.append(payload)
+        // 就地算校验和并回填（packet 为新鲜 Data，
+        // startIndex=0）。
+        packet.withUnsafeMutableBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            let segment = UnsafeBufferPointer(
+                start: b.baseAddress?.advanced(
+                    by: ipHeaderLength),
+                count: udpLength)
+            var checksum = udpChecksum(
+                source: sourceAddress,
+                destination: destinationAddress,
+                segment: segment)
+            if checksum == 0 { checksum = 0xFFFF }
+            // RFC 768：算得 0 写全 1，与未计算的 0 区分。
+            b[ipHeaderLength + 6] = UInt8(checksum >> 8)
+            b[ipHeaderLength + 7] = UInt8(checksum & 0xFF)
+            if ipHeaderLength == 20 {
+                let headerChecksum = internetChecksum(
+                    UnsafeBufferPointer(
+                        start: b.baseAddress, count: 20))
+                b[10] = UInt8(headerChecksum >> 8)
+                b[11] = UInt8(headerChecksum & 0xFF)
+            }
+        }
+        return packet
     }
 
     // MARK: 校验和
@@ -257,40 +342,67 @@ public enum IPPacket {
     /// RFC 1071 Internet 校验和：对数据按 16 位大端字求反码和后取反。
     /// 校验已有头时把含校验和字段的数据传入，结果应为 0。
     public static func internetChecksum(_ bytes: [UInt8]) -> UInt16 {
-        var sum: UInt32 = 0
+        bytes.withUnsafeBufferPointer { internetChecksum($0) }
+    }
+
+    /// Buffer 版校验和（零拷贝）：64 位累加器免逐字
+    /// 进位折叠（段长 ≤64KiB，和远不溢出）。
+    static func internetChecksum(
+        _ bytes: UnsafeBufferPointer<UInt8>) -> UInt16 {
+        foldChecksum(wordSum(bytes))
+    }
+
+    /// 16 位大端字求和（奇数尾字节补 0）。
+    private static func wordSum(
+        _ bytes: UnsafeBufferPointer<UInt8>) -> UInt64 {
+        var sum: UInt64 = 0
         var i = 0
         while i + 1 < bytes.count {
-            sum += UInt32(bytes[i]) << 8 | UInt32(bytes[i + 1])
+            sum += UInt64(bytes[i]) << 8 | UInt64(bytes[i + 1])
             i += 2
         }
         if i < bytes.count {
-            sum += UInt32(bytes[i]) << 8   // 奇数尾字节补 0
+            sum += UInt64(bytes[i]) << 8
         }
-        while sum >> 16 != 0 {
-            sum = (sum & 0xFFFF) + (sum >> 16)
+        return sum
+    }
+
+    private static func foldChecksum(_ sum: UInt64) -> UInt16 {
+        var folded = sum
+        while folded >> 16 != 0 {
+            folded = (folded & 0xFFFF) + (folded >> 16)
         }
-        return UInt16(~sum & 0xFFFF)
+        return UInt16(~folded & 0xFFFF)
     }
 
     /// UDP 校验和：伪首部 + UDP 段。segment 的校验和字段在计算时
     /// 应为 0（构造）或原值（校验，结果应为 0）。
+    /// 伪首部增量求和，不拼接分配（此前 pseudo+segment
+    /// 整段拷贝）。伪首部长为偶数，段字对齐不变。
+    static func udpChecksum(
+        source: [UInt8], destination: [UInt8],
+        segment: UnsafeBufferPointer<UInt8>) -> UInt16 {
+        var sum: UInt64 = 0
+        sum += source.withUnsafeBufferPointer { wordSum($0) }
+        sum += destination.withUnsafeBufferPointer { wordSum($0) }
+        if source.count == 4 {
+            sum += UInt64(IPProtocolNumber.udp)
+            sum += UInt64(segment.count)
+        } else {
+            let length = UInt64(segment.count)
+            sum += (length >> 16) + (length & 0xFFFF)
+            sum += UInt64(IPProtocolNumber.udp)
+        }
+        sum += wordSum(segment)
+        return foldChecksum(sum)
+    }
+
     static func udpChecksum(source: [UInt8], destination: [UInt8],
                             segment: [UInt8]) -> UInt16 {
-        var pseudo: [UInt8] = []
-        if source.count == 4 {
-            pseudo += source
-            pseudo += destination
-            pseudo += [0, IPProtocolNumber.udp,
-                       UInt8(segment.count >> 8), UInt8(segment.count & 0xFF)]
-        } else {
-            pseudo += source
-            pseudo += destination
-            let length = UInt32(segment.count)
-            pseudo += [UInt8(length >> 24), UInt8((length >> 16) & 0xFF),
-                       UInt8((length >> 8) & 0xFF), UInt8(length & 0xFF),
-                       0, 0, 0, IPProtocolNumber.udp]
+        segment.withUnsafeBufferPointer {
+            udpChecksum(source: source,
+                        destination: destination, segment: $0)
         }
-        return internetChecksum(pseudo + segment)
     }
 }
 
@@ -370,35 +482,54 @@ public struct SocksAddress: Equatable {
     }
 
     /// 从 data 头部解码一个地址头，返回地址与消耗的字节数。
+    /// 零拷贝读头（此前 [UInt8](data) 整包拷贝，SOCKS5
+    /// UDP 响应每包一次）。
     public static func decode(_ data: Data) throws -> (address: SocksAddress, consumed: Int) {
-        let b = [UInt8](data)
-        guard let atyp = b.first else { throw IPPacketError.tooShort("地址头为空") }
-        switch atyp {
-        case 0x01:
-            guard b.count >= 1 + 4 + 2 else { throw IPPacketError.tooShort("IPv4 地址头截断") }
-            let ip = Array(b[1..<5])
-            return (SocksAddress(host: IPAddressFormat.string(ip),
-                                 port: UInt16(b[5]) << 8 | UInt16(b[6]),
-                                 ipBytes: ip), 7)
-        case 0x04:
-            guard b.count >= 1 + 16 + 2 else { throw IPPacketError.tooShort("IPv6 地址头截断") }
-            let ip = Array(b[1..<17])
-            return (SocksAddress(host: IPAddressFormat.string(ip),
-                                 port: UInt16(b[17]) << 8 | UInt16(b[18]),
-                                 ipBytes: ip), 19)
-        case 0x03:
-            guard b.count >= 2 else { throw IPPacketError.tooShort("域名地址头截断") }
-            let length = Int(b[1])
-            guard length > 0, b.count >= 2 + length + 2 else {
-                throw IPPacketError.tooShort("域名地址头截断（长度 \(length)）")
+        try data.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            guard let atyp = b.first else {
+                throw IPPacketError.tooShort("地址头为空")
             }
-            let host = String(decoding: b[2..<(2 + length)], as: UTF8.self)
-            let portOffset = 2 + length
-            return (SocksAddress(host: host,
-                                 port: UInt16(b[portOffset]) << 8 | UInt16(b[portOffset + 1])),
-                    portOffset + 2)
-        default:
-            throw IPPacketError.badAddress("未知 ATYP：\(atyp)")
+            switch atyp {
+            case 0x01:
+                guard b.count >= 1 + 4 + 2 else {
+                    throw IPPacketError.tooShort("IPv4 地址头截断")
+                }
+                let ip = Array(b[1..<5])
+                return (SocksAddress(
+                    host: IPAddressFormat.string(ip),
+                    port: UInt16(b[5]) << 8 | UInt16(b[6]),
+                    ipBytes: ip), 7)
+            case 0x04:
+                guard b.count >= 1 + 16 + 2 else {
+                    throw IPPacketError.tooShort("IPv6 地址头截断")
+                }
+                let ip = Array(b[1..<17])
+                return (SocksAddress(
+                    host: IPAddressFormat.string(ip),
+                    port: UInt16(b[17]) << 8 | UInt16(b[18]),
+                    ipBytes: ip), 19)
+            case 0x03:
+                guard b.count >= 2 else {
+                    throw IPPacketError.tooShort("域名地址头截断")
+                }
+                let length = Int(b[1])
+                guard length > 0,
+                      b.count >= 2 + length + 2 else {
+                    throw IPPacketError.tooShort(
+                        "域名地址头截断（长度 \(length)）")
+                }
+                let host = String(
+                    decoding: b[2..<(2 + length)], as: UTF8.self)
+                let portOffset = 2 + length
+                return (SocksAddress(
+                    host: host,
+                    port: UInt16(b[portOffset]) << 8
+                        | UInt16(b[portOffset + 1])),
+                        portOffset + 2)
+            default:
+                throw IPPacketError.badAddress("未知 ATYP：\(atyp)")
+            }
         }
     }
 }
@@ -410,22 +541,29 @@ public struct SocksAddress: Equatable {
 
 public enum Socks5UDPDatagram {
     public static func encode(host: String, port: UInt16, payload: Data) throws -> Data {
-        var out = Data([0, 0, 0])   // RSV + FRAG=0
-        out += try SocksAddress.encode(host: host, port: port)
-        out += payload
+        let header = try SocksAddress.encode(host: host, port: port)
+        var out = Data()
+        out.reserveCapacity(3 + header.count + payload.count)
+        out.append(contentsOf: [0, 0, 0] as [UInt8])  // RSV+FRAG
+        out.append(header)
+        out.append(payload)
         return out
     }
 
     public static func decode(_ data: Data) throws -> (address: SocksAddress, payload: Data) {
-        let b = [UInt8](data)
-        guard b.count >= 3 else { throw IPPacketError.tooShort("SOCKS5 UDP 头截断") }
-        guard b[0] == 0, b[1] == 0 else {
+        let base = data.startIndex
+        guard data.count >= 3 else {
+            throw IPPacketError.tooShort("SOCKS5 UDP 头截断")
+        }
+        guard data[base] == 0, data[base + 1] == 0 else {
             throw IPPacketError.badAddress("SOCKS5 UDP RSV 非 0")
         }
-        guard b[2] == 0 else {
+        guard data[base + 2] == 0 else {
             throw IPPacketError.fragmented   // FRAG 非 0：不支持重组
         }
-        let (address, consumed) = try SocksAddress.decode(Data(b[3...]))
-        return (address, Data(b[(3 + consumed)...]))
+        // 切片共享存储，不再整包拷贝两次。
+        let (address, consumed) = try SocksAddress.decode(
+            data[(base + 3)...])
+        return (address, data[(base + 3 + consumed)...])
     }
 }

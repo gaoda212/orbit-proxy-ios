@@ -858,6 +858,7 @@ async fn dial_h3(
         quinn::IdleTimeout::try_from(Duration::from_secs(60)).unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    crate::quic_client::apply_quic_windows(&mut transport);
     client.transport_config(Arc::new(transport));
     let bind: std::net::SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse().unwrap()

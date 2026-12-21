@@ -3,7 +3,7 @@
 //! Error/Writable），与 Snell run_tcp/run_udp 同语义：发送队列
 //! 有界、背压、半关闭、取消即关。缓冲上限守 Tunnel 内存。
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -135,15 +135,28 @@ async fn run_tcp_stream(
     mut stream: BoxStream,
     mut rx: mpsc::Receiver<StreamCmd>,
 ) {
-    let mut buf = vec![0u8; READ_CHUNK];
+    // 读缓冲 BytesMut：read_buf 直接写入其空余容量，
+    // split().freeze() 零拷贝交付（此前固定 Vec 读 +
+    // copy_from_slice 每块多一次整块拷贝与分配）。
+    // select 取消 read_buf future 时未消费字节不丢失：
+    // poll_read 返回 Pending 前不填充（AsyncRead 契约），
+    // BytesMut 长度保持 0，下一轮复用同一容量。
+    let mut read_buf = BytesMut::with_capacity(READ_CHUNK);
+    // 写批容器跨轮复用，避免每批分配 Vec。
+    let mut batch: Vec<Vec<u8>> = Vec::new();
+    // 小块合并缓冲（见下方合并条件），同样跨轮复用。
+    let mut coalesce: Vec<u8> = Vec::new();
     let mut write_open = true;
     loop {
+        if read_buf.capacity() < READ_CHUNK {
+            read_buf.reserve(READ_CHUNK - read_buf.capacity());
+        }
         tokio::select! {
-            read = stream.read(&mut buf) => {
+            read = stream.read_buf(&mut read_buf) => {
                 match read {
                     Ok(0) => { sink(conn_id, Event::Closed); return; }
-                    Ok(n) => sink(conn_id, Event::Data(
-                        Bytes::copy_from_slice(&buf[..n]))),
+                    Ok(_) => sink(conn_id, Event::Data(
+                        read_buf.split().freeze())),
                     Err(e) => {
                         sink(conn_id, Event::Error(format!("读取失败：{e}")));
                         return;
@@ -159,14 +172,22 @@ async fn run_tcp_stream(
                         // 批处理：排空已入队写命令一并写出，
                         // 只 flush 一次；Writable 只在队列
                         // 排空时发（背压恢复语义不变，减少
-                        // 事件抖动与 flush 次数）。
-                        let mut batch = vec![data];
+                        // 事件抖动与 flush 次数）。单批总量
+                        // 封顶 256KiB：此前最多 16 块×64KiB
+                        // 一次写完才回 select，读方向被写
+                        // 阻塞期间饿死、回程延迟被放大；
+                        // 余量留队列下一轮立即继续。
+                        batch.clear();
+                        let mut total = data.len();
+                        batch.push(data);
                         let mut close_after = false;
                         while batch.len()
                             < crate::quic_client::SEND_QUEUE_CHUNKS
+                            && total < 256 * 1024
                         {
                             match rx.try_recv() {
                                 Ok(StreamCmd::Data(extra)) => {
+                                    total += extra.len();
                                     batch.push(extra)
                                 }
                                 Ok(StreamCmd::CloseWrite) => {
@@ -177,14 +198,36 @@ async fn run_tcp_stream(
                                 Err(_) => break,
                             }
                         }
-                        for data in &batch {
-                            if let Err(e) =
-                                stream.write_all(data).await
-                            {
-                                sink(conn_id, Event::Error(
-                                    format!("发送失败：{e}")));
-                                return;
+                        // 小块合并：多块且总量 <=64KiB 时拼
+                        // 成一次 write_all——每块单独写会
+                        // 逐块产生 TLS record / AEAD 分块 /
+                        // 系统调用（TUN 侧常见 ~1.4KiB 块，
+                        // 一批可达 16 次）；合并的 memcpy
+                        // 远小于逐块加密与 syscall 开销。
+                        // 大块不合并，避免整批拷贝。
+                        let write_result = if batch.len() > 1
+                            && total <= 64 * 1024
+                        {
+                            coalesce.clear();
+                            for data in &batch {
+                                coalesce.extend_from_slice(data);
                             }
+                            stream.write_all(&coalesce).await
+                        } else {
+                            let mut result = Ok(());
+                            for data in &batch {
+                                result =
+                                    stream.write_all(data).await;
+                                if result.is_err() {
+                                    break;
+                                }
+                            }
+                            result
+                        };
+                        if let Err(e) = write_result {
+                            sink(conn_id, Event::Error(
+                                format!("发送失败：{e}")));
+                            return;
                         }
                         if let Err(e) = stream.flush().await {
                             sink(conn_id, Event::Error(
@@ -296,16 +339,38 @@ pub async fn run_udp(
         tokio::select! {
             pkt = rx.recv() => {
                 match pkt {
-                    Some(data) => {
-                        if let Err(e) = udp
-                            .send_to(&target_host, target_port, &data)
-                            .await
-                        {
-                            if single_packet_tolerant {
-                                continue;
+                    Some(first) => {
+                        // 批量排空已入队数据报再回 select：
+                        // 此前每包一轮 select，recv future
+                        // 每轮重建并被 poll（SS 路径曾每轮
+                        // 分配 64KiB 接收缓冲）。上限 32 包
+                        // 防发送饿死接收方向。
+                        let mut data = first;
+                        let mut sent = 0usize;
+                        loop {
+                            if let Err(e) = udp
+                                .send_to(
+                                    &target_host,
+                                    target_port,
+                                    &data,
+                                )
+                                .await
+                            {
+                                if single_packet_tolerant {
+                                    // 丢该包，继续本批其余包。
+                                } else {
+                                    sink(conn_id, Event::Error(e));
+                                    return;
+                                }
                             }
-                            sink(conn_id, Event::Error(e));
-                            return;
+                            sent += 1;
+                            if sent >= 32 {
+                                break;
+                            }
+                            match rx.try_recv() {
+                                Ok(next) => data = next,
+                                Err(_) => break,
+                            }
                         }
                     }
                     None => return,
@@ -370,6 +435,53 @@ mod tests {
             .await
             .expect("半关闭后 Cancel 未结束泵任务")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_chunks_coalesced_and_readback() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let sink_events = events.clone();
+        let sink: EventSink = Arc::new(move |_, event| {
+            sink_events.lock().unwrap().push(event);
+        });
+        let (tx, rx) = mpsc::channel::<StreamCmd>(8);
+        let task = tokio::spawn(run_tcp_stream(
+            sink,
+            11,
+            Box::pin(client),
+            rx,
+        ));
+        // 三个小块入队后应完整到达对端（合并写不丢序）。
+        for chunk in [b"aa".as_slice(), b"bbb", b"c"] {
+            tx.send(StreamCmd::Data(chunk.to_vec()))
+                .await
+                .unwrap();
+        }
+        let mut got = [0u8; 6];
+        peer.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"aabbbc");
+        // 回程数据经 BytesMut 零拷贝路径交付。
+        peer.write_all(b"pong").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100))
+            .await;
+        let data: Vec<u8> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Data(d) => Some(d.to_vec()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(data, b"pong");
+        tx.send(StreamCmd::Cancel).await.unwrap();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            task,
+        )
+        .await;
     }
 
     #[tokio::test]

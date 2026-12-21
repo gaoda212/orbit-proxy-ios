@@ -941,7 +941,7 @@ async fn grpc_connect(
         crate::proto_ext::grpc_path(service_name, mode)?;
     let (mut send_request, connection) = tokio::time::timeout(
         IO_TIMEOUT,
-        h2::client::handshake(stream),
+        crate::tls_client::h2_client_builder().handshake(stream),
     )
     .await
     .map_err(|_| "gRPC HTTP/2 握手超时".to_string())?
