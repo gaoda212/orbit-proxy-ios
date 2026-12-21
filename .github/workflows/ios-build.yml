@@ -3,6 +3,7 @@ name: iOS Build Check (unsigned)
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -21,7 +22,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' }}
 
 jobs:
   rust-kernel:
@@ -39,10 +40,12 @@ jobs:
 
   build:
     runs-on: macos-15-intel
+    permissions:
+    contents: write
     env:
-      TUN2SOCKS_ENABLED: ${{ inputs.enable_tun2socks && '1' || '0' }}
+      TUN2SOCKS_ENABLED: ${{ (github.ref_type == 'tag' || inputs.enable_tun2socks) && '1' || '0' }}
       RUST_PROTOCOLS_ENABLED: '1'
-      PACKAGE_IPA: ${{ inputs.package_ipa && '1' || '0' }}
+      PACKAGE_IPA: ${{ (github.ref_type == 'tag' || inputs.package_ipa) && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - name: Cache bundled data
@@ -78,7 +81,7 @@ jobs:
             TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
             RUST_PROTOCOLS_ENABLED="$RUST_PROTOCOLS_ENABLED"
       - name: Package unsigned IPA (for self-signing)
-        if: github.event_name == 'workflow_dispatch' && env.PACKAGE_IPA == '1'
+        if: (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && env.PACKAGE_IPA == '1'
         run: |
           APP=$(find build/DerivedData/Build/Products -maxdepth 2 -name 'Orbit.app' -path '*iphoneos*' | head -1)
           echo "App bundle: $APP"
@@ -95,7 +98,7 @@ jobs:
           ls -lh build/Orbit.ipa
           unzip -l build/Orbit.ipa | head -30
       - name: Upload unsigned IPA artifact
-        if: github.event_name == 'workflow_dispatch' && env.PACKAGE_IPA == '1'
+        if: (github.event_name == 'workflow_dispatch'  || github.ref_type == 'tag')&& env.PACKAGE_IPA == '1'
         uses: actions/upload-artifact@v4
         with:
           name: Orbit-unsigned-ipa
@@ -125,3 +128,13 @@ jobs:
             TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
             RUST_PROTOCOLS_ENABLED="$RUST_PROTOCOLS_ENABLED"
           
+
+      - name: Publish GitHub Release with unsigned IPA
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/Orbit.ipa
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            未签名 IPA（`Orbit.ipa`），供自签安装。
