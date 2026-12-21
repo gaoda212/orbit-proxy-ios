@@ -1,8 +1,8 @@
 # Orbit
 
-Orbit 是一款 iOS 代理 App。
+Orbit is an iOS proxy app.
 
-原生液态玻璃界面，Rust 核心 + Swift 薄壳，
-为流畅、省电与低内存而设计。
+Native Liquid Glass interface, Rust core with a thin Swift shell,
+designed for smoothness, low power use, and low memory.
 
-仅供学习与自用研究。
+For learning and personal use only.
