@@ -2,7 +2,7 @@ import SwiftUI
 import CryptoKit
 
 /// 设置页只放系统项，顺序固定：连接偏好 > 证书与自动化 >
-/// 数据 > 当前网络与维护 > 关于。MITM CA 证书、本地 API
+/// 数据 > 当前网络与维护 > 网络场景 > 关于。MITM CA 证书、本地 API
 /// 与自动化、备份与恢复、关于 Orbit 为 push 二级页。
 /// 活动类不在此重复：请求记录/运行日志/累计流量与清空在「工具」，
 /// 诊断只有一个主入口（「工具 > 诊断」），远程资源刷新在
@@ -42,9 +42,9 @@ struct SettingsView: View {
             List {
                 // 一级页只做目录，顺序固定（与文件头口径一致）：
                 // 连接与测速 > 证书与自动化 > 数据 >
-                // 当前网络与维护 > 关于。每行一个入口、
+                // 当前网络与维护 > 网络场景 > 关于。每行一个入口、
                 // 入口名 = 目标页标题，行内不用玻璃。
-                // 纯目录：五行同级、每行进一个二级页，
+                // 纯目录：六行同级、每行进一个二级页，
                 // 不再混排分区标题与内嵌行（旧版连接/网络
                 // 是目录行、证书/数据却直接摊开，分级不清）。
                 Section {
@@ -70,6 +70,12 @@ struct SettingsView: View {
                             subtitle: "SSID、日志级别、隧道维护",
                             systemImage: "wifi", tint: .blue) {
                         subpage("当前网络与维护") { networkSection }
+                    }
+                    hubLink("网络场景",
+                            subtitle: "SSID 策略、subnet 组、按需连接细则",
+                            systemImage: "wifi.router", tint: .indigo,
+                            status: networkSnapshot.ssid) {
+                        NetworkScenarioView()
                     }
                     hubLink("关于 Orbit",
                             subtitle: "版本、内置数据与已知限制",
@@ -180,6 +186,9 @@ struct SettingsView: View {
         } footer: {
             Text("按需连接开启后，系统会在网络变化时按规则自动拉起隧道，"
                  + "手动断开后也可能被重新拉起，关闭开关即可停用。"
+                 + "只在指定 Wi-Fi/域名自动连接的细则"
+                 + "（on-demand-ssid / on-demand-domain）"
+                 + "在「设置 > 网络场景」编辑并应用。"
                  + "测速模式：TCP 握手快但测不出代理认证故障；"
                  + "经代理 HTTP 向策略组 url=（默认 generate_204）发请求测全程，"
                  + "url-test/fallback 与手动测速共用此选择，"
@@ -378,6 +387,352 @@ struct SettingsView: View {
                         || integritySummary.hasPrefix("白名单")
                         ? OrbitTheme.warning : .secondary)
             }
+        }
+    }
+}
+
+/// 网络场景二级页：把按 Wi-Fi/网络类型生效的三件事
+/// 收在一处——[SSID Setting]（suspend/DNS 覆盖）、
+/// subnet 策略组（按条件选成员）、On Demand 细则
+/// （on-demand-ssid / on-demand-domain）。此前三者
+/// 分散在配置内容编辑、策略页与通用参数里，设置页
+/// 只能看当前 SSID、改不了也看不到当前命中什么；
+/// 且通用参数里改了 on-demand 细则不会重写系统
+/// On Demand 规则，要等下次开关按需连接或手动连接
+/// 才生效。本页保存细则后立即重应用系统规则。
+/// 入口名 = 本页标题「网络场景」；页内跳转入口同样
+/// 与目标页标题一致（「SSID 策略」「策略」）。
+struct NetworkScenarioView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var vpn: VPNManager
+    @State private var snapshot = NetworkInfoProvider.shared.current()
+    @State private var onDemandSSIDText = ""
+    @State private var onDemandDomainText = ""
+    @State private var message: String?
+    @State private var saving = false
+
+    private var subnetGroups: [ProxyGroup] {
+        state.profile.groups.filter { $0.kind == .subnet }
+    }
+
+    /// 当前网络命中的 [SSID Setting] 参数（与隧道同
+    /// 口径 Profile.ssidSettingParameters）；展示排序
+    /// 固定，避免字典序每次刷新跳动。
+    private var matchedParameters: [(key: String, value: String)] {
+        state.profile.ssidSettingParameters(
+            ssid: snapshot.ssid, bssid: snapshot.bssid,
+            networkType: snapshot.networkType)
+            .sorted { $0.key < $1.key }
+            .map { (key: $0.key, value: $0.value) }
+    }
+
+    private var suspended: Bool {
+        state.profile.isSuspended(
+            ssid: snapshot.ssid, bssid: snapshot.bssid,
+            networkType: snapshot.networkType)
+    }
+
+    /// subnet 组在当前网络下会选中的条件与成员，优先级
+    /// 与 RuleEngine.resolve 的 subnet 分支一致：
+    /// SSID > BSSID > TYPE > default > 第一个成员。
+    /// 仅作预览展示，实际选路仍由隧道内 RuleEngine 做。
+    static func subnetChoice(
+        group: ProxyGroup, ssid: String?, bssid: String?,
+        networkType: String?
+    ) -> (condition: String, member: String) {
+        if let ssid {
+            for (condition, member) in group.conditions
+            where condition.uppercased()
+                == "SSID:" + ssid.uppercased() {
+                return (condition, member)
+            }
+        }
+        if let bssid {
+            let normalized = RuleEngine.normalizeBSSID(bssid)
+            for (condition, member) in group.conditions
+            where condition.uppercased().hasPrefix("BSSID:")
+                && RuleEngine.normalizeBSSID(
+                    String(condition.dropFirst(6))) == normalized {
+                return (condition, member)
+            }
+        }
+        if let networkType {
+            for (condition, member) in group.conditions
+            where condition.uppercased()
+                == "TYPE:" + networkType.uppercased() {
+                return (condition, member)
+            }
+        }
+        for (condition, member) in group.conditions
+        where condition.lowercased() == "default" {
+            return (condition, member)
+        }
+        return ("（无条件命中）", group.members.first ?? "REJECT")
+    }
+
+    /// on-demand-ssid / on-demand-domain 的逗号列表解析
+    /// （与 VPNManager.applyOnDemandRules 同口径）。
+    static func parseOnDemandList(_ text: String) -> [String] {
+        text.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// 域名细则的基本校验：dnsSearchDomainMatch 要的是
+    /// 裸域名，带 scheme/路径/空格的写法系统不会命中，
+    /// 保存前拦下说明，而不是存进去静默不生效。
+    static func isValidOnDemandDomain(_ domain: String) -> Bool {
+        !domain.isEmpty
+            && !domain.contains("://")
+            && !domain.contains("/")
+            && !domain.contains(" ")
+            && !domain.hasPrefix(".")
+            && !domain.hasSuffix(".")
+    }
+
+    var body: some View {
+        List {
+            currentNetworkSection
+            matchedSection
+            editEntriesSection
+            onDemandSection
+        }
+        .orbitListStyle(accent: .indigo)
+        .navigationTitle("网络场景")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            snapshot = NetworkInfoProvider.shared.current()
+            onDemandSSIDText =
+                state.profile.general["on-demand-ssid"] ?? ""
+            onDemandDomainText =
+                state.profile.general["on-demand-domain"] ?? ""
+        }
+    }
+
+    private var currentNetworkSection: some View {
+        Section {
+            LabeledContent {
+                Text(snapshot.ssid ?? "未取得")
+                    .foregroundStyle(.secondary)
+            } label: {
+                OrbitIconLabel(title: "当前 SSID",
+                               systemImage: "wifi", tint: .blue)
+            }
+            LabeledContent {
+                Text(snapshot.bssid ?? "未取得")
+                    .foregroundStyle(.secondary).monospaced()
+            } label: {
+                OrbitIconLabel(
+                    title: "BSSID",
+                    systemImage: "antenna.radiowaves.left.and.right",
+                    tint: .blue)
+            }
+            LabeledContent {
+                Text(snapshot.networkType ?? "未知")
+                    .foregroundStyle(.secondary)
+            } label: {
+                OrbitIconLabel(title: "网络类型",
+                               systemImage: "network", tint: .teal)
+            }
+            Button {
+                NetworkInfoProvider.shared.refresh(force: true)
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.6) {
+                    snapshot = NetworkInfoProvider.shared.current()
+                }
+            } label: {
+                Label("刷新网络信息", systemImage: "arrow.clockwise")
+                    .lineLimit(1)
+                    .settingsActionRow()
+            }
+        } header: {
+            OrbitSectionHeader(title: "当前网络",
+                               systemImage: "wifi", tint: .blue)
+        } footer: {
+            Text("SSID/BSSID 取得条件见「设置 > 当前网络与维护」"
+                 + "页脚说明。未取得时 SSID/BSSID 条件不命中，"
+                 + "TYPE 与 default 条件仍可用。")
+        }
+    }
+
+    private var matchedSection: some View {
+        Section {
+            if suspended {
+                HStack(spacing: 8) {
+                    Image(systemName: "pause.circle.fill")
+                        .foregroundStyle(OrbitTheme.warning)
+                    Text("当前网络命中 suspend=true：整体直连，"
+                         + "不经代理节点")
+                        .font(.footnote)
+                }
+            }
+            if matchedParameters.isEmpty {
+                Text("当前网络未命中任何 [SSID Setting] 参数。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(matchedParameters.enumerated()),
+                        id: \.offset) { _, item in
+                    LabeledContent(item.key, value: item.value)
+                        .font(.footnote)
+                }
+            }
+            if subnetGroups.isEmpty {
+                Text("配置中没有 subnet 策略组。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(subnetGroups) { group in
+                    let choice = Self.subnetChoice(
+                        group: group, ssid: snapshot.ssid,
+                        bssid: snapshot.bssid,
+                        networkType: snapshot.networkType)
+                    LabeledContent {
+                        Text("\(choice.condition) → \(choice.member)")
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } label: {
+                        Text(group.name).lineLimit(1)
+                    }
+                    .font(.footnote)
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "当前命中预览",
+                               systemImage: "scope", tint: .indigo)
+        } footer: {
+            Text("subnet 预览优先级 SSID > BSSID > TYPE > "
+                 + "default，与隧道选路一致。suspend 与 subnet "
+                 + "按每次决策的当前网络实时生效；[SSID Setting] "
+                 + "的 DNS 覆盖在隧道启动时应用，切网后需重启"
+                 + "连接才换 DNS。同一网络多条 [SSID Setting] "
+                 + "同时命中时参数合并顺序不确定，建议每网络"
+                 + "只写一条。")
+        }
+    }
+
+    private var editEntriesSection: some View {
+        Section {
+            NavigationLink {
+                SectionEntriesView(
+                    title: "SSID 策略", section: "SSID Setting",
+                    systemImage: "wifi", tint: .blue,
+                    example: "SSID:HomeWiFi suspend=true",
+                    footer: "按网络覆盖参数：SSID:<名> / BSSID:<地址> / TYPE:CELLULAR 后接 suspend=true、dns-server=… 等；裸 SSID 名旧写法亦可。iOS 取 SSID 受限，见设置页说明。",
+                    allowToggle: false, allowReorder: false)
+            } label: {
+                OrbitDirectoryRow(
+                    title: "SSID 策略",
+                    subtitle: "[SSID Setting] 按网络覆盖参数",
+                    systemImage: "wifi", tint: .blue,
+                    count: state.profile.ssidSettings.count)
+            }
+            NavigationLink {
+                ProxyListView(embedded: true)
+            } label: {
+                OrbitDirectoryRow(
+                    title: "策略",
+                    subtitle: "编辑 subnet 策略组与节点",
+                    systemImage: "arrow.triangle.branch",
+                    tint: .indigo, count: subnetGroups.count)
+            }
+        } header: {
+            OrbitSectionHeader(title: "编辑",
+                               systemImage: "square.and.pencil",
+                               tint: .indigo)
+        }
+    }
+
+    private var onDemandSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { vpn.onDemandEnabled },
+                set: { enabled in
+                    Task { await vpn.setOnDemandEnabled(enabled) }
+                })) {
+                OrbitIconLabel(title: "按需连接（On Demand）",
+                               systemImage: "bolt.horizontal.fill",
+                               tint: .orange)
+            }
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+            TextField("只在这些 Wi-Fi 自动连接（逗号分隔，可空）",
+                      text: $onDemandSSIDText)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            TextField("域名命中时自动连接（逗号分隔，可空）",
+                      text: $onDemandDomainText)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+            Button {
+                saveOnDemandDetails()
+            } label: {
+                Label(saving ? "保存中…" : "保存细则并应用",
+                      systemImage: "checkmark.circle")
+                    .lineLimit(1)
+                    .settingsActionRow()
+            }
+            .disabled(saving)
+            if let message {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            OrbitSectionHeader(title: "按需连接细则",
+                               systemImage: "bolt.horizontal.fill",
+                               tint: .orange)
+        } footer: {
+            Text("细则存入 [General] 的 on-demand-ssid / "
+                 + "on-demand-domain，按需连接已开启时保存后"
+                 + "立即重写系统 "
+                 + "On Demand 规则（在通用参数里改的细则，"
+                 + "回本页保存一次或重开按需连接开关才应用）。"
+                 + "配置了 SSID 时：命中 SSID 的 Wi-Fi 自动"
+                 + "连接、其它 Wi-Fi 自动断开，蜂窝仅靠域名"
+                 + "规则拉起；两者都空时任意接口自动连接。"
+                 + "SSID 含逗号时无法用此列表表达。")
+        }
+    }
+
+    private func saveOnDemandDetails() {
+        let ssids = Self.parseOnDemandList(onDemandSSIDText)
+        let domains = Self.parseOnDemandList(onDemandDomainText)
+        if let invalid = domains.first(where: {
+            !Self.isValidOnDemandDomain($0)
+        }) {
+            message = "域名细则「\(invalid)」无效：请填裸域名"
+                + "（如 example.com），不要带 https:// 或路径。"
+            return
+        }
+        // 先写配置（空 = 删除该键），再以当前开关状态
+        // 重应用：setOnDemandEnabled 会重读 [General]
+        // 细则并把规则保存到系统，不必先关再开。
+        if let error = state.setGeneralValue(
+            key: "on-demand-ssid",
+            value: ssids.isEmpty
+                ? nil : ssids.joined(separator: ",")) {
+            message = error
+            return
+        }
+        if let error = state.setGeneralValue(
+            key: "on-demand-domain",
+            value: domains.isEmpty
+                ? nil : domains.joined(separator: ",")) {
+            message = error
+            return
+        }
+        // 已开启才重应用系统规则；未开启时不为存细则
+        // 去安装 VPN 配置（可能弹系统授权），开启开关时
+        // setOnDemandEnabled 会按最新细则写入规则。
+        guard vpn.onDemandEnabled else {
+            message = "细则已保存；开启按需连接后按此规则自动连接。"
+            return
+        }
+        saving = true
+        Task {
+            await vpn.setOnDemandEnabled(true)
+            message = "细则已保存并应用到系统 On Demand 规则。"
+            saving = false
         }
     }
 }

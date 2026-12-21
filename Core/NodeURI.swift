@@ -21,10 +21,55 @@ public enum NodeURI {
     // MARK: - 单条 URI
 
     /// 解析一条 ss:// / trojan:// / vless:// URI，其它 scheme 返回 nil。
+    /// 出口统一净化节点名（中文名带逗号/等号时换全角形，
+    /// 覆盖 NodeURIExtra 等全部协议路径）并拒绝主机含
+    /// 空白/控制/替换字符的损坏 URI，导入不闪退不产坏节点。
     public static func parse(_ uri: String) -> ProxyNode? {
-        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let node = parseRaw(uri) else { return nil }
+        if let host = node.host,
+           host.unicodeScalars.contains(where: {
+               $0.value < 0x20 || $0.value == 0x7F
+                   || $0.value == 0xFFFD
+           }) || host.contains(where: { $0.isWhitespace }) {
+            return nil
+        }
+        var name = SurgeParser.sanitizedPolicyName(node.name)
+        if name.isEmpty {
+            if let host = node.host, let port = node.port {
+                name = host.contains(":")
+                    ? "[\(host)]:\(port)" : "\(host):\(port)"
+            } else {
+                name = "节点"
+            }
+        }
+        guard name != node.name else { return node }
+        return ProxyNode(
+            name: name, kind: node.kind, host: node.host,
+            port: node.port, username: node.username,
+            password: node.password, options: node.options)
+    }
+
+    /// 剥零宽/BOM 字符（中文渠道转发链接常带）。
+    static func strippedZeroWidth(_ text: String) -> String {
+        String(text.unicodeScalars.filter {
+            ![0xFEFF, 0x200B, 0x200C, 0x200D, 0x2060]
+                .contains($0.value)
+        }.map(Character.init))
+    }
+
+    private static func parseRaw(_ uri: String) -> ProxyNode? {
+        var trimmed = strippedZeroWidth(uri)
+            .trimmingCharacters(
+                in: SurgeParser.importWhitespace.union(.newlines))
+        // 全角 scheme 分隔符 trojan：／／…（中文输入法）。
+        if !trimmed.contains("://") {
+            trimmed = trimmed
+                .replacingOccurrences(of: "：／／", with: "://")
+                .replacingOccurrences(of: "：//", with: "://")
+        }
         guard let schemeEnd = trimmed.range(of: "://") else { return nil }
-        let scheme = trimmed[..<schemeEnd.lowerBound].lowercased()
+        let scheme = SurgeParser.asciiFolded(
+            String(trimmed[..<schemeEnd.lowerBound])).lowercased()
         guard ["ss", "trojan", "vless", "vmess", "hysteria2", "hy2", "tuic",
                "snell", "wireguard", "wg", "trusttunnel", "tt",
                "tailscale", "anytls", "ssh", "socks", "socks5",
@@ -33,12 +78,23 @@ public enum NodeURI {
                "shadowquic"]
             .contains(scheme) else { return nil }
         var rest = String(trimmed[schemeEnd.upperBound...])
+        // 全角 fragment/query 分隔符（无半角对应符时才认，
+        // 避免改掉名称正文里的全角标点）。
+        if !rest.contains("#"), let idx = rest.firstIndex(of: "＃") {
+            rest.replaceSubrange(idx...idx, with: "#")
+        }
+        if !rest.contains("?"), let idx = rest.firstIndex(of: "？") {
+            rest.replaceSubrange(idx...idx, with: "?")
+        }
 
-        // #fragment 为节点名（百分号解码）；fragment 内的 ? 不算 query。
+        // #fragment 为节点名（百分号解码，+ 按空格）；
+        // fragment 内的 ? 不算 query。
         var fragmentName: String?
         if let hash = rest.firstIndex(of: "#") {
             let raw = String(rest[rest.index(after: hash)...])
-            fragmentName = percentDecode(raw).trimmingCharacters(in: .whitespaces)
+            let decoded = SurgeParser.sanitizedPolicyName(
+                percentDecodePlus(raw))
+            fragmentName = decoded.isEmpty ? nil : decoded
             rest = String(rest[..<hash])
         }
         // tt:// 官方深链：payload 在 ? 后（base64url TLV），
@@ -112,8 +168,14 @@ public enum NodeURI {
     }
 
     private static func parseSubscription(text: String, depth: Int) -> [ProxyNode] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = strippedZeroWidth(text)
+            .trimmingCharacters(
+                in: SurgeParser.importWhitespace.union(.newlines))
         guard !trimmed.isEmpty else { return [] }
+        // 内存上限：超大粘贴/损坏订阅（>16MB 文本）直接
+        // 拒绝，不让解析与后续配置生成把 App 内存打爆；
+        // 正常订阅远小于此。节点数另在 deduplicated 限。
+        guard trimmed.count <= 16_000_000 else { return [] }
 
         // 整段 base64：去掉空白后字符集须纯 base64，且解码结果像订阅内容才采纳，
         // 避免把普通文本误判。depth 上限防双重编码套娃。
@@ -132,10 +194,22 @@ public enum NodeURI {
         if ClashYAML.looksLikeClash(trimmed) {
             return deduplicated(ClashYAML.parseProxies(trimmed))
         }
-        let lines = trimmed.components(separatedBy: .newlines)
+        // 一行多链接（空格/中文逗号/分号分隔）先拆行：
+        // 否则第一条的 fragment 会吞掉后面全部链接。
+        let lines = splitInlineURIs(trimmed)
+            .components(separatedBy: .newlines)
         // 文本自带 [Proxy] 段：按完整 Surge 配置解析，只取节点。
+        // 段头容忍全角括号/全角空格/全角字母。
         if lines.contains(where: {
-            let t = $0.trimmingCharacters(in: .whitespaces).lowercased()
+            var t = SurgeParser.asciiFolded($0)
+                .replacingOccurrences(of: "\u{3000}", with: " ")
+                .trimmingCharacters(
+                    in: SurgeParser.importWhitespace)
+                .lowercased()
+            if (t.hasPrefix("【") || t.hasPrefix("［"))
+                && (t.hasSuffix("】") || t.hasSuffix("］")) {
+                t = "[" + String(t.dropFirst().dropLast()) + "]"
+            }
             return t == "[proxy]" || t.hasPrefix("[wireguard ")
                 || t.hasPrefix("[tailscale ")
         }) {
@@ -143,12 +217,17 @@ public enum NodeURI {
         }
 
         var nodes: [ProxyNode] = []
-        for rawLine in lines {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
-            if line.contains("://") {
+        // 行数上限与节点上限同理防内存/卡死。
+        for rawLine in lines.prefix(20_000) {
+            let line = rawLine.trimmingCharacters(
+                in: SurgeParser.importWhitespace)
+            if line.isEmpty || line.hasPrefix("#")
+                || line.hasPrefix("//") || line.hasPrefix(";")
+                || line.hasPrefix("；") { continue }
+            if line.contains("://") || line.contains("：／／")
+                || line.contains("：//") {
                 if let node = parse(line) { nodes.append(node) }
-            } else if line.contains("=") {
+            } else if line.contains("=") || line.contains("＝") {
                 // Surge 格式行：包一层 [Proxy] 复用 SurgeParser（含必填校验）。
                 let result = SurgeParser.parse("[Proxy]\n" + line)
                 nodes.append(contentsOf: result.profile.proxies)
@@ -158,16 +237,55 @@ public enum NodeURI {
         return deduplicated(nodes)
     }
 
-    /// 名字去重：与已有节点或保留名 DIRECT / REJECT 冲突时加数字后缀。
-    private static func deduplicated(_ nodes: [ProxyNode]) -> [ProxyNode] {
-        var used: Set<String> = ["DIRECT", "REJECT"]
+    /// 一行多条 URI 时在分隔符（空白/中文逗号/分号）后
+    /// 的 scheme 前插入换行。名称正文里偶然出现
+    /// 「，trojan://」会被误拆——该形态本身即歧义，
+    /// 按多链接粘贴的常见意图处理。
+    static func splitInlineURIs(_ text: String) -> String {
+        guard text.contains("://") || text.contains("：／／")
+        else { return text }
+        let pattern = "(?<=[\\s，；、;])"
+            + "(?=[A-Za-z][A-Za-z0-9+.-]*"
+            + "(?:://|：／／|：//))"
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern) else { return text }
+        return regex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..., in: text),
+            withTemplate: "\n")
+    }
+
+    /// 名字净化+去重：中文名带逗号/等号先换全角形，
+    /// 与已有节点或保留名（大小写不敏感）冲突时加
+    /// 数字后缀；节点数上限 10000 防超大订阅打爆内存
+    /// 与列表渲染（正常订阅远小于此）。
+    static func deduplicated(_ nodes: [ProxyNode]) -> [ProxyNode] {
+        let reserved: Set<String> = [
+            "DIRECT", "REJECT", "CELLULAR", "REJECT-TINYGIF",
+            "REJECT-DICT", "REJECT-200", "REJECT-DROP",
+            "REJECT-NO-DROP", "REJECT-IMG",
+        ]
+        var used = Set<String>()
         var out: [ProxyNode] = []
-        for node in nodes {
-            var name = node.name
-            if used.contains(name) {
+        out.reserveCapacity(min(nodes.count, 10_000))
+        for node in nodes.prefix(10_000) {
+            var base = SurgeParser.sanitizedPolicyName(node.name)
+            if base.isEmpty {
+                if let host = node.host, let port = node.port {
+                    base = host.contains(":")
+                        ? "[\(host)]:\(port)" : "\(host):\(port)"
+                } else {
+                    base = "节点"
+                }
+            }
+            var name = base
+            if used.contains(name)
+                || reserved.contains(name.uppercased()) {
                 var n = 2
-                while used.contains("\(node.name) \(n)") { n += 1 }
-                name = "\(node.name) \(n)"
+                while used.contains("\(base) \(n)")
+                    || reserved.contains(
+                        "\(base) \(n)".uppercased()) { n += 1 }
+                name = "\(base) \(n)"
             }
             used.insert(name)
             out.append(name == node.name ? node : ProxyNode(
@@ -370,8 +488,9 @@ public enum NodeURI {
             }
         }
         let name = fragmentName ?? field("ps")
-        return ProxyNode(name: nodeName(name, host: host.lowercased(), port: port),
-                         kind: .vmess, host: host.lowercased(), port: port,
+        let foldedHost = SurgeParser.asciiFolded(host).lowercased()
+        return ProxyNode(name: nodeName(name, host: foldedHost, port: port),
+                         kind: .vmess, host: foldedHost, port: port,
                          username: uuid, options: options)
     }
 
@@ -541,7 +660,9 @@ public enum NodeURI {
             guard let colon = hostPort.lastIndex(of: ":"),
                   let p = Int(hostPort[hostPort.index(after: colon)...]),
                   (1...65535).contains(p) else { return nil }
-            host = percentDecode(String(hostPort[..<colon])).lowercased()
+            host = SurgeParser.asciiFolded(
+                percentDecode(String(hostPort[..<colon])))
+                .lowercased()
             port = p
         }
         var options: [String: String] = [:]
@@ -580,7 +701,9 @@ public enum NodeURI {
         var options: [String: String] = ["wg-private-key": privateKey]
         // address 可为 10.0.0.2/32 或逗号分隔 v4,v6。
         let address = q["address"] ?? q["self-ip"] ?? ""
-        for part in address.split(separator: ",") {
+        for part in address.split(whereSeparator: {
+            $0 == "," || $0 == "，"
+        }) {
             let ip = part.split(separator: "/").first
                 .map(String.init) ?? String(part)
             let trimmed = ip.trimmingCharacters(in: .whitespaces)
@@ -901,9 +1024,21 @@ public enum NodeURI {
         return (hostRaw.lowercased(), port)
     }
 
+    /// base64 全角字符折叠（＋／＝－＿，中文渠道转发
+    /// 订阅时常见），并剥首尾引号。
+    static func foldedBase64(_ s: String) -> String {
+        s.trimmingCharacters(
+            in: CharacterSet(charactersIn: "\"'"))
+            .replacingOccurrences(of: "＋", with: "+")
+            .replacingOccurrences(of: "／", with: "/")
+            .replacingOccurrences(of: "＝", with: "=")
+            .replacingOccurrences(of: "－", with: "-")
+            .replacingOccurrences(of: "＿", with: "_")
+    }
+
     private static func base64URLDecodeData(
         _ s: String) -> Data? {
-        var t = s.filter { !$0.isWhitespace }
+        var t = foldedBase64(s).filter { !$0.isWhitespace }
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         let remainder = t.count % 4
@@ -935,6 +1070,27 @@ public enum NodeURI {
             hostPort = String(hostPort[..<slash])
         }
         guard !userinfo.isEmpty, !hostPort.isEmpty else { return nil }
+        // 全角 IPv6 方括号【::1】：443 与全角主机端口冒号。
+        if hostPort.hasPrefix("【"),
+           let close = hostPort.firstIndex(of: "】") {
+            hostPort = "[" + String(
+                hostPort[hostPort.index(
+                    after: hostPort.startIndex)..<close])
+                + "]" + String(hostPort[hostPort.index(
+                    after: close)...])
+        }
+        if !hostPort.hasPrefix("["),
+           !hostPort.contains(":"),
+           let fullColon = hostPort.lastIndex(of: "：") {
+            hostPort.replaceSubrange(
+                fullColon...fullColon, with: ":")
+        } else if hostPort.hasPrefix("["),
+                  let close = hostPort.firstIndex(of: "]"),
+                  hostPort[hostPort.index(after: close)...]
+                    .hasPrefix("：") {
+            let colon = hostPort.index(after: close)
+            hostPort.replaceSubrange(colon...colon, with: ":")
+        }
 
         let hostRaw: String
         let portRaw: String
@@ -952,11 +1108,23 @@ public enum NodeURI {
             // 未加方括号的 IPv6（含多个冒号）不接受，避免切分歧义。
             guard !hostRaw.contains(":") else { return nil }
         }
-        let host = percentDecode(hostRaw).lowercased()
-        guard !host.isEmpty, !host.contains(" ") else { return nil }
+        // 主机容忍全角字母/句号（example。com）；损坏
+        // percent 解出的替换字符、空白、中文分隔符
+        // 一律拒绝该节点，不产出连不上的坏节点。
+        let host = SurgeParser.asciiFolded(
+            percentDecode(hostRaw)).lowercased()
+        guard !host.isEmpty,
+              !host.contains(where: {
+                  $0.isWhitespace || "，、；#?/@".contains($0)
+              }),
+              !host.unicodeScalars.contains(where: {
+                  $0.value < 0x20 || $0.value == 0x7F
+                      || $0.value == 0xFFFD
+              }) else { return nil }
         // 端口跳跃范围 host:20000-50000（仅 hysteria2）。
-        if allowPortRange, portRaw.contains("-") {
-            let bounds = portRaw.split(separator: "-")
+        let portText = SurgeParser.asciiFolded(portRaw)
+        if allowPortRange, portText.contains("-") {
+            let bounds = portText.split(separator: "-")
             guard bounds.count == 2,
                   let start = Int(bounds[0]), let end = Int(bounds[1]),
                   (1...65535).contains(start), (1...65535).contains(end),
@@ -964,8 +1132,10 @@ public enum NodeURI {
             return Authority(userinfo: userinfo, host: host, port: start,
                              portRangeEnd: end)
         }
-        guard !portRaw.isEmpty, portRaw.allSatisfy({ $0.isNumber }),
-              let port = Int(portRaw), (1...65535).contains(port) else { return nil }
+        guard !portText.isEmpty,
+              portText.allSatisfy({ $0.isNumber && $0.isASCII }),
+              let port = Int(portText),
+              (1...65535).contains(port) else { return nil }
         return Authority(userinfo: userinfo, host: host, port: port)
     }
 
@@ -973,13 +1143,23 @@ public enum NodeURI {
     /// 值中可含 =（如 plugin-opts），只切第一个 =。
     private static func parseQuery(_ s: String) -> [String: String] {
         var out: [String: String] = [:]
-        for pair in s.split(separator: "&") {
-            if let eq = pair.firstIndex(of: "=") {
-                let key = percentDecode(String(pair[..<eq])).lowercased()
-                let value = percentDecode(String(pair[pair.index(after: eq)...]))
+        // 参数分隔符容忍全角＆，键值分隔容忍全角＝，
+        // 参数名容忍全角字母（ｓｎｉ＝…）。
+        for pair in s.split(whereSeparator: {
+            $0 == "&" || $0 == "＆"
+        }) {
+            if let eq = pair.firstIndex(where: {
+                $0 == "=" || $0 == "＝"
+            }) {
+                let key = SurgeParser.asciiFolded(
+                    percentDecode(String(pair[..<eq])))
+                    .lowercased()
+                let value = percentDecode(
+                    String(pair[pair.index(after: eq)...]))
                 if !key.isEmpty { out[key] = value }
             } else {
-                let key = percentDecode(String(pair)).lowercased()
+                let key = SurgeParser.asciiFolded(
+                    percentDecode(String(pair))).lowercased()
                 if !key.isEmpty { out[key] = "true" }
             }
         }
@@ -987,13 +1167,49 @@ public enum NodeURI {
     }
 
     private static func nodeName(_ fragmentName: String?, host: String, port: Int) -> String {
-        if let name = fragmentName, !name.isEmpty { return name }
+        if let name = fragmentName {
+            let sanitized = SurgeParser.sanitizedPolicyName(name)
+            if !sanitized.isEmpty { return sanitized }
+        }
         // IPv6 主机在名字里加方括号，避免与端口混淆。
         return host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
     }
 
+    /// 健壮百分号解码：合法 %XX 按字节解 UTF-8，
+    /// 非法/截断序列（%ZZ、%E6%B8、尾随 %）保留字面
+    /// 或替换字符，不像 removingPercentEncoding 那样
+    /// 整串失败回退原文（中文名会变成一串 %XX）。
     private static func percentDecode(_ s: String) -> String {
-        s.removingPercentEncoding ?? s
+        guard s.contains("%") else { return s }
+        let bytes = [UInt8](s.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        func hexValue(_ byte: UInt8) -> UInt8? {
+            switch byte {
+            case 48...57: return byte - 48
+            case 65...70: return byte - 55
+            case 97...102: return byte - 87
+            default: return nil
+            }
+        }
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 37, i + 2 < bytes.count,
+               let high = hexValue(bytes[i + 1]),
+               let low = hexValue(bytes[i + 2]) {
+                out.append(high << 4 | low)
+                i += 3
+            } else {
+                out.append(bytes[i])
+                i += 1
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// fragment 节点名专用：+ 按空格（%2B 仍解为 +）。
+    private static func percentDecodePlus(_ s: String) -> String {
+        percentDecode(s.replacingOccurrences(of: "+", with: " "))
     }
 
     private static func isTruthy(_ s: String) -> Bool {
@@ -1004,7 +1220,8 @@ public enum NodeURI {
 
     /// 整段订阅 base64 解码：先剥空白并校验字符集，解不出 UTF-8 文本返回 nil。
     private static func decodeWholeBase64(_ text: String) -> String? {
-        let compact = text.filter { !$0.isWhitespace }
+        let compact = foldedBase64(text)
+            .filter { !$0.isWhitespace }
         guard compact.count >= 16 else { return nil }
         let allowed = CharacterSet(charactersIn:
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")
@@ -1014,7 +1231,7 @@ public enum NodeURI {
 
     /// 宽容 base64 解码：兼容 URL-safe 字母表（-/_）与缺失的 = 填充。
     private static func base64DecodeString(_ s: String) -> String? {
-        var t = s.filter { !$0.isWhitespace }
+        var t = foldedBase64(s).filter { !$0.isWhitespace }
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         let remainder = t.count % 4
@@ -1034,20 +1251,62 @@ public enum NodeURI {
 /// 链接只写入用户自己的配置文本，不进日志/错误信息。
 public enum SubscriptionImport {
 
+    /// 配置行值渲染：含逗号/引号/行内注释符/首尾空白
+    /// 时双引号包裹并转义反斜杠与引号（解析侧 unquote
+    /// 还原），换行压成空格（行格式无多行值）。
+    /// 密码含逗号/引号的节点回读不再错位。
+    static func quotedValue(_ value: String) -> String {
+        let cleaned = value
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        let needsQuote = cleaned.contains(",")
+            || cleaned.contains("\"")
+            || cleaned.contains(" #")
+            || cleaned.contains(" ;")
+            || cleaned.hasPrefix("#")
+            || cleaned != cleaned.trimmingCharacters(
+                in: SurgeParser.importWhitespace)
+        guard needsQuote else { return cleaned }
+        return "\"" + cleaned
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            + "\""
+    }
+
+    /// 参数键净化：含逗号/等号/空白的键（URI query
+    /// percent 解出）回写会切错段，换成连字符；空键丢弃。
+    static func sanitizedOptionKey(_ key: String) -> String? {
+        let folded = SurgeParser.asciiFolded(key)
+            .trimmingCharacters(in: SurgeParser.importWhitespace)
+        let cleaned = String(folded.map { ch -> Character in
+            if ch == "," || ch == "=" || ch.isWhitespace {
+                return "-"
+            }
+            return ch
+        })
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
     /// 节点 -> Surge [Proxy] 行。direct/reject 无 host 时只写类型。
-    /// 值含逗号时原样写出（Surge 格式无转义，极少数密码含逗号的
-    /// 节点解析回读可能错位，属格式本身限制）。
+    /// 名称先净化（逗号/等号换全角），值按需引号转义，
+    /// 生成行可被 SurgeParser 原样回读。
     public static func surgeLine(for node: ProxyNode) -> String {
+        var safeName = SurgeParser.sanitizedPolicyName(node.name)
+        if safeName.isEmpty {
+            safeName = node.host.map { "\($0):\(node.port ?? 0)" }
+                ?? "节点"
+        }
         if node.kind == .wireguard || node.kind == .tailscale {
             // 段内容由 *SectionText 另行输出；行内只引用。
             let isTailscale = node.kind == .tailscale
-            var line = "\(node.name) = "
+            var line = "\(safeName) = "
                 + (isTailscale ? "tailscale" : "wireguard")
                 + ", section-name="
-                + (isTailscale ? tailscaleSectionName(for: node)
-                               : wireguardSectionName(for: node))
+                + quotedValue(isTailscale
+                    ? tailscaleSectionName(for: node)
+                    : wireguardSectionName(for: node))
             if let testURL = node.option("test-url") {
-                line += ", test-url=\(testURL)"
+                line += ", test-url=\(quotedValue(testURL))"
             }
             return line
         }
@@ -1058,15 +1317,15 @@ public enum SubscriptionImport {
             ? node.rejectVariant.policyName.lowercased()
             : node.kind.rawValue]
         if let host = node.host, let port = node.port {
-            parts.append(host)
+            parts.append(quotedValue(host))
             parts.append(String(port))
         }
         if node.kind != .direct, node.kind != .reject {
             if let username = node.username, !username.isEmpty {
-                parts.append("username=\(username)")
+                parts.append("username=\(quotedValue(username))")
             }
             if let password = node.password, !password.isEmpty {
-                parts.append("password=\(password)")
+                parts.append("password=\(quotedValue(password))")
             }
         }
         for key in node.options.keys.sorted() {
@@ -1076,13 +1335,12 @@ public enum SubscriptionImport {
             if key == "uuid", node.username == node.options[key] { continue }
             if key == "reject-variant" { continue }
             if key.hasPrefix("wg-") || key.hasPrefix("ts-") { continue }
+            guard let safeKey = sanitizedOptionKey(key)
+            else { continue }
             let value = node.options[key] ?? ""
-            // 含逗号值加引号（trusttunnel addresses 等；
-            // 解析侧对 trusttunnel 行引号感知切分）。
-            parts.append(value.contains(",")
-                ? "\(key)=\"\(value)\"" : "\(key)=\(value)")
+            parts.append("\(safeKey)=\(quotedValue(value))")
         }
-        return "\(node.name) = " + parts.joined(separator: ", ")
+        return "\(safeName) = " + parts.joined(separator: ", ")
     }
 
     static func wireguardSectionName(for node: ProxyNode) -> String {
@@ -1112,7 +1370,8 @@ public enum SubscriptionImport {
         ]
         for (label, key) in fields {
             if let value = node.option(key), !value.isEmpty {
-                lines.append("\(label) = \(value)")
+                lines.append(
+                    "\(label) = \(quotedValue(value))")
             }
         }
         if let peersJSON = node.option("wg-peers"),
@@ -1124,9 +1383,8 @@ public enum SubscriptionImport {
                 for key in ["public-key", "preshared-key", "allowed-ips",
                             "endpoint", "keepalive", "client-id"] {
                     if let value = peer[key], !value.isEmpty {
-                        let rendered = value.contains(",")
-                            ? "\"\(value)\"" : value
-                        fields.append("\(key) = \(rendered)")
+                        fields.append(
+                            "\(key) = \(quotedValue(value))")
                     }
                 }
                 lines.append("peer = (\(fields.joined(separator: ", ")))")
@@ -1158,7 +1416,9 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
         var lines = ["[Tailscale \(tailscaleSectionName(for: node))]"]
         for key in node.options.keys.sorted()
         where key.hasPrefix("ts-") {
-            let value = node.options[key] ?? ""
+            let value = (node.options[key] ?? "")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
             if !value.isEmpty {
                 lines.append("\(key.dropFirst(3)) = \(value)")
             }
@@ -1171,7 +1431,19 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
                                        subscriptionURL: String,
                                        groupName: String = "Subscription")
         -> String {
+        // 名称净化+去重后再生成：组员表与节点行同名，
+        // 含逗号中文名不再把组员表切碎；组名同理，
+        // policy-path 含逗号/中文时引号包裹防切段。
+        let nodes = NodeURI.deduplicated(nodes)
+        var groupName = SurgeParser.sanitizedPolicyName(groupName)
+        if groupName.isEmpty { groupName = "Subscription" }
         let names = nodes.map(\.name)
+        // 组名与节点重名会校验报错：自动避开。
+        while names.contains(groupName) { groupName += " 组" }
+        var autoName = "Auto"
+        while names.contains(autoName) || autoName == groupName {
+            autoName += " 组"
+        }
         var lines: [String] = [
             "[General]",
             "loglevel = notify",
@@ -1190,10 +1462,10 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
             "",
             "[Proxy Group]",
             "\(groupName) = select, \(names.joined(separator: ", ")), DIRECT, "
-                + "policy-path=\(subscriptionURL)",
-            "Auto = url-test, \(names.joined(separator: ", ")), "
+                + "policy-path=\(quotedValue(subscriptionURL))",
+            "\(autoName) = url-test, \(names.joined(separator: ", ")), "
                 + "url=\(LatencyTester.defaultTestURL), interval=600, "
-                + "policy-path=\(subscriptionURL)",
+                + "policy-path=\(quotedValue(subscriptionURL))",
             "",
             "[Rule]",
             "DOMAIN-SUFFIX,local,DIRECT",
@@ -1216,8 +1488,20 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
                                         groupName: String = "Subscription")
         -> (text: String, groupName: String) {
         let profile = SurgeParser.parse(existing).profile
+        // 先净化+内部去重，再与现有名称比对（含现有名
+        // 的净化形，避免「香港,01」与「香港，01」并存）。
+        let nodes = NodeURI.deduplicated(nodes)
+        var groupName = SurgeParser.sanitizedPolicyName(groupName)
+        if groupName.isEmpty { groupName = "Subscription" }
         var used = Set(profile.proxies.map(\.name)
-                       + profile.groups.map(\.name) + ["DIRECT", "REJECT"])
+                       + profile.groups.map(\.name)
+                       + profile.proxies.map {
+                           SurgeParser.sanitizedPolicyName($0.name)
+                       }
+                       + profile.groups.map {
+                           SurgeParser.sanitizedPolicyName($0.name)
+                       }
+                       + ["DIRECT", "REJECT"])
         var renamed: [ProxyNode] = []
         for node in nodes {
             var name = node.name
@@ -1241,7 +1525,7 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
         let nodeLines = renamed.map { surgeLine(for: $0) }
         let groupLine = "\(finalGroup) = select, "
             + renamed.map(\.name).joined(separator: ", ")
-            + ", DIRECT, policy-path=\(subscriptionURL)"
+            + ", DIRECT, policy-path=\(quotedValue(subscriptionURL))"
         var text = insert(lines: nodeLines, intoSection: "Proxy",
                           of: existing)
         text = insert(lines: [groupLine], intoSection: "Proxy Group",
@@ -1266,8 +1550,16 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
         var all = text.components(separatedBy: .newlines)
         let header = "[\(section)]"
         guard let start = all.firstIndex(where: {
-            $0.trimmingCharacters(in: .whitespaces).lowercased()
-                == header.lowercased()
+            var t = SurgeParser.asciiFolded($0)
+                .replacingOccurrences(of: "\u{3000}", with: " ")
+                .trimmingCharacters(
+                    in: SurgeParser.importWhitespace)
+                .lowercased()
+            if (t.hasPrefix("【") || t.hasPrefix("［"))
+                && (t.hasSuffix("】") || t.hasSuffix("］")) {
+                t = "[" + String(t.dropFirst().dropLast()) + "]"
+            }
+            return t == header.lowercased()
         }) else {
             if let last = all.last, !last.isEmpty { all.append("") }
             all.append(header)
@@ -1277,8 +1569,11 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
         }
         var insertAt = all.count
         for i in (start + 1)..<all.count {
-            let t = all[i].trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("[") && t.hasSuffix("]") {
+            let t = all[i].trimmingCharacters(
+                in: SurgeParser.importWhitespace)
+            if (t.hasPrefix("[") && t.hasSuffix("]"))
+                || (t.hasPrefix("【") && t.hasSuffix("】"))
+                || (t.hasPrefix("［") && t.hasSuffix("］")) {
                 insertAt = i
                 break
             }

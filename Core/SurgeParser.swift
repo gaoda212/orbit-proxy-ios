@@ -15,25 +15,367 @@ public enum SurgeParser {
         public var hasErrors: Bool { issues.contains { $0.level == .error } }
     }
 
+    /// 导入文本空白集：含全角空格/NBSP/BOM/零宽空格。
+    /// 中文输入法粘贴的配置常带这些字符，普通 .whitespaces
+    /// 在个别系统版本上不含零宽字符，段头/名称会识别失败。
+    static let importWhitespace = CharacterSet.whitespaces
+        .union(CharacterSet(charactersIn:
+            "\u{3000}\u{00A0}\u{FEFF}\u{200B}"))
+
+    /// 全角 ASCII 字母/数字/连字符/下划线与中文句号折叠为
+    /// 半角（逐字 1:1，长度不变）：ｓｓ、８３８８、
+    /// example。com 这类中文输入法产物可被结构解析识别。
+    /// 只用于类型/主机/端口/参数名等结构 token，不动
+    /// 密码与节点名正文。
+    static func asciiFolded(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            let folded: UInt32?
+            switch v {
+            case 0xFF21...0xFF3A: folded = v - 0xFF21 + 0x41
+            case 0xFF41...0xFF5A: folded = v - 0xFF41 + 0x61
+            case 0xFF10...0xFF19: folded = v - 0xFF10 + 0x30
+            case 0xFF0D: folded = 0x2D   // －
+            case 0xFF3F: folded = 0x5F   // ＿
+            case 0xFF0E, 0x3002: folded = 0x2E  // ．。
+            default: folded = nil
+            }
+            if let folded, let scalar = UnicodeScalar(folded) {
+                out.unicodeScalars.append(scalar)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    /// 策略名（节点/组）净化：导入的中文名常带半角逗号/
+    /// 等号（如「香港,01」「香港=01」），原样写进配置后
+    /// 在 [Proxy Group] 成员表与规则策略列会被切成两段，
+    /// 引用全部失效。把结构字符换成视觉等价的全角形
+    /// （，＝【】），剥零宽/控制字符与行首注释符，限长。
+    /// 普通中文名原样保留。
+    static func sanitizedPolicyName(_ raw: String) -> String {
+        let unquoted = unquote(raw.trimmingCharacters(
+            in: importWhitespace.union(.newlines)))
+        var out = ""
+        out.reserveCapacity(unquoted.count)
+        for scalar in unquoted.unicodeScalars {
+            let v = scalar.value
+            if v == 0x200B || v == 0x200C || v == 0x200D
+                || v == 0x2060 || v == 0xFEFF || v == 0x7F
+                || (v < 0x20 && v != 0x09) {
+                continue
+            }
+            switch scalar {
+            case ",": out.append("，")
+            case "=": out.append("＝")
+            case "[": out.append("【")
+            case "]": out.append("】")
+            case "\n", "\r", "\t": out.append(" ")
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        out = out.trimmingCharacters(
+            in: importWhitespace.union(.newlines))
+        // 行首 #/;// 会被当注释，行内「 #」「 ;」「 //」
+        // 会被 stripComment 截断，换全角形保名。
+        if out.hasPrefix("//") {
+            out = "／／" + String(out.dropFirst(2))
+        } else if out.hasPrefix("#") {
+            out = "＃" + String(out.dropFirst())
+        } else if out.hasPrefix(";") {
+            out = "；" + String(out.dropFirst())
+        }
+        out = out.replacingOccurrences(of: " //", with: " ／／")
+            .replacingOccurrences(of: " #", with: " ＃")
+            .replacingOccurrences(of: " ;", with: " ；")
+        if out.count > 128 {
+            out = String(out.prefix(128)).trimmingCharacters(
+                in: importWhitespace)
+        }
+        return out
+    }
+
+    /// 中文输入法结构标点归一（引号外）：，、＝：。
+    /// 保守原则：整行没有半角逗号时全角逗号必是分隔符，
+    /// 全转；混排时只转结构位置（已知类型之后、参数
+    /// key= 之前、端口数字前后、规则策略列之前），
+    /// 避免误伤密码/正则/已净化节点名里的全角逗号。
+    /// 未知段与正则类段（URL/Header/Body Rewrite、
+    /// Map Local）原文保留、不归一。
+    static func normalizeFullwidthStructural(
+        _ line: String, section: String) -> String {
+        // 逗号归一只限结构列表段；Script/Panel/Host 的
+        // 值内全角逗号是正文，不动。General/MITM 仅
+        // 列表型键（dns-server/hostname 等）才归一，
+        // 避免改掉 ca-passphrase 等单值里的全角逗号。
+        let commaSections: Set<String> = [
+            "proxy", "proxy group", "rule",
+        ]
+        let listKeys: Set<String> = [
+            "dns-server", "encrypted-dns-server", "skip-proxy",
+            "tun-excluded-routes", "tun-included-routes",
+            "always-real-ip", "hostname", "hostname-disabled",
+        ]
+        let lineKey = line.split(separator: "=").first
+            .map { asciiFolded(String($0))
+                .trimmingCharacters(in: importWhitespace)
+                .lowercased() } ?? ""
+        let commaAllowed = commaSections.contains(section)
+            || section.hasPrefix("ruleset ")
+            || (["general", "mitm"].contains(section)
+                && listKeys.contains(lineKey))
+        let equalsSections: Set<String> = [
+            "proxy", "proxy group", "general", "mitm", "host",
+            "script", "panel", "keystore", "testing",
+            "port forwarding", "ponte", "dhcp", "snell server",
+            "mtproto",
+        ]
+        let isNamedSection = section.hasPrefix("wireguard ")
+            || section.hasPrefix("tailscale ")
+            || section.hasPrefix("ruleset ")
+        guard commaSections.contains(section)
+            || equalsSections.contains(section)
+            || isNamedSection else { return line }
+        let chars = Array(line)
+        // 引号外掩码（与 splitCSV 同口径：仅值开头引号
+        // 进入引号态，撇号不误吞）。
+        var outside = [Bool](repeating: true, count: chars.count)
+        var quote: Character?
+        var escaped = false
+        var lastNonSpace: Character?
+        for i in chars.indices {
+            let ch = chars[i]
+            if escaped {
+                outside[i] = false
+                escaped = false
+            } else if ch == "\\", quote != nil {
+                outside[i] = false
+                escaped = true
+            } else if let q = quote {
+                outside[i] = false
+                if ch == q { quote = nil }
+            } else if ch == "\"" || ch == "'" {
+                if lastNonSpace == nil || lastNonSpace == "="
+                    || lastNonSpace == "," || lastNonSpace == "(" {
+                    quote = ch
+                    outside[i] = false
+                }
+            }
+            if ch != " " && ch != "\t" && ch != "\u{3000}" {
+                lastNonSpace = ch
+            }
+        }
+        func segment(before index: Int) -> String {
+            var start = index
+            while start > 0 {
+                let prev = chars[start - 1]
+                if outside[start - 1],
+                   prev == "," || prev == "，" || prev == "、" {
+                    break
+                }
+                start -= 1
+            }
+            return String(chars[start..<index])
+                .trimmingCharacters(in: importWhitespace)
+        }
+        func segment(after index: Int) -> String {
+            var end = index + 1
+            while end < chars.count {
+                let ch = chars[end]
+                if outside[end],
+                   ch == "," || ch == "，" || ch == "、" {
+                    break
+                }
+                end += 1
+            }
+            return String(chars[(index + 1)..<end])
+                .trimmingCharacters(in: importWhitespace)
+        }
+        func isKeyToken(_ text: String) -> Bool {
+            let folded = asciiFolded(text)
+            guard let first = folded.first,
+                  first.isLetter || first == "_" else {
+                return false
+            }
+            return folded.allSatisfy {
+                $0.isLetter || $0.isNumber || $0 == "-"
+                    || $0 == "_"
+            } && folded.allSatisfy { $0.isASCII }
+        }
+        func isDigits(_ text: String) -> Bool {
+            let folded = asciiFolded(text)
+            return !folded.isEmpty
+                && folded.allSatisfy { $0.isNumber && $0.isASCII }
+        }
+        let knownTypes: Set<String> = [
+            "direct", "cellular", "reject", "reject-tinygif",
+            "reject-dict", "reject-200", "reject-drop",
+            "reject-no-drop", "http", "https", "socks5",
+            "socks5-tls", "h2-connect", "ss", "ssr", "trojan",
+            "vless", "vmess", "hysteria2", "hy2", "tuic",
+            "tuic-v5", "snell", "anytls", "ssh", "masque",
+            "naive", "shadowquic", "wireguard", "tailscale",
+            "trusttunnel", "trust-tunnel", "select", "url-test",
+            "fallback", "load-balance", "smart", "subnet",
+            "ssid", "domain", "domain-suffix", "domain-keyword",
+            "domain-wildcard", "domain-regex", "ip-cidr",
+            "ip-cidr6", "geoip", "ip-asn", "final",
+            "process-name", "user-agent", "url-regex",
+            "dest-port", "src-port", "in-port", "src-ip",
+            "protocol", "device-name", "mac-address", "script",
+            "rule-set", "domain-set", "and", "or", "not",
+        ]
+        var result = chars
+        let hasAsciiComma = chars.indices.contains {
+            outside[$0] && chars[$0] == ","
+        }
+        let hasAsciiEquals = chars.indices.contains {
+            outside[$0] && chars[$0] == "="
+        }
+        var convertedFirstEquals = false
+        for i in chars.indices where outside[i] {
+            switch chars[i] {
+            case "＝" where equalsSections.contains(section)
+                || isNamedSection:
+                // 参数名后的 ＝ 必是结构符；整行无半角 =
+                // 时第一个 ＝ 是名称/键分隔符。
+                let before = segment(before: i)
+                let keyPart = before.split(separator: "=")
+                    .last.map(String.init) ?? before
+                // 单值段（General/MITM/Host 等）已有半角
+                // = 时，值内的 ＝ 是正文不动；多参数段
+                // （Proxy/Group/Script/Panel）参数名后的
+                // ＝ 才是结构符。
+                let multiParamSection = [
+                    "proxy", "proxy group", "script", "panel",
+                ].contains(section) || isNamedSection
+                if (isKeyToken(keyPart.trimmingCharacters(
+                        in: importWhitespace))
+                    && (multiParamSection || !hasAsciiEquals))
+                    || (!hasAsciiEquals && !convertedFirstEquals) {
+                    result[i] = "="
+                    convertedFirstEquals = true
+                }
+            case "，", "、" where commaAllowed:
+                if !hasAsciiComma {
+                    result[i] = ","
+                    break
+                }
+                let before = segment(before: i)
+                let after = segment(after: i)
+                let beforeFolded = asciiFolded(before)
+                    .lowercased()
+                // 名称 = 类型，…：before 含 = 时取其后部分。
+                let beforeTail = beforeFolded
+                    .split(separator: "=").last
+                    .map(String.init)?
+                    .trimmingCharacters(in: importWhitespace)
+                    ?? beforeFolded
+                let afterKey = after.split(
+                    whereSeparator: { $0 == "=" || $0 == "＝" })
+                    .first.map(String.init)?
+                    .trimmingCharacters(in: importWhitespace)
+                    ?? after
+                let afterHasEquals = after.contains("=")
+                    || after.contains("＝")
+                let asciiCommasBefore = chars[..<i].indices
+                    .filter { outside[$0] && chars[$0] == "," }
+                    .count
+                if knownTypes.contains(beforeTail)
+                    || (afterHasEquals && isKeyToken(afterKey))
+                    || isDigits(after)
+                    || isDigits(beforeTail)
+                    || ["direct", "reject", "cellular"]
+                        .contains(asciiFolded(after).lowercased())
+                    || (section == "rule"
+                        && asciiCommasBefore == 1) {
+                    result[i] = ","
+                }
+            case "：" where section == "proxy":
+                // host：端口（全角冒号后紧跟数字）才转，
+                // ws-headers=Host：x 等值内冒号不动。
+                let after = segment(after: i)
+                let portPart = after.split(separator: "=")
+                    .first.map(String.init) ?? after
+                if isDigits(portPart.trimmingCharacters(
+                    in: importWhitespace)) {
+                    result[i] = ":"
+                }
+            default:
+                break
+            }
+        }
+        return String(result)
+    }
+
     public static func parse(_ text: String) -> Result {
         var profile = Profile()
         var issues: [ProfileIssue] = []
         var section = ""
 
-        // 剥 UTF-8 BOM，否则首行段头不被识别、整段丢失。
-        let text = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        // 剥 UTF-8 BOM/零宽字符，否则首行段头不被识别、
+        // 整段丢失（中文渠道转发的配置常带这些字符）。
+        var text = text
+        while let first = text.unicodeScalars.first,
+              [0xFEFF, 0x200B, 0x200C, 0x200D, 0x2060]
+                .contains(first.value) {
+            text.removeFirst()
+        }
+        // 重名检查用 Set：大订阅（上万节点）时逐行线性
+        // contains 是 O(n^2)，导入会长时间卡死/发热。
+        var seenProxyNames = Set<String>()
+        var seenGroupNames = Set<String>()
         let lines = text.components(separatedBy: .newlines)
         for (idx, rawLine) in lines.enumerated() {
             let lineNo = idx + 1
             guard let applicable = RequirementExpression
                 .applying(to: rawLine) else { continue }
-            let line = stripComment(applicable)
-                .trimmingCharacters(in: .whitespaces)
+            var line = stripComment(applicable)
+                .trimmingCharacters(in: importWhitespace)
             if line.isEmpty { continue }
+            // 全角段头【Proxy】/［Proxy］（中文输入法）。
+            if (line.hasPrefix("【") || line.hasPrefix("［"))
+                && (line.hasSuffix("】") || line.hasSuffix("］")) {
+                line = "[" + String(line.dropFirst().dropLast()) + "]"
+            }
 
             if line.hasPrefix("[") && line.hasSuffix("]") {
-                let rawSection = String(line.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces)
+                var rawSection = String(line.dropFirst().dropLast())
+                    .replacingOccurrences(of: "\u{3000}", with: " ")
+                    .trimmingCharacters(in: importWhitespace)
+                // 全角段名［Ｐｒｏｘｙ］折叠；具名段只折叠
+                // 关键字、保留段名原文（与 section-name
+                // 引用保持一致）。
+                let foldedSection = asciiFolded(rawSection)
+                let foldedLower = foldedSection.lowercased()
+                let knownSections: Set<String> = [
+                    "general", "proxy", "proxy group", "rule",
+                    "mitm", "url rewrite", "header rewrite",
+                    "script", "host", "map local", "body rewrite",
+                    "panel", "ip rewrite", "keystore",
+                    "ssid setting", "testing", "port forwarding",
+                    "ponte", "dhcp", "snell server", "mtproto",
+                    "dns server", "dns rule",
+                ]
+                if knownSections.contains(foldedLower) {
+                    rawSection = foldedSection
+                } else {
+                    for keyword in ["WireGuard", "Tailscale",
+                                    "Ruleset"]
+                    where foldedLower.hasPrefix(
+                        keyword.lowercased() + " ") {
+                        rawSection = keyword + " " + String(
+                            rawSection.dropFirst(
+                                keyword.count + 1))
+                            .trimmingCharacters(
+                                in: importWhitespace)
+                        break
+                    }
+                }
                 section = rawSection.lowercased()
                 if section.hasPrefix("wireguard ")
                     || section.hasPrefix("tailscale ") {
@@ -97,11 +439,14 @@ public enum SurgeParser {
                 }
                 continue
             }
+            // 中文输入法全角结构标点归一（保守，见函数注释）。
+            line = normalizeFullwidthStructural(line, section: section)
 
             switch section {
             case "general":
                 if let eq = line.firstIndex(of: "=") {
-                    let k = line[..<eq].trimmingCharacters(in: .whitespaces)
+                    let k = asciiFolded(line[..<eq]
+                        .trimmingCharacters(in: importWhitespace))
                         .lowercased()
                     profile.general[k] = unquote(String(
                         line[line.index(after: eq)...]))
@@ -110,13 +455,13 @@ public enum SurgeParser {
                 }
             case "proxy":
                 if let node = parseProxy(line, lineNo: lineNo, issues: &issues) {
-                    if profile.proxies.contains(where: { $0.name == node.name }) {
+                    if !seenProxyNames.insert(node.name).inserted {
                         issues.append(.init(level: .error, line: lineNo, message: "代理名重复：\(node.name)"))
                     } else { profile.proxies.append(node) }
                 }
             case "proxy group":
                 if let g = parseGroup(line, lineNo: lineNo, issues: &issues) {
-                    if profile.groups.contains(where: { $0.name == g.name }) {
+                    if !seenGroupNames.insert(g.name).inserted {
                         issues.append(.init(level: .error, line: lineNo, message: "策略组名重复：\(g.name)"))
                     } else { profile.groups.append(g) }
                 }
@@ -245,7 +590,22 @@ public enum SurgeParser {
         normalizeGeneral(profile: &profile, issues: &issues)
         mergeWireGuardSections(profile: &profile, issues: &issues)
         mergeTailscaleSections(profile: &profile, issues: &issues)
+        repairStructuralNames(profile: &profile, issues: &issues)
         issues += validate(profile)
+        // 问题列表上限：整份损坏/超大配置逐行报错可达
+        // 数万条，界面渲染与内存都会爆；保留前 500 条
+        // 并汇总省略数（省略中含错误时汇总仍为错误，
+        // 不让 hasErrors 被截断掩盖）。
+        if issues.count > 500 {
+            let omitted = Array(issues.dropFirst(500))
+            issues = Array(issues.prefix(500))
+            issues.append(.init(
+                level: omitted.contains { $0.level == .error }
+                    ? .error : .warning,
+                line: 0,
+                message: "其余 \(omitted.count) 条解析问题已省略"
+                    + "（配置行数过多或损坏范围过大）"))
+        }
         return Result(profile: profile, issues: issues)
     }
 
@@ -486,7 +846,10 @@ public enum SurgeParser {
         guard let eq = line.firstIndex(of: "=") else {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy 行缺少 = ：\(line)")); return nil
         }
-        let name = line[..<eq].trimmingCharacters(in: .whitespaces)
+        // 名称可带引号（部分导出器）与全角空格；逗号/等号
+        // 名先原样保留，引用修复在 repairStructuralNames。
+        let name = unquote(line[..<eq]
+            .trimmingCharacters(in: importWhitespace))
         guard !name.isEmpty else {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "Proxy 缺少名称：\(line)"))
@@ -498,8 +861,10 @@ public enum SurgeParser {
         let parts = splitCSVRespectingQuotes(
             String(line[line.index(after: eq)...]))
         let isTrustTunnel = ["trusttunnel", "trust-tunnel"]
-            .contains(parts.first?.lowercased() ?? "")
-        guard let typeStr = parts.first?.lowercased() else {
+            .contains(asciiFolded(parts.first ?? "").lowercased())
+        guard let typeStr = parts.first.map({
+            asciiFolded($0).lowercased()
+        }) else {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy 缺少类型：\(line)")); return nil
         }
         switch typeStr {
@@ -544,14 +909,45 @@ public enum SurgeParser {
              "hysteria2", "hy2", "tuic", "tuic-v5", "snell",
              "anytls", "ssh", "masque", "naive", "shadowquic",
              "trusttunnel", "trust-tunnel":
-            guard parts.count >= 3,
-                  !parts[1].trimmingCharacters(in: .whitespaces).isEmpty,
-                  let port = Int(parts[2]), (1...65535).contains(port) else {
+            // host/端口容忍全角（example。com、８３８８）与
+            // host:port 合并写法（中文渠道常见
+            // ss，example.com：8388，…，全角冒号已归一）。
+            var hostPortParts = parts
+            if parts.count >= 2,
+               parts.count < 3
+                || Int(asciiFolded(parts[2])) == nil {
+                let combined = asciiFolded(unquote(parts[1]))
+                if let colon = combined.lastIndex(of: ":"),
+                   !combined[..<colon].contains(":")
+                    || combined.hasPrefix("["),
+                   let combinedPort = Int(
+                       combined[combined.index(after: colon)...]),
+                   (1...65535).contains(combinedPort) {
+                    var hostPart = String(combined[..<colon])
+                    if hostPart.hasPrefix("["),
+                       hostPart.hasSuffix("]") {
+                        hostPart = String(
+                            hostPart.dropFirst().dropLast())
+                    }
+                    hostPortParts = [parts[0], hostPart,
+                                     String(combinedPort)]
+                        + Array(parts.dropFirst(2))
+                }
+            }
+            guard hostPortParts.count >= 3,
+                  !hostPortParts[1].trimmingCharacters(
+                      in: importWhitespace).isEmpty,
+                  let port = Int(asciiFolded(
+                      hostPortParts[2].trimmingCharacters(
+                          in: importWhitespace))),
+                  (1...65535).contains(port) else {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) 需要 host, port：\(line)")); return nil
             }
+            let host = asciiFolded(unquote(hostPortParts[1]
+                .trimmingCharacters(in: importWhitespace)))
             var user: String?, pass: String?
             var options: [String: String] = [:]
-            var rest = Array(parts.dropFirst(3))
+            var rest = Array(hostPortParts.dropFirst(3))
             if ["http", "https", "socks5", "socks5-tls"]
                 .contains(typeStr) {
                 if let first = rest.first, !first.contains("=") {
@@ -562,12 +958,17 @@ public enum SurgeParser {
                 }
             }
             for p in rest {
-                if p.hasPrefix("username=") { user = unquote(String(p.dropFirst("username=".count))) }
-                else if p.hasPrefix("password=") { pass = unquote(String(p.dropFirst("password=".count))) }
+                // 参数名容忍全角字母（ｕｓｅｒｎａｍｅ=）：
+                // 折叠与原文逐字等长，dropFirst 计数不变。
+                let foldedLower = asciiFolded(p).lowercased()
+                if foldedLower.hasPrefix("username=") { user = unquote(String(p.dropFirst("username=".count))) }
+                else if foldedLower.hasPrefix("password=") { pass = unquote(String(p.dropFirst("password=".count))) }
                 else if let eq = p.firstIndex(of: "=") {
                     // 协议专有参数原样保留：encrypt-method / sni / uuid / ws-path / ws-headers /
                     // tls / skip-cert-verify / flow / udp-relay 等，键名统一小写。
-                    let k = p[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+                    let k = asciiFolded(p[..<eq]
+                        .trimmingCharacters(in: importWhitespace))
+                        .lowercased()
                     let v = String(p[p.index(after: eq)...])
                     options[k] = unquote(v)
                 } else {
@@ -650,13 +1051,19 @@ public enum SurgeParser {
                     issues.append(.init(level: .error, line: lineNo, message: "\(name) ssr 需要 encrypt-method 与 password")); return nil
                 }
             }
-            let kind = ProxyNode.Kind(
+            // 不强解包：类型表与 Kind 枚举将来漂移时
+            // 报错跳过该行，绝不因导入一行配置闪退。
+            guard let kind = ProxyNode.Kind(
                 rawValue: typeStr == "hy2" ? "hysteria2"
                     : typeStr == "trust-tunnel" ? "trusttunnel"
                     : typeStr == "tuic-v5" ? "tuic"
-                    : typeStr)!
+                    : typeStr) else {
+                issues.append(.init(level: .error, line: lineNo,
+                    message: "\(name) 协议 \(typeStr) 暂不支持"))
+                return nil
+            }
             return ProxyNode(name: name, kind: kind,
-                             host: parts[1], port: port, username: user, password: pass,
+                             host: host, port: port, username: user, password: pass,
                              options: options)
         default:
             issues.append(.init(level: .error, line: lineNo,
@@ -974,14 +1381,17 @@ public enum SurgeParser {
         guard let eq = line.firstIndex(of: "=") else {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy Group 行缺少 = ：\(line)")); return nil
         }
-        let name = line[..<eq].trimmingCharacters(in: .whitespaces)
+        let name = unquote(line[..<eq]
+            .trimmingCharacters(in: importWhitespace))
         guard !name.isEmpty else {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "Proxy Group 缺少名称：\(line)"))
             return nil
         }
         let parts = splitCSVRespectingQuotes(String(line[line.index(after: eq)...]))
-        guard var typeStr = parts.first?.lowercased() else {
+        guard var typeStr = parts.first.map({
+            asciiFolded($0).lowercased()
+        }) else {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "\(name) 策略组缺少类型")); return nil
         }
@@ -1007,14 +1417,20 @@ public enum SurgeParser {
         for part in parts.dropFirst() {
             let p = unquote(part)
             if let e = p.firstIndex(of: "=") {
-                let key = p[..<e].trimmingCharacters(in: .whitespaces)
-                let lowerKey = key.lowercased()
+                let rawKey = p[..<e]
+                    .trimmingCharacters(in: importWhitespace)
+                // subnet 条件键全角冒号归一（TYPE：WIFI），
+                // default 大小写不敏感；SSID 名原文保留。
+                let key = rawKey.replacingOccurrences(
+                    of: "：", with: ":")
+                let lowerKey = asciiFolded(key).lowercased()
                 let value = unquote(String(p[p.index(after: e)...])
                     .trimmingCharacters(in: .whitespaces))
                 if kind == .subnet, !parameterKeys.contains(lowerKey) {
                     // subnet 条件：default / TYPE:WIFI / SSID:x / BSSID:x /
                     // ROUTER:x / MCCMNC:x，值是策略名。
-                    conditions[key] = value
+                    conditions[lowerKey == "default"
+                        ? "default" : key] = value
                     if !members.contains(value) { members.append(value) }
                     continue
                 }
@@ -1082,8 +1498,10 @@ public enum SurgeParser {
     /// 子规则不写策略，可嵌套 AND/OR/NOT 与 RULE-SET（深度上限 10）。
     static func parseRule(_ line: String, lineNo: Int, issues: inout [ProfileIssue]) -> Rule? {
         let firstComma = line.firstIndex(of: ",")
-        let type = (firstComma.map { String(line[..<$0]) } ?? line)
-            .trimmingCharacters(in: .whitespaces).uppercased()
+        let type = asciiFolded(
+            (firstComma.map { String(line[..<$0]) } ?? line)
+                .trimmingCharacters(in: importWhitespace))
+            .uppercased()
         if ["AND", "OR", "NOT"].contains(type) {
             return parseLogicalRule(line, type: type, lineNo: lineNo,
                                     issues: &issues)
@@ -1327,7 +1745,8 @@ public enum SurgeParser {
     }
 
     static func unquote(_ value: String) -> String {
-        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        let trimmed = value.trimmingCharacters(
+            in: importWhitespace)
         guard trimmed.count >= 2,
               (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
                 || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'"))
@@ -1785,6 +2204,159 @@ public enum SurgeParser {
         return tokens
     }
 
+    /// 含结构字符的策略名修复：节点名带半角逗号/等号时，
+    /// 定义行能解析（名称在首个 = 之前），但组员表/规则
+    /// 策略列引用会被逗号切开、等号会被当参数。先按已知
+    /// 名称把被切开的引用重组，再把名称净化为全角形并
+    /// 同步全部引用，导入后立即可用且回写不再错位。
+    static func repairStructuralNames(
+        profile: inout Profile, issues: inout [ProfileIssue]) {
+        let knownNames = Set(profile.proxies.map(\.name)
+                             + profile.groups.map(\.name))
+        guard !knownNames.isEmpty else { return }
+        func rejoined(_ members: [String]) -> [String] {
+            var out: [String] = []
+            var i = 0
+            while i < members.count {
+                var matched: (end: Int, name: String)?
+                // 只重组未知成员、最多向后拼 3 段：大组
+                // （上万成员）全量两两拼接是 O(n^2) 卡死源。
+                if i + 1 < members.count,
+                   !knownNames.contains(members[i]) {
+                    let maxEnd = min(members.count - 1, i + 3)
+                    // 最长匹配优先，避免短名抢先拼接。
+                    for end in stride(
+                        from: maxEnd, through: i + 1, by: -1) {
+                        for separator in [",", "，", "=", "＝"] {
+                            let candidate = members[i...end]
+                                .joined(separator: separator)
+                            if knownNames.contains(candidate) {
+                                matched = (end, candidate)
+                                break
+                            }
+                        }
+                        if matched != nil { break }
+                    }
+                }
+                if let matched {
+                    out.append(matched.name)
+                    i = matched.end + 1
+                } else {
+                    out.append(members[i])
+                    i += 1
+                }
+            }
+            return out
+        }
+        // 组员重组 + 被当参数吞掉的「名=值」成员找回。
+        for index in profile.groups.indices {
+            let group = profile.groups[index]
+            var members = rejoined(group.members)
+            var options = group.options
+            for (key, value) in group.options {
+                // 成员名含等号时定义行多为全角＝，
+                // 引用行半角 = 被当参数，两种拼法都试。
+                for candidate in ["\(key)=\(value)",
+                                  "\(key)＝\(value)"]
+                where knownNames.contains(candidate)
+                    && !members.contains(candidate) {
+                    members.append(candidate)
+                    options.removeValue(forKey: key)
+                    break
+                }
+            }
+            if members != group.members || options != group.options {
+                profile.groups[index] = ProxyGroup(
+                    name: group.name, kind: group.kind,
+                    members: members, selected: group.selected,
+                    testURL: group.testURL, interval: group.interval,
+                    policyPath: group.policyPath,
+                    timeout: group.timeout,
+                    tolerance: group.tolerance,
+                    updateInterval: group.updateInterval,
+                    options: options, conditions: group.conditions)
+            }
+        }
+        // 规则策略重组：FINAL,香港,01 的后段被存成
+        // options["01"]="true"，拼回已知名称才动。
+        for index in profile.rules.indices {
+            let rule = profile.rules[index]
+            guard !knownNames.contains(rule.policy) else { continue }
+            var matches: [(key: String, name: String)] = []
+            for (key, value) in rule.options where value == "true" {
+                for separator in [",", "，", "=", "＝"] {
+                    let candidate = rule.policy + separator + key
+                    if knownNames.contains(candidate) {
+                        matches.append((key, candidate))
+                    }
+                }
+            }
+            guard matches.count == 1, let match = matches.first
+            else { continue }
+            var options = rule.options
+            options.removeValue(forKey: match.key)
+            profile.rules[index] = Rule(
+                type: rule.type, value: rule.value,
+                policy: match.name, raw: rule.raw,
+                options: options, subrules: rule.subrules)
+        }
+        // 名称净化映射（冲突时加后缀），同步全部引用。
+        var rename: [String: String] = [:]
+        var used = Set(knownNames)
+        for name in profile.proxies.map(\.name)
+            + profile.groups.map(\.name) {
+            let sanitized = sanitizedPolicyName(name)
+            guard !sanitized.isEmpty, sanitized != name,
+                  rename[name] == nil else { continue }
+            var target = sanitized
+            if used.contains(target) {
+                var suffix = 2
+                while used.contains("\(sanitized) \(suffix)") {
+                    suffix += 1
+                }
+                target = "\(sanitized) \(suffix)"
+            }
+            used.insert(target)
+            rename[name] = target
+            issues.append(.init(
+                level: .warning, line: 0,
+                message: "策略名「\(name)」含逗号/等号等结构字符，"
+                    + "已改名为「\(target)」以免引用错位"))
+        }
+        guard !rename.isEmpty else { return }
+        profile.proxies = profile.proxies.map { node in
+            guard let target = rename[node.name] else { return node }
+            return ProxyNode(
+                name: target, kind: node.kind, host: node.host,
+                port: node.port, username: node.username,
+                password: node.password, options: node.options)
+        }
+        profile.groups = profile.groups.map { group in
+            ProxyGroup(
+                name: rename[group.name] ?? group.name,
+                kind: group.kind,
+                members: group.members.map { rename[$0] ?? $0 },
+                selected: group.selected.map { rename[$0] ?? $0 },
+                testURL: group.testURL, interval: group.interval,
+                policyPath: group.policyPath,
+                timeout: group.timeout, tolerance: group.tolerance,
+                updateInterval: group.updateInterval,
+                options: group.options,
+                conditions: group.conditions.mapValues {
+                    rename[$0] ?? $0
+                })
+        }
+        profile.rules = profile.rules.map { rule in
+            guard let target = rename[rule.policy] else {
+                return rule
+            }
+            return Rule(
+                type: rule.type, value: rule.value, policy: target,
+                raw: rule.raw, options: rule.options,
+                subrules: rule.subrules)
+        }
+    }
+
     // MARK: - 校验
 
     static func validate(_ p: Profile) -> [ProfileIssue] {
@@ -1863,30 +2435,44 @@ public enum SurgeParser {
         let groupByName = Dictionary(p.groups.map { ($0.name, $0) },
                                      uniquingKeysWith: { first, _ in first })
         var reportedCycles = Set<String>()
+        // 迭代 DFS：组链可达上万级（订阅生成），递归
+        // 实现会栈溢出闪退；显式栈与递归语义等价。
         for g in p.groups {
-            var path: [String] = []
-            var onPath = Set<String>()
-            func dfs(_ name: String) {
-                if onPath.contains(name) {
-                    let cycle = (path.drop(while: { $0 != name }) + [name])
+            var path: [String] = [g.name]
+            var onPath: Set<String> = [g.name]
+            var stack: [(name: String, nextChild: Int)] =
+                [(g.name, 0)]
+            while let top = stack.last {
+                guard let group = groupByName[top.name] else {
+                    stack.removeLast()
+                    path.removeLast()
+                    onPath.remove(top.name)
+                    continue
+                }
+                if top.nextChild >= group.members.count {
+                    stack.removeLast()
+                    path.removeLast()
+                    onPath.remove(top.name)
+                    continue
+                }
+                stack[stack.count - 1].nextChild += 1
+                let member = group.members[top.nextChild]
+                guard groupByName[member] != nil else { continue }
+                if onPath.contains(member) {
+                    let cycle = (path.drop(
+                        while: { $0 != member }) + [member])
                         .joined(separator: " -> ")
                     if reportedCycles.insert(cycle).inserted {
                         issues.append(.init(
                             level: .error, line: 0,
                             message: "策略组环引用：\(cycle)"))
                     }
-                    return
+                    continue
                 }
-                guard let group = groupByName[name] else { return }
-                path.append(name)
-                onPath.insert(name)
-                for m in group.members where groupByName[m] != nil {
-                    dfs(m)
-                }
-                path.removeLast()
-                onPath.remove(name)
+                path.append(member)
+                onPath.insert(member)
+                stack.append((member, 0))
             }
-            dfs(g.name)
         }
 
         // iOS 平台不支持的 [General] 键：写了 true 也明确
@@ -2006,7 +2592,10 @@ public enum SurgeParser {
 
         // 占位/受限规则与正则安全：明确警告，不静默。
         // 逻辑规则递归校验子规则（SCRIPT 引用、端口表达式等）。
-        func validateRule(_ r: Rule) {
+        func validateRule(_ r: Rule, depth: Int = 0) {
+            // 子规则深度解析期已限 10，程序化构造的
+            // 深嵌套在此兜底，防递归栈溢出。
+            guard depth <= 32 else { return }
             // pre-matching 仅 REJECT 家族优先求值（手册）；
             // 其它策略写了也不提前，按普通顺序并警告。
             if r.options["pre-matching"] == "true",
@@ -2019,7 +2608,9 @@ public enum SurgeParser {
             }
             switch r.type {
             case "AND", "OR", "NOT":
-                for sub in r.subrules { validateRule(sub) }
+                for sub in r.subrules {
+                validateRule(sub, depth: depth + 1)
+            }
             case "PROCESS-NAME":
                 issues.append(.init(
                     level: .warning, line: 0,
@@ -2290,36 +2881,43 @@ public enum SurgeParser {
         // 手册：注释以 #、;、// 开头；行内注释须在分隔符前有
         // 至少一个空格。引号内的分隔符不算注释（密码/正则保护），
         // URL 里的 // 前无空格，不误伤。
-        let t = s.trimmingCharacters(in: .whitespaces)
-        if t.hasPrefix("#") || t.hasPrefix("//") || t.hasPrefix(";") {
+        let t = s.trimmingCharacters(in: importWhitespace)
+        if t.hasPrefix("#") || t.hasPrefix("//")
+            || t.hasPrefix(";") || t.hasPrefix("；") {
             return ""
         }
         var quote: Character?
         var escaped = false
         var prev: Character?
+        // 上一个非空白字符：判断引号是否在值开头。
+        // 旧实现对每个引号都截取并 trim 前缀，长行
+        // 多引号时 O(n^2)，导入大配置会卡死。
+        var lastNonSpace: Character?
         var idx = s.startIndex
         while idx < s.endIndex {
             let ch = s[idx]
             if escaped { escaped = false; prev = ch
+                if ch != " " && ch != "\t" { lastNonSpace = ch }
                 idx = s.index(after: idx); continue }
             if ch == "\\", quote != nil {
-                escaped = true; prev = ch
+                escaped = true; prev = ch; lastNonSpace = ch
                 idx = s.index(after: idx); continue
             }
             if let q = quote {
                 if ch == q { quote = nil }
-                prev = ch; idx = s.index(after: idx); continue
+                prev = ch
+                if ch != " " && ch != "\t" { lastNonSpace = ch }
+                idx = s.index(after: idx); continue
             }
             if ch == "\"" || ch == "'" {
                 // 仅值开头的引号进入引号态（与 splitCSV 一致）。
-                let before = s[..<idx].trimmingCharacters(
-                    in: .whitespaces)
-                if before.isEmpty || before.hasSuffix("=")
-                    || before.hasSuffix(",") { quote = ch }
-                prev = ch; idx = s.index(after: idx); continue
+                if lastNonSpace == nil || lastNonSpace == "="
+                    || lastNonSpace == "," { quote = ch }
+                prev = ch; lastNonSpace = ch
+                idx = s.index(after: idx); continue
             }
-            if prev == " " || prev == "\t" {
-                if ch == "#" || ch == ";" {
+            if prev == " " || prev == "\t" || prev == "\u{3000}" {
+                if ch == "#" || ch == ";" || ch == "；" {
                     return String(s[..<s.index(before: idx)])
                 }
                 if ch == "/" {
@@ -2330,6 +2928,9 @@ public enum SurgeParser {
                 }
             }
             prev = ch
+            if ch != " " && ch != "\t" && ch != "\u{3000}" {
+                lastNonSpace = ch
+            }
             idx = s.index(after: idx)
         }
         return s
@@ -2342,28 +2943,30 @@ public enum SurgeParser {
         var depth = 0
         var quote: Character?
         var escaped = false
+        var lastNonSpace: Character?
         for ch in s {
             if escaped {
                 current.append(ch)
                 escaped = false
+                if ch != " " && ch != "\t" { lastNonSpace = ch }
                 continue
             }
             if ch == "\\", quote != nil {
                 current.append(ch)
                 escaped = true
+                lastNonSpace = ch
                 continue
             }
             if let q = quote {
                 current.append(ch)
                 if ch == q { quote = nil }
+                if ch != " " && ch != "\t" { lastNonSpace = ch }
                 continue
             }
             switch ch {
             case "\"", "'":
-                let trimmed = current.trimmingCharacters(
-                    in: .whitespaces)
-                if trimmed.isEmpty || trimmed.hasSuffix("=")
-                    || trimmed.hasSuffix("(") || trimmed.hasSuffix(",") {
+                if lastNonSpace == nil || lastNonSpace == "="
+                    || lastNonSpace == "(" || lastNonSpace == "," {
                     quote = ch
                 }
                 current.append(ch)
@@ -2375,13 +2978,19 @@ public enum SurgeParser {
                 current.append(ch)
             case "," where depth == 0:
                 parts.append(current.trimmingCharacters(
-                    in: .whitespaces))
+                    in: importWhitespace))
                 current = ""
+                lastNonSpace = nil
+                continue
             default:
                 current.append(ch)
             }
+            if ch != " " && ch != "\t" && ch != "\u{3000}" {
+                lastNonSpace = ch
+            }
         }
-        parts.append(current.trimmingCharacters(in: .whitespaces))
+        parts.append(current.trimmingCharacters(
+            in: importWhitespace))
         return parts.filter { !$0.isEmpty }
     }
 
@@ -2410,7 +3019,14 @@ public enum SurgeParser {
     }
 
     static func splitCSV(_ s: String) -> [String] {
-        s.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        // 无半角逗号时全角逗号作分隔（MITM hostname 等
+        // 中文输入法列表）；混排时全角逗号保留在值内。
+        let text = s.contains(",") ? s
+            : s.replacingOccurrences(of: "，", with: ",")
+                .replacingOccurrences(of: "、", with: ",")
+        return text.split(separator: ",")
+            .map { $0.trimmingCharacters(in: importWhitespace) }
+            .filter { !$0.isEmpty }
     }
 
     /// 引号感知切分：双引号/单引号内的逗号不切分，引号本身保留
@@ -2421,40 +3037,52 @@ public enum SurgeParser {
         var current = ""
         var quote: Character?
         var escaped = false
+        // 上一个非空白字符判引号位置，避免逐引号 trim
+        // 前缀的 O(n^2)（长行多引号导入卡死）。
+        var lastNonSpace: Character?
         for ch in s {
             if escaped {
                 current.append(ch)
                 escaped = false
+                if ch != " " && ch != "\t" { lastNonSpace = ch }
                 continue
             }
             if ch == "\\", quote != nil {
                 current.append(ch)
                 escaped = true
+                lastNonSpace = ch
                 continue
             }
             if let q = quote {
                 current.append(ch)
                 if ch == q { quote = nil }
+                if ch != " " && ch != "\t" { lastNonSpace = ch }
                 continue
             }
             if ch == "\"" || ch == "'" {
                 // 仅当引号出现在值开头（= 之后或片段开头）才进入引号态，
                 // 避免 pattern 里的撇号（如 don't）误吞后续逗号。
-                let trimmed = current.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty || trimmed.hasSuffix("=") {
+                if lastNonSpace == nil || lastNonSpace == "=" {
                     quote = ch
                 }
                 current.append(ch)
+                lastNonSpace = ch
                 continue
             }
             if ch == "," {
-                parts.append(current.trimmingCharacters(in: .whitespaces))
+                parts.append(current.trimmingCharacters(
+                    in: importWhitespace))
                 current = ""
+                lastNonSpace = nil
                 continue
             }
             current.append(ch)
+            if ch != " " && ch != "\t" && ch != "\u{3000}" {
+                lastNonSpace = ch
+            }
         }
-        parts.append(current.trimmingCharacters(in: .whitespaces))
+        parts.append(current.trimmingCharacters(
+            in: importWhitespace))
         return parts.filter { !$0.isEmpty }
     }
 }

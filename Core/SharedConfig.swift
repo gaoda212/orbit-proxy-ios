@@ -14,6 +14,17 @@ import Darwin
 /// 时回退旧明文格式保功能；密文解不开时保留备份副本
 /// （<key>.undecryptableBackup）并返回空，绝不静默覆盖。
 /// 策略组选择、MITM CA 公开证书等非敏感项仍明文。
+/// 敏感数据加载结果：区分「暂不可用（设备未首次解锁，
+/// 原密文完好，绝不能覆盖）」「损坏已隔离（可恢复）」
+/// 「本来为空」「正常加载」。AppState 据此决定是否
+/// 用示例/快照恢复，避免把完好数据误覆盖。
+public enum SharedConfigLoadOutcome {
+    case loaded
+    case empty
+    case corruptRecovered
+    case temporarilyUnavailable
+}
+
 public enum SharedConfig {
     /// App Group 由主 Bundle ID 推导（group.<主 id>），
     /// 与 entitlements 的 $(ORBIT_APP_GROUP) 默认推导一致；
@@ -72,35 +83,254 @@ public enum SharedConfig {
         }
     }
 
-    /// 读取敏感 Data：密文解密；旧明文原样返回并
-    /// （migrateLegacy 时）顺手迁移为密文；密文解不开
-    /// 时保留备份副本并返回 nil。
-    static func readSensitiveData(
+    /// 读取敏感 Data 并报告结果（见
+    /// SharedConfigLoadOutcome）：密文解密；旧明文
+    /// 原样返回并（migrateLegacy 时）迁移为密文；
+    /// 密文解不开时保留备份副本。
+    static func readSensitiveDataWithOutcome(
         forKey key: String, migrateLegacy: Bool = true
-    ) -> Data? {
+    ) -> (data: Data?, outcome: SharedConfigLoadOutcome) {
         guard let stored = defaults?.data(forKey: key)
-        else { return nil }
+        else { return (nil, .empty) }
         switch OrbitSecureStore.open(stored) {
         case .plain(let plain):
-            return plain
+            return (plain, .loaded)
         case .notSealed:
             if migrateLegacy {
                 // 已是明文存量：能加密则迁移，不能则原样保留。
                 writeSensitive(stored, forKey: key) {}
             }
-            return stored
+            return (stored, .loaded)
         case .failed:
             preserveUndecryptable(stored, key: key)
-            return nil
+            return (nil, .corruptRecovered)
         case .temporarilyUnavailable:
             // 设备未首次解锁：原密文完好，本次按空处理，
-            // 不备份、不覆盖，解锁后自然恢复。
+            // 不备份、不覆盖，解锁后自然恢复。调用方
+            // 必须据 outcome 避免把恢复示例写回去覆盖。
             OrbitLog.warnOnce(
                 "secure-read-defer-\(key)", .system,
                 "数据密钥暂不可用（设备未首次解锁？），"
                 + "本次未读取 \(key)，原密文保留")
-            return nil
+            return (nil, .temporarilyUnavailable)
         }
+    }
+
+    static func readSensitiveData(
+        forKey key: String, migrateLegacy: Bool = true
+    ) -> Data? {
+        readSensitiveDataWithOutcome(
+            forKey: key, migrateLegacy: migrateLegacy).data
+    }
+
+    /// 损坏数据隔离：原样另存 <key>.corruptBackup
+    /// （已有不同备份时另存 .latest，最多两份防膨胀），
+    /// 上层随后可用示例/快照恢复而不丢唯一副本。
+    static func quarantineCorruptData(_ data: Data, forKey key: String) {
+        let backupKey = key + ".corruptBackup"
+        let existing = defaults?.data(forKey: backupKey)
+        if existing == data { return }
+        if existing == nil {
+            defaults?.set(data, forKey: backupKey)
+        } else if defaults?.data(forKey: backupKey + ".latest")
+            != data {
+            defaults?.set(data, forKey: backupKey + ".latest")
+        } else {
+            return
+        }
+        OrbitLog.error(
+            .system,
+            "数据 \(key) 损坏，已隔离备份到 \(backupKey)，"
+            + "将用可恢复内容继续启动")
+    }
+
+    /// 损坏的非 Data 对象（类型被写坏）隔离，同上。
+    static func quarantineCorruptObject(
+        _ object: Any, forKey key: String) {
+        let backupKey = key + ".corruptBackup"
+        func isSame(_ stored: Any?) -> Bool {
+            guard let stored else { return false }
+            return (stored as? NSObject)?.isEqual(
+                object as? NSObject) ?? false
+        }
+        if isSame(defaults?.object(forKey: backupKey)) { return }
+        if defaults?.object(forKey: backupKey) == nil {
+            defaults?.set(object, forKey: backupKey)
+        } else if !isSame(
+            defaults?.object(forKey: backupKey + ".latest")) {
+            defaults?.set(object, forKey: backupKey + ".latest")
+        } else {
+            return
+        }
+        OrbitLog.error(
+            .system,
+            "数据 \(key) 类型损坏，已隔离备份到 \(backupKey)")
+    }
+
+    /// 数组逐元素抢救解码：整表解码失败时逐个元素
+    /// 解码，保留完好项、丢弃损坏项，避免一份配置/
+    /// 一个模块损坏导致整库丢失。limit 防损坏超大
+    /// 数组打爆内存。
+    static func salvageDecodeArray<T: Decodable>(
+        _ type: T.Type, from data: Data, limit: Int = 10_000
+    ) -> (values: [T], dropped: Int, topLevelCorrupt: Bool) {
+        if let decoded = try? JSONDecoder().decode(
+            [T].self, from: data) {
+            return (Array(decoded.prefix(limit)),
+                    max(0, decoded.count - limit), false)
+        }
+        guard let raw = try? JSONSerialization.jsonObject(
+            with: data) as? [Any] else {
+            return ([], 0, true)
+        }
+        var values: [T] = []
+        var dropped = max(0, raw.count - limit)
+        for element in raw.prefix(limit) {
+            if let elementData = try? JSONSerialization.data(
+                withJSONObject: [element]),
+               let decoded = try? JSONDecoder().decode(
+                   [T].self, from: elementData),
+               let value = decoded.first {
+                values.append(value)
+            } else {
+                dropped += 1
+            }
+        }
+        return (values, dropped, false)
+    }
+
+    /// 配置库抢救解码：整库失败时逐份配置抢救，
+    /// 重复 id 重新生成（Identifiable 重复会让
+    /// 列表渲染错乱），activeID 失效回退第一份。
+    static func decodeProfileLibrarySalvaging(
+        data: Data
+    ) -> (library: ProfileLibrary?, dropped: Int,
+          corrupt: Bool) {
+        if var library = try? JSONDecoder().decode(
+            ProfileLibrary.self, from: data) {
+            library.normalize()
+            return (library, 0, false)
+        }
+        guard let dict = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any],
+              let rawProfiles = dict["profiles"] as? [Any]
+        else { return (nil, 0, true) }
+        var profiles: [StoredProfile] = []
+        var dropped = max(0, rawProfiles.count - 1_000)
+        var seenIDs = Set<String>()
+        for element in rawProfiles.prefix(1_000) {
+            guard let elementData = try? JSONSerialization.data(
+                    withJSONObject: [element]),
+                  var profile = (try? JSONDecoder().decode(
+                      [StoredProfile].self,
+                      from: elementData))?.first else {
+                dropped += 1
+                continue
+            }
+            if profile.id.isEmpty
+                || !seenIDs.insert(profile.id).inserted {
+                profile.id = UUID().uuidString
+                seenIDs.insert(profile.id)
+            }
+            profiles.append(profile)
+        }
+        guard !profiles.isEmpty else {
+            return (nil, dropped, true)
+        }
+        let activeID = dict["activeID"] as? String
+            ?? profiles[0].id
+        return (ProfileLibrary(
+            profiles: profiles, activeID: activeID),
+            dropped, false)
+    }
+
+    /// 配置文本是否可用：非空、无 NUL/大量替换字符、
+    /// 含已知段头。损坏文本（截断/二进制/空）据此
+    /// 触发快照/示例恢复，而不是带着空引擎启动。
+    public static func isUsableProfileText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(
+            in: SurgeParser.importWhitespace.union(.newlines))
+        guard !trimmed.isEmpty, !text.contains("\0") else {
+            return false
+        }
+        let replacementCount = text.filter {
+            $0 == "\u{FFFD}"
+        }.count
+        if replacementCount > 0,
+           Double(replacementCount) > Double(text.count) * 0.01 {
+            return false
+        }
+        let known: Set<String> = [
+            "general", "proxy", "proxy group", "rule", "host",
+            "mitm", "script", "panel", "url rewrite",
+            "header rewrite", "body rewrite", "map local",
+            "keystore", "ssid setting", "testing",
+            "port forwarding", "ponte", "dhcp",
+            "snell server", "mtproto", "dns server",
+            "dns rule", "ip rewrite",
+        ]
+        for line in text.components(
+            separatedBy: .newlines).prefix(5_000) {
+            var t = SurgeParser.asciiFolded(line)
+                .replacingOccurrences(of: "\u{3000}", with: " ")
+                .trimmingCharacters(
+                    in: SurgeParser.importWhitespace)
+                .lowercased()
+            if (t.hasPrefix("【") || t.hasPrefix("［"))
+                && (t.hasSuffix("】") || t.hasSuffix("］")) {
+                t = "[" + String(t.dropFirst().dropLast()) + "]"
+            }
+            guard t.hasPrefix("["), t.hasSuffix("]") else {
+                continue
+            }
+            let section = String(t.dropFirst().dropLast())
+                .trimmingCharacters(
+                    in: SurgeParser.importWhitespace)
+            if known.contains(section)
+                || section.hasPrefix("wireguard ")
+                || section.hasPrefix("tailscale ")
+                || section.hasPrefix("ruleset ") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 损坏配置文本隔离（加密落盘，恢复前调用）。
+    public static func quarantineCorruptProfileText(
+        _ text: String) {
+        guard !text.isEmpty else { return }
+        writeSensitive(
+            Data(text.utf8),
+            forKey: profileKey + ".corruptTextBackup") {
+            defaults?.set(
+                text, forKey: profileKey + ".corruptTextBackup")
+        }
+    }
+
+    /// 快照上限：每配置最新 30 个、总计 300 个、
+    /// 文本总计约 32MB。快照是历史记录，超限丢最旧，
+    /// 防止多配置下内存与 UserDefaults 无限膨胀。
+    public static func cappedSnapshots(
+        _ snapshots: [ProfileSnapshot]) -> [ProfileSnapshot] {
+        let sorted = snapshots.sorted {
+            $0.createdAt > $1.createdAt
+        }
+        var perProfile: [String: Int] = [:]
+        var totalBytes = 0
+        var out: [ProfileSnapshot] = []
+        for snapshot in sorted {
+            let count = perProfile[snapshot.profileID] ?? 0
+            guard count < 30, out.count < 300 else { continue }
+            let bytes = snapshot.text.utf8.count
+            if !out.isEmpty, totalBytes + bytes > 32_000_000 {
+                continue
+            }
+            perProfile[snapshot.profileID] = count + 1
+            totalBytes += bytes
+            out.append(snapshot)
+        }
+        return out
     }
 
     private static var preservedKeys = Set<String>()
@@ -148,17 +378,36 @@ public enum SharedConfig {
         }
         postProfileChangedNotification()
     }
-    public static func loadProfileText() -> String? {
+    public static func loadProfileTextWithOutcome()
+        -> (text: String?, outcome: SharedConfigLoadOutcome) {
         if defaults?.data(forKey: profileKey) != nil {
-            guard let data = readSensitiveData(
-                forKey: profileKey) else { return nil }
-            return String(data: data, encoding: .utf8)
+            let result = readSensitiveDataWithOutcome(
+                forKey: profileKey)
+            guard let data = result.data else {
+                return (nil, result.outcome)
+            }
+            guard let text = String(
+                data: data, encoding: .utf8) else {
+                // 非 UTF-8 损坏：隔离原字节后报告损坏，
+                // 上层用快照/示例恢复，不崩不覆盖唯一副本。
+                quarantineCorruptData(data, forKey: profileKey)
+                return (nil, .corruptRecovered)
+            }
+            return (text, .loaded)
         }
-        guard let legacy = defaults?.string(forKey: profileKey)
-        else { return nil }
-        // 旧明文迁移为密文（密钥不可用时原样保留）。
-        writeSensitive(Data(legacy.utf8), forKey: profileKey) {}
-        return legacy
+        if let legacy = defaults?.string(forKey: profileKey) {
+            // 旧明文迁移为密文（密钥不可用时原样保留）。
+            writeSensitive(Data(legacy.utf8), forKey: profileKey) {}
+            return (legacy, .loaded)
+        }
+        if let object = defaults?.object(forKey: profileKey) {
+            quarantineCorruptObject(object, forKey: profileKey)
+            return (nil, .corruptRecovered)
+        }
+        return (nil, .empty)
+    }
+    public static func loadProfileText() -> String? {
+        loadProfileTextWithOutcome().text
     }
     /// 多配置库（JSON，含各配置文本与订阅来源 URL，加密落盘）；
     /// 激活配置文本同时经 saveProfileText 同步。
@@ -169,40 +418,116 @@ public enum SharedConfig {
             }
         }
     }
+    public static func loadProfileLibraryWithOutcome()
+        -> (library: ProfileLibrary?,
+            outcome: SharedConfigLoadOutcome) {
+        let result = readSensitiveDataWithOutcome(
+            forKey: profileLibraryKey)
+        guard let data = result.data else {
+            if result.outcome == .empty,
+               let object = defaults?.object(
+                   forKey: profileLibraryKey) {
+                quarantineCorruptObject(
+                    object, forKey: profileLibraryKey)
+                return (nil, .corruptRecovered)
+            }
+            return (nil, result.outcome)
+        }
+        let salvaged = decodeProfileLibrarySalvaging(data: data)
+        if salvaged.corrupt || salvaged.dropped > 0 {
+            quarantineCorruptData(data, forKey: profileLibraryKey)
+            return (salvaged.library, .corruptRecovered)
+        }
+        return (salvaged.library, .loaded)
+    }
     public static func loadProfileLibrary() -> ProfileLibrary? {
-        guard let data = readSensitiveData(
-                forKey: profileLibraryKey),
-              var library = try? JSONDecoder().decode(
-                  ProfileLibrary.self, from: data) else { return nil }
-        library.normalize()
-        return library
+        loadProfileLibraryWithOutcome().library
     }
 
     /// 已安装模块（独立开关/订阅更新，含模块订阅 URL 与
     /// 脚本内容，加密落盘）；生效配置由 ModuleStore 合并。
     public static func saveModules(_ modules: [InstalledModule]) {
-        if let data = try? JSONEncoder().encode(modules) {
+        // 模块数上限防损坏/误操作膨胀（正常远小于此）。
+        if let data = try? JSONEncoder().encode(
+            Array(modules.prefix(200))) {
             writeSensitive(data, forKey: modulesKey) {
                 defaults?.set(data, forKey: modulesKey)
             }
         }
     }
+    public static func loadModulesWithOutcome()
+        -> (modules: [InstalledModule],
+            outcome: SharedConfigLoadOutcome) {
+        let result = readSensitiveDataWithOutcome(
+            forKey: modulesKey)
+        guard let data = result.data else {
+            if result.outcome == .empty,
+               let object = defaults?.object(forKey: modulesKey) {
+                quarantineCorruptObject(object, forKey: modulesKey)
+                return ([], .corruptRecovered)
+            }
+            return ([], result.outcome)
+        }
+        let salvaged = salvageDecodeArray(
+            InstalledModule.self, from: data, limit: 1_000)
+        var modules = Array(salvaged.values.prefix(200))
+        var seenIDs = Set<String>()
+        for index in modules.indices {
+            if modules[index].id.isEmpty
+                || !seenIDs.insert(modules[index].id).inserted {
+                modules[index].id = UUID().uuidString
+                seenIDs.insert(modules[index].id)
+            }
+        }
+        if salvaged.topLevelCorrupt || salvaged.dropped > 0 {
+            quarantineCorruptData(data, forKey: modulesKey)
+            return (modules, .corruptRecovered)
+        }
+        return (modules, .loaded)
+    }
     public static func loadModules() -> [InstalledModule] {
-        guard let data = readSensitiveData(forKey: modulesKey)
-        else { return [] }
-        return (try? JSONDecoder().decode(
-            [InstalledModule].self, from: data)) ?? []
+        loadModulesWithOutcome().modules
     }
     /// 配置版本快照（全部配置共用一表，按 profileID 过滤；
     /// 含完整配置文本，加密落盘）。
+    public static func loadSnapshotsWithOutcome()
+        -> (snapshots: [ProfileSnapshot],
+            outcome: SharedConfigLoadOutcome) {
+        let result = readSensitiveDataWithOutcome(
+            forKey: snapshotsKey)
+        guard let data = result.data else {
+            if result.outcome == .empty,
+               let object = defaults?.object(forKey: snapshotsKey) {
+                quarantineCorruptObject(
+                    object, forKey: snapshotsKey)
+                return ([], .corruptRecovered)
+            }
+            return ([], result.outcome)
+        }
+        let salvaged = salvageDecodeArray(
+            ProfileSnapshot.self, from: data, limit: 5_000)
+        var snapshots = salvaged.values
+        var seenIDs = Set<String>()
+        for index in snapshots.indices {
+            if snapshots[index].id.isEmpty
+                || !seenIDs.insert(snapshots[index].id).inserted {
+                snapshots[index].id = UUID().uuidString
+                seenIDs.insert(snapshots[index].id)
+            }
+        }
+        snapshots = cappedSnapshots(snapshots)
+        if salvaged.topLevelCorrupt || salvaged.dropped > 0 {
+            quarantineCorruptData(data, forKey: snapshotsKey)
+            return (snapshots, .corruptRecovered)
+        }
+        return (snapshots, .loaded)
+    }
     public static func loadSnapshots() -> [ProfileSnapshot] {
-        guard let data = readSensitiveData(forKey: snapshotsKey)
-        else { return [] }
-        return (try? JSONDecoder().decode(
-            [ProfileSnapshot].self, from: data)) ?? []
+        loadSnapshotsWithOutcome().snapshots
     }
     public static func saveSnapshots(_ snapshots: [ProfileSnapshot]) {
-        if let data = try? JSONEncoder().encode(snapshots) {
+        if let data = try? JSONEncoder().encode(
+            cappedSnapshots(snapshots)) {
             writeSensitive(data, forKey: snapshotsKey) {
                 defaults?.set(data, forKey: snapshotsKey)
             }
@@ -211,32 +536,132 @@ public enum SharedConfig {
 
     /// 基础配置 + 启用模块的生效文本（Tunnel/App 共用）。
     public static func effectiveProfileText() -> String {
+        // Tunnel 侧损坏恢复：profileText 损坏/不可用但
+        // 配置库激活配置完好时用后者，不带着空引擎启动，
+        // 也不在此覆盖任何存储（恢复写回由 App 做）。
+        let library = loadProfileLibrary()
+        let stored = loadProfileText()
+        let base: String
+        if let stored, isUsableProfileText(stored) {
+            base = stored
+        } else if let active = library?.active,
+                  isUsableProfileText(active.text) {
+            base = active.text
+        } else {
+            base = stored ?? ""
+        }
         let expanded = ProfileInclude.expand(
-            loadProfileText() ?? "", library: loadProfileLibrary())
+            base, library: library)
         let withModules = ModuleStore.effectiveProfileText(
             base: expanded, modules: loadModules()).text
         return OverrideStore.apply(OverrideStore.load(),
                                    to: withModules)
     }
 
-    /// Tailscale 身份持久化：按节点名生成并保存 machine/node/disco
+    /// Tailscale 身份持久化（多实例隔离）：身份按
+    /// 「实例作用域 + 控制面」隔离保存 machine/node/disco
     /// 私钥（base64 32 字节），重启后同一身份重新注册。
-    /// 已保存的 Tailscale 身份（只读，不生成）；无则 nil。
-    /// 区分「已注册身份可复用」与「从未生成」：无 auth-key 且
-    /// 无已保存身份时应明确报错，而不是生成新身份冒充已注册。
-    public static func storedTailscaleIdentity(
-        nodeName: String
+    /// 作用域：引用 [Tailscale <name>] 段的节点以段名为
+    /// 实例（同段别名节点共享同一台机器身份，改代理节点
+    /// 名不丢身份）；内联节点以节点名为实例。同名节点
+    /// 指向不同控制面（如官方与自建 Headscale）各存一份，
+    /// 不再共用同一 machine/node 私钥跨控制面注册。
+    /// auth-key 不进作用域：注册后删掉 auth-key、或轮换
+    /// auth-key，身份都应保持不变。
+    ///
+    /// 存储键 v2：tailscaleIdentity.v2.<b64url(作用域)>.
+    /// <b64url(规范化控制面)>，分段编码避免节点名含
+    /// 分隔符时与另一实例撞键。旧键
+    /// tailscaleIdentity.<节点名>（只按节点名一份）兼容：
+    /// 首次按新作用域读取时把旧身份迁到新键并删除旧键
+    /// （一次性认领），之后其它控制面/作用域的同名节点
+    /// 不会再拿到这份旧身份，而是各自生成。旧数据本身
+    /// 不记录它属于哪个控制面：同名多控制面并存时，
+    /// 最先被解析/连接的那个实例认领旧身份，其余生成
+    /// 新身份（需各自 auth-key 重新注册）。
+
+    /// 控制面 URL 规范化（与 Rust parse_control_url 同
+    /// 口径：空 = 官方默认、仅 http/https、无路径前缀）：
+    /// scheme/host 小写、去默认端口、去尾部斜杠，使
+    /// `https://Headscale.Example.com:443/` 与
+    /// `https://headscale.example.com` 落同一作用域；
+    /// 空与显式官方地址也落同一作用域。无法解析的原样
+    /// trim 后参与隔离（Rust 侧随后会明确报错）。
+    static func normalizedTailscaleControlURL(
+        _ raw: String
+    ) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            return "https://controlplane.tailscale.com"
+        }
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.path.isEmpty || components.path == "/"
+        else { return trimmed }
+        var authority = host.lowercased()
+        if authority.contains(":") { authority = "[\(authority)]" }
+        if let port = components.port,
+           !(scheme == "https" && port == 443),
+           !(scheme == "http" && port == 80) {
+            authority += ":\(port)"
+        }
+        return "\(scheme)://\(authority)"
+    }
+
+    /// 身份存储键（v2 隔离键）。sectionName 非空时以段
+    /// 为实例作用域，否则以节点名；controlURL 传节点
+    /// ts-control-url 原值（空 = 官方控制面）。
+    static func tailscaleIdentityStorageKey(
+        nodeName: String, controlURL: String = "",
+        sectionName: String? = nil
+    ) -> String {
+        func encode(_ text: String) -> String {
+            Data(text.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        let section = sectionName?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        let scope = section.isEmpty
+            ? "node:\(nodeName)" : "section:\(section)"
+        let control = normalizedTailscaleControlURL(controlURL)
+        return "tailscaleIdentity.v2.\(encode(scope))"
+            + ".\(encode(control))"
+    }
+
+    /// 按存储键读一份身份（密文 JSON / 旧明文字典两形）；
+    /// 无或损坏返回 nil。旧明文字典顺手迁移为密文。
+    private static func readTailscaleIdentity(
+        forKey key: String
     ) -> (machine: String, node: String, disco: String)? {
-        let key = "tailscaleIdentity.\(nodeName)"
         // 身份含私钥，加密落盘（JSON Data）；旧明文为字典。
         if defaults?.data(forKey: key) != nil {
-            guard let data = readSensitiveData(forKey: key),
-                  let stored = try? JSONDecoder().decode(
+            let result = readSensitiveDataWithOutcome(
+                forKey: key)
+            guard let data = result.data else { return nil }
+            guard let stored = try? JSONDecoder().decode(
                       [String: String].self, from: data),
                   let machine = stored["machine"],
                   let node = stored["node"],
-                  let disco = stored["disco"] else { return nil }
+                  let disco = stored["disco"],
+                  !machine.isEmpty, !node.isEmpty,
+                  !disco.isEmpty else {
+                // 身份 JSON 损坏：隔离原件再返回 nil，
+                // 上层生成新身份时不覆盖唯一副本。
+                quarantineCorruptData(data, forKey: key)
+                return nil
+            }
             return (machine, node, disco)
+        }
+        if let object = defaults?.object(forKey: key),
+           !(object is [String: String]) {
+            quarantineCorruptObject(object, forKey: key)
+            return nil
         }
         guard let stored = defaults?.dictionary(forKey: key)
                 as? [String: String],
@@ -250,11 +675,61 @@ public enum SharedConfig {
         return (machine, node, disco)
     }
 
+    /// 把一份身份写入指定存储键；返回是否已落盘
+    /// （密钥暂不可用 deferWrite 时为 false，调用方
+    /// 据此决定能否删除被迁移的旧键）。
+    @discardableResult
+    private static func writeTailscaleIdentity(
+        _ identity: (machine: String, node: String, disco: String),
+        forKey key: String
+    ) -> Bool {
+        let stored = ["machine": identity.machine,
+                      "node": identity.node,
+                      "disco": identity.disco]
+        guard let data = try? JSONEncoder().encode(stored)
+        else { return false }
+        return writeSensitive(data, forKey: key) {
+            defaults?.set(stored, forKey: key)
+        }
+    }
+
+    /// 已保存的 Tailscale 身份（不生成新身份）；无则 nil。
+    /// 区分「已注册身份可复用」与「从未生成」：无 auth-key 且
+    /// 无已保存身份时应明确报错，而不是生成新身份冒充已注册。
+    /// 旧键身份在此一次性认领迁移到 v2 隔离键（见上）。
+    public static func storedTailscaleIdentity(
+        nodeName: String, controlURL: String = "",
+        sectionName: String? = nil
+    ) -> (machine: String, node: String, disco: String)? {
+        let key = tailscaleIdentityStorageKey(
+            nodeName: nodeName, controlURL: controlURL,
+            sectionName: sectionName)
+        if let stored = readTailscaleIdentity(forKey: key) {
+            return stored
+        }
+        // 旧数据兼容：只按节点名存的一份旧身份迁入本
+        // 作用域并删除旧键，防止之后同名异控制面节点
+        // 再共用同一私钥。落盘被推迟（未首次解锁）时
+        // 保留旧键下次再迁，本次仍返回旧身份保功能。
+        let legacyKey = "tailscaleIdentity.\(nodeName)"
+        guard legacyKey != key,
+              let legacy = readTailscaleIdentity(
+                  forKey: legacyKey) else { return nil }
+        if writeTailscaleIdentity(legacy, forKey: key) {
+            defaults?.removeObject(forKey: legacyKey)
+        }
+        return legacy
+    }
+
+    /// 取本作用域身份：已保存则复用（含旧键认领迁移），
+    /// 否则生成一份新的并按 v2 隔离键保存。
     public static func tailscaleIdentity(
-        nodeName: String
+        nodeName: String, controlURL: String = "",
+        sectionName: String? = nil
     ) -> (machine: String, node: String, disco: String) {
-        let key = "tailscaleIdentity.\(nodeName)"
-        if let stored = storedTailscaleIdentity(nodeName: nodeName) {
+        if let stored = storedTailscaleIdentity(
+            nodeName: nodeName, controlURL: controlURL,
+            sectionName: sectionName) {
             return stored
         }
         func randomKey() -> String {
@@ -265,14 +740,11 @@ public enum SharedConfig {
         }
         let identity = (machine: randomKey(), node: randomKey(),
                         disco: randomKey())
-        let stored = ["machine": identity.machine,
-                      "node": identity.node,
-                      "disco": identity.disco]
-        if let data = try? JSONEncoder().encode(stored) {
-            writeSensitive(data, forKey: key) {
-                defaults?.set(stored, forKey: key)
-            }
-        }
+        writeTailscaleIdentity(
+            identity,
+            forKey: tailscaleIdentityStorageKey(
+                nodeName: nodeName, controlURL: controlURL,
+                sectionName: sectionName))
         return identity
     }
 
@@ -281,7 +753,18 @@ public enum SharedConfig {
         postProfileChangedNotification()
     }
     public static func loadSelections() -> [String: String] {
-        defaults?.dictionary(forKey: selectionsKey) as? [String: String] ?? [:]
+        guard let object = defaults?.object(
+            forKey: selectionsKey) else { return [:] }
+        if let selections = object as? [String: String] {
+            return selections
+        }
+        // 类型损坏：隔离原件，抢救字符串值项，
+        // 不整表丢失策略组选择。
+        quarantineCorruptObject(object, forKey: selectionsKey)
+        if let dict = object as? [String: Any] {
+            return dict.compactMapValues { $0 as? String }
+        }
+        return [:]
     }
 
     // MARK: - MITM CA 证书共享（Tunnel 生成 → App 导出）
@@ -397,21 +880,43 @@ public enum SharedConfig {
     /// 分享扩展写明文收件箱键（见上），读取时合并两键
     /// 并按 id 与 kind+payload 去重。
     public static func loadPendingImports() -> [PendingImport] {
+        // 逐项抢救 + 损坏隔离 + 上限过滤：坏队列不再
+        // 被当空表后由下一次入队静默覆盖。
         var queue: [PendingImport] = []
-        if let data = readSensitiveData(
-                forKey: pendingImportsKey,
-                migrateLegacy: false),
-           let decoded = try? JSONDecoder().decode(
-                [PendingImport].self, from: data) {
-            queue = decoded
+        let main = readSensitiveDataWithOutcome(
+            forKey: pendingImportsKey, migrateLegacy: false)
+        if let data = main.data {
+            let salvaged = salvageDecodeArray(
+                PendingImport.self, from: data, limit: 100)
+            queue = salvaged.values
+            if salvaged.topLevelCorrupt || salvaged.dropped > 0 {
+                quarantineCorruptData(
+                    data, forKey: pendingImportsKey)
+            }
+        } else if main.outcome == .empty,
+                  let object = defaults?.object(
+                      forKey: pendingImportsKey) {
+            quarantineCorruptObject(
+                object, forKey: pendingImportsKey)
         }
         if let data = defaults?.data(
-                forKey: pendingImportsShareInboxKey),
-           let inbox = try? JSONDecoder().decode(
-                [PendingImport].self, from: data) {
-            queue = mergePendingImports(queue, inbox)
+            forKey: pendingImportsShareInboxKey) {
+            let salvaged = salvageDecodeArray(
+                PendingImport.self, from: data, limit: 100)
+            if salvaged.topLevelCorrupt || salvaged.dropped > 0 {
+                quarantineCorruptData(
+                    data, forKey: pendingImportsShareInboxKey)
+            }
+            queue = mergePendingImports(queue, salvaged.values)
+        } else if let object = defaults?.object(
+            forKey: pendingImportsShareInboxKey) {
+            quarantineCorruptObject(
+                object, forKey: pendingImportsShareInboxKey)
         }
-        return queue
+        return Array(queue.filter {
+            $0.payload.utf8.count
+                <= maxPendingImportPayloadBytes
+        }.prefix(maxPendingImports))
     }
 
     /// 合并主队列与分享收件箱：按 id、kind+payload 去重，

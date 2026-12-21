@@ -1243,6 +1243,12 @@ enum RustProtocols {
                 + "未实现（短名解析恒开）")
         }
         let authKey = node.option("ts-auth-key") ?? ""
+        // 多实例身份隔离作用域：控制面 + 实例名（引用
+        // [Tailscale] 段时以段名为实例，同段别名共享
+        // 同一机器身份；内联以节点名）。同名节点指向
+        // 不同控制面不再共用同一 machine/node 私钥。
+        let controlURL = node.option("ts-control-url") ?? ""
+        let sectionName = node.option("section-name")
         var machineKey = node.option("ts-machine-key") ?? ""
         var nodeKey = node.option("ts-node-key") ?? ""
         var discoKey = node.option("ts-disco-key") ?? ""
@@ -1251,10 +1257,28 @@ enum RustProtocols {
             // 已有保存身份时生成或复用；三者皆无时不生成新身份
             // 冒充已注册，下方明确报缺少 auth-key。
             let stored = SharedConfig.storedTailscaleIdentity(
-                nodeName: node.name)
+                nodeName: node.name, controlURL: controlURL,
+                sectionName: sectionName)
+            // 只显式给 machine/node 一半、且与本作用域已
+            // 保存身份的对应一半不一致：拼出的将是两台
+            // 机器的混合身份，控制面必然拒绝，明确报错
+            // 而不静默拼接（另一实例的私钥也不会被借用）。
+            if let stored,
+               machineKey.isEmpty != nodeKey.isEmpty,
+               (!machineKey.isEmpty
+                    && machineKey != stored.machine)
+                   || (!nodeKey.isEmpty
+                       && nodeKey != stored.node) {
+                throw Upstream.UpstreamError.badNode(
+                    "tailscale 节点 \(node.name) 只提供了 "
+                    + "machine-key/node-key 之一且与已保存"
+                    + "身份不匹配：请同时提供两者，或都省略"
+                    + "以复用已保存身份")
+            }
             if !authKey.isEmpty || interactiveLogin || stored != nil {
                 let identity = SharedConfig.tailscaleIdentity(
-                    nodeName: node.name)
+                    nodeName: node.name, controlURL: controlURL,
+                    sectionName: sectionName)
                 if machineKey.isEmpty { machineKey = identity.machine }
                 if nodeKey.isEmpty { nodeKey = identity.node }
                 if discoKey.isEmpty { discoKey = identity.disco }
@@ -1267,7 +1291,7 @@ enum RustProtocols {
                 + "（或已注册身份的 machine-key+node-key）")
         }
         dict["auth_key"] = authKey
-        dict["control_url"] = node.option("ts-control-url") ?? ""
+        dict["control_url"] = controlURL
         dict["hostname"] = node.option("ts-hostname") ?? ""
         dict["accept_routes"] = node.boolOption("ts-accept-routes")
         dict["exit_node"] = node.option("ts-exit-node") ?? ""

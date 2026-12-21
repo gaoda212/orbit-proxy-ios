@@ -84,6 +84,12 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Orbit
+        # 120Hz ProMotion：iPhone 上解除系统默认 60Hz
+        # 帧率上限（CADisableMinimumFrameDurationOnPhone），
+        # SwiftUI 滚动/动画在 ProMotion 机型可达 120fps；
+        # 非 ProMotion 机型无影响。Info.plist 由 XcodeGen
+        # 按此处 properties 生成，仓库内无独立 Info.plist。
+        CADisableMinimumFrameDurationOnPhone: true
         # Live Activity（灵动岛/锁屏，iOS 16.1+）：连接状态/
         # 模式/节点/速率。FrequentUpdates 允许连接期间较
         # 频繁地刷新速率，用户可在系统设置中关闭。

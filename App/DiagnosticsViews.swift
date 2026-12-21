@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 诊断页组件
 //
@@ -87,10 +88,16 @@ struct DiagnosticsView: View {
     @EnvironmentObject var liveRate: LiveRateState
     @EnvironmentObject var vpn: VPNManager
 
-    /// DNS 来源记录与汇总（后台载入、预计算，body 不解码/
-    /// 不分组；无变化不赋值，防轮询整页重绘）。
-    @State private var dnsRecords: [DNSResolutionRecord] = []
+    /// DNS 来源汇总（后台载入、预计算，body 不解码/
+    /// 不分组；无变化不赋值，防轮询整页重绘）。内存
+    /// 审计：诊断页只用条数与最新一条，不再常驻整表
+    /// 最多 500 条解析记录（全表在 DNS 来源页现载）。
+    @State private var dnsRecordCount = 0
+    @State private var latestDNSRecord: DNSResolutionRecord?
     @State private var dnsSummaryRows: [DNSSourceSummaryRow] = []
+    /// 「粘贴 URL 解释路由」目标与失败提示。
+    @State private var pasteRouteTarget: ExplainPasteTarget?
+    @State private var pasteRouteMessage: String?
     /// 规则命中计数 Top 行与总数（同上，后台预计算）。
     @State private var hitCountRows: [RuleHitCountRow] = []
     @State private var hitCountTotal = 0
@@ -186,6 +193,11 @@ struct DiagnosticsView: View {
             if !scrolling { refresh() }
         }
         .navigationTitle("诊断")
+        .navigationDestination(item: $pasteRouteTarget) { target in
+            ExplainRouteView(initialHost: target.host,
+                             initialPort: target.port,
+                             autoRun: true)
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { refresh(forceHeavy: true) } label: {
@@ -250,7 +262,12 @@ struct DiagnosticsView: View {
             }.value
             heavyInFlight = false
             if loaded.0 != logEntries { logEntries = loaded.0 }
-            if loaded.1 != dnsRecords { dnsRecords = loaded.1 }
+            if loaded.1.count != dnsRecordCount {
+                dnsRecordCount = loaded.1.count
+            }
+            if loaded.1.first != latestDNSRecord {
+                latestDNSRecord = loaded.1.first
+            }
             if loaded.2 != dnsSummaryRows {
                 dnsSummaryRows = loaded.2
             }
@@ -279,6 +296,22 @@ struct DiagnosticsView: View {
         hitCountTotal = 0
     }
 
+    /// 一键粘贴 URL：剪贴板只在点按时读，提取成功
+    /// 直接跳 Explain Route 并自动求值；失败原地提示，
+    /// 不跳空页。提取口径与 Explain 页共用
+    /// ExplainRouteInput.pasteCandidate。
+    private func pasteURLToExplain() {
+        guard let parsed = ExplainRouteInput.pasteCandidate(
+            from: UIPasteboard.general.string) else {
+            pasteRouteMessage = "剪贴板里没有可识别的 URL "
+                + "或域名，先复制一条链接再试。"
+            return
+        }
+        pasteRouteMessage = nil
+        pasteRouteTarget = ExplainPasteTarget(
+            host: parsed.host, port: parsed.port)
+    }
+
     // MARK: 分区
 
     private var toolsSection: some View {
@@ -291,6 +324,22 @@ struct DiagnosticsView: View {
                     subtitle: "输入域名/IP，看命中规则与实际出站",
                     systemImage: "arrow.triangle.branch",
                     tint: OrbitTheme.accent)
+            }
+            Button {
+                pasteURLToExplain()
+            } label: {
+                OrbitToolLinkRow(
+                    title: "粘贴 URL 解释路由",
+                    subtitle: "读剪贴板链接，直接看命中规则与出站",
+                    systemImage: "doc.on.clipboard",
+                    tint: OrbitTheme.accent)
+            }
+            .buttonStyle(.plain)
+            if let pasteRouteMessage {
+                Label(pasteRouteMessage,
+                      systemImage: "exclamationmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(OrbitTheme.warning)
             }
             NavigationLink {
                 TemporaryRulesEditorView()
@@ -319,9 +368,9 @@ struct DiagnosticsView: View {
             } label: {
                 OrbitToolLinkRow(
                     title: "DNS 来源",
-                    subtitle: dnsRecords.isEmpty
+                    subtitle: dnsRecordCount == 0
                         ? "暂无解析来源记录"
-                        : "最近 \(dnsRecords.count) 条解析",
+                        : "最近 \(dnsRecordCount) 条解析",
                     systemImage: "network",
                     tint: .teal)
             }
@@ -341,7 +390,9 @@ struct DiagnosticsView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             } else {
-                ForEach(subscriptionUsages, id: \.group) { item in
+                ForEach(Array(subscriptionUsages.prefix(
+                    OrbitRenderCaps.subscriptionCards)),
+                        id: \.group) { item in
                     SubscriptionUsageCard(
                         usage: item.usage,
                         title: "订阅用量 · \(item.group)")
@@ -360,7 +411,12 @@ struct DiagnosticsView: View {
         } footer: {
             Text("用量来自订阅响应头 subscription-userinfo，"
                  + "刷新远程资源或重新导入订阅时更新；"
-                 + "服务未返回时如实显示暂无。")
+                 + "服务未返回时如实显示暂无。"
+                 + (subscriptionUsages.count
+                    > OrbitRenderCaps.subscriptionCards
+                    ? "仅显示前 \(OrbitRenderCaps.subscriptionCards) 组，"
+                      + "共 \(subscriptionUsages.count) 组。"
+                    : ""))
         }
     }
 
@@ -419,6 +475,11 @@ struct DiagnosticsView: View {
                                count: policyStats.isEmpty
                                    ? nil : policyStats.count,
                                tint: OrbitTheme.accent)
+        } footer: {
+            if policyStats.count > 10 {
+                Text("仅显示流量前 10 个策略，共 \(policyStats.count) 个；"
+                     + "逐条请求在「工具 > 请求记录」。")
+            }
         }
     }
 
@@ -518,7 +579,7 @@ struct DiagnosticsView: View {
             vpnConnected: vpn.isOn,
             outboundNode: state.currentNodeName,
             nodeLatencyMs: state.currentLatency,
-            latestDNS: dnsRecords.first,
+            latestDNS: latestDNSRecord,
             stun: stunResult,
             dnsLeak: dnsLeakResult)
         let failedChecks = report.checks
@@ -863,36 +924,31 @@ struct EngineStatusCard: View {
 
     private static let limitMB: Double = 50
 
-    private var tunnelMemory: (megabytes: Double, at: Date)? {
-        EngineStatusParser.tunnelMemory(entries: logEntries)
-    }
-    private var primaryMemoryMB: Double {
-        tunnelMemory?.megabytes ?? appMemoryMB
-    }
-    private var memoryColor: Color {
+    private func memoryColor(megabytes: Double) -> Color {
         switch EngineStatusParser.memoryLevel(
-            megabytes: primaryMemoryMB) {
+            megabytes: megabytes) {
         case 2: return OrbitTheme.danger
         case 1: return OrbitTheme.warning
         default: return OrbitTheme.success
         }
     }
-    /// 一次遍历算齐三项计数（旧实现每次 body 过滤三遍）。
-    private var counts: (dnsError: Int, dnsWarn: Int, failed: Int) {
+
+    var body: some View {
+        // 内存审计：一次 body 只扫一遍日志算齐计数、
+        // 只解析一次隧道内存自检（旧实现每个计算属性
+        // 各扫一遍最多 500 条日志，body 内多次访问）。
         var dnsError = 0, dnsWarn = 0
         for entry in logEntries where entry.category == .dns {
             if entry.level == .error { dnsError += 1 }
             else if entry.level == .warn { dnsWarn += 1 }
         }
-        return (dnsError, dnsWarn,
-                records.lazy.filter(\.failed).count)
-    }
-    private var dnsErrorCount: Int { counts.dnsError }
-    private var dnsWarnCount: Int { counts.dnsWarn }
-    private var failedCount: Int { counts.failed }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let failedCount = records.lazy.filter(\.failed).count
+        let tunnelMemory = EngineStatusParser.tunnelMemory(
+            entries: logEntries)
+        let primaryMemoryMB = tunnelMemory?.megabytes
+            ?? appMemoryMB
+        let memoryColor = memoryColor(megabytes: primaryMemoryMB)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 OrbitIconBadge(systemImage: "cpu.fill",
                                tint: memoryColor, size: 28)
@@ -903,7 +959,9 @@ struct EngineStatusCard: View {
                     .foregroundStyle(isConnected
                                      ? OrbitTheme.success : .secondary)
             }
-            memoryBlock
+            memoryBlock(megabytes: primaryMemoryMB,
+                        tunnelMemory: tunnelMemory,
+                        color: memoryColor)
             Divider()
             statusRow(title: "连接数", systemImage: "arrow.up.arrow.down",
                       tint: .orange,
@@ -918,9 +976,9 @@ struct EngineStatusCard: View {
                           ? dnsConfig.fakeIPRange : "未启用")
             statusRow(title: "DNS 错误",
                       systemImage: "exclamationmark.triangle.fill",
-                      tint: dnsErrorCount > 0
+                      tint: dnsError > 0
                           ? OrbitTheme.danger : .secondary,
-                      value: "\(dnsErrorCount) 错误 · \(dnsWarnCount) 警告")
+                      value: "\(dnsError) 错误 · \(dnsWarn) 警告")
             statusRow(title: "解析器统计", systemImage: "network",
                       tint: .blue, value: resolverText)
             Text(sourceNote)
@@ -940,50 +998,52 @@ struct EngineStatusCard: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("引擎状况，内存 \(memoryText)")
+        .accessibilityLabel(
+                "引擎状况，内存 "
+                + String(format: "%.1f MB", primaryMemoryMB))
     }
 
-    private var memoryText: String {
-        String(format: "%.1f MB", primaryMemoryMB)
-    }
-
-    private var memoryBlock: some View {
+    private func memoryBlock(
+        megabytes: Double,
+        tunnelMemory: (megabytes: Double, at: Date)?,
+        color: Color) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(memoryText)
+                Text(String(format: "%.1f MB", megabytes))
                     .font(.system(.title, design: .rounded)
                         .weight(.bold).monospacedDigit())
-                    .foregroundStyle(memoryColor)
+                    .foregroundStyle(color)
                     .contentTransition(.numericText())
                 Text("/ \(Int(Self.limitMB)) MB 上限")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("剩余 \(String(format: "%.1f", max(0, Self.limitMB - primaryMemoryMB))) MB")
+                Text("剩余 \(String(format: "%.1f", max(0, Self.limitMB - megabytes))) MB")
                     .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(memoryColor)
+                    .foregroundStyle(color)
                     .contentTransition(.numericText())
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.secondary.opacity(0.16))
                     Capsule()
-                        .fill(memoryColor.gradient)
+                        .fill(color.gradient)
                         .frame(width: max(
                             8, geo.size.width
-                                * CGFloat(min(1, primaryMemoryMB
+                                * CGFloat(min(1, megabytes
                                               / Self.limitMB))))
                 }
             }
             .frame(height: 10)
             .accessibilityHidden(true)
-            Text(memorySourceText)
+            Text(memorySourceText(tunnelMemory: tunnelMemory))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
     }
 
-    private var memorySourceText: String {
+    private func memorySourceText(
+        tunnelMemory: (megabytes: Double, at: Date)?) -> String {
         if let tunnelMemory {
             return "Tunnel 进程占用（共享日志最近自检 "
                 + tunnelMemory.at.formatted(date: .omitted,
@@ -1340,6 +1400,14 @@ struct SubscriptionUsageCard: View {
 // MARK: - DNS 配置摘要行
 
 /// DNS/Fake-IP 配置摘要行（概览与 DNS 分段共用）。
+/// 诊断页粘贴 URL 的导航目标（Identifiable 供
+/// navigationDestination(item:) 使用）。
+struct ExplainPasteTarget: Identifiable, Equatable {
+    let host: String
+    let port: Int
+    var id: String { "\(host):\(port)" }
+}
+
 struct DNSConfigRows: View {
     let config: DNSConfig
 
@@ -1398,7 +1466,9 @@ struct DNSConfigRows: View {
                         systemImage: "arrow.triangle.turn.up.right.diamond",
                         tint: .teal, value: "开启")
             }
-            ForEach(Array(config.issues.enumerated()),
+            ForEach(Array(config.issues.prefix(
+                        OrbitRenderCaps.dnsConfigIssues)
+                        .enumerated()),
                     id: \.offset) { _, issue in
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1407,6 +1477,13 @@ struct DNSConfigRows: View {
                         .font(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            }
+            if config.issues.count
+                > OrbitRenderCaps.dnsConfigIssues {
+                Text("另有 \(config.issues.count - OrbitRenderCaps.dnsConfigIssues) 条配置问题未显示，"
+                     + "完整校验在配置页。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
     }

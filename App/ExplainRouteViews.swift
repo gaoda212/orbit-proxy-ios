@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Explain Route / 临时规则 / 命中计数 / DNS 来源 / 一键诊断
 //
@@ -43,7 +44,13 @@ enum ExplainRouteInput {
             in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         // 粘贴 URL：去掉 scheme 与路径/查询/片段/userinfo。
+        // 无显式端口时按 scheme 取默认端口（http 80 /
+        // https 443 / ws 80 / wss 443 / ftp 21），
+        // 不再一律 443 把 http 目标解释错。
+        var schemePort: Int?
         if let scheme = text.range(of: "://") {
+            schemePort = Self.defaultPort(
+                scheme: String(text[..<scheme.lowerBound]))
             text = String(text[scheme.upperBound...])
         }
         if let cut = text.firstIndex(where: {
@@ -92,7 +99,7 @@ enum ExplainRouteInput {
             in: .whitespaces)
         let port: Int
         if portText.isEmpty {
-            port = embeddedPort ?? defaultPort
+            port = embeddedPort ?? schemePort ?? defaultPort
         } else if let parsed = Int(portText) {
             port = parsed
         } else {
@@ -116,6 +123,63 @@ enum ExplainRouteInput {
             return "端口需为 1–65535 的整数。"
         }
         return "主机格式无法识别，请只填域名或 IP（可带端口）。"
+    }
+
+    static func defaultPort(scheme: String) -> Int? {
+        switch scheme.trimmingCharacters(in: .whitespaces)
+            .lowercased() {
+        case "http", "ws": return 80
+        case "https", "wss": return 443
+        case "ftp": return 21
+        default: return nil
+        }
+    }
+
+    /// 从剪贴板文本提取第一个可解释目标（一键粘贴用）：
+    /// 整段先试，失败再逐个空白分隔 token 试（分享文案
+    /// 常把 URL 埋在句子里）；优先带 scheme 的 token，
+    /// 裸 token 须像主机（含 . 或 : 或为 localhost），
+    /// 避免把普通英文词误当域名。token 两端标点剥离。
+    static func pasteCandidate(
+        from clipboard: String?) -> Parsed? {
+        guard let clipboard else { return nil }
+        let trimmed = clipboard.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // 整段试解析前先过主机形态门槛，单个英文词
+        // （parse 本身会当主机名）不能冒充域名。
+        if trimmed.contains("://") || trimmed.contains(".")
+            || trimmed.contains(":")
+            || trimmed.lowercased() == "localhost",
+           let whole = parse(host: trimmed, port: "") {
+            return whole
+        }
+        let tokens = trimmed
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { token in
+                String(token).trimmingCharacters(
+                    in: CharacterSet(
+                        charactersIn: "<>\"''()[]{}，。；;、"))
+            }
+            .filter { !$0.isEmpty }
+        // 先带 scheme 的，再裸主机 token。
+        for token in tokens where token.contains("://") {
+            if let parsed = parse(host: token, port: "") {
+                return parsed
+            }
+        }
+        for token in tokens
+        where token.contains(".") || token.contains(":")
+            || token.lowercased() == "localhost" {
+            // 句末句号等尾标点：example.com. 已由 parse
+            // 剥尾点；example.com, 先剥尾逗号分号。
+            let cleaned = token.trimmingCharacters(
+                in: CharacterSet(charactersIn: ",;"))
+            if let parsed = parse(host: cleaned, port: "") {
+                return parsed
+            }
+        }
+        return nil
     }
 }
 
@@ -531,11 +595,23 @@ struct DNSSourceSummaryRowView: View, Equatable {
 /// 命中规则、策略组展开、实际出站与 DNS 需求。
 struct ExplainRouteView: View {
     @EnvironmentObject var state: AppState
-    @State private var host = ""
-    @State private var port = "443"
+    @State private var host: String
+    @State private var port: String
     @State private var transportIndex = 0  // TCP/UDP/STUN/QUIC
     @State private var result: RouteExplanation?
     @State private var isRunning = false
+    @State private var pasteMessage: String?
+    @State private var didAutoRun = false
+    /// 诊断页「粘贴 URL 解释路由」带入目标时自动求值一次。
+    private let autoRun: Bool
+
+    init(initialHost: String = "", initialPort: Int? = nil,
+         autoRun: Bool = false) {
+        _host = State(initialValue: initialHost)
+        _port = State(initialValue: initialPort.map(String.init)
+                      ?? "443")
+        self.autoRun = autoRun
+    }
 
     private var transport: String {
         ["TCP", "UDP", "STUN", "QUIC"][min(max(transportIndex, 0), 3)]
@@ -555,6 +631,30 @@ struct ExplainRouteView: View {
                     .font(.system(.body, design: .monospaced))
                     .submitLabel(.go)
                     .onSubmit { run() }
+                HStack(spacing: 8) {
+                    OrbitCapsuleButton(
+                        title: "粘贴 URL 并解释",
+                        systemImage: "doc.on.clipboard",
+                        prominent: true) {
+                        pasteFromClipboard()
+                    }
+                    if !host.isEmpty {
+                        OrbitCapsuleButton(
+                            title: "清除",
+                            systemImage: "xmark.circle") {
+                            host = ""
+                            result = nil
+                            pasteMessage = nil
+                        }
+                    }
+                    Spacer()
+                }
+                if let pasteMessage {
+                    Label(pasteMessage,
+                          systemImage: "exclamationmark.circle")
+                        .font(.footnote)
+                        .foregroundStyle(OrbitTheme.warning)
+                }
                 HStack(spacing: 10) {
                     Text("端口")
                     TextField("443", text: $port)
@@ -629,6 +729,29 @@ struct ExplainRouteView: View {
         .orbitListStyle(accent: OrbitTheme.accent)
         .navigationTitle("Explain Route")
         .animation(.easeInOut(duration: 0.25), value: result)
+        .onAppear {
+            if autoRun, !didAutoRun {
+                didAutoRun = true
+                run()
+            }
+        }
+    }
+
+    /// 一键粘贴：读剪贴板 → 提取 URL/主机 → 填入
+    /// host/port 并立即求值；提取不到如实提示，不清空
+    /// 已有输入。剪贴板只在点按时读取（系统会弹粘贴
+    /// 授权提示，属 iOS 正常行为）。
+    private func pasteFromClipboard() {
+        guard let parsed = ExplainRouteInput.pasteCandidate(
+            from: UIPasteboard.general.string) else {
+            pasteMessage = "剪贴板里没有可识别的 URL 或域名，"
+                + "先复制一条链接再试。"
+            return
+        }
+        pasteMessage = nil
+        host = parsed.host
+        port = String(parsed.port)
+        run()
     }
 
     @ViewBuilder
@@ -757,7 +880,8 @@ struct ExplainRouteView: View {
     }
 
     private func run() {
-        guard let parsed, !isRunning else { return }
+        guard let parsed = ExplainRouteInput.parse(
+            host: host, port: port), !isRunning else { return }
         isRunning = true
         let selections = state.selections
         let latencies = state.latencies
@@ -788,6 +912,11 @@ struct TemporaryRulesEditorView: View {
     @State private var clearOnDisconnect = false
     @State private var errorMessage: String?
     @State private var now = Date()
+    /// 渲染分页：临时规则存储无条数上限，整表进 List
+    /// 在极端条数下拖慢滑动；60/页展开（删除下标与
+    /// 全表前缀一致，onDelete 仍作用于全表）。
+    @State private var renderLimit = OrbitRenderCaps
+        .temporaryRulesPage
 
     var body: some View {
         List {
@@ -862,10 +991,27 @@ struct TemporaryRulesEditorView: View {
                             + "左滑可提前删除。",
                         tint: .orange)
                 } else {
-                    ForEach(rules) { rule in
+                    ForEach(rules.prefix(
+                        OrbitListPaging.visibleCount(
+                            limit: renderLimit,
+                            total: rules.count))) { rule in
                         temporaryRuleRow(rule)
                     }
                     .onDelete(perform: delete)
+                    if rules.count > renderLimit {
+                        OrbitShowMoreButton(
+                            shown: OrbitListPaging.visibleCount(
+                                limit: renderLimit,
+                                total: rules.count),
+                            total: rules.count) {
+                            renderLimit = OrbitListPaging
+                                .expandedLimit(
+                                    current: renderLimit,
+                                    total: rules.count,
+                                    pageSize: OrbitRenderCaps
+                                        .temporaryRulesPage)
+                        }
+                    }
                 }
             } header: {
                 OrbitSectionHeader(
@@ -1004,12 +1150,18 @@ struct RuleHitCountsView: View {
                         message: "换个关键词试试。",
                         tint: .blue)
                 } else {
-                    ForEach(visible.prefix(renderLimit)) { row in
+                    ForEach(visible.prefix(
+                        OrbitListPaging.visibleCount(
+                            limit: renderLimit,
+                            total: visible.count))) { row in
                         RuleHitCountRowView(row: row)
                     }
                     if renderLimit < visible.count {
                         OrbitShowMoreButton(
-                            shown: renderLimit, total: visible.count) {
+                            shown: OrbitListPaging.visibleCount(
+                                limit: renderLimit,
+                                total: visible.count),
+                            total: visible.count) {
                             renderLimit = OrbitListPaging
                                 .expandedLimit(current: renderLimit,
                                                total: visible.count)

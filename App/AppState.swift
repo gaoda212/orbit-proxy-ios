@@ -33,10 +33,14 @@ final class TrafficState: ObservableObject {
 
     func apply(records newRecords: [TrafficRecord],
                totals newTotals: (upload: Int64, download: Int64)) {
-        if newRecords != records {
-            records = newRecords
+        // 上限兜底：上游文件损坏/异常时不让记录表
+        // 无限膨胀（正常 Tunnel 侧已限 500 条）。
+        let capped = newRecords.count > 500
+            ? Array(newRecords.prefix(500)) : newRecords
+        if capped != records {
+            records = capped
             recordsVersion += 1
-            failedCount = newRecords.lazy.filter(\.failed).count
+            failedCount = capped.lazy.filter(\.failed).count
         }
         if newTotals.upload != totals.upload
             || newTotals.download != totals.download {
@@ -84,6 +88,9 @@ final class AppState: ObservableObject {
             // 同值赋值不重复解析/落盘（编辑器回写、切换同配置等）。
             guard profileText != oldValue else { return }
             reparse()
+            // 数据密钥暂不可用时内存里是占位示例：
+            // 编辑只在内存生效，绝不落盘覆盖完好密文。
+            guard !storageTemporarilyUnavailable else { return }
             SharedConfig.saveProfileText(profileText)
             library.updateActiveText(profileText)
             profiles = library.profiles
@@ -94,11 +101,15 @@ final class AppState: ObservableObject {
     @Published private(set) var profiles: [StoredProfile] = []
     @Published private(set) var activeProfileID: String = ""
     private var library = ProfileLibrary(singleName: "默认配置", text: "")
+    /// 共享存储因未首次解锁暂不可读：占位启动期间
+    /// 禁止把占位内容写回覆盖原数据。
+    private var storageTemporarilyUnavailable = false
     @Published private(set) var profile = Profile()
     @Published private(set) var issues: [ProfileIssue] = []
     @Published var selections: [String: String] = [:] {
         didSet {
             selectionsVersion += 1
+            guard !storageTemporarilyUnavailable else { return }
             SharedConfig.saveSelections(selections)
             WidgetCenter.shared.reloadAllTimelines()
         }
@@ -155,7 +166,12 @@ final class AppState: ObservableObject {
     func nodeKind(named name: String) -> ProxyNode.Kind? {
         if let cached = nodeKindCache[name] { return cached }
         let kind = profile.proxy(named: name)?.kind
-        if let kind { nodeKindCache[name] = kind }
+        if let kind {
+            if nodeKindCache.count > 5_000 {
+                nodeKindCache.removeAll()
+            }
+            nodeKindCache[name] = kind
+        }
         return kind
     }
     /// 已安装模块（独立开关/订阅更新）。
@@ -181,26 +197,169 @@ final class AppState: ObservableObject {
     /// cron / generic 脚本调度器（配置变化时同步）。
     let scriptScheduler = ScriptScheduler()
 
+    /// 损坏配置恢复来源：优先同配置最新可用快照，
+    /// 其次任意配置快照，最后内置示例。
+    private static func recoveredProfileText(
+        corruptText: String, snapshots: [ProfileSnapshot],
+        profileID: String
+    ) -> (text: String, source: String) {
+        let usable = snapshots
+            .filter {
+                $0.text != corruptText
+                    && SharedConfig.isUsableProfileText($0.text)
+            }
+            .sorted { $0.createdAt > $1.createdAt }
+        if let snapshot = usable.first(
+            where: { $0.profileID == profileID }) {
+            return (snapshot.text,
+                    "快照「\(snapshot.label)」")
+        }
+        if let snapshot = usable.first {
+            return (snapshot.text,
+                    "快照「\(snapshot.label)」")
+        }
+        return (SampleProfile.text, "内置示例配置")
+    }
+
     init() {
-        // 多配置迁移：已有库用激活配置；否则把旧单配置文本迁入新库。
-        if let existing = SharedConfig.loadProfileLibrary(),
-           let active = existing.active {
+        // 配置损坏恢复：区分暂不可用（未首次解锁，
+        // 占位启动绝不覆盖）/损坏（隔离备份后用
+        // 快照或示例恢复）/为空（首次启动用示例）/
+        // 正常。任何路径都不因损坏 JSON/文本闪退。
+        let libraryResult =
+            SharedConfig.loadProfileLibraryWithOutcome()
+        let snapshotsResult =
+            SharedConfig.loadSnapshotsWithOutcome()
+        var recoveryNote: String?
+        var corruptTextForSnapshot: String?
+        if libraryResult.outcome == .temporarilyUnavailable {
+            storageTemporarilyUnavailable = true
+            library = ProfileLibrary(
+                singleName: "默认配置", text: SampleProfile.text)
+            profileText = SampleProfile.text
+            recoveryNote = "数据密钥暂不可用"
+                + "（设备未首次解锁？），已用示例配置占位"
+                + "启动且未覆盖原配置；解锁后重启 App 恢复。"
+        } else if let existing = libraryResult.library,
+                  let active = existing.active {
             library = existing
-            profileText = active.text
+            if SharedConfig.isUsableProfileText(active.text) {
+                profileText = active.text
+                if libraryResult.outcome == .corruptRecovered {
+                    // 部分配置损坏已抢救：把抢救结果写回，
+                    // 损坏原件已隔离备份。
+                    SharedConfig.saveProfileLibrary(library)
+                    recoveryNote = "配置库部分损坏，"
+                        + "已隔离备份并抢救可用配置。"
+                }
+            } else {
+                SharedConfig.quarantineCorruptProfileText(
+                    active.text)
+                corruptTextForSnapshot = active.text
+                let recovered = Self.recoveredProfileText(
+                    corruptText: active.text,
+                    snapshots: snapshotsResult.snapshots,
+                    profileID: existing.activeID)
+                // profileText 尚未赋值，先改本地副本，
+                // 不在 init 中途对 self 属性调 mutating 方法。
+                var recoveredLibrary = existing
+                recoveredLibrary.updateActiveText(recovered.text)
+                library = recoveredLibrary
+                profileText = recovered.text
+                SharedConfig.saveProfileLibrary(library)
+                SharedConfig.saveProfileText(recovered.text)
+                recoveryNote = "激活配置损坏，已隔离备份"
+                    + "并恢复\(recovered.source)；"
+                    + "损坏原文可在版本快照中查看。"
+            }
         } else {
-            let saved = SharedConfig.loadProfileText() ?? SampleProfile.text
-            library = ProfileLibrary(singleName: "默认配置", text: saved)
-            profileText = saved
-            SharedConfig.saveProfileLibrary(library)
-            SharedConfig.saveProfileText(saved)
+            let textResult =
+                SharedConfig.loadProfileTextWithOutcome()
+            if textResult.outcome == .temporarilyUnavailable {
+                storageTemporarilyUnavailable = true
+                library = ProfileLibrary(
+                    singleName: "默认配置",
+                    text: SampleProfile.text)
+                profileText = SampleProfile.text
+                recoveryNote = "数据密钥暂不可用"
+                    + "（设备未首次解锁？），已用示例配置"
+                    + "占位启动且未覆盖原配置；"
+                    + "解锁后重启 App 恢复。"
+            } else if let saved = textResult.text,
+                      SharedConfig.isUsableProfileText(saved) {
+                // 旧单配置迁移入新库。
+                library = ProfileLibrary(
+                    singleName: "默认配置", text: saved)
+                profileText = saved
+                SharedConfig.saveProfileLibrary(library)
+                SharedConfig.saveProfileText(saved)
+                if libraryResult.outcome == .corruptRecovered {
+                    recoveryNote = "配置库损坏已隔离备份，"
+                        + "已用单配置文本恢复。"
+                }
+            } else {
+                let corrupt = textResult.text ?? ""
+                if !corrupt.isEmpty {
+                    SharedConfig.quarantineCorruptProfileText(
+                        corrupt)
+                    corruptTextForSnapshot = corrupt
+                }
+                let recovered = Self.recoveredProfileText(
+                    corruptText: corrupt,
+                    snapshots: snapshotsResult.snapshots,
+                    profileID: "")
+                library = ProfileLibrary(
+                    singleName: "默认配置", text: recovered.text)
+                profileText = recovered.text
+                SharedConfig.saveProfileLibrary(library)
+                SharedConfig.saveProfileText(recovered.text)
+                if libraryResult.outcome == .corruptRecovered
+                    || textResult.outcome == .corruptRecovered
+                    || !corrupt.isEmpty {
+                    recoveryNote = "配置损坏，已隔离备份"
+                        + "并恢复\(recovered.source)；"
+                        + "损坏原文可在版本快照中查看。"
+                }
+            }
         }
         profiles = library.profiles
         activeProfileID = library.activeID
         selections = SharedConfig.loadSelections()
-        modules = SharedConfig.loadModules()
-        allSnapshots = SharedConfig.loadSnapshots()
-        snapshots = allSnapshots.filter { $0.profileID == activeProfileID }
+        let modulesResult = SharedConfig.loadModulesWithOutcome()
+        modules = modulesResult.modules
+        if modulesResult.outcome == .corruptRecovered {
+            recoveryNote = (recoveryNote ?? "")
+                + "模块数据损坏，已隔离备份并抢救可用模块。"
+        }
+        allSnapshots = snapshotsResult.snapshots
+        snapshots = allSnapshots.filter {
+            $0.profileID == activeProfileID
+        }
+        // 损坏原文留一份快照，用户可在版本快照里
+        // 查看/恢复（超大文本只留隔离备份键，不入快照）。
+        if let corrupt = corruptTextForSnapshot,
+           !corrupt.isEmpty, corrupt.count <= 2_000_000,
+           !storageTemporarilyUnavailable {
+            let isolation = ProfileSnapshot(
+                profileID: activeProfileID,
+                label: "损坏配置隔离备份", text: corrupt)
+            snapshots = ProfileSnapshot.inserting(
+                isolation, into: snapshots)
+            allSnapshots.removeAll {
+                $0.profileID == activeProfileID
+            }
+            allSnapshots += snapshots
+            allSnapshots = SharedConfig.cappedSnapshots(
+                allSnapshots)
+            snapshots = allSnapshots.filter {
+                $0.profileID == activeProfileID
+            }
+            persistSnapshots()
+        }
         reparse()
+        if let recoveryNote, !recoveryNote.isEmpty {
+            log(recoveryNote)
+        }
         refreshLatencies(synchronous: true)
         refreshTraffic()
         // SSID 监测：App 取得后经 App Group 共享给 Tunnel。
@@ -223,24 +382,78 @@ final class AppState: ObservableObject {
     /// 内容对齐并重新解析，无需重启 App。profileText
     /// 同值时 didSet 不触发，显式 reparse 兜底。
     func reloadFromSharedStorage() {
-        if let existing = SharedConfig.loadProfileLibrary(),
+        let libraryResult =
+            SharedConfig.loadProfileLibraryWithOutcome()
+        // 暂不可用：保留当前内存状态，绝不覆盖。
+        guard libraryResult.outcome
+                != .temporarilyUnavailable else {
+            log("共享存储暂不可用（设备未首次解锁？），"
+                + "已保留当前配置，未重载")
+            return
+        }
+        storageTemporarilyUnavailable = false
+        let modulesResult = SharedConfig.loadModulesWithOutcome()
+        if modulesResult.outcome != .temporarilyUnavailable {
+            modules = modulesResult.modules
+        }
+        selections = SharedConfig.loadSelections()
+        let snapshotsResult =
+            SharedConfig.loadSnapshotsWithOutcome()
+        if snapshotsResult.outcome != .temporarilyUnavailable {
+            allSnapshots = snapshotsResult.snapshots
+        }
+        if let existing = libraryResult.library,
            let active = existing.active {
             library = existing
             profiles = existing.profiles
             activeProfileID = existing.activeID
-            modules = SharedConfig.loadModules()
-            selections = SharedConfig.loadSelections()
-            allSnapshots = SharedConfig.loadSnapshots()
             reloadSnapshotsForActiveProfile()
-            if profileText != active.text {
-                profileText = active.text
+            if SharedConfig.isUsableProfileText(active.text) {
+                if profileText != active.text {
+                    profileText = active.text
+                } else {
+                    reparse()
+                }
             } else {
-                reparse()
+                // 共享存储激活配置损坏：隔离后优先保留
+                // 当前内存配置，其次快照/示例，不闪退。
+                SharedConfig.quarantineCorruptProfileText(
+                    active.text)
+                let recoveredText: String
+                let source: String
+                if SharedConfig.isUsableProfileText(
+                    profileText) {
+                    recoveredText = profileText
+                    source = "当前内存配置"
+                } else {
+                    let recovered = Self.recoveredProfileText(
+                        corruptText: active.text,
+                        snapshots: allSnapshots,
+                        profileID: existing.activeID)
+                    recoveredText = recovered.text
+                    source = recovered.source
+                }
+                library.updateActiveText(recoveredText)
+                profiles = library.profiles
+                SharedConfig.saveProfileLibrary(library)
+                if profileText != recoveredText {
+                    profileText = recoveredText
+                } else {
+                    SharedConfig.saveProfileText(recoveredText)
+                    reparse()
+                }
+                log("共享存储配置损坏，已隔离备份"
+                    + "并恢复\(source)")
+                return
             }
         } else {
-            modules = SharedConfig.loadModules()
-            selections = SharedConfig.loadSelections()
+            // 配置库损坏/为空：保留当前配置不覆盖，
+            // 损坏原件已在加载时隔离备份。
+            reloadSnapshotsForActiveProfile()
             reparse()
+            log("共享存储配置库损坏或为空，已隔离备份"
+                + "并保留当前配置，未覆盖")
+            return
         }
         log("已从共享存储重载配置/模块/选择（备份恢复后）")
     }
@@ -258,8 +471,63 @@ final class AppState: ObservableObject {
         log("已切换配置：\(target.name)（运行中的隧道需重启连接生效）")
     }
 
+    /// 配置/模块名净化：折叠换行与多余空白、剥零宽/
+    /// 控制字符、限长。中文名原样保留；空名回退默认。
+    nonisolated static func sanitizedProfileName(
+        _ raw: String, fallback: String = "未命名配置"
+    ) -> String {
+        let stripped = NodeURI.strippedZeroWidth(raw)
+        let collapsed = stripped
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let cleaned = String(collapsed.unicodeScalars.filter {
+            $0.value >= 0x20 && $0.value != 0x7F
+        }.map(Character.init))
+            .trimmingCharacters(
+                in: SurgeParser.importWhitespace)
+        if cleaned.isEmpty { return fallback }
+        return String(cleaned.prefix(80))
+    }
+
+    /// 导入链接归一：全角 scheme/分隔符转半角，
+    /// 中文/空格等非 ASCII 按 UTF-8 percent 编码
+    /// （已编码的 %XX 保留），粘贴中文订阅链接
+    /// 不再因 URL(string:) 为 nil 直接失败。
+    nonisolated static func normalizedImportURLString(
+        _ raw: String) -> String {
+        var text = NodeURI.strippedZeroWidth(raw)
+            .trimmingCharacters(
+                in: SurgeParser.importWhitespace.union(.newlines))
+        text = text
+            .replacingOccurrences(of: "：／／", with: "://")
+            .replacingOccurrences(of: "：//", with: "://")
+            .replacingOccurrences(of: "＆", with: "&")
+            .replacingOccurrences(of: "？", with: "?")
+            .replacingOccurrences(of: "＝", with: "=")
+        let allowed = Set(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            + "abcdefghijklmnopqrstuvwxyz0123456789"
+            + "-._~:/?#[]@!$&'()*+,;=%")
+        var out = ""
+        out.reserveCapacity(text.count)
+        for scalar in text.unicodeScalars {
+            if scalar.isASCII,
+               allowed.contains(Character(scalar)) {
+                out.unicodeScalars.append(scalar)
+            } else {
+                for byte in String(scalar).utf8 {
+                    out += String(format: "%%%02X", byte)
+                }
+            }
+        }
+        return out
+    }
+
     func createProfile(name: String) {
-        let created = library.add(name: name, text: SampleProfile.text)
+        let created = library.add(
+            name: Self.sanitizedProfileName(name),
+            text: SampleProfile.text)
         activeProfileID = library.activeID
         profiles = library.profiles
         SharedConfig.saveProfileLibrary(library)
@@ -276,7 +544,8 @@ final class AppState: ObservableObject {
     }
 
     func renameProfile(id: String, to name: String) {
-        library.rename(id: id, to: name)
+        library.rename(
+            id: id, to: Self.sanitizedProfileName(name))
         profiles = library.profiles
         SharedConfig.saveProfileLibrary(library)
     }
@@ -309,7 +578,8 @@ final class AppState: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "请先粘贴模块内容或拉取模块链接。" }
         let metadata = ModuleImporter.parseMetadata(trimmed)
-        let name = metadata.name ?? "未命名模块"
+        let name = Self.sanitizedProfileName(
+            metadata.name ?? "", fallback: "未命名模块")
         let module = InstalledModule(name: name, url: url, text: trimmed,
                                      arguments: arguments)
         modules = ModuleStore.upsert(module, into: modules)
@@ -331,7 +601,7 @@ final class AppState: ObservableObject {
 
     func importModule(urlString: String,
                       arguments: [String: String] = [:]) async -> String {
-        let url = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = Self.normalizedImportURLString(urlString)
         do {
             let text = try await RemoteResources.downloadText(urlString: url)
             return importModule(text: text, url: url, arguments: arguments)
@@ -360,9 +630,10 @@ final class AppState: ObservableObject {
         if let block = IntegrityGuard.sensitiveBlockReason(
             action: "模块更新") { return block }
         guard let module = modules.first(where: { $0.id == id }),
-              let url = module.url else {
+              let storedURL = module.url else {
             return "该模块没有订阅 URL，无法更新。"
         }
+        let url = Self.normalizedImportURLString(storedURL)
         do {
             let text = try await RemoteResources.downloadText(urlString: url)
             // await 期间列表可能被删改，按 id 重查下标。
@@ -373,7 +644,8 @@ final class AppState: ObservableObject {
             modules[index].text = text
             modules[index].updatedAt = Date()
             if let name = ModuleImporter.parseMetadata(text).name {
-                modules[index].name = name
+                modules[index].name = Self.sanitizedProfileName(
+                    name, fallback: modules[index].name)
             }
             SharedConfig.saveModules(modules)
             reparse()
@@ -390,14 +662,24 @@ final class AppState: ObservableObject {
     func importManagedProfile(urlString: String) async -> String {
         if let block = IntegrityGuard.sensitiveBlockReason(
             action: "托管配置导入") { return block }
-        let url = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = Self.normalizedImportURLString(urlString)
         do {
             let text = try await RemoteResources.downloadText(urlString: url)
-            let name = URL(string: url)?.lastPathComponent
-                .replacingOccurrences(of: ".conf", with: "")
+            // 中文文件名 percent 解码后作配置名，
+            // 去常见扩展名并净化换行/超长。
+            var rawName = URL(string: url)?.lastPathComponent
                 ?? "托管配置"
-            let created = library.add(name: name.isEmpty ? "托管配置" : name,
-                                      text: text)
+            rawName = rawName.removingPercentEncoding ?? rawName
+            for ext in [".conf", ".txt", ".yaml", ".yml"] {
+                if rawName.lowercased().hasSuffix(ext) {
+                    rawName = String(
+                        rawName.dropLast(ext.count))
+                    break
+                }
+            }
+            let name = Self.sanitizedProfileName(
+                rawName, fallback: "托管配置")
+            let created = library.add(name: name, text: text)
             let header = ManagedProfile.parseHeader(text: text)
             if let index = library.profiles.firstIndex(where: {
                 $0.id == created.id
@@ -439,9 +721,10 @@ final class AppState: ObservableObject {
     func updateManagedProfile(id: String) async -> String {
         guard let profile = library.profiles.first(where: {
             $0.id == id
-        }), let url = profile.sourceURL else {
+        }), let storedURL = profile.sourceURL else {
             return "该配置不是托管配置。"
         }
+        let url = Self.normalizedImportURLString(storedURL)
         do {
             let text = try await RemoteResources.downloadText(urlString: url)
             // await 期间配置库可能被删改，按 id 重查下标。
@@ -640,9 +923,13 @@ final class AppState: ObservableObject {
     }()
 
     func log(_ msg: String) {
-        logs.insert("[\(Self.logTimeFormatter.string(from: Date()))] \(msg)", at: 0)
+        // 单条日志限长：超长节点名/错误串不撑爆
+        // 内存环与日志文件。
+        let capped = msg.count > 1_000
+            ? String(msg.prefix(1_000)) + "…" : msg
+        logs.insert("[\(Self.logTimeFormatter.string(from: Date()))] \(capped)", at: 0)
         if logs.count > 200 { logs.removeLast(logs.count - 200) }
-        OrbitLog.info(.profile, msg)
+        OrbitLog.info(.profile, capped)
     }
 
     // MARK: - 流量统计与请求日志
@@ -752,6 +1039,13 @@ final class AppState: ObservableObject {
 
     private func applyLatencies(loaded: [String: Int],
                                 updatedAt: Date?) {
+        // 延迟表上限兜底：损坏/陈旧共享表过大时只保留
+        // 当前配置节点，避免内存与字典比对开销膨胀。
+        var loaded = loaded
+        if loaded.count > 20_000 {
+            let known = Set(profile.proxies.map(\.name))
+            loaded = loaded.filter { known.contains($0.key) }
+        }
         if loaded != latencies {
             latencies = loaded
             latenciesVersion += 1
@@ -852,7 +1146,7 @@ final class AppState: ObservableObject {
     @Published private(set) var isImportingSubscription = false
 
     func importSubscription(urlString: String, merge: Bool) async -> String {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.normalizedImportURLString(urlString)
         guard !trimmed.isEmpty else { return "请先粘贴订阅链接。" }
         if let block = IntegrityGuard.sensitiveBlockReason(
             action: "订阅导入") { return block }
@@ -956,11 +1250,15 @@ final class AppState: ObservableObject {
                        + ["DIRECT", "REJECT"])
         var renamed: [ProxyNode] = []
         for node in nodes {
-            var name = node.name
+            // parseSubscription 已净化，此处再兜底：
+            // 含逗号/等号中文名写进组员表不切段。
+            var base = SurgeParser.sanitizedPolicyName(node.name)
+            if base.isEmpty { base = "节点" }
+            var name = base
             if used.contains(name) {
                 var n = 2
-                while used.contains("\(node.name) \(n)") { n += 1 }
-                name = "\(node.name) \(n)"
+                while used.contains("\(base) \(n)") { n += 1 }
+                name = "\(base) \(n)"
             }
             used.insert(name)
             renamed.append(name == node.name ? node : ProxyNode(
@@ -1004,8 +1302,12 @@ final class AppState: ObservableObject {
         if let error = applyEditedText(newText, action: "导入节点") {
             return error
         }
-        return "已导入 \(renamed.count) 个节点："
-            + renamed.map(\.name).joined(separator: "、")
+        // 结果文案限长：上千节点时不拼超长字符串。
+        let preview = renamed.prefix(20).map(\.name)
+            .joined(separator: "、")
+        return "已导入 \(renamed.count) 个节点：\(preview)"
+            + (renamed.count > 20
+               ? " 等 \(renamed.count) 个" : "")
     }
 
     /// 单节点测速（节点行长按/左滑触发）。
@@ -1042,6 +1344,10 @@ final class AppState: ObservableObject {
         snapshots = ProfileSnapshot.inserting(snapshot, into: snapshots)
         allSnapshots.removeAll { $0.profileID == activeProfileID }
         allSnapshots += snapshots
+        // 全局上限（每配置 30/总 300/约 32MB）：
+        // 多配置下快照不无限占内存与共享存储。
+        allSnapshots = SharedConfig.cappedSnapshots(allSnapshots)
+        reloadSnapshotsForActiveProfile()
         persistSnapshots()
     }
 
@@ -1176,7 +1482,12 @@ final class AppState: ObservableObject {
             return cached
         }
         let resolved = resolveNodeName(policy: policy, visited: visited)
-        if visited.isEmpty { resolvedCache[policy] = resolved }
+        if visited.isEmpty {
+            if resolvedCache.count > 5_000 {
+                resolvedCache.removeAll()
+            }
+            resolvedCache[policy] = resolved
+        }
         return resolved
     }
 

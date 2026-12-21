@@ -1,6 +1,217 @@
 import SwiftUI
 import UIKit
 
+/// 重行/重卡列表的渲染上限（内存审计口径，诊断与
+/// Explain 页共用）：请求/日志/命中计数走 60/页分页
+/// （OrbitListPaging），订阅卡与 DNS 配置问题这类
+/// 整行重视图直接封顶并注明省略条数，不整表进 List。
+enum OrbitRenderCaps {
+    /// 诊断页订阅用量卡最多渲染张数（其余注明省略）。
+    static let subscriptionCards = 20
+    /// 诊断页 DNS 配置问题最多渲染行数。
+    static let dnsConfigIssues = 20
+    /// 临时规则列表一页条数（与节点/请求同口径）。
+    static let temporaryRulesPage = OrbitListPaging.nodePageSize
+}
+
+/// 请求详情「分流」还原结果（纯函数，可单测）。
+///
+/// 数据现状：TrafficRecord 只存命中规则原文（rule）与
+/// 最终出站名（policy），没有规则序号、类型、规则策略、
+/// 策略组展开链与出站类型。因此这里按「当前生效配置」
+/// 还原：原文在 [Rule] 中精确匹配得序号/类型/匹配值/
+/// 规则策略，策略链沿当前组嵌套找通向记录出站的路径，
+/// 出站类型查当前节点表。配置在记录产生后改过时，
+/// 还原结果可能与当时不一致，界面 footer 必须如实标注；
+/// 要精确历史，需 Tunnel 记录时新增字段（ruleIndex/
+/// ruleType/policyPath/outboundKind），本轮只动 App 层
+/// 未改记录格式。
+struct TrafficRuleDetail: Equatable, Sendable {
+    /// 当前配置 [Rule] 中的 1 起序号；未找到为 nil。
+    let ruleIndex: Int?
+    /// 当前配置规则总数（序号的分母）。
+    let ruleTotal: Int
+    /// 同一原文在当前配置中出现的次数（>1 时序号取首条）。
+    let duplicateCount: Int
+    /// 规则类型（DOMAIN-SUFFIX / FINAL / OUTBOUND 等）。
+    let ruleType: String
+    /// 匹配值（FINAL/特殊标记为空）。
+    let ruleValue: String?
+    /// 规则指向的策略（组名/节点名/DIRECT…）；无法
+    /// 从原文与当前配置确定时为 nil。
+    let rulePolicy: String?
+    /// 策略链：规则策略 → … → 实际出站（含两端）；
+    /// 还原不出中间组时为 [规则策略, 实际出站]。
+    let policyChain: [String]
+    /// 策略链是否完整还原（中间组都来自当前组嵌套）。
+    let chainComplete: Bool
+    /// 实际出站名（记录 policy 原值）。
+    let outbound: String
+    /// 出站类型（节点 kind / direct / 本地处理等）；
+    /// 当前配置查不到为 nil。
+    let outboundKind: String?
+    /// 是否命中临时规则（原文与当前临时规则一致）。
+    let viaTemporaryRule: Bool
+    /// 是否为出站模式/本地处理等特殊标记（无配置序号）。
+    let isSpecialMarker: Bool
+
+    static func derive(record: TrafficRecord, profile: Profile,
+                       temporaryRuleRaws: [String] = [])
+        -> TrafficRuleDetail {
+        let raw = record.rule.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let outbound = record.policy
+        let outboundKind = Self.outboundKind(
+            outbound: outbound, profile: profile)
+        let viaTemporary = temporaryRuleRaws.contains {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                == raw
+        }
+        // 特殊标记：出站模式短路 / SSID 暂停 / DNS 失败 /
+        // 本地处理（重写、Map Local、脚本），本就不在
+        // [Rule] 里，没有序号可言。
+        if let special = Self.specialMarker(raw) {
+            let chain = Self.chain(from: special.policy,
+                                   to: outbound, profile: profile)
+            return TrafficRuleDetail(
+                ruleIndex: nil, ruleTotal: profile.rules.count,
+                duplicateCount: 0, ruleType: special.type,
+                ruleValue: nil, rulePolicy: special.policy,
+                policyChain: chain.path,
+                chainComplete: chain.complete,
+                outbound: outbound, outboundKind: outboundKind,
+                viaTemporaryRule: false, isSpecialMarker: true)
+        }
+        let matches = profile.rules.enumerated()
+            .filter { $0.element.raw == raw }
+        let matched = matches.first
+        let parsed = Self.parseRaw(raw)
+        let ruleType = matched?.element.type ?? parsed.type
+        let ruleValue = matched.map { $0.element.value }
+            ?? parsed.value
+        let rulePolicy = matched?.element.policy
+            ?? parsed.policy
+        let chain = Self.chain(from: rulePolicy, to: outbound,
+                               profile: profile)
+        return TrafficRuleDetail(
+            ruleIndex: matched.map { $0.offset + 1 },
+            ruleTotal: profile.rules.count,
+            duplicateCount: matches.count,
+            ruleType: ruleType,
+            ruleValue: (ruleValue?.isEmpty == true)
+                ? nil : ruleValue,
+            rulePolicy: rulePolicy,
+            policyChain: chain.path,
+            chainComplete: chain.complete,
+            outbound: outbound, outboundKind: outboundKind,
+            viaTemporaryRule: viaTemporary,
+            isSpecialMarker: false)
+    }
+
+    /// 特殊标记 → (类型, 策略)。策略取记录出站前的
+    /// 已知指向；本地处理无策略，链只剩出站本身。
+    private static func specialMarker(
+        _ raw: String) -> (type: String, policy: String?)? {
+        switch raw {
+        case "OUTBOUND-DIRECT", "OUTBOUND-GLOBAL-LOCAL-DIRECT":
+            return ("OUTBOUND", "DIRECT")
+        case "OUTBOUND-GLOBAL-PROXY":
+            // 全局策略名未记录，只能以出站为链首。
+            return ("OUTBOUND", nil)
+        case "SSID-SETTING-SUSPEND":
+            return ("SSID-SETTING", "DIRECT")
+        case "DNS-FAILED,REJECT":
+            return ("FINAL", "REJECT")
+        case "URL Rewrite":
+            return ("URL-REWRITE", nil)
+        case "SCRIPT":
+            return ("SCRIPT", nil)
+        default:
+            return nil
+        }
+    }
+
+    /// 原文兜底解析（当前配置找不到该规则时）：
+    /// FINAL,策略 / 类型,值,策略[,选项…]。逻辑规则
+    /// AND,((…)),策略 的值含逗号，取末段为策略；
+    /// 值含逗号的普通规则（如 USER-AGENT 正则）兜底
+    /// 可能不准，界面以原文为准、此为辅助展示。
+    private static func parseRaw(
+        _ raw: String)
+        -> (type: String, value: String?, policy: String?) {
+        let parts = raw.split(separator: ",",
+                              omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let type = parts.first, !type.isEmpty else {
+            return ("未知", nil, nil)
+        }
+        if type.uppercased() == "FINAL" {
+            return ("FINAL", nil,
+                    parts.count > 1 ? parts[1] : nil)
+        }
+        if ["AND", "OR", "NOT"].contains(type.uppercased()) {
+            return (type.uppercased(), nil,
+                    parts.count > 2 ? parts.last : nil)
+        }
+        guard parts.count >= 3 else {
+            return (type.uppercased(),
+                    parts.count > 1 ? parts[1] : nil, nil)
+        }
+        return (type.uppercased(), parts[1], parts[2])
+    }
+
+    /// 沿当前组嵌套找 from → outbound 的路径（DFS，
+    /// 环检测 + 深度上限 8，与引擎 resolve 同口径）。
+    /// from 为空/与出站相同：链即 [出站]；找不到通路
+    /// （配置已改/组外选优）：[from, 出站] 且不完整。
+    private static func chain(from: String?, to outbound: String,
+                              profile: Profile)
+        -> (path: [String], complete: Bool) {
+        guard let from, !from.isEmpty else {
+            return ([outbound], true)
+        }
+        if from == outbound { return ([outbound], true) }
+        func search(_ name: String, depth: Int,
+                    visited: Set<String>) -> [String]? {
+            if name == outbound { return [name] }
+            guard depth < 8, !visited.contains(name),
+                  let group = profile.group(named: name)
+            else { return nil }
+            var next = visited
+            next.insert(name)
+            // 当前选择优先试（select 组最常见通路），
+            // 其余成员按配置顺序。
+            var members = group.members
+            if let selected = group.selected,
+               let index = members.firstIndex(of: selected) {
+                members.remove(at: index)
+                members.insert(selected, at: 0)
+            }
+            for member in members {
+                if let rest = search(member, depth: depth + 1,
+                                     visited: next) {
+                    return [name] + rest
+                }
+            }
+            return nil
+        }
+        if let path = search(from, depth: 0, visited: []) {
+            return (path, true)
+        }
+        return ([from, outbound], false)
+    }
+
+    private static func outboundKind(outbound: String,
+                                     profile: Profile) -> String? {
+        switch outbound.uppercased() {
+        case "REWRITE", "MAP-LOCAL", "SCRIPT":
+            return "本地处理（未出站）"
+        default:
+            return profile.proxy(named: outbound)?.kind.rawValue
+        }
+    }
+}
+
 /// 请求页是活动与日志的唯一管理入口：请求记录（搜索/成败过滤/
 /// 详情/清空，含累计流量清零）与运行日志两个分段，设置页不再重复；
 /// 顶部大玻璃胶囊切换（运行日志带条数徽标，一眼可见不藏二级）。
@@ -166,6 +377,12 @@ struct LogView: View {
             .onChange(of: resultFilter) { _ in
                 recordRenderLimit = OrbitListPaging.nodePageSize
             }
+            .onChange(of: logLevelFilter) { _ in
+                logRenderLimit = OrbitListPaging.nodePageSize
+            }
+            .onChange(of: logCategoryFilter) { _ in
+                logRenderLimit = OrbitListPaging.nodePageSize
+            }
             .navigationTitle(segment == 1 ? "运行日志" : "请求记录")
             .searchable(text: $searchText,
                         prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索运行日志")
@@ -189,7 +406,10 @@ struct LogView: View {
                 Text("将删除全部请求记录，首页累计上行/下行流量一并清零。")
             }
             .fullScreenCover(item: $detailRecord) { record in
-                TrafficRecordDetailView(record: record)
+                TrafficRecordDetailView(
+                    record: record, profile: state.profile,
+                    temporaryRuleRaws: TemporaryRuleStore.load()
+                        .map(\.raw))
             }
             .onAppear {
                 state.refreshTraffic()
@@ -284,7 +504,9 @@ struct LogView: View {
                     resultFilter = 0
                 }
             } else {
-                ForEach(records.prefix(recordRenderLimit)) { record in
+                ForEach(records.prefix(OrbitListPaging.visibleCount(
+                    limit: recordRenderLimit,
+                    total: records.count))) { record in
                     Button {
                         detailRecord = record
                     } label: {
@@ -293,9 +515,22 @@ struct LogView: View {
                     .buttonStyle(.plain)
                 }
                 if records.count > recordRenderLimit {
-                    OrbitShowMoreButton(shown: recordRenderLimit,
-                                        total: records.count) {
-                        recordRenderLimit += OrbitListPaging.nodePageSize
+                    OrbitShowMoreButton(
+                        shown: OrbitListPaging.visibleCount(
+                            limit: recordRenderLimit,
+                            total: records.count),
+                        total: records.count) {
+                        recordRenderLimit = OrbitListPaging
+                            .expandedLimit(
+                                current: recordRenderLimit,
+                                total: records.count)
+                    }
+                }
+                if recordRenderLimit
+                    > OrbitListPaging.nodePageSize {
+                    collapseButton {
+                        recordRenderLimit
+                            = OrbitListPaging.nodePageSize
                     }
                 }
             }
@@ -426,15 +661,29 @@ struct LogView: View {
                                message: "App 与 Tunnel 的运行日志汇聚在这里（敏感信息已脱敏）。",
                                tint: .gray)
             } else {
-                ForEach(logs.prefix(logRenderLimit)) { entry in
+                ForEach(logs.prefix(OrbitListPaging.visibleCount(
+                    limit: logRenderLimit,
+                    total: logs.count))) { entry in
                     // Equatable 行：3 秒轮询新增日志时，
                     // 未变的 200 行不重算 body。
                     LogEntryRow(entry: entry).equatable()
                 }
                 if logs.count > logRenderLimit {
-                    OrbitShowMoreButton(shown: logRenderLimit,
-                                        total: logs.count) {
-                        logRenderLimit += OrbitListPaging.nodePageSize
+                    OrbitShowMoreButton(
+                        shown: OrbitListPaging.visibleCount(
+                            limit: logRenderLimit,
+                            total: logs.count),
+                        total: logs.count) {
+                        logRenderLimit = OrbitListPaging
+                            .expandedLimit(
+                                current: logRenderLimit,
+                                total: logs.count)
+                    }
+                }
+                if logRenderLimit > OrbitListPaging.nodePageSize {
+                    collapseButton {
+                        logRenderLimit
+                            = OrbitListPaging.nodePageSize
                     }
                 }
             }
@@ -446,6 +695,26 @@ struct LogView: View {
         } footer: {
             Text("App/Tunnel 双进程汇聚，环形保留最近日志；内存分类含扩展占用自检（上限约 50MB）。")
         }
+    }
+
+    /// 展开多页后收起回首屏，释放已渲染行（请求最多
+    /// 500 条、日志最多 2000 条，展开上限由
+    /// OrbitListPaging.expandedLimit 钳制到总数，
+    /// 不再出现「已显示 540 / 500」）。
+    private func collapseButton(
+        action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label("收起至首屏（\(OrbitListPaging.nodePageSize) 条）",
+                  systemImage: "chevron.up")
+                .font(.body.weight(.semibold))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity,
+                       minHeight: OrbitButtonMetrics
+                           .secondaryHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
     }
 
     @State private var logRefreshInFlight = false
@@ -531,14 +800,27 @@ private struct ExportTextItem: Identifiable {
     let text: String
 }
 
-/// 单条请求详情。
+/// 单条请求详情。profile 为打开详情时的当前配置快照，
+/// 分流区据此还原规则序号/类型/策略链（见
+/// TrafficRuleDetail 的数据现状说明）。
 struct TrafficRecordDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var copiedCurl = false
     let record: TrafficRecord
+    var profile = Profile()
+    var temporaryRuleRaws: [String] = []
+
+    private var ruleDetail: TrafficRuleDetail {
+        TrafficRuleDetail.derive(
+            record: record, profile: profile,
+            temporaryRuleRaws: temporaryRuleRaws)
+    }
 
     var body: some View {
-        NavigationStack {
+        // 一次求值还原结果，分流区各行共用（规则表
+        // 可达数千条，不逐行重复 derive）。
+        let detail = ruleDetail
+        return NavigationStack {
             List {
                 Section {
                     HStack(spacing: 14) {
@@ -600,16 +882,61 @@ struct TrafficRecordDetailView: View {
                                        tint: .orange)
                 }
                 Section {
-                    HStack {
-                        Text("策略")
-                        Spacer()
-                        PolicyPill(policy: record.policy)
+                    LabeledContent("规则序号",
+                                   value: ruleIndexText(detail))
+                    LabeledContent("规则类型",
+                                   value: detail.ruleType)
+                    if let value = detail.ruleValue {
+                        LabeledContent("匹配值", value: value)
                     }
-                    LabeledContent("命中规则", value: record.rule)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("命中规则")
+                        Text(record.rule)
+                            .font(.system(.footnote,
+                                          design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    if let policy = detail.rulePolicy {
+                        HStack {
+                            Text("规则策略")
+                            Spacer()
+                            PolicyPill(policy: policy)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("策略链")
+                        Text(detail.policyChain
+                            .joined(separator: " → "))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        if !detail.chainComplete {
+                            Text("中间策略组未能按当前配置还原"
+                                 + "（配置可能已变更），"
+                                 + "仅列规则策略与实际出站。")
+                                .font(.caption)
+                                .foregroundStyle(OrbitTheme.warning)
+                        }
+                    }
+                    HStack {
+                        Text("实际出站")
+                        Spacer()
+                        PolicyPill(policy: detail.outbound)
+                        if let kind = detail.outboundKind {
+                            Text(kind)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 } header: {
                     OrbitSectionHeader(title: "分流",
                                        systemImage: "arrow.triangle.branch",
                                        tint: OrbitTheme.accent)
+                } footer: {
+                    Text("记录只保存命中规则原文与最终出站；"
+                         + "序号、类型与策略链按当前配置还原，"
+                         + "配置变更后可能与当时不一致。")
                 }
                 Section {
                     HStack {
@@ -675,6 +1002,24 @@ struct TrafficRecordDetailView: View {
                 }
             }
         }
+    }
+
+    private func ruleIndexText(
+        _ detail: TrafficRuleDetail) -> String {
+        if detail.viaTemporaryRule {
+            return "临时规则（优先于 [Rule]）"
+        }
+        if detail.isSpecialMarker {
+            return "特殊标记（不在 [Rule] 中）"
+        }
+        guard let index = detail.ruleIndex else {
+            return "未在当前配置中找到"
+        }
+        var text = "第 \(index) 条 / 共 \(detail.ruleTotal) 条"
+        if detail.duplicateCount > 1 {
+            text += "（同原文 \(detail.duplicateCount) 条，取首条）"
+        }
+        return text
     }
 
     /// body 预览（记录时已截断 4KB，仅缓冲路径有）：等宽
