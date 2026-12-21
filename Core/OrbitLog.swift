@@ -12,8 +12,10 @@ import Darwin
 ///   超过 2MB 截断保留后半，防爆磁盘；内存环形缓冲 1000 条。
 /// - 敏感信息脱敏：password/psk/uuid/token 等键值、订阅链接
 ///   query、分享链接凭据一律打码后才落盘。
-/// - 崩溃/被杀前最后日志：每条同步 append 落盘（FileHandle
-///   write + 定期 synchronize），不依赖进程正常退出。
+/// - 落盘走专用串行队列异步批量 append（热路径不做文件
+///   IO、不等 flock）；error 同步排空队列后落盘+fsync，
+///   保证崩溃/被杀前最后日志在盘上。普通 info/warn 在
+///   进程被 jetsam 强杀时至多丢队列中未写的一小批。
 public enum OrbitLog {
 
     public enum Level: String, Codable, Sendable, CaseIterable {
@@ -114,54 +116,120 @@ public enum OrbitLog {
     private static let maxMemoryEntries = 1000
     private static let lock = NSLock()
     private static var memoryRing: [Entry] = []
+    /// 落盘串行队列：文件句柄/字节计数/编码器只在此队列
+    /// 访问（error 经 queue.sync 排空后同步写，保序）。
+    private static let fileQueue = DispatchQueue(
+        label: "com.example.orbit.log-file", qos: .utility)
+    private static var fileHandle: FileHandle?
+    private static var fileBytes = -1   // -1 = 尚未 stat
     private static var writeCount = 0
+    private static let jsonEncoder = JSONEncoder()
 
-    private static var processName: String {
+    /// 进程名启动后不变，算一次（此前每条日志读 bundle id）。
+    private static let processName: String = {
         let bundleID = Bundle.main.bundleIdentifier ?? ""
         if bundleID.hasSuffix(".tunnel") { return "Tunnel" }
         if bundleID.hasSuffix(".widget") { return "Widget" }
         return "App"
-    }
+    }()
 
-    private static var logURL: URL? {
-        FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: SharedConstants.appGroup)?
-            .appendingPathComponent("orbit.log")
-    }
+    /// 日志文件 URL 只解析一次（App Group 容器路径不变；
+    /// 此前每条日志做一次 FileManager 容器查询）。
+    private static let logURL: URL? = FileManager.default
+        .containerURL(forSecurityApplicationGroupIdentifier:
+            SharedConstants.appGroup)?
+        .appendingPathComponent("orbit.log")
 
     // MARK: - 写入
 
+    /// message 为 @autoclosure：低于 loglevel 时不构造
+    /// 消息字符串（插值/拼接零开销），热路径可放心打
+    /// debug。error 恒记录。
     public static func log(_ level: Level, _ category: Category,
-                           _ message: String) {
+                           _ message: @autoclosure () -> String) {
         guard level == .error
                 || level.severity >= minimumLevel.severity
         else { return }
         let entry = Entry(level: level, category: category,
                           process: processName,
-                          message: redact(message))
+                          message: redact(message()))
         lock.lock()
         memoryRing.append(entry)
         if memoryRing.count > maxMemoryEntries {
-            memoryRing.removeFirst(memoryRing.count - maxMemoryEntries)
+            // 摊销修剪：一次多删 200 条，避免满环后每条
+            // removeFirst(1) 的 O(n) 搬移（1000 条结构体）。
+            memoryRing.removeFirst(
+                memoryRing.count - maxMemoryEntries + 200)
         }
         lock.unlock()
-        NSLog("[Orbit][%@][%@] %@",
-              level.rawValue, category.rawValue, entry.message)
-        guard level.severity >= minimumFileLevel.severity else { return }
-        appendToFile(entry)
+        guard level.severity >= minimumFileLevel.severity else {
+            NSLog("[Orbit][%@][%@] %@",
+                  level.rawValue, category.rawValue, entry.message)
+            return
+        }
+        // 入待写批：突发日志合并为一次 flock+write
+        // （此前每条 open/seek/write/stat 各一次）。
+        lock.lock()
+        pendingFileEntries.append(entry)
+        if pendingFileEntries.count > 1000 {
+            // 落盘队列被跨进程锁长期阻塞时丢最旧，
+            // 防待写批无界积压（内存环仍保留最近条目）。
+            pendingFileEntries.removeFirst(
+                pendingFileEntries.count - 1000)
+        }
+        let shouldSchedule = pendingFileEntries.count == 1
+        lock.unlock()
+        if level == .error {
+            // error 同步落盘（排空在途批次后写+fsync）：
+            // 崩溃/被杀前最后日志不丢。
+            NSLog("[Orbit][%@][%@] %@",
+                  level.rawValue, category.rawValue, entry.message)
+            fileQueue.sync { flushPendingLocked() }
+        } else if shouldSchedule {
+            // 普通日志异步：NSLog + 文件 append 都移出
+            // 调用线程（连接/包处理路径不再等 IO/flock）。
+            fileQueue.async { flushPendingLocked() }
+        }
     }
 
-    public static func debug(_ category: Category, _ message: String) {
-        log(.debug, category, message)
+    private static var pendingFileEntries: [Entry] = []
+
+    /// 在 fileQueue 上排空待写批（NSLog 后整批 append）。
+    private static func flushPendingLocked() {
+        lock.lock()
+        let batch = pendingFileEntries
+        pendingFileEntries.removeAll(keepingCapacity: true)
+        lock.unlock()
+        guard !batch.isEmpty else { return }
+        for entry in batch where entry.level != .error {
+            NSLog("[Orbit][%@][%@] %@",
+                  entry.level.rawValue, entry.category.rawValue,
+                  entry.message)
+        }
+        appendToFileLocked(batch)
     }
-    public static func info(_ category: Category, _ message: String) {
-        log(.info, category, message)
+
+    public static func debug(_ category: Category,
+                             _ message: @autoclosure () -> String) {
+        log(.debug, category, message())
     }
-    public static func warn(_ category: Category, _ message: String) {
-        log(.warn, category, message)
+    public static func info(_ category: Category,
+                            _ message: @autoclosure () -> String) {
+        log(.info, category, message())
     }
-    public static func error(_ category: Category, _ message: String) {
-        log(.error, category, message)
+    public static func warn(_ category: Category,
+                            _ message: @autoclosure () -> String) {
+        log(.warn, category, message())
+    }
+    public static func error(_ category: Category,
+                             _ message: @autoclosure () -> String) {
+        log(.error, category, message())
+    }
+
+    /// 同步排空落盘队列（隧道停止时调用，确保停止前
+    /// 日志已落盘；队列空时近乎零开销）。
+    public static func flush() {
+        fileQueue.sync { flushPendingLocked() }
     }
 
     private static var warnedOnceKeys: Set<String> = []
@@ -179,46 +247,98 @@ public enum OrbitLog {
         if first { warn(category, message) }
     }
 
-    private static func appendToFile(_ entry: Entry) {
-        guard let url = logURL,
-              let data = try? JSONEncoder().encode(entry) else { return }
-        SharedFileCoordinator.withLock {
-            let line = data + Data("\n".utf8)
-            if let handle = try? FileHandle(forWritingTo: url) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: line)
-                writeCount += 1
-                // 每 50 条 fsync 一次；error 立即 fsync，
-                // 保证被杀/崩溃前最后日志在盘上。
-                if entry.level == .error || writeCount % 50 == 0 {
-                    try? handle.synchronize()
-                }
-            } else {
-                try? line.write(to: url, options: .atomic)
+    /// 整批 append（fileQueue 上调用）：句柄常驻复用、
+    /// 文件大小靠字节计数（此前每条 open+seek+stat）。
+    /// 跨进程仍经 SharedFileCoordinator flock 串行化，
+    /// 避免 App/Tunnel 两进程 append 交错写坏行；
+    /// 另一进程轮转/清空后本进程句柄可能指向旧 inode，
+    /// 以「写前 stat 大小与计数不符则重开」兜底——stat
+    /// 只在每批一次（批内多条合并），不再逐条。
+    private static func appendToFileLocked(_ batch: [Entry]) {
+        guard let url = logURL else { return }
+        var payload = Data()
+        payload.reserveCapacity(batch.count * 192)
+        for entry in batch {
+            if let data = try? jsonEncoder.encode(entry) {
+                payload.append(data)
+                payload.append(contentsOf: [0x0A] as [UInt8])
             }
-            rotateIfNeeded(url: url)
+        }
+        guard !payload.isEmpty else { return }
+        let hasError = batch.contains { $0.level == .error }
+        SharedFileCoordinator.withLock {
+            // 校验常驻句柄仍对应当前文件：大小与计数
+            // 不符（他进程轮转/清空/追加）则重开并以
+            // 实际大小为准（他进程追加时计数只作轮转
+            // 参考，重开后 seekToEnd 不覆盖其内容）。
+            let actualSize = (try? FileManager.default
+                .attributesOfItem(atPath: url.path))?[.size]
+                as? Int
+            if fileHandle == nil || actualSize == nil
+                || (fileBytes >= 0 && actualSize != fileBytes) {
+                try? fileHandle?.close()
+                fileHandle = nil
+                if actualSize == nil {
+                    // 文件不存在：先建空文件再开句柄
+                    // （FileHandle(forWritingTo:) 不创建）。
+                    FileManager.default.createFile(
+                        atPath: url.path, contents: nil)
+                }
+                fileHandle = try? FileHandle(forWritingTo: url)
+                fileBytes = actualSize ?? 0
+                _ = try? fileHandle?.seekToEnd()
+            }
+            guard let handle = fileHandle else {
+                // 句柄打不开（容器异常）：退回原子写整批，
+                // 不静默丢日志。
+                try? payload.write(to: url, options: .atomic)
+                fileBytes = payload.count
+                return
+            }
+            do {
+                try handle.write(contentsOf: payload)
+                fileBytes += payload.count
+            } catch {
+                try? handle.close()
+                fileHandle = nil
+                fileBytes = -1
+                return
+            }
+            writeCount += batch.count
+            // 每 50 条 fsync 一次；含 error 的批次立即
+            // fsync，保证被杀/崩溃前最后日志在盘上。
+            if hasError || writeCount % 50 < batch.count {
+                try? handle.synchronize()
+            }
+            if fileBytes > maxFileBytes {
+                rotateLocked(url: url)
+            }
         }
     }
 
     /// 环形截断：超上限保留后一半（按行对齐）。
-    private static func rotateIfNeeded(url: URL) {
-        guard let attrs = try? FileManager.default
-                .attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? Int,
-              size > maxFileBytes,
-              let data = try? Data(contentsOf: url) else { return }
+    /// 调用方持 SharedFileCoordinator 锁、在 fileQueue 上。
+    private static func rotateLocked(url: URL) {
+        try? fileHandle?.close()
+        fileHandle = nil
+        guard let data = try? Data(contentsOf: url) else {
+            fileBytes = -1
+            return
+        }
         var tail = data.suffix(maxFileBytes / 2)
         if let newline = tail.firstIndex(of: 0x0A) {
             tail = tail.suffix(from: tail.index(after: newline))
         }
-        try? Data(tail).write(to: url, options: .atomic)
+        let kept = Data(tail)
+        try? kept.write(to: url, options: .atomic)
+        fileBytes = kept.count
     }
 
     // MARK: - 读取 / 清空 / 导出
 
     /// 读取共享日志（最新在前），最多 limit 条。
     public static func loadEntries(limit: Int = 2000) -> [Entry] {
+        flush()   // 读己之写：待写批先落盘
         guard let url = logURL,
               let data = SharedFileCoordinator.withLock({
                   SharedFileCoordinator.read(url)
@@ -245,10 +365,18 @@ public enum OrbitLog {
     public static func clear() {
         lock.lock()
         memoryRing.removeAll()
+        pendingFileEntries.removeAll()
         lock.unlock()
-        if let url = logURL {
-            SharedFileCoordinator.withLock {
-                SharedFileCoordinator.remove(url)
+        // 关常驻句柄再删文件，否则后续 append 写进
+        // 已 unlink 的旧 inode 静默丢失。
+        fileQueue.sync {
+            try? fileHandle?.close()
+            fileHandle = nil
+            fileBytes = -1
+            if let url = logURL {
+                SharedFileCoordinator.withLock {
+                    SharedFileCoordinator.remove(url)
+                }
             }
         }
     }
@@ -271,36 +399,48 @@ public enum OrbitLog {
     ///   auth-key/private-key 等）值替换为 •••
     /// - URL query 串整体打码（订阅链接常带 token）
     /// - 分享链接 scheme://userinfo@ 打码
+    /// 预编译脱敏正则（此前每条日志现编译 15 条正则，
+    /// 是日志热路径最大单项开销）。敏感键合并为一条
+    /// 交替式一次扫描（长键在前，避免 token 先于
+    /// access-token 命中留下前缀）。
+    private static let sensitiveKeyRegex = try? NSRegularExpression(
+        pattern: "(?i)((?:subscription-url|preshared-key"
+            + "|ca-passphrase|private-key|access-token"
+            + "|auth-key|api-key|password|passwd|secret"
+            + "|token|uuid|psk)\\s*[=:]\\s*)[^,\\s\"']+")
+    private static let urlQueryRegex = try? NSRegularExpression(
+        pattern: "(https?://[^\\s?]+)\\?[^\\s\"']+")
+    private static let shareLinkRegex = try? NSRegularExpression(
+        pattern: "([a-z][a-z0-9+.-]*://)[^@\\s/]+@")
+
     public static func redact(_ message: String) -> String {
+        // 快速路径：三类模式分别要求 =/:、?、://，
+        // 都不含时不可能命中，免正则扫描。
+        guard message.contains("=") || message.contains(":")
+                || message.contains("?") else { return message }
         var result = message
-        let sensitiveKeys = [
-            "password", "passwd", "psk", "uuid", "token", "secret",
-            "auth-key", "private-key", "preshared-key", "ca-passphrase",
-            "api-key", "access-token", "subscription-url",
-        ]
-        for key in sensitiveKeys {
-            result = replacePattern(
-                in: result,
-                pattern: "(?i)(\(key)\\s*[=:]\\s*)[^,\\s\"']+",
-                template: "$1•••")
-        }
+        result = replacePattern(
+            in: result, regex: sensitiveKeyRegex,
+            template: "$1•••")
         // URL query 打码：https://host/path?token=xxx -> ?•••
-        result = replacePattern(
-            in: result,
-            pattern: "(https?://[^\\s?]+)\\?[^\\s\"']+",
-            template: "$1?•••")
+        if result.contains("?") {
+            result = replacePattern(
+                in: result, regex: urlQueryRegex,
+                template: "$1?•••")
+        }
         // 分享链接凭据：ss://base64@host -> ss://•••@host
-        result = replacePattern(
-            in: result,
-            pattern: "([a-z][a-z0-9+.-]*://)[^@\\s/]+@",
-            template: "$1•••@")
+        if result.contains("://") {
+            result = replacePattern(
+                in: result, regex: shareLinkRegex,
+                template: "$1•••@")
+        }
         return result
     }
 
-    private static func replacePattern(in text: String, pattern: String,
-                                       template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern)
-        else { return text }
+    private static func replacePattern(
+        in text: String, regex: NSRegularExpression?,
+        template: String) -> String {
+        guard let regex else { return text }
         return regex.stringByReplacingMatches(
             in: text,
             range: NSRange(text.startIndex..., in: text),

@@ -457,9 +457,9 @@ public enum LocalAPI {
                 "organization": asn?.organization ?? NSNull(),
                 // 库 build_epoch（旧实现恒 null）。
                 "geoip-db-date": dbDate(
-                    GeoIPStore.shared.current?.buildEpoch),
+                    GeoIPStore.shared.current?.metadata.buildEpoch),
                 "asn-db-date": dbDate(
-                    GeoIPStore.asnShared.current?.buildEpoch),
+                    GeoIPStore.asnShared.current?.metadata.buildEpoch),
             ])
         case ("GET", "/v1/metrics"):
             return .init(

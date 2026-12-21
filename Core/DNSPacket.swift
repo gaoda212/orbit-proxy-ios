@@ -386,41 +386,103 @@ public enum DNSPacket {
         return out
     }
 
-    /// 把上游响应（别名查询结果）的问题段换回原查询问题段，
-    /// 使客户端看到的问题名与自己发出的一致。应答名压缩指针仍指
-    /// 偏移 12（问题名位置不变），RDATA 不受影响。
-    public static func replacingQuestion(in response: Data,
-                                         withQuery query: Data) throws -> Data {
-        let responseMessage = try parse(response)
-        let queryMessage = try parse(query)
-        guard !responseMessage.questions.isEmpty,
-              !queryMessage.questions.isEmpty else {
-            throw DNSPacketError.tooShort("报文无问题段")
-        }
-        func questionRange(_ data: Data, count: Int) throws -> Range<Int> {
-            let b = [UInt8](data)
+    /// 问题段字节范围（12..<end）：轻量跳名扫描，
+    /// 不解码域名/不整包拷贝（缓存命中与判别串热路径；
+    /// 此前 replacingQuestion 双 parse + 两次整包
+    /// [UInt8] 拷贝）。校验口径与 parse 的问题段一致：
+    /// QDCOUNT>0、标签/指针不越界、指针回指。
+    static func questionSectionRange(
+        _ data: Data) throws -> Range<Int> {
+        try data.withUnsafeBytes { raw in
+            let b = raw.bindMemory(to: UInt8.self)
+            guard b.count >= 12 else {
+                throw DNSPacketError.tooShort(
+                    "\(b.count) 字节")
+            }
+            let qdCount = Int(b[4]) << 8 | Int(b[5])
+            guard qdCount > 0 else {
+                throw DNSPacketError.tooShort("报文无问题段")
+            }
             var offset = 12
-            for _ in 0..<count {
-                let (_, next) = try decodeName(b, at: offset)
-                offset = next + 4
+            for _ in 0..<qdCount {
+                // 跳过一个域名（标签链或压缩指针）。
+                while true {
+                    guard offset < b.count else {
+                        throw DNSPacketError.truncated(
+                            "域名标签越界")
+                    }
+                    let length = b[offset]
+                    if length == 0 {
+                        offset += 1
+                        break
+                    }
+                    if length & 0xC0 == 0xC0 {
+                        guard offset + 1 < b.count else {
+                            throw DNSPacketError.truncated(
+                                "压缩指针截断")
+                        }
+                        let pointer = Int(length & 0x3F) << 8
+                            | Int(b[offset + 1])
+                        guard pointer < offset else {
+                            throw DNSPacketError
+                                .badCompressionPointer(
+                                    "指针 \(pointer) 未回指")
+                        }
+                        offset += 2
+                        break
+                    }
+                    guard length & 0xC0 == 0 else {
+                        throw DNSPacketError.badLabel(
+                            "保留标签类型 \(length >> 6)")
+                    }
+                    offset += 1 + Int(length)
+                    guard offset <= b.count else {
+                        throw DNSPacketError.truncated(
+                            "标签内容越界")
+                    }
+                }
+                offset += 4   // type + class
                 guard offset <= b.count else {
                     throw DNSPacketError.truncated("问题段越界")
                 }
             }
             return 12..<offset
         }
-        let responseRange = try questionRange(
-            response, count: responseMessage.questions.count)
-        let queryRange = try questionRange(
-            query, count: queryMessage.questions.count)
-        let r = [UInt8](response)
-        let q = [UInt8](query)
-        var out = Data(r[0..<12])
+    }
+
+    /// 把上游响应（别名查询结果）的问题段换回原查询问题段，
+    /// 使客户端看到的问题名与自己发出的一致。应答名压缩指针仍指
+    /// 偏移 12（问题名位置不变），RDATA 不受影响。
+    /// 问题段逐字相同（常见：同名同类型同 class）时
+    /// 原样返回响应，零拷贝。
+    public static func replacingQuestion(in response: Data,
+                                         withQuery query: Data) throws -> Data {
+        let responseRange = try questionSectionRange(response)
+        let queryRange = try questionSectionRange(query)
+        let rBase = response.startIndex
+        let qBase = query.startIndex
+        let responseQuestion = response[
+            (rBase + responseRange.lowerBound)
+                ..<(rBase + responseRange.upperBound)]
+        let queryQuestion = query[
+            (qBase + queryRange.lowerBound)
+                ..<(qBase + queryRange.upperBound)]
+        if responseQuestion == queryQuestion,
+           response[rBase + 4] == query[qBase + 4],
+           response[rBase + 5] == query[qBase + 5] {
+            return response
+        }
+        var out = Data()
+        out.reserveCapacity(
+            12 + queryRange.count
+                + (response.count - responseRange.upperBound))
+        out.append(response[rBase..<(rBase + 12)])
         // QDCOUNT 以原查询为准（通常同为 1）。
-        out[4] = q[4]
-        out[5] = q[5]
-        out += Data(q[queryRange])
-        out += Data(r[responseRange.upperBound...])
+        out[out.startIndex + 4] = query[qBase + 4]
+        out[out.startIndex + 5] = query[qBase + 5]
+        out.append(queryQuestion)
+        out.append(response[
+            (rBase + responseRange.upperBound)...])
         return out
     }
 
@@ -484,6 +546,51 @@ public struct DNSServerEndpoint: Equatable {
 ///   避免与现有「系统代理 + 真实解析」路径冲突（见 PacketTunnelProvider）。
 /// - fake-ip-range：假 IP 网段，如 198.18.0.1/16（默认即此值）。
 extension DNSPacket {
+    /// 缓存键判别串：qclass + CD 位 + EDNS DO 位。
+    /// 同域名同 qtype 但 DO=1（要 DNSSEC 记录）/
+    /// CD=1 / 非 IN class 的应答内容不同，旧缓存键
+    /// 只含域名+qtype 会串答。畸形报文回退 "malformed"
+    /// （不与正常查询共享缓存条目）。
+    public static func cacheDiscriminator(query: Data) -> String {
+        // 轻量扫描：问题段范围 + 头字节 + OPT 标志，
+        // 不整包拷贝/不完整 parse（每查询调用）。
+        guard query.count >= 12,
+              let range = try? questionSectionRange(query)
+        else { return "malformed" }
+        let base = query.startIndex
+        // 单问题时 class 在问题段尾部；多问题（极
+        // 罕见）回退完整 parse 取首问题 class。
+        let qdCount = Int(query[base + 4]) << 8
+            | Int(query[base + 5])
+        let queryClass: Int
+        if qdCount == 1 {
+            queryClass = Int(
+                query[base + range.upperBound - 2]) << 8
+                | Int(query[base + range.upperBound - 1])
+        } else if let first = (try? parse(query))?
+            .questions.first {
+            queryClass = Int(first.queryClass)
+        } else {
+            return "malformed"
+        }
+        let cd = query[base + 3] & 0x10 != 0
+        var dnssecOK = false
+        if let records = recordRanges(query) {
+            let arCount = Int(query[base + 10]) << 8
+                | Int(query[base + 11])
+            for record in records.suffix(max(0, arCount))
+            where record.type == 41 {
+                // OPT TTL 低 16 位为扩展标志，DO 是 0x8000。
+                let flags = Int(
+                    query[base + record.ttlOffset + 2]) << 8
+                    | Int(query[base + record.ttlOffset + 3])
+                dnssecOK = flags & 0x8000 != 0
+            }
+        }
+        return "class\(queryClass)"
+            + (cd ? "|cd" : "") + (dnssecOK ? "|do" : "")
+    }
+
     /// 响应答案段最小 TTL（秒）；无答案/解析失败 nil。
     public static func minTTL(_ data: Data) -> Int? {
         let bytes = [UInt8](data)
@@ -525,6 +632,22 @@ extension DNSPacket {
     /// 畸形/越界返回 nil。计数有界（报文 ≤64KiB
     /// 由调用方保证，此处再钳制记录数）。
     static func recordRanges(_ bytes: [UInt8])
+        -> [(start: Int, type: UInt16, ttlOffset: Int,
+             rdata: Range<Int>, end: Int)]? {
+        bytes.withUnsafeBufferPointer { recordRanges($0) }
+    }
+
+    /// Data 版（零拷贝，缓存命中 TTL 递减等热路径用）。
+    static func recordRanges(_ data: Data)
+        -> [(start: Int, type: UInt16, ttlOffset: Int,
+             rdata: Range<Int>, end: Int)]? {
+        data.withUnsafeBytes {
+            recordRanges($0.bindMemory(to: UInt8.self))
+        }
+    }
+
+    private static func recordRanges(
+        _ bytes: UnsafeBufferPointer<UInt8>)
         -> [(start: Int, type: UInt16, ttlOffset: Int,
              rdata: Range<Int>, end: Int)]? {
         guard bytes.count >= 12, bytes.count <= 65535
@@ -770,7 +893,15 @@ public struct DNSConfig {
                     continue
                 }
                 if let endpoint = parseEndpoint(token) {
-                    config.servers.append(endpoint)
+                    // 重复上游只留一份：逐个尝试时重复
+                    // 项只会把超时翻倍。
+                    if !config.servers.contains(where: {
+                        $0.host.lowercased()
+                            == endpoint.host.lowercased()
+                            && $0.port == endpoint.port
+                    }) {
+                        config.servers.append(endpoint)
+                    }
                 } else {
                     config.issues.append("dns-server 项无法解析：\(token)")
                 }
@@ -796,7 +927,26 @@ public struct DNSConfig {
                     switch url?.scheme?.lowercased() {
                     case "https" where url?.host != nil
                             && validPort(443) != nil:
-                        config.dohURLs.append(url!)
+                        // URL 内嵌凭据/fragment 不进配置：
+                        // dohURLs 会经 LocalAPI /v1/dns 与
+                        // 日志暴露，凭据须剥离并提示。
+                        if url?.user != nil
+                            || url?.password != nil
+                            || url?.fragment != nil {
+                            config.issues.append(
+                                "encrypted-dns-server DoH URL 含凭据/fragment，已剥离")
+                            var components = URLComponents(
+                                url: url!,
+                                resolvingAgainstBaseURL: false)
+                            components?.user = nil
+                            components?.password = nil
+                            components?.fragment = nil
+                            if let cleaned = components?.url {
+                                config.dohURLs.append(cleaned)
+                            }
+                        } else {
+                            config.dohURLs.append(url!)
+                        }
                     case "h3":
                         if let host = url?.host,
                            let port = validPort(443) {
@@ -893,13 +1043,24 @@ public struct DNSConfig {
         }
         if let raw = lowered["fake-ip"] {
             config.hasExplicitDNSSettings = true
-            config.fakeIPEnabled = ["true", "1", "yes"]
-                .contains(raw.trimmingCharacters(in: .whitespaces).lowercased())
+            let value = raw.trimmingCharacters(
+                in: .whitespaces).lowercased()
+            if ["true", "1", "yes"].contains(value) {
+                config.fakeIPEnabled = true
+            } else if !["false", "0", "no", ""].contains(value) {
+                config.issues.append(
+                    "fake-ip 值无法识别：\(raw)（按关闭处理）")
+            }
         }
         if let raw = lowered["fake-ip-range"]?
             .trimmingCharacters(in: .whitespaces), !raw.isEmpty {
             config.hasExplicitDNSSettings = true
             config.fakeIPRange = raw
+            if FakeIPPool(cidr: raw) == nil {
+                config.issues.append(
+                    "fake-ip-range 非法：\(raw)"
+                    + "（须 IPv4 CIDR，前缀 8...30）")
+            }
         }
         return config
     }
@@ -1072,9 +1233,18 @@ public final class FakeIPPool: @unchecked Sendable {
         }
     }
 
+    /// 清空全部映射（DNS flush/诊断用；已发出的假 IP
+    /// 之后无法还原，调用方须知）。
+    public func clear() {
+        lock.lock(); defer { lock.unlock() }
+        domainToIP.removeAll()
+        ipToDomain.removeAll()
+        lruOrder.removeAll()
+    }
+
     static func normalize(_ domain: String) -> String {
         var d = domain.lowercased().trimmingCharacters(in: .whitespaces)
-        if d.hasSuffix(".") { d = String(d.dropLast()) }
+        while d.hasSuffix(".") { d = String(d.dropLast()) }
         return d
     }
 
