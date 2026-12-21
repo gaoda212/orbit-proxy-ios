@@ -190,7 +190,7 @@ struct LogView: View {
             .onChange(of: resultFilter) { _ in
                 recordRenderLimit = 100
             }
-            .navigationTitle(embedded && segment == 1 ? "运行日志" : "请求")
+            .navigationTitle(segment == 1 ? "运行日志" : "请求记录")
             .searchable(text: $searchText,
                         prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索运行日志")
             .toolbar {

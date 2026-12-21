@@ -153,13 +153,6 @@ struct HomeView: View {
                                              : OrbitTheme.accent)
             .navigationTitle("Orbit")
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { showHomeEditor = true } label: {
-                        OrbitToolbarIconLabel(
-                            systemImage: "slider.horizontal.3")
-                    }
-                    .accessibilityLabel("编辑首页卡片")
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     // 与策略页「+」同名同序（新增/导入/订阅），
                     // 两处菜单肌肉记忆一致。
@@ -394,7 +387,7 @@ struct HomeView: View {
                 }
                 // 可选卡片按用户排序渲染（编辑首页拖拽），
                 // 隐藏的不占位；首张可见卡片前一条分隔线。
-                let visibleCards = cardOrder.filter(isVisible)
+                let visibleCards: [OrbitHomeCard] = [.rate, .waveform]
                 if !visibleCards.isEmpty {
                     Divider()
                     ForEach(visibleCards) { card in

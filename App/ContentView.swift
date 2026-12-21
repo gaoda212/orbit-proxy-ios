@@ -24,9 +24,9 @@ import SwiftUI
 /// 首页右上「+」= 策略页新增/导入的快捷（空状态直达），
 /// 配置「内容编辑 > 策略」磁贴跳转策略页；远程资源刷新
 /// 只在「配置」、MITM CA 证书只在「设置」、诊断只在首页、
-/// 请求/日志清空只在「请求」，不在别处重复。Explain
+/// 请求/日志清空只在「工具」，不在别处重复。Explain
 /// Route / 临时规则 / 规则命中计数 / DNS 来源唯一主入口
-/// 在「首页 > 诊断 > 路由与规则工具」，配置页与规则页
+/// 在「工具 > 诊断 > 路由与规则工具」，配置页与规则页
 /// 不再各设一套（诊断页内汇总区也不再放同目标的
 /// 「全部…」第二入口）。
 /// 底部保持五项 Tab（首页/策略/请求/配置/设置，Orbit 功能
@@ -40,13 +40,13 @@ struct ContentView: View {
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
 
     enum Section: String, CaseIterable, Identifiable {
-        case home, proxy, logs, profile, settings
+        case home, proxy, profile, logs, settings
         var id: String { rawValue }
         var title: String {
             switch self {
             case .home: return "首页"
             case .proxy: return "策略"
-            case .logs: return "请求"
+            case .logs: return "工具"
             case .profile: return "配置"
             case .settings: return "设置"
             }
@@ -55,7 +55,7 @@ struct ContentView: View {
             switch self {
             case .home: return "house.fill"
             case .proxy: return "point.3.connected.trianglepath.dotted"
-            case .logs: return "arrow.up.arrow.down.circle"
+            case .logs: return "wrench.and.screwdriver.fill"
             case .profile: return "doc.text.fill"
             case .settings: return "gearshape.fill"
             }
@@ -65,7 +65,7 @@ struct ContentView: View {
             switch self {
             case .home: return "house"
             case .proxy: return "point.3.connected.trianglepath.dotted"
-            case .logs: return "arrow.up.arrow.down.circle"
+            case .logs: return "wrench.and.screwdriver.fill"
             case .profile: return "doc.text"
             case .settings: return "gearshape"
             }
@@ -75,7 +75,7 @@ struct ContentView: View {
             switch self {
             case .home: return "连接、当前节点与模式"
             case .proxy: return "策略组、节点、测速与管理"
-            case .logs: return "请求记录与 App 日志"
+            case .logs: return "请求、日志与诊断"
             case .profile: return "配置库与内容编辑"
             case .settings: return "偏好、证书与数据"
             }
@@ -207,7 +207,7 @@ struct ContentView: View {
         switch section {
         case .home: HomeView()
         case .proxy: ProxyListView()
-        case .logs: LogView()
+        case .logs: ToolsView()
         case .profile: ProfileView()
         case .settings: SettingsView()
         }

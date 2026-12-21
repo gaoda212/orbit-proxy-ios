@@ -46,11 +46,31 @@ struct ProfileView: View {
                 if !state.issues.isEmpty {
                     issuesSection(errors: errors)
                 }
-                librarySection
-                contentSection
-                importExportSection
-                resourcesSection(resources: resources)
-                dangerSection
+                // 一级页只做目录（学 sing-box Profiles / Surge 配置）：
+                // 每行一个入口、入口名 = 目标页标题，细节进二级页，
+                // 不再一页堆六个分区长滚动。
+                Section {
+                    hubLink("配置库", subtitle: "\(state.profiles.count) 个配置 · \(state.modules.count) 个模块",
+                            systemImage: "doc.on.doc.fill", tint: .blue) {
+                        subpage("配置库") { librarySection }
+                    }
+                    hubLink("内容编辑", subtitle: "策略、规则、脚本、重写与段落",
+                            systemImage: "square.grid.3x3.fill", tint: .purple) {
+                        subpage("内容编辑") { contentSection }
+                    }
+                    hubLink("导入导出", subtitle: "订阅、扫码、URL、文件与模块",
+                            systemImage: "square.and.arrow.down.on.square", tint: .teal) {
+                        subpage("导入导出") { importExportSection }
+                    }
+                    hubLink("远程资源", subtitle: resources.isEmpty ? "暂无远程引用" : "\(resources.count) 项可刷新",
+                            systemImage: "arrow.triangle.2.circlepath", tint: .cyan) {
+                        subpage("远程资源") { resourcesSection(resources: resources) }
+                    }
+                    hubLink("危险操作", subtitle: "恢复示例配置",
+                            systemImage: "exclamationmark.triangle.fill", tint: OrbitTheme.danger) {
+                        subpage("危险操作") { dangerSection }
+                    }
+                }
             }
             .orbitListStyle(accent: .blue)
             .animation(.easeInOut(duration: 0.3), value: state.activeProfileID)
@@ -166,6 +186,26 @@ struct ProfileView: View {
         case .failure(let error):
             importMessage = "导入失败：\(error.localizedDescription)"
         }
+    }
+
+
+    private func hubLink<Destination: View>(
+        _ title: String, subtitle: String, systemImage: String,
+        tint: Color, @ViewBuilder destination: () -> Destination
+    ) -> some View {
+        NavigationLink { destination() } label: {
+            entryLabel(title, subtitle: subtitle,
+                       systemImage: systemImage, tint: tint)
+        }
+    }
+
+    private func subpage<Content: View>(
+        _ title: String, @ViewBuilder content: () -> Content
+    ) -> some View {
+        List { content() }
+            .orbitListStyle(accent: .blue)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
     }
 
     // MARK: - 当前配置摘要与校验报告
@@ -739,7 +779,7 @@ struct ProfileView: View {
             }
 
             // Explain Route / 临时规则唯一主入口在
-            // 「首页 > 诊断 > 路由与规则工具」，此处不重复。
+            // 「工具 > 诊断 > 路由与规则工具」，此处不重复。
             subheader("规则工具")
             NavigationLink {
                 OverrideLayerView()

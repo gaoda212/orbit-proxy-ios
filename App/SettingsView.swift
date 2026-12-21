@@ -4,7 +4,7 @@ import CryptoKit
 /// 设置页只放系统项，顺序固定：连接偏好 > 证书与自动化 >
 /// 数据 > 当前网络与维护 > 关于。MITM CA 证书、本地 API
 /// 与自动化、备份与恢复、关于 Orbit 为 push 二级页。
-/// 活动类不在此重复：请求记录/运行日志/累计流量与清空在「请求」，
+/// 活动类不在此重复：请求记录/运行日志/累计流量与清空在「工具」，
 /// 诊断只有一个主入口（首页下方「诊断」），远程资源刷新在
 /// 「配置 > 远程资源」。扫码导入在「配置 > 导入导出」，MITM
 /// 开关与域名编辑在「配置 > 内容编辑 > MITM」，此处不重复。
@@ -32,10 +32,17 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
-                connectionSection
+                // 一级页只做目录：每行一个入口、入口名 = 目标页标题。
+                Section {
+                    hubLink("连接与测速", systemImage: "bolt.horizontal.fill", tint: .orange) {
+                        subpage("连接与测速") { connectionSection }
+                    }
+                    hubLink("当前网络与维护", systemImage: "wifi", tint: .blue) {
+                        subpage("当前网络与维护") { networkSection }
+                    }
+                }
                 certificateAutomationSection
                 dataSection
-                networkSection
                 aboutLinkSection
             }
             .orbitListStyle(accent: .gray)
@@ -59,6 +66,25 @@ struct SettingsView: View {
                 Button("取消", role: .cancel) {}
             }
         }
+    }
+
+
+    private func hubLink<Destination: View>(
+        _ title: String, systemImage: String, tint: Color,
+        @ViewBuilder destination: () -> Destination
+    ) -> some View {
+        NavigationLink { destination() } label: {
+            OrbitIconLabel(title: title, systemImage: systemImage, tint: tint)
+        }
+    }
+
+    private func subpage<Content: View>(
+        _ title: String, @ViewBuilder content: () -> Content
+    ) -> some View {
+        List { content() }
+            .orbitListStyle(accent: .gray)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
     }
 
     // MARK: - 连接与测速
@@ -258,7 +284,7 @@ struct SettingsView: View {
                                systemImage: "externaldrive.fill",
                                tint: .blue)
         } footer: {
-            Text("请求记录、运行日志与累计流量（含清空）在「请求」页；"
+            Text("请求记录、运行日志与累计流量（含清空）在「工具」页；"
                  + "出站模式在首页切换；诊断入口在首页，可在「编辑首页」中显隐。")
         }
     }

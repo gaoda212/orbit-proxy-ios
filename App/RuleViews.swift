@@ -6,7 +6,7 @@ import UIKit
 /// 拖拽排序（即匹配顺序）、启用开关（禁用行保留在配置中）。
 /// 数据源为配置文本 [Rule] 段条目（含禁用行），保存校验后热重载。
 /// Explain Route / 临时规则 / 规则命中计数唯一主入口在
-/// 「首页 > 诊断 > 路由与规则工具」，本页不重复设入口；
+/// 「工具 > 诊断 > 路由与规则工具」，本页不重复设入口；
 /// 规则行内显示该条命中次数（RuleHitCountStore，后台载入）。
 struct RuleListView: View {
     @EnvironmentObject var state: AppState
