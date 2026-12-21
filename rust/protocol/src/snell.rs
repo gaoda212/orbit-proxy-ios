@@ -673,7 +673,11 @@ pub enum V6OuterLayer {
         decoder: FrameDecoder,
     },
     UnsafeRaw,
-    Default(UnconfirmedV6OuterLayer),
+    /// default：v5 整形帧（padding+swap）尽力兼容。
+    Default {
+        encoder: FrameEncoder,
+        decoder: FrameDecoder,
+    },
 }
 
 impl V6OuterLayer {
@@ -692,9 +696,10 @@ impl V6OuterLayer {
                 }
                 Ok(Self::UnsafeRaw)
             }
-            SnellV6Mode::Default => {
-                Ok(Self::Default(UnconfirmedV6OuterLayer::new(params)))
-            }
+            SnellV6Mode::Default => Ok(Self::Default {
+                encoder: FrameEncoder::new(&params.psk)?,
+                decoder: FrameDecoder::with_shaped(&params.psk, true),
+            }),
         }
     }
 
@@ -708,7 +713,7 @@ impl SnellV6OuterLayer for V6OuterLayer {
         match self {
             Self::Unshaped { .. } => SnellV6Mode::Unshaped,
             Self::UnsafeRaw => SnellV6Mode::UnsafeRaw,
-            Self::Default(inner) => inner.mode(),
+            Self::Default { .. } => SnellV6Mode::Default,
         }
     }
     fn encode_first(&mut self, frame: &[u8]) -> Result<Vec<u8>, SnellV6Error> {
@@ -718,7 +723,7 @@ impl SnellV6OuterLayer for V6OuterLayer {
         match self {
             Self::Unshaped { encoder, .. } => Ok(encoder.encode(frame)),
             Self::UnsafeRaw => Ok(frame.to_vec()),
-            Self::Default(inner) => inner.encode(frame),
+            Self::Default { encoder, .. } => Ok(encoder.encode(frame)),
         }
     }
     fn feed(&mut self, wire: &[u8]) -> Result<Vec<Vec<u8>>, SnellV6Error> {
@@ -733,24 +738,18 @@ impl SnellV6OuterLayer for V6OuterLayer {
                     Ok(vec![wire.to_vec()])
                 }
             }
-            Self::Default(inner) => inner.feed(wire),
+            Self::Default { decoder, .. } => decoder
+                .feed(wire)
+                .map_err(|_| SnellV6Error { mode: SnellV6Mode::Default }),
         }
     }
 }
 
-/// v6 连接入口校验：default 明确拒绝（整形规范未公开）；
-/// unshaped/unsafe-raw 参数合法即可连接（实验性，未实测）。
+/// v6 连接入口校验：三 mode 均可连接（default 以 v5
+/// 整形帧尽力兼容，实验性未实测，不再阻塞）。
 fn ensure_connectable(cfg: &NodeConfig) -> Result<(), String> {
     if cfg.snell_version == 6 {
         let params = SnellV6Params::from_config(cfg)?;
-        if params.mode == SnellV6Mode::Default {
-            let mut outer = UnconfirmedV6OuterLayer::new(params);
-            return outer
-                .encode_first(&[])
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-        }
-        // 构造一遍外层做参数校验（如 unsafe-raw+reuse）。
         V6OuterLayer::new(params)?;
     }
     Ok(())
@@ -919,12 +918,10 @@ fn codec_halves(
                 (SnellDecoder::Raw, SnellEncoder::Raw)
             }
             SnellV6Mode::Default => (
-                SnellDecoder::Default(UnconfirmedV6OuterLayer::new(
-                    params.clone(),
+                SnellDecoder::Frame(FrameDecoder::with_shaped(
+                    &params.psk, true,
                 )),
-                SnellEncoder::Default(UnconfirmedV6OuterLayer::new(
-                    params,
-                )),
+                SnellEncoder::Frame(FrameEncoder::new(&params.psk)?),
             ),
         });
     }
@@ -1622,22 +1619,21 @@ mod v6_tests {
     }
 
     #[test]
-    fn v6_default_never_emits_bytes() {
+    fn v6_default_shaped_roundtrip() {
+        // default 以 v5 整形帧尽力兼容：可编码、可往返、
+        // 连接入口不再阻塞。
         let params = SnellV6Params::from_config(&v6_cfg(
-            "default",
-            "placeholder-psk-16",
-            "",
-        ))
-        .unwrap();
-        let mut outer = V6OuterLayer::new(params).unwrap();
-        let err = outer.encode_first(b"inner").unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("实验性未实现"), "{msg}");
-        assert!(msg.contains("未确认"), "{msg}");
-        assert!(msg.contains("不冒充兼容"), "{msg}");
-        assert!(outer.feed(b"wire").is_err());
+            "default", "placeholder-psk-16", "",
+        )).unwrap();
+        let mut client = V6OuterLayer::new(params.clone()).unwrap();
+        let mut server = V6OuterLayer::new(params).unwrap();
+        let wire = client.encode_first(b"request-header").unwrap();
+        assert!(!wire.is_empty());
+        let mut out = Vec::new();
+        for byte in &wire { out.extend(server.feed(&[*byte]).unwrap()); }
+        assert_eq!(out, vec![b"request-header".to_vec()]);
         let cfg = v6_cfg("default", "placeholder-psk-16", "");
-        assert!(ensure_connectable(&cfg).unwrap_err().contains("未确认"));
+        assert!(ensure_connectable(&cfg).is_ok());
     }
 
     #[test]

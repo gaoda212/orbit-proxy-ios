@@ -127,6 +127,12 @@ pub struct NodeConfig {
     /// Snell v6 mode：default/unshaped/unsafe-raw（仅 v6）。
     #[serde(default)]
     pub mode: String,
+    /// tfo：TCP Fast Open（拨号 socket 尝试开启，失败回退普通连接）。
+    #[serde(default)]
+    pub tfo: bool,
+    /// ip-version：prefer-ipv4/prefer-ipv6/v4-only/v6-only。
+    #[serde(default)]
+    pub ip_version: String,
     // MARK: WireGuard（批次 C）
     #[serde(default)]
     pub private_key: String,

@@ -231,7 +231,7 @@ async fn snell_udp_loopback_fake_server() {
 }
 
 #[tokio::test]
-async fn snell_v6_connect_explicit_error() {
+async fn snell_v6_default_attempts_connect() {
     let (events, sink) = collect_events();
     let manager = Manager::new(sink).unwrap();
     let cfg = r#"{"protocol":"snell","host":"127.0.0.1","port":8443,
@@ -242,8 +242,9 @@ async fn snell_v6_connect_explicit_error() {
     let err = wait_event(&events, 3, |e| matches!(e, Event::Error(_))).await;
     match err {
         Event::Error(msg) => {
-            assert!(msg.contains("v6"), "{msg}");
-            assert!(msg.contains("未确认"), "{msg}");
+            // default 不再预先拒绝：真实拨号失败（无服务端）。
+            assert!(!msg.contains("未确认"), "{msg}");
+            assert!(!msg.contains("未实现"), "{msg}");
         }
         _ => unreachable!(),
     }

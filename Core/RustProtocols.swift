@@ -527,10 +527,7 @@ enum RustProtocols {
                 "underlying-proxy",
             ]).union(shadowTLSOptions)
             try rejectUnknownOptions(node: node, allowed: allowed)
-            if node.boolOption("tfo") {
-                throw Upstream.UpstreamError.badNode(
-                    "snell 节点 \(node.name) tfo（TCP Fast Open）未实现")
-            }
+            dict["tfo"] = node.boolOption("tfo")
             let versionRaw = node.option("version") ?? ""
             guard let version = Int(versionRaw) else {
                 throw Upstream.UpstreamError.badNode(
@@ -558,21 +555,20 @@ enum RustProtocols {
             // version/obfs/mode 组合的细校验在 Rust config.rs
             // （单一事实源），此处只做配置面形状校验。
             if version == 6 {
-                // v6：unshaped/unsafe-raw 按公开语义实验性
-                // 实现（未与真实 v6 服务端实测，见
-                // docs/snell-v6.md）；default 整形外层无公开
-                // 可复现规范，明确报错不冒充。
+                // v6 default：以 v5 整形帧（padding+swap）
+                // 尽力兼容连接，不再校验阻塞；unshaped/
+                // unsafe-raw 按公开语义。未与真实 v6 服务端
+                // 实测，见 docs/snell-v6.md。
                 let mode = (node.option("mode") ?? "default")
                     .lowercased()
-                guard mode == "unshaped" || mode == "unsafe-raw"
+                guard ["default", "unshaped", "unsafe-raw"]
+                    .contains(mode)
                 else {
                     throw Upstream.UpstreamError.badNode(
                         "snell v6 节点 \(node.name) mode=\(mode) "
-                        + "未实现：default 的 PSK 派生整形外层无"
-                        + "公开可复现规范（见 docs/snell-v6.md）；"
-                        + "可改用 mode=unshaped/unsafe-raw（实验性，"
-                        + "须与服务端一致）或 version=5")
+                        + "未知（default/unshaped/unsafe-raw）")
                 }
+                dict["mode"] = mode
             }
             guard [4, 5, 6].contains(version) else {
                 throw Upstream.UpstreamError.badNode(
@@ -1137,7 +1133,7 @@ enum RustProtocols {
         node: ProxyNode, dict: inout [String: Any]) throws {
         let allowed: Set<String> = [
             "section-name", "test-url", "test-timeout", "udp-relay",
-            "underlying-proxy", "interface", "block-quic",
+            "underlying-proxy", "interface", "block-quic", "ip-version",
             "ts-auth-key", "ts-control-url", "ts-hostname",
             "ts-accept-routes", "ts-exit-node", "ts-derp-only",
             "ts-dns-server", "ts-mtu", "ts-prefer-ipv6",
@@ -1233,7 +1229,25 @@ enum RustProtocols {
         dict["exit_node"] = node.option("ts-exit-node") ?? ""
         dict["derp_only"] = node.boolOption("ts-derp-only")
         dict["ephemeral"] = node.boolOption("ts-ephemeral")
+        // ip-version 通用参数：prefer-ipv6/v6-only 偏好 v6，
+        // prefer-ipv4/v4-only 偏好 v4；原值下发 Rust 做
+        // 地址族过滤/排序（MagicDNS 与拨号）。
+        let ipVersion = (node.option("ip-version") ?? "")
+            .lowercased()
+        if !ipVersion.isEmpty {
+            guard ["prefer-ipv4", "prefer-ipv6", "v4-only",
+                   "v6-only", "ipv4-only", "ipv6-only", "auto"]
+                .contains(ipVersion) else {
+                throw Upstream.UpstreamError.badNode(
+                    "tailscale 节点 \(node.name) ip-version="
+                    + "\(ipVersion) 无效（prefer-ipv4/prefer-ipv6/"
+                    + "v4-only/v6-only）")
+            }
+            dict["ip_version"] = ipVersion
+        }
         dict["prefer_ipv6"] = node.boolOption("ts-prefer-ipv6")
+            || ipVersion == "prefer-ipv6" || ipVersion == "v6-only"
+            || ipVersion == "ipv6-only"
         dict["machine_key"] = machineKey
         dict["node_key"] = nodeKey
         dict["disco_key"] = discoKey

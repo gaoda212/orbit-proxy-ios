@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use bytes::Bytes;
 
 use crate::config::{NodeConfig, ProtocolKind};
-use crate::tls_client::{tcp_connect, IO_TIMEOUT};
+use crate::tls_client::{tcp_connect_opts, IO_TIMEOUT};
 
 pub type BoxStream =
     Pin<Box<dyn AsyncReadWrite + Send>>;
@@ -58,7 +58,9 @@ fn dial_tcp_depth<'a>(
             return Err("underlying-proxy 链过深/成环（深度上限 4）".into());
         }
         let Some(underlying) = &cfg.underlying else {
-            let stream = tcp_connect(target_host, target_port).await?;
+            let stream = tcp_connect_opts(
+                target_host, target_port, cfg.tfo, &cfg.ip_version,
+            ).await?;
             return Ok(Box::pin(stream) as BoxStream);
         };
         connect_via(underlying, target_host, target_port, depth + 1).await

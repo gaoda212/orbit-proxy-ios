@@ -42,19 +42,16 @@ final class SnellConfigTests: XCTestCase {
         }
     }
 
-    func testSnellV6ExplicitError() {
+    func testSnellV6DefaultDegradesUsable() {
+        // v6 default 不再校验阻塞：configJSON 成功下发。
         let node = ProxyNode(
             name: "SN6", kind: .snell, host: "sn.example.com",
             port: 8443,
             options: ["psk": "placeholder-psk-16", "version": "6",
-                      "mode": "default"])
-        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
-            XCTAssertTrue("\($0)".contains("snell v6"))
-            XCTAssertTrue("\($0)".contains("未实现"))
-        }
-        // 校验期作警告（配置可保存，连接明确报错）。
+                      "mode": "default", "tfo": "true"])
+        XCTAssertNoThrow(try RustProtocols.configJSON(node: node))
         let issues = RustProtocols.validationIssues(node: node)
-        XCTAssertTrue(issues.contains { $0.contains("snell v6") })
+        XCTAssertFalse(issues.contains { $0.contains("未实现") })
     }
 
     func testSnellUnknownOptionRejected() {

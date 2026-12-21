@@ -1208,6 +1208,25 @@ impl Netmap {
         candidates.first().copied()
     }
 
+    pub fn resolve_magic_filtered(
+        &self, name: &str, prefer_ipv6: bool, ip_version: &str,
+    ) -> Option<IpAddr> {
+        // v4/v6-only 时按族过滤：先按偏好取，族不符则
+        // 以相反偏好再取候选，仍不符返回 None。
+        let first = self.resolve_magic(name, prefer_ipv6)?;
+        let want_v6 = match ip_version {
+            "v6-only" | "ipv6-only" => Some(true),
+            "v4-only" | "ipv4-only" => Some(false),
+            _ => None,
+        };
+        match want_v6 {
+            None => Some(first),
+            Some(v6) if first.is_ipv6() == v6 => Some(first),
+            Some(v6) => self.resolve_magic(name, v6)
+                .filter(|ip| ip.is_ipv6() == v6),
+        }
+    }
+
     pub fn is_magic_name(&self, name: &str) -> bool {
         let query = name.trim_end_matches('.').to_ascii_lowercase();
         if self.resolve_magic(&query, false).is_some() {
@@ -3350,9 +3369,9 @@ impl TsEngine {
             self.connect_to_ip(conn_id, ip, target_port, is_tcp).await;
             return;
         }
-        if let Some(ip) =
-            self.netmap.resolve_magic(&target_host, self.cfg.prefer_ipv6)
-        {
+        if let Some(ip) = self.netmap.resolve_magic_filtered(
+            &target_host, self.cfg.prefer_ipv6, &self.cfg.ip_version,
+        ) {
             self.connect_to_ip(conn_id, ip, target_port, is_tcp).await;
             return;
         }

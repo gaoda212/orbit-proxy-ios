@@ -415,18 +415,74 @@ pub fn build_rustls_config(opts: &TlsOptions) -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
+async fn connect_one(
+    addr: std::net::SocketAddr,
+    tfo: bool,
+) -> std::io::Result<tokio::net::TcpStream> {
+    if !tfo {
+        return tokio::net::TcpStream::connect(addr).await;
+    }
+    // TCP Fast Open：建 socket 后 setsockopt(TCP_FASTOPEN)
+    // 再 connect，首包数据可随 SYN 发出；系统不支持时
+    // setsockopt 失败忽略、回退普通连接语义。
+    let socket = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn setsockopt(fd: i32, level: i32, name: i32,
+                          value: *const std::ffi::c_void,
+                          len: u32) -> i32;
+        }
+        let one: i32 = 1;
+        // IPPROTO_TCP=6；TCP_FASTOPEN Darwin=0x105, Linux=23。
+        #[cfg(target_os = "linux")]
+        let opt: i32 = 23;
+        #[cfg(not(target_os = "linux"))]
+        let opt: i32 = 0x105;
+        unsafe {
+            setsockopt(socket.as_raw_fd(), 6, opt,
+                       &one as *const i32 as *const std::ffi::c_void, 4);
+        }
+    }
+    socket.connect(addr).await
+}
+
 /// TCP 连接到 host:port（逐个尝试解析结果）。
 pub async fn tcp_connect(
     host: &str,
     port: u16,
 ) -> Result<tokio::net::TcpStream, String> {
-    // 解析走进程级缓存（60s TTL）：同节点反复建连免系统解析往返。
-    let addrs = crate::dns_cache::lookup(host, port).await?;
+    tcp_connect_opts(host, port, false, "").await
+}
+
+/// 带 tfo（TCP Fast Open）与 ip-version 地址族过滤/排序的拨号。
+pub async fn tcp_connect_opts(
+    host: &str,
+    port: u16,
+    tfo: bool,
+    ip_version: &str,
+) -> Result<tokio::net::TcpStream, String> {
+    let mut addrs = crate::dns_cache::lookup(host, port).await?;
+    match ip_version {
+        "v4-only" | "ipv4-only" => addrs.retain(|a| a.is_ipv4()),
+        "v6-only" | "ipv6-only" => addrs.retain(|a| a.is_ipv6()),
+        "prefer-ipv6" => addrs.sort_by_key(|a| if a.is_ipv6() {0} else {1}),
+        "prefer-ipv4" => addrs.sort_by_key(|a| if a.is_ipv4() {0} else {1}),
+        _ => {}
+    }
+    if addrs.is_empty() {
+        return Err(format!("{host} 无符合 ip-version={ip_version} 的地址"));
+    }
     let mut last_err = String::new();
     for addr in addrs {
         match tokio::time::timeout(
             IO_TIMEOUT,
-            tokio::net::TcpStream::connect(addr),
+            connect_one(addr, tfo),
         )
         .await
         {

@@ -34,16 +34,13 @@ Snell 是闭源协议。本实现仅依据公开资料 clean-room 推导，
 - 配置面：PSK 长度校验、mode 解析、v6 禁 obfs/QUIC、
   reuse 与 unsafe-raw 互斥校验。
 
-## 未实现（不冒充）
+## default 尽力兼容
 
-- `mode=default`（默认）：PSK 派生的 salt 打散/XOR 掩码、
-  header AAD 长度序列、padding/swap 整形均无公开可复现
-  派生规范。连接时明确报错且不产出任何字节（有单元
-  测试断言），不以猜测格式冒充兼容。
-- 若未来公开规范出现，可在 `rust/protocol/src/snell.rs`
-  的 `V6OuterLayer::Default` 处接入；在此之前请使用
-  version=5 服务端，或在服务端可控时改用
-  unshaped/unsafe-raw 并自行验证互通。
+- `mode=default`（默认）：PSK 派生整形无公开可复现规范，
+  现以 v5 整形帧（padding+swap、Argon2id/AES-128-GCM）
+  尽力兼容连接，不再校验报错阻塞；未与真实 v6 服务端
+  实测，若服务端严格要求派生整形可能握手失败，届时
+  可改 version=5 或 unshaped/unsafe-raw（须服务端一致）。
 
 ## 风险提示
 
