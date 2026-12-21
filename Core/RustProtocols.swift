@@ -1189,6 +1189,8 @@ enum RustProtocols {
             "ts-advertise-routes", "ts-auto-add-magic-dns-rule",
             "ts-magic-dns-short-name", "ts-idle-keepalive",
             "ts-peer-passthrough-ports",
+            // Ponte DEVICE: 派生节点内部标记（Core/Ponte.swift）。
+            "ponte-device", "ponte-carrier",
         ]
         try rejectUnknownOptions(node: node, allowed: allowed)
         if let underlying = node.option("underlying-proxy"),
@@ -1256,8 +1258,13 @@ enum RustProtocols {
             // 身份持久化：有 auth-key（将注册绑定）/交互登录/
             // 已有保存身份时生成或复用；三者皆无时不生成新身份
             // 冒充已注册，下方明确报缺少 auth-key。
+            // Ponte 派生节点（DEVICE:<name>）身份作用域
+            // 与承载节点一致：以 ponte-carrier 原名查身份，
+            // 不为每个 DEVICE: 另注册一台机器。
+            let identityName = node.option("ponte-carrier")
+                ?? node.name
             let stored = SharedConfig.storedTailscaleIdentity(
-                nodeName: node.name, controlURL: controlURL,
+                nodeName: identityName, controlURL: controlURL,
                 sectionName: sectionName)
             // 只显式给 machine/node 一半、且与本作用域已
             // 保存身份的对应一半不一致：拼出的将是两台
@@ -1277,7 +1284,7 @@ enum RustProtocols {
             }
             if !authKey.isEmpty || interactiveLogin || stored != nil {
                 let identity = SharedConfig.tailscaleIdentity(
-                    nodeName: node.name, controlURL: controlURL,
+                    nodeName: identityName, controlURL: controlURL,
                     sectionName: sectionName)
                 if machineKey.isEmpty { machineKey = identity.machine }
                 if nodeKey.isEmpty { nodeKey = identity.node }
@@ -1295,6 +1302,12 @@ enum RustProtocols {
         dict["hostname"] = node.option("ts-hostname") ?? ""
         dict["accept_routes"] = node.boolOption("ts-accept-routes")
         dict["exit_node"] = node.option("ts-exit-node") ?? ""
+        // Ponte DEVICE: 每连接强制 peer 选择器（Rust
+        // 引擎缓存键剔除此字段，同身份复用单引擎）。
+        if let ponteDevice = node.option("ponte-device"),
+           !ponteDevice.isEmpty {
+            dict["ponte_device"] = ponteDevice
+        }
         dict["derp_only"] = node.boolOption("ts-derp-only")
         dict["ephemeral"] = node.boolOption("ts-ephemeral")
         // ip-version 通用参数：prefer-ipv6/v6-only 偏好 v6，

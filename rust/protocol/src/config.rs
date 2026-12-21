@@ -206,6 +206,12 @@ pub struct NodeConfig {
     /// 出口节点选择器："" / "none" / "auto" / 名称 / IP / StableID。
     #[serde(default)]
     pub exit_node: String,
+    /// Ponte DEVICE:<name> 每连接强制 peer 选择器（短名/
+    /// 全名/IP/StableID）；空=普通 tailscale 连接。引擎
+    /// 缓存键剔除此字段，同身份复用单引擎（见
+    /// quic_client::ts_engine_key）。
+    #[serde(default)]
+    pub ponte_device: String,
     /// 强制只走 DERP 中继（不做直连 UDP/STUN/disco）。
     #[serde(default)]
     pub derp_only: bool,

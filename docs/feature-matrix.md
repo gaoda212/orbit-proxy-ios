@@ -46,7 +46,8 @@
 | RUST_PROTOCOLS_ENABLED 开关（本实现特有） | 本次补齐 | Rust 协议库默认编入（project.yml 默认 1），与 tun2socks 共用单一静态库只链接 Tunnel；主 App 经 bundled 标记校验不误报未编入，显式传 0 才关闭，见 architecture.md |
 | geoip-db-url / asn-db-url | 本次补齐 | 内置 DB-IP Country/ASN Lite（CC BY 4.0，CI 下载打包，mmap）；用户 URL 可覆盖并按间隔更新，=none 关闭，=bundled 强制内置 |
 | SSID Setting 段 | 本次补齐 | 手册形 `SSID:MyHome suspend=true` / `SSID:Office dns-server=…,encrypted-dns-server=off` + 旧形裸名；命中参数覆盖 [General]（DNS 启动时生效，切网重启隧道重应用），suspend=true 决策直连；SSID 经 NEHotspotNetwork 后台刷新 + App Group 共享给 Tunnel，未取得优雅降级（见 subnet 行 entitlement 说明） |
-| Ponte / Port Forwarding / DHCP / Snell Server | 平台限制/暂缓 | iOS 扩展无法监听局域网服务/做 DHCP |
+| Ponte | ✅ 经 Tailscale 实现 | DEVICE:<name> 策略经指定 peer 转发（对端需加入同一 tailnet 并通告子网路由/exit node）、<name>.sgponte 寻址设备；[Ponte] tailscale=/device-<别名>=；client/server-proxy-name 校验存在但 Tailscale DERP/disco 中继下不生效；非 Surge iCloud Ponte，双端 Surge 设备不可互通 |
+| Port Forwarding / DHCP / Snell Server | 平台限制/暂缓 | iOS 扩展无法监听局域网服务/做 DHCP |
 | [MTProto] 内置服务端 | 本次补齐 | Obfuscated2 握手（dd/裸 secret，ee FakeTLS 明确不支持）、DC 选择/失败轮换、dc-config-url 缓存 30 天更新、规则决策转发（PROTOCOL,MTProto）、interface 通配 iOS 改绑 127.0.0.1；未真机 Telegram 实测 |
 | Keystore 段 | 本次补齐 | `type=p12, base64=, password=` / 旧形裸 base64 / openssh-private-key / wireguard-private-key 解析；https 及 trojan/vless/vmess TLS 节点 `client-cert=<名>` 接线（NWConnection sec_identity + SecureTransport SSLSetCertificate，含 underlying-proxy 路径；配置了却导入失败明确报错不静默）；[MITM] `ca-keystore-name`（优先 ca-p12）、`server-certificates=host:名`、`client-cert` 上行 mTLS；WireGuard `private-key-keystore-name` 接线；identity 缓存防重复导入；节点编辑器有 client-cert 入口；未真机 mTLS 实测 |
 

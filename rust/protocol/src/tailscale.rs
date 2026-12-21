@@ -1218,7 +1218,14 @@ impl Netmap {
         name: &str,
         prefer_ipv6: bool,
     ) -> Option<IpAddr> {
-        let query = name.trim_end_matches('.').to_ascii_lowercase();
+        let mut query = name.trim_end_matches('.').to_ascii_lowercase();
+        // Ponte <name>.sgponte（Surge 手册）：剥后缀按
+        // peer 短名解析，设备本身即对端。
+        if let Some(label) = query.strip_suffix(".sgponte") {
+            if !label.is_empty() && !label.contains('.') {
+                query = label.to_string();
+            }
+        }
         let mut candidates: Vec<IpAddr> = Vec::new();
         let mut consider = |node: &PeerNode| {
             let full = node.name.to_ascii_lowercase();
@@ -1296,6 +1303,9 @@ impl Netmap {
             suffixes.push(self.domain.to_ascii_lowercase());
         }
         suffixes.push("ts.net".to_string());
+        // Ponte 设备主机名：无此 peer 时明确报错，
+        // 不落本地 DNS 泄漏查询。
+        suffixes.push("sgponte".to_string());
         suffixes.iter().any(|suffix| {
             query == *suffix
                 || query.ends_with(&format!(".{suffix}"))
@@ -1357,6 +1367,42 @@ pub fn select_exit_node(
                     .split('.')
                     .next()
                     .map(|s| s.eq_ignore_ascii_case(&query))
+                    .unwrap_or(false)
+                || p.addresses
+                    .iter()
+                    .any(|net| net.addr.to_string() == selector)
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0].node_key)
+    } else {
+        None
+    }
+}
+
+/// Ponte DEVICE:<name> peer 选择：按 StableID/全名/
+/// 短名/IP 在全部 peer 中唯一匹配（不限 exit 候选，
+/// 子网路由 peer 同样可作 Ponte 设备）；歧义/不存在
+/// 返回 None 由调用方明确报错。
+pub fn find_ponte_peer(
+    netmap: &Netmap,
+    selector: &str,
+) -> Option<[u8; 32]> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return None;
+    }
+    let query = selector.trim_end_matches('.').to_ascii_lowercase();
+    let matches: Vec<&PeerNode> = netmap
+        .peers
+        .iter()
+        .filter(|p| {
+            p.stable_id.eq_ignore_ascii_case(selector)
+                || p.name.eq_ignore_ascii_case(&query)
+                || p.name
+                    .split('.')
+                    .next()
+                    .map(|n| n.eq_ignore_ascii_case(&query))
                     .unwrap_or(false)
                 || p.addresses
                     .iter()
@@ -2869,11 +2915,14 @@ pub enum TsCmd {
         conn_id: u64,
         target_host: String,
         target_port: u16,
+        /// Ponte DEVICE: 强制 peer 选择器（每连接）。
+        via_device: Option<String>,
     },
     OpenUdp {
         conn_id: u64,
         target_host: String,
         target_port: u16,
+        via_device: Option<String>,
     },
     TcpData { conn_id: u64, data: Vec<u8> },
     TcpCloseWrite { conn_id: u64 },
@@ -2924,6 +2973,7 @@ struct PendingDns {
     is_tcp: bool,
     deadline: Instant,
     query_id: u16,
+    via_peer: Option<[u8; 32]>,
 }
 
 const DNS_ID_BASE: u64 = u64::MAX - 4096;
@@ -2955,6 +3005,12 @@ pub struct TsEngine {
     /// 路由表缓存：netmap 变化时重建。此前每包/poll 都
     /// build_routes（Vec 分配 + 出口选择器字符串处理）。
     routes_cache: Vec<(IpNet, [u8; 32])>,
+    /// Ponte 每连接强制路由：目的 IP -> (conn_id, peer,
+    /// 最近发包时刻)。出站包优先于 routes_cache 发往
+    /// 指定 peer（DEVICE: 语义）；同目的 IP 多设备并发
+    /// 时最近连接胜出（内层包无 conn 标识的固有限制），
+    /// 10 分钟无包过期清理，容量封顶防无界增长。
+    forced_dst: HashMap<IpAddr, (u64, [u8; 32], Instant)>,
     /// advertise-routes 预解析网段（配置静态，构造时解析）。
     advertise_route_nets: Vec<IpNet>,
     /// UDP 转发 flow 表（exit 与 allow-peer 本机交付共用，
@@ -2998,6 +3054,7 @@ impl TsEngine {
             inbound_writers: HashMap::new(),
             inbound_tx: None,
             routes_cache: Vec::new(),
+            forced_dst: HashMap::new(),
             advertise_route_nets,
             udp_forward_flows: HashMap::new(),
             next_udp_forward_id: 1,
@@ -3390,20 +3447,29 @@ impl TsEngine {
                 conn_id,
                 target_host,
                 target_port,
+                via_device,
             } => {
-                self.start_connect(conn_id, target_host, target_port, true)
-                    .await
+                self.start_connect(
+                    conn_id,
+                    target_host,
+                    target_port,
+                    true,
+                    via_device,
+                )
+                .await
             }
             TsCmd::OpenUdp {
                 conn_id,
                 target_host,
                 target_port,
+                via_device,
             } => {
                 self.start_connect(
                     conn_id,
                     target_host,
                     target_port,
                     false,
+                    via_device,
                 )
                 .await
             }
@@ -3422,6 +3488,7 @@ impl TsEngine {
                     stack.cancel(conn_id);
                 }
                 self.tcp_connected.remove(&conn_id);
+                self.forced_dst.retain(|_, (id, _, _)| *id != conn_id);
             }
             TsCmd::UdpData { conn_id, data } => {
                 if let Some(stack) = &mut self.stack {
@@ -3439,6 +3506,7 @@ impl TsEngine {
                 if let Some(stack) = &mut self.stack {
                     stack.cancel(conn_id);
                 }
+                self.forced_dst.retain(|_, (id, _, _)| *id != conn_id);
             }
         }
     }
@@ -3449,7 +3517,28 @@ impl TsEngine {
         target_host: String,
         target_port: u16,
         is_tcp: bool,
+        via_device: Option<String>,
     ) {
+        // Ponte DEVICE: 先把选择器解析成 peer，找不到/
+        // 歧义明确报错，不回退普通选路冒充经设备转发。
+        let via_peer = match &via_device {
+            None => None,
+            Some(selector) => match find_ponte_peer(
+                &self.netmap,
+                selector,
+            ) {
+                Some(key) => Some(key),
+                None => {
+                    (self.sink)(
+                        conn_id,
+                        Event::Error(format!(
+                            "Ponte 设备 {selector} 不在 tailnet 内或名称歧义（对端需加入同一 tailnet 并通告子网路由/exit node）"
+                        )),
+                    );
+                    return;
+                }
+            },
+        };
         // 1) IP 字面量；2) MagicDNS；3) 隧道内 DNS；4) 本地解析。
         if let Ok(ip) = target_host.parse::<IpAddr>() {
             if !ip_version_allows(ip, &self.cfg.ip_version) {
@@ -3462,13 +3551,15 @@ impl TsEngine {
                 );
                 return;
             }
-            self.connect_to_ip(conn_id, ip, target_port, is_tcp).await;
+            self.connect_to_ip(conn_id, ip, target_port, is_tcp, via_peer)
+                .await;
             return;
         }
         if let Some(ip) = self.netmap.resolve_magic_filtered(
             &target_host, self.cfg.prefer_ipv6, &self.cfg.ip_version,
         ) {
-            self.connect_to_ip(conn_id, ip, target_port, is_tcp).await;
+            self.connect_to_ip(conn_id, ip, target_port, is_tcp, via_peer)
+                .await;
             return;
         }
         if self.netmap.is_magic_name(&target_host) {
@@ -3494,6 +3585,7 @@ impl TsEngine {
                     target_port,
                     is_tcp,
                     resolver,
+                    via_peer,
                 )
                 .await;
                 return;
@@ -3523,6 +3615,7 @@ impl TsEngine {
                             addr.ip(),
                             target_port,
                             is_tcp,
+                            via_peer,
                         )
                         .await
                     }
@@ -3549,6 +3642,7 @@ impl TsEngine {
         target_port: u16,
         is_tcp: bool,
         resolver: IpAddr,
+        via_peer: Option<[u8; 32]>,
     ) {
         let (self_v4, self_v6) = self.netmap.self_addresses();
         let qtype = dns_qtype_for(
@@ -3586,6 +3680,7 @@ impl TsEngine {
                 is_tcp,
                 deadline: Instant::now() + Duration::from_secs(8),
                 query_id,
+                via_peer,
             },
         );
         self.poll_stack().await;
@@ -3597,6 +3692,7 @@ impl TsEngine {
         ip: IpAddr,
         port: u16,
         is_tcp: bool,
+        via_peer: Option<[u8; 32]>,
     ) {
         let (self_v4, self_v6) = self.netmap.self_addresses();
         if Some(ip) == self_v4.map(IpAddr::V4)
@@ -3611,17 +3707,36 @@ impl TsEngine {
             );
             return;
         }
-        let Some(peer_key) = route_to_peer(&self.routes_cache, ip)
-        else {
-            (self.sink)(
-                conn_id,
-                Event::Error(format!(
-                    "tailscale 无到 {ip} 的路由（子网路由需 accept-routes=true，\
-                     默认路由需配置 exit-node，peer 地址需在 netmap 内）"
-                )),
-            );
-            return;
+        // Ponte 强制 peer 优先于路由表（DEVICE: 语义：
+        // 目的无论局域网子网还是互联网都经该设备，
+        // 前提是对端通告了相应子网/exit 路由，控制面
+        // AllowedIPs 决定对端是否接受转发）。
+        let peer_key = match via_peer {
+            Some(key) => key,
+            None => match route_to_peer(&self.routes_cache, ip) {
+                Some(key) => key,
+                None => {
+                    (self.sink)(
+                        conn_id,
+                        Event::Error(format!(
+                            "tailscale 无到 {ip} 的路由（子网路由需 accept-routes=true，\
+                             默认路由需配置 exit-node，peer 地址需在 netmap 内）"
+                        )),
+                    );
+                    return;
+                }
+            },
         };
+        if via_peer.is_some() {
+            if self.forced_dst.len() >= 1024 {
+                let cutoff = Instant::now()
+                    - Duration::from_secs(600);
+                self.forced_dst
+                    .retain(|_, (_, _, at)| *at > cutoff);
+            }
+            self.forced_dst
+                .insert(ip, (conn_id, peer_key, Instant::now()));
+        }
         if let Some(peer) = self.peers.get_mut(&peer_key) {
             peer.want_session = true;
         }
@@ -3919,6 +4034,8 @@ impl TsEngine {
                     }
                 }
                 StackEvent::TcpClosed { id } => {
+                    self.forced_dst
+                        .retain(|_, (cid, _, _)| *cid != id);
                     if self.inbound_writers.remove(&id).is_some() {
                         continue;
                     }
@@ -3962,6 +4079,7 @@ impl TsEngine {
                                     ip,
                                     pending.target_port,
                                     pending.is_tcp,
+                                    pending.via_peer,
                                 ))
                                 .await;
                             }
@@ -3985,8 +4103,23 @@ impl TsEngine {
             let Some(dst) = ip_packet_dst(&packet) else {
                 continue;
             };
-            let Some(peer_key) =
-                route_to_peer(&self.routes_cache, dst)
+            // Ponte 强制路由优先（DEVICE: 每连接指定
+            // peer）；命中刷新时刻防长连接过期被清。
+            let forced = match self.forced_dst.get_mut(&dst) {
+                Some((_, key, at))
+                    if at.elapsed() < Duration::from_secs(600) =>
+                {
+                    *at = Instant::now();
+                    Some(*key)
+                }
+                Some(_) => {
+                    self.forced_dst.remove(&dst);
+                    None
+                }
+                None => None,
+            };
+            let Some(peer_key) = forced
+                .or_else(|| route_to_peer(&self.routes_cache, dst))
             else {
                 continue;
             };
@@ -6045,5 +6178,45 @@ mod udp_forward_tests {
             &netmap, [7u8; 32], "8.8.8.8".parse().unwrap()));
         assert!(!peer_owns_source(
             &netmap, [7u8; 32], "100.64.0.3".parse().unwrap()));
+    }
+
+    #[test]
+    fn ponte_peer_selection_and_sgponte_magic() {
+        let mut netmap = Netmap::default();
+        netmap.peers.push(PeerNode {
+            stable_id: "stable-home".into(),
+            name: "homemac.tail1234.ts.net".into(),
+            node_key: [7u8; 32],
+            addresses: vec![IpNet::parse("100.64.0.2/32").unwrap()],
+            allowed_ips: vec![
+                IpNet::parse("192.168.30.0/24").unwrap(),
+            ],
+            ..PeerNode::default()
+        });
+        netmap.peers.push(PeerNode {
+            name: "homemac.other.ts.net".into(),
+            node_key: [8u8; 32],
+            addresses: vec![IpNet::parse("100.64.0.3/32").unwrap()],
+            ..PeerNode::default()
+        });
+        // 短名歧义不选；全名/IP/StableID 唯一匹配。
+        assert_eq!(find_ponte_peer(&netmap, "homemac"), None);
+        assert_eq!(
+            find_ponte_peer(&netmap, "homemac.tail1234.ts.net"),
+            Some([7u8; 32]));
+        assert_eq!(
+            find_ponte_peer(&netmap, "100.64.0.2"),
+            Some([7u8; 32]));
+        assert_eq!(
+            find_ponte_peer(&netmap, "stable-home"),
+            Some([7u8; 32]));
+        assert_eq!(find_ponte_peer(&netmap, "nope"), None);
+        // .sgponte 剥后缀按短名 MagicDNS 解析；未知设备
+        // is_magic_name 为真（明确报错不落本地 DNS）。
+        netmap.peers.remove(1);
+        assert_eq!(
+            netmap.resolve_magic("homemac.sgponte", false),
+            Some("100.64.0.2".parse().unwrap()));
+        assert!(netmap.is_magic_name("ghost.sgponte"));
     }
 }

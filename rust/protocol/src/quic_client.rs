@@ -163,6 +163,34 @@ struct ConnState {
     reassembly: Mutex<Reassembly>,
 }
 
+
+/// Ponte DEVICE: 选择器（空串视为无）。
+fn ponte_via(cfg: &crate::config::NodeConfig) -> Option<String> {
+    let v = cfg.ponte_device.trim();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+/// Tailscale 引擎缓存键：以身份（控制面+machine/node
+/// 密钥）为准，剔除 ponte_device/accept_routes 等每连接
+/// 或派生差异——同身份双开引擎会让控制面看到同一机器
+/// 两条连接互相踢下线。身份密钥缺失（仅 auth-key 且
+/// Swift 未生成身份的异常路径）回退整份 cfg_json。
+fn ts_engine_key(cfg: &crate::config::NodeConfig, cfg_json: &str) -> String {
+    if cfg.machine_key.is_empty() || cfg.node_key.is_empty() {
+        return cfg_json.to_string();
+    }
+    format!(
+        "ts:{}:{}:{}",
+        cfg.control_url.trim().trim_end_matches('/'),
+        cfg.machine_key,
+        cfg.node_key
+    )
+}
+
 impl Manager {
     pub fn new(sink: EventSink) -> std::io::Result<Self> {
         // 单一 runtime：2 worker 线程。扩展内存上限下避免默认
@@ -405,7 +433,11 @@ impl Manager {
                 return Ok(());
             }
             ProtocolKind::Tailscale => {
-                let engine_tx = match self.ts_engine(cfg, cfg_json) {
+                let via_device = ponte_via(&cfg);
+                let engine_tx = match self.ts_engine(
+                    cfg.clone(),
+                    &ts_engine_key(&cfg, cfg_json),
+                ) {
                     Ok(tx) => tx,
                     Err(e) => {
                         self.inner.streams.lock().unwrap().remove(&conn_id);
@@ -446,6 +478,7 @@ impl Manager {
                             conn_id,
                             target_host: target_host_owned,
                             target_port,
+                            via_device,
                         })
                         .await
                         .is_err()
@@ -657,7 +690,11 @@ impl Manager {
                 return Ok(());
             }
             ProtocolKind::Tailscale => {
-                let engine_tx = self.ts_engine(cfg, cfg_json)?;
+                let via_device = ponte_via(&cfg);
+                let engine_tx = self.ts_engine(
+                    cfg.clone(),
+                    &ts_engine_key(&cfg, cfg_json),
+                )?;
                 self.inner.generic_udp.lock().unwrap().insert(
                     conn_id,
                     GenericUdpSender::Tailscale(engine_tx.clone()),
@@ -670,6 +707,7 @@ impl Manager {
                             conn_id,
                             target_host,
                             target_port,
+                            via_device,
                         })
                         .await
                         .is_err()
@@ -851,28 +889,46 @@ impl Manager {
                     let (send_tx, mut send_rx) =
                         mpsc::channel::<(u16, Vec<u8>)>(64);
                     let worker_shared = shared.clone();
+                    // 目标地址线格式会话内不变：预编码一次，
+                    // 不再每包 format/解析 IP。连接状态本地
+                    // 缓存，发送失败才回共享槽刷新（重拨后
+                    // 新状态），免每包取 tokio Mutex+克隆 Arc。
+                    let hy2_addr =
+                        format_host_port(&target_host, target_port);
+                    let tuic_addr = tuic_encode_address(
+                        &target_host,
+                        target_port,
+                    )
+                    .ok();
                     let worker = tokio::spawn(async move {
+                        let mut cached: Option<Arc<ConnState>> = None;
                         while let Some((packet_id, payload)) =
                             send_rx.recv().await
                         {
-                            let state = worker_shared
-                                .state
-                                .lock()
-                                .await
-                                .clone();
-                            let Some(state) = state else {
+                            if cached.is_none() {
+                                cached = worker_shared
+                                    .state
+                                    .lock()
+                                    .await
+                                    .clone();
+                            }
+                            let Some(state) = cached.clone() else {
                                 continue;
                             };
-                            let _ = send_udp_datagram(
+                            if send_udp_datagram(
                                 &state,
                                 &worker_shared.cfg,
                                 session_id,
                                 packet_id,
-                                &target_host,
-                                target_port,
+                                &hy2_addr,
+                                tuic_addr.as_deref(),
                                 &payload,
                             )
-                            .await;
+                            .await
+                            .is_err()
+                            {
+                                cached = None;
+                            }
                         }
                     });
                     let old = inner
@@ -1280,7 +1336,7 @@ async fn dial_addr(
         tokio::spawn(async move {
             loop {
                 match state2.conn.read_datagram().await {
-                    Ok(data) => dispatch_udp(&inner2, &state2, protocol, &data),
+                    Ok(data) => dispatch_udp(&inner2, &state2, protocol, data),
                     Err(_) => break,
                 }
             }
@@ -1303,7 +1359,7 @@ async fn dial_addr(
                                     &inner3,
                                     &state3,
                                     ProtocolKind::Tuic,
-                                    &data,
+                                    Bytes::from(data),
                                 );
                             }
                         });
@@ -1314,6 +1370,36 @@ async fn dial_addr(
         });
     }
     Ok(state)
+}
+
+/// 进程级共享的 TLS 会话恢复票据缓存（0-RTT 用）。
+fn shared_resumption() -> rustls::client::Resumption {
+    static RESUMPTION: std::sync::OnceLock<
+        rustls::client::Resumption,
+    > = std::sync::OnceLock::new();
+    RESUMPTION
+        .get_or_init(|| {
+            rustls::client::Resumption::in_memory_sessions(256)
+        })
+        .clone()
+}
+
+/// QUIC 接收窗口（Hy2/TUIC/TT-H3/MASQUE 共用）。
+///
+/// quinn 默认流窗口 1.25MiB、连接窗口无上限（VarInt::MAX）：
+/// 高 RTT 下单流回程被 1.25MiB/RTT 封顶（200ms 约
+/// 50Mbps），多流时连接级缓冲又无总封顶。流窗口 4MiB
+/// （200ms 约 160Mbps）、连接窗口 16MiB 封顶合计缓冲，
+/// 窗口为信用额度非预分配，实际占用随消费速度差增长。
+pub(crate) fn apply_quic_windows(
+    transport: &mut quinn::TransportConfig,
+) {
+    transport.stream_receive_window(
+        quinn::VarInt::from_u32(4 * 1024 * 1024),
+    );
+    transport.receive_window(quinn::VarInt::from_u32(
+        16 * 1024 * 1024,
+    ));
 }
 
 fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> {
@@ -1375,9 +1461,13 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
     tls.alpn_protocols = cfg.alpn_list();
     // TUIC reduce-rtt：early data + 会话恢复票据缓存（进程级共享，
     // 同节点重连可 0-RTT；首次连接无票据走 1-RTT）。
+    // 票据缓存必须跨 dial 共享同一 store：此前每次
+    // build_client_config 新建 in_memory_sessions，上一条
+    // 连接拿到的票据随旧 config 一起丢弃，0-RTT 实际
+    // 永不命中。Resumption 的 clone 共享同一 Arc store。
     if cfg.zero_rtt {
         tls.enable_early_data = true;
-        tls.resumption = rustls::client::Resumption::in_memory_sessions(256);
+        tls.resumption = shared_resumption();
     }
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| format!("TLS 配置失败：{e}"))?;
@@ -1389,6 +1479,7 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
+    apply_quic_windows(&mut transport);
     transport.max_concurrent_bidi_streams(256u32.into());
     transport.max_concurrent_uni_streams(256u32.into());
     // 拥塞控制：cc=brutal 或设置 upload 带宽 -> Brutal 固定速率
@@ -2120,7 +2211,33 @@ pub fn tuic_packet(
     addr: Option<(&str, u16)>,
     payload: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(16 + payload.len());
+    let encoded = match addr {
+        Some((host, port)) => Some(tuic_encode_address(host, port)?),
+        None => None,
+    };
+    Ok(tuic_packet_encoded(
+        assoc_id,
+        packet_id,
+        frag_total,
+        frag_id,
+        encoded.as_deref(),
+        payload,
+    ))
+}
+
+/// tuic_packet 的预编码地址版（UDP worker 每会话只编码
+/// 一次地址，热路径不再解析 IP/分配地址缓冲）。
+fn tuic_packet_encoded(
+    assoc_id: u16,
+    packet_id: u16,
+    frag_total: u8,
+    frag_id: u8,
+    addr: Option<&[u8]>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        10 + addr.map_or(1, |a| a.len()) + payload.len(),
+    );
     out.push(0x05);
     out.push(0x02);
     out.extend_from_slice(&assoc_id.to_be_bytes());
@@ -2129,11 +2246,11 @@ pub fn tuic_packet(
     out.push(frag_id);
     out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     match addr {
-        Some((host, port)) => out.extend_from_slice(&tuic_encode_address(host, port)?),
+        Some(encoded) => out.extend_from_slice(encoded),
         None => out.push(0xFF),
     }
     out.extend_from_slice(payload);
-    Ok(out)
+    out
 }
 
 pub struct TuicPacket {
@@ -2208,18 +2325,18 @@ async fn send_udp_datagram(
     cfg: &NodeConfig,
     session_id: u32,
     packet_id: u16,
-    target_host: &str,
-    target_port: u16,
+    hy2_addr: &str,
+    tuic_addr: Option<&[u8]>,
     payload: &[u8],
 ) -> Result<(), String> {
     let max = state.conn.max_datagram_size().unwrap_or(1200);
     match cfg.protocol {
         ProtocolKind::Hysteria2 => {
-            let addr = format_host_port(target_host, target_port);
+            let addr = hy2_addr;
             let overhead = 8 + 2 + addr.len();
             if payload.len() + overhead <= max {
                 let msg = hy2_udp_message(
-                    session_id, packet_id, 0, 1, &addr, payload,
+                    session_id, packet_id, 0, 1, addr, payload,
                 );
                 state
                     .conn
@@ -2238,7 +2355,7 @@ async fn send_udp_datagram(
                         packet_id,
                         i as u8,
                         chunks.len() as u8,
-                        &addr,
+                        addr,
                         chunk,
                     );
                     state
@@ -2251,17 +2368,20 @@ async fn send_udp_datagram(
         }
         ProtocolKind::Tuic => {
             let assoc_id = session_id as u16;
-            let overhead = 10 + 1 + 1 + target_host.len() + 2;
+            let addr = tuic_addr.ok_or_else(|| {
+                "目标主机名无效（TUIC 地址编码失败）".to_string()
+            })?;
+            let overhead = 10 + addr.len();
             let use_stream = cfg.udp_relay_mode.eq_ignore_ascii_case("quic");
             if use_stream || payload.len() + overhead <= max {
-                let msg = tuic_packet(
+                let msg = tuic_packet_encoded(
                     assoc_id,
                     packet_id,
                     1,
                     0,
-                    Some((target_host, target_port)),
+                    Some(addr),
                     payload,
-                )?;
+                );
                 send_tuic_packet(state, cfg, msg).await
             } else {
                 let chunk_size = max.saturating_sub(overhead).max(1);
@@ -2270,19 +2390,19 @@ async fn send_udp_datagram(
                     return Err("UDP 数据报过大，无法分片".into());
                 }
                 for (i, chunk) in chunks.iter().enumerate() {
-                    let addr = if i == 0 {
-                        Some((target_host, target_port))
+                    let frag_addr = if i == 0 {
+                        Some(addr)
                     } else {
                         None
                     };
-                    let msg = tuic_packet(
+                    let msg = tuic_packet_encoded(
                         assoc_id,
                         packet_id,
                         chunks.len() as u8,
                         i as u8,
-                        addr,
+                        frag_addr,
                         chunk,
-                    )?;
+                    );
                     send_tuic_packet(state, cfg, msg).await?;
                 }
                 Ok(())
@@ -2311,6 +2431,8 @@ async fn send_udp_datagram(
 }
 
 /// UDP 分片重组（Hy2/TUIC 共用）：key=(session, packet)。
+/// 分片以 Bytes 切片保存（引用原始 datagram 缓冲），
+/// 未分片包零拷贝直达 sink；仅分片齐全时才拼一次。
 #[derive(Default)]
 struct Reassembly {
     pending: HashMap<(u32, u16), FragState>,
@@ -2318,7 +2440,7 @@ struct Reassembly {
 
 struct FragState {
     total: u8,
-    parts: HashMap<u8, Vec<u8>>,
+    parts: HashMap<u8, Bytes>,
     bytes: usize,
     created: Instant,
 }
@@ -2338,8 +2460,8 @@ impl Reassembly {
         packet: u16,
         frag_id: u8,
         frag_count: u8,
-        payload: Vec<u8>,
-    ) -> Option<Vec<u8>> {
+        payload: Bytes,
+    ) -> Option<Bytes> {
         if frag_count <= 1 {
             return Some(payload);
         }
@@ -2378,14 +2500,79 @@ impl Reassembly {
         entry.parts.insert(frag_id, payload);
         if entry.parts.len() == frag_count as usize {
             let state = self.pending.remove(&(session, packet)).unwrap();
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(state.bytes);
             for i in 0..frag_count {
                 out.extend_from_slice(state.parts.get(&i)?);
             }
-            Some(out)
+            Some(Bytes::from(out))
         } else {
             None
         }
+    }
+}
+
+/// 分派用轻量解析：只取路由/分片字段与 payload 切片，
+/// 不构造地址 String、不拷贝 payload（公开 parse_* 保留
+/// 完整字段语义供测试/外部用）。返回
+/// (session_id, packet_id, frag_id, frag_count, payload)。
+fn parse_udp_dispatch(
+    protocol: ProtocolKind,
+    data: &Bytes,
+) -> Option<(u32, u16, u8, u8, Bytes)> {
+    match protocol {
+        ProtocolKind::Hysteria2 => {
+            if data.len() < 8 {
+                return None;
+            }
+            let session_id =
+                u32::from_be_bytes(data[0..4].try_into().ok()?);
+            let packet_id =
+                u16::from_be_bytes(data[4..6].try_into().ok()?);
+            let (addr_len, n) = decode_varint(&data[8..])?;
+            // addr_len 为不可信 varint，先界内校验再相加，
+            // 防溢出回绕绕过长度检查。
+            if addr_len > (data.len() - 8 - n) as u64 {
+                return None;
+            }
+            let start = 8 + n + addr_len as usize;
+            Some((
+                session_id,
+                packet_id,
+                data[6],
+                data[7],
+                data.slice(start..),
+            ))
+        }
+        ProtocolKind::Tuic => {
+            if data.len() < 10 || data[0] != 0x05 || data[1] != 0x02 {
+                return None;
+            }
+            let assoc_id = u16::from_be_bytes([data[2], data[3]]);
+            let packet_id = u16::from_be_bytes([data[4], data[5]]);
+            let size =
+                u16::from_be_bytes([data[8], data[9]]) as usize;
+            // 地址段长度（与 tuic_decode_address 同口径，
+            // 只量长度不解码主机名）。
+            let addr_len = match *data.get(10)? {
+                0xFF => 1,
+                0x00 => 2 + *data.get(11)? as usize + 2,
+                0x01 => 7,
+                0x02 => 19,
+                _ => return None,
+            };
+            let start = 10 + addr_len;
+            if data.len() < start + size {
+                return None;
+            }
+            Some((
+                assoc_id as u32,
+                packet_id,
+                data[7],
+                data[6],
+                data.slice(start..start + size),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -2393,56 +2580,35 @@ fn dispatch_udp(
     inner: &Arc<ManagerInner>,
     state: &Arc<ConnState>,
     protocol: ProtocolKind,
-    data: &[u8],
+    data: Bytes,
 ) {
-    let (session_id, payload) = match protocol {
-        ProtocolKind::Hysteria2 => {
-            let Some(msg) = parse_hy2_udp_message(data) else {
-                return;
-            };
-            let payload = state.reassembly.lock().unwrap().feed(
-                msg.session_id,
-                msg.packet_id,
-                msg.frag_id,
-                msg.frag_count,
-                msg.payload,
-            );
-            (msg.session_id, payload)
-        }
-        ProtocolKind::Tuic => {
-            let Some(pkt) = parse_tuic_packet(data) else {
-                return;
-            };
-            let payload = state.reassembly.lock().unwrap().feed(
-                pkt.assoc_id as u32,
-                pkt.packet_id,
-                pkt.frag_id,
-                pkt.frag_total,
-                pkt.payload,
-            );
-            (pkt.assoc_id as u32, payload)
-        }
-        ProtocolKind::Snell
-        | ProtocolKind::Wireguard
-        | ProtocolKind::Tailscale
-        | ProtocolKind::Trusttunnel
-        | ProtocolKind::Masque
-        | ProtocolKind::Socks5
-        | ProtocolKind::Http
-        | ProtocolKind::Vless
-        | ProtocolKind::Ss
-        | ProtocolKind::Trojan
-        | ProtocolKind::Vmess
-        | ProtocolKind::Anytls
-        | ProtocolKind::H2connect
-        | ProtocolKind::Naive
-        | ProtocolKind::Ssh
-        | ProtocolKind::Ssr
-        | ProtocolKind::Shadowquic => return,
+    let Some((session_id, packet_id, frag_id, frag_count, payload)) =
+        parse_udp_dispatch(protocol, &data)
+    else {
+        return;
+    };
+    // 未分片（绝大多数）不进重组锁：此前每包都取
+    // reassembly Mutex 串行化全连接 UDP 分派。
+    let payload = if frag_count <= 1 {
+        Some(payload)
+    } else {
+        state.reassembly.lock().unwrap().feed(
+            session_id,
+            packet_id,
+            frag_id,
+            frag_count,
+            payload,
+        )
     };
     if let Some(payload) = payload {
-        if let Some(conn_id) = state.udp_routes.lock().unwrap().get(&session_id) {
-            (inner.sink)(*conn_id, Event::UdpData(Bytes::from(payload)));
+        let conn_id = state
+            .udp_routes
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .copied();
+        if let Some(conn_id) = conn_id {
+            (inner.sink)(conn_id, Event::UdpData(payload));
         }
     }
 }
@@ -3331,5 +3497,44 @@ mod gecko_hpke_tests {
             alloc_udp_session_id(&mut next, &routes, false),
             Some(5)
         );
+    }
+
+    #[test]
+    fn udp_dispatch_parse_and_reassembly_bytes() {
+        // Hy2 未分片：payload 为原 datagram 切片。
+        let wire = Bytes::from(hy2_udp_message(
+            7,
+            9,
+            0,
+            1,
+            "8.8.8.8:53",
+            b"hello",
+        ));
+        let (session, packet, frag_id, frag_count, payload) =
+            parse_udp_dispatch(ProtocolKind::Hysteria2, &wire)
+                .unwrap();
+        assert_eq!((session, packet, frag_id, frag_count), (7, 9, 0, 1));
+        assert_eq!(&payload[..], b"hello");
+        // TUIC 分片经 Reassembly 拼回（乱序到达）。
+        let mut reassembly = Reassembly::default();
+        let frag = |id: u8, data: &[u8]| {
+            let wire = Bytes::from(
+                tuic_packet(3, 5, 2, id, Some(("1.1.1.1", 53)), data)
+                    .unwrap(),
+            );
+            parse_udp_dispatch(ProtocolKind::Tuic, &wire).unwrap()
+        };
+        let (s1, p1, f1, c1, d1) = frag(1, b"world");
+        assert!(reassembly.feed(s1, p1, f1, c1, d1).is_none());
+        let (s0, p0, f0, c0, d0) = frag(0, b"hello-");
+        let joined =
+            reassembly.feed(s0, p0, f0, c0, d0).unwrap();
+        assert_eq!(&joined[..], b"hello-world");
+        // 截断包拒绝。
+        assert!(parse_udp_dispatch(
+            ProtocolKind::Tuic,
+            &Bytes::from_static(b"\x05\x02\x00")
+        )
+        .is_none());
     }
 }
