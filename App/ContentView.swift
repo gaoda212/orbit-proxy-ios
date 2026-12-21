@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 根视图：iPhone（compact）五页 Tab；iPad（regular）分栏
 /// （NavigationSplitView 侧边栏 + 详情）。系统组件
-/// （TabView/NavigationStack/List/toolbar/sheet/searchable）
+/// （TabView/NavigationStack/List/toolbar/searchable）
 /// 在 iOS 26 SDK 下由系统自动套 Liquid Glass，不自绘仿玻璃；
 /// 自定义玻璃只留功能层，统一走 LiquidGlass.swift。
 /// 信息架构（固定五项，顺序即 Tab 序）：
@@ -14,7 +14,7 @@ import SwiftUI
 /// MITM CA 只在设置；仅有两处同名同序快捷入口——首页右上
 /// 「+」= 策略页新增/导入、配置「内容编辑」磁贴跳策略页。
 /// 二级页一律 push + 系统返回；仅单条详情速览、表单编辑与
-/// 导入表单用 sheet + 右上「完成」。入口名等于目标页标题。
+/// 导入表单全屏呈现（fullScreenCover，无半屏）+ 取消/完成钮。入口名等于目标页标题。
 struct ContentView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var vpn: VPNManager

@@ -478,7 +478,7 @@ struct ImportNodesView: View {
             .navigationTitle("导入节点")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                // 表单类 sheet 统一左上「取消」关闭（与新增/编辑
+                // 表单类全屏页统一左上「取消」关闭（与新增/编辑
                 // 节点、策略组一致）；导入动作在表单内完成。
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") { dismiss() }
@@ -500,7 +500,8 @@ struct ImportNodesView: View {
                 Label("将导入 \(preview.nodes.count) 个节点",
                       systemImage: "checkmark.circle.fill")
                     .foregroundStyle(OrbitTheme.success)
-                ForEach(preview.nodes) { node in
+                ForEach(preview.nodes.prefix(
+                    OrbitListPaging.nodePageSize)) { node in
                     HStack(spacing: 8) {
                         Text(node.name).lineLimit(1)
                         Spacer()
@@ -512,6 +513,10 @@ struct ImportNodesView: View {
                         }
                     }
                 }
+            }
+            if preview.nodes.count > OrbitListPaging.nodePageSize {
+                Text("仅预览前 \(OrbitListPaging.nodePageSize) 个，其余 \(preview.nodes.count - OrbitListPaging.nodePageSize) 个确认后一并导入。")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
         } header: {
             OrbitSectionHeader(title: "导入审查",
@@ -698,11 +703,9 @@ struct GroupEditorView: View {
                     Button("保存") { save() }.bold()
                 }
             }
-            .sheet(isPresented: $showMemberPicker) {
+            .fullScreenCover(isPresented: $showMemberPicker) {
                 MemberPickerView(excluding: name, selected: $members)
                     .environmentObject(state)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
             }
             .onAppear(perform: load)
         }
@@ -802,6 +805,8 @@ struct MemberPickerView: View {
     let excluding: String
     @Binding var selected: [String]
     @State private var searchText = ""
+    /// 分页 60/页：订阅节点可达数百，整表进 List 滚动卡。
+    @State private var renderLimit = OrbitListPaging.nodePageSize
 
     private var candidates: [(name: String, detail: String)] {
         var items: [(String, String)] = [("DIRECT", "直连"),
@@ -817,9 +822,14 @@ struct MemberPickerView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // 候选与已选集合一次算齐，行内不逐行线性查找。
+        let items = candidates
+        let selectedSet = Set(selected)
+        let shown = OrbitListPaging.visibleCount(
+            limit: renderLimit, total: items.count)
+        return NavigationStack {
             List {
-                if candidates.isEmpty {
+                if items.isEmpty {
                     EmptyStateView(systemImage: "magnifyingglass",
                                    title: "没有匹配的成员",
                                    message: "换个关键词试试，或清除搜索查看全部节点与策略组。",
@@ -828,7 +838,7 @@ struct MemberPickerView: View {
                         searchText = ""
                     }
                 }
-                ForEach(candidates, id: \.name) { item in
+                ForEach(items.prefix(shown), id: \.name) { item in
                     Button {
                         if let idx = selected.firstIndex(of: item.name) {
                             selected.remove(at: idx)
@@ -837,9 +847,9 @@ struct MemberPickerView: View {
                         }
                     } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: selected.contains(item.name)
+                            Image(systemName: selectedSet.contains(item.name)
                                   ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(selected.contains(item.name)
+                                .foregroundStyle(selectedSet.contains(item.name)
                                                  ? OrbitTheme.accent
                                                  : Color.secondary.opacity(0.45))
                             Text(item.name).foregroundStyle(.primary)
@@ -850,9 +860,20 @@ struct MemberPickerView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+                }
+                if shown < items.count {
+                    OrbitShowMoreButton(shown: shown,
+                                        total: items.count) {
+                        renderLimit = OrbitListPaging.expandedLimit(
+                            current: renderLimit, total: items.count)
+                    }
                 }
             }
             .orbitListStyle(accent: .teal)
+            .onChange(of: searchText) { _ in
+                renderLimit = OrbitListPaging.nodePageSize
+            }
             .navigationTitle("选择成员")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "搜索节点或策略组")
@@ -910,7 +931,9 @@ struct DeletePolicyView: View {
                               systemImage: "checkmark.circle.fill")
                             .foregroundStyle(OrbitTheme.success)
                     } else {
-                        ForEach(affectedLines, id: \.self) { line in
+                        ForEach(affectedLines.prefix(
+                            OrbitListPaging.nodePageSize),
+                                id: \.self) { line in
                             Text(line)
                                 .font(.caption.monospaced())
                                 .lineLimit(2)

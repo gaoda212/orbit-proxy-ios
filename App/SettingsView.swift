@@ -121,30 +121,9 @@ struct SettingsView: View {
                                     systemImage: String, tint: Color,
                                     status: String? = nil,
                                     statusTint: Color = .secondary) -> some View {
-        HStack(spacing: 10) {
-            OrbitIconBadge(systemImage: systemImage, tint: tint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .layoutPriority(1)
-            Spacer(minLength: 8)
-            if let status {
-                Text(status)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(statusTint)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-        }
-        .frame(minHeight: OrbitButtonMetrics.iconHitSize)
-        .contentShape(Rectangle())
+        OrbitDirectoryRow(title: title, subtitle: subtitle,
+                          systemImage: systemImage, tint: tint,
+                          status: status, statusTint: statusTint)
     }
 
     private func subpage<Content: View>(

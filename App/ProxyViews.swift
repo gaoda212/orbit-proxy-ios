@@ -13,7 +13,7 @@ import UIKit
 /// 「全部测速」测全部节点，组头「测速」只测本组，行内
 /// 「测速」只测单节点，三者同名不同范围已改名消歧。
 /// 每行可见铅笔编辑钮 + 左滑（编辑/删除）+
-/// 长按菜单三处口径一致；表单/详情走 sheet，列表 push 只
+/// 长按菜单三处口径一致；表单/详情全屏呈现，列表 push 只
 /// 发生在 embedded 复用时由宿主页承担。
 /// 策略组默认折叠：摘要行只显组名/类型/当前选中/成员数/
 /// 延迟摘要，点开才展开成员（展开状态持久化，搜索时自动
@@ -76,9 +76,9 @@ struct ProxyListView: View {
         let sorted = names.sorted()
         if let data = try? JSONEncoder().encode(sorted),
            let raw = String(data: data, encoding: .utf8) {
-            withAnimation(.easeInOut(duration: 0.25)) {
-                expandedGroupsRaw = raw
-            }
+            // 不挂整表动画：展开/折叠直接落位，长列表逐行
+            // 动画是滑动卡顿来源。
+            expandedGroupsRaw = raw
         }
     }
 
@@ -270,9 +270,7 @@ struct ProxyListView: View {
                     // 摘要行；展开/搜索才渲染（分页 60/页）。
                     Section {
                         Button {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                showAllNodes.toggle()
-                            }
+                            showAllNodes.toggle()
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "chevron.right")
@@ -454,34 +452,30 @@ struct ProxyListView: View {
             .onChange(of: searchText) { _ in resetPaging() }
             .onChange(of: sortByLatency) { _ in resetPaging() }
             .onChange(of: hideUnreachable) { _ in resetPaging() }
-            .sheet(item: $detailNode) { node in
+            .fullScreenCover(item: $detailNode) { node in
                 NodeDetailView(node: node)
                     .environmentObject(state)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
             }
-            .sheet(item: $editingNode) { node in
+            .fullScreenCover(item: $editingNode) { node in
                 NodeEditorView(editing: node).environmentObject(state)
             }
-            .sheet(isPresented: $showNewNode) {
+            .fullScreenCover(isPresented: $showNewNode) {
                 NodeEditorView(editing: nil).environmentObject(state)
             }
-            .sheet(isPresented: $showImportNodes) {
+            .fullScreenCover(isPresented: $showImportNodes) {
                 ImportNodesView().environmentObject(state)
             }
-            .sheet(isPresented: $showSubscriptionImport) {
+            .fullScreenCover(isPresented: $showSubscriptionImport) {
                 SubscriptionImportView()
                     .environmentObject(state)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
             }
-            .sheet(item: $editingGroup) { group in
+            .fullScreenCover(item: $editingGroup) { group in
                 GroupEditorView(editing: group).environmentObject(state)
             }
-            .sheet(isPresented: $showNewGroup) {
+            .fullScreenCover(isPresented: $showNewGroup) {
                 GroupEditorView(editing: nil).environmentObject(state)
             }
-            .sheet(isPresented: $showNodeManager) {
+            .fullScreenCover(isPresented: $showNodeManager) {
                 NodeManagerView().environmentObject(state)
             }
             .overlay(alignment: .bottom) {
@@ -509,17 +503,13 @@ struct ProxyListView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(.spring(response: 0.4, dampingFraction: 0.85),
-                       value: state.undoText != nil)
-            .sheet(item: $deletingNode) { node in
+            .fullScreenCover(item: $deletingNode) { node in
                 DeletePolicyView(name: node.name, isGroup: false)
                     .environmentObject(state)
-                    .presentationDetents([.medium, .large])
             }
-            .sheet(item: $deletingGroup) { group in
+            .fullScreenCover(item: $deletingGroup) { group in
                 DeletePolicyView(name: group.name, isGroup: true)
                     .environmentObject(state)
-                    .presentationDetents([.medium, .large])
             }
             .alert("提示", isPresented: Binding(
                 get: { editError != nil },
@@ -1202,7 +1192,7 @@ struct NodeDetailView: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showEditor) {
+            .fullScreenCover(isPresented: $showEditor) {
                 NodeEditorView(editing: node).environmentObject(state)
             }
         }

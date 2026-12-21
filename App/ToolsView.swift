@@ -44,21 +44,7 @@ struct ToolsView: View {
 
     private func toolLabel(_ title: String, subtitle: String,
                            systemImage: String, tint: Color) -> some View {
-        HStack(spacing: 10) {
-            OrbitIconBadge(systemImage: systemImage, tint: tint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Spacer(minLength: 8)
-        }
-        .frame(minHeight: OrbitButtonMetrics.iconHitSize)
-        .contentShape(Rectangle())
+        OrbitDirectoryRow(title: title, subtitle: subtitle,
+                          systemImage: systemImage, tint: tint)
     }
 }

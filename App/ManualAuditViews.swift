@@ -117,7 +117,7 @@ struct OverrideLayerView: View {
 struct ProxyQualityView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var traffic: TrafficState
-    @State private var renderLimit = 100
+    @State private var renderLimit = OrbitListPaging.nodePageSize
 
     /// 按策略聚合请求/失败数。ViewBuilder 里不能写 for 循环，
     /// 聚合放计算属性；只读已发布的内存记录，不做 IO。
@@ -178,7 +178,7 @@ struct ProxyQualityView: View {
                     OrbitShowMoreButton(
                         shown: renderLimit,
                         total: state.profile.proxies.count) {
-                        renderLimit += 100
+                        renderLimit += OrbitListPaging.nodePageSize
                     }
                 }
             } header: {

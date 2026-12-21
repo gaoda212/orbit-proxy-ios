@@ -24,11 +24,10 @@ struct LogView: View {
     /// 渲染上限（分页）：记录最多 500 条、日志最多 2000 条，
     /// 一次全量进 List 是滑动卡顿来源；先渲染一页，
     /// 底部「显示更多」逐页展开。过滤/搜索变化时重置。
-    @State private var recordRenderLimit = 100
-    @State private var logRenderLimit = 200
-    /// 滚动冻结（借鉴 Reka 的 live 列表模式）：用户开始
-    /// 滚动即冻结自动刷新，列表不再在手指下跳动/重排；
-    /// 点顶部横幅恢复 live 并立即刷新一次。
+    @State private var recordRenderLimit = OrbitListPaging.nodePageSize
+    @State private var logRenderLimit = OrbitListPaging.nodePageSize
+    /// 滚动冻结：滚动期间暂停自动刷新，列表不在手指下
+    /// 跳动/重排；停稳自动恢复并立即补刷一次。
     @State private var liveFrozen = false
     @State private var exportItem: ExportTextItem?
 
@@ -138,32 +137,6 @@ struct LogView: View {
                     .listRowSeparator(.hidden)
                 }
 
-                if liveFrozen {
-                    Section {
-                        Button {
-                            liveFrozen = false
-                            state.refreshTraffic()
-                            if segment == 1 { refreshLogs() }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "pause.circle.fill")
-                                    .foregroundStyle(OrbitTheme.warning)
-                                Text("已冻结实时更新 · 点按恢复")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Image(systemName: "play.circle")
-                                    .foregroundStyle(OrbitTheme.accent)
-                            }
-                            .frame(minHeight:
-                                OrbitButtonMetrics.secondaryHeight)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(
-                            OrbitTheme.warning.opacity(0.12))
-                    }
-                }
                 if segment == 0 {
                     requestSections(records)
                 } else {
@@ -171,24 +144,27 @@ struct LogView: View {
                 }
             }
             .orbitListStyle(accent: .orange)
-            // 滚动即冻结 live 刷新（与 List 滚动手势并行识别，
-            // 不拦截滚动本身）；恢复靠顶部横幅点按。
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 12)
-                    .onChanged { _ in
-                        if !liveFrozen { liveFrozen = true }
-                    })
+            // 滚动时冻结 live 刷新，停稳自动恢复并补刷
+            // （orbitScrollFreeze，iOS 18+；低版本靠下方
+            // 轮询节流与无变化不发布兜底）。
+            .orbitScrollFreeze($liveFrozen)
+            .onChange(of: liveFrozen) { frozen in
+                if !frozen {
+                    state.refreshTraffic()
+                    if segment == 1, !logPaused { refreshLogs() }
+                }
+            }
             .onChange(of: segment) { _ in
                 searchText = ""
-                recordRenderLimit = 100
-                logRenderLimit = 200
+                recordRenderLimit = OrbitListPaging.nodePageSize
+                logRenderLimit = OrbitListPaging.nodePageSize
             }
             .onChange(of: searchText) { _ in
-                recordRenderLimit = 100
-                logRenderLimit = 200
+                recordRenderLimit = OrbitListPaging.nodePageSize
+                logRenderLimit = OrbitListPaging.nodePageSize
             }
             .onChange(of: resultFilter) { _ in
-                recordRenderLimit = 100
+                recordRenderLimit = OrbitListPaging.nodePageSize
             }
             .navigationTitle(segment == 1 ? "运行日志" : "请求记录")
             .searchable(text: $searchText,
@@ -212,10 +188,8 @@ struct LogView: View {
             } message: {
                 Text("将删除全部请求记录，首页累计上行/下行流量一并清零。")
             }
-            .sheet(item: $detailRecord) { record in
+            .fullScreenCover(item: $detailRecord) { record in
                 TrafficRecordDetailView(record: record)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
             }
             .onAppear {
                 state.refreshTraffic()
@@ -233,7 +207,7 @@ struct LogView: View {
                     if segment == 1, !logPaused { refreshLogs() }
                 }
             }
-            .sheet(item: $exportItem) { item in
+            .fullScreenCover(item: $exportItem) { item in
                 NavigationStack {
                     ScrollView {
                         Text(item.text)
@@ -321,7 +295,7 @@ struct LogView: View {
                 if records.count > recordRenderLimit {
                     OrbitShowMoreButton(shown: recordRenderLimit,
                                         total: records.count) {
-                        recordRenderLimit += 100
+                        recordRenderLimit += OrbitListPaging.nodePageSize
                     }
                 }
             }
@@ -460,7 +434,7 @@ struct LogView: View {
                 if logs.count > logRenderLimit {
                     OrbitShowMoreButton(shown: logRenderLimit,
                                         total: logs.count) {
-                        logRenderLimit += 200
+                        logRenderLimit += OrbitListPaging.nodePageSize
                     }
                 }
             }
@@ -549,7 +523,7 @@ private struct LogEntryRow: View, Equatable {
     }
 }
 
-/// 导出文本 sheet 的 Identifiable 包装。id 用 UUID：
+/// 导出文本全屏页的 Identifiable 包装。id 用 UUID：
 /// 旧实现 id 含 text.hashValue，Binding get 每次 body
 /// 求值都把整份导出文本（可达数千行）哈希一遍。
 private struct ExportTextItem: Identifiable {

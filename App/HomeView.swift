@@ -85,6 +85,8 @@ struct HomeView: View {
     /// 一致，见 onChange）。
     @State private var outboundMode: OutboundMode =
         .normalized(SharedConfig.outboundMode())
+    /// 滚动中冻结流量/延迟刷新，停稳补刷（见 orbitScrollFreeze）。
+    @State private var isScrolling = false
 
     private var isBusy: Bool {
         vpn.status == .connecting || vpn.status == .reasserting
@@ -97,14 +99,39 @@ struct HomeView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                connectionSection
-                if state.profile.proxies.isEmpty {
-                    emptyNodesSection
+            // 首页只做连接，单列居中排布（状态 → 大电源钮 →
+            // 当前节点 → 规则/全局/直连 → 速率波形），不用
+            // List 把一切塞进一张卡：信息层平涂分卡，玻璃只
+            // 在电源钮与模式分段两个功能层控件上。
+            ScrollView {
+                VStack(spacing: 16) {
+                    statusHeader
+                    powerButton
+                    connectionInfo
+                    VStack(alignment: .leading, spacing: 6) {
+                        OutboundModeSegmented(profile: state.profile,
+                                              mode: $outboundMode)
+                        Text("切换出站模式后，运行中的隧道需重启连接生效。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    rateCard
+                    if let error = vpn.lastError {
+                        errorBanner(error)
+                    }
+                    if state.profile.proxies.isEmpty {
+                        emptyNodesSection
+                    }
                 }
+                .padding(.horizontal, OrbitTheme.pageMargin)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+                .frame(maxWidth: 640)
+                .frame(maxWidth: .infinity)
             }
-            .orbitListStyle(accent: vpn.isOn ? OrbitTheme.success
-                                             : OrbitTheme.accent)
+            .orbitScrollFreeze($isScrolling)
+            .orbitPageBackground(accent: vpn.isOn ? OrbitTheme.success
+                                                  : OrbitTheme.accent)
             .navigationTitle("首页")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -140,6 +167,14 @@ struct HomeView: View {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     if Task.isCancelled { break }
+                    // 滚动中冻结实时刷新，停稳由 onChange 补刷。
+                    guard !isScrolling else { continue }
+                    state.refreshTraffic()
+                    state.refreshLatencies()
+                }
+            }
+            .onChange(of: isScrolling) { scrolling in
+                if !scrolling {
                     state.refreshTraffic()
                     state.refreshLatencies()
                 }
@@ -154,16 +189,14 @@ struct HomeView: View {
                 else { return }
                 SharedConfig.saveOutboundMode(newMode.rawValue)
             }
-            .sheet(isPresented: $showNewNode) {
+            .fullScreenCover(isPresented: $showNewNode) {
                 NodeEditorView(editing: nil).environmentObject(state)
             }
-            .sheet(isPresented: $showSubscriptionImport) {
+            .fullScreenCover(isPresented: $showSubscriptionImport) {
                 SubscriptionImportView()
                     .environmentObject(state)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
             }
-            .sheet(isPresented: $showImportNodes) {
+            .fullScreenCover(isPresented: $showImportNodes) {
                 ImportNodesView().environmentObject(state)
             }
         }
@@ -172,7 +205,6 @@ struct HomeView: View {
     /// 无节点空状态（Hiddify/SFI 式）：首页只给两个动作，
     /// 不让用户先去别的 Tab 找入口。
     private var emptyNodesSection: some View {
-        Section {
             VStack(spacing: 10) {
                 Text("还没有节点").font(.headline)
                 Text("导入订阅，或手动新增一个节点后即可连接。")
@@ -188,56 +220,29 @@ struct HomeView: View {
                 .orbitSecondaryButton()
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-        }
+            .padding(16)
+            .orbitCard()
     }
 
-    // MARK: - 连接卡
+    // MARK: - 速率波形卡（平涂信息卡）
 
-    private var connectionSection: some View {
-        Section {
-            VStack(spacing: 16) {
-                statusHeader
-                powerButton
-                connectionInfo
-                VStack(alignment: .leading, spacing: 6) {
-                    OutboundModeSegmented(profile: state.profile,
-                                          mode: $outboundMode)
-                    Text("切换出站模式后，运行中的隧道需重启连接生效。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Divider()
-                rateRow
-                waveform
-                if let error = vpn.lastError {
-                    errorBanner(error)
-                }
-            }
-            .padding(20)
-            .frame(maxWidth: 760)
-            // 卡体平涂，不上玻璃：电源钮与模式分段已是功能层
-            // 玻璃，玻璃叠玻璃逐帧双重模糊，且大面积玻璃在
-            // 滚动/流量刷新时最贵。层级靠底色+细描边。
-            .background(RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
-                                         style: .continuous)
-                .fill(Color(uiColor: .secondarySystemGroupedBackground)))
-            .overlay(RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
-                                      style: .continuous)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5))
-            .frame(maxWidth: .infinity)
-            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
+    /// 速率 + 波形平涂信息卡：不可点按，不上玻璃；
+    /// 玻璃只留电源钮/模式分段等功能层。
+    private var rateCard: some View {
+        VStack(spacing: 12) {
+            rateRow
+            Divider()
+            waveform
         }
+        .padding(16)
+        .frame(maxWidth: .infinity)
+        .orbitCard()
     }
 
     /// 大电源钮：唯一主操作。iOS 26 交互液态玻璃圆，
     /// 低版本着色实心圆（LiquidGlass.swift）。无呼吸光晕/
     /// 投影/弹簧动画——常驻动画是持续合成，状态已由颜色、
-    /// 标题与状态点表达。视觉 112，命中区整钮 128。
+    /// 标题与状态点表达。视觉 128，命中区整钮 144。
     private var powerButton: some View {
         Button {
             Task { await vpn.toggle() }
@@ -249,13 +254,13 @@ struct HomeView: View {
                         .tint(.white)
                 } else {
                     Image(systemName: "power")
-                        .font(.system(size: 44, weight: .semibold))
+                        .font(.system(size: 50, weight: .semibold))
                         .foregroundStyle(.white)
                 }
             }
-            .frame(width: 112, height: 112)
-            .liquidGlassCircle(tint: powerTint, interactive: true)
             .frame(width: 128, height: 128)
+            .liquidGlassCircle(tint: powerTint, interactive: true)
+            .frame(width: 144, height: 144)
             .contentShape(Circle())
         }
         .buttonStyle(OrbitPressButtonStyle())
@@ -263,44 +268,41 @@ struct HomeView: View {
         .accessibilityValue(vpn.statusText)
     }
 
-    /// 大连接卡头部：状态大标题（已连接/未连接…）+ 随出站
-    /// 模式变化的副标题 + 连接时长。
+    /// 状态头（居中）：状态大标题 + 随出站模式变化的
+    /// 副标题 + 连接时长。延迟只在当前节点行显示一处。
     private var statusHeader: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 9) {
-                    OrbitStatusDot(
-                        color: vpn.isOn ? OrbitTheme.success : .secondary,
-                        pulsing: isBusy)
-                    Text(vpn.statusText)
-                        .font(.system(.largeTitle, design: .rounded)
-                            .weight(.bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                }
-                Text(modeSubtitle)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
+        VStack(spacing: 5) {
+            HStack(spacing: 9) {
+                OrbitStatusDot(
+                    color: vpn.isOn ? OrbitTheme.success : .secondary,
+                    pulsing: isBusy)
+                Text(vpn.statusText)
+                    .font(.system(.largeTitle, design: .rounded)
+                        .weight(.bold))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                if let since = vpn.connectedSince,
-                   vpn.status == .connected {
-                    // 不用 TimelineView 每秒重绘：流量轮询每
-                    // 2 秒刷新本页，时长随之更新足够。
-                    Text("已连接 \(formatDuration(Date().timeIntervalSince(since)))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(vpn.isOn ? "正在建立隧道…"
-                                  : "点按下方按钮开启代理")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                    .minimumScaleFactor(0.7)
             }
-            // 延迟只在下方当前节点卡显示一处，头部不重复。
-            Spacer()
+            Text(modeSubtitle)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .multilineTextAlignment(.center)
+            if let since = vpn.connectedSince,
+               vpn.status == .connected {
+                // 不用 TimelineView 每秒重绘：流量轮询每
+                // 2 秒刷新本页，时长随之更新足够。
+                Text("已连接 \(formatDuration(Date().timeIntervalSince(since)))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(vpn.isOn ? "正在建立隧道…"
+                              : "点按下方按钮开启代理")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(vpn.statusText)，\(modeSubtitle)")
     }
@@ -408,16 +410,11 @@ struct HomeView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
-            .padding(12)
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            // 平涂底 + 细描边与卡体分层，不上玻璃：
-            // 玻璃只留电源钮/模式分段等功能层。
-            .background(RoundedRectangle(cornerRadius: 16,
-                                         style: .continuous)
-                .fill(Color.primary.opacity(0.06)))
-            .overlay(RoundedRectangle(cornerRadius: 16,
-                                      style: .continuous)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
+            .padding(14)
+            .contentShape(RoundedRectangle(
+                cornerRadius: OrbitTheme.cardRadius, style: .continuous))
+            // 平涂信息卡，不上玻璃：玻璃只留电源钮/模式分段。
+            .orbitCard()
         }
         .buttonStyle(.plain)
         .contextMenu {

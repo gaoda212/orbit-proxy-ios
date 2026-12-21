@@ -379,21 +379,10 @@ struct OrbitToolLinkRow: View {
     var tint: Color = OrbitTheme.accent
 
     var body: some View {
-        HStack(spacing: 10) {
-            OrbitIconBadge(systemImage: systemImage, tint: tint,
-                           size: OrbitButtonMetrics.rowBadgeSize)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.medium))
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer()
-        }
-        .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title)，\(subtitle)")
+        OrbitDirectoryRow(title: title, subtitle: subtitle,
+                          systemImage: systemImage, tint: tint)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(title)，\(subtitle)")
     }
 }
 
@@ -987,6 +976,8 @@ struct RuleHitCountsView: View {
     @State private var total = 0
     @State private var searchText = ""
     @State private var showResetConfirm = false
+    /// 分页 60/页（规则可达数千条）。
+    @State private var renderLimit = OrbitListPaging.nodePageSize
 
     private var filtered: [RuleHitCountRow] {
         guard !searchText.isEmpty else { return rows }
@@ -1013,8 +1004,16 @@ struct RuleHitCountsView: View {
                         message: "换个关键词试试。",
                         tint: .blue)
                 } else {
-                    ForEach(visible) { row in
+                    ForEach(visible.prefix(renderLimit)) { row in
                         RuleHitCountRowView(row: row)
+                    }
+                    if renderLimit < visible.count {
+                        OrbitShowMoreButton(
+                            shown: renderLimit, total: visible.count) {
+                            renderLimit = OrbitListPaging
+                                .expandedLimit(current: renderLimit,
+                                               total: visible.count)
+                        }
                     }
                 }
             } header: {
@@ -1032,6 +1031,9 @@ struct RuleHitCountsView: View {
         .orbitListStyle(accent: .blue)
         .navigationTitle("规则命中计数")
         .searchable(text: $searchText, prompt: "搜索规则原文")
+        .onChange(of: searchText) { _ in
+            renderLimit = OrbitListPaging.nodePageSize
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { reload() } label: {

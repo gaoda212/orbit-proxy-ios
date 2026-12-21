@@ -41,7 +41,7 @@ struct RuleListView: View {
     /// 渲染上限：规则可达数千条，全量进 List 滑动卡；
     /// 先渲染 200 条，底部逐页展开（同请求/日志口径）。
     /// 搜索/筛选变化时重置；排序拖拽只作用于已展开范围。
-    @State private var renderLimit = 200
+    @State private var renderLimit = OrbitListPaging.nodePageSize
 
     private func loadToolData() {
         Task {
@@ -179,7 +179,7 @@ struct RuleListView: View {
                     if filtered.count > renderLimit {
                         OrbitShowMoreButton(shown: renderLimit,
                                             total: filtered.count) {
-                            renderLimit += 200
+                            renderLimit += OrbitListPaging.nodePageSize
                         }
                     }
                 } header: {
@@ -198,9 +198,9 @@ struct RuleListView: View {
             loadToolData()
         }
         .onChange(of: state.profileText) { _ in reloadEntries() }
-        .onChange(of: searchText) { _ in renderLimit = 200 }
-        .onChange(of: policyFilter) { _ in renderLimit = 200 }
-        .onChange(of: typeFilter) { _ in renderLimit = 200 }
+        .onChange(of: searchText) { _ in renderLimit = OrbitListPaging.nodePageSize }
+        .onChange(of: policyFilter) { _ in renderLimit = OrbitListPaging.nodePageSize }
+        .onChange(of: typeFilter) { _ in renderLimit = OrbitListPaging.nodePageSize }
         .navigationTitle("规则")
         .searchable(text: $searchText, prompt: "搜索类型、域名或策略")
         .toolbar {
@@ -283,10 +283,10 @@ struct RuleListView: View {
                 .accessibilityLabel("新增规则")
             }
         }
-        .sheet(item: $editingEntry) { entry in
+        .fullScreenCover(item: $editingEntry) { entry in
             RuleEditorView(editing: entry).environmentObject(state)
         }
-        .sheet(isPresented: $showNewRule) {
+        .fullScreenCover(isPresented: $showNewRule) {
             RuleEditorView(editing: nil).environmentObject(state)
         }
         .overlay(alignment: .bottom) {

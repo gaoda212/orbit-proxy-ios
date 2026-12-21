@@ -5,7 +5,7 @@ import UIKit
 //
 // 原则：
 // - 只用系统原生组件与材质：TabView / NavigationStack / List / Form /
-//   toolbar / sheet / searchable 在 iOS 26 SDK 下由系统自动套 Liquid Glass；
+//   toolbar / searchable 在 iOS 26 SDK 下由系统自动套 Liquid Glass；
 //   自定义玻璃只留功能层（电源钮、模式分段、工具栏图标钮、整行
 //   主/次按钮），走 LiquidGlass.swift 封装，低版本回退材质。
 //   信息卡/磁贴/胶囊/徽标一律平涂：成排玻璃逐帧模糊合成是
@@ -19,19 +19,24 @@ import UIKit
 // - 动画只留按压反馈一处短动画；无常驻呼吸、无数字滚动、
 //   无整屏渐变动画（持续合成 = 持续掉帧与耗电）。
 
-/// 全 App 共享的视觉常量。
+/// 全 App 共享的视觉常量（UI 全面重做后的唯一口径）。
+/// 配色：深空蓝主题 + 青绿下行/琥珀上行，全部语义色，
+/// 深浅色自动适配；信息层平涂，玻璃只在功能层
+/// （LiquidGlass.swift）。圆角三档：信息卡 24 / 按钮 16 /
+/// 图标徽标 9；页面边距 16、卡内边距 16、行距 12。
 enum OrbitTheme {
-    /// 主题色：Orbit 靛蓝（App 级 .tint 同步此色）。
-    static let accent = Color.indigo
-    static let download = Color.green
-    static let upload = Color.orange
-    static let success = Color.green
-    static let warning = Color.orange
-    static let danger = Color.red
+    /// 主题色：Orbit 深空蓝（App 级 .tint 同步此色）。
+    static let accent = Color(red: 0.10, green: 0.32, blue: 0.92)
+    static let download = Color(red: 0.02, green: 0.62, blue: 0.48)
+    static let upload = Color(red: 0.92, green: 0.55, blue: 0.08)
+    static let success = Color(red: 0.10, green: 0.66, blue: 0.36)
+    static let warning = Color(red: 0.92, green: 0.55, blue: 0.08)
+    static let danger = Color(red: 0.88, green: 0.22, blue: 0.24)
 
-    static let cardRadius: CGFloat = 20
-    static let iconBadgeRadius: CGFloat = 8
+    static let cardRadius: CGFloat = 24
+    static let iconBadgeRadius: CGFloat = 9
     static let pageSpacing: CGFloat = 12
+    static let pageMargin: CGFloat = 16
 }
 
 // MARK: - 按钮尺寸规范（全 App 唯一口径，禁止各写各的）
@@ -56,7 +61,7 @@ enum OrbitButtonMetrics {
     static let iconHitSize: CGFloat = 44
     /// 列表行图标徽标统一尺寸。
     static let rowBadgeSize: CGFloat = 28
-    static let cornerRadius: CGFloat = 14
+    static let cornerRadius: CGFloat = 16
 }
 
 extension View {
@@ -373,6 +378,90 @@ struct OrbitIconLabel: View {
             Text(title)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+        }
+    }
+}
+
+/// 一级/二级目录行（全 App 唯一目录语言）：图标徽标 +
+/// 标题 + 一句副标题 + 右侧状态/计数，整行命中高 44。
+/// 入口名必须等于目标页标题；同级目录只用这一行语言，
+/// 不与磁贴、开关、内嵌表单混排摊开。行内平涂无玻璃，
+/// chevron 由 NavigationLink 系统提供。
+struct OrbitDirectoryRow: View {
+    let title: String
+    var subtitle: String? = nil
+    let systemImage: String
+    var tint: Color = OrbitTheme.accent
+    var status: String? = nil
+    var statusTint: Color = .secondary
+    var count: Int? = nil
+
+    var body: some View {
+        HStack(spacing: 12) {
+            OrbitIconBadge(systemImage: systemImage, tint: tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 8)
+            if let status {
+                Text(status)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(statusTint)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            if let count {
+                Text("\(count)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule()
+                        .fill(Color.secondary.opacity(0.14)))
+            }
+        }
+        .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+        .contentShape(Rectangle())
+    }
+}
+
+/// 全屏页关闭钮（工具栏左上）：图标档视觉 36 / 命中 44，
+/// 功能层玻璃。全屏呈现（fullScreenCover）无下拉关闭，
+/// 每个全屏页必须有此钮或等价的「取消/完成」文字钮。
+struct OrbitCloseButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            OrbitToolbarIconLabel(systemImage: "xmark")
+        }
+        .accessibilityLabel("关闭")
+    }
+}
+
+extension View {
+    /// 滚动冻结：列表滚动期间把 isScrolling 置 true，
+    /// 调用处据此暂停实时刷新（流量/日志轮询），停稳后
+    /// 立即补刷一次——滚动时逐秒发布是掉帧主因之一。
+    /// iOS 18+ 用系统 onScrollPhaseChange；低版本无此
+    /// API，保持不冻结（刷新本身已节流且无变化不发布）。
+    @ViewBuilder
+    func orbitScrollFreeze(_ isScrolling: Binding<Bool>) -> some View {
+        if #available(iOS 18.0, *) {
+            onScrollPhaseChange { _, newPhase in
+                isScrolling.wrappedValue = newPhase != .idle
+            }
+        } else {
+            self
         }
     }
 }
@@ -1130,54 +1219,12 @@ struct OrbitEditorHeader: View {
     }
 }
 
-// MARK: - 可发现性组件（宫格磁贴 / 玻璃分段 / 玻璃圆钮）
+// MARK: - 功能层组件（玻璃分段 / 玻璃圆钮）
 //
-// 配置页编辑宫格、诊断瓷砖共用 OrbitGlassActionTile（平涂）；
 // 出站模式与请求/运行日志共用 OrbitGlassSegmentedControl；
-// 各页右上新增入口共用 OrbitGlassPlusLabel。后两者是功能层
-// 玻璃（LiquidGlass.swift），磁贴成排出现只平涂。
-
-/// 宫格磁贴：平涂卡 + 图标圆 + 标题 + 副标题/计数。
-/// 本身不带动作，调用处套 Button / NavigationLink（.plain）。
-struct OrbitGlassActionTile: View {
-    let title: String
-    var subtitle: String?
-    let systemImage: String
-    var tint: Color = OrbitTheme.accent
-    var compact = false
-
-    var body: some View {
-        VStack(spacing: compact ? 6 : 8) {
-            Image(systemName: systemImage)
-                .font(.system(size: compact ? 19 : 22, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: compact ? 44 : 52, height: compact ? 44 : 52)
-                // 图标平涂圆底（宫格一屏十余块，不上玻璃）。
-                .background(Circle().fill(tint.opacity(0.16)))
-            Text(title)
-                .font(compact ? .caption.weight(.semibold)
-                              : .subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            if let subtitle {
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-        }
-        .frame(maxWidth: .infinity, minHeight: compact ? 96 : 112)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 10)
-        .orbitCard(tint: tint.opacity(0.30))
-        .contentShape(RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
-                                       style: .continuous))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(subtitle.map { "\(title)，\($0)" } ?? title)
-    }
-}
+// 各页右上新增入口共用 OrbitGlassPlusLabel。两者是功能层
+// 玻璃（LiquidGlass.swift）；目录一律同级行（OrbitDirectoryRow），
+// 不再有宫格磁贴与目录行混排。
 
 /// 玻璃胶囊分段控件（功能层）：整条玻璃胶囊 + 选中项
 /// 着色实心胶囊，高 44、每项命中 44，带图标与计数徽标。

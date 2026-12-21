@@ -120,6 +120,8 @@ struct DiagnosticsView: View {
     /// 重数据刷新节流：流量 2 秒一刷（图表/结论），
     /// 日志/DNS/命中/用量等文件读取 10 秒一刷。
     @State private var heavyRefreshTick = 0
+    /// 滚动中冻结 2 秒轮询，停稳补刷。
+    @State private var isScrolling = false
     @State private var heavyInFlight = false
 
     private var dnsConfig: DNSConfig {
@@ -179,6 +181,10 @@ struct DiagnosticsView: View {
             scriptSection
         }
         .orbitListStyle(accent: .teal)
+        .orbitScrollFreeze($isScrolling)
+        .onChange(of: isScrolling) { scrolling in
+            if !scrolling { refresh() }
+        }
         .navigationTitle("诊断")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -212,7 +218,7 @@ struct DiagnosticsView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 if Task.isCancelled { break }
-                refresh()
+                if !isScrolling { refresh() }
             }
         }
     }
@@ -925,7 +931,6 @@ struct EngineStatusCard: View {
         .frame(maxWidth: 760, alignment: .leading)
         .orbitCard(tint: memoryColor.opacity(0.18))
         .frame(maxWidth: .infinity)
-        .animation(.easeInOut(duration: 0.35), value: primaryMemoryMB)
         .task(id: isConnected) {
             appMemoryMB = MemoryGuard.footprintMB()
             while !Task.isCancelled {

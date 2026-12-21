@@ -43,7 +43,7 @@ struct SectionEntriesView: View {
     @State private var entriesVersion = 0
     /// 渲染上限（域名映射等段可达数千条）：先 200 条，
     /// 底部逐页展开；搜索变化重置（同规则页口径）。
-    @State private var renderLimit = 200
+    @State private var renderLimit = OrbitListPaging.nodePageSize
 
     /// 解析代次：后台解析回来时文本已变则丢弃旧结果。
     @State private var reloadGeneration = 0
@@ -110,7 +110,7 @@ struct SectionEntriesView: View {
                     if filtered.count > renderLimit {
                         OrbitShowMoreButton(shown: renderLimit,
                                             total: filtered.count) {
-                            renderLimit += 200
+                            renderLimit += OrbitListPaging.nodePageSize
                         }
                     }
                 } header: {
@@ -124,7 +124,7 @@ struct SectionEntriesView: View {
         .orbitListStyle(accent: tint)
         .onAppear { reloadEntries() }
         .onChange(of: state.profileText) { _ in reloadEntries() }
-        .onChange(of: searchText) { _ in renderLimit = 200 }
+        .onChange(of: searchText) { _ in renderLimit = OrbitListPaging.nodePageSize }
         .navigationTitle(title)
         .searchable(text: $searchText, prompt: "搜索")
         .toolbar {
@@ -139,12 +139,12 @@ struct SectionEntriesView: View {
                 .accessibilityLabel("新增\(title)")
             }
         }
-        .sheet(item: $editingEntry) { entry in
+        .fullScreenCover(item: $editingEntry) { entry in
             SectionEntryEditorView(title: title, section: section,
                                    example: example, editing: entry)
                 .environmentObject(state)
         }
-        .sheet(isPresented: $showNew) {
+        .fullScreenCover(isPresented: $showNew) {
             SectionEntryEditorView(title: title, section: section,
                                    example: example, editing: nil)
                 .environmentObject(state)
@@ -542,7 +542,7 @@ struct PanelEditorListView: View {
                 .accessibilityLabel("新增信息面板条目")
             }
         }
-        .sheet(isPresented: $showNew) {
+        .fullScreenCover(isPresented: $showNew) {
             SectionEntryEditorView(title: "信息面板条目", section: "Panel",
                                    example: Self.example, editing: nil)
                 .environmentObject(state)
@@ -661,6 +661,9 @@ struct MITMEditorView: View {
     @EnvironmentObject var state: AppState
     @State private var newHostname = ""
     @State private var editError: String?
+    /// 域名分页 60/页（可达数百）。
+    @State private var hostnameRenderLimit =
+        OrbitListPaging.nodePageSize
 
     private var mitm: MITMConfig { state.profile.mitm }
 
@@ -682,7 +685,8 @@ struct MITMEditorView: View {
                     Text("尚未添加域名，在下方输入后点「添加」。")
                         .foregroundStyle(.secondary)
                 }
-                ForEach(mitm.hostnames, id: \.self) { hostname in
+                ForEach(mitm.hostnames.prefix(hostnameRenderLimit),
+                        id: \.self) { hostname in
                     HStack(spacing: 10) {
                         Image(systemName: hostname.hasPrefix("-")
                               ? "minus.circle" : "checkmark.circle")
@@ -695,6 +699,16 @@ struct MITMEditorView: View {
                     }
                 }
                 .onDelete(perform: deleteHostnames)
+                if hostnameRenderLimit < mitm.hostnames.count {
+                    OrbitShowMoreButton(
+                        shown: hostnameRenderLimit,
+                        total: mitm.hostnames.count) {
+                        hostnameRenderLimit = OrbitListPaging
+                            .expandedLimit(
+                                current: hostnameRenderLimit,
+                                total: mitm.hostnames.count)
+                    }
+                }
                 HStack(spacing: 8) {
                     TextField("域名，如 *.example.com 或 -api.example.com",
                               text: $newHostname)

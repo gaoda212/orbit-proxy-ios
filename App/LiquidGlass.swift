@@ -4,7 +4,7 @@ import SwiftUI
 //
 // 设计原则：
 // 1. 系统原生组件（TabView 标签栏、NavigationStack 导航栏、toolbar、
-//    sheet、searchable、List/Form、Menu、Picker 等）不做任何自绘仿玻璃处理，
+//    searchable、List/Form、Menu、Picker 等）不做任何自绘仿玻璃处理，
 //    只要用 iOS 26 SDK（Xcode 26+）编译，系统会自动套用 Liquid Glass；
 //    用旧 SDK 编译或运行在旧系统上时则保持原有原生外观。
 // 2. 只有自定义的「功能层」元素才显式调用 iOS 26 的 glassEffect /

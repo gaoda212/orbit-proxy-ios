@@ -104,33 +104,25 @@ struct ProfileView: View {
             } message: {
                 Text("当前配置将被内置示例（占位节点）覆盖；覆盖前会留版本快照，可在配置库恢复。")
             }
-            .sheet(isPresented: $showSubscriptionImport) {
+            .fullScreenCover(isPresented: $showSubscriptionImport) {
                 SubscriptionImportView()
                     .environmentObject(state)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
             }
-            .sheet(isPresented: $showManagedImport) {
+            .fullScreenCover(isPresented: $showManagedImport) {
                 ManagedProfileImportView()
                     .environmentObject(state)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
             }
-            .sheet(item: $editingModule) { module in
+            .fullScreenCover(item: $editingModule) { module in
                 ModuleTextEditorView(module: module)
                     .environmentObject(state)
             }
-            .sheet(isPresented: $showURLImport) {
+            .fullScreenCover(isPresented: $showURLImport) {
                 ProfileURLImportView()
                     .environmentObject(state)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
             }
-            .sheet(isPresented: $showModuleImport) {
+            .fullScreenCover(isPresented: $showModuleImport) {
                 ModuleImportView()
                     .environmentObject(state)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
             }
             .alert("新建配置", isPresented: $showNewProfile) {
                 TextField("配置名称", text: $newProfileName)
@@ -286,7 +278,7 @@ struct ProfileView: View {
                     total: state.issues.count) {
                     issueRenderLimit = OrbitListPaging.expandedLimit(
                         current: issueRenderLimit,
-                        total: state.issues.count, pageSize: 50)
+                        total: state.issues.count, pageSize: OrbitListPaging.nodePageSize)
                 }
             }
         } header: {
@@ -890,38 +882,9 @@ struct ProfileView: View {
                             systemImage: String, tint: Color,
                             count: Int? = nil,
                             showsChevron: Bool = false) -> some View {
-        HStack(spacing: 10) {
-            OrbitIconBadge(systemImage: systemImage, tint: tint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Spacer(minLength: 8)
-            if let count {
-                Text("\(count)")
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.secondary.opacity(0.12)))
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            if showsChevron {
-                // 打开 sheet 的按钮行补系统同款 chevron，
-                // 与 push 行 affordance 一致（不靠猜能不能点）。
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .frame(minHeight: OrbitButtonMetrics.iconHitSize)
-        .contentShape(Rectangle())
+        OrbitDirectoryRow(title: title, subtitle: subtitle,
+                          systemImage: systemImage, tint: tint,
+                          count: count)
     }
 
     private func emptyRow(systemImage: String, tint: Color,
@@ -1154,33 +1117,10 @@ struct ContentEditView: View {
     }
 
     private func entryRow(_ entry: Entry) -> some View {
-        HStack(spacing: 10) {
-            OrbitIconBadge(systemImage: entry.systemImage,
-                           tint: entry.tint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(entry.title)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(entry.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Spacer(minLength: 4)
-            if let count = entry.count {
-                Text("\(count)")
-                    .font(.caption.monospacedDigit()
-                        .weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(
-                        Color.secondary.opacity(0.12)))
-            }
-        }
-        .frame(minHeight: OrbitButtonMetrics.iconHitSize)
-        .contentShape(Rectangle())
+        OrbitDirectoryRow(title: entry.title,
+                          subtitle: entry.subtitle,
+                          systemImage: entry.systemImage,
+                          tint: entry.tint, count: entry.count)
     }
 
     /// 目录唯一跳转表：入口 id -> 目标页（与上方 catalog
@@ -1325,7 +1265,7 @@ struct ProfileEditView: View {
     /// 每次按键全量解析整份配置数遍，编辑大配置必卡。
     @State private var draftIssues: [ProfileIssue] = []
     /// 校验问题列表分页上限（坏配置可达数千条）。
-    @State private var draftIssueRenderLimit = 50
+    @State private var draftIssueRenderLimit = OrbitListPaging.nodePageSize
     @State private var draftErrorCount = 0
     @State private var draftLineCount = 1
 
@@ -1364,9 +1304,8 @@ struct ProfileEditView: View {
             .font(.caption)
             .padding(.horizontal)
             .padding(.vertical, 8)
-            .background(.ultraThinMaterial)
-            .animation(.spring(response: 0.35, dampingFraction: 0.8),
-                       value: isDirty)
+            // 平涂底：材质/玻璃只在 LiquidGlass.swift 功能层。
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
 
             Divider()
 
@@ -1408,7 +1347,7 @@ struct ProfileEditView: View {
                                 OrbitListPaging.expandedLimit(
                                     current: draftIssueRenderLimit,
                                     total: draftIssues.count,
-                                    pageSize: 50)
+                                    pageSize: OrbitListPaging.nodePageSize)
                         }
                     }
                 }
