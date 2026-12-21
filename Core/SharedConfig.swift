@@ -327,12 +327,27 @@ public enum SharedConfig {
         }
     }
 
+    /// 出站模式变更通知（Darwin，App/快捷指令 -> Tunnel）：
+    /// 与配置热重载分开，隧道只更新引擎模式、不整表重载，
+    /// 首页切规则/全局/直连立即生效，无需重启连接。
+    public static let outboundModeChangedNotification =
+        "com.example.orbit.outboundModeChanged"
+
     /// 出站模式（rule/direct/global-proxy），脚本 $surge 设置。
     public static func outboundMode() -> String {
         defaults?.string(forKey: outboundModeKey) ?? "rule"
     }
     public static func saveOutboundMode(_ mode: String) {
+        let changed = outboundMode() != mode
         defaults?.set(mode, forKey: outboundModeKey)
+        if changed {
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(
+                    rawValue: outboundModeChangedNotification
+                        as CFString),
+                nil, nil, true)
+        }
     }
 
     // MARK: 网络快照（App/Tunnel 写，另一进程读）

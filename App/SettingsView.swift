@@ -16,7 +16,7 @@ struct SettingsView: View {
     @State private var showClearLatencyConfirm = false
     @State private var networkSnapshot = NetworkInfoProvider.shared.current()
     @State private var loglevel: String = "notify"
-    @State private var showRejectErrorPage = true
+    @State private var showRejectErrorPage = false
     @State private var rpcMessage: String?
     @State private var integritySummary = "未配置（只记录）"
 
@@ -87,9 +87,11 @@ struct SettingsView: View {
                 networkSnapshot = NetworkInfoProvider.shared.current()
                 loglevel = state.profile.general["loglevel"]
                     ?? "notify"
+                // 手册默认 false（运行时 LocalProxyServer
+                // 同口径）：未配置显示关，显式 true 才开。
                 showRejectErrorPage = state.profile.general[
                     "show-error-page-for-reject"]?.lowercased()
-                    != "false"
+                    == "true"
                 integritySummary = IntegrityGuard
                     .currentReport().verdict.summary
             }
@@ -261,7 +263,7 @@ struct SettingsView: View {
                 // 同上：onAppear 同步不回写配置。
                 guard (state.profile.general[
                         "show-error-page-for-reject"]?.lowercased()
-                        != "false") != value else { return }
+                        == "true") != value else { return }
                 if let error = state.setGeneralValue(
                     key: "show-error-page-for-reject",
                     value: value ? "true" : "false") {
@@ -613,8 +615,10 @@ struct AboutView: View {
 
     private var limitsSection: some View {
         Section {
-            Text("TCP 以系统 HTTP/HTTPS 代理路径为主，UDP 已做 TUN 包级中继；"
-                 + "不经系统代理的 TCP 与原生 IPv6 仍绕过/被丢弃，完整转发需 tun2socks 类内核。")
+            Text("TCP 走系统 HTTP/HTTPS 代理与 Rust tun2socks TUN 内核"
+                 + "（[General] tun2socks=false 可关，关后不经系统代理的 TCP 被丢弃）；"
+                 + "UDP 做 TUN 包级中继。Snell v6 default 与 ShadowQUIC 无公开规范，"
+                 + "为实验性/明确报错，不冒充完整实现。")
                 .font(.footnote).foregroundStyle(.secondary)
             Text("测速默认 TCP 握手延迟，可在「设置 > 连接与测速」切换为经代理 HTTP（generate_204）全程延迟。")
                 .font(.footnote).foregroundStyle(.secondary)
@@ -712,14 +716,16 @@ struct AutomationSettingsView: View {
     }
 
     private static let endpoints = [
-        "GET  /v1/profiles/current",
-        "GET  /v1/policy_groups",
-        "POST /v1/policy_groups/select",
+        "GET  /v1/profiles/current · /v1/profiles/sections",
+        "GET  /v1/policies · /v1/policy_groups",
+        "POST /v1/policy_groups/select · /v1/policies/test",
         "GET/POST /v1/outbound",
-        "GET  /v1/traffic",
-        "GET  /v1/requests/recent",
-        "POST /v1/dns/flush",
-        "GET/POST /v1/modules",
+        "GET  /v1/traffic · /v1/traffic/speed",
+        "GET  /v1/requests/recent · /v1/requests/active",
+        "GET  /v1/dns · POST /v1/dns/flush",
+        "GET/POST /v1/modules · /v1/features/<name>",
+        "POST /v1/scripting/evaluate · /v1/mcp（需启用）",
+        "GET  /v1/metrics · /v1/events · /v1/geoip",
     ]
 
     private var widgetSection: some View {

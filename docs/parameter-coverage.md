@@ -1,6 +1,6 @@
 # 参数编辑覆盖清单
 
-更新：2026-12-21（菜单分级：五 Tab 首页｜策略｜配置｜工具｜设置；设置纯五行目录；危险操作在配置库底部；校验报告行点按直达编辑配置出错行）。原则：所有可编辑参数都有 UI 入口与编辑界面，
+更新：2026-12-22（全盘检查：出站模式热生效、节点编辑补齐 AnyTLS/SSR/SSH/MASQUE/Naive/ShadowQUIC/H2-CONNECT/SOCKS5-TLS 凭据入口、规则编辑补齐 DOMAIN-REGEX/HOSTNAME-TYPE/SUBNET/CELLULAR-*/PROCESS-NAME 等类型、REJECT 变体回写不丢、通用参数默认开与 iOS 不支持开关标注）。菜单分级：五 Tab 首页｜策略｜配置｜工具｜设置。原则：所有可编辑参数都有 UI 入口与编辑界面，
 文本编辑器只是兜底；原生配置格式为 Surge 风格段落文本
 （[General]/[Proxy]/[Rule]…），不用 YAML 存储/编辑，
 Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的

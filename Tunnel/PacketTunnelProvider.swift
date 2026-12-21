@@ -556,6 +556,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             },
             SharedConfig.profileChangedNotification as CFString,
             nil, .deliverImmediately)
+        // 出站模式单独通知：只更新引擎模式（新连接立即按
+        // 新模式判定，已建立连接不受影响），不整表重载。
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let provider = Unmanaged<PacketTunnelProvider>
+                    .fromOpaque(observer).takeUnretainedValue()
+                let mode = SharedConfig.outboundMode()
+                provider.engine?.outboundMode = mode
+                OrbitLog.info(.profile,
+                              "出站模式已切换为 \(mode)（热生效）")
+            },
+            SharedConfig.outboundModeChangedNotification as CFString,
+            nil, .deliverImmediately)
     }
 
     /// LocalAPI 实时上下文：DNS flush/统计、配置重载、

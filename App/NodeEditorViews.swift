@@ -96,7 +96,7 @@ struct NodeEditorView: View {
                     ("heartbeat-interval", "心跳间隔 ms", false)]
         case .snell:
             return [("psk", "PSK", true),
-                    ("version", "版本（4/5）", false),
+                    ("version", "版本（4/5，6 实验性）", false),
                     ("obfs", "混淆 obfs（http/tls）", false),
                     ("obfs-host", "混淆域名", false)]
         case .wireguard:
@@ -155,7 +155,8 @@ struct NodeEditorView: View {
         }
         if kind == .trojan { specs.append(("ws", "WebSocket")) }
         if [.trojan, .vless, .vmess, .hysteria2, .tuic, .https,
-            .trusttunnel].contains(kind) {
+            .trusttunnel, .anytls, .naive, .masque, .h2Connect,
+            .socks5TLS, .shadowquic].contains(kind) {
             specs.append(("skip-cert-verify", "跳过证书校验"))
         }
         if ![.direct, .reject, .wireguard, .tailscale].contains(kind) {
@@ -168,11 +169,20 @@ struct NodeEditorView: View {
         ![.direct, .reject, .wireguard, .tailscale].contains(kind)
     }
     private var needsUsername: Bool {
-        [.socks5, .http, .https, .trusttunnel].contains(kind)
+        // 与 SurgeParser 必填/运行时消费口径一致：ssh 必填
+        // 用户名，masque/naive/h2-connect/socks5-tls 的
+        // Basic/代理认证用户名可选但须有入口填写。
+        [.socks5, .http, .https, .trusttunnel, .ssh, .masque,
+         .naive, .h2Connect, .socks5TLS].contains(kind)
     }
     private var needsPassword: Bool {
+        // anytls/ssr 解析必填 password，ssh 密码与私钥二选一，
+        // 其余为认证密码；此前这些协议表单无密码入口，
+        // 只能靠高级参数手写 password= 才能建出来。
         [.ss, .trojan, .hysteria2, .tuic, .trusttunnel,
-         .socks5, .http, .https].contains(kind)
+         .socks5, .http, .https, .anytls, .ssr, .ssh, .masque,
+         .naive, .shadowquic, .h2Connect, .socks5TLS]
+            .contains(kind)
     }
 
     var body: some View {
@@ -322,8 +332,7 @@ struct NodeEditorView: View {
             // wg-*/ts-* 段内容不进表单，避免误改密钥结构。
             if key.hasPrefix("wg-") || key.hasPrefix("ts-") { continue }
             if toggleSpecs(for: node.kind).contains(where: { $0.key == key }) {
-                toggles[key] = ["true", "1", "yes"]
-                    .contains(value.lowercased())
+                toggles[key] = ProxyNode.isTruthyOption(value)
             } else if knownKeys.contains(key) {
                 fields[key] = value
             } else {
@@ -331,6 +340,19 @@ struct NodeEditorView: View {
             }
         }
         extraOptions = extra.joined(separator: "\n")
+        // 旧写法位置：uuid 只在 username（vmess Surge 写法）、
+        // snell psk 只在 password 时，表单字段为空会误以为
+        // 没填、保存即丢；载入时归位到协议字段。
+        if [.vless, .vmess, .tuic].contains(node.kind),
+           (fields["uuid"] ?? "").isEmpty,
+           let user = node.username, !user.isEmpty {
+            fields["uuid"] = user
+        }
+        if node.kind == .snell,
+           (fields["psk"] ?? "").isEmpty,
+           let pass = node.password, !pass.isEmpty {
+            fields["psk"] = pass
+        }
     }
 
     private func save() {
@@ -385,8 +407,10 @@ struct NodeEditorView: View {
             host: needsHostPort
                 ? host.trimmingCharacters(in: .whitespaces) : nil,
             port: needsHostPort ? Int(port) : nil,
-            username: username.isEmpty ? nil : username,
-            password: password.isEmpty ? nil : password,
+            username: needsUsername && !username.isEmpty
+                ? username : nil,
+            password: needsPassword && !password.isEmpty
+                ? password : nil,
             options: options)
         var newText = ProfileTextEditor.upsertNamed(
             section: "Proxy",

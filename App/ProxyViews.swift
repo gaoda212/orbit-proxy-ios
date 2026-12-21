@@ -62,10 +62,6 @@ struct ProxyListView: View {
         return Set(names)
     }
 
-    private func isExpanded(_ group: ProxyGroup) -> Bool {
-        !searchText.isEmpty || expandedGroups.contains(group.name)
-    }
-
     private func toggleGroup(_ group: ProxyGroup) {
         var names = expandedGroups
         if names.contains(group.name) {
@@ -112,6 +108,9 @@ struct ProxyListView: View {
         /// 折叠摘要（当前选中/成员数/延迟摘要），派生时
         /// 一次算齐，摘要行 body 只读字典。
         var summaryByGroup: [String: GroupSummary]
+        /// 已展开组集合（派生时解码一次；行 body 不再
+        /// 每行 JSON 解码 expandedGroupsRaw）。
+        var expandedGroups: Set<String>
     }
 
     private struct GroupSummary: Equatable {
@@ -165,6 +164,7 @@ struct ProxyListView: View {
 
     private func computeDerived() -> Derived {
         let groups = filteredGroups
+        let expanded = expandedGroups
         var nodeByName = Dictionary(
             state.profile.proxies.map { ($0.name, $0) },
             uniquingKeysWith: { first, _ in first })
@@ -209,7 +209,8 @@ struct ProxyListView: View {
                 fastestLatency: fastestLatency)
             // 折叠组不排序/不建成员行（长列表滚动热点）；
             // 展开或搜索时才算成员与子组出口。
-            guard isExpanded(group) else { continue }
+            guard !searchText.isEmpty
+                || expanded.contains(group.name) else { continue }
             let members = sortedMembers(group, groupNames: allGroupNames)
             membersByGroup[group.name] = members
             for member in members where groupByName[member] != nil {
@@ -235,7 +236,8 @@ struct ProxyListView: View {
                        resolvedByGroup: resolvedByGroup,
                        resolvedByMember: resolvedByMember,
                        subtitleByNodeName: subtitleByNodeName,
-                       summaryByGroup: summaryByGroup)
+                       summaryByGroup: summaryByGroup,
+                       expandedGroups: expanded)
     }
 
     private var content: some View {
@@ -530,7 +532,8 @@ struct ProxyListView: View {
     @ViewBuilder
     private func groupSection(_ group: ProxyGroup,
                               data: Derived) -> some View {
-        let expanded = isExpanded(group)
+        let expanded = !searchText.isEmpty
+            || data.expandedGroups.contains(group.name)
         Section {
             groupSummaryRow(group, data: data,
                             expanded: expanded)

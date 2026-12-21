@@ -908,10 +908,10 @@ struct GeneralSettingsEditorView: View {
         ("encrypted-dns-follow-outbound-mode", "加密 DNS 跟随出站模式"),
         ("encrypted-dns-skip-cert-verification", "加密 DNS 跳过证书校验"),
         ("disable-geoip-db-auto-update", "禁用 GeoIP 自动更新"),
-        ("icmp-forwarding", "ICMP 转发"),
+        ("icmp-forwarding", "ICMP 转发（iOS 不支持）"),
         ("exclude-simple-hostnames", "排除简单主机名"),
         ("proxy-restricted-to-lan", "代理限局域网"),
-        ("gateway-restricted-to-lan", "网关限局域网"),
+        ("gateway-restricted-to-lan", "网关限局域网（iOS 不支持）"),
         ("udp-priority", "UDP 优先"),
         ("show-error-page-for-reject", "REJECT 显示错误页"),
         ("http-api-tls", "HTTP API TLS"),
@@ -922,7 +922,7 @@ struct GeneralSettingsEditorView: View {
         ("allow-hotspot-access", "允许热点访问"),
         ("wifi-assist", "Wi-Fi Assist"),
         ("all-hybrid", "全 Hybrid"),
-        ("hide-vpn-icon", "隐藏 VPN 图标"),
+        ("hide-vpn-icon", "隐藏 VPN 图标（iOS 不支持）"),
         ("include-all-networks", "包含所有网络"),
         ("include-local-networks", "包含本地网络"),
         ("include-apns", "包含 APNs"),
@@ -935,6 +935,16 @@ struct GeneralSettingsEditorView: View {
     /// 处理 UDP 包），tun2socks 默认启用 Rust 内核。
     private static let defaultOnToggleKeys: Set<String> = [
         "tun2socks", "udp-priority",
+        // 手册/运行时默认开：缺省显示开，显式 false 才关
+        // （PacketTunnelProvider / LocalProxyServer 同口径）。
+        "exclude-simple-hostnames", "proxy-restricted-to-lan",
+    ]
+    /// iOS 无公开 API、运行时明确忽略的键：表单里禁用
+    /// 并标注，不假装开关有效（原文仍可在全部参数里改，
+    /// 校验报告会警告）。
+    private static let unsupportedToggleKeys: Set<String> = [
+        "icmp-forwarding", "gateway-restricted-to-lan",
+        "hide-vpn-icon",
     ]
     @State private var blockQUIC: String = "per-policy"
 
@@ -976,12 +986,14 @@ struct GeneralSettingsEditorView: View {
                 }
                 ForEach(Self.toggleFields, id: \.key) { field in
                     Toggle(field.label, isOn: toggleBinding(field.key))
+                        .disabled(Self.unsupportedToggleKeys
+                            .contains(field.key))
                 }
             } header: {
                 OrbitSectionHeader(title: "开关", systemImage: "switch.2",
                                    tint: .teal)
             } footer: {
-                Text("「UDP 优先」与「Rust tun2socks 内核」默认开：UDP 优先（游戏模式）在高负载、包处理延迟时优先处理 UDP 包，关闭后按到达顺序处理。")
+                Text("「UDP 优先」「Rust tun2socks 内核」「排除简单主机名」「代理限局域网」默认开。标注 iOS 不支持的开关在 iOS 上无公开 API，运行时忽略并在校验报告中警告。")
             }
             Section {
                 Button {

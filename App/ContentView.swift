@@ -48,7 +48,7 @@ struct ContentView: View {
             switch self {
             case .home: return "house"
             case .proxy: return "point.3.connected.trianglepath.dotted"
-            case .logs: return "wrench.and.screwdriver.fill"
+            case .logs: return "wrench.and.screwdriver"
             case .profile: return "doc.text"
             case .settings: return "gearshape"
             }

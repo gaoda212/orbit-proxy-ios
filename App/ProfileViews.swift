@@ -1150,13 +1150,13 @@ struct ContentEditView: View {
             SectionEntriesView(
                 title: "IP 改写", section: "IP Rewrite",
                 systemImage: "arrow.left.arrow.right", tint: .cyan,
-                example: "1.2.3.4 = 5.6.7.8",
-                footer: "目标 IP 字面量改写，可带端口。")
+                example: "203.0.113.0/24 = reject",
+                footer: "手册语义：CIDR/IP = reject 或 drop，在 TUN 入口首命中拒绝/丢弃；reflect 已移除（接受但无效果）。")
         case "keystore":
             SectionEntriesView(
                 title: "密钥库", section: "Keystore",
                 systemImage: "key.fill", tint: .orange,
-                example: "my-cert = <base64>",
+                example: "my-cert = type=p12, base64=<PKCS#12 base64>, password=<口令>",
                 footer: "证书/密钥条目；列表已遮罩显示，点按条目编辑原文；敏感值请勿提交公开仓库。",
                 allowToggle: false, allowReorder: false,
                 maskValues: true)
@@ -1164,15 +1164,15 @@ struct ContentEditView: View {
             SectionEntriesView(
                 title: "SSID 策略", section: "SSID Setting",
                 systemImage: "wifi", tint: .blue,
-                example: "HomeWiFi = Proxy",
-                footer: "按 Wi-Fi SSID 切换策略（iOS 取 SSID 受限，见校验警告）。",
+                example: "SSID:HomeWiFi suspend=true",
+                footer: "按网络覆盖参数：SSID:<名> / BSSID:<地址> / TYPE:CELLULAR 后接 suspend=true、dns-server=… 等；裸 SSID 名旧写法亦可。iOS 取 SSID 受限，见设置页说明。",
                 allowToggle: false, allowReorder: false)
         case "mtproto":
             SectionEntriesView(
                 title: "MTProto", section: "MTProto",
                 systemImage: "paperplane.fill", tint: .indigo,
                 example: "port = 8443\nsecret = dd<32位hex>",
-                footer: "内置 MTProto 服务端（本机 Telegram 客户端连 127.0.0.1:port）：必填 port 与 secret（32 位 hex，可 dd 前缀；ee FakeTLS 不支持）；可选 interface / ipv6 / dc-config-url / enabled。列表已遮罩 secret，点按条目编辑原文；改后需重启连接生效。",
+                footer: "内置 MTProto 服务端（本机 Telegram 客户端连 127.0.0.1:port）：必填 port 与 secret（32 位 hex，可 dd 前缀；ee FakeTLS 不支持）；可选 interface / ipv6 / dc-config-url / enabled。列表已遮罩 secret，点按条目编辑原文；保存后热重载监听（删除/禁用即停）。",
                 allowToggle: false, allowReorder: false,
                 maskValues: true)
         case "override":

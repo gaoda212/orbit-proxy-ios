@@ -201,3 +201,27 @@ ech-config 映射 Hy2/TUIC。新增 Tests/FeatureGapTests.swift。
 5. Mac 专属（gateway/DHCP/process 规则/CLI/Dashboard/Ponte/
    Port Forwarding 局域网监听/Snell Server/MTProto/external）
    iOS 多不可行，解析保留、校验警告，不假装可用。
+
+
+## 十一、2026-12-22 全盘检查修复
+
+- 出站模式（首页/诊断/快捷指令/脚本/API）保存即发 Darwin
+  通知，运行中隧道热生效，不再要求重启连接。
+- 节点编辑补齐 AnyTLS/SSR/SSH/MASQUE/Naive/ShadowQUIC/
+  H2-CONNECT/SOCKS5-TLS 的用户名/密码入口（此前 AnyTLS/SSR
+  表单建不出来）；uuid/psk 旧位置载入归位。
+- 规则编辑类型与解析器全表对齐（DOMAIN-REGEX、
+  HOSTNAME-TYPE、SUBNET、CELLULAR-RADIO/CARRIER、
+  PROCESS-NAME、DEVICE-NAME、MAC-ADDRESS），策略候选补
+  REJECT 变体与 CELLULAR。
+- 复制/回写节点行：REJECT 变体写成类型本身不丢变体；
+  [Proxy] 行统一引号感知切分，ws-headers 等含逗号值回读
+  不错位；wg-*/ts-* 段合并键不泄漏进节点行。
+- 通用参数：exclude-simple-hostnames、proxy-restricted-to-lan
+  按运行时默认开显示；icmp-forwarding、gateway-restricted-to-lan、
+  hide-vpn-icon 标注 iOS 不支持并禁用，校验报告警告。
+- 设置页 REJECT 错误页开关与运行时默认（关）对齐。
+- CI push 构建默认编入 tun2socks 内核并要求内置数据齐全
+  （此前 push 只在手动触发时编内核、数据缺失不报错）。
+- 新增 Tests/FullAuditTests.swift。本地无 Swift/Rust
+  工具链，未编译验证，待 CI。

@@ -498,10 +498,17 @@ struct RuleEditorView: View {
     @State private var errorMessage: String?
     @State private var loaded = false
 
+    /// 与 SurgeParser 已知规则类型全表一致：此前缺
+    /// DOMAIN-REGEX/HOSTNAME-TYPE/SUBNET/CELLULAR-* 与
+    /// PROCESS-NAME/DEVICE-NAME/MAC-ADDRESS，编辑这类
+    /// 已有规则时 Picker 无对应项、类型显示为空。
     private static let types = [
         "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD",
+        "DOMAIN-REGEX", "HOSTNAME-TYPE",
         "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN", "DEST-PORT",
-        "SRC-IP", "SRC-PORT", "IN-PORT", "PROTOCOL",
+        "SRC-IP", "SRC-PORT", "IN-PORT", "PROTOCOL", "SUBNET",
+        "CELLULAR-RADIO", "CELLULAR-CARRIER",
+        "PROCESS-NAME", "DEVICE-NAME", "MAC-ADDRESS",
         "USER-AGENT", "URL-REGEX", "RULE-SET", "DOMAIN-SET",
         "SCRIPT", "AND", "OR", "NOT", "FINAL",
     ]
@@ -523,13 +530,22 @@ struct RuleEditorView: View {
         case "SCRIPT": return "脚本名"
         case "AND", "OR", "NOT":
             return "子规则组合，如 ((DOMAIN-SUFFIX,example.com),(DEST-PORT,443))"
+        case "DOMAIN-REGEX": return "域名正则，如 ^ads\\."
+        case "HOSTNAME-TYPE": return "DOMAIN / IP / IPV4 / IPV6 / SIMPLE"
+        case "SUBNET": return "网络条件，如 SSID:Home / TYPE:CELLULAR"
+        case "CELLULAR-RADIO": return "无线技术，如 LTE / NR"
+        case "CELLULAR-CARRIER": return "运营商名或 MCC-MNC"
+        case "PROCESS-NAME": return "进程名（iOS 永不命中，仅兼容）"
+        case "DEVICE-NAME": return "设备名（iOS 永不命中，仅兼容）"
+        case "MAC-ADDRESS": return "MAC 地址（iOS 永不命中，仅兼容）"
         case "FINAL": return "兜底规则无值"
         default: return "规则值"
         }
     }
 
     private var policyCandidates: [String] {
-        var items = ["DIRECT", "REJECT"]
+        var items = ["DIRECT", "REJECT", "REJECT-TINYGIF",
+                     "REJECT-DROP", "REJECT-NO-DROP", "CELLULAR"]
         items += state.profile.groups.map(\.name)
         items += state.profile.proxies.map(\.name)
         if !items.contains(policy) { items.append(policy) }

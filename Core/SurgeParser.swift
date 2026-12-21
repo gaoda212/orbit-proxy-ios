@@ -492,15 +492,13 @@ public enum SurgeParser {
                                 message: "Proxy 缺少名称：\(line)"))
             return nil
         }
-        // trusttunnel 参数值可含逗号（addresses/dns-upstreams
-        // 引号包裹），引号感知切分；其余协议保持原切分。
-        let rawParts = splitCSV(String(line[line.index(after: eq)...]))
+        // 参数值可含逗号（trusttunnel addresses、ws-headers
+        // 等引号包裹，surgeLine 回写亦加引号），统一引号
+        // 感知切分；无引号行与原切分等价。
+        let parts = splitCSVRespectingQuotes(
+            String(line[line.index(after: eq)...]))
         let isTrustTunnel = ["trusttunnel", "trust-tunnel"]
-            .contains(rawParts.first?.lowercased() ?? "")
-        let parts = isTrustTunnel
-            ? splitCSVRespectingQuotes(
-                String(line[line.index(after: eq)...]))
-            : rawParts
+            .contains(parts.first?.lowercased() ?? "")
         guard let typeStr = parts.first?.lowercased() else {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy 缺少类型：\(line)")); return nil
         }
@@ -520,8 +518,21 @@ public enum SurgeParser {
                              options: options)
         case "reject", "reject-tinygif", "reject-dict", "reject-200",
              "reject-drop", "reject-no-drop":
+            // 兼容旧回写形 reject, reject-variant=reject-drop。
+            var variant = typeStr
+            for part in parts.dropFirst() {
+                let piece = part.trimmingCharacters(in: .whitespaces)
+                if piece.lowercased().hasPrefix("reject-variant=") {
+                    let raw = unquote(String(
+                        piece.dropFirst("reject-variant=".count)))
+                        .lowercased()
+                    if RejectVariant(rawValue: raw) != nil {
+                        variant = raw
+                    }
+                }
+            }
             return ProxyNode(name: name, kind: .reject,
-                             options: ["reject-variant": typeStr])
+                             options: ["reject-variant": variant])
         case "wireguard":
             return parseWireGuardProxy(name: name, line: line,
                                        lineNo: lineNo, issues: &issues)
@@ -558,7 +569,7 @@ public enum SurgeParser {
                     // tls / skip-cert-verify / flow / udp-relay 等，键名统一小写。
                     let k = p[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
                     let v = String(p[p.index(after: eq)...])
-                    options[k] = isTrustTunnel ? unquote(v) : v
+                    options[k] = unquote(v)
                 } else {
                     options[p.lowercased()] = "true"
                 }
@@ -1878,6 +1889,17 @@ public enum SurgeParser {
             dfs(g.name)
         }
 
+        // iOS 平台不支持的 [General] 键：写了 true 也明确
+        // 警告不生效，不静默假装（网关/ICMP 转发需系统级
+        // 权限，hide-vpn-icon 无公开 API）。
+        for key in ["icmp-forwarding", "gateway-restricted-to-lan",
+                    "hide-vpn-icon"]
+        where ProxyNode.isTruthyOption(p.general[key]) {
+            issues.append(.init(
+                level: .warning, line: 0,
+                message: "[General] \(key)=true 在 iOS 上"
+                    + "不支持，运行时忽略"))
+        }
         // block-quic 值校验（[General] 与每策略）：非法值
         // 明确报错，不静默当 auto/per-policy。执行语义在
         // BlockQUICDecider + UDPRelay（UDP/443 阻断）。

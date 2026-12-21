@@ -152,8 +152,8 @@ targets:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
     # Rust 核心（单一 workspace / 单一静态库 liborbit_rust.a，
-    # 见 docs/architecture.md）：Rust 协议库默认编入
-    # （RUST_PROTOCOLS_ENABLED=1），tun2socks 内核默认关。
+    # 见 docs/architecture.md）：Rust 协议库与 tun2socks
+    # 内核默认都编入（两开关默认 1，命令行传 0 可关）。
     # 两个开关独立控制编入部分：
     #   TUN2SOCKS_ENABLED=1       smoltcp TCP TUN 内核
     #   RUST_PROTOCOLS_ENABLED=1  Vision/Hy2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel 协议
@@ -220,7 +220,7 @@ targets:
         SKIP_INSTALL: YES
         # 脚本需写 rust/target 并访问 ~/.cargo，关用户脚本沙箱。
         ENABLE_USER_SCRIPT_SANDBOXING: NO
-        TUN2SOCKS_ENABLED: "0"
+        TUN2SOCKS_ENABLED: "1"
         RUST_PROTOCOLS_ENABLED: "1"
         TUN2SOCKS_SWIFT_FLAGS_0: ""
         TUN2SOCKS_SWIFT_FLAGS_1: "-DTUN2SOCKS_ENABLED"

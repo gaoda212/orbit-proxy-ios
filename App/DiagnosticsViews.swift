@@ -703,9 +703,9 @@ struct DiagnosticsView: View {
 // MARK: - 出站模式卡
 
 /// 规则 / 全局 / 直连三模式切换卡。持久化走既有
-/// SharedConfig.saveOutboundMode（与设置页 Picker、脚本
-/// $surge.setOutboundMode 同一存储）；运行中的隧道需重启连接
-/// 才生效，与设置页现有提示口径一致。
+/// SharedConfig.saveOutboundMode（与首页分段、脚本
+/// $surge.setOutboundMode 同一存储）；保存即发 Darwin
+/// 通知，运行中的隧道热生效，无需重启连接。
 struct OutboundModeCard: View {
     let profile: Profile
     var onModeChange: ((OutboundMode) -> Void)?
@@ -738,7 +738,7 @@ struct OutboundModeCard: View {
             // 醒目玻璃胶囊三模式切换（规则 / 全局 / 直连），
             // 首页大连接卡与本卡共用同一组件与持久化口径。
             OutboundModeSegmented(profile: profile, mode: $mode)
-            Text("切换后运行中的隧道需重启连接生效。")
+            Text("切换后立即生效（已建立的连接不受影响）。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

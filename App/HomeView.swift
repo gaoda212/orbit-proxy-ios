@@ -111,7 +111,7 @@ struct HomeView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         OutboundModeSegmented(profile: state.profile,
                                               mode: $outboundMode)
-                        Text("切换出站模式后，运行中的隧道需重启连接生效。")
+                        Text("切换出站模式立即生效（已建立的连接不受影响）。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

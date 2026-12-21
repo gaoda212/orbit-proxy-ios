@@ -1051,20 +1051,31 @@ public enum SubscriptionImport {
             }
             return line
         }
-        var parts = [node.kind.rawValue]
+        // REJECT 变体写成类型本身（reject-tinygif 等）：
+        // 只写 reject 会在回读时丢变体、TINYGIF/DROP
+        // 静默变普通 REJECT。
+        var parts = [node.kind == .reject
+            ? node.rejectVariant.policyName.lowercased()
+            : node.kind.rawValue]
         if let host = node.host, let port = node.port {
             parts.append(host)
             parts.append(String(port))
         }
-        if let username = node.username, !username.isEmpty {
-            parts.append("username=\(username)")
-        }
-        if let password = node.password, !password.isEmpty {
-            parts.append("password=\(password)")
+        if node.kind != .direct, node.kind != .reject {
+            if let username = node.username, !username.isEmpty {
+                parts.append("username=\(username)")
+            }
+            if let password = node.password, !password.isEmpty {
+                parts.append("password=\(password)")
+            }
         }
         for key in node.options.keys.sorted() {
-            // uuid 已可能同时在 username 里，避免重复写。
+            // uuid 已可能同时在 username 里，避免重复写；
+            // reject-variant 已编码进类型；wg-*/ts-* 是段
+            // 内容合并键，不属于 [Proxy] 行。
             if key == "uuid", node.username == node.options[key] { continue }
+            if key == "reject-variant" { continue }
+            if key.hasPrefix("wg-") || key.hasPrefix("ts-") { continue }
             let value = node.options[key] ?? ""
             // 含逗号值加引号（trusttunnel addresses 等；
             // 解析侧对 trusttunnel 行引号感知切分）。
