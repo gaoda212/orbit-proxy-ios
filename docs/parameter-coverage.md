@@ -3,7 +3,7 @@
 更新：2026-12-22（UI 编辑入口覆盖审计补缺口：具名段落 [WireGuard 名]/[Tailscale 名]/[Ruleset 名] 按段名动态入口 + 新建入口、节点编辑内直达段内容；[DNS Server]/[DNS Rule]/[Port Forwarding]/[Testing]/[Ponte]/[DHCP]/[Snell Server] 与未知段落由原始文本改为结构化条目编辑；节点通用参数 underlying-proxy/interface/block-quic/test-url/test-timeout/ip-version 表单化；select 组测速字段、规则未知类型与 REJECT-DICT/200/IMG 策略、[General] loglevel 与 GeoIP/ASN 更新间隔补入口。此前：出站模式热生效、节点编辑补齐 AnyTLS/SSR/SSH/MASQUE/Naive/ShadowQUIC/H2-CONNECT/SOCKS5-TLS 凭据入口、规则编辑补齐 DOMAIN-REGEX/HOSTNAME-TYPE/SUBNET/CELLULAR-*/PROCESS-NAME 等类型、REJECT 变体回写不丢、通用参数默认开与 iOS 不支持开关标注）。
 菜单分级：一级五 Tab 首页｜策略｜配置｜工具｜设置；
 配置 > 内容编辑 为可搜索目录，二级分组固定为
-常用｜高级段落｜具名段落｜规则工具｜更多段落，
+常用｜段落｜具名段落｜工具，
 每入口名 = 目标页标题；三级为各段条目列表/表单，
 单条编辑全屏呈现。原则：所有可编辑参数都有 UI 入口与编辑界面，
 文本编辑器只是兜底；原生配置格式为 Surge 风格段落文本
@@ -40,15 +40,15 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | [Map Local] | 配置 > 内容编辑 > Map Local | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | [Script] | 配置 > 内容编辑 > 脚本 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | [Panel] | 配置 > 内容编辑 > 信息面板 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [IP Rewrite] | 配置 > 内容编辑 > 高级段落 > IP Rewrite | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [Keystore] | 配置 > 内容编辑 > 高级段落 > Keystore | ✅ | ✅ | ✅ | — |
-| [SSID Setting] | 配置 > 内容编辑 > 高级段落 > SSID Setting | ✅ | ✅ | ✅ | — |
+| [IP Rewrite] | 配置 > 内容编辑 > 段落 > IP Rewrite | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [Keystore] | 配置 > 内容编辑 > 段落 > Keystore | ✅ | ✅ | ✅ | — |
+| [SSID Setting] | 配置 > 内容编辑 > 段落 > SSID Setting | ✅ | ✅ | ✅ | — |
 | [MTProto]（port/secret/interface/ipv6/dc-config-url/enabled） | 配置 > 内容编辑（可搜索目录）> MTProto（列表遮罩 secret） | ✅ | ✅ | ✅ | enabled 键 |
-| [DNS Server] 命名服务器 / [DNS Rule] 有序规则 | 配置 > 内容编辑 > 更多段落 > DNS Server / DNS Rule | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [Port Forwarding] | 配置 > 内容编辑 > 更多段落 > Port Forwarding | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [Testing] / [Ponte] / [DHCP]（iOS 不生效段保留原文并标注） | 配置 > 内容编辑 > 更多段落 | ✅ | ✅ | ✅ | — |
-| [Snell Server]（iOS 未运行，保留原文） | 配置 > 内容编辑 > 更多段落 > Snell Server | ✅ | ✅ | ✅ 列表遮罩 psk | — |
-| 未知段落（导入保留） | 配置 > 内容编辑 > 更多段落 > 段名（动态列出） | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [DNS Server] 命名服务器 / [DNS Rule] 有序规则 | 配置 > 内容编辑 > 段落 > DNS Server / DNS Rule | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [Port Forwarding] | 配置 > 内容编辑 > 段落 > Port Forwarding | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [Testing] / [Ponte] / [DHCP]（iOS 不生效段保留原文并标注） | 配置 > 内容编辑 > 段落 | ✅ | ✅ | ✅ | — |
+| [Snell Server]（iOS 未运行，保留原文） | 配置 > 内容编辑 > 段落 > Snell Server | ✅ | ✅ | ✅ 列表遮罩 psk | — |
+| 未知段落（导入保留） | 配置 > 内容编辑 > 段落 > 段名（动态列出） | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | 模块 .sgmodule（开关/更新/删除/文本编辑） | 配置 > 配置库（模块开关）/ 导入导出（导入） | ✅ 导入 | ✅ | ✅ 文本编辑 | ✅ 开关 |
 | 多配置（新建/复制/重命名/删除/切换/托管导入更新） | 配置 > 配置库 | ✅ | ✅ | ✅ | ✅ 版本快照≤30 |
 | 配置导入导出（文件/剪贴板/URL/订阅/分享/复制） | 配置 > 导入导出 | ✅ | — | — | 导入审查 |

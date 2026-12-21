@@ -1303,7 +1303,7 @@ struct OrbitToolbarIconLabel: View {
 
     var body: some View {
         Image(systemName: systemImage)
-            .font(.system(size: 16, weight: .semibold))
+            .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(tint)
             .frame(width: OrbitButtonMetrics.iconSize,
                    height: OrbitButtonMetrics.iconSize)
@@ -1324,7 +1324,7 @@ struct OrbitGlassPlusLabel: View {
 
     var body: some View {
         Image(systemName: "plus")
-            .font(.system(size: 18, weight: .bold))
+            .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: OrbitButtonMetrics.iconSize,
                    height: OrbitButtonMetrics.iconSize)

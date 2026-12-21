@@ -383,7 +383,7 @@ struct LogView: View {
             .onChange(of: logCategoryFilter) { _ in
                 logRenderLimit = OrbitListPaging.nodePageSize
             }
-            .navigationTitle(segment == 1 ? "运行日志" : "请求记录")
+            .navigationTitle("请求与日志")
             .searchable(text: $searchText,
                         prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索运行日志")
             .toolbar {
@@ -632,7 +632,7 @@ struct LogView: View {
                             exportItem = ExportTextItem(text: text)
                         }
                     } label: {
-                        Label("导出", systemImage: "square.and.arrow.up")
+                        Label("导出运行日志", systemImage: "square.and.arrow.up")
                             .orbitCapsuleLabel()
                     }
                     OrbitCapsuleButton(title: "清空", systemImage: "trash",

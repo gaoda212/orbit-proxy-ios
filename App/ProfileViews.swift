@@ -7,7 +7,7 @@ import UIKit
 /// 配置库（配置切换/模块开关/版本快照，子标题分段）>
 /// 内容编辑（目录行：策略/规则/脚本/重写/域名映射/
 /// 本地响应/信息面板/通用参数/MITM/编辑配置，每行一个
-/// 入口、行内不用玻璃；高级段落与规则工具为同区列表行）>
+/// 入口、行内不用玻璃；段落与工具为同区列表行）>
 /// 导入导出（订阅导入/扫码导入/URL 导入配置/导入托管配置/
 /// 导入模块/文件/剪贴板；导出配置文本/复制）> 远程资源。
 /// 危险操作（恢复示例）在配置库底部。校验报告行点按直达
@@ -50,7 +50,16 @@ struct ProfileView: View {
             List {
                 summarySection(errors: errors, warnings: warnings)
                 if !state.issues.isEmpty {
-                    issuesSection(errors: errors)
+                    // 校验报告收成一行目录：一级页只做目录，
+                    // 问题清单进二级页，不把目录顶出首屏。
+                    Section {
+                        hubLink("校验报告",
+                                subtitle: errors > 0 ? "\(errors) 个错误 · 点按定位出错行" : "\(warnings) 个警告 · 点按定位出错行",
+                                systemImage: "exclamationmark.triangle.fill",
+                                tint: errors > 0 ? OrbitTheme.danger : OrbitTheme.warning) {
+                            subpage("校验报告") { issuesSection(errors: errors) }
+                        }
+                    }
                 }
                 // 一级页只做目录（学 sing-box Profiles / Surge 配置）：
                 // 每行一个入口、入口名 = 目标页标题，细节进二级页，
@@ -911,8 +920,8 @@ struct ProfileView: View {
 /// 一次：分组/标题/副标题/图标/计数/搜索关键词（段落名）
 /// 与目标页 switch 同处；页顶搜索按标题/段落名过滤同一
 /// 目录，不再有第二套段落列表与跳转表。分级：常用 /
-/// 高级段落 / 具名段落（WireGuard/Tailscale/Ruleset
-/// 按段名动态列出 + 新建入口）/ 规则工具 / 更多段落
+/// 段落 / 具名段落（WireGuard/Tailscale/Ruleset
+/// 按段名动态列出 + 新建入口）/ 工具 / 段落
 /// （Ponte/DHCP/DNS Server 等与未知段落均进结构化
 /// 条目编辑增删改开关排序，原始文本只作兜底）。
 struct ContentEditView: View {
@@ -1007,7 +1016,7 @@ struct ContentEditView: View {
                   !lower.hasPrefix("ruleset "),
                   unknownSeen.insert(lower).inserted else { return }
             unknown.append(Entry(
-                id: "unknown:" + name, group: "更多段落",
+                id: "unknown:" + name, group: "段落",
                 title: name, subtitle: "[\(name)] · 未知段落",
                 systemImage: "questionmark.folder", tint: .gray,
                 count: count, keywords: name))
@@ -1021,7 +1030,7 @@ struct ContentEditView: View {
         }
         func moreEntry(_ id: String, _ name: String, _ icon: String,
                        _ tint: Color, count: Int?) -> Entry {
-            Entry(id: id, group: "更多段落", title: name,
+            Entry(id: id, group: "段落", title: name,
                   subtitle: "[\(name)]",
                   systemImage: icon, tint: tint, count: count,
                   keywords: name)
@@ -1078,22 +1087,22 @@ struct ContentEditView: View {
                   systemImage: "square.and.pencil",
                   tint: OrbitTheme.accent,
                   keywords: "文本 原文 配置文件"),
-            Entry(id: "iprewrite", group: "高级段落",
+            Entry(id: "iprewrite", group: "段落",
                   title: "IP 改写", subtitle: "[IP Rewrite]",
                   systemImage: "arrow.left.arrow.right",
                   tint: .cyan, count: profile.ipRewrites.count,
                   keywords: "IP Rewrite"),
-            Entry(id: "keystore", group: "高级段落",
+            Entry(id: "keystore", group: "段落",
                   title: "密钥库", subtitle: "[Keystore]",
                   systemImage: "key.fill", tint: .orange,
                   count: profile.keystore.count,
                   keywords: "Keystore 证书 密钥"),
-            Entry(id: "ssid", group: "高级段落",
+            Entry(id: "ssid", group: "段落",
                   title: "SSID 策略", subtitle: "[SSID Setting]",
                   systemImage: "wifi", tint: .blue,
                   count: profile.ssidSettings.count,
                   keywords: "SSID Setting Wi-Fi"),
-            Entry(id: "mtproto", group: "高级段落",
+            Entry(id: "mtproto", group: "段落",
                   title: "MTProto",
                   subtitle: "[MTProto] · 本地 Telegram 代理服务端",
                   systemImage: "paperplane.fill", tint: .indigo,
@@ -1101,12 +1110,12 @@ struct ContentEditView: View {
                       .count ?? 0,
                   keywords: "MTProto Telegram"),
         ] + named + [
-            Entry(id: "override", group: "规则工具",
+            Entry(id: "override", group: "工具",
                   title: "覆盖层",
                   subtitle: "自定义规则/节点/策略组，订阅更新不丢失",
                   systemImage: "square.stack.3d.up",
                   tint: .purple, keywords: "Override 覆盖"),
-            Entry(id: "quality", group: "规则工具",
+            Entry(id: "quality", group: "工具",
                   title: "节点质量",
                   subtitle: "延迟与请求失败率",
                   systemImage: "gauge.with.dots.needle.50percent",
@@ -1151,7 +1160,7 @@ struct ContentEditView: View {
 
     var body: some View {
         let entries = filtered
-        let groups = ["常用", "高级段落", "具名段落", "规则工具", "更多段落"]
+        let groups = ["常用", "段落", "具名段落", "工具"]
             .filter { group in
                 entries.contains { $0.group == group }
             }

@@ -9,17 +9,12 @@ struct ToolsView: View {
         NavigationStack {
             List {
                 Section {
+                    // 请求与日志同一页分段，目录只分一次。
                     NavigationLink { LogView(embedded: true) } label: {
-                        toolLabel("请求记录",
-                                  subtitle: "每条请求的策略、耗时与结果",
+                        toolLabel("请求与日志",
+                                  subtitle: "请求记录与运行日志，页内切换",
                                   systemImage: "arrow.up.arrow.down.circle",
                                   tint: .orange)
-                    }
-                    NavigationLink { LogView(initialSegment: 1, embedded: true) } label: {
-                        toolLabel("运行日志",
-                                  subtitle: "隧道与 App 的运行记录",
-                                  systemImage: "text.alignleft",
-                                  tint: .gray)
                     }
                 } header: {
                     OrbitSectionHeader(title: "观察", systemImage: "eye", tint: .orange)

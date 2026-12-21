@@ -727,7 +727,7 @@ struct ExplainRouteView: View {
             }
         }
         .orbitListStyle(accent: OrbitTheme.accent)
-        .navigationTitle("Explain Route")
+        .navigationTitle("解释路由")
         .animation(.easeInOut(duration: 0.25), value: result)
         .onAppear {
             if autoRun, !didAutoRun {

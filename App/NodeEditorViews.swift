@@ -714,7 +714,7 @@ struct GroupEditorView: View {
                         Button {
                             showMemberPicker = true
                         } label: {
-                            OrbitIconLabel(title: "添加成员", systemImage: "plus",
+                            OrbitIconLabel(title: "选择成员", systemImage: "plus",
                                            tint: OrbitTheme.success)
                         }
                     } header: {

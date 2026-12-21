@@ -95,7 +95,7 @@ struct DiagnosticsView: View {
     @State private var dnsRecordCount = 0
     @State private var latestDNSRecord: DNSResolutionRecord?
     @State private var dnsSummaryRows: [DNSSourceSummaryRow] = []
-    /// 「粘贴 URL 解释路由」目标与失败提示。
+    /// 「解释路由」目标与失败提示。
     @State private var pasteRouteTarget: ExplainPasteTarget?
     @State private var pasteRouteMessage: String?
     /// 规则命中计数 Top 行与总数（同上，后台预计算）。
@@ -159,28 +159,8 @@ struct DiagnosticsView: View {
                                    systemImage: "cpu.fill",
                                    tint: OrbitTheme.success)
             }
-            Section {
-                OutboundModeCard(profile: state.profile)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16,
-                                              bottom: 6, trailing: 16))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-            } header: {
-                OrbitSectionHeader(title: "出站模式",
-                                   systemImage: "arrow.triangle.branch",
-                                   tint: OrbitTheme.accent)
-            }
-            Section {
-                TrafficRateChartCard(samples: liveRate.history)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16,
-                                              bottom: 6, trailing: 16))
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-            } header: {
-                OrbitSectionHeader(title: "流量 · 近 60 秒",
-                                   systemImage: "chart.xyaxis.line",
-                                   tint: OrbitTheme.download)
-            }
+            // 出站模式切换只在首页、流量波形只在首页，
+            // 诊断页不重复摊开（审计：同功能多入口）。
             subscriptionSection
             dnsSection(config: config)
             policyStatsSection
@@ -329,7 +309,7 @@ struct DiagnosticsView: View {
                 pasteURLToExplain()
             } label: {
                 OrbitToolLinkRow(
-                    title: "粘贴 URL 解释路由",
+                    title: "解释路由",
                     subtitle: "读剪贴板链接，直接看命中规则与出站",
                     systemImage: "doc.on.clipboard",
                     tint: OrbitTheme.accent)
