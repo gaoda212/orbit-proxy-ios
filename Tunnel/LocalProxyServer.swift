@@ -82,16 +82,21 @@ final class LocalProxyServer {
         // 本地代理同端口时绑全接口，非回环来源走 Wi-Fi
         // 访问认证/局域网限制（见 handle）。
         let general = engine.profile.general
-        let wifiEnabled = ["allow-wifi-access",
-                           "allow-hotspot-access"].contains {
-            (general[$0] ?? "").lowercased() == "true"
-        }
+        let wifiEnabled = engine.profile.generalBool("allow-wifi-access")
+            || engine.profile.generalBool("allow-hotspot-access")
+        // 端口 0/非法回退默认：NWEndpoint.Port(rawValue: 0)
+        // 为 nil，强制解包会让隧道进程直接崩溃。
         let wifiPort = UInt16(
-            general["wifi-access-http-port"] ?? "") ?? 6152
+            general["wifi-access-http-port"] ?? "")
+            .flatMap { $0 > 0 ? $0 : nil } ?? 6152
         let bindAll = wifiEnabled && wifiPort == port
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            throw Upstream.UpstreamError.badNode(
+                "本地代理端口无效：\(port)")
+        }
         params.requiredLocalEndpoint = .hostPort(
             host: bindAll ? "0.0.0.0" : "127.0.0.1",
-            port: NWEndpoint.Port(rawValue: port)!)
+            port: nwPort)
         let listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
@@ -131,20 +136,23 @@ final class LocalProxyServer {
     /// proxy-restricted-to-lan（默认 true）拒绝非局域网来源。
     private func startWiFiAccessIfEnabled() {
         let general = engine.profile.general
-        func flag(_ key: String) -> Bool {
-            (general[key] ?? "").trimmingCharacters(
-                in: .whitespaces).lowercased() == "true"
+        guard engine.profile.generalBool("allow-wifi-access")
+            || engine.profile.generalBool("allow-hotspot-access")
+        else { return }
+        let rawPort = general["wifi-access-http-port"] ?? ""
+        guard let port = UInt16(rawPort).flatMap({ $0 > 0 ? $0 : nil })
+                ?? (rawPort.isEmpty ? 6152 : nil),
+              let nwPort = NWEndpoint.Port(rawValue: port) else {
+            OrbitLog.error(.connection,
+                "wifi-access-http-port 无效：\(rawPort)，Wi-Fi 访问未监听")
+            return
         }
-        guard flag("allow-wifi-access")
-            || flag("allow-hotspot-access") else { return }
-        let port = UInt16(general["wifi-access-http-port"] ?? "")
-            ?? 6152
         // 与本地代理同端口时已在 start 全接口绑定，不重复监听。
         if port == PacketTunnelProvider.localProxyPort { return }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(
-            host: "0.0.0.0", port: NWEndpoint.Port(rawValue: port)!)
+            host: "0.0.0.0", port: nwPort)
         guard let wifi = try? NWListener(using: params) else {
             OrbitLog.error(.connection, "Wi-Fi 访问监听创建失败 :\(port)")
             return

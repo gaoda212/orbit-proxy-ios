@@ -787,34 +787,51 @@ public struct DNSConfig {
                     let token = item.trimmingCharacters(in: .whitespaces)
                     if token.isEmpty { continue }
                     let url = URL(string: token)
+                    // URL.port 可为 0 或 >65535（如 tcp://h:99999）：
+                    // 直接 UInt16(port) 转换会陷阱崩溃，逐项校验。
+                    func validPort(_ fallback: Int) -> Int? {
+                        let port = url?.port ?? fallback
+                        return (1...65535).contains(port) ? port : nil
+                    }
                     switch url?.scheme?.lowercased() {
-                    case "https" where url?.host != nil:
+                    case "https" where url?.host != nil
+                            && validPort(443) != nil:
                         config.dohURLs.append(url!)
                     case "h3":
-                        if let host = url?.host {
+                        if let host = url?.host,
+                           let port = validPort(443) {
                             let path = (url?.path.isEmpty == false)
                                 ? url!.path : "/dns-query"
                             config.doh3Endpoints.append(
-                                (host, url?.port ?? 443, path))
+                                (host, port, path))
                         } else {
                             config.issues.append(
-                                "encrypted-dns-server h3 项缺主机：\(token)（已忽略）")
+                                "encrypted-dns-server h3 项主机/端口无效：\(token)（已忽略）")
                         }
                     case "tls":
-                        if let host = url?.host {
-                            config.dotEndpoints.append(
-                                (host, url?.port ?? 853))
+                        if let host = url?.host,
+                           let port = validPort(853) {
+                            config.dotEndpoints.append((host, port))
+                        } else {
+                            config.issues.append(
+                                "encrypted-dns-server tls 项主机/端口无效：\(token)（已忽略）")
                         }
                     case "quic":
-                        if let host = url?.host {
-                            config.doqEndpoints.append(
-                                (host, url?.port ?? 853))
+                        if let host = url?.host,
+                           let port = validPort(853) {
+                            config.doqEndpoints.append((host, port))
+                        } else {
+                            config.issues.append(
+                                "encrypted-dns-server quic 项主机/端口无效：\(token)（已忽略）")
                         }
                     case "tcp":
-                        if let host = url?.host {
+                        if let host = url?.host,
+                           let port = validPort(53) {
                             config.tcpServers.append(DNSServerEndpoint(
-                                host: host,
-                                port: UInt16(url?.port ?? 53)))
+                                host: host, port: UInt16(port)))
+                        } else {
+                            config.issues.append(
+                                "encrypted-dns-server tcp 项主机/端口无效：\(token)（已忽略）")
                         }
                     default:
                         config.issues.append(

@@ -104,7 +104,9 @@ extension OrbitApp {
                         action: "分享配置导入") {
                         result = block
                     } else {
-                        state.profileText = item.payload
+                        state.replaceProfileText(
+                            item.payload,
+                            snapshotLabel: "分享配置导入前")
                         result = "已导入分享的配置文件（替换当前配置）。"
                     }
                 }

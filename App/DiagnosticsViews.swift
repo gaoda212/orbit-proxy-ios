@@ -48,7 +48,9 @@ struct ConnectionStats {
         var download: Int64 = 0
         var failed = 0
         var id: String { policy }
-        var totalBytes: Int64 { upload + download }
+        var totalBytes: Int64 {
+            TrafficStore.saturatingAdd(upload, download)
+        }
     }
 
     /// 按总流量降序（并列时按连接数降序、策略名升序，保证稳定）。
@@ -58,8 +60,10 @@ struct ConnectionStats {
             var stat = byPolicy[record.policy]
                 ?? PolicyStat(policy: record.policy)
             stat.count += 1
-            stat.upload += record.upload
-            stat.download += record.download
+            stat.upload = TrafficStore.saturatingAdd(
+                stat.upload, record.upload)
+            stat.download = TrafficStore.saturatingAdd(
+                stat.download, record.download)
             if record.failed { stat.failed += 1 }
             byPolicy[record.policy] = stat
         }

@@ -38,7 +38,9 @@ final class LocalAPIServer {
         }
         let hostPort = text.split(separator: ":")
         guard hostPort.count == 2,
-              ["127.0.0.1", "localhost", "0.0.0.0"]
+              // 只监听回环：0.0.0.0 不接受，避免用户以为
+              // 已对局域网开放、实际却只绑 127.0.0.1。
+              ["127.0.0.1", "localhost"]
                 .contains(String(hostPort[0]).lowercased()),
               let port = UInt16(hostPort[1]), port > 0
         else { return nil }
@@ -67,8 +69,12 @@ final class LocalAPIServer {
             params = NWParameters.tcp
         }
         params.allowLocalEndpointReuse = true
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            throw Upstream.UpstreamError.badNode(
+                "http-api 端口无效：\(port)")
+        }
         params.requiredLocalEndpoint = .hostPort(
-            host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
+            host: "127.0.0.1", port: nwPort)
         let listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] conn in
             self?.handle(conn)

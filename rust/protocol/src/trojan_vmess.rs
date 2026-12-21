@@ -1439,7 +1439,8 @@ fn vmess_build_instruction(
     Ok(out)
 }
 
-/// 解析指令段（假服务器测试 / 互操作验证用）。
+/// 解析指令段（假服务器测试 / 互操作验证用，生产客户端不编入）。
+#[cfg(test)]
 struct ParsedInstruction {
     body_iv: [u8; 16],
     body_key: [u8; 16],
@@ -1450,6 +1451,7 @@ struct ParsedInstruction {
     port: u16,
 }
 
+#[cfg(test)]
 fn vmess_parse_instruction(
     instruction: &[u8],
 ) -> Result<ParsedInstruction, String> {
@@ -1590,6 +1592,7 @@ fn vmess_seal_request_header(
 
 /// 解开 AEAD 请求头（服务端视角，假服务器测试用）；数据不足
 /// Ok(None)，返回 (指令段, 消费字节)。
+#[cfg(test)]
 fn vmess_open_request_header(
     cmd_key: &[u8; 16],
     wire: &[u8],
@@ -1664,6 +1667,7 @@ fn vmess_response_key_iv(
 /// 响应头线格式：AEAD(长度)(18) || AEAD(内容)，内容 =
 /// responseAuth || options || cmd || cmdLength || cmdData。
 /// （客户端只解不开封；封函数供假服务器测试。）
+#[cfg(test)]
 fn vmess_seal_response_header(
     response_key: &[u8; 16],
     response_iv: &[u8; 16],

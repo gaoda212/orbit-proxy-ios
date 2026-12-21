@@ -132,9 +132,12 @@ enum MCPHandler {
 /// dns_delay 同步测量：UDP DNS 查询计时。
 enum DNSDelayTester {
     static func measure(host: String, port: Int) async -> Bool {
+        guard (1...65535).contains(port),
+              let nwPort = NWEndpoint.Port(
+                rawValue: UInt16(port)) else { return false }
         let connection = NWConnection(
             host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: UInt16(port))!,
+            port: nwPort,
             using: .udp)
         let queue = DispatchQueue(label: "orbit.dnsdelay")
         connection.start(queue: queue)

@@ -134,11 +134,20 @@ final class MTProtoServer: @unchecked Sendable {
         for warning in config.warnings {
             OrbitLog.warn(.profile, "[MTProto] \(warning)")
         }
+        // config.port 解析时已校验 1...65535，此处仍不
+        // 强制解包：校验口径将来变化时只报错不崩隧道。
+        guard (1...65535).contains(config.port),
+              let nwPort = NWEndpoint.Port(
+                rawValue: UInt16(config.port)) else {
+            OrbitLog.error(.connection,
+                "MTProto 端口无效：\(config.port)，未监听")
+            return
+        }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(
             host: NWEndpoint.Host(config.bindHost),
-            port: NWEndpoint.Port(rawValue: UInt16(config.port))!)
+            port: nwPort)
         let newListener: NWListener
         do {
             newListener = try NWListener(using: params)

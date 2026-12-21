@@ -2,6 +2,7 @@ import Foundation
 import NetworkExtension
 import Combine
 import ActivityKit
+import WidgetKit
 
 /// 管理 Packet Tunnel 的安装与启停（NETunnelProviderManager）。
 @MainActor
@@ -39,6 +40,7 @@ final class VPNManager: ObservableObject {
     }
 
     private func updateStatus(_ newStatus: NEVPNStatus) {
+        let changed = newStatus != status
         if newStatus == .connected, status != .connected {
             connectedSince = Date()
         } else if newStatus == .disconnected || newStatus == .invalid {
@@ -46,6 +48,9 @@ final class VPNManager: ObservableObject {
         }
         status = newStatus
         syncLiveActivity()
+        if changed {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
     }
 
     var isOn: Bool { status == .connected || status == .connecting || status == .reasserting }

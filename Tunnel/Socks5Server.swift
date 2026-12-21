@@ -25,18 +25,21 @@ final class Socks5Server: @unchecked Sendable {
 
     func startIfEnabled() {
         let general = engine.profile.general
-        func flag(_ key: String) -> Bool {
-            (general[key] ?? "").trimmingCharacters(
-                in: .whitespaces).lowercased() == "true"
+        guard engine.profile.generalBool("allow-wifi-access")
+            || engine.profile.generalBool("allow-hotspot-access")
+        else { return }
+        let rawPort = general["wifi-access-socks5-port"] ?? ""
+        guard let port = UInt16(rawPort).flatMap({ $0 > 0 ? $0 : nil })
+                ?? (rawPort.isEmpty ? 6153 : nil),
+              let nwPort = NWEndpoint.Port(rawValue: port) else {
+            OrbitLog.error(.connection,
+                "wifi-access-socks5-port 无效：\(rawPort)，SOCKS5 未监听")
+            return
         }
-        guard flag("allow-wifi-access")
-            || flag("allow-hotspot-access") else { return }
-        let port = UInt16(general["wifi-access-socks5-port"] ?? "")
-            ?? 6153
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(
-            host: "0.0.0.0", port: NWEndpoint.Port(rawValue: port)!)
+            host: "0.0.0.0", port: nwPort)
         guard let listener = try? NWListener(using: params) else {
             OrbitLog.error(.connection, "SOCKS5 监听创建失败 :\(port)")
             return
@@ -344,8 +347,11 @@ final class UDPAssociation: @unchecked Sendable {
         default:
             return
         }
-        guard data.count >= offset + 2 else { return }
+        guard data.count >= offset + 2, !host.isEmpty else { return }
         let port = Int(data[offset]) << 8 | Int(data[offset + 1])
+        // 目标端口 0 无效：直连路径 NWEndpoint.Port(rawValue: 0)
+        // 为 nil，强制解包会被局域网客户端一包打崩隧道。
+        guard port > 0 else { return }
         let payload = data[(offset + 2)...]
         // PROTOCOL 判定：与 TUN UDP 路径同一分类器，
         // protocolName 传 STUN/QUIC/UDP（不再用
@@ -398,9 +404,12 @@ final class UDPAssociation: @unchecked Sendable {
         if let existing {
             conn = existing
         } else {
+            guard (1...65535).contains(port),
+                  let nwPort = NWEndpoint.Port(
+                    rawValue: UInt16(port)) else { return }
             conn = NWConnection(
                 host: NWEndpoint.Host(host),
-                port: NWEndpoint.Port(rawValue: UInt16(port))!,
+                port: nwPort,
                 using: .udp)
             conn.start(queue: queue)
             lock.lock(); sessions[key] = conn; lock.unlock()

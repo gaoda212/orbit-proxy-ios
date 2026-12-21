@@ -74,6 +74,7 @@ targets:
       - target: ShareExtension
         embed: true
       - sdk: ActivityKit.framework
+      - sdk: WidgetKit.framework
       - sdk: JavaScriptCore.framework
       - sdk: UserNotifications.framework
       - sdk: BackgroundTasks.framework

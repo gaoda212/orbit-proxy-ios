@@ -12,7 +12,7 @@ import UIKit
 /// 导入模块/文件/剪贴板；导出配置文本/复制）> 远程资源。
 /// 危险操作（恢复示例）在配置库底部。校验报告行点按直达
 /// 编辑配置出错行。右上大玻璃「+」只做新建配置。
-/// MITM CA 证书规范入口为「设置 > MITM CA 证书」，此处不重复。
+/// MITM CA 证书规范入口为「设置 > 证书与自动化 > MITM CA 证书」，此处不重复。
 struct ProfileView: View {
     @EnvironmentObject var state: AppState
     @State private var showImporter = false
@@ -102,7 +102,7 @@ struct ProfileView: View {
                 Button("恢复示例配置", role: .destructive) { state.restoreSampleProfile() }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("当前配置将被内置示例（占位节点）覆盖，此操作不可撤销。")
+                Text("当前配置将被内置示例（占位节点）覆盖；覆盖前会留版本快照，可在配置库恢复。")
             }
             .sheet(isPresented: $showSubscriptionImport) {
                 SubscriptionImportView()
@@ -184,7 +184,8 @@ struct ProfileView: View {
                     return try? String(contentsOf: url, encoding: .utf8)
                 }.value
                 if let text {
-                    state.profileText = text
+                    state.replaceProfileText(
+                        text, snapshotLabel: "文件导入前")
                     state.log("已导入配置文件 \(url.lastPathComponent)")
                     importMessage = "已导入并保存：\(url.lastPathComponent)"
                 } else {
@@ -688,7 +689,8 @@ struct ProfileView: View {
             .buttonStyle(.plain)
             Button {
                 if let text = UIPasteboard.general.string, !text.isEmpty {
-                    state.profileText = text
+                    state.replaceProfileText(
+                        text, snapshotLabel: "剪贴板导入前")
                     state.log("已从剪贴板导入配置")
                     importMessage = "已从剪贴板导入并保存。"
                 } else {
@@ -1121,7 +1123,7 @@ struct ContentEditView: View {
                         tint: .purple)
                 } footer: {
                     if group == groups.last {
-                        Text("编辑当前配置「\(activeProfileName)」，保存后热重载；「策略」跳转策略页编辑节点与策略组，其余入口编辑对应段落。MITM CA 证书在「设置 > MITM CA 证书」安装与信任。")
+                        Text("编辑当前配置「\(activeProfileName)」，保存后热重载；「策略」跳转策略页编辑节点与策略组，其余入口编辑对应段落。MITM CA 证书在「设置 > 证书与自动化 > MITM CA 证书」安装与信任。")
                     }
                 }
             }
@@ -1511,7 +1513,7 @@ struct ProfileEditView: View {
     }
 
     private func save() {
-        state.profileText = draft
+        state.replaceProfileText(draft, snapshotLabel: "编辑配置前")
         state.log("配置已保存（\(draftErrorCount) 个错误）")
         dismiss()
     }
@@ -1915,7 +1917,7 @@ struct ProfileURLImportView: View {
                     in: .whitespacesAndNewlines))
             let errors = SurgeParser.parse(text).issues
                 .filter { $0.level == .error }.count
-            state.profileText = text
+            state.replaceProfileText(text, snapshotLabel: "URL 导入前")
             state.log("已从 URL 导入配置（\(errors) 个错误）")
             resultMessage = errors == 0
                 ? "导入成功，校验通过。"

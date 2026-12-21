@@ -154,29 +154,3 @@ extension View {
         }
     }
 }
-
-/// 相邻多块玻璃的容器：iOS 26 用 GlassEffectContainer 让玻璃正确融合/形变，
-/// 低版本直接渲染内容。spacing 为玻璃开始融合的间距阈值。
-struct LiquidGlassContainer<Content: View>: View {
-    let spacing: CGFloat?
-    let content: Content
-
-    init(spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
-        self.spacing = spacing
-        self.content = content()
-    }
-
-    var body: some View {
-        #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
-        if #available(iOS 26, *) {
-            GlassEffectContainer(spacing: spacing) {
-                content
-            }
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
-    }
-}

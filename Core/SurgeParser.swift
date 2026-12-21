@@ -455,6 +455,11 @@ public enum SurgeParser {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy 行缺少 = ：\(line)")); return nil
         }
         let name = line[..<eq].trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Proxy 缺少名称：\(line)"))
+            return nil
+        }
         // trusttunnel 参数值可含逗号（addresses/dns-upstreams
         // 引号包裹），引号感知切分；其余协议保持原切分。
         let rawParts = splitCSV(String(line[line.index(after: eq)...]))
@@ -496,7 +501,9 @@ public enum SurgeParser {
              "hysteria2", "hy2", "tuic", "tuic-v5", "snell",
              "anytls", "ssh", "masque", "naive", "shadowquic",
              "trusttunnel", "trust-tunnel":
-            guard parts.count >= 3, let port = Int(parts[2]), (1...65535).contains(port) else {
+            guard parts.count >= 3,
+                  !parts[1].trimmingCharacters(in: .whitespaces).isEmpty,
+                  let port = Int(parts[2]), (1...65535).contains(port) else {
                 issues.append(.init(level: .error, line: lineNo, message: "\(name) 需要 host, port：\(line)")); return nil
             }
             var user: String?, pass: String?
@@ -914,6 +921,11 @@ public enum SurgeParser {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy Group 行缺少 = ：\(line)")); return nil
         }
         let name = line[..<eq].trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else {
+            issues.append(.init(level: .error, line: lineNo,
+                                message: "Proxy Group 缺少名称：\(line)"))
+            return nil
+        }
         let parts = splitCSVRespectingQuotes(String(line[line.index(after: eq)...]))
         guard var typeStr = parts.first?.lowercased() else {
             issues.append(.init(level: .error, line: lineNo,

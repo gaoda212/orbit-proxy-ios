@@ -15,7 +15,9 @@ import Darwin
 /// （<key>.undecryptableBackup）并返回空，绝不静默覆盖。
 /// 策略组选择、MITM CA 公开证书等非敏感项仍明文。
 public enum SharedConfig {
-    /// TODO: 改成你自己的 App Group（需与 entitlements、Apple Developer 后台一致）。
+    /// App Group 由主 Bundle ID 推导（group.<主 id>），
+    /// 与 entitlements 的 $(ORBIT_APP_GROUP) 默认推导一致；
+    /// 改签名只改 Config/Signing.xcconfig。
     public static let appGroup = SharedConstants.appGroup
 
     private static var defaults: UserDefaults? { UserDefaults(suiteName: appGroup) }
@@ -37,6 +39,12 @@ public enum SharedConfig {
     private static let modulesKey = "installedModules"
     private static let snapshotsKey = "profileSnapshots"
     private static let pendingImportsKey = "orbit.pendingImports"
+    /// 分享扩展专用明文收件箱键：扩展不编入 Core、无解密
+    /// 层，若与主队列同键，App 加密保存后扩展解码失败会
+    /// 把队列当空表覆盖，丢失未处理导入。故扩展只写此键，
+    /// 主 App 读取时合并两键，保存/清空时一并清收件箱。
+    static let pendingImportsShareInboxKey =
+        "orbit.pendingImports.shareInbox"
 
     // MARK: - 敏感数据加密落盘（见文件头说明）
 
@@ -370,16 +378,50 @@ public enum SharedConfig {
     public static let maxPendingImportPayloadBytes = 2_000_000
 
     /// 全部待导入项（按入队顺序，旧→新）。
-    /// 队列含订阅链接/节点链接，App 侧写入时加密；
-    /// 分享扩展不编入 Core、仍写明文 JSON，故读取兼容
-    /// 明文且不在读取时迁移（避免与扩展并发写互相覆盖），
-    /// 下次 App 侧保存队列时自动变密文。
+    /// 主队列含订阅链接/节点链接，App 侧写入时加密；
+    /// 分享扩展写明文收件箱键（见上），读取时合并两键
+    /// 并按 id 与 kind+payload 去重。
     public static func loadPendingImports() -> [PendingImport] {
-        guard let data = readSensitiveData(
+        var queue: [PendingImport] = []
+        if let data = readSensitiveData(
                 forKey: pendingImportsKey,
-                migrateLegacy: false) else { return [] }
-        return (try? JSONDecoder().decode(
-            [PendingImport].self, from: data)) ?? []
+                migrateLegacy: false),
+           let decoded = try? JSONDecoder().decode(
+                [PendingImport].self, from: data) {
+            queue = decoded
+        }
+        if let data = defaults?.data(
+                forKey: pendingImportsShareInboxKey),
+           let inbox = try? JSONDecoder().decode(
+                [PendingImport].self, from: data) {
+            queue = mergePendingImports(queue, inbox)
+        }
+        return queue
+    }
+
+    /// 合并主队列与分享收件箱：按 id、kind+payload 去重，
+    /// 按 createdAt 升序（同刻保持入队先后）。
+    static func mergePendingImports(
+        _ main: [PendingImport],
+        _ inbox: [PendingImport]) -> [PendingImport] {
+        var seenIDs = Set<String>()
+        var seenPayloads = Set<String>()
+        var merged: [PendingImport] = []
+        for item in main + inbox {
+            let payloadKey = item.kind.rawValue + "\u{1}"
+                + item.payload
+            guard seenIDs.insert(item.id).inserted,
+                  seenPayloads.insert(payloadKey).inserted
+            else { continue }
+            merged.append(item)
+        }
+        return merged.enumerated().sorted {
+            if $0.element.createdAt != $1.element.createdAt {
+                return $0.element.createdAt
+                    < $1.element.createdAt
+            }
+            return $0.offset < $1.offset
+        }.map(\.element)
     }
 
     /// 入队一条待导入项。同 kind+payload 已在队列中时
@@ -408,6 +450,8 @@ public enum SharedConfig {
         let queue = loadPendingImports()
         if !queue.isEmpty {
             defaults?.removeObject(forKey: pendingImportsKey)
+            defaults?.removeObject(
+                forKey: pendingImportsShareInboxKey)
         }
         return queue
     }
@@ -421,10 +465,17 @@ public enum SharedConfig {
         _ queue: [PendingImport]) -> Bool {
         guard let data = try? JSONEncoder().encode(queue)
         else { return false }
-        // 密钥暂不可用时不落盘，队列未保存须如实返回 false。
-        return writeSensitive(data, forKey: pendingImportsKey) {
+        // 传入的是合并后全表：保存成功后清分享收件箱，
+        // 避免已合并/已删除项下次读取时复活。密钥暂不可用
+        // 时不落盘也不清收件箱，队列未保存须如实返回 false。
+        let saved = writeSensitive(data, forKey: pendingImportsKey) {
             defaults?.set(data, forKey: pendingImportsKey)
         }
+        if saved {
+            defaults?.removeObject(
+                forKey: pendingImportsShareInboxKey)
+        }
+        return saved
     }
 
     /// Tunnel 侧：读配置并构建规则引擎。无配置时返回仅 DIRECT 的空引擎。
@@ -511,13 +562,13 @@ public enum SharedConfig {
 
 /// 一条待导入项（分享扩展写入 App Group，主 App 消费）。
 ///
-/// 存储格式（App Group UserDefaults 键 "orbit.pendingImports"，
-/// JSON 数组）是跨进程契约：ShareExtension 不编入 Core，
+/// 存储格式是跨进程契约：ShareExtension 不编入 Core，
 /// 其 ShareViewController 内有一份字段完全一致的镜像结构，
 /// 改字段时两处必须同步。createdAt 用 Unix 秒（Double）
 /// 而非 Date，避免两边 JSON 日期策略不一致。
-/// App 侧保存队列时整表 AES-GCM 加密（见 loadPendingImports
-/// 说明）；扩展写入的明文队列主 App 仍可读。
+/// 主队列键 "orbit.pendingImports" 由 App 整表 AES-GCM
+/// 加密；扩展只写明文收件箱键
+/// "orbit.pendingImports.shareInbox"，主 App 读取合并。
 public struct PendingImport: Codable, Identifiable, Equatable {
     public enum Kind: String, Codable {
         /// http(s) 订阅链接：主 App 拉取后合并导入。

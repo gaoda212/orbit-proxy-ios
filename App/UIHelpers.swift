@@ -471,34 +471,6 @@ struct LatencyPill: View, Equatable {
 }
 
 
-/// 延迟条：与 LatencyPill 同色分档（<200 绿 / <500 橙 / 其余红），
-/// 长度按 600ms 封顶线性映射；未测只显示空轨道，不编造数值。
-/// 策略组节点行在延迟 ms 下方用它一眼比快慢（信息层级参考
-/// 常见代理客户端的组列表排布，绘制为自有实现）。
-struct LatencyBar: View {
-    let ms: Int?
-    var width: CGFloat = 56
-
-    private var fraction: CGFloat {
-        guard let ms else { return 0 }
-        if ms == 0 { return 0.06 }
-        return min(1, max(0.06, CGFloat(ms) / 600))
-    }
-
-    var body: some View {
-        ZStack(alignment: .leading) {
-            Capsule().fill(Color.secondary.opacity(0.16))
-            if ms != nil {
-                Capsule()
-                    .fill(latencyColor(ms ?? 0))
-                    .frame(width: width * fraction)
-            }
-        }
-        .frame(width: width, height: 5)
-        .accessibilityHidden(true)
-    }
-}
-
 /// 节点地区标识解析（纯函数）：先取节点名里已有的国旗 emoji，
 /// 再按地区码 token（HK / JP / US…，UK 归一 GB）或中文地区/
 /// 城市关键词推导国旗；都无则 nil，界面回退协议图标。
@@ -1006,39 +978,6 @@ enum OrbitPanelIcon {
         guard let rgba = rgbaComponents(raw) else { return .pink }
         return Color(red: rgba.red, green: rgba.green,
                      blue: rgba.blue, opacity: rgba.alpha)
-    }
-}
-
-/// 指标卡：图标徽标 + 大数值 + 明细（平涂信息卡）。
-struct StatCard: View {
-    let title: String
-    let value: String
-    let detail: String
-    let systemImage: String
-    let tint: Color
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                OrbitIconBadge(systemImage: systemImage, tint: tint, size: 24)
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            Text(value)
-                .font(.system(.title2, design: .rounded).weight(.bold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
-                Text(detail)
-                .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(tint)
-                .lineLimit(1)
-            }
-        .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
-        .padding(14)
-        .orbitCard(tint: tint.opacity(0.35))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title) \(value)，\(detail)")
     }
 }
 

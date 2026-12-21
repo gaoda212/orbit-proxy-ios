@@ -8,9 +8,11 @@ import UniformTypeIdentifiers
 /// 设计约束：
 /// - 扩展不编入 Core（牵连过多、内存预算小），队列格式
 ///   与 Core/SharedConfig.swift 的 PendingImport 是跨进程
-///   契约：键 "orbit.pendingImports"、JSON 数组、字段
-///   id/kind/payload/createdAt（Unix 秒）必须保持一致，
-///   改格式时两处同步修改。
+///   契约：明文收件箱键 "orbit.pendingImports.shareInbox"、
+///   JSON 数组、字段 id/kind/payload/createdAt（Unix 秒）
+///   必须保持一致，改格式时两处同步修改。主队列键由
+///   App 加密保存，扩展无解密层，绝不能写主队列键，
+///   否则会覆盖未处理的加密队列。
 /// - 扩展内不做网络拉取、不解析节点、不改配置：只分类
 ///   入队，真正的导入（审查/合并/报错）在主 App 前台
 ///   消费队列时完成，失败结果用户能在 App 内看到。
@@ -27,7 +29,7 @@ private struct PendingImportMirror: Codable {
 }
 
 private enum ShareImportQueue {
-    static let key = "orbit.pendingImports"
+    static let key = "orbit.pendingImports.shareInbox"
     // 与 SharedConfig.maxPendingImports /
     // maxPendingImportPayloadBytes 保持一致。
     static let maxItems = 10

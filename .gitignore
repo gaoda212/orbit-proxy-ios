@@ -4,3 +4,14 @@
 Resources/Data/*.mmdb
 Resources/Data/dlc.dat_plain.yml
 Resources/Data/accelerated-domains.china.conf
+
+# XcodeGen 生成工程与构建产物（工程由 project.yml 生成，不进仓库）
+Orbit.xcodeproj/
+DerivedData/
+build/
+*.ipa
+.DS_Store
+# App 图标 PNG 由构建脚本从 Config/AppIcon-1024.png.b64 解码生成
+App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+# Rust 构建产物（rust/.gitignore 亦有 target/，根目录再兜底）
+rust/target/

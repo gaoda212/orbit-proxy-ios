@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import WidgetKit
 
 /// 一次流量速率采样（首页速率曲线用）。
 struct TrafficSample: Identifiable, Equatable {
@@ -99,6 +100,7 @@ final class AppState: ObservableObject {
         didSet {
             selectionsVersion += 1
             SharedConfig.saveSelections(selections)
+            WidgetCenter.shared.reloadAllTimelines()
         }
     }
     /// 派生数据版本号（非 @Published，本身不触发重绘）：
@@ -212,7 +214,7 @@ final class AppState: ObservableObject {
                 + integrity.verdict.reasons
                     .joined(separator: "；")
                 + "。订阅/节点/托管配置导入已受限，"
-                + "见「设置 > 完整性与防破解」")
+                + "见「设置 > 证书与自动化 > 完整性与防破解」")
         }
     }
 
@@ -579,6 +581,17 @@ final class AppState: ObservableObject {
         let r = SurgeParser.parse(ModuleStore.effectiveProfileText(base: ProfileInclude.expand(profileText, library: library), modules: modules).text)
         profile = r.profile
         issues = r.issues
+        // 发布小组件非敏感策略组快照（生效配置，含模块
+        // 合并结果）；变化时刷新小组件时间线。
+        let widgetGroups = profile.groups.map {
+            WidgetGroupSnapshot(
+                name: $0.name, kind: $0.kind.rawValue,
+                members: $0.members,
+                defaultPolicy: $0.conditions["default"])
+        }
+        if WidgetSnapshotStore.saveGroups(widgetGroups) {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
         OrbitLog.applyLoglevel(general: profile.general)
         scriptScheduler.configure(profile: profile)
         // 首页/侧边栏缓存：只在真正变化时赋值发布。
@@ -1043,6 +1056,16 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 整份替换当前配置文本（文件/剪贴板/URL/分享导入、
+    /// 文本编辑器保存、恢复示例）：替换前先留快照，
+    /// 误导入可在「配置 > 配置库 > 版本快照」恢复，
+    /// 不再无痕覆盖。内容相同则不留快照不重复解析。
+    func replaceProfileText(_ text: String, snapshotLabel: String) {
+        guard text != profileText else { return }
+        recordSnapshot(label: snapshotLabel)
+        profileText = text
+    }
+
     func restoreSnapshot(_ snapshot: ProfileSnapshot) {
         recordSnapshot(label: "恢复快照前")
         profileText = snapshot.text
@@ -1125,9 +1148,10 @@ final class AppState: ObservableObject {
         select(group: group.name, member: best.name)
     }
 
-    /// 恢复内置示例配置。
+    /// 恢复内置示例配置（替换前留快照，可恢复）。
     func restoreSampleProfile() {
-        profileText = SampleProfile.text
+        replaceProfileText(SampleProfile.text,
+                           snapshotLabel: "恢复示例配置前")
         log("已恢复示例配置")
     }
 

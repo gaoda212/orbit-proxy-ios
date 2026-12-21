@@ -1122,6 +1122,11 @@ final class DNSService {
                                 upstream: upstream)
                         case "tcp":
                             let port = url.port ?? 53
+                            // URL.port 可 >65535，UInt16 转换前校验。
+                            guard (1...65535).contains(port) else {
+                                throw DNSError.badResponse(
+                                    "DNS 服务器端口无效：\(port)")
+                            }
                             let upstream = Self.upstreamDescription(
                                 host: host, port: port)
                             lastAttempt = (.upstreamPlain, upstream)

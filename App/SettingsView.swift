@@ -5,7 +5,7 @@ import CryptoKit
 /// 数据 > 当前网络与维护 > 关于。MITM CA 证书、本地 API
 /// 与自动化、备份与恢复、关于 Orbit 为 push 二级页。
 /// 活动类不在此重复：请求记录/运行日志/累计流量与清空在「工具」，
-/// 诊断只有一个主入口（首页下方「诊断」），远程资源刷新在
+/// 诊断只有一个主入口（「工具 > 诊断」），远程资源刷新在
 /// 「配置 > 远程资源」。扫码导入在「配置 > 导入导出」，MITM
 /// 开关与域名编辑在「配置 > 内容编辑 > MITM」，此处不重复。
 struct SettingsView: View {
@@ -327,7 +327,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 数据与导入
+    // MARK: - 数据
 
     private var dataSection: some View {
         Section {
@@ -639,7 +639,7 @@ struct AboutView: View {
                 .font(.footnote).foregroundStyle(.secondary)
             Text("测速默认 TCP 握手延迟，可在「设置 > 连接与测速」切换为经代理 HTTP（generate_204）全程延迟。")
                 .font(.footnote).foregroundStyle(.secondary)
-            Text("MITM 目前仅对直连节点解密，代理节点命中时回退透传。")
+            Text("MITM 对代理节点命中时会解密后经代理再加密上行（未真机验证）；QUIC/HTTP3 不解密，靠 block-quic 迫使回退 TCP。")
                 .font(.footnote).foregroundStyle(.secondary)
         } header: {
             OrbitSectionHeader(title: "已知限制",
@@ -665,7 +665,13 @@ struct AutomationSettingsView: View {
         }
         let hostPort = raw.split(separator: "@").last.map(String.init) ?? raw
         let parts = hostPort.split(separator: ":")
-        guard parts.count == 2, UInt16(parts[1]) != nil else { return nil }
+        // 与 Tunnel LocalAPIServer.parse 同口径：仅回环、
+        // 端口 1...65535（0.0.0.0/端口 0 显示格式无效）。
+        guard parts.count == 2,
+              ["127.0.0.1", "localhost"]
+                .contains(String(parts[0]).lowercased()),
+              let port = UInt16(parts[1]), port > 0
+        else { return nil }
         return hostPort
     }
 
@@ -702,7 +708,7 @@ struct AutomationSettingsView: View {
                                value: vpn.isOn ? "隧道运行中（随连接启动）"
                                                : "未连接（连接后启动）")
                 Text("请求需带 X-Key 头（配置了 key 时）；key 不在此展示，"
-                     + "见「配置 > 配置内容 > 通用参数」中的掩码或配置原文。")
+                     + "见「配置 > 内容编辑 > 通用参数」中的掩码或配置原文。")
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
                 Text("在配置 [General] 段添加 http-api = <key>@127.0.0.1:<端口> 后启用，"

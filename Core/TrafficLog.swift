@@ -27,6 +27,54 @@ public enum SharedConstants {
 }
 
 
+/// 小组件策略组快照：只含组名/类型/成员名/subnet 默认
+/// 策略，不含节点地址、密码、policy-path 订阅链接等
+/// 敏感字段。配置文本已 AES-GCM 加密落盘，Widget target
+/// 不编入解密层、也无共享 Keychain entitlement，直接读
+/// profileText 只能读到密文 Data（string 为 nil），故由
+/// 主 App 在每次解析生效配置后发布这份非敏感快照。
+public struct WidgetGroupSnapshot: Codable, Equatable {
+    public var name: String
+    public var kind: String
+    public var members: [String]
+    public var defaultPolicy: String?
+    public init(name: String, kind: String, members: [String],
+                defaultPolicy: String? = nil) {
+        self.name = name; self.kind = kind
+        self.members = members; self.defaultPolicy = defaultPolicy
+    }
+}
+
+public enum WidgetSnapshotStore {
+    public static let groupsKey = "orbit.widget.groups"
+
+    /// 写入快照；内容未变化不写，返回是否变化
+    /// （调用方据此决定是否刷新小组件时间线）。
+    @discardableResult
+    public static func saveGroups(
+        _ groups: [WidgetGroupSnapshot]) -> Bool {
+        guard let defaults = UserDefaults(
+                suiteName: SharedConstants.appGroup),
+              let data = try? JSONEncoder().encode(groups)
+        else { return false }
+        if defaults.data(forKey: groupsKey) == data {
+            return false
+        }
+        defaults.set(data, forKey: groupsKey)
+        return true
+    }
+
+    public static func loadGroups() -> [WidgetGroupSnapshot] {
+        guard let data = UserDefaults(
+                suiteName: SharedConstants.appGroup)?
+                .data(forKey: groupsKey),
+              let groups = try? JSONDecoder().decode(
+                [WidgetGroupSnapshot].self, from: data)
+        else { return [] }
+        return groups
+    }
+}
+
 /// 一条连接的流量记录（Tunnel 写入，App 读取）。
 public struct TrafficRecord: Codable, Identifiable, Equatable {
     /// 唯一 ID（旧记录无此字段时回退 time-host-port，Codable 兼容）。
@@ -94,8 +142,16 @@ public enum TrafficStore {
         if all.count > maxRecords { all.removeFirst(all.count - maxRecords) }
         saveLocked(all, to: recordsURL)
         var t = loadTotalsLocked()
-        t.upload += record.upload; t.download += record.download
+        // 饱和相加：累计文件损坏/极端值不让 Int64 溢出陷阱。
+        t.upload = Self.saturatingAdd(t.upload, record.upload)
+        t.download = Self.saturatingAdd(t.download, record.download)
         saveLocked(t, to: totalsURL)
+    }
+
+    static func saturatingAdd(_ a: Int64, _ b: Int64) -> Int64 {
+        let (value, overflow) = a.addingReportingOverflow(b)
+        if overflow { return b >= 0 ? Int64.max : Int64.min }
+        return value
     }
 
     public static func loadRecords() -> [TrafficRecord] {

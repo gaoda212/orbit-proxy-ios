@@ -6,13 +6,13 @@ import NetworkExtension
 ///
 /// 数据全部来自 App Group（无需主 App 额外接线）：
 /// - 流量：TrafficStore 累计（Core/TrafficLog.swift 单独编入本 target）；
-/// - 模式/策略组选择/配置文本/延迟表：直接读 App Group
+/// - 模式/策略组选择/延迟表：直接读 App Group
 ///   UserDefaults 的既有键（outboundMode / groupSelections /
-///   profileText / nodeLatencies），与 SharedConfig/LatencyTester
-///   的存储口径一致；本 target 不编入 SharedConfig（牵连过多 Core），
-///   故在此做最小化 [Proxy Group] 解析来解析当前节点。
-///   注意 profileText 为基础配置，模块新增的策略组不在其中；
-///   若后续要精确反映生效配置，可由 App 发布快照键供此处优先读取。
+///   nodeLatencies）；策略组结构读主 App 发布的非敏感快照
+///   （WidgetSnapshotStore，生效配置含模块合并结果）。
+///   配置文本已加密落盘，本 target 无解密层，不能再直接
+///   读 profileText（只能读到密文）；仅当快照不存在
+///   （旧版本升级未打开主 App）时回退旧明文解析。
 /// - 连接状态：NETunnelProviderManager（需 networkextension
 ///   entitlement 与主 App 一致，见 Widget.entitlements 接线说明；
 ///   无权限时 connected 恒为 false，其余字段不受影响）。
@@ -65,14 +65,29 @@ struct OrbitTimelineProvider: TimelineProvider {
         let mode = defaults?.string(forKey: "outboundMode") ?? "rule"
         let selections = defaults?.dictionary(forKey: "groupSelections")
             as? [String: String] ?? [:]
-        let profileText = defaults?.string(forKey: "profileText") ?? ""
         var latencies: [String: Int] = [:]
         if let data = defaults?.data(forKey: "nodeLatencies"),
            let decoded = try? JSONDecoder().decode(
                [String: Int].self, from: data) {
             latencies = decoded
         }
-        let groups = WidgetGroupParser.parse(profileText)
+        let snapshot = WidgetSnapshotStore.loadGroups()
+        let groups: [WidgetGroupParser.Group]
+        if !snapshot.isEmpty {
+            groups = snapshot.map {
+                WidgetGroupParser.Group(
+                    name: $0.name, kind: $0.kind,
+                    members: $0.members,
+                    options: $0.defaultPolicy.map {
+                        ["default": $0]
+                    } ?? [:])
+            }
+        } else {
+            // 旧版本回退：profileText 尚为明文时解析。
+            let profileText = defaults?.string(
+                forKey: "profileText") ?? ""
+            groups = WidgetGroupParser.parse(profileText)
+        }
         let resolved = WidgetGroupParser.resolveCurrentNode(
             groups: groups, selections: selections,
             latencies: latencies)

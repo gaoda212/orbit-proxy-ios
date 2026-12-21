@@ -4,8 +4,8 @@ import UniformTypeIdentifiers
 
 // MARK: - 备份与恢复页面（WebDAV / iCloud Drive / 本地文件）
 //
-// 唯一入口：设置 > 数据与导入 > 备份与恢复。扫码导入节点/订阅
-// 不属于备份，不在此重复（唯一入口在设置 > 数据与导入）。
+// 唯一入口：设置 > 数据 > 备份与恢复。扫码导入节点/订阅
+// 不属于备份，不在此重复（唯一入口在配置 > 导入导出）。
 //
 // 一份备份打包全部配置 + 模块 + 策略组选择 + 模式（见
 // Core/BackupService.swift 的 OrbitBackupPackage）。

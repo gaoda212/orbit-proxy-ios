@@ -54,6 +54,26 @@ public enum JQEngine {
         }
     }
 
+    /// Double -> Int 安全转换：jq 数字可为 1e100/NaN/Inf，
+    /// 直接 Int(n) 会陷阱崩溃 Tunnel。截断语义与 Int(n)
+    /// 一致，越界/非有限返回 nil 由调用方按 jq 语义处理。
+    static func safeInt(_ n: Double) -> Int? {
+        guard n.isFinite,
+              n >= -9_223_372_036_854_775_808.0,
+              n < 9_223_372_036_854_775_808.0 else { return nil }
+        return Int(n)
+    }
+
+    /// 钳制到 [lower, upper] 的整数（切片/limit 等
+    /// 越界即取边界的语义）；NaN 按 lower 处理。
+    static func clampedInt(_ n: Double, lower: Int,
+                           upper: Int) -> Int {
+        if n.isNaN { return lower }
+        if n <= Double(lower) { return lower }
+        if n >= Double(upper) { return upper }
+        return Int(n)
+    }
+
     public static let maxSteps = 3_000_000
     public static let maxOutputs = 10_000
     public static let maxExpressionLength = 65_536
@@ -1685,7 +1705,7 @@ final class JQEvaluator {
         case (.object, .string(let name)):
             return input.field(name)
         case (.array(let items), .number(let n)):
-            var i = Int(n)
+            guard var i = JQEngine.safeInt(n) else { return .null }
             if i < 0 { i += items.count }
             guard i >= 0, i < items.count else { return .null }
             return items[i]
@@ -1702,9 +1722,12 @@ final class JQEvaluator {
             guard let value, case .number(let n) = value else {
                 return defaultValue
             }
-            var i = Int(n)
-            if i < 0 { i += count }
-            return min(max(i, 0), count)
+            // 负下标从尾部算；大数钳制到边界不崩溃。
+            if n < 0 {
+                return JQEngine.clampedInt(
+                    n + Double(count), lower: 0, upper: count)
+            }
+            return JQEngine.clampedInt(n, lower: 0, upper: count)
         }
         switch input {
         case .array(let items):
@@ -1825,8 +1848,9 @@ final class JQEvaluator {
                 return .number(x * y)
             case (.string(let s), .number(let n)),
                  (.number(let n), .string(let s)):
-                let count = Int(n)
-                guard count >= 0, count <= 100_000 else {
+                guard let count = JQEngine.safeInt(n),
+                      count >= 0, count <= 100_000,
+                      s.count * max(count, 1) <= 4_000_000 else {
                     throw JQEngine.JQError.runtime("字符串重复次数无效")
                 }
                 return count == 0 ? .null
@@ -1856,10 +1880,14 @@ final class JQEvaluator {
             }
         case "%":
             guard case .number(let x) = a,
-                  case .number(let y) = b, Int(y) != 0 else {
+                  case .number(let y) = b,
+                  let xi = JQEngine.safeInt(x),
+                  let yi = JQEngine.safeInt(y), yi != 0 else {
                 throw JQEngine.JQError.runtime("取模需非零数字")
             }
-            return .number(Double(Int(x) % Int(y)))
+            // Int.min % -1 在 Swift 陷阱，jq 结果为 0。
+            if xi == Int.min && yi == -1 { return .number(0) }
+            return .number(Double(xi % yi))
         default:
             throw JQEngine.JQError.unsupported("运算符 \(op)")
         }
@@ -2039,9 +2067,12 @@ final class JQEvaluator {
                 throw JQEngine.JQError.runtime(
                     "不能在 \(value.typeName) 上设置下标")
             }
-            var i = Int(n)
+            guard var i = JQEngine.safeInt(n) else {
+                throw JQEngine.JQError.runtime("下标越界")
+            }
             if i < 0 { i += items.count }
-            guard i >= 0 else {
+            // 上限防 setpath(.[100000000]) 填 null 爆内存。
+            guard i >= 0, i <= 100_000 else {
                 throw JQEngine.JQError.runtime("下标越界")
             }
             while items.count <= i { items.append(.null) }
@@ -2077,7 +2108,7 @@ final class JQEvaluator {
                 current = current.field(key)
             case .number(let n):
                 if case .array(let items) = current {
-                    var i = Int(n)
+                    var i = JQEngine.safeInt(n) ?? Int.min
                     if i < 0 { i += items.count }
                     current = (i >= 0 && i < items.count)
                         ? items[i] : .null
@@ -2169,7 +2200,7 @@ extension JQEvaluator {
             case (.object(let pairs), .string(let k)):
                 return [.bool(pairs.contains { $0.0 == k })]
             case (.array(let items), .number(let n)):
-                return [.bool(Int(n) >= 0 && Int(n) < items.count)]
+                return [.bool(JQEngine.safeInt(n).map { $0 >= 0 && $0 < items.count } ?? false)]
             default:
                 throw JQEngine.JQError.runtime("has 参数无效")
             }
@@ -2179,7 +2210,7 @@ extension JQEvaluator {
             case (.string(let k), .object(let pairs)):
                 return [.bool(pairs.contains { $0.0 == k })]
             case (.number(let n), .array(let items)):
-                return [.bool(Int(n) >= 0 && Int(n) < items.count)]
+                return [.bool(JQEngine.safeInt(n).map { $0 >= 0 && $0 < items.count } ?? false)]
             default:
                 throw JQEngine.JQError.runtime("in 参数无效")
             }
@@ -2289,6 +2320,7 @@ extension JQEvaluator {
             var out = ""
             for item in items {
                 guard case .number(let n) = item,
+                      n >= 0, n <= 0x10FFFF,
                       let scalar = UnicodeScalar(UInt32(n)) else {
                     throw JQEngine.JQError.runtime(
                         "implode 元素无效")
@@ -2458,7 +2490,9 @@ extension JQEvaluator {
             if args.isEmpty {
                 depth = nil
             } else if case .number(let n) = try firstArg(0) {
-                depth = Int(n)
+                // 大深度等价全展开，钳制防 Int(n) 陷阱。
+                depth = JQEngine.clampedInt(n, lower: -1,
+                                             upper: 10_000)
             } else {
                 throw JQEngine.JQError.runtime("flatten 深度无效")
             }
@@ -3105,8 +3139,12 @@ extension JQEvaluator {
         case "fdim": return max(x - y, 0)
         case "fmax": return x.isNaN ? y : (y.isNaN ? x : max(x, y))
         case "fmin": return x.isNaN ? y : (y.isNaN ? x : min(x, y))
-        case "jn": return jn(Int32(clamping: Int(x)), y)
-        case "yn": return yn(Int32(clamping: Int(x)), y)
+        case "jn":
+            return jn(Int32(JQEngine.clampedInt(
+                x, lower: Int(Int32.min), upper: Int(Int32.max))), y)
+        case "yn":
+            return yn(Int32(JQEngine.clampedInt(
+                x, lower: Int(Int32.min), upper: Int(Int32.max))), y)
         case "ldexp", "scalb", "scalbln":
             return x * pow(2.0, y)
         case "nextafter", "nexttoward":
@@ -3226,7 +3264,7 @@ extension JQEvaluator {
             }
             let values = try eval(args[1], input: input,
                                   variables: variables)
-            let index = Int(n)
+            guard let index = JQEngine.safeInt(n) else { return [] }
             return (index >= 0 && index < values.count)
                 ? [values[index]] : []
         case "limit":
@@ -3238,7 +3276,8 @@ extension JQEvaluator {
             }
             let values = try eval(args[1], input: input,
                                   variables: variables)
-            return Array(values.prefix(max(0, Int(n))))
+            return Array(values.prefix(JQEngine.clampedInt(
+                n, lower: 0, upper: values.count)))
         case "isempty":
             guard args.count == 1 else {
                 throw JQEngine.JQError.runtime("isempty 参数")
@@ -3707,11 +3746,16 @@ extension JQEvaluator {
     /// epoch -> [年, 月-1, 日, 时, 分, 秒, 星期(周日0), 年内日-1]。
     static func brokenDown(epoch: Double,
                            local: Bool) -> [Int] {
-        var seconds = Int64(epoch.rounded(.down))
+        // epoch 可为 1e100/Inf：钳制到民用历算法安全范围，
+        // 不让 Int64(epoch) 陷阱崩溃。
+        let clamped = epoch.isNaN ? 0
+            : min(max(epoch, -253_402_300_799_999.0),
+                  253_402_300_799_999.0)
+        var seconds = Int64(clamped.rounded(.down))
         if local {
             seconds += Int64(TimeZone.current
                 .secondsFromGMT(for: Date(
-                    timeIntervalSince1970: epoch)))
+                    timeIntervalSince1970: clamped)))
         }
         let days = floorDiv(seconds, 86400)
         let daySeconds = seconds - days * 86400
@@ -3748,11 +3792,13 @@ extension JQEvaluator {
                 "broken-down 时间须为至少 6 元数组")
         }
         return try items.map { item in
-            guard case .number(let n) = item else {
+            guard case .number(let n) = item,
+                  let value = JQEngine.safeInt(n),
+                  abs(value) <= 10_000_000 else {
                 throw JQEngine.JQError.runtime(
                     "broken-down 时间元素须为数字")
             }
-            return Int(n)
+            return value
         }
     }
 
@@ -3863,7 +3909,9 @@ extension JQEvaluator {
             case "D":
                 out += "\(pad(parts[1] + 1))/\(pad(parts[2]))"
                     + "/\(pad(((parts[0] % 100) + 100) % 100))"
-            case "s": out += String(Int64(epoch))
+            case "s":
+                out += JQEngine.safeInt(epoch).map(String.init)
+                    ?? JQValue.formatNumber(epoch)
             case "u": out += String(parts[6] == 0 ? 7 : parts[6])
             case "w": out += String(parts[6])
             case "z", "Z":

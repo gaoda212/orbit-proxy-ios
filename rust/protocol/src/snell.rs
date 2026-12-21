@@ -848,6 +848,9 @@ pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
 enum SnellEncoder {
     Frame(FrameEncoder),
     Raw,
+    // v6 default 外层未确认：构造路径明确报错，不冒充实现；
+    // 变体保留给规范确认后接线，故允许 dead_code。
+    #[allow(dead_code)]
     Default(UnconfirmedV6OuterLayer),
 }
 
@@ -870,6 +873,7 @@ impl SnellEncoder {
 enum SnellDecoder {
     Frame(FrameDecoder),
     Raw,
+    #[allow(dead_code)]
     Default(UnconfirmedV6OuterLayer),
 }
 
