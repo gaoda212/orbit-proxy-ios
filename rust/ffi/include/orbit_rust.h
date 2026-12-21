@@ -20,6 +20,8 @@ uint32_t orbit_rust_features(void);
 // ---- 统一连接事件模型 ----
 // event_type: 1=Connected 2=Data 3=UdpData 4=Closed
 //             5=Error(data=UTF-8 消息) 6=Writable(背压解除)
+//             7=Inbound(accept-incoming 入站，
+//               data="dst:port" UTF-8，IPv6 带方括号)
 // 回调在 Rust runtime 线程触发：只拷贝数据/登记状态，勿重入 FFI。
 typedef void (*ScEventCallback)(void *ctx, uint64_t conn_id,
                                 int32_t event_type, const uint8_t *data,
@@ -36,6 +38,9 @@ void sc_proto_destroy(void *handle);
 int32_t sc_proto_connect_tcp(void *handle, uint64_t conn_id,
                              const char *cfg_json, const char *target_host,
                              uint16_t target_port);
+// WireGuard 握手探活：结果经 Connected/Error 事件上报。
+int32_t sc_proto_probe_handshake(void *handle, uint64_t conn_id,
+                                 const char *cfg_json);
 int32_t sc_proto_open_udp(void *handle, uint64_t conn_id,
                           const char *cfg_json, const char *target_host,
                           uint16_t target_port);

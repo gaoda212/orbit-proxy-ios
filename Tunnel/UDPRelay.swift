@@ -900,7 +900,17 @@ final class UDPRelay {
                 targetPort: targetPort, logger: logger,
                 onPayload: onPayload, onFailure: onFailure)
         case .vless:
-            if RustProtocols.isReality(node: node) {
+            if !RustProtocols.isReality(node: node),
+               RustProtocols.shouldUseRust(node: node) {
+                // plain VLESS + Chromium/none 指纹：UDP 同样
+                // 走 Rust（cmd=2），不静默用系统 TLS。
+                try Upstream.validateUDPNode(
+                    node: node, targetPort: Int(targetPort))
+                session = try RustQUICUDPSession(
+                    node: node, targetHost: targetHost,
+                    targetPort: targetPort, onPayload: onPayload,
+                    onFailure: onFailure)
+            } else if RustProtocols.isReality(node: node) {
                 // REALITY UDP 在 Rust（cmd=2 长度前缀，无 Vision
                 // padding）；先做 options 白名单 + flow/UDP443
                 // 校验并规范化 flow，再交 RustProtocols.openUDP。

@@ -23,6 +23,17 @@ public enum DNSRecordType {
     public static let any: UInt16 = 255
 }
 
+/// 明文 DNS 上游 UDP 重发策略（Tunnel/DNSService 执行，
+/// 常量放 Core 供 Tests 锁定）：无应答时首发后 1/2/4 秒
+/// 各重发一次同一查询（同 ID），抗单包丢失/上游限速；
+/// 到总截止仍无匹配应答判该上游超时，换列表下一个。
+public enum DNSUpstreamPolicy {
+    /// 无应答重发时刻（秒，相对首发）。
+    public static let udpResendOffsets: [TimeInterval] = [1, 2, 4]
+    /// 单个上游 UDP 查询总截止（秒，末次重发后留 2 秒）。
+    public static let udpResponseDeadline: TimeInterval = 6
+}
+
 public enum DNSResponseCode {
     public static let noError: UInt8 = 0
     public static let formatError: UInt8 = 1

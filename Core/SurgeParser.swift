@@ -1141,9 +1141,17 @@ public enum SurgeParser {
             return ProxyNode(name: name, kind: .wireguard, options: options)
         }
         // 内联形态 -> wg-* options（与段合并结果同形）。
+        // 段专有键含 listen-port/allow-peer-access/
+        // accept-incoming/peer-passthrough-ports 等，
+        // 内联与段内写法等价；通用键（interface/hybrid/
+        // underlying-proxy 等）不加前缀原样保留。
         var nodeOptions: [String: String] = [:]
         let sectionKeys = ["private-key", "self-ip", "self-ip-v6",
-                           "dns-server", "mtu"]
+                           "dns-server", "mtu", "listen-port",
+                           "allow-peer-access", "accept-incoming",
+                           "peer-passthrough-ports",
+                           "prefer-ipv6",
+                           "private-key-keystore-name"]
         for key in sectionKeys {
             if let value = options.removeValue(forKey: key) {
                 nodeOptions["wg-" + key] = value
@@ -1260,7 +1268,10 @@ public enum SurgeParser {
             }
             var options = node.options
             for (k, v) in section.options {
-                options["wg-" + k] = v
+                // 通用策略键不加 wg- 前缀（与 Tailscale
+                // 段合并同口径），段专有键加前缀。
+                options[Self.tailscaleCommonKeys.contains(k)
+                        ? k : "wg-" + k] = v
             }
             options["wg-peers"] = encodePeersJSON(section.peers)
             profile.proxies[i] = ProxyNode(
@@ -1890,54 +1901,55 @@ public enum SurgeParser {
                                    issues: inout [ProfileIssue]) -> HeaderRewriteRule? {
         // 手册：阶段可省略（= http-request，旧版兼容）；
         // 操作 header-add/header-del/header-replace/
-        // header-replace-regex（后者多一个替换模板参数，
-        // 模板可含空格取剩余全部）。
-        var rest = line
+        // header-replace-regex（后者多一个替换模板参数）。
+        // 按引号感知切分：URL 正则/查找正则/替换模板/
+        // 值含空格时可双引号包裹（如模块里常见的
+        // header-replace-regex "a b" "c $1"）；未加引号
+        // 时值与模板取剩余全部 token 以空格拼回，
+        // 与旧语义一致。
+        let tokens = splitWhitespaceRespectingQuotes(line)
         var phase = "http-request"
-        let firstWord = line.split(separator: " ").first
-            .map { $0.lowercased() } ?? ""
-        if ["http-request", "http-response"].contains(firstWord) {
-            phase = firstWord
-            rest = String(line.dropFirst(firstWord.count))
-                .trimmingCharacters(in: .whitespaces)
+        var offset = 0
+        if let first = tokens.first,
+           ["http-request", "http-response"]
+               .contains(first.lowercased()) {
+            phase = first.lowercased()
+            offset = 1
         }
-        let parts = rest.split(separator: " ", maxSplits: 3)
-            .map(String.init)
-        guard parts.count >= 3 else {
+        guard tokens.count >= offset + 3 else {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "Header Rewrite 格式应为 [阶段] URL正则 操作 头名 [值]：\(line)"))
             return nil
         }
-        let op = parts[1].lowercased()
+        let op = tokens[offset + 1].lowercased()
         if !["header-add", "header-del", "header-replace",
              "header-replace-regex"].contains(op) {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "Header Rewrite 操作不支持：\(op)")); return nil
         }
-        if op != "header-del", parts.count < 4 {
+        let rest = Array(tokens.dropFirst(offset + 3))
+        if op != "header-del", rest.isEmpty {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "Header Rewrite \(op) 需要值：\(line)")); return nil
         }
         var value: String?
         var template: String?
-        if op == "header-replace-regex", parts.count >= 4 {
-            // 值段 = 查找正则 + 空格 + 替换模板（模板可含空格）。
-            let tail = parts[3]
-            guard let space = tail.firstIndex(of: " ") else {
+        if op == "header-replace-regex" {
+            guard rest.count >= 2 else {
                 issues.append(.init(level: .error, line: lineNo,
                                     message: "Header Rewrite header-replace-regex 需要查找正则与替换模板：\(line)"))
                 return nil
             }
-            value = unquote(String(tail[..<space]))
-            template = unquote(String(tail[tail.index(after: space)...])
-                .trimmingCharacters(in: .whitespaces))
-        } else if parts.count >= 4 {
-            value = unquote(parts[3])
+            value = unquote(rest[0])
+            template = unquote(rest.dropFirst()
+                .joined(separator: " "))
+        } else if op != "header-del" {
+            value = unquote(rest.joined(separator: " "))
         }
         return HeaderRewriteRule(phase: phase,
-                                 pattern: unquote(parts[0]),
+                                 pattern: unquote(tokens[offset]),
                                  operation: op,
-                                 headerName: parts[2],
+                                 headerName: tokens[offset + 2],
                                  headerValue: value,
                                  replaceTemplate: template, raw: line)
     }
@@ -2206,7 +2218,7 @@ public enum SurgeParser {
                                 message: "Body Rewrite 阶段不支持：\(phase)"))
             return nil
         }
-        let pattern = tokens[1]
+        let pattern = unquote(tokens[1])
         var replacements: [BodyReplacement] = []
         if phase.hasSuffix("-jq") {
             // jq 表达式可含空格：从原文中截取 pattern 之后全部。
@@ -2708,6 +2720,66 @@ public enum SurgeParser {
                 message: "[General] \(key) 为 Surge Mac 专属，"
                     + "iOS 运行时忽略"))
         }
+        // Wi-Fi/蜂窝并用设置值域：wifi-assist/all-hybrid
+        // 为布尔，cellular-fallback 为 wifi-assist/
+        // hybrid/off；[SSID Setting] 行内同键同校验。
+        // 非法值明确报错，不静默当关闭。
+        for key in ["wifi-assist", "all-hybrid"] {
+            if let raw = p.general[key], !raw.isEmpty,
+               !["true", "false", "1", "0", "yes", "no",
+                 "on", "off"].contains(
+                    raw.trimmingCharacters(in: .whitespaces)
+                        .lowercased()) {
+                issues.append(.init(
+                    level: .error, line: 0,
+                    message: "[General] \(key)=\(raw) 无效"
+                        + "（应为 true/false）"))
+            }
+        }
+        if let raw = p.general["cellular-fallback"],
+           !raw.isEmpty,
+           !NetworkInterfacePolicy
+               .isValidCellularFallbackValue(raw) {
+            issues.append(.init(
+                level: .error, line: 0,
+                message: "[General] cellular-fallback=\(raw) "
+                    + "无效（应为 wifi-assist/hybrid/off）"))
+        }
+        for (network, value) in p.ssidSettings {
+            // 行形如 cellular-fallback=wifi-assist,
+            // dns-server=...：逐参数查 cellular-fallback。
+            for part in value.split(separator: ",") {
+                let piece = part.trimmingCharacters(
+                    in: .whitespaces)
+                guard let eq = piece.firstIndex(of: "=")
+                else { continue }
+                let key = piece[..<eq]
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                let paramValue = String(
+                    piece[piece.index(after: eq)...])
+                    .trimmingCharacters(in: .whitespaces)
+                if key == "cellular-fallback",
+                   !NetworkInterfacePolicy
+                       .isValidCellularFallbackValue(paramValue) {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "[SSID Setting] \(network) "
+                            + "cellular-fallback=\(paramValue) "
+                            + "无效（应为 wifi-assist/hybrid/off）"))
+                }
+                if ["wifi-assist", "all-hybrid"].contains(key),
+                   !["true", "false", "1", "0", "yes", "no",
+                     "on", "off"].contains(
+                        paramValue.lowercased()) {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "[SSID Setting] \(network) "
+                            + "\(key)=\(paramValue) 无效"
+                            + "（应为 true/false）"))
+                }
+            }
+        }
         // block-quic 值校验（[General] 与每策略）：非法值
         // 明确报错，不静默当 auto/per-policy。执行语义在
         // BlockQUICDecider + UDPRelay（UDP/443 阻断）。
@@ -2719,6 +2791,34 @@ public enum SurgeParser {
         }
         // 协议选项校验：未实现/不安全组合明确警告，不静默。
         for node in p.proxies {
+            // 每节点 hybrid/interface 值域（按节点单独
+            // 设置并用/接口）：非法明确报错。
+            do {
+                try Upstream.validateNetworkOptions(node: node)
+            } catch {
+                issues.append(.init(
+                    level: .error, line: 0, message: "\(error)"))
+            }
+            // underlying-proxy 上一跳存在性：节点/组/
+            // 内置 CELLULAR/CELLULAR-ONLY/HYBRID/
+            // NO-HYBRID/DIRECT 均合法；REJECT 不可作
+            // 上一跳；不存在明确报错（此前只在建连时报）。
+            if let underlying = node.option("underlying-proxy")?
+                .trimmingCharacters(in: .whitespaces),
+               !underlying.isEmpty {
+                if underlying.uppercased() == "REJECT" {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "节点 \(node.name) "
+                            + "underlying-proxy 不能为 REJECT"))
+                } else if !isKnownPolicy(underlying) {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "节点 \(node.name) "
+                            + "underlying-proxy=\(underlying) "
+                            + "节点/组不存在"))
+                }
+            }
             if let raw = node.option("block-quic"), !raw.isEmpty,
                !BlockQUICDecider.isValidPolicyValue(raw),
                ![.vless, .hysteria2, .tuic, .snell, .wireguard,
@@ -2968,6 +3068,12 @@ public enum SurgeParser {
             if let reason = RegexSafety.rejectionReason(pattern: rule.pattern) {
                 issues.append(.init(level: .error, line: 0,
                                     message: "Header Rewrite \(reason)，该行将被跳过：\(rule.raw)"))
+            }
+            if rule.operation.lowercased() == "header-replace-regex",
+               let find = rule.headerValue,
+               let reason = RegexSafety.rejectionReason(pattern: find) {
+                issues.append(.init(level: .error, line: 0,
+                                    message: "Header Rewrite 查找正则 \(reason)，该行将被跳过：\(rule.raw)"))
             }
         }
         for script in p.scripts {

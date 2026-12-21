@@ -89,6 +89,31 @@ enum Upstream {
         }
     }
 
+    /// 通用网络参数值域校验（hybrid/interface/
+    /// allow-other-interface/dns-follow-interface）：
+    /// 非法值明确报错，不静默当 auto/默认接口。
+    static func validateNetworkOptions(node: ProxyNode) throws {
+        if let hybrid = node.option("hybrid"),
+           !NetworkInterfacePolicy.isValidHybridValue(hybrid) {
+            throw UpstreamError.badNode(
+                "节点 \(node.name) hybrid=\(hybrid) 无效"
+                + "（应为 on/off/auto/wifi-assist）")
+        }
+        if let interface = node.option("interface"),
+           !interface.trimmingCharacters(in: .whitespaces)
+               .isEmpty,
+           !NetworkInterfacePolicy.isValidInterfaceValue(
+               interface) {
+            throw UpstreamError.badNode(
+                "节点 \(node.name) interface=\(interface) 无效"
+                + "（应为 cellular/wifi/wired 或接口名）")
+        }
+        for key in ["allow-other-interface",
+                    "dns-follow-interface"] {
+            _ = try parseBoolOption(node: node, key: key)
+        }
+    }
+
     /// Trojan/VLESS/VMess 的 options 白名单校验：未知或未实现参数
     /// （如 fp 指纹伪装、ech、interface）明确报错；
     /// underlying-proxy 链式已实现（dial），在白名单内。
@@ -108,9 +133,11 @@ enum Upstream {
             "dns-follow-interface", "no-error-alert", "ip-version",
             "hybrid", "tfo", "tos", "ecn", "block-quic", "test-udp",
             // TLS 参数（手册）：
-            "server-cert-verify-name",
-            "server-cert-fingerprint-sha256", "client-fingerprint",
-            "ech-config", "shadow-tls-password", "shadow-tls-sni",
+            "server-cert-verify-name", "vcn",
+            "server-cert-fingerprint-sha256", "pinsha256",
+            "pinSHA256", "pcs", "client-fingerprint", "fp",
+            "ech", "ech-config", "ech-config-list",
+            "shadow-tls-password", "shadow-tls-sni",
             "shadow-tls-version",
         ]
         let extra: Set<String>
@@ -119,7 +146,10 @@ enum Upstream {
             extra = []
         case .vless:
             extra = ["uuid", "encryption", "flow", "reality",
-                     "pbk", "sid", "spx", "fp"]
+                     "pbk", "sid", "spx", "fp",
+                     "reality-public-key", "reality-short-id",
+                     "reality-mldsa65-verify", "mldsa65-verify",
+                     "pqv"]
         case .vmess:
             extra = ["uuid", "encrypt-method", "security-cipher",
                      "cipher", "alter-id", "alterid", "aid",
@@ -149,17 +179,29 @@ enum Upstream {
                 "vmess vmess-aead=false 的旧 MD5 认证模式未实现"
                 + "（节点 \(node.name)，仅支持 AEAD）")
         }
-        // REALITY 专属参数出现在非 REALITY 节点上多半是配置写错
-        // （或指望 uTLS 指纹伪装，未实现），明确报错不静默丢弃。
+        // REALITY 专属参数无公钥时多半是配置写错，明确
+        // 报错不静默丢弃。fp 例外：普通 TLS VLESS 的 fp
+        // 按 client-fingerprint 映射（分享链接语义）。
         if node.kind == .vless, !RustProtocols.isReality(node: node) {
-            for key in ["pbk", "sid", "spx", "fp"] {
+            for key in ["sid", "spx", "reality-short-id",
+                        "reality-mldsa65-verify",
+                        "mldsa65-verify", "pqv"] {
                 if let value = node.option(key), !value.isEmpty {
                     throw UpstreamError.badNode(
-                        "节点 \(node.name) 参数 \(key) 仅 REALITY 可用"
-                        + "（当前 security 非 reality，未实现该用法）")
+                        "节点 \(node.name) 参数 \(key) 仅 REALITY "
+                        + "可用（需 reality-public-key）")
                 }
             }
         }
+        // 指纹/ALPN/SNI/预期证书名通用校验。
+        try TLSFingerprint.validateCommon(node: node)
+        if let fp = node.option("fp"), !fp.isEmpty,
+           !RustProtocols.isReality(node: node),
+           TLSFingerprint.mapShareLinkFP(fp) == nil {
+            throw UpstreamError.badNode(
+                "节点 \(node.name) fp=\(fp) 未知指纹")
+        }
+        try validateNetworkOptions(node: node)
         // shadow-tls 参数一致性（密码/version/sni/协议组合）。
         try RustProtocols.validateShadowTLS(node: node)
     }
@@ -268,6 +310,12 @@ enum Upstream {
 
     private static let registryLock = NSLock()
     private static var nodeRegistry: [String: ProxyNode] = [:]
+    /// 策略组注册表：underlying-proxy 可写组名，上一跳
+    /// 握手中断时按成员序换下一个重试（最多 2 次）。
+    private static var groupRegistry: [String: ProxyGroup] = [:]
+    /// select 组当前选中（RuleEngine.selections 同步）：
+    /// underlying 组展开时选中成员排首位。
+    private static var groupSelectionRegistry: [String: String] = [:]
     private static var keystoreProfile = Profile()
 
     /// 注册当前配置的 [Keystore]，供 client-cert=<name>
@@ -279,13 +327,8 @@ enum Upstream {
     private static var multipathRelevant = false
 
     static func registerKeystore(profile: Profile) {
-        let relevantKeys: Set<String> = [
-            "cellular-fallback", "wifi-assist", "all-hybrid",
-        ]
-        let relevant = !profile.ssidSettings.isEmpty
-            || profile.general.keys.contains {
-                relevantKeys.contains($0.lowercased())
-            }
+        let relevant = NetworkInterfacePolicy
+            .hybridRelevant(profile: profile)
         registryLock.lock()
         keystoreProfile = profile
         multipathRelevant = relevant
@@ -320,16 +363,196 @@ enum Upstream {
     }
 
     /// RuleEngine 初始化/更新时注册全部节点，供 underlying-proxy
-    /// 按名查找前置节点。
+    /// 按名查找前置节点。整表替换（热重载删掉的节点不残留
+    /// 作上一跳）；内置策略一并注册，CELLULAR/CELLULAR-ONLY/
+    /// HYBRID/NO-HYBRID 可直接作 underlying-proxy 上一跳。
     static func registerNodes(_ nodes: [ProxyNode]) {
+        var registry: [String: ProxyNode] = [:]
+        for builtin in [ProxyNode.direct, .cellular,
+                        .cellularOnly, .hybrid, .noHybrid] {
+            registry[builtin.name] = builtin
+        }
+        for node in nodes { registry[node.name] = node }
         registryLock.lock()
-        for node in nodes { nodeRegistry[node.name] = node }
+        nodeRegistry = registry
         registryLock.unlock()
     }
 
     static func registeredNode(named name: String) -> ProxyNode? {
+        // 内置策略名大小写不敏感（underlying-proxy=cellular
+        // 与 CELLULAR 等价），注册表未初始化时亦可解析。
+        switch name.uppercased() {
+        case "DIRECT": return .direct
+        case "CELLULAR": return .cellular
+        case "CELLULAR-ONLY": return .cellularOnly
+        case "HYBRID": return .hybrid
+        case "NO-HYBRID": return .noHybrid
+        case "REJECT": return .reject
+        default: break
+        }
         registryLock.lock(); defer { registryLock.unlock() }
         return nodeRegistry[name]
+    }
+
+    /// WireGuard/Tailscale accept-incoming 入站 TCP 的
+    /// 规则处理入口：Tunnel 启动时注册（按 [Rule] 决策
+    /// 目的 IP:端口并建连返回上游流）；未注册（App 进程
+    /// 或隧道未启动）时入站连接直接关闭，不直连绕过规则。
+    typealias InboundRuleHandler =
+        @Sendable (String, Int) async throws -> any ByteStream
+    private static var inboundRuleHandler: InboundRuleHandler?
+
+    static func registerInboundRuleHandler(
+        _ handler: InboundRuleHandler?) {
+        registryLock.lock()
+        inboundRuleHandler = handler
+        registryLock.unlock()
+    }
+
+    static func currentInboundRuleHandler()
+        -> InboundRuleHandler? {
+        registryLock.lock(); defer { registryLock.unlock() }
+        return inboundRuleHandler
+    }
+
+    /// RuleEngine 初始化/更新时注册全部策略组，供
+    /// underlying-proxy=<组名> 展开成员。
+    static func registerGroups(_ groups: [ProxyGroup]) {
+        registryLock.lock()
+        groupRegistry = Dictionary(
+            groups.map { ($0.name, $0) },
+            uniquingKeysWith: { _, last in last })
+        registryLock.unlock()
+    }
+
+    /// 同步 select 组当前选中（引擎 selections 变更时）。
+    static func registerGroupSelections(
+        _ selections: [String: String]) {
+        registryLock.lock()
+        groupSelectionRegistry = selections
+        registryLock.unlock()
+    }
+
+    /// underlying-proxy 目标展开为有序候选成员：写节点名
+    /// 返回单元素；写组名递归展开成员（嵌套组深度优先，
+    /// select 组当前选中排首位、其余按声明序作替补，
+    /// 去重保序，REJECT 成员跳过、DIRECT 保留为直连
+    /// 候选）；目标不存在/组无可用成员返回空。
+    static func underlyingCandidates(named name: String)
+        -> [ProxyNode] {
+        registryLock.lock()
+        let nodes = nodeRegistry
+        let groups = groupRegistry
+        let selections = groupSelectionRegistry
+        registryLock.unlock()
+        var result: [ProxyNode] = []
+        var seen: Set<String> = []
+        func append(_ node: ProxyNode) {
+            if seen.insert(node.name).inserted {
+                result.append(node)
+            }
+        }
+        func expand(_ member: String, visiting: Set<String>) {
+            // 内置策略作上一跳：DIRECT/CELLULAR/
+            // CELLULAR-ONLY/HYBRID/NO-HYBRID 均为直连
+            // 类候选（接口/并用参数由 connect 直连路径
+            // 执行）；REJECT 不作上一跳。
+            switch member.uppercased() {
+            case "DIRECT": append(.direct); return
+            case "CELLULAR": append(.cellular); return
+            case "CELLULAR-ONLY":
+                append(.cellularOnly); return
+            case "HYBRID": append(.hybrid); return
+            case "NO-HYBRID": append(.noHybrid); return
+            case "REJECT": return
+            default: break
+            }
+            if let node = nodes[member] {
+                if node.kind != .reject { append(node) }
+                return
+            }
+            guard let group = groups[member],
+                  !visiting.contains(member) else { return }
+            var members = group.members
+            if group.kind == .select,
+               let selected = selections[member] ?? group.selected,
+               let index = members.firstIndex(of: selected) {
+                members.remove(at: index)
+                members.insert(selected, at: 0)
+            }
+            for child in members {
+                expand(child, visiting: visiting.union([member]))
+            }
+        }
+        expand(name, visiting: [])
+        return result
+    }
+
+    /// underlying-proxy 是否指向策略组（可换成员重试）。
+    static func underlyingIsGroup(named name: String) -> Bool {
+        registryLock.lock(); defer { registryLock.unlock() }
+        return nodeRegistry[name] == nil
+            && groupRegistry[name] != nil
+    }
+
+    /// 上一跳握手中断判定：建连/握手失败可换成员重试；
+    /// 配置错误（badNode）不重试，换成员也修不好。
+    /// Rust 路径的上一跳失败同样以 connectFailed/
+    /// handshakeFailed 呈现（消息含「前置」）。
+    static func isUnderlyingHandshakeInterruption(
+        _ error: Error) -> Bool {
+        switch error {
+        case UpstreamError.connectFailed,
+             UpstreamError.handshakeFailed,
+             TLSClientStream.TLSError.handshake,
+             TLSClientStream.TLSError.io:
+            return true
+        default:
+            // 证书校验失败换成员也无用，不重试。
+            return false
+        }
+    }
+
+    /// underlying-proxy 换成员重试上限（重试次数，
+    /// 不含首次尝试；总尝试 = 1 + 2）。
+    static let underlyingMaxRetries = 2
+
+    /// 按候选成员依次尝试建连：shouldRetry 判定为真
+    /// （上一跳握手中断）且还有替补成员时换下一个，
+    /// 最多重试 underlyingMaxRetries 次；其余错误立即
+    /// 抛出。attempt 收到候选节点与尝试序号（0 起）。
+    static func withUnderlyingRetry<T>(
+        candidates: [ProxyNode],
+        shouldRetry: (Error) -> Bool
+            = Upstream.isUnderlyingHandshakeInterruption,
+        attempt: (ProxyNode, Int) async throws -> T
+    ) async throws -> T {
+        let attempts = Array(
+            candidates.prefix(1 + underlyingMaxRetries))
+        guard !attempts.isEmpty else {
+            throw UpstreamError.badNode("underlying-proxy 无可用成员")
+        }
+        var lastError: Error?
+        for (index, candidate) in attempts.enumerated() {
+            if Task.isCancelled { throw CancellationError() }
+            do {
+                return try await attempt(candidate, index)
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                lastError = error
+                let hasNext = index + 1 < attempts.count
+                guard hasNext, shouldRetry(error) else {
+                    throw error
+                }
+                OrbitLog.warn(
+                    .node,
+                    "underlying-proxy 成员 \(candidate.name) "
+                    + "握手中断（\(error)），换下一成员重试 "
+                    + "\(index + 1)/\(underlyingMaxRetries)")
+            }
+        }
+        throw lastError
+            ?? UpstreamError.badNode("underlying-proxy 全部成员失败")
     }
 
     /// 拨号到节点服务器 host:port（可选 TLS）。节点配置
@@ -366,25 +589,83 @@ enum Upstream {
                 + "（支持 ss/trojan/vmess/snell/trusttunnel/"
                 + "VLESS+REALITY 经 Rust），不静默直连")
         }
+        // TLS 参数统一解析：指纹/ALPN/SNI=off/预期证书名/
+        // pin。Chromium/none 指纹应已路由 Rust 塑形；
+        // 走到 Swift 系统 TLS 说明组合未实现（如
+        // client-cert + chromium），明确报错不冒充 Apple。
+        var sniName: String? = tlsServerName
+        var verifyName: String? = nil
+        var pinSHA256: String? = nil
+        if useTLS {
+            try TLSFingerprint.validateCommon(node: node)
+            let fingerprint = TLSFingerprint.rawValue(node: node)
+            if ["chromium-155", "none"].contains(fingerprint) {
+                throw UpstreamError.badNode(
+                    "节点 \(node.name) client-fingerprint="
+                    + "\(fingerprint) 需 Rust 协议库塑形，"
+                    + "当前组合未实现（Swift 系统 TLS 为 "
+                    + "Apple 指纹，不冒充）")
+            }
+            try RustProtocols.rejectTCPECH(node: node)
+            if node.option("sni") != nil {
+                sniName = TLSFingerprint.sniName(node: node)
+            } else if tlsServerName?.lowercased() == "off" {
+                sniName = nil
+            }
+            let explicitVerify = (node.option(
+                "server-cert-verify-name") ?? node.option("vcn") ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            verifyName = explicitVerify.isEmpty
+                ? (sniName ?? host) : explicitVerify
+            let pinRaw = node.option(
+                "server-cert-fingerprint-sha256")
+                ?? node.option("pinsha256")
+                ?? node.option("pinSHA256")
+                ?? node.option("pcs")
+            if let pinRaw, !pinRaw.isEmpty {
+                pinSHA256 = pinRaw
+                    .filter { $0 != ":" && !$0.isWhitespace }
+                    .lowercased()
+            }
+        }
         let underlyingName = node.option("underlying-proxy")?
             .trimmingCharacters(in: .whitespaces) ?? ""
         if underlyingName.isEmpty
             || underlyingName.uppercased() == "DIRECT" {
-            if node.option("ech-config") != nil {
-                // 平台限制：Network.framework 无公开 API
-                // 注入 ECHConfigList（仅系统实验性 ECH
-                // 开关、无 config 入参）；Hy2/TUIC 的
-                // ech-config 已映射 Rust QUIC ECH。
-                throw UpstreamError.badNode(
-                    "ech-config 在 Swift TLS 路径为平台限制"
-                    + "（系统 TLS 无 ECHConfigList 注入 API，"
-                    + "节点 \(node.name)；Hy2/TUIC 可用）")
+            // sni=off / 校验名与 SNI 分离 / pin：走明文
+            // TCP + SecureTransport，精确控制不发 SNI
+            // （NWConnection 无 SNI 时会默认用 endpoint
+            // host 作 SNI，无法保证 off）。
+            let needsSeparation = useTLS && (
+                sniName == nil
+                || (verifyName != nil && verifyName != sniName)
+                || pinSHA256 != nil)
+            if needsSeparation {
+                let conn = try await tcpConnect(
+                    host: host, port: port, useTLS: false,
+                    timeout: timeout, node: node)
+                let tls = TLSClientStream(
+                    inner: NWConnectionStream(conn),
+                    serverName: sniName,
+                    skipCertVerify: skipCertVerify,
+                    alpn: tlsALPN,
+                    clientIdentity: clientIdentity,
+                    verifyName: verifyName,
+                    pinSHA256: pinSHA256)
+                do {
+                    try await withHandshakeDeadline(
+                        timeout, onTimeout: { tls.cancel() }) {
+                        try await tls.handshake()
+                    }
+                } catch {
+                    tls.cancel()
+                    throw error
+                }
+                return tls
             }
-            let effectiveSNI = (tlsServerName?.lowercased() == "off")
-                ? "" : tlsServerName
             let conn = try await tcpConnect(
                 host: host, port: port, useTLS: useTLS,
-                tlsServerName: effectiveSNI,
+                tlsServerName: sniName,
                 skipCertVerify: skipCertVerify, tlsALPN: tlsALPN,
                 clientIdentity: clientIdentity,
                 timeout: timeout, node: node)
@@ -394,60 +675,121 @@ enum Upstream {
             throw UpstreamError.badNode(
                 "underlying-proxy 链过深/成环（节点 \(node.name)）")
         }
-        guard let underlying = registeredNode(named: underlyingName)
-        else {
+        // underlying-proxy 可写节点名或组名：组名展开为
+        // 有序成员，上一跳握手中断自动换下一成员重试，
+        // 最多 2 次（单节点无替补，不重试）。
+        let candidates = underlyingCandidates(named: underlyingName)
+        guard !candidates.isEmpty else {
             throw UpstreamError.badNode(
-                "underlying-proxy=\(underlyingName) 节点不存在"
-                + "（节点 \(node.name)）")
+                "underlying-proxy=\(underlyingName) 节点/组不存在"
+                + "或组无可用成员（节点 \(node.name)）")
         }
-        switch underlying.kind {
-        case .hysteria2, .tuic, .wireguard, .tailscale:
-            // UDP 型 Rust 协议作前置需 UDP 中继面，未实现。
-            throw UpstreamError.badNode(
-                "underlying-proxy 前置节点 \(underlyingName) 为 "
-                + "\(underlying.kind.rawValue)，链式未实现"
-                + "（节点 \(node.name)）")
-        case .reject:
-            throw UpstreamError.badNode(
-                "underlying-proxy 不能为 REJECT（节点 \(node.name)）")
-        default:
-            // snell/trusttunnel/REALITY 前置经 Rust 协议库
-            // connectTCP 建连（其自身 underlying 在 Rust
-            // config 嵌套处理）。
-            break
-        }
-        let base = try await connect(
-            node: underlying, targetHost: host, targetPort: port,
-            timeout: timeout, depth: depth + 1)
-        if !useTLS { return base }
-        let tls = TLSClientStream(
-            inner: base, serverName: tlsServerName ?? host,
-            skipCertVerify: skipCertVerify,
-            alpn: tlsALPN.isEmpty ? ["http/1.1"] : tlsALPN,
-            clientIdentity: clientIdentity)
-        do {
-            try await withHandshakeDeadline(
-                timeout, onTimeout: { tls.cancel() }) {
-                try await tls.handshake()
+        return try await withUnderlyingRetry(
+            candidates: candidates
+        ) { underlying, _ -> any ByteStream in
+            switch underlying.kind {
+            case .hysteria2, .tuic, .wireguard, .tailscale:
+                // UDP 型 Rust 协议作前置需 UDP 中继面，未实现。
+                throw UpstreamError.badNode(
+                    "underlying-proxy 前置节点 \(underlying.name) 为 "
+                    + "\(underlying.kind.rawValue)，链式未实现"
+                    + "（节点 \(node.name)）")
+            case .reject:
+                throw UpstreamError.badNode(
+                    "underlying-proxy 不能为 REJECT（节点 \(node.name)）")
+            default:
+                // snell/trusttunnel/REALITY 前置经 Rust 协议库
+                // connectTCP 建连（其自身 underlying 在 Rust
+                // config 嵌套处理）。
+                break
             }
-        } catch {
-            tls.cancel()
-            throw error
+            let base = try await connect(
+                node: underlying, targetHost: host,
+                targetPort: port,
+                timeout: timeout, depth: depth + 1)
+            if !useTLS { return base }
+            let tls = TLSClientStream(
+                inner: base, serverName: sniName,
+                skipCertVerify: skipCertVerify,
+                alpn: tlsALPN,
+                clientIdentity: clientIdentity,
+                verifyName: verifyName,
+                pinSHA256: pinSHA256)
+            do {
+                try await withHandshakeDeadline(
+                    timeout, onTimeout: { tls.cancel() }) {
+                    try await tls.handshake()
+                }
+            } catch {
+                tls.cancel()
+                throw error
+            }
+            return tls
         }
-        return tls
+    }
+
+    /// 当前生效并用模式：节点 hybrid 覆盖 [SSID Setting]
+    /// cellular-fallback，再覆盖 [General] all-hybrid/
+    /// wifi-assist（裁决见 NetworkInterfacePolicy）。
+    /// 配置无相关键且节点未写 hybrid 时免 Profile 快照。
+    static func currentHybridMode(node: ProxyNode?)
+        -> NetworkInterfacePolicy.HybridMode {
+        let nodeOptions = node?.options ?? [:]
+        if let hybrid = nodeOptions["hybrid"],
+           !hybrid.trimmingCharacters(in: .whitespaces)
+               .isEmpty,
+           hybrid.lowercased() != "auto" {
+            return NetworkInterfacePolicy.hybridMode(
+                nodeOptions: nodeOptions, effectiveGeneral: [:])
+        }
+        registryLock.lock()
+        let relevant = multipathRelevant
+        registryLock.unlock()
+        guard relevant else { return .off }
+        let snapshot = NetworkInfoProvider.shared.current()
+        let effective = keystoreProfileSnapshot()
+            .effectiveGeneral(
+                ssid: snapshot.ssid, bssid: snapshot.bssid,
+                networkType: snapshot.networkType,
+                router: snapshot.primaryRouter)
+        return NetworkInterfacePolicy.hybridMode(
+            nodeOptions: nodeOptions,
+            effectiveGeneral: effective)
     }
 
     /// interface/hybrid/tos/ecn/ip-version 通用参数映射。
-    static func applyGenericParams(_ params: NWParameters,
-                                   node: ProxyNode) {
-        if let interface = node.option("interface")?
-            .lowercased(), !interface.isEmpty {
+    /// - interface 必需语义（CELLULAR-ONLY）映射
+    ///   requiredInterfaceType；偏好语义（CELLULAR）
+    ///   由 tcpConnect 先以必需接口尝试、失败回退，
+    ///   此处不设 required（否则无蜂窝时永不回退）。
+    /// - 并用模式映射 Multipath TCP：wifi-assist=
+    ///   handover（Wi-Fi 不佳时切换）、always=
+    ///   interactive（始终双路）。仅新建 TCP 连接；
+    ///   本地目标不启用（本地流量不受影响），
+    ///   已建立连接参数已固定不受设置变化影响。
+    /// - interfaceOverride 非 nil 时强制该接口为
+    ///   必需（tcpConnect 偏好尝试/回退尝试用）。
+    static func applyGenericParams(
+        _ params: NWParameters, node: ProxyNode,
+        targetHost: String? = nil,
+        interfaceOverride: String?? = nil) {
+        let preference = NetworkInterfacePolicy
+            .interfacePreference(nodeOptions: node.options)
+        let requiredInterface: String?
+        if let interfaceOverride {
+            requiredInterface = interfaceOverride
+        } else if case .required(let interface) = preference {
+            requiredInterface = interface
+        } else {
+            requiredInterface = nil
+        }
+        if let interface = requiredInterface {
             switch interface {
-            case "cellular", "pdp_ip0":
+            case "cellular":
                 params.requiredInterfaceType = .cellular
-            case "wifi", "en0":
+            case "wifi":
                 params.requiredInterfaceType = .wifi
-            case "wired", "en1":
+            case "wired":
                 params.requiredInterfaceType = .wiredEthernet
             default:
                 // 按接口名匹配（NWInterface 无公开按名构造，
@@ -457,36 +799,17 @@ enum Upstream {
                     "interface=\(interface) 按名绑定"
                     + "无公开 API，未生效（节点 \(node.name)）")
             }
-            if node.boolOption("allow-other-interface") {
-                params.requiredInterfaceType = .other
-            }
         }
-        let hybrid = (node.option("hybrid") ?? "auto").lowercased()
-        if hybrid == "on" || hybrid == "true" {
-            params.multipathServiceType = .interactive
-        }
-        // hybrid=off/false（NO-HYBRID 内置策略）：覆盖
-        // all-hybrid/wifi-assist 全局设置，不启用 multipath。
-        let hybridOff = hybrid == "off" || hybrid == "false"
-        // [SSID Setting] cellular-fallback / [General]
-        // wifi-assist / all-hybrid -> Multipath TCP。
-        // 配置无相关键时整段跳过（常见情况，免每连接
-        // Profile 快照 + effectiveGeneral 解析）。
-        registryLock.lock()
-        let multipathRelevantNow = multipathRelevant
-        registryLock.unlock()
-        if !hybridOff, multipathRelevantNow {
-            let snapshot = NetworkInfoProvider.shared.current()
-            let effective = keystoreProfileSnapshot()
-                .effectiveGeneral(
-                    ssid: snapshot.ssid, bssid: snapshot.bssid,
-                    networkType: snapshot.networkType)
-            let fallback = (effective["cellular-fallback"] ?? "")
-                .lowercased()
-            if fallback == "wifi-assist" || fallback == "hybrid"
-                || effective["wifi-assist"]?.lowercased() == "true"
-                || effective["all-hybrid"]?.lowercased() == "true" {
+        let isLocal = targetHost.map(
+            NetworkInterfacePolicy.isLocalTarget) ?? false
+        if !isLocal {
+            switch currentHybridMode(node: node) {
+            case .always:
+                params.multipathServiceType = .interactive
+            case .wifiAssist:
                 params.multipathServiceType = .handover
+            case .off:
+                break
             }
         }
         if let tosRaw = node.option("tos"),
@@ -503,6 +826,20 @@ enum Upstream {
         // 在目标为异族字面量时由连接失败呈现。
     }
 
+    /// DNS 上游查询的并用参数（仅 TCP/UDP DNS 连接与
+    /// DoH 会话用；本地 DNS 服务器不受影响）。
+    /// 返回 Multipath 服务类型，.disabled 表示不并用。
+    static func dnsMultipathServiceType(targetHost: String)
+        -> NWParameters.MultipathServiceType {
+        guard !NetworkInterfacePolicy.isLocalTarget(targetHost)
+        else { return .disabled }
+        switch currentHybridMode(node: nil) {
+        case .always: return .interactive
+        case .wifiAssist: return .handover
+        case .off: return .disabled
+        }
+    }
+
     static func tcpConnect(host: String, port: Int, useTLS: Bool = false,
                            tlsServerName: String? = nil,
                            skipCertVerify: Bool = false,
@@ -513,6 +850,59 @@ enum Upstream {
         guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             throw UpstreamError.badNode("端口无效：\(port)")
         }
+        // 接口偏好（CELLULAR 优先蜂窝、必要时 Wi-Fi）：
+        // 先以必需接口短超时尝试，失败/超时回退默认
+        // 路由再试；本地目标不做偏好尝试（本地流量
+        // 不受影响）。必需语义（CELLULAR-ONLY）只试
+        // 一次、无回退。
+        if let node,
+           case .preferred(let interface) = NetworkInterfacePolicy
+               .interfacePreference(nodeOptions: node.options),
+           !NetworkInterfacePolicy.isLocalTarget(host) {
+            let preferredTimeout = min(timeout, 4)
+            do {
+                return try await tcpConnectOnce(
+                    host: host, port: port, nwPort: nwPort,
+                    useTLS: useTLS,
+                    tlsServerName: tlsServerName,
+                    skipCertVerify: skipCertVerify,
+                    tlsALPN: tlsALPN,
+                    clientIdentity: clientIdentity,
+                    timeout: preferredTimeout, node: node,
+                    interfaceOverride: interface)
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                OrbitLog.debug(
+                    .node,
+                    "节点 \(node.name) 优先接口 \(interface) "
+                    + "建连失败（\(error)），回退默认接口")
+                let remaining = max(1, timeout - preferredTimeout)
+                return try await tcpConnectOnce(
+                    host: host, port: port, nwPort: nwPort,
+                    useTLS: useTLS,
+                    tlsServerName: tlsServerName,
+                    skipCertVerify: skipCertVerify,
+                    tlsALPN: tlsALPN,
+                    clientIdentity: clientIdentity,
+                    timeout: remaining, node: node,
+                    interfaceOverride: .some(nil))
+            }
+        }
+        return try await tcpConnectOnce(
+            host: host, port: port, nwPort: nwPort,
+            useTLS: useTLS, tlsServerName: tlsServerName,
+            skipCertVerify: skipCertVerify, tlsALPN: tlsALPN,
+            clientIdentity: clientIdentity, timeout: timeout,
+            node: node, interfaceOverride: nil)
+    }
+
+    private static func tcpConnectOnce(
+        host: String, port: Int, nwPort: NWEndpoint.Port,
+        useTLS: Bool, tlsServerName: String?,
+        skipCertVerify: Bool, tlsALPN: [String],
+        clientIdentity: SecIdentity?,
+        timeout: TimeInterval, node: ProxyNode?,
+        interfaceOverride: String??) async throws -> NWConnection {
         let params: NWParameters
         if useTLS {
             let tlsOptions = NWProtocolTLS.Options()
@@ -530,11 +920,15 @@ enum Upstream {
                 sec_protocol_options_set_local_identity(
                     secOptions, secIdentity)
             }
-            let pin = node?.option(
-                "server-cert-fingerprint-sha256")?
-                .replacingOccurrences(of: ":", with: "")
+            let pin = (node?.option(
+                "server-cert-fingerprint-sha256")
+                ?? node?.option("pinsha256")
+                ?? node?.option("pinSHA256")
+                ?? node?.option("pcs"))?
+                .filter { $0 != ":" && !$0.isWhitespace }
                 .lowercased()
             let verifyName = node?.option("server-cert-verify-name")
+                ?? node?.option("vcn")
             if skipCertVerify || pin != nil || verifyName != nil {
                 sec_protocol_options_set_verify_block(
                     secOptions, { _, trust, complete in
@@ -586,7 +980,22 @@ enum Upstream {
         }
         // 通用策略参数：interface / hybrid / tos。
         if let node {
-            applyGenericParams(params, node: node)
+            applyGenericParams(params, node: node,
+                               targetHost: host,
+                               interfaceOverride: interfaceOverride)
+        } else if let interfaceOverride,
+                  let interface = interfaceOverride {
+            // 无节点但强制接口（DNS 等内部路径预留）。
+            switch interface {
+            case "cellular":
+                params.requiredInterfaceType = .cellular
+            case "wifi":
+                params.requiredInterfaceType = .wifi
+            case "wired":
+                params.requiredInterfaceType = .wiredEthernet
+            default:
+                break
+            }
         }
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         do {
@@ -743,10 +1152,33 @@ enum Upstream {
         }
         switch node.kind {
         case .direct:
-            return NWConnectionStream(try await tcpConnect(host: targetHost, port: targetPort, timeout: timeout))
+            // 直连类含内置 CELLULAR/CELLULAR-ONLY/HYBRID/
+            // NO-HYBRID：节点 interface/hybrid 参数必须
+            // 传给 tcpConnect（此前丢弃，CELLULAR 与
+            // DIRECT 无区别）；自身带 underlying-proxy
+            // 时经 dial 链式（上一跳可为 CELLULAR 等）。
+            try validateNetworkOptions(node: node)
+            let underlying = node.option("underlying-proxy")?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            if !underlying.isEmpty,
+               underlying.uppercased() != "DIRECT" {
+                return try await dial(
+                    node: node, host: targetHost,
+                    port: targetPort, timeout: timeout,
+                    depth: depth)
+            }
+            return NWConnectionStream(try await tcpConnect(
+                host: targetHost, port: targetPort,
+                timeout: timeout, node: node))
         case .reject:
             throw UpstreamError.badNode("REJECT")
         case .http, .https:
+            if node.kind == .https,
+               RustProtocols.shouldUseRust(node: node) {
+                return try await RustProtocols.connectTCP(
+                    node: node, targetHost: targetHost,
+                    targetPort: targetPort, timeout: timeout)
+            }
             guard let host = node.host, let port = node.port else {
                 throw UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
             }
@@ -755,6 +1187,9 @@ enum Upstream {
                 useTLS: node.kind == .https,
                 tlsServerName: node.option("sni"),
                 skipCertVerify: node.boolOption("skip-cert-verify"),
+                tlsALPN: node.kind == .https
+                    ? try TLSFingerprint.tcpALPN(
+                        node: node, http1Only: true) : [],
                 timeout: timeout, depth: depth)
             let reader = StreamReader(stream)
             do {
@@ -861,7 +1296,8 @@ enum Upstream {
             // flow/REALITY 组合校验在 RustProtocols；REALITY
             // 完整握手走 Rust 协议库，其余 VLESS 走 Swift。
             _ = try RustProtocols.validateVLESS(node: effectiveNode)
-            if RustProtocols.isReality(node: effectiveNode) {
+            if RustProtocols.isReality(node: effectiveNode)
+                || RustProtocols.shouldUseRust(node: effectiveNode) {
                 return try await RustProtocols.connectTCP(
                     node: effectiveNode, targetHost: targetHost,
                     targetPort: targetPort, timeout: timeout)
@@ -873,6 +1309,11 @@ enum Upstream {
                 node: node, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)
         case .socks5TLS:
+            if RustProtocols.shouldUseRust(node: node) {
+                return try await RustProtocols.connectTCP(
+                    node: node, targetHost: targetHost,
+                    targetPort: targetPort, timeout: timeout)
+            }
             guard let host = node.host, let port = node.port else {
                 throw UpstreamError.badNode(
                     "节点 \(node.name) 缺少 host/port")
@@ -881,6 +1322,7 @@ enum Upstream {
                 node: node, host: host, port: port, useTLS: true,
                 tlsServerName: node.option("sni"),
                 skipCertVerify: node.boolOption("skip-cert-verify"),
+                tlsALPN: try TLSFingerprint.tcpALPN(node: node),
                 timeout: timeout, depth: depth)
             let reader = StreamReader(stream)
             do {

@@ -72,6 +72,7 @@ enum ExtraProtocols {
             node: node, host: host, port: port, useTLS: true,
             tlsServerName: node.option("sni"),
             skipCertVerify: node.boolOption("skip-cert-verify"),
+            tlsALPN: try TLSFingerprint.tcpALPN(node: node),
             timeout: timeout)
         let session = AnyTLSSession(base: base, pooled: reuse)
         if reuse {
@@ -110,7 +111,8 @@ enum ExtraProtocols {
             node: node, host: host, port: port, useTLS: true,
             tlsServerName: node.option("sni"),
             skipCertVerify: node.boolOption("skip-cert-verify"),
-            tlsALPN: ["h2"], timeout: timeout)
+            tlsALPN: try TLSFingerprint.tcpALPN(
+                node: node, required: "h2"), timeout: timeout)
         let stream = H2ConnectStream(base: base)
         do {
             try await Upstream.withHandshakeDeadline(
@@ -143,7 +145,8 @@ enum ExtraProtocols {
             node: node, host: host, port: port, useTLS: true,
             tlsServerName: node.option("sni"),
             skipCertVerify: node.boolOption("skip-cert-verify"),
-            tlsALPN: ["h2"], timeout: timeout)
+            tlsALPN: try TLSFingerprint.tcpALPN(
+                node: node, required: "h2"), timeout: timeout)
         let session = H2ConnectUDPSession(base: base)
         do {
             try await Upstream.withHandshakeDeadline(
@@ -225,8 +228,14 @@ final class AnyTLSSessionPool: @unchecked Sendable {
     static func key(node: ProxyNode, password: String) -> String {
         let digest = SHA256.hash(data: Data(password.utf8))
             .map { String(format: "%02x", $0) }.joined()
+        // 池键含全部 TLS 参数，避免复用不同
+        // SNI/校验名/指纹/ALPN/pin 的会话。
         return [node.name, node.host ?? "",
                 String(node.port ?? 0), node.option("sni") ?? "",
+                node.option("server-cert-verify-name") ?? "",
+                node.option("client-fingerprint") ?? "",
+                node.option("alpn") ?? "",
+                node.option("server-cert-fingerprint-sha256") ?? "",
                 node.boolOption("skip-cert-verify") ? "1" : "0",
                 digest].joined(separator: "|")
     }

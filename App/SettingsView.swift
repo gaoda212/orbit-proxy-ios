@@ -611,8 +611,8 @@ struct NetworkScenarioView: View {
                 SectionEntriesView(
                     title: "SSID 策略", section: "SSID Setting",
                     systemImage: "wifi", tint: .blue,
-                    example: "SSID:HomeWiFi suspend=true",
-                    footer: "按网络覆盖参数：SSID:<名> / BSSID:<地址> / TYPE:CELLULAR 后接 suspend=true、dns-server=… 等；裸 SSID 名旧写法亦可。iOS 取 SSID 受限，见设置页说明。",
+                    example: "SSID:HomeWiFi cellular-fallback=wifi-assist",
+                    footer: "按网络覆盖参数：SSID:<名> / BSSID:<地址> / TYPE:CELLULAR 后接 suspend=true、dns-server=… 等；cellular-fallback=wifi-assist 为该 SSID 下 Wi-Fi 不佳时蜂窝辅助、=hybrid 始终并用、=off 关闭（仅新建 TCP 与 DNS）。裸 SSID 名旧写法亦可。iOS 取 SSID 受限，见设置页说明。",
                     allowToggle: false, allowReorder: false)
             } label: {
                 OrbitDirectoryRow(

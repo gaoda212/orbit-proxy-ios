@@ -81,6 +81,16 @@ pub async fn connect_with_factory(
             crate::extra::connect_stream(cfg, host, port, socket_factory)
                 .await
         }
+        ProtocolKind::Vless => {
+            crate::trojan_vmess::connect_vless_stream(cfg, host, port)
+                .await
+        }
+        // https / socks5-tls 主节点（Chromium/none 指纹
+        // 路由）：与 underlying 前置共用 connect_via。
+        ProtocolKind::Socks5 | ProtocolKind::Http => {
+            Box::pin(crate::chain::connect_via(cfg, host, port, 0))
+                .await
+        }
         _ => Err("legacy_pump 不分派该协议".into()),
     }
 }
@@ -259,6 +269,7 @@ enum UdpKind {
     Ss(crate::shadowsocks::SsUdp),
     Trojan(crate::trojan_vmess::TrojanUdp),
     Vmess(crate::trojan_vmess::VmessUdp),
+    Vless(crate::trojan_vmess::VlessUdp),
     Extra(crate::extra::ExtraUdp),
 }
 
@@ -273,6 +284,7 @@ impl UdpKind {
             UdpKind::Ss(u) => u.send_to(host, port, data).await,
             UdpKind::Trojan(u) => u.send_to(host, port, data).await,
             UdpKind::Vmess(u) => u.send_to(host, port, data).await,
+            UdpKind::Vless(u) => u.send_to(host, port, data).await,
             UdpKind::Extra(u) => u.send_to(host, port, data).await,
         }
     }
@@ -281,6 +293,7 @@ impl UdpKind {
             UdpKind::Ss(u) => u.recv().await,
             UdpKind::Trojan(u) => u.recv().await,
             UdpKind::Vmess(u) => u.recv().await,
+            UdpKind::Vless(u) => u.recv().await,
             UdpKind::Extra(u) => u.recv().await,
         }
     }
@@ -309,6 +322,15 @@ pub async fn run_udp(
             crate::trojan_vmess::vmess_open_udp(&cfg, &tv_cfg(&cfg))
                 .await
                 .map(UdpKind::Vmess)
+        }
+        ProtocolKind::Vless => {
+            crate::trojan_vmess::vless_open_udp(
+                &cfg,
+                &target_host,
+                target_port,
+            )
+            .await
+            .map(UdpKind::Vless)
         }
         ProtocolKind::Anytls
         | ProtocolKind::H2connect

@@ -280,34 +280,28 @@ async fn connect_transport(
     }
     let raw = crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
     let stream: BoxStream = if tls {
-        let mut alpn: Vec<Vec<u8>> =
-            cfg.alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
-        if alpn.is_empty() && transport == Transport::Grpc {
-            alpn = vec![b"h2".to_vec()];
-        }
-        let pin_sha256 = if cfg.pin_sha256.is_empty() {
-            None
-        } else {
-            Some(crate::config::parse_pin_sha256(&cfg.pin_sha256).ok_or(
-                "pinSHA256 应为 32 字节证书哈希的 hex",
-            )?)
-        };
-        let cert_der = if cfg.cert_der_b64.is_empty() {
-            None
-        } else {
-            Some(
+        // ALPN：显式优先；gRPC 必需 h2；WS 缺省
+        // http/1.1；TCP 缺省按指纹 h2,http/1.1
+        // （none 时不发）。sni=off/预期证书名/指纹
+        // 塑形统一走 from_node。
+        let alpn = crate::tls_client::tcp_alpn(
+            cfg,
+            if transport == Transport::Grpc {
+                Some("h2")
+            } else {
+                None
+            },
+            transport == Transport::Ws,
+        )?;
+        let mut opts = TlsOptions::from_node(cfg, alpn);
+        if !cfg.cert_der_b64.is_empty() {
+            opts.cert_der = Some(
                 crate::snell::base64_decode(&cfg.cert_der_b64)
                     .ok_or("certificate DER base64 无效")?,
-            )
-        };
-        let opts = TlsOptions {
-            skip_cert_verify: cfg.skip_cert_verify,
-            pin_sha256,
-            cert_der,
-            alpn,
-            client_random: None,
-        };
-        let tls_stream = tls_wrap(raw, cfg.server_name(), &opts).await?;
+            );
+        }
+        let tls_stream =
+            tls_wrap(raw, cfg.tls_connect_name(), &opts).await?;
         if transport == Transport::Grpc {
             if let Some(negotiated) =
                 tls_stream.get_ref().1.alpn_protocol()
@@ -328,7 +322,7 @@ async fn connect_transport(
         Transport::Tcp => Ok(stream),
         Transport::Ws => {
             let host_header = if tv.ws_host.trim().is_empty() {
-                cfg.server_name().to_string()
+                cfg.host_header_name().to_string()
             } else {
                 tv.ws_host.trim().to_string()
             };
@@ -341,7 +335,7 @@ async fn connect_transport(
         }
         Transport::Grpc => {
             let authority = if tv.ws_host.trim().is_empty() {
-                cfg.server_name().to_string()
+                cfg.host_header_name().to_string()
             } else {
                 tv.ws_host.trim().to_string()
             };
@@ -3744,5 +3738,235 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(&buf, b"ping");
+    }
+}
+
+// MARK: - VLESS 普通 TLS/WS/gRPC（Chromium/none 指纹路由）
+
+/// 响应头剥离后剩余初始字节的前缀流。
+struct PrefixedStream {
+    prefix: std::collections::VecDeque<u8>,
+    inner: BoxStream,
+}
+
+impl tokio::io::AsyncRead for PrefixedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let take = self.prefix.len().min(buf.remaining());
+            let chunk: Vec<u8> = self.prefix.drain(..take).collect();
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        self.inner.as_mut().poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.inner.as_mut().poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner.as_mut().poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner.as_mut().poll_shutdown(cx)
+    }
+}
+
+/// VLESS（非 REALITY）建连：TCP/WS/gRPC 传输 + 可选 TLS
+/// （security=tls）。指纹/ALPN/SNI=off/预期证书名经
+/// connect_transport 的统一 TLS 选项。Vision flow 在此
+/// 路径未实现（config 校验已拦截）。
+pub async fn connect_vless_stream(
+    cfg: &NodeConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<BoxStream, String> {
+    connect_vless_cmd(cfg, target_host, target_port, 1).await
+}
+
+async fn connect_vless_cmd(
+    cfg: &NodeConfig,
+    target_host: &str,
+    target_port: u16,
+    cmd: u8,
+) -> Result<BoxStream, String> {
+    let uuid = crate::config::parse_uuid(&cfg.uuid)
+        .ok_or("vless 节点缺少有效 uuid")?;
+    let tv = TrojanVmessConfig {
+        transport: cfg.transport.clone(),
+        ws_path: cfg.ws_path.clone(),
+        ws_host: cfg.ws_host.clone(),
+        grpc_service_name: cfg.grpc_service_name.clone(),
+        security: cfg.security.clone(),
+        ..Default::default()
+    };
+    let mut stream = connect_transport(cfg, &tv, false, "vless").await?;
+    // VLESS 请求头：version + uuid + addonLen(0) + cmd(1)
+    // + port + ATYP（1=v4/2=域名/3=v6）。
+    let mut header = vec![0u8];
+    header.extend_from_slice(&uuid);
+    header.push(0);
+    header.push(cmd);
+    let target = vmess_target(target_host, target_port)?;
+    header.extend_from_slice(&target);
+    tokio::time::timeout(IO_TIMEOUT, stream.write_all(&header))
+        .await
+        .map_err(|_| "vless 发送请求头超时".to_string())?
+        .map_err(|e| format!("vless 发送请求头失败：{e}"))?;
+    // 剥离响应头 version + addonLen + addon。
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if buf.len() >= 2 {
+            let addon_len = buf[1] as usize;
+            if buf.len() >= 2 + addon_len {
+                if buf[0] != 0 {
+                    return Err(format!(
+                        "VLESS 响应 version 不符：{}",
+                        buf[0]
+                    ));
+                }
+                let rest = buf.split_off(2 + addon_len);
+                return Ok(Box::pin(PrefixedStream {
+                    prefix: rest.into(),
+                    inner: stream,
+                }));
+            }
+        }
+        let n = tokio::time::timeout(
+            IO_TIMEOUT,
+            stream.read(&mut chunk),
+        )
+        .await
+        .map_err(|_| "vless 读取响应头超时".to_string())?
+        .map_err(|e| format!("vless 读取响应头失败：{e}"))?;
+        if n == 0 {
+            return Err("vless 服务端在响应头前关闭连接".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+
+/// plain VLESS UDP 会话（cmd=2，长度前缀数据报）。
+/// 目标在请求头固定，send_to 目标须与会话目标一致
+/// （泵模型每会话单目标）。
+pub struct VlessUdp {
+    target_host: String,
+    target_port: u16,
+    write: tokio::sync::Mutex<WriteHalf<BoxStream>>,
+    read: tokio::sync::Mutex<VlessUdpRead>,
+}
+
+struct VlessUdpRead {
+    reader: ReadHalf<BoxStream>,
+    buf: Vec<u8>,
+}
+
+pub async fn vless_open_udp(
+    cfg: &NodeConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<VlessUdp, String> {
+    if !cfg.flow.trim().is_empty() {
+        return Err(
+            "plain VLESS UDP 不支持 flow（Vision 需 REALITY）"
+                .into(),
+        );
+    }
+    let stream =
+        connect_vless_cmd(cfg, target_host, target_port, 2).await?;
+    let (reader, writer) = tokio::io::split(stream);
+    Ok(VlessUdp {
+        target_host: target_host.to_string(),
+        target_port,
+        write: tokio::sync::Mutex::new(writer),
+        read: tokio::sync::Mutex::new(VlessUdpRead {
+            reader,
+            buf: Vec::new(),
+        }),
+    })
+}
+
+impl VlessUdp {
+    pub async fn send_to(
+        &self,
+        host: &str,
+        port: u16,
+        data: &[u8],
+    ) -> Result<(), String> {
+        if host != self.target_host || port != self.target_port {
+            return Err(
+                "vless UDP 会话目标已固定，不支持多目标".into(),
+            );
+        }
+        if data.len() > 0xFFFF {
+            return Err("vless UDP 数据报过长".into());
+        }
+        let mut frame =
+            Vec::with_capacity(2 + data.len());
+        frame.extend_from_slice(
+            &(data.len() as u16).to_be_bytes(),
+        );
+        frame.extend_from_slice(data);
+        let mut write = self.write.lock().await;
+        write
+            .write_all(&frame)
+            .await
+            .map_err(|e| format!("vless UDP 发送失败：{e}"))
+    }
+
+    pub async fn recv(
+        &self,
+    ) -> Result<(String, u16, Vec<u8>), String> {
+        let mut read = self.read.lock().await;
+        loop {
+            if read.buf.len() >= 2 {
+                let len = u16::from_be_bytes([
+                    read.buf[0],
+                    read.buf[1],
+                ]) as usize;
+                if read.buf.len() >= 2 + len {
+                    let payload =
+                        read.buf[2..2 + len].to_vec();
+                    read.buf.drain(..2 + len);
+                    return Ok((
+                        self.target_host.clone(),
+                        self.target_port,
+                        payload,
+                    ));
+                }
+            }
+            let mut chunk = [0u8; 8192];
+            let n = read
+                .reader
+                .read(&mut chunk)
+                .await
+                .map_err(|e| {
+                    format!("vless UDP 读取失败：{e}")
+                })?;
+            if n == 0 {
+                return Err("vless UDP 流被服务端关闭".into());
+            }
+            read.buf.extend_from_slice(&chunk[..n]);
+            if read.buf.len() > 0xFFFF + 2 {
+                return Err("vless UDP 帧过长".into());
+            }
+        }
     }
 }

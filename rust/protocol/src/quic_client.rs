@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
-use crate::config::{parse_pin_sha256, parse_uuid, NodeConfig, ProtocolKind};
+use crate::config::{parse_uuid, NodeConfig, ProtocolKind};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_CONN_TTL: Duration = Duration::from_secs(120);
@@ -55,6 +55,10 @@ pub enum Event {
     Error(String),
     /// 发送队列由满转空，Swift 侧可继续 send（背压）。
     Writable,
+    /// accept-incoming 入站 TCP：目的非本机，交
+    /// Swift 按 [Rule] 决策建连后双向中继（数据经
+    /// Data 事件交付、发送经 send 通道回引擎）。
+    Inbound { dst: String, port: u16 },
 }
 
 pub type EventSink = Arc<dyn Fn(u64, Event) + Send + Sync>;
@@ -142,6 +146,16 @@ struct ManagerInner {
         Mutex<HashMap<String, mpsc::Sender<crate::tailscale::TsCmd>>>,
     /// TrustTunnel 会话缓存（同节点复用一条 H2/H3 会话）。
     tt_sessions: Arc<crate::trusttunnel::SessionCache>,
+    /// accept-incoming 入站连接路由：conn_id -> 引擎
+    /// 命令通道（Swift send/close_write/cancel 据此
+    /// 回送引擎；入站 id 由引擎栈分配，>=2^40）。
+    inbound_routes: Mutex<HashMap<u64, InboundRoute>>,
+}
+
+#[derive(Clone)]
+enum InboundRoute {
+    Wireguard(mpsc::Sender<crate::wireguard::WgCmd>),
+    Tailscale(mpsc::Sender<crate::tailscale::TsCmd>),
 }
 
 struct SharedConn {
@@ -191,6 +205,38 @@ fn ts_engine_key(cfg: &crate::config::NodeConfig, cfg_json: &str) -> String {
     )
 }
 
+/// WireGuard 引擎缓存键（规范化）：只含影响引擎
+/// 行为的字段，peer/allowed-ips/dns/端口列表排序
+/// 后拼接——配置热重载后 WG 段未变更（仅 JSON 键序/
+/// peer 顺序/test-url 等元数据变化）时命中同一引擎，
+/// 已建立会话与连接保持不断；任一实质字段变化则
+/// 新引擎（旧引擎随连接结束自然退出）。
+fn wg_engine_key(cfg: &crate::config::NodeConfig) -> String {
+    let mut peers: Vec<String> = cfg.peers.iter().map(|peer| {
+        let mut allowed = peer.allowed_ips.clone();
+        allowed.sort();
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            peer.public_key, peer.preshared_key,
+            allowed.join(","), peer.endpoint,
+            peer.keepalive, peer.client_id
+        )
+    }).collect();
+    peers.sort();
+    let mut dns = cfg.dns_servers.clone();
+    dns.sort();
+    let mut ports = cfg.wg_peer_ports.clone();
+    ports.sort_unstable();
+    format!(
+        "wg:{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}",
+        cfg.private_key, cfg.self_ip, cfg.self_ip_v6,
+        dns.join(","), cfg.mtu, peers.join(";"),
+        cfg.wg_allow_peer_access, ports,
+        cfg.wg_listen_port, cfg.wg_accept_incoming,
+        cfg.bind_ip, cfg.bind_fallback, cfg.bind_required
+    )
+}
+
 impl Manager {
     pub fn new(sink: EventSink) -> std::io::Result<Self> {
         // 单一 runtime：2 worker 线程。扩展内存上限下避免默认
@@ -214,6 +260,7 @@ impl Manager {
                 tt_sessions: Arc::new(
                     crate::trusttunnel::SessionCache::new(),
                 ),
+                inbound_routes: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -271,6 +318,26 @@ impl Manager {
             .clone()
     }
 
+    /// 引擎事件 sink 包装：Inbound 事件登记入站路由
+    /// 后转发 Swift；Closed/Error 清理路由。
+    fn inbound_sink(&self, route: InboundRoute) -> EventSink {
+        let inner = self.inner.clone();
+        Arc::new(move |conn_id: u64, event: Event| {
+            match &event {
+                Event::Inbound { .. } => {
+                    inner.inbound_routes.lock().unwrap()
+                        .insert(conn_id, route.clone());
+                }
+                Event::Closed | Event::Error(_) => {
+                    inner.inbound_routes.lock().unwrap()
+                        .remove(&conn_id);
+                }
+                _ => {}
+            }
+            (inner.sink)(conn_id, event);
+        })
+    }
+
     /// 取得（或创建）WireGuard 引擎命令通道。
     fn wg_engine(
         &self,
@@ -292,9 +359,9 @@ impl Manager {
                 return Err("wireguard 引擎数达上限".into());
             }
         }
-        let engine =
-            crate::wireguard::WgEngine::new(cfg, self.inner.sink.clone())?;
         let (tx, rx) = mpsc::channel::<crate::wireguard::WgCmd>(256);
+        let sink = self.inbound_sink(InboundRoute::Wireguard(tx.clone()));
+        let engine = crate::wireguard::WgEngine::new(cfg, sink)?;
         self.runtime.as_ref().unwrap().spawn(engine.run(rx));
         self.inner
             .wg_engines
@@ -325,9 +392,9 @@ impl Manager {
                 return Err("tailscale 引擎数达上限".into());
             }
         }
-        let engine =
-            crate::tailscale::TsEngine::new(cfg, self.inner.sink.clone())?;
         let (tx, rx) = mpsc::channel::<crate::tailscale::TsCmd>(256);
+        let sink = self.inbound_sink(InboundRoute::Tailscale(tx.clone()));
+        let engine = crate::tailscale::TsEngine::new(cfg, sink)?;
         self.runtime.as_ref().unwrap().spawn(engine.run(rx));
         self.inner
             .ts_engines
@@ -377,7 +444,8 @@ impl Manager {
                 return Ok(());
             }
             ProtocolKind::Wireguard => {
-                let engine_tx = match self.wg_engine(cfg, cfg_json) {
+                let key = wg_engine_key(&cfg);
+                let engine_tx = match self.wg_engine(cfg, &key) {
                     Ok(tx) => tx,
                     Err(e) => {
                         self.inner.streams.lock().unwrap().remove(&conn_id);
@@ -528,6 +596,26 @@ impl Manager {
                 });
                 return Ok(());
             }
+            ProtocolKind::Vless
+                if cfg.reality_pbk.trim().is_empty() =>
+            {
+                let sink = self.inner.sink.clone();
+                let factory =
+                    self.inner.socket_factory.lock().unwrap().clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::legacy_pump::run_tcp_with_factory(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host_owned,
+                        target_port,
+                        rx,
+                        factory,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
             ProtocolKind::Vless => {
                 let sink = self.inner.sink.clone();
                 self.runtime.as_ref().unwrap().spawn(async move {
@@ -575,8 +663,27 @@ impl Manager {
                 );
             }
             ProtocolKind::Socks5 | ProtocolKind::Http => {
+                // https/socks5-tls 主节点（指纹路由）。
+                let sink = self.inner.sink.clone();
+                let factory =
+                    self.inner.socket_factory.lock().unwrap().clone();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::legacy_pump::run_tcp_with_factory(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host_owned,
+                        target_port,
+                        rx,
+                        factory,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+            ProtocolKind::Direct => {
                 return Err(
-                    "socks5/http 节点仅作 underlying-proxy 前置，不直接分派"
+                    "direct 节点仅作 underlying-proxy 前置，不直接分派"
                         .into(),
                 );
             }
@@ -664,7 +771,8 @@ impl Manager {
                 return Ok(());
             }
             ProtocolKind::Wireguard => {
-                let engine_tx = self.wg_engine(cfg, cfg_json)?;
+                let key = wg_engine_key(&cfg);
+                let engine_tx = self.wg_engine(cfg, &key)?;
                 self.inner.generic_udp.lock().unwrap().insert(
                     conn_id,
                     GenericUdpSender::Wireguard(engine_tx.clone()),
@@ -769,6 +877,31 @@ impl Manager {
                 });
                 return Ok(());
             }
+            ProtocolKind::Vless
+                if cfg.reality_pbk.trim().is_empty() =>
+            {
+                // plain VLESS UDP（Chromium/none 指纹路由）：
+                // legacy_pump cmd=2 长度前缀。
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Channel(tx),
+                );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    crate::legacy_pump::run_udp(
+                        sink,
+                        conn_id,
+                        cfg,
+                        target_host,
+                        target_port,
+                        rx,
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
             ProtocolKind::Vless => {
                 // REALITY UDP：cmd=2 长度前缀数据报（Vision
                 // 不走 padding），会话任务同 Snell UDP 模型。
@@ -826,9 +959,10 @@ impl Manager {
                         .into(),
                 );
             }
-            ProtocolKind::Socks5 | ProtocolKind::Http => {
+            ProtocolKind::Socks5 | ProtocolKind::Http
+            | ProtocolKind::Direct => {
                 return Err(
-                    "socks5/http 节点仅作 underlying-proxy 前置，不直接分派"
+                    "socks5/http/direct 节点仅作 underlying-proxy 前置，不直接分派"
                         .into(),
                 );
             }
@@ -969,6 +1103,35 @@ impl Manager {
     /// 发送 TCP 数据。返回 Ok(true)=已入队；Ok(false)=队列满
     /// （背压，等待 Writable 事件后重试）；Err=会话不存在。
     pub fn send(&self, conn_id: u64, data: Vec<u8>) -> Result<bool, String> {
+        // accept-incoming 入站连接：数据回送引擎栈。
+        if let Some(route) = self.inner.inbound_routes
+            .lock().unwrap().get(&conn_id).cloned()
+        {
+            // 两引擎命令类型不同，分别映射结果。
+            let full = match route {
+                InboundRoute::Wireguard(tx) => match tx.try_send(
+                    crate::wireguard::WgCmd::TcpData {
+                        conn_id, data,
+                    }) {
+                    Ok(()) => false,
+                    Err(mpsc::error::TrySendError::Full(_)) => true,
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        return Err("连接已关闭".into());
+                    }
+                },
+                InboundRoute::Tailscale(tx) => match tx.try_send(
+                    crate::tailscale::TsCmd::TcpData {
+                        conn_id, data,
+                    }) {
+                    Ok(()) => false,
+                    Err(mpsc::error::TrySendError::Full(_)) => true,
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        return Err("连接已关闭".into());
+                    }
+                },
+            };
+            return Ok(!full);
+        }
         let tx = self
             .inner
             .streams
@@ -987,12 +1150,89 @@ impl Manager {
     }
 
     pub fn close_write(&self, conn_id: u64) {
+        if let Some(route) = self.inner.inbound_routes
+            .lock().unwrap().get(&conn_id).cloned()
+        {
+            match route {
+                InboundRoute::Wireguard(tx) => {
+                    let _ = tx.try_send(
+                        crate::wireguard::WgCmd::TcpCloseWrite {
+                            conn_id,
+                        });
+                }
+                InboundRoute::Tailscale(tx) => {
+                    let _ = tx.try_send(
+                        crate::tailscale::TsCmd::TcpCloseWrite {
+                            conn_id,
+                        });
+                }
+            }
+            return;
+        }
         if let Some(tx) = self.inner.streams.lock().unwrap().get(&conn_id) {
             let _ = tx.try_send(StreamCmd::CloseWrite);
         }
     }
 
+    /// WireGuard 握手探活：事件模型同 TCP 连接
+    /// （Connected=握手完成，Error=失败/超时）。
+    pub fn probe_handshake(
+        &self,
+        conn_id: u64,
+        cfg_json: &str,
+    ) -> Result<(), String> {
+        let cfg = NodeConfig::parse(cfg_json)?;
+        if cfg.protocol != ProtocolKind::Wireguard {
+            return Err("握手探活仅 WireGuard 节点".into());
+        }
+        let key = wg_engine_key(&cfg);
+        let engine_tx = self.wg_engine(cfg, &key)?;
+        let (tx, rx) = mpsc::channel::<StreamCmd>(SEND_QUEUE_CHUNKS);
+        self.inner.streams.lock().unwrap().insert(conn_id, tx);
+        let fwd_tx = engine_tx.clone();
+        self.runtime.as_ref().unwrap().spawn(async move {
+            let mut rx = rx;
+            while let Some(cmd) = rx.recv().await {
+                if let StreamCmd::Cancel = cmd {
+                    let _ = fwd_tx.send(
+                        crate::wireguard::WgCmd::TcpCancel {
+                            conn_id,
+                        }).await;
+                    break;
+                }
+            }
+        });
+        let sink = self.inner.sink.clone();
+        self.runtime.as_ref().unwrap().spawn(async move {
+            if engine_tx.send(
+                crate::wireguard::WgCmd::ProbeHandshake { conn_id },
+            ).await.is_err() {
+                sink(conn_id, Event::Error(
+                    "wireguard 引擎已退出".into()));
+            }
+        });
+        Ok(())
+    }
+
     pub fn cancel(&self, conn_id: u64) {
+        if let Some(route) = self.inner.inbound_routes
+            .lock().unwrap().remove(&conn_id)
+        {
+            match route {
+                InboundRoute::Wireguard(tx) => {
+                    let _ = tx.try_send(
+                        crate::wireguard::WgCmd::TcpCancel {
+                            conn_id,
+                        });
+                }
+                InboundRoute::Tailscale(tx) => {
+                    let _ = tx.try_send(
+                        crate::tailscale::TsCmd::TcpCancel {
+                            conn_id,
+                        });
+                }
+            }
+        }
         if let Some(tx) = self.inner.streams.lock().unwrap().remove(&conn_id) {
             let _ = tx.try_send(StreamCmd::Cancel);
         }
@@ -1170,10 +1410,23 @@ async fn dial_addr(
     addr: SocketAddr,
 ) -> Result<Arc<ConnState>, String> {
     let client_config = build_client_config(cfg)?;
-    let bind: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
+    // 出口接口绑定（CELLULAR 上一跳/interface=）：
+    // bind_ip 同族时以其为 UDP 源地址；必需语义且
+    // 无可用接口地址时报错不直连。
+    let bind_ip: Option<std::net::IpAddr> =
+        cfg.bind_ip.parse().ok();
+    if cfg.bind_required && bind_ip.is_none() {
+        return Err(
+            "必需出口接口不可用（无蜂窝接口地址），不回退直连"
+                .into(),
+        );
+    }
+    let bind: SocketAddr = match bind_ip {
+        Some(ip) if ip.is_ipv6() == addr.is_ipv6() => {
+            SocketAddr::new(ip, 0)
+        }
+        _ if addr.is_ipv6() => "[::]:0".parse().unwrap(),
+        _ => "0.0.0.0:0".parse().unwrap(),
     };
     let factory = inner.socket_factory.lock().unwrap().clone();
     let hopping = port_hopping_range(cfg);
@@ -1207,10 +1460,14 @@ async fn dial_addr(
             };
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
             if cfg.obfs.eq_ignore_ascii_case("gecko") {
-                Arc::new(GeckoSocket::new(Arc::new(SalamanderSocket::new(
-                    raw,
-                    cfg.obfs_password.as_bytes().to_vec(),
-                ))))
+                Arc::new(GeckoSocket::new(
+                    Arc::new(SalamanderSocket::new(
+                        raw,
+                        cfg.obfs_password.as_bytes().to_vec(),
+                    )),
+                    cfg.gecko_min_effective() as usize,
+                    cfg.gecko_max_effective() as usize,
+                ))
             } else if cfg.obfs.eq_ignore_ascii_case("salamander") {
                 Arc::new(SalamanderSocket::new(
                     raw,
@@ -1244,7 +1501,7 @@ async fn dial_addr(
             .map_err(|e| format!("QUIC endpoint 创建失败：{e}"))?
     };
     let connecting = endpoint
-        .connect_with(client_config, addr, cfg.server_name())
+        .connect_with(client_config, addr, cfg.tls_connect_name())
         .map_err(|e| format!("QUIC 连接发起失败：{e}"))?;
     // TUIC reduce-rtt：有会话票据时 0-RTT 先行（early data），
     // 无票据时 into_0rtt 失败回退普通握手。
@@ -1273,6 +1530,9 @@ async fn dial_addr(
     let mut hy2_udp_supported = false;
     let mut h3_keepalive = None;
     match cfg.protocol {
+        ProtocolKind::Direct => {
+            return Err("direct 节点不走 QUIC 分派".into());
+        }
         ProtocolKind::Hysteria2 => {
             let (udp, keepalive) = hy2_authenticate(&conn, cfg).await?;
             hy2_udp_supported = udp;
@@ -1402,11 +1662,12 @@ pub(crate) fn apply_quic_windows(
     ));
 }
 
-fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> {
-    let provider =
-        Arc::new(rustls::crypto::ring::default_provider());
-    // ECH：ech_config_list 非空真 ECH，否则 ech=true 用 GREASE。
-    let ech_mode = if !cfg.ech_config_list.is_empty() {
+/// 节点 ECH 模式：ech_config_list 非空真 ECH，否则
+/// ech=true 用 GREASE。MASQUE/TrustTunnel H3 共用。
+pub(crate) fn ech_mode(
+    cfg: &NodeConfig,
+) -> Result<Option<rustls::client::EchMode>, String> {
+    if !cfg.ech_config_list.is_empty() {
         let list = crate::snell::base64_decode(&cfg.ech_config_list)
             .ok_or("ech-config-list 不是合法 base64")?;
         let suites: Vec<&'static dyn rustls::crypto::hpke::Hpke> =
@@ -1416,55 +1677,33 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
             &suites,
         )
         .map_err(|e| format!("ECH 配置无效：{e}"))?;
-        Some(rustls::client::EchMode::Enable(config))
+        Ok(Some(rustls::client::EchMode::Enable(config)))
     } else if cfg.ech {
-        Some(rustls::client::EchMode::Grease(
+        Ok(Some(rustls::client::EchMode::Grease(
             rustls::client::EchGreaseConfig::new(
                 &ECH_HPKE_AES128,
                 rustls::crypto::hpke::HpkePublicKey(
                     crate::random_bytes(32),
                 ),
             ),
-        ))
+        )))
     } else {
-        None
-    };
-    let builder = rustls::ClientConfig::builder_with_provider(provider);
-    let wants_verifier = match ech_mode {
-        Some(mode) => builder
-            .with_ech(mode)
-            .map_err(|e| format!("ECH 启用失败：{e}"))?,
-        None => builder
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions"),
-    };
-    let mut tls = if cfg.skip_cert_verify {
-        wants_verifier
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipVerifier))
-            .with_no_client_auth()
-    } else if !cfg.pin_sha256.is_empty() {
-        let pin = parse_pin_sha256(&cfg.pin_sha256)
-            .ok_or_else(|| "pinSHA256 格式无效".to_string())?;
-        wants_verifier
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinVerifier { pin }))
-            .with_no_client_auth()
-    } else {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        wants_verifier
-            .with_root_certificates(roots)
-            .with_no_client_auth()
-    };
-    tls.alpn_protocols = cfg.alpn_list();
-    // TUIC reduce-rtt：early data + 会话恢复票据缓存（进程级共享，
-    // 同节点重连可 0-RTT；首次连接无票据走 1-RTT）。
-    // 票据缓存必须跨 dial 共享同一 store：此前每次
-    // build_client_config 新建 in_memory_sessions，上一条
-    // 连接拿到的票据随旧 config 一起丢弃，0-RTT 实际
-    // 永不命中。Resumption 的 clone 共享同一 Arc store。
+        Ok(None)
+    }
+}
+
+fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> {
+    // 统一 TLS 选项：sni=off 不发 SNI、预期证书名分离
+    // 校验、pin、ALPN（显式优先/缺省 h3）；QUIC 忽略
+    // client-fingerprint（自建 ClientHello）。
+    let opts = crate::tls_client::TlsOptions::from_node_quic(cfg);
+    let mut tls = (*crate::tls_client::build_rustls_config_with_ech(
+        &opts,
+        ech_mode(cfg)?,
+    )?)
+    .clone();
+    // TUIC reduce-rtt：early data + 会话恢复票据缓存
+    // （进程级共享 store，clone 共享同一 Arc）。
     if cfg.zero_rtt {
         tls.enable_early_data = true;
         tls.resumption = shared_resumption();
@@ -1619,108 +1858,6 @@ impl quinn::congestion::Controller for Brutal {
     }
 }
 
-#[derive(Debug)]
-struct SkipVerifier;
-impl rustls::client::danger::ServerCertVerifier for SkipVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-#[derive(Debug)]
-struct PinVerifier {
-    pin: [u8; 32],
-}
-impl rustls::client::danger::ServerCertVerifier for PinVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        use sha2::Digest;
-        let hash = sha2::Sha256::digest(end_entity.as_ref());
-        if hash.as_slice() == self.pin.as_slice() {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General(
-                "pinSHA256 与服务端证书不符".into(),
-            ))
-        }
-    }
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 // MARK: - TCP 流泵
 
 async fn run_stream(
@@ -1825,6 +1962,9 @@ async fn open_tcp_stream(
     .map_err(|_| "打开 QUIC 双向流超时".to_string())?
     .map_err(|e| format!("打开 QUIC 双向流失败：{e}"))?;
     match cfg.protocol {
+        ProtocolKind::Direct => {
+            return Err("direct 节点不走 QUIC 分派".into());
+        }
         ProtocolKind::Hysteria2 => {
             let req = hy2_tcp_request(target_host, target_port);
             send.write_all(&req)
@@ -2331,6 +2471,9 @@ async fn send_udp_datagram(
 ) -> Result<(), String> {
     let max = state.conn.max_datagram_size().unwrap_or(1200);
     match cfg.protocol {
+        ProtocolKind::Direct => {
+            return Err("direct 节点不走 QUIC 分派".into());
+        }
         ProtocolKind::Hysteria2 => {
             let addr = hy2_addr;
             let overhead = 8 + 2 + addr.len();
@@ -2876,28 +3019,51 @@ impl quinn::AsyncUdpSocket for SalamanderSocket {
 
 /// Gecko 帧（Salamander 加密前）：
 /// [0x80][msgID][chunkIdx:4|totalChunks:4][padLen u16BE][padding][chunk]
-/// 长头包分 2-8 片随机填充；短头包直通。
-pub fn gecko_fragment(packet: &[u8], msg_id: u8) -> Vec<Vec<u8>> {
+/// 长头包分 2-8 片随机填充；短头包直通。min/max 为
+/// 官方 minPacketSize/maxPacketSize（缺省 512/1200）：
+/// 数据报（含 Salamander 8 字节 salt）目标落入
+/// [min, max]。极小长头包也发满 total 片（尾片可为
+/// 空 chunk），保证帧头 total 与实际帧数一致——此前
+/// 小包提前 break 会让对端永远等不到缺失分片。
+pub fn gecko_fragment(
+    packet: &[u8],
+    msg_id: u8,
+    min_packet_size: usize,
+    max_packet_size: usize,
+) -> Vec<Vec<u8>> {
     if packet.is_empty() || packet[0] & 0x80 == 0 {
         return vec![packet.to_vec()];
     }
-    let chunks = 2 + (crate::random_bytes(1)[0] % 7) as usize;
+    let min_size = min_packet_size.max(64);
+    let max_size = max_packet_size.max(min_size);
+    // 分片数：随机 2-8，但须尽量使单片不超 max。
+    let payload_budget = max_size.saturating_sub(13).max(1);
+    let needed = (packet.len() + payload_budget - 1) / payload_budget;
+    let chunks = (2 + (crate::random_bytes(1)[0] % 7) as usize)
+        .max(needed.min(8))
+        .min(8);
     let chunk_size = (packet.len() + chunks - 1) / chunks;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(chunks);
     for index in 0..chunks {
-        let start = index * chunk_size;
-        if start >= packet.len() {
-            break;
-        }
+        let start = (index * chunk_size).min(packet.len());
         let end = (start + chunk_size).min(packet.len());
         let chunk = &packet[start..end];
-        // 填充使数据报落在 512-1200 字节附近。
+        // 填充使数据报（含 salt 8 + 帧头 5）落在
+        // [min, max]；chunk 本身已超 max 时不填充。
         let base = 8 + 5 + chunk.len();
-        let pad_len = if base < 512 {
-            (512 - base + (crate::random_bytes(1)[0] as usize % 256))
-                .min(1200usize.saturating_sub(base))
+        let pad_len = if base < min_size {
+            let span = max_size - min_size + 1;
+            let target = min_size
+                + (u16::from_be_bytes(
+                    crate::random_bytes(2).try_into().unwrap(),
+                ) as usize
+                    % span);
+            target.saturating_sub(base)
+        } else if base < max_size {
+            (crate::random_bytes(1)[0] as usize % 64)
+                .min(max_size - base)
         } else {
-            crate::random_bytes(1)[0] as usize % 64
+            0
         };
         let mut frame = Vec::with_capacity(5 + pad_len + chunk.len());
         frame.push(0x80);
@@ -2911,14 +3077,30 @@ pub fn gecko_fragment(packet: &[u8], msg_id: u8) -> Vec<Vec<u8>> {
     out
 }
 
+#[derive(Debug)]
+struct GeckoEntry {
+    total: u8,
+    parts: Vec<Option<Vec<u8>>>,
+    created: std::time::Instant,
+}
+
+/// Gecko 重组：按 (源地址, msgID) 分键（端口跳跃时源
+/// 端口会变，但同一握手飞行内源地址稳定；跨源同
+/// msgID 不再串话），10 秒 TTL，冲突 total 时以新帧
+/// 替换陈旧条目（msgID 回绕后不被旧残片永久堵死），
+/// 条目数封顶防内存膨胀。
 #[derive(Default, Debug)]
 struct GeckoReassembly {
-    chunks: HashMap<u8, (u8, Vec<Option<Vec<u8>>>)>,
+    chunks: HashMap<(SocketAddr, u8), GeckoEntry>,
 }
 
 impl GeckoReassembly {
-    /// 返回 Some(完整包) / None(等待或直通由调用方处理)。
-    fn accept(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+    /// 返回 Some(完整包) / None(等待)。
+    fn accept(
+        &mut self,
+        frame: &[u8],
+        source: SocketAddr,
+    ) -> Option<Vec<u8>> {
         if frame.len() < 5 || frame[0] != 0x80 {
             return None;
         }
@@ -2936,24 +3118,46 @@ impl GeckoReassembly {
             return None;
         }
         let chunk = frame[5 + pad_len..].to_vec();
-        let entry = self
+        let now = std::time::Instant::now();
+        self.chunks.retain(|_, entry| {
+            now.duration_since(entry.created)
+                < Duration::from_secs(10)
+        });
+        let key = (source, msg_id);
+        let stale = self
             .chunks
-            .entry(msg_id)
-            .or_insert_with(|| (total as u8, vec![None; total]));
-        if entry.0 as usize != total {
-            return None;
+            .get(&key)
+            .is_some_and(|entry| entry.total as usize != total);
+        if stale {
+            self.chunks.remove(&key);
         }
-        entry.1[chunk_idx] = Some(chunk);
-        if entry.1.iter().all(|c| c.is_some()) {
-            let (_, parts) = self.chunks.remove(&msg_id).unwrap();
+        if self.chunks.len() >= 64 && !self.chunks.contains_key(&key) {
+            // 封顶：清掉最旧条目。
+            if let Some(oldest) = self
+                .chunks
+                .iter()
+                .min_by_key(|(_, entry)| entry.created)
+                .map(|(k, _)| *k)
+            {
+                self.chunks.remove(&oldest);
+            }
+        }
+        let entry = self.chunks.entry(key).or_insert_with(|| GeckoEntry {
+            total: total as u8,
+            parts: vec![None; total],
+            created: now,
+        });
+        entry.parts[chunk_idx] = Some(chunk);
+        if entry.parts.iter().all(|c| c.is_some()) {
+            let entry = self.chunks.remove(&key).unwrap();
             let mut packet = Vec::new();
-            for part in parts {
+            for part in entry.parts {
                 packet.extend_from_slice(&part.unwrap());
             }
+            if packet.len() > 8 * 2048 {
+                return None;
+            }
             return Some(packet);
-        }
-        if self.chunks.len() > 64 {
-            self.chunks.clear();
         }
         None
     }
@@ -2965,15 +3169,23 @@ pub struct GeckoSocket {
     msg_id: std::sync::atomic::AtomicU8,
     queue: Mutex<std::collections::VecDeque<(Vec<u8>, quinn::udp::RecvMeta)>>,
     reassembly: Mutex<GeckoReassembly>,
+    min_packet_size: usize,
+    max_packet_size: usize,
 }
 
 impl GeckoSocket {
-    pub fn new(inner: Arc<dyn quinn::AsyncUdpSocket>) -> Self {
+    pub fn new(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        min_packet_size: usize,
+        max_packet_size: usize,
+    ) -> Self {
         Self {
             inner,
             msg_id: std::sync::atomic::AtomicU8::new(0),
             queue: Mutex::new(Default::default()),
             reassembly: Mutex::new(Default::default()),
+            min_packet_size,
+            max_packet_size,
         }
     }
 }
@@ -2989,7 +3201,12 @@ impl quinn::AsyncUdpSocket for GeckoSocket {
         let msg_id = self
             .msg_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        for frame in gecko_fragment(transmit.contents, msg_id) {
+        for frame in gecko_fragment(
+            transmit.contents,
+            msg_id,
+            self.min_packet_size,
+            self.max_packet_size,
+        ) {
             let wrapped = quinn::udp::Transmit {
                 destination: transmit.destination,
                 ecn: transmit.ecn,
@@ -3029,7 +3246,7 @@ impl quinn::AsyncUdpSocket for GeckoSocket {
         }
         // 从内层读一批到暂存缓冲，处理分片。
         let mut scratch: Vec<Vec<u8>> =
-            (0..8).map(|_| vec![0u8; 2048]).collect();
+            (0..8).map(|_| vec![0u8; 4096]).collect();
         let mut slices: Vec<std::io::IoSliceMut<'_>> = scratch
             .iter_mut()
             .map(|buf| std::io::IoSliceMut::new(buf))
@@ -3045,7 +3262,7 @@ impl quinn::AsyncUdpSocket for GeckoSocket {
                     if packet.is_empty() || packet[0] & 0x80 == 0 {
                         queue.push_back((packet.to_vec(), metas[i]));
                     } else if let Some(complete) =
-                        reassembly.accept(packet)
+                        reassembly.accept(packet, metas[i].addr)
                     {
                         queue.push_back((complete, metas[i]));
                     }
@@ -3384,16 +3601,79 @@ mod gecko_hpke_tests {
     fn gecko_fragment_reassemble() {
         let mut packet = vec![0xC0u8];
         packet.extend_from_slice(&crate::random_bytes(900));
-        let frames = gecko_fragment(&packet, 7);
+        let frames = gecko_fragment(&packet, 7, 512, 1200);
         assert!(frames.len() >= 2);
         let mut reassembly = GeckoReassembly::default();
         let mut complete = None;
         for frame in frames.iter().rev() {
-            complete = reassembly.accept(frame).or(complete);
+            complete = reassembly
+                .accept(frame, "127.0.0.1:443".parse().unwrap())
+                .or(complete);
         }
         assert_eq!(complete.unwrap(), packet);
         // 短头直通
-        assert_eq!(gecko_fragment(&[0x40, 1, 2], 1).len(), 1);
+        assert_eq!(gecko_fragment(&[0x40, 1, 2], 1, 512, 1200).len(), 1);
+    }
+
+    #[test]
+    fn gecko_small_long_header_and_conflicts() {
+        // 极小长头包：帧数须与帧头 total 一致且可重组。
+        let packet = vec![0xC0u8, 1, 2];
+        for _ in 0..32 {
+            let frames = gecko_fragment(&packet, 9, 512, 1200);
+            let total = (frames[0][2] & 0x0F) as usize;
+            assert_eq!(frames.len(), total);
+            assert!((2..=8).contains(&total));
+            // 数据报（含 salt）落入 [512, 1200]。
+            for frame in &frames {
+                assert!((512..=1200).contains(&(frame.len() + 8)));
+            }
+            let mut reassembly = GeckoReassembly::default();
+            let mut complete = None;
+            for frame in &frames {
+                complete = reassembly
+                    .accept(frame, "127.0.0.1:443".parse().unwrap())
+                    .or(complete);
+            }
+            assert_eq!(complete.unwrap(), packet);
+        }
+        // 自定义包长界。
+        let frames = gecko_fragment(&packet, 3, 256, 512);
+        for frame in &frames {
+            assert!((256..=512).contains(&(frame.len() + 8)));
+        }
+        // 冲突 total 替换陈旧条目；不同源同 msgID 不串话。
+        let big = {
+            let mut v = vec![0xC0u8];
+            v.extend_from_slice(&crate::random_bytes(800));
+            v
+        };
+        let frames_a = gecko_fragment(&big, 5, 512, 1200);
+        let frames_b = gecko_fragment(&packet, 5, 512, 1200);
+        let src1: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let src2: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let mut reassembly = GeckoReassembly::default();
+        // 先喂 A 的一片（可能与 B total 相同或不同），
+        // 再喂 B 全部：B 须完整重组（同 total 时 A 残片
+        // 被 B 同 idx 覆盖；不同 total 时条目被替换）。
+        let _ = reassembly.accept(&frames_a[0], src1);
+        let mut complete = None;
+        for frame in &frames_b {
+            complete = reassembly.accept(frame, src1).or(complete);
+        }
+        assert_eq!(complete.unwrap(), packet);
+        // 源隔离：src2 的分片不补 src1 的缺口。
+        let mut reassembly = GeckoReassembly::default();
+        let mut complete = None;
+        for frame in &frames_a[..frames_a.len() - 1] {
+            complete = reassembly.accept(frame, src1).or(complete);
+        }
+        assert!(complete.is_none());
+        let last_other = reassembly
+            .accept(frames_a.last().unwrap(), src2);
+        assert!(last_other.is_none());
+        let done = reassembly.accept(frames_a.last().unwrap(), src1);
+        assert_eq!(done.unwrap(), big);
     }
 
     #[test]
@@ -3536,5 +3816,36 @@ mod gecko_hpke_tests {
             &Bytes::from_static(b"\x05\x02\x00")
         )
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod wg_engine_key_tests {
+    use super::*;
+
+    fn wg_json(peer_order: bool, listen: u16) -> String {
+        let a = r#"{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.0.0.0/24","192.168.0.0/24"],"endpoint":"a.example.com:51820"}"#;
+        let b = r#"{"public_key":"ERERERERERERERERERERERERERERERERERERERERERE=","allowed_ips":["0.0.0.0/0"],"endpoint":"b.example.com:51820"}"#;
+        let peers = if peer_order {
+            format!("{a},{b}")
+        } else {
+            // peer 顺序与 allowed-ips 顺序都不同。
+            let a2 = r#"{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["192.168.0.0/24","10.0.0.0/24"],"endpoint":"a.example.com:51820"}"#;
+            format!("{b},{a2}")
+        };
+        format!(
+            r#"{{"protocol":"wireguard","private_key":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=","self_ip":"10.0.0.2","wg_listen_port":{listen},"peers":[{peers}]}}"#
+        )
+    }
+
+    #[test]
+    fn wg_key_ignores_order_but_not_substance() {
+        // 热重载未变更（仅顺序差异）命中同一引擎保持连接；
+        // listen-port 等实质变化生成新键。
+        let k1 = wg_engine_key(&NodeConfig::parse(&wg_json(true, 0)).unwrap());
+        let k2 = wg_engine_key(&NodeConfig::parse(&wg_json(false, 0)).unwrap());
+        assert_eq!(k1, k2);
+        let k3 = wg_engine_key(&NodeConfig::parse(&wg_json(true, 51820)).unwrap());
+        assert_ne!(k1, k3);
     }
 }

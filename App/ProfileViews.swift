@@ -32,6 +32,7 @@ struct ProfileView: View {
     @State private var resourceRenderLimit = OrbitListPaging.nodePageSize
     @State private var renamingProfile: StoredProfile?
     @State private var editingModule: InstalledModule?
+    @State private var previewingModule: InstalledModule?
     @State private var showURLImport = false
     @State private var renameText = ""
 
@@ -124,6 +125,9 @@ struct ProfileView: View {
             .fullScreenCover(item: $editingModule) { module in
                 ModuleTextEditorView(module: module)
                     .environmentObject(state)
+            }
+            .fullScreenCover(item: $previewingModule) { module in
+                ModulePreviewView(module: module)
             }
             .fullScreenCover(isPresented: $showURLImport) {
                 ProfileURLImportView()
@@ -353,7 +357,7 @@ struct ProfileView: View {
                 }
             }
         } footer: {
-            Text("点按配置切换，左滑或长按可重命名、复制、删除，托管配置还可更新；点按模块编辑内容。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照在此显示最近 3 个，全部在「版本快照」页。新建配置在配置页右上角 +，导入在配置页「导入导出」。")
+            Text("点按配置切换，左滑或长按可重命名、复制、删除，托管配置还可更新；点按模块编辑内容，左滑或长按可预览模块重写。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照在此显示最近 3 个，全部在「版本快照」页。新建配置在配置页右上角 +，导入在配置页「导入导出」。")
         }
     }
 
@@ -558,6 +562,12 @@ struct ProfileView: View {
                 Label("编辑模块", systemImage: "pencil")
             }
             .tint(.blue)
+            Button {
+                previewingModule = module
+            } label: {
+                Label("预览模块", systemImage: "eye")
+            }
+            .tint(.purple)
             if module.url != nil {
                 Button {
                     updateModule(module)
@@ -579,6 +589,11 @@ struct ProfileView: View {
 
     @ViewBuilder
     private func moduleActions(_ module: InstalledModule) -> some View {
+        Button {
+            previewingModule = module
+        } label: {
+            Label("预览模块", systemImage: "eye")
+        }
         Button {
             editingModule = module
         } label: {
@@ -1271,8 +1286,8 @@ struct ContentEditView: View {
             SectionEntriesView(
                 title: "SSID 策略", section: "SSID Setting",
                 systemImage: "wifi", tint: .blue,
-                example: "SSID:HomeWiFi suspend=true",
-                footer: "按网络覆盖参数：SSID:<名> / BSSID:<地址> / TYPE:CELLULAR 后接 suspend=true、dns-server=… 等；裸 SSID 名旧写法亦可。iOS 取 SSID 受限，见设置页说明。",
+                example: "SSID:HomeWiFi cellular-fallback=wifi-assist",
+                footer: "按网络覆盖参数：SSID:<名> / BSSID:<地址> / TYPE:CELLULAR 后接 suspend=true、dns-server=… 等；cellular-fallback=wifi-assist 为该 SSID 下 Wi-Fi 不佳时蜂窝辅助、=hybrid 始终并用、=off 关闭（仅新建 TCP 与 DNS）。裸 SSID 名旧写法亦可。iOS 取 SSID 受限，见设置页说明。",
                 allowToggle: false, allowReorder: false)
         case "mtproto":
             SectionEntriesView(
@@ -1671,6 +1686,12 @@ struct SubscriptionImportView: View {
                          ? "节点与新策略组插入当前配置，现有规则不改动。"
                          : "生成一份新配置并覆盖当前配置（节点组 Subscription / Auto）。")
                 }
+                if !moduleText.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty {
+                    ModuleRewritePreviewSection(
+                        moduleText: moduleText,
+                        arguments: argumentValues)
+                }
                 if let resultMessage {
                     Section {
                         Label(resultMessage, systemImage: "info.circle.fill")
@@ -1711,6 +1732,207 @@ struct SubscriptionImportView: View {
                     Button("完成") { dismiss() }
                 }
             }
+        }
+    }
+}
+
+/// 模块预览：列出模块内全部重写，点按任意一条查看
+/// 全部匹配条件与操作参数（参数占位已按当前参数值
+/// 替换）。导入页内嵌预览区与已安装模块预览页共用。
+struct ModuleRewritePreviewSection: View {
+    let moduleText: String
+    let arguments: [String: String]
+    @State private var selected: ModuleRewritePreview?
+    @State private var preview: (
+        previews: [ModuleRewritePreview], issues: [String]
+    ) = ([], [])
+    @State private var previewLoaded = false
+
+    var body: some View {
+        Section {
+            if !previewLoaded {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("解析模块预览…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } else if preview.previews.isEmpty
+                        && preview.issues.isEmpty {
+                Label("该模块没有 URL/Header/Body 重写",
+                      systemImage: "arrow.triangle.2.circlepath")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(preview.previews) { item in
+                Button {
+                    selected = item
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(item.subtitle)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(
+                                Color.secondary.opacity(0.5))
+                    }
+                    .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    "查看重写详情：\(item.title)，\(item.subtitle)")
+            }
+            ForEach(Array(preview.issues.enumerated()),
+                    id: \.offset) { pair in
+                Label(pair.element,
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(OrbitTheme.warning)
+            }
+        } header: {
+            OrbitSectionHeader(
+                title: "模块预览 · 重写",
+                systemImage: "arrow.triangle.2.circlepath",
+                count: preview.previews.isEmpty
+                    ? nil : preview.previews.count,
+                tint: .purple)
+        } footer: {
+            Text("点按任意重写查看全部匹配条件与操作参数。")
+        }
+        .sheet(item: $selected) { item in
+            ModuleRewriteDetailView(preview: item)
+        }
+        // 防抖解析：导入页逐字输入时不每键重解析整段
+        // 模块文本（大模块会卡输入），停顿 300ms 再算。
+        .task(id: previewTaskID) {
+            do {
+                try await Task.sleep(nanoseconds: 300_000_000)
+            } catch {
+                return
+            }
+            preview = ModuleImporter.rewritePreview(
+                moduleText, arguments: arguments)
+            previewLoaded = true
+        }
+    }
+
+    private var previewTaskID: String {
+        let args = arguments.keys.sorted()
+            .map { "\($0)=\(arguments[$0] ?? "")" }
+            .joined(separator: "&")
+        return "\(moduleText.count)-\(moduleText.hashValue)-\(args)"
+    }
+}
+
+/// 已安装模块预览页（配置库左滑/长按「预览模块」）。
+struct ModulePreviewView: View {
+    @Environment(\.dismiss) private var dismiss
+    let module: InstalledModule
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent("模块", value: module.name)
+                    LabeledContent(
+                        "状态",
+                        value: module.enabled ? "已启用" : "已关闭")
+                    if let url = module.url {
+                        LabeledContent("来源", value: url)
+                    }
+                }
+                ModuleRewritePreviewSection(
+                    moduleText: module.text,
+                    arguments: module.arguments)
+            }
+            .orbitListStyle(accent: .purple)
+            .navigationTitle("模块预览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+/// 单条重写详情：匹配条件与操作参数逐项完整展示
+/// （长正则/模板可换行、可选中复制，不截断）。
+struct ModuleRewriteDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    let preview: ModuleRewritePreview
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent("段落", value: "[\(preview.section)]")
+                }
+                fieldSection("匹配条件", fields: preview.matchFields)
+                fieldSection("操作参数",
+                             fields: preview.operationFields)
+                Section {
+                    Text(preview.raw)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                } header: {
+                    OrbitSectionHeader(
+                        title: "原文行",
+                        systemImage: "text.alignleft", tint: .purple)
+                }
+            }
+            .orbitListStyle(accent: .purple)
+            .navigationTitle(preview.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func fieldSection(
+        _ title: String,
+        fields: [ModuleRewritePreview.Field]
+    ) -> some View {
+        Section {
+            ForEach(fields) { field in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(field.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let value = field.value {
+                        Text(value.isEmpty ? "（空字符串）" : value)
+                            .font(.subheadline.monospaced())
+                            .textSelection(.enabled)
+                    } else {
+                        Text("未设置")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+        } header: {
+            OrbitSectionHeader(
+                title: title,
+                systemImage: title == "匹配条件"
+                    ? "scope" : "slider.horizontal.3",
+                tint: .purple)
         }
     }
 }

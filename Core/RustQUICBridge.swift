@@ -28,6 +28,11 @@ private func sc_proto_connect_tcp(
     _ cfgJSON: UnsafePointer<CChar>, _ targetHost: UnsafePointer<CChar>,
     _ targetPort: UInt16) -> Int32
 
+@_silgen_name("sc_proto_probe_handshake")
+private func sc_proto_probe_handshake(
+    _ handle: UnsafeMutableRawPointer?, _ connID: UInt64,
+    _ cfgJSON: UnsafePointer<CChar>) -> Int32
+
 @_silgen_name("sc_proto_open_udp")
 private func sc_proto_open_udp(
     _ handle: UnsafeMutableRawPointer?, _ connID: UInt64,
@@ -148,12 +153,20 @@ final class RustQUICManager: @unchecked Sendable {
             removeTCP(connID)
         case 5: // Error
             let message = String(decoding: payload, as: UTF8.self)
+            if connID == 0 {
+                // 引擎级事件（如 listen-port 绑定失败）：
+                // 无对应会话，记日志不静默。
+                OrbitLog.error(.node, message)
+                return
+            }
             tcp?.markError(message)
             udp?.markError(message)
             removeTCP(connID)
             removeUDP(connID)
         case 6: // Writable
             tcp?.markWritable()
+        case 7: // Inbound（accept-incoming 入站）
+            handleInbound(connID: connID, payload: payload)
         default:
             break
         }
@@ -167,6 +180,106 @@ final class RustQUICManager: @unchecked Sendable {
 
     private func removeUDP(_ connID: UInt64) {
         lock.lock(); udpSessions.removeValue(forKey: connID); lock.unlock()
+    }
+
+    /// accept-incoming 入站：登记流后交 Tunnel 注册的
+    /// 规则处理器决策建连，双向中继；无处理器（隧道
+    /// 未运行）直接取消，不直连绕过规则。
+    private func handleInbound(connID: UInt64, payload: Data) {
+        guard let handle else { return }
+        let text = String(decoding: payload, as: UTF8.self)
+        let host: String
+        let port: Int
+        if text.hasPrefix("["),
+           let close = text.firstIndex(of: "]"),
+           text.index(after: close) < text.endIndex {
+            host = String(text[text.index(after: text.startIndex)..<close])
+            let rest = text[text.index(close, offsetBy: 2)...]
+            guard let parsed = Int(rest) else { return }
+            port = parsed
+        } else if let colon = text.lastIndex(of: ":"),
+                  let parsed = Int(text[text.index(after: colon)...]) {
+            host = String(text[..<colon])
+            port = parsed
+        } else {
+            OrbitLog.error(.node, "入站事件目的解析失败：\(text)")
+            sc_proto_cancel(handle, connID)
+            return
+        }
+        let stream = RustTCPStream(manager: self, handle: handle,
+                                   connID: connID)
+        stream.markConnected()
+        lock.lock(); tcpSessions[connID] = stream; lock.unlock()
+        guard let handler = Upstream.currentInboundRuleHandler() else {
+            OrbitLog.error(.node,
+                "accept-incoming 入站 \(host):\(port) 无规则处理器（隧道未运行），已关闭")
+            stream.cancel()
+            return
+        }
+        Task {
+            do {
+                let upstream = try await handler(host, port)
+                await Self.relayInbound(stream, upstream)
+            } catch {
+                OrbitLog.error(.node,
+                    "accept-incoming 入站 \(host):\(port) 规则处理失败：\(error)")
+                stream.cancel()
+            }
+        }
+    }
+
+    private static func relayInbound(_ inbound: RustTCPStream,
+                                     _ upstream: any ByteStream) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                while let data = try? await inbound.receive() {
+                    do { try await upstream.send(data) }
+                    catch { break }
+                }
+                await upstream.closeWrite()
+            }
+            group.addTask {
+                while let data = try? await upstream.receive() {
+                    do { try await inbound.send(data) }
+                    catch { break }
+                }
+                await inbound.closeWrite()
+            }
+        }
+        inbound.cancel()
+        upstream.cancel()
+    }
+
+    /// WireGuard 握手探活延迟（毫秒）。
+    func probeHandshake(configJSON: String,
+                        timeout: TimeInterval) async throws -> Int {
+        guard let handle else {
+            throw Upstream.UpstreamError.connectFailed(
+                "Rust 协议 Manager 不可用：\(rustLastError())")
+        }
+        let connID = allocateID()
+        let stream = RustTCPStream(manager: self, handle: handle,
+                                   connID: connID)
+        lock.lock(); tcpSessions[connID] = stream; lock.unlock()
+        let start = Date()
+        let result = configJSON.withCString { cfg in
+            sc_proto_probe_handshake(handle, connID, cfg)
+        }
+        guard result == 0 else {
+            removeTCP(connID)
+            throw Upstream.UpstreamError.badNode(rustLastError())
+        }
+        do {
+            try await stream.waitConnected(timeout: timeout)
+        } catch {
+            sc_proto_cancel(handle, connID)
+            removeTCP(connID)
+            throw error
+        }
+        let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+        sc_proto_cancel(handle, connID)
+        removeTCP(connID)
+        return max(elapsed, 1)
     }
 
     func connectTCP(configJSON: String, targetHost: String,

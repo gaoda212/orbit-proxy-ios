@@ -882,16 +882,19 @@ enum ProxyTransport {
                             timeout: TimeInterval) async throws -> any ByteStream {
         let transport = try kind(node: node)
         let tls = useTLS(node: node, defaultTLS: defaultTLS)
-        let sni = node.option("sni")
-        var alpn = TrojanVLESS.alpnList(node)
-        if transport == .grpc, tls, alpn.isEmpty {
-            alpn = ["h2"]
-        }
+        // ALPN：显式优先；gRPC 必需 h2；WS 缺省
+        // http/1.1；TCP 缺省 h2,http/1.1（指纹 none
+        // 时不发，Swift 路径仅 Apple/none 组合检查在
+        // dial 内把关）。
+        let alpn = tls ? try TLSFingerprint.tcpALPN(
+            node: node,
+            required: transport == .grpc ? "h2" : nil,
+            http1Only: transport == .ws) : []
         let base = try await Upstream.dial(
             node: node, host: host, port: port, useTLS: tls,
-            tlsServerName: tls ? (sni ?? host) : nil,
+            tlsServerName: tls ? node.option("sni") : nil,
             skipCertVerify: node.boolOption("skip-cert-verify"),
-            tlsALPN: tls ? alpn : [],
+            tlsALPN: alpn,
             timeout: timeout)
         do {
             switch transport {
@@ -905,13 +908,16 @@ enum ProxyTransport {
                         path: node.option("ws-path") ?? node.option("path") ?? "/",
                         headers: TrojanVLESS.parseWSHeaders(
                             node.option("ws-headers")),
-                        defaultHost: sni ?? host)
+                        defaultHost: TLSFingerprint.hostHeaderName(node: node))
                 }
             case .grpc:
                 let grpcConfig = try GRPCConfig.parse(node: node)
-                // :authority 取 sni 或 host 头选项，缺省 host:port。
-                let authority = sni
-                    ?? node.option("host")
+                // :authority 取 host 头选项或自定义 SNI
+                // （sni=off 时用服务器地址），缺省 host:port。
+                let authority = node.option("host")
+                    ?? (TLSFingerprint.sniIsOff(node: node)
+                        ? nil
+                        : node.option("sni"))
                     ?? (port == (tls ? 443 : 80) ? host : "\(host):\(port)")
                 return try await Upstream.withHandshakeDeadline(
                     timeout, onTimeout: { base.cancel() }) {

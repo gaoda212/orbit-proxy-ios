@@ -123,6 +123,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         _ = IntegrityGuard.checkpoint(.tunnelStart)
         let engine = SharedConfig.makeEngine()
         self.engine = engine
+        registerInboundRuleHandler(engine: engine)
         // SSID/网络类型监测：subnet 组、[SSID Setting]、
         // $network 共用；取不到 SSID 时优雅降级不阻塞启动。
         NetworkInfoProvider.shared.startMonitoring()
@@ -417,6 +418,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         engine?.flushRuleHitCounts()
         OrbitLog.flush()
         engine = nil
+        Upstream.registerInboundRuleHandler(nil)
         NetworkInfoProvider.shared.stopMonitoring()
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -736,12 +738,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// - DNSService 为启动期组件（上游/Fake-IP/路由）：
     ///   热重载只清缓存，DNS 相关配置变更明确日志提示
     ///   需重启隧道，不假装已生效。
+    /// WireGuard/Tailscale accept-incoming 入站按
+    /// [Rule] 处理：以目的 IP:端口决策（TCP 上下文），
+    /// REJECT 关闭，其余经候选节点建连后由桥中继。
+    private func registerInboundRuleHandler(engine: RuleEngine) {
+        Upstream.registerInboundRuleHandler { host, port in
+            let decision = engine.decisionCandidates(
+                host: host, port: port,
+                context: RuleMatchContext(protocolName: "TCP")
+                    .withCurrentNetwork())
+            OrbitLog.info(.connection,
+                "accept-incoming 入站 \(host):\(port) -> "
+                + "\(decision.nodes.first?.name ?? "DIRECT") "
+                + "[\(decision.rule)]")
+            let result = try await Upstream.connect(
+                candidates: decision.nodes,
+                targetHost: host, targetPort: port)
+            return result.stream
+        }
+    }
+
     private func reloadProfile() {
         guard let engine else { return }
+        registerInboundRuleHandler(engine: engine)
         let result = SurgeParser.parse(SharedConfig.effectiveProfileText())
         let merged = RemoteResources.applyCached(
             profile: result.profile, engine: engine)
         Upstream.registerNodes(merged.proxies)
+        Upstream.registerGroups(merged.groups)
         var selections = engine.selections
         selections.merge(SharedConfig.loadSelections()) { _, new in new }
         engine.selections = selections

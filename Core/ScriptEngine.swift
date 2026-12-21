@@ -206,8 +206,31 @@ public final class ScriptEngine: @unchecked Sendable {
 
     /// 脚本日志出口（console.log / 引擎警告）。在脚本队列或任意线程调用，
     /// 实现方需自行保证线程安全。默认走 OrbitLog（受 loglevel 过滤）。
+    /// 外部赋值后 console.warn/error/debug 也经此出口，
+    /// 行首带 [warn]/[error]/[debug] 级别标记（见 emitScriptLog）。
     public var logHandler: (String) -> Void = {
         OrbitLog.info(.script, $0)
+    } {
+        didSet { hasCustomLogHandler = true }
+    }
+    private var hasCustomLogHandler = false
+
+    /// 分级脚本日志出口：设置后 console.* 按级别经此出口
+    /// （log/info -> .info、warn -> .warn、error -> .error、
+    /// debug -> .debug），不再走 logHandler。未设置且
+    /// logHandler 未被外部赋值时，console.* 直接按级别写
+    /// OrbitLog 脚本分类（受 loglevel 过滤，error 恒记录）。
+    public var levelledLogHandler: ((OrbitLog.Level, String) -> Void)?
+
+    /// console.* 分级落日志：message 已含 [脚本名] 与级别标记。
+    func emitScriptLog(level: OrbitLog.Level, message: String) {
+        if let levelledLogHandler {
+            levelledLogHandler(level, message)
+        } else if hasCustomLogHandler {
+            logHandler(message)
+        } else {
+            OrbitLog.log(level, .script, message)
+        }
     }
 
     /// 关联的规则引擎（$surge.setOutboundMode / setSelectGroupPolicy
@@ -993,7 +1016,15 @@ public final class ScriptEngine: @unchecked Sendable {
             storeSnapshot: Self.storeSnapshot(),
             defaultStoreKey: defaultKey)
         for line in result.logs {
-            logHandler("[\(rule.name)] \(line)")
+            // WebView shim 给 warn/error/debug 行加级别
+            // 标记前缀，据此按级别写脚本日志（与 JSC 一致）。
+            let level: OrbitLog.Level =
+                line.hasPrefix("[warn] ") ? .warn
+                : line.hasPrefix("[error] ") ? .error
+                : line.hasPrefix("[debug] ") ? .debug
+                : .info
+            emitScriptLog(level: level,
+                          message: "[\(rule.name)] \(line)")
         }
         applyStoreWrites(result.storeWrites,
                          defaultKey: defaultKey, rule: rule)
@@ -1221,7 +1252,7 @@ public final class ScriptEngine: @unchecked Sendable {
     /// WebView $done JSON -> DonePayload（字段语义
     /// 与 JSC parseDone 一致；Uint8Array 经 JSON
     /// 变成数字键对象时按字节还原，上限 16 MiB）。
-    private static func parseDoneJSON(_ text: String)
+    static func parseDoneJSON(_ text: String)
         -> DonePayload {
         var payload = DonePayload()
         payload.rawDescription = text
@@ -1280,8 +1311,40 @@ public final class ScriptEngine: @unchecked Sendable {
         return payload
     }
 
-    private static func bytesFromJSON(_ value: Any?)
+    /// WebView $done body 的字节还原：shim 把
+    /// ArrayBuffer/TypedArray/DataView（只取视图范围）
+    /// 与数字数组编码为 {__orbitBytesBase64} 标记；
+    /// 旧形数字键对象（Uint8Array 经 JSON）与数字数组
+    /// 亦接受，值须为 0...255 整数，否则整段拒绝
+    /// （不截断冒充）。上限 16 MiB。
+    static func bytesFromJSON(_ value: Any?)
         -> Data? {
+        if let dict = value as? [String: Any],
+           let base64 = dict["__orbitBytesBase64"] as? String {
+            guard let data = Data(base64Encoded: base64),
+                  data.count <= 16 * 1024 * 1024
+            else { return nil }
+            return data
+        }
+        func byte(_ item: Any) -> UInt8? {
+            guard let number = item as? NSNumber,
+                  String(cString: number.objCType) != "c",
+                  number.doubleValue == number.doubleValue.rounded(),
+                  (0...255).contains(number.intValue)
+            else { return nil }
+            return UInt8(number.intValue)
+        }
+        if let array = value as? [Any] {
+            guard array.count <= 16 * 1024 * 1024 else {
+                return nil
+            }
+            var bytes = Data(count: array.count)
+            for (index, item) in array.enumerated() {
+                guard let value = byte(item) else { return nil }
+                bytes[index] = value
+            }
+            return bytes
+        }
         guard let dict = value as? [String: Any],
               !dict.isEmpty, dict.count <= 16 * 1024 * 1024
         else { return nil }
@@ -1289,10 +1352,9 @@ public final class ScriptEngine: @unchecked Sendable {
         for (key, item) in dict {
             guard let index = Int(key),
                   index >= 0, index < dict.count,
-                  let number = item as? NSNumber
+                  let value = byte(item)
             else { return nil }
-            bytes[index] = UInt8(
-                truncatingIfNeeded: number.intValue)
+            bytes[index] = value
         }
         return bytes
     }
@@ -1393,27 +1455,89 @@ public final class ScriptEngine: @unchecked Sendable {
         }
         context.setObject(doneBlock, forKeyedSubscript: "$done" as NSString)
 
-        // console.log / error / warn
+        // console.log / info / warn / error / debug：
+        // 按级别写脚本日志（warn/error/debug 行首带级别
+        // 标记，运行结果 logs 同样可见级别）；参数格式化
+        // 在 JS 侧做：Error 显示「名称: 消息」（含嵌套在
+        // 对象/数组里的 Error）、对象 JSON 化、循环引用/
+        // BigInt 不抛错丢行。
         if let console = JSValue(newObjectIn: context) {
+            let formatter: JSValue? = context.evaluateScript("""
+                (function(v) {
+                  if (typeof v === 'string') return v;
+                  if (v instanceof Error) {
+                    return (v.name || 'Error') + ': '
+                      + (v.message || '');
+                  }
+                  if (v === undefined) return 'undefined';
+                  if (typeof v === 'function') {
+                    return String(v);
+                  }
+                  if (typeof v === 'symbol'
+                      || typeof v === 'bigint') {
+                    return String(v);
+                  }
+                  try {
+                    var seen = (typeof WeakSet !== 'undefined')
+                      ? new WeakSet() : null;
+                    var text = JSON.stringify(v, function(k, val) {
+                      if (val instanceof Error) {
+                        return (val.name || 'Error') + ': '
+                          + (val.message || '');
+                      }
+                      if (typeof val === 'bigint') {
+                        return String(val);
+                      }
+                      if (val && typeof val === 'object') {
+                        if (seen) {
+                          if (seen.has(val)) return '[Circular]';
+                          seen.add(val);
+                        }
+                      }
+                      return val;
+                    });
+                    return text === undefined ? String(v) : text;
+                  } catch (e) {
+                    return String(v);
+                  }
+                })
+                """)
             for level in ["log", "error", "warn", "info", "debug"] {
                 let block: @convention(block) () -> Void = { [weak self, weak state] in
                     let args = (JSContext.currentArguments() as? [JSValue]) ?? []
                     // 手册：对象 JSON.stringify，单行截断 512 KB。
-                    let line = String(args.map { arg -> String in
-                        if arg.isObject, !arg.isString,
-                           let object = arg.toObject(),
-                           JSONSerialization
-                               .isValidJSONObject(object),
-                           let data = try? JSONSerialization
-                               .data(withJSONObject: object),
-                           let text = String(data: data,
-                                             encoding: .utf8) {
-                            return text
+                    let text = String(args.map { arg -> String in
+                        if arg.isString {
+                            return arg.toString() ?? ""
+                        }
+                        if let formatter, !formatter.isUndefined,
+                           let rendered = formatter
+                               .call(withArguments: [arg])?
+                               .toString() {
+                            return rendered
                         }
                         return arg.toString() ?? "undefined"
                     }.joined(separator: " ").prefix(512 * 1024))
+                    let orbitLevel: OrbitLog.Level
+                    let line: String
+                    switch level {
+                    case "warn":
+                        orbitLevel = .warn
+                        line = "[warn] " + text
+                    case "error":
+                        orbitLevel = .error
+                        line = "[error] " + text
+                    case "debug":
+                        orbitLevel = .debug
+                        line = "[debug] " + text
+                    default:
+                        orbitLevel = .info
+                        line = text
+                    }
                     state?.appendLog(line)
-                    self?.logHandler("[\(rule.name)] \(line)")
+                    self?.emitScriptLog(
+                        level: orbitLevel,
+                        message: "[\(rule.name)] \(line)")
                 }
                 console.setObject(block, forKeyedSubscript: level as NSString)
             }
@@ -1572,34 +1696,49 @@ public final class ScriptEngine: @unchecked Sendable {
         return out
     }
 
-    /// JS Uint8Array / ArrayBuffer -> Data（上限 16 MiB，
-    /// 与请求体收集上限一致；超限/非字节数组返回 nil）。
-    private static func bytesValue(_ value: JSValue?) -> Data? {
-        guard let value, value.isObject else { return nil }
-        var array = value
-        if value.forProperty("length")?.isUndefined == true {
-            // ArrayBuffer：有 byteLength 无 length。普通对象
-            // 两者皆无，必须返回 nil（否则 $httpClient 的
-            // JSON body 会被误判为空字节数组）。
-            guard let byteLengthValue = value.forProperty("byteLength"),
-                  !byteLengthValue.isUndefined,
-                  let ctor = value.context?
-                      .objectForKeyedSubscript("Uint8Array")
-            else { return nil }
-            let byteLength = byteLengthValue.toInt32()
-            guard byteLength >= 0 else { return nil }
-            let wrapped: JSValue? = ctor.construct(withArguments: [value])
-            guard let wrapped, !wrapped.isUndefined,
-                  wrapped.forProperty("length")?.toInt32() == byteLength
-            else { return nil }
-            array = wrapped
-        }
-        guard let length = array.forProperty("length")?.toInt32(),
-              length >= 0, length <= 16 * 1024 * 1024 else { return nil }
+    /// JS 字节体 -> Data（上限 16 MiB）：ArrayBuffer、
+    /// 任意 TypedArray、DataView 与普通数字数组。
+    /// TypedArray/DataView 只取视图范围
+    /// （buffer+byteOffset+byteLength），子视图
+    /// （subarray/偏移构造）绝不把整个底层 buffer
+    /// 发出去；多字节元素按内存字节序发送，不按
+    /// 元素值截断。普通对象（含 {length:...} 的
+    /// array-like）返回 nil，$httpClient 据此走
+    /// JSON body 路径，不误判为字节数组。
+    /// $done 的 body/response.body、$httpClient 的
+    /// body、$utils.ungzip 共用此入口。
+    static func bytesValue(_ value: JSValue?) -> Data? {
+        guard let value, value.isObject,
+              let context = value.context,
+              let view = context.evaluateScript("""
+                (function(v) {
+                  if (typeof ArrayBuffer !== 'undefined'
+                      && ArrayBuffer.isView
+                      && ArrayBuffer.isView(v)) {
+                    return new Uint8Array(
+                      v.buffer, v.byteOffset, v.byteLength);
+                  }
+                  if (v instanceof ArrayBuffer) {
+                    return new Uint8Array(v);
+                  }
+                  if (Array.isArray(v)) {
+                    for (var i = 0; i < v.length; i++) {
+                      if (typeof v[i] !== 'number'
+                          || !isFinite(v[i])) return null;
+                    }
+                    return Uint8Array.from(v);
+                  }
+                  return null;
+                })
+                """)?.call(withArguments: [value]),
+              view.isObject,
+              let length = view.forProperty("length")?.toInt32(),
+              length >= 0, length <= 16 * 1024 * 1024
+        else { return nil }
         var bytes = Data(count: Int(length))
         for index in 0..<Int(length) {
             bytes[index] = UInt8(
-                truncatingIfNeeded: array.atIndex(index)?.toInt32() ?? 0)
+                truncatingIfNeeded: view.atIndex(index)?.toInt32() ?? 0)
         }
         return bytes
     }
@@ -1660,7 +1799,11 @@ public final class ScriptEngine: @unchecked Sendable {
               TextDecoder.prototype.decode = function(input) {
                 if (!input) return '';
                 var a = (input instanceof ArrayBuffer)
-                  ? new Uint8Array(input) : input;
+                  ? new Uint8Array(input)
+                  : (ArrayBuffer.isView(input)
+                     ? new Uint8Array(input.buffer,
+                         input.byteOffset, input.byteLength)
+                     : input);
                 var s = '';
                 for (var i = 0; i < a.length; i += 8192) {
                   s += String.fromCharCode.apply(null,
@@ -2181,11 +2324,15 @@ public final class ScriptEngine: @unchecked Sendable {
     /// $persistentStore.read(key) / write(value, key) /
     /// write(null, key) 删除 / remove(key)（删除别名）。
     /// 存 App Group UserDefaults（键加前缀隔离），App 与 Tunnel
-    /// 共享。字符串原样往返；数字/布尔存字符串形式；对象/数组
-    /// 存 JSON 文本（read 返回该文本，脚本 JSON.parse 还原；
-    /// 旧实现存 "[object Object]" 丢失数据）。单值上限 4 MiB，
-    /// 超限 write 返回 false。read/write/remove 省略 key 时用
-    /// 缺省 key（script-path）。
+    /// 共享。字符串原样往返；非字符串（数字/布尔/对象/
+    /// 数组/Date/TypedArray 等）一律 JSON.stringify 后存
+    /// JSON 文本（read 返回该文本，脚本 JSON.parse 还原；
+    /// 旧实现存 "[object Object]" 丢失数据）。不可 JSON 化
+    /// （循环引用/BigInt/函数/Symbol，stringify 抛错或
+    /// 返回 undefined）write 返回 false 且不改原值；
+    /// write(null, key) 删除该键并返回 true。单值上限
+    /// 4 MiB，超限 write 返回 false。read/write/remove
+    /// 省略 key 时用缺省 key（script-path）。
     private func injectPersistentStore(into context: JSContext, rule: ScriptRule) {
         guard let store = JSValue(newObjectIn: context) else { return }
         let prefix = "scriptStore."
@@ -2216,16 +2363,27 @@ public final class ScriptEngine: @unchecked Sendable {
             guard let defaults else { return false }
             if let value, !value.isNull, !value.isUndefined {
                 let text: String
-                if value.isObject, !value.isString {
-                    guard let object = value.toObject(),
-                          JSONSerialization.isValidJSONObject(object),
-                          let json = try? JSONSerialization.data(
-                              withJSONObject: object),
-                          let string = String(data: json, encoding: .utf8)
+                if value.isString {
+                    text = value.toString() ?? ""
+                } else {
+                    // 非字符串走 JS 侧 JSON.stringify：
+                    // toJSON/Date/TypedArray 语义与脚本
+                    // 自行 stringify 一致；抛错（循环/
+                    // BigInt）或结果 undefined（函数/
+                    // Symbol）一律失败返回 false，不落盘。
+                    guard let context = value.context,
+                          let rendered = context.evaluateScript("""
+                            (function(v) {
+                              try {
+                                var t = JSON.stringify(v);
+                                return t === undefined ? null : t;
+                              } catch (e) { return null; }
+                            })
+                            """)?.call(withArguments: [value]),
+                          rendered.isString,
+                          let string = rendered.toString()
                     else { return false }
                     text = string
-                } else {
-                    text = value.toString() ?? ""
                 }
                 guard text.utf8.count <= maxValueBytes else {
                     self?.logHandler(

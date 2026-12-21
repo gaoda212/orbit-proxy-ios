@@ -8,7 +8,22 @@
 //! - skip_cert_verify：跳过链校验（签名仍校验）；
 //! - pin_sha256：叶子证书 SHA-256 pin；
 //! - cert_der：叶子证书 DER 与给定 DER 完全一致
-//!   （TrustTunnel tt:// certificate 标签语义）。
+//!   （TrustTunnel tt:// certificate 标签语义）；
+//! - verify_name：预期证书名与 SNI 分离校验
+//!   （Surge server-cert-verify-name）；
+//! - sni_off：不发送 SNI 扩展（enable_sni=false），
+//!   校验名由调用方传入的 ServerName 决定
+//!   （NodeConfig::tls_connect_name：verify-name 或
+//!   服务器地址）。
+//!
+//! 客户端指纹（Surge client-fingerprint，TCP 类 TLS）：
+//! Rust 路径以 rustls provider 塑形——cipher suite /
+//! kx group / signature_algorithms 的集合与顺序按
+//! Apple/Chromium 浏览器口径排列，Apple/Chromium 不
+//! 声明 Ed25519（Ed25519 证书服务端须设 none，与
+//! Surge 手册一致）。rustls 的扩展集/顺序/GREASE 无
+//! 法与 Apple/BoringSSL 逐字节一致，此处是塑形而非
+//! uTLS 级冒充；Swift 系统 TLS 路径才是真 Apple。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +44,93 @@ pub struct TlsOptions {
     /// 见下方 CraftedRandom；Some 时建连必须经 tls_wrap 或
     /// arm_client_random 持锁完成握手。
     pub client_random: Option<[u8; 32]>,
+    /// sni=off：不发送 SNI 扩展。校验名 = 调用方传入的
+    /// ServerName（tls_connect_name 已解析为
+    /// verify-name 或服务器地址）。
+    pub sni_off: bool,
+    /// 预期证书名（server-cert-verify-name）；空 = 按
+    /// ServerName 校验。非空且未 skip/pin 时，链校验改
+    /// 用此名（SNI 不受影响）。
+    pub verify_name: String,
+    /// 生效的客户端指纹（apply_fingerprint 为真时塑形）。
+    pub fingerprint: crate::config::ClientFingerprint,
+    /// 是否按 fingerprint 塑形 provider。TCP 类 TLS 节点
+    /// 为真；QUIC（自建 ClientHello、Surge 忽略指纹）与
+    /// 内部控制面连接为假，保持 rustls 缺省（含
+    /// Ed25519 声明）。
+    pub apply_fingerprint: bool,
+}
+
+impl TlsOptions {
+    /// TCP 类 TLS 节点的统一选项：SNI=off / 预期证书名 /
+    /// pin / 指纹全部从 NodeConfig 取，ALPN 由调用方按
+    /// 协议语义算好（见 tcp_alpn）。
+    pub fn from_node(
+        cfg: &crate::config::NodeConfig,
+        alpn: Vec<Vec<u8>>,
+    ) -> Self {
+        TlsOptions {
+            skip_cert_verify: cfg.skip_cert_verify,
+            pin_sha256: crate::config::parse_pin_sha256(&cfg.pin_sha256),
+            alpn,
+            sni_off: cfg.sni_is_off(),
+            verify_name: cfg.cert_verify_name.trim().to_string(),
+            fingerprint: cfg.effective_client_fingerprint(),
+            apply_fingerprint: true,
+            ..Default::default()
+        }
+    }
+
+    /// QUIC 节点选项：指纹不塑形（Surge：QUIC 自建
+    /// ClientHello、忽略 client-fingerprint），其余同
+    /// from_node。ALPN 缺省 h3（cfg.alpn_list）。
+    pub fn from_node_quic(cfg: &crate::config::NodeConfig) -> Self {
+        let mut opts = Self::from_node(cfg, cfg.alpn_list());
+        opts.apply_fingerprint = false;
+        opts
+    }
+}
+
+/// TCP 类 TLS 的 ALPN 决定（Surge 口径）：
+/// - 节点显式 alpn 优先；required（如 h2）不在显式
+///   列表中则明确报错，不静默改写；
+/// - required 协议（h2-connect/naive https/trusttunnel
+///   http2/gRPC）缺省只报 required；
+/// - HTTPS 代理 / WebSocket 缺省只报 http/1.1；
+/// - 其余（trojan/vmess/vless/anytls/socks5-tls）指纹
+///   非 none 时报 h2,http/1.1，none 时不发 ALPN。
+pub fn tcp_alpn(
+    cfg: &crate::config::NodeConfig,
+    required: Option<&str>,
+    http1_only: bool,
+) -> Result<Vec<Vec<u8>>, String> {
+    if !cfg.alpn.is_empty() {
+        if let Some(required) = required {
+            if !cfg.alpn.iter().any(|a| a == required) {
+                return Err(format!(
+                    "alpn={} 不含本协议必需的 {required}，拒绝连接",
+                    cfg.alpn.join(",")
+                ));
+            }
+        }
+        return Ok(cfg
+            .alpn
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect());
+    }
+    if let Some(required) = required {
+        return Ok(vec![required.as_bytes().to_vec()]);
+    }
+    if cfg.effective_client_fingerprint()
+        == crate::config::ClientFingerprint::None
+    {
+        return Ok(Vec::new());
+    }
+    if http1_only {
+        return Ok(vec![b"http/1.1".to_vec()]);
+    }
+    Ok(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
 }
 
 // MARK: - client_random 注入（自定义 SecureRandom）
@@ -128,6 +230,72 @@ pub fn client_random_consumed() -> bool {
         .is_some_and(|s| s.stage == 2)
 }
 
+/// 指纹对应的 signature_algorithms 顺序。Apple/Chromium
+/// 不声明 Ed25519（Surge 手册：Ed25519 证书服务端须把
+/// client-fingerprint 设为 none）；none 恢复 rustls
+/// 缺省（含 Ed25519）。链校验算法集（all）保持完整，
+/// 只塑形对外声明的 mapping。
+fn fingerprint_sig_algs(
+    fp: crate::config::ClientFingerprint,
+) -> rustls::crypto::WebPkiSupportedAlgorithms {
+    use crate::config::ClientFingerprint as Fp;
+    use rustls::SignatureScheme as S;
+    let base = rustls::crypto::ring::default_provider()
+        .signature_verification_algorithms;
+    if fp == Fp::None {
+        return base;
+    }
+    // Apple（Safari）与 Chromium 的 sigalgs 前段顺序
+    // 实际一致：ECDSA P-256、RSA-PSS/PKCS1 SHA-256、
+    // ECDSA P-384、SHA-384 组、SHA-512 组。
+    let order = [
+        S::ECDSA_NISTP256_SHA256,
+        S::RSA_PSS_SHA256,
+        S::RSA_PKCS1_SHA256,
+        S::ECDSA_NISTP384_SHA384,
+        S::RSA_PSS_SHA384,
+        S::RSA_PKCS1_SHA384,
+        S::RSA_PSS_SHA512,
+        S::RSA_PKCS1_SHA512,
+    ];
+    static APPLE: std::sync::OnceLock<
+        rustls::crypto::WebPkiSupportedAlgorithms,
+    > = std::sync::OnceLock::new();
+    *APPLE.get_or_init(|| {
+        let mapping: Vec<(
+            S,
+            &'static [&'static dyn rustls::pki_types::SignatureVerificationAlgorithm],
+        )> = order
+            .iter()
+            .filter_map(|scheme| {
+                base.mapping
+                    .iter()
+                    .find(|(s, _)| s == scheme)
+                    .map(|(s, algs)| (*s, *algs))
+            })
+            .collect();
+        rustls::crypto::WebPkiSupportedAlgorithms {
+            all: base.all,
+            mapping: Box::leak(mapping.into_boxed_slice()),
+        }
+    })
+}
+
+/// verifier 对外声明的签名方案（与 provider mapping
+/// 同口径；skip/pin verifier 也须一致，否则 sigalgs
+/// 扩展与指纹脱节）。
+fn verifier_schemes(
+    opts: &TlsOptions,
+) -> Vec<rustls::SignatureScheme> {
+    if opts.apply_fingerprint {
+        fingerprint_sig_algs(opts.fingerprint).supported_schemes()
+    } else {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 fn provider_for(opts: &TlsOptions) -> Arc<rustls::crypto::CryptoProvider> {
     let mut provider = rustls::crypto::ring::default_provider();
     if opts.client_random.is_some() {
@@ -140,6 +308,49 @@ fn provider_for(opts: &TlsOptions) -> Arc<rustls::crypto::CryptoProvider> {
     let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> =
         vec![&X25519_MLKEM768];
     groups.extend(provider.kx_groups.iter().copied());
+    if opts.apply_fingerprint
+        && opts.fingerprint != crate::config::ClientFingerprint::None
+    {
+        // 浏览器 supported_groups 顺序：MLKEM 混合组、
+        // X25519、P-256、P-384（ring 无 P-521/FFDHE，
+        // 如实缺席）。
+        use rustls::NamedGroup as G;
+        let order = [
+            G::X25519MLKEM768,
+            G::X25519,
+            G::secp256r1,
+            G::secp384r1,
+        ];
+        groups.sort_by_key(|g| {
+            order
+                .iter()
+                .position(|o| *o == g.name())
+                .unwrap_or(usize::MAX)
+        });
+        // cipher suites 浏览器顺序：TLS1.3 AES-128、
+        // AES-256、ChaCha20；TLS1.2 ECDSA/RSA 的
+        // AES-128、AES-256、ChaCha20 交错。
+        use rustls::CipherSuite as C;
+        let suite_order = [
+            C::TLS13_AES_128_GCM_SHA256,
+            C::TLS13_AES_256_GCM_SHA384,
+            C::TLS13_CHACHA20_POLY1305_SHA256,
+            C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            C::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            C::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            C::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            C::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ];
+        provider.cipher_suites.sort_by_key(|s| {
+            suite_order
+                .iter()
+                .position(|o| *o == s.suite())
+                .unwrap_or(usize::MAX)
+        });
+        provider.signature_verification_algorithms =
+            fingerprint_sig_algs(opts.fingerprint);
+    }
     provider.kx_groups = groups;
     Arc::new(provider)
 }
@@ -271,7 +482,9 @@ impl rustls::crypto::ActiveKeyExchange for ActiveX25519MlKem768 {
 }
 
 #[derive(Debug)]
-struct SkipVerifier;
+struct SkipVerifier {
+    schemes: Vec<rustls::SignatureScheme>,
+}
 impl rustls::client::danger::ServerCertVerifier for SkipVerifier {
     fn verify_server_cert(
         &self,
@@ -312,9 +525,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerifier {
         )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.schemes.clone()
     }
 }
 
@@ -322,6 +533,55 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerifier {
 struct PinVerifier {
     pin_sha256: Option<[u8; 32]>,
     cert_der: Option<Vec<u8>>,
+    schemes: Vec<rustls::SignatureScheme>,
+}
+
+/// 预期证书名 verifier：链校验委托 WebPkiServerVerifier，
+/// 但名称校验改用配置的 verify-name 而非 SNI
+/// （server-cert-verify-name 与 sni 分离；sni=off 时
+/// ServerName 本就是 verify-name/host，此路径主要服务
+/// 自定义 SNI + 不同预期证书名）。
+#[derive(Debug)]
+struct VerifyNameVerifier {
+    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    verify_name: rustls::pki_types::ServerName<'static>,
+}
+impl rustls::client::danger::ServerCertVerifier for VerifyNameVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.verify_name,
+            ocsp,
+            now,
+        )
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 impl rustls::client::danger::ServerCertVerifier for PinVerifier {
     fn verify_server_cert(
@@ -379,14 +639,24 @@ impl rustls::client::danger::ServerCertVerifier for PinVerifier {
         )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.schemes.clone()
     }
 }
 
-/// ClientConfig 缓存键（client_random 除外，见下）。
-type TlsConfigKey = (bool, Option<[u8; 32]>, Option<Vec<u8>>, Vec<Vec<u8>>);
+/// ClientConfig 缓存键（client_random 除外，见下）：
+/// 校验模式 + pin + DER + ALPN + sni_off + verify_name
+/// + 指纹塑形。任一不同都不得复用（否则会串用 SNI/
+/// 校验名/指纹语义）。
+type TlsConfigKey = (
+    bool,
+    Option<[u8; 32]>,
+    Option<Vec<u8>>,
+    Vec<Vec<u8>>,
+    bool,
+    String,
+    crate::config::ClientFingerprint,
+    bool,
+);
 
 fn tls_config_cache() -> &'static std::sync::Mutex<
     std::collections::HashMap<TlsConfigKey, Arc<rustls::ClientConfig>>,
@@ -422,13 +692,18 @@ pub fn build_rustls_config(opts: &TlsOptions) -> Arc<rustls::ClientConfig> {
             opts.pin_sha256,
             opts.cert_der.clone(),
             opts.alpn.clone(),
+            opts.sni_off,
+            opts.verify_name.clone(),
+            opts.fingerprint,
+            opts.apply_fingerprint,
         );
         if let Ok(cache) = tls_config_cache().lock() {
             if let Some(config) = cache.get(&key) {
                 return config.clone();
             }
         }
-        let config = build_rustls_config_uncached(opts);
+        let config = build_rustls_config_uncached(opts, None)
+            .expect("no ECH cannot fail");
         if let Ok(mut cache) = tls_config_cache().lock() {
             if cache.len() >= 16 {
                 cache.clear();
@@ -437,28 +712,83 @@ pub fn build_rustls_config(opts: &TlsOptions) -> Arc<rustls::ClientConfig> {
         }
         return config;
     }
-    build_rustls_config_uncached(opts)
+    build_rustls_config_uncached(opts, None).expect("no ECH cannot fail")
+}
+
+/// 带 ECH 的 ClientConfig（QUIC/MASQUE 用；ECH 模式由
+/// quic_client::ech_mode 按节点配置构造）。不走缓存：
+/// GREASE 随机量与真 ECH 配置都不宜跨连接复用同一
+/// config 语义。
+pub fn build_rustls_config_with_ech(
+    opts: &TlsOptions,
+    ech_mode: Option<rustls::client::EchMode>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    if ech_mode.is_none() {
+        return Ok(build_rustls_config(opts));
+    }
+    build_rustls_config_uncached(opts, ech_mode)
 }
 
 fn build_rustls_config_uncached(
     opts: &TlsOptions,
-) -> Arc<rustls::ClientConfig> {
+    ech_mode: Option<rustls::client::EchMode>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let provider = provider_for(opts);
     let builder =
-        rustls::ClientConfig::builder_with_provider(provider_for(opts))
-    .with_safe_default_protocol_versions()
-    .expect("TLS versions");
+        rustls::ClientConfig::builder_with_provider(provider.clone());
+    let builder = match ech_mode {
+        Some(mode) => builder
+            .with_ech(mode)
+            .map_err(|e| format!("ECH 启用失败：{e}"))?,
+        None => builder
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions"),
+    };
     let mut config = if opts.skip_cert_verify {
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipVerifier))
+            .with_custom_certificate_verifier(Arc::new(SkipVerifier {
+                schemes: verifier_schemes(opts),
+            }))
             .with_no_client_auth()
     } else if opts.pin_sha256.is_some() || opts.cert_der.is_some() {
+        // pin/DER 完全一致校验优先于名称校验（verify_name
+        // 在 pin 模式下不参与，与 Surge pin 语义一致）。
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinVerifier {
                 pin_sha256: opts.pin_sha256,
                 cert_der: opts.cert_der.clone(),
+                schemes: verifier_schemes(opts),
             }))
+            .with_no_client_auth()
+    } else if !opts.verify_name.is_empty() {
+        let roots = Arc::new(rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        });
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            roots, provider,
+        )
+        .build()
+        .expect("webpki roots non-empty");
+        let verify_name =
+            rustls::pki_types::ServerName::try_from(opts.verify_name.as_str())
+                .map(|n| n.to_owned())
+                .unwrap_or_else(|_| {
+                    // 配置校验已拦截非法形态；此处兜底用原样
+                    // DNS 名构造失败则退化为不匹配名，握手
+                    // 必然失败而非静默放行。
+                    rustls::pki_types::ServerName::try_from(
+                        "invalid.verify-name",
+                    )
+                    .unwrap()
+                    .to_owned()
+                });
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(
+                VerifyNameVerifier { inner, verify_name },
+            ))
             .with_no_client_auth()
     } else {
         let roots = rustls::RootCertStore {
@@ -469,7 +799,10 @@ fn build_rustls_config_uncached(
             .with_no_client_auth()
     };
     config.alpn_protocols = opts.alpn.clone();
-    Arc::new(config)
+    // sni=off：不发送 SNI 扩展；ServerName 仅作校验名
+    // （verify-name 或服务器地址，见 tls_connect_name）。
+    config.enable_sni = !opts.sni_off;
+    Ok(Arc::new(config))
 }
 
 /// 数据面 HTTP/2 客户端 builder（h2 CONNECT / Naive /
@@ -495,7 +828,21 @@ async fn connect_one(
     addr: std::net::SocketAddr,
     tfo: bool,
 ) -> std::io::Result<tokio::net::TcpStream> {
-    if !tfo {
+    connect_one_bind(addr, tfo, None).await
+}
+
+/// 源地址绑定版 connect_one：bind_ip 为接口地址
+/// （CELLULAR 等出口接口近似，Swift 解析填入）；
+/// 绑定族与目标族不一致时忽略绑定（v4 接口地址
+/// 连 v6 目标无意义，调用方 fallback 语义决定
+/// 是否报错——此处仅在同族时绑定）。
+async fn connect_one_bind(
+    addr: std::net::SocketAddr,
+    tfo: bool,
+    bind_ip: Option<std::net::IpAddr>,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let bind_ip = bind_ip.filter(|ip| ip.is_ipv6() == addr.is_ipv6());
+    if !tfo && bind_ip.is_none() {
         return tokio::net::TcpStream::connect(addr).await;
     }
     // TCP Fast Open：建 socket 后 setsockopt(TCP_FASTOPEN)
@@ -524,6 +871,9 @@ async fn connect_one(
             setsockopt(socket.as_raw_fd(), 6, opt,
                        &one as *const i32 as *const std::ffi::c_void, 4);
         }
+    }
+    if let Some(ip) = bind_ip {
+        socket.bind(std::net::SocketAddr::new(ip, 0))?;
     }
     socket.connect(addr).await
 }
@@ -635,6 +985,74 @@ pub async fn tcp_connect_opts(
     // 全部地址拨号失败：失效缓存，下次建连重新解析（防粘住旧 IP）。
     crate::dns_cache::invalidate(host, port);
     Err(last_err)
+}
+
+/// 出口接口绑定拨号（CELLULAR/CELLULAR-ONLY 作
+/// underlying-proxy 上一跳、节点 interface=）：
+/// bind_ip 非空时先以该源地址绑定建连；fallback
+/// 为 true（CELLULAR 偏好语义）时绑定/建连失败
+/// 回退默认路由再试，false（CELLULAR-ONLY 必需
+/// 语义）时失败即报错。bind_ip 为空且 fallback
+/// 为 false 表示必需接口不可用，直接报错不直连。
+pub async fn tcp_connect_bind(
+    host: &str,
+    port: u16,
+    bind_ip: &str,
+    fallback: bool,
+    required: bool,
+    ip_version: &str,
+) -> Result<tokio::net::TcpStream, String> {
+    let bind: Option<std::net::IpAddr> = if bind_ip.is_empty() {
+        None
+    } else {
+        Some(bind_ip.parse().map_err(|_| {
+            format!("bind_ip 无效：{bind_ip}")
+        })?)
+    };
+    if bind.is_none() {
+        if !required || fallback {
+            return tcp_connect_opts(host, port, false, ip_version)
+                .await;
+        }
+        return Err(
+            "必需出口接口不可用（无蜂窝接口地址），不回退直连"
+                .into(),
+        );
+    }
+    let addrs = filter_sort_socket_addrs(
+        crate::dns_cache::lookup(host, port).await?,
+        ip_version,
+        None,
+    );
+    let mut last_err = String::new();
+    for addr in &addrs {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            connect_one_bind(*addr, false, bind),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(e)) => {
+                last_err = format!("经绑定接口连接 {addr} 失败：{e}")
+            }
+            Err(_) => {
+                last_err = format!("经绑定接口连接 {addr} 超时")
+            }
+        }
+    }
+    if fallback {
+        return tcp_connect_opts(host, port, false, ip_version)
+            .await;
+    }
+    Err(if last_err.is_empty() {
+        format!("{host} 无可用地址")
+    } else {
+        last_err
+    })
 }
 
 pub type TlsStream<S = tokio::net::TcpStream> =
@@ -885,6 +1303,129 @@ mod tests {
         let sid_len = hello[43] as usize;
         assert_eq!(sid_len, 32);
         assert_ne!(&hello[44..76], &crafted[..], "session_id 独立随机");
+    }
+
+    #[test]
+    fn tcp_alpn_defaults_and_explicit() {
+        use crate::config::{NodeConfig, ProtocolKind};
+        let mut cfg = NodeConfig {
+            protocol: ProtocolKind::Trojan,
+            host: "example.com".into(),
+            port: 443,
+            ..Default::default()
+        };
+        // 缺省指纹 Apple：h2,http/1.1。
+        assert_eq!(
+            tcp_alpn(&cfg, None, false).unwrap(),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        // WS/HTTPS：只报 http/1.1。
+        assert_eq!(
+            tcp_alpn(&cfg, None, true).unwrap(),
+            vec![b"http/1.1".to_vec()]
+        );
+        // 必需 h2：只报 h2。
+        assert_eq!(
+            tcp_alpn(&cfg, Some("h2"), false).unwrap(),
+            vec![b"h2".to_vec()]
+        );
+        // 指纹 none：不发 ALPN（必需协议除外）。
+        cfg.client_fingerprint = "none".into();
+        assert!(tcp_alpn(&cfg, None, false).unwrap().is_empty());
+        assert_eq!(
+            tcp_alpn(&cfg, Some("h2"), false).unwrap(),
+            vec![b"h2".to_vec()]
+        );
+        // 显式 alpn 优先；缺必需值报错。
+        cfg.alpn = vec!["custom".into()];
+        assert_eq!(
+            tcp_alpn(&cfg, None, false).unwrap(),
+            vec![b"custom".to_vec()]
+        );
+        assert!(tcp_alpn(&cfg, Some("h2"), false).is_err());
+    }
+
+    /// 线格式：sni=off 时 ClientHello 不含 SNI 扩展
+    /// （server_name 扩展类型 0x0000 不出现且校验名不
+    /// 出现在包里）；Apple 指纹 sigalgs 不含 Ed25519
+    /// （0x0807），none 时含。
+    #[tokio::test]
+    async fn sni_off_and_fingerprint_on_wire() {
+        async fn capture_hello(opts: TlsOptions) -> Vec<u8> {
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) =
+                    listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let mut filled = 0;
+                loop {
+                    match tokio::time::timeout(
+                        Duration::from_millis(300),
+                        stream.read(&mut buf[filled..]),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) if n > 0 => {
+                            filled += n;
+                            if filled >= 5 {
+                                let len = u16::from_be_bytes([
+                                    buf[3], buf[4],
+                                ]) as usize;
+                                if filled >= 5 + len {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                buf.truncate(filled);
+                buf
+            });
+            let tcp =
+                tokio::net::TcpStream::connect(addr).await.unwrap();
+            let _ = tls_wrap(tcp, "verify-only.example", &opts).await;
+            server.await.unwrap()
+        }
+        fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+            haystack
+                .windows(needle.len())
+                .any(|w| w == needle)
+        }
+        let base = TlsOptions {
+            skip_cert_verify: true,
+            alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            sni_off: true,
+            fingerprint: crate::config::ClientFingerprint::Apple,
+            apply_fingerprint: true,
+            ..Default::default()
+        };
+        let hello = capture_hello(base.clone()).await;
+        assert_eq!(hello[0], 22);
+        assert!(
+            !contains(&hello, b"verify-only.example"),
+            "sni=off 不得发送校验名"
+        );
+        // Ed25519 声明口径（provider mapping 即
+        // ClientHello signature_algorithms 内容）。
+        use crate::config::ClientFingerprint as Fp;
+        for fp in [Fp::Apple, Fp::Chromium] {
+            assert!(!fingerprint_sig_algs(fp)
+                .supported_schemes()
+                .contains(&rustls::SignatureScheme::ED25519));
+        }
+        assert!(fingerprint_sig_algs(Fp::None)
+            .supported_schemes()
+            .contains(&rustls::SignatureScheme::ED25519));
+        // 对照：sni 开启时校验名出现在 ClientHello。
+        let mut sni_opts = base;
+        sni_opts.sni_off = false;
+        let hello = capture_hello(sni_opts).await;
+        assert!(contains(&hello, b"verify-only.example"));
     }
 
     #[test]

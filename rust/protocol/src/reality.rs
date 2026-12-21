@@ -208,3 +208,110 @@ pub fn cert_hmac(auth_key: &[u8; 32], cert_public_key: &[u8]) -> Vec<u8> {
     mac.update(cert_public_key);
     mac.finalize().into_bytes().to_vec()
 }
+
+/// REALITY ML-DSA-65 额外签名（公开线格式，Xray
+/// mldsa65Seed/mldsa65Verify、Surge
+/// reality-mldsa65-verify、分享链接 pqv）：服务端以
+/// ML-DSA-65 私钥对
+/// HMAC-SHA512(authKey, ed25519公钥 || ClientHello原始
+/// 握手消息 || ServerHello原始握手消息)
+/// 签名（ML-DSA context 为空），签名置于临时证书首个
+/// 扩展值。客户端配置公钥时必须验通，缺失/不符一律
+/// 失败（fail-closed）；未配置则不校验，与未启用该
+/// 功能的服务端兼容。
+pub fn mldsa65_signed_message(
+    auth_key: &[u8; 32],
+    cert_public_key: &[u8],
+    client_hello: &[u8],
+    server_hello: &[u8],
+) -> Vec<u8> {
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(auth_key)
+        .expect("HMAC accepts any key length");
+    mac.update(cert_public_key);
+    mac.update(client_hello);
+    mac.update(server_hello);
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// ML-DSA-65 验签（FIPS 204，RustCrypto ml-dsa 纯 Rust
+/// 实现）。公钥须 1952 字节、签名须 3309 字节。
+pub fn verify_mldsa65(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, Verifier, VerifyingKey};
+    if public_key.len() != crate::config::MLDSA65_PUBLIC_KEY_LEN {
+        return Err(format!(
+            "reality-mldsa65-verify 公钥应为 {} 字节，实际 {} 字节",
+            crate::config::MLDSA65_PUBLIC_KEY_LEN,
+            public_key.len()
+        ));
+    }
+    if signature.len() != crate::config::MLDSA65_SIGNATURE_LEN {
+        return Err(format!(
+            "服务端 ML-DSA-65 签名应为 {} 字节，实际 {} 字节（服务端可能未启用 mldsa65Seed）",
+            crate::config::MLDSA65_SIGNATURE_LEN,
+            signature.len()
+        ));
+    }
+    let encoded = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
+        .map_err(|_| "reality-mldsa65-verify 公钥编码无效".to_string())?;
+    let verifying_key = VerifyingKey::<MlDsa65>::decode(&encoded);
+    let signature = Signature::<MlDsa65>::try_from(signature)
+        .map_err(|_| "服务端 ML-DSA-65 签名编码无效".to_string())?;
+    verifying_key
+        .verify(message, &signature)
+        .map_err(|_| "REALITY ML-DSA-65 签名校验失败".to_string())
+}
+
+#[cfg(test)]
+mod mldsa65_tests {
+    use super::*;
+    use ml_dsa::{Keypair, Signer, SigningKey};
+
+    #[test]
+    fn mldsa65_verify_roundtrip_and_tamper() {
+        // 固定 seed 派生密钥对（仅测试）。
+        let seed = ml_dsa::Seed::from([7u8; 32]);
+        let signing = SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed);
+        let public = signing.verifying_key().encode();
+        assert_eq!(public.len(), crate::config::MLDSA65_PUBLIC_KEY_LEN);
+        let auth_key = [3u8; 32];
+        let message = mldsa65_signed_message(
+            &auth_key,
+            &[9u8; 32],
+            b"client-hello-raw",
+            b"server-hello-raw",
+        );
+        let signature = signing.sign(&message).encode();
+        assert_eq!(
+            signature.len(),
+            crate::config::MLDSA65_SIGNATURE_LEN
+        );
+        verify_mldsa65(&public, &message, &signature).unwrap();
+        // 篡改消息（换 ClientHello）必须失败。
+        let tampered = mldsa65_signed_message(
+            &auth_key,
+            &[9u8; 32],
+            b"other-client-hello",
+            b"server-hello-raw",
+        );
+        assert!(verify_mldsa65(&public, &tampered, &signature).is_err());
+        // 错误公钥必须失败。
+        let other = SigningKey::<ml_dsa::MlDsa65>::from_seed(
+            &ml_dsa::Seed::from([8u8; 32]),
+        );
+        assert!(verify_mldsa65(
+            &other.verifying_key().encode(),
+            &message,
+            &signature
+        )
+        .is_err());
+        // 长度错误明确报错。
+        assert!(verify_mldsa65(&public[..100], &message, &signature)
+            .is_err());
+        assert!(verify_mldsa65(&public, &message, &signature[..100])
+            .is_err());
+    }
+}

@@ -25,7 +25,10 @@ public enum NodeURI {
     /// 覆盖 NodeURIExtra 等全部协议路径）并拒绝主机含
     /// 空白/控制/替换字符的损坏 URI，导入不闪退不产坏节点。
     public static func parse(_ uri: String) -> ProxyNode? {
-        guard let node = parseRaw(uri) else { return nil }
+        guard let rawNode = parseRaw(uri),
+              let node = normalizeTLSOptions(rawNode) else {
+            return nil
+        }
         if let host = node.host,
            host.unicodeScalars.contains(where: {
                $0.value < 0x20 || $0.value == 0x7F
@@ -47,6 +50,86 @@ public enum NodeURI {
             name: name, kind: node.kind, host: node.host,
             port: node.port, username: node.username,
             password: node.password, options: node.options)
+    }
+
+
+    /// 分享链接 TLS 参数归一（全部协议出口统一）：
+    /// fp → client-fingerprint（REALITY 保留浏览器 fp 名）、
+    /// pqv → reality-mldsa65-verify（仅 REALITY）、
+    /// vcn → server-cert-verify-name、
+    /// pinSHA256/pcs → server-cert-fingerprint-sha256、
+    /// ech=<base64> → ech-config。未知 fp 拒绝导入
+    /// （Surge 手册：未知指纹为错误），不静默忽略。
+    static func normalizeTLSOptions(_ node: ProxyNode) -> ProxyNode? {
+        var options = node.options
+        let isReality = node.kind == .vless
+            && ((options["security"] ?? "").lowercased() == "reality"
+                || options["reality"] == "true"
+                || !(options["pbk"] ?? "").isEmpty
+                || !(options["reality-public-key"] ?? "").isEmpty)
+        if let pqv = options.removeValue(forKey: "pqv"),
+           !pqv.isEmpty {
+            guard isReality else { return nil }
+            if let existing = options["reality-mldsa65-verify"],
+               existing != pqv {
+                return nil
+            }
+            options["reality-mldsa65-verify"] = pqv
+        }
+        if let fp = options["fp"], !fp.isEmpty {
+            if isReality, TLSFingerprint.isRealityFP(fp) {
+                options["fp"] = fp.lowercased()
+            } else if let mapped = TLSFingerprint.mapShareLinkFP(fp) {
+                options.removeValue(forKey: "fp")
+                if let existing = options["client-fingerprint"],
+                   !existing.isEmpty, existing != mapped {
+                    return nil
+                }
+                if !mapped.isEmpty {
+                    options["client-fingerprint"] = mapped
+                }
+            } else {
+                return nil
+            }
+        }
+        if let fingerprint = options["client-fingerprint"],
+           !fingerprint.isEmpty,
+           !TLSFingerprint.isValid(raw: fingerprint) {
+            return nil
+        }
+        if let vcn = options.removeValue(forKey: "vcn"),
+           !vcn.isEmpty {
+            if let existing = options["server-cert-verify-name"],
+               existing != vcn {
+                return nil
+            }
+            options["server-cert-verify-name"] = vcn
+        }
+        for key in ["pinSHA256", "pcs"] {
+            if let pin = options.removeValue(forKey: key),
+               !pin.isEmpty {
+                if let existing = options[
+                    "server-cert-fingerprint-sha256"],
+                   existing != pin {
+                    return nil
+                }
+                options["server-cert-fingerprint-sha256"] = pin
+            }
+        }
+        if let ech = options["ech"], !ech.isEmpty,
+           !["true", "false", "1", "0", "yes", "no"]
+               .contains(ech.lowercased()) {
+            // 分享链接 ech=<ECHConfigList base64>。
+            options.removeValue(forKey: "ech")
+            if options["ech-config"] == nil {
+                options["ech-config"] = ech
+            }
+        }
+        guard options != node.options else { return node }
+        return ProxyNode(
+            name: node.name, kind: node.kind, host: node.host,
+            port: node.port, username: node.username,
+            password: node.password, options: options)
     }
 
     /// 剥零宽/BOM 字符（中文渠道转发链接常带）。

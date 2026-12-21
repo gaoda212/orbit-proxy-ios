@@ -47,22 +47,26 @@ public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
     }
     public static let direct = ProxyNode(name: "DIRECT", kind: .direct)
     public static let reject = ProxyNode(name: "REJECT", kind: .reject)
-    /// Pipe 内置策略 CELLULAR：直连但优先蜂窝接口
-    /// （options["interface"]="cellular" 由连接层解释）。
+    /// 内置策略 CELLULAR：直连但优先蜂窝，蜂窝不可用/
+    /// 建连失败时回退 Wi-Fi（interface=cellular +
+    /// allow-other-interface=true 的偏好语义，见
+    /// NetworkInterfacePolicy.interfacePreference）。
     public static let cellular = ProxyNode(
         name: "CELLULAR", kind: .direct,
-        options: ["interface": "cellular"])
+        options: ["interface": "cellular",
+                  "allow-other-interface": "true"])
     /// Surge 内置 CELLULAR-ONLY：只走蜂窝，无蜂窝即失败
     /// （interface=cellular 且不允许其它接口兜底）。
     public static let cellularOnly = ProxyNode(
         name: "CELLULAR-ONLY", kind: .direct,
         options: ["interface": "cellular",
                   "allow-other-interface": "false"])
-    /// Surge 内置 HYBRID：Wi-Fi 与蜂窝同时建连取快者。
+    /// Surge 内置 HYBRID：Wi-Fi 与蜂窝始终并用
+    /// （hybrid=on，Multipath interactive）。
     public static let hybrid = ProxyNode(
         name: "HYBRID", kind: .direct,
         options: ["hybrid": "on"])
-    /// Surge 内置 NO-HYBRID：有 Wi-Fi 时不用蜂窝
+    /// Surge 内置 NO-HYBRID：不用蜂窝并用
     /// （hybrid=off 覆盖 all-hybrid/wifi-assist 全局设置，
     /// 见 Upstream.applyGenericParams）。
     public static let noHybrid = ProxyNode(

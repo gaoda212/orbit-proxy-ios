@@ -48,6 +48,12 @@ final class OnceContinuation<T>: @unchecked Sendable {
         lock.lock(); let c = cont; cont = nil; lock.unlock()
         c?.resume(throwing: error)
     }
+
+    /// 是否已 resume（定时重发/兜底任务据此跳过）。
+    var isResumed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cont == nil
+    }
 }
 
 /// 异步互斥锁：串行化 send（保证 ss nonce / WS 帧顺序），不阻塞线程。

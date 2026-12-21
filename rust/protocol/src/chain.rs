@@ -58,6 +58,16 @@ fn dial_tcp_depth<'a>(
             return Err("underlying-proxy 链过深/成环（深度上限 4）".into());
         }
         let Some(underlying) = &cfg.underlying else {
+            // 节点自身 interface=（bind_ip）同样生效：
+            // CELLULAR 偏好回退、CELLULAR-ONLY 必需。
+            if cfg.bind_required || !cfg.bind_ip.is_empty() {
+                let stream = crate::tls_client::tcp_connect_bind(
+                    target_host, target_port, &cfg.bind_ip,
+                    cfg.bind_fallback, cfg.bind_required,
+                    &cfg.ip_version,
+                ).await?;
+                return Ok(Box::pin(stream) as BoxStream);
+            }
             let stream = tcp_connect_opts(
                 target_host, target_port, cfg.tfo, &cfg.ip_version,
             ).await?;
@@ -68,22 +78,71 @@ fn dial_tcp_depth<'a>(
 }
 
 /// 经前置节点 `via` 连接到目标。
-async fn connect_via(
+pub(crate) async fn connect_via(
     via: &NodeConfig,
     target_host: &str,
     target_port: u16,
     depth: usize,
 ) -> Result<BoxStream, String> {
     match via.protocol {
+        ProtocolKind::Direct => {
+            // CELLULAR/CELLULAR-ONLY/HYBRID/NO-HYBRID/
+            // DIRECT 作上一跳：直连目标，接口语义由
+            // bind_ip/bind_fallback 决定（Swift 填入；
+            // HYBRID 的 Multipath 仅 Swift TCP 路径，
+            // Rust 路径为普通直连）。
+            if via.underlying.is_some() {
+                return dial_tcp_depth(
+                    via, target_host, target_port, depth,
+                ).await;
+            }
+            let stream = crate::tls_client::tcp_connect_bind(
+                target_host, target_port, &via.bind_ip,
+                via.bind_fallback, via.bind_required,
+                &via.ip_version,
+            ).await?;
+            Ok(Box::pin(stream) as BoxStream)
+        }
         ProtocolKind::Socks5 => {
             let mut stream =
                 dial_tcp_depth(via, &via.host, via.port, depth).await?;
+            if via.tls {
+                // socks5-tls：TLS 层指纹/ALPN/SNI 语义同
+                // TCP 类 TLS（缺省 h2,http/1.1）。
+                let alpn =
+                    crate::tls_client::tcp_alpn(via, None, false)?;
+                let opts =
+                    crate::tls_client::TlsOptions::from_node(via, alpn);
+                stream = Box::pin(
+                    crate::tls_client::tls_wrap(
+                        stream,
+                        via.tls_connect_name(),
+                        &opts,
+                    )
+                    .await?,
+                );
+            }
             socks5_connect(&mut stream, via, target_host, target_port).await?;
             Ok(stream)
         }
         ProtocolKind::Http => {
             let mut stream =
                 dial_tcp_depth(via, &via.host, via.port, depth).await?;
+            if via.tls {
+                // https 代理：ALPN 缺省只报 http/1.1。
+                let alpn =
+                    crate::tls_client::tcp_alpn(via, None, true)?;
+                let opts =
+                    crate::tls_client::TlsOptions::from_node(via, alpn);
+                stream = Box::pin(
+                    crate::tls_client::tls_wrap(
+                        stream,
+                        via.tls_connect_name(),
+                        &opts,
+                    )
+                    .await?,
+                );
+            }
             http_connect(&mut stream, via, target_host, target_port).await?;
             Ok(stream)
         }
@@ -95,6 +154,14 @@ async fn connect_via(
             Ok(Box::pin(StreamAdapter::new(read, write)))
         }
         ProtocolKind::Vless => {
+            if via.reality_pbk.trim().is_empty() {
+                return crate::trojan_vmess::connect_vless_stream(
+                    via,
+                    target_host,
+                    target_port,
+                )
+                .await;
+            }
             let stream = crate::reality_tls::connect_vless_stream(
                 via,
                 target_host,
@@ -790,6 +857,49 @@ pub async fn open_udp_relay_socket(
     let (in_tx, in_rx) =
         tokio::sync::mpsc::channel::<(std::net::SocketAddr, Vec<u8>)>(256);
     match via.protocol {
+        ProtocolKind::Direct => {
+            // CELLULAR/CELLULAR-ONLY 作 QUIC 上一跳：
+            // 真实 UDP socket 绑接口源地址（偏好失败
+            // 回退默认、必需失败报错）。
+            let bind_ip: Option<std::net::IpAddr> =
+                via.bind_ip.parse().ok();
+            if via.bind_required && bind_ip.is_none() {
+                return Err(
+                    "必需出口接口不可用（无蜂窝接口地址），不回退直连"
+                        .into(),
+                );
+            }
+            let bind: std::net::SocketAddr = match bind_ip {
+                Some(ip) if ip.is_ipv6() == target.is_ipv6() => {
+                    std::net::SocketAddr::new(ip, 0)
+                }
+                _ if target.is_ipv6() => "[::]:0".parse().unwrap(),
+                _ => "0.0.0.0:0".parse().unwrap(),
+            };
+            let std_sock = match std::net::UdpSocket::bind(bind) {
+                Ok(sock) => sock,
+                Err(e) if via.bind_fallback => {
+                    let fallback: std::net::SocketAddr =
+                        if target.is_ipv6() {
+                            "[::]:0".parse().unwrap()
+                        } else {
+                            "0.0.0.0:0".parse().unwrap()
+                        };
+                    std::net::UdpSocket::bind(fallback)
+                        .map_err(|e2| format!(
+                            "UDP socket 绑定失败：{e2}（接口绑定亦失败：{e}）"))?
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "UDP socket 绑定失败：{e}"));
+                }
+            };
+            let runtime = quinn::default_runtime()
+                .ok_or_else(|| "quinn runtime 不可用".to_string())?;
+            return runtime
+                .wrap_udp_socket(std_sock)
+                .map_err(|e| format!("UDP socket 包装失败：{e}"));
+        }
         ProtocolKind::Socks5 => {
             let mut control = dial_tcp(via, &via.host, via.port).await?;
             socks5_auth(&mut control, via).await?;

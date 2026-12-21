@@ -169,7 +169,7 @@ enum RustProtocols {
         let transport = (node.option("transport")
             ?? node.option("type") ?? "tcp").lowercased()
 
-        if security == "reality" || node.boolOption("reality") {
+        if isReality(node: node) {
             // REALITY 完整握手在 Rust 自研 TLS 1.3 客户端实现
             // （rust/protocol/src/reality_tls.rs），连接走 Rust
             // 协议库；不当普通 TLS 静默降级。
@@ -217,12 +217,55 @@ enum RustProtocols {
         return flow
     }
 
-    /// REALITY 参数校验：pbk 须 32 字节 base64url、sid 偶数 hex
-    /// ≤16、sni 必填、fp 已知指纹名、spx 路径形态。
-    static func validateRealityParams(node: ProxyNode) throws {
-        guard let pbk = node.option("pbk"), !pbk.isEmpty else {
+    /// REALITY 公钥（pbk / reality-public-key 别名，冲突报错）。
+    static func realityPublicKey(node: ProxyNode) throws -> String {
+        try aliasedOption(node: node, keys: ["pbk", "reality-public-key"],
+                          label: "REALITY 公钥 pbk/reality-public-key")
+    }
+
+    static func realityShortID(node: ProxyNode) throws -> String {
+        try aliasedOption(node: node, keys: ["sid", "reality-short-id"],
+                          label: "REALITY shortId sid/reality-short-id")
+    }
+
+    /// ML-DSA-65 校验公钥（reality-mldsa65-verify /
+    /// mldsa65-verify / 分享链接 pqv 别名，冲突报错）。
+    static func realityMLDSA65Verify(node: ProxyNode) throws -> String {
+        try aliasedOption(
+            node: node,
+            keys: ["reality-mldsa65-verify", "mldsa65-verify", "pqv"],
+            label: "REALITY ML-DSA-65 公钥 reality-mldsa65-verify/pqv")
+    }
+
+    /// 别名归一：多键同值放行，异值明确报错不静默取一。
+    static func aliasedOption(node: ProxyNode, keys: [String],
+                              label: String) throws -> String {
+        var values: [String] = []
+        for key in keys {
+            if let value = node.option(key)?
+                .trimmingCharacters(in: .whitespaces), !value.isEmpty,
+               !values.contains(value) {
+                values.append(value)
+            }
+        }
+        guard values.count <= 1 else {
             throw Upstream.UpstreamError.badNode(
-                "VLESS REALITY 节点 \(node.name) 缺少 pbk（服务端公钥）")
+                "节点 \(node.name) \(label) 别名取值冲突："
+                + values.joined(separator: " / "))
+        }
+        return values.first ?? ""
+    }
+
+    /// REALITY 参数校验：pbk 须 32 字节 base64url、sid 偶数 hex
+    /// ≤16、sni 必填且不得 off、fp 已知指纹名、spx 路径形态、
+    /// ML-DSA-65 公钥须 1952 字节 base64、fp 与
+    /// client-fingerprint 不得冲突。
+    static func validateRealityParams(node: ProxyNode) throws {
+        let pbk = try realityPublicKey(node: node)
+        guard !pbk.isEmpty else {
+            throw Upstream.UpstreamError.badNode(
+                "VLESS REALITY 节点 \(node.name) 缺少 pbk/"
+                + "reality-public-key（服务端公钥）")
         }
         var base64 = pbk.replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
@@ -236,7 +279,8 @@ enum RustProtocols {
                 "VLESS REALITY 节点 \(node.name) pbk 应为 32 字节"
                 + " X25519 公钥的 base64url")
         }
-        if let sid = node.option("sid"), !sid.isEmpty {
+        let sid = try realityShortID(node: node)
+        if !sid.isEmpty {
             let hexOK = sid.allSatisfy { $0.isHexDigit }
             guard hexOK, sid.count % 2 == 0, sid.count <= 16 else {
                 throw Upstream.UpstreamError.badNode(
@@ -244,10 +288,47 @@ enum RustProtocols {
                     + "且不超过 16 个 hex 字符")
             }
         }
-        guard let sni = node.option("sni"), !sni.isEmpty else {
+        guard let sni = node.option("sni")?
+                .trimmingCharacters(in: .whitespaces),
+              !sni.isEmpty else {
             throw Upstream.UpstreamError.badNode(
                 "VLESS REALITY 节点 \(node.name) 缺少 sni（借用站点域名）")
         }
+        guard sni.lowercased() != "off" else {
+            throw Upstream.UpstreamError.badNode(
+                "VLESS REALITY 节点 \(node.name) 不支持 sni=off"
+                + "（SNI 须为服务端借用站点域名）")
+        }
+        let mldsa = try realityMLDSA65Verify(node: node)
+        if !mldsa.isEmpty {
+            var base64 = mldsa.replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            let rem = base64.count % 4
+            if rem > 0 {
+                base64 += String(repeating: "=", count: 4 - rem)
+            }
+            guard let keyData = Data(base64Encoded: base64),
+                  keyData.count == 1952 else {
+                throw Upstream.UpstreamError.badNode(
+                    "VLESS REALITY 节点 \(node.name) "
+                    + "reality-mldsa65-verify 应为 ML-DSA-65 "
+                    + "公钥 1952 字节的 base64")
+            }
+        }
+        // fp 与 client-fingerprint 同时设置且映射不一致时报错。
+        if let fp = node.option("fp"), !fp.isEmpty,
+           TLSFingerprint.isRealityFP(fp) {
+            let mapped = TLSFingerprint.mapShareLinkFP(fp) ?? ""
+            let explicit = TLSFingerprint.rawValue(node: node)
+            if !explicit.isEmpty, explicit != "auto",
+               mapped != explicit,
+               !(mapped == "auto" && explicit == "apple-26") {
+                throw Upstream.UpstreamError.badNode(
+                    "VLESS REALITY 节点 \(node.name) fp=\(fp) 与 "
+                    + "client-fingerprint=\(explicit) 冲突，请只保留其一")
+            }
+        }
+        try TLSFingerprint.validateCommon(node: node)
         if let fp = node.option("fp"), !fp.isEmpty,
            !["chrome", "firefox", "safari", "ios", "android", "edge",
              "360", "qq", "random", "randomized"].contains(fp.lowercased()) {
@@ -261,10 +342,17 @@ enum RustProtocols {
         }
     }
 
-    /// 是否为 REALITY 节点（连接分派用）。
+    /// 是否为 REALITY 节点（连接分派用）：security=reality、
+    /// reality=true，或 Surge 形态 reality-public-key/pbk
+    /// 存在（手册：设置 reality-public-key 即启用 REALITY）。
     static func isReality(node: ProxyNode) -> Bool {
-        (node.option("security") ?? "").lowercased() == "reality"
-            || node.boolOption("reality")
+        if (node.option("security") ?? "").lowercased() == "reality"
+            || node.boolOption("reality") {
+            return true
+        }
+        guard node.kind == .vless else { return false }
+        return !(node.option("reality-public-key") ?? "").isEmpty
+            || !(node.option("pbk") ?? "").isEmpty
     }
 
     /// VLESS addon protobuf（field 1 = flow）。与 Rust
@@ -290,36 +378,92 @@ enum RustProtocols {
             return [.ss, .trojan, .vmess, .anytls, .h2Connect,
                     .naive, .ssh, .ssr].contains(node.kind)
         }
+        // 每节点 hybrid（Multipath）/interface 接口绑定/
+        // 内置策略上一跳（CELLULAR 等）只有 Swift
+        // NWConnection 路径能精确执行，相关节点回退
+        // Swift 实现，不静默丢参数。
+        if let hybrid = node.option("hybrid"),
+           !["", "auto", "off", "false"].contains(
+               hybrid.lowercased()) {
+            return false
+        }
+        if let underlying = node.option("underlying-proxy"),
+           ["CELLULAR", "CELLULAR-ONLY", "HYBRID",
+            "NO-HYBRID"].contains(
+               underlying.trimmingCharacters(
+                   in: .whitespaces).uppercased()) {
+            return false
+        }
+        // 指纹路由：显式 auto/apple-26 走 Swift 系统 TLS
+        // （真 Apple 指纹，naive 除外——其 Swift 路径与
+        // NaiveProxy 线格式不兼容，必须走 Rust 塑形）；
+        // chromium-155/none 走 Rust 塑形（Swift 系统 TLS
+        // 无法冒充 Chromium/无指纹，不静默发 Apple
+        // ClientHello）；未设保持既有 Rust 路径并按
+        // Apple 口径塑形。
+        let explicitFingerprint = TLSFingerprint.rawValue(node: node)
+        let wantsApple = ["auto", "apple-26"].contains(explicitFingerprint)
         switch node.kind {
         case .ss:
+            if let interface = node.option("interface"),
+               !interface.isEmpty {
+                return false
+            }
             // plugin（simple-obfs http/tls、v2ray-plugin ws/wss）
             // 已在 Rust 实现并真实测通，走 Rust。
             return true
         case .anytls, .h2Connect, .naive, .ssh, .ssr:
             // Rust 实现（extra.rs/ssh.rs）已与真实服务端互通
             // 验证（见 docs/interop-testing.md）；Swift 独有
-            // 参数（client-cert/ECH/指纹伪装/接口绑定）时
-            // 回退 Swift，不静默丢参数。
-            for key in ["client-cert", "ech-config",
-                        "server-cert-verify-name",
-                        "client-fingerprint", "interface"] {
+            // 参数（client-cert/接口绑定）时回退 Swift，
+            // 不静默丢参数。server-cert-verify-name /
+            // client-fingerprint / pin 两侧均已实现。
+            // ECH：naive+quic 走 Rust QUIC ECH；TCP 类
+            // ECH 两侧均未实现，由 configDict/Upstream
+            // 明确报错，不回退冒充。
+            for key in ["client-cert", "interface", "hybrid"] {
                 if let value = node.option(key), !value.isEmpty {
                     return false
                 }
+            }
+            if wantsApple, node.kind != .naive, node.kind != .ssh,
+               node.kind != .ssr {
+                return false
             }
             return true
         case .trojan, .vmess:
             for key in ["ws-headers", "client-cert",
                         "header-type", "shadow-tls-password",
-                        "ech-config", "server-cert-fingerprint-sha256",
-                        "client-fingerprint", "interface"] {
+                        "interface", "hybrid"] {
                 if let value = node.option(key), !value.isEmpty {
                     return false
                 }
             }
+            if wantsApple { return false }
             return true
+        case .https, .socks5TLS:
+            // Chromium/none 指纹走 Rust 塑形；Apple/未设走
+            // Swift 系统 TLS（真 Apple）。
+            return ["chromium-155", "none"].contains(explicitFingerprint)
+        case .vless:
+            if isReality(node: node) { return true }
+            return ["chromium-155", "none"].contains(explicitFingerprint)
         default:
             return false
+        }
+    }
+
+    /// TCP 类 TLS 的 ECH：Rust TCP 路径与 Swift 系统 TLS
+    /// 均未实现，明确报错不静默明文 SNI 降级（QUIC 类
+    /// 节点走 Rust QUIC ECH，不经此函数）。
+    static func rejectTCPECH(node: ProxyNode) throws {
+        let hasECH = node.boolOption("ech")
+            || !(node.option("ech-config") ?? "").isEmpty
+            || !(node.option("ech-config-list") ?? "").isEmpty
+        if hasECH {
+            throw Upstream.UpstreamError.badNode(
+                "节点 \(node.name) ech/ech-config 在 TCP 类 TLS "
+                + "未实现（仅 QUIC 协议支持 ECH），不静默降级")
         }
     }
 
@@ -366,18 +510,60 @@ enum RustProtocols {
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) port 无效：\(port)")
         }
+        try Upstream.validateNetworkOptions(node: node)
+        // TLS/QUIC 通用参数校验（指纹/ALPN/SNI=off/预期
+        // 证书名/ECH 冲突/pin 形态），与 Rust config.rs
+        // 同口径，配置期先行报错。
+        let tlsKinds: [ProxyNode.Kind] = [
+            .hysteria2, .tuic, .masque, .trusttunnel, .vless,
+            .trojan, .vmess, .anytls, .h2Connect, .naive,
+            .https, .socks5TLS,
+        ]
+        if tlsKinds.contains(node.kind) {
+            try TLSFingerprint.validateCommon(node: node)
+        }
         var dict: [String: Any] = [
             "host": host,
             "port": port,
-            "sni": node.option("sni") ?? "",
+            "sni": (node.option("sni") ?? "")
+                .trimmingCharacters(in: .whitespaces),
             // 严格布尔：skip-cert-verify=maybe 不得静默按 false。
             "skip_cert_verify": try Upstream.parseBoolOption(
                 node: node, key: "skip-cert-verify") ?? false,
         ]
-        if let alpn = node.option("alpn"), !alpn.isEmpty {
-            dict["alpn"] = alpn.split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
+        let explicitALPN = try TLSFingerprint.explicitALPN(node: node)
+        if !explicitALPN.isEmpty {
+            dict["alpn"] = explicitALPN
+        }
+        // 预期证书名（含分享链接 vcn 别名）与指纹（含 fp
+        // 映射）统一填充；冲突/未知明确报错。
+        let verifyName = try aliasedOption(
+            node: node,
+            keys: ["server-cert-verify-name", "vcn"],
+            label: "server-cert-verify-name/vcn")
+        if !verifyName.isEmpty {
+            dict["cert_verify_name"] = verifyName
+        }
+        var fingerprint = TLSFingerprint.rawValue(node: node)
+        if fingerprint.isEmpty, node.kind != .vless,
+           let fp = node.option("fp"), !fp.isEmpty {
+            guard let mapped = TLSFingerprint.mapShareLinkFP(fp)
+            else {
+                throw Upstream.UpstreamError.badNode(
+                    "节点 \(node.name) fp=\(fp) 未知指纹")
+            }
+            fingerprint = mapped
+        }
+        if !fingerprint.isEmpty {
+            dict["client_fingerprint"] = fingerprint
+        }
+        let pin = try aliasedOption(
+            node: node,
+            keys: ["server-cert-fingerprint-sha256", "pinsha256",
+                   "pin-sha256", "pinSHA256", "pcs"],
+            label: "server-cert-fingerprint-sha256/pinsha256")
+        if !pin.isEmpty {
+            dict["pin_sha256"] = pin
         }
         try fillShadowTLS(node: node, dict: &dict)
         // 通用保留参数（不影响协议执行，允许出现）。
@@ -389,7 +575,25 @@ enum RustProtocols {
             "sni", "skip-cert-verify", "alpn", "udp-relay", "test-url",
             "test-timeout",
             "password", "username", "block-quic",
+            // TLS 通用（Surge 手册）：指纹/预期证书名/pin
+            // 及分享链接别名 fp/vcn/pcs。
+            "client-fingerprint", "server-cert-verify-name", "vcn",
+            "server-cert-fingerprint-sha256", "pinsha256",
+            "pin-sha256", "pinSHA256", "pcs", "fp",
+            // 通用策略参数：interface/allow-other-interface
+            // 映射 bind_* 下发 Rust（见 fillBindFields）；
+            // hybrid 的 Multipath 仅 Swift TCP/DNS 路径，
+            // Rust 协议节点写 hybrid 在 validationIssues
+            // 警告；其余为元数据/近似参数。
+            "interface", "allow-other-interface", "hybrid",
+            "dns-follow-interface", "no-error-alert",
+            "tfo", "tos", "ecn", "test-udp", "ip-version",
         ]
+        // 节点自身 interface= 出口绑定（CELLULAR 语义
+        // 同理：allow-other-interface=true 偏好回退，
+        // 否则必需）。WG/TS/QUIC 的 UDP socket 与
+        // TCP 拨号共用 bind_* 字段。
+        try fillBindFields(node: node, dict: &dict)
         switch node.kind {
         case .hysteria2:
             dict["protocol"] = "hysteria2"
@@ -405,6 +609,10 @@ enum RustProtocols {
                 "pin-sha256", "port-range", "port-hopping", "cc",
                 "congestion-controller", "congestion-control",
                 "ech", "ech-config-list", "ech-config",
+                // Surge 混淆字段（二选一）与 Gecko 包长界。
+                "gecko-password", "salamander-password",
+                "gecko-min-packet-size", "gecko-max-packet-size",
+                "underlying-proxy",
             ])
             try rejectUnknownOptions(node: node, allowed: allowed)
             // Surge ech-config（ECHConfigList base64）与
@@ -415,13 +623,84 @@ enum RustProtocols {
             dict["ech"] = try (Upstream.parseBoolOption(
                 node: node, key: "ech") ?? !echConfig.isEmpty)
             dict["ech_config_list"] = echConfig
-            if let obfs = node.option("obfs"), !obfs.isEmpty {
-                dict["obfs"] = obfs.lowercased()
-                dict["obfs_password"] = node.option("obfs-password") ?? ""
+            // 混淆归一：Surge gecko-password /
+            // salamander-password（互斥）与既有
+            // obfs=... + obfs-password 并存；冲突明确报错。
+            let geckoPassword = (node.option("gecko-password") ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            let salamanderPassword =
+                (node.option("salamander-password") ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            if !geckoPassword.isEmpty, !salamanderPassword.isEmpty {
+                throw Upstream.UpstreamError.badNode(
+                    "hysteria2 节点 \(node.name) gecko-password 与 "
+                    + "salamander-password 不能同时设置（二选一）")
             }
-            if let pin = node.option("pinsha256")
-                ?? node.option("pin-sha256"), !pin.isEmpty {
-                dict["pin_sha256"] = pin
+            var obfsMode = (node.option("obfs") ?? "").lowercased()
+            var obfsPassword = node.option("obfs-password") ?? ""
+            let surgeMode = !geckoPassword.isEmpty ? "gecko"
+                : (!salamanderPassword.isEmpty ? "salamander" : "")
+            let surgePassword = !geckoPassword.isEmpty
+                ? geckoPassword : salamanderPassword
+            if !surgeMode.isEmpty {
+                if !obfsMode.isEmpty, obfsMode != surgeMode {
+                    throw Upstream.UpstreamError.badNode(
+                        "hysteria2 节点 \(node.name) obfs=\(obfsMode) 与 "
+                        + "\(surgeMode)-password 冲突，请只保留一种写法")
+                }
+                if !obfsPassword.isEmpty,
+                   obfsPassword != surgePassword {
+                    throw Upstream.UpstreamError.badNode(
+                        "hysteria2 节点 \(node.name) obfs-password 与 "
+                        + "\(surgeMode)-password 取值冲突")
+                }
+                obfsMode = surgeMode
+                obfsPassword = surgePassword
+            }
+            if !obfsMode.isEmpty {
+                guard ["salamander", "gecko"].contains(obfsMode) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "hysteria2 节点 \(node.name) obfs=\(obfsMode) "
+                        + "未实现（支持 salamander/gecko）")
+                }
+                guard obfsPassword.utf8.count >= 4 else {
+                    throw Upstream.UpstreamError.badNode(
+                        "hysteria2 节点 \(node.name) "
+                        + "\(obfsMode) 混淆密码至少 4 字节")
+                }
+                dict["obfs"] = obfsMode
+                dict["obfs_password"] = obfsPassword
+            } else if !obfsPassword.isEmpty {
+                throw Upstream.UpstreamError.badNode(
+                    "hysteria2 节点 \(node.name) obfs-password 需配合 "
+                    + "obfs=salamander/gecko 或 gecko-password/"
+                    + "salamander-password")
+            }
+            for (key, field) in [
+                ("gecko-min-packet-size", "gecko_min_packet_size"),
+                ("gecko-max-packet-size", "gecko_max_packet_size"),
+            ] {
+                if let raw = node.option(key), !raw.isEmpty {
+                    guard obfsMode == "gecko" else {
+                        throw Upstream.UpstreamError.badNode(
+                            "hysteria2 节点 \(node.name) \(key) "
+                            + "仅 Gecko 混淆可设")
+                    }
+                    guard let value = Int(raw), value > 0 else {
+                        throw Upstream.UpstreamError.badNode(
+                            "hysteria2 节点 \(node.name) \(key)=\(raw) 无效")
+                    }
+                    dict[field] = value
+                }
+            }
+            let geckoMin = dict["gecko_min_packet_size"] as? Int ?? 512
+            let geckoMax = dict["gecko_max_packet_size"] as? Int ?? 1200
+            if obfsMode == "gecko",
+               geckoMin < 64 || geckoMax > 2048 || geckoMax < geckoMin {
+                throw Upstream.UpstreamError.badNode(
+                    "hysteria2 节点 \(node.name) Gecko 包长界无效："
+                    + "min=\(geckoMin) max=\(geckoMax)"
+                    + "（须 64≤min≤max≤2048）")
             }
             // 带宽：Surge download/upload-bandwidth 与 Clash up/down
             // 均为 Mbps，换算 bytes/s。
@@ -485,15 +764,17 @@ enum RustProtocols {
             dict["ech_config_list"] = echConfig
             try rejectUnknownOptions(node: node, allowed: allowed)
             if node.boolOption("disable-sni") {
-                // TUIC disable-sni：不发 SNI。Rust 侧以空 sni +
-                // host 为 IP 时 rustls 不发 SNI；host 为域名时
-                // 无法禁用，明确报错不静默。
-                if !ProxyAddress.isIPLiteral(host) {
+                // TUIC disable-sni = sni=off：不发 SNI，
+                // 按预期证书名/服务器地址校验（Rust
+                // enable_sni=false）。
+                let sni = (node.option("sni") ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                if !sni.isEmpty, sni.lowercased() != "off" {
                     throw Upstream.UpstreamError.badNode(
-                        "tuic 节点 \(node.name) disable-sni 仅支持"
-                        + " IP 字面量 host")
+                        "tuic 节点 \(node.name) disable-sni 与 "
+                        + "sni=\(sni) 冲突，请只保留其一")
                 }
-                dict["sni"] = host
+                dict["sni"] = "off"
             }
             // reduce-rtt：Rust 侧有会话票据时 0-RTT 先行、
             // 无票据回退 1-RTT（quic_client zero_rtt），此处放行。
@@ -626,26 +907,78 @@ enum RustProtocols {
             try fillTailscaleConfig(node: node, dict: &dict)
         case .masque:
             dict["protocol"] = "masque"
-            dict["username"] = node.username
+            let masqueUsername = node.username
                 ?? node.option("username") ?? ""
+            dict["username"] = masqueUsername
             dict["password"] = node.password
                 ?? node.option("password") ?? ""
-            if let hopping = node.option("port-hopping") {
-                dict["port_hopping"] = hopping
-                    .split(separator: ";")
-                    .compactMap {
-                        Int($0.trimmingCharacters(
-                            in: .whitespaces))
+            if masqueUsername.contains(":") {
+                throw Upstream.UpstreamError.badNode(
+                    "masque 节点 \(node.name) username 不得含冒号"
+                    + "（HTTP Basic 认证限制）")
+            }
+            // port-hopping：分号分隔单端口与范围
+            // （5000;5001-5003;6000），严格解析，非法项
+            // 明确报错不静默丢弃；展开后去重。
+            if let hopping = node.option("port-hopping")?
+                .trimmingCharacters(in: .whitespaces),
+               !hopping.isEmpty {
+                var ports: [Int] = []
+                for item in hopping.split(
+                    separator: ";", omittingEmptySubsequences: false) {
+                    let token = item.trimmingCharacters(
+                        in: .whitespaces)
+                    if token.contains("-") {
+                        let bounds = token.split(
+                            separator: "-",
+                            omittingEmptySubsequences: false)
+                        guard bounds.count == 2,
+                              let start = Int(bounds[0].trimmingCharacters(in: .whitespaces)),
+                              let end = Int(bounds[1].trimmingCharacters(in: .whitespaces)),
+                              (1...65535).contains(start),
+                              (1...65535).contains(end),
+                              end >= start,
+                              end - start < 4096 else {
+                            throw Upstream.UpstreamError.badNode(
+                                "masque 节点 \(node.name) "
+                                + "port-hopping 范围无效：\(token)")
+                        }
+                        ports.append(contentsOf: start...end)
+                    } else {
+                        guard let value = Int(token),
+                              (1...65535).contains(value) else {
+                            throw Upstream.UpstreamError.badNode(
+                                "masque 节点 \(node.name) "
+                                + "port-hopping 项无效：\(token)")
+                        }
+                        ports.append(value)
                     }
+                }
+                guard Set(ports).count == ports.count else {
+                    throw Upstream.UpstreamError.badNode(
+                        "masque 节点 \(node.name) port-hopping 端口重复")
+                }
+                dict["port_hopping"] = ports
             }
-            dict["port_hopping_interval"] = node
-                .option("port-hopping-interval")
-                .flatMap(Int.init) ?? 0
-            if let pin = node.option(
-                "server-cert-fingerprint-sha256")
-                ?? node.option("pinsha256"), !pin.isEmpty {
-                dict["pin_sha256"] = pin
+            if let raw = node.option("port-hopping-interval")?
+                .trimmingCharacters(in: .whitespaces),
+               !raw.isEmpty {
+                guard let interval = Int(raw),
+                      (1...7 * 24 * 3600).contains(interval) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "masque 节点 \(node.name) "
+                        + "port-hopping-interval=\(raw) 无效"
+                        + "（应为正整数秒）")
+                }
+                dict["port_hopping_interval"] = interval
             }
+            // ECH（QUIC TLS 参数）：ech-config 与
+            // ech-config-list 同义。
+            let masqueECH = node.option("ech-config-list")
+                ?? node.option("ech-config") ?? ""
+            dict["ech"] = try (Upstream.parseBoolOption(
+                node: node, key: "ech") ?? !masqueECH.isEmpty)
+            dict["ech_config_list"] = masqueECH
             if let path = node.option("path"), !path.isEmpty {
                 throw Upstream.UpstreamError.badNode(
                     "masque 节点 \(node.name) path=\(path) 未实现"
@@ -657,16 +990,65 @@ enum RustProtocols {
                     "port-hopping", "port-hopping-interval",
                     "server-cert-fingerprint-sha256", "pinsha256",
                     "path", "underlying-proxy",
+                    "ech", "ech-config", "ech-config-list",
                 ]).union(shadowTLSOptions))
         case .trusttunnel:
             dict["protocol"] = "trusttunnel"
             try fillTrustTunnelConfig(node: node, dict: &dict,
                                       commonAllowed: commonAllowed)
         case .vless:
-            // 仅 REALITY 走 Rust；普通 VLESS 由 Swift 实现。
-            guard isReality(node: node) else {
-                throw Upstream.UpstreamError.badNode(
-                    "节点 \(node.name) 非 REALITY VLESS 不走 Rust 协议库")
+            if !isReality(node: node) {
+                // 普通 VLESS（Chromium/none 指纹路由）：
+                // security/transport/ws 字段同 trojan。
+                try rejectTCPECH(node: node)
+                dict["protocol"] = "vless"
+                guard let uuid = node.option("uuid") ?? node.username,
+                      TrojanVLESS.parseUUID(uuid) != nil else {
+                    throw Upstream.UpstreamError.badNode(
+                        "vless 节点 \(node.name) 缺少有效 uuid")
+                }
+                dict["uuid"] = uuid
+                dict["security"] = (node.option("security") ?? "")
+                    .lowercased()
+                let transport = (node.option("transport")
+                    ?? node.option("type") ?? "tcp").lowercased()
+                dict["transport"] = transport
+                dict["ws_path"] = node.option("ws-path")
+                    ?? node.option("path") ?? ""
+                dict["ws_host"] = node.option("host") ?? ""
+                dict["flow"] = (node.option("flow") ?? "")
+                    .trimmingCharacters(in: .whitespaces).lowercased()
+                if transport == "grpc" || transport == "gun" {
+                    let grpc = try GRPCConfig.parse(node: node)
+                    dict["grpc_service_name"] =
+                        node.option("grpc-service-name")
+                        ?? node.option("service-name")
+                        ?? node.option("servicename")
+                        ?? node.option("path") ?? ""
+                    dict["grpc_mode"] = grpc.multiMode ? "multi" : "gun"
+                    dict["grpc_compression"] = grpc.compression
+                }
+                // ML-DSA 公钥无 REALITY 时明确报错。
+                if !(try realityMLDSA65Verify(node: node)).isEmpty {
+                    throw Upstream.UpstreamError.badNode(
+                        "vless 节点 \(node.name) "
+                        + "reality-mldsa65-verify 需配合 "
+                        + "reality-public-key")
+                }
+                try rejectUnknownOptions(
+                    node: node,
+                    allowed: commonAllowed.union([
+                        "uuid", "security", "transport", "type", "ws",
+                        "ws-path", "path", "host", "grpc",
+                        "grpc-service-name", "service-name",
+                        "servicename", "mode", "multi-mode",
+                        "multimode", "compression",
+                        "grpc-compression", "udp", "underlying-proxy",
+                        "encryption", "flow", "tls",
+                        "reality-mldsa65-verify", "mldsa65-verify",
+                        "pqv",
+                    ]).union(shadowTLSOptions))
+                break
             }
             // 参数校验（不要求已编译 Rust 库，配置面可先行生成；
             // 连接入口 connectTCP 再查 isCompiledIn）。
@@ -684,10 +1066,14 @@ enum RustProtocols {
                     "vless 节点 \(node.name) 缺少有效 uuid")
             }
             dict["uuid"] = uuid
-            dict["reality_pbk"] = node.option("pbk") ?? ""
-            dict["reality_sid"] = node.option("sid") ?? ""
+            dict["reality_pbk"] = try realityPublicKey(node: node)
+            dict["reality_sid"] = try realityShortID(node: node)
             dict["reality_spx"] = node.option("spx") ?? ""
             dict["reality_fp"] = (node.option("fp") ?? "").lowercased()
+            let mldsaVerify = try realityMLDSA65Verify(node: node)
+            if !mldsaVerify.isEmpty {
+                dict["reality_mldsa65_verify"] = mldsaVerify
+            }
             dict["flow"] = flow
             let transport = (node.option("transport")
                 ?? node.option("type") ?? "tcp").lowercased()
@@ -704,6 +1090,8 @@ enum RustProtocols {
             }
             let allowed = commonAllowed.union([
                 "uuid", "security", "reality", "pbk", "sid", "spx",
+                "reality-public-key", "reality-short-id",
+                "reality-mldsa65-verify", "mldsa65-verify", "pqv",
                 "fp", "flow", "transport", "type", "encryption",
                 "underlying-proxy", "grpc-service-name",
                 "service-name", "servicename", "path", "mode",
@@ -737,6 +1125,7 @@ enum RustProtocols {
                     "plugin_opts", "udp", "underlying-proxy",
                 ]).union(shadowTLSOptions))
         case .trojan, .vmess:
+            try rejectTCPECH(node: node)
             // Rust Trojan/VMess（trojan_vmess.rs）：tcp/ws/grpc。
             dict["protocol"] = node.kind == .trojan
                 ? "trojan" : "vmess"
@@ -799,6 +1188,7 @@ enum RustProtocols {
                     "alterid", "aid", "tls", "vmess-aead",
                 ]).union(shadowTLSOptions))
         case .anytls:
+            try rejectTCPECH(node: node)
             dict["protocol"] = "anytls"
             guard let password = node.password
                     ?? node.option("password"), !password.isEmpty else {
@@ -832,6 +1222,7 @@ enum RustProtocols {
                     "underlying-proxy",
                 ]).union(shadowTLSOptions))
         case .h2Connect:
+            try rejectTCPECH(node: node)
             dict["protocol"] = "h2connect"
             dict["username"] = node.username
                 ?? node.option("username") ?? ""
@@ -853,14 +1244,25 @@ enum RustProtocols {
                 ?? node.option("username") ?? ""
             dict["password"] = node.password
                 ?? node.option("password") ?? ""
-            dict["transport"] = (node.option("transport")
+            let naiveTransport = (node.option("transport")
                 ?? "").lowercased()
+            dict["transport"] = naiveTransport
             dict["naive_padding"] = try Upstream.parseBoolOption(
                 node: node, key: "padding") ?? true
+            if naiveTransport == "quic" {
+                let echConfig = node.option("ech-config-list")
+                    ?? node.option("ech-config") ?? ""
+                dict["ech"] = try (Upstream.parseBoolOption(
+                    node: node, key: "ech") ?? !echConfig.isEmpty)
+                dict["ech_config_list"] = echConfig
+            } else {
+                try rejectTCPECH(node: node)
+            }
             try rejectUnknownOptions(
                 node: node,
                 allowed: commonAllowed.union([
                     "transport", "padding", "underlying-proxy",
+                    "ech", "ech-config", "ech-config-list",
                 ]).union(shadowTLSOptions))
         case .ssh:
             dict["protocol"] = "ssh"
@@ -936,6 +1338,22 @@ enum RustProtocols {
                     "encrypt-method", "protocol", "protocol-param",
                     "obfs", "obfs-param", "udp", "underlying-proxy",
                 ]).union(shadowTLSOptions))
+        case .https, .socks5TLS:
+            // Chromium/none 指纹路由的 Rust 实现
+            // （chain connect_via + TLS 塑形）。
+            try rejectTCPECH(node: node)
+            dict["protocol"] = node.kind == .https ? "http" : "socks5"
+            dict["tls"] = true
+            dict["username"] = node.username
+                ?? node.option("username") ?? ""
+            dict["password"] = node.password
+                ?? node.option("password") ?? ""
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "underlying-proxy", "udp", "udp-relay",
+                    "ech", "ech-config", "ech-config-list",
+                ]).union(shadowTLSOptions))
         case .shadowquic:
             throw Upstream.UpstreamError.badNode(
                 "shadowquic 节点 \(node.name) 未实现：命令层有公开"
@@ -957,25 +1375,91 @@ enum RustProtocols {
                 throw Upstream.UpstreamError.badNode(
                     "underlying-proxy 链过深/成环（节点 \(node.name)）")
             }
+            // 内置直连类上一跳（CELLULAR/CELLULAR-ONLY/
+            // HYBRID/NO-HYBRID）：不嵌套 underlying，
+            // 接口语义直接映射到本节点 bind_*（TCP 拨号
+            // 与 WG/TS/QUIC 的 UDP socket 共用）；组名
+            // 首成员为内置策略时同理。
+            if let builtin = builtinDirectNode(
+                named: underlyingName)
+                ?? Upstream.underlyingCandidates(
+                    named: underlyingName).first.flatMap({
+                        $0.kind == .direct ? $0 : nil
+                    }) {
+                try fillBindFields(node: builtin, dict: &dict,
+                                   override: true)
+                return dict
+            }
             guard [.snell, .trusttunnel, .vless, .ss, .trojan, .vmess,
                    .anytls, .h2Connect, .naive, .ssh, .ssr].contains(node.kind)
             else {
                 throw Upstream.UpstreamError.badNode(
                     "\(node.kind.rawValue) 节点 \(node.name) "
                     + "underlying-proxy 链式未实现（QUIC/WG/"
-                    + "Tailscale 需 UDP 中继面）")
+                    + "Tailscale 需 UDP 中继面；"
+                    + "CELLULAR/CELLULAR-ONLY 上一跳可用）")
             }
-            guard let underlying = Upstream.registeredNode(
-                named: underlyingName) else {
+            // underlying-proxy 可写组名：配置序列化取首个
+            // 成员（校验/UDP 用）；TCP 建连时 connectTCP
+            // 按成员序逐个尝试，上一跳握手中断换下一成员
+            // 重试最多 2 次。
+            guard let underlying = Upstream
+                .underlyingCandidates(named: underlyingName).first
+            else {
                 throw Upstream.UpstreamError.badNode(
-                    "underlying-proxy=\(underlyingName) 节点不存在"
-                    + "（节点 \(node.name)）")
+                    "underlying-proxy=\(underlyingName) 节点/组不存在"
+                    + "或组无可用成员（节点 \(node.name)）")
             }
             dict["underlying"] = try underlyingDict(
                 node: underlying, depth: depth + 1,
                 mainNode: node)
         }
         return dict
+    }
+
+    /// 内置直连类策略（可作 underlying-proxy 上一跳）。
+    static func builtinDirectNode(named name: String)
+        -> ProxyNode? {
+        switch name.trimmingCharacters(in: .whitespaces)
+            .uppercased() {
+        case "DIRECT": return .direct
+        case "CELLULAR": return .cellular
+        case "CELLULAR-ONLY": return .cellularOnly
+        case "HYBRID": return .hybrid
+        case "NO-HYBRID": return .noHybrid
+        default: return nil
+        }
+    }
+
+    /// interface/allow-other-interface -> Rust bind_*
+    /// 字段：解析接口当前 IPv4 地址作源绑定；
+    /// 偏好语义（CELLULAR）bind_fallback=true，
+    /// 必需语义（CELLULAR-ONLY）bind_required=true
+    /// （接口无地址时 Rust 报错不直连）。
+    /// override=true 时上一跳接口覆盖节点自身设置。
+    private static func fillBindFields(
+        node: ProxyNode, dict: inout [String: Any],
+        override: Bool = false) throws {
+        let preference = NetworkInterfacePolicy
+            .interfacePreference(nodeOptions: node.options)
+        switch preference {
+        case .any:
+            if override {
+                dict.removeValue(forKey: "bind_ip")
+                dict.removeValue(forKey: "bind_fallback")
+                dict.removeValue(forKey: "bind_required")
+            }
+        case .preferred(let interface):
+            dict["bind_ip"] = NetworkInterfacePolicy
+                .localInterfaceAddress(interface) ?? ""
+            dict["bind_fallback"] = true
+            dict["bind_required"] = false
+        case .required(let interface):
+            dict["bind_ip"] = NetworkInterfacePolicy
+                .localInterfaceAddress(interface) ?? ""
+            dict["bind_fallback"] = false
+            dict["bind_required"] = true
+        }
     }
 
     /// 前置节点序列化：socks5/http/snell/trusttunnel/
@@ -985,6 +1469,27 @@ enum RustProtocols {
                                        mainNode: ProxyNode) throws
         -> [String: Any] {
         switch node.kind {
+        case .direct:
+            // CELLULAR 等直连类上一跳（组展开成员）：
+            // Rust chain 以 bind_* 语义直连目标。
+            var dict: [String: Any] = ["protocol": "direct"]
+            try fillBindFields(node: node, dict: &dict,
+                               override: true)
+            if let nested = node.option("underlying-proxy"),
+               !nested.isEmpty,
+               nested.uppercased() != "DIRECT" {
+                guard let next = Upstream
+                    .underlyingCandidates(named: nested).first
+                else {
+                    throw Upstream.UpstreamError.badNode(
+                        "underlying-proxy=\(nested) 节点/组不存在"
+                        + "（节点 \(mainNode.name)）")
+                }
+                dict["underlying"] = try underlyingDict(
+                    node: next, depth: depth + 1,
+                    mainNode: mainNode)
+            }
+            return dict
         case .socks5, .http:
             guard let host = node.host, let port = node.port else {
                 throw Upstream.UpstreamError.badNode(
@@ -1030,7 +1535,9 @@ enum RustProtocols {
         let allowed: Set<String> = [
             "section-name", "test-url", "test-timeout", "udp-relay",
             "underlying-proxy",
-            "block-quic",
+            "block-quic", "interface", "allow-other-interface",
+            "hybrid", "dns-follow-interface", "no-error-alert",
+            "tfo", "tos", "ecn", "test-udp", "ip-version",
             "wg-private-key", "wg-self-ip", "wg-self-ip-v6",
             "wg-dns-server", "wg-mtu", "wg-peers",
             // 以下为已知但未实现的 Surge 段键，单独报错说明。
@@ -1042,14 +1549,21 @@ enum RustProtocols {
         try rejectUnknownOptions(node: node, allowed: allowed)
         if let underlying = node.option("underlying-proxy"),
            !underlying.isEmpty,
-           underlying.uppercased() != "DIRECT" {
+           builtinDirectNode(named: underlying) == nil {
             throw Upstream.UpstreamError.badNode(
                 "wireguard 节点 \(node.name) underlying-proxy=\(underlying) "
-                + "未实现（WG UDP 暂只能直连 endpoint）")
+                + "未实现（WG UDP 只能直连 endpoint，"
+                + "CELLULAR/CELLULAR-ONLY 上一跳可用）")
         }
-        let allowPeer = node.boolOption("wg-allow-peer-access")
-            || node.boolOption("wg-accept-incoming")
-        dict["wg_allow_peer_access"] = allowPeer
+        // allow-peer-access（peer 访问本机服务）与
+        // accept-incoming（peer 入站按 [Rule] 处理）
+        // 为两个独立开关，不再合并。
+        dict["wg_allow_peer_access"] =
+            try Upstream.parseBoolOption(
+                node: node, key: "wg-allow-peer-access") ?? false
+        dict["wg_accept_incoming"] =
+            try Upstream.parseBoolOption(
+                node: node, key: "wg-accept-incoming") ?? false
         if let ports = node.option("wg-peer-passthrough-ports"),
            !ports.isEmpty {
             var values: [Int] = []
@@ -1061,7 +1575,9 @@ enum RustProtocols {
                         "wireguard 节点 \(node.name) "
                         + "peer-passthrough-ports 无效：\(text)")
                 }
-                values.append(value)
+                if !values.contains(value) {
+                    values.append(value)
+                }
             }
             dict["wg_peer_ports"] = values
         }
@@ -1173,11 +1689,41 @@ enum RustProtocols {
     /// -> Rust NodeConfig。interactive-login 已接线；未知参数
     /// 与未实现功能（allow-peer-access、advertise-*、
     /// underlying-proxy 等）明确报错，不静默忽略。见 README。
+    /// Tailscale 空闲超时（秒）解析：新名 idle-timeout
+    /// 优先，旧名 idle-keepalive 兼容；空/0/-1 = 不回收
+    /// 返回 0；非整数或小于 -1 明确报错。
+    static func tailscaleIdleTimeout(node: ProxyNode) throws -> Int {
+        func parse(_ key: String) throws -> Int? {
+            guard let raw = node.option(key)?
+                .trimmingCharacters(in: .whitespaces),
+                  !raw.isEmpty else { return nil }
+            guard let value = Int(raw), value >= -1 else {
+                throw Upstream.UpstreamError.badNode(
+                    "tailscale 节点 \(node.name) "
+                    + "\(key.dropFirst(3))=\(raw) 无效"
+                    + "（应为秒数，0/-1 表示不回收）")
+            }
+            return max(0, value)
+        }
+        let current = try parse("ts-idle-timeout")
+        let legacy = try parse("ts-idle-keepalive")
+        if let current, let legacy, current != legacy {
+            throw Upstream.UpstreamError.badNode(
+                "tailscale 节点 \(node.name) idle-timeout 与"
+                + "旧名 idle-keepalive 不一致"
+                + "（\(current) vs \(legacy)），请只保留 idle-timeout")
+        }
+        return current ?? legacy ?? 0
+    }
+
     private static func fillTailscaleConfig(
         node: ProxyNode, dict: inout [String: Any]) throws {
         let allowed: Set<String> = [
             "section-name", "test-url", "test-timeout", "udp-relay",
             "underlying-proxy", "interface", "block-quic", "ip-version",
+            "allow-other-interface", "hybrid",
+            "dns-follow-interface", "no-error-alert",
+            "tfo", "tos", "ecn", "test-udp",
             "ts-auth-key", "ts-control-url", "ts-hostname",
             "ts-accept-routes", "ts-exit-node", "ts-derp-only",
             "ts-dns-server", "ts-mtu", "ts-prefer-ipv6",
@@ -1187,7 +1733,9 @@ enum RustProtocols {
             "ts-interactive-login", "ts-allow-peer-access",
             "ts-accept-incoming", "ts-advertise-exit-node",
             "ts-advertise-routes", "ts-auto-add-magic-dns-rule",
-            "ts-magic-dns-short-name", "ts-idle-keepalive",
+            "ts-magic-dns-short-name", "ts-idle-timeout",
+            // 旧名兼容：idle-keepalive 已更名 idle-timeout。
+            "ts-idle-keepalive",
             "ts-peer-passthrough-ports",
             // Ponte DEVICE: 派生节点内部标记（Core/Ponte.swift）。
             "ponte-device", "ponte-carrier",
@@ -1195,23 +1743,24 @@ enum RustProtocols {
         try rejectUnknownOptions(node: node, allowed: allowed)
         if let underlying = node.option("underlying-proxy"),
            !underlying.isEmpty,
-           underlying.uppercased() != "DIRECT" {
+           builtinDirectNode(named: underlying) == nil {
             throw Upstream.UpstreamError.badNode(
                 "tailscale 节点 \(node.name) underlying-proxy=\(underlying) "
-                + "未实现（控制面/DERP 暂只能直连）")
+                + "未实现（控制面/DERP 只能直连，"
+                + "CELLULAR/CELLULAR-ONLY 上一跳可用）")
         }
-        if let interface = node.option("interface"),
-           !interface.isEmpty {
-            throw Upstream.UpstreamError.badNode(
-                "tailscale 节点 \(node.name) interface 未实现")
-        }
+        // interface= 已映射 bind_*（直连 UDP socket
+        // 源绑定；控制面 TCP 经系统默认路由）。
         let interactiveLogin = node.boolOption("ts-interactive-login")
         // allow-peer-access / advertise-exit-node /
         // advertise-routes 已接线（Rust 入站 TCP 转发 +
         // Hostinfo RoutableIPs；UDP exit 转发未实现）。
         dict["allow_peer_access"] =
-            node.boolOption("ts-allow-peer-access")
-            || node.boolOption("ts-accept-incoming")
+            try Upstream.parseBoolOption(
+                node: node, key: "ts-allow-peer-access") ?? false
+        dict["accept_incoming"] =
+            try Upstream.parseBoolOption(
+                node: node, key: "ts-accept-incoming") ?? false
         dict["advertise_exit_node"] =
             node.boolOption("ts-advertise-exit-node")
         if let routes = node.option("ts-advertise-routes"),
@@ -1225,16 +1774,31 @@ enum RustProtocols {
                 "tailscale 节点 \(node.name) auto-add-magic-dns-rule "
                 + "未实现（请手动加规则把 *.ts.net 路由到本节点）")
         }
-        if let keepalive = node.option("ts-idle-keepalive"),
-           !keepalive.isEmpty, keepalive != "0", keepalive != "-1" {
-            throw Upstream.UpstreamError.badNode(
-                "tailscale 节点 \(node.name) idle-keepalive 未实现")
+        // 空闲超时 idle-timeout（秒）：引擎无活动超过该
+        // 时长后自动停机回收，下次连接重建；0/-1 = 不回收
+        // （常驻）。旧名 idle-keepalive 兼容同义，两者同
+        // 写且不一致时明确报错，不静默取一。
+        let idleTimeout = try tailscaleIdleTimeout(node: node)
+        if idleTimeout > 0 {
+            dict["ts_idle_timeout"] = idleTimeout
         }
         if let ports = node.option("ts-peer-passthrough-ports"),
            !ports.isEmpty {
-            throw Upstream.UpstreamError.badNode(
-                "tailscale 节点 \(node.name) peer-passthrough-ports "
-                + "未实现（allow-peer-access 监听常用端口集）")
+            var values: [Int] = []
+            for part in ports.split(separator: ",") {
+                let text = part.trimmingCharacters(
+                    in: .whitespaces)
+                guard let value = Int(text),
+                      (1...65535).contains(value) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "tailscale 节点 \(node.name) "
+                        + "peer-passthrough-ports 无效：\(text)")
+                }
+                if !values.contains(value) {
+                    values.append(value)
+                }
+            }
+            dict["peer_ports"] = values
         }
         // magic-dns-short-name：短名解析已实现（恒开）；
         // 显式 false 的语义差异如实报错而非静默。
@@ -1375,6 +1939,7 @@ enum RustProtocols {
             "anti-dpi", "client-random-prefix",
             "client-random-auth-key", "tls-profile",
             "subscription-url", "underlying-proxy",
+            "ech", "ech-config", "ech-config-list",
         ]).union(shadowTLSOptions)
         try rejectUnknownOptions(node: node, allowed: allowed)
         guard let username = node.username
@@ -1457,6 +2022,28 @@ enum RustProtocols {
                 "trusttunnel 节点 \(node.name) tls-profile=\(profile) "
                 + "指纹模拟未实现")
         }
+        // ECH 仅 http3（QUIC）走 Rust ECH；http2 TCP 类
+        // 未实现明确报错。
+        let ttECH = node.option("ech-config-list")
+            ?? node.option("ech-config") ?? ""
+        let ttECHEnabled = try (Upstream.parseBoolOption(
+            node: node, key: "ech") ?? !ttECH.isEmpty)
+        if ttECHEnabled || !ttECH.isEmpty {
+            guard ["http3", "h3"].contains(proto) else {
+                throw Upstream.UpstreamError.badNode(
+                    "trusttunnel 节点 \(node.name) ech 仅 http3 "
+                    + "传输支持（http2 TCP 类 ECH 未实现）")
+            }
+            dict["ech"] = ttECHEnabled
+            dict["ech_config_list"] = ttECH
+        }
+        if !(node.option("client-random-auth-key") ?? "").isEmpty,
+           TLSFingerprint.sniIsOff(node: node) {
+            throw Upstream.UpstreamError.badNode(
+                "trusttunnel 节点 \(node.name) "
+                + "client-random-auth-key 与 sni=off 不能组合"
+                + "（派生绑定 SNI）")
+        }
         dict["tt_subscription_url"] =
             node.option("subscription-url") ?? ""
         if let dns = node.option("dns-upstreams"), !dns.isEmpty {
@@ -1516,13 +2103,14 @@ enum RustProtocols {
         // 明确报错；TCP 型 Rust 协议在 configDict 嵌套处理。
         if let underlying = node.option("underlying-proxy"),
            !underlying.isEmpty,
-           underlying.uppercased() != "DIRECT",
+           builtinDirectNode(named: underlying) == nil,
            [.hysteria2, .tuic, .wireguard, .tailscale]
             .contains(node.kind) {
             throw Upstream.UpstreamError.badNode(
                 "\(node.kind.rawValue) 节点 \(node.name) "
                 + "underlying-proxy=\(underlying) 链式未实现"
-                + "（需 UDP 中继面）")
+                + "（需 UDP 中继面；CELLULAR/CELLULAR-ONLY "
+                + "上一跳可用）")
         }
         for key in node.options.keys where !allowed.contains(key) {
             throw Upstream.UpstreamError.badNode(
@@ -1546,9 +2134,18 @@ enum RustProtocols {
                 // REALITY 参数无效/未编译 Rust 库时作警告。
                 issues.append("\(error)")
             }
-        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
+        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel, .masque:
             do { _ = try configJSON(node: node) }
             catch { issues.append("\(error)") }
+            if let hybrid = node.option("hybrid"),
+               !["", "auto", "off", "false"].contains(
+                   hybrid.lowercased()) {
+                issues.append(
+                    "节点 \(node.name) hybrid=\(hybrid) 的 "
+                    + "Wi-Fi/蜂窝并用仅 Swift TCP 与 DNS "
+                    + "路径生效，\(node.kind.rawValue) 的 "
+                    + "Rust 连接不并用（实验性提示）")
+            }
             // snell v6 default（含未写 mode）：实验性整形，
             // 未与真实 v6 服务端实测，校验期明确警告
             // （SurgeParser 据「实验性/未实测」降为 warning）。
@@ -1564,6 +2161,31 @@ enum RustProtocols {
             if !isBundled {
                 issues.append("节点 \(node.name) 需 RUST_PROTOCOLS_ENABLED=1 "
                     + "构建才可连接（当前构建未编入 Rust 协议库）")
+            }
+        case .anytls, .h2Connect, .naive, .trojan, .vmess,
+             .https, .socks5TLS:
+            // TLS 通用参数（指纹/ALPN/SNI=off/预期证书名）
+            // 配置期校验；TCP ECH 未实现明确提示。
+            do {
+                try TLSFingerprint.validateCommon(node: node)
+                if node.kind != .naive
+                    || (node.option("transport") ?? "")
+                        .lowercased() != "quic" {
+                    try rejectTCPECH(node: node)
+                }
+                // 显式 Chromium/none 需 Rust 路径；未编入时提示。
+                let fp = TLSFingerprint.rawValue(node: node)
+                if ["chromium-155", "none"].contains(fp),
+                   !isBundled,
+                   [.https, .socks5TLS].contains(node.kind) {
+                    issues.append(
+                        "节点 \(node.name) client-fingerprint=\(fp) "
+                        + "需 Rust 协议库塑形，当前构建未编入")
+                }
+            } catch { issues.append("\(error)") }
+            if hasShadowTLS(node: node) {
+                do { _ = try configJSON(node: node) }
+                catch { issues.append("\(error)") }
             }
         default:
             if hasShadowTLS(node: node) {
@@ -1589,6 +2211,48 @@ enum RustProtocols {
             throw Upstream.UpstreamError.badNode(
                 "目标端口无效：\(targetPort)")
         }
+        // underlying-proxy 写组名时按成员序逐个尝试：
+        // 上一跳（前置）握手中断换下一成员重试最多 2 次；
+        // 主节点自身失败不换成员（换前置修不好主节点）。
+        let underlyingName = node.option("underlying-proxy")?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        let candidates = underlyingName.isEmpty
+            || underlyingName.uppercased() == "DIRECT"
+            ? []
+            : Upstream.underlyingCandidates(named: underlyingName)
+        if candidates.count > 1 {
+            return try await Upstream.withUnderlyingRetry(
+                candidates: candidates,
+                shouldRetry: isUnderlyingHopFailure
+            ) { candidate, _ in
+                let attemptNode = Upstream.node(
+                    node, replacingOptions: [
+                        "underlying-proxy": candidate.name,
+                    ])
+                return try await connectTCPOnce(
+                    node: attemptNode, targetHost: targetHost,
+                    targetPort: targetPort, timeout: timeout)
+            }
+        }
+        return try await connectTCPOnce(
+            node: node, targetHost: targetHost,
+            targetPort: targetPort, timeout: timeout)
+    }
+
+    /// Rust 路径上一跳失败判定：建连/握手失败且消息
+    /// 指向前置节点（chain.rs 的「前置」错误）。
+    static func isUnderlyingHopFailure(_ error: Error) -> Bool {
+        guard Upstream.isUnderlyingHandshakeInterruption(error)
+        else { return false }
+        let message = "\(error)"
+        return message.contains("前置")
+            || message.contains("underlying")
+    }
+
+    private static func connectTCPOnce(
+        node: ProxyNode, targetHost: String,
+        targetPort: Int,
+        timeout: TimeInterval) async throws -> any ByteStream {
         let json = try configJSON(node: node)
         guard isCompiledIn else { throw notCompiledError }
         #if RUST_PROTOCOLS_ENABLED
@@ -1622,6 +2286,27 @@ enum RustProtocols {
             configJSON: json, targetHost: targetHost,
             targetPort: targetPort, onPayload: onPayload,
             onFailure: onFailure)
+        #else
+        throw notCompiledError
+        #endif
+    }
+
+    /// WireGuard 握手延迟探活（毫秒）：经引擎发起
+    /// 一次握手（已有会话则 rekey 握手）并等 response，
+    /// 不依赖 test-url 与隧道内 DNS。无 endpoint 的
+    /// 服务端模式 peer 无法主动握手，明确报错。
+    static func probeWireGuardHandshake(
+        node: ProxyNode, timeout: TimeInterval) async throws
+        -> Int {
+        guard node.kind == .wireguard else {
+            throw Upstream.UpstreamError.badNode(
+                "握手探活仅 WireGuard 节点（\(node.name)）")
+        }
+        let json = try configJSON(node: node)
+        guard isCompiledIn else { throw notCompiledError }
+        #if RUST_PROTOCOLS_ENABLED
+        return try await RustQUICManager.shared
+            .probeHandshake(configJSON: json, timeout: timeout)
         #else
         throw notCompiledError
         #endif

@@ -126,6 +126,10 @@ public final class RuleEngine: @unchecked Sendable {
         return nil
     }
     private var _asnDatabase: GeoIPDatabase?
+    /// smart 直连 IP 的 ASN 查询覆盖（测试/注入用）：nil 时
+    /// 查 _asnDatabase。返回 ASN 号，同 ASN 的 v4/v6 地址
+    /// 共用 smart 出口选择（见 smartSiteKeyLocked）。
+    private var _smartASNResolver: ((String) -> UInt64?)?
     /// url-test 上次选中成员（组名 -> 成员名）：tolerance
     /// 防抖用，当前成员延迟在最佳 + tolerance 内不切换。
     private var urlTestLastPick: [String: String] = [:]
@@ -337,7 +341,12 @@ public final class RuleEngine: @unchecked Sendable {
     /// select 组的当前选择（App 修改后同步到共享配置；Tunnel 启动时读入）。
     public var selections: [String: String] {
         get { lock.lock(); defer { lock.unlock() }; return _selections }
-        set { lock.lock(); defer { lock.unlock() }; _selections = newValue }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _selections = newValue
+            // underlying-proxy 组展开按当前选中排首位。
+            Upstream.registerGroupSelections(newValue)
+        }
     }
     /// RULE-SET / DOMAIN-SET 展开后的子规则，key 为规则集 URL（RemoteResources 填充）。
     public var ruleSets: [String: [Rule]] {
@@ -465,6 +474,14 @@ public final class RuleEngine: @unchecked Sendable {
         }
     }
 
+    /// smart 直连 IP 的 ASN 查询覆盖（nil = 查 asnDatabase）。
+    public var smartASNResolver: ((String) -> UInt64?)? {
+        get { lock.lock(); defer { lock.unlock() }
+              return _smartASNResolver }
+        set { lock.lock(); defer { lock.unlock() }
+              _smartASNResolver = newValue }
+    }
+
     public var scriptEvaluator: ((RuleScriptRequest) -> Bool)? {
         get { lock.lock(); defer { lock.unlock() }; return _scriptEvaluator }
         set {
@@ -564,15 +581,18 @@ public final class RuleEngine: @unchecked Sendable {
     public init(profile: Profile) {
         self._profile = profile
         Upstream.registerNodes(profile.proxies)
+        Upstream.registerGroups(profile.groups)
         Upstream.registerKeystore(profile: profile)
         for g in profile.groups where g.kind == .select {
             if let s = g.selected { _selections[g.name] = s }
         }
+        Upstream.registerGroupSelections(_selections)
     }
 
     public func update(profile: Profile) {
         self.profile = profile
         Upstream.registerNodes(profile.proxies)
+        Upstream.registerGroups(profile.groups)
         Upstream.registerKeystore(profile: profile)
     }
 
@@ -2379,10 +2399,8 @@ extension RuleEngine {
     // MARK: 注册域 / 站点键
 
 
-    /// 注册域近似：www.example.com / api.example.com 同为
-    /// example.com；www.example.co.uk 为 example.co.uk。
-    /// IP 字面量、单标签名原样返回（小写、去尾点/端口）。
-    public static func registeredDomain(forHost host: String) -> String {
+    /// 主机名规范化：小写、去方括号/端口/尾点。
+    static func normalizedHost(_ host: String) -> String {
         var h = host.trimmingCharacters(in: .whitespaces)
             .lowercased()
         if h.hasPrefix("["), let close = h.firstIndex(of: "]") {
@@ -2394,6 +2412,14 @@ extension RuleEngine {
             h = String(h[..<colon])
         }
         while h.hasSuffix(".") { h.removeLast() }
+        return h
+    }
+
+    /// 注册域近似：www.example.com / api.example.com 同为
+    /// example.com；www.example.co.uk 为 example.co.uk。
+    /// IP 字面量、单标签名原样返回（小写、去尾点/端口）。
+    public static func registeredDomain(forHost host: String) -> String {
+        let h = normalizedHost(host)
         if h.isEmpty || GeoIPDatabase.isIPAddress(h) { return h }
         let labels = h.split(separator: ".").map(String.init)
         guard labels.count > 2 else { return h }
@@ -2414,31 +2440,192 @@ extension RuleEngine {
         return lastTwo
     }
 
-    /// per-site 记忆键：注册域；手册点名的跨域服务
-    /// （Google/Microsoft/OpenAI）合并为单一站点键，
-    /// 使其全部域名走同一策略。托管平台不在服务内。
+    /// 常用搜索/视频服务的跨域域名表：同一服务的各地区
+    /// 域名、登录域名、人机验证域名与视频资源域名视为
+    /// 同一站点，共用 smart 出口选择与故障切换（出口 IP
+    /// 中途跳变会触发登录风控/验证循环/视频地区判定
+    /// 漂移）。键为注册域，值为服务名。托管平台
+    /// （appspot/github.io 等每站独立）不在表内。
+    private static let smartServiceDomains: [String: String] = [
+        // Google 搜索/YouTube：地区域走标签规则（google.*），
+        // 此处为登录/验证/视频资源等跨域域名。
+        "youtube.com": "google", "youtu.be": "google",
+        "youtube-nocookie.com": "google",
+        "googlevideo.com": "google", "ytimg.com": "google",
+        "ggpht.com": "google", "gstatic.com": "google",
+        "googleapis.com": "google",
+        "googleusercontent.com": "google",
+        "recaptcha.net": "google", "gvt1.com": "google",
+        "gvt2.com": "google", "withgoogle.com": "google",
+        // Microsoft / Bing 搜索与登录。
+        "bing.com": "microsoft", "microsoft.com": "microsoft",
+        "microsoftonline.com": "microsoft",
+        "live.com": "microsoft", "outlook.com": "microsoft",
+        "office.com": "microsoft", "sharepoint.com": "microsoft",
+        "msn.com": "microsoft", "xbox.com": "microsoft",
+        "microsoftstore.com": "microsoft",
+        // OpenAI / ChatGPT 登录与资源。
+        "chatgpt.com": "openai", "openai.com": "openai",
+        "oaistatic.com": "openai",
+        "oaiusercontent.com": "openai",
+        // Yahoo 搜索（地区域走标签规则）与资源。
+        "yimg.com": "yahoo", "aol.com": "yahoo",
+        // 其它搜索：DuckDuckGo / Brave / Ecosia / Yandex
+        // （地区域走标签规则）/ Naver / Baidu / Sogou。
+        "duckduckgo.com": "duckduckgo",
+        "brave.com": "brave", "ecosia.org": "ecosia",
+        "startpage.com": "startpage", "mojeek.com": "mojeek",
+        "naver.com": "naver", "pstatic.net": "naver",
+        "baidu.com": "baidu", "bdstatic.com": "baidu",
+        "bcebos.com": "baidu", "sogou.com": "sogou",
+        "so.com": "360search", "qhimg.com": "360search",
+        // Netflix 登录与视频资源。
+        "netflix.com": "netflix", "nflxvideo.net": "netflix",
+        "nflximg.net": "netflix", "nflxext.com": "netflix",
+        "nflxso.net": "netflix",
+        // Disney+ / Hulu。
+        "disneyplus.com": "disneyplus",
+        "disney-plus.net": "disneyplus",
+        "dssott.com": "disneyplus", "bamgrid.com": "disneyplus",
+        "hulu.com": "hulu", "hulustream.com": "hulu",
+        "huluim.com": "hulu",
+        // Amazon / Prime Video（地区域走标签规则）。
+        "primevideo.com": "amazon",
+        "amazonvideo.com": "amazon", "aiv-cdn.net": "amazon",
+        "media-amazon.com": "amazon",
+        "ssl-images-amazon.com": "amazon",
+        // Max / HBO、Paramount+、Peacock。
+        "max.com": "max", "hbomax.com": "max",
+        "hbo.com": "max", "warnermediacdn.com": "max",
+        "paramountplus.com": "paramountplus",
+        "cbsi.com": "paramountplus",
+        "peacocktv.com": "peacock",
+        // Apple TV / 登录 / 媒体资源。
+        "apple.com": "apple", "mzstatic.com": "apple",
+        "icloud.com": "apple",
+        // TikTok / 抖音国际版资源与登录。
+        "tiktok.com": "tiktok", "tiktokcdn.com": "tiktok",
+        "tiktokv.com": "tiktok", "musical.ly": "tiktok",
+        "byteoversea.com": "tiktok", "ibytedtos.com": "tiktok",
+        // Twitch 直播与视频资源。
+        "twitch.tv": "twitch", "twitchcdn.net": "twitch",
+        "jtvnw.net": "twitch", "ttvnw.net": "twitch",
+        "twitchsvc.net": "twitch",
+        // Meta（Facebook/Instagram/Threads）登录与视频资源。
+        "facebook.com": "meta", "fbcdn.net": "meta",
+        "instagram.com": "meta", "cdninstagram.com": "meta",
+        "threads.net": "meta", "messenger.com": "meta",
+        // X / Twitter 视频资源。
+        "x.com": "x", "twitter.com": "x", "twimg.com": "x",
+        // Reddit 视频资源。
+        "reddit.com": "reddit", "redd.it": "reddit",
+        "redditmedia.com": "reddit",
+        "redditstatic.com": "reddit",
+        // Vimeo / Dailymotion / Niconico。
+        "vimeo.com": "vimeo", "vimeocdn.com": "vimeo",
+        "dailymotion.com": "dailymotion",
+        "dmcdn.net": "dailymotion",
+        "nicovideo.jp": "niconico", "nimg.jp": "niconico",
+        // Bilibili 登录/弹幕/视频资源。
+        "bilibili.com": "bilibili", "bilibili.tv": "bilibili",
+        "bilivideo.com": "bilibili", "hdslb.com": "bilibili",
+        "biliapi.net": "bilibili", "biligame.com": "bilibili",
+        "b23.tv": "bilibili",
+        // 国内视频：爱奇艺 / 优酷 / 腾讯视频资源 / 芒果TV /
+        // 抖音 / 快手。
+        "iqiyi.com": "iqiyi", "iqiyipic.com": "iqiyi",
+        "qiyi.com": "iqiyi",
+        "youku.com": "youku", "ykimg.com": "youku",
+        "gtimg.com": "tencentvideo",
+        "mgtv.com": "mgtv", "hitv.com": "mgtv",
+        "douyin.com": "douyin", "douyinvod.com": "douyin",
+        "zjcdn.com": "douyin",
+        "kuaishou.com": "kuaishou", "yximgs.com": "kuaishou",
+        "kwimgs.com": "kuaishou",
+        // 通用人机验证（无法归属具体站点时共用同一出口，
+        // 避免验证过程出口跳变反复触发挑战）。
+        "hcaptcha.com": "captcha", "arkoselabs.com": "captcha",
+        "funcaptcha.com": "captcha", "geetest.com": "captcha",
+        "geetest.co": "captcha",
+    ]
+
+    /// 地区域标签规则：google.co.uk / google.com.hk /
+    /// yahoo.co.jp / yandex.ru / amazon.de 等注册域首标签
+    /// 即服务名。仅当尾标签为国家码或常见通用尾缀时
+    /// 生效，防 google.evil 之类仿冒域被并入。
+    private static let smartServiceLabels: [String: String] = [
+        "google": "google", "youtube": "google",
+        "yahoo": "yahoo", "yandex": "yandex",
+        "amazon": "amazon", "bing": "microsoft",
+        "baidu": "baidu", "naver": "naver",
+        "netflix": "netflix", "disneyplus": "disneyplus",
+        "hulu": "hulu", "primevideo": "amazon",
+        "tiktok": "tiktok", "twitch": "twitch",
+        "bilibili": "bilibili", "iqiyi": "iqiyi",
+        "youku": "youku", "douyin": "douyin",
+        "kuaishou": "kuaishou", "vimeo": "vimeo",
+        "dailymotion": "dailymotion", "reddit": "reddit",
+        "facebook": "meta", "instagram": "meta",
+        "twitter": "x",
+    ]
+
+    /// per-site 记忆键：注册域；常用搜索/视频服务的
+    /// 各地区域名、登录、人机验证与视频资源域名合并为
+    /// 单一服务键，使其全部域名共用同一 smart 出口选择
+    /// 与故障切换。直连 IP 的 ASN 归组见
+    /// smartSiteKeyLocked（需查 ASN 库，非静态）。
     public static func smartSiteKey(forHost host: String) -> String {
-        let domain = registeredDomain(forHost: host)
-        let label = domain.split(separator: ".").first
-            .map(String.init) ?? domain
-        let google: Set<String> = [
-            "gstatic.com", "googleapis.com", "recaptcha.net",
-            "youtube.com", "googlevideo.com",
-        ]
-        if label == "google" || google.contains(domain) {
-            return "service:google"
+        let full = normalizedHost(host)
+        // Turnstile 验证域名在 cloudflare.com 之下，不能把
+        // 整个 cloudflare.com 并入验证键，只认该子域。
+        if full == "challenges.cloudflare.com"
+            || full.hasSuffix(".challenges.cloudflare.com") {
+            return "service:captcha"
         }
-        let microsoft: Set<String> = [
-            "microsoft.com", "microsoftonline.com", "live.com",
-            "outlook.com", "office.com", "sharepoint.com",
-        ]
-        if microsoft.contains(domain) { return "service:microsoft" }
-        let openAI: Set<String> = [
-            "chatgpt.com", "openai.com", "oaistatic.com",
-            "oaiusercontent.com",
-        ]
-        if openAI.contains(domain) { return "service:openai" }
+        let domain = registeredDomain(forHost: host)
+        if let service = smartServiceDomains[domain] {
+            return "service:" + service
+        }
+        let labels = domain.split(separator: ".").map(String.init)
+        if labels.count >= 2,
+           let service = smartServiceLabels[labels[0]] {
+            let tail = labels[labels.count - 1]
+            let commonTails: Set<String> = [
+                "com", "net", "org", "tv", "me", "io", "app",
+                "co", "info", "biz", "online", "site", "video",
+                "live", "stream", "cc",
+            ]
+            if tail.count == 2 || commonTails.contains(tail) {
+                return "service:" + service
+            }
+        }
         return domain
+    }
+
+    /// per-site 记忆键（持锁版）：直连 IP 按 ASN 归组，
+    /// 同 ASN 的 v4/v6 地址共用出口选择与亲和；查不到
+    /// ASN（无库/=none/库无记录）时退回单地址键。域名
+    /// 走静态服务键/注册域。
+    func smartSiteKeyLocked(forHost host: String) -> String {
+        let normalized = Self.normalizedHost(host)
+        if GeoIPDatabase.isIPAddress(normalized) {
+            let asn = _smartASNResolver?(normalized)
+                ?? _asnDatabase?.asnInfo(forIP: normalized)?.number
+            if let asn, asn > 0 { return "asn:\(asn)" }
+            return normalized
+        }
+        return Self.smartSiteKey(forHost: host)
+    }
+
+    /// 直连 IP 的单地址失败键：单地址失败只降级该地址，
+    /// 不污染同 ASN 其它地址的出口选择。非 IP 返回 nil
+    /// （失败记在站点/服务键上，整站共用故障切换）。
+    static func addressFailureKey(forHost host: String) -> String? {
+        let normalized = normalizedHost(host)
+        guard GeoIPDatabase.isIPAddress(normalized) else {
+            return nil
+        }
+        return "ip:" + normalized
     }
 
     // MARK: per-site 记忆存取（调用方已持锁）
@@ -2495,11 +2682,25 @@ extension RuleEngine {
         }
     }
 
-    /// 记录站点成功（可选同时设亲和）。调用方已持锁。
+    /// 记录站点成功（可选同时设亲和）。直连 IP 成功记在
+    /// ASN 归组键上，同 ASN 的 v4/v6 共用亲和；同时清掉
+    /// 该单地址的失败降级（该地址已恢复）。调用方已持锁。
     func recordSiteSuccessLocked(node: String, host: String?,
                                  at: Date, setAffinity: Bool) {
         guard let host, !host.isEmpty else { return }
-        let key = Self.smartSiteKey(forHost: host)
+        if let failureKey = Self.addressFailureKey(forHost: host) {
+            var addressMemory = siteMemoryLocked(
+                key: failureKey, now: at)
+            if addressMemory.failures.removeValue(forKey: node)
+                != nil
+                || addressMemory.slowDemoted.removeValue(
+                    forKey: node) != nil {
+                storeSiteMemoryLocked(key: failureKey,
+                                      memory: addressMemory,
+                                      now: at)
+            }
+        }
+        let key = smartSiteKeyLocked(forHost: host)
         var memory = siteMemoryLocked(key: key, now: at)
         memory.successes[node] = at
         if setAffinity {
@@ -2511,11 +2712,21 @@ extension RuleEngine {
 
     /// 记录站点失败：该成员对本站降级；真实连接死亡时
     /// 一并清除其亲和（手册：备用连接接管后，原策略不
-    /// 再凭旧记录保留本站位置）。调用方已持锁。
+    /// 再凭旧记录保留本站位置）。直连 IP 例外：失败只记
+    /// 单地址键、只影响该地址，不清 ASN 归组亲和、不
+    /// 降级同 ASN 的其它 v4/v6 地址。调用方已持锁。
     func recordSiteFailureLocked(node: String, host: String?,
                                  at: Date, clearAffinity: Bool) {
         guard let host, !host.isEmpty else { return }
-        let key = Self.smartSiteKey(forHost: host)
+        if let failureKey = Self.addressFailureKey(forHost: host) {
+            var addressMemory = siteMemoryLocked(
+                key: failureKey, now: at)
+            addressMemory.failures[node] = at
+            storeSiteMemoryLocked(key: failureKey,
+                                  memory: addressMemory, now: at)
+            return
+        }
+        let key = smartSiteKeyLocked(forHost: host)
         var memory = siteMemoryLocked(key: key, now: at)
         memory.failures[node] = at
         if clearAffinity, memory.affinityMember == node {
@@ -2548,7 +2759,15 @@ extension RuleEngine {
         node: String, host: String? = nil, at: Date = Date()) {
         guard !node.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
-        recordFailureLocked(name: node, at: at, penaltyMs: 600)
+        // 直连单地址失败只影响该地址：不记节点级全局
+        // 惩罚，否则同 ASN 其它 v4/v6 地址的出口选择
+        // 也被拖累（降级只记单地址键，见下）。
+        let isAddress = host.map {
+            Self.addressFailureKey(forHost: $0) != nil
+        } ?? false
+        if !isAddress {
+            recordFailureLocked(name: node, at: at, penaltyMs: 600)
+        }
         recordSiteFailureLocked(node: node, host: host, at: at,
                                 clearAffinity: true)
     }
@@ -2586,10 +2805,17 @@ extension RuleEngine {
         node: String, host: String? = nil, at: Date = Date()) {
         guard !node.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
-        var stats = _latencyStats[node] ?? NodeLatencyStats()
-        stats.udpSilentFailures += 1
-        stats.updatedAt = at
-        _latencyStats[node] = stats
+        // 直连单地址静默失败同理只记单地址降级，不记
+        // 节点级 UDP 静默计数（隔离同 ASN 其它地址）。
+        let isAddress = host.map {
+            Self.addressFailureKey(forHost: $0) != nil
+        } ?? false
+        if !isAddress {
+            var stats = _latencyStats[node] ?? NodeLatencyStats()
+            stats.udpSilentFailures += 1
+            stats.updatedAt = at
+            _latencyStats[node] = stats
+        }
         recordSiteFailureLocked(node: node, host: host, at: at,
                                 clearAffinity: false)
     }
@@ -2638,8 +2864,15 @@ extension RuleEngine {
         stats.updatedAt = at
         _latencyStats[node] = stats
         guard let host, !host.isEmpty else { return }
-        let key = Self.smartSiteKey(forHost: host)
+        // 基线/成功/亲和记站点键（直连 IP 为 ASN 归组键，
+        // v4/v6 共用）；慢传输降级对直连 IP 只记单地址键，
+        // 单地址慢只影响该地址，不搬走同 ASN 其它地址。
+        let key = smartSiteKeyLocked(forHost: host)
         var memory = siteMemoryLocked(key: key, now: at)
+        let failureKey = Self.addressFailureKey(forHost: host)
+        var demoteMemory = failureKey.map {
+            siteMemoryLocked(key: $0, now: at)
+        } ?? memory
         if let best = memory.firstMegabyteBestMs {
             if durationMs <= best * 1.5 {
                 if durationMs < best {
@@ -2647,10 +2880,10 @@ extension RuleEngine {
                     memory.firstMegabyteBestAt = at
                     memory.firstMegabyteBestMember = node
                 }
-                memory.slowStreak[node] = 0
-                memory.slowDemoted.removeValue(forKey: node)
+                demoteMemory.slowStreak[node] = 0
+                demoteMemory.slowDemoted.removeValue(forKey: node)
             } else if durationMs >= best * 3 {
-                let othersDemoted = memory.slowDemoted.keys
+                let othersDemoted = demoteMemory.slowDemoted.keys
                     .contains { $0 != node }
                 if othersDemoted {
                     // 另一成员同样慢：站点本身慢，重置基线
@@ -2658,32 +2891,45 @@ extension RuleEngine {
                     memory.firstMegabyteBestMs = durationMs
                     memory.firstMegabyteBestAt = at
                     memory.firstMegabyteBestMember = node
-                    memory.slowDemoted.removeAll()
-                    memory.slowStreak.removeAll()
+                    demoteMemory.slowDemoted.removeAll()
+                    demoteMemory.slowStreak.removeAll()
                 } else {
-                    let streak = (memory.slowStreak[node] ?? 0) + 1
-                    memory.slowStreak[node] = streak
+                    let streak = (demoteMemory.slowStreak[node]
+                        ?? 0) + 1
+                    demoteMemory.slowStreak[node] = streak
                     if streak >= 2 {
-                        memory.slowDemoted[node] = at
-                        if memory.affinityMember == node {
+                        demoteMemory.slowDemoted[node] = at
+                        // 域名整站降级清亲和；直连 IP 只降级
+                        // 该地址，ASN 亲和保留给其它地址。
+                        if failureKey == nil,
+                           memory.affinityMember == node {
                             memory.affinityMember = nil
                             memory.affinityAt = nil
                         }
                     }
                 }
             } else {
-                memory.slowStreak[node] = 0
+                demoteMemory.slowStreak[node] = 0
             }
         } else {
             memory.firstMegabyteBestMs = durationMs
             memory.firstMegabyteBestAt = at
             memory.firstMegabyteBestMember = node
-            memory.slowStreak[node] = 0
+            demoteMemory.slowStreak[node] = 0
         }
         memory.successes[node] = at
-        if memory.slowDemoted[node] == nil {
+        if demoteMemory.slowDemoted[node] == nil {
             memory.affinityMember = node
             memory.affinityAt = at
+        }
+        if let failureKey {
+            storeSiteMemoryLocked(key: failureKey,
+                                  memory: demoteMemory, now: at)
+        } else {
+            // 非 IP：demoteMemory 即站点记忆的降级字段，
+            // 合并回 memory 一并落盘。
+            memory.slowDemoted = demoteMemory.slowDemoted
+            memory.slowStreak = demoteMemory.slowStreak
         }
         storeSiteMemoryLocked(key: key, memory: memory, now: at)
     }
@@ -2741,10 +2987,28 @@ extension RuleEngine {
           ordered: [SmartScoredMember],
           preferred: Set<String>)? {
         let siteKey = targetHost.flatMap {
-            $0.isEmpty ? nil : Self.smartSiteKey(forHost: $0)
+            $0.isEmpty ? nil : smartSiteKeyLocked(forHost: $0)
         }
         let memory = siteKey.map {
             siteMemoryLocked(key: $0, now: now)
+        }
+        // 直连 IP 的单地址失败/慢降级记忆：只影响该地址，
+        // 与 ASN 归组记忆（亲和/成功共用）分开判定。
+        let addressMemory = targetHost.flatMap {
+            Self.addressFailureKey(forHost: $0)
+        }.map { siteMemoryLocked(key: $0, now: now) }
+        func siteFailed(_ member: String) -> Bool {
+            // IP 目标只看单地址失败（ASN 键上的失败不算，
+            // 防单地址失败污染同 ASN 其它地址）；域名目标
+            // 看站点/服务键失败，整站共用故障切换。
+            if let addressMemory {
+                return addressMemory.failures[member] != nil
+            }
+            return memory?.failures[member] != nil
+        }
+        func siteSlowDemoted(_ member: String) -> Bool {
+            memory?.slowDemoted[member] != nil
+                || addressMemory?.slowDemoted[member] != nil
         }
         let tolerance = Double(group.tolerance ?? 50)
         var scored: [SmartScoredMember] = []
@@ -2776,14 +3040,8 @@ extension RuleEngine {
             // per-site 调整：本站近期失败或慢传输降级者
             // 大幅降优先（仍可 retry，不直接剔除）。
             var siteAdjustment = 0.0
-            if let memory {
-                if memory.failures[member] != nil {
-                    siteAdjustment += 800
-                }
-                if memory.slowDemoted[member] != nil {
-                    siteAdjustment += 800
-                }
-            }
+            if siteFailed(member) { siteAdjustment += 800 }
+            if siteSlowDemoted(member) { siteAdjustment += 800 }
             let factor = policyPriorityFactorLocked(
                 member: member,
                 option: group.options["policy-priority"])
@@ -2835,8 +3093,8 @@ extension RuleEngine {
         } ?? 0
         func reusable(_ candidate: SmartScoredMember) -> Bool {
             guard !candidate.failed, let bestHealthy,
-                  memory?.failures[candidate.member] == nil,
-                  memory?.slowDemoted[candidate.member] == nil
+                  !siteFailed(candidate.member),
+                  !siteSlowDemoted(candidate.member)
             else { return false }
             return candidate.score
                 <= bestHealthy + clearlyFasterMargin
@@ -2854,6 +3112,7 @@ extension RuleEngine {
            memory?.affinityMember == nil,
            (memory?.successes.isEmpty ?? true),
            (memory?.failures.isEmpty ?? true),
+           (addressMemory?.failures.isEmpty ?? true),
            let last = smartLastPick[group.name],
            now.timeIntervalSince(last.at)
                <= SmartGroupPolicy.sameMomentWindow,
@@ -2894,7 +3153,17 @@ extension RuleEngine {
             }.sorted(by: byScore)
             + rest.filter { $0.failed }.sorted(by: byScore)
         // 消费本次选择：亲和、同刻复用、使用计数。
-        if let siteKey {
+        // 直连 IP 因单地址失败/慢降级被迫换成员时，不把
+        // ASN 归组亲和改写成替补成员——单地址故障只影响
+        // 该地址，同 ASN 其它地址继续用原亲和出口。
+        let affinityDisplacedByAddressFault: Bool = {
+            guard addressMemory != nil,
+                  let affinity = memory?.affinityMember,
+                  affinity != picked.member else { return false }
+            return siteFailed(affinity)
+                || siteSlowDemoted(affinity)
+        }()
+        if let siteKey, !affinityDisplacedByAddressFault {
             var updated = memory ?? SmartSiteMemory()
             updated.affinityMember = picked.member
             updated.affinityAt = now

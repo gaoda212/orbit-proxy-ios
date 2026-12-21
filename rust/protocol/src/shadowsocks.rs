@@ -3018,6 +3018,7 @@ async fn wrap_plugin(
                     cert_der: None,
                     alpn: vec![b"http/1.1".to_vec()],
                     client_random: None,
+                    ..Default::default()
                 };
                 Box::pin(
                     crate::tls_client::tls_wrap(raw, &host, &opts)
@@ -3890,6 +3891,7 @@ async fn acquire_mux_session(
             cert_der: None,
             alpn: vec![b"http/1.1".to_vec()],
             client_random: None,
+            ..Default::default()
         };
         Box::pin(crate::tls_client::tls_wrap(raw, host, &opts).await?)
     } else {

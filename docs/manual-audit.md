@@ -52,7 +52,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | shadow-tls v2/v3、ech-config（Swift TLS） | Upstream、Core/RustProtocols.swift | ⛔/🔧 | 平台限制：系统 TLS 无 session_id/ECHConfigList 注入 API（shadow-tls v3 需自定 session_id 且 transcript 按改后报文，线缆改写破坏 Finished），Swift 路径明确报错不静默；ech-config 已映射 Hy2/TUIC Rust QUIC ECH（给了即启用、不可用失败不降级） |
 | client-fingerprint | Upstream/NodeURIExtra | ⚠️ | 接受并映射（fp chrome→chromium-155 等），不伪装 ClientHello |
 | sni=off、server-cert-verify-name、server-cert-fingerprint-sha256 | Upstream.tcpConnect | 🔧 | pin 校验、verify-name 策略校验、sni=off 处理 |
-| 通用参数 interface/allow-other-interface/hybrid/tfo/tos/ecn/ip-version、SSID cellular-fallback/wifi-assist/all-hybrid | Upstream.applyGenericParams | 🔧 | interface 映射、multipath handover、fast open、serviceClass 近似；ecn/ip-version 无 API 注释说明 |
+| 通用参数 interface/allow-other-interface/hybrid/tfo/tos/ecn/ip-version、SSID cellular-fallback/wifi-assist/all-hybrid | NetworkInterfacePolicy/Upstream.applyGenericParams/DNSService | 🔧 | wifi-assist=handover（Wi-Fi 不佳时辅助）、all-hybrid/hybrid=on=interactive（始终并用），节点 hybrid 与 SSID cellular-fallback 覆盖全局；仅新建 TCP 与 DNS 上游，本地/已建立不受影响；interface 必需、allow-other-interface=true 为偏好回退；ecn/ip-version 无 API 注释说明 |
 | UDP Relay 默认值（socks5/ss/h2-connect 需 udp-relay=true） | Upstream.udpRelayEnabled | 🔧 | 旧缺省也中继，修正为手册默认 false |
 | block-quic per-policy/all-proxy/all/always-allow、每策略 auto/on/off/adaptive | Core/BlockQUIC.swift（新）、UDPRelay | 🔧 | adaptive 状态机 LRU 200、tether.edge.apple/mask.icloud.com 恒阻断、noteTCP |
 | udp-policy-not-supported-behaviour=DIRECT | UDPRelay | 🔧 | 不支持 UDP 时换 DIRECT 节点 |
@@ -79,7 +79,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | 内置 SYSTEM/LAN 规则集 | Core/BuiltinRulesets.swift（新） | 🔧 | SYSTEM 16 条 apple 域名 + PROCESS-NAME；LAN 补 0.0.0.0/8、192.0.0.0/24、192.0.2.0/24、224/4 |
 | 内联 [Ruleset 名]、嵌套深度 8 + 环检测 | SurgeParser/RuleEngine/RemoteResources | 🔧 | 内置 > 内联 > 外部解析顺序 |
 | GEOIP,REGION | RuleEngine | 🔧 | context.regionCode 或 general direct-region |
-| CELLULAR 内置策略 | Core/Models.swift | 🔧 | kind.direct + interface=cellular |
+| CELLULAR/CELLULAR-ONLY 内置策略 | Core/Models.swift、NetworkInterfacePolicy | 🔧 | CELLULAR 优先蜂窝失败回退 Wi-Fi；CELLULAR-ONLY 仅蜂窝；均可作 underlying-proxy 上一跳（Swift 精确接口、Rust 源地址绑定近似） |
 | [Host] 固定 IP/通配/别名/server:/script:/DOMAIN-SET:/RULE-SET: | Core/HostMapping.swift、Tunnel/DNSService.swift | 🔧 | 多地址固定 IP（v4/v6 混写按 qtype 过滤全给）；server:system/syslib/force-syslib 系统解析（getaddrinfo+5s 超时）；.local 默认系统解析；别名/脚本指定 server:system 同样生效 |
 | [IP Rewrite] CIDR = reject/drop（reflect 无效果） | Models.IPRewriteRule、LocalProxyServer | 🔧 | 旧 from→to 改写语义错误，修正为手册语义（旧写法保留 .rewrite 兼容） |
 
@@ -384,5 +384,8 @@ compatibility-mode=2 手册为 Proxy Takeover Only（代码
 默认 true）；loglevel 等已移出 profile 的键仍在用；
 always-capture 规则参数未实现；load-balance 非
 persistent 手册为均匀随机（现轮询，分布等价）；
-CELLULAR 优先蜂窝在 NWParameters 无偏好 API，现为
-required cellular（无蜂窝时不回退）。
+CELLULAR 优先蜂窝以「先 required cellular 尝试、
+失败回退默认接口」实现（NWParameters 无偏好 API）；
+Rust 协议路径以接口源地址绑定近似，iOS 路由不保证
+仅凭源地址选出口。WireGuard/Tailscale accept-incoming
+入站 TCP 按 [Rule] 处理，UDP 入站不按规则中继。

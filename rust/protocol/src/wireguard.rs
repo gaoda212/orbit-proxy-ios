@@ -331,7 +331,17 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
     if cfg.peers.is_empty() {
         return Err("wireguard 缺少 peer".into());
     }
+    let mut seen_public: Vec<[u8; 32]> = Vec::new();
     for peer in &cfg.peers {
+        if let Some(key) = parse_key(&peer.public_key) {
+            if seen_public.contains(&key) {
+                return Err(
+                    "wireguard 多个 peer 使用相同 public-key，入站分发歧义"
+                        .into(),
+                );
+            }
+            seen_public.push(key);
+        }
         if parse_key(&peer.public_key).is_none() {
             return Err(
                 "wireguard peer public-key 应为 32 字节密钥的 base64 或 64 hex"
@@ -558,6 +568,13 @@ impl PeerCrypto {
         self.session
             .as_ref()
             .map(|s| s.created.elapsed().as_secs())
+    }
+
+    /// 静默清除会话（空闲过期）：不产生日志/事件，
+    /// 下次有流量时重新握手。
+    pub fn clear_session(&mut self) {
+        self.session = None;
+        self.prev_session = None;
     }
 
     pub fn is_initiator_session(&self) -> bool {
@@ -1636,6 +1653,11 @@ fn from_smol_ip(ip: IpAddress) -> IpAddr {
 // MARK: - 引擎（UDP 传输 + 栈 + 定时器，单 tokio 任务）
 
 pub enum WgCmd {
+    /// 握手延迟探活：向首个有 endpoint 的 peer 发起
+    /// 握手（已有会话则 rekey），response 到达经
+    /// sink 上报 Connected，超时/无 endpoint 上报
+    /// Error。conn_id 由 Swift 分配。
+    ProbeHandshake { conn_id: u64 },
     ConnectTcp {
         conn_id: u64,
         target_host: String,
@@ -1714,6 +1736,8 @@ pub struct WgEngine {
     /// poll_into 复用缓冲（容量跨轮保留）。
     poll_packets: Vec<Vec<u8>>,
     poll_events: Vec<StackEvent>,
+    /// 进行中的握手探活：conn_id -> (peer 下标, 截止)。
+    probes: HashMap<u64, (usize, Instant)>,
 }
 
 impl WgEngine {
@@ -1737,6 +1761,11 @@ impl WgEngine {
         };
         for port in &peer_ports {
             let _ = stack.listen_tcp(*port);
+        }
+        if cfg.wg_accept_incoming {
+            // accept-incoming：任意目的 SYN 终结后交
+            // Swift 按规则处理（见 poll_stack）。
+            stack.set_any_ip(true);
         }
         let mut peers = Vec::new();
         for peer in &cfg.peers {
@@ -1801,6 +1830,7 @@ impl WgEngine {
             next_udp_peer_id: 1,
             poll_packets: Vec::new(),
             poll_events: Vec::new(),
+            probes: HashMap::new(),
         })
     }
 
@@ -1832,14 +1862,44 @@ impl WgEngine {
             (p.endpoint_host.clone(), p.endpoint_port)
         };
         let addr = resolve_host(&host, port).await?;
-        let bind: SocketAddr = if addr.is_ipv6() {
-            "[::]:0".parse().unwrap()
-        } else {
-            "0.0.0.0:0".parse().unwrap()
+        // 出口接口绑定（CELLULAR 上一跳/interface=）：
+        // 以接口源地址绑定 UDP socket；偏好语义绑定
+        // 失败回退默认，必需语义失败即报错。
+        let bind_ip: Option<IpAddr> =
+            self.cfg.bind_ip.parse().ok();
+        if self.cfg.bind_required && bind_ip.is_none() {
+            return Err(
+                "wireguard 必需出口接口不可用（无蜂窝接口地址），不回退直连"
+                    .into(),
+            );
+        }
+        let bind: SocketAddr = match bind_ip {
+            Some(ip) if ip.is_ipv6() == addr.is_ipv6() => {
+                SocketAddr::new(ip, 0)
+            }
+            _ if addr.is_ipv6() => "[::]:0".parse().unwrap(),
+            _ => "0.0.0.0:0".parse().unwrap(),
         };
-        let socket = tokio::net::UdpSocket::bind(bind)
-            .await
-            .map_err(|e| format!("wireguard UDP socket 绑定失败：{e}"))?;
+        let socket = match tokio::net::UdpSocket::bind(bind).await {
+            Ok(socket) => socket,
+            Err(e) if self.cfg.bind_fallback => {
+                let fallback: SocketAddr = if addr.is_ipv6() {
+                    "[::]:0".parse().unwrap()
+                } else {
+                    "0.0.0.0:0".parse().unwrap()
+                };
+                tokio::net::UdpSocket::bind(fallback)
+                    .await
+                    .map_err(|e2| {
+                        format!("wireguard UDP socket 绑定失败：{e2}（接口绑定亦失败：{e}）")
+                    })?
+            }
+            Err(e) => {
+                return Err(format!(
+                    "wireguard UDP socket 绑定失败：{e}"
+                ));
+            }
+        };
         socket
             .connect(addr)
             .await
@@ -2123,6 +2183,15 @@ impl WgEngine {
                     if let Some(addr) = source {
                         self.peers[peer_idx].endpoint_addr = Some(addr);
                     }
+                    // 握手探活完成：上报 Connected。
+                    let done: Vec<u64> = self.probes.iter()
+                        .filter(|(_, (idx, _))| *idx == peer_idx)
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in done {
+                        self.probes.remove(&id);
+                        (self.sink)(id, Event::Connected);
+                    }
                     self.flush_queued(peer_idx).await;
                 }
             }
@@ -2224,7 +2293,33 @@ impl WgEngine {
                     self.tcp_connected.insert(id, true);
                     (self.sink)(id, Event::Connected);
                 }
-                StackEvent::TcpAccepted { id, port, dst: _ } => {
+                StackEvent::TcpAccepted { id, port, dst } => {
+                    // 入站裁决：
+                    // - 目的为本机 self-ip 且 allow-peer-access
+                    //   且端口在 passthrough 列表：转本机
+                    //   同端口服务；
+                    // - 目的非本机且 accept-incoming：交
+                    //   Swift 按 [Rule] 处理（Event::Inbound）；
+                    // - 其余关闭（不直连绕过规则/端口列表）。
+                    let is_self = self.self_v4.map(IpAddr::V4)
+                        == Some(dst)
+                        || self.self_v6.map(IpAddr::V6)
+                            == Some(dst);
+                    if !is_self && self.cfg.wg_accept_incoming {
+                        self.tcp_connected.insert(id, true);
+                        (self.sink)(id, Event::Inbound {
+                            dst: dst.to_string(),
+                            port,
+                        });
+                        continue;
+                    }
+                    if !is_self
+                        || !self.cfg.wg_allow_peer_access
+                        || !self.peer_ports.contains(&port)
+                    {
+                        self.stack.cancel(id);
+                        continue;
+                    }
                     self.tcp_connected.insert(id, true);
                     // 入站转发到本机同端口服务。
                     if let Some(tx) = self.inbound_tx.clone() {
@@ -2435,6 +2530,35 @@ impl WgEngine {
     }
 
     async fn tick(&mut self) {
+        // 握手探活超时。
+        let probe_now = Instant::now();
+        let probe_expired: Vec<u64> = self.probes.iter()
+            .filter(|(_, (_, deadline))| *deadline <= probe_now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in probe_expired {
+            self.probes.remove(&id);
+            (self.sink)(id, Event::Error(
+                "wireguard 握手探活超时（peer 无 response）".into(),
+            ));
+        }
+        // 空闲会话过期静默清理：无活跃连接/排队包且
+        // 未配 keepalive 时，会话满 REJECT_AFTER 后
+        // 直接清除，不发日志/事件、不主动重握手刷
+        // 流量；下次有流量时再握手。
+        if self.stack.is_empty() {
+            for peer in &mut self.peers {
+                if peer.keepalive == 0
+                    && peer.queued.is_empty()
+                    && peer.crypto.session_age_secs()
+                        .map(|age| age >= REJECT_AFTER_SECS)
+                        .unwrap_or(false)
+                {
+                    peer.crypto.clear_session();
+                    peer.passive_keepalive_due = None;
+                }
+            }
+        }
         // DNS 超时。
         let now = Instant::now();
         let expired: Vec<u64> = self
@@ -2562,10 +2686,21 @@ impl WgEngine {
                         format!("0.0.0.0:{}", self.cfg.wg_listen_port)
                             .parse()
                             .unwrap();
-                    if let Ok(socket) =
-                        tokio::net::UdpSocket::bind(bind_v4).await
-                    {
-                        self.listen_socket = Some(Arc::new(socket));
+                    match tokio::net::UdpSocket::bind(bind_v4).await {
+                        Ok(socket) => {
+                            self.listen_socket =
+                                Some(Arc::new(socket));
+                        }
+                        Err(e) => {
+                            // 服务端监听失败明确上报
+                            // （conn_id 0 为引擎级事件，
+                            // Swift 侧记日志），不静默
+                            // 退化为纯客户端。
+                            (self.sink)(0, Event::Error(format!(
+                                "wireguard listen-port {} 绑定失败：{e}（服务端模式不可用）",
+                                self.cfg.wg_listen_port
+                            )));
+                        }
                     }
                 }
             }
@@ -2587,6 +2722,30 @@ impl WgEngine {
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         None => return,
+                        Some(WgCmd::ProbeHandshake { conn_id }) => {
+                            // 首个有 endpoint 的 peer 探活；
+                            // 服务端模式（无 endpoint）明确
+                            // 报错，不假装延迟为 0。
+                            match self.peers.iter().position(|peer| {
+                                !peer.endpoint_host.is_empty()
+                            }) {
+                                Some(idx) => {
+                                    self.probes.insert(
+                                        conn_id,
+                                        (idx, Instant::now()
+                                            + Duration::from_secs(10)),
+                                    );
+                                    self.initiate_handshake(idx)
+                                        .await;
+                                }
+                                None => {
+                                    (self.sink)(conn_id,
+                                        Event::Error(
+                                            "wireguard 无 endpoint peer（服务端模式），无法握手探活"
+                                                .into()));
+                                }
+                            }
+                        }
                         Some(WgCmd::ConnectTcp { conn_id, target_host, target_port }) => {
                             self.start_connect(conn_id, target_host, target_port, true).await;
                         }
@@ -2602,6 +2761,7 @@ impl WgEngine {
                             self.poll_stack().await;
                         }
                         Some(WgCmd::TcpCancel { conn_id }) => {
+                            self.probes.remove(&conn_id);
                             self.stack.cancel(conn_id);
                             self.tcp_connected.remove(&conn_id);
                             self.poll_stack().await;
@@ -3991,5 +4151,35 @@ mod udp_peer_tests {
         assert!(stack.send_udp(999, b"x").is_err());
         assert!(stack.send_udp(5, b"x").is_err());
         assert_eq!(stack.udp_send_error_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod network_interface_tests {
+    use super::*;
+
+    #[test]
+    fn route_peer_longest_prefix_wins() {
+        let peers = vec![
+            vec![IpNet::parse("0.0.0.0/0").unwrap()],
+            vec![IpNet::parse("10.0.0.0/8").unwrap()],
+            vec![IpNet::parse("10.1.0.0/16").unwrap()],
+        ];
+        assert_eq!(
+            route_peer(&peers, "10.1.2.3".parse().unwrap()),
+            Some(2));
+        assert_eq!(
+            route_peer(&peers, "10.9.2.3".parse().unwrap()),
+            Some(1));
+        assert_eq!(
+            route_peer(&peers, "8.8.8.8".parse().unwrap()),
+            Some(0));
+    }
+
+    #[test]
+    fn duplicate_peer_public_key_rejected() {
+        let json = r#"{"protocol":"wireguard","private_key":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=","self_ip":"10.0.0.2","peers":[{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.0.0.0/24"],"endpoint":"a.example.com:51820"},{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["192.168.0.0/24"],"endpoint":"b.example.com:51820"}]}"#;
+        // NodeConfig::parse 已含 validate_config。
+        assert!(NodeConfig::parse(json).is_err());
     }
 }

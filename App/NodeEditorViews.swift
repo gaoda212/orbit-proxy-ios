@@ -42,108 +42,151 @@ struct NodeEditorView: View {
     /// 各协议表单字段：(options 键, 标签, 是否敏感)。
     private func fieldSpecs(for kind: ProxyNode.Kind)
         -> [(key: String, label: String, secure: Bool)] {
-        switch kind {
+        var specs: [(key: String, label: String, secure: Bool)] = switch kind {
         case .ss:
-            return [("encrypt-method", "加密方式", false),
+            [("encrypt-method", "加密方式", false),
                     ("obfs", "混淆 obfs（http/tls）", false),
                     ("obfs-host", "混淆域名", false),
                     ("plugin", "插件 plugin", false)]
         case .trojan:
-            return [("sni", "SNI", false),
+            [("sni", "SNI（off=不发送）", false),
                     ("ws-path", "WebSocket 路径", false),
                     ("ws-headers", "WS 请求头", false),
                     ("transport", "传输（grpc）", false),
                     ("grpc-service-name", "gRPC 服务名", false),
                     ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
         case .vless:
-            return [("uuid", "UUID", true),
+            [("uuid", "UUID", true),
                     ("flow", "Flow（xtls-rprx-vision）", false),
-                    ("sni", "SNI", false),
+                    ("sni", "SNI（off=不发送）", false),
                     ("security", "安全（tls/reality）", false),
                     ("pbk", "REALITY 公钥 pbk", true),
                     ("sid", "REALITY Short ID", false),
                     ("spx", "REALITY SpiderX", false),
-                    ("fp", "指纹 fp", false),
+                    ("fp", "REALITY 指纹 fp（chrome/safari）", false),
+                    ("reality-mldsa65-verify",
+                     "REALITY ML-DSA-65 公钥", true),
                     ("ws-path", "WebSocket 路径", false),
                     ("ws-headers", "WS 请求头", false),
                     ("transport", "传输（grpc）", false),
                     ("grpc-service-name", "gRPC 服务名", false),
                     ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
         case .vmess:
-            return [("uuid", "UUID", true),
+            [("uuid", "UUID", true),
                     ("encrypt-method", "加密方式", false),
                     ("alter-id", "Alter ID", false),
-                    ("sni", "SNI", false),
+                    ("sni", "SNI（off=不发送）", false),
                     ("ws-path", "WebSocket 路径", false),
                     ("ws-headers", "WS 请求头", false),
                     ("transport", "传输（grpc）", false),
                     ("grpc-service-name", "gRPC 服务名", false),
                     ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
         case .hysteria2:
-            return [("sni", "SNI", false),
+            [("sni", "SNI（off=不发送）", false),
                     ("obfs", "混淆（salamander/gecko）", false),
                     ("obfs-password", "混淆密码", true),
                     ("port-range", "端口跳跃范围", false),
                     ("up", "上行带宽 Mbps", false),
                     ("down", "下行带宽 Mbps", false),
                     ("alpn", "ALPN", false),
+                    ("gecko-password", "Gecko 混淆密码", true),
+                    ("salamander-password",
+                     "Salamander 混淆密码", true),
+                    ("gecko-min-packet-size",
+                     "Gecko 最小包长（默认 512）", false),
+                    ("gecko-max-packet-size",
+                     "Gecko 最大包长（默认 1200）", false),
                     ("pinsha256", "证书指纹 pinsha256", false)]
         case .tuic:
-            return [("uuid", "UUID", true),
-                    ("sni", "SNI", false),
+            [("uuid", "UUID", true),
+                    ("sni", "SNI（off=不发送）", false),
                     ("congestion-control", "拥塞控制", false),
                     ("alpn", "ALPN", false),
                     ("heartbeat-interval", "心跳间隔 ms", false)]
         case .snell:
-            return [("psk", "PSK", true),
+            [("psk", "PSK", true),
                     ("version", "版本（4/5，6 实验性）", false),
                     ("obfs", "混淆 obfs（http/tls）", false),
                     ("obfs-host", "混淆域名", false)]
         case .wireguard:
-            return [("section-name", "段名 section-name", false)]
+            [("section-name", "段名 section-name", false)]
         case .tailscale:
-            return [("section-name", "段名 section-name", false)]
+            [("section-name", "段名 section-name", false)]
         case .trusttunnel:
-            return [("protocol", "协议（http2/http3）", false),
-                    ("sni", "SNI", false),
+            [("protocol", "协议（http2/http3）", false),
+                    ("sni", "SNI（off=不发送）", false),
                     ("addresses", "地址列表 addresses", false)]
         case .https:
-            return [("sni", "SNI", false),
+            [("sni", "SNI（off=不发送）", false),
                     ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
         case .socks5TLS:
-            return [("sni", "SNI", false),
+            [("sni", "SNI（off=不发送）", false),
                     ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
         case .h2Connect:
-            return [("sni", "SNI", false),
+            [("sni", "SNI（off=不发送）", false),
                     ("path", "路径 path", false)]
         case .anytls:
-            return [("sni", "SNI", false),
+            [("sni", "SNI（off=不发送）", false),
                     ("idle-session-check-interval", "空闲检查间隔 s", false),
                     ("idle-session-timeout", "空闲超时 s", false),
                     ("min-idle-session", "最小空闲会话", false)]
         case .ssh:
-            return [("private-key", "私钥 private-key", true),
+            [("private-key", "私钥 private-key", true),
                     ("private-key-passphrase", "私钥口令", true),
                     ("host-key", "主机公钥 host-key", false)]
         case .masque:
-            return [("sni", "SNI", false),
-                    ("path", "路径 path", false)]
+            [("sni", "SNI（off=不发送）", false),
+                    ("port-hopping",
+                     "端口跳跃（如 5000;5001-5003）", false),
+                    ("port-hopping-interval",
+                     "端口跳跃间隔（秒）", false)]
         case .ssr:
-            return [("encrypt-method", "加密方式", false),
+            [("encrypt-method", "加密方式", false),
                     ("protocol", "协议 protocol", false),
                     ("protocol-param", "协议参数", false),
                     ("obfs", "混淆 obfs", false),
                     ("obfs-param", "混淆参数", false)]
         case .naive:
-            return [("sni", "SNI", false),
+            [("sni", "SNI（off=不发送）", false),
                     ("padding", "Padding", false)]
         case .shadowquic:
-            return [("sni", "SNI", false),
+            [("sni", "SNI（off=不发送）", false),
                     ("alpn", "ALPN", false),
                     ("congestion-control", "拥塞控制", false)]
         case .socks5, .http, .direct, .reject:
-            return []
+            []
         }
+        // TLS 通用字段：TCP 类给客户端指纹（默认 Apple，
+        // 可选 Chromium/无）+ ALPN + 预期证书名；QUIC 类
+        // 指纹不适用，只给 ALPN/预期证书名。SNI 填 off
+        // 表示不发送 SNI、仍按服务器地址校验（REALITY 除外）。
+        let tcpTLS: [ProxyNode.Kind] = [
+            .trojan, .vless, .vmess, .https, .socks5TLS,
+            .h2Connect, .anytls, .naive, .trusttunnel]
+        let quicTLS: [ProxyNode.Kind] = [
+            .hysteria2, .tuic, .masque, .shadowquic]
+        if tcpTLS.contains(kind) || quicTLS.contains(kind) {
+            if tcpTLS.contains(kind) {
+                specs.append((
+                    "client-fingerprint",
+                    "客户端指纹（auto/apple-26/chromium-155/none）",
+                    false))
+            }
+            if !specs.contains(where: { $0.key == "alpn" }) {
+                specs.append(("alpn", "ALPN（逗号分隔）", false))
+            }
+            specs.append((
+                "server-cert-verify-name",
+                "预期证书名 server-cert-verify-name", false))
+            if !specs.contains(where: {
+                $0.key == "server-cert-fingerprint-sha256"
+            }) {
+                specs.append((
+                    "server-cert-fingerprint-sha256",
+                    "证书指纹 SHA256（pin）", false))
+            }
+        }
+        return specs
     }
 
     private func toggleSpecs(for kind: ProxyNode.Kind)
@@ -169,8 +212,11 @@ struct NodeEditorView: View {
     /// 链式代理、出口接口、每策略 QUIC、测速与 IP 版本。
     private static let commonFieldSpecs:
         [(key: String, label: String, secure: Bool)] = [
-        ("underlying-proxy", "前置代理 underlying-proxy（节点/组名）", false),
-        ("interface", "出口接口 interface", false),
+        ("underlying-proxy", "前置代理 underlying-proxy（节点/组名/CELLULAR/CELLULAR-ONLY）", false),
+        ("interface", "出口接口 interface（cellular/wifi/wired）", false),
+        ("allow-other-interface", "接口不可用时回退 allow-other-interface（true/false）", false),
+        ("hybrid", "Wi-Fi+蜂窝并用 hybrid（wifi-assist/hybrid/off）", false),
+        ("dns-follow-interface", "DNS 跟随接口 dns-follow-interface（true/false）", false),
         ("block-quic", "阻止 QUIC（all-proxy/all/always-allow）", false),
         ("test-url", "测速 URL test-url", false),
         ("test-timeout", "测速超时 test-timeout（秒）", false),
@@ -274,6 +320,12 @@ struct NodeEditorView: View {
                         OrbitSectionHeader(title: "协议参数",
                                            systemImage: "slider.horizontal.3",
                                            tint: .indigo)
+                    } footer: {
+                        if [.trojan, .vless, .vmess, .https,
+                            .socks5TLS, .h2Connect, .anytls,
+                            .naive, .trusttunnel].contains(kind) {
+                            Text(TLSFingerprint.ed25519Hint)
+                        }
                     }
                 }
                 if kind != .reject {
@@ -289,7 +341,7 @@ struct NodeEditorView: View {
                                            systemImage: "link",
                                            tint: .orange)
                     } footer: {
-                        Text("留空即删除。underlying-proxy 为链式前置节点/策略组名；block-quic 覆盖 [General] 设置。")
+                        Text("留空即删除。underlying-proxy 为链式前置节点/策略组名，也可填 CELLULAR（优先蜂窝、必要时 Wi-Fi）或 CELLULAR-ONLY（仅蜂窝）作上一跳。interface 默认必需（不可用即失败），allow-other-interface=true 改为优先（失败回退其它接口）。hybrid=wifi-assist 为 Wi-Fi 不佳时蜂窝辅助、hybrid 为始终并用、off 关闭；仅影响新建 TCP 连接与 DNS，已建立连接与本地流量不受影响。block-quic 覆盖 [General] 设置。")
                     }
                 }
                 if kind == .wireguard || kind == .tailscale {

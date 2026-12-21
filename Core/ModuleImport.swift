@@ -23,6 +23,45 @@ public struct ModuleImportResult: Sendable {
     public let warnings: [String]
 }
 
+/// 模块预览里的一条重写（URL/Header/Body）：点按后
+/// 详情页按 matchFields（全部匹配条件）与
+/// operationFields（全部操作参数）逐项展示，
+/// raw 为参数替换后的原文行。字段值为 nil 表示
+/// 该参数未设置（如 header-del 无值），空串表示
+/// 明确写了空值，两者在 UI 上区分显示。
+public struct ModuleRewritePreview: Equatable, Sendable,
+    Identifiable {
+    public struct Field: Equatable, Sendable, Identifiable {
+        public var id: String { label }
+        public let label: String
+        public let value: String?
+        public init(label: String, value: String?) {
+            self.label = label; self.value = value
+        }
+    }
+
+    public let id: String
+    /// 段落名（URL Rewrite / Header Rewrite / Body Rewrite）。
+    public let section: String
+    /// 列表行标题（动作/操作摘要）。
+    public let title: String
+    /// 列表行副标题（URL 匹配正则）。
+    public let subtitle: String
+    public let matchFields: [Field]
+    public let operationFields: [Field]
+    public let raw: String
+
+    public init(id: String, section: String, title: String,
+                subtitle: String, matchFields: [Field],
+                operationFields: [Field], raw: String) {
+        self.id = id; self.section = section
+        self.title = title; self.subtitle = subtitle
+        self.matchFields = matchFields
+        self.operationFields = operationFields
+        self.raw = raw
+    }
+}
+
 /// Surge 模块（.sgmodule）导入解析：把模块段落合并进当前配置文本。
 ///
 /// 支持：
@@ -102,6 +141,168 @@ public enum ModuleImporter {
         return metadata
     }
 
+    /// 参数替换：{{{name}}} 单次扫描替换（用户值优先，
+    /// 其次 #!arguments 默认值；未声明占位保留原文并
+    /// 返回其名）。单次扫描只替换原文占位：参数值里含
+    /// {{{other}}} 不会被二次替换、结果不随字典序漂移。
+    static func substituteArguments(
+        in moduleText: String, metadata: ModuleMetadata,
+        userArguments: [String: String]
+    ) -> (text: String, undeclared: [String]) {
+        var values = metadata.arguments
+        for (key, value) in userArguments { values[key] = value }
+        var substituted = ""
+        var undeclared: [String] = []
+        var rest = Substring(moduleText)
+        while let open = rest.range(of: "{{{") {
+            substituted += rest[..<open.lowerBound]
+            let afterOpen = rest[open.upperBound...]
+            guard let close = afterOpen.range(of: "}}}") else {
+                substituted += rest[open.lowerBound...]
+                rest = ""
+                break
+            }
+            let name = String(afterOpen[..<close.lowerBound])
+                .trimmingCharacters(in: .whitespaces)
+            if let value = values[name] {
+                substituted += value
+            } else {
+                substituted += "{{{\(name)}}}"
+                if !undeclared.contains(name) {
+                    undeclared.append(name)
+                }
+            }
+            rest = afterOpen[close.upperBound...]
+        }
+        substituted += rest
+        return (substituted, undeclared)
+    }
+
+    /// 模块预览的重写清单：参数替换后按配置语法解析
+    /// 模块自身的 [URL Rewrite]/[Header Rewrite]/
+    /// [Body Rewrite]（不合并进基础配置、不受
+    /// system/requirement 门控——预览就是要看清模块
+    /// 写了什么），每条带全部匹配条件与操作参数，
+    /// 供 UI 点按查看。无法解析的重写行不进清单，
+    /// 其问题经 rewritePreviewIssues 暴露，不静默。
+    public static func rewritePreviews(
+        _ moduleText: String,
+        arguments userArguments: [String: String] = [:]
+    ) -> [ModuleRewritePreview] {
+        rewritePreview(moduleText, arguments: userArguments)
+            .previews
+    }
+
+    /// rewritePreviews + rewritePreviewIssues 一次解析
+    /// 两得（UI 预览避免对整段模块文本解析两遍）。
+    public static func rewritePreview(
+        _ moduleText: String,
+        arguments userArguments: [String: String] = [:]
+    ) -> (previews: [ModuleRewritePreview], issues: [String]) {
+        let metadata = parseMetadata(moduleText)
+        let (substituted, _) = substituteArguments(
+            in: moduleText, metadata: metadata,
+            userArguments: userArguments)
+        let parsed = SurgeParser.parse(substituted)
+        let profile = parsed.profile
+        var previews: [ModuleRewritePreview] = []
+        for (index, rule) in profile.urlRewrites.enumerated() {
+            previews.append(ModuleRewritePreview(
+                id: "url-\(index)-\(rule.raw)",
+                section: "URL Rewrite",
+                title: "URL 重写 · \(rule.action)",
+                subtitle: rule.pattern,
+                matchFields: [
+                    .init(label: "URL 匹配正则",
+                          value: rule.pattern),
+                ],
+                operationFields: [
+                    .init(label: "动作", value: rule.action),
+                    .init(label: "替换地址/占位",
+                          value: rule.replacement),
+                ],
+                raw: rule.raw))
+        }
+        for (index, rule) in profile.headerRewrites.enumerated() {
+            let isRegex = rule.operation.lowercased()
+                == "header-replace-regex"
+            var operation: [ModuleRewritePreview.Field] = [
+                .init(label: "操作", value: rule.operation),
+                .init(label: "头名", value: rule.headerName),
+            ]
+            if isRegex {
+                operation.append(.init(
+                    label: "查找正则", value: rule.headerValue))
+                operation.append(.init(
+                    label: "替换模板", value: rule.replaceTemplate))
+            } else {
+                operation.append(.init(
+                    label: "值", value: rule.headerValue))
+            }
+            previews.append(ModuleRewritePreview(
+                id: "header-\(index)-\(rule.raw)",
+                section: "Header Rewrite",
+                title: "Header 重写 · \(rule.operation) \(rule.headerName)",
+                subtitle: rule.pattern,
+                matchFields: [
+                    .init(label: "阶段", value: rule.phase),
+                    .init(label: "URL 匹配正则",
+                          value: rule.pattern),
+                ],
+                operationFields: operation,
+                raw: rule.raw))
+        }
+        for (index, rule) in profile.bodyRewrites.enumerated() {
+            let isJQ = rule.phase.hasSuffix("-jq")
+            var operation: [ModuleRewritePreview.Field] = []
+            for (pair, replacement)
+                in rule.replacements.enumerated() {
+                if isJQ {
+                    operation.append(.init(
+                        label: "jq 表达式 \(pair + 1)",
+                        value: replacement.find))
+                } else {
+                    operation.append(.init(
+                        label: "查找正则 \(pair + 1)",
+                        value: replacement.find))
+                    operation.append(.init(
+                        label: "替换文本 \(pair + 1)",
+                        value: replacement.replace))
+                }
+            }
+            previews.append(ModuleRewritePreview(
+                id: "body-\(index)-\(rule.raw)",
+                section: "Body Rewrite",
+                title: "Body 重写 · \(rule.phase)"
+                    + (isJQ ? "" : " · \(rule.replacements.count) 组查找替换"),
+                subtitle: rule.pattern,
+                matchFields: [
+                    .init(label: "阶段", value: rule.phase),
+                    .init(label: "URL 匹配正则",
+                          value: rule.pattern),
+                ],
+                operationFields: operation,
+                raw: rule.raw))
+        }
+        let issues = parsed.issues
+            .filter {
+                $0.message.contains("Rewrite")
+                    || $0.message.contains("重写")
+            }
+            .map { "第 \($0.line) 行：\($0.message)" }
+        return (previews, issues)
+    }
+
+    /// 模块预览中无法解析的重写行问题（与
+    /// rewritePreviews 同口径解析后筛重写相关问题）。
+    public static func rewritePreviewIssues(
+        _ moduleText: String,
+        arguments userArguments: [String: String] = [:]
+    ) -> [String] {
+        rewritePreview(moduleText, arguments: userArguments)
+            .issues
+    }
+
     public static func importModule(
         _ moduleText: String, into profileText: String,
         arguments userArguments: [String: String] = [:]
@@ -129,36 +330,9 @@ public enum ModuleImporter {
                 appliedSections: [], warnings: warnings)
         }
 
-        // 参数替换：{{{name}}} 单次扫描替换。旧实现按
-        // 字典序逐个 replacingOccurrences：参数值里
-        // 含 {{{other}}} 时结果随字典序漂移、还可能
-        // 被二次替换。单次扫描只替换原文占位。
-        var values = metadata.arguments
-        for (key, value) in userArguments { values[key] = value }
-        var substituted = ""
-        var undeclared: [String] = []
-        var rest = Substring(moduleText)
-        while let open = rest.range(of: "{{{") {
-            substituted += rest[..<open.lowerBound]
-            let afterOpen = rest[open.upperBound...]
-            guard let close = afterOpen.range(of: "}}}") else {
-                substituted += rest[open.lowerBound...]
-                rest = ""
-                break
-            }
-            let name = String(afterOpen[..<close.lowerBound])
-                .trimmingCharacters(in: .whitespaces)
-            if let value = values[name] {
-                substituted += value
-            } else {
-                substituted += "{{{\(name)}}}"
-                if !undeclared.contains(name) {
-                    undeclared.append(name)
-                }
-            }
-            rest = afterOpen[close.upperBound...]
-        }
-        substituted += rest
+        let (substituted, undeclared) = substituteArguments(
+            in: moduleText, metadata: metadata,
+            userArguments: userArguments)
         if !undeclared.isEmpty {
             warnings.append("模块含未声明的参数占位 "
                 + undeclared.map { "{{{\($0)}}}" }

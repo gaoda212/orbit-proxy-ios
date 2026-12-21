@@ -42,6 +42,7 @@ ml-kem.workspace = true
 kem.workspace = true
 rand_core.workspace = true
 ring.workspace = true
+ml-dsa.workspace = true
 
 [dev-dependencies]
 # 回环假服务器测试用自签证书（仅测试，不进静态库）。

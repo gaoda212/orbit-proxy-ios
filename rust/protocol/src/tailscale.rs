@@ -3020,6 +3020,17 @@ pub struct TsEngine {
     /// poll_into 复用缓冲（容量跨轮保留）。
     poll_packets: Vec<Vec<u8>>,
     poll_events: Vec<StackEvent>,
+    /// 最近活动时刻（命令/入站包/转发流量）：空闲超时
+    /// idle-timeout 判定用，控制面心跳不算活动。
+    last_activity: Instant,
+}
+
+/// 空闲超时纯判定（单测覆盖）：timeout=0 不回收；
+/// 有在途工作不回收；空闲时长达到 timeout 回收。
+fn idle_timed_out(timeout_secs: u64, idle: Duration, busy: bool) -> bool {
+    timeout_secs > 0
+        && !busy
+        && idle >= Duration::from_secs(timeout_secs)
 }
 
 impl TsEngine {
@@ -3060,6 +3071,7 @@ impl TsEngine {
             next_udp_forward_id: 1,
             poll_packets: Vec::new(),
             poll_events: Vec::new(),
+            last_activity: Instant::now(),
         })
     }
 
@@ -3074,29 +3086,59 @@ impl TsEngine {
             mpsc::channel::<(Vec<String>, i64)>(16);
         self.endpoint_update_tx = Some(update_tx);
         self.inbound_tx = Some(event_tx.clone());
-        tokio::spawn(control_task(
+        let control_handle = tokio::spawn(control_task(
             self.cfg.clone(),
             self.identity.clone(),
             event_tx.clone(),
             update_rx,
         ));
         if !self.cfg.derp_only {
-            let bind: SocketAddr = if self.cfg.listen_port != 0 {
-                format!("[::]:{}", self.cfg.listen_port)
-                    .parse()
-                    .unwrap()
+            // listen-port 指定时绑该端口（v6 失败回退
+            // v4 同端口，绝不静默换随机端口）；bind_ip
+            // 为出口接口绑定（CELLULAR 上一跳），必需
+            // 语义失败上报且不直连，偏好语义回退默认。
+            let bind_ip: Option<IpAddr> =
+                self.cfg.bind_ip.parse().ok();
+            if self.cfg.bind_required && bind_ip.is_none() {
+                (self.sink)(0, Event::Error(
+                    "tailscale 必需出口接口不可用（无蜂窝接口地址），直连 socket 未建立"
+                        .into()));
             } else {
-                "[::]:0".parse().unwrap()
-            };
-            match tokio::net::UdpSocket::bind(bind).await {
-                Ok(socket) => {
-                    self.udp_socket = Some(Arc::new(socket))
-                }
-                Err(_) => {
-                    if let Ok(socket) =
-                        tokio::net::UdpSocket::bind("0.0.0.0:0").await
-                    {
-                        self.udp_socket = Some(Arc::new(socket));
+                let port = self.cfg.listen_port;
+                let primary: SocketAddr = match bind_ip {
+                    Some(ip) => SocketAddr::new(ip, port),
+                    None => format!("[::]:{port}")
+                        .parse().unwrap(),
+                };
+                match tokio::net::UdpSocket::bind(primary).await {
+                    Ok(socket) => {
+                        self.udp_socket = Some(Arc::new(socket))
+                    }
+                    Err(e) => {
+                        let fallback: SocketAddr =
+                            format!("0.0.0.0:{port}")
+                                .parse().unwrap();
+                        let can_fallback = bind_ip.is_none()
+                            || self.cfg.bind_fallback;
+                        if can_fallback {
+                            match tokio::net::UdpSocket::bind(
+                                fallback,
+                            ).await {
+                                Ok(socket) => {
+                                    self.udp_socket =
+                                        Some(Arc::new(socket));
+                                }
+                                Err(e2) => {
+                                    (self.sink)(0,
+                                        Event::Error(format!(
+                                        "tailscale listen-port {port} 绑定失败：{e2}（直连不可用，DERP 仍可用）")));
+                                }
+                            }
+                        } else {
+                            (self.sink)(0, Event::Error(
+                                format!(
+                                "tailscale 出口接口绑定失败：{e}（必需语义，不回退直连）")));
+                        }
                     }
                 }
             }
@@ -3111,6 +3153,7 @@ impl TsEngine {
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(cmd) => {
+                            self.last_activity = Instant::now();
                             if self.ready() {
                                 self.handle_cmd(cmd).await;
                             } else if self.pending_cmds.len() < 512 {
@@ -3142,7 +3185,20 @@ impl TsEngine {
                 }
                 event = event_rx.recv() => {
                     match event {
-                        Some(event) => self.handle_event(event, &event_tx).await,
+                        Some(event) => {
+                            // 入站数据/转发回复算活动；控制面
+                            // MapFrame/心跳不算，否则空闲超时
+                            // 永不触发。
+                            if matches!(
+                                event,
+                                EngineEvent::DerpPacket { .. }
+                                    | EngineEvent::InboundData { .. }
+                                    | EngineEvent::UdpForwardReply { .. }
+                            ) {
+                                self.last_activity = Instant::now();
+                            }
+                            self.handle_event(event, &event_tx).await;
+                        }
                         None => break,
                     }
                 }
@@ -3154,6 +3210,7 @@ impl TsEngine {
                     }
                 } => {
                     if let Ok((n, addr)) = recv {
+                        self.last_activity = Instant::now();
                         let packet = udp_buf[..n].to_vec();
                         self.handle_udp_packet(packet, addr).await;
                     }
@@ -3162,10 +3219,33 @@ impl TsEngine {
                     self.poll_stack().await;
                 }
                 _ = maintenance.tick() => {
+                    if self.idle_timed_out() {
+                        eprintln!(
+                            "[Orbit] tailscale 引擎空闲超过 {}s，停机回收（下次连接重建）",
+                            self.cfg.ts_idle_timeout
+                        );
+                        break;
+                    }
                     self.maintenance(&event_tx).await;
                 }
             }
         }
+        control_handle.abort();
+    }
+
+    /// 空闲超时判定：idle-timeout>0、无在途命令/连接/
+    /// 转发 flow 且距最近活动超过超时。引擎停机后命令
+    /// 通道关闭，Manager 下次取引擎时重建。
+    fn idle_timed_out(&self) -> bool {
+        idle_timed_out(
+            self.cfg.ts_idle_timeout,
+            self.last_activity.elapsed(),
+            !self.pending_cmds.is_empty()
+                || !self.tcp_connected.is_empty()
+                || !self.dns_pending.is_empty()
+                || !self.udp_forward_flows.is_empty()
+                || !self.inbound_writers.is_empty(),
+        )
     }
 
     async fn handle_event(
@@ -3318,6 +3398,17 @@ impl TsEngine {
             .retain(|key, _| peers.contains_key(&key.peer_key));
     }
 
+    /// allow-peer-access 直通端口：配置
+    /// peer-passthrough-ports 非空时以其为准，否则
+    /// 默认常用服务端口集。
+    fn peer_ports(&self) -> Vec<u16> {
+        if self.cfg.peer_ports.is_empty() {
+            vec![22, 80, 443, 8080, 8443, 3389, 5900]
+        } else {
+            self.cfg.peer_ports.clone()
+        }
+    }
+
     async fn ensure_stack(&mut self) {
         if self.stack.is_some() {
             return;
@@ -3333,11 +3424,12 @@ impl TsEngine {
         };
         let mut stack = WgStack::new(v4, v6, mtu);
         if self.cfg.allow_peer_access {
-            for port in [22u16, 80, 443, 8080, 8443, 3389, 5900] {
+            for port in self.peer_ports() {
                 let _ = stack.listen_tcp(port);
             }
         }
-        if self.cfg.advertise_exit_node
+        if self.cfg.accept_incoming
+            || self.cfg.advertise_exit_node
             || !self.cfg.advertise_routes.is_empty()
         {
             // exit-node/advertise-routes：any_ip 终结任意
@@ -3915,8 +4007,20 @@ impl TsEngine {
         let (self_v4, self_v6) = self.netmap.self_addresses();
         let is_self = self_v4.map(IpAddr::V4) == Some(dst)
             || self_v6.map(IpAddr::V6) == Some(dst);
+        if !is_self && self.cfg.accept_incoming {
+            // accept-incoming：非本机目的交 Swift 按
+            // [Rule] 决策，不直连绕过规则。
+            self.tcp_connected.insert(id, true);
+            (self.sink)(id, Event::Inbound {
+                dst: dst.to_string(),
+                port,
+            });
+            return;
+        }
         let target: Option<SocketAddr> = if is_self {
-            if self.cfg.allow_peer_access {
+            if self.cfg.allow_peer_access
+                && self.peer_ports().contains(&port)
+            {
                 let local: IpAddr = if dst.is_ipv6() {
                     "::1".parse().unwrap()
                 } else {
@@ -4207,6 +4311,7 @@ impl TsEngine {
             self_v4,
             self_v6,
             self.cfg.allow_peer_access,
+            &self.cfg.peer_ports,
         ) {
             UdpForwardDecision::NotConsumed => classify_udp_exit(
                 packet,
@@ -5019,6 +5124,7 @@ fn classify_udp_peer_access(
     self_v4: Option<Ipv4Addr>,
     self_v6: Option<Ipv6Addr>,
     allow_peer_access: bool,
+    peer_ports: &[u16],
 ) -> UdpForwardDecision {
     if !allow_peer_access {
         return UdpForwardDecision::NotConsumed;
@@ -5048,6 +5154,13 @@ fn classify_udp_peer_access(
         return UdpForwardDecision::NotConsumed;
     }
     if is_blocked_udp_addr(parsed.src) || is_self(parsed.src) {
+        return UdpForwardDecision::Dropped;
+    }
+    // 配置了直通端口时，UDP 本机交付同样只放行列表内
+    // 端口（未配置保持原有全端口语义）。
+    if !peer_ports.is_empty()
+        && !peer_ports.contains(&parsed.dst_port)
+    {
         return UdpForwardDecision::Dropped;
     }
     if parsed.payload.len() > MAX_UDP_FORWARD_PAYLOAD {
@@ -5816,6 +5929,7 @@ mod udp_forward_tests {
             Some("100.64.0.1".parse().unwrap()),
             Some("fd7a:115c:a1e0::1".parse().unwrap()),
             allow_peer_access,
+            &[],
         )
     }
 
@@ -6218,5 +6332,16 @@ mod udp_forward_tests {
             netmap.resolve_magic("homemac.sgponte", false),
             Some("100.64.0.2".parse().unwrap()));
         assert!(netmap.is_magic_name("ghost.sgponte"));
+    }
+
+    #[test]
+    fn idle_timeout_decision() {
+        // 0 = 不回收（常驻）。
+        assert!(!idle_timed_out(0, Duration::from_secs(9999), false));
+        // 未达超时不回收，达到回收。
+        assert!(!idle_timed_out(60, Duration::from_secs(59), false));
+        assert!(idle_timed_out(60, Duration::from_secs(60), false));
+        // 有在途连接/命令不回收。
+        assert!(!idle_timed_out(60, Duration::from_secs(3600), true));
     }
 }

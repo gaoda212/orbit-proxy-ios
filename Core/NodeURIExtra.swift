@@ -198,18 +198,8 @@ enum NodeURIExtra {
     }
 
     static func mapFingerprint(_ raw: String) -> String? {
-        switch raw.lowercased() {
-        case "chrome", "edge", "android", "360", "qq":
-            return "chromium-155"
-        case "safari", "ios":
-            return "apple-26"
-        case "firefox", "golang", "random", "randomized", "go":
-            return "auto"
-        case "auto", "apple-26", "chromium-155", "none", "":
-            return raw.lowercased()
-        default:
-            return nil
-        }
+        // 与 Surge fp 映射同口径（含 uTLS 名），单一来源。
+        TLSFingerprint.mapShareLinkFP(raw)
     }
 
     struct ParsedAuthority {
@@ -307,6 +297,22 @@ enum SingBoxImport {
             if let alpn = tls["alpn"] as? [String] {
                 options["alpn"] = alpn.joined(separator: ",")
             }
+            if let utls = tls["utls"] as? [String: Any],
+               utls["enabled"] as? Bool == true,
+               let fingerprint = utls["fingerprint"] as? String,
+               let mapped = TLSFingerprint.mapShareLinkFP(
+                   fingerprint), !mapped.isEmpty {
+                options["client-fingerprint"] = mapped
+            }
+            if let ech = tls["ech"] as? [String: Any],
+               ech["enabled"] as? Bool == true {
+                if let config = ech["config"] as? String,
+                   !config.isEmpty {
+                    options["ech-config"] = config
+                } else {
+                    options["ech"] = "true"
+                }
+            }
             if let reality = tls["reality"] as? [String: Any],
                reality["enabled"] as? Bool == true {
                 options["security"] = "reality"
@@ -315,6 +321,11 @@ enum SingBoxImport {
                 }
                 if let sid = reality["short_id"] as? String {
                     options["sid"] = sid
+                }
+                if let mldsa = reality["mldsa65_verify"]
+                    as? String ?? reality["mldsa65-verify"]
+                    as? String, !mldsa.isEmpty {
+                    options["reality-mldsa65-verify"] = mldsa
                 }
             }
         }

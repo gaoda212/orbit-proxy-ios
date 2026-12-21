@@ -69,9 +69,17 @@ final class DNSService {
     /// skip-cert-verification 专用 DoH 会话（仅配置
     /// 显式要求时使用，默认会话仍严格校验）。
     private let dohSkipCertSession: URLSession
-    /// 单个上游 UDP 服务器的查询超时（秒）。列表逐个尝试，
-    /// 总耗时上限 ≈ 服务器数 × 该值，配置多个服务器时注意。
-    private let upstreamTimeout: TimeInterval = 2.5
+    /// DoH 会话按并用模式缓存：URLSession 的
+    /// multipathServiceType 在配置期固定，SSID/全局
+    /// 并用设置变化后按当前模式取会话（至多
+    /// off/wifi-assist/always × 是否跳过证书校验）。
+    private var dohSessions: [String: URLSession] = [:]
+    private let dohSessionsLock = NSLock()
+    /// 明文 TCP 重查超时（秒，TC 截断回退）。UDP 重发
+    /// 策略见 Core DNSUpstreamPolicy（1/2/4 秒重发、
+    /// 6 秒截止）；上游列表逐个尝试，总耗时上限 ≈
+    /// 服务器数 × 截止，配置多个服务器时注意。
+    private let upstreamTCPTimeout: TimeInterval = 5
     private let dohTimeout: TimeInterval = 5
     /// DNS 响应缓存（key 含上游指纹|域名|类型，见
     /// cacheKeyPrefix；TTL 取响应最小 TTL 上限 3600s，
@@ -362,6 +370,10 @@ final class DNSService {
         self.dohSkipCertSession = URLSession(
             configuration: sessionConfig,
             delegate: SkipCertDelegate(), delegateQueue: nil)
+        self.dohSessions = [
+            "off": self.dohSession,
+            "off-skip": self.dohSkipCertSession,
+        ]
         for issue in config.issues {
             OrbitLog.warn(.dns, "DNS 配置：\(issue)")
         }
@@ -1700,10 +1712,17 @@ final class DNSService {
                           expectedID: UInt16,
                           skipCertVerification: Bool = false)
         async throws -> Data {
+        // DoT 是 TCP 连接：并用设置生效（本地 DoT 豁免，
+        // 见 Upstream.applyGenericParams）。
+        let dnsNode = ProxyNode(
+            name: "DNS", kind: .direct,
+            options: ["hybrid":
+                Upstream.currentHybridMode(node: nil)
+                    .rawValue])
         let conn = try await Upstream.tcpConnect(
             host: host, port: port, useTLS: true, tlsServerName: host,
             skipCertVerify: skipCertVerification,
-            tlsALPN: ["dot"])
+            tlsALPN: ["dot"], node: dnsNode)
         defer { conn.cancel() }
         let stream = NWConnectionStream(conn)
         var framed = Data([UInt8(query.count >> 8),
@@ -1741,9 +1760,48 @@ final class DNSService {
         return response
     }
 
+    /// 按当前并用模式取 DoH 会话（本地 DoH 主机
+    /// 不并用）。模式变化（切 SSID/改设置）即换会话，
+    /// 已建立连接不受影响。
+    private func dohSessionForQuery(
+        host: String, skipCertVerification: Bool) -> URLSession {
+        let mode = NetworkInterfacePolicy.isLocalTarget(host)
+            ? NetworkInterfacePolicy.HybridMode.off
+            : Upstream.currentHybridMode(node: nil)
+        let key = mode.rawValue
+            + (skipCertVerification ? "-skip" : "")
+        dohSessionsLock.lock()
+        defer { dohSessionsLock.unlock() }
+        if let existing = dohSessions[key] { return existing }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = dohTimeout
+        config.timeoutIntervalForResource = dohTimeout
+        config.connectionProxyDictionary = [:]
+        switch mode {
+        case .always:
+            config.multipathServiceType = .interactive
+        case .wifiAssist:
+            config.multipathServiceType = .handover
+        case .off:
+            config.multipathServiceType = .none
+        }
+        let session = skipCertVerification
+            ? URLSession(configuration: config,
+                         delegate: SkipCertDelegate(),
+                         delegateQueue: nil)
+            : URLSession(configuration: config)
+        dohSessions[key] = session
+        return session
+    }
+
     func invalidate() {
-        dohSession.invalidateAndCancel()
-        dohSkipCertSession.invalidateAndCancel()
+        dohSessionsLock.lock()
+        let sessions = Array(dohSessions.values)
+        dohSessions.removeAll()
+        dohSessionsLock.unlock()
+        for session in sessions {
+            session.invalidateAndCancel()
+        }
         // 断开前同步落盘最近一批记录（至多 flushBatch 条，
         // 控制停止耗时）；更旧积压丢弃并计数汇总。
         // 已排期的后台 flush 之后触发时缓冲为空、无操作。
@@ -1784,6 +1842,8 @@ final class DNSService {
 
     /// 明文 UDP 查询单个上游。NWConnection UDP 为「已连接」语义，
     /// 只接收该对端的报文，天然过滤杂包；再校验 ID 与 QR。
+    /// 无应答按 DNSUpstreamPolicy（1/2/4 秒）重发同一查询，
+    /// 到总截止仍无匹配应答判超时。
     private func queryUDP(server: DNSServerEndpoint, query: Data,
                           expectedID: UInt16) async throws -> Data {
         guard let port = NWEndpoint.Port(rawValue: server.port) else {
@@ -1796,7 +1856,8 @@ final class DNSService {
         return try await withCheckedThrowingContinuation { continuation in
             let once = OnceContinuation(continuation)
             // 超时兜底：NWConnection UDP 无内置超时，手动计时。
-            queue.asyncAfter(deadline: .now() + upstreamTimeout) {
+            queue.asyncAfter(
+                deadline: .now() + DNSUpstreamPolicy.udpResponseDeadline) {
                 once.resume(throwing: DNSError.timeout(
                     "\(server.host):\(server.port)"))
                 connection.cancel()
@@ -1804,12 +1865,24 @@ final class DNSService {
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    connection.send(content: query,
-                                    completion: .contentProcessed { error in
-                        if let error {
-                            once.resume(throwing: error)
-                        }
-                    })
+                    // 首发 + 1/2/4 秒无应答重发（已应答/已
+                    // 失败则跳过，不在取消的连接上空发）。
+                    let sendQuery = {
+                        guard !once.isResumed else { return }
+                        connection.send(
+                            content: query,
+                            completion: .contentProcessed { error in
+                                if let error {
+                                    once.resume(throwing: error)
+                                }
+                            })
+                    }
+                    sendQuery()
+                    for offset in DNSUpstreamPolicy.udpResendOffsets {
+                        queue.asyncAfter(
+                            deadline: .now() + offset,
+                            execute: sendQuery)
+                    }
                     Self.receiveMatching(connection: connection,
                                          expectedID: expectedID, once: once)
                 case .failed(let error):
@@ -1853,11 +1926,15 @@ final class DNSService {
         guard let port = NWEndpoint.Port(rawValue: server.port) else {
             throw DNSError.badResponse("端口无效：\(server.port)")
         }
+        let tcpParams = NWParameters.tcp
+        tcpParams.multipathServiceType =
+            Upstream.dnsMultipathServiceType(
+                targetHost: server.host)
         let connection = NWConnection(host: NWEndpoint.Host(server.host),
-                                      port: port, using: .tcp)
+                                      port: port, using: tcpParams)
         defer { connection.cancel() }
         let queue = Self.upstreamQueue
-        let timeout = upstreamTimeout * 2
+        let timeout = upstreamTCPTimeout
         return try await withCheckedThrowingContinuation { continuation in
             let once = OnceContinuation(continuation)
             queue.asyncAfter(deadline: .now() + timeout) {
@@ -1944,8 +2021,9 @@ final class DNSService {
         request.setValue("application/dns-message",
                          forHTTPHeaderField: "Accept")
         request.timeoutInterval = dohTimeout
-        let session = skipCertVerification
-            ? dohSkipCertSession : dohSession
+        let session = dohSessionForQuery(
+            host: url.host ?? "",
+            skipCertVerification: skipCertVerification)
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw DNSError.httpStatus(http.statusCode)

@@ -104,7 +104,14 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
                 )
             }
         }
-        // 派生绑定 SNI：host 为 IP 且未设 sni 时无 SNI 可绑。
+        // 派生绑定 SNI：sni=off 时无 SNI 可绑，明确报错
+        // 而非拿 "off"/校验名冒充派生输入。
+        if cfg.sni_is_off() {
+            return Err(
+                "trusttunnel client-random-auth-key 与 sni=off 不能组合（派生绑定 SNI）"
+                    .into(),
+            );
+        }
         if cfg.sni.is_empty()
             && cfg.host.parse::<std::net::IpAddr>().is_ok()
         {
@@ -114,14 +121,16 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
             );
         }
     }
-    // ALPN 若显式配置必须与传输一致，不静默改写。
+    // ALPN 显式配置优先（Surge 口径），但必须含本传输
+    // 必需值且协商结果须为该值，不静默改写。
     let expect = if is_http3(cfg) { "h3" } else { "h2" };
-    for alpn in &cfg.alpn {
-        if !alpn.eq_ignore_ascii_case(expect) {
-            return Err(format!(
-                "trusttunnel alpn={alpn} 与 protocol 不符（应为 {expect}）"
-            ));
-        }
+    if !cfg.alpn.is_empty()
+        && !cfg.alpn.iter().any(|a| a.eq_ignore_ascii_case(expect))
+    {
+        return Err(format!(
+            "trusttunnel alpn={} 不含 protocol 必需的 {expect}",
+            cfg.alpn.join(",")
+        ));
     }
     Ok(())
 }
@@ -585,30 +594,30 @@ pub fn first_der(chain: &[u8]) -> Option<&[u8]> {
 }
 
 fn tls_options(cfg: &NodeConfig) -> TlsOptions {
-    TlsOptions {
-        skip_cert_verify: cfg.skip_cert_verify,
-        pin_sha256: if cfg.pin_sha256.is_empty() {
-            None
-        } else {
-            parse_pin_sha256(&cfg.pin_sha256)
-        },
-        // tt:// certificate 标签是拼接 DER 链；叶子 pin
-        // 只取链首证书（完整链校验未实现，见文件头限制）。
-        cert_der: if cfg.cert_der_b64.is_empty() {
-            None
-        } else {
-            crate::snell::base64_decode(&cfg.cert_der_b64)
-                .and_then(|der| first_der(&der).map(|d| d.to_vec()))
-        },
-        alpn: vec![if is_http3(cfg) {
-            b"h3".to_vec()
-        } else {
-            b"h2".to_vec()
-        }],
-        // 每次 dial 现算 crafted random（前半/未掩码位
-        // 每连接随机）；validate_config 已保证可解析。
-        client_random: crafted_client_random(cfg).ok().flatten(),
+    // sni=off/预期证书名/pin 统一走 from_node；ALPN
+    // 显式优先、缺省按传输 h2/h3。http2 为 TCP 类 TLS，
+    // 按 client-fingerprint 塑形；http3 为 QUIC，忽略
+    // 指纹（Surge 口径）。
+    let expect = if is_http3(cfg) { "h3" } else { "h2" };
+    let alpn = if cfg.alpn.is_empty() {
+        vec![expect.as_bytes().to_vec()]
+    } else {
+        cfg.alpn.iter().map(|a| a.as_bytes().to_vec()).collect()
+    };
+    let mut opts = TlsOptions::from_node(cfg, alpn);
+    if is_http3(cfg) {
+        opts.apply_fingerprint = false;
     }
+    // tt:// certificate 标签是拼接 DER 链；叶子 pin
+    // 只取链首证书（完整链校验未实现，见文件头限制）。
+    if !cfg.cert_der_b64.is_empty() {
+        opts.cert_der = crate::snell::base64_decode(&cfg.cert_der_b64)
+            .and_then(|der| first_der(&der).map(|d| d.to_vec()));
+    }
+    // 每次 dial 现算 crafted random（前半/未掩码位
+    // 每连接随机）；validate_config 已保证可解析。
+    opts.client_random = crafted_client_random(cfg).ok().flatten();
+    opts
 }
 
 /// 按 client-random-prefix/auth-key 构造本连接的 TLS
@@ -637,7 +646,9 @@ pub fn crafted_client_random(
         .ok_or("trusttunnel client-random-auth-key 应为 hex")?;
     Ok(Some(client_random_with_auth_key(
         &auth_key,
-        cfg.server_name(),
+        cfg.sni_name().ok_or(
+            "trusttunnel client-random-auth-key 与 sni=off 不能组合",
+        )?,
         random,
     )?))
 }
@@ -808,7 +819,7 @@ async fn dial_h2(cfg: NodeConfig) -> Result<Session, String> {
     // 不走此路，QUIC underlying 需 UDP 中继面）。
     let tcp = crate::chain::dial_tcp(&cfg, &cfg.host, cfg.port).await?;
     let stream =
-        crate::tls_client::tls_wrap(tcp, cfg.server_name(), &opts).await?;
+        crate::tls_client::tls_wrap(tcp, cfg.tls_connect_name(), &opts).await?;
     if let Some(alpn) = stream.get_ref().1.alpn_protocol() {
         if alpn != b"h2" {
             return Err(format!(
@@ -847,7 +858,10 @@ async fn dial_h3(
     let addrs = crate::dns_cache::lookup(&cfg.host, cfg.port).await?;
     let addr = addrs[0];
     let opts = tls_options(&cfg);
-    let tls = crate::tls_client::build_rustls_config(&opts);
+    let tls = crate::tls_client::build_rustls_config_with_ech(
+        &opts,
+        crate::quic_client::ech_mode(&cfg)?,
+    )?;
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(
         (*tls).clone(),
     )
@@ -895,7 +909,7 @@ async fn dial_h3(
     let conn = tokio::time::timeout(
         IO_TIMEOUT,
         endpoint
-            .connect_with(client, addr, cfg.server_name())
+            .connect_with(client, addr, cfg.tls_connect_name())
             .map_err(|e| format!("trusttunnel QUIC 连接发起失败：{e}"))?,
     )
     .await

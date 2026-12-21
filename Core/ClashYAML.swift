@@ -50,6 +50,25 @@ public enum ClashYAML {
                     continue
                 }
             }
+            // alpn 块列表：
+            //   alpn:
+            //     - h2
+            //     - http/1.1
+            if line == "alpn:" {
+                current["__alpn_list"] = ""
+                continue
+            }
+            if current["__alpn_list"] != nil,
+               line.hasPrefix("- ") {
+                let item = String(line.dropFirst(2))
+                    .trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(
+                        in: CharacterSet(charactersIn: "\"'"))
+                let existing = current["__alpn_list"] ?? ""
+                current["__alpn_list"] = existing.isEmpty
+                    ? item : existing + "," + item
+                continue
+            }
             // 嵌套字段（ws-opts.headers.Host 等）拍平为 key.subkey
             applyKeyValue(line, into: &current)
         }
@@ -126,6 +145,47 @@ public enum ClashYAML {
             options["sni"] = sni
         }
         if bool("udp") { options["udp-relay"] = "true" }
+        // TLS 通用：client-fingerprint（Clash 值多为
+        // chrome/safari 等浏览器名，按 Surge fp 映射）、
+        // alpn（flow 列表或块列表）、证书 pin、预期证书名。
+        if let fingerprint = fields["client-fingerprint"] {
+            guard let mapped = TLSFingerprint.mapShareLinkFP(
+                fingerprint) else { return nil }
+            if !mapped.isEmpty {
+                options["client-fingerprint"] = mapped
+            }
+        }
+        if let alpn = fields["__alpn_list"], !alpn.isEmpty {
+            options["alpn"] = alpn
+        } else if let alpn = fields["alpn"] {
+            let cleaned = alpn
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "[]"))
+                .split(separator: ",")
+                .map {
+                    $0.trimmingCharacters(in: .whitespaces)
+                        .trimmingCharacters(
+                            in: CharacterSet(
+                                charactersIn: "\"'"))
+                }
+                .filter { !$0.isEmpty }
+                .joined(separator: ",")
+            if !cleaned.isEmpty { options["alpn"] = cleaned }
+        }
+        if let pin = fields["fingerprint"] {
+            options["server-cert-fingerprint-sha256"] = pin
+        }
+        if let verify = fields["server-cert-verify-name"]
+            ?? fields["vcn"] {
+            options["server-cert-verify-name"] = verify
+        }
+        if let ech = fields["ech-config"] ?? fields["ech"] {
+            if ["true", "1", "yes"].contains(ech.lowercased()) {
+                options["ech"] = "true"
+            } else {
+                options["ech-config"] = ech
+            }
+        }
         switch type {
         case "ss", "shadowsocks":
             guard let cipher = fields["cipher"],
@@ -159,11 +219,18 @@ public enum ClashYAML {
                     options["grpc-service-name"] = svc
                 }
             }
-            if let pbk = fields["public-key"] {
+            if let pbk = fields["public-key"]
+                ?? fields["reality-public-key"] {
                 options["reality"] = "true"
+                options["security"] = "reality"
                 options["pbk"] = pbk
-                if let sid = fields["short-id"] {
+                if let sid = fields["short-id"]
+                    ?? fields["reality-short-id"] {
                     options["sid"] = sid
+                }
+                if let mldsa = fields["mldsa65-verify"]
+                    ?? fields["reality-mldsa65-verify"] {
+                    options["reality-mldsa65-verify"] = mldsa
                 }
             }
             return ProxyNode(name: name, kind: .vless, host: server,
@@ -187,6 +254,11 @@ public enum ClashYAML {
             if let obfsPassword = fields["obfs-password"] {
                 options["obfs-password"] = obfsPassword
             }
+            if let ports = fields["ports"] {
+                options["port-range"] = ports
+            }
+            if let up = fields["up"] { options["up"] = up }
+            if let down = fields["down"] { options["down"] = down }
             return ProxyNode(name: name, kind: .hysteria2, host: server,
                              port: port, password: password,
                              options: options)
@@ -220,9 +292,27 @@ public enum ClashYAML {
                              username: fields["username"],
                              password: fields["password"], options: options)
         case "socks5":
-            return ProxyNode(name: name, kind: .socks5, host: server,
-                             port: port, username: fields["username"],
-                             password: fields["password"], options: options)
+            return ProxyNode(
+                name: name, kind: bool("tls") ? .socks5TLS : .socks5,
+                host: server, port: port,
+                username: fields["username"],
+                password: fields["password"], options: options)
+        case "anytls":
+            guard let password = fields["password"] else { return nil }
+            return ProxyNode(name: name, kind: .anytls, host: server,
+                             port: port, password: password,
+                             options: options)
+        case "masque":
+            if let hopping = fields["port-hopping"] {
+                options["port-hopping"] = hopping
+            }
+            if let interval = fields["port-hopping-interval"] {
+                options["port-hopping-interval"] = interval
+            }
+            return ProxyNode(
+                name: name, kind: .masque, host: server, port: port,
+                username: fields["username"],
+                password: fields["password"], options: options)
         default:
             return nil
         }

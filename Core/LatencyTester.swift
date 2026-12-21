@@ -55,6 +55,22 @@ public enum LatencyTester {
         return fallback
     }
 
+    /// WireGuard 是否应以握手延迟测速：节点未写
+    /// test-url 且段内未配 dns-server 时，经代理
+    /// HTTP 测速需在隧道内解析测试域名（无 DNS
+    /// 只能本地解析泄漏/失败），改测握手延迟
+    /// （Surge 语义）。写了 test-url 或 dns-server
+    /// 则照常 HTTP 测速。
+    public static func wireGuardUsesHandshakeProbe(
+        node: ProxyNode) -> Bool {
+        guard node.kind == .wireguard else { return false }
+        let testURL = node.option("test-url")?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        let dns = node.option("wg-dns-server")?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        return testURL.isEmpty && dns.isEmpty
+    }
+
     /// 节点 test-url 优先于组 test-url；无效回退组/默认。
     static func effectiveTestURL(node: ProxyNode,
                                  groupURL: String?) -> String {
@@ -81,6 +97,12 @@ public enum LatencyTester {
         }
         let timeout = effectiveTimeout(
             node: node, fallback: requestedTimeout)
+        if wireGuardUsesHandshakeProbe(node: node) {
+            return try? await RustProtocols
+                .probeWireGuardHandshake(
+                    node: node,
+                    timeout: min(max(timeout, 0.5), 30))
+        }
         if !tcpProbeApplicable(kind: node.kind) {
             var url = effectiveTestURL(node: node, groupURL: nil)
             if url.lowercased().hasPrefix("https://") {
@@ -134,6 +156,12 @@ public enum LatencyTester {
         // 节点 test-url / test-timeout 优先于组配置。
         let timeout = effectiveTimeout(
             node: node, fallback: requestedTimeout)
+        if wireGuardUsesHandshakeProbe(node: node) {
+            return try? await RustProtocols
+                .probeWireGuardHandshake(
+                    node: node,
+                    timeout: min(max(timeout, 0.5), 30))
+        }
         let url = effectiveTestURL(node: node, groupURL: testURL)
         switch mode {
         case .tcp:

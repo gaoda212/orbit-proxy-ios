@@ -149,7 +149,33 @@ public enum WebViewScriptHost {
       httpSeq: 0, logTruncated: false};
     (function() {
       var O = window.__orbit;
-      function logLine(args) {
+      function formatArg(a) {
+        if (typeof a === "string") { return a; }
+        if (a instanceof Error) {
+          return (a.name || "Error") + ": " + (a.message || "");
+        }
+        if (a === undefined) { return "undefined"; }
+        if (typeof a === "function" || typeof a === "symbol"
+            || typeof a === "bigint") { return String(a); }
+        try {
+          var seen = (typeof WeakSet !== "undefined")
+            ? new WeakSet() : null;
+          var text = JSON.stringify(a, function(k, val) {
+            if (val instanceof Error) {
+              return (val.name || "Error") + ": "
+                + (val.message || "");
+            }
+            if (typeof val === "bigint") { return String(val); }
+            if (val && typeof val === "object" && seen) {
+              if (seen.has(val)) { return "[Circular]"; }
+              seen.add(val);
+            }
+            return val;
+          });
+          return text === undefined ? String(a) : text;
+        } catch (e) { return String(a); }
+      }
+      function logLine(args, level) {
         if (O.logs.length >= 500) {
           if (!O.logTruncated) {
             O.logTruncated = true;
@@ -159,18 +185,56 @@ public enum WebViewScriptHost {
         }
         var parts = [];
         for (var i = 0; i < args.length; i++) {
-          var a = args[i];
-          parts.push(typeof a === "string" ? a
-            : (function(){ try {
-                return JSON.stringify(a);
-              } catch (e) { return String(a); } })());
+          parts.push(formatArg(args[i]));
         }
-        O.logs.push(parts.join(" ").slice(0, 2048));
+        var prefix = (level === "warn" || level === "error"
+                      || level === "debug")
+          ? "[" + level + "] " : "";
+        O.logs.push((prefix + parts.join(" ")).slice(0, 2048));
       }
       ["log", "info", "warn", "error", "debug"].forEach(
         function(level) {
-          console[level] = function() { logLine(arguments); };
+          console[level] = function() {
+            logLine(arguments, level);
+          };
         });
+      // 二进制 body 编码：ArrayBuffer/TypedArray/DataView
+      // 只取视图范围（byteOffset..+byteLength），普通数字
+      // 数组按字节；其余返回 null（走文本/JSON 路径）。
+      function bytesBase64(v) {
+        var view = null;
+        if (typeof ArrayBuffer !== "undefined"
+            && ArrayBuffer.isView && ArrayBuffer.isView(v)) {
+          view = new Uint8Array(v.buffer, v.byteOffset,
+                                v.byteLength);
+        } else if (v instanceof ArrayBuffer) {
+          view = new Uint8Array(v);
+        } else if (Array.isArray(v)) {
+          for (var i = 0; i < v.length; i++) {
+            if (typeof v[i] !== "number" || !isFinite(v[i])) {
+              return null;
+            }
+          }
+          view = Uint8Array.from(v);
+        } else {
+          return null;
+        }
+        var binary = "";
+        for (var j = 0; j < view.length; j += 8192) {
+          binary += String.fromCharCode.apply(
+            null, view.subarray(j, j + 8192));
+        }
+        return btoa(binary);
+      }
+      function encodeBodyField(obj, key) {
+        if (!obj || typeof obj !== "object") { return obj; }
+        var encoded = bytesBase64(obj[key]);
+        if (encoded === null) { return obj; }
+        var copy = {};
+        for (var k in obj) { copy[k] = obj[k]; }
+        copy[key] = {__orbitBytesBase64: encoded};
+        return copy;
+      }
       window.$done = function(value) {
         if (O.hasDone) {
           logLine(["重复 $done 已忽略（只认第一次）"]);
@@ -178,8 +242,19 @@ public enum WebViewScriptHost {
         }
         O.hasDone = true;
         try {
-          O.done = JSON.stringify(
-            value === undefined ? null : value);
+          var payload = value === undefined ? null : value;
+          payload = encodeBodyField(payload, "body");
+          if (payload && typeof payload === "object"
+              && payload.response) {
+            var withResponse = {};
+            for (var k in payload) {
+              withResponse[k] = payload[k];
+            }
+            withResponse.response = encodeBodyField(
+              payload.response, "body");
+            payload = withResponse;
+          }
+          O.done = JSON.stringify(payload);
         } catch (e) {
           O.error = "$done 参数不可序列化：" + e;
         }
@@ -211,19 +286,40 @@ public enum WebViewScriptHost {
           return v === undefined ? null : v;
         },
         write: function(value, key) {
+          // 显式 key 含 "/" 非法（缺省 key 本身是
+          // script-path 可含 "/"，不在此列）：失败
+          // 返回 false，不假装已写（原生写回亦拒绝）。
+          if (key !== undefined && key !== null && key !== ""
+              && String(key).indexOf("/") !== -1) {
+            return false;
+          }
           var k = storeKey(key);
           if (value === null || value === undefined) {
             O.storeWrites[k] = null;
             return true;
           }
-          var text = typeof value === "string" ? value
-            : (typeof value === "object"
-               ? JSON.stringify(value) : String(value));
-          if (text.length > 4 * 1024 * 1024) { return false; }
+          var text;
+          if (typeof value === "string") {
+            text = value;
+          } else {
+            // 非字符串一律 JSON 化；循环引用/BigInt
+            // 抛错、函数/Symbol 结果 undefined：
+            // 失败返回 false 且不改原值。
+            try { text = JSON.stringify(value); }
+            catch (e) { return false; }
+            if (text === undefined) { return false; }
+          }
+          var byteLength = unescape(
+            encodeURIComponent(text)).length;
+          if (byteLength > 4 * 1024 * 1024) { return false; }
           O.storeWrites[k] = text;
           return true;
         },
         remove: function(key) {
+          if (key !== undefined && key !== null && key !== ""
+              && String(key).indexOf("/") !== -1) {
+            return false;
+          }
           O.storeWrites[storeKey(key)] = null;
           return true;
         }
@@ -290,14 +386,27 @@ public enum WebViewScriptHost {
             binary: !!opts["binary-mode"]};
           var body = opts.body;
           var bodyText = null;
+          var bodyBase64 = null;
+          var bodyIsJSON = false;
           if (body !== undefined && body !== null) {
-            bodyText = typeof body === "string" ? body
-              : JSON.stringify(body);
+            bodyBase64 = bytesBase64(body);
+            if (bodyBase64 === null) {
+              if (typeof body === "string") {
+                bodyText = body;
+              } else {
+                try {
+                  bodyText = JSON.stringify(body);
+                  bodyIsJSON = bodyText !== undefined;
+                } catch (e) { bodyText = String(body); }
+              }
+            }
           }
           O.httpQueue.push({id: id, method: method,
             url: String(opts.url || opts.URL || ""),
             headers: opts.headers || {},
             body: bodyText,
+            bodyBase64: bodyBase64,
+            bodyIsJSON: bodyIsJSON,
             timeout: Number(opts.timeout) || 0,
             insecure: !!opts.insecure,
             autoRedirect: opts["auto-redirect"] !== false});
@@ -617,6 +726,8 @@ public enum WebViewScriptHost {
             var url: String
             var headers: [String: String]
             var body: String?
+            var bodyData: Data?
+            var bodyIsJSON = false
             var timeout: TimeInterval
             var insecure: Bool
             var autoRedirect: Bool
@@ -638,6 +749,11 @@ public enum WebViewScriptHost {
                     }
                 } ?? [:]
                 self.body = json["body"] as? String
+                if let base64 = json["bodyBase64"] as? String {
+                    self.bodyData = Data(base64Encoded: base64)
+                }
+                self.bodyIsJSON = json["bodyIsJSON"] as? Bool
+                    ?? false
                 self.timeout = (json["timeout"] as? NSNumber)?
                     .doubleValue ?? 0
                 self.insecure = json["insecure"] as? Bool
@@ -670,10 +786,21 @@ public enum WebViewScriptHost {
                 urlRequest.setValue(
                     value, forHTTPHeaderField: key)
             }
-            if let body = request.body,
-               request.method != "GET",
+            if request.method != "GET",
                request.method != "HEAD" {
-                urlRequest.httpBody = Data(body.utf8)
+                if let bodyData = request.bodyData {
+                    urlRequest.httpBody = bodyData
+                } else if let body = request.body {
+                    urlRequest.httpBody = Data(body.utf8)
+                    if request.bodyIsJSON,
+                       !request.headers.keys.contains(where: {
+                           $0.lowercased() == "content-type"
+                       }) {
+                        urlRequest.setValue(
+                            "application/json",
+                            forHTTPHeaderField: "Content-Type")
+                    }
+                }
             }
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest =

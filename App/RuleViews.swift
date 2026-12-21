@@ -546,7 +546,8 @@ struct RuleEditorView: View {
     private var policyCandidates: [String] {
         var items = ["DIRECT", "REJECT", "REJECT-TINYGIF",
                      "REJECT-DICT", "REJECT-200", "REJECT-IMG",
-                     "REJECT-DROP", "REJECT-NO-DROP", "CELLULAR"]
+                     "REJECT-DROP", "REJECT-NO-DROP", "CELLULAR",
+                     "CELLULAR-ONLY", "HYBRID", "NO-HYBRID"]
         items += state.profile.groups.map(\.name)
         items += state.profile.proxies.map(\.name)
         if !items.contains(policy) { items.append(policy) }

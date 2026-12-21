@@ -413,7 +413,7 @@ struct RewriteEditorListView: View {
                         title: "Header 重写", section: "Header Rewrite",
                         systemImage: "text.badge.plus", tint: .teal,
                         example: "http-request ^https?://example\\.com header-add X-Test value",
-                        footer: "格式：阶段 URL正则 操作 头名 [值]，操作为 header-add/header-del/header-replace。")
+                        footer: "格式：阶段 URL正则 操作 头名 [值]，操作为 header-add/header-del/header-replace/header-replace-regex（后者为 头名 查找正则 替换模板，含空格时双引号包裹）。")
                 } label: {
                     detailLabel("Header 重写",
                                 systemImage: "text.badge.plus", tint: .teal,
@@ -424,7 +424,7 @@ struct RewriteEditorListView: View {
                         title: "Body 重写", section: "Body Rewrite",
                         systemImage: "doc.text.magnifyingglass", tint: .teal,
                         example: "http-response ^https://example\\.com value abc",
-                        footer: "格式：阶段 URL正则 查找正则 替换文本；支持 http-response-jq 变体。")
+                        footer: "格式：阶段 URL正则 查找正则 替换文本，可在一行写多组查找/替换（依次应用，含空格时双引号包裹）；支持 http-response-jq 变体。")
                 } label: {
                     detailLabel("Body 重写",
                                 systemImage: "doc.text.magnifyingglass",
@@ -923,8 +923,8 @@ struct GeneralSettingsEditorView: View {
         ("auto-suspend", "自动挂起"),
         ("allow-wifi-access", "允许 Wi-Fi 访问"),
         ("allow-hotspot-access", "允许热点访问"),
-        ("wifi-assist", "Wi-Fi Assist"),
-        ("all-hybrid", "全 Hybrid"),
+        ("wifi-assist", "Wi-Fi Assist（Wi-Fi 不佳时蜂窝辅助）"),
+        ("all-hybrid", "全 Hybrid（始终 Wi-Fi+蜂窝并用）"),
         ("hide-vpn-icon", "隐藏 VPN 图标（iOS 不支持）"),
         ("include-all-networks", "包含所有网络"),
         ("include-local-networks", "包含本地网络"),
@@ -1158,7 +1158,7 @@ struct NamedSectionEntriesView: View {
                 title: section, section: section,
                 systemImage: "lock.shield", tint: .teal,
                 example: "private-key = <base64 私钥>\nself-ip = 10.0.0.2\npeer = (public-key = <base64 公钥>, allowed-ips = \"0.0.0.0/0, ::/0\", endpoint = vpn.example.com:51820, keepalive = 25)",
-                footer: "键：private-key / self-ip / self-ip-v6 / dns-server / mtu / allow-peer-access / listen-port；peer = (public-key, allowed-ips, endpoint, preshared-key, keepalive) 可多行。列表已遮罩密钥。节点以 section-name=\(section.dropFirst(kind.count + 1)) 引用本段；保存后热重载，改密钥/端点建议重启连接。",
+                footer: "键：private-key / self-ip / self-ip-v6 / dns-server / mtu / allow-peer-access / accept-incoming / peer-passthrough-ports / listen-port；peer = (public-key, allowed-ips, endpoint, preshared-key, keepalive) 可多行，多 peer 按 allowed-ips 最长前缀路由。allow-peer-access 允许 peer 访问本机直通端口服务；accept-incoming 允许 peer 入站到其它目的并按 [Rule] 处理；listen-port 为服务端监听端口。列表已遮罩密钥。节点以 section-name=\(section.dropFirst(kind.count + 1)) 引用本段；保存后热重载，未变更的 WireGuard 保持连接，改密钥/端点建议重启连接。",
                 allowToggle: false, allowReorder: false,
                 maskValues: true)
         case "tailscale":
@@ -1167,7 +1167,7 @@ struct NamedSectionEntriesView: View {
                 systemImage: "point.3.connected.trianglepath.dotted",
                 tint: .indigo,
                 example: "auth-key = tskey-auth-example\ncontrol-url = https://headscale.example.com\nhostname = orbit-ios",
-                footer: "键：auth-key / control-url / hostname / accept-routes / exit-node / dns-server / mtu / allow-peer-access / listen-port / ephemeral / tags。列表已遮罩 auth-key。节点以 section-name=\(section.dropFirst(kind.count + 1)) 引用本段；保存后热重载，改身份/控制面建议重启连接。",
+                footer: "键：auth-key / control-url / hostname / accept-routes / exit-node / dns-server / mtu / allow-peer-access / accept-incoming / peer-passthrough-ports / listen-port / ephemeral / tags / idle-timeout（空闲超时秒，0 不回收；旧名 idle-keepalive 兼容）。allow-peer-access 允许 peer 访问本机直通端口服务；accept-incoming 允许 peer 入站到其它目的并按 [Rule] 处理；listen-port 为直连监听端口。列表已遮罩 auth-key。节点以 section-name=\(section.dropFirst(kind.count + 1)) 引用本段；保存后热重载，改身份/控制面建议重启连接。",
                 allowToggle: false, allowReorder: false,
                 maskValues: true)
         default:

@@ -27,6 +27,10 @@ pub enum ProtocolKind {
     /// 仅作 underlying-proxy 前置（SOCKS5 / HTTP CONNECT）。
     Socks5,
     Http,
+    /// 仅作 underlying-proxy 前置：直连类内置策略
+    /// （CELLULAR/CELLULAR-ONLY/HYBRID/NO-HYBRID/
+    /// DIRECT），以 bind_ip 源地址绑定近似接口选择。
+    Direct,
 }
 
 /// WireGuard peer（Surge [WireGuard] 段 peer=(...) 或内联参数）。
@@ -68,9 +72,26 @@ pub struct NodeConfig {
     /// TUIC UUID（带连字符或 32 hex）。
     #[serde(default)]
     pub uuid: String,
-    /// TLS SNI；空则用 host。
+    /// TLS SNI；空则用 host；"off" = 不发送 SNI 扩展，
+    /// 证书仍按 cert_verify_name（未设则 host）校验
+    /// （Surge sni=off 语义，见 tls_connect_name）。
     #[serde(default)]
     pub sni: String,
+    /// 预期证书名（Surge server-cert-verify-name）；空 =
+    /// 按 SNI（sni=off 时按 host）校验。非空时证书链
+    /// 名称校验改用此名，SNI 仍按 sni 字段发送。
+    #[serde(default)]
+    pub cert_verify_name: String,
+    /// TLS 客户端指纹（Surge client-fingerprint）：
+    /// ""/"auto"（缺省，当前 = Apple）/"apple-26"/
+    /// "chromium-155"/"none"。仅 TCP 类 TLS 代理生效；
+    /// QUIC 协议自建 ClientHello、忽略此项。Rust 路径
+    /// 以 rustls provider 塑形（套件/组/sigalgs 顺序与
+    /// Ed25519 声明），扩展集与顺序无法与 Apple/
+    /// BoringSSL 逐字节一致，不冒充 uTLS；Swift 系统
+    /// TLS 路径才是真 Apple 指纹（见 tls_client.rs）。
+    #[serde(default)]
+    pub client_fingerprint: String,
     #[serde(default)]
     pub skip_cert_verify: bool,
     /// Hysteria2 pinSHA256：叶子证书 SHA-256（hex，可带冒号）。
@@ -78,11 +99,20 @@ pub struct NodeConfig {
     pub pin_sha256: String,
     #[serde(default)]
     pub alpn: Vec<String>,
-    /// Hysteria2 obfs 类型："" 或 "salamander"；其余明确报错。
+    /// Hysteria2 obfs 类型："" / "salamander" / "gecko"
+    /// （Surge gecko-password/salamander-password 由
+    /// Swift 归一到此二字段）；其余明确报错。
     #[serde(default)]
     pub obfs: String,
     #[serde(default)]
     pub obfs_password: String,
+    /// Gecko 分片包长下限/上限（官方 minPacketSize/
+    /// maxPacketSize，缺省 512/1200，上限 ≤2048）；
+    /// 0 = 缺省。仅 obfs=gecko 可设。
+    #[serde(default)]
+    pub gecko_min_packet_size: u32,
+    #[serde(default)]
+    pub gecko_max_packet_size: u32,
     /// 带宽（bytes/s），0=未知。down 经 Hysteria-CC-RX 广告；
     /// up 作 Brutal 固定速率（cc=brutal 或 cc 空且 up>0）。
     #[serde(default)]
@@ -157,6 +187,25 @@ pub struct NodeConfig {
     pub wg_peer_ports: Vec<u16>,
     #[serde(default)]
     pub wg_listen_port: u16,
+    /// accept-incoming：peer 入站 TCP（目的非本机）
+    /// 交 Swift 按 [Rule] 处理（Event::Inbound），
+    /// 与 allow-peer-access（转本机服务）独立。
+    #[serde(default)]
+    pub wg_accept_incoming: bool,
+    /// 出口接口源地址绑定（CELLULAR 等上一跳/节点
+    /// interface=cellular 由 Swift 解析接口地址填入）；
+    /// 空=不绑定。bind_fallback=true 为偏好语义
+    /// （CELLULAR：绑定失败/建连失败回退默认路由），
+    /// false 为必需语义（CELLULAR-ONLY：失败即报错）。
+    #[serde(default)]
+    pub bind_ip: String,
+    #[serde(default)]
+    pub bind_fallback: bool,
+    /// 必需接口（CELLULAR-ONLY/interface 无
+    /// allow-other-interface）：bind_ip 为空（接口
+    /// 不可用）时报错，不静默默认路由直连。
+    #[serde(default)]
+    pub bind_required: bool,
     // MARK: TrustTunnel（批次 D）
     /// TrustTunnel Basic 认证用户名（password 复用上方字段）。
     #[serde(default)]
@@ -245,6 +294,20 @@ pub struct NodeConfig {
     /// 直连 UDP 本地端口，0=随机。
     #[serde(default)]
     pub listen_port: u16,
+    /// peer-passthrough-ports：allow-peer-access
+    /// 开放的本机 TCP/UDP 端口列表；空=默认常用集。
+    #[serde(default)]
+    pub peer_ports: Vec<u16>,
+    /// accept-incoming：peer 入站 TCP（目的非本机）
+    /// 交 Swift 按 [Rule] 处理，与 allow-peer-access
+    /// 独立（见 wg_accept_incoming）。
+    #[serde(default)]
+    pub accept_incoming: bool,
+    /// 空闲超时秒（idle-timeout，旧名 idle-keepalive 由
+    /// Swift 侧兼容映射）：引擎无活动超过该时长自动停机
+    /// 回收，下次连接重建；0=不回收（常驻）。
+    #[serde(default)]
+    pub ts_idle_timeout: u64,
     // MARK: VLESS REALITY（完整握手，reality_tls.rs）
     /// REALITY 服务端静态公钥 pbk（base64url 32 字节）。
     #[serde(default)]
@@ -256,9 +319,19 @@ pub struct NodeConfig {
     #[serde(default)]
     pub reality_spx: String,
     /// REALITY 指纹 fp（chrome/firefox/safari/ios/android/
-    /// edge/360/qq/random/randomized，空=chrome）。
+    /// edge/360/qq/random/randomized）；空时按
+    /// client_fingerprint 映射（auto/apple-26/none →
+    /// safari，chromium-155 → chrome；Surge 语义）。
     #[serde(default)]
     pub reality_fp: String,
+    /// REALITY ML-DSA-65 校验公钥（Surge
+    /// reality-mldsa65-verify / 分享链接 pqv，base64
+    /// 或 base64url，解码须为 1952 字节）。非空时服务端
+    /// 临时证书首个扩展须携带 ML-DSA-65 签名并验通，
+    /// 缺失/不符一律握手失败（fail-closed）；空 = 不校验
+    /// （与未启用 mldsa65Seed 的服务端兼容）。
+    #[serde(default)]
+    pub reality_mldsa65_verify: String,
     /// VLESS flow："" / "xtls-rprx-vision" /
     /// "xtls-rprx-vision-udp443"（线格式同 vision，仅
     /// 本地放行 UDP/443，见 reality_tls::normalize_flow）。
@@ -289,9 +362,13 @@ pub struct NodeConfig {
     pub ws_path: String,
     #[serde(default)]
     pub ws_host: String,
-    /// Trojan/VMess security：""/none/tls。
+    /// Trojan/VMess/VLESS security：""/none/tls。
     #[serde(default)]
     pub security: String,
+    /// https / socks5-tls 主节点（或前置）的 TLS 层开关；
+    /// 指纹/ALPN/SNI 语义与 TCP 类 TLS 一致。
+    #[serde(default)]
+    pub tls: bool,
     /// VMess 加密：aes-128-gcm/chacha20-poly1305/none。
     #[serde(default)]
     pub vmess_security: String,
@@ -385,6 +462,7 @@ impl NodeConfig {
                 ))
             }
         }
+        self.validate_common_tls()?;
         self.validate_shadow_tls()?;
         match self.protocol {
             ProtocolKind::Hysteria2 => {
@@ -410,6 +488,25 @@ impl NodeConfig {
                     && parse_pin_sha256(&self.pin_sha256).is_none()
                 {
                     return Err("pinSHA256 应为 32 字节证书哈希的 hex".into());
+                }
+                // Gecko 包长界（官方：min 缺省 512、max 缺省
+                // 1200、max ≤2048 且 max ≥ min）。
+                if self.gecko_min_packet_size != 0
+                    || self.gecko_max_packet_size != 0
+                {
+                    if !self.obfs.eq_ignore_ascii_case("gecko") {
+                        return Err(
+                            "gecko-min/max-packet-size 仅 obfs=gecko 可设"
+                                .into(),
+                        );
+                    }
+                    let min = self.gecko_min_effective();
+                    let max = self.gecko_max_effective();
+                    if min < 64 || max > 2048 || max < min {
+                        return Err(format!(
+                            "gecko 包长界无效：min={min} max={max}（须 64≤min≤max≤2048）"
+                        ));
+                    }
                 }
             }
             ProtocolKind::Tuic => {
@@ -525,17 +622,67 @@ impl NodeConfig {
                 crate::masque::validate_config(self)?;
             }
             ProtocolKind::Vless => {
-                // 仅 REALITY 安全层走 Rust（普通 TLS/明文 VLESS
-                // 由 Swift 实现，不经此配置）。
                 if parse_uuid(&self.uuid).is_none() {
                     return Err("vless 节点缺少有效 uuid".into());
                 }
+                if self.reality_pbk.trim().is_empty() {
+                    // 普通 VLESS（明文/TLS/WS/gRPC）：Swift
+                    // 路径为 Apple 指纹；Chromium/none 指纹
+                    // 经此 Rust 路径塑形。
+                    match self.security.to_ascii_lowercase().as_str() {
+                        "" | "none" | "tls" => {}
+                        other => {
+                            return Err(format!(
+                                "vless security={other} 未实现（无 pbk 时支持 none/tls，REALITY 需 reality-public-key）"
+                            ))
+                        }
+                    }
+                    match self.transport.to_ascii_lowercase().as_str() {
+                        "" | "tcp" | "ws" | "websocket" | "grpc"
+                        | "gun" => {}
+                        other => {
+                            return Err(format!(
+                                "vless transport={other} 未实现（支持 tcp/ws/grpc）"
+                            ))
+                        }
+                    }
+                    if !self.reality_mldsa65_verify.trim().is_empty() {
+                        return Err(
+                            "reality-mldsa65-verify 需配合 REALITY 公钥"
+                                .into(),
+                        );
+                    }
+                    match self.flow.to_ascii_lowercase().as_str() {
+                        "" => {}
+                        "xtls-rprx-vision"
+                        | "xtls-rprx-vision-udp443" => {
+                            return Err(
+                                "vless Vision flow 在普通 TLS Rust 路径未实现（请用 REALITY 或 Apple 指纹 Swift 路径）"
+                                    .into(),
+                            );
+                        }
+                        other => {
+                            return Err(format!(
+                                "vless flow={other} 未实现"
+                            ))
+                        }
+                    }
+                } else {
                 crate::reality::parse_public_key(&self.reality_pbk)
                     .map_err(|e| e.to_string())?;
                 crate::reality::parse_short_id(&self.reality_sid)
                     .map_err(|e| e.to_string())?;
                 if self.sni.is_empty() {
                     return Err("vless REALITY 节点缺少 sni（借用站点域名）".into());
+                }
+                if self.sni_is_off() {
+                    return Err(
+                        "vless REALITY 不支持 sni=off（SNI 须为服务端借用站点域名）"
+                            .into(),
+                    );
+                }
+                if !self.reality_mldsa65_verify.trim().is_empty() {
+                    decode_mldsa65_verify(&self.reality_mldsa65_verify)?;
                 }
                 match self.reality_fp.to_ascii_lowercase().as_str() {
                     "" | "chrome" | "firefox" | "safari" | "ios"
@@ -581,6 +728,7 @@ impl NodeConfig {
                             "vless REALITY transport={other} 未实现（支持 tcp/grpc）"
                         ))
                     }
+                }
                 }
             }
             ProtocolKind::Ss => {
@@ -728,6 +876,8 @@ impl NodeConfig {
                 );
             }
             ProtocolKind::Socks5 | ProtocolKind::Http => {}
+            // 直连类内置策略前置：仅 bind_ip 语义，无协议参数。
+            ProtocolKind::Direct => {}
         }
         // QUIC 主节点（hy2/tuic/masque/naive+quic）带
         // underlying：UDP 数据报经 socks5/ss/ssr 前置中继
@@ -861,20 +1011,189 @@ impl NodeConfig {
         Ok(())
     }
 
-    pub fn server_name(&self) -> &str {
-        if self.sni.is_empty() {
-            &self.host
+    /// sni=off：不发送 SNI 扩展（Surge 保留值，大小写不敏感）。
+    pub fn sni_is_off(&self) -> bool {
+        self.sni.trim().eq_ignore_ascii_case("off")
+    }
+
+    /// 实际发送的 SNI；None = 不发送（sni=off）。
+    pub fn sni_name(&self) -> Option<&str> {
+        if self.sni_is_off() {
+            None
+        } else if self.sni.trim().is_empty() {
+            Some(&self.host)
         } else {
-            &self.sni
+            Some(self.sni.trim())
         }
     }
 
+    /// 传给 rustls/quinn 的 ServerName：决定 SNI 扩展内容
+    /// （配合 enable_sni=false 时仅作校验名）。sni=off 时
+    /// 用预期证书名（未设则服务器地址 host）校验、不发
+    /// SNI；自定义 sni 时发该 SNI，verify-name 由自定义
+    /// verifier 另行校验（见 tls_client）。
+    pub fn tls_connect_name(&self) -> &str {
+        if self.sni_is_off() {
+            if self.cert_verify_name.trim().is_empty() {
+                &self.host
+            } else {
+                self.cert_verify_name.trim()
+            }
+        } else if self.sni.trim().is_empty() {
+            &self.host
+        } else {
+            self.sni.trim()
+        }
+    }
+
+    /// HTTP Host 头 / gRPC authority 缺省名：自定义 SNI
+    /// （非 off）优先，否则服务器地址；绝不把 "off"
+    /// 当主机名发出。
+    pub fn host_header_name(&self) -> &str {
+        match self.sni_name() {
+            Some(name) if !self.sni.trim().is_empty() => name,
+            _ => &self.host,
+        }
+    }
+
+    /// 兼容旧调用：等价 tls_connect_name（sni=off 时不再
+    /// 返回字面 "off"）。
+    pub fn server_name(&self) -> &str {
+        self.tls_connect_name()
+    }
+
+    /// 生效的客户端指纹：未设/auto/apple-26 → Apple
+    /// （Surge 缺省 auto 当前为 Apple 26）。
+    pub fn effective_client_fingerprint(&self) -> ClientFingerprint {
+        match self.client_fingerprint.trim().to_ascii_lowercase().as_str() {
+            "chromium-155" => ClientFingerprint::Chromium,
+            "none" => ClientFingerprint::None,
+            _ => ClientFingerprint::Apple,
+        }
+    }
+
+    /// REALITY ClientHello 指纹名：显式 fp 优先；空时按
+    /// client-fingerprint 映射（Surge：auto=Apple，
+    /// none 在 REALITY 下按 auto，chromium-155=Chrome）。
+    pub fn reality_fp_effective(&self) -> String {
+        let fp = self.reality_fp.trim().to_ascii_lowercase();
+        if !fp.is_empty() {
+            return fp;
+        }
+        match self.effective_client_fingerprint() {
+            ClientFingerprint::Chromium => "chrome".into(),
+            _ => "safari".into(),
+        }
+    }
+
+    pub fn gecko_min_effective(&self) -> u32 {
+        if self.gecko_min_packet_size == 0 {
+            512
+        } else {
+            self.gecko_min_packet_size
+        }
+    }
+
+    pub fn gecko_max_effective(&self) -> u32 {
+        if self.gecko_max_packet_size == 0 {
+            1200
+        } else {
+            self.gecko_max_packet_size
+        }
+    }
+
+    /// QUIC ALPN：显式 alpn 优先，缺省 h3。TCP 路径的
+    /// 缺省由 tls_client::default_alpn 按指纹/协议决定。
     pub fn alpn_list(&self) -> Vec<Vec<u8>> {
         if self.alpn.is_empty() {
             vec![b"h3".to_vec()]
         } else {
             self.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
         }
+    }
+
+    /// 全协议通用 TLS 参数校验：指纹取值、ALPN 形态、
+    /// SNI/预期证书名形态、pin 形态、ECH 与 sni=off
+    /// 冲突、ML-DSA 公钥归属、MASQUE 端口跳跃。
+    fn validate_common_tls(&self) -> Result<(), String> {
+        match self
+            .client_fingerprint
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "auto" | "apple-26" | "chromium-155" | "none" => {}
+            other => {
+                return Err(format!(
+                    "client-fingerprint={other} 未知（支持 auto/apple-26/chromium-155/none）"
+                ))
+            }
+        }
+        for token in &self.alpn {
+            if token.is_empty()
+                || token.len() > 255
+                || token
+                    .chars()
+                    .any(|c| c.is_control() || c == ' ' || c == ',')
+            {
+                return Err(format!("alpn 项无效：{token:?}"));
+            }
+        }
+        let sni = self.sni.trim();
+        if !sni.is_empty() && !self.sni_is_off() && !valid_tls_name(sni) {
+            return Err(format!(
+                "sni={sni} 不是有效主机名/IP（不发送 SNI 请写 sni=off）"
+            ));
+        }
+        let verify = self.cert_verify_name.trim();
+        if !verify.is_empty() {
+            if verify.eq_ignore_ascii_case("off") || !valid_tls_name(verify)
+            {
+                return Err(format!(
+                    "server-cert-verify-name={verify} 不是有效主机名/IP"
+                ));
+            }
+        }
+        if !self.pin_sha256.is_empty()
+            && parse_pin_sha256(&self.pin_sha256).is_none()
+        {
+            return Err(
+                "server-cert-fingerprint-sha256 应为 32 字节证书哈希的 hex"
+                    .into(),
+            );
+        }
+        if self.sni_is_off()
+            && (self.ech || !self.ech_config_list.trim().is_empty())
+        {
+            return Err(
+                "sni=off 与 ECH 不能组合（ECH 需外层 SNI 选站），请二选一"
+                    .into(),
+            );
+        }
+        if !self.reality_mldsa65_verify.trim().is_empty()
+            && self.protocol != ProtocolKind::Vless
+        {
+            return Err(
+                "reality-mldsa65-verify 仅 VLESS REALITY 节点可用".into(),
+            );
+        }
+        // MASQUE 端口跳跃：去重/零端口/间隔上限（Swift 侧
+        // 已展开范围，此处防 JSON 直传绕过）。
+        if !self.port_hopping.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for port in &self.port_hopping {
+                if *port == 0 {
+                    return Err("port-hopping 含 0 端口".into());
+                }
+                if !seen.insert(*port) {
+                    return Err(format!("port-hopping 端口重复：{port}"));
+                }
+            }
+            if self.port_hopping_interval > 7 * 24 * 3600 {
+                return Err("port-hopping-interval 过大（上限 7 天）".into());
+            }
+        }
+        Ok(())
     }
 
     /// 连接用端口：port_range 存在时在范围内随机选（此为
@@ -888,6 +1207,65 @@ impl NodeConfig {
             self.port
         }
     }
+}
+
+/// 生效的 TLS 客户端指纹（Surge client-fingerprint）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ClientFingerprint {
+    #[default]
+    Apple,
+    Chromium,
+    None,
+}
+
+/// TLS 名称形态：DNS 主机名或 IP 字面量。拒绝 URL/端口/
+/// 控制符/空格形态，避免把 "host:port"、"https://…"
+/// 之类误填值当 SNI/校验名发出。
+pub fn valid_tls_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if name.starts_with('.') || name.ends_with('.') {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+/// ML-DSA-65 公钥长度（FIPS 204）。
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+/// ML-DSA-65 签名长度（FIPS 204）。
+pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
+
+/// 解码 reality-mldsa65-verify：base64/base64url、填充
+/// 可有可无（Surge 手册口径），解码须恰为 1952 字节。
+pub fn decode_mldsa65_verify(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed
+        .chars()
+        .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_' | '=')))
+    {
+        return Err("reality-mldsa65-verify 含非 base64 字符".into());
+    }
+    let bytes = crate::reality::base64url_decode(trimmed)
+        .ok_or("reality-mldsa65-verify 不是有效 base64")?;
+    if bytes.len() != MLDSA65_PUBLIC_KEY_LEN {
+        return Err(format!(
+            "reality-mldsa65-verify 应为 ML-DSA-65 公钥 {MLDSA65_PUBLIC_KEY_LEN} 字节，实际 {} 字节",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn parse_uuid(raw: &str) -> Option<[u8; 16]> {
@@ -932,4 +1310,137 @@ pub fn valid_shadow_sni(sni: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
+}
+
+#[cfg(test)]
+mod task_b_tests {
+    use super::*;
+
+    fn base(protocol: ProtocolKind) -> NodeConfig {
+        NodeConfig {
+            protocol,
+            host: "203.0.113.7".into(),
+            port: 443,
+            password: "secret".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sni_off_and_verify_name_resolution() {
+        let mut cfg = base(ProtocolKind::Masque);
+        cfg.sni = "off".into();
+        assert!(cfg.sni_is_off());
+        assert_eq!(cfg.sni_name(), None);
+        // 不发 SNI，按服务器地址校验。
+        assert_eq!(cfg.tls_connect_name(), "203.0.113.7");
+        assert_eq!(cfg.host_header_name(), "203.0.113.7");
+        cfg.cert_verify_name = "expected.example".into();
+        assert_eq!(cfg.tls_connect_name(), "expected.example");
+        cfg.validate().unwrap();
+        // 自定义 SNI + 不同预期证书名：SNI 照发自定义值。
+        cfg.sni = "front.example".into();
+        assert_eq!(cfg.sni_name(), Some("front.example"));
+        assert_eq!(cfg.tls_connect_name(), "front.example");
+        assert_eq!(cfg.host_header_name(), "front.example");
+        cfg.validate().unwrap();
+        // 非法形态拒绝。
+        cfg.sni = "https://front.example".into();
+        assert!(cfg.validate().is_err());
+        cfg.sni = "front.example".into();
+        cfg.cert_verify_name = "off".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn fingerprint_and_alpn_validation() {
+        let mut cfg = base(ProtocolKind::Trojan);
+        assert_eq!(
+            cfg.effective_client_fingerprint(),
+            ClientFingerprint::Apple
+        );
+        cfg.client_fingerprint = "chromium-155".into();
+        assert_eq!(
+            cfg.effective_client_fingerprint(),
+            ClientFingerprint::Chromium
+        );
+        cfg.client_fingerprint = "chrome".into();
+        assert!(cfg.validate().is_err());
+        cfg.client_fingerprint = "none".into();
+        cfg.alpn = vec!["h2".into(), "bad token".into()];
+        assert!(cfg.validate().is_err());
+        cfg.alpn = vec!["h2".into()];
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn masque_port_hopping_and_username_validation() {
+        let mut cfg = base(ProtocolKind::Masque);
+        cfg.username = "user".into();
+        cfg.port_hopping = vec![5000, 5001, 6000];
+        cfg.port_hopping_interval = 30;
+        cfg.validate().unwrap();
+        cfg.port_hopping = vec![5000, 5000];
+        assert!(cfg.validate().is_err());
+        cfg.port_hopping = vec![0];
+        assert!(cfg.validate().is_err());
+        cfg.port_hopping = vec![5000];
+        cfg.username = "user:name".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn reality_mldsa_and_sni_off_validation() {
+        let mut cfg = base(ProtocolKind::Vless);
+        cfg.uuid = "123e4567-e89b-12d3-a456-426614174000".into();
+        // pbk: 32 字节全零的 base64url。
+        cfg.reality_pbk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+        cfg.sni = "www.example.com".into();
+        cfg.validate().unwrap();
+        cfg.sni = "off".into();
+        assert!(cfg.validate().is_err());
+        cfg.sni = "www.example.com".into();
+        cfg.reality_mldsa65_verify = "AAAA".into();
+        assert!(cfg.validate().is_err());
+        // 1952 字节全零 base64（带填充）。
+        cfg.reality_mldsa65_verify =
+            crate::snell::base64_encode(&vec![0u8; 1952]);
+        cfg.validate().unwrap();
+        // 非 VLESS 携带 ML-DSA 公钥拒绝。
+        let mut other = base(ProtocolKind::Trojan);
+        other.reality_mldsa65_verify =
+            crate::snell::base64_encode(&vec![0u8; 1952]);
+        assert!(other.validate().is_err());
+    }
+
+    #[test]
+    fn reality_fp_mapping_from_client_fingerprint() {
+        let mut cfg = base(ProtocolKind::Vless);
+        assert_eq!(cfg.reality_fp_effective(), "safari");
+        cfg.client_fingerprint = "none".into();
+        assert_eq!(cfg.reality_fp_effective(), "safari");
+        cfg.client_fingerprint = "chromium-155".into();
+        assert_eq!(cfg.reality_fp_effective(), "chrome");
+        cfg.reality_fp = "firefox".into();
+        assert_eq!(cfg.reality_fp_effective(), "firefox");
+    }
+
+    #[test]
+    fn gecko_packet_size_validation() {
+        let mut cfg = base(ProtocolKind::Hysteria2);
+        cfg.obfs = "gecko".into();
+        cfg.obfs_password = "gecko-pass".into();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.gecko_min_effective(), 512);
+        assert_eq!(cfg.gecko_max_effective(), 1200);
+        cfg.gecko_max_packet_size = 4096;
+        assert!(cfg.validate().is_err());
+        cfg.gecko_max_packet_size = 1000;
+        cfg.gecko_min_packet_size = 1500;
+        assert!(cfg.validate().is_err());
+        cfg.gecko_min_packet_size = 512;
+        cfg.validate().unwrap();
+        cfg.obfs = "salamander".into();
+        assert!(cfg.validate().is_err());
+    }
 }

@@ -571,6 +571,9 @@ pub struct RealityParams {
     pub fingerprint: String,
     pub spider_x: String,
     pub alpn: Vec<Vec<u8>>,
+    /// ML-DSA-65 校验公钥（1952 字节）；Some 时证书首个
+    /// 扩展的 ML-DSA 签名必须验通（fail-closed）。
+    pub mldsa65_verify: Option<Vec<u8>>,
 }
 
 /// legacy session_id 构造模式（REALITY 密封 / shadow-tls
@@ -1172,9 +1175,13 @@ impl<'a> DerReader<'a> {
     }
 }
 
-/// 从叶子证书 DER 提取 (Ed25519 公钥, signatureValue 字节)。
-/// 非 Ed25519 证书返回 Err（REALITY 认证失败路径）。
-pub fn parse_ed25519_cert(der: &[u8]) -> Result<([u8; 32], Vec<u8>), String> {
+/// 从叶子证书 DER 提取 (Ed25519 公钥, signatureValue
+/// 字节, 首个扩展值)。非 Ed25519 证书返回 Err
+/// （REALITY 认证失败路径）。首个扩展值供 ML-DSA-65
+/// 签名校验（公开线格式：签名置于临时证书首个扩展）。
+pub fn parse_ed25519_cert(
+    der: &[u8],
+) -> Result<([u8; 32], Vec<u8>, Option<Vec<u8>>), String> {
     let mut top = DerReader { data: der, pos: 0 };
     let (tag, cert_body, _) = top.read_tlv()?;
     if tag != 0x30 {
@@ -1232,7 +1239,43 @@ pub fn parse_ed25519_cert(der: &[u8]) -> Result<([u8; 32], Vec<u8>), String> {
     }
     let mut public_key = [0u8; 32];
     public_key.copy_from_slice(&key_content[1..]);
-    Ok((public_key, signature))
+    // TBSCertificate 余下可选字段：[1]/[2] unique ID、
+    // [3] extensions（EXPLICIT SEQUENCE OF Extension）。
+    // 取首个扩展的 extnValue（OCTET STRING 内容）。
+    let mut first_extension: Option<Vec<u8>> = None;
+    while tbs_reader.pos < tbs.len() {
+        let (tag, content, _) = tbs_reader.read_tlv()?;
+        if tag != 0xa3 {
+            continue;
+        }
+        let mut ext_reader = DerReader { data: content, pos: 0 };
+        let (seq_tag, seq_body, _) = ext_reader.read_tlv()?;
+        if seq_tag != 0x30 {
+            return Err("证书 extensions 不是 SEQUENCE".into());
+        }
+        let mut list_reader = DerReader { data: seq_body, pos: 0 };
+        if list_reader.pos < seq_body.len() {
+            let (ext_tag, ext_body, _) = list_reader.read_tlv()?;
+            if ext_tag != 0x30 {
+                return Err("证书 extension 不是 SEQUENCE".into());
+            }
+            let mut field_reader = DerReader { data: ext_body, pos: 0 };
+            field_reader.read_tlv()?; // extnID OID
+            let (mut value_tag, mut value, _) = field_reader.read_tlv()?;
+            if value_tag == 0x01 {
+                // critical BOOLEAN 在 extnValue 之前。
+                let next = field_reader.read_tlv()?;
+                value_tag = next.0;
+                value = next.1;
+            }
+            if value_tag != 0x04 {
+                return Err("证书 extnValue 不是 OCTET STRING".into());
+            }
+            first_extension = Some(value.to_vec());
+        }
+        break;
+    }
+    Ok((public_key, signature, first_extension))
 }
 
 /// 解析 Certificate 消息取叶子证书 DER。
@@ -1852,7 +1895,7 @@ where
                 }
                 11 => {
                     let der = parse_certificate_message(body)?;
-                    let (public_key, signature) =
+                    let (public_key, signature, first_extension) =
                         parse_ed25519_cert(&der)?;
                     if !verify_cert_hmac(
                         &built.auth_key,
@@ -1876,6 +1919,31 @@ where
                              （pbk/sid/sni 可能错误，或对端不是 REALITY 服务端）"
                                 .into(),
                         );
+                    }
+                    // ML-DSA-65 额外签名（配置公钥时
+                    // fail-closed）：签名在证书首个扩展，
+                    // 消息为 HMAC-SHA512(authKey, 公钥 ||
+                    // ClientHello原始 || ServerHello原始)。
+                    // HRR 时取最终 CH2/SH2 原始消息（与
+                    // 公开客户端 hs.clientHello/serverHello
+                    // 口径一致）。
+                    if let Some(verify_key) = &params.mldsa65_verify {
+                        let signature_bytes = first_extension
+                            .as_deref()
+                            .ok_or(
+                                "REALITY 服务端证书无 ML-DSA-65 签名扩展（已配置 reality-mldsa65-verify，服务端可能未启用 mldsa65Seed）",
+                            )?;
+                        let signed = crate::reality::mldsa65_signed_message(
+                            &built.auth_key,
+                            &public_key,
+                            &built.message,
+                            &server_hello_msg,
+                        );
+                        crate::reality::verify_mldsa65(
+                            verify_key,
+                            &signed,
+                            signature_bytes,
+                        )?;
                     }
                     cert_public_key = Some(public_key);
                     transcript.extend_from_slice(&message);
@@ -2343,22 +2411,36 @@ impl VlessUdpDecoder {
 
 fn reality_params(cfg: &NodeConfig) -> Result<RealityParams, String> {
     Ok(RealityParams {
-        server_name: cfg.server_name().to_string(),
+        // REALITY SNI 必填且不得 off（config 校验拦截）。
+        server_name: cfg
+            .sni_name()
+            .ok_or("vless REALITY 不支持 sni=off")?
+            .to_string(),
         public_key: parse_public_key(&cfg.reality_pbk)
             .map_err(|e| e.to_string())?,
         short_id: parse_short_id(&cfg.reality_sid)
             .map_err(|e| e.to_string())?,
-        fingerprint: if cfg.reality_fp.is_empty() {
-            "chrome".into()
-        } else {
-            cfg.reality_fp.clone()
-        },
+        // 显式 fp 优先；空时按 client-fingerprint 映射
+        // （auto/apple/none→safari，chromium→chrome）。
+        fingerprint: cfg.reality_fp_effective(),
         spider_x: cfg.reality_spx.clone(),
-        alpn: cfg
-            .alpn
-            .iter()
-            .map(|s| s.as_bytes().to_vec())
-            .collect(),
+        // ALPN 显式优先；缺省浏览器口径 h2,http/1.1
+        // （REALITY 下 fingerprint=none 按 auto）。
+        alpn: if cfg.alpn.is_empty() {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            cfg.alpn
+                .iter()
+                .map(|s| s.as_bytes().to_vec())
+                .collect()
+        },
+        mldsa65_verify: if cfg.reality_mldsa65_verify.trim().is_empty() {
+            None
+        } else {
+            Some(crate::config::decode_mldsa65_verify(
+                &cfg.reality_mldsa65_verify,
+            )?)
+        },
     })
 }
 
@@ -2380,7 +2462,13 @@ async fn run_tcp_grpc(
         let mode = crate::proto_ext::GrpcMode::parse(&cfg.grpc_mode)?;
         let path = crate::proto_ext::grpc_path(&cfg.grpc_service_name, mode)?;
         let mut params = reality_params(&cfg)?;
-        params.alpn = vec![b"h2".to_vec()];
+        if cfg.alpn.is_empty() {
+            params.alpn = vec![b"h2".to_vec()];
+        } else if !cfg.alpn.iter().any(|a| a == "h2") {
+            return Err(
+                "vless REALITY gRPC 要求 alpn 包含 h2".into(),
+            );
+        }
         let tcp = crate::chain::dial_tcp(&cfg, &cfg.host, cfg.port).await?;
         let stream = reality_handshake(tcp, &params).await?;
         if let Some(alpn) = stream.negotiated_alpn() {
@@ -2402,7 +2490,7 @@ async fn run_tcp_grpc(
         });
         let mut builder = http::Request::builder()
             .method("POST")
-            .uri(format!("https://{}{}", cfg.server_name(), path))
+            .uri(format!("https://{}{}", cfg.host_header_name(), path))
             .header("content-type", "application/grpc")
             .header("te", "trailers")
             .header("user-agent", "grpc-go/1.64.0");
@@ -3015,6 +3103,7 @@ mod tests {
             fingerprint: "chrome".into(),
             spider_x: "/".into(),
             alpn: vec![b"h2".to_vec()],
+            mldsa65_verify: None,
         };
         let mut built = build_client_hello(&params).unwrap();
         let (ch2, _session) = build_hello_message(
@@ -3168,6 +3257,7 @@ mod tests {
             fingerprint: "chrome".into(),
             spider_x: "/".into(),
             alpn: vec![],
+            mldsa65_verify: None,
         };
         let built = build_client_hello(&params).unwrap();
         // AAD 为 session 置零的 ClientHello。
@@ -3594,6 +3684,7 @@ mod tests {
             fingerprint: "chrome".into(),
             spider_x: "/spider".into(),
             alpn: vec![],
+            mldsa65_verify: None,
         };
         let tcp = TcpStream::connect(addr).await.unwrap();
         let handshake = reality_handshake(tcp, &params).await;

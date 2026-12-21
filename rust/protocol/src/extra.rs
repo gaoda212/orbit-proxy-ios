@@ -67,40 +67,31 @@ pub fn socks_addr(host: &str, port: u16) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn tls_options(cfg: &NodeConfig, alpn: Vec<Vec<u8>>) -> TlsOptions {
-    TlsOptions {
-        skip_cert_verify: cfg.skip_cert_verify,
-        pin_sha256: crate::config::parse_pin_sha256(&cfg.pin_sha256),
-        cert_der: None,
-        alpn,
-        client_random: None,
-    }
-}
-
 /// 经 underlying 前置（若有）拨号到节点并叠 TLS。
+/// required=Some("h2") 的协议（h2-connect/naive https）
+/// ALPN 缺省只报 h2、显式 alpn 须含 h2 且协商结果须为
+/// h2；AnyTLS required=None，按指纹缺省报
+/// h2,http/1.1（none 时不发）。sni=off/预期证书名/
+/// 指纹塑形统一走 TlsOptions::from_node。
 async fn dial_tls(
     cfg: &NodeConfig,
-    alpn: Vec<Vec<u8>>,
+    required: Option<&str>,
 ) -> Result<BoxStream, String> {
-    if !cfg.pin_sha256.is_empty()
-        && crate::config::parse_pin_sha256(&cfg.pin_sha256).is_none()
-    {
-        return Err("server-cert-fingerprint-sha256 应为 32 字节证书哈希 hex".into());
-    }
+    let alpn = crate::tls_client::tcp_alpn(cfg, required, false)?;
     let base = crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
-    let opts = tls_options(cfg, alpn);
-    let tls = crate::tls_client::tls_wrap(base, cfg.server_name(), &opts)
-        .await?;
+    let opts = TlsOptions::from_node(cfg, alpn);
+    let tls =
+        crate::tls_client::tls_wrap(base, cfg.tls_connect_name(), &opts)
+            .await?;
     // ALPN 协商结果校验：h2 协议若服务端没选 h2（如只回
     // http/1.1），继续发 h2 preface 只会得到晦涩失败。
-    let (_, conn) = tls.get_ref();
-    if let Some(want) = opts.alpn.first() {
+    if let Some(want) = required {
+        let (_, conn) = tls.get_ref();
         match conn.alpn_protocol() {
-            Some(got) if got == want.as_slice() => {}
+            Some(got) if got == want.as_bytes() => {}
             other => {
                 return Err(format!(
-                    "服务端未协商 ALPN {}（得到 {}），节点可能不是该协议服务端",
-                    String::from_utf8_lossy(want),
+                    "服务端未协商 ALPN {want}（得到 {}），节点可能不是该协议服务端",
                     other
                         .map(|p| String::from_utf8_lossy(p).into_owned())
                         .unwrap_or_else(|| "无".into())
@@ -430,7 +421,7 @@ async fn h2_connect_inner(
     port: u16,
     naive: bool,
 ) -> Result<BoxStream, String> {
-    let stream = dial_tls(cfg, vec![b"h2".to_vec()]).await?;
+    let stream = dial_tls(cfg, Some("h2")).await?;
     let (mut send_request, connection) =
         tokio::time::timeout(
             IO_TIMEOUT,
@@ -795,7 +786,7 @@ async fn h2_open_udp(
     host: &str,
     port: u16,
 ) -> Result<H2Udp, String> {
-    let stream = dial_tls(cfg, vec![b"h2".to_vec()]).await?;
+    let stream = dial_tls(cfg, Some("h2")).await?;
     let (mut send_request, connection) =
         tokio::time::timeout(
             IO_TIMEOUT,
@@ -1127,11 +1118,15 @@ static ANYTLS_POOL: Mutex<Option<HashMap<String, Vec<Arc<AnytlsSession>>>>> =
 fn anytls_key(cfg: &NodeConfig) -> String {
     let digest = sha2::Sha256::digest(cfg.password.as_bytes());
     format!(
-        "{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}:{}:{:?}:{}:{}",
         cfg.host,
         cfg.port,
-        cfg.server_name(),
+        cfg.sni,
+        cfg.cert_verify_name,
         cfg.skip_cert_verify,
+        cfg.pin_sha256,
+        cfg.effective_client_fingerprint(),
+        cfg.alpn.join(","),
         digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
     )
 }
@@ -1235,7 +1230,7 @@ async fn anytls_new_session(
 ) -> Result<Arc<AnytlsSession>, String> {
     let key = anytls_key(cfg);
     let scheme = anytls_scheme_for(&key);
-    let stream = dial_tls(cfg, vec![]).await?;
+    let stream = dial_tls(cfg, None).await?;
     let (mut read, write) = tokio::io::split(stream);
     let idle_timeout = if cfg.anytls_idle_timeout == 0 {
         Duration::from_secs(60)

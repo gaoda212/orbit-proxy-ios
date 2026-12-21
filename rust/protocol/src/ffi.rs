@@ -10,7 +10,9 @@
 //!   `sc_proto_send` / `sc_proto_send_udp` 发送，
 //!   `sc_proto_close_write` 半关闭，`sc_proto_cancel` 取消。
 //! - 事件类型：1=Connected 2=Data 3=UdpData 4=Closed
-//!   5=Error（data 为 UTF-8 消息）6=Writable（背压解除）。
+//!   5=Error（data 为 UTF-8 消息）6=Writable（背压解除）
+//!   7=Inbound（accept-incoming 入站，data 为
+//!   "dst:port" UTF-8，IPv6 目的带方括号）。
 //! - Vision 编解码是同步变换，单独句柄：
 //!   `sc_vision_create/encode/decode/finish/destroy`，输出经
 //!   ScBuffer 返回，调用方用 `sc_buffer_free` 释放。
@@ -32,6 +34,7 @@ pub const SC_EVENT_UDP_DATA: i32 = 3;
 pub const SC_EVENT_CLOSED: i32 = 4;
 pub const SC_EVENT_ERROR: i32 = 5;
 pub const SC_EVENT_WRITABLE: i32 = 6;
+pub const SC_EVENT_INBOUND: i32 = 7;
 
 pub type ScEventCallback = extern "C" fn(
     ctx: *mut c_void,
@@ -157,6 +160,15 @@ pub extern "C" fn sc_proto_create(
                     (SC_EVENT_ERROR, bytes::Bytes::from(m.into_bytes()))
                 }
                 Event::Writable => (SC_EVENT_WRITABLE, bytes::Bytes::new()),
+                Event::Inbound { dst, port } => {
+                    let text = if dst.contains(':') {
+                        format!("[{dst}]:{port}")
+                    } else {
+                        format!("{dst}:{port}")
+                    };
+                    (SC_EVENT_INBOUND,
+                     bytes::Bytes::from(text.into_bytes()))
+                }
             };
             on_event(
                 ctx_addr as *mut c_void,
@@ -216,6 +228,30 @@ pub extern "C" fn sc_proto_connect_tcp(
             return -1;
         };
         match mgr.connect_tcp(conn_id, &cfg, &host, target_port) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_last_error(e);
+                -1
+            }
+        }
+    })
+}
+
+/// WireGuard 握手探活（无 test-url 且无 DNS 时的
+/// 延迟测试）：结果经 Connected/Error 事件上报。
+#[no_mangle]
+pub extern "C" fn sc_proto_probe_handshake(
+    handle: *mut c_void,
+    conn_id: u64,
+    cfg_json: *const c_char,
+) -> i32 {
+    guard(-1, || unsafe {
+        let Some(mgr) = manager(handle) else { return -1 };
+        let Some(cfg) = read_str(cfg_json) else {
+            set_last_error("cfg_json 无效".into());
+            return -1;
+        };
+        match mgr.probe_handshake(conn_id, &cfg) {
             Ok(()) => 0,
             Err(e) => {
                 set_last_error(e);

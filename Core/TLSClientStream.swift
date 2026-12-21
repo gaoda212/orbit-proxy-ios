@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import CryptoKit
 
 /// 在任意 ByteStream 之上套 TLS 客户端（SecureTransport 自定义 IO）。
 ///
@@ -26,7 +27,14 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
     }
 
     private let inner: any ByteStream
+    /// SNI；nil = 不发送 SNI 扩展（sni=off）。
     private let serverName: String?
+    /// 证书校验名（server-cert-verify-name）；nil = 按
+    /// serverName 校验。sni=off 时调用方传服务器地址。
+    private let verifyName: String?
+    /// 叶子证书 SHA-256 pin（hex 小写无冒号）；非 nil 时
+    /// 以 pin 为准，不做链/名称校验。
+    private let pinSHA256: String?
     private let skipCertVerify: Bool
     private let alpn: [String]
     private let clientIdentity: SecIdentity?
@@ -42,9 +50,12 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
 
     init(inner: any ByteStream, serverName: String?,
          skipCertVerify: Bool = false, alpn: [String] = ["http/1.1"],
-         clientIdentity: SecIdentity? = nil) {
+         clientIdentity: SecIdentity? = nil,
+         verifyName: String? = nil, pinSHA256: String? = nil) {
         self.inner = inner
         self.serverName = serverName
+        self.verifyName = verifyName
+        self.pinSHA256 = pinSHA256
         self.skipCertVerify = skipCertVerify
         self.alpn = alpn
         self.clientIdentity = clientIdentity
@@ -194,7 +205,11 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
             if status == noErr { return }
             if status == OSStatus(-9803) { continue }  // errSSLWouldBlock
             if status == OSStatus(-9841) {  // errSSLPeerAuthCompleted
-                if !skipCertVerify { try evaluateTrust(ctx) }
+                if pinSHA256 != nil {
+                    try evaluatePin(ctx)
+                } else if !skipCertVerify {
+                    try evaluateTrust(ctx)
+                }
                 continue
             }
             throw TLSError.handshake(status)
@@ -207,12 +222,31 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
         guard status == noErr, let trust else {
             throw TLSError.trust("SSLCopyPeerTrust \(status)")
         }
-        let policy = SecPolicyCreateSSL(true, serverName as CFString?)
+        let policy = SecPolicyCreateSSL(
+            true, (verifyName ?? serverName) as CFString?)
         SecTrustSetPolicies(trust, policy)
         var error: CFError?
         if !SecTrustEvaluateWithError(trust, &error) {
             throw TLSError.trust(error.map { CFErrorCopyDescription($0) as String }
                                  ?? "untrusted")
+        }
+    }
+
+    private func evaluatePin(_ ctx: SSLContext) throws {
+        var trust: SecTrust?
+        let status = SSLCopyPeerTrust(ctx, &trust)
+        guard status == noErr, let trust,
+              let chain = SecTrustCopyCertificateChain(trust)
+                as? [SecCertificate],
+              let leaf = chain.first else {
+            throw TLSError.trust("pin 校验取证书链失败")
+        }
+        let der = SecCertificateCopyData(leaf) as Data
+        let digest = SHA256.hash(data: der)
+            .map { String(format: "%02x", $0) }.joined()
+        guard digest == pinSHA256 else {
+            throw TLSError.trust(
+                "server-cert-fingerprint-sha256 与服务端证书不符")
         }
     }
 

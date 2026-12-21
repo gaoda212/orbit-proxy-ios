@@ -285,6 +285,11 @@ final class ScriptScheduler: ObservableObject {
     init(logHandler: @escaping (String) -> Void = { OrbitLog.info(.script, $0) }) {
         self.logHandler = logHandler
         engine.logHandler = logHandler
+        // console.warn/error/debug 按级别进脚本日志，
+        // 不被上面的 info 出口压平。
+        engine.levelledLogHandler = { level, message in
+            OrbitLog.log(level, .script, message)
+        }
     }
 
     /// 配置更新：重建 cron/generic 列表、重置 Timer、提交后台刷新请求。

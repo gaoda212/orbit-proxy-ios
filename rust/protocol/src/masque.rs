@@ -36,6 +36,22 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
             return Err("masque port-hopping 含无效端口 0".into());
         }
     }
+    // HTTP Basic 认证：username 含冒号无法编码
+    // （RFC 7617 user-id 不得含冒号），配置面拒绝而非
+    // 发出歧义凭据。
+    if cfg.username.contains(':') {
+        return Err(
+            "masque username 不得含冒号（HTTP Basic 认证限制）".into(),
+        );
+    }
+    if cfg
+        .username
+        .chars()
+        .chain(cfg.password.chars())
+        .any(|c| c.is_control())
+    {
+        return Err("masque username/password 含控制符".into());
+    }
     Ok(())
 }
 
@@ -93,15 +109,16 @@ pub async fn dial_quic(
     let addr = *addrs
         .first()
         .ok_or_else(|| format!("masque host 解析无结果：{}", cfg.host))?;
-    let opts = crate::tls_client::TlsOptions {
-        skip_cert_verify: cfg.skip_cert_verify,
-        pin_sha256: crate::config::parse_pin_sha256(
-            &cfg.pin_sha256),
-        cert_der: None,
-        alpn: vec![b"h3".to_vec()],
-        client_random: None,
-    };
-    let tls = crate::tls_client::build_rustls_config(&opts);
+    // 统一 QUIC TLS 选项：节点 alpn 显式优先（缺省
+    // h3）、sni=off 不发 SNI 且按预期证书名/服务器
+    // 地址校验、server-cert-verify-name 分离校验、
+    // ECH、pin。client-fingerprint 对 QUIC 不生效
+    // （Surge 口径）。
+    let opts = crate::tls_client::TlsOptions::from_node_quic(cfg);
+    let tls = crate::tls_client::build_rustls_config_with_ech(
+        &opts,
+        crate::quic_client::ech_mode(cfg)?,
+    )?;
     let quic_tls =
         quinn::crypto::rustls::QuicClientConfig::try_from(
             (*tls).clone(),
@@ -159,7 +176,7 @@ pub async fn dial_quic(
     let conn = tokio::time::timeout(
         IO_TIMEOUT,
         endpoint
-            .connect_with(client, addr, cfg.server_name())
+            .connect_with(client, addr, cfg.tls_connect_name())
             .map_err(|e| format!("masque QUIC 连接发起失败：{e}"))?,
     )
     .await
