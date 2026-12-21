@@ -431,22 +431,24 @@ struct DiagnosticsView: View {
                      + "连接数与流量；逐条请求在「工具 > 请求记录」。")
                     .font(.footnote).foregroundStyle(.secondary)
             } else {
+                // 学面板流量排行：渐变条按总流量占比，
+                // 标签=策略，右侧=连接数/失败与上下行总量。
+                let maxTotal = max(
+                    policyStats.map(\.totalBytes).max() ?? 1, 1)
                 ForEach(Array(policyStats.prefix(10))) { stat in
-                    HStack(spacing: 10) {
-                        PolicyPill(policy: stat.policy)
-                        Text("\(stat.count) 条连接"
-                             + (stat.failed > 0
-                                ? " · 失败 \(stat.failed)" : ""))
-                            .font(.caption)
-                            .foregroundStyle(stat.failed > 0
-                                             ? OrbitTheme.danger
-                                             : .secondary)
-                        Spacer()
-                        Text("↑ \(formatBytes(stat.upload))  ↓ \(formatBytes(stat.download))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
+                    OrbitGradientBar(
+                        label: stat.policy,
+                        valueText: "\(stat.count) 条"
+                            + (stat.failed > 0
+                               ? " · 失败 \(stat.failed)" : "")
+                            + " · ↑\(formatBytes(stat.upload))"
+                            + " ↓\(formatBytes(stat.download))",
+                        ratio: Double(stat.totalBytes)
+                            / Double(maxTotal),
+                        colors: stat.failed > 0
+                            ? [.orange, .red]
+                            : [OrbitTheme.download, .teal])
+                        .padding(.vertical, 2)
                 }
             }
         } header: {

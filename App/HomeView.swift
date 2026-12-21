@@ -2,8 +2,11 @@ import SwiftUI
 import UIKit
 import NetworkExtension
 
-/// 首页只做连接：状态 → 大电源钮 → 当前节点（点按进策略
-/// 切换）→ 出站模式 → 速率与波形。右上「+」与策略页同名
+/// 首页只做连接，版式学 Surge Panel Pro 总览：品牌头
+/// （名称 + 状态点/文案 + 次级副标题，右上版本号）→
+/// 电源钮 → 当前节点行卡 → 出站模式 → 双列统计卡
+/// （实时下/上行，峰值作副标题）→ 实时速率图卡。
+/// 右上「+」与策略页同名
 /// 同序（新增/导入/订阅），空状态时不必先切 Tab。
 /// 不再有编辑首页/可选卡片：诊断在工具页、Tailnet 在策略/
 /// 配置，首页不重复放第二入口。页面可见且已连接时每 2 秒
@@ -99,12 +102,12 @@ struct HomeView: View {
 
     var body: some View {
         NavigationStack {
-            // 首页只做连接，单列居中排布（状态 → 大电源钮 →
-            // 当前节点 → 规则/全局/直连 → 速率波形），不用
+            // 首页只做连接，单列排布（品牌头 → 电源钮 →
+            // 当前节点 → 模式 → 统计卡 → 速率图卡），不用
             // List 把一切塞进一张卡：信息层平涂分卡，玻璃只
             // 在电源钮与模式分段两个功能层控件上。
             ScrollView {
-                VStack(spacing: 16) {
+                VStack(spacing: OrbitTheme.pageSpacing) {
                     statusHeader
                     powerButton
                     connectionInfo
@@ -115,7 +118,8 @@ struct HomeView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                    rateCard
+                    statGrid
+                    rateChartCard
                     if let error = vpn.lastError {
                         errorBanner(error)
                     }
@@ -124,15 +128,17 @@ struct HomeView: View {
                     }
                 }
                 .padding(.horizontal, OrbitTheme.pageMargin)
-                .padding(.top, 8)
+                .padding(.top, 4)
                 .padding(.bottom, 24)
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
             }
             .orbitScrollFreeze($isScrolling)
-            .orbitPageBackground(accent: vpn.isOn ? OrbitTheme.success
-                                                  : OrbitTheme.accent)
+            .orbitPageBackground()
             .navigationTitle("首页")
+            // 品牌头已是页内大标题，导航栏只留 inline 小标题，
+            // 不叠两个大标题（学面板总览无导航大标题）。
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     // 与策略页「+」同名同序（新增/导入/订阅），
@@ -220,23 +226,64 @@ struct HomeView: View {
                 .orbitSecondaryButton()
             }
             .frame(maxWidth: .infinity)
-            .padding(16)
+            .padding(OrbitTheme.cardPadding)
             .orbitCard()
     }
 
-    // MARK: - 速率波形卡（平涂信息卡）
+    // MARK: - 统计卡与速率图卡（面板式）
 
-    /// 速率 + 波形平涂信息卡：不可点按，不上玻璃；
-    /// 玻璃只留电源钮/模式分段等功能层。
-    private var rateCard: some View {
-        VStack(spacing: 12) {
-            rateRow
-            Divider()
+    /// 双列统计卡：实时下载/上传（数值+单位拆分大字，
+    /// 累计进副标题，峰值在图卡标题行），与面板总览同排布。
+    private var statGrid: some View {
+        VStack(spacing: OrbitTheme.statGridSpacing) {
+            HStack(spacing: OrbitTheme.statGridSpacing) {
+                OrbitStatCard(
+                    systemImage: "arrow.down.circle.fill",
+                    tint: OrbitTheme.download, title: "实时下载",
+                    value: formatRateParts(liveRate.downloadRate).value,
+                    unit: formatRateParts(liveRate.downloadRate).unit,
+                    subtitle: "累计 \(formatBytes(traffic.totals.download))")
+                OrbitStatCard(
+                    systemImage: "arrow.up.circle.fill",
+                    tint: OrbitTheme.upload, title: "实时上传",
+                    value: formatRateParts(liveRate.uploadRate).value,
+                    unit: formatRateParts(liveRate.uploadRate).unit,
+                    subtitle: "累计 \(formatBytes(traffic.totals.upload))")
+            }
+            HStack(spacing: OrbitTheme.statGridSpacing) {
+                OrbitStatCard(
+                    systemImage: "clock.fill",
+                    tint: .green, title: "运行时长",
+                    value: connectedDurationText,
+                    subtitle: vpn.isOn ? "隧道已开启" : "未连接")
+                OrbitStatCard(
+                    systemImage: "bolt.horizontal.circle.fill",
+                    tint: .orange, title: "当前延迟",
+                    value: state.currentLatency.map { "\($0)" } ?? "—",
+                    unit: state.currentLatency == nil ? nil : "ms",
+                    subtitle: state.currentNodeName,
+                    badge: traffic.failedCount > 0
+                        ? "失败 \(traffic.failedCount)" : nil)
+            }
+        }
+    }
+
+    private var connectedDurationText: String {
+        guard let since = vpn.connectedSince,
+              vpn.status == .connected else { return "—" }
+        return formatDuration(Date().timeIntervalSince(since))
+    }
+
+    /// 实时速率图卡：标题 15 semibold + 右侧采样说明，
+    /// 下行蓝/上行绿双线（RateSparkline），无数据保留
+    /// 同高占位，卡高不跳变。
+    private var rateChartCard: some View {
+        OrbitPanelCard(title: "实时速率",
+                       caption: peakRate > 0
+                           ? "峰值 \(formatRate(peakRate))"
+                           : "2 秒采样") {
             waveform
         }
-        .padding(16)
-        .frame(maxWidth: .infinity)
-        .orbitCard()
     }
 
     /// 大电源钮：唯一主操作。iOS 26 交互液态玻璃圆，
@@ -268,43 +315,57 @@ struct HomeView: View {
         .accessibilityValue(vpn.statusText)
     }
 
-    /// 状态头（居中）：状态大标题 + 随出站模式变化的
-    /// 副标题 + 连接时长。延迟只在当前节点行显示一处。
+    /// 品牌头（学面板总览）：左「Orbit」28 粗体 + 状态点
+    /// 8 + 状态文案 13 语义色，下行 13 次级副标题
+    /// （模式 + 连接时长/提示）；右上版本号次级小字。
     private var statusHeader: some View {
-        VStack(spacing: 5) {
-            HStack(spacing: 9) {
-                OrbitStatusDot(
-                    color: vpn.isOn ? OrbitTheme.success : .secondary,
-                    pulsing: isBusy)
-                Text(vpn.statusText)
-                    .font(.system(.largeTitle, design: .rounded)
-                        .weight(.bold))
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text("Orbit")
+                        .font(.system(size: 28, weight: .bold))
+                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(vpn.isOn ? OrbitTheme.success
+                                           : Color.secondary)
+                            .frame(width: 8, height: 8)
+                        Text(vpn.statusText)
+                            .font(.system(size: 13))
+                            .foregroundStyle(vpn.isOn
+                                ? OrbitTheme.success : .secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Text(headerSubtitle)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .minimumScaleFactor(0.8)
             }
-            Text(modeSubtitle)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .multilineTextAlignment(.center)
-            if let since = vpn.connectedSince,
-               vpn.status == .connected {
-                // 不用 TimelineView 每秒重绘：流量轮询每
-                // 2 秒刷新本页，时长随之更新足够。
-                Text("已连接 \(formatDuration(Date().timeIntervalSince(since)))")
-                    .font(.caption.monospacedDigit())
+            Spacer(minLength: 8)
+            if let version = Bundle.main.object(
+                forInfoDictionaryKey: "CFBundleShortVersionString")
+                as? String {
+                Text("v\(version)")
+                    .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-            } else {
-                Text(vpn.isOn ? "正在建立隧道…"
-                              : "点按下方按钮开启代理")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(vpn.statusText)，\(modeSubtitle)")
+    }
+
+    private var headerSubtitle: String {
+        if let since = vpn.connectedSince,
+           vpn.status == .connected {
+            return "\(modeSubtitle) · 已连接 "
+                + formatDuration(Date().timeIntervalSince(since))
+        }
+        return "\(modeSubtitle) · "
+            + (vpn.isOn ? "正在建立隧道…" : "点按下方按钮开启代理")
     }
 
     /// 副标题随出站模式变化：规则模式报策略组数，
@@ -321,69 +382,29 @@ struct HomeView: View {
         }
     }
 
-    /// 卡内流量波形：复用 trafficHistory 采样与 RateSparkline；
-    /// 无数据时保留同高占位（平直基线 + 说明），卡高不跳变。
+    /// 图卡内波形：图例（下行蓝/上行绿）+ 双线曲线；
+    /// 无数据时平直基线 + 说明占位，卡高不跳变。
     @ViewBuilder
     private var waveform: some View {
         if liveRate.history.count > 1 {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 14) {
-                    legendItem(title: "下行", color: OrbitTheme.download)
-                    legendItem(title: "上行", color: OrbitTheme.upload)
+                    legendItem(title: "下载", color: OrbitTheme.download)
+                    legendItem(title: "上传", color: OrbitTheme.upload)
                     Spacer()
-                    Text("峰值 \(formatRate(peakRate))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
                 }
-                RateSparkline(samples: liveRate.history, height: 56).equatable()
+                RateSparkline(samples: liveRate.history, height: 120)
+                    .equatable()
             }
         } else {
             VStack(spacing: 6) {
-                RateSparkline(samples: [], height: 56).equatable()
-                Text("暂无流量波形 · 开启连接并产生流量后显示")
-                    .font(.caption)
+                RateSparkline(samples: [], height: 120).equatable()
+                Text("采样中，开启连接并产生流量后展示速率曲线…")
+                    .font(.system(size: 13))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
         }
-    }
-
-    /// 上/下行速率行：当前速率大字 + 累计总量小字，
-    /// 与波形同源（refreshTraffic 估算）。
-    private var rateRow: some View {
-        HStack(spacing: 12) {
-            rateCell(title: "下行", systemImage: "arrow.down",
-                     rate: liveRate.downloadRate,
-                     total: traffic.totals.download,
-                     tint: OrbitTheme.download)
-            Divider().frame(height: 40)
-            rateCell(title: "上行", systemImage: "arrow.up",
-                     rate: liveRate.uploadRate,
-                     total: traffic.totals.upload,
-                     tint: OrbitTheme.upload)
-        }
-    }
-
-    private func rateCell(title: String, systemImage: String,
-                          rate: Double, total: Int64,
-                          tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Label(title, systemImage: systemImage)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-            Text(formatRate(rate))
-                .font(.system(.title3, design: .rounded)
-                    .weight(.bold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            Text("累计 \(formatBytes(total))")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            "\(title)速率 \(formatRate(rate))，累计 \(formatBytes(total))")
     }
 
     /// 当前节点卡（Hiddify 式）：一整行点按进策略页切换，
@@ -397,20 +418,22 @@ struct HomeView: View {
                     selected: vpn.isOn, size: 40).equatable()
                 VStack(alignment: .leading, spacing: 2) {
                     Text(state.currentNodeName)
-                        .font(.headline).foregroundStyle(.primary)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1).truncationMode(.middle)
                     Text(state.currentGroupName.map { "策略组 \($0) · 点按切换" }
                          ?? "点按切换节点")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 LatencyPill(ms: state.currentLatency).equatable()
                 Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(uiColor: .tertiaryLabel))
             }
-            .padding(14)
+            .padding(OrbitTheme.cardPadding)
             .contentShape(RoundedRectangle(
                 cornerRadius: OrbitTheme.cardRadius, style: .continuous))
             // 平涂信息卡，不上玻璃：玻璃只留电源钮/模式分段。
@@ -444,8 +467,9 @@ struct HomeView: View {
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .padding(OrbitTheme.cardPadding)
+        .background(RoundedRectangle(
+            cornerRadius: OrbitTheme.cardRadius, style: .continuous)
             .fill(OrbitTheme.danger.opacity(0.10)))
         .accessibilityElement(children: .combine)
     }

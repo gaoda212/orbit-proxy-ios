@@ -201,4 +201,40 @@ final class HomePanelUITests: XCTestCase {
         XCTAssertEqual(OrbitButtonMetrics.iconHitSize, 44)
         XCTAssertEqual(OrbitButtonMetrics.rowBadgeSize, 28)
     }
+
+    // MARK: - 面板式设计 token 与格式化（学 Surge Panel Pro）
+
+    func testPanelDesignTokens() {
+        XCTAssertEqual(OrbitTheme.cardRadius, 16)
+        XCTAssertEqual(OrbitTheme.pageMargin, 16)
+        XCTAssertEqual(OrbitTheme.pageSpacing, 16)
+        XCTAssertEqual(OrbitTheme.cardPadding, 14)
+        XCTAssertEqual(OrbitTheme.cardSpacing, 10)
+        XCTAssertEqual(OrbitTheme.statGridSpacing, 12)
+        XCTAssertEqual(OrbitButtonMetrics.cornerRadius, 12)
+    }
+
+    func testRateAndBytesPartsSplit() {
+        XCTAssertEqual(formatRateParts(0).value, "0")
+        XCTAssertEqual(formatRateParts(0).unit, "B/s")
+        let rate = formatRateParts(1536)
+        XCTAssertEqual(rate.value, "1.5")
+        XCTAssertEqual(rate.unit, "KB/s")
+        let bytes = formatBytesParts(2 * 1024 * 1024)
+        XCTAssertEqual(bytes.value, "2.0")
+        XCTAssertEqual(bytes.unit, "MB")
+    }
+
+    func testGradientBarRatioClamp() {
+        XCTAssertEqual(OrbitGradientBar.clampedRatio(0), 0.02,
+                       accuracy: 0.0001)
+        XCTAssertEqual(OrbitGradientBar.clampedRatio(0.5), 0.5,
+                       accuracy: 0.0001)
+        XCTAssertEqual(OrbitGradientBar.clampedRatio(2), 1,
+                       accuracy: 0.0001)
+        XCTAssertEqual(OrbitGradientBar.clampedRatio(.nan), 0.02,
+                       accuracy: 0.0001)
+        XCTAssertEqual(OrbitGradientBar.clampedRatio(.infinity),
+                       0.02, accuracy: 0.0001)
+    }
 }

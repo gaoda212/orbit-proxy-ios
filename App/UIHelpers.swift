@@ -15,28 +15,39 @@ import UIKit
 // - 颜色全部语义化：系统 grouped 背景、secondary 文字、固定语义色
 //   （下行绿 / 上行橙 / 成功绿 / 警告橙 / 失败红 / 主题靛蓝），
 //   深浅色自动适配，不写死黑白。
-// - 圆角三档：卡片 20、行内徽标胶囊、图标徽标 8；间距以 4 的倍数递进。
+// - 圆角一律 continuous（Apple 连续曲率）：卡片 16、按钮 12、
+//   图标徽标 7、排行条 5；间距以 4 的倍数递进。
 // - 动画只留按压反馈一处短动画；无常驻呼吸、无数字滚动、
 //   无整屏渐变动画（持续合成 = 持续掉帧与耗电）。
 
-/// 全 App 共享的视觉常量（UI 全面重做后的唯一口径）。
-/// 配色：深空蓝主题 + 青绿下行/琥珀上行，全部语义色，
-/// 深浅色自动适配；信息层平涂，玻璃只在功能层
-/// （LiquidGlass.swift）。圆角三档：信息卡 24 / 按钮 16 /
-/// 图标徽标 9；页面边距 16、卡内边距 16、行距 12。
+/// 全 App 共享的视觉常量（唯一口径，禁止各页自定间距/圆角）。
+/// 学 Surge Panel Pro 面板的设计语言（只学组织与度量，
+/// 不搬其代码/资产）：一套 token 管全 App——页边距 16、
+/// 页间距 16、卡圆角 16（continuous）、卡内边距 14、
+/// 卡内间距 10、卡底中性灰 14% 平涂、数值 22 粗体 +
+/// 单位 13 次级、卡标题 15 semibold、说明 12 次级。
+/// 配色用系统语义色（下行蓝/上行绿与面板一致），
+/// 深浅色自动适配；信息层平涂，玻璃只在功能层。
 enum OrbitTheme {
     /// 主题色：Orbit 深空蓝（App 级 .tint 同步此色）。
     static let accent = Color(red: 0.10, green: 0.32, blue: 0.92)
-    static let download = Color(red: 0.02, green: 0.62, blue: 0.48)
-    static let upload = Color(red: 0.92, green: 0.55, blue: 0.08)
+    // 与面板一致的语义色：下载 systemBlue / 上传 systemGreen。
+    static let download = Color.blue
+    static let upload = Color.green
     static let success = Color(red: 0.10, green: 0.66, blue: 0.36)
     static let warning = Color(red: 0.92, green: 0.55, blue: 0.08)
     static let danger = Color(red: 0.88, green: 0.22, blue: 0.24)
 
-    static let cardRadius: CGFloat = 24
-    static let iconBadgeRadius: CGFloat = 9
-    static let pageSpacing: CGFloat = 12
+    static let cardRadius: CGFloat = 16
+    static let iconBadgeRadius: CGFloat = 7
+    static let pageSpacing: CGFloat = 16
     static let pageMargin: CGFloat = 16
+    static let cardPadding: CGFloat = 14
+    static let cardSpacing: CGFloat = 10
+    /// 双列统计卡之间的间距。
+    static let statGridSpacing: CGFloat = 12
+    /// 卡底：中性灰 14%（浅色浅灰、深色深灰，深浅色同口径）。
+    static let cardBackground = Color.gray.opacity(0.14)
 }
 
 // MARK: - 按钮尺寸规范（全 App 唯一口径，禁止各写各的）
@@ -61,7 +72,7 @@ enum OrbitButtonMetrics {
     static let iconHitSize: CGFloat = 44
     /// 列表行图标徽标统一尺寸。
     static let rowBadgeSize: CGFloat = 28
-    static let cornerRadius: CGFloat = 16
+    static let cornerRadius: CGFloat = 12
 }
 
 extension View {
@@ -226,43 +237,41 @@ extension View {
         }
     }
 
-    /// 页面背景：系统 grouped 底色 + 顶部一抹极淡的主题色氛围光。
-    /// 氛围光只是给液态玻璃一个可折射的底，不冒充玻璃本身；
-    /// 深色模式下自动降低强度；accent 变化直接切换不动画。
+    /// 滚动页背景：系统背景纯色（学面板：白/黑底 + 灰卡，
+    /// 不加氛围渐变——渐变全屏合成费帧且非 Apple 原生语言）。
+    /// accent 参数保留兼容既有调用，不再参与渲染。
     func orbitPageBackground(accent: Color = OrbitTheme.accent) -> some View {
-        modifier(OrbitPageBackground(accent: accent))
+        background(Color(uiColor: .systemBackground)
+            .ignoresSafeArea())
     }
 
-    /// List / Form 统一外观：insetGrouped + 氛围背景。
-    /// 行背景保持系统 secondarySystemGroupedBackground（深浅色自适应），
+    /// List / Form 统一外观：insetGrouped + 系统 grouped 底
+    /// （Apple 设置式：灰底 + 白行，深浅色自适应）。
     /// 平涂卡行由调用处自行 listRowBackground(.clear)。
     func orbitListStyle(accent: Color = OrbitTheme.accent) -> some View {
         listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .orbitPageBackground(accent: accent)
+            .background(Color(uiColor: .systemGroupedBackground)
+                .ignoresSafeArea())
     }
 
-    /// 信息卡片：平涂圆角矩形 + 可选淡着色 + 细描边。
-    /// 卡片不可点按、且在列表/宫格里成排出现，不上玻璃/
-    /// 材质/投影（逐卡模糊与离屏渲染是滑动掉帧来源）；
-    /// 玻璃只留可交互的功能层。应在 padding 之后调用。
+    /// 信息卡片：中性灰 14% 平涂 + 16 continuous 圆角，
+    /// 无描边无投影（学面板 PanelCard/StatCard 的卡底）。
+    /// 卡片成排出现不上玻璃/材质（逐卡模糊是滑动掉帧
+    /// 来源）；玻璃只留可交互的功能层。应在 padding 后调用。
+    /// tint 只作极淡着色（状态卡），不改变卡底口径。
     func orbitCard(tint: Color? = nil) -> some View {
         background {
             ZStack {
                 RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
                                  style: .continuous)
-                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                    .fill(OrbitTheme.cardBackground)
                 if let tint {
                     RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
                                      style: .continuous)
-                        .fill(tint.opacity(0.22))
+                        .fill(tint.opacity(0.10))
                 }
             }
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
-                             style: .continuous)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
         }
     }
 
@@ -272,29 +281,6 @@ extension View {
         listRowBackground(selected
                           ? tint.opacity(0.10)
                           : Color(uiColor: .secondarySystemGroupedBackground))
-    }
-}
-
-private struct OrbitPageBackground: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    let accent: Color
-
-    func body(content: Content) -> some View {
-        content
-            .background {
-                ZStack {
-                    Color(uiColor: .systemGroupedBackground)
-                    // 只留一层顶部线性氛围带，给功能层玻璃一个
-                    // 可折射的彩色底。旧版多层径向渐变全屏合成
-                    // 是滑动掉帧来源；accent 变化直接切换，
-                    // 不做整屏渐变动画。
-                    LinearGradient(
-                        colors: [accent.opacity(colorScheme == .dark ? 0.28 : 0.16),
-                                 .clear],
-                        startPoint: .top, endPoint: .center)
-                }
-                .ignoresSafeArea()
-            }
     }
 }
 
@@ -319,6 +305,29 @@ func formatRate(_ bytesPerSecond: Double) -> String {
     return formatBytes(Int64(bytesPerSecond)) + "/s"
 }
 
+/// 数值/单位拆分（统计卡大字数值 + 小字单位同基线排版）：
+/// "12.3" + "MB/s"。纯函数，单测覆盖。
+func formatRateParts(_ bytesPerSecond: Double)
+    -> (value: String, unit: String) {
+    let text = formatRate(bytesPerSecond)
+    guard let space = text.lastIndex(of: " ") else {
+        return (text, "")
+    }
+    return (String(text[..<space]),
+            String(text[text.index(after: space)...]))
+}
+
+/// 字节数数值/单位拆分，同上。
+func formatBytesParts(_ bytes: Int64)
+    -> (value: String, unit: String) {
+    let text = formatBytes(bytes)
+    guard let space = text.lastIndex(of: " ") else {
+        return (text, "")
+    }
+    return (String(text[..<space]),
+            String(text[text.index(after: space)...]))
+}
+
 /// 行时间格式化（缓存 DateFormatter）：列表行不要用
 /// .formatted()，它每次 body 都新建 FormatStyle。
 private let orbitRowTimeFormatter: DateFormatter = {
@@ -341,6 +350,179 @@ func formatDuration(_ seconds: TimeInterval) -> String {
 /// 延迟着色：<200ms 绿、<500ms 橙、其余红。
 func latencyColor(_ ms: Int) -> Color {
     ms < 200 ? OrbitTheme.success : (ms < 500 ? OrbitTheme.warning : OrbitTheme.danger)
+}
+
+
+// MARK: - 面板式卡片（学 Surge Panel Pro 的组织与度量）
+
+/// 内容卡：标题行（15 semibold + 右侧 12 次级说明）+
+/// 内容，卡内边距 14、间距 10、灰底 16 continuous 圆角。
+/// 图表/能力开关/事件摘要等整块内容统一用它，不再各页
+/// 自拼 padding + orbitCard。
+struct OrbitPanelCard<Content: View>: View {
+    var title: String? = nil
+    var caption: String? = nil
+    var spacing: CGFloat = OrbitTheme.cardSpacing
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            if title != nil || caption != nil {
+                HStack(alignment: .firstTextBaseline) {
+                    if let title {
+                        Text(title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    if let caption {
+                        Text(caption)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            content
+        }
+        .padding(OrbitTheme.cardPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .orbitCard()
+    }
+}
+
+/// 统计卡：图标+次级标题（14）→ 数值 22 粗体 + 单位 13
+/// 次级（同基线）→ 副标题 12 次级 + 右侧红色徽标。
+/// 双列宫格间距 12；文字一律单行可缩小，不换行不挤压。
+/// 可点按时整卡命中（内容形状与卡同圆角）。
+struct OrbitStatCard: View {
+    let systemImage: String
+    var tint: Color = OrbitTheme.accent
+    let title: String
+    let value: String
+    var unit: String? = nil
+    var subtitle: String? = nil
+    var badge: String? = nil
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        Group {
+            if let action {
+                Button(action: action) { cardBody }
+                    .buttonStyle(.plain)
+            } else {
+                cardBody
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(title) \(value)\(unit ?? "")"
+            + (subtitle.map { "，\($0)" } ?? "")
+            + (badge.map { "，\($0)" } ?? ""))
+    }
+
+    private var cardBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 14))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(value)
+                    .font(.system(size: 22, weight: .bold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                if let unit, !unit.isEmpty {
+                    Text(unit)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            if subtitle != nil || badge != nil {
+                HStack(spacing: 6) {
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    Spacer(minLength: 4)
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.red)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, OrbitTheme.cardPadding)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .orbitCard()
+        .contentShape(RoundedRectangle(
+            cornerRadius: OrbitTheme.cardRadius, style: .continuous))
+    }
+}
+
+/// 渐变排行条：标签 14 + 右侧数值 13 次级，下方高 10、
+/// 圆角 5 continuous 的轨道（灰 22%）+ 渐变填充，
+/// 填充最小宽 10 保证小占比也看得见。占比钳制纯函数。
+struct OrbitGradientBar: View {
+    let label: String
+    let valueText: String
+    let ratio: Double
+    var colors: [Color] = [OrbitTheme.accent, .teal]
+
+    /// 填充占比钳制到 [0.02, 1]；非有限值回退最小宽。
+    static func clampedRatio(_ ratio: Double) -> Double {
+        guard ratio.isFinite else { return 0.02 }
+        return min(max(ratio, 0.02), 1)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(label)
+                    .font(.system(size: 14))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Spacer(minLength: 8)
+                Text(valueText)
+                    .font(.system(size: 13))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 5,
+                                     style: .continuous)
+                        .fill(Color.gray.opacity(0.22))
+                    RoundedRectangle(cornerRadius: 5,
+                                     style: .continuous)
+                        .fill(LinearGradient(
+                            colors: colors,
+                            startPoint: .leading, endPoint: .trailing))
+                        .frame(width: max(
+                            10, geo.size.width
+                                * Self.clampedRatio(ratio)))
+                }
+            }
+            .frame(height: 10)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(label)，\(valueText)")
+    }
 }
 
 // MARK: - 小组件

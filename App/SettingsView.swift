@@ -180,7 +180,7 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .background(RoundedRectangle(cornerRadius: OrbitTheme.cardRadius, style: .continuous)
                     .fill(OrbitTheme.warning.opacity(0.10)))
             }
         } footer: {

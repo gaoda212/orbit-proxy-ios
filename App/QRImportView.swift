@@ -246,10 +246,11 @@ struct QRImportView: View {
                 }
             }
             .frame(height: 320)
-            .clipShape(RoundedRectangle(cornerRadius: 20,
-                                        style: .continuous))
+            .clipShape(RoundedRectangle(
+                cornerRadius: OrbitTheme.cardRadius, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
+                                 style: .continuous)
                     .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
             }
         }
