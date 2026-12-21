@@ -1,6 +1,6 @@
 # 参数编辑覆盖清单
 
-更新：2026-12-18。原则：所有可编辑参数都有 UI 入口与编辑界面，
+更新：2026-12-21（菜单分级：五 Tab 首页｜策略｜配置｜工具｜设置；设置纯五行目录；危险操作在配置库底部；校验报告行点按直达编辑配置出错行）。原则：所有可编辑参数都有 UI 入口与编辑界面，
 文本编辑器只是兜底；原生配置格式为 Surge 风格段落文本
 （[General]/[Proxy]/[Rule]…），不用 YAML 存储/编辑，
 Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
@@ -10,7 +10,7 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 
 | 段落/参数 | UI 入口 | 增 | 删 | 改 | 开关/排序 |
 | --- | --- | --- | --- | --- | --- |
-| [General] 全部已知键（loglevel、dns-server、encrypted-dns-server、dot/doq、fake-ip(-range)、always-real-ip、hijack-dns、skip-proxy、proxy/internet-test-url、test-timeout、geoip/asn-db(-update-interval)、http-api、on-demand-ssid/domain、force-http-engine-hosts、ipv6、block-quic、tun2socks） | 配置 > 通用参数（结构化表单） | ✅ | ✅ 留空删 | ✅ | ✅ 开关项 |
+| [General] 全部已知键（loglevel、dns-server、encrypted-dns-server、dot/doq、fake-ip(-range)、always-real-ip、hijack-dns、skip-proxy、proxy/internet-test-url、test-timeout、geoip/asn-db(-update-interval)、http-api、on-demand-ssid/domain、force-http-engine-hosts、ipv6、block-quic、tun2socks） | 配置 > 内容编辑 > 通用参数 | ✅ | ✅ 留空删 | ✅ | ✅ 开关项 |
 | [General] 未知键 | 通用参数 > 全部参数（原始行） | ✅ | ✅ | ✅ | — |
 | [Proxy] SS/SS2022（encrypt-method/obfs/plugin） | 策略 > + 新增节点 / 节点编辑 | ✅ | ✅ 替代预览+Undo | ✅ 动态字段 | 测速/复制 |
 | [Proxy] Trojan（sni/ws/grpc） | 同上 | ✅ | ✅ | ✅ | 同上 |
@@ -24,21 +24,21 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | 节点高级参数（表单未覆盖的 key=value） | 节点编辑 > 高级参数 | ✅ | ✅ | ✅ | — |
 | 分享链接导入（ss/trojan/vless/vmess/hy2/tuic/snell…） | 策略 > + 导入分享链接（审查报告） | ✅ | — | — | — |
 | [Proxy Group] select/url-test/fallback/load-balance/smart/subnet（成员增删排序、url/interval/timeout/tolerance/policy-path/update-interval/高级参数/subnet 条件） | 策略 > 组头编辑 / + 新增策略组 | ✅ | ✅ 替代预览+Undo | ✅ 类型切换 | 用最快/测速 |
-| [Rule] 全部类型（DOMAIN/IP/GEOIP/逻辑/RULE-SET 订阅等） | 配置 > 规则 | ✅ 表单+预设 | ✅ Undo | ✅ | ✅ 开关/拖拽排序/搜索/类型+策略筛选 |
-| [Host] 本地映射 | 配置 > 本地映射 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [MITM] enable/hostname/高级参数 | 配置 > MITM；设置 > MITM CA | ✅ | ✅ | ✅ | ✅ 总开关 |
-| [URL Rewrite] / [Header Rewrite] / [Body Rewrite] | 配置 > 重写 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [Map Local] | 配置 > Map Local | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [Script] | 配置 > 脚本 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [Panel] | 配置 > 信息面板 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [IP Rewrite] | 配置 > IP Rewrite | ✅ | ✅ | ✅ | ✅ 开关/排序 |
-| [Keystore] | 配置 > Keystore | ✅ | ✅ | ✅ | — |
-| [SSID Setting] | 配置 > SSID Setting | ✅ | ✅ | ✅ | — |
+| [Rule] 全部类型（DOMAIN/IP/GEOIP/逻辑/RULE-SET 订阅等） | 配置 > 内容编辑 > 规则 | ✅ 表单+预设 | ✅ Undo | ✅ | ✅ 开关/拖拽排序/搜索/类型+策略筛选 |
+| [Host] 本地映射 | 配置 > 内容编辑 > 本地映射 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [MITM] enable/hostname/高级参数 | 配置 > 内容编辑 > MITM；设置 > 证书与自动化 > MITM CA 证书 | ✅ | ✅ | ✅ | ✅ 总开关 |
+| [URL Rewrite] / [Header Rewrite] / [Body Rewrite] | 配置 > 内容编辑 > 重写 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [Map Local] | 配置 > 内容编辑 > Map Local | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [Script] | 配置 > 内容编辑 > 脚本 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [Panel] | 配置 > 内容编辑 > 信息面板 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [IP Rewrite] | 配置 > 内容编辑 > 高级段落 > IP Rewrite | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [Keystore] | 配置 > 内容编辑 > 高级段落 > Keystore | ✅ | ✅ | ✅ | — |
+| [SSID Setting] | 配置 > 内容编辑 > 高级段落 > SSID Setting | ✅ | ✅ | ✅ | — |
 | [MTProto]（port/secret/interface/ipv6/dc-config-url/enabled） | 配置 > 内容编辑（可搜索目录）> MTProto（列表遮罩 secret） | ✅ | ✅ | ✅ | enabled 键 |
-| 模块 .sgmodule（开关/更新/删除/文本编辑） | 配置 > 模块 | ✅ 导入 | ✅ | ✅ 文本编辑 | ✅ 开关 |
-| 多配置（新建/复制/重命名/删除/切换/托管导入更新） | 配置 > 配置列表 | ✅ | ✅ | ✅ | ✅ 版本快照≤30 |
-| 配置导入导出（文件/剪贴板/URL/订阅/分享/复制） | 配置 > 导入与导出 | ✅ | — | — | 导入审查 |
-| 原始文本（行号/高亮/诊断定位） | 配置 > 编辑配置文本 | ✅ | ✅ | ✅ | 报错点行跳转 |
+| 模块 .sgmodule（开关/更新/删除/文本编辑） | 配置 > 配置库（模块开关）/ 导入导出（导入） | ✅ 导入 | ✅ | ✅ 文本编辑 | ✅ 开关 |
+| 多配置（新建/复制/重命名/删除/切换/托管导入更新） | 配置 > 配置库 | ✅ | ✅ | ✅ | ✅ 版本快照≤30 |
+| 配置导入导出（文件/剪贴板/URL/订阅/分享/复制） | 配置 > 导入导出 | ✅ | — | — | 导入审查 |
+| 原始文本（行号/高亮/诊断定位） | 配置 > 内容编辑 > 编辑配置（校验报告行点按直达出错行） | ✅ | ✅ | ✅ | 报错点行跳转 |
 
 ## 保存与生效
 
@@ -55,4 +55,4 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
   缓存 128、流量记录 500、日志文件环形 2MB/内存环 1000 条；
   内存压力时主动释放 DNS 缓存；每 60 秒记录 phys_footprint。
 - 日志分级/分类、App+Tunnel 双进程汇聚、脱敏、UI 筛选/搜索/
-  暂停/清空/导出（请求页 > 运行日志）。
+  暂停/清空/导出（工具 > 运行日志）。

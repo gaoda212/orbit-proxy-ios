@@ -9,8 +9,9 @@ import UIKit
 /// 本地响应/信息面板/通用参数/MITM/编辑配置，每行一个
 /// 入口、行内不用玻璃；高级段落与规则工具为同区列表行）>
 /// 导入导出（订阅导入/扫码导入/URL 导入配置/导入托管配置/
-/// 导入模块/文件/剪贴板；导出配置文本/复制）> 远程资源 >
-/// 危险操作。右上大玻璃「+」只做新建配置，导入统一在导入导出区。
+/// 导入模块/文件/剪贴板；导出配置文本/复制）> 远程资源。
+/// 危险操作（恢复示例）在配置库底部。校验报告行点按直达
+/// 编辑配置出错行。右上大玻璃「+」只做新建配置。
 /// MITM CA 证书规范入口为「设置 > MITM CA 证书」，此处不重复。
 struct ProfileView: View {
     @EnvironmentObject var state: AppState
@@ -57,7 +58,12 @@ struct ProfileView: View {
                 Section {
                     hubLink("配置库", subtitle: "\(state.profiles.count) 个配置 · \(state.modules.count) 个模块",
                             systemImage: "doc.on.doc.fill", tint: .blue) {
-                        subpage("配置库") { librarySection }
+                        // 危险操作降级到配置库底部，不与
+                        // 主入口同级占一级目录一行。
+                        subpage("配置库") {
+                            librarySection
+                            dangerSection
+                        }
                     }
                     hubLink("内容编辑", subtitle: "策略、规则、脚本、重写与段落",
                             systemImage: "square.grid.3x3.fill", tint: .purple) {
@@ -71,10 +77,6 @@ struct ProfileView: View {
                     hubLink("远程资源", subtitle: resources.isEmpty ? "暂无远程引用" : "\(resources.count) 项可刷新",
                             systemImage: "arrow.triangle.2.circlepath", tint: .cyan) {
                         subpage("远程资源") { resourcesSection(resources: resources) }
-                    }
-                    hubLink("危险操作", subtitle: "恢复示例配置",
-                            systemImage: "exclamationmark.triangle.fill", tint: OrbitTheme.danger) {
-                        subpage("危险操作") { dangerSection }
                     }
                 }
             }
@@ -261,14 +263,20 @@ struct ProfileView: View {
             // 展开，不让问题行把下方目录顶出屏幕/卡住滚动。
             ForEach(Array(state.issues.prefix(issueRenderLimit).enumerated()),
                     id: \.offset) { _, issue in
-                Label {
-                    Text(issue.line > 0 ? "第 \(issue.line) 行：\(issue.message)" : issue.message)
-                        .font(.footnote)
-                } icon: {
-                    Image(systemName: issue.level == .error
-                          ? "xmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(issue.level == .error ? OrbitTheme.danger
-                                                               : OrbitTheme.warning)
+                // 点按直达编辑配置的出错行，不用自己翻找。
+                NavigationLink {
+                    ProfileEditView(initialLine: issue.line > 0
+                                        ? issue.line : nil)
+                } label: {
+                    Label {
+                        Text(issue.line > 0 ? "第 \(issue.line) 行：\(issue.message)" : issue.message)
+                            .font(.footnote)
+                    } icon: {
+                        Image(systemName: issue.level == .error
+                              ? "xmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(issue.level == .error ? OrbitTheme.danger
+                                                                   : OrbitTheme.warning)
+                    }
                 }
             }
             if issueRenderLimit < state.issues.count {
@@ -1298,6 +1306,8 @@ struct SnapshotListView: View {
 
 /// 编辑配置（段落文本编辑器）：等宽字体、实时校验预览、未保存标记、保存/还原/导入。
 struct ProfileEditView: View {
+    /// 从校验报告点入时定位到的出错行（1 基）。
+    var initialLine: Int? = nil
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
@@ -1453,6 +1463,7 @@ struct ProfileEditView: View {
         .onAppear {
             if draft.isEmpty { draft = state.profileText }
             revalidate()
+            if let initialLine { scrollToLine = initialLine }
         }
         .task(id: draft) {
             // 打字防抖校验：停手 250ms 后解析一次。

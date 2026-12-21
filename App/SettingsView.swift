@@ -44,22 +44,40 @@ struct SettingsView: View {
                 // 连接与测速 > 证书与自动化 > 数据 >
                 // 当前网络与维护 > 关于。每行一个入口、
                 // 入口名 = 目标页标题，行内不用玻璃。
+                // 纯目录：五行同级、每行进一个二级页，
+                // 不再混排分区标题与内嵌行（旧版连接/网络
+                // 是目录行、证书/数据却直接摊开，分级不清）。
                 Section {
                     hubLink("连接与测速", subtitle: "按需连接、测速模式",
                             systemImage: "bolt.horizontal.fill", tint: .orange) {
                         subpage("连接与测速") { connectionSection }
                     }
-                }
-                certificateAutomationSection
-                dataSection
-                Section {
+                    hubLink("证书与自动化",
+                            subtitle: "MITM CA、本地 API、防破解",
+                            systemImage: "lock.shield",
+                            tint: OrbitTheme.accent,
+                            status: state.profile.mitm.enabled
+                                ? "MITM 已启用" : nil) {
+                        subpage("证书与自动化") {
+                            certificateAutomationSection
+                        }
+                    }
+                    hubLink("数据", subtitle: "备份与恢复、延迟数据",
+                            systemImage: "externaldrive.fill", tint: .blue) {
+                        subpage("数据") { dataSection }
+                    }
                     hubLink("当前网络与维护",
                             subtitle: "SSID、日志级别、隧道维护",
                             systemImage: "wifi", tint: .blue) {
                         subpage("当前网络与维护") { networkSection }
                     }
+                    hubLink("关于 Orbit",
+                            subtitle: "版本、内置数据与已知限制",
+                            systemImage: "info.circle.fill", tint: .gray,
+                            status: appVersion) {
+                        AboutView(version: appVersion)
+                    }
                 }
-                aboutLinkSection
             }
             .orbitListStyle(accent: .gray)
             .navigationTitle("设置")
@@ -87,11 +105,13 @@ struct SettingsView: View {
 
     private func hubLink<Destination: View>(
         _ title: String, subtitle: String, systemImage: String,
-        tint: Color, @ViewBuilder destination: () -> Destination
+        tint: Color, status: String? = nil,
+        @ViewBuilder destination: () -> Destination
     ) -> some View {
         NavigationLink { destination() } label: {
             settingsEntryLabel(title, subtitle: subtitle,
-                               systemImage: systemImage, tint: tint)
+                               systemImage: systemImage, tint: tint,
+                               status: status)
         }
     }
 
@@ -331,13 +351,9 @@ struct SettingsView: View {
                     .settingsActionRow()
             }
             .disabled(state.latencies.isEmpty)
-        } header: {
-            OrbitSectionHeader(title: "数据",
-                               systemImage: "externaldrive.fill",
-                               tint: .blue)
         } footer: {
             Text("请求记录、运行日志与累计流量（含清空）在「工具」页；"
-                 + "出站模式在首页切换；诊断入口在首页，可在「编辑首页」中显隐。")
+                 + "出站模式在首页切换；诊断在「工具 > 诊断」。")
         }
     }
 
@@ -380,23 +396,6 @@ struct SettingsView: View {
                     statusTint: integritySummary.hasPrefix("不匹配")
                         || integritySummary.hasPrefix("白名单")
                         ? OrbitTheme.warning : .secondary)
-            }
-        } header: {
-            OrbitSectionHeader(title: "证书与自动化",
-                               systemImage: "lock.shield",
-                               tint: OrbitTheme.accent)
-        }
-    }
-
-    private var aboutLinkSection: some View {
-        Section {
-            NavigationLink {
-                AboutView(version: appVersion)
-            } label: {
-                settingsEntryLabel(
-                    "关于 Orbit", subtitle: "版本、内置数据与已知限制",
-                    systemImage: "info.circle.fill", tint: .gray,
-                    status: appVersion)
             }
         }
     }
