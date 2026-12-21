@@ -375,12 +375,12 @@ final class Tun2SocksBridge: @unchecked Sendable {
         // 连接 Timeline 式阶段耗时：规则决策 / 上游建连分别计时，
         // 失败日志带阶段名，定位慢/失败卡在哪一步。
         let decisionStart = DispatchTime.now()
-        let decision = engine.decision(
+        let decision = engine.decisionCandidates(
             host: targetHost, port: dstPort,
             context: RuleMatchContext(protocolName: "TCP",
                                       inboundPort: dstPort)
                 .withCurrentNetwork())
-        let node = decision.node
+        var node = decision.nodes.first ?? .direct
         let decisionMs = Self.elapsedMs(since: decisionStart)
         if node.kind == .reject {
             OrbitLog.debug(.rule,
@@ -395,8 +395,15 @@ final class Tun2SocksBridge: @unchecked Sendable {
 
         let connectStart = DispatchTime.now()
         do {
-            let upstream = try await Upstream.connect(
-                node: node, targetHost: targetHost, targetPort: dstPort)
+            let connected = try await Upstream.connect(
+                candidates: decision.nodes,
+                targetHost: targetHost, targetPort: dstPort,
+                onFailure: { failed, _ in
+                    engine.recordConnectionFailure(
+                        node: failed.name, host: targetHost)
+                })
+            let upstream = connected.stream
+            node = connected.node
             // 建连期间客户端可能已断开或隧道已停止：不再启动 Relay。
             if conn.isClosed || !isRunning {
                 upstream.cancel()
@@ -456,8 +463,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
             TrafficStore.append(TrafficRecord(
                 time: startTime, host: targetHost, port: dstPort,
                 rule: decision.rule, policy: node.name, failed: true))
-            engine.recordConnectionFailure(
-                node: node.name, host: targetHost)
+            // 各候选失败已在 connect 的 onFailure 逐个回报
+            // 降分，此处不重复记首选节点。
             abortConnection(conn)
         }
     }

@@ -45,10 +45,25 @@ struct SectionEntriesView: View {
     /// 底部逐页展开；搜索变化重置（同规则页口径）。
     @State private var renderLimit = 200
 
+    /// 解析代次：后台解析回来时文本已变则丢弃旧结果。
+    @State private var reloadGeneration = 0
+
     private func reloadEntries() {
-        entries = ProfileTextEditor.entries(
-            in: section, text: state.profileText)
-        entriesVersion += 1
+        // 全文扫描解析放后台（域名映射等段可达数千条），
+        // 主线程只赋值。
+        reloadGeneration += 1
+        let generation = reloadGeneration
+        let text = state.profileText
+        let sectionName = section
+        Task {
+            let parsed = await Task.detached(priority: .utility) {
+                ProfileTextEditor.entries(
+                    in: sectionName, text: text)
+            }.value
+            guard generation == reloadGeneration else { return }
+            entries = parsed
+            entriesVersion += 1
+        }
     }
 
     /// 当前搜索筛选结果；body 展示与 onDelete 下标共用同一口径，

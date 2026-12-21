@@ -635,6 +635,52 @@ enum Upstream {
 
     // MARK: - 按节点建立到目标的连接
 
+    /// 按有序候选建连（smart 组 retry 接线）：依次尝试
+    /// 候选节点，建连/握手抛错即回报 onFailure（数据路径
+    /// 据此 recordConnectionFailure 降分）并换下一个，
+    /// 成功返回字节流与实际使用的节点。最多试 4 个；
+    /// 多候选时单次超时收紧到 6 秒，避免首选黑洞把
+    /// retry 拖到分钟级。REJECT 是策略决定，立即抛错
+    /// 不换候选绕行；任务取消立即停止。
+    /// 限制：ss/trojan/vless 等无握手确认的协议建连
+    /// 「成功」不代表服务端接受，首字节前死亡仍由
+    /// Relay 失败回报降分、下一条连接换候选，本函数
+    /// 不做已发送数据的重放。
+    static func connect(
+        candidates: [ProxyNode], targetHost: String,
+        targetPort: Int,
+        timeout: TimeInterval = connectTimeout,
+        onFailure: (ProxyNode, Error) -> Void = { _, _ in })
+        async throws -> (stream: any ByteStream, node: ProxyNode) {
+        let attempts = Array(candidates.prefix(4))
+        guard let first = attempts.first else {
+            throw UpstreamError.badNode("无可用候选节点")
+        }
+        if first.kind == .reject {
+            throw UpstreamError.badNode("REJECT")
+        }
+        let attemptTimeout = attempts.count > 1
+            ? min(timeout, 6) : timeout
+        var lastError: Error?
+        for node in attempts {
+            if Task.isCancelled { throw CancellationError() }
+            if node.kind == .reject { continue }
+            do {
+                let stream = try await connect(
+                    node: node, targetHost: targetHost,
+                    targetPort: targetPort,
+                    timeout: attemptTimeout)
+                return (stream, node)
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                lastError = error
+                onFailure(node, error)
+            }
+        }
+        throw lastError
+            ?? UpstreamError.badNode("候选节点全部建连失败")
+    }
+
     /// 返回已连通到 targetHost:targetPort 的字节流。
     /// 本函数只负责建连（及协议握手）；普通 HTTP 请求的 origin-form 改写 /
     /// absolute-form 原样转发由调用方处理（见 LocalProxyServer）。

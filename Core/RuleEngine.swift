@@ -597,6 +597,65 @@ public final class RuleEngine: @unchecked Sendable {
                 rule?.raw ?? "FINAL,DIRECT")
     }
 
+    /// 与 decision 同一求值路径，但返回有序 retry 候选：
+    /// 命中策略是 smart 组（或 select 组选中 smart 组）时
+    /// 返回选中 + preferred 其余 + 健康 + failed 的有序
+    /// 节点，数据路径建连失败依次换下一个（见
+    /// Upstream.connect(candidates:)）；其它策略返回单
+    /// 元素，与 decision 的节点一致。调用消费一次 smart
+    /// 选择，不要与 decision 重复调用同一连接。
+    /// 候选上限 8：组再大也不让单连接串行试遍全部成员。
+    public func decisionCandidates(
+        host: String, port: Int? = nil,
+        context: RuleMatchContext = .none,
+        countHit: Bool = true)
+        -> (nodes: [ProxyNode], rule: String) {
+        lock.lock(); defer { lock.unlock() }
+        if _profile.isSuspended(ssid: context.ssid,
+                                bssid: context.bssid,
+                                networkType: context.networkType) {
+            return ([.direct], "SSID-SETTING-SUSPEND")
+        }
+        if _outboundMode == "direct" {
+            return ([.direct], "OUTBOUND-DIRECT")
+        }
+        if _outboundMode == "global-proxy" {
+            if Self.isLocalDestination(host) {
+                return ([.direct], "OUTBOUND-GLOBAL-LOCAL-DIRECT")
+            }
+            let policy = _globalPolicy
+                ?? _profile.groups.first { $0.kind == .select }?.name
+                ?? _profile.rules.last { $0.type == "FINAL" }?.policy
+                ?? "DIRECT"
+            return (resolveCandidates(
+                        policy: policy,
+                        targetHost: host.lowercased(),
+                        context: context),
+                    "OUTBOUND-GLOBAL-PROXY")
+        }
+        let rule = matchedRule(host: host, port: port,
+                               context: context)
+        if countHit, let rule {
+            recordHitLocked(ruleRaw: rule.raw)
+        }
+        if let rule {
+            if let text = rule.options["notification-text"] {
+                let interval = rule.options["notification-interval"]
+                    .flatMap(Double.init) ?? 300
+                Self.notifyRuleHit(host: host, rule: rule.raw,
+                                   text: text, interval: interval)
+            } else if rule.options["notification"] == "true" {
+                Self.notifyRuleHit(host: host, rule: rule.raw,
+                                   text: nil, interval: 300)
+            }
+        }
+        return (resolveCandidates(
+                    policy: rule?.policy ?? "DIRECT",
+                    targetHost: host.lowercased(),
+                    context: context),
+                rule?.raw ?? "FINAL,DIRECT")
+    }
+
     public static func isLocalDestination(_ host: String) -> Bool {
         let h = host.trimmingCharacters(in: .whitespaces).lowercased()
         // IP 字面量先按网段判定：裸 IPv6 不含 "."，不能落入
@@ -2435,13 +2494,54 @@ extension RuleEngine {
     public func resolveCandidates(
         policy: String, targetHost: String? = nil,
         context: RuleMatchContext = .none) -> [ProxyNode] {
+        lock.lock(); defer { lock.unlock() }
+        return resolveCandidatesLocked(
+            policy: policy, depth: 0,
+            targetHost: targetHost, context: context)
+    }
+
+    /// resolveCandidates 的持锁实现：smart 组给有序候选；
+    /// select 组穿透到当前选中成员（选中 smart 组时同样
+    /// 给候选，组级 underlying-proxy 逐候选派生）；其余
+    /// 策略单元素。去重保序、上限 8，防大组串行重试过久。
+    private func resolveCandidatesLocked(
+        policy: String, depth: Int,
+        targetHost: String?,
+        context: RuleMatchContext) -> [ProxyNode] {
+        guard depth < 8 else { return [.reject] }
         if let candidates = smartCandidates(
             group: policy, targetHost: targetHost,
             context: context) {
-            return candidates.map(\.node)
+            return Self.cappedCandidates(candidates.map(\.node))
         }
-        return [resolve(policy: policy, depth: 0,
+        if let group = _profile.group(named: policy),
+           group.kind == .select {
+            let members = assembledMembers(of: group)
+            let chosen = _selections[group.name]
+                ?? group.selected ?? members.first ?? "DIRECT"
+            var nodes = resolveCandidatesLocked(
+                policy: chosen, depth: depth + 1,
+                targetHost: targetHost, context: context)
+            if let via = group.options["underlying-proxy"] {
+                nodes = nodes.map {
+                    applyingUnderlyingProxy($0, via: via)
+                }
+            }
+            return Self.cappedCandidates(nodes)
+        }
+        return [resolve(policy: policy, depth: depth,
                         targetHost: targetHost, context: context)]
+    }
+
+    private static func cappedCandidates(
+        _ nodes: [ProxyNode]) -> [ProxyNode] {
+        var seen: Set<String> = []
+        var result: [ProxyNode] = []
+        for node in nodes where seen.insert(node.name).inserted {
+            result.append(node)
+            if result.count >= 8 { break }
+        }
+        return result.isEmpty ? [.reject] : result
     }
 
     // MARK: 固定 5 分钟复测（调度接线）

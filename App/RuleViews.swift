@@ -19,7 +19,7 @@ struct RuleListView: View {
 
     /// 规则行预解析模型：类型/值/策略在配置变化时算一次，
     /// 行 body 不再逐行 splitTopLevel/rulePolicy 解析。
-    private struct RuleRowModel: Identifiable {
+    private struct RuleRowModel: Identifiable, Sendable {
         let index: Int
         let entry: ProfileTextEditor.Entry
         let type: String
@@ -70,31 +70,53 @@ struct RuleListView: View {
     @State private var filterCache = FilterCache()
     @State private var entriesVersion = 0
 
+    /// 解析代次：后台解析回来时文本已变则丢弃旧结果。
+    @State private var reloadGeneration = 0
+
     private func reloadEntries() {
-        let parsed = ProfileTextEditor.entries(
-            in: "Rule", text: state.profileText)
-        entries = parsed
-        var seenPolicies: [String] = []
-        var seenTypes: [String] = []
-        rowModels = parsed.enumerated().map { index, entry in
-            let parts = ProfileTextEditor.splitTopLevel(entry.content)
-            let type = parts.first?.uppercased() ?? ""
-            let policy = ProfileTextEditor.rulePolicy(
-                of: entry.content) ?? ""
-            let value = parts.count > 2 ? parts[1]
-                : (type == "FINAL" ? ""
-                   : (parts.count > 1 ? parts[1] : ""))
-            if !policy.isEmpty, !seenPolicies.contains(policy) {
-                seenPolicies.append(policy)
-            }
-            if !seenTypes.contains(type) { seenTypes.append(type) }
-            return RuleRowModel(index: index, entry: entry,
-                                type: type, value: value,
-                                policy: policy)
+        // 全文扫描 + 逐行解析（规则可达数千条）放后台，
+        // 主线程只赋值；编辑保存后短暂显示旧列表优于卡帧。
+        reloadGeneration += 1
+        let generation = reloadGeneration
+        let text = state.profileText
+        Task {
+            let loaded = await Task.detached(priority: .utility) {
+                () -> ([ProfileTextEditor.Entry],
+                       [RuleRowModel], [String], [String]) in
+                let parsed = ProfileTextEditor.entries(
+                    in: "Rule", text: text)
+                var seenPolicies: [String] = []
+                var seenTypes: [String] = []
+                let models = parsed.enumerated().map {
+                    index, entry -> RuleRowModel in
+                    let parts = ProfileTextEditor
+                        .splitTopLevel(entry.content)
+                    let type = parts.first?.uppercased() ?? ""
+                    let policy = ProfileTextEditor.rulePolicy(
+                        of: entry.content) ?? ""
+                    let value = parts.count > 2 ? parts[1]
+                        : (type == "FINAL" ? ""
+                           : (parts.count > 1 ? parts[1] : ""))
+                    if !policy.isEmpty,
+                       !seenPolicies.contains(policy) {
+                        seenPolicies.append(policy)
+                    }
+                    if !seenTypes.contains(type) {
+                        seenTypes.append(type)
+                    }
+                    return RuleRowModel(index: index, entry: entry,
+                                        type: type, value: value,
+                                        policy: policy)
+                }
+                return (parsed, models, seenPolicies, seenTypes)
+            }.value
+            guard generation == reloadGeneration else { return }
+            entries = loaded.0
+            rowModels = loaded.1
+            policies = loaded.2
+            types = loaded.3
+            entriesVersion += 1
         }
-        policies = seenPolicies
-        types = seenTypes
-        entriesVersion += 1
     }
 
     private var isFiltering: Bool {

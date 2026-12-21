@@ -77,6 +77,7 @@
 | shadow-tls v2/v3 | 本次补齐 | Rust 自研 TLS 1.3（session_id HMAC/帧 HMAC 链/证书链校验），节点强制走 Rust、未编入明确报错，UDP 明确拒绝；回环假服务端 v2/v3 echo 通过，未真实服务端互通测；ech-config 已映射 Hy2/TUIC Rust QUIC ECH |
 | policy-path 订阅（节点行/URI/base64/Clash YAML） | 本次补齐 | 含各协议 URI 与 [WireGuard]/[Tailscale] 段；Clash YAML proxies 子集解析（ss/trojan/vless/vmess/hy2/tuic/snell/wg/http/socks5） |
 | 订阅链接一键导入 UI | 本次补齐 | 生成新配置或合并，链接不进日志 |
+| 订阅用量/到期 | 本次补齐 | 下载时捕获 subscription-userinfo 响应头随远程资源缓存元数据保存（policy-path 刷新与订阅一键导入同一路径），诊断页按策略组展示用量/剩余/到期；服务未返回如实空状态，不编造 |
 
 ## [Proxy Group]
 
@@ -86,7 +87,7 @@
 | url-test（interval/tolerance/timeout） | 已实现 | TCP/经代理 HTTP 两种测速模式本次补齐 |
 | fallback | 已实现 | |
 | load-balance（persistent） | 本次补齐 | 可用成员轮询；persistent 同目标固定成员经 App Group 跨进程持久化（24h 过期、上限 4096 条淘汰最旧），重启/App 与 Tunnel 间保持 |
-| smart | 本次补齐 | 时间加权评分（真实连接首字节/URL test 同评分、抖动、丢包 50ms/1%、policy-priority 乘数）、preferred 集+平滑加权、健康/失败 retry 顺序、失败/过慢标 failed 可恢复、UDP 响应/静默失败反馈、per-site（注册域）成功/失败记忆与亲和、首 MB 慢传输降级、固定 5 分钟复测；数据路径已接反馈，校验不再逐组警告 |
+| smart | 本次补齐 | 时间加权评分（真实连接首字节/URL test 同评分、抖动、丢包 50ms/1%、policy-priority 乘数）、preferred 集+平滑加权、健康/失败 retry 顺序、失败/过慢标 failed 可恢复、UDP 响应/静默失败反馈、per-site（注册域）成功/失败记忆与亲和、首 MB 慢传输降级、固定 5 分钟复测；数据路径已接反馈与失败自动换候选（decisionCandidates 有序候选、select 穿透 smart、最多试 4 个/多候选单次超时 6 秒、失败逐个回报降分，HTTP CONNECT/普通 HTTP/SOCKS5/TUN TCP 路径接线；无握手确认协议首字节前死亡靠 Relay 回报降分、下一连接换候选，不重放已发数据；MITM 解密上行、MTProto DC 轮换与 UDP 会话未接候选 retry，UDP 靠静默失败回报降分），校验不再逐组警告 |
 | subnet / ssid | 本次补齐 | SSID/BSSID/TYPE/default 条件 + SUBNET 规则（SSID:/BSSID:/TYPE:）；SSID/BSSID 经 NEHotspotNetwork.fetchCurrent 后台刷新、App Group 共享、决策上下文与 $network 共用；平台条件：需 Access Wi-Fi Information entitlement（须 Apple Developer 后台开启 capability 并重签 profile，仅改 entitlements 会安装失败，故默认未内置，设置页有说明）+ 精确位置/VPN 已安装等任一；未满足时 nil 优雅降级不命中；ROUTER/MCCMNC 无公开 API 不命中（校验提示）；设置页展示当前 SSID/BSSID/类型与刷新 |
 | 组嵌套、环检测 | 本次补齐 | 配置期报错 + 运行时深度上限 |
 | policy-regex-filter | 本次补齐 | 组解析时按正则过滤成员，过滤为空保留原成员 |
@@ -229,7 +230,7 @@
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | 原生液态玻璃 UI | 本次补齐 | 系统 glassEffect/材质，iOS 26 门控、低版本 ultraThinMaterial 回退；统一 OrbitTheme 设计系统、深浅色、动画、空状态 |
-| 一级菜单 | 本次补齐 | Tab：首页/策略/请求/配置/设置；iPad 分栏侧栏同构 |
+| 一级菜单 | 本次补齐 | Tab：首页/策略/配置/工具/设置；iPad 分栏侧栏同构；请求记录/运行日志/诊断只在工具，诊断单页只留结论/引擎/DNS/泄漏探测/聚合（删连接/请求/DNS/日志实时分段与重复列表） |
 | 二级菜单 | 本次补齐 | 规则/模块/脚本/重写从配置页进入；策略详情、请求详情、设置分组层级统一，返回路径一致 |
-| 策略页/节点管理长列表分页 | 本次补齐 | 组内成员/全部节点/管理节点先渲染 60 条、「显示更多」逐页展开（OrbitListPaging），搜索全量显示匹配项，选中/预计出口成员排在分页外时自动扩页不藏对勾行；搜索/排序/隐藏不可达变化重置分页 |
-| [MTProto] 编辑入口 | 本次补齐 | 配置 > 内容编辑 > 高级段落 > MTProto（段落搜索同目标），port/secret/interface/ipv6/dc-config-url/enabled 逐条编辑；Keystore/MTProto 列表行遮罩敏感值，编辑/复制仍原文 |
+| 策略页/节点管理长列表分页 | 本次补齐 | 策略组默认折叠（摘要行：组名/类型/当前选中/成员数/当前与最快延迟，展开状态持久化、搜索自动展开、左上菜单展开/折叠全部），全部节点默认折叠；展开后组内成员/全部节点/管理节点先渲染 60 条、「显示更多」逐页展开（OrbitListPaging），选中/预计出口成员排在分页外时自动扩页不藏对勾行；折叠组不排序成员、不建成员行 |
+| [MTProto] 编辑入口 | 本次补齐 | 配置 > 内容编辑（单一可搜索目录，搜 MTProto/段落名直达）> 高级段落 > MTProto，port/secret/interface/ipv6/dc-config-url/enabled 逐条编辑；Keystore/MTProto 列表行遮罩敏感值，编辑/复制仍原文 |

@@ -407,7 +407,10 @@ final class LocalProxyServer {
                 // USER-AGENT / URL-REGEX 上下文：普通 HTTP 有完整 URL 与
                 // UA 头；CONNECT 只有 host:port（UA 头若带了仍可匹配，
                 // URL 路径在 TLS 内不可见，URL-REGEX 不命中）。
-                let decision = engine.decision(
+                // smart 组给有序候选：建连失败依次换下一个
+                // （见 Upstream.connect(candidates:)），其余
+                // 策略单候选、行为与 decision 一致。
+                let decision = engine.decisionCandidates(
                     host: request.host, port: request.port,
                     context: RuleMatchContext(
                         userAgent: request.userAgent,
@@ -417,7 +420,8 @@ final class LocalProxyServer {
                         sourceIP: "127.0.0.1",
                         sourcePort: Self.clientSourcePort(client))
                         .withCurrentNetwork())
-                let node = decision.node
+                let candidates = decision.nodes
+                var node = candidates.first ?? .direct
                 BlockQUICDecider.shared.noteTCP(host: request.host)
                 recordContext = (request.host, request.port, decision.rule, node.name)
                 OrbitLog.debug(.connection,
@@ -521,9 +525,19 @@ final class LocalProxyServer {
                         return
                     }
                     // MITM 启动失败：落入下方普通 CONNECT 透传。
-                    upstream = try await Upstream.connect(node: node,
-                                                          targetHost: request.host,
-                                                          targetPort: request.port)
+                    let connected = try await Upstream.connect(
+                        candidates: candidates,
+                        targetHost: request.host,
+                        targetPort: request.port,
+                        onFailure: { failed, _ in
+                            engine.recordConnectionFailure(
+                                node: failed.name,
+                                host: request.host)
+                        })
+                    upstream = connected.stream
+                    node = connected.node
+                    recordContext = (request.host, request.port,
+                                     decision.rule, node.name)
                     upstreamRef = upstream
                     try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
                     sentConnectOK = true
@@ -532,9 +546,19 @@ final class LocalProxyServer {
                         initialUpload += Int64(rest.count)
                     }
                 } else if request.isConnect {
-                    upstream = try await Upstream.connect(node: node,
-                                                          targetHost: request.host,
-                                                          targetPort: request.port)
+                    let connected = try await Upstream.connect(
+                        candidates: candidates,
+                        targetHost: request.host,
+                        targetPort: request.port,
+                        onFailure: { failed, _ in
+                            engine.recordConnectionFailure(
+                                node: failed.name,
+                                host: request.host)
+                        })
+                    upstream = connected.stream
+                    node = connected.node
+                    recordContext = (request.host, request.port,
+                                     decision.rule, node.name)
                     upstreamRef = upstream
                     try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
                     sentConnectOK = true
@@ -557,17 +581,52 @@ final class LocalProxyServer {
                             effectiveHead, length: collectedRequestBody.count)
                     }
                     // HTTP 上游：原样转发 absolute-form 请求（不走 CONNECT）。
-                    guard let h = node.host, let p = node.port else {
-                        throw Upstream.UpstreamError.badNode("节点 \(node.name) 缺少 host/port")
+                    // smart 候选里同为 http/https 的依次重试
+                    // （跨协议候选不在此分支混用，CONNECT 路径
+                    // 才走全候选）；失败回报降分同其它路径。
+                    var conn: NWConnection?
+                    var lastError: Error?
+                    for candidate in candidates.prefix(4)
+                    where candidate.kind == .http
+                        || candidate.kind == .https {
+                        guard let h = candidate.host,
+                              let p = candidate.port else {
+                            lastError = Upstream.UpstreamError
+                                .badNode("节点 \(candidate.name) 缺少 host/port")
+                            continue
+                        }
+                        do {
+                            conn = try await Upstream.tcpConnect(
+                                host: h, port: p,
+                                useTLS: candidate.kind == .https,
+                                tlsServerName: candidate.option("sni"),
+                                skipCertVerify: candidate
+                                    .boolOption("skip-cert-verify"),
+                                clientIdentity:
+                                    candidate.kind == .https
+                                    ? try Upstream
+                                        .clientIdentity(for: candidate)
+                                    : nil,
+                                timeout: candidates.count > 1
+                                    ? 6 : Upstream.connectTimeout)
+                            node = candidate
+                            recordContext = (request.host,
+                                             request.port,
+                                             decision.rule,
+                                             node.name)
+                            break
+                        } catch {
+                            lastError = error
+                            engine.recordConnectionFailure(
+                                node: candidate.name,
+                                host: request.host)
+                        }
                     }
-                    let conn = try await Upstream.tcpConnect(
-                        host: h, port: p,
-                        useTLS: node.kind == .https,
-                        tlsServerName: node.option("sni"),
-                        skipCertVerify: node.boolOption("skip-cert-verify"),
-                        clientIdentity: node.kind == .https
-                            ? try Upstream.clientIdentity(for: node)
-                            : nil)
+                    guard let conn else {
+                        throw lastError
+                            ?? Upstream.UpstreamError.badNode(
+                                "节点 \(node.name) 缺少 host/port")
+                    }
                     upstream = NWConnectionStream(conn)
                     upstreamRef = upstream
                     var raw = effectiveHead
@@ -581,9 +640,19 @@ final class LocalProxyServer {
                     initialUpload += Int64(payload.count)
                 } else {
                     // direct/socks5/ss/trojan/vless：建连后发送改写过的 origin-form 请求。
-                    upstream = try await Upstream.connect(node: node,
-                                                          targetHost: request.host,
-                                                          targetPort: request.port)
+                    let connected = try await Upstream.connect(
+                        candidates: candidates,
+                        targetHost: request.host,
+                        targetPort: request.port,
+                        onFailure: { failed, _ in
+                            engine.recordConnectionFailure(
+                                node: failed.name,
+                                host: request.host)
+                        })
+                    upstream = connected.stream
+                    node = connected.node
+                    recordContext = (request.host, request.port,
+                                     decision.rule, node.name)
                     upstreamRef = upstream
                     // Header Rewrite（http-request 阶段）后改 origin-form。
                     var effectiveHead = request.head

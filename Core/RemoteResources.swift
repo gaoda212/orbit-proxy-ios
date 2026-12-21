@@ -27,13 +27,20 @@ public enum RemoteResources {
     public struct CachedResource {
         public let text: String
         public let fetchedAt: Date
-        public init(text: String, fetchedAt: Date) {
+        /// 订阅用量（subscription-userinfo 响应头解析，
+        /// 服务未返回时 nil，不编造）。
+        public let usage: SubscriptionUsage?
+        public init(text: String, fetchedAt: Date,
+                    usage: SubscriptionUsage? = nil) {
             self.text = text; self.fetchedAt = fetchedAt
+            self.usage = usage
         }
     }
 
     private struct CacheMetadata: Codable {
         var fetchedAt: TimeInterval   // epoch 秒
+        /// 旧缓存无此字段，Optional 解码兼容。
+        var usage: SubscriptionUsage?
     }
 
     private static let lock = NSLock()
@@ -57,15 +64,19 @@ public enum RemoteResources {
               let text = String(data: data, encoding: .utf8) else { return nil }
         // fetchedAt 优先读元数据，缺失/损坏时退回原文文件修改时间。
         var fetchedAt: Date?
+        var usage: SubscriptionUsage?
         let metaURL = dir.appendingPathComponent(key + ".json")
         if let data = SharedFileCoordinator.read(metaURL),
            let meta = try? JSONDecoder().decode(CacheMetadata.self, from: data) {
             fetchedAt = Date(timeIntervalSince1970: meta.fetchedAt)
+            usage = meta.usage
         } else if let attrs = try? FileManager.default.attributesOfItem(atPath: textURL.path),
                   let mtime = attrs[.modificationDate] as? Date {
             fetchedAt = mtime
         }
-        return CachedResource(text: text, fetchedAt: fetchedAt ?? .distantPast)
+        return CachedResource(text: text,
+                              fetchedAt: fetchedAt ?? .distantPast,
+                              usage: usage)
     
         }
     }
@@ -78,7 +89,9 @@ public enum RemoteResources {
     /// 写缓存（原文 + 元数据，均原子写）。成功返回 true。
     @discardableResult
     public static func store(text: String, for urlString: String,
-                             fetchedAt: Date = Date(), directory: URL? = nil) -> Bool {
+                             fetchedAt: Date = Date(),
+                             usage: SubscriptionUsage? = nil,
+                             directory: URL? = nil) -> Bool {
         return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return false }
@@ -87,7 +100,9 @@ public enum RemoteResources {
             let key = cacheKey(for: urlString)
             // 先写原文再写元数据：元数据写失败时还能靠文件 mtime 判断新鲜度。
             guard SharedFileCoordinator.write(Data(text.utf8), to: dir.appendingPathComponent(key + ".txt")) else { return false }
-            let meta = CacheMetadata(fetchedAt: fetchedAt.timeIntervalSince1970)
+            let meta = CacheMetadata(
+                fetchedAt: fetchedAt.timeIntervalSince1970,
+                usage: usage)
             guard SharedFileCoordinator.write(try JSONEncoder().encode(meta), to: dir.appendingPathComponent(key + ".json")) else { return false }
             return true
         } catch {
@@ -525,6 +540,25 @@ public enum RemoteResources {
         return out
     }
 
+    /// 各 policy-path 订阅的用量快照（组名 + 用量），
+    /// 供诊断页展示；同一订阅被多组引用只报一次（首组名），
+    /// 服务未返回 subscription-userinfo 的不出现（不编造）。
+    public static func subscriptionUsages(
+        profile: Profile, directory: URL? = nil)
+        -> [(group: String, usage: SubscriptionUsage)] {
+        var seen: Set<String> = []
+        var result: [(group: String, usage: SubscriptionUsage)] = []
+        for group in profile.groups {
+            guard let path = group.policyPath,
+                  seen.insert(path).inserted,
+                  let usage = cachedResource(
+                    for: path, directory: directory)?.usage
+            else { continue }
+            result.append((group.name, usage))
+        }
+        return result
+    }
+
     /// 纯函数：把订阅节点合并进 Profile，返回新 Profile（不读缓存、不改引擎，便于测试）。
     /// - cachedNodes 的 key 为 policy-path URL；
     /// - 节点并入 proxies：同名同内容复用，同名不同内容自动改名加 " 2" / " 3" 后缀
@@ -666,7 +700,7 @@ public enum RemoteResources {
             }
             let host = url.host ?? "未知主机"
             do {
-                let data = try await download(url: url)
+                let (data, usage) = try await download(url: url)
                 guard !data.isEmpty else {
                     errors.append("\(label)下载失败（\(host)）：响应为空")
                     continue
@@ -686,7 +720,8 @@ public enum RemoteResources {
                     errors.append("\(label)下载失败（\(host)）：未解析出任何节点，保留旧缓存")
                     continue
                 }
-                if !store(text: text, for: target.urlString, directory: directory) {
+                if !store(text: text, for: target.urlString,
+                          usage: usage, directory: directory) {
                     errors.append("\(label)缓存写入失败（\(host)）")
                 }
             } catch let error as DownloadError {
@@ -720,12 +755,12 @@ public enum RemoteResources {
         }
         let host = url.host ?? "未知主机"
         do {
-            let data = try await download(url: url)
+            let (data, usage) = try await download(url: url)
             guard !data.isEmpty,
                   let text = String(data: data, encoding: .utf8) else {
                 throw DownloadError.transport("响应为空或不是 UTF-8 文本（\(host)）")
             }
-            store(text: text, for: urlString)
+            store(text: text, for: urlString, usage: usage)
             return text
         } catch let error as DownloadError {
             throw DownloadError.transport("\(error.description)（\(host)）")
@@ -758,6 +793,9 @@ public enum RemoteResources {
         private let limit: Int
         private var buffer = Data()
         private var failure: DownloadError?
+        /// subscription-userinfo 响应头解析结果（订阅用量，
+        /// 随缓存元数据保存，诊断页展示）。
+        private(set) var usage: SubscriptionUsage?
         private var continuation: CheckedContinuation<Data, Error>?
         private var task: URLSessionDataTask?
         private var cancelRequested = false
@@ -795,6 +833,10 @@ public enum RemoteResources {
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                         didReceive response: URLResponse,
                         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            if let http = response as? HTTPURLResponse {
+                usage = SubscriptionUsage.parse(
+                    response: http, fetchedAt: Date())
+            }
             if let http = response as? HTTPURLResponse,
                !(200...299).contains(http.statusCode) {
                 failure = .httpStatus(http.statusCode)
@@ -831,7 +873,8 @@ public enum RemoteResources {
         }
     }
 
-    private static func download(url: URL) async throws -> Data {
+    private static func download(url: URL) async throws
+        -> (data: Data, usage: SubscriptionUsage?) {
         var request = URLRequest(url: url, timeoutInterval: downloadTimeout)
         request.setValue("Orbit/0.1", forHTTPHeaderField: "User-Agent")
         request.setValue("text/plain, */*", forHTTPHeaderField: "Accept")
@@ -843,7 +886,7 @@ public enum RemoteResources {
         let session = URLSession(configuration: config, delegate: delegate,
                                  delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        return try await withTaskCancellationHandler {
+        let data = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 delegate.start(session: session, request: request,
                                continuation: continuation)
@@ -851,5 +894,6 @@ public enum RemoteResources {
         } onCancel: {
             delegate.cancel()
         }
+        return (data, delegate.usage)
     }
 }

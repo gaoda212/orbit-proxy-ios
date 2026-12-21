@@ -14,9 +14,10 @@ import Foundation
 // App/DiagnosticsViews.swift 的 SubscriptionUsageCard。
 // Core 同时编入 App 与 Tunnel，故不依赖 SwiftUI。
 //
-// 注意：当前 RemoteResources / AppState 拉订阅时尚未保存该响应头，
-// 接线点见诊断子任务报告（解析入口已备好：parse(headers:) /
-// parse(response:)）。
+// 接线：RemoteResources 下载时捕获该响应头并随缓存元数据
+// 保存（policy-path 刷新与订阅一键导入同一路径），诊断页经
+// RemoteResources.subscriptionUsages(profile:) 读取展示；
+// 服务未返回时无快照，界面如实空状态。
 
 /// 一份订阅的用量快照。字段均可缺省：服务只给部分字段时
 /// 只填有的，派生量在数据不足时返回 nil，界面显示「未知」，

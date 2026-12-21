@@ -138,14 +138,14 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 | 临时规则 UI（增删/过期） | App/ManualAuditViews.swift（新）TemporaryRulesView | 🔧 | 接入配置页「全部编辑入口」 |
 | Which Rule Takes a Site | ManualAuditViews.WhichRuleView | 🔧 | 输入域名看命中规则+策略 |
 | Proxy Quality 条 | ManualAuditViews.ProxyQualityView | 🔧 | 延迟+请求成功率 |
-| 段落搜索（空段可开） | ManualAuditViews.SectionSearchView | 🔧 | 全部段落列表+存在状态 |
+| 段落搜索（空段可开） | App/ProfileViews.swift ContentEditView | 🔧 | 已合并进配置 > 内容编辑单一可搜索目录（标题/段落名过滤同一 catalog），无专用编辑页段落标注已存在/空段落并进编辑配置；原 SectionSearchView 第二套导航已删 |
 | 请求详情 Copy as cURL / Share HAR | ManualAuditViews.RequestDetailActions | 🔧 | 脱敏 HAR 1.2 导出（UI 挂载点待接诊断页） |
 | [DNS Server]/[DNS Rule] 命名服务器/有序规则/动作/响应条件/dns-final/dns-strategy/限额 | Core/DNSRules.swift（新）、Tunnel/DNSService.swift | 🔧 | 求值器 + DNSService 接线（REJECT/PREDEFINED 直接答、ROUTE 指定服务器）；EVALUATE 真查询闭包未接 |
 | sing-box JSON 导入 | Core/NodeURIExtra.swift SingBoxImport | 🔧 | outbounds 转节点（tls/reality/transport 映射） |
 | 导入审查/快照 ≤30/Undo/Test All/用最快/隐藏不可达 | App/NodeEditorViews.swift 等 | ✅ | 审计前已有 |
 | clash:// / flclash:// / pipe:// / orbit:// 深链 | App/OrbitApp.swift、project.yml | 🔧 | install-config?url=、add?subscription= 等 |
 | Live Activity / Control Center 控件 / Share Extension | Widget/ ShareExtension/ | 🔧 | 已实现（2026-12-20） |
-| 诊断五分段、订阅用量、规则命中行号 | App/DiagnosticsViews.swift | ✅ | 审计前已有 |
+| 诊断单页、订阅用量 | App/DiagnosticsViews.swift | 🔧 | 删连接/请求/DNS/日志实时分段与请求/日志重复列表，只留一键结论/引擎/DNS 配置与来源汇总/泄漏探测/按策略聚合/命中计数 Top5；订阅用量已接线（subscription-userinfo 捕获存缓存、按组展示） |
 
 ## 八、FlClash
 
@@ -153,7 +153,7 @@ GitHub Actions CI 编译验证（本地无 Swift/Rust 工具链），
 |---|---|---|---|
 | 覆盖层 custom rules/proxies/groups（订阅更新不丢） | Core/OverrideLayer.swift（新）、App/ManualAuditViews.swift OverrideLayerView | 🔧 | 独立存储，SharedConfig.effectiveProfileText 合并（规则插顶部、节点/组追加） |
 | override scripts | OverrideStore.apply | 🔧 | JS 接收 profileText 返回变换文本，失败保留原文记日志 |
-| 连接/请求/DNS/日志 Live views | DiagnosticsViews | ✅ | 审计前已有 |
+| 连接/请求/DNS/日志 Live views | 工具 > 请求记录/运行日志 | 🔧 | 诊断页重复 Live 分段已删，列表只保留工具页一处 |
 | 备份 WebDAV/本地/iCloud | Core/BackupService.swift | 🔧 | 恢复合并模式 apply(mode:.merge)：配置/模块同名同文跳过、异文改名保留两份、选择只补缺失、激活/出站模式保留当前，明细报告；App 界面入口未接（App/ 不在本线范围） |
 | 仪表盘卡片可编辑 | App/HomeView.swift | 🔧 | 显隐+排序持久化（2026-12-20） |
 | QR 导入 | App | ✅ | 审计前已有 |

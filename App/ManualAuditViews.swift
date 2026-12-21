@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// 规则工具 UI：覆盖层、节点质量、段落搜索。临时规则/路由解释见 ExplainRouteViews。
+/// 规则工具 UI：覆盖层、节点质量（段落搜索已合并进
+/// 配置 > 内容编辑的单一可搜索目录）。临时规则/路由解释见 ExplainRouteViews。
 /// 入口在「配置 > 内容编辑 > 规则工具」，入口名 = 本页标题。液态玻璃风格一致。
 
 struct OverrideLayerView: View {
@@ -190,137 +191,6 @@ struct ProxyQualityView: View {
         }
         .orbitListStyle(accent: .teal)
         .navigationTitle("节点质量")
-    }
-}
-
-struct SectionSearchView: View {
-    @EnvironmentObject var state: AppState
-    @State private var query = ""
-
-    private static let knownSections = [
-        "General", "Proxy", "Proxy Group", "Rule", "Host",
-        "URL Rewrite", "Header Rewrite", "Body Rewrite",
-        "Map Local", "MITM", "Keystore", "SSID Setting",
-        "Script", "Panel", "Ponte", "Port Forwarding",
-        "IP Rewrite", "Testing", "DHCP", "Snell Server",
-        "MTProto", "DNS Server", "DNS Rule",
-    ]
-
-    var body: some View {
-        let existing = Set(LocalAPIExtra.sections(
-            of: state.profileText).map { $0.name.lowercased() })
-        let sections = Self.knownSections.filter {
-            query.isEmpty
-                || $0.lowercased().contains(query.lowercased())
-        }
-        List {
-            if sections.isEmpty {
-                EmptyStateView(systemImage: "magnifyingglass",
-                               title: "没有匹配的段落",
-                               message: "换个段落名，或清除搜索查看全部段落。",
-                               tint: .gray,
-                               actionTitle: "清除搜索") { query = "" }
-            } else {
-                Section {
-                    ForEach(sections, id: \.self) { name in
-                        NavigationLink {
-                            destination(for: name)
-                        } label: {
-                            HStack {
-                                Text("[\(name)]")
-                                    .font(.system(.body, design: .monospaced))
-                                Spacer()
-                                Text(existing.contains(name.lowercased())
-                                     ? "已存在" : "空段落")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                } header: {
-                    OrbitSectionHeader(title: "段落",
-                                       systemImage: "text.magnifyingglass",
-                                       count: sections.count, tint: .gray)
-                } footer: {
-                    Text("点按段落跳转到对应编辑页；没有专用编辑页的段落打开「编辑配置」定位文本。")
-                }
-            }
-        }
-        .orbitListStyle(accent: .gray)
-        .navigationTitle("段落搜索")
-        .searchable(text: $query, prompt: "搜索段落")
-    }
-
-    /// 段落 -> 编辑页（与「配置 > 内容编辑」同一批目标页，搜索只是索引）。
-    @ViewBuilder
-    private func destination(for name: String) -> some View {
-        switch name {
-        case "General":
-            GeneralSettingsEditorView()
-        case "Proxy", "Proxy Group":
-            ProxyListView(embedded: true)
-        case "Rule":
-            RuleListView()
-        case "Host":
-            HostEditorListView()
-        case "URL Rewrite":
-            SectionEntriesView(
-                title: "URL 重写", section: "URL Rewrite",
-                systemImage: "link", tint: .teal,
-                example: "^https?://example\\.com/old https://example.com/new 302",
-                footer: "格式：URL正则 替换地址 动作（302/307/reject/reject-200 等）。替换地址支持 $1 捕获与 {{{GATEWAY_ADDRESS}}}（当前默认网关，取不到时占位保留）。")
-        case "Header Rewrite":
-            SectionEntriesView(
-                title: "Header 重写", section: "Header Rewrite",
-                systemImage: "text.badge.plus", tint: .teal,
-                example: "http-request ^https?://example\\.com header-add X-Test value",
-                footer: "格式：阶段 URL正则 操作 头名 [值]，操作为 header-add/header-del/header-replace。")
-        case "Body Rewrite":
-            SectionEntriesView(
-                title: "Body 重写", section: "Body Rewrite",
-                systemImage: "doc.text.magnifyingglass", tint: .teal,
-                example: "http-response ^https://example\\.com value abc",
-                footer: "格式：阶段 URL正则 查找正则 替换文本；支持 http-response-jq 变体。")
-        case "Map Local":
-            MapLocalEditorListView()
-        case "MITM":
-            MITMEditorView()
-        case "Keystore":
-            SectionEntriesView(
-                title: "密钥库", section: "Keystore",
-                systemImage: "key.fill", tint: .orange,
-                example: "my-cert = <base64>",
-                footer: "证书/密钥条目；列表已遮罩显示，点按条目编辑原文；敏感值请勿提交公开仓库。",
-                allowToggle: false, allowReorder: false,
-                maskValues: true)
-        case "SSID Setting":
-            SectionEntriesView(
-                title: "SSID 策略", section: "SSID Setting",
-                systemImage: "wifi", tint: .blue,
-                example: "HomeWiFi = Proxy",
-                footer: "按 Wi-Fi SSID 切换策略（iOS 取 SSID 受限，见校验警告）。",
-                allowToggle: false, allowReorder: false)
-        case "Script":
-            ScriptEditorListView()
-        case "Panel":
-            PanelEditorListView()
-        case "MTProto":
-            SectionEntriesView(
-                title: "MTProto", section: "MTProto",
-                systemImage: "paperplane.fill", tint: .indigo,
-                example: "port = 8443\nsecret = dd<32位hex>",
-                footer: "内置 MTProto 服务端：必填 port 与 secret（32 位 hex，可 dd 前缀；ee FakeTLS 不支持）；可选 interface / ipv6 / dc-config-url / enabled。列表已遮罩 secret；改后需重启连接生效。",
-                allowToggle: false, allowReorder: false,
-                maskValues: true)
-        case "IP Rewrite":
-            SectionEntriesView(
-                title: "IP 改写", section: "IP Rewrite",
-                systemImage: "arrow.left.arrow.right", tint: .cyan,
-                example: "1.2.3.4 = 5.6.7.8",
-                footer: "目标 IP 字面量改写，可带端口。")
-        default:
-            ProfileEditView()
-        }
     }
 }
 

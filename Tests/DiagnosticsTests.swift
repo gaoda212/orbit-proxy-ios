@@ -748,3 +748,51 @@ final class OneTapDiagnosticsTests: XCTestCase {
             .warn)
     }
 }
+
+/// 订阅用量缓存往返：RemoteResources 下载捕获的
+/// subscription-userinfo 随缓存元数据保存，诊断页按
+/// policy-path 读出；无用量时不出现（不编造）。
+final class SubscriptionUsageCacheTests: XCTestCase {
+    func testUsageStoredWithCacheAndReadByGroup() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = "https://example.com/sub?token=secret"
+        let usage = SubscriptionUsage(
+            upload: 100, download: 200, total: 1000,
+            expire: Date(timeIntervalSince1970: 1_800_000_000),
+            fetchedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        XCTAssertTrue(RemoteResources.store(
+            text: "A = socks5, a.example.com, 1080",
+            for: url, usage: usage, directory: dir))
+        let cached = RemoteResources.cachedResource(
+            for: url, directory: dir)
+        XCTAssertEqual(cached?.usage, usage)
+
+        let profile = SurgeParser.parse("""
+        [Proxy]
+        A = socks5, a.example.com, 1080
+        [Proxy Group]
+        Sub = select, policy-path=\(url)
+        [Rule]
+        FINAL,Sub
+        """).profile
+        let usages = RemoteResources.subscriptionUsages(
+            profile: profile, directory: dir)
+        XCTAssertEqual(usages.count, 1)
+        XCTAssertEqual(usages.first?.group, "Sub")
+        XCTAssertEqual(usages.first?.usage, usage)
+    }
+
+    func testNoUsageNoEntry() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = "https://example.com/sub2"
+        XCTAssertTrue(RemoteResources.store(
+            text: "A = socks5, a.example.com, 1080",
+            for: url, directory: dir))
+        XCTAssertNil(RemoteResources.cachedResource(
+            for: url, directory: dir)?.usage)
+    }
+}

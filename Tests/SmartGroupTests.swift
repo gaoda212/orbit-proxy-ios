@@ -367,4 +367,52 @@ final class SmartGroupTests: XCTestCase {
             NodeLatencyStats.self, from: data)
         XCTAssertEqual(roundTrip, updated)
     }
+
+    // MARK: decisionCandidates（数据路径 retry 接线）
+
+    func testDecisionCandidatesSmartOrdered() {
+        let e = engine()
+        e.latencies = ["A": 300, "B": 100]
+        let decision = e.decisionCandidates(
+            host: "www.example.com", port: 443)
+        XCTAssertEqual(decision.rule, "FINAL,Smart")
+        XCTAssertEqual(decision.nodes.map(\.name), ["B", "A"])
+    }
+
+    func testDecisionCandidatesThroughSelectGroup() {
+        // select 组选中 smart 组时同样给有序候选。
+        let profile = SurgeParser.parse("""
+        [Proxy]
+        A = socks5, a.example.com, 1080
+        B = socks5, b.example.com, 1080
+        [Proxy Group]
+        Smart = smart, A, B
+        Main = select, Smart, A
+        [Rule]
+        FINAL,Main
+        """).profile
+        let e = RuleEngine(profile: profile)
+        e.latencies = ["A": 100, "B": 200]
+        e.selections = ["Main": "Smart"]
+        let decision = e.decisionCandidates(
+            host: "www.example.com", port: 443)
+        XCTAssertEqual(decision.nodes.map(\.name), ["A", "B"])
+    }
+
+    func testDecisionCandidatesNonSmartSingle() {
+        let profile = SurgeParser.parse("""
+        [Proxy]
+        A = socks5, a.example.com, 1080
+        [Rule]
+        FINAL,A
+        """).profile
+        let e = RuleEngine(profile: profile)
+        let decision = e.decisionCandidates(
+            host: "www.example.com", port: 443)
+        XCTAssertEqual(decision.nodes.map(\.name), ["A"])
+        // 与 decision 同一节点（非 smart 不消费选择）。
+        XCTAssertEqual(
+            e.decision(host: "www.example.com", port: 443)
+                .node.name, "A")
+    }
 }

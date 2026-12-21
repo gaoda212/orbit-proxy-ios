@@ -131,19 +131,26 @@ final class Socks5Server: @unchecked Sendable {
     private func connect(client: NWConnection,
                          stream: NWConnectionStream,
                          host: String, port: Int) async throws {
-        let decision = engine.decision(
+        let decision = engine.decisionCandidates(
             host: host, port: port,
             context: RuleMatchContext(protocolName: "SOCKS5")
                 .withCurrentNetwork())
-        let node = decision.node
+        var node = decision.nodes.first ?? .direct
         if node.kind == .reject {
             try await stream.send(Self.reply(code: 0x02))
             client.cancel()
             return
         }
         do {
-            let upstream = try await Upstream.connect(
-                node: node, targetHost: host, targetPort: port)
+            let connected = try await Upstream.connect(
+                candidates: decision.nodes,
+                targetHost: host, targetPort: port,
+                onFailure: { failed, _ in
+                    engine.recordConnectionFailure(
+                        node: failed.name, host: host)
+                })
+            let upstream = connected.stream
+            node = connected.node
             try await stream.send(Self.reply(code: 0x00))
             let key = UUID()
             let connectStartedAt = Date()
