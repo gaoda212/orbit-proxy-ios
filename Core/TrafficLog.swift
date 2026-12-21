@@ -24,6 +24,13 @@ public enum SharedConstants {
     /// ORBIT_APP_GROUP，须保证仍等于 group.<ORBIT_BUNDLE_ID>，
     /// 否则跨进程共享会静默失效（见 docs/device-testing.md）。
     public static var appGroup: String { "group.\(mainBundleID)" }
+    /// Tunnel 扩展 Bundle ID。Widget/控件/Intent 从
+    /// loadAllFromPreferences 里挑配置时必须按它过滤：
+    /// 旧实现取 managers.first / 任一已连接，其它
+    /// VPN App 的配置会被当成 Orbit 显示/开关。
+    public static var tunnelBundleID: String {
+        "\(mainBundleID).tunnel"
+    }
 }
 
 
@@ -53,9 +60,22 @@ public enum WidgetSnapshotStore {
     @discardableResult
     public static func saveGroups(
         _ groups: [WidgetGroupSnapshot]) -> Bool {
+        // 有界快照：组数/成员数/名字长度封顶，异常
+        // 大配置不把小组件内存与 defaults 撑爆。
+        let bounded = groups.prefix(64).map { group in
+            WidgetGroupSnapshot(
+                name: String(group.name.prefix(128)),
+                kind: String(group.kind.prefix(32)),
+                members: group.members.prefix(256).map {
+                    String($0.prefix(128))
+                },
+                defaultPolicy: group.defaultPolicy.map {
+                    String($0.prefix(128))
+                })
+        }
         guard let defaults = UserDefaults(
                 suiteName: SharedConstants.appGroup),
-              let data = try? JSONEncoder().encode(groups)
+              let data = try? JSONEncoder().encode(bounded)
         else { return false }
         if defaults.data(forKey: groupsKey) == data {
             return false
@@ -115,37 +135,136 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
 /// 另有累计上下行总量。Tunnel 与 App 共用；跨进程读写经
 /// SharedFileCoordinator（flock + NSFileCoordinator + 原子写）协调，
 /// 追加的「读-改-写」在同一把跨进程锁内完成，避免互相覆盖。
+///
+/// 写入合并（热路径优化）：append 只入内存待写批（每连接
+/// 结束调用一次，此前同步全量读 500 条 JSON→改→双文件
+/// 原子写+flock，压在 Relay 收尾线程上）。待写批满 32 条
+/// 或 2 秒后在 utility 队列整批落盘；进程内缓存已落盘
+/// 记录/总量，落盘时以文件大小+修改时间检测他进程
+/// （App 清空/改写）变更，变更则重读后再合并待写批，
+/// 不复活已清空记录。代价：进程被强杀时至多丢最近
+/// 2 秒/32 条记录与对应总量增量（诊断数据可接受；
+/// 隧道正常停止经 flush() 同步落盘不丢）。
+/// loadRecords/totals 先 flush 待写批再读文件，
+/// 保持读己之写与跨进程最新值。
 public enum TrafficStore {
     private static let maxRecords = 500
+    private static let flushBatchSize = 32
+    private static let flushInterval: TimeInterval = 2
 
-    private static var containerURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SharedConstants.appGroup)
-    }
+    private static let containerURL: URL? =
+        FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier:
+                SharedConstants.appGroup)
     private static var recordsURL: URL? { containerURL?.appendingPathComponent("traffic-records.json") }
     private static var totalsURL: URL? { containerURL?.appendingPathComponent("traffic-totals.json") }
 
     private struct Totals: Codable { var upload: Int64 = 0; var download: Int64 = 0 }
 
+    /// 待写批与缓存只在 queue 上访问（append 经 lock
+    /// 入批后异步投递，调用线程不等 IO）。
+    private static let queue = DispatchQueue(
+        label: "com.example.orbit.traffic-store", qos: .utility)
+    private static let pendingLock = NSLock()
+    private static var pending: [TrafficRecord] = []
+    private static var flushScheduled = false
+    // 以下只在 queue 上访问。
+    private static var cachedRecords: [TrafficRecord]?
+    private static var cachedTotals: Totals?
+    private static var cachedStamp: String?
+    /// capture 开关缓存（2 秒节流读 UserDefaults，
+    /// 此前每条记录构造 suite 并查一次）。
+    private static var captureEnabled = true
+    private static var captureCheckedAt = Date.distantPast
 
     public static func append(_ record: TrafficRecord) {
         // LocalAPI /v1/features/capture 开关（默认开）：
         // 关闭时不记录请求明细与流量统计。
-        guard UserDefaults(suiteName: SharedConstants.appGroup)?
-            .object(forKey: "orbit.feature.capture") as? Bool ?? true
-        else { return }
-        SharedFileCoordinator.withLock { appendLocked(record) }
+        pendingLock.lock()
+        let now = Date()
+        if now.timeIntervalSince(captureCheckedAt) >= 2 {
+            captureCheckedAt = now
+            captureEnabled = UserDefaults(
+                suiteName: SharedConstants.appGroup)?
+                .object(forKey: "orbit.feature.capture")
+                as? Bool ?? true
+        }
+        guard captureEnabled else {
+            pendingLock.unlock()
+            return
+        }
+        pending.append(record)
+        let shouldFlushNow = pending.count >= flushBatchSize
+        let shouldSchedule = !flushScheduled && !shouldFlushNow
+        if shouldSchedule { flushScheduled = true }
+        pendingLock.unlock()
+        if shouldFlushNow {
+            queue.async { flushPendingLocked() }
+        } else if shouldSchedule {
+            queue.asyncAfter(deadline: .now() + flushInterval) {
+                pendingLock.lock()
+                flushScheduled = false
+                pendingLock.unlock()
+                flushPendingLocked()
+            }
+        }
     }
 
-    private static func appendLocked(_ record: TrafficRecord) {
-        var all = loadRecordsLocked()
-        all.append(record)
-        if all.count > maxRecords { all.removeFirst(all.count - maxRecords) }
-        saveLocked(all, to: recordsURL)
-        var t = loadTotalsLocked()
-        // 饱和相加：累计文件损坏/极端值不让 Int64 溢出陷阱。
-        t.upload = Self.saturatingAdd(t.upload, record.upload)
-        t.download = Self.saturatingAdd(t.download, record.download)
-        saveLocked(t, to: totalsURL)
+    /// 同步落盘待写批（隧道停止/读取前调用）。
+    public static func flush() {
+        queue.sync { flushPendingLocked() }
+    }
+
+    /// 在 queue 上整批落盘：跨进程锁内检测外部变更、
+    /// 合并待写批、双文件原子写。
+    private static func flushPendingLocked() {
+        pendingLock.lock()
+        let batch = pending
+        pending.removeAll(keepingCapacity: true)
+        pendingLock.unlock()
+        guard !batch.isEmpty else { return }
+        SharedFileCoordinator.withLock {
+            let stamp = fileStamp()
+            if cachedRecords == nil || stamp != cachedStamp {
+                cachedRecords = loadRecordsLocked()
+                cachedTotals = loadTotalsLocked()
+            }
+            var all = cachedRecords ?? []
+            all.append(contentsOf: batch)
+            if all.count > maxRecords {
+                all.removeFirst(all.count - maxRecords)
+            }
+            var t = cachedTotals ?? Totals()
+            for record in batch {
+                // 饱和相加：累计文件损坏/极端值不让
+                // Int64 溢出陷阱。
+                t.upload = Self.saturatingAdd(
+                    t.upload, record.upload)
+                t.download = Self.saturatingAdd(
+                    t.download, record.download)
+            }
+            saveLocked(all, to: recordsURL)
+            saveLocked(t, to: totalsURL)
+            cachedRecords = all
+            cachedTotals = t
+            cachedStamp = fileStamp()
+        }
+    }
+
+    /// 两文件大小+修改时间指纹（外部变更检测；
+    /// 缺失记 "-1"）。
+    private static func fileStamp() -> String {
+        func stamp(_ url: URL?) -> String {
+            guard let url,
+                  let attrs = try? FileManager.default
+                      .attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? Int,
+                  let modified = attrs[.modificationDate]
+                      as? Date
+            else { return "-1" }
+            return "\(size)@\(modified.timeIntervalSince1970)"
+        }
+        return stamp(recordsURL) + "|" + stamp(totalsURL)
     }
 
     static func saturatingAdd(_ a: Int64, _ b: Int64) -> Int64 {
@@ -155,20 +274,36 @@ public enum TrafficStore {
     }
 
     public static func loadRecords() -> [TrafficRecord] {
-        SharedFileCoordinator.withLock { loadRecordsLocked() }
+        flush()
+        return SharedFileCoordinator.withLock {
+            loadRecordsLocked()
+        }
     }
 
     public static func totals() -> (upload: Int64, download: Int64) {
-        SharedFileCoordinator.withLock {
+        flush()
+        return SharedFileCoordinator.withLock {
             let t = loadTotalsLocked()
             return (t.upload, t.download)
         }
     }
 
     public static func clear() {
-        SharedFileCoordinator.withLock {
-            if let u = recordsURL { SharedFileCoordinator.remove(u) }
-            if let u = totalsURL { SharedFileCoordinator.remove(u) }
+        pendingLock.lock()
+        pending.removeAll()
+        pendingLock.unlock()
+        queue.sync {
+            cachedRecords = nil
+            cachedTotals = nil
+            cachedStamp = nil
+            SharedFileCoordinator.withLock {
+                if let u = recordsURL {
+                    SharedFileCoordinator.remove(u)
+                }
+                if let u = totalsURL {
+                    SharedFileCoordinator.remove(u)
+                }
+            }
         }
     }
 

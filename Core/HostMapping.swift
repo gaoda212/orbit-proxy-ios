@@ -79,8 +79,10 @@ public struct HostMatcher: Sendable {
                 pattern: mapping.pattern) {
                 if ruleSets == nil { ruleSets = ruleSetsProvider() }
                 guard let subrules = ruleSets?[reference.key],
-                      Self.domainSetMatches(host: h,
-                                            subrules: subrules)
+                      Self.domainSetMatches(
+                          host: h, subrules: subrules,
+                          ruleSets: ruleSets ?? [:],
+                          visiting: [reference.key])
                 else { continue }
                 return Self.parseValue(mapping.value)
             }
@@ -94,12 +96,26 @@ public struct HostMatcher: Sendable {
         return nil
     }
 
-    /// 集合内域名类子规则匹配（IP 类忽略，见文件头）。
-    static func domainSetMatches(host: String,
-                                 subrules: [Rule]) -> Bool {
+    /// 集合内域名类子规则匹配（IP 类忽略，见文件头）；
+    /// 嵌套 RULE-SET/DOMAIN-SET 递归（深度/环保护）。
+    static func domainSetMatches(
+        host: String, subrules: [Rule],
+        ruleSets: [String: [Rule]] = [:],
+        visiting: Set<String> = []) -> Bool {
+        guard visiting.count <= 8 else { return false }
         for rule in subrules {
             let value = rule.value.lowercased()
             switch rule.type {
+            case "RULE-SET", "DOMAIN-SET":
+                guard !visiting.contains(rule.value),
+                      let nested = ruleSets[rule.value]
+                else { continue }
+                if domainSetMatches(
+                    host: host, subrules: nested,
+                    ruleSets: ruleSets,
+                    visiting: visiting.union([rule.value])) {
+                    return true
+                }
             case "DOMAIN":
                 if host == value { return true }
             case "DOMAIN-SUFFIX":
@@ -155,6 +171,7 @@ public struct HostMatcher: Sendable {
             alias = value.trimmingCharacters(
                 in: CharacterSet(charactersIn: " ,"))
         }
+        while alias.hasSuffix(".") { alias.removeLast() }
         guard !alias.isEmpty else { return nil }
         return .alias(alias.lowercased(), servers: servers)
     }

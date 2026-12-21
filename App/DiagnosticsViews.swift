@@ -912,7 +912,8 @@ enum EngineStatusParser {
 /// - DNS 缓存/解析器统计经 LocalAPIRPC GET /v1/dns 向运行中
 ///   隧道取真实计数，隧道未运行/无响应显示「—」；
 /// - 连接数为已记录请求数（无活跃连接数数据源，不冒充）；
-/// - Fake-IP 已分配数无数据源，只显示配置网段。
+/// - Fake-IP 已分配数经 /v1/dns cache.fakeIPAllocated
+///   取隧道真实映射数，无响应时只显示配置网段。
 struct EngineStatusCard: View {
     let records: [TrafficRecord]
     let dnsConfig: DNSConfig
@@ -972,8 +973,7 @@ struct EngineStatusCard: View {
                       tint: .teal, value: dnsCacheText)
             statusRow(title: "预留地址 (Fake-IP)",
                       systemImage: "theatermasks", tint: .purple,
-                      value: dnsConfig.fakeIPEnabled
-                          ? dnsConfig.fakeIPRange : "未启用")
+                      value: fakeIPText)
             statusRow(title: "DNS 错误",
                       systemImage: "exclamationmark.triangle.fill",
                       tint: dnsError > 0
@@ -1064,6 +1064,18 @@ struct EngineStatusCard: View {
         return "\(entries) 条 · 命中 \(hits) / 未命中 \(misses)"
     }
 
+    private var fakeIPText: String {
+        guard dnsConfig.fakeIPEnabled else { return "未启用" }
+        if let allocated = dnsCacheStats?["fakeIPAllocated"] {
+            let capacity = dnsCacheStats?["fakeIPCapacity"] ?? 0
+            return capacity > 0
+                ? "\(dnsConfig.fakeIPRange) · 已分配 "
+                    + "\(allocated)/\(capacity)"
+                : "\(dnsConfig.fakeIPRange) · 已分配 \(allocated)"
+        }
+        return dnsConfig.fakeIPRange
+    }
+
     private var resolverText: String {
         if let stats = dnsCacheStats,
            let upstream = stats["upstreamQueries"] {
@@ -1082,7 +1094,7 @@ struct EngineStatusCard: View {
     private var sourceNote: String {
         "连接数为已记录请求数（非实时活跃连接）；DNS 错误为"
             + "最近 \(logEntries.count) 条共享日志内计数；"
-            + "Fake-IP 已分配地址数无数据源，只显示配置网段。"
+            + "Fake-IP 已分配数为隧道实时映射数，无响应时只显示网段。"
     }
 
     private func statusRow(title: String, systemImage: String,

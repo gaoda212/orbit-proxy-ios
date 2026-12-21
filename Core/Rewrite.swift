@@ -15,12 +15,19 @@ import Foundation
 //   取不到时占位原样保留并记日志，不假装已替换）；
 //   只替换正则命中的那一段 URL，未命中的前后缀保留（与 Surge 一致，
 //   因此想整段替换的 pattern 通常以 .* 结尾）。
+// - header（透明重写，手册默认类型）：改写请求 URL 本身、
+//   Host 头同步新 URL，客户端无感知；改写后须为合法
+//   http/https/ws/wss URL，否则该行丢弃继续看下一条。
 // - reject 系的 replacement 是占位符（如 - 或 _），忽略不用：
 //   reject = 404 空 body；reject-200 = 200 空 body；
 //   reject-img = 200 + 1×1 透明 GIF；reject-dict = 200 + {}（JSON）。
 // - Header Rewrite 按顺序逐条应用（不是首个命中即停）；头名大小写不敏感；
 //   header-add 追加（允许与已有同名头并存）；header-del 删除全部同名头；
-//   header-replace 把第一个同名头改为新值并删除其余同名头，不存在时新增。
+//   header-replace 把第一个同名头改为新值并删除其余同名头，
+//   不存在时不做任何事（手册；要新增用 header-add）；
+//   header-replace-regex 对每个同名头值做正则替换（模板支持
+//   $1），不存在时不做任何事。Content-Length/Transfer-Encoding
+//   的改动一律拒绝（手册：不得改变组帧），其余规则照常。
 // - MITM hostname：*.example.com 匹配任意层级子域名（不含 example.com
 //   本身）；裸 example.com 只精确匹配；* 匹配全部；- 前缀为排除项，
 //   任一排除命中即不拦截（与顺序无关）。%APPEND% 等模块占位符忽略。
@@ -201,6 +208,8 @@ public enum RegexSafety {
 /// URL 重写决策。rule 为命中规则原文，供日志 / 流量记录。
 public enum URLRewriteDecision: Equatable {
     case noMatch
+    /// header 透明重写：以新 URL 继续转发（非合成响应）。
+    case transparent(url: String, rule: String)
     case redirect(statusCode: Int, location: String, rule: String)
     case reject(rule: String)
     case reject200(rule: String)
@@ -208,14 +217,16 @@ public enum URLRewriteDecision: Equatable {
     case rejectDictionary(rule: String)
     case rejectArray(rule: String)
 
-    /// 是否命中（noMatch 之外都直接生成合成响应、不再转发上游）。
+    /// 是否命中（transparent 为改 URL 后继续转发，
+    /// 其余命中直接生成合成响应、不再转发上游）。
     public var isMatch: Bool { self != .noMatch }
 
     /// 命中规则原文；noMatch 时为 nil。
     public var matchedRule: String? {
         switch self {
         case .noMatch: return nil
-        case .redirect(_, _, let r), .reject(let r), .reject200(let r),
+        case .transparent(_, let r),
+             .redirect(_, _, let r), .reject(let r), .reject200(let r),
              .rejectImage(let r), .rejectDictionary(let r),
              .rejectArray(let r):
             return r
@@ -225,7 +236,7 @@ public enum URLRewriteDecision: Equatable {
     /// 合成响应；noMatch 时为 nil。
     public func syntheticResponse() -> SyntheticHTTPResponse? {
         switch self {
-        case .noMatch:
+        case .noMatch, .transparent:
             return nil
         case .redirect(let code, let location, _):
             return SyntheticHTTPResponse(
@@ -271,7 +282,7 @@ public struct URLRewriteEngine {
     public init(rules: [URLRewriteRule]) {
         var ok: [Compiled] = []
         var bad: [String] = []
-        let knownActions = ["302", "307", "reject", "reject-200",
+        let knownActions = ["header", "302", "307", "reject", "reject-200",
                             "reject-img", "reject-dict",
                             "reject-tinygif", "reject-array"]
         for rule in rules {
@@ -304,6 +315,27 @@ public struct URLRewriteEngine {
         for c in compiled {
             guard let m = c.regex.firstMatch(in: url, range: full) else { continue }
             switch c.rule.action.lowercased() {
+            case "header":
+                let gateway = gatewayAddress
+                    ?? (c.rule.replacement
+                            .contains(Self.gatewayPlaceholder)
+                        ? NetworkInfoProvider.shared
+                            .current().primaryRouter
+                        : nil)
+                let rewritten = Self.expand(
+                    replacement: c.rule.replacement,
+                    match: m, in: nsURL,
+                    gatewayAddress: gateway)
+                // 手册：改写后须为合法 http/https/ws URL，
+                // 否则丢弃该行（继续看下一条，不误转发）。
+                guard Self.isValidTransparentURL(rewritten) else {
+                    OrbitLog.warnOnce(
+                        "url-rewrite-header-invalid", .mitm,
+                        "URL Rewrite header 改写结果不是合法 "
+                        + "http/https/ws URL，已丢弃：\(c.rule.raw)")
+                    continue
+                }
+                return .transparent(url: rewritten, rule: c.rule.raw)
             case "302", "307":
                 // 仅 replacement 含占位时才读网络快照：
                 // current() 会合并 App Group 共享快照
@@ -343,6 +375,24 @@ public struct URLRewriteEngine {
 
     /// 手册占位符原文。
     public static let gatewayPlaceholder = "{{{GATEWAY_ADDRESS}}}"
+
+    /// header 透明重写目标校验：scheme 为 http/https/ws/wss、
+    /// 有 host、无空白/控制字符（防请求行注入）。
+    public static func isValidTransparentURL(_ text: String) -> Bool {
+        guard text.count <= RegexSafety.maxInputLength,
+              text.rangeOfCharacter(
+                from: .whitespacesAndNewlines
+                    .union(.controlCharacters)) == nil,
+              let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https", "ws", "wss"].contains(scheme),
+              let host = url.host, !host.isEmpty
+        else { return false }
+        if let port = url.port, !(1...65535).contains(port) {
+            return false
+        }
+        return true
+    }
 
     /// 展开 {{{GATEWAY_ADDRESS}}}：有网关地址则替换
     /// 全部出现；无地址/地址非法原样保留（日志可见，
@@ -453,6 +503,8 @@ public struct HeaderRewriteEngine {
         let rule: HeaderRewriteRule
         let phase: HeaderRewritePhase
         let regex: NSRegularExpression
+        /// header-replace-regex 的查找正则（编译失败整行跳过）。
+        let valueRegex: NSRegularExpression?
     }
     private let compiled: [Compiled]
     /// 正则编译失败而被跳过的规则原文。
@@ -463,13 +515,24 @@ public struct HeaderRewriteEngine {
         var bad: [String] = []
         for rule in rules {
             guard let phase = HeaderRewritePhase(rawValue: rule.phase.lowercased()),
-                  ["header-add", "header-del", "header-replace"]
+                  ["header-add", "header-del", "header-replace",
+                   "header-replace-regex"]
                     .contains(rule.operation.lowercased()) else { continue }
-            if let regex = RegexSafety.compile(rule.pattern) {
-                ok.append(Compiled(rule: rule, phase: phase, regex: regex))
-            } else {
+            guard let regex = RegexSafety.compile(rule.pattern) else {
                 bad.append(rule.raw)
+                continue
             }
+            var valueRegex: NSRegularExpression?
+            if rule.operation.lowercased() == "header-replace-regex" {
+                guard let find = rule.headerValue,
+                      let compiled = RegexSafety.compile(find) else {
+                    bad.append(rule.raw)
+                    continue
+                }
+                valueRegex = compiled
+            }
+            ok.append(Compiled(rule: rule, phase: phase, regex: regex,
+                               valueRegex: valueRegex))
         }
         compiled = ok
         invalidRules = bad
@@ -508,6 +571,14 @@ public struct HeaderRewriteEngine {
         for c in compiled where c.phase == phase {
             guard c.regex.firstMatch(in: url, range: full) != nil else { continue }
             let name = c.rule.headerName
+            // 手册：Header Rewrite 不得改变组帧。涉及
+            // Content-Length/Transfer-Encoding 的行拒绝
+            // 执行（不改头），避免与实际 body 长度不一致
+            // 造成请求走私/挂死。
+            if ["content-length", "transfer-encoding"]
+                .contains(name.lowercased()) {
+                continue
+            }
             switch c.rule.operation.lowercased() {
             case "header-add":
                 result.append((name: name, value: c.rule.headerValue ?? ""))
@@ -527,8 +598,23 @@ public struct HeaderRewriteEngine {
                         seen = true
                         return true
                     }
-                } else {
-                    result.append((name: name, value: value))
+                }
+                // 不存在时不做任何事（手册；新增用 header-add，
+                // 或 header-del + header-add 组合）。
+            case "header-replace-regex":
+                guard let find = c.valueRegex else { continue }
+                let template = c.rule.replaceTemplate ?? ""
+                result = result.map { h in
+                    guard h.name.lowercased() == name.lowercased(),
+                          h.value.count <= RegexSafety.maxInputLength
+                    else { return h }
+                    let range = NSRange(
+                        location: 0,
+                        length: (h.value as NSString).length)
+                    return (name: h.name,
+                            value: find.stringByReplacingMatches(
+                                in: h.value, range: range,
+                                withTemplate: template))
                 }
             default:
                 continue   // 构造时已过滤，理论不可达
@@ -756,6 +842,10 @@ public struct BodyRewriteEngine {
     private let compiled: [Compiled]
     public let invalidRules: [String]
     public static let maxBodyBytes = 4 * 1024 * 1024
+    /// 手册 iOS 响应体改写上限 1 MB（请求 32 MB，本实现
+    /// 受隧道内存约束请求上限取 maxBodyBytes 4 MiB，
+    /// 超限不改写原样透传/由接线方决定终止）。
+    public static let maxResponseBodyBytes = 1024 * 1024
 
     public init(rules: [BodyRewriteRule]) {
         var ok: [Compiled] = []
@@ -800,7 +890,9 @@ public struct BodyRewriteEngine {
     /// 对 body 应用指定阶段（http-request/http-response，含其 jq
     /// 变体）、URL 命中的全部规则。返回改写后 body（未命中原样）。
     public func apply(phase: String, url: String, body: Data) -> Data {
-        guard body.count <= Self.maxBodyBytes,
+        let cap = phase == "http-response"
+            ? Self.maxResponseBodyBytes : Self.maxBodyBytes
+        guard body.count <= cap,
               url.count <= RegexSafety.maxInputLength,
               var text = String(data: body, encoding: .utf8) else {
             return body
@@ -853,5 +945,164 @@ public enum JQSubset {
             expr = String(expr.dropFirst().dropLast())
         }
         return JQEngine.applyFirst(program: expr, toJSONText: text)
+    }
+}
+
+// MARK: - IP Rewrite（VIF 入口）
+
+/// [IP Rewrite] 在 VIF 入口的包级决策（手册：按目的地址
+/// 首命中，reject 回 TCP RST/ICMP 不可达，drop 静默丢弃，
+/// reflect 已移除无效果继续匹配）。纯逻辑：接线方
+/// （PacketFlowPump）在包进 TCP/UDP 栈之前调用，
+/// reject 时把 rejectResponse 写回 TUN。
+public enum IPRewritePacket {
+    /// 包的目的 IP 文本（IPv4 偏移 16、IPv6 偏移 24）；
+    /// 非 IP/截断包返回 nil（不拦截，交原路径判畸形）。
+    public static func destinationIP(_ packet: Data) -> String? {
+        let b = [UInt8](packet.prefix(40))
+        guard let first = b.first else { return nil }
+        switch first >> 4 {
+        case 4:
+            guard b.count >= 20 else { return nil }
+            return b[16..<20].map(String.init).joined(separator: ".")
+        case 6:
+            guard b.count >= 40 else { return nil }
+            return IPAddressFormat.string(Array(b[24..<40]))
+        default:
+            return nil
+        }
+    }
+
+    public static func decision(rules: [IPRewriteRule],
+                                packet: Data)
+        -> IPRewriteRule.Action? {
+        guard !rules.isEmpty,
+              let ip = destinationIP(packet) else { return nil }
+        return IPRewriteRule.decision(rules: rules, ip: ip)
+    }
+
+    /// reject 回包：TCP 包回 RST（seq 取对端 ack 或 0，
+    /// 带 ACK 时 seq=ack 否则 seq=0+ACK 标志置位按 RFC 9293
+    /// 简化），其余回 ICMP/ICMPv6 目的不可达（引用原包
+    /// 头+前 8 字节）。构造失败返回 nil（退化为 drop）。
+    public static func rejectResponse(for packet: Data) -> Data? {
+        let b = [UInt8](packet)
+        guard let first = b.first else { return nil }
+        switch first >> 4 {
+        case 4: return rejectIPv4(b)
+        case 6: return rejectIPv6(b)
+        default: return nil
+        }
+    }
+
+    private static func rejectIPv4(_ b: [UInt8]) -> Data? {
+        guard b.count >= 20 else { return nil }
+        let ihl = Int(b[0] & 0x0F) * 4
+        guard ihl >= 20, b.count >= ihl else { return nil }
+        let proto = b[9]
+        let src = Array(b[12..<16]), dst = Array(b[16..<20])
+        if proto == 6, b.count >= ihl + 20 {
+            // TCP RST：源/目的端口与地址互换。
+            let sport = Array(b[ihl..<(ihl + 2)])
+            let dport = Array(b[(ihl + 2)..<(ihl + 4)])
+            let ack = Array(b[(ihl + 8)..<(ihl + 12)])
+            let flags = b[ihl + 13]
+            var tcp: [UInt8] = []
+            tcp += dport + sport
+            tcp += (flags & 0x10) != 0 ? ack : [0, 0, 0, 0]
+            tcp += [0, 0, 0, 0]                 // ack 号
+            tcp += [0x50, 0x14, 0, 0, 0, 0, 0, 0] // 偏移/ RST+ACK/窗/校验/urg
+            let checksum = transportChecksum(source: dst, destination: src,
+                              proto: 6, segment: tcp)
+            tcp[16] = UInt8(checksum >> 8)
+            tcp[17] = UInt8(checksum & 0xFF)
+            return ipv4Packet(src: dst, dst: src, proto: 6,
+                              payload: tcp)
+        }
+        // ICMP 目的不可达（type 3 code 1 主机不可达），
+        // 引用原 IP 头 + 前 8 字节载荷。
+        let quoted = Array(b.prefix(min(b.count, ihl + 8)))
+        var icmp: [UInt8] = [3, 1, 0, 0, 0, 0, 0, 0] + quoted
+        let checksum = IPPacket.internetChecksum(icmp)
+        icmp[2] = UInt8(checksum >> 8)
+        icmp[3] = UInt8(checksum & 0xFF)
+        return ipv4Packet(src: dst, dst: src, proto: 1,
+                          payload: icmp)
+    }
+
+    private static func ipv4Packet(src: [UInt8], dst: [UInt8],
+                                   proto: UInt8,
+                                   payload: [UInt8]) -> Data {
+        let total = 20 + payload.count
+        var header: [UInt8] = [
+            0x45, 0, UInt8(total >> 8), UInt8(total & 0xFF),
+            0, 0, 0x40, 0, 64, proto, 0, 0,
+        ] + src + dst
+        let checksum = IPPacket.internetChecksum(header)
+        header[10] = UInt8(checksum >> 8)
+        header[11] = UInt8(checksum & 0xFF)
+        return Data(header + payload)
+    }
+
+    private static func rejectIPv6(_ b: [UInt8]) -> Data? {
+        guard b.count >= 40 else { return nil }
+        let nextHeader = b[6]
+        let src = Array(b[8..<24]), dst = Array(b[24..<40])
+        if nextHeader == 6, b.count >= 60 {
+            let sport = Array(b[40..<42])
+            let dport = Array(b[42..<44])
+            let ack = Array(b[48..<52])
+            let flags = b[53]
+            var tcp: [UInt8] = []
+            tcp += dport + sport
+            tcp += (flags & 0x10) != 0 ? ack : [0, 0, 0, 0]
+            tcp += [0, 0, 0, 0]
+            tcp += [0x50, 0x14, 0, 0, 0, 0, 0, 0]
+            let checksum = transportChecksum(source: dst, destination: src,
+                              proto: 6, segment: tcp)
+            tcp[16] = UInt8(checksum >> 8)
+            tcp[17] = UInt8(checksum & 0xFF)
+            return ipv6Packet(src: dst, dst: src, next: 6,
+                              payload: tcp)
+        }
+        // ICMPv6 目的不可达（type 1 code 3 地址不可达），
+        // 引用原包（总长钳制 1280 最小 MTU 内）。
+        let quoted = Array(b.prefix(min(b.count, 1232)))
+        var icmp: [UInt8] = [1, 3, 0, 0, 0, 0, 0, 0] + quoted
+        let checksum = transportChecksum(source: dst, destination: src,
+                          proto: 58, segment: icmp)
+        icmp[2] = UInt8(checksum >> 8)
+        icmp[3] = UInt8(checksum & 0xFF)
+        return ipv6Packet(src: dst, dst: src, next: 58,
+                          payload: icmp)
+    }
+
+    /// TCP/ICMPv6 伪首部校验和（v4/v6 按地址长度区分）。
+    private static func transportChecksum(
+        source: [UInt8], destination: [UInt8],
+        proto: UInt8, segment: [UInt8]) -> UInt16 {
+        var pseudo: [UInt8] = source + destination
+        if source.count == 4 {
+            pseudo += [0, proto, UInt8(segment.count >> 8),
+                       UInt8(segment.count & 0xFF)]
+        } else {
+            let length = UInt32(segment.count)
+            pseudo += [UInt8(length >> 24),
+                       UInt8((length >> 16) & 0xFF),
+                       UInt8((length >> 8) & 0xFF),
+                       UInt8(length & 0xFF), 0, 0, 0, proto]
+        }
+        return IPPacket.internetChecksum(pseudo + segment)
+    }
+
+    private static func ipv6Packet(src: [UInt8], dst: [UInt8],
+                                   next: UInt8,
+                                   payload: [UInt8]) -> Data {
+        var header: [UInt8] = [0x60, 0, 0, 0,
+                               UInt8(payload.count >> 8),
+                               UInt8(payload.count & 0xFF),
+                               next, 64] + src + dst
+        header.reserveCapacity(40 + payload.count)
+        return Data(header + payload)
     }
 }

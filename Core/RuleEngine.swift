@@ -32,6 +32,12 @@ public struct RuleMatchContext: Equatable, Sendable {
     public var cellularRadio: String?
     /// 当前网络所在国家码（GEOIP,REGION，Pipe Direct Region）。
     public var regionCode: String?
+    /// 当前网络默认网关 IP（SUBNET,ROUTER: / subnet 组）。
+    public var router: String?
+    /// 客户端设备名 / MAC（DEVICE-NAME / MAC-ADDRESS；
+    /// iOS 本机流量取不到，LAN 入站由调用方提供时才命中）。
+    public var deviceName: String?
+    public var macAddress: String?
     public init(userAgent: String? = nil, url: String? = nil,
                 protocolName: String? = nil, inboundPort: Int? = nil,
                 sourceIP: String? = nil, sourcePort: Int? = nil,
@@ -42,7 +48,10 @@ public struct RuleMatchContext: Equatable, Sendable {
                 hostHeader: String? = nil,
                 cellularCarrier: String? = nil,
                 cellularRadio: String? = nil,
-                regionCode: String? = nil) {
+                regionCode: String? = nil,
+                router: String? = nil,
+                deviceName: String? = nil,
+                macAddress: String? = nil) {
         self.userAgent = userAgent
         self.url = url
         self.protocolName = protocolName
@@ -57,6 +66,9 @@ public struct RuleMatchContext: Equatable, Sendable {
         self.cellularCarrier = cellularCarrier
         self.cellularRadio = cellularRadio
         self.regionCode = regionCode
+        self.router = router
+        self.deviceName = deviceName
+        self.macAddress = macAddress
     }
     public static let none = RuleMatchContext()
 }
@@ -144,6 +156,16 @@ public final class RuleEngine: @unchecked Sendable {
     /// 规则命中计数（规则原文 -> 次数），持久化见 RuleHitCountStore。
     private var _hitCounts: [String: Int]?
     private var hitsSinceSave = 0
+    /// 命中计数异步落盘：串行队列 + 待写快照合并
+    /// （突发时只写最新一份）；generation 防 reset
+    /// 后旧快照复活计数。save 任务不取引擎锁，
+    /// reset/flush 持引擎锁 queue.sync 不死锁。
+    private let hitSaveQueue = DispatchQueue(
+        label: "com.example.orbit.rule-hits", qos: .utility)
+    private let hitSaveLock = NSLock()
+    private var hitSavePending: [String: Int]?
+    private var hitSaveScheduled = false
+    private var hitSaveGeneration = 0
     /// SCRIPT 规则同步求值器（SharedConfig 注入脚本引擎实现）；
     /// nil 时 SCRIPT 规则不命中并只提示一次。
     private var _scriptEvaluator: ((RuleScriptRequest) -> Bool)?
@@ -165,10 +187,152 @@ public final class RuleEngine: @unchecked Sendable {
     private var didLogMissingGeoIP = false
     /// URL-REGEX 编译缓存（pattern -> 正则，nil 为不安全/无效）。
     private var regexCache: [String: NSRegularExpression?] = [:]
+    /// Profile 世代号：每次 update 递增，供调用方以
+    /// 世代号判缓存失效（免整份 Profile 等值比较）。
+    private var _profileGeneration = 0
+    public var profileGeneration: Int {
+        lock.lock(); defer { lock.unlock() }
+        return _profileGeneration
+    }
+    /// 原子取 Profile 快照 + 世代号（两者一致）。
+    public func profileSnapshot()
+        -> (profile: Profile, generation: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (_profile, _profileGeneration)
+    }
+
+    // MARK: 规则匹配预备表与结果缓存
+    //
+    // 此前每次 decision 都把全部规则 filter 两遍重排
+    // （pre-matching 优先）并逐条 lowercased 规则值，
+    // 规则上千时每连接 O(n) 分配。现按 Profile 世代
+    // 预备一次：排序后规则 + 归一化值 + FINAL。
+    // 结果缓存只在「全部规则均为纯函数类型」时启用
+    // （域名/IP-CIDR/端口/协议等，结果只取决于
+    // host/port/protocolName）；含 SCRIPT/GEOIP/
+    // RULE-SET/SUBNET/UA/URL/SRC 等上下文相关规则、
+    // extended-matching 或临时规则时不缓存，
+    // 语义与逐条求值完全一致。IP-CIDR 对域名会触发
+    // DNS 解析（副作用+缓存依赖），故域名目标且含
+    // IP 规则时也不走缓存。
+    private struct PreparedRule {
+        let rule: Rule
+        let normalizedValue: String
+    }
+    private var preparedRules: [PreparedRule]?
+    private var preparedFinalRule: Rule?
+    private var preparedCacheable = false
+    private var preparedHasIPRules = false
+    private struct MatchKey: Hashable {
+        let host: String
+        let port: Int   // -1 = nil
+        let protocolName: String
+    }
+    private struct CachedMatch { let rule: Rule? }
+    private var matchCache: [MatchKey: CachedMatch] = [:]
+    private static let matchCacheCapacity = 1024
+
+    /// 规则值归一化（与 matches 内原逻辑一致）：
+    /// 小写；DOMAIN-SUFFIX 去前导 +./*./. 与尾点。
+    static func normalizedRuleValue(_ rule: Rule) -> String {
+        var v = rule.value.lowercased()
+        if rule.type == "DOMAIN-SUFFIX" {
+            for prefix in ["+.", "*.", "."] where v.hasPrefix(prefix) {
+                v = String(v.dropFirst(prefix.count))
+                break
+            }
+            while v.hasSuffix(".") { v.removeLast() }
+        }
+        return v
+    }
+
+    /// 该规则结果是否只取决于 host/port/protocolName。
+    private static func isCacheableRule(_ rule: Rule) -> Bool {
+        if rule.options["extended-matching"] == "true" {
+            return false
+        }
+        switch rule.type {
+        case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
+             "DOMAIN-WILDCARD", "DOMAIN-REGEX",
+             "HOSTNAME-TYPE", "IP-CIDR", "IP-CIDR6",
+             "DEST-PORT", "PROTOCOL", "FINAL",
+             "PROCESS-NAME":
+            return true
+        case "AND", "OR", "NOT":
+            return rule.subrules.allSatisfy(isCacheableRule)
+        default:
+            return false
+        }
+    }
+
+    private static func containsIPRule(_ rule: Rule) -> Bool {
+        rule.type == "IP-CIDR" || rule.type == "IP-CIDR6"
+            || rule.subrules.contains(where: containsIPRule)
+    }
+
+    /// 构建预备表（调用方持锁；Profile 变更后首次
+    /// matchedRule 时惰性构建，热重载不阻塞更新线程）。
+    private func prepareRulesLocked() {
+        func isPreMatching(_ rule: Rule) -> Bool {
+            rule.options["pre-matching"] == "true"
+                && RejectVariant(policyName: rule.policy) != nil
+        }
+        // pre-matching 仅 REJECT 家族优先（手册语义，
+        // 与原逐次 filter+filter 排序完全一致）。
+        // 手册：FINAL 终止匹配，其后的规则永不求值；
+        // 多条 FINAL 时最后一条为生效的默认策略。
+        let upToFinal: [Rule]
+        if let firstFinal = _profile.rules.firstIndex(
+            where: { $0.type == "FINAL" }) {
+            upToFinal = Array(_profile.rules[..<firstFinal])
+        } else {
+            upToFinal = _profile.rules
+        }
+        let ordered = upToFinal.filter(isPreMatching)
+            + upToFinal.filter { !isPreMatching($0) }
+        var prepared: [PreparedRule] = []
+        prepared.reserveCapacity(ordered.count)
+        let finalRule: Rule? = _profile.rules.last {
+            $0.type == "FINAL"
+        }
+        var cacheable = true
+        var hasIP = false
+        for rule in ordered {
+            if rule.type == "FINAL" { continue }
+            prepared.append(PreparedRule(
+                rule: rule,
+                normalizedValue: Self.normalizedRuleValue(rule)))
+            if cacheable, !Self.isCacheableRule(rule) {
+                cacheable = false
+            }
+            if !hasIP, Self.containsIPRule(rule) { hasIP = true }
+        }
+        preparedRules = prepared
+        preparedFinalRule = finalRule
+        preparedCacheable = cacheable
+        preparedHasIPRules = hasIP
+    }
+
+    /// 内存压力时释放可再生缓存（匹配结果/正则/
+    /// 域名 IP），预备规则表保留（重建成本高且
+    /// 与规则数成正比、本身不大）。
+    public func clearTransientCaches() {
+        lock.lock(); defer { lock.unlock() }
+        matchCache.removeAll()
+        regexCache.removeAll()
+        _domainIPs.removeAll()
+    }
 
     public private(set) var profile: Profile {
         get { lock.lock(); defer { lock.unlock() }; return _profile }
-        set { lock.lock(); defer { lock.unlock() }; _profile = newValue }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _profile = newValue
+            _profileGeneration += 1
+            preparedRules = nil
+            preparedFinalRule = nil
+            matchCache.removeAll()
+        }
     }
     /// select 组的当前选择（App 修改后同步到共享配置；Tunnel 启动时读入）。
     public var selections: [String: String] {
@@ -178,7 +342,11 @@ public final class RuleEngine: @unchecked Sendable {
     /// RULE-SET / DOMAIN-SET 展开后的子规则，key 为规则集 URL（RemoteResources 填充）。
     public var ruleSets: [String: [Rule]] {
         get { lock.lock(); defer { lock.unlock() }; return _ruleSets }
-        set { lock.lock(); defer { lock.unlock() }; _ruleSets = newValue }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _ruleSets = newValue
+            matchCache.removeAll()
+        }
     }
     /// 节点延迟（毫秒），key 为节点名；url-test / fallback 据此选优（LatencyTester 填充）。
     public var latencies: [String: Int] {
@@ -441,6 +609,11 @@ public final class RuleEngine: @unchecked Sendable {
     /// - Parameter host: 目标主机名或 IP 字符串（不含端口）。
     public func decide(host: String, port: Int? = nil,
                        context: RuleMatchContext = .none) -> ProxyNode {
+        if let device = Ponte.sgponteDevice(host: host) {
+            return resolve(policy: "DEVICE:\(device)", depth: 0,
+                           targetHost: host.lowercased(),
+                           context: context)
+        }
         let policy = matchPolicy(host: host.lowercased(), port: port,
                                  context: context)
         return resolve(policy: policy, depth: 0,
@@ -468,29 +641,41 @@ public final class RuleEngine: @unchecked Sendable {
         pruneTemporaryRulesLocked()
         for entry in _temporaryRules
         where matches(entry.rule, host: h, port: port,
-                      context: context) {
+                      context: context, hostNormalized: true) {
             return entry.rule
         }
-        // pre-matching 仅 REJECT 家族优先于普通规则求值
-        // （手册）；其它策略的 pre-matching 不提前，
-        // 保持原顺序（校验期警告）。
-        func isPreMatching(_ rule: Rule) -> Bool {
-            rule.options["pre-matching"] == "true"
-                && RejectVariant(policyName: rule.policy) != nil
+        if preparedRules == nil { prepareRulesLocked() }
+        let prepared = preparedRules ?? []
+        // 结果缓存（纯函数规则集 + 无临时规则时）：
+        // key 只含结果真正依赖的 host/port/protocol。
+        let cacheKey: MatchKey? = {
+            guard preparedCacheable, _temporaryRules.isEmpty
+            else { return nil }
+            if preparedHasIPRules,
+               !GeoIPDatabase.isIPAddress(h) {
+                return nil   // IP 规则对域名触发解析，不缓存
+            }
+            return MatchKey(
+                host: h, port: port ?? -1,
+                protocolName: context.protocolName?
+                    .lowercased() ?? "")
+        }()
+        if let cacheKey, let cached = matchCache[cacheKey] {
+            return cached.rule
         }
-        let ordered = _profile.rules.filter(isPreMatching)
-            + _profile.rules.filter { !isPreMatching($0) }
-        var finalRule: Rule?
-        for rule in ordered {
-            if rule.type == "FINAL" { finalRule = rule; continue }
-            if matches(rule, host: h, port: port, context: context) {
-                return rule
+        var result: Rule?
+        for entry in prepared {
+            if matches(entry.rule, host: h, port: port,
+                       context: context,
+                       normalizedValue: entry.normalizedValue,
+                       hostNormalized: true) {
+                result = entry.rule
+                break
             }
             // 手册：DNS 解析失败时求值中止并报错，除非 FINAL
             // 带 dns-failed，此时用 FINAL 策略。
             if dnsFailedInEvaluation {
-                if let final = _profile.rules.first(
-                    where: { $0.type == "FINAL" }),
+                if let final = preparedFinalRule,
                    final.options["dns-failed"] == "true" {
                     return final
                 }
@@ -501,7 +686,18 @@ public final class RuleEngine: @unchecked Sendable {
                             raw: "DNS-FAILED,REJECT")
             }
         }
-        return finalRule
+        let matched = result ?? preparedFinalRule
+        if let cacheKey {
+            if matchCache.count >= Self.matchCacheCapacity {
+                // 满时清四分之一（任意键），摊销 O(1)。
+                for key in Array(matchCache.keys.prefix(
+                    Self.matchCacheCapacity / 4)) {
+                    matchCache.removeValue(forKey: key)
+                }
+            }
+            matchCache[cacheKey] = CachedMatch(rule: matched)
+        }
+        return matched
     }
 
     /// 规则集子规则解析：内置 SYSTEM/LAN、[Ruleset <name>]
@@ -521,7 +717,8 @@ public final class RuleEngine: @unchecked Sendable {
     func matchesRuleSet(_ rule: Rule, host: String, port: Int?,
                         context: RuleMatchContext,
                         depth: Int = 0,
-                        visiting: Set<String> = []) -> Bool {
+                        visiting: Set<String> = [],
+                        hostNormalized: Bool = false) -> Bool {
         guard let subs = ruleSetSubrules(
             named: rule.value, depth: depth, visiting: visiting)
         else { return false }
@@ -552,10 +749,12 @@ public final class RuleEngine: @unchecked Sendable {
                 return matchesRuleSet(
                     effective, host: host, port: port,
                     context: context, depth: depth + 1,
-                    visiting: nextVisiting)
+                    visiting: nextVisiting,
+                    hostNormalized: hostNormalized)
             }
             return matches(effective, host: host, port: port,
-                           context: context)
+                           context: context,
+                           hostNormalized: hostNormalized)
         }
     }
 
@@ -569,10 +768,22 @@ public final class RuleEngine: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         // [SSID Setting] suspend=true：命中网络整体直连
         // （家用 Wi-Fi 暂停代理）。SSID 取不到时不生效。
-        if _profile.isSuspended(ssid: context.ssid,
+        if !_profile.ssidSettings.isEmpty,
+           _profile.isSuspended(ssid: context.ssid,
                                 bssid: context.bssid,
                                 networkType: context.networkType) {
             return (.direct, "SSID-SETTING-SUSPEND")
+        }
+        // Ponte <name>.sgponte（手册）：设备主机名隐式
+        // 经该设备寻址，不走规则/outbound 模式（直连
+        // 模式下该名也无从解析）；拨号目标由 Rust
+        // MagicDNS 剥后缀解析 peer 地址。
+        if let device = Ponte.sgponteDevice(host: host) {
+            return (resolve(policy: "DEVICE:\(device)",
+                            depth: 0,
+                            targetHost: host.lowercased(),
+                            context: context),
+                    "PONTE-SGPONTE")
         }
         if _outboundMode == "direct" {
             return (.direct, "OUTBOUND-DIRECT")
@@ -628,10 +839,18 @@ public final class RuleEngine: @unchecked Sendable {
         countHit: Bool = true)
         -> (nodes: [ProxyNode], rule: String) {
         lock.lock(); defer { lock.unlock() }
-        if _profile.isSuspended(ssid: context.ssid,
+        if !_profile.ssidSettings.isEmpty,
+           _profile.isSuspended(ssid: context.ssid,
                                 bssid: context.bssid,
                                 networkType: context.networkType) {
             return ([.direct], "SSID-SETTING-SUSPEND")
+        }
+        if let device = Ponte.sgponteDevice(host: host) {
+            return ([resolve(policy: "DEVICE:\(device)",
+                              depth: 0,
+                              targetHost: host.lowercased(),
+                              context: context)],
+                    "PONTE-SGPONTE")
         }
         if _outboundMode == "direct" {
             return ([.direct], "OUTBOUND-DIRECT")
@@ -698,60 +917,64 @@ public final class RuleEngine: @unchecked Sendable {
         return !h.isEmpty && !h.contains(".") && !h.contains(":")
     }
 
+    /// normalizedValue/hostNormalized 为预备表快路径：
+    /// 调用方已归一时免逐条 lowercased 分配；缺省
+    /// 保持原归一行为（子规则/规则集/程序化规则）。
     func matches(_ rule: Rule, host rawHost: String,
                  port: Int? = nil,
-                 context: RuleMatchContext = .none) -> Bool {
+                 context: RuleMatchContext = .none,
+                 normalizedValue: String? = nil,
+                 hostNormalized: Bool = false) -> Bool {
         // host 尾点归一；DOMAIN-SUFFIX 值前导点归一
         // （解析层已归一，此处兜底程序化构造的规则）。
-        var host = rawHost.lowercased()
-        while host.hasSuffix(".") { host.removeLast() }
-        var v = rule.value.lowercased()
-        if rule.type == "DOMAIN-SUFFIX" {
-            for prefix in ["+.", "*.", "."] where v.hasPrefix(prefix) {
-                v = String(v.dropFirst(prefix.count))
-                break
+        let host: String
+        if hostNormalized {
+            host = rawHost
+        } else {
+            var normalized = rawHost.lowercased()
+            while normalized.hasSuffix(".") {
+                normalized.removeLast()
             }
-            while v.hasSuffix(".") { v.removeLast() }
+            host = normalized
         }
+        let v = normalizedValue
+            ?? Self.normalizedRuleValue(rule)
         switch rule.type {
         case "AND":
             return !rule.subrules.isEmpty && rule.subrules.allSatisfy {
-                matches($0, host: host, port: port, context: context)
+                matches($0, host: host, port: port,
+                        context: context, hostNormalized: true)
             }
         case "OR":
             return rule.subrules.contains {
-                matches($0, host: host, port: port, context: context)
+                matches($0, host: host, port: port,
+                        context: context, hostNormalized: true)
             }
         case "NOT":
             guard rule.subrules.count == 1 else { return false }
             return !matches(rule.subrules[0], host: host, port: port,
-                            context: context)
+                            context: context,
+                            hostNormalized: true)
         case "RULE-SET", "DOMAIN-SET":
             return matchesRuleSet(rule, host: host, port: port,
-                                  context: context)
+                                  context: context,
+                                  hostNormalized: true)
         case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
              "DOMAIN-WILDCARD", "DOMAIN-REGEX":
-            // extended-matching：同时匹配 TLS SNI 与 HTTP Host。
-            var hosts = [host]
-            if rule.options["extended-matching"] == "true" {
-                func normalized(_ raw: String) -> String {
-                    var value = raw.lowercased()
-                    while value.hasSuffix(".") { value.removeLast() }
-                    return value
-                }
-                if let sni = context.sni {
-                    hosts.append(normalized(sni))
-                }
-                if let hh = context.hostHeader {
-                    hosts.append(normalized(hh))
-                }
-            }
-            return hosts.contains { candidate in
+            func matchCandidate(_ candidate: String) -> Bool {
                 switch rule.type {
                 case "DOMAIN": return candidate == v
                 case "DOMAIN-SUFFIX":
-                    return candidate == v
-                        || candidate.hasSuffix("." + v)
+                    // 免 "." + v 拼接分配：后缀相等且
+                    // 前一字符为点（或整串相等）。
+                    guard candidate.hasSuffix(v) else {
+                        return false
+                    }
+                    if candidate.count == v.count { return true }
+                    let dotIndex = candidate.index(
+                        candidate.endIndex,
+                        offsetBy: -(v.count + 1))
+                    return candidate[dotIndex] == "."
                 case "DOMAIN-KEYWORD": return candidate.contains(v)
                 case "DOMAIN-WILDCARD":
                     return Self.domainWildcardMatch(
@@ -763,29 +986,53 @@ public final class RuleEngine: @unchecked Sendable {
                         != nil
                 }
             }
+            if matchCandidate(host) { return true }
+            // extended-matching：同时匹配 TLS SNI 与 HTTP Host。
+            guard rule.options["extended-matching"] == "true"
+            else { return false }
+            func normalized(_ raw: String) -> String {
+                var value = raw.lowercased()
+                while value.hasSuffix(".") { value.removeLast() }
+                return value
+            }
+            if let sni = context.sni,
+               matchCandidate(normalized(sni)) {
+                return true
+            }
+            if let hh = context.hostHeader,
+               matchCandidate(normalized(hh)) {
+                return true
+            }
+            return false
         case "HOSTNAME-TYPE":
-            switch v.uppercased() {
-            case "DOMAIN": return !GeoIPDatabase.isIPAddress(host)
-            case "IP", "IP-ADDRESS":
-                return GeoIPDatabase.isIPAddress(host)
-            case "IPV4": return Self.ipv4(host) != nil
-            case "IPV6": return host.contains(":")
+            // 手册：关键字大小写敏感（IPv4/IPv6 须精确写法），
+            // 未识别关键字使规则失效；DOMAIN 指含点的域名，
+            // SIMPLE 指无点简单主机名，二者不重叠。
+            switch rule.value {
+            case "DOMAIN":
+                return host.contains(".")
+                    && !GeoIPDatabase.isIPAddress(host)
+            case "IPv4": return Self.ipv4(host) != nil
+            case "IPv6": return host.contains(":")
                 && GeoIPDatabase.isIPAddress(host)
-            case "SIMPLE", "SIMPLE-HOSTNAME":
-                // 裸 IPv6 无 "."，但它是 IP 字面量不是简单主机名。
+            case "SIMPLE":
                 return !host.contains(".") && !host.contains(":")
                     && !GeoIPDatabase.isIPAddress(host)
             default: return false
             }
         case "CELLULAR-CARRIER":
-            guard let carrier = context.cellularCarrier
+            // 手册：值是 MCC+MNC 数字串精确匹配，且仅在
+            // 非 Wi-Fi 时命中。
+            guard context.networkType?.uppercased() != "WIFI",
+                  let carrier = context.cellularCarrier
             else { return false }
-            return Self.wildcardMatch(pattern: rule.value,
-                                      value: carrier)
+            return carrier == rule.value
         case "CELLULAR-RADIO":
-            guard let radio = context.cellularRadio else { return false }
-            return radio.caseInsensitiveCompare(rule.value)
-                == .orderedSame
+            // 手册：值大小写敏感（LTE/NR/NRNSA/Edge 等），
+            // 仅在非 Wi-Fi 时命中。
+            guard context.networkType?.uppercased() != "WIFI",
+                  let radio = context.cellularRadio else { return false }
+            return radio == rule.value
         case "IP-CIDR":
             guard let ip = resolvedIP(for: host, rule: rule) else {
                 return false
@@ -802,15 +1049,19 @@ public final class RuleEngine: @unchecked Sendable {
             // SUBNET,SSID:MyHome,DIRECT / SUBNET,TYPE:WIFI,DIRECT
             let snapshot = NetworkSnapshot(
                 ssid: context.ssid, bssid: context.bssid,
-                networkType: context.networkType)
+                networkType: context.networkType,
+                cellularCarrier: context.cellularCarrier,
+                primaryRouter: context.router)
             return Self.subnetExpressionMatches(rule.value,
                                                 snapshot: snapshot)
         case "FINAL": return true
         case "GEOIP":
             // IP 字面量或已解析域名（DNS 缓存）查库；no-resolve 时
             // 域名不命中。GEOIP,UNKNOWN：无库或查不到时命中。
+            // 手册：未解析域名不是 UNKNOWN（no-resolve/
+            // 解析失败时不命中），只有查库无结果才命中。
             guard let ip = resolvedIP(for: host, rule: rule) else {
-                return rule.value.uppercased() == "UNKNOWN"
+                return false
             }
             guard let geoIP = _geoIP else {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
@@ -834,8 +1085,10 @@ public final class RuleEngine: @unchecked Sendable {
             }
             return code.caseInsensitiveCompare(rule.value) == .orderedSame
         case "IP-ASN":
+            // 手册：未解析域名不是 UNKNOWN（no-resolve/
+            // 解析失败时不命中），只有查库无结果才命中。
             guard let ip = resolvedIP(for: host, rule: rule) else {
-                return rule.value.uppercased() == "UNKNOWN"
+                return false
             }
             guard let asnDatabase = _asnDatabase else {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
@@ -849,8 +1102,10 @@ public final class RuleEngine: @unchecked Sendable {
             guard let info = asnDatabase.asnInfo(forIP: ip) else {
                 return rule.value.uppercased() == "UNKNOWN"
             }
-            let wanted = rule.value.uppercased()
-                .replacingOccurrences(of: "AS", with: "")
+            var wanted = rule.value.uppercased()
+            if wanted.hasPrefix("AS") {
+                wanted = String(wanted.dropFirst(2))
+            }
             return UInt64(wanted) == info.number
         case "DEST-PORT":
             guard let port else { return false }
@@ -902,17 +1157,47 @@ public final class RuleEngine: @unchecked Sendable {
                 scriptName: rule.value, host: host, port: port,
                 context: context))
         case "USER-AGENT":
-            // Surge 语义：* / ? 通配、大小写不敏感、全串匹配
+            // 手册：* / ? 通配、大小写敏感、全串匹配
             // （如 *MicroMessenger*）。无 UA 上下文不命中。
             guard let ua = context.userAgent, !ua.isEmpty else { return false }
-            return Self.wildcardMatch(pattern: rule.value, value: ua)
+            return Self.wildcardMatch(pattern: rule.value, value: ua,
+                                      caseSensitive: true)
         case "URL-REGEX":
-            // 完整 URL 上正则搜索；仅普通 HTTP 请求有 URL。
+            // 完整 URL 上正则搜索（大小写敏感）；仅 HTTP
+            // 引擎可见的请求有 URL。extended-matching 时
+            // 另测 host 替换为 SNI / Host 头的 URL 变体。
             guard let url = context.url, !url.isEmpty,
                   let regex = compiledRegex(rule.value) else { return false }
-            return RegexSafety.matches(regex, in: url) != nil
-        case "PROCESS-NAME", "DEVICE-NAME", "MAC-ADDRESS":
-            // iOS 无公开 API 取得进程名/设备名/MAC，永不命中；
+            if RegexSafety.matches(regex, in: url) != nil {
+                return true
+            }
+            guard rule.options["extended-matching"] == "true"
+            else { return false }
+            for replacement in [context.sni, context.hostHeader]
+                .compactMap({ $0 }) {
+                if let variant = Self.urlByReplacingHost(
+                    url, with: replacement),
+                   RegexSafety.matches(regex, in: variant) != nil {
+                    return true
+                }
+            }
+            return false
+        case "DEVICE-NAME":
+            // 手册：* / ? 通配、大小写敏感。上下文无设备名
+            // （iOS 本机流量）时不命中，不假装。
+            guard let device = context.deviceName,
+                  !device.isEmpty else { return false }
+            return Self.wildcardMatch(pattern: rule.value,
+                                      value: device,
+                                      caseSensitive: true)
+        case "MAC-ADDRESS":
+            guard let mac = context.macAddress,
+                  !mac.isEmpty else { return false }
+            let normalized = Self.normalizeBSSID(mac)
+            return !normalized.isEmpty
+                && normalized == Self.normalizeBSSID(rule.value)
+        case "PROCESS-NAME":
+            // iOS 无公开 API 取得进程名，永不命中；
             // 配置校验会明确警告，不假装实现。
             return false
         default:
@@ -950,31 +1235,51 @@ public final class RuleEngine: @unchecked Sendable {
         bssid.uppercased().filter { $0.isHexDigit }
     }
 
-    /// SUBNET 规则 / [SSID Setting] 的网络条件表达式：
-    /// SSID:<name> / BSSID:<mac> / TYPE:WIFI|CELLULAR|WIRED
-    /// （前缀大小写不敏感；SSID 大小写不敏感比较，与
-    /// subnet 组选路一致）。快照对应字段未取得（nil）时
-    /// 不命中——优雅降级，不误判。ROUTER/MCCMNC/default
-    /// 等无公开 API 或非条件表达式一律不命中。
+    /// SUBNET 规则 / subnet 组 / [SSID Setting] 的网络
+    /// 条件表达式（手册 subnet expressions）：SSID/BSSID
+    /// 通配、ROUTER 网关 IP、TYPE、MCCMNC、裸值 legacy。
+    /// 快照对应字段未取得（nil）时不命中——优雅降级。
     public static func subnetExpressionMatches(
         _ expression: String, snapshot: NetworkSnapshot) -> Bool {
         let text = expression.trimmingCharacters(in: .whitespaces)
-        guard let colon = text.firstIndex(of: ":") else {
-            return false
+        guard !text.isEmpty else { return false }
+        // 前缀识别：仅已知前缀按条件解析；裸值（旧写法，
+        // 可含冒号如 BSSID 原文）走 legacy 分支。
+        let knownPrefixes = ["SSID", "BSSID", "ROUTER", "TYPE",
+                             "MCCMNC"]
+        var kind: String?
+        var value = text
+        if let colon = text.firstIndex(of: ":") {
+            let head = text[..<colon].uppercased()
+            if knownPrefixes.contains(head) {
+                kind = head
+                value = String(text[text.index(after: colon)...])
+                    .trimmingCharacters(in: .whitespaces)
+            }
         }
-        let kind = text[..<colon].uppercased()
-        let value = String(text[text.index(after: colon)...])
-            .trimmingCharacters(in: .whitespaces)
         guard !value.isEmpty else { return false }
         switch kind {
         case "SSID":
+            // 手册：* / ? 通配、大小写敏感。
             guard let ssid = snapshot.ssid else { return false }
-            return ssid.caseInsensitiveCompare(value) == .orderedSame
+            return wildcardMatch(pattern: value, value: ssid,
+                                 caseSensitive: true)
         case "BSSID":
+            // 手册：通配、大小写不敏感。含通配时按原文
+            // （冒号保留）匹配；无通配时规范化比较，
+            // 使 aa-bb 与 aa:bb 等价。
             guard let bssid = snapshot.bssid else { return false }
+            if value.contains("*") || value.contains("?") {
+                return wildcardMatch(pattern: value, value: bssid)
+            }
             let normalized = normalizeBSSID(bssid)
             return !normalized.isEmpty
                 && normalized == normalizeBSSID(value)
+        case "ROUTER":
+            guard let router = snapshot.primaryRouter
+            else { return false }
+            return ipOrCIDRContains(network: value, ip: router)
+                && !value.contains("/")
         case "TYPE":
             guard let networkType = snapshot.networkType else {
                 return false
@@ -982,7 +1287,33 @@ public final class RuleEngine: @unchecked Sendable {
             let wanted = value.uppercased() == "WI-FI"
                 ? "WIFI" : value.uppercased()
             return networkType.uppercased() == wanted
+        case "MCCMNC":
+            // 手册：仅非 Wi-Fi 时命中。
+            guard snapshot.networkType?.uppercased() != "WIFI",
+                  let carrier = snapshot.cellularCarrier
+            else { return false }
+            return carrier == value
         default:
+            // 裸值 legacy：含通配按 SSID 通配（大小写敏感）；
+            // 否则 SSID 精确 / BSSID 不敏感 / 路由器 IP 精确。
+            if text.contains("*") || text.contains("?") {
+                guard let ssid = snapshot.ssid else { return false }
+                return wildcardMatch(pattern: text, value: ssid,
+                                     caseSensitive: true)
+            }
+            if let ssid = snapshot.ssid, ssid == text {
+                return true
+            }
+            if let bssid = snapshot.bssid,
+               !normalizeBSSID(bssid).isEmpty,
+               normalizeBSSID(bssid) == normalizeBSSID(text) {
+                return true
+            }
+            if let router = snapshot.primaryRouter,
+               ipOrCIDRContains(network: text, ip: router),
+               !text.contains("/") {
+                return true
+            }
             return false
         }
     }
@@ -1158,6 +1489,15 @@ public final class RuleEngine: @unchecked Sendable {
         // 组环引用：手册语义为该组临时按 REJECT 处理（FAILED）。
         guard depth < 8 else { return .reject }
         if policy.uppercased() == "CELLULAR" { return .cellular }
+        // Ponte DEVICE:<name>（手册）：经 Tailscale 承载
+        // 派生节点转发（Core/Ponte.swift）；未启用/无
+        // 承载 tailscale 节点时 REJECT，不静默直连泄漏
+        // 到本机局域网同网段。
+        if let device = Ponte.deviceName(policy: policy) {
+            return Ponte.derivedNode(device: device,
+                                     profile: _profile)
+                ?? .reject
+        }
         if let variant = RejectVariant(policyName: policy),
            policy.uppercased() != "REJECT" {
             return variant.node()
@@ -1223,7 +1563,8 @@ public final class RuleEngine: @unchecked Sendable {
             timeout: rawGroup.timeout, tolerance: rawGroup.tolerance,
             updateInterval: rawGroup.updateInterval,
             options: rawGroup.options,
-            conditions: rawGroup.conditions)
+            conditions: rawGroup.conditions,
+            conditionOrder: rawGroup.conditionOrder)
     }
 
     /// 组级 underlying-proxy 派生（手册）：节点改名为
@@ -1279,8 +1620,13 @@ public final class RuleEngine: @unchecked Sendable {
 
     private static func assembledMembers(
         of group: ProxyGroup, profile: Profile,
-        regexProvider: (String) -> NSRegularExpression?
+        regexProvider: (String) -> NSRegularExpression?,
+        visiting: Set<String> = []
     ) -> [String] {
+        // include-other-group 递归展开（手册）；环引用
+        // 截断，避免 A<->B 无限递归。
+        guard !visiting.contains(group.name) else { return [] }
+        let visiting = visiting.union([group.name])
         var explicit = group.members
         var included: [String] = []
         if let others = group.options["include-other-group"] {
@@ -1288,8 +1634,10 @@ public final class RuleEngine: @unchecked Sendable {
                 let trimmed = name.trimmingCharacters(
                     in: .whitespaces)
                 if let other = profile.group(named: trimmed) {
-                    included += assembledMembersShallow(
-                        of: other, profile: profile)
+                    included += assembledMembers(
+                        of: other, profile: profile,
+                        regexProvider: regexProvider,
+                        visiting: visiting)
                 }
             }
         }
@@ -1358,22 +1706,16 @@ public final class RuleEngine: @unchecked Sendable {
         return result
     }
 
-    private static func assembledMembersShallow(
-        of group: ProxyGroup, profile: Profile) -> [String] {
-        var members = group.members
-        if group.boolOption("include-all-proxies") {
-            members += profile.proxies.map(\.name)
-        }
-        var seen: Set<String> = []
-        return members.filter { seen.insert($0).inserted }
-    }
-
     private func resolveGroup(_ group: ProxyGroup, depth: Int,
                               targetHost: String?,
                               context: RuleMatchContext) -> ProxyNode {
         switch group.kind {
         case .select:
-            let chosen = _selections[group.name] ?? group.selected ?? group.members.first ?? "REJECT"
+            // 手册：未选择或所选已不在成员中时用第一个成员。
+            let stored = _selections[group.name] ?? group.selected
+            let chosen = stored.flatMap {
+                group.members.contains($0) ? $0 : nil
+            } ?? group.members.first ?? "REJECT"
             return resolve(policy: chosen, depth: depth + 1,
                            targetHost: targetHost, context: context)
         case .urlTest:
@@ -1389,7 +1731,7 @@ public final class RuleEngine: @unchecked Sendable {
                 guard n.kind != .reject else { continue }
                 if firstUsable == nil { firstUsable = n }
                 if let l = _latencies[n.name],
-                   group.timeout.map({ l <= $0 * 1000 }) ?? true {
+                   group.timeout.map({ l < $0 * 1000 }) ?? true {
                     candidates.append((m, n, l))
                 }
             }
@@ -1398,7 +1740,7 @@ public final class RuleEngine: @unchecked Sendable {
             }) else {
                 return firstUsable ?? .reject
             }
-            let tolerance = max(0, group.tolerance ?? 0)
+            let tolerance = max(0, group.tolerance ?? 100)
             if tolerance > 0,
                let last = urlTestLastPick[group.name],
                let kept = candidates.first(where: {
@@ -1410,20 +1752,22 @@ public final class RuleEngine: @unchecked Sendable {
             urlTestLastPick[group.name] = best.member
             return best.node
         case .fallback:
-            var firstUsable: ProxyNode?
+            var firstMember: ProxyNode?
             for m in group.members {
                 let n = resolve(policy: m, depth: depth + 1,
                                 targetHost: targetHost, context: context)
+                if firstMember == nil { firstMember = n }
                 guard n.kind != .reject else { continue }
-                if firstUsable == nil { firstUsable = n }
                 // 存活判定含 timeout：延迟超 timeout 视为
                 // 不可用，继续找下一个存活成员。
                 if let l = _latencies[n.name],
-                   group.timeout.map({ l <= $0 * 1000 }) ?? true {
+                   group.timeout.map({ l < $0 * 1000 }) ?? true {
                     return n
                 }
             }
-            return firstUsable ?? .reject
+            // 手册：无成员可用时仍用第一个成员，
+            // 流量不至于无策略可用。
+            return firstMember ?? .reject
         case .loadBalance:
             // 可用成员：解析非 REJECT；有延迟数据时只在探活成功者间分发，
             // 全部无数据时在全部成员间轮询（不假装已探活）。
@@ -1438,7 +1782,7 @@ public final class RuleEngine: @unchecked Sendable {
             let alive = usable.filter { entry in
                 guard let l = _latencies[entry.node.name]
                 else { return false }
-                return group.timeout.map { l <= $0 * 1000 } ?? true
+                return group.timeout.map { l < $0 * 1000 } ?? true
             }
             let pool = alive.isEmpty ? usable : alive
             if group.boolOption("persistent"), let targetHost {
@@ -1475,37 +1819,36 @@ public final class RuleEngine: @unchecked Sendable {
                 now: Date()) else { return .reject }
             return selection.picked.node
         case .subnet:
+            // 手册：cellular（旧参数）蜂窝时优先于条件表；
+            // 条件按声明序首命中；无命中用 default。
             var chosen: String?
-            if let ssid = context.ssid {
-                for (condition, member) in group.conditions
-                where condition.uppercased() == "SSID:" + ssid.uppercased() {
-                    chosen = member
-                    break
-                }
+            if context.networkType?.uppercased() == "CELLULAR",
+               let cellular = group.conditions["cellular"] {
+                chosen = cellular
             }
-            if chosen == nil, let bssid = context.bssid {
-                let normalized = Self.normalizeBSSID(bssid)
-                for (condition, member) in group.conditions
-                where condition.uppercased().hasPrefix("BSSID:")
-                    && Self.normalizeBSSID(
-                        String(condition.dropFirst(6))) == normalized {
-                    chosen = member
-                    break
-                }
-            }
-            if chosen == nil, let networkType = context.networkType?.uppercased() {
-                for (condition, member) in group.conditions
-                where condition.uppercased() == "TYPE:" + networkType {
-                    chosen = member
-                    break
+            if chosen == nil {
+                let snapshot = NetworkSnapshot(
+                    ssid: context.ssid, bssid: context.bssid,
+                    networkType: context.networkType,
+                    cellularCarrier: context.cellularCarrier,
+                    primaryRouter: context.router)
+                let order = group.conditionOrder.isEmpty
+                    ? group.conditions.keys.sorted()
+                    : group.conditionOrder
+                for condition in order {
+                    let key = condition.lowercased()
+                    guard key != "default", key != "cellular",
+                          let member = group.conditions[condition]
+                    else { continue }
+                    if Self.subnetExpressionMatches(
+                        condition, snapshot: snapshot) {
+                        chosen = member
+                        break
+                    }
                 }
             }
             if chosen == nil {
-                for (condition, member) in group.conditions
-                where condition.lowercased() == "default" {
-                    chosen = member
-                    break
-                }
+                chosen = group.conditions["default"]
             }
             let member = chosen ?? group.members.first ?? "REJECT"
             return resolve(policy: member, depth: depth + 1,
@@ -1556,12 +1899,36 @@ public final class RuleEngine: @unchecked Sendable {
         return compiled
     }
 
-    /// 通配匹配：* 匹配任意串、? 匹配单字符，大小写不敏感、全串锚定。
+    /// URL-REGEX extended-matching：把 URL 的 host 部分
+    /// 替换为 SNI/Host 头（保留 scheme/端口/路径），
+    /// 供 IP 直连时仍能按域名正则命中。无法解析返回 nil。
+    static func urlByReplacingHost(_ url: String,
+                                   with host: String) -> String? {
+        var replacement = host.trimmingCharacters(in: .whitespaces)
+        // Host 头可能带端口；URL 自带端口时以 URL 为准，
+        // 替换值只取主机部分（IPv6 方括号内冒号不切）。
+        if !replacement.hasPrefix("["),
+           let colon = replacement.lastIndex(of: ":"),
+           Int(replacement[replacement.index(after: colon)...])
+               != nil {
+            replacement = String(replacement[..<colon])
+        }
+        guard !replacement.isEmpty,
+              var components = URLComponents(string: url),
+              components.host != nil else { return nil }
+        components.host = replacement
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return components.string
+    }
+
+    /// 通配匹配：* 匹配任意串、? 匹配单字符，默认大小写
+    /// 不敏感（USER-AGENT/DEVICE-NAME/SSID 按手册敏感）、全串锚定。
     /// 迭代双指针（星号回溯），无正则回溯风险；pattern/值均有长度上限。
-    static func wildcardMatch(pattern: String, value: String) -> Bool {
+    static func wildcardMatch(pattern: String, value: String,
+                              caseSensitive: Bool = false) -> Bool {
         guard pattern.count <= 512, value.count <= 4096 else { return false }
-        let p = Array(pattern.lowercased())
-        let v = Array(value.lowercased())
+        let p = Array(caseSensitive ? pattern : pattern.lowercased())
+        let v = Array(caseSensitive ? value : value.lowercased())
         var pi = 0, vi = 0
         var starP = -1, starV = -1
         while vi < v.count {
@@ -2880,22 +3247,31 @@ extension RuleEngine {
         lock.lock(); defer { lock.unlock() }
         _hitCounts = [:]
         hitsSinceSave = 0
-        RuleHitCountStore.save([:])
+        hitSaveLock.lock()
+        hitSaveGeneration += 1
+        hitSavePending = nil
+        hitSaveLock.unlock()
+        // 排空在途异步保存后再清，避免旧快照复活。
+        hitSaveQueue.sync { RuleHitCountStore.save([:]) }
     }
 
     /// 立即落盘命中计数（断开/进后台时调用，避免丢最近计数）。
     public func flushRuleHitCounts() {
         lock.lock(); defer { lock.unlock() }
         guard let counts = _hitCounts else { return }
-        RuleHitCountStore.save(counts)
         hitsSinceSave = 0
+        hitSaveQueue.sync { RuleHitCountStore.save(counts) }
     }
 
     func recordHitLocked(ruleRaw: String) {
         if _hitCounts == nil {
             _hitCounts = RuleHitCountStore.load()
         }
-        let key = ruleRaw.trimmingCharacters(in: .whitespaces)
+        // raw 通常无首尾空白，免 trimming 分配。
+        let key = (ruleRaw.first?.isWhitespace == true
+                   || ruleRaw.last?.isWhitespace == true)
+            ? ruleRaw.trimmingCharacters(in: .whitespaces)
+            : ruleRaw
         guard !key.isEmpty else { return }
         if _hitCounts?[key] == nil,
            (_hitCounts?.count ?? 0) >= 4096 {
@@ -2903,11 +3279,39 @@ extension RuleEngine {
         }
         _hitCounts?[key, default: 0] += 1
         hitsSinceSave += 1
-        // 每 16 次落盘一次：真实流量路径不做逐次 IO，
-        // 进程被杀最多丢 15 次计数。
+        // 每 16 次异步落盘：此前在引擎锁内同步
+        // UserDefaults 读-改-写全表，阻塞全部并发
+        // 决策；现只递交快照，突发合并为最新一份。
+        // 进程被杀最多丢约 15 次计数（同原语义）。
         if hitsSinceSave >= 16, let counts = _hitCounts {
-            RuleHitCountStore.save(counts)
             hitsSinceSave = 0
+            hitSaveLock.lock()
+            hitSavePending = counts
+            let generation = hitSaveGeneration
+            let shouldSchedule = !hitSaveScheduled
+            if shouldSchedule { hitSaveScheduled = true }
+            hitSaveLock.unlock()
+            if shouldSchedule {
+                hitSaveQueue.async { [weak self] in
+                    self?.drainHitSaves(generation: generation)
+                }
+            }
+        }
+    }
+
+    private func drainHitSaves(generation: Int) {
+        while true {
+            hitSaveLock.lock()
+            guard generation == hitSaveGeneration,
+                  let counts = hitSavePending else {
+                hitSavePending = nil
+                hitSaveScheduled = false
+                hitSaveLock.unlock()
+                return
+            }
+            hitSavePending = nil
+            hitSaveLock.unlock()
+            RuleHitCountStore.save(counts)
         }
     }
 }

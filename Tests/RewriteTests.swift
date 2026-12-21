@@ -158,7 +158,7 @@ final class HeaderRewriteTests: XCTestCase {
                        ["Host: example.com", "User-Agent: Orbit", "X-Test: 1"])
     }
 
-    func testReplaceAddsWhenAbsentAndAddAllowsDuplicate() {
+    func testReplaceNoopWhenAbsentAndAddAllowsDuplicate() {
         let engine = HeaderRewriteEngine(rules: [
             rule("http-response", #"."#, "header-replace", "X-Frame-Options", "DENY"),
             rule("http-response", #"."#, "header-add", "Set-Cookie", "a=1"),
@@ -166,8 +166,9 @@ final class HeaderRewriteTests: XCTestCase {
         let result = engine.apply(
             phase: .response, url: "https://example.com/",
             headers: [(name: "Set-Cookie", value: "b=2")])
+        // 手册：header-replace 不存在时不做任何事。
         XCTAssertEqual(pairs(result),
-                       ["Set-Cookie: b=2", "X-Frame-Options: DENY", "Set-Cookie: a=1"])
+                       ["Set-Cookie: b=2", "Set-Cookie: a=1"])
     }
 
     func testPhaseAndURLFiltering() {

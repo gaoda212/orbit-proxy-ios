@@ -225,3 +225,164 @@ ech-config 映射 Hy2/TUIC。新增 Tests/FeatureGapTests.swift。
   （此前 push 只在手动触发时编内核、数据缺失不报错）。
 - 新增 Tests/FullAuditTests.swift。本地无 Swift/Rust
   工具链，未编译验证，待 CI。
+
+## 十二、2026-12-22 HTTP API/MCP/模块/托管/DNS/OnDemand/Widget/通知/备份/诊断审计
+
+- HTTP API：external_resources/update 真经隧道强制刷新
+  （无隧道 503，不再假报 success）；modules 列表/详情回
+  真实元数据/段落计数/更新时间；geoip 库日期回
+  build_epoch；capture 分页负数钳制（旧 dropFirst 陷阱）、
+  filters 校验、metrics label 转义且 DNS 条数取真实统计
+  （无隧道不输出该指标）；policy_groups/select 只能选
+  成员、policies/test 校验存在性；outbound/global
+  持久化到 App Group（重启/热重载恢复）；events 有真实
+  生产者（outbound/modules/dns flush/external）。
+  LocalAPIServer：空 key 拒绝、[::1] 形式、恒定时间鉴权、
+  chunked 411 / 超 1MB 413 / 坏 JSON 400、dashboard
+  带 x-key 请求、完整状态短语。
+- MCP：协议版本协商、通知回 202 空体、未知工具
+  JSON-RPC 错误、dispatch 失败 isError=true、GET/DELETE
+  405；新增 list_modules/set_module_enabled/dns_status/
+  test_policy_group 工具。
+- 模块：元数据只认头部（正文 #!name 不可伪造）；
+  #!system 不含 iOS 不应用；[WireGuard 名]/[Ruleset 名]
+  段名保大小写；参数单次扫描替换（值含占位不二次替换、
+  未声明占位点名警告）；upsert 更新保用户参数优先于默认值。
+- 托管配置：头解析认制表符、interval 钳制 60s–30d、
+  strict 认 1/yes、带凭据 URL 拒绝；头 URL 等价比对
+  （host 大小写/默认端口/尾斜杠）；interval 到期在
+  启动/回前台自动更新（尝试时刻落盘防重试轰炸，
+  strict 失败记日志保留旧配置）；同来源 URL 重复导入
+  转更新不建副本。
+- DNS/FakeIP：重复上游去重、DoH URL 凭据/fragment
+  剥离并提示、fake-ip 值/range 非法进 issues；缓存键
+  含 qclass/CD/DO 防串答；upstreamQueries 在实际发起
+  处计数；缓存淘汰先清过期、统计只计未过期并含
+  Fake-IP 已分配/容量（诊断页显示真实映射数）；
+  FakeIPPool 域名规范化多尾点 + clear()。
+- OnDemand：计划抽 Core/OnDemandPlan，顺序改 SSID 连接
+  → 域名连接 → 其它 Wi-Fi 断开（旧顺序域名规则在 Wi-Fi
+  上被断开规则遮蔽）；键名大小写不敏感、去重、无效
+  域名过滤记日志；设置页校验与计划同口径。
+- Widget/控件/Intent：按 tunnelBundleID 过滤系统 VPN
+  配置（旧取 first/任一已连接，会误认其它 VPN）；
+  策略组失效选择回退首成员；快照有界化。
+- 通知：主 App 装 UNUserNotificationCenter 代理，
+  前台展示 banner/sound/badge，点按打开 userInfo 的
+  http/https url（$notification.post options.url 生效，
+  任意 scheme 不放行）；授权只在未决定时请求。
+- 备份：validate 查重复名/id、空名、非法模式、模块/
+  托管 URL scheme、数量上限；合并时模块同文但参数/
+  开关/URL 不同改名保留；文件名 ".." 路径穿越封堵
+  （WebDAV/iCloud）；WebDAV 上传前校验备份包、下载
+  限长、PROPFIND 畸形 XML 抛错不误报空目录、Keychain
+  账户含非默认端口；恢复安全副本唯一命名且只留 5 份。
+- 诊断：DNS 记录有界化（域名/答案/耗时钳制）、
+  load(limit:) 负数不崩、来源汇总溢出安全且定序；
+  NAT 矛盾观测回 unknown；泄漏判定去重/丢空 IP/
+  短关键词不子串匹配；负延迟/负 DNS 耗时标数据无效
+  不报通过。
+- 新增 Tests/SurgeSurfaceAuditTests.swift。本地无
+  Swift 工具链，未编译验证，待 CI。
+
+
+## 十二、2026-12-22 MITM/重写/脚本/Panel/Keystore/SSID/MTProto 补缺
+
+对照 Surge 手册（manual.nssurge.com）逐项复核后补齐：
+
+- [URL Rewrite] `header` 透明重写（手册默认类型，含两段形
+  `pattern replacement` 与 `pattern reject*`、引号包裹）：
+  Core 决策 `.transparent`，普通 HTTP/MITM h1/h2 三路径改
+  URL/host/port 并同步 Host 头后继续转发，改写结果非合法
+  http/https/ws/wss 时丢弃该行；MITM 上游按改写后 scheme
+  决定 TLS/明文。管线顺序对齐手册 Header -> URL ->
+  Map Local -> Body -> Script。
+- [Header Rewrite] 阶段可省略（=http-request）、新增
+  `header-replace-regex`；`header-replace` 不存在时不做
+  任何事（旧实现新增，修正）；Content-Length/
+  Transfer-Encoding 改动拒绝执行（组帧保护）。
+- [Map Local] `header=` base64 逐行头形；[Body Rewrite]
+  响应体上限对齐手册 iOS 1 MB（请求仍 4 MiB 内存约束，
+  手册 32 MB 未放宽）。
+- [MITM] `hostname-disabled` 与 `hostname` 任一顺序生效。
+- [IP Rewrite] VIF 入口接线（PacketFlowPump，规则 1 秒
+  缓存）：reject 回 TCP RST/ICMP(V6) 不可达、drop 静默
+  丢弃、reflect 跳过；普通代理路径不再执行 reject/drop
+  （手册：代理服务器请求不受影响），旧 `from=to` 改写形保留。
+- Script API：`$done({abort:true})` 请求/响应终止；
+  `$script` 补 startTime/sessionID/binaryBodyMode；
+  `$environment.system` 为 `iOS` 且 WebView 亦带
+  device-model；`$argument/$trigger/$input/$intent` 仅
+  对应场景存在（不再注入空串/null）；`$surge.logbook(content)`
+  写日志（旧实现误作 getter）、`selectGroupDetails` 手册形
+  `{groups:{},decisions:{}}` 且仅 select 组、`retestGroup`
+  回调 `{availablePolicyNames}`、Mac 专属 setter 返回 false；
+  `$utils.ungzip` Uint8Array 入出（16 MB 上限，兼容旧
+  base64 文本形）；`$httpClient` 默认超时 5 秒、并发上限
+  64、响应上限 32 MB、`policy-descriptor` 字符串形
+  （无法映射已有策略明确报错）、无 trailer 时无
+  `trailers` 键；`$notification` sound 布尔/media-base64/
+  url 隐含 open-url/notification 事件防环；console 对象
+  JSON 化+512 KB 截断；setTimeout 上限 24 小时/64 个。
+- [Panel] `$input` 补 `position`；update-interval 按
+  上次运行时刻判到期（旧实现每次进页全刷新）。
+- [Keystore] 键序任意（password 可在 base64 前）、引号值
+  含逗号、未知 type 拒绝、base64 空白剔除。
+- [SSID Setting] SSID 大小写敏感+`*`/`?` 通配、BSSID 通配、
+  `ROUTER:` 精确、裸值旧形（通配/SSID/BSSID/ROUTER）；
+  多条命中按 key 排序确定性求值。注：subnet 组/SUBNET
+  规则仍走 RuleEngine 旧匹配（本线未改 Core 规则区）；
+  SSID Setting 的 ROUTER 已接 DNS 启动与设置页展示，
+  suspend 决策路径（RuleEngine 上下文无 router）暂不命中。
+- [MTProto] dc-config-url 默认手册源（`off` 关闭只用
+  内置快照）、`ipv6=true` 只用 IPv6 endpoint（旧实现
+  v4+v6 混用修正）、DC JSON 上限 256 KiB、缺 interface
+  警告（手册必填，仍按 127.0.0.1 监听不硬失败）。
+- 新增 Tests/SurgeManualGapTests.swift；本地无 Swift
+  工具链，未编译/未跑测试，待 CI。未推送。
+
+## 十二、2026-12-22 五段审计（[General]/[Proxy]/[Proxy Group]/[Rule]/[Host]）
+
+对照 manual.nssurge.com 当前手册逐段复核，修复行为不一致
+（新增 Tests/SurgeManualSectionsAuditTests.swift，未推送、
+本地无 Swift 工具链未编译，待 CI）：
+
+- [Proxy] 内置策略补 CELLULAR-ONLY/HYBRID/NO-HYBRID；
+  重定义 DIRECT 静默忽略、重定义其它内置名报错跳过；
+  hybrid=off 覆盖 all-hybrid/wifi-assist 全局。
+- [Proxy Group] select 所选失效回退首成员；url-test
+  tolerance 默认 100、timeout 严格小于；fallback 无可用
+  时用首成员；subnet 条件按声明序首命中（conditionOrder）、
+  cellular 旧参数优先、SSID/BSSID 通配、ROUTER/MCCMNC/
+  裸值 legacy；include-other-group 递归展开；
+  policy-priority 非正乘数报错；subnet 不支持参数警告。
+- [Rule] FINAL 后规则永不求值、多 FINAL 最后一条生效
+  （dns-failed 同）；HOSTNAME-TYPE 关键字大小写敏感且
+  DOMAIN/SIMPLE 不重叠；CELLULAR-CARRIER MCC+MNC 精确、
+  CELLULAR-RADIO 大小写敏感、二者仅非 Wi-Fi；
+  GEOIP/IP-ASN UNKNOWN 仅查库无结果（未解析不命中）；
+  USER-AGENT 大小写敏感；URL-REGEX extended-matching
+  测 SNI/Host 替换变体；DEVICE-NAME/MAC-ADDRESS 上下文
+  提供标识时命中；DOMAIN-SET 纯域名精确、前导点后缀。
+- [General] ipv6-vif/udp-policy-not-supported-behaviour/
+  compatibility-mode/wifi 端口/test-timeout/proxy-test-udp
+  值域校验；Mac 专属键（http-listen 等）警告忽略。
+- [Host] 嵌套 RULE-SET/DOMAIN-SET 递归匹配；别名尾点归一。
+- 测速：默认 URL 改手册 http://bing.com/；HEAD 两轮
+  （第二轮复用连接耗时）；组行 url= 无效果，测试 URL 按
+  节点 test-url > proxy/internet-test-url，组 timeout
+  仅作候选过滤、单测超时独立（直连默认 10 秒）。
+- 蜂窝快照改存 MCC+MNC 与 radio 手册原值（此前运营商名
+  与 2G/3G/5G 归一，CELLULAR-* 规则实际永不命中）；
+  网关地址填充进规则上下文供 ROUTER 条件。
+
+未改（属 App UI / Tunnel 区域，待对应线处理）：
+compatibility-mode=2 手册为 Proxy Takeover Only（代码
+注释/实现为仅 VIF）；auto-suspend 手册为检测到网关网络
+时挂起且默认 true（代码映射 disconnectOnSleep 且默认
+关）；exclude-simple-hostnames 手册默认 false（Tunnel
+默认 true）；loglevel 等已移出 profile 的键仍在用；
+always-capture 规则参数未实现；load-balance 非
+persistent 手册为均匀随机（现轮询，分布等价）；
+CELLULAR 优先蜂窝在 NWParameters 无偏好 API，现为
+required cellular（无蜂窝时不回退）。

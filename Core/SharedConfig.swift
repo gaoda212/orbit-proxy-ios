@@ -46,6 +46,7 @@ public enum SharedConfig {
     private static let onDemandKey = "onDemandEnabled"
     private static let geoIPStatusKey = "geoIPStatus"
     private static let outboundModeKey = "outboundMode"
+    private static let globalPolicyKey = "globalPolicy"
     private static let profileLibraryKey = "profileLibrary"
     private static let modulesKey = "installedModules"
     private static let snapshotsKey = "profileSnapshots"
@@ -820,6 +821,22 @@ public enum SharedConfig {
     public static func outboundMode() -> String {
         defaults?.string(forKey: outboundModeKey) ?? "rule"
     }
+    /// 全局模式目标策略（HTTP API /v1/outbound/global
+    /// 设置）：持久化到 App Group，隧道重启/热重载后
+    /// 恢复（旧实现只写引擎内存，重启即丢且 GET 回 null）。
+    public static func globalPolicy() -> String? {
+        let value = defaults?.string(forKey: globalPolicyKey)?
+            .trimmingCharacters(in: .whitespaces)
+        return (value?.isEmpty == false) ? value : nil
+    }
+    public static func saveGlobalPolicy(_ policy: String?) {
+        if let policy, !policy.isEmpty {
+            defaults?.set(policy, forKey: globalPolicyKey)
+        } else {
+            defaults?.removeObject(forKey: globalPolicyKey)
+        }
+    }
+
     public static func saveOutboundMode(_ mode: String) {
         let changed = outboundMode() != mode
         defaults?.set(mode, forKey: outboundModeKey)
@@ -1009,6 +1026,7 @@ public enum SharedConfig {
         let engine = RuleEngine(profile: result.profile)
         engine.selections.merge(loadSelections()) { _, new in new }
         engine.outboundMode = outboundMode()
+        engine.globalPolicy = globalPolicy()
         engine.applyTemporaryRules(TemporaryRuleStore.load())
         // SCRIPT 规则求值器：脚本引擎随闭包被引擎持有；
         // $surge.setOutboundMode 等经弱引用即时作用到本引擎。

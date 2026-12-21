@@ -257,6 +257,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 destinationAddress: pool.networkString,
                 subnetMask: pool.subnetMaskString))
         }
+        if let pool = dnsService.ponteFakeIPPool {
+            // Ponte <name>.sgponte 假 IP 段同理进 TUN。
+            includedRoutes.append(NEIPv4Route(
+                destinationAddress: pool.networkString,
+                subnetMask: pool.subnetMaskString))
+        }
+        // Ponte DEVICE: 规则的 IP-CIDR 网段（对端局域网）
+        // 显式纳入 TUN：私网段默认在下方 excludedRoutes
+        // 直连本机局域网，不纳入则 DEVICE: 规则永不命中
+        // 数据路径。更长前缀的 included 路由压过 excluded
+        // 的 /16、/8 段；其余私网仍直连不受影响。
+        for rule in engine.profile.rules
+        where rule.type == "IP-CIDR"
+            && Ponte.isDevicePolicy(rule.policy) {
+            includedRoutes += Self.parseRoutes(rule.value)
+        }
         // [General] tun-included-routes：额外纳入 TUN 的网段。
         for route in Self.parseRoutes(
             engine.profile.general["tun-included-routes"]) {
@@ -395,6 +411,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         localAPIRPCServer?.stop(); localAPIRPCServer = nil
         LocalAPI.registerTunnelContext(LocalAPI.Context(),
                                        engine: nil)
+        // 异步合并的日志/流量/命中计数同步落盘，
+        // 正常停止不丢（强杀至多丢最近一小批）。
+        TrafficStore.flush()
+        engine?.flushRuleHitCounts()
+        OrbitLog.flush()
         engine = nil
         NetworkInfoProvider.shared.stopMonitoring()
         CFNotificationCenterRemoveEveryObserver(
@@ -528,6 +549,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             OrbitLog.warn(.memory,
                 "系统内存压力 \(event.contains(.critical) ? "critical" : "warning")，释放缓存")
             self?.dnsService?.flushCache()
+            self?.engine?.clearTransientCaches()
             MemoryGuard.logFootprint(context: "内存压力释放后")
         }
         memoryTask?.cancel()
@@ -590,7 +612,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return ["entries": stats.entries, "hits": stats.hits,
                     "misses": stats.misses,
                     "upstreamQueries": stats.upstreamQueries,
-                    "prefetches": stats.prefetches]
+                    "prefetches": stats.prefetches,
+                    "fakeIPAllocated": stats.fakeIPAllocated,
+                    "fakeIPCapacity": stats.fakeIPCapacity]
         }
         context.reloadProfile = { [weak self] in
             self?.reloadProfile()
@@ -651,6 +675,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             _ = semaphore.wait(timeout: .now() + 15)
             return result
         }
+        context.refreshExternalResources = { [weak self] _, _ in
+            guard let self, let engine = self.engine else {
+                return false
+            }
+            // 强制刷新全部外部资源（key 仅作受理回执
+            // 标识，下载串行限长见 RemoteResources）；
+            // 完成后重新应用缓存到同一引擎。
+            track(Task {
+                let errors = await RemoteResources.refresh(
+                    profile: engine.profile, engine: engine,
+                    force: true)
+                if errors.isEmpty {
+                    OrbitLog.info(.profile,
+                        "外部资源已更新（LocalAPI）")
+                } else {
+                    OrbitLog.warn(.profile,
+                        "外部资源更新部分失败："
+                        + errors.joined(separator: "；"))
+                }
+            })
+            return true
+        }
         return context
     }
 
@@ -700,6 +746,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         selections.merge(SharedConfig.loadSelections()) { _, new in new }
         engine.selections = selections
         engine.outboundMode = SharedConfig.outboundMode()
+        engine.globalPolicy = SharedConfig.globalPolicy()
         engine.applyTemporaryRules(TemporaryRuleStore.load())
         OrbitLog.applyLoglevel(general: merged.general)
         // [MTProto] 配置热重载：未变不动监听，删除/禁用/
@@ -726,7 +773,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let newDNS = DNSConfig.parse(
                 general: merged.effectiveGeneral(
                     ssid: snapshot.ssid, bssid: snapshot.bssid,
-                    networkType: snapshot.networkType))
+                    networkType: snapshot.networkType,
+                    router: snapshot.primaryRouter))
             let oldDNS = dnsService.config
             if newDNS.servers.map({ "\($0.host):\($0.port)" })
                 != oldDNS.servers.map({ "\($0.host):\($0.port)" })

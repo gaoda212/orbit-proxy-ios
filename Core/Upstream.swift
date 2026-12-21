@@ -272,9 +272,23 @@ enum Upstream {
 
     /// 注册当前配置的 [Keystore]，供 client-cert=<name>
     /// 解析客户端证书。RuleEngine 初始化/热重载时调用。
+    /// [General]/[SSID Setting] 是否含 multipath 相关
+    /// 键（registerKeystore 时算一次）：无关时
+    /// applyGenericParams 跳过每连接的 Profile 快照
+    /// 拷贝 + effectiveGeneral 解析。
+    private static var multipathRelevant = false
+
     static func registerKeystore(profile: Profile) {
+        let relevantKeys: Set<String> = [
+            "cellular-fallback", "wifi-assist", "all-hybrid",
+        ]
+        let relevant = !profile.ssidSettings.isEmpty
+            || profile.general.keys.contains {
+                relevantKeys.contains($0.lowercased())
+            }
         registryLock.lock()
         keystoreProfile = profile
+        multipathRelevant = relevant
         registryLock.unlock()
     }
 
@@ -451,18 +465,29 @@ enum Upstream {
         if hybrid == "on" || hybrid == "true" {
             params.multipathServiceType = .interactive
         }
+        // hybrid=off/false（NO-HYBRID 内置策略）：覆盖
+        // all-hybrid/wifi-assist 全局设置，不启用 multipath。
+        let hybridOff = hybrid == "off" || hybrid == "false"
         // [SSID Setting] cellular-fallback / [General]
         // wifi-assist / all-hybrid -> Multipath TCP。
-        let snapshot = NetworkInfoProvider.shared.current()
-        let effective = keystoreProfileSnapshot().effectiveGeneral(
-            ssid: snapshot.ssid, bssid: snapshot.bssid,
-            networkType: snapshot.networkType)
-        let fallback = (effective["cellular-fallback"] ?? "")
-            .lowercased()
-        if fallback == "wifi-assist" || fallback == "hybrid"
-            || effective["wifi-assist"]?.lowercased() == "true"
-            || effective["all-hybrid"]?.lowercased() == "true" {
-            params.multipathServiceType = .handover
+        // 配置无相关键时整段跳过（常见情况，免每连接
+        // Profile 快照 + effectiveGeneral 解析）。
+        registryLock.lock()
+        let multipathRelevantNow = multipathRelevant
+        registryLock.unlock()
+        if !hybridOff, multipathRelevantNow {
+            let snapshot = NetworkInfoProvider.shared.current()
+            let effective = keystoreProfileSnapshot()
+                .effectiveGeneral(
+                    ssid: snapshot.ssid, bssid: snapshot.bssid,
+                    networkType: snapshot.networkType)
+            let fallback = (effective["cellular-fallback"] ?? "")
+                .lowercased()
+            if fallback == "wifi-assist" || fallback == "hybrid"
+                || effective["wifi-assist"]?.lowercased() == "true"
+                || effective["all-hybrid"]?.lowercased() == "true" {
+                params.multipathServiceType = .handover
+            }
         }
         if let tosRaw = node.option("tos"),
            let tos = UInt8(tosRaw.hasPrefix("0x")

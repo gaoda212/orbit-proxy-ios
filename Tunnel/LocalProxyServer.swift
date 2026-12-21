@@ -23,8 +23,11 @@ final class LocalProxyServer {
     private let caStore = MITMCAStore()
     /// 脚本钩子（协调者接脚本引擎时在 start 前赋值；nil 为不启用）。
     var scriptHook: (any MITMScriptHook)?
-    /// 重写引擎缓存：profile 未变时复用已编译正则，避免每连接重编译。
-    private var engineCache: (profile: Profile, url: URLRewriteEngine,
+    /// 重写引擎缓存：profile 世代未变时复用已编译
+    /// 正则（此前每连接整份 Profile 等值比较，
+    /// 规则/节点上千时逐字段比对字符串数组）。
+    private var engineCache: (generation: Int,
+                              url: URLRewriteEngine,
                               header: HeaderRewriteEngine,
                               mapLocal: MapLocalEngine,
                               body: BodyRewriteEngine)?
@@ -37,12 +40,14 @@ final class LocalProxyServer {
     /// 防 OrbitLog 落盘 IO 放大；静态供 static 转发路径共用）。
     private static let rateLogger = RateLimitedLogger()
 
-    private func rewriteEngines(for profile: Profile)
+    private func rewriteEngines(for profile: Profile,
+                                generation: Int)
         -> (url: URLRewriteEngine, header: HeaderRewriteEngine,
             mapLocal: MapLocalEngine, body: BodyRewriteEngine) {
         lock.lock()
         defer { lock.unlock() }
-        if let cache = engineCache, cache.profile == profile {
+        if let cache = engineCache,
+           cache.generation == generation {
             return (cache.url, cache.header, cache.mapLocal, cache.body)
         }
         let url = URLRewriteEngine(rules: profile.urlRewrites)
@@ -53,7 +58,7 @@ final class LocalProxyServer {
             + mapLocal.invalidRules + body.invalidRules {
             OrbitLog.warn(.profile, "重写规则正则无效，已跳过：\(raw)")
         }
-        engineCache = (profile, url, header, mapLocal, body)
+        engineCache = (generation, url, header, mapLocal, body)
         return (url, header, mapLocal, body)
     }
 
@@ -234,16 +239,70 @@ final class LocalProxyServer {
                         }
                     }
                 }
-                let profile = engine.profile
-                let engines = rewriteEngines(for: profile)
+                let snapshot = engine.profileSnapshot()
+                let profile = snapshot.profile
+                let engines = rewriteEngines(
+                    for: profile,
+                    generation: snapshot.generation)
                 let clientStream = NWConnectionStream(client)
 
-                // 普通 HTTP：URL Rewrite 先于规则决策，命中直接合成响应。
-                // 请求 body 可能未读完，合成响应带 Connection: close 后关连接
-                // （极少数客户端可能因未读 body 的 RST 丢响应，属已知取舍）。
+                // 手册管线：Header Rewrite -> URL Rewrite ->
+                // Map Local -> Body Rewrite -> Script。
+                // Header 请求阶段在此先应用（转发处不再重复，
+                // 防 header-add 双份）。
+                if !request.isConnect,
+                   engines.header.hasRules(phase: .request,
+                                           url: request.target),
+                   var parsed = HTTPHead.parse(
+                       Data(request.head.utf8)) {
+                    parsed.headers = engines.header.apply(
+                        phase: .request, url: request.target,
+                        headers: parsed.headers)
+                    request.head = String(
+                        decoding: parsed.serialized(), as: UTF8.self)
+                }
+                // 普通 HTTP：URL Rewrite 先于规则决策，reject/302/307
+                // 合成响应；header 透明重写改 target/host/port
+                // 并同步 Host 头后继续（Map Local/Body/Script/
+                // 规则均按新 URL）。请求 body 可能未读完，合成
+                // 响应带 Connection: close 后关连接。
                 if !request.isConnect {
                     let rewrite = engines.url.decide(url: request.target)
-                    if let synthetic = rewrite.syntheticResponse() {
+                    if case .transparent(let newURL, let rule) = rewrite,
+                       let url = URL(string: newURL),
+                       let host = url.host {
+                        OrbitLog.debug(.rule,
+                            "URL Rewrite header \(request.target) -> \(newURL)：\(rule)")
+                        request.target = newURL
+                        request.host = host
+                        request.port = url.port
+                            ?? ((url.scheme == "https"
+                                 || url.scheme == "wss") ? 443 : 80)
+                        if var head = HTTPHead.parse(
+                            Data(request.head.utf8)) {
+                            let hostValue = host.contains(":")
+                                && !host.hasPrefix("[")
+                                ? "[\(host)]" : host
+                            let isDefaultPort =
+                                (url.scheme == "https"
+                                 || url.scheme == "wss")
+                                ? request.port == 443
+                                : request.port == 80
+                            head.set("Host", isDefaultPort
+                                ? hostValue
+                                : "\(hostValue):\(request.port)")
+                            // absolute-form 请求行同步新 URL
+                            // （http 上游原样转发时亦正确）。
+                            let version = head.startLine
+                                .split(separator: " ").last
+                                .map(String.init) ?? "HTTP/1.1"
+                            head.startLine =
+                                "\(request.method) \(newURL) \(version)"
+                            request.head = String(
+                                decoding: head.serialized(),
+                                as: UTF8.self)
+                        }
+                    } else if let synthetic = rewrite.syntheticResponse() {
                         let payload = synthetic.serialized()
                         OrbitLog.debug(.rule,
                             "URL Rewrite 命中 \(request.target)：\(rewrite.matchedRule ?? "")")
@@ -381,17 +440,9 @@ final class LocalProxyServer {
                     }
                 }
 
-                // [IP Rewrite] 手册语义：CIDR = reject/drop，
-                // IP 层首命中、不进请求日志。
-                if GeoIPDatabase.isIPAddress(request.host),
-                   let action = IPRewriteRule.decision(
-                    rules: profile.ipRewrites, ip: request.host) {
-                    if action == .reject {
-                        try? await clientStream.send(Data(
-                            "HTTP/1.1 403 Forbidden\r\n\r\n".utf8))
-                    }
-                    client.cancel(); return
-                }
+                // [IP Rewrite] reject/drop 手册语义仅 VIF 入口
+                // 生效（PacketFlowPump），代理服务器请求不受
+                // 影响，此处不执行。
                 // [IP Rewrite] 兼容扩展：目标 IP 字面量改写，
                 // from/to 均可带端口
                 // （1.2.3.4:443 = 5.6.7.8:8443）；from 带端口时须
@@ -581,15 +632,8 @@ final class LocalProxyServer {
                         initialUpload += Int64(rest.count)
                     }
                 } else if node.kind == .http || node.kind == .https {
-                    // Header Rewrite（http-request 阶段）先作用于请求头。
+                    // Header Rewrite 已在管线头部应用。
                     var effectiveHead = request.head
-                    if engines.header.hasRules(phase: .request,
-                                          url: request.target),
-                       var parsed = HTTPHead.parse(Data(request.head.utf8)) {
-                        parsed.headers = engines.header.apply(
-                            phase: .request, url: request.target, headers: parsed.headers)
-                        effectiveHead = String(decoding: parsed.serialized(), as: UTF8.self)
-                    }
                     if let collectedRequestBody {
                         effectiveHead = Self.headWithContentLength(
                             effectiveHead, length: collectedRequestBody.count)
@@ -675,15 +719,8 @@ final class LocalProxyServer {
                     recordContext = (request.host, request.port,
                                      decision.rule, node.name)
                     upstreamRef = upstream
-                    // Header Rewrite（http-request 阶段）后改 origin-form。
+                    // Header Rewrite 已在管线头部应用；改 origin-form。
                     var effectiveHead = request.head
-                    if engines.header.hasRules(phase: .request,
-                                          url: request.target),
-                       var parsed = HTTPHead.parse(Data(request.head.utf8)) {
-                        parsed.headers = engines.header.apply(
-                            phase: .request, url: request.target, headers: parsed.headers)
-                        effectiveHead = String(decoding: parsed.serialized(), as: UTF8.self)
-                    }
                     if let collectedRequestBody {
                         effectiveHead = Self.headWithContentLength(
                             effectiveHead, length: collectedRequestBody.count)
@@ -1148,11 +1185,27 @@ final class LocalProxyServer {
     }
 
     /// 读到请求头结束（\r\n\r\n），返回头文本与同包多余字节。
+    /// 分隔符搜索从上次尾部续扫，不每块重扫全缓冲。
     private func readHead(_ conn: NWConnection) async throws -> (String, Data) {
         var buf = Data()
+        buf.reserveCapacity(4096)
         let sep = Data("\r\n\r\n".utf8)
-        while buf.range(of: sep) == nil {
-            if buf.count > 64 * 1024 { throw Upstream.UpstreamError.handshakeFailed("请求头过大") }
+        var searchFrom = 0
+        while true {
+            let start = buf.startIndex
+                + min(searchFrom, buf.count)
+            if let range = buf.range(
+                of: sep, in: start..<buf.endIndex) {
+                let idx = range.upperBound
+                return (String(decoding: buf[..<idx],
+                               as: UTF8.self),
+                        Data(buf[idx...]))
+            }
+            if buf.count > 64 * 1024 {
+                throw Upstream.UpstreamError
+                    .handshakeFailed("请求头过大")
+            }
+            searchFrom = max(0, buf.count - 3)
             let chunk: Data = try await withCheckedThrowingContinuation { cont in
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { data, _, _, error in
                     if let error { cont.resume(throwing: error) }
@@ -1162,8 +1215,6 @@ final class LocalProxyServer {
             }
             buf += chunk
         }
-        let idx = buf.range(of: sep)!.upperBound
-        return (String(decoding: buf[..<idx], as: UTF8.self), Data(buf[idx...]))
     }
 }
 
@@ -1175,15 +1226,27 @@ struct HTTPProxyRequest {
     var host: String
     var port: Int
     var head: String
-    var isConnect: Bool { method.uppercased() == "CONNECT" }
+    var isConnect: Bool {
+        method.caseInsensitiveCompare("CONNECT") == .orderedSame
+    }
 
     /// User-Agent 头（大小写不敏感，取第一个）；无则 nil。
     /// 供 USER-AGENT 规则匹配（普通 HTTP 与带 UA 的 CONNECT 均可）。
     var userAgent: String? {
-        for line in head.components(separatedBy: "\r\n").dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces)
-            if name.lowercased() == "user-agent" {
+        // Substring 视图逐行扫描，不 components 全量
+        // 分配每行字符串。
+        var firstLine = true
+        for rawLine in head.split(
+            separator: "\n", omittingEmptySubsequences: false) {
+            if firstLine { firstLine = false; continue }
+            let line = rawLine.hasSuffix("\r")
+                ? rawLine.dropLast() : rawLine
+            guard let colon = line.firstIndex(of: ":")
+            else { continue }
+            let name = line[..<colon]
+                .trimmingCharacters(in: .whitespaces)
+            if name.caseInsensitiveCompare("user-agent")
+                == .orderedSame {
                 let value = line[line.index(after: colon)...]
                     .trimmingCharacters(in: .whitespaces)
                 return value.isEmpty ? nil : value
@@ -1257,10 +1320,11 @@ final class Relay: @unchecked Sendable {
     /// 断开两端，不等半关闭宽限期，防第二请求绕规则。
     private let closeWhenUpstreamEnds: Bool
     private let onDownloadMilestone: ((Bool, Double) -> Void)?
-    private var reportedFirstByte = false
-    private var reportedFirstMegabyte = false
     private let lock = NSLock()
-    private var upload: Int64
+    /// 各方向泵本地计数、结束时一次汇总（此前每块
+    /// 数据加锁更新共享计数 + 里程碑数组分配）。
+    private let initialUpload: Int64
+    private var upload: Int64 = 0
     private var download: Int64 = 0
     private var firstOutcomeFailed: Bool?
     private var finishedPumps = 0
@@ -1275,7 +1339,7 @@ final class Relay: @unchecked Sendable {
          onFinish: @escaping (Int64, Int64, Bool) -> Void) {
         self.client = client
         self.upstream = upstream
-        self.upload = initialUpload
+        self.initialUpload = initialUpload
         self.closeWhenUpstreamEnds = closeWhenUpstreamEnds
         self.connectionStartedAt = connectionStartedAt
         self.onDownloadMilestone = onDownloadMilestone
@@ -1301,45 +1365,54 @@ final class Relay: @unchecked Sendable {
     }
 
     private func pump(from src: any ByteStream, to dst: any ByteStream, isUpload: Bool) async {
+        var bytes: Int64 = 0
+        var reportedFirstByte = false
+        var reportedFirstMegabyte = false
         do {
             while let data = try await src.receive() {
                 if data.isEmpty { continue }   // 各 ByteStream 实现保证非空，此为兜底
                 try await dst.send(data)
-                lock.lock()
-                if isUpload { upload += Int64(data.count) } else { download += Int64(data.count) }
-                var milestones: [Bool] = []
-                if !isUpload, onDownloadMilestone != nil {
+                bytes += Int64(data.count)
+                if !isUpload, let onDownloadMilestone {
+                    // 里程碑只在下载泵内判定，本地标志
+                    // 无锁；elapsed 只在触发时算。
                     if !reportedFirstByte {
                         reportedFirstByte = true
-                        milestones.append(false)
+                        onDownloadMilestone(
+                            false,
+                            Date().timeIntervalSince(
+                                connectionStartedAt) * 1000)
                     }
                     if !reportedFirstMegabyte,
-                       download >= 1_048_576 {
+                       bytes >= 1_048_576 {
                         reportedFirstMegabyte = true
-                        milestones.append(true)
-                    }
-                }
-                lock.unlock()
-                if let onDownloadMilestone, !milestones.isEmpty {
-                    let elapsedMs = Date()
-                        .timeIntervalSince(connectionStartedAt) * 1000
-                    for isFirstMegabyte in milestones {
-                        onDownloadMilestone(isFirstMegabyte, elapsedMs)
+                        onDownloadMilestone(
+                            true,
+                            Date().timeIntervalSince(
+                                connectionStartedAt) * 1000)
                     }
                 }
             }
             // 正常 EOF：半关闭对端写方向，让另一方向发完剩余数据，
             // 不立即拆连接（旧行为会截断响应尾部）。
             await dst.closeWrite()
-            pumpFinished(failed: false, isUpload: isUpload)
+            pumpFinished(failed: false, isUpload: isUpload,
+                         bytes: bytes)
         } catch {
-            pumpFinished(failed: true, isUpload: isUpload)
+            pumpFinished(failed: true, isUpload: isUpload,
+                         bytes: bytes)
         }
     }
 
-    private func pumpFinished(failed: Bool, isUpload: Bool) {
+    private func pumpFinished(failed: Bool, isUpload: Bool,
+                              bytes: Int64) {
         lock.lock()
         if firstOutcomeFailed == nil { firstOutcomeFailed = failed }
+        if isUpload {
+            upload = initialUpload + bytes
+        } else {
+            download = bytes
+        }
         finishedPumps += 1
         let bothDone = finishedPumps == 2
         let up = upload, down = download

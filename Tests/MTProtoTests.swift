@@ -82,7 +82,8 @@ final class MTProtoConfigTests: XCTestCase {
         XCTAssertTrue(config.interfaceWasWildcard)
         XCTAssertEqual(config.port, 8443)
         XCTAssertFalse(config.ipv6Enabled)
-        XCTAssertNil(config.dcConfigURL)
+        XCTAssertEqual(config.dcConfigURL,
+                       MTProtoServerConfig.defaultDCConfigURL)
         XCTAssertTrue(config.warnings.contains {
             $0.contains("改绑")
         })
@@ -209,10 +210,11 @@ final class MTProtoDCConfigTests: XCTestCase {
         let v4Only = config.candidates(dcID: 2, isMedia: false,
                                        ipv6Enabled: false)
         XCTAssertEqual(v4Only.map { $0.ip }, ["149.154.167.51"])
+        // 手册 ipv6=true 只用 IPv6 endpoint。
         let both = config.candidates(dcID: 2, isMedia: false,
                                      ipv6Enabled: true)
-        XCTAssertEqual(both.count, 2)
-        XCTAssertTrue(both.contains { $0.isIPv6 })
+        XCTAssertEqual(both.map { $0.ip },
+                       ["2001:67c:4e8:f002::a"])
         // media 无 media-only 条目时回退普通条目。
         let media = config.candidates(dcID: 5, isMedia: true,
                                       ipv6Enabled: false)
@@ -258,12 +260,11 @@ final class MTProtoDCConfigTests: XCTestCase {
         XCTAssertEqual(media.map { $0.ip },
                        ["149.154.167.53", "149.154.167.51",
                         "149.154.167.52"])
-        // ipv6 开：v6 条目进入候选（static 层内保持原序）。
+        // ipv6=true：只留 v6 条目（手册）。
         let withV6 = config.candidates(dcID: 2, isMedia: false,
                                        ipv6Enabled: true)
         XCTAssertEqual(withV6.map { $0.ip },
-                       ["149.154.167.51", "2001:67c:4e8:f002::a",
-                        "149.154.167.52"])
+                       ["2001:67c:4e8:f002::a"])
     }
 
     func testParseJSONRejectsBadVersionAndShape() {

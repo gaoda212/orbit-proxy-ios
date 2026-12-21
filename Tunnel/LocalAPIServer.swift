@@ -35,14 +35,33 @@ final class LocalAPIServer {
         if let at = text.lastIndex(of: "@") {
             key = String(text[..<at])
             text = String(text[text.index(after: at)...])
+            // "@127.0.0.1:6171" 空 key 旧实现被当无鉴权
+            // 静默放行；写了 @ 就必须有非空 key。
+            guard key?.isEmpty == false else { return nil }
         }
-        let hostPort = text.split(separator: ":")
-        guard hostPort.count == 2,
+        text = text.trimmingCharacters(in: .whitespaces)
+        // [::1]:port / ::1 形式归一到回环监听。
+        var host = text
+        var portText: Substring?
+        if text.hasPrefix("[") {
+            guard let close = text.firstIndex(of: "]"),
+                  text[text.index(after: close)...]
+                      .hasPrefix(":") else { return nil }
+            host = String(text[text.index(after: text.startIndex)
+                               ..<close])
+            portText = text[text.index(close, offsetBy: 2)...]
+        } else if let colon = text.lastIndex(of: ":") {
+            host = String(text[..<colon])
+            portText = text[text.index(after: colon)...]
+        }
+        guard let portText,
               // 只监听回环：0.0.0.0 不接受，避免用户以为
               // 已对局域网开放、实际却只绑 127.0.0.1。
-              ["127.0.0.1", "localhost"]
-                .contains(String(hostPort[0]).lowercased()),
-              let port = UInt16(hostPort[1]), port > 0
+              ["127.0.0.1", "localhost", "::1"]
+                .contains(host.lowercased()),
+              let port = UInt16(portText
+                  .trimmingCharacters(in: .whitespaces)),
+              port > 0
         else { return nil }
         return (key, port)
     }
@@ -125,8 +144,14 @@ final class LocalAPIServer {
                     .queryItems?
                     .first(where: { $0.name == "x-key" })?
                     .value
-                guard [headerKey, bearer, queryKey]
-                    .contains(key) else {
+                let candidates = [headerKey,
+                                  bearer?.trimmingCharacters(
+                                      in: .whitespaces),
+                                  queryKey]
+                guard candidates.contains(where: {
+                    $0.map { Self.constantTimeEqual($0, key) }
+                        ?? false
+                }) else {
                     await Self.respond(conn, status: 401,
                                        json: ["error": "X-Key 无效"])
                     return
@@ -146,19 +171,53 @@ final class LocalAPIServer {
                 }
                 return
             }
+            // 分块传输不支持：明确 411，不把空 body
+            // 当无参数请求执行（旧实现静默丢弃 body）。
+            if head.headers.contains(where: {
+                $0.name.lowercased() == "transfer-encoding"
+                    && $0.value.lowercased().contains("chunked")
+            }) {
+                await Self.respond(conn, status: 411, json: [
+                    "error": "不支持 chunked 传输，请带 Content-Length",
+                ])
+                return
+            }
             var bodyData = Data(buffer[headEnd...])
-            // 负数/超大 Content-Length 不得让 prefix 崩溃或无界读入。
             let rawLength = head.headers.first {
                 $0.name.lowercased() == "content-length"
             }.flatMap { Int($0.value) } ?? 0
-            let contentLength = min(max(rawLength, 0), 1024 * 1024)
+            guard rawLength >= 0 else {
+                await Self.respond(conn, status: 400, json: [
+                    "error": "Content-Length 无效",
+                ])
+                return
+            }
+            guard rawLength <= 1024 * 1024 else {
+                await Self.respond(conn, status: 413, json: [
+                    "error": "请求体超过 1MB 上限",
+                ])
+                return
+            }
+            let contentLength = rawLength
             while bodyData.count < contentLength {
                 guard let chunk = try? await Self.receive(conn) else { break }
                 bodyData += chunk
             }
-            let body = (try? JSONSerialization.jsonObject(
-                with: Data(bodyData.prefix(contentLength))))
-                as? [String: Any] ?? [:]
+            let body: [String: Any]
+            if contentLength > 0 {
+                guard let parsed = (try? JSONSerialization
+                        .jsonObject(with: Data(
+                            bodyData.prefix(contentLength))))
+                        as? [String: Any] else {
+                    await Self.respond(conn, status: 400, json: [
+                        "error": "请求体不是 JSON 对象",
+                    ])
+                    return
+                }
+                body = parsed
+            } else {
+                body = [:]
+            }
             let response = LocalAPI.dispatch(
                 method: method, path: path, body: body,
                 profile: profile, ruleEngine: ruleEngine)
@@ -193,7 +252,9 @@ final class LocalAPIServer {
     <title>Orbit Dashboard</title></head><body>
     <h1>Orbit</h1><pre id="out">loading</pre>
     <script>
-    fetch('/v1/traffic').then(r=>r.json()).then(j=>{
+    const k=new URLSearchParams(location.search).get('x-key');
+    fetch('/v1/traffic',{headers:k?{'X-Key':k}:{}})
+      .then(r=>r.json()).then(j=>{
       document.getElementById('out').textContent =
         JSON.stringify(j,null,2);});
     </script></body></html>
@@ -203,7 +264,8 @@ final class LocalAPIServer {
                                    status: Int, data: Data,
                                    contentType: String) async {
         var head = HTTPHead(
-            startLine: "HTTP/1.1 \(status) OK",
+            startLine: "HTTP/1.1 \(status) "
+                + Self.reasonPhrase(status),
             headers: [(name: "Content-Type", value: contentType)])
         head.set("Content-Length", String(data.count))
         head.set("Connection", "close")
@@ -214,16 +276,39 @@ final class LocalAPIServer {
                                 json: [String: Any]) async {
         let body = (try? JSONSerialization.data(withJSONObject: json))
             ?? Data("{}".utf8)
-        let reasons = [200: "OK", 400: "Bad Request",
-                       401: "Unauthorized", 404: "Not Found",
-                       500: "Internal Server Error"]
         var head = HTTPHead(
-            startLine: "HTTP/1.1 \(status) \(reasons[status] ?? "")",
+            startLine: "HTTP/1.1 \(status) "
+                + Self.reasonPhrase(status),
             headers: [
             (name: "Content-Type", value: "application/json"),
         ])
         head.set("Content-Length", String(body.count))
         head.set("Connection", "close")
         try? await Upstream.send(conn, head.serialized() + body)
+    }
+
+    static func reasonPhrase(_ status: Int) -> String {
+        [200: "OK", 202: "Accepted", 400: "Bad Request",
+         401: "Unauthorized", 403: "Forbidden",
+         404: "Not Found", 405: "Method Not Allowed",
+         409: "Conflict", 411: "Length Required",
+         413: "Payload Too Large",
+         500: "Internal Server Error",
+         501: "Not Implemented",
+         503: "Service Unavailable"][status] ?? "Status"
+    }
+
+    /// 鉴权 key 恒定时间比较（长度不同也走完整循环，
+    /// 不以首个不同字节位置泄漏时序）。
+    static func constantTimeEqual(_ a: String,
+                                  _ b: String) -> Bool {
+        let x = [UInt8](a.utf8), y = [UInt8](b.utf8)
+        var diff = UInt8(x.count == y.count ? 0 : 1)
+        for index in 0..<max(x.count, y.count) {
+            let xv = index < x.count ? x[index] : 0
+            let yv = index < y.count ? y[index] : 0
+            diff |= xv ^ yv
+        }
+        return diff == 0
     }
 }

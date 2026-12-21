@@ -24,14 +24,33 @@ enum MCPHandler {
                 "error": ["code": code, "message": message],
             ])
         }
+        // JSON-RPC 通知（无 id）不回响应体：Streamable
+        // HTTP 以 202 空体受理（旧实现回 result:{}，
+        // 严格客户端会把通知响应判为协议错误）。
+        if method.hasPrefix("notifications/") {
+            return .init(status: 202, rawData: Data(),
+                         contentType: "application/json")
+        }
+        guard body["jsonrpc"] as? String == "2.0"
+                || body["jsonrpc"] == nil, !method.isEmpty else {
+            return error(-32600, "无效的 JSON-RPC 请求")
+        }
         switch method {
         case "initialize":
+            // 协议版本协商：客户端版本在支持集内则回
+            // 同版本，否则回本端最新支持版本。
+            let supported = ["2024-11-05", "2025-03-26",
+                             "2025-06-18"]
+            let requested = (body["params"] as? [String: Any])?
+                ["protocolVersion"] as? String
             return result([
-                "protocolVersion": "2025-03-26",
-                "capabilities": ["tools": [String: Any]()],
+                "protocolVersion": requested.flatMap {
+                    supported.contains($0) ? $0 : nil
+                } ?? "2025-06-18",
+                "capabilities": ["tools": ["listChanged": false]],
                 "serverInfo": ["name": "Orbit", "version": "0.1.0"],
             ])
-        case "notifications/initialized", "ping":
+        case "ping":
             return result([:])
         case "tools/list":
             return result(["tools": tools])
@@ -40,16 +59,28 @@ enum MCPHandler {
                   let name = params["name"] as? String else {
                 return error(-32602, "params.name 无效")
             }
+            if params["arguments"] != nil,
+               !(params["arguments"] is [String: Any]) {
+                return error(-32602, "params.arguments 必须是对象")
+            }
             let arguments = params["arguments"]
                 as? [String: Any] ?? [:]
-            let text = callTool(
+            guard tools.contains(where: {
+                $0["name"] as? String == name
+            }) else {
+                return error(-32602, "未知工具：\(name)")
+            }
+            let outcome = callTool(
                 name: name, arguments: arguments,
                 profile: profile, ruleEngine: ruleEngine,
                 context: context)
             return result([
                 "content": [["type": "text",
-                             "text": String(text.prefix(256 * 1024))]],
-                "isError": false,
+                             "text": String(outcome.text
+                                 .prefix(256 * 1024))]],
+                // dispatch 非 2xx 如实标 isError（旧实现
+                // 恒 false，失败被客户端当成功结果）。
+                "isError": outcome.isError,
             ])
         default:
             return error(-32601, "方法不存在：\(method)")
@@ -88,22 +119,44 @@ enum MCPHandler {
             ["name": "recent_requests",
              "description": "Recent requests",
              "inputSchema": ["type": "object"]],
+            ["name": "list_modules",
+             "description": "List installed modules",
+             "inputSchema": ["type": "object"]],
+            ["name": "set_module_enabled",
+             "description": "Enable or disable a module by name",
+             "inputSchema": ["type": "object",
+                             "properties": [
+                                 "name": ["type": "string"],
+                                 "enabled": ["type": "boolean"]],
+                             "required": ["name", "enabled"]]],
+            ["name": "dns_status",
+             "description": "DNS servers, Fake-IP and cache stats",
+             "inputSchema": ["type": "object"]],
+            ["name": "test_policy_group",
+             "description": "Start latency test for a policy group",
+             "inputSchema": ["type": "object",
+                             "properties": [
+                                 "group_name": ["type": "string"]],
+                             "required": ["group_name"]]],
         ]
     }
 
     private static func callTool(
         name: String, arguments: [String: Any],
         profile: Profile, ruleEngine: RuleEngine?,
-        context: LocalAPI.Context?) -> String {
+        context: LocalAPI.Context?)
+        -> (text: String, isError: Bool) {
         func dispatch(_ method: String, _ path: String,
-                      _ body: [String: Any] = [:]) -> String {
+                      _ body: [String: Any] = [:])
+            -> (text: String, isError: Bool) {
             let response = LocalAPI.dispatch(
                 method: method, path: path, body: body,
                 profile: profile, ruleEngine: ruleEngine,
                 context: context)
             let data = (try? JSONSerialization.data(
                 withJSONObject: response.json)) ?? Data()
-            return String(decoding: data, as: UTF8.self)
+            return (String(decoding: data, as: UTF8.self),
+                    !(200..<300).contains(response.status))
         }
         switch name {
         case "get_outbound_mode":
@@ -123,8 +176,17 @@ enum MCPHandler {
             return dispatch("POST", "/v1/dns/flush")
         case "recent_requests":
             return dispatch("GET", "/v1/requests/recent")
+        case "list_modules":
+            return dispatch("GET", "/v1/modules")
+        case "set_module_enabled":
+            return dispatch("POST", "/v1/modules", arguments)
+        case "dns_status":
+            return dispatch("GET", "/v1/dns")
+        case "test_policy_group":
+            return dispatch("POST", "/v1/policy_groups/test",
+                            arguments)
         default:
-            return "未知工具：\(name)"
+            return ("未知工具：\(name)", true)
         }
     }
 }

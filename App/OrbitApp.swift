@@ -1,5 +1,56 @@
 import SwiftUI
+import UIKit
 import UserNotifications
+
+/// 本地通知代理：前台展示 + 点按打开通知携带的 URL。
+/// 脚本 $notification.post 把 url/media-url/action
+/// 放进 userInfo（Core/ScriptEngine），旧实现主 App
+/// 无代理：前台通知不展示、点按不跳转，options.url
+/// 等于没实现。仅打开 http/https（脚本可控内容，
+/// 不放行任意 scheme 深链）。
+final class OrbitNotificationDelegate: NSObject,
+    UNUserNotificationCenterDelegate {
+    static let shared = OrbitNotificationDelegate()
+
+    /// 通知点按应打开的 URL（纯函数，可单测）：
+    /// userInfo["url"] 优先，其次 media-url；
+    /// 仅 http/https 且长度有界。
+    static func openURL(from userInfo: [AnyHashable: Any])
+        -> URL? {
+        for key in ["url", "media-url"] {
+            guard let raw = userInfo[key] as? String,
+                  raw.count <= 2048,
+                  let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  url.host?.isEmpty == false else { continue }
+            return url
+        }
+        return nil
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler:
+            @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .badge])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler:
+            @escaping () -> Void
+    ) {
+        if let url = Self.openURL(
+            from: response.notification.request.content.userInfo) {
+            UIApplication.shared.open(url)
+        }
+        completionHandler()
+    }
+}
 
 @main
 struct OrbitApp: App {
@@ -11,8 +62,16 @@ struct OrbitApp: App {
         // cron 脚本后台任务必须在启动完成前注册。
         ScriptScheduler.registerBackgroundTask()
         // $notification.post 需要主 App 先拿到通知授权（扩展内无法弹框）。
-        UNUserNotificationCenter.current()
-            .requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        // 先装代理（前台展示/点按跳转），授权只在未决定
+        // 时请求，不在每次启动重复走授权流程。
+        let center = UNUserNotificationCenter.current()
+        center.delegate = OrbitNotificationDelegate.shared
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined
+            else { return }
+            center.requestAuthorization(
+                options: [.alert, .sound, .badge]) { _, _ in }
+        }
     }
 
     var body: some Scene {
@@ -30,6 +89,7 @@ struct OrbitApp: App {
                 .onAppear {
                     drainPendingImports()
                     catchUpCron(reason: "launch")
+                    Task { await state.checkManagedProfilesDue() }
                 }
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
@@ -38,6 +98,9 @@ struct OrbitApp: App {
                         // 的 cron（与启动双触发时由调度器
                         // 5 秒合并 + lastRun 到期判定去重）。
                         catchUpCron(reason: "foreground")
+                        Task {
+                            await state.checkManagedProfilesDue()
+                        }
                     }
                 }
         }

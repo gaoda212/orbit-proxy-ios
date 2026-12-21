@@ -101,6 +101,9 @@ final class AppState: ObservableObject {
     @Published private(set) var profiles: [StoredProfile] = []
     @Published private(set) var activeProfileID: String = ""
     private var library = ProfileLibrary(singleName: "默认配置", text: "")
+    /// 托管配置到期自动更新进行中标记（启动/回前台
+    /// 双触发去重，同一轮只跑一次）。
+    private var managedAutoUpdateRunning = false
     /// 共享存储因未首次解锁暂不可读：占位启动期间
     /// 禁止把占位内容写回覆盖原数据。
     private var storageTemporarilyUnavailable = false
@@ -679,6 +682,20 @@ final class AppState: ObservableObject {
             }
             let name = Self.sanitizedProfileName(
                 rawName, fallback: "托管配置")
+            // 同一来源 URL 重复导入：更新已有托管配置
+            // 而不是每次新增一份副本（指纹锁定保留，
+            // 由 update 路径校验；此处直接导入视为
+            // 用户显式重新拉取，更新文本与指纹）。
+            if let existing = library.profiles.first(where: {
+                $0.sourceURL.map {
+                    ManagedProfile.urlsEquivalent($0, url)
+                } ?? false
+            }) {
+                let message = await updateManagedProfile(
+                    id: existing.id)
+                return "该托管配置已存在（「\(existing.name)」），"
+                    + message
+            }
             let created = library.add(name: name, text: text)
             let header = ManagedProfile.parseHeader(text: text)
             if let index = library.profiles.firstIndex(where: {
@@ -689,6 +706,7 @@ final class AppState: ObservableObject {
                 library.profiles[index].managedStrict = header?.strict
                 library.profiles[index].lastFingerprint =
                     ManagedProfile.fingerprint(text: text)
+                library.profiles[index].managedLastAttemptAt = Date()
             }
             activeProfileID = library.activeID
             profiles = library.profiles
@@ -733,6 +751,8 @@ final class AppState: ObservableObject {
             }) else {
                 return "配置已被删除，更新取消。"
             }
+            library.profiles[index].managedLastAttemptAt = Date()
+            SharedConfig.saveProfileLibrary(library)
             let verdict = ManagedProfile.verifyUpdate(
                 text: text, sourceURL: url,
                 pinnedFingerprint:
@@ -783,6 +803,37 @@ final class AppState: ObservableObject {
             : nil
         profiles = library.profiles
         SharedConfig.saveProfileLibrary(library)
+    }
+
+    /// 托管配置到期自动更新：启动/回前台调用，按
+    /// #!MANAGED-CONFIG interval 判定到期逐个更新
+    /// （旧实现 interval/strict 只存不用，永不自动
+    /// 更新）。strict 到期更新失败时记日志并保留旧
+    /// 配置（不静默禁用用户正在用的配置，失败原因
+    /// 在日志与配置详情可见）。
+    func checkManagedProfilesDue() async {
+        guard !managedAutoUpdateRunning,
+              !storageTemporarilyUnavailable else { return }
+        let due = library.profiles.filter { profile in
+            profile.sourceURL != nil
+                && ManagedProfile.isDue(
+                    lastUpdatedAt: profile.managedLastAttemptAt
+                        ?? profile.updatedAt,
+                    interval: profile.managedInterval)
+        }
+        guard !due.isEmpty else { return }
+        managedAutoUpdateRunning = true
+        defer { managedAutoUpdateRunning = false }
+        for profile in due {
+            let message = await updateManagedProfile(id: profile.id)
+            log("托管配置自动更新「\(profile.name)」：\(message)")
+            if profile.managedStrict == true,
+               message.contains("拒绝") || message.contains("失败") {
+                OrbitLog.warn(.profile,
+                    "strict 托管配置「\(profile.name)」到期"
+                    + "更新未成功，继续使用旧配置：\(message)")
+            }
+        }
     }
 
     /// 设置 [General] 键值（设置页 loglevel/拒绝错误页等）：

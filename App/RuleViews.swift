@@ -545,6 +545,7 @@ struct RuleEditorView: View {
 
     private var policyCandidates: [String] {
         var items = ["DIRECT", "REJECT", "REJECT-TINYGIF",
+                     "REJECT-DICT", "REJECT-200", "REJECT-IMG",
                      "REJECT-DROP", "REJECT-NO-DROP", "CELLULAR"]
         items += state.profile.groups.map(\.name)
         items += state.profile.proxies.map(\.name)
@@ -564,7 +565,11 @@ struct RuleEditorView: View {
                 }
                 Section {
                     Picker("类型", selection: $type) {
-                        ForEach(Self.types, id: \.self) { item in
+                        // 未知/新类型（如导入的未来类型）也列出
+                        // 当前值，编辑不丢类型、Picker 不空白。
+                        ForEach(Self.types.contains(type)
+                                ? Self.types : Self.types + [type],
+                                id: \.self) { item in
                             Text(item).tag(item)
                         }
                     }

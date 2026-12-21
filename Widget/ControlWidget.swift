@@ -29,7 +29,12 @@ struct OrbitControlToggleIntent: SetValueIntent {
     func perform() async throws -> some IntentResult {
         let managers = try await NETunnelProviderManager
             .loadAllFromPreferences()
-        if let manager = managers.first {
+        if let manager = managers.first(where: {
+            ($0.protocolConfiguration
+                as? NETunnelProviderProtocol)?
+                .providerBundleIdentifier
+                == SharedConstants.tunnelBundleID
+        }) {
             if value {
                 try manager.connection.startVPNTunnel()
             } else {
@@ -54,6 +59,11 @@ struct OrbitControlValueProvider: ControlValueProvider {
         let managers = try await NETunnelProviderManager
             .loadAllFromPreferences()
         return managers.contains {
+            guard ($0.protocolConfiguration
+                    as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier
+                    == SharedConstants.tunnelBundleID
+            else { return false }
             switch $0.connection.status {
             case .connected, .connecting, .reasserting:
                 return true

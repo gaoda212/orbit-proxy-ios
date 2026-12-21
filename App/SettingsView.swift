@@ -421,7 +421,8 @@ struct NetworkScenarioView: View {
     private var matchedParameters: [(key: String, value: String)] {
         state.profile.ssidSettingParameters(
             ssid: snapshot.ssid, bssid: snapshot.bssid,
-            networkType: snapshot.networkType)
+            networkType: snapshot.networkType,
+            router: snapshot.primaryRouter)
             .sorted { $0.key < $1.key }
             .map { (key: $0.key, value: $0.value) }
     }
@@ -429,7 +430,8 @@ struct NetworkScenarioView: View {
     private var suspended: Bool {
         state.profile.isSuspended(
             ssid: snapshot.ssid, bssid: snapshot.bssid,
-            networkType: snapshot.networkType)
+            networkType: snapshot.networkType,
+            router: snapshot.primaryRouter)
     }
 
     /// subnet 组在当前网络下会选中的条件与成员，优先级
@@ -473,21 +475,14 @@ struct NetworkScenarioView: View {
     /// on-demand-ssid / on-demand-domain 的逗号列表解析
     /// （与 VPNManager.applyOnDemandRules 同口径）。
     static func parseOnDemandList(_ text: String) -> [String] {
-        text.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        OnDemandPlan.parseList(text)
     }
 
     /// 域名细则的基本校验：dnsSearchDomainMatch 要的是
     /// 裸域名，带 scheme/路径/空格的写法系统不会命中，
     /// 保存前拦下说明，而不是存进去静默不生效。
     static func isValidOnDemandDomain(_ domain: String) -> Bool {
-        !domain.isEmpty
-            && !domain.contains("://")
-            && !domain.contains("/")
-            && !domain.contains(" ")
-            && !domain.hasPrefix(".")
-            && !domain.hasSuffix(".")
+        OnDemandPlan.isValidDomain(domain)
     }
 
     var body: some View {

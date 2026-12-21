@@ -88,41 +88,111 @@ public enum Keystore {
     public static func parseItem(_ raw: String) -> Item? {
         let text = raw.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return nil }
-        // key=value 形式：按逗号拆，但 base64 本身不含逗号，
-        // password 可能含逗号——password= 之后全部归 password。
+        // key=value 形式，键序任意（password 写在 base64
+        // 之前亦可）；值可双引号包裹（含逗号的 password
+        // 须引号，否则逗号后被当作下一段）。未加引号的
+        // password 为最后一段时其余逗号归 password 本身
+        // （兼容旧写法 password=a,b）。
         var fields: [String: String] = [:]
-        var rest = text
-        if let range = rest.range(of: "password=") {
-            fields["password"] = String(rest[range.upperBound...])
-                .trimmingCharacters(in: .whitespaces)
-            rest = String(rest[..<range.lowerBound])
-                .trimmingCharacters(
-                    in: CharacterSet(charactersIn: " ,"))
-        }
         var bareParts: [String] = []
-        for part in rest.split(separator: ",") {
-            let piece = part.trimmingCharacters(in: .whitespaces)
+        let segments = splitKeystoreSegments(text)
+        for segment in segments {
+            let piece = segment.trimmingCharacters(in: .whitespaces)
             if piece.isEmpty { continue }
             if let eq = piece.firstIndex(of: "=") {
                 let key = piece[..<eq]
                     .trimmingCharacters(in: .whitespaces).lowercased()
-                let value = piece[piece.index(after: eq)...]
+                var value = piece[piece.index(after: eq)...]
                     .trimmingCharacters(in: .whitespaces)
-                if ["type", "base64"].contains(key) {
+                if ["type", "base64", "password"].contains(key) {
+                    value = unquoteKeystoreValue(value)
                     fields[key] = value
                     continue
                 }
             }
-            bareParts.append(piece)
+            bareParts.append(unquoteKeystoreValue(piece))
         }
-        let base64 = fields["base64"] ?? bareParts.first ?? ""
+        let base64 = (fields["base64"] ?? bareParts.first ?? "")
+            .filter { !$0.isWhitespace }
         guard !base64.isEmpty else { return nil }
         // 手册默认类型：有 password -> p12，无 -> openssh-private-key。
         let defaultType = fields["password"] != nil
             ? "p12" : "openssh-private-key"
-        return Item(type: (fields["type"] ?? defaultType).lowercased(),
-                    base64: base64,
+        let type = (fields["type"] ?? defaultType).lowercased()
+        guard ["p12", "openssh-private-key",
+               "wireguard-private-key"].contains(type)
+        else { return nil }
+        return Item(type: type, base64: base64,
                     password: fields["password"])
+    }
+
+    /// 按逗号切分，引号内逗号不切；未加引号的末段
+    /// password= 之后逗号并入该段（旧写法兼容），
+    /// 但其后出现 type=/base64= 已知键时正常切分。
+    private static func splitKeystoreSegments(
+        _ text: String) -> [String] {
+        var segments: [String] = []
+        var current = ""
+        var inQuotes = false
+        var escaped = false
+        for ch in text {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\", inQuotes {
+                current.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" {
+                inQuotes.toggle()
+                current.append(ch)
+                continue
+            }
+            if ch == ",", !inQuotes {
+                // 当前段是未加引号的 password= 且剩余
+                // 不含已知键段时，后续全归 password。
+                segments.append(current)
+                current = ""
+                continue
+            }
+            current.append(ch)
+        }
+        if !current.isEmpty { segments.append(current) }
+        // 合并：password 段之后的非已知键段并回 password
+        // （password=a,b 旧写法）；已知键段保持独立，
+        // 使 password 写在 base64 之前也能解析。
+        var merged: [String] = []
+        for segment in segments {
+            let piece = segment.trimmingCharacters(in: .whitespaces)
+            let key = piece.split(separator: "=", maxSplits: 1)
+                .first.map {
+                    $0.trimmingCharacters(in: .whitespaces)
+                        .lowercased()
+                } ?? ""
+            if let last = merged.last,
+               last.trimmingCharacters(in: .whitespaces)
+                   .lowercased().hasPrefix("password="),
+               !["type", "base64", "password"].contains(key) {
+                merged[merged.count - 1] = last + "," + segment
+            } else {
+                merged.append(segment)
+            }
+        }
+        return merged
+    }
+
+    private static func unquoteKeystoreValue(
+        _ value: String) -> String {
+        var v = value.trimmingCharacters(in: .whitespaces)
+        if v.count >= 2, v.hasPrefix("\""), v.hasSuffix("\"") {
+            v = String(v.dropFirst().dropLast())
+                .replacingOccurrences(of: "\\\"", with: "\"")
+                .replacingOccurrences(of: "\\\\", with: "\\")
+        }
+        return v
     }
 
     public static func item(named name: String,

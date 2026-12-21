@@ -257,6 +257,9 @@ final class ScriptScheduler: ObservableObject {
     @Published private(set) var lastResults: [String: String] = [:]
     /// 正在运行的脚本名集合。
     @Published private(set) var runningScripts: Set<String> = []
+    /// Panel 上次运行时刻（update-interval 到期判定）。
+    private var panelLastRun: [String: Date] = [:]
+
     /// Panel 动态结果缓存（面板名 -> 结果），界面展示用。
     @Published private(set) var panelResults: [String: ScriptRunResult] = [:]
 
@@ -366,6 +369,13 @@ final class ScriptScheduler: ObservableObject {
         await run(rule: rule)
     }
 
+    /// 该 Panel 是否已到 update-interval 自动刷新时刻。
+    func panelUpdateDue(_ panel: PanelRule) -> Bool {
+        ScriptEngine.panelUpdateDue(
+            updateInterval: panel.updateInterval,
+            lastRun: panelLastRun[panel.name])
+    }
+
     /// 运行 Panel 动态脚本并缓存结果。
     @discardableResult
     func runPanel(panel: PanelRule, profile: Profile,
@@ -377,8 +387,12 @@ final class ScriptScheduler: ObservableObject {
               }) else { return nil }
         runningScripts.insert(rule.name)
         defer { runningScripts.remove(rule.name) }
+        panelLastRun[panel.name] = Date()
+        let position = profile.panels
+            .firstIndex { $0.name == panel.name } ?? 0
         let result = await engine.runPanel(rule: rule,
                                            panelName: panel.name,
+                                           position: position,
                                            trigger: trigger)
         panelResults[panel.name] = result
         if let error = result.error {

@@ -235,6 +235,68 @@ public struct OrbitBackupPackage: Codable, Equatable, Sendable {
                     .isEmpty else {
             throw BackupError.invalidPackage("备份里没有任何配置文本")
         }
+        // 结构校验：旧实现只查版本与非空，重名/重 id/
+        // 空名/非法模式的备份能一路恢复进共享存储，
+        // 之后配置库 normalize 静默改名、选择悬空。
+        let profiles = profileLibrary?.profiles ?? []
+        guard profiles.count <= 256, modules.count <= 512 else {
+            throw BackupError.invalidPackage("配置/模块数量超限")
+        }
+        var profileNames: Set<String> = []
+        var profileIDs: Set<String> = []
+        for profile in profiles {
+            let name = profile.name
+                .trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty,
+                  profileNames.insert(name).inserted,
+                  profileIDs.insert(profile.id).inserted else {
+                throw BackupError.invalidPackage(
+                    "配置名为空或重复：\(profile.name)")
+            }
+            if let source = profile.sourceURL,
+               !(source.lowercased().hasPrefix("http://")
+                 || source.lowercased().hasPrefix("https://")) {
+                throw BackupError.invalidPackage(
+                    "托管配置来源不是 http(s)：\(profile.name)")
+            }
+        }
+        var moduleNames: Set<String> = []
+        var moduleIDs: Set<String> = []
+        for module in modules {
+            let name = module.name
+                .trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty,
+                  moduleNames.insert(name).inserted,
+                  moduleIDs.insert(module.id).inserted else {
+                throw BackupError.invalidPackage(
+                    "模块名为空或重复：\(module.name)")
+            }
+            if let url = module.url, !url.isEmpty,
+               !(url.lowercased().hasPrefix("http://")
+                 || url.lowercased().hasPrefix("https://")) {
+                throw BackupError.invalidPackage(
+                    "模块订阅地址不是 http(s)：\(module.name)")
+            }
+        }
+        guard ["rule", "direct", "global-proxy"]
+                .contains(outboundMode) else {
+            throw BackupError.invalidPackage(
+                "outboundMode 非法：\(outboundMode)")
+        }
+        if let latencyMode,
+           LatencyMode(rawValue: latencyMode) == nil {
+            throw BackupError.invalidPackage(
+                "latencyMode 非法：\(latencyMode)")
+        }
+        for (group, policy) in selections {
+            guard !group.trimmingCharacters(in: .whitespaces)
+                    .isEmpty,
+                  !policy.trimmingCharacters(in: .whitespaces)
+                    .isEmpty else {
+                throw BackupError.invalidPackage(
+                    "策略组选择含空名")
+            }
+        }
     }
 
     /// 把本备份合并进 current，返回合并后整包与明细
@@ -291,7 +353,12 @@ public struct OrbitBackupPackage: Codable, Equatable, Sendable {
         for incoming in modules {
             if let existing = mergedModules.first(
                 where: { $0.name == incoming.name }) {
-                if existing.text == incoming.text {
+                // 同文但参数/开关/订阅 URL 不同也是差异：
+                // 旧实现只比文本，合并时用户参数被吞。
+                if existing.text == incoming.text,
+                   existing.arguments == incoming.arguments,
+                   existing.enabled == incoming.enabled,
+                   existing.url == incoming.url {
                     detail.skippedModules.append(incoming.name)
                     continue
                 }
@@ -415,15 +482,45 @@ public enum BackupService {
         }
         let directory = base.appendingPathComponent("Backups",
                                                     isDirectory: true)
+        // 同秒多次恢复不互相覆盖（UUID 后缀），且只
+        // 保留最近 5 份（旧实现无限累积，含节点密码
+        // 的副本越积越多）。
         let name = "pre-restore-"
             + OrbitBackupPackage.timestampedFileName(for: Date())
                 .replacingOccurrences(of: "orbit-backup-", with: "")
+                .replacingOccurrences(of: ".json", with: "")
+            + "-" + String(UUID().uuidString.prefix(8)) + ".json"
         let url = directory.appendingPathComponent(name)
         let data = try package.encodedData()
         guard SharedFileCoordinator.write(data, to: url) else {
             throw BackupError.fileIO("安全副本写入失败")
         }
+        pruneSafetyCopies(in: directory, keep: 5)
         return url
+    }
+
+    static func pruneSafetyCopies(in directory: URL,
+                                  keep: Int) {
+        let files = (try? FileManager.default
+            .contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys:
+                    [.contentModificationDateKey])) ?? []
+        let copies = files.filter {
+            $0.lastPathComponent.hasPrefix("pre-restore-")
+                && $0.pathExtension.lowercased() == "json"
+        }.sorted {
+            let a = (try? $0.resourceValues(
+                forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            let b = (try? $1.resourceValues(
+                forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            return a > b
+        }
+        for stale in copies.dropFirst(max(0, keep)) {
+            try? FileManager.default.removeItem(at: stale)
+        }
     }
 
     public static func recordLastBackup(source: String,
@@ -474,7 +571,16 @@ public struct WebDAVConfig: Codable, Equatable, Sendable {
 
     /// Keychain 账户标识（用户名@主机），不含密码。
     public var credentialAccount: String {
-        let host = URL(string: baseURLString)?.host ?? "webdav"
+        let url = URL(string: baseURLString)
+        let host = url?.host ?? "webdav"
+        // 非默认端口计入账户：同主机不同端口的两个
+        // WebDAV 服务不共享同一份 Keychain 密码。
+        if let port = url?.port,
+           !((url?.scheme?.lowercased() == "https" && port == 443)
+             || (url?.scheme?.lowercased() == "http"
+                 && port == 80)) {
+            return "\(username)@\(host):\(port)"
+        }
         return "\(username)@\(host)"
     }
 
@@ -485,11 +591,13 @@ public struct WebDAVConfig: Codable, Equatable, Sendable {
             .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
-    /// 清洗后的文件名（只取最后一段）。
+    /// 清洗后的文件名（只取最后一段；".." / "." 不是
+    /// 合法文件名，旧实现原样返回可路径穿越）。
     public var sanitizedFileName: String {
         let name = (fileName as NSString).lastPathComponent
             .trimmingCharacters(in: .whitespaces)
-        return name.isEmpty ? OrbitBackupPackage.defaultFileName : name
+        return (name.isEmpty || name == "." || name == "..")
+            ? OrbitBackupPackage.defaultFileName : name
     }
 }
 
@@ -644,8 +752,8 @@ public struct WebDAVClient: Sendable {
         }
         if let fileName {
             let name = (fileName as NSString).lastPathComponent
-            guard !name.isEmpty else {
-                throw BackupError.invalidURL("文件名为空")
+            guard !name.isEmpty, name != ".", name != ".." else {
+                throw BackupError.invalidURL("文件名为空或非法")
             }
             url = url.appendingPathComponent(name, isDirectory: false)
         } else if !url.absoluteString.hasSuffix("/") {
@@ -729,6 +837,9 @@ public struct WebDAVClient: Sendable {
 
     /// 上传备份：逐级 MKCOL 建目录（已存在返回 405，忽略），再 PUT。
     public func upload(data: Data, fileName: String? = nil) async throws {
+        // 上传前校验是合法备份包，避免把坏数据覆盖
+        // 服务器上唯一一份可用备份。
+        _ = try OrbitBackupPackage.decode(data)
         try await ensureDirectory()
         let name = fileName ?? config.sanitizedFileName
         let url = try Self.resolveURL(config: config, fileName: name)
@@ -751,6 +862,11 @@ public struct WebDAVClient: Sendable {
         guard response.statusCode == 200 else {
             throw BackupError.http(status: response.statusCode,
                                    message: Self.bodySnippet(data))
+        }
+        guard data.count <= OrbitBackupPackage.maxBytes else {
+            throw BackupError.invalidPackage(
+                "下载的备份超过 "
+                + "\(OrbitBackupPackage.maxBytes / 1024 / 1024) MB 上限")
         }
         return data
     }
@@ -787,7 +903,7 @@ public struct WebDAVClient: Sendable {
             throw BackupError.http(status: response.statusCode,
                                    message: Self.bodySnippet(data))
         }
-        return Self.parsePROPFIND(data)
+        return try Self.parsePROPFINDChecked(data)
     }
 
     private func perform(_ request: URLRequest) async throws
@@ -823,11 +939,24 @@ public struct WebDAVClient: Sendable {
     // MARK: PROPFIND XML 解析（纯函数，可单测）
 
     public static func parsePROPFIND(_ data: Data) -> [WebDAVEntry] {
+        (try? parsePROPFINDChecked(data)) ?? []
+    }
+
+    /// 严格版：XML 畸形抛错。listBackups/testConnection
+    /// 用它区分「目录为空」与「服务器回了非 XML」
+    /// （旧实现两者都回空列表，误报无备份）。
+    public static func parsePROPFINDChecked(
+        _ data: Data) throws -> [WebDAVEntry] {
         let delegate = PROPFINDParserDelegate()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldProcessNamespaces = false
-        _ = parser.parse()
+        parser.shouldResolveExternalEntities = false
+        guard parser.parse() else {
+            throw BackupError.http(
+                status: -1,
+                message: "WebDAV PROPFIND 响应不是合法 XML")
+        }
         return delegate.entries
     }
 
@@ -1042,7 +1171,8 @@ public enum ICloudBackupStore {
     private static func sanitized(_ fileName: String) -> String {
         let name = (fileName as NSString).lastPathComponent
             .trimmingCharacters(in: .whitespaces)
-        return name.isEmpty ? OrbitBackupPackage.defaultFileName : name
+        return (name.isEmpty || name == "." || name == "..")
+            ? OrbitBackupPackage.defaultFileName : name
     }
 
     // MARK: Async 包装（界面调用，不阻塞主线程）

@@ -112,42 +112,40 @@ final class VPNManager: ObservableObject {
         guard let manager else { return }
         manager.isOnDemandEnabled = onDemandEnabled
         if onDemandEnabled {
-            // 任意接口（Wi-Fi/蜂窝）都自动连接；更细的 SSID/域名
-            // 规则后续按需扩展。注意：开启后系统可能立即拉起隧道，
-            // 手动断开后也可能被规则重新拉起，关闭开关即可停用。
-            // [General] on-demand-ssid / on-demand-domain 细则：
-            // 配置了 SSID 时仅匹配 SSID 连接（并加域名规则），
-            // 否则任意接口连接。
-            let ssids = (general["on-demand-ssid"] ?? "")
-                .split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            let domains = (general["on-demand-domain"] ?? "")
-                .split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            var rules: [NEOnDemandRule] = []
-            if !ssids.isEmpty {
-                let rule = NEOnDemandRuleConnect()
-                rule.interfaceTypeMatch = .wiFi
-                rule.ssidMatch = ssids
-                rules.append(rule)
-                let disconnect = NEOnDemandRuleDisconnect()
-                disconnect.interfaceTypeMatch = .wiFi
-                rules.append(disconnect)
+            // 规则计划见 Core/OnDemandPlan（顺序：SSID
+            // 连接 → 域名连接 → 其它 Wi-Fi 断开；键名
+            // 大小写不敏感、无效域名过滤并记日志）。
+            // 注意：开启后系统可能立即拉起隧道，手动
+            // 断开后也可能被规则重新拉起，关开关停用。
+            let plan = OnDemandPlan.plan(general: general)
+            if !plan.invalidDomains.isEmpty {
+                OrbitLog.warn(.system,
+                    "On Demand 域名细则无效已忽略："
+                    + plan.invalidDomains
+                        .joined(separator: ", "))
             }
-            if !domains.isEmpty {
-                let rule = NEOnDemandRuleConnect()
-                rule.interfaceTypeMatch = .any
-                rule.dnsSearchDomainMatch = domains
-                rules.append(rule)
+            manager.onDemandRules = plan.rules.map { rule in
+                switch rule {
+                case .connectAnyInterface:
+                    let connect = NEOnDemandRuleConnect()
+                    connect.interfaceTypeMatch = .any
+                    return connect
+                case .connectWiFiSSIDs(let ssids):
+                    let connect = NEOnDemandRuleConnect()
+                    connect.interfaceTypeMatch = .wiFi
+                    connect.ssidMatch = ssids
+                    return connect
+                case .connectDNSSearchDomains(let domains):
+                    let connect = NEOnDemandRuleConnect()
+                    connect.interfaceTypeMatch = .any
+                    connect.dnsSearchDomainMatch = domains
+                    return connect
+                case .disconnectWiFi:
+                    let disconnect = NEOnDemandRuleDisconnect()
+                    disconnect.interfaceTypeMatch = .wiFi
+                    return disconnect
+                }
             }
-            if rules.isEmpty {
-                let rule = NEOnDemandRuleConnect()
-                rule.interfaceTypeMatch = .any
-                rules.append(rule)
-            }
-            manager.onDemandRules = rules
         } else {
             manager.onDemandRules = []
         }

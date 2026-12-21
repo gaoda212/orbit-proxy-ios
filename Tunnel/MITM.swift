@@ -125,8 +125,12 @@ struct MITMContext {
     let headerEngine: HeaderRewriteEngine
     let mapLocalEngine: MapLocalEngine
     let bodyEngine: BodyRewriteEngine
-    /// 规则决策节点：DIRECT 直连 TLS，其余经节点建连后套 TLS 客户端。
+    /// 规则决策节点：DIRECT 直连，其余经节点建连。
     var node: ProxyNode? = nil
+    /// 上游是否套 TLS：CONNECT 目标默认 true；URL Rewrite
+    /// header/脚本把 URL 改为 http/ws 时 false（明文上游，
+    /// 与 Surge 一致），改回 https/wss 时 true。
+    var upstreamUseTLS = true
 }
 
 struct MITMResult {
@@ -2331,9 +2335,19 @@ final class MITMSession: @unchecked Sendable {
             var url = buildURL(target: target)
             OrbitLog.debug(.mitm, "MITM \(method) \(url)")
 
-            // URL Rewrite：命中即合成响应并关连接（请求 body 未读，不保活）。
+            // 手册管线：Header -> URL -> Map Local -> Body
+            // -> Script。header 透明重写改 url/上游目标/Host
+            // 后继续；reject/302/307 合成响应关连接。
+            head.headers = headerEngine.apply(phase: .request, url: url,
+                                              headers: head.headers)
             let decision = urlEngine.decide(url: url)
-            if let synthetic = decision.syntheticResponse() {
+            if case .transparent(let newURL, let rule) = decision {
+                OrbitLog.debug(.rule,
+                    "MITM URL Rewrite header \(url) -> \(newURL)：\(rule)")
+                url = newURL
+                try retarget(to: url)
+                head.set("Host", hostHeader)
+            } else if let synthetic = decision.syntheticResponse() {
                 OrbitLog.debug(.rule,
                     "MITM URL Rewrite 命中：\(decision.matchedRule ?? "")")
                 try await client.send(synthetic.serialized())
@@ -2354,8 +2368,6 @@ final class MITMSession: @unchecked Sendable {
                 try await sendError(statusCode: 400, reason: "Bad Request")
                 return
             }
-            head.headers = headerEngine.apply(phase: .request, url: url,
-                                              headers: head.headers)
 
             // 脚本钩子（请求阶段）与 Body Rewrite 共用 body 收集：
             // 任一需要即整段收集；Body Rewrite 先于脚本应用。
@@ -2690,8 +2702,10 @@ final class MITMSession: @unchecked Sendable {
     /// h2 路径每 stream 一条，目标可为 :authority/脚本改写
     /// 后的 host）。SNI/校验名用目标 host；上游 ALPN 只给
     /// http/1.1（转译架构，见 HTTP2 类型注释）。
-    private func connectUpstream(host: String, port: Int)
+    private func connectUpstream(host: String, port: Int,
+                                 useTLS: Bool? = nil)
         async throws -> (any ByteStream, StreamReader) {
+        let useTLS = useTLS ?? context.upstreamUseTLS
         // [MITM] client-cert=<Keystore名>：上行 mTLS，
         // 向真实服务器呈现客户端证书。配置了却导入失败
         // 明确抛错，不静默无证书连接。
@@ -2708,18 +2722,23 @@ final class MITMSession: @unchecked Sendable {
         }
         let stream: any ByteStream
         if let node = context.node, node.kind != .direct {
-            // 代理节点：先经节点建连到目标，再在 ByteStream 上套 TLS。
+            // 代理节点：先经节点建连到目标，https 再套 TLS。
             let raw = try await Upstream.connect(
                 node: node, targetHost: host, targetPort: port)
-            let tls = TLSClientStream(
-                inner: raw, serverName: host,
-                skipCertVerify: skipServerCertVerify, alpn: ["http/1.1"],
-                clientIdentity: clientIdentity)
-            try await tls.handshake()
-            stream = tls
+            if useTLS {
+                let tls = TLSClientStream(
+                    inner: raw, serverName: host,
+                    skipCertVerify: skipServerCertVerify,
+                    alpn: ["http/1.1"],
+                    clientIdentity: clientIdentity)
+                try await tls.handshake()
+                stream = tls
+            } else {
+                stream = raw
+            }
         } else {
             let conn = try await Upstream.tcpConnect(
-                host: host, port: port, useTLS: true,
+                host: host, port: port, useTLS: useTLS,
                 tlsServerName: host,
                 skipCertVerify: skipServerCertVerify, tlsALPN: ["http/1.1"],
                 clientIdentity: clientIdentity)
@@ -2734,16 +2753,23 @@ final class MITMSession: @unchecked Sendable {
         upstreamReader = nil
     }
 
-    /// 脚本改 URL 到其它 host/port 时切换上游目标（scheme 忽略：
-    /// 客户端侧已是 TLS，上游始终 TLS，不降级明文）。
+    /// 脚本/URL Rewrite 改 URL 时切换上游目标与 TLS 形态
+    /// （http/ws 明文上游、https/wss TLS 上游）。
     private func retarget(to urlString: String) throws {
         guard let url = URL(string: urlString), let host = url.host else {
             throw MITMError.http("脚本返回的 URL 无效：\(urlString)")
         }
-        let port = url.port ?? 443
-        if host.lowercased() != context.host.lowercased() || port != context.port {
+        let port = url.port
+            ?? ((url.scheme == "https" || url.scheme == "wss")
+                ? 443 : 80)
+        let useTLS = url.scheme == "https" || url.scheme == "wss"
+            || url.scheme == nil
+        if host.lowercased() != context.host.lowercased()
+            || port != context.port
+            || useTLS != context.upstreamUseTLS {
             context.host = host
             context.port = port
+            context.upstreamUseTLS = useTLS
             closeUpstream()
         }
     }
@@ -3767,10 +3793,40 @@ final class MITMSession: @unchecked Sendable {
         var collectedBody: Data?
 
         do {
-            // URL Rewrite / Map Local：合成响应，不发上游；
-            // 请求体后台丢弃（客户端可能仍在发）。
+            // 手册管线 Header -> URL -> Map Local；
+            // header 透明重写改 url/目标/Host 后继续，
+            // 合成响应不发上游、请求体后台丢弃。
+            headers = headerEngine.apply(phase: .request, url: url,
+                                         headers: headers)
             let decision = urlEngine.decide(url: url)
-            if let synthetic = decision.syntheticResponse() {
+            if case .transparent(let newURL, let rule) = decision {
+                OrbitLog.debug(.rule,
+                    "MITM h2 URL Rewrite header \(url) -> \(newURL)：\(rule)")
+                url = newURL
+                if let components = URLComponents(string: url),
+                   let host = components.host {
+                    targetHost = host
+                    targetPort = components.port
+                        ?? ((components.scheme == "https"
+                             || components.scheme == "wss")
+                            ? 443 : 80)
+                    let hostValue = host.contains(":")
+                        && !host.hasPrefix("[") ? "[\(host)]" : host
+                    let isDefault = targetPort == 443
+                        || targetPort == 80
+                    if let idx = headers.firstIndex(where: {
+                        $0.name.lowercased() == "host"
+                    }) {
+                        headers[idx] = (name: headers[idx].name,
+                                        value: isDefault
+                                            ? hostValue
+                                            : "\(hostValue):\(targetPort)")
+                    } else {
+                        headers.insert((name: "host",
+                                        value: hostValue), at: 0)
+                    }
+                }
+            } else if let synthetic = decision.syntheticResponse() {
                 OrbitLog.debug(.rule,
                     "MITM h2 URL Rewrite 命中："
                     + "\(decision.matchedRule ?? "")")
@@ -3789,8 +3845,6 @@ final class MITMSession: @unchecked Sendable {
                 return
             }
 
-            headers = headerEngine.apply(phase: .request, url: url,
-                                         headers: headers)
             let bodyRewriteRequest = bodyEngine.matches(
                 phase: "http-request", url: url)
             let hook = context.scriptHook
@@ -3890,7 +3944,9 @@ final class MITMSession: @unchecked Sendable {
             upstreamHead.set("Connection", "close")
 
             let (upstream, reader) = try await connectUpstream(
-                host: targetHost, port: targetPort)
+                host: targetHost, port: targetPort,
+                useTLS: !(url.lowercased().hasPrefix("http://")
+                          || url.lowercased().hasPrefix("ws://")))
             defer { upstream.cancel() }
             try await upstream.send(upstreamHead.serialized())
             var pumpTask: Task<Void, Never>?

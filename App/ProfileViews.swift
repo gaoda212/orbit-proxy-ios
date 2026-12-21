@@ -910,9 +910,11 @@ struct ProfileView: View {
 /// 两套入口逻辑合并）。全部入口在一份 catalog 里定义
 /// 一次：分组/标题/副标题/图标/计数/搜索关键词（段落名）
 /// 与目标页 switch 同处；页顶搜索按标题/段落名过滤同一
-/// 目录，不再有第二套段落列表与跳转表。无专用编辑页的
-/// 段落（Ponte/DHCP 等）也在目录里，点按进编辑配置文本，
-/// 并标注已存在/空段落。
+/// 目录，不再有第二套段落列表与跳转表。分级：常用 /
+/// 高级段落 / 具名段落（WireGuard/Tailscale/Ruleset
+/// 按段名动态列出 + 新建入口）/ 规则工具 / 更多段落
+/// （Ponte/DHCP/DNS Server 等与未知段落均进结构化
+/// 条目编辑增删改开关排序，原始文本只作兜底）。
 struct ContentEditView: View {
     @EnvironmentObject var state: AppState
     let activeProfileName: String
@@ -935,16 +937,93 @@ struct ContentEditView: View {
 
     private var catalog: [Entry] {
         let profile = state.profile
-        func sectionEntry(_ name: String, _ icon: String,
-                          _ tint: Color) -> Entry {
-            Entry(id: "section:" + name, group: "更多段落",
-                  title: name,
-                  subtitle: "[\(name)] · "
-                      + (existingSections.contains(
-                            name.lowercased())
-                         ? "已存在 · 在编辑配置中修改"
-                         : "空段落 · 在编辑配置中添加"),
-                  systemImage: icon, tint: tint,
+        // 具名段落动态入口：已解析段落（保大小写）与文本中
+        // 存在但为空的段头（existingSections，小写）合并，
+        // 空段/未被引用段也不丢入口。
+        var named: [Entry] = []
+        var namedSeen = Set<String>()
+        func namedEntry(_ section: String, _ icon: String,
+                        _ tint: Color, count: Int?) {
+            guard namedSeen.insert(section.lowercased()).inserted
+            else { return }
+            named.append(Entry(
+                id: "named:" + section, group: "具名段落",
+                title: section, subtitle: "[\(section)]",
+                systemImage: icon, tint: tint, count: count,
+                keywords: section))
+        }
+        for section in profile.wireguardSections {
+            namedEntry("WireGuard \(section.name)",
+                       "lock.shield", .teal, count: nil)
+        }
+        for section in profile.tailscaleSections {
+            namedEntry("Tailscale \(section.name)",
+                       "point.3.connected.trianglepath.dotted",
+                       .indigo, count: nil)
+        }
+        for name in profile.rulesetSections.keys.sorted() {
+            namedEntry("Ruleset \(name)",
+                       "list.bullet.rectangle", .blue,
+                       count: profile.rulesetSections[name]?.count)
+        }
+        for lower in existingSections.sorted() {
+            if lower.hasPrefix("wireguard ") {
+                namedEntry("WireGuard " + String(lower.dropFirst(10)),
+                           "lock.shield", .teal, count: nil)
+            } else if lower.hasPrefix("tailscale ") {
+                namedEntry("Tailscale " + String(lower.dropFirst(10)),
+                           "point.3.connected.trianglepath.dotted",
+                           .indigo, count: nil)
+            } else if lower.hasPrefix("ruleset ") {
+                namedEntry("Ruleset " + String(lower.dropFirst(8)),
+                           "list.bullet.rectangle", .blue,
+                           count: nil)
+            }
+        }
+        named.append(Entry(
+            id: "named-new", group: "具名段落",
+            title: "新建具名段落",
+            subtitle: "WireGuard / Tailscale / Ruleset 段",
+            systemImage: "plus.rectangle.on.rectangle",
+            tint: .teal, keywords: "WireGuard Tailscale Ruleset 新建段落"))
+        // 未知段落动态入口（DNS Server/DNS Rule 已有固定
+        // 入口）：导入的未知段原样保留，也要有增删改入口，
+        // 不能只能去原始文本里找。
+        let knownSections: Set<String> = [
+            "general", "proxy", "proxy group", "rule", "mitm",
+            "url rewrite", "header rewrite", "body rewrite",
+            "script", "host", "map local", "panel", "ip rewrite",
+            "keystore", "ssid setting", "mtproto", "ponte",
+            "port forwarding", "testing", "dhcp", "snell server",
+            "dns server", "dns rule",
+        ]
+        var unknown: [Entry] = []
+        var unknownSeen = Set<String>()
+        func unknownEntry(_ name: String, count: Int?) {
+            let lower = name.lowercased()
+            guard !knownSections.contains(lower),
+                  !lower.hasPrefix("wireguard "),
+                  !lower.hasPrefix("tailscale "),
+                  !lower.hasPrefix("ruleset "),
+                  unknownSeen.insert(lower).inserted else { return }
+            unknown.append(Entry(
+                id: "unknown:" + name, group: "更多段落",
+                title: name, subtitle: "[\(name)] · 未知段落",
+                systemImage: "questionmark.folder", tint: .gray,
+                count: count, keywords: name))
+        }
+        for name in profile.unknownSections.keys.sorted() {
+            unknownEntry(name,
+                         count: profile.unknownSections[name]?.count)
+        }
+        for lower in existingSections.sorted() {
+            unknownEntry(lower, count: nil)
+        }
+        func moreEntry(_ id: String, _ name: String, _ icon: String,
+                       _ tint: Color, count: Int?) -> Entry {
+            Entry(id: id, group: "更多段落", title: name,
+                  subtitle: "[\(name)]",
+                  systemImage: icon, tint: tint, count: count,
                   keywords: name)
         }
         return [
@@ -1021,6 +1100,7 @@ struct ContentEditView: View {
                   count: profile.serverSections["mtproto"]?
                       .count ?? 0,
                   keywords: "MTProto Telegram"),
+        ] + named + [
             Entry(id: "override", group: "规则工具",
                   title: "覆盖层",
                   subtitle: "自定义规则/节点/策略组，订阅更新不丢失",
@@ -1031,14 +1111,32 @@ struct ContentEditView: View {
                   subtitle: "延迟与请求失败率",
                   systemImage: "gauge.with.dots.needle.50percent",
                   tint: .teal, keywords: "质量 延迟 失败率"),
-            sectionEntry("Ponte", "antenna.radiowaves.left.and.right", .gray),
-            sectionEntry("Port Forwarding", "arrow.left.arrow.right.square", .gray),
-            sectionEntry("Testing", "testtube.2", .gray),
-            sectionEntry("DHCP", "network.badge.shield.half.filled", .gray),
-            sectionEntry("Snell Server", "server.rack", .gray),
-            sectionEntry("DNS Server", "server.rack", .teal),
-            sectionEntry("DNS Rule", "list.bullet.rectangle", .teal),
-        ]
+            moreEntry("dnsserver", "DNS Server", "server.rack",
+                      .teal,
+                      count: profile.unknownSections["DNS Server"]?
+                          .count ?? 0),
+            moreEntry("dnsrule", "DNS Rule",
+                      "list.bullet.rectangle", .teal,
+                      count: profile.unknownSections["DNS Rule"]?
+                          .count ?? 0),
+            moreEntry("portforwarding", "Port Forwarding",
+                      "arrow.left.arrow.right.square", .gray,
+                      count: profile.portForwardings.count),
+            moreEntry("testing", "Testing", "testtube.2", .gray,
+                      count: profile.testing.count),
+            moreEntry("ponte", "Ponte",
+                      "antenna.radiowaves.left.and.right", .gray,
+                      count: profile.serverSections["ponte"]?
+                          .count ?? 0),
+            moreEntry("dhcp", "DHCP",
+                      "network.badge.shield.half.filled", .gray,
+                      count: profile.serverSections["dhcp"]?
+                          .count ?? 0),
+            moreEntry("snellserver", "Snell Server",
+                      "server.rack", .gray,
+                      count: profile.serverSections["snell server"]?
+                          .count ?? 0),
+        ] + unknown
     }
 
     private var filtered: [Entry] {
@@ -1053,7 +1151,7 @@ struct ContentEditView: View {
 
     var body: some View {
         let entries = filtered
-        let groups = ["常用", "高级段落", "规则工具", "更多段落"]
+        let groups = ["常用", "高级段落", "具名段落", "规则工具", "更多段落"]
             .filter { group in
                 entries.contains { $0.group == group }
             }
@@ -1175,13 +1273,78 @@ struct ContentEditView: View {
                 footer: "内置 MTProto 服务端（本机 Telegram 客户端连 127.0.0.1:port）：必填 port 与 secret（32 位 hex，可 dd 前缀；ee FakeTLS 不支持）；可选 interface / ipv6 / dc-config-url / enabled。列表已遮罩 secret，点按条目编辑原文；保存后热重载监听（删除/禁用即停）。",
                 allowToggle: false, allowReorder: false,
                 maskValues: true)
+        case "named-new":
+            NamedSectionCreateView()
+        case "dnsserver":
+            SectionEntriesView(
+                title: "DNS Server", section: "DNS Server",
+                systemImage: "server.rack", tint: .teal,
+                example: "ali = https://dns.alidns.com/dns-query",
+                footer: "命名 DNS 服务器：name = 地址或加密 DNS URL，可带 domain-resolver=<名>、skip-cert-verification=true；system/local 为系统解析器。供 [DNS Rule] 与 [General] dns-final 引用；DNS 改动需重启连接生效。")
+        case "dnsrule":
+            SectionEntriesView(
+                title: "DNS Rule", section: "DNS Rule",
+                systemImage: "list.bullet.rectangle", tint: .teal,
+                example: "DOMAIN-SUFFIX,example.com,ali",
+                footer: "有序 DNS 规则：条件,动作[,选项]。条件含 DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/DOMAIN-REGEX/QUERY-TYPE/RULE-SET/DOMAIN-SET/逻辑/FINAL；动作可为 [DNS Server] 名、ROUTE、REJECT、PREDEFINED、EVALUATE 等。顺序即匹配顺序，可开关与排序；DNS 改动需重启连接生效。")
+        case "portforwarding":
+            SectionEntriesView(
+                title: "Port Forwarding", section: "Port Forwarding",
+                systemImage: "arrow.left.arrow.right.square",
+                tint: .gray,
+                example: "web = 127.0.0.1:8080, 192.168.1.10:80",
+                footer: "格式：name = listen:port, target:port[, policy=<策略>]，或 listen:port = target:port。iOS 扩展监听局域网受限，条目保留并校验、保存后热重载尝试监听。")
+        case "testing":
+            SectionEntriesView(
+                title: "Testing", section: "Testing",
+                systemImage: "testtube.2", tint: .gray,
+                example: "download-url = https://example.com/speedtest.bin",
+                footer: "吞吐测试参数（download-url 等键值）。保存后热重载。",
+                allowToggle: false, allowReorder: false)
+        case "ponte":
+            SectionEntriesView(
+                title: "Ponte", section: "Ponte",
+                systemImage: "antenna.radiowaves.left.and.right",
+                tint: .gray,
+                example: "tailscale = HomeTailnet\ndevice-homemac = homemac",
+                footer: "Ponte 经 Tailscale 实现：对端加入同一 tailnet 并通告子网路由/exit node；规则用 DEVICE:<设备名> 经该设备转发，<设备名>.sgponte 直接寻址设备。tailscale= 指定承载节点（只有一个 tailscale 节点时可省略），device-<别名>=<peer 名> 做别名映射。",
+                allowToggle: false, allowReorder: false)
+        case "dhcp":
+            SectionEntriesView(
+                title: "DHCP", section: "DHCP",
+                systemImage: "network.badge.shield.half.filled",
+                tint: .gray,
+                example: "enable = true",
+                footer: "DHCP 为 Mac 网关模式功能，iOS 扩展无法提供 DHCP 服务：条目保留原文不生效（校验报告会提示），可在此增删改。",
+                allowToggle: false, allowReorder: false)
+        case "snellserver":
+            SectionEntriesView(
+                title: "Snell Server", section: "Snell Server",
+                systemImage: "server.rack", tint: .gray,
+                example: "port = 8443\npsk = <预共享密钥>",
+                footer: "Snell 内置服务端在 iOS 未运行（扩展监听局域网受限）：条目保留原文，列表已遮罩 psk 等敏感值，可在此增删改。",
+                allowToggle: false, allowReorder: false,
+                maskValues: true)
         case "override":
             OverrideLayerView()
         case "quality":
             ProxyQualityView()
         default:
-            // 编辑配置与无专用编辑页的段落（更多段落）。
-            ProfileEditView()
+            if entry.id.hasPrefix("named:") {
+                NamedSectionEntriesView(
+                    section: String(entry.id.dropFirst(6)))
+            } else if entry.id.hasPrefix("unknown:") {
+                let name = String(entry.id.dropFirst(8))
+                SectionEntriesView(
+                    title: name, section: name,
+                    systemImage: "questionmark.folder",
+                    tint: .gray,
+                    example: "key = value",
+                    footer: "未知段落原样保留不生效（手册口径）；在此增删改、开关与排序，保存时校验整份配置。")
+            } else {
+                // 编辑配置（原始文本兜底）。
+                ProfileEditView()
+            }
         }
     }
 }

@@ -342,38 +342,32 @@ public final class NetworkInfoProvider: @unchecked Sendable {
     }
 
     /// 运营商/无线电（CoreTelephony；扩展进程可能取不到，
-    /// nil 优雅降级）。radio 归一为 2G/3G/4G/5G 风格与
-    /// CTRadioAccessTechnology 原名均可匹配（规则侧大小写
-    /// 不敏感精确比较，存归一名）。
+    /// nil 优雅降级）。手册 CELLULAR-CARRIER/MCCMNC 的
+    /// 值是 MCC+MNC 数字串，CELLULAR-RADIO 的值是
+    /// LTE/NR/NRNSA/Edge 等原名（大小写敏感），故此处
+    /// 存手册原值，不做名称/2G-5G 归一。
     public static func cellularInfo()
         -> (carrier: String?, radio: String?) {
         #if canImport(CoreTelephony)
         let info = CTTelephonyNetworkInfo()
-        let carrier = info.serviceSubscriberCellularProviders?
-            .values.first?.carrierName
+        let provider = info.serviceSubscriberCellularProviders?
+            .values.first
+        let carrier: String?
+        if let mcc = provider?.mobileCountryCode,
+           let mnc = provider?.mobileNetworkCode,
+           !mcc.isEmpty, !mnc.isEmpty {
+            carrier = mcc + mnc
+        } else {
+            carrier = nil
+        }
         let rawRadio = info.serviceCurrentRadioAccessTechnology?
             .values.first
-        let radio: String?
-        switch rawRadio {
-        case CTRadioAccessTechnologyNR,
-             CTRadioAccessTechnologyNRNSA:
-            radio = "5G"
-        case CTRadioAccessTechnologyLTE:
-            radio = "LTE"
-        case CTRadioAccessTechnologyWCDMA,
-             CTRadioAccessTechnologyHSDPA,
-             CTRadioAccessTechnologyHSUPA,
-             CTRadioAccessTechnologyCDMAEVDORev0,
-             CTRadioAccessTechnologyCDMAEVDORevA,
-             CTRadioAccessTechnologyCDMAEVDORevB,
-             CTRadioAccessTechnologyeHRPD:
-            radio = "3G"
-        case CTRadioAccessTechnologyGPRS,
-             CTRadioAccessTechnologyEdge,
-             CTRadioAccessTechnologyCDMA1x:
-            radio = "2G"
-        default:
-            radio = rawRadio
+        // CTRadioAccessTechnologyLTE 等常量值带
+        // "CTRadioAccessTechnology" 前缀，剥掉即手册值。
+        let prefix = "CTRadioAccessTechnology"
+        let radio = rawRadio.map {
+            $0.hasPrefix(prefix)
+                ? String($0.dropFirst(prefix.count)) : $0
         }
         return (carrier, radio)
         #else
@@ -482,6 +476,9 @@ extension RuleMatchContext {
         }
         if copy.cellularRadio == nil {
             copy.cellularRadio = snapshot.cellularRadio
+        }
+        if copy.router == nil {
+            copy.router = snapshot.primaryRouter
         }
         return copy
     }

@@ -1,6 +1,11 @@
 # 参数编辑覆盖清单
 
-更新：2026-12-22（全盘检查：出站模式热生效、节点编辑补齐 AnyTLS/SSR/SSH/MASQUE/Naive/ShadowQUIC/H2-CONNECT/SOCKS5-TLS 凭据入口、规则编辑补齐 DOMAIN-REGEX/HOSTNAME-TYPE/SUBNET/CELLULAR-*/PROCESS-NAME 等类型、REJECT 变体回写不丢、通用参数默认开与 iOS 不支持开关标注）。菜单分级：五 Tab 首页｜策略｜配置｜工具｜设置。原则：所有可编辑参数都有 UI 入口与编辑界面，
+更新：2026-12-22（UI 编辑入口覆盖审计补缺口：具名段落 [WireGuard 名]/[Tailscale 名]/[Ruleset 名] 按段名动态入口 + 新建入口、节点编辑内直达段内容；[DNS Server]/[DNS Rule]/[Port Forwarding]/[Testing]/[Ponte]/[DHCP]/[Snell Server] 与未知段落由原始文本改为结构化条目编辑；节点通用参数 underlying-proxy/interface/block-quic/test-url/test-timeout/ip-version 表单化；select 组测速字段、规则未知类型与 REJECT-DICT/200/IMG 策略、[General] loglevel 与 GeoIP/ASN 更新间隔补入口。此前：出站模式热生效、节点编辑补齐 AnyTLS/SSR/SSH/MASQUE/Naive/ShadowQUIC/H2-CONNECT/SOCKS5-TLS 凭据入口、规则编辑补齐 DOMAIN-REGEX/HOSTNAME-TYPE/SUBNET/CELLULAR-*/PROCESS-NAME 等类型、REJECT 变体回写不丢、通用参数默认开与 iOS 不支持开关标注）。
+菜单分级：一级五 Tab 首页｜策略｜配置｜工具｜设置；
+配置 > 内容编辑 为可搜索目录，二级分组固定为
+常用｜高级段落｜具名段落｜规则工具｜更多段落，
+每入口名 = 目标页标题；三级为各段条目列表/表单，
+单条编辑全屏呈现。原则：所有可编辑参数都有 UI 入口与编辑界面，
 文本编辑器只是兜底；原生配置格式为 Surge 风格段落文本
 （[General]/[Proxy]/[Rule]…），不用 YAML 存储/编辑，
 Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
@@ -19,12 +24,16 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | [Proxy] Hysteria2（obfs/port-range/带宽/alpn/pin） | 同上 | ✅ | ✅ | ✅ | 同上 |
 | [Proxy] TUIC（uuid/拥塞控制/alpn/心跳） | 同上 | ✅ | ✅ | ✅ | 同上 |
 | [Proxy] Snell（psk/version/obfs） | 同上 | ✅ | ✅ | ✅ | 同上 |
-| [Proxy] WireGuard/Tailscale（section-name；段内容文本编辑） | 同上 + 配置文本段 | ✅ | ✅ | ✅ | 同上 |
+| [Proxy] WireGuard/Tailscale（section-name） | 策略 > 节点编辑 > 段内容 | ✅ | ✅ | ✅ | 同上 |
+| [WireGuard 名]（private-key/self-ip/dns-server/mtu/peer/allow-peer-access/listen-port） | 配置 > 内容编辑 > 具名段落 > WireGuard 名（动态列出，含空段）；新建具名段落可新建 | ✅ 首条建段 | ✅ | ✅ 列表遮罩密钥 | — |
+| [Tailscale 名]（auth-key/control-url/hostname/accept-routes/exit-node 等） | 同上 Tailscale 名 | ✅ 首条建段 | ✅ | ✅ 列表遮罩 auth-key | — |
+| [Ruleset 名] 内联子规则 | 同上 Ruleset 名 | ✅ 首条建段 | ✅ | ✅ | ✅ 开关/排序 |
+| 节点通用参数（underlying-proxy/interface/block-quic/test-url/test-timeout/ip-version） | 策略 > 节点编辑 > 通用参数 | ✅ | ✅ 留空删 | ✅ | — |
 | [Proxy] TrustTunnel/SOCKS5/HTTP/HTTPS/DIRECT/REJECT | 同上 | ✅ | ✅ | ✅ | 同上 |
 | 节点高级参数（表单未覆盖的 key=value） | 节点编辑 > 高级参数 | ✅ | ✅ | ✅ | — |
 | 分享链接导入（ss/trojan/vless/vmess/hy2/tuic/snell…） | 策略 > + 导入分享链接（审查报告） | ✅ | — | — | — |
 | [Proxy Group] select/url-test/fallback/load-balance/smart/subnet（成员增删排序、url/interval/timeout/tolerance/policy-path/update-interval/高级参数/subnet 条件） | 策略 > 组头编辑 / + 新增策略组 | ✅ | ✅ 替代预览+Undo | ✅ 类型切换 | 用最快/测速 |
-| [Rule] 全部类型（DOMAIN/IP/GEOIP/逻辑/RULE-SET 订阅等） | 配置 > 内容编辑 > 规则 | ✅ 表单+预设 | ✅ Undo | ✅ | ✅ 开关/拖拽排序/搜索/类型+策略筛选 |
+| [Rule] 全部类型（DOMAIN/IP/GEOIP/逻辑/RULE-SET 订阅等，未知类型编辑保留） | 配置 > 内容编辑 > 规则 | ✅ 表单+预设 | ✅ Undo | ✅ | ✅ 开关/拖拽排序/搜索/类型+策略筛选 |
 | [Host] 本地映射 | 配置 > 内容编辑 > 本地映射 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | [MITM] enable/hostname/高级参数 | 配置 > 内容编辑 > MITM；设置 > 证书与自动化 > MITM CA 证书 | ✅ | ✅ | ✅ | ✅ 总开关 |
 | [URL Rewrite] / [Header Rewrite] / [Body Rewrite] | 配置 > 内容编辑 > 重写 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
@@ -35,6 +44,11 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | [Keystore] | 配置 > 内容编辑 > 高级段落 > Keystore | ✅ | ✅ | ✅ | — |
 | [SSID Setting] | 配置 > 内容编辑 > 高级段落 > SSID Setting | ✅ | ✅ | ✅ | — |
 | [MTProto]（port/secret/interface/ipv6/dc-config-url/enabled） | 配置 > 内容编辑（可搜索目录）> MTProto（列表遮罩 secret） | ✅ | ✅ | ✅ | enabled 键 |
+| [DNS Server] 命名服务器 / [DNS Rule] 有序规则 | 配置 > 内容编辑 > 更多段落 > DNS Server / DNS Rule | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [Port Forwarding] | 配置 > 内容编辑 > 更多段落 > Port Forwarding | ✅ | ✅ | ✅ | ✅ 开关/排序 |
+| [Testing] / [Ponte] / [DHCP]（iOS 不生效段保留原文并标注） | 配置 > 内容编辑 > 更多段落 | ✅ | ✅ | ✅ | — |
+| [Snell Server]（iOS 未运行，保留原文） | 配置 > 内容编辑 > 更多段落 > Snell Server | ✅ | ✅ | ✅ 列表遮罩 psk | — |
+| 未知段落（导入保留） | 配置 > 内容编辑 > 更多段落 > 段名（动态列出） | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | 模块 .sgmodule（开关/更新/删除/文本编辑） | 配置 > 配置库（模块开关）/ 导入导出（导入） | ✅ 导入 | ✅ | ✅ 文本编辑 | ✅ 开关 |
 | 多配置（新建/复制/重命名/删除/切换/托管导入更新） | 配置 > 配置库 | ✅ | ✅ | ✅ | ✅ 版本快照≤30 |
 | 配置导入导出（文件/剪贴板/URL/订阅/分享/复制） | 配置 > 导入导出 | ✅ | — | — | 导入审查 |

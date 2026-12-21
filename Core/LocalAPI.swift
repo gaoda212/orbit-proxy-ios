@@ -44,6 +44,11 @@ public enum LocalAPI {
         public var evaluateScript:
             ((_ name: String?, _ code: String?,
               _ cronName: String?) -> [String: Any])?
+        /// 外部资源强制刷新：(key, profile) -> 是否已受理。
+        /// 隧道进程实现（异步下载+重新应用缓存）；无此
+        /// 上下文时端点回 503，不再假报 success。
+        public var refreshExternalResources:
+            ((_ key: String, _ profile: Profile) -> Bool)?
         public init() {}
     }
 
@@ -242,6 +247,16 @@ public enum LocalAPI {
                 return .init(status: 400,
                              json: ["error": "policy_names 无效"])
             }
+            let unknown = names.filter {
+                profile.proxy(named: $0) == nil
+                    && profile.group(named: $0) == nil
+            }
+            guard unknown.isEmpty else {
+                return .init(status: 400, json: [
+                    "error": "策略不存在："
+                        + unknown.joined(separator: ", "),
+                ])
+            }
             guard let test = effectiveContext?.testPolicy else {
                 return tunnelUnavailable("节点测速")
             }
@@ -277,8 +292,9 @@ public enum LocalAPI {
             guard let groupName = body["group_name"] as? String,
                   let policy = body["policy"] as? String,
                   let group = profile.group(named: groupName),
-                  group.members.contains(policy)
-                    || profile.proxy(named: policy) != nil else {
+                  // 手册 select 只能选组内成员（旧实现任意
+                  // 节点名都接受，存下引擎永不命中的选择）。
+                  group.members.contains(policy) else {
                 return .init(status: 400,
                              json: ["error": "group_name/policy 无效"])
             }
@@ -330,10 +346,13 @@ public enum LocalAPI {
             let mode = rawMode == "proxy" ? "global-proxy" : rawMode
             SharedConfig.saveOutboundMode(mode)
             ruleEngine?.outboundMode = mode
+            LocalAPIExtra.recordEvent(
+                "outbound", message: "mode = \(mode)")
             return .init(status: 200, json: ["ok": true])
         case ("GET", "/v1/outbound/global"):
             return .init(status: 200, json: [
-                "policy": ruleEngine?.globalPolicy ?? NSNull(),
+                "policy": ruleEngine?.globalPolicy
+                    ?? SharedConfig.globalPolicy() ?? NSNull(),
             ])
         case ("POST", "/v1/outbound/global"):
             guard let policy = body["policy"] as? String,
@@ -345,6 +364,9 @@ public enum LocalAPI {
                              json: ["error": "policy 无效"])
             }
             ruleEngine?.globalPolicy = policy
+            SharedConfig.saveGlobalPolicy(policy)
+            LocalAPIExtra.recordEvent(
+                "outbound", message: "global policy = \(policy)")
             return .init(status: 200, json: ["ok": true])
         case ("GET", "/v1/traffic"):
             let totals = TrafficStore.totals()
@@ -421,21 +443,35 @@ public enum LocalAPI {
                 .countryCode(forIP: ip)
             let asn = GeoIPStore.asnShared.current?
                 .asnInfo(forIP: ip)
+            func dbDate(_ epoch: UInt64?) -> Any {
+                guard let epoch, epoch > 0 else { return NSNull() }
+                return ISO8601DateFormatter().string(
+                    from: Date(timeIntervalSince1970:
+                        TimeInterval(epoch)))
+            }
             return .init(status: 200, json: [
                 "address": ip,
                 "country": country ?? NSNull(),
                 "asn": asn.map { NSNumber(value: $0.number) }
                     ?? NSNull(),
                 "organization": asn?.organization ?? NSNull(),
-                "geoip-db-date": NSNull(),
-                "asn-db-date": NSNull(),
+                // 库 build_epoch（旧实现恒 null）。
+                "geoip-db-date": dbDate(
+                    GeoIPStore.shared.current?.buildEpoch),
+                "asn-db-date": dbDate(
+                    GeoIPStore.asnShared.current?.buildEpoch),
             ])
         case ("GET", "/v1/metrics"):
             return .init(
                 status: 200,
                 rawData: Data(LocalAPIExtra.metricsText(
                     profile: profile,
-                    ruleEngine: ruleEngine).utf8),
+                    ruleEngine: ruleEngine,
+                    dnsCacheEntries: (effectiveContext?
+                        .dnsStats?()["entries"] as? NSNumber)?
+                        .intValue
+                        ?? effectiveContext?.dnsStats?()["entries"]
+                            as? Int).utf8),
                 contentType: "text/plain; version=0.0.4")
         case ("POST", "/v1/stop"):
             SharedConfig.saveFeature("capture", enabled: false)
@@ -445,14 +481,28 @@ public enum LocalAPI {
                     + "已关闭抓包；请在 App 内断开",
             ])
         case ("POST", "/v1/ponte/restart"):
-            return .init(status: 400, json: [
-                "error": "Ponte 未启用（iOS 不可用）",
-            ])
+            // Ponte 经 Tailscale 实现：无独立服务进程可
+            // 重启，引擎随连接按需建立/复用；如实回报
+            // 承载状态，不假装已重启。
+            let ponteConfig = Ponte.config(profile: profile)
+            let carrier = Ponte.carrierNode(
+                profile: profile, config: ponteConfig)
+            return .init(
+                status: carrier != nil && ponteConfig.enabled
+                    ? 200 : 400,
+                json: [
+                    "enabled": ponteConfig.enabled,
+                    "carrier": carrier?.name ?? NSNull(),
+                    "note": "Ponte 经 Tailscale 承载，引擎随"
+                        + "连接按需建立，无需重启",
+                ])
         case ("GET", "/v1/capture/filters"):
             return .init(status: 200,
                          json: LocalAPIExtra.captureFilters())
         case ("POST", "/v1/capture/filters"):
-            LocalAPIExtra.saveCaptureFilters(body)
+            if let error = LocalAPIExtra.saveCaptureFilters(body) {
+                return .init(status: 400, json: ["error": error])
+            }
             return .init(status: 200,
                          json: LocalAPIExtra.captureFilters())
         case ("GET", "/v1/capture/sessions"):
@@ -469,8 +519,9 @@ public enum LocalAPI {
                 ] as [String: Any]],
             ])
         case ("GET", "/v1/capture/sessions/requests"):
-            let offset = Int(query["offset"] ?? "") ?? 0
-            let limit = min(500, Int(query["limit"] ?? "") ?? 100)
+            let offset = max(0, Int(query["offset"] ?? "") ?? 0)
+            let limit = min(500, max(0,
+                Int(query["limit"] ?? "") ?? 100))
             let filter = query["filter"]?.lowercased()
             var records = TrafficStore.loadRecords()
             if let filter, !filter.isEmpty {
@@ -500,13 +551,17 @@ public enum LocalAPI {
                              json: ["error": "请求不存在"])
             }
             let type = query["type"] ?? "request"
+            guard type == "request" || type == "response" else {
+                return .init(status: 400,
+                             json: ["error": "type 无效"])
+            }
             let preview = type == "response"
                 ? record.responseBodyPreview
                 : record.requestBodyPreview
             let data = Data((preview ?? "").utf8)
-            let offset = Int(query["offset"] ?? "") ?? 0
-            let length = min(1024 * 1024,
-                             Int(query["length"] ?? "") ?? 512 * 1024)
+            let offset = max(0, Int(query["offset"] ?? "") ?? 0)
+            let length = min(1024 * 1024, max(0,
+                             Int(query["length"] ?? "") ?? 512 * 1024))
             let slice = data.dropFirst(offset).prefix(length)
             return .init(status: 200, json: [
                 "data": Data(slice).base64EncodedString(),
@@ -538,6 +593,17 @@ public enum LocalAPI {
                     "quic://\($0.host):\($0.port)"
                 },
                 "encryptedDisabled": config.encryptedDisabled,
+                "tcp": config.tcpServers.map {
+                    "tcp://\($0.host):\($0.port)"
+                },
+                "useSystemServers": config.useSystemServers,
+                "hijackDNS": config.hijackDNS,
+                "alwaysRealIP": config.alwaysRealIPPatterns,
+                "fakeIP": [
+                    "enabled": config.fakeIPEnabled,
+                    "range": config.fakeIPRange,
+                ] as [String: Any],
+                "issues": config.issues,
             ]
             if let stats = effectiveContext?.dnsStats?() {
                 json["cache"] = stats
@@ -548,6 +614,7 @@ public enum LocalAPI {
                 return tunnelUnavailable("DNS 缓存刷新")
             }
             flush()
+            LocalAPIExtra.recordEvent("dns", message: "flush")
             return .init(status: 200, json: ["ok": true])
         case ("POST", "/v1/test/dns_delay"):
             // 同步测量：对配置的明文 DNS 服务器发一次查询计时。
@@ -574,16 +641,31 @@ public enum LocalAPI {
             ])
         case ("GET", "/v1/modules"):
             let stored = SharedConfig.loadModules()
-            let modules = stored.map {
-                ["name": $0.name, "enabled": $0.enabled,
-                 "type": $0.url == nil ? "local" : "installed",
-                 "path": $0.url ?? "",
-                 "description": "",
-                 "category": "",
-                 "header": [String: String](),
-                 "arguments": [String](),
-                 "updated-at": NSNull(),
-                 "sections": [String: Int](),
+            // 元数据/段落计数/更新时间取真实模块文本
+            // （旧实现恒空串/null，客户端无法展示）。
+            let modules = stored.map { module -> [String: Any] in
+                let meta = ModuleImporter.parseMetadata(module.text)
+                var header: [String: String] = [:]
+                if let v = meta.name { header["name"] = v }
+                if let v = meta.description { header["desc"] = v }
+                if let v = meta.author { header["author"] = v }
+                if let v = meta.category { header["category"] = v }
+                if let v = meta.system { header["system"] = v }
+                if let v = meta.requirement {
+                    header["requirement"] = v
+                }
+                return ["name": module.name,
+                 "enabled": module.enabled,
+                 "type": module.url == nil ? "local" : "installed",
+                 "path": module.url ?? "",
+                 "description": meta.description ?? "",
+                 "category": meta.category ?? "",
+                 "header": header,
+                 "arguments": meta.arguments.keys.sorted(),
+                 "updated-at": ISO8601DateFormatter().string(
+                     from: module.updatedAt),
+                 "sections": ModuleImporter.sectionLineCounts(
+                     module.text),
                 ] as [String: Any]
             }
             return .init(status: 200, json: [
@@ -598,11 +680,21 @@ public enum LocalAPI {
                 return .init(status: 404,
                              json: ["error": "模块不存在"])
             }
+            let meta = ModuleImporter.parseMetadata(module.text)
             return .init(status: 200, json: [
                 "name": module.name,
                 "enabled": module.enabled,
                 "type": module.url == nil ? "local" : "installed",
                 "path": module.url ?? "",
+                "description": meta.description ?? "",
+                "category": meta.category ?? "",
+                "author": meta.author ?? "",
+                "arguments": module.arguments,
+                "argumentDefaults": meta.arguments,
+                "updated-at": ISO8601DateFormatter().string(
+                    from: module.updatedAt),
+                "sections": ModuleImporter.sectionLineCounts(
+                    module.text),
                 "text": module.text,
             ])
         case ("POST", "/v1/modules"):
@@ -634,6 +726,10 @@ public enum LocalAPI {
             }
             SharedConfig.saveModules(modules)
             effectiveContext?.reloadProfile?()
+            LocalAPIExtra.recordEvent(
+                "modules",
+                message: changes.map { "\($0.key)=\($0.value)" }
+                    .sorted().joined(separator: ", "))
             return .init(status: 200, json: ["ok": true])
         case ("GET", "/v1/scripting"):
             let scripts = profile.scripts.map {
@@ -719,17 +815,24 @@ public enum LocalAPI {
         case ("GET", "/v1/external_resources"):
             let urls = RemoteResources.remoteResourceURLs(
                 profile: profile)
+            let policyPaths = Set(profile.groups
+                .compactMap(\.policyPath))
             let defines = urls.map { url -> [String: Any] in
                 let key = Insecure.MD5.hash(data: Data(url.utf8))
                     .map { String(format: "%02x", $0) }.joined()
+                let cached = RemoteResources.cachedResource(
+                    for: url)
                 return [
                     "path": url,
-                    "type": "ruleset",
+                    "type": policyPaths.contains(url)
+                        ? "policy-path" : "ruleset",
                     "key": key,
                     "local": !url.hasPrefix("http"),
-                    "ready": RemoteResources.cachedText(for: url)
-                        != nil,
-                    "updatedAt": NSNull(),
+                    "ready": cached != nil,
+                    "updatedAt": cached.map {
+                        ISO8601DateFormatter().string(
+                            from: $0.fetchedAt) as Any
+                    } ?? NSNull(),
                     "updating": false,
                     "fromModule": false,
                 ]
@@ -752,8 +855,26 @@ public enum LocalAPI {
                 return .init(status: 404,
                              json: ["error": "资源不存在"])
             }
-            effectiveContext?.reloadProfile?()
-            return .init(status: 200, json: result)
+            // 真刷新经隧道上下文异步下载并重新应用缓存；
+            // 无隧道上下文如实 503（旧实现不下载直接
+            // 回 success，客户端以为已更新）。
+            guard let refresh = effectiveContext?
+                    .refreshExternalResources,
+                  refresh(key, profile) else {
+                return tunnelUnavailable("外部资源更新")
+            }
+            LocalAPIExtra.recordEvent(
+                "external_resources",
+                message: "update key=\(key)")
+            return .init(status: 200, json: result.mapValues {
+                _ in "updating"
+            })
+        case ("GET", "/v1/mcp"), ("DELETE", "/v1/mcp"):
+            // Streamable HTTP 无状态实现不支持服务端
+            // SSE 流/会话删除，明确 405 而非 404。
+            return .init(status: 405, json: [
+                "error": "MCP 端点仅支持 POST",
+            ])
         case ("POST", "/v1/mcp"):
             guard profile.generalBool("http-api-mcp") else {
                 return .init(status: 403, json: [

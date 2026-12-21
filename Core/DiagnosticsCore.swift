@@ -39,12 +39,19 @@ public struct DNSResolutionRecord: Codable, Equatable, Sendable {
                 answers: [String] = [],
                 elapsedMs: Int,
                 timestamp: Date = Date()) {
-        self.domain = domain.lowercased()
-        self.queryType = queryType.uppercased()
+        var normalized = domain.lowercased()
+            .trimmingCharacters(in: .whitespaces)
+        while normalized.hasSuffix(".") {
+            normalized = String(normalized.dropLast())
+        }
+        self.domain = String(normalized.prefix(253))
+        self.queryType = String(queryType.uppercased().prefix(16))
         self.source = source
-        self.upstream = upstream
-        self.answers = answers
-        self.elapsedMs = elapsedMs
+        self.upstream = upstream.map { String($0.prefix(128)) }
+        self.answers = answers.prefix(8).map {
+            String($0.prefix(128))
+        }
+        self.elapsedMs = min(max(0, elapsedMs), 600_000)
         self.timestamp = timestamp
     }
 }
@@ -59,9 +66,18 @@ public enum DNSResolutionLog {
     }
 
     public static func record(_ entry: DNSResolutionRecord) {
+        recordBatch([entry])
+    }
+
+    /// 整批追加：一次读-改-写（DNSService 后台
+    /// flush 每波至多 64 条，此前逐条全量 JSON
+    /// 读改写 64 次）。
+    public static func recordBatch(
+        _ batch: [DNSResolutionRecord]) {
+        guard !batch.isEmpty else { return }
         SharedFileCoordinator.withLock {
             var entries = loadLocked()
-            entries.append(entry)
+            entries.append(contentsOf: batch)
             if entries.count > capacity {
                 entries.removeFirst(entries.count - capacity)
             }
@@ -74,7 +90,9 @@ public enum DNSResolutionLog {
     /// 最新在前。
     public static func load(limit: Int = capacity)
         -> [DNSResolutionRecord] {
-        Array(loadLocked().suffix(limit).reversed())
+        // 负数 limit 旧实现 suffix(-1) 直接陷阱崩溃。
+        Array(loadLocked().suffix(
+            min(max(0, limit), capacity)).reversed())
     }
 
     public static func clear() {
@@ -102,9 +120,16 @@ public enum DNSResolutionLog {
                 .append(entry.elapsedMs)
         }
         return grouped.map { source, values in
+            // Double 累加防 Int 溢出；同数按来源名
+            // 定序，诊断页不随字典序跳动。
             (source, values.count,
-             Double(values.reduce(0, +)) / Double(values.count))
-        }.sorted { $0.count > $1.count }
+             values.reduce(0.0) { $0 + Double($1) }
+                 / Double(values.count))
+        }.sorted {
+            $0.count != $1.count
+                ? $0.count > $1.count
+                : $0.source.rawValue < $1.source.rawValue
+        }
     }
 }
 
@@ -153,6 +178,12 @@ public enum NATClassifier {
     public static func classify(
         _ observations: NATProbeObservations) -> NATType {
         guard observations.stunReachable else { return .blocked }
+        // 矛盾观测（无 NAT 却随目的变化）如实未知，
+        // 不硬套分类。
+        if observations.mappedEqualsLocal == true,
+           observations.mappingChangesWithDestination == true {
+            return .unknown
+        }
         if observations.mappedEqualsLocal == true {
             // 无 NAT 但过滤仍可能挡不同来源：防火墙型。
             if observations.receivesFromDifferentIP == false {
@@ -226,6 +257,13 @@ public enum DNSLeakChecker {
         expectedCountryName: String? = nil,
         expectedExactMatch: Bool = false)
         -> DNSLeakAssessment {
+        // 去重 + 丢空 IP：同一解析器重复上报不放大
+        // 证据，空串不参与比对。
+        var seenIPs: Set<String> = []
+        let observed = observed.filter {
+            !$0.ip.trimmingCharacters(in: .whitespaces).isEmpty
+                && seenIPs.insert($0.ip).inserted
+        }
         guard !observed.isEmpty else {
             return DNSLeakAssessment(
                 verdict: .inconclusive,
@@ -251,8 +289,9 @@ public enum DNSLeakChecker {
         }
         // 服务商 ASN 匹配：anycast 出口 IP 不同但归属
         // 预期服务商，视为走了配置上游。
+        // 过短关键词（<3）子串匹配误报率高，丢弃。
         let keywords = expectedProviderKeywords
-            .map { $0.lowercased() }.filter { !$0.isEmpty }
+            .map { $0.lowercased() }.filter { $0.count >= 3 }
         if !keywords.isEmpty,
            observed.allSatisfy({ resolver in
                guard let asn = resolver.asn?.lowercased()
@@ -415,6 +454,8 @@ public enum NetworkDiagnostics {
             add("VPN 连接", .unknown, "未测")
         }
         switch input.nodeLatencyMs {
+        case .some(let ms) where ms < 0:
+            add("节点延迟", .unknown, "数据无效（负值）")
         case .some(let ms) where ms <= 300:
             add("节点延迟", .pass, "\(ms) ms")
         case .some(let ms) where ms <= 800:
@@ -425,6 +466,8 @@ public enum NetworkDiagnostics {
             add("节点延迟", .unknown, "未测")
         }
         switch input.dnsElapsedMs {
+        case .some(let ms) where ms < 0:
+            add("DNS 解析", .unknown, "数据无效（负值）")
         case .some(let ms) where ms <= 200:
             add("DNS 解析", .pass, dnsDetail(input, ms: ms))
         case .some(let ms) where ms <= 1000:

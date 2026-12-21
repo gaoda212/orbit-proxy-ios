@@ -21,7 +21,9 @@ public enum LatencyMode: String, CaseIterable, Sendable {
 /// 节点延迟测速（App 与 Tunnel 扩展共用），供 url-test / fallback 选优。
 /// 两种模式见 LatencyMode；模式由 SharedConfig.latencyMode() 决定，
 /// url-test/fallback 周期测速与 App 手动测速共用同一选择。
-/// HTTP 模式测试 URL 取策略组 url=（未写用 defaultTestURL）；
+/// HTTP 模式测试 URL 按手册解析：节点 test-url >
+/// [General] proxy-test-url/internet-test-url > 默认；
+/// 组行旧参数 url= 无效果。
 /// 仅支持 http:// 测试地址——经代理字节流之上无公开 API 再套 TLS，
 /// https 测试地址在 HTTP 模式下测速失败（配置校验会警告），
 /// DIRECT 节点除外（可直连 TLS）。
@@ -102,8 +104,9 @@ public enum LatencyTester {
         }
     }
 
-    /// HTTP 模式默认测试地址（generate_204，无 body、响应快）。
-    public static let defaultTestURL = "http://www.gstatic.com/generate_204"
+    /// 手册默认测试地址（proxy-test-url 与
+    /// internet-test-url 缺省均为 http://bing.com/）。
+    public static let defaultTestURL = "http://bing.com/"
 
     /// 解析实际测试 URL：组配置优先，空/非法回退默认。
     public static func resolveTestURL(groupURL: String?) -> String {
@@ -187,18 +190,33 @@ public enum LatencyTester {
         var path = url.path.isEmpty ? "/" : url.path
         if let query = url.query { path += "?" + query }
         let hostHeader = url.port.map { "\(host):\($0)" } ?? host
-        let request = "GET \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\n"
+        // 手册：HTTP HEAD 测速；第一轮建连、第二轮在复用
+        // 连接上再发 HEAD，报告第二轮耗时（近似纯 RTT，
+        // 不含握手）。不支持复用时回退第一轮全程耗时。
+        let request = "HEAD \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\n"
             + "User-Agent: Orbit-LatencyTest\r\n"
-            + "Connection: close\r\n\r\n"
-        do {
-            let status = try await withTimeout(
+            + "Connection: keep-alive\r\n\r\n"
+        func round() async throws -> Int {
+            try await withTimeout(
                 max(0.5, clamped - Date().timeIntervalSince(start)),
                 onTimeout: { stream.cancel() }) {
                 try await stream.send(Data(request.utf8))
                 return try await readHTTPStatus(stream: stream)
             }
+        }
+        do {
+            let status = try await round()
             guard (200...399).contains(status) else { return nil }
-            return max(1, Int(Date().timeIntervalSince(start) * 1000))
+            let firstMs = max(
+                1, Int(Date().timeIntervalSince(start) * 1000))
+            let secondStart = Date()
+            if let second = try? await round(),
+               (200...399).contains(second) {
+                return max(
+                    1, Int(Date().timeIntervalSince(secondStart)
+                        * 1000))
+            }
+            return firstMs
         } catch {
             return nil
         }
@@ -258,9 +276,13 @@ public enum LatencyTester {
     /// 并发测一批节点，只保留成功者（节点名 -> 毫秒）。
     /// 并发上限 16：订阅节点可能很多，避免同时开几百条连接耗尽
     /// 文件描述符 / 扩展内存；分批执行，批内并发。
-    public static func testNodes(_ nodes: [ProxyNode], timeout: TimeInterval = 5,
-                                 mode: LatencyMode? = nil,
-                                 testURL: String? = nil) async -> [String: Int] {
+    public static func testNodes(
+        _ nodes: [ProxyNode], timeout: TimeInterval = 5,
+        mode: LatencyMode? = nil,
+        testURL: String? = nil,
+        urlForNode: (@Sendable (ProxyNode) -> String?)? = nil,
+        timeoutForNode: (@Sendable (ProxyNode) -> TimeInterval)? = nil
+    ) async -> [String: Int] {
         let mode = mode ?? SharedConfig.latencyMode()
         // 按名去重（同名节点只测一次），保持原顺序。
         var seen = Set<String>()
@@ -275,8 +297,11 @@ public enum LatencyTester {
             await withTaskGroup(of: (String, Int?).self) { group in
                 for node in batch {
                     group.addTask {
-                        (node.name, await test(node: node, timeout: timeout,
-                                               mode: mode, testURL: testURL))
+                        (node.name, await test(
+                            node: node,
+                            timeout: timeoutForNode?(node) ?? timeout,
+                            mode: mode,
+                            testURL: urlForNode?(node) ?? testURL))
                     }
                 }
                 for await (name, latency) in group {
@@ -316,20 +341,28 @@ public enum LatencyTester {
     }
 
     /// 测一个策略组的全部成员节点，只保留成功者。
-    /// 超时取组配置 timeout（秒），未配置默认 5 秒。
+    /// 手册解析顺序：测试 URL = 节点 test-url >
+    /// [General] proxy-test-url（代理）/internet-test-url
+    /// （直连类）> http://bing.com/；组行旧参数 url=
+    /// 无效果。单测超时 = 节点 test-timeout >
+    /// [General] test-timeout > 5 秒（直连类 10 秒）；
+    /// 组 timeout 只是候选延迟过滤，不是测速超时。
     public static func testGroup(_ group: ProxyGroup, profile: Profile) async -> [String: Int] {
-        // 测试 URL 解析顺序：组 url/test-url > [General] proxy-test-url
-        // > internet-test-url > 内置 generate_204。
-        let testURL = group.testURL
-            ?? profile.general["proxy-test-url"]
-            ?? profile.general["internet-test-url"]
-        let generalTimeout = profile.general["test-timeout"]
+        let general = profile.general
+        let generalTimeout = general["test-timeout"]
             .flatMap { TimeInterval($0) }
-        let timeout = TimeInterval(group.timeout ?? 0) > 0
-            ? TimeInterval(group.timeout ?? 5)
-            : (generalTimeout ?? 5)
-        return await testNodes(expandedNodes(of: group, profile: profile),
-                               timeout: timeout, testURL: testURL)
+        return await testNodes(
+            expandedNodes(of: group, profile: profile),
+            timeout: generalTimeout ?? 5,
+            urlForNode: { node in
+                node.kind == .direct
+                    ? general["internet-test-url"]
+                    : general["proxy-test-url"]
+            },
+            timeoutForNode: { node in
+                generalTimeout
+                    ?? (node.kind == .direct ? 10 : 5)
+            })
     }
 
     // MARK: - 共享存储（App Group UserDefaults，App 与 Tunnel 互通）

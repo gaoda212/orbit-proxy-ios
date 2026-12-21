@@ -455,7 +455,19 @@ public enum SurgeParser {
                 }
             case "proxy":
                 if let node = parseProxy(line, lineNo: lineNo, issues: &issues) {
-                    if !seenProxyNames.insert(node.name).inserted {
+                    // 手册：重定义 DIRECT 静默忽略；重定义
+                    // 其它内置策略名是配置错误，跳过该行。
+                    let upperName = node.name.uppercased()
+                    if upperName == "DIRECT" {
+                        // silently ignored
+                    } else if ["CELLULAR", "CELLULAR-ONLY",
+                               "HYBRID", "NO-HYBRID", "REJECT",
+                               "REJECT-DROP", "REJECT-NO-DROP",
+                               "REJECT-TINYGIF"].contains(upperName) {
+                        issues.append(.init(
+                            level: .error, line: lineNo,
+                            message: "节点名 \(node.name) 是内置策略名，不能重定义"))
+                    } else if !seenProxyNames.insert(node.name).inserted {
                         issues.append(.init(level: .error, line: lineNo, message: "代理名重复：\(node.name)"))
                     } else { profile.proxies.append(node) }
                 }
@@ -1404,6 +1416,7 @@ public enum SurgeParser {
         var policyPath: String?, timeout: Int?, tolerance: Int?, updateInterval: Int?
         var options: [String: String] = [:]
         var conditions: [String: String] = [:]
+        var conditionOrder: [String] = []
         let parameterKeys: Set<String> = [
             "url", "test-url", "interval", "policy-path", "update-interval",
             "timeout", "tolerance", "persistent", "policy-regex-filter",
@@ -1427,10 +1440,16 @@ public enum SurgeParser {
                 let value = unquote(String(p[p.index(after: e)...])
                     .trimmingCharacters(in: .whitespaces))
                 if kind == .subnet, !parameterKeys.contains(lowerKey) {
-                    // subnet 条件：default / TYPE:WIFI / SSID:x / BSSID:x /
-                    // ROUTER:x / MCCMNC:x，值是策略名。
-                    conditions[lowerKey == "default"
-                        ? "default" : key] = value
+                    // subnet 条件：default / cellular（旧）/
+                    // TYPE:WIFI / SSID:x / BSSID:x / ROUTER:x /
+                    // MCCMNC:x / 裸值，值是策略名。声明序
+                    // 另存（手册首命中），重复键后写覆盖。
+                    let conditionKey = ["default", "cellular"]
+                        .contains(lowerKey) ? lowerKey : key
+                    if conditions[conditionKey] == nil {
+                        conditionOrder.append(conditionKey)
+                    }
+                    conditions[conditionKey] = value
                     if !members.contains(value) { members.append(value) }
                     continue
                 }
@@ -1469,6 +1488,9 @@ public enum SurgeParser {
                 }
             } else if kind == .subnet {
                 // 无条件成员视为 default。
+                if conditions["default"] == nil {
+                    conditionOrder.append("default")
+                }
                 conditions["default"] = p
                 if !members.contains(p) { members.append(p) }
             } else {
@@ -1490,7 +1512,8 @@ public enum SurgeParser {
                           testURL: testURL, interval: interval, policyPath: policyPath,
                           timeout: timeout, tolerance: tolerance,
                           updateInterval: updateInterval,
-                          options: options, conditions: conditions)
+                          options: options, conditions: conditions,
+                          conditionOrder: conditionOrder)
     }
 
     /// 例：DOMAIN-SUFFIX,google.com,Proxy / IP-CIDR,192.168.0.0/16,DIRECT,no-resolve / FINAL,Proxy
@@ -1796,6 +1819,17 @@ public enum SurgeParser {
             profile.mitm.options["enable"] = v.lowercased()
         case "hostname":
             profile.mitm.hostnames = splitCSV(v)
+            // hostname-disabled 可能写在 hostname 之前：
+            // 两键任一顺序都须生效（手册：disabled 条目
+            // 从生效 hostname 列表移除）。
+            if let disabledRaw = profile.mitm
+                .options["hostname-disabled"] {
+                let disabled = Set(splitCSV(disabledRaw)
+                    .map { $0.lowercased() })
+                profile.mitm.hostnames.removeAll {
+                    disabled.contains($0.lowercased())
+                }
+            }
             if profile.mitm.options["enable"] == nil {
                 profile.mitm.enabled = true
             }
@@ -1814,14 +1848,33 @@ public enum SurgeParser {
     ///                 ^https?://ads\.example\.com/ - reject
     static func parseURLRewrite(_ line: String, lineNo: Int,
                                 issues: inout [ProfileIssue]) -> URLRewriteRule? {
-        let parts = line.split(separator: " ").map(String.init)
-        guard parts.count >= 3 else {
+        // 手册三段形 pattern replacement type；type 省略
+        // 时为 header（透明重写）；两段形 pattern reject*
+        // 亦接受（replacement 为占位）。pattern/replacement
+        // 可双引号包裹（含空格时）。
+        let parts = splitWhitespaceRespectingQuotes(line)
+            .map { unquote($0) }
+        let rejectActions = ["reject", "reject-200", "reject-img",
+                             "reject-dict", "reject-tinygif",
+                             "reject-array"]
+        let known = ["header", "302", "307"] + rejectActions
+        guard parts.count >= 2 else {
             issues.append(.init(level: .error, line: lineNo,
-                                message: "URL Rewrite 格式应为 正则 替换 动作：\(line)")); return nil
+                                message: "URL Rewrite 格式应为 正则 替换 [动作]：\(line)")); return nil
+        }
+        if parts.count == 2 {
+            if rejectActions.contains(parts[1].lowercased()) {
+                return URLRewriteRule(pattern: parts[0],
+                                      replacement: "-",
+                                      action: parts[1].lowercased(),
+                                      raw: line)
+            }
+            return URLRewriteRule(pattern: parts[0],
+                                  replacement: parts[1],
+                                  action: "header", raw: line)
         }
         let action = parts[2].lowercased()
-        if !["302", "307", "reject", "reject-200", "reject-img",
-             "reject-dict", "reject-tinygif", "reject-array"].contains(action) {
+        if !known.contains(action) {
             issues.append(.init(level: .warning, line: lineNo,
                                 message: "URL Rewrite 未知动作 \(action)，运行时将忽略该行"))
         }
@@ -1835,28 +1888,58 @@ public enum SurgeParser {
     /// 值可含空格（取 header 名之后全部）。
     static func parseHeaderRewrite(_ line: String, lineNo: Int,
                                    issues: inout [ProfileIssue]) -> HeaderRewriteRule? {
-        let parts = line.split(separator: " ", maxSplits: 4).map(String.init)
-        guard parts.count >= 4 else {
+        // 手册：阶段可省略（= http-request，旧版兼容）；
+        // 操作 header-add/header-del/header-replace/
+        // header-replace-regex（后者多一个替换模板参数，
+        // 模板可含空格取剩余全部）。
+        var rest = line
+        var phase = "http-request"
+        let firstWord = line.split(separator: " ").first
+            .map { $0.lowercased() } ?? ""
+        if ["http-request", "http-response"].contains(firstWord) {
+            phase = firstWord
+            rest = String(line.dropFirst(firstWord.count))
+                .trimmingCharacters(in: .whitespaces)
+        }
+        let parts = rest.split(separator: " ", maxSplits: 3)
+            .map(String.init)
+        guard parts.count >= 3 else {
             issues.append(.init(level: .error, line: lineNo,
-                                message: "Header Rewrite 格式应为 阶段 URL正则 操作 头名 [值]：\(line)"))
+                                message: "Header Rewrite 格式应为 [阶段] URL正则 操作 头名 [值]：\(line)"))
             return nil
         }
-        let phase = parts[0].lowercased(), op = parts[2].lowercased()
-        if !["http-request", "http-response"].contains(phase) {
-            issues.append(.init(level: .error, line: lineNo,
-                                message: "Header Rewrite 阶段应为 http-request/http-response：\(line)")); return nil
-        }
-        if !["header-add", "header-del", "header-replace"].contains(op) {
+        let op = parts[1].lowercased()
+        if !["header-add", "header-del", "header-replace",
+             "header-replace-regex"].contains(op) {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "Header Rewrite 操作不支持：\(op)")); return nil
         }
-        if op != "header-del", parts.count < 5 {
+        if op != "header-del", parts.count < 4 {
             issues.append(.init(level: .error, line: lineNo,
                                 message: "Header Rewrite \(op) 需要值：\(line)")); return nil
         }
-        return HeaderRewriteRule(phase: phase, pattern: parts[1], operation: op,
-                                 headerName: parts[3],
-                                 headerValue: parts.count >= 5 ? parts[4] : nil, raw: line)
+        var value: String?
+        var template: String?
+        if op == "header-replace-regex", parts.count >= 4 {
+            // 值段 = 查找正则 + 空格 + 替换模板（模板可含空格）。
+            let tail = parts[3]
+            guard let space = tail.firstIndex(of: " ") else {
+                issues.append(.init(level: .error, line: lineNo,
+                                    message: "Header Rewrite header-replace-regex 需要查找正则与替换模板：\(line)"))
+                return nil
+            }
+            value = unquote(String(tail[..<space]))
+            template = unquote(String(tail[tail.index(after: space)...])
+                .trimmingCharacters(in: .whitespaces))
+        } else if parts.count >= 4 {
+            value = unquote(parts[3])
+        }
+        return HeaderRewriteRule(phase: phase,
+                                 pattern: unquote(parts[0]),
+                                 operation: op,
+                                 headerName: parts[2],
+                                 headerValue: value,
+                                 replaceTemplate: template, raw: line)
     }
 
     /// [Script] 例：
@@ -2062,7 +2145,19 @@ public enum SurgeParser {
                                         message: "Map Local update-interval 应为整数秒：\(line)"))
                 }
             case "headers", "header":
-                for item in value.split(separator: "|") {
+                // 手册：值无冒号时为 base64 编码的逐行头
+                // （每行 Name: Value）；有冒号为竖线分隔形。
+                var headerText = value
+                if !value.contains(":"),
+                   let decoded = Data(base64Encoded: value),
+                   let text = String(data: decoded,
+                                     encoding: .utf8) {
+                    headerText = text
+                        .components(separatedBy: .newlines)
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "|")
+                }
+                for item in headerText.split(separator: "|") {
                     let pair = item.split(separator: ":", maxSplits: 1)
                     if pair.count == 2 {
                         headers[String(pair[0]).trimmingCharacters(in: .whitespaces)] =
@@ -2274,7 +2369,8 @@ public enum SurgeParser {
                     timeout: group.timeout,
                     tolerance: group.tolerance,
                     updateInterval: group.updateInterval,
-                    options: options, conditions: group.conditions)
+                    options: options, conditions: group.conditions,
+                    conditionOrder: group.conditionOrder)
             }
         }
         // 规则策略重组：FINAL,香港,01 的后段被存成
@@ -2344,7 +2440,8 @@ public enum SurgeParser {
                 options: group.options,
                 conditions: group.conditions.mapValues {
                     rename[$0] ?? $0
-                })
+                },
+                conditionOrder: group.conditionOrder)
         }
         profile.rules = profile.rules.map { rule in
             guard let target = rename[rule.policy] else {
@@ -2362,7 +2459,8 @@ public enum SurgeParser {
     static func validate(_ p: Profile) -> [ProfileIssue] {
         var issues: [ProfileIssue] = []
         let builtinNames: Set<String> = [
-            "DIRECT", "CELLULAR", "REJECT", "REJECT-TINYGIF",
+            "DIRECT", "CELLULAR", "CELLULAR-ONLY", "HYBRID",
+            "NO-HYBRID", "REJECT", "REJECT-TINYGIF",
             "REJECT-DICT", "REJECT-200", "REJECT-DROP",
             "REJECT-NO-DROP", "REJECT-IMG",
         ]
@@ -2373,6 +2471,9 @@ public enum SurgeParser {
         func isKnownPolicy(_ name: String) -> Bool {
             names.contains(name)
                 || builtinNames.contains(name.uppercased())
+                // Ponte DEVICE:<name>（手册）：承载校验见
+                // Ponte.validationIssues，此处不误报不存在。
+                || Ponte.isDevicePolicy(name)
         }
 
         // 重名：节点/组各自重复已在解析时报错并丢弃后者；此处补
@@ -2383,8 +2484,11 @@ public enum SurgeParser {
             issues.append(.init(level: .error, line: 0,
                                 message: "策略组名与节点名冲突：\(g.name)（请改名其一）"))
         }
+        // DIRECT 重定义手册为静默忽略（解析期已丢弃），
+        // 程序化构造的同名节点同样不报错、被内置遮蔽。
         for node in p.proxies
-        where builtinNames.contains(node.name.uppercased()) {
+        where node.name.uppercased() != "DIRECT"
+            && builtinNames.contains(node.name.uppercased()) {
             issues.append(.init(level: .error, line: 0,
                                 message: "节点名 \(node.name) 是保留策略名，不能重定义"))
         }
@@ -2426,6 +2530,49 @@ public enum SurgeParser {
                             + "\(key)=\(value) 无效（应为 "
                             + "\(range.lowerBound)..."
                             + "\(range.upperBound)）"))
+                }
+            }
+            // policy-priority 乘数须为正（手册：0/负值拒绝）。
+            if let priority = g.options["policy-priority"] {
+                for entry in priority.split(separator: ";") {
+                    let text = entry.trimmingCharacters(
+                        in: .whitespaces)
+                    guard let colon = text.lastIndex(of: ":"),
+                          let factor = Double(text[
+                              text.index(after: colon)...]
+                              .trimmingCharacters(
+                                  in: .whitespaces))
+                    else { continue }
+                    if factor <= 0 || !factor.isFinite {
+                        issues.append(.init(
+                            level: .error, line: 0,
+                            message: "策略组 \(g.name) "
+                                + "policy-priority 乘数须为正数："
+                                + "\(text)"))
+                    }
+                }
+            }
+            // subnet 组仅支持 hidden/icon-url/category 与
+            // 条件表（手册），其余通用组参数不生效。
+            if g.kind == .subnet {
+                if g.policyPath != nil {
+                    issues.append(.init(
+                        level: .warning, line: 0,
+                        message: "subnet 组 \(g.name) 不支持 "
+                            + "policy-path，已忽略"))
+                }
+                for key in ["include-all-proxies",
+                            "include-other-group",
+                            "policy-regex-filter",
+                            "policy-regex-exclude-filter",
+                            "no-alert", "underlying-proxy",
+                            "external-policy-modifier",
+                            "external-policy-name-prefix"]
+                where g.options[key] != nil {
+                    issues.append(.init(
+                        level: .warning, line: 0,
+                        message: "subnet 组 \(g.name) 不支持 "
+                            + "\(key)，已忽略"))
                 }
             }
         }
@@ -2485,6 +2632,81 @@ public enum SurgeParser {
                 level: .warning, line: 0,
                 message: "[General] \(key)=true 在 iOS 上"
                     + "不支持，运行时忽略"))
+        }
+        // [General] 枚举/数值键校验（手册值域）：非法值
+        // 明确报错，不静默回退默认。
+        if let raw = p.general["ipv6-vif"], !raw.isEmpty,
+           !["disabled", "auto", "always", "off"].contains(
+               raw.trimmingCharacters(in: .whitespaces)
+                   .lowercased()) {
+            issues.append(.init(
+                level: .error, line: 0,
+                message: "[General] ipv6-vif=\(raw) 无效"
+                    + "（应为 disabled/auto/always）"))
+        }
+        if let raw = p.general[
+            "udp-policy-not-supported-behaviour"],
+           !raw.isEmpty,
+           !["REJECT", "DIRECT"].contains(
+               raw.trimmingCharacters(in: .whitespaces)
+                   .uppercased()) {
+            issues.append(.init(
+                level: .error, line: 0,
+                message: "[General] "
+                    + "udp-policy-not-supported-behaviour=\(raw) "
+                    + "无效（应为 REJECT/DIRECT）"))
+        }
+        if let raw = p.general["compatibility-mode"],
+           !raw.isEmpty,
+           Int(raw.trimmingCharacters(in: .whitespaces))
+               .map({ !(0...5).contains($0) }) ?? true {
+            issues.append(.init(
+                level: .error, line: 0,
+                message: "[General] compatibility-mode=\(raw) "
+                    + "无效（应为 0-5 整数）"))
+        }
+        for key in ["wifi-access-http-port",
+                    "wifi-access-socks5-port"] {
+            if let raw = p.general[key], !raw.isEmpty,
+               Int(raw.trimmingCharacters(in: .whitespaces))
+                   .map({ !(1...65535).contains($0) }) ?? true {
+                issues.append(.init(
+                    level: .error, line: 0,
+                    message: "[General] \(key)=\(raw) 无效"
+                        + "（应为 1-65535 端口）"))
+            }
+        }
+        if let raw = p.general["test-timeout"], !raw.isEmpty,
+           Double(raw.trimmingCharacters(in: .whitespaces))
+               .map({ $0 <= 0 || $0 > 300 }) ?? true {
+            issues.append(.init(
+                level: .error, line: 0,
+                message: "[General] test-timeout=\(raw) 无效"
+                    + "（应为 0-300 秒的数字）"))
+        }
+        if let raw = p.general["proxy-test-udp"], !raw.isEmpty {
+            let parts = raw.split(separator: "@")
+            if parts.count != 2
+                || !GeoIPDatabase.isIPAddress(
+                    String(parts[1]).trimmingCharacters(
+                        in: .whitespaces)) {
+                issues.append(.init(
+                    level: .error, line: 0,
+                    message: "[General] proxy-test-udp=\(raw) "
+                        + "无效（应为 hostname@ipv4）"))
+            }
+        }
+        // Mac 专属 [General] 键：iOS 运行时忽略，明确警告。
+        for key in ["http-listen", "socks5-listen",
+                    "set-system-socks-proxy", "read-etc-hosts",
+                    "always-raw-tcp-keywords", "show-error-page",
+                    "subnet-exp-wifi-always-match",
+                    "vif-lockdown"]
+        where p.general[key] != nil {
+            issues.append(.init(
+                level: .warning, line: 0,
+                message: "[General] \(key) 为 Surge Mac 专属，"
+                    + "iOS 运行时忽略"))
         }
         // block-quic 值校验（[General] 与每策略）：非法值
         // 明确报错，不静默当 auto/per-policy。执行语义在
@@ -2618,7 +2840,7 @@ public enum SurgeParser {
             case "DEVICE-NAME", "MAC-ADDRESS":
                 issues.append(.init(
                     level: .warning, line: 0,
-                    message: "\(r.type) 在 iOS 无公开 API 取得设备标识，永不命中：\(r.raw)"))
+                    message: "\(r.type) 仅当入站上下文提供设备标识时命中，iOS 本机流量取不到、不命中：\(r.raw)"))
             case "USER-AGENT":
                 issues.append(.init(
                     level: .warning, line: 0,
@@ -2705,18 +2927,35 @@ public enum SurgeParser {
                 }
                 continue
             }
+            if section == "ponte" {
+                // Ponte 经 Tailscale 实现（Core/Ponte.swift）：
+                // 承载节点/别名/中继键校验在此统一报告。
+                for issue in Ponte.validationIssues(profile: p) {
+                    issues.append(.init(
+                        level: issue.isError ? .error : .warning,
+                        line: 0, message: issue.message))
+                }
+                continue
+            }
             let note: String
             switch section {
             case "dhcp":
                 note = "[DHCP] 为 Mac 网关模式功能，iOS 扩展无法提供 DHCP 服务，已保留原文不生效"
-            case "ponte":
-                note = "[Ponte] 设备间访问需双端 Ponte 服务，本实现未提供，已保留原文不生效"
             case "snell server":
                 note = "[Snell Server] 内置服务端未运行（iOS 扩展监听局域网受限），已保留原文"
             default:
                 note = "[\(section)] 已保留原文"
             }
             issues.append(.init(level: .warning, line: 0, message: note))
+        }
+        // 无 [Ponte] 段但规则/组用了 DEVICE:：同样校验
+        // 承载 tailscale 节点（有段时已在上方报告）。
+        if p.serverSections["ponte"] == nil {
+            for issue in Ponte.validationIssues(profile: p) {
+                issues.append(.init(
+                    level: issue.isError ? .error : .warning,
+                    line: 0, message: issue.message))
+            }
         }
 
         for rule in p.urlRewrites {
@@ -2751,16 +2990,10 @@ public enum SurgeParser {
                                 message: "[MITM] ca-p12 未写 ca-passphrase，将按空口令尝试导入"))
         }
 
-        // url-test/fallback 的 https 测试 URL：经代理无法再套 TLS，
-        // HTTP 测速模式下该组测速会失败（TCP 模式不受影响）。
-        for g in p.groups where g.kind != .select {
-            if let url = g.testURL,
-               url.lowercased().hasPrefix("https://") {
-                issues.append(.init(
-                    level: .warning, line: 0,
-                    message: "策略组 \(g.name) 的测试 URL 为 https，HTTP 测速模式经代理无法再套 TLS，请改用 http generate_204 地址"))
-            }
-        }
+        // 组行 url=/test-url= 为旧参数，手册明确无效果：
+        // 测试 URL 按节点 test-url > [General]
+        // proxy-test-url/internet-test-url 解析
+        // （LatencyTester.testGroup），此处不警告。
         // 新组类型与段落的校验提示。
         for g in p.groups {
             switch g.kind {
@@ -2776,7 +3009,7 @@ public enum SurgeParser {
                         || upper.hasPrefix("MCCMNC:") {
                         issues.append(.init(
                             level: .warning, line: 0,
-                            message: "subnet 组 \(g.name) 条件 \(condition) 在 iOS 无公开 API 可靠判定，运行时不命中（SSID/BSSID/TYPE/default 可用，SSID 需 wifi-info entitlement）"))
+                            message: "subnet 组 \(g.name) 条件 \(condition) 依赖网关/运营商快照，取不到时不命中（ROUTER 取 NWPath 网关、MCCMNC 取 CoreTelephony）"))
                     }
                 }
             case .loadBalance:

@@ -110,7 +110,12 @@ struct ToggleOrbitIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let managers = try await NETunnelProviderManager
             .loadAllFromPreferences()
-        guard let manager = managers.first else {
+        guard let manager = managers.first(where: {
+            ($0.protocolConfiguration
+                as? NETunnelProviderProtocol)?
+                .providerBundleIdentifier
+                == SharedConstants.tunnelBundleID
+        }) else {
             return .result(dialog: "Orbit VPN 配置不存在，请先在 App 内连接一次。")
         }
         if connect {
@@ -134,7 +139,11 @@ struct OrbitStatusIntent: AppIntent {
         let managers = try await NETunnelProviderManager
             .loadAllFromPreferences()
         let connected = managers.contains {
-            $0.connection.status == .connected
+            ($0.protocolConfiguration
+                as? NETunnelProviderProtocol)?
+                .providerBundleIdentifier
+                == SharedConstants.tunnelBundleID
+                && $0.connection.status == .connected
         }
         let profile = OrbitIntentSupport.currentProfile()
         let node = OrbitIntentSupport.currentNodeName(

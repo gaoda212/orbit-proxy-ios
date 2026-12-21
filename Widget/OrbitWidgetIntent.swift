@@ -20,7 +20,12 @@ struct ToggleOrbitWidgetIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         let managers = try await NETunnelProviderManager
             .loadAllFromPreferences()
-        if let manager = managers.first {
+        if let manager = managers.first(where: {
+            ($0.protocolConfiguration
+                as? NETunnelProviderProtocol)?
+                .providerBundleIdentifier
+                == SharedConstants.tunnelBundleID
+        }) {
             switch manager.connection.status {
             case .connected, .connecting, .reasserting:
                 manager.connection.stopVPNTunnel()

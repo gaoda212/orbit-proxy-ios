@@ -197,26 +197,58 @@ enum LocalAPIExtra {
         ]
     }
 
-    static func saveCaptureFilters(_ body: [String: Any]) {
+    /// 保存 capture filters；字段类型错误、超限或 pattern
+    /// 不是合法正则时返回错误说明且不落盘（旧实现静默
+    /// 忽略错类型字段、回 200 假装已保存）。
+    @discardableResult
+    static func saveCaptureFilters(_ body: [String: Any])
+        -> String? {
         let defaults = UserDefaults(
             suiteName: SharedConfig.appGroup)
+        for key in ["scope", "type", "pattern"]
+        where body[key] != nil && !(body[key] is String) {
+            return "\(key) 必须是字符串"
+        }
+        for key in ["keywords", "disabledKeywords"]
+        where body[key] != nil && !(body[key] is [String]) {
+            return "\(key) 必须是字符串数组"
+        }
+        func boundedList(_ key: String) -> [String]? {
+            guard let list = body[key] as? [String] else {
+                return nil
+            }
+            return Array(list.prefix(128).map {
+                String($0.prefix(256))
+            })
+        }
+        if let pattern = body["pattern"] as? String,
+           !pattern.isEmpty {
+            guard pattern.count <= 1024,
+                  (try? NSRegularExpression(
+                      pattern: pattern)) != nil else {
+                return "pattern 不是合法正则（或超过 1024 字符）"
+            }
+        }
         if let scope = body["scope"] as? String {
-            defaults?.set(scope, forKey: "orbit.capture.scope")
+            defaults?.set(String(scope.prefix(64)),
+                          forKey: "orbit.capture.scope")
         }
         if let type = body["type"] as? String {
-            defaults?.set(type, forKey: "orbit.capture.type")
+            defaults?.set(String(type.prefix(64)),
+                          forKey: "orbit.capture.type")
         }
-        if let keywords = body["keywords"] as? [String] {
+        if let keywords = boundedList("keywords") {
             defaults?.set(keywords,
                           forKey: "orbit.capture.keywords")
         }
-        if let disabled = body["disabledKeywords"] as? [String] {
+        if let disabled = boundedList("disabledKeywords") {
             defaults?.set(disabled,
                           forKey: "orbit.capture.disabledKeywords")
         }
         if let pattern = body["pattern"] as? String {
             defaults?.set(pattern, forKey: "orbit.capture.pattern")
         }
+        return nil
     }
 
     // MARK: Events / metrics
@@ -240,8 +272,17 @@ enum LocalAPIExtra {
         return events
     }
 
+    /// Prometheus label 值转义（反斜杠/引号/换行），
+    /// 策略名含这些字符时不破坏 exposition 格式。
+    static func prometheusLabel(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+    }
+
     static func metricsText(profile: Profile,
-                            ruleEngine: RuleEngine?) -> String {
+                            ruleEngine: RuleEngine?,
+                            dnsCacheEntries: Int? = nil) -> String {
         let totals = TrafficStore.totals()
         let records = TrafficStore.loadRecords()
         var lines: [String] = []
@@ -256,8 +297,13 @@ enum LocalAPIExtra {
         lines.append("# TYPE surge_active_requests gauge")
         lines.append("surge_active_requests "
             + "\(ActiveRequestRegistry.shared.count)")
-        lines.append("# TYPE surge_dns_cache_entries gauge")
-        lines.append("surge_dns_cache_entries 0")
+        // DNS 缓存条数来自隧道实时统计；无隧道上下文时
+        // 不输出该指标（旧实现恒报 0，冒充真实值）。
+        if let dnsCacheEntries {
+            lines.append("# TYPE surge_dns_cache_entries gauge")
+            lines.append("surge_dns_cache_entries "
+                + "\(max(0, dnsCacheEntries))")
+        }
         lines.append("# TYPE surge_traffic_upload_bytes counter")
         lines.append("surge_traffic_upload_bytes \(totals.upload)")
         lines.append("# TYPE surge_traffic_download_bytes counter")
@@ -265,14 +311,18 @@ enum LocalAPIExtra {
         var perPolicy: [String: (Int64, Int64)] = [:]
         for record in records {
             var entry = perPolicy[record.policy] ?? (0, 0)
-            entry.0 += record.upload
-            entry.1 += record.download
+            entry.0 = TrafficStore.saturatingAdd(
+                entry.0, record.upload)
+            entry.1 = TrafficStore.saturatingAdd(
+                entry.1, record.download)
             perPolicy[record.policy] = entry
         }
         lines.append("# TYPE surge_policy_upload_bytes counter")
+        lines.append("# TYPE surge_policy_download_bytes counter")
         for (policy, bytes) in perPolicy.sorted(by: { $0.key < $1.key }) {
-            lines.append("surge_policy_upload_bytes{policy=\"\(policy)\"} \(bytes.0)")
-            lines.append("surge_policy_download_bytes{policy=\"\(policy)\"} \(bytes.1)")
+            let label = prometheusLabel(policy)
+            lines.append("surge_policy_upload_bytes{policy=\"\(label)\"} \(bytes.0)")
+            lines.append("surge_policy_download_bytes{policy=\"\(label)\"} \(bytes.1)")
         }
         return lines.joined(separator: "\n") + "\n"
     }

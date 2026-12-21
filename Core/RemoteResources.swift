@@ -172,15 +172,17 @@ public enum RemoteResources {
     ///   与 no-resolve 等参数，策略列忽略、参数保留；
     /// - 逻辑行 AND/OR/NOT,((子规则),...)：复用
     ///   SurgeParser.parseSubruleLine 解析；
-    /// - 纯域名行 example.com：DOMAIN-SET 与 RULE-SET 均按 DOMAIN-SUFFIX 语义；
-    /// - 前缀点 .example.com、+.example.com、*.example.com：DOMAIN-SUFFIX；
+    /// - 纯域名行 example.com：DOMAIN-SET 按手册为精确
+    ///   DOMAIN；RULE-SET 兼容域名列表按 DOMAIN-SUFFIX；
+    /// - 前缀点 .example.com（DOMAIN-SET 含自身与子域）、
+    ///   +.example.com、*.example.com：DOMAIN-SUFFIX；
     /// - 纯 IP / CIDR 行：自动识别 v4 / v6，裸 IP 补 /32 或 /128；
     /// - 域名,策略 形式（无类型列）：按 DOMAIN-SUFFIX，策略忽略；
     /// - Clash payload 的 "- 'DOMAIN-SUFFIX,example.com'" 形式亦可。
     /// FINAL 与未知类型行跳过；重复子规则去重。
     public static func parseRuleSet(text: String, isDomainSet: Bool) -> [Rule] {
-        // DOMAIN-SET 与 RULE-SET 当前语义一致（纯域名都按后缀），参数保留供将来区分。
-        _ = isDomainSet
+        // DOMAIN-SET 纯域名行精确匹配、前导点后缀匹配
+        // （手册）；RULE-SET 纯域名行兼容后缀语义。
         var rules: [Rule] = []
         var seen: Set<String> = []
 
@@ -312,7 +314,13 @@ public enum RemoteResources {
                 if let ip = normalizedIPRule(first) {
                     append(type: ip.type, value: ip.value, raw: line)
                 } else if let domain = normalizedDomain(first) {
-                    append(type: "DOMAIN-SUFFIX", value: domain, raw: line)
+                    let trimmed = first.trimmingCharacters(
+                        in: .whitespaces)
+                    let hasSuffixPrefix = [".", "+.", "*."]
+                        .contains { trimmed.hasPrefix($0) }
+                    append(type: isDomainSet && !hasSuffixPrefix
+                               ? "DOMAIN" : "DOMAIN-SUFFIX",
+                           value: domain, raw: line)
                 }
             } else if let domain = normalizedDomain(first) {
                 // 域名,策略（无类型列）。
@@ -693,7 +701,8 @@ public enum RemoteResources {
                 interval: group.interval, policyPath: group.policyPath,
                 timeout: group.timeout, tolerance: group.tolerance,
                 updateInterval: group.updateInterval,
-                options: group.options, conditions: group.conditions))
+                options: group.options, conditions: group.conditions,
+                conditionOrder: group.conditionOrder))
         }
         merged.groups = mergedGroups
         return merged

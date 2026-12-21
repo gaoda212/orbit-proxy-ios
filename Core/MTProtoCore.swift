@@ -165,10 +165,12 @@ public struct MTProtoServerConfig: Equatable, Sendable {
     public let interfaceWasWildcard: Bool
     public let port: Int
     public let secret: MTProtoSecret
-    /// 是否允许使用 IPv6 DC endpoint（默认 false，只用 IPv4）。
+    /// 出站地址族（手册）：false 只用 IPv4 endpoint，
+    /// true 只用 IPv6 endpoint。
     public let ipv6Enabled: Bool
-    /// DC 配置 JSON 的更新地址；未配置时只用内置快照，
-    /// 不擅自向外部地址发请求。
+    /// DC 配置 JSON 的更新地址；未配置时用手册默认源
+    /// （surge-networks/MTProtoDCConfigGenerator），
+    /// dc-config-url=off/none 时为 nil 只用内置快照。
     public let dcConfigURL: URL?
     /// 非致命提示（通配改绑、未知参数等），服务端启动时记日志。
     public let warnings: [String]
@@ -239,16 +241,20 @@ public struct MTProtoServerConfig: Equatable, Sendable {
             ipv6Enabled = parsed
         }
 
-        var dcConfigURL: URL? = nil
+        var dcConfigURL: URL? = Self.defaultDCConfigURL
         if let urlRaw = section["dc-config-url"], !urlRaw.isEmpty {
-            guard let url = URL(string: urlRaw),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  url.host != nil else {
-                throw MTProtoError.invalidConfig(
-                    "dc-config-url 不是有效的 http(s) URL")
+            if ["off", "none"].contains(urlRaw.lowercased()) {
+                dcConfigURL = nil
+            } else {
+                guard let url = URL(string: urlRaw),
+                      let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https",
+                      url.host != nil else {
+                    throw MTProtoError.invalidConfig(
+                        "dc-config-url 不是有效的 http(s) URL")
+                }
+                dcConfigURL = url
             }
-            dcConfigURL = url
         }
 
         let interface = section["interface"]
@@ -259,6 +265,10 @@ public struct MTProtoServerConfig: Equatable, Sendable {
         case nil, "", "0.0.0.0", "::", "*", "[::]":
             bindHost = "127.0.0.1"
             wasWildcard = true
+            if interface == nil {
+                warnings.append(
+                    "未写 interface（手册必填），按 127.0.0.1 监听")
+            }
             if let interface {
                 warnings.append(
                     "interface=\(interface) 在 iOS 上改绑 "
@@ -297,6 +307,12 @@ public struct MTProtoServerConfig: Equatable, Sendable {
             dcConfigURL: dcConfigURL,
             warnings: warnings)
     }
+
+    /// 手册默认 DC 配置源。
+    public static let defaultDCConfigURL = URL(string:
+        "https://raw.githubusercontent.com/surge-networks/"
+        + "MTProtoDCConfigGenerator/refs/heads/main/"
+        + "mtproto-dc-config.json")
 
     static func parseBool(_ raw: String) -> Bool? {
         switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
@@ -633,9 +649,9 @@ public struct MTProtoDCConfig: Equatable, Sendable {
     /// 数组；条目 id/ip/port 无效则跳过计数。secret 只要存在
     /// 且非空即标记 hasSecret（不解析其内容，后续排除）。
     public static func parse(jsonData: Data) throws -> MTProtoDCConfig {
-        guard jsonData.count <= 2 * 1024 * 1024 else {
+        guard jsonData.count <= 256 * 1024 else {
             throw MTProtoError.invalidDCConfig(
-                "JSON 超过 2MB 上限（\(jsonData.count) 字节）")
+                "JSON 超过 256KiB 上限（\(jsonData.count) 字节）")
         }
         let object: Any
         do {
@@ -722,7 +738,7 @@ public struct MTProtoDCConfig: Equatable, Sendable {
     /// 某 DC 的候选 endpoint（已过滤、已排序）：
     /// - 排除 tcpo_only 与带 secret 的 endpoint（本实现直连
     ///   DC 用普通 transport，不做 tcpo 混淆连接）；
-    /// - ipv6Enabled=false 时排除 IPv6 endpoint；
+    /// - ipv6Enabled=false 只留 IPv4、true 只留 IPv6（手册）；
     /// - 非 media 请求排除 media_only；media 请求优先
     ///   media_only、无则回退普通条目；
     /// - 同层内 static 优先，其余保持配置原顺序。
@@ -733,7 +749,7 @@ public struct MTProtoDCConfig: Equatable, Sendable {
             endpoint.dcID == dcID
                 && !endpoint.isTCPObfuscatedOnly
                 && !endpoint.hasSecret
-                && (ipv6Enabled || !endpoint.isIPv6)
+                && endpoint.isIPv6 == ipv6Enabled
                 && (isMedia || !endpoint.isMediaOnly)
         }
         return filtered.sorted { lhs, rhs in
@@ -752,7 +768,7 @@ public struct MTProtoDCConfig: Equatable, Sendable {
     func hasUsableCandidate(ipv6Enabled: Bool) -> Bool {
         endpoints.contains {
             !$0.isTCPObfuscatedOnly && !$0.hasSecret
-                && (ipv6Enabled || !$0.isIPv6)
+                && $0.isIPv6 == ipv6Enabled
         }
     }
 }

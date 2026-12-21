@@ -550,7 +550,7 @@ struct PanelEditorListView: View {
         .task {
             for panel in state.profile.panels
             where panel.scriptName != nil
-                && (panel.updateInterval ?? 0) > 0 {
+                && state.scriptScheduler.panelUpdateDue(panel) {
                 _ = await state.scriptScheduler.runPanel(
                     panel: panel, profile: state.profile,
                     trigger: "auto-interval")
@@ -887,6 +887,9 @@ struct GeneralSettingsEditorView: View {
         ("geoip-maxmind-url", "GeoIP 数据库 URL", "https://example.com/Country.mmdb"),
         ("geoip-db-url", "GeoIP URL（Orbit 旧键）", "https://example.com/Country.mmdb"),
         ("asn-db-url", "ASN 数据库 URL", "https://example.com/asn.mmdb"),
+        ("geoip-db-update-interval", "GeoIP 更新间隔（秒）", "86400"),
+        ("asn-db-update-interval", "ASN 更新间隔（秒）", "86400"),
+        ("loglevel", "日志级别", "verbose / notify / info / warning / error"),
         ("http-api", "本地 HTTP API", "key@127.0.0.1:6171"),
         ("external-controller-access", "外部控制器", "key@127.0.0.1:6171"),
         ("wifi-access-http-port", "Wi-Fi HTTP 代理端口", "6152"),
@@ -1130,5 +1133,114 @@ struct GeneralSettingsEditorView: View {
         }
         return ProfileTextEditor.upsertNamed(
             section: "General", line: "\(key) = \(value)", text: text)
+    }
+}
+
+// MARK: - 具名段落（[WireGuard 名]/[Tailscale 名]/[Ruleset 名]）
+
+/// 具名段落条目编辑：段名含类型前缀（如 "WireGuard wg1"），
+/// 与 ProfileTextEditor 的段名口径一致；段不存在时首条
+/// 新增即在文末建段（insert 语义），故新建节点引用
+/// section-name 后可直接在此补齐段内容，不必去原始文本。
+/// WireGuard/Tailscale 含私钥/auth-key，列表遮罩；
+/// Ruleset 子规则顺序即匹配顺序，可开关与排序。
+struct NamedSectionEntriesView: View {
+    let section: String
+
+    private var kind: String {
+        section.split(separator: " ").first.map(String.init) ?? section
+    }
+
+    var body: some View {
+        switch kind.lowercased() {
+        case "wireguard":
+            SectionEntriesView(
+                title: section, section: section,
+                systemImage: "lock.shield", tint: .teal,
+                example: "private-key = <base64 私钥>\nself-ip = 10.0.0.2\npeer = (public-key = <base64 公钥>, allowed-ips = \"0.0.0.0/0, ::/0\", endpoint = vpn.example.com:51820, keepalive = 25)",
+                footer: "键：private-key / self-ip / self-ip-v6 / dns-server / mtu / allow-peer-access / listen-port；peer = (public-key, allowed-ips, endpoint, preshared-key, keepalive) 可多行。列表已遮罩密钥。节点以 section-name=\(section.dropFirst(kind.count + 1)) 引用本段；保存后热重载，改密钥/端点建议重启连接。",
+                allowToggle: false, allowReorder: false,
+                maskValues: true)
+        case "tailscale":
+            SectionEntriesView(
+                title: section, section: section,
+                systemImage: "point.3.connected.trianglepath.dotted",
+                tint: .indigo,
+                example: "auth-key = tskey-auth-example\ncontrol-url = https://headscale.example.com\nhostname = orbit-ios",
+                footer: "键：auth-key / control-url / hostname / accept-routes / exit-node / dns-server / mtu / allow-peer-access / listen-port / ephemeral / tags。列表已遮罩 auth-key。节点以 section-name=\(section.dropFirst(kind.count + 1)) 引用本段；保存后热重载，改身份/控制面建议重启连接。",
+                allowToggle: false, allowReorder: false,
+                maskValues: true)
+        default:
+            SectionEntriesView(
+                title: section, section: section,
+                systemImage: "list.bullet.rectangle", tint: .blue,
+                example: "DOMAIN-SUFFIX,example.com\nIP-CIDR,10.0.0.0/8,no-resolve",
+                footer: "内联规则集子规则（无策略列）：[Rule] 以 RULE-SET,\(section.dropFirst(kind.count + 1)),策略 引用；可嵌套 RULE-SET/DOMAIN-SET。顺序即匹配顺序，可开关与拖拽排序。")
+        }
+    }
+}
+
+/// 新建具名段落：选类型 + 填段名后进入条目编辑，
+/// 首条保存时建段。已有段落直接在内容编辑目录里
+/// 按段名列出（动态入口），不在此重复列。
+struct NamedSectionCreateView: View {
+    @State private var kind = "WireGuard"
+    @State private var name = ""
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespaces)
+    }
+    private var isValid: Bool {
+        !trimmedName.isEmpty
+            && !trimmedName.contains("[")
+            && !trimmedName.contains("]")
+            && !trimmedName.contains("\n")
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                OrbitEditorHeader(
+                    systemImage: "plus.rectangle.on.rectangle",
+                    title: "新建具名段落",
+                    subtitle: "WireGuard / Tailscale / Ruleset 段",
+                    tint: .teal)
+            }
+            Section {
+                Picker("段落类型", selection: $kind) {
+                    Text("WireGuard").tag("WireGuard")
+                    Text("Tailscale").tag("Tailscale")
+                    Text("Ruleset").tag("Ruleset")
+                }
+                TextField("段名，如 wg-home", text: $name)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            } header: {
+                OrbitSectionHeader(title: "段落",
+                                   systemImage: "rectangle.stack",
+                                   tint: .teal)
+            } footer: {
+                Text("段名与节点 section-name（WireGuard/Tailscale）或 [Rule] 的 RULE-SET 引用名（Ruleset）保持一致；进入后新增第一条即建段，空段不会写入配置。")
+            }
+            Section {
+                if isValid {
+                    NavigationLink {
+                        NamedSectionEntriesView(
+                            section: "\(kind) \(trimmedName)")
+                    } label: {
+                        OrbitIconLabel(
+                            title: "编辑 [\(kind) \(trimmedName)]",
+                            systemImage: "square.and.pencil",
+                            tint: .teal)
+                    }
+                } else {
+                    Text("填写段名后可进入编辑（不能含 [ ]）。")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .orbitListStyle(accent: .teal)
+        .navigationTitle("新建具名段落")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

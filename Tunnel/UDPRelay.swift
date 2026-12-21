@@ -177,6 +177,9 @@ final class UDPRelay {
     private let priorityLock = NSLock()
     private var cachedUDPPriority = true
     private var priorityCheckedAt = Date.distantPast
+    // [IP Rewrite] 规则缓存（同 1 秒节流，逐包不拷贝 Profile）。
+    private var cachedIPRewrites: [IPRewriteRule] = []
+    private var ipRewritesCheckedAt = Date.distantPast
 
     // 入包/回包投递队列背压（包数+字节双上限，锁保护，
     // 任意线程占槽、queue 上执行时释放）。
@@ -256,6 +259,36 @@ final class UDPRelay {
         return value
     }
 
+    /// [IP Rewrite] VIF 入口决策（PacketFlowPump 每包调用，
+    /// 在 TCP/UDP 栈与规则之前）：reject/drop 命中返回动作，
+    /// reflect/无命中返回 nil 继续原路径。规则空时零成本。
+    /// 当前 [IP Rewrite] 规则快照（1 秒节流刷新）：
+    /// PacketFlowPump 每批取一次，逐包只做纯判定，
+    /// 不再每包加锁+读时钟；规则空时泵整段跳过。
+    func currentIPRewrites() -> [IPRewriteRule] {
+        let now = Date()
+        priorityLock.lock()
+        if now.timeIntervalSince(ipRewritesCheckedAt) < 1 {
+            let cached = cachedIPRewrites
+            priorityLock.unlock()
+            return cached
+        }
+        ipRewritesCheckedAt = now
+        priorityLock.unlock()
+        let rules = engine.profile.ipRewrites
+        priorityLock.lock()
+        cachedIPRewrites = rules
+        priorityLock.unlock()
+        return rules
+    }
+
+    func ipRewriteDecision(packet: Data)
+        -> IPRewriteRule.Action? {
+        let rules = currentIPRewrites()
+        guard !rules.isEmpty else { return nil }
+        return IPRewritePacket.decision(rules: rules, packet: packet)
+    }
+
     /// 占入包槽；满返回 false（调用方丢弃并计数）。
     private func acquireInboundSlot(bytes: Int) -> Bool {
         pendingLock.lock(); defer { pendingLock.unlock() }
@@ -271,6 +304,29 @@ final class UDPRelay {
         pendingLock.lock(); defer { pendingLock.unlock() }
         pendingInboundPackets = max(0, pendingInboundPackets - 1)
         pendingInboundBytes = max(0, pendingInboundBytes - bytes)
+    }
+
+    /// 整批占入包槽（handleBatch 用）：全有或全无，
+    /// 失败时调用方退回逐包占槽接受前缀部分。
+    private func acquireInboundSlots(count: Int,
+                                     bytes: Int) -> Bool {
+        pendingLock.lock(); defer { pendingLock.unlock() }
+        guard pendingInboundPackets + count
+                <= Self.maxPendingPackets,
+              pendingInboundBytes + bytes
+                <= Self.maxPendingBytes
+        else { return false }
+        pendingInboundPackets += count
+        pendingInboundBytes += bytes
+        return true
+    }
+
+    private func releaseInboundSlots(count: Int, bytes: Int) {
+        pendingLock.lock(); defer { pendingLock.unlock() }
+        pendingInboundPackets = max(
+            0, pendingInboundPackets - count)
+        pendingInboundBytes = max(
+            0, pendingInboundBytes - bytes)
     }
 
     /// 占回包槽；满返回 false（调用方丢弃该响应数据报）。
@@ -349,120 +405,184 @@ final class UDPRelay {
 
     /// 处理一个 TUN 读到的 IP 包。可从任意线程调用。
     func handle(packet: Data) {
-        let parsed: ParsedIPPacket
-        do {
-            parsed = try IPPacket.parse(packet)
-        } catch {
-            bump { $0.malformedDropped += 1 }
-            logger.log(category: "malformed", "IP 包解析失败，丢弃：\(error)")
-            return
-        }
+        handleBatch([packet])
+    }
 
-        if parsed.isTCP {
-            // 明确不转发：TCP 走系统 HTTP 代理路径（见文件头）。
-            bump { $0.tcpDropped += 1 }
-            logger.log(category: "tcp-drop",
-                       "TCP TUN 包不转发（走系统代理路径）："
-                       + "\(parsed.sourceString) -> \(parsed.destinationString)")
-            return
+    /// 批量处理一批 TUN 包（PacketFlowPump 每批 readPackets
+    /// 调用一次）：解析/分类在调用线程逐包进行，投递到
+    /// 串行 queue 只投一个工作块（此前每包一个 queue.async
+    /// + 一次 udp-priority 检查 + 多次计数器锁），入包槽
+    /// 整批占、计数整批合并。批内顺序与逐包处理一致
+    /// （DNS 与普通 UDP 相对序不变）。
+    func handleBatch(_ packets: [Data]) {
+        guard !packets.isEmpty else { return }
+        struct Work {
+            let parsed: ParsedIPPacket
+            let segment: UDPSegment
+            let protocolKind: UDPProtocolKind
+            let isDNS: Bool
         }
-        guard parsed.isUDP else {
-            bump { $0.otherProtocolDropped += 1 }
-            logger.log(category: "other-proto",
-                       "不支持的 IP 协议 \(parsed.protocolNumber) 包丢弃："
-                       + "\(parsed.sourceString) -> \(parsed.destinationString)")
-            return
+        var works: [Work] = []
+        works.reserveCapacity(packets.count)
+        var delta = UDPRelayCounters()
+        for packet in packets {
+            let parsed: ParsedIPPacket
+            do {
+                parsed = try IPPacket.parse(packet)
+            } catch {
+                delta.malformedDropped += 1
+                logger.log(category: "malformed",
+                           "IP 包解析失败，丢弃：\(error)")
+                continue
+            }
+            if parsed.isTCP {
+                // 明确不转发：TCP 走系统 HTTP 代理路径。
+                delta.tcpDropped += 1
+                logger.log(category: "tcp-drop",
+                           "TCP TUN 包不转发（走系统代理路径）："
+                           + "\(parsed.sourceString) -> "
+                           + "\(parsed.destinationString)")
+                continue
+            }
+            guard parsed.isUDP else {
+                delta.otherProtocolDropped += 1
+                logger.log(category: "other-proto",
+                           "不支持的 IP 协议 "
+                           + "\(parsed.protocolNumber) 包丢弃："
+                           + "\(parsed.sourceString) -> "
+                           + "\(parsed.destinationString)")
+                continue
+            }
+            let segment: UDPSegment
+            do {
+                segment = try IPPacket.parseUDP(
+                    parsed, verifyChecksum: true)
+            } catch {
+                delta.malformedDropped += 1
+                logger.log(category: "malformed",
+                           "UDP 段解析失败，丢弃：\(error)")
+                continue
+            }
+            delta.udpPackets += 1
+            guard segment.destinationPort != 0 else {
+                delta.malformedDropped += 1
+                logger.log(category: "malformed",
+                           "UDP 目的端口为 0，丢弃")
+                continue
+            }
+            // PROTOCOL 判定（决策前）：STUN/QUIC/UDP
+            // 分类，protocolName 传规则引擎。
+            let protocolKind = UDPProtocolClassifier.classify(
+                segment.payload,
+                destinationPort: Int(segment.destinationPort))
+            // DNS 拦截：UDP/53 交 DNSService；载荷判定
+            // 为 STUN/QUIC 的不拦截，走普通 UDP 决策
+            // （理由见文件头）。
+            let isDNS = segment.destinationPort == 53
+                && protocolKind == .udp
+            if isDNS { delta.dnsPackets += 1 }
+            works.append(Work(parsed: parsed, segment: segment,
+                              protocolKind: protocolKind,
+                              isDNS: isDNS))
         }
-
-        let segment: UDPSegment
-        do {
-            segment = try IPPacket.parseUDP(parsed, verifyChecksum: true)
-        } catch {
-            bump { $0.malformedDropped += 1 }
-            logger.log(category: "malformed", "UDP 段解析失败，丢弃：\(error)")
-            return
+        if delta.udpPackets > 0 || delta.malformedDropped > 0
+            || delta.tcpDropped > 0
+            || delta.otherProtocolDropped > 0
+            || delta.dnsPackets > 0 {
+            bump { counters in
+                counters.udpPackets += delta.udpPackets
+                counters.malformedDropped += delta.malformedDropped
+                counters.tcpDropped += delta.tcpDropped
+                counters.otherProtocolDropped
+                    += delta.otherProtocolDropped
+                counters.dnsPackets += delta.dnsPackets
+            }
         }
-        bump { $0.udpPackets += 1 }
-        guard segment.destinationPort != 0 else {
-            bump { $0.malformedDropped += 1 }
-            logger.log(category: "malformed", "UDP 目的端口为 0，丢弃")
-            return
+        guard !works.isEmpty else { return }
+        // 入包背压：投递队列有界，洪泛时丢弃新数据报。
+        // 整批占槽失败时逐包占槽接受前缀（与逐包语义
+        // 一致：先到先得，超限尾部丢弃）。
+        var totalBytes = 0
+        for work in works {
+            totalBytes += work.segment.payload.count
         }
-
-        // 入包背压：投递队列有界，洪泛时丢弃新数据报，
-        // 不让载荷拷贝在 queue 上无限堆积（见文件头）。
-        let inboundBytes = segment.payload.count
-        guard acquireInboundSlot(bytes: inboundBytes) else {
-            bump { $0.inboundOverLimitDropped += 1 }
-            logger.log(category: "udp-inbound-full",
-                       "UDP 入包队列达上限，丢弃数据报 "
-                       + "\(parsed.sourceString) -> "
-                       + "\(parsed.destinationString):"
-                       + "\(segment.destinationPort)")
-            return
+        var accepted = works
+        var acceptedBytes = totalBytes
+        if !acquireInboundSlots(count: works.count,
+                                bytes: totalBytes) {
+            accepted = []
+            acceptedBytes = 0
+            var dropped = 0
+            for work in works {
+                let bytes = work.segment.payload.count
+                if acquireInboundSlot(bytes: bytes) {
+                    accepted.append(work)
+                    acceptedBytes += bytes
+                } else {
+                    dropped += 1
+                    logger.log(
+                        category: "udp-inbound-full",
+                        "UDP 入包队列达上限，丢弃数据报 "
+                        + "\(work.parsed.sourceString) -> "
+                        + "\(work.parsed.destinationString):"
+                        + "\(work.segment.destinationPort)")
+                }
+            }
+            if dropped > 0 {
+                bump { $0.inboundOverLimitDropped += dropped }
+            }
+            guard !accepted.isEmpty else { return }
         }
-
-        // PROTOCOL 判定（决策前）：STUN/QUIC/UDP 分类，
-        // protocolName 传规则引擎。逐包判定，443 上
-        // QUIC short header 启发式见分类器注释。
-        let protocolKind = UDPProtocolClassifier.classify(
-            segment.payload,
-            destinationPort: Int(segment.destinationPort))
-
-        // DNS 拦截：UDP/53 交 DNSService（含应用自选的 8.8.8.8 等，
-        // 防止绕过规则/DoH/Fake-IP）。取舍：本想经代理节点发出的 DNS
-        // 查询也会被拦截，改为按 dns-server/DoH 配置解析（见 DNSService）。
-        // 例外：载荷判定为 STUN/QUIC 的不是 DNS 查询，不拦截，
-        // 走普通 UDP 决策，使 PROTOCOL,STUN/QUIC 规则能命中
-        // （含 REJECT 在转发前丢弃）；普通 DNS 载荷判定为 UDP，
-        // 路径不变。
-        if segment.destinationPort == 53, protocolKind == .udp {
-            bump { $0.dnsPackets += 1 }
-            handleDNS(parsed: parsed, segment: segment,
-                      inboundBytes: inboundBytes)
-            return
-        }
-
+        let batch = accepted
+        let batchBytes = acceptedBytes
         enqueue { [weak self] in
             guard let self else { return }
-            self.releaseInboundSlot(bytes: inboundBytes)
-            self.forwardUDP(parsed: parsed, segment: segment,
-                            protocolKind: protocolKind)
+            self.releaseInboundSlots(count: batch.count,
+                                     bytes: batchBytes)
+            for work in batch {
+                if work.isDNS {
+                    self.startDNSOnQueue(
+                        parsed: work.parsed,
+                        segment: work.segment)
+                } else {
+                    self.forwardUDP(
+                        parsed: work.parsed,
+                        segment: work.segment,
+                        protocolKind: work.protocolKind)
+                }
+            }
         }
     }
 
-    private func handleDNS(parsed: ParsedIPPacket, segment: UDPSegment,
-                           inboundBytes: Int) {
+    /// DNS 查询启动（须在 queue 上调用）：在途计数
+    /// 超限不 spawn Task 直接丢弃。
+    private func startDNSOnQueue(parsed: ParsedIPPacket,
+                                 segment: UDPSegment) {
         let query = segment.payload
-        // 在 queue 上做在途计数，超限不 spawn Task 直接丢弃。
-        enqueue { [weak self] in
+        guard running else { return }
+        guard inFlightDNS < maxInFlightDNS else {
+            bump { $0.dnsOverLimitDropped += 1 }
+            logger.log(
+                category: "dns-over-limit",
+                "DNS 在途查询达上限 \(maxInFlightDNS)，新查询丢弃")
+            return
+        }
+        inFlightDNS += 1
+        Task { [weak self] in
+            let response = await self?.dnsService.handle(
+                query: query, sourceIP: parsed.sourceString,
+                sourcePort: Int(segment.sourcePort),
+                inboundPort: Int(segment.destinationPort))
             guard let self else { return }
-            self.releaseInboundSlot(bytes: inboundBytes)
-            guard self.running else { return }
-            guard self.inFlightDNS < self.maxInFlightDNS else {
-                self.bump { $0.dnsOverLimitDropped += 1 }
-                self.logger.log(
-                    category: "dns-over-limit",
-                    "DNS 在途查询达上限 \(self.maxInFlightDNS)，新查询丢弃")
-                return
-            }
-            self.inFlightDNS += 1
-            Task { [weak self] in
-                let response = await self?.dnsService.handle(
-                    query: query, sourceIP: parsed.sourceString,
-                    sourcePort: Int(segment.sourcePort),
-                    inboundPort: Int(segment.destinationPort))
+            self.enqueue { [weak self] in
                 guard let self else { return }
-                self.enqueue { [weak self] in
-                    guard let self else { return }
-                    self.inFlightDNS = max(0, self.inFlightDNS - 1)
-                    guard self.running, let response else { return }
-                    self.emitResponse(payload: response,
-                                      fromAddress: parsed.destinationAddress,
-                                      fromPort: segment.destinationPort,
-                                      toAddress: parsed.sourceAddress,
-                                      toPort: segment.sourcePort)
-                }
+                self.inFlightDNS = max(0, self.inFlightDNS - 1)
+                guard self.running, let response else { return }
+                self.emitResponse(payload: response,
+                                  fromAddress: parsed.destinationAddress,
+                                  fromPort: segment.destinationPort,
+                                  toAddress: parsed.sourceAddress,
+                                  toPort: segment.sourcePort)
             }
         }
     }
@@ -525,13 +645,16 @@ final class UDPRelay {
         // auto/on/off/adaptive）。
         // MITM auto-quic-block（默认 true）：MITM 目标的
         // QUIC 恒阻断，即使 block-quic=always-allow。
+        // 新流只取一次 Profile 快照（此前 mitm/general
+        // 各访问一次、每次整份拷贝+加锁）。
+        let profile = engine.profile
         let mitmAutoBlock = protocolKind == .quic
             && segment.destinationPort == 443
-            && engine.profile.mitm.options["auto-quic-block"]?
+            && profile.mitm.options["auto-quic-block"]?
                 .lowercased() != "false"
             && MITMHostnameMatcher.shouldIntercept(
                 host: targetHost, port: 443,
-                config: engine.profile.mitm)
+                config: profile.mitm)
         // 顺序：规则决策在先——PROTOCOL,QUIC,REJECT 已
         // REJECT 时走下方 REJECT 分支（日志记命中规则），
         // block-quic 不抢；block-quic 只阻断判定为 QUIC
@@ -544,7 +667,7 @@ final class UDPRelay {
            mitmAutoBlock
             || BlockQUICDecider.shared.shouldBlock(
             host: targetHost, node: node,
-            general: engine.profile.general) {
+            general: profile.general) {
             bump { $0.rejectedDropped += 1 }
             logger.log(category: "block-quic",
                        "丢弃 QUIC \(targetHost):443")
@@ -563,7 +686,7 @@ final class UDPRelay {
             // 不进 makeSession 每包抛错重试（负缓存）。
             // udp-policy-not-supported-behaviour：
             // REJECT（默认）丢弃，DIRECT 改直连。
-            let behaviour = (engine.profile.general[
+            let behaviour = (profile.general[
                 "udp-policy-not-supported-behaviour"] ?? "REJECT")
                 .uppercased()
             if behaviour == "DIRECT" {
@@ -1521,6 +1644,29 @@ final class PacketFlowPump {
     private let lock = NSLock()
     private var running = false
 
+    // MARK: 回写合并
+    //
+    // 此前每响应包一次 flow.writePackets([packet]) 单包
+    // IPC + NSNumber 分配；下载突发/tun2socks 整批排空时
+    // 一批生成几十个包，逐包写是吞吐瓶颈。现入待写批，
+    // 首包投递异步 flush（突发后续包在 flush 运行前
+    // 汇入同批），满 64 包/256KB 立即同步 flush 封顶
+    // 内存与延迟。flushLock 串行化「交换批次+写」，
+    // 保证批间不乱序（TCP 包序敏感）。
+    private let writeLock = NSLock()
+    private let flushLock = NSLock()
+    private var pendingWritePackets: [Data] = []
+    private var pendingWriteProtocols: [NSNumber] = []
+    private var pendingWriteBytes = 0
+    private var writeFlushScheduled = false
+    private let writeQueue = DispatchQueue(
+        label: "com.example.orbit.packet-write",
+        qos: .userInteractive)
+    private static let maxPendingWritePackets = 64
+    private static let maxPendingWriteBytes = 256 * 1024
+    private static let ipv4Protocol = NSNumber(value: AF_INET)
+    private static let ipv6Protocol = NSNumber(value: AF_INET6)
+
     init(flow: NEPacketTunnelFlow, relay: UDPRelay,
          tcpBridge: Tun2SocksBridge? = nil) {
         self.flow = flow
@@ -1534,14 +1680,10 @@ final class PacketFlowPump {
         running = true
         lock.unlock()
         relay.onResponsePacket = { [weak self] packet, family in
-            guard let self, self.isRunning else { return }
-            self.flow.writePackets([packet],
-                                   withProtocols: [NSNumber(value: family)])
+            self?.enqueueWrite(packet: packet, family: family)
         }
         tcpBridge?.onPacket = { [weak self] packet, family in
-            guard let self, self.isRunning else { return }
-            self.flow.writePackets([packet],
-                                   withProtocols: [NSNumber(value: family)])
+            self?.enqueueWrite(packet: packet, family: family)
         }
         relay.start()
         tcpBridge?.start()
@@ -1557,6 +1699,9 @@ final class PacketFlowPump {
         guard wasRunning else { return }
         relay.onResponsePacket = nil
         tcpBridge?.onPacket = nil
+        // 已接受的待写包先落 TUN 再拆组件（与逐包写
+        // 时「已生成即已写」语义一致）。
+        flushWrites()
         tcpBridge?.stop()
         relay.stop()
         OrbitLog.info(.system, "TUN 包泵已停止")
@@ -1565,6 +1710,45 @@ final class PacketFlowPump {
     private var isRunning: Bool {
         lock.lock(); defer { lock.unlock() }
         return running
+    }
+
+    private func enqueueWrite(packet: Data, family: Int32) {
+        guard isRunning else { return }
+        writeLock.lock()
+        pendingWritePackets.append(packet)
+        pendingWriteProtocols.append(
+            family == AF_INET6
+                ? Self.ipv6Protocol : Self.ipv4Protocol)
+        pendingWriteBytes += packet.count
+        let full = pendingWritePackets.count
+                >= Self.maxPendingWritePackets
+            || pendingWriteBytes >= Self.maxPendingWriteBytes
+        let shouldSchedule = !writeFlushScheduled && !full
+        if shouldSchedule { writeFlushScheduled = true }
+        writeLock.unlock()
+        if full {
+            flushWrites()
+        } else if shouldSchedule {
+            writeQueue.async { [weak self] in
+                self?.flushWrites()
+            }
+        }
+    }
+
+    private func flushWrites() {
+        flushLock.lock()
+        writeLock.lock()
+        let packets = pendingWritePackets
+        let protocols = pendingWriteProtocols
+        pendingWritePackets = []
+        pendingWriteProtocols = []
+        pendingWriteBytes = 0
+        writeFlushScheduled = false
+        writeLock.unlock()
+        if !packets.isEmpty {
+            flow.writePackets(packets, withProtocols: protocols)
+        }
+        flushLock.unlock()
     }
 
     /// 只看 IP 头协议号判 UDP（不做完整解析）：IPv4 协议
@@ -1594,35 +1778,86 @@ final class PacketFlowPump {
             // TCP 处理，避免大批 TCP 包进 tun2socks 的同步
             // 处理把游戏/语音 UDP 压在批尾；批内稳定序，
             // UDP 之间、TCP 之间均不乱序。关时严格原序。
+            // 先扫一遍确认确有「非 UDP 在 UDP 前」才分区
+            // 分配（纯 UDP/纯 TCP/已序批次零分配）。
             var ordered = packets
             if packets.count > 1, self.relay.udpPriorityEnabled() {
-                var udp: [Data] = []
-                var rest: [Data] = []
-                udp.reserveCapacity(packets.count)
                 var sawRestBeforeUDP = false
-                var prioritized = 0
+                var needsReorder = false
                 for packet in packets {
                     if Self.isUDPPacket(packet) {
-                        udp.append(packet)
-                        if sawRestBeforeUDP { prioritized += 1 }
+                        if sawRestBeforeUDP {
+                            needsReorder = true
+                            break
+                        }
                     } else {
-                        rest.append(packet)
                         sawRestBeforeUDP = true
                     }
                 }
-                if prioritized > 0 {
+                if needsReorder {
+                    var udp: [Data] = []
+                    var rest: [Data] = []
+                    udp.reserveCapacity(packets.count)
+                    rest.reserveCapacity(packets.count)
+                    var prioritized = 0
+                    var sawRest = false
+                    for packet in packets {
+                        if Self.isUDPPacket(packet) {
+                            udp.append(packet)
+                            if sawRest { prioritized += 1 }
+                        } else {
+                            rest.append(packet)
+                            sawRest = true
+                        }
+                    }
                     ordered = udp + rest
                     self.relay.notePrioritizedPackets(prioritized)
                 }
             }
+            // [IP Rewrite] 规则每批取一次快照（空时整段
+            // 跳过，逐包零成本）。
+            let ipRewrites = self.relay.currentIPRewrites()
+            // 非 TCP 包攒批交 UDPRelay（整批一次投递）；
+            // 遇 TCP 桥接包先 flush 已攒 UDP，保持
+            // UDP 优先于同批 TCP 的处理序。
+            var relayBatch: [Data] = []
+            relayBatch.reserveCapacity(ordered.count)
             for packet in ordered {
-                // TCP 包先交 tun2socks 内核终结（启用时）；桥接返回
-                // false（非 TCP/未运行）才走 UDP 中继原路径。
-                if let tcpBridge = self.tcpBridge,
-                   tcpBridge.handleTCPPacket(packet) {
+                // [IP Rewrite] VIF 入口首命中：drop 静默
+                // 丢弃，reject 回 RST/ICMP 不可达后丢弃
+                // （不进栈、不记请求，与手册一致）。
+                if !ipRewrites.isEmpty,
+                   let action = IPRewritePacket.decision(
+                       rules: ipRewrites, packet: packet) {
+                    if action == .reject,
+                       let response = IPRewritePacket
+                           .rejectResponse(for: packet) {
+                        let family: Int32 =
+                            (packet.first ?? 0) >> 4 == 6
+                            ? AF_INET6 : AF_INET
+                        self.enqueueWrite(packet: response,
+                                          family: family)
+                    }
                     continue
                 }
-                self.relay.handle(packet: packet)
+                // TCP 包先交 tun2socks 内核终结（启用时）；
+                // 桥接返回 false（非 TCP/未运行）才走
+                // UDP 中继原路径。
+                if let tcpBridge = self.tcpBridge,
+                   Tun2SocksBridge.isTCPPacket(packet) {
+                    if !relayBatch.isEmpty {
+                        self.relay.handleBatch(relayBatch)
+                        relayBatch.removeAll(
+                            keepingCapacity: true)
+                    }
+                    if tcpBridge.handleTCPPacket(packet) {
+                        continue
+                    }
+                }
+                relayBatch.append(packet)
+            }
+            if !relayBatch.isEmpty {
+                self.relay.handleBatch(relayBatch)
             }
             if self.isRunning {
                 self.readLoop()

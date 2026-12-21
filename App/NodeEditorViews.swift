@@ -165,6 +165,18 @@ struct NodeEditorView: View {
         return specs
     }
 
+    /// 全协议通用参数（此前只能在高级参数里手写）：
+    /// 链式代理、出口接口、每策略 QUIC、测速与 IP 版本。
+    private static let commonFieldSpecs:
+        [(key: String, label: String, secure: Bool)] = [
+        ("underlying-proxy", "前置代理 underlying-proxy（节点/组名）", false),
+        ("interface", "出口接口 interface", false),
+        ("block-quic", "阻止 QUIC（all-proxy/all/always-allow）", false),
+        ("test-url", "测速 URL test-url", false),
+        ("test-timeout", "测速超时 test-timeout（秒）", false),
+        ("ip-version", "IP 版本（prefer-ipv4/prefer-ipv6/v4-only/v6-only）", false),
+    ]
+
     private var needsHostPort: Bool {
         ![.direct, .reject, .wireguard, .tailscale].contains(kind)
     }
@@ -264,6 +276,50 @@ struct NodeEditorView: View {
                                            tint: .indigo)
                     }
                 }
+                if kind != .reject {
+                    Section {
+                        ForEach(Self.commonFieldSpecs, id: \.key) { spec in
+                            TextField(spec.label,
+                                      text: fieldBinding(spec.key))
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        }
+                    } header: {
+                        OrbitSectionHeader(title: "通用参数",
+                                           systemImage: "link",
+                                           tint: .orange)
+                    } footer: {
+                        Text("留空即删除。underlying-proxy 为链式前置节点/策略组名；block-quic 覆盖 [General] 设置。")
+                    }
+                }
+                if kind == .wireguard || kind == .tailscale {
+                    Section {
+                        let sectionName = (fields["section-name"] ?? "")
+                            .trimmingCharacters(in: .whitespaces)
+                        if sectionName.isEmpty {
+                            Text("先填写上方 section-name，即可在此编辑段内容。")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            NavigationLink {
+                                NamedSectionEntriesView(
+                                    section: (kind == .wireguard
+                                        ? "WireGuard " : "Tailscale ")
+                                        + sectionName)
+                            } label: {
+                                OrbitIconLabel(
+                                    title: "编辑段内容 [\(kind == .wireguard ? "WireGuard" : "Tailscale") \(sectionName)]",
+                                    systemImage: "square.and.pencil",
+                                    tint: .teal)
+                            }
+                        }
+                    } header: {
+                        OrbitSectionHeader(title: "段内容",
+                                           systemImage: "rectangle.stack",
+                                           tint: .teal)
+                    } footer: {
+                        Text("私钥/auth-key、peer、exit-node 等段内参数在此增删改（列表遮罩）；段不存在时新增第一条即建段。也可在「配置 > 内容编辑 > 具名段落」进入。")
+                    }
+                }
                 Section {
                     TextEditor(text: $extraOptions)
                         .font(.system(.footnote, design: .monospaced))
@@ -274,7 +330,7 @@ struct NodeEditorView: View {
                     OrbitSectionHeader(title: "高级参数",
                                        systemImage: "curlybraces", tint: .gray)
                 } footer: {
-                    Text("每行一个 key=value，表单未覆盖的参数在此编辑；留空即删除。WireGuard/Tailscale 的段内容请在「编辑配置」的 [WireGuard]/[Tailscale] 段编辑。")
+                    Text("每行一个 key=value，表单未覆盖的参数在此编辑；留空即删除。WireGuard/Tailscale 段内容在上方「段内容」编辑。")
                 }
                 if let errorMessage {
                     Section {
@@ -325,7 +381,8 @@ struct NodeEditorView: View {
         username = node.username ?? ""
         password = node.password ?? ""
         let knownKeys = Set(fieldSpecs(for: node.kind).map(\.key)
-                            + toggleSpecs(for: node.kind).map(\.key))
+                            + toggleSpecs(for: node.kind).map(\.key)
+                            + Self.commonFieldSpecs.map(\.key))
         var extra: [String] = []
         for key in node.options.keys.sorted() {
             let value = node.options[key] ?? ""
@@ -379,7 +436,7 @@ struct NodeEditorView: View {
                 options[key] = value
             }
         }
-        for spec in fieldSpecs(for: kind) {
+        for spec in fieldSpecs(for: kind) + Self.commonFieldSpecs {
             let value = (fields[spec.key] ?? "")
                 .trimmingCharacters(in: .whitespaces)
             if !value.isEmpty { options[spec.key] = value }
@@ -673,7 +730,7 @@ struct GroupEditorView: View {
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    if kind != .select && kind != .subnet {
+                    if kind != .subnet {
                         TextField("测速 URL", text: $testURL)
                             .keyboardType(.URL)
                             .autocorrectionDisabled()
@@ -682,7 +739,7 @@ struct GroupEditorView: View {
                             .keyboardType(.numberPad)
                         TextField("测速超时（秒）", text: $timeout)
                             .keyboardType(.numberPad)
-                        if kind == .urlTest || kind == .smart {
+                        if kind != .select {
                             TextField("容差（毫秒）", text: $tolerance)
                                 .keyboardType(.numberPad)
                         }

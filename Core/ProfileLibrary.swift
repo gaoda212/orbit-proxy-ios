@@ -16,6 +16,10 @@ public struct StoredProfile: Codable, Identifiable, Equatable, Sendable {
     /// 见 Core/ManagedProfile.swift）。
     public var lastFingerprint: String?
     public var pinnedFingerprint: String?
+    /// 上次托管更新尝试时刻（成功或被拒绝都记）：
+    /// 到期判定以它为基准，拒绝/失败后等下一个
+    /// interval 再试，不在每次回前台时重复拉取。
+    public var managedLastAttemptAt: Date?
 
     public init(id: String = UUID().uuidString, name: String,
                 text: String, updatedAt: Date = Date(),

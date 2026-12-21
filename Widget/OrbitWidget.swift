@@ -58,7 +58,11 @@ struct OrbitTimelineProvider: TimelineProvider {
         if let managers = try? await NETunnelProviderManager
             .loadAllFromPreferences() {
             connected = managers.contains {
-                $0.connection.status == .connected
+                ($0.protocolConfiguration
+                    as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier
+                    == SharedConstants.tunnelBundleID
+                    && $0.connection.status == .connected
             }
         }
         let defaults = UserDefaults(suiteName: SharedConstants.appGroup)
@@ -129,7 +133,8 @@ enum WidgetGroupParser {
                 continue
             }
             guard inGroupSection, !line.isEmpty,
-                  !line.hasPrefix("#"), !line.hasPrefix("//"),
+                  !line.hasPrefix("#"), !line.hasPrefix(";"),
+                  !line.hasPrefix("//"),
                   let equal = line.firstIndex(of: "=") else { continue }
             let name = String(line[..<equal])
                 .trimmingCharacters(in: .whitespaces)
@@ -198,8 +203,13 @@ enum WidgetGroupParser {
         }
         switch group.kind {
         case "select":
-            let member = selections[group.name]
-                ?? group.members.first ?? "DIRECT"
+            // 选择已不在成员中（配置改过）时回退首成员，
+            // 不展示已不存在的节点名。
+            let selected = selections[group.name]
+            let member = (selected != nil
+                    && group.members.contains(selected!))
+                ? selected!
+                : group.members.first ?? "DIRECT"
             return resolveMember(member)
         case "url-test", "smart":
             if let best = leafMembers
@@ -217,8 +227,11 @@ enum WidgetGroupParser {
             }
             return firstMember()
         case "subnet", "ssid":
-            let member = group.options["default"]
-                ?? group.members.first ?? "DIRECT"
+            let fallback = group.options["default"]
+            let member = (fallback != nil
+                    && group.members.contains(fallback!))
+                ? fallback!
+                : group.members.first ?? "DIRECT"
             return resolveMember(member)
         default: // load-balance 等
             return firstMember()
@@ -420,7 +433,8 @@ struct OrbitWidgetView: View {
     }
 
     static func format(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        ByteCountFormatter.string(
+            fromByteCount: max(0, bytes), countStyle: .file)
     }
 }
 

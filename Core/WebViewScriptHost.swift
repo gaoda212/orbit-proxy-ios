@@ -250,10 +250,13 @@ public enum WebViewScriptHost {
             enabled: enabled ? "true" : "false"});
           return true;
         },
-        logbook: function() { return []; },
+        logbook: function(content) {
+          logLine(["logbook: " + String(content || "")]);
+          return true;
+        },
         selectGroupDetails: function() {
-          return {groups: [], decisions: {}};
-        }
+          return {groups: {}, decisions: {}};
+        },
       };
       window.$utils = {
         geoip: function() { return null; },

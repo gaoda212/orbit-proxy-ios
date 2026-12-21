@@ -130,7 +130,7 @@ final class ManualAuditTests: XCTestCase {
     func testNewRuleTypes() {
         let result = SurgeParser.parse("""
         [Rule]
-        HOSTNAME-TYPE,IP,REJECT
+        HOSTNAME-TYPE,IPv4,REJECT
         DOMAIN-REGEX,^ads\\..*,REJECT
         FINAL,DIRECT
         """)

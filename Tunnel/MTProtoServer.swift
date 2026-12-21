@@ -61,7 +61,7 @@ final class MTProtoServer: @unchecked Sendable {
     /// 单次 connect 超时按剩余预算分配，不让 6 个
     /// endpoint × 多节点候选串行拖到分钟级。
     static let connectDeadline: TimeInterval = 30
-    static let dcFetchSizeLimit = 1024 * 1024
+    static let dcFetchSizeLimit = 256 * 1024
     /// DC 配置拉取失败后的重试间隔（进程内）。
     static let dcFetchRetryInterval: TimeInterval = 3600
 

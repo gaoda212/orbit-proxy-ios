@@ -35,11 +35,17 @@ public enum ManagedProfile {
             let rest = String(line.dropFirst(
                 "#!MANAGED-CONFIG".count))
                 .trimmingCharacters(in: .whitespaces)
-            let parts = rest.split(separator: " ")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
+            // 空格/制表符都作分隔（旧实现只认空格）。
+            let parts = rest.split(whereSeparator: {
+                $0 == " " || $0 == "\t"
+            }).map(String.init).filter { !$0.isEmpty }
             guard let url = parts.first,
-                  url.lowercased().hasPrefix("http") else {
+                  let parsed = URL(string: url),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  parsed.host?.isEmpty == false,
+                  parsed.user == nil, parsed.password == nil
+            else {
                 return nil
             }
             var interval = defaultInterval
@@ -49,11 +55,16 @@ public enum ManagedProfile {
                 guard kv.count == 2 else { continue }
                 switch kv[0].lowercased() {
                 case "interval":
-                    if let value = TimeInterval(kv[1]), value > 0 {
-                        interval = value
+                    // 钳制到 [60s, 30d]：interval=1 会让
+                    // 前台每次都拉取，超大值等于永不更新。
+                    if let value = TimeInterval(kv[1]),
+                       value > 0 {
+                        interval = min(max(value, 60),
+                                       30 * 86_400)
                     }
                 case "strict":
-                    strict = kv[1].lowercased() == "true"
+                    strict = ["true", "1", "yes"]
+                        .contains(kv[1].lowercased())
                 default:
                     continue
                 }
@@ -88,20 +99,65 @@ public enum ManagedProfile {
         guard let header = parseHeader(text: text) else {
             return .headerMissing
         }
-        if header.url != sourceURL {
+        if !urlsEquivalent(header.url, sourceURL) {
             return .urlMismatch(headerURL: header.url)
         }
         let actual = fingerprint(text: text)
-        if let pinnedFingerprint, !pinnedFingerprint.isEmpty,
-           pinnedFingerprint.lowercased() != actual {
+        let pin = pinnedFingerprint?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if let pin, !pin.isEmpty, pin != actual {
             return .fingerprintMismatch(
-                expected: pinnedFingerprint.lowercased(),
-                actual: actual)
+                expected: pin, actual: actual)
         }
         return .ok(changed: previousFingerprint != actual)
     }
 
     public static func isHTTPS(_ urlString: String) -> Bool {
         urlString.lowercased().hasPrefix("https://")
+    }
+
+    /// 头 URL 与来源等价比对：scheme/host 大小写、
+    /// 默认端口、尾斜杠差异不算不一致（旧实现逐字
+    /// 比较，CDN 回源把 host 改大小写就拒绝更新）；
+    /// path/query 仍须一致，防指向他处。
+    public static func urlsEquivalent(_ a: String,
+                                      _ b: String) -> Bool {
+        func normalized(_ string: String) -> String? {
+            guard var components = URLComponents(
+                    string: string.trimmingCharacters(
+                        in: .whitespaces)),
+                  let scheme = components.scheme?.lowercased(),
+                  let host = components.host?.lowercased()
+            else { return nil }
+            components.scheme = scheme
+            components.host = host
+            if (scheme == "https" && components.port == 443)
+                || (scheme == "http" && components.port == 80) {
+                components.port = nil
+            }
+            components.fragment = nil
+            var path = components.percentEncodedPath
+            if path.count > 1, path.hasSuffix("/") {
+                path = String(path.dropLast())
+                components.percentEncodedPath = path
+            }
+            return components.string
+        }
+        guard let na = normalized(a), let nb = normalized(b)
+        else { return a == b }
+        return na == nb
+    }
+
+    /// 是否到期应自动更新（interval 自上次更新起算；
+    /// 从未更新视为到期）。strict 到期同判定，调用方
+    /// 对 strict 失败须显式提示（见 AppState）。
+    public static func isDue(lastUpdatedAt: Date?,
+                             interval: TimeInterval?,
+                             now: Date = Date()) -> Bool {
+        guard let lastUpdatedAt else { return true }
+        let effective = min(max(interval ?? defaultInterval, 60),
+                            30 * 86_400)
+        return now.timeIntervalSince(lastUpdatedAt) >= effective
     }
 }

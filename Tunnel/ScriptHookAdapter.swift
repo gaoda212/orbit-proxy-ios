@@ -47,7 +47,7 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
             OrbitLog.info(.script, "debug notes：\(note)")
         }
         if result.terminate {
-            return .abort("请求体超过脚本 max-size")
+            return .abort("$done({abort:true}) 或请求体超过 max-size")
         }
         if let short = result.shortCircuitResponse {
             return .respond(MITMHTTPMessage(url: message.url,
@@ -77,6 +77,9 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
         }
         for note in result.notes {
             OrbitLog.info(.script, "debug notes：\(note)")
+        }
+        if result.terminate {
+            return .abort("$done({abort:true})")
         }
         var out = message
         out.statusCode = result.response.status

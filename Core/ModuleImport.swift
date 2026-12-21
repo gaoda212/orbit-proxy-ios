@@ -40,10 +40,36 @@ public struct ModuleImportResult: Sendable {
 /// 模块经 ModuleStore 单独保存（独立开关/订阅更新），生效时合并。
 public enum ModuleImporter {
 
+    /// 各段落非空行数（LocalAPI modules.sections 用）。
+    public static func sectionLineCounts(_ text: String)
+        -> [String: Int] {
+        var counts: [String: Int] = [:]
+        var current: String?
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("["), line.hasSuffix("]") {
+                current = String(line.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                if counts[current!] == nil { counts[current!] = 0 }
+                continue
+            }
+            if let current, !line.isEmpty,
+               !line.hasPrefix("#!") {
+                counts[current, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
     public static func parseMetadata(_ text: String) -> ModuleMetadata {
         var metadata = ModuleMetadata()
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
+            // 元数据只认首个段落之前的头部：段落内
+            // 脚本/规则行里的 #!name= 不是模块元数据
+            // （旧实现全文扫描，可被正文伪造覆盖）。
+            if line.hasPrefix("["), line.hasSuffix("]") { break }
             guard line.hasPrefix("#!") else { continue }
             let body = String(line.dropFirst(2))
             guard let eq = body.firstIndex(of: "=") else { continue }
@@ -84,7 +110,15 @@ public enum ModuleImporter {
         var warnings: [String] = []
         if let system = metadata.system,
            !system.lowercased().contains("ios") {
-            warnings.append("模块声明 system=\(system)，可能不适用于 iOS，仍按可支持段落导入")
+            // #!system 声明不含 iOS 的模块在 iOS 上
+            // 不应用（与 requirement 不满足同口径；
+            // 旧实现警告后仍合并，macOS 专属规则/
+            // 脚本会被塞进 iOS 生效配置）。
+            warnings.append(
+                "模块声明 system=\(system)，不适用于 iOS，模块未应用")
+            return ModuleImportResult(
+                profileText: profileText, metadata: metadata,
+                appliedSections: [], warnings: warnings)
         }
         if let requirement = metadata.requirement,
            !RequirementExpression.evaluate(requirement) {
@@ -95,25 +129,53 @@ public enum ModuleImporter {
                 appliedSections: [], warnings: warnings)
         }
 
-        // 参数替换：{{{name}}}
-        var substituted = moduleText
+        // 参数替换：{{{name}}} 单次扫描替换。旧实现按
+        // 字典序逐个 replacingOccurrences：参数值里
+        // 含 {{{other}}} 时结果随字典序漂移、还可能
+        // 被二次替换。单次扫描只替换原文占位。
         var values = metadata.arguments
         for (key, value) in userArguments { values[key] = value }
-        for (name, value) in values {
-            substituted = substituted.replacingOccurrences(
-                of: "{{{\(name)}}}", with: value)
+        var substituted = ""
+        var undeclared: [String] = []
+        var rest = Substring(moduleText)
+        while let open = rest.range(of: "{{{") {
+            substituted += rest[..<open.lowerBound]
+            let afterOpen = rest[open.upperBound...]
+            guard let close = afterOpen.range(of: "}}}") else {
+                substituted += rest[open.lowerBound...]
+                rest = ""
+                break
+            }
+            let name = String(afterOpen[..<close.lowerBound])
+                .trimmingCharacters(in: .whitespaces)
+            if let value = values[name] {
+                substituted += value
+            } else {
+                substituted += "{{{\(name)}}}"
+                if !undeclared.contains(name) {
+                    undeclared.append(name)
+                }
+            }
+            rest = afterOpen[close.upperBound...]
         }
-        if substituted.contains("{{{") {
-            warnings.append("模块含未声明的参数占位 {{{...}}}，已保留原文，请手动处理")
+        substituted += rest
+        if !undeclared.isEmpty {
+            warnings.append("模块含未声明的参数占位 "
+                + undeclared.map { "{{{\($0)}}}" }
+                    .joined(separator: "、")
+                + "，已保留原文，请手动处理")
         }
 
         // 切分模块段落（保留原始行）。
-        var sections: [(name: String, lines: [String])] = []
+        var sections: [(name: String, rawName: String,
+                        lines: [String])] = []
         var currentName = ""
+        var currentRawName = ""
         var currentLines: [String] = []
         func flush() {
             if !currentName.isEmpty {
-                sections.append((currentName, currentLines))
+                sections.append((currentName, currentRawName,
+                                 currentLines))
             }
             currentLines = []
         }
@@ -122,8 +184,10 @@ public enum ModuleImporter {
             if line.hasPrefix("#!") { continue }
             if line.hasPrefix("["), line.hasSuffix("]") {
                 flush()
-                currentName = String(line.dropFirst().dropLast())
-                    .trimmingCharacters(in: .whitespaces).lowercased()
+                currentRawName = String(
+                    line.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespaces)
+                currentName = currentRawName.lowercased()
                 continue
             }
             if currentName.isEmpty { continue }
@@ -190,9 +254,10 @@ public enum ModuleImporter {
                 }
                 applied.append(section.name)
             } else if section.name.hasPrefix("ruleset ") {
-                // [Ruleset <name>] 合并行（手册）。
-                let display = "Ruleset "
-                    + String(section.name.dropFirst("ruleset ".count))
+                // [Ruleset <name>] 合并行（手册）；段名
+                // 原样保留大小写（规则集名大小写敏感，
+                // 旧实现把名字整体小写化）。
+                let display = section.rawName
                 result = insertLines(contentLines,
                                      intoSection: display,
                                      profileText: result)
@@ -201,9 +266,11 @@ public enum ModuleImporter {
                 || section.name.hasPrefix("tailscale ")
                 || ["mtproto", "snell server", "ponte", "dhcp"]
                     .contains(section.name) {
-                // 整段替换（手册）。
+                // 整段替换（手册）；新建时保留原段名
+                // 大小写（[WireGuard MyWG] 不得变成
+                // [Wireguard Mywg]，节点引用随之失效）。
                 result = replaceSection(
-                    section.name, lines: contentLines,
+                    section.rawName, lines: contentLines,
                     profileText: result)
                 applied.append(section.name)
             } else if section.name == "proxy" || section.name == "proxy group" {
@@ -239,10 +306,7 @@ public enum ModuleImporter {
             lines.replaceSubrange((start + 1)..<end, with: newLines)
             return lines.joined(separator: "\n")
         }
-        let display = name.split(separator: " ").map {
-            $0.prefix(1).uppercased() + $0.dropFirst()
-        }.joined(separator: " ")
-        return insertLines(newLines, intoSection: display,
+        return insertLines(newLines, intoSection: name,
                            profileText: profileText)
     }
 

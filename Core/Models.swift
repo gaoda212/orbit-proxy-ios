@@ -52,6 +52,22 @@ public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
     public static let cellular = ProxyNode(
         name: "CELLULAR", kind: .direct,
         options: ["interface": "cellular"])
+    /// Surge 内置 CELLULAR-ONLY：只走蜂窝，无蜂窝即失败
+    /// （interface=cellular 且不允许其它接口兜底）。
+    public static let cellularOnly = ProxyNode(
+        name: "CELLULAR-ONLY", kind: .direct,
+        options: ["interface": "cellular",
+                  "allow-other-interface": "false"])
+    /// Surge 内置 HYBRID：Wi-Fi 与蜂窝同时建连取快者。
+    public static let hybrid = ProxyNode(
+        name: "HYBRID", kind: .direct,
+        options: ["hybrid": "on"])
+    /// Surge 内置 NO-HYBRID：有 Wi-Fi 时不用蜂窝
+    /// （hybrid=off 覆盖 all-hybrid/wifi-assist 全局设置，
+    /// 见 Upstream.applyGenericParams）。
+    public static let noHybrid = ProxyNode(
+        name: "NO-HYBRID", kind: .direct,
+        options: ["hybrid": "off"])
 }
 
 /// 策略组：select（手动）/ url-test（测速选优）/ fallback（故障转移）/
@@ -85,19 +101,57 @@ public struct ProxyGroup: Codable, Identifiable, Equatable, Sendable {
     /// SSID:Home。iOS 无法可靠取得 SSID/BSSID（需定位与 entitlement），
     /// 运行时仅 TYPE 与 default 可判定，其余条件不命中并在校验中警告。
     public let conditions: [String: String]
+    /// subnet 条件声明顺序（手册：按声明序首命中）。
+    /// conditions 字典本身无序，故另存顺序；旧存档无此键
+    /// 解码为 []，运行时回退字典序（见 RuleEngine）。
+    public let conditionOrder: [String]
 
     public init(name: String, kind: Kind, members: [String], selected: String? = nil,
                 testURL: String? = nil, interval: Int? = nil, policyPath: String? = nil,
                 timeout: Int? = nil, tolerance: Int? = nil,
                 updateInterval: Int? = nil,
                 options: [String: String] = [:],
-                conditions: [String: String] = [:]) {
+                conditions: [String: String] = [:],
+                conditionOrder: [String] = []) {
         self.name = name; self.kind = kind; self.members = members
         self.selected = selected; self.testURL = testURL; self.interval = interval
         self.policyPath = policyPath; self.timeout = timeout; self.tolerance = tolerance
         self.updateInterval = updateInterval
         self.options = options
         self.conditions = conditions
+        self.conditionOrder = conditionOrder
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, kind, members, selected, testURL, interval
+        case policyPath, timeout, tolerance, updateInterval
+        case options, conditions, conditionOrder
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        members = try c.decode([String].self, forKey: .members)
+        selected = try c.decodeIfPresent(String.self,
+                                         forKey: .selected)
+        testURL = try c.decodeIfPresent(String.self,
+                                        forKey: .testURL)
+        interval = try c.decodeIfPresent(Int.self,
+                                         forKey: .interval)
+        policyPath = try c.decodeIfPresent(String.self,
+                                           forKey: .policyPath)
+        timeout = try c.decodeIfPresent(Int.self,
+                                        forKey: .timeout)
+        tolerance = try c.decodeIfPresent(Int.self,
+                                          forKey: .tolerance)
+        updateInterval = try c.decodeIfPresent(
+            Int.self, forKey: .updateInterval)
+        options = try c.decodeIfPresent(
+            [String: String].self, forKey: .options) ?? [:]
+        conditions = try c.decodeIfPresent(
+            [String: String].self, forKey: .conditions) ?? [:]
+        conditionOrder = try c.decodeIfPresent(
+            [String].self, forKey: .conditionOrder) ?? []
     }
 
     public func boolOption(_ key: String) -> Bool {
@@ -156,11 +210,15 @@ public struct HeaderRewriteRule: Codable, Identifiable, Equatable, Sendable {
     public let operation: String   // header-add / header-del / header-replace
     public let headerName: String
     public let headerValue: String?
+    /// header-replace-regex 的替换模板（headerValue 为查找正则）。
+    public let replaceTemplate: String?
     public let raw: String
     public init(phase: String, pattern: String, operation: String,
-                headerName: String, headerValue: String?, raw: String) {
+                headerName: String, headerValue: String?,
+                replaceTemplate: String? = nil, raw: String) {
         self.phase = phase; self.pattern = pattern; self.operation = operation
-        self.headerName = headerName; self.headerValue = headerValue; self.raw = raw
+        self.headerName = headerName; self.headerValue = headerValue
+        self.replaceTemplate = replaceTemplate; self.raw = raw
     }
 }
 
@@ -338,6 +396,9 @@ public struct Profile: Codable, Equatable, Sendable {
         case "DIRECT": return .direct
         case "REJECT": return .reject
         case "CELLULAR": return .cellular
+        case "CELLULAR-ONLY": return .cellularOnly
+        case "HYBRID": return .hybrid
+        case "NO-HYBRID": return .noHybrid
         default: return proxies.first { $0.name == name }
         }
     }
@@ -353,26 +414,17 @@ public struct Profile: Codable, Equatable, Sendable {
     /// dns-server 值本身含逗号：无 `=` 的片段续接到上一参数。
     public func ssidSettingParameters(ssid: String?,
                                       bssid: String?,
-                                      networkType: String?)
+                                      networkType: String?,
+                                      router: String? = nil)
         -> [String: String] {
-        let snapshot = NetworkSnapshot(ssid: ssid, bssid: bssid,
-                                       networkType: networkType)
         var result: [String: String] = [:]
-        // 字典无序：多条同时命中时后覆盖者不确定，配置应
-        // 避免同网络多条互相冲突的参数（与 Surge 一致，
-        // 手册建议每网络一条）。
-        for (key, value) in ssidSettings {
-            let matched: Bool
-            let upper = key.uppercased()
-            if upper.hasPrefix("SSID:") || upper.hasPrefix("BSSID:")
-                || upper.hasPrefix("TYPE:") {
-                matched = RuleEngine.subnetExpressionMatches(
-                    key, snapshot: snapshot)
-            } else {
-                matched = ssid != nil
-                    && key.caseInsensitiveCompare(ssid!) == .orderedSame
-            }
-            guard matched else { continue }
+        // 字典无序：按 key 排序求值保证多条同时命中时
+        // 结果确定（后者覆盖前者）；手册建议每网络一条。
+        for (key, value) in ssidSettings.sorted(by: { $0.key < $1.key }) {
+            guard Self.subnetSettingMatches(
+                key, ssid: ssid, bssid: bssid,
+                networkType: networkType, router: router)
+            else { continue }
             var lastKey: String?
             for part in value.split(separator: ",") {
                 let piece = part.trimmingCharacters(in: .whitespaces)
@@ -393,14 +445,97 @@ public struct Profile: Codable, Equatable, Sendable {
         return result
     }
 
+    /// [SSID Setting] 子网表达式（手册 Subnet Expressions）：
+    /// SSID:<值> 大小写敏感、支持 */? 通配；BSSID: 大小写
+    /// 不敏感通配；ROUTER:<ip> 精确；TYPE:WIFI/WIRED/CELLULAR；
+    /// MCCMNC 无公开 API 不命中；裸值旧形：含通配按 SSID
+    /// 通配，否则 SSID 精确（大小写敏感）/BSSID 不敏感/
+    /// ROUTER 精确任一命中。快照字段 nil 时不命中。
+    public static func subnetSettingMatches(
+        _ expression: String, ssid: String?, bssid: String?,
+        networkType: String?, router: String? = nil) -> Bool {
+        let text = expression.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return false }
+        if let colon = text.firstIndex(of: ":") {
+            let kind = text[..<colon].uppercased()
+            let value = String(text[text.index(after: colon)...])
+                .trimmingCharacters(in: .whitespaces)
+            if ["SSID", "BSSID", "ROUTER", "TYPE", "MCCMNC"]
+                .contains(kind) {
+                guard !value.isEmpty else { return false }
+                switch kind {
+                case "SSID":
+                    guard let ssid else { return false }
+                    return wildcardMatch(pattern: value, value: ssid,
+                                         caseSensitive: true)
+                case "BSSID":
+                    guard let bssid else { return false }
+                    return wildcardMatch(pattern: value, value: bssid,
+                                         caseSensitive: false)
+                case "ROUTER":
+                    guard let router else { return false }
+                    return router.caseInsensitiveCompare(value)
+                        == .orderedSame
+                case "TYPE":
+                    guard let networkType else { return false }
+                    let wanted = value.uppercased() == "WI-FI"
+                        ? "WIFI" : value.uppercased()
+                    return networkType.uppercased() == wanted
+                default:
+                    return false   // MCCMNC 无公开 API
+                }
+            }
+        }
+        // 裸值旧形。
+        if text.contains("*") || text.contains("?") {
+            guard let ssid else { return false }
+            return wildcardMatch(pattern: text, value: ssid,
+                                 caseSensitive: true)
+        }
+        if let ssid, ssid == text { return true }
+        if let bssid,
+           bssid.caseInsensitiveCompare(text) == .orderedSame {
+            return true
+        }
+        if let router,
+           router.caseInsensitiveCompare(text) == .orderedSame {
+            return true
+        }
+        return false
+    }
+
+    /// */? 全串通配（* 任意长、? 单字符），迭代 DP 防回溯爆炸。
+    static func wildcardMatch(pattern: String, value: String,
+                              caseSensitive: Bool) -> Bool {
+        let p = Array(caseSensitive ? pattern : pattern.lowercased())
+        let v = Array(caseSensitive ? value : value.lowercased())
+        var prev = [Bool](repeating: false, count: v.count + 1)
+        prev[0] = true
+        for pc in p {
+            var cur = [Bool](repeating: false, count: v.count + 1)
+            cur[0] = pc == "*" && prev[0]
+            for j in 1...max(v.count, 1) where j <= v.count {
+                if pc == "*" {
+                    cur[j] = prev[j] || cur[j - 1]
+                } else if pc == "?" || pc == v[j - 1] {
+                    cur[j] = prev[j - 1]
+                }
+            }
+            prev = cur
+        }
+        return prev[v.count]
+    }
+
     /// [General] 叠加 [SSID Setting] 命中参数后的生效值
     /// （dns-server / encrypted-dns-server=off 等）。
     public func effectiveGeneral(ssid: String?, bssid: String?,
-                                 networkType: String?)
+                                 networkType: String?,
+                                 router: String? = nil)
         -> [String: String] {
         var general = self.general
         for (key, value) in ssidSettingParameters(
-            ssid: ssid, bssid: bssid, networkType: networkType)
+            ssid: ssid, bssid: bssid, networkType: networkType,
+            router: router)
         where key != "suspend" {
             general[key] = value
         }
@@ -408,10 +543,12 @@ public struct Profile: Codable, Equatable, Sendable {
     }
 
     public func isSuspended(ssid: String?, bssid: String?,
-                            networkType: String?) -> Bool {
-        ssidSettingParameters(ssid: ssid, bssid: bssid,
-                              networkType: networkType)["suspend"]?
-            .lowercased() == "true"
+                            networkType: String?,
+                            router: String? = nil) -> Bool {
+        ProxyNode.isTruthyOption(
+            ssidSettingParameters(ssid: ssid, bssid: bssid,
+                                  networkType: networkType,
+                                  router: router)["suspend"])
     }
 }
 

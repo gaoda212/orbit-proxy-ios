@@ -83,14 +83,17 @@ public struct ScriptResponseResult: Sendable {
     public var errors: [String]
     /// debug=true 脚本的 console.log 镜像（请求 notes 语义）。
     public var notes: [String]
+    /// $done({abort:true})：终止连接（手册）。
+    public var terminate: Bool
 
     public init(response: ScriptHTTPResponse,
                 matchedScripts: [String] = [], errors: [String] = [],
-                notes: [String] = []) {
+                notes: [String] = [], terminate: Bool = false) {
         self.response = response
         self.matchedScripts = matchedScripts
         self.errors = errors
         self.notes = notes
+        self.terminate = terminate
     }
 }
 
@@ -166,8 +169,8 @@ public final class ScriptEngine: @unchecked Sendable {
     /// 未写 timeout 选项时的默认脚本时限（秒）。含 $httpClient 的脚本
     /// 需要等网络往返，故默认给 10 秒；纯改写脚本建议在配置里写小 timeout。
     public static let defaultTimeout: TimeInterval = 10
-    /// $httpClient 响应体上限（字节），超限回调 error。
-    public static let maxHTTPClientBytes = 8 * 1024 * 1024
+    /// $httpClient 响应体上限（字节，手册 iOS 32 MB），超限回调 error。
+    public static let maxHTTPClientBytes = 32 * 1024 * 1024
     /// max-size 未写时的默认 body 上限（手册 iOS 1 MB）。
     public static let defaultMaxBodyBytes = 1024 * 1024
     /// max-size=-1（不限）时的硬上限，守 Tunnel 约 50 MB。
@@ -349,6 +352,11 @@ public final class ScriptEngine: @unchecked Sendable {
                 continue
             }
             guard let payload = outcome.payload else { continue }
+            if payload.abort {
+                return ScriptRequestResult(
+                    request: current, matchedScripts: matched,
+                    errors: errors, notes: notes, terminate: true)
+            }
             if let shortCircuit = payload.response {
                 return ScriptRequestResult(request: current,
                                            shortCircuitResponse: shortCircuit,
@@ -399,6 +407,11 @@ public final class ScriptEngine: @unchecked Sendable {
                 continue
             }
             guard let payload = outcome.payload else { continue }
+            if payload.abort {
+                return ScriptResponseResult(
+                    response: current, matchedScripts: matched,
+                    errors: errors, notes: notes, terminate: true)
+            }
             if let replacement = payload.response {
                 current = replacement
                 continue
@@ -473,13 +486,30 @@ public final class ScriptEngine: @unchecked Sendable {
         return makeRunResult(rule: rule, outcome: outcome)
     }
 
-    /// Panel 脚本运行：$input = {purpose: "panel", panelName}，
-    /// $done({title, content, style, icon, icon-color})。
+    /// Panel 脚本运行：$input = {purpose: "panel", position,
+    /// panelName}（手册），$done({title, content, style,
+    /// icon, icon-color})。position 为面板在 [Panel] 中序号。
     public func runPanel(rule: ScriptRule, panelName: String,
+                         position: Int = 0,
                          trigger: String = "button") async -> ScriptRunResult {
         await runStandalone(
             rule: rule, trigger: trigger,
-            input: ["purpose": "panel", "panelName": panelName])
+            input: ["purpose": "panel", "position": position,
+                    "panelName": panelName])
+    }
+
+    /// Panel update-interval 是否到期（手册：切到面板页时
+    /// 检查，interval=1 近似每次都更新；无 interval 不自动
+    /// 更新，从未运行过视为到期）。
+    public static func panelUpdateDue(updateInterval: Int?,
+                                      lastRun: Date?,
+                                      now: Date = Date()) -> Bool {
+        guard let updateInterval, updateInterval > 0 else {
+            return false
+        }
+        guard let lastRun else { return true }
+        return now.timeIntervalSince(lastRun)
+            >= TimeInterval(updateInterval)
     }
 
     /// type=rule 脚本求值：$request 含 host/port/protocol/source 等，
@@ -670,6 +700,7 @@ public final class ScriptEngine: @unchecked Sendable {
         var panelStyle: String?
         var panelIcon: String?
         var panelIconColor: String?
+        var abort = false
     }
 
     private struct RunOutcome {
@@ -923,14 +954,13 @@ public final class ScriptEngine: @unchecked Sendable {
 
         // bootstrap 全局：与 JSC 注入同名同形。
         var bootstrap: [String: Any] = [
-            "$argument": rule.options["argument"] ?? "",
-            "$script": ["name": rule.name, "type": rule.type],
-            "$trigger": NSNull(),
-            "$input": NSNull(),
-            "$intent": NSNull(),
+            "$script": Self.scriptDictionary(rule: rule),
             "$environment": Self.environmentDictionary(),
             "$network": networkDictionary(),
         ]
+        if let argument = rule.options["argument"] {
+            bootstrap["$argument"] = argument
+        }
         for (key, value) in globals
         where JSONSerialization.isValidJSONObject(
             [key: value]) {
@@ -986,15 +1016,44 @@ public final class ScriptEngine: @unchecked Sendable {
 
     private static func environmentDictionary()
         -> [String: Any] {
-        let version = ProcessInfo.processInfo
-            .operatingSystemVersion
-        return [
-            "system": "iOS \(version.majorVersion)."
-                + "\(version.minorVersion)."
-                + "\(version.patchVersion)",
+        // 手册：system 为 OS 名（iOS/macOS），版本在
+        // surge-version/build（本实现如实标 Orbit）。
+        [
+            "system": "iOS",
             "surge-version": "Orbit 0.1.0",
             "surge-build": "1",
             "language": Locale.current.identifier,
+            "device-model": deviceModel(),
+        ]
+    }
+
+    private static func deviceModel() -> String {
+        var machine = "unknown"
+        #if canImport(Darwin)
+        var uts = utsname()
+        if uname(&uts) == 0 {
+            machine = withUnsafePointer(to: &uts.machine) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: 1) {
+                    String(cString: $0)
+                }
+            }
+        }
+        #endif
+        return machine
+    }
+
+    /// $script 手册字段：name/type/startTime（epoch 秒）/
+    /// sessionID（短随机）/binaryBodyMode。
+    private static func scriptDictionary(rule: ScriptRule)
+        -> [String: Any] {
+        [
+            "name": rule.name,
+            "type": rule.type,
+            "startTime": Date().timeIntervalSince1970,
+            "sessionID": String(UUID().uuidString.prefix(8))
+                .lowercased(),
+            "binaryBodyMode":
+                rule.options["binary-body-mode"] == "true",
         ]
     }
 
@@ -1216,6 +1275,8 @@ public final class ScriptEngine: @unchecked Sendable {
         payload.panelIcon = dict["icon"] as? String
         payload.panelIconColor = (dict["icon-color"] as? String)
             ?? (dict["iconColor"] as? String)
+        payload.abort = (dict["abort"] as? NSNumber)?.boolValue
+            ?? (dict["abort"] as? Bool) ?? false
         return payload
     }
 
@@ -1283,25 +1344,18 @@ public final class ScriptEngine: @unchecked Sendable {
                            response: ScriptHTTPResponse?,
                            globals: [String: Any] = [:],
                            state: RunState) {
-        // $argument：配置 argument=... 原样字符串，未写为空串（与 Surge 一致）。
-        context.setObject(rule.options["argument"] ?? "",
-                          forKeyedSubscript: "$argument" as NSString)
-        // $script：脚本元信息（Surge 有同名对象，字段取常用子集）。
-        context.setObject(["name": rule.name, "type": rule.type],
+        // $argument：仅配置了 argument= 时存在（手册）。
+        if let argument = rule.options["argument"] {
+            context.setObject(argument,
+                              forKeyedSubscript: "$argument" as NSString)
+        }
+        context.setObject(Self.scriptDictionary(rule: rule),
                           forKeyedSubscript: "$script" as NSString)
-        // $trigger / $input / $cronexp / $event / $domain / rule 的
-        // $request 等由调用方经 globals 注入；未提供时 $trigger/$input
-        // 为 null（脚本可判空），$intent 本实现无快捷指令入口，恒 null。
+        // $trigger/$input/$intent 仅对应启动路径存在
+        // （手册），未提供时为 undefined，不注入 null。
         for (key, value) in globals {
             context.setObject(value, forKeyedSubscript: key as NSString)
         }
-        if globals["$trigger"] == nil {
-            context.setObject(NSNull(), forKeyedSubscript: "$trigger" as NSString)
-        }
-        if globals["$input"] == nil {
-            context.setObject(NSNull(), forKeyedSubscript: "$input" as NSString)
-        }
-        context.setObject(NSNull(), forKeyedSubscript: "$intent" as NSString)
         injectBase64AndText(into: context)
         injectEnvironment(into: context)
         injectNetwork(into: context)
@@ -1344,8 +1398,20 @@ public final class ScriptEngine: @unchecked Sendable {
             for level in ["log", "error", "warn", "info", "debug"] {
                 let block: @convention(block) () -> Void = { [weak self, weak state] in
                     let args = (JSContext.currentArguments() as? [JSValue]) ?? []
-                    let line = args.map { $0.toString() ?? "undefined" }
-                        .joined(separator: " ")
+                    // 手册：对象 JSON.stringify，单行截断 512 KB。
+                    let line = String(args.map { arg -> String in
+                        if arg.isObject, !arg.isString,
+                           let object = arg.toObject(),
+                           JSONSerialization
+                               .isValidJSONObject(object),
+                           let data = try? JSONSerialization
+                               .data(withJSONObject: object),
+                           let text = String(data: data,
+                                             encoding: .utf8) {
+                            return text
+                        }
+                        return arg.toString() ?? "undefined"
+                    }.joined(separator: " ").prefix(512 * 1024))
                     state?.appendLog(line)
                     self?.logHandler("[\(rule.name)] \(line)")
                 }
@@ -1476,6 +1542,8 @@ public final class ScriptEngine: @unchecked Sendable {
         payload.panelIcon = dict["icon"] as? String
         payload.panelIconColor = (dict["icon-color"] as? String)
             ?? (dict["iconColor"] as? String)
+        payload.abort = (dict["abort"] as? Bool)
+            ?? (dict["abort"] as? NSNumber)?.boolValue ?? false
         return payload
     }
 
@@ -1658,13 +1726,14 @@ public final class ScriptEngine: @unchecked Sendable {
         var headers: [String: String] = [:]
         var bodyData: Data?
         var bodyIsJSON = false
-        var timeout: TimeInterval = 30
+        var timeout: TimeInterval = 5
         var insecure = false
         var autoRedirect = true
         var binaryMode = false
         var autoCookie = true
         var fullHeaderMode = false
         var policyName: String?
+        var policyDescriptor: String?
         if let options, options.isString {
             urlString = options.toString()
         } else if let options, options.isObject,
@@ -1702,11 +1771,26 @@ public final class ScriptEngine: @unchecked Sendable {
             // policy / policy-descriptor（后者优先）：指定
             // 出站策略。经本地代理（隧道运行中）转发，
             // DIRECT 则直连。
+            // 手册 policy-descriptor 为完整策略描述字符串
+            // （如 "https, example.com, 443, ..."）；本实现
+            // 只能按名锁定已有策略，描述串无法解析为已有
+            // 策略名时明确回调 error，不静默直连（见下）。
             if let descriptor = dict["policy-descriptor"]
+                as? String {
+                policyDescriptor = descriptor
+                let first = descriptor
+                    .split(separator: ",").first
+                    .map { $0.trimmingCharacters(
+                        in: .whitespaces) } ?? ""
+                if currentProfile().proxy(named: first) != nil
+                    || currentProfile().group(named: first) != nil {
+                    policyName = first
+                }
+            } else if let descriptor = dict["policy-descriptor"]
                 as? [String: Any] {
                 policyName = descriptor["name"] as? String
             }
-            if policyName == nil {
+            if policyName == nil, policyDescriptor == nil {
                 policyName = dict["policy"] as? String
             }
         }
@@ -1716,6 +1800,13 @@ public final class ScriptEngine: @unchecked Sendable {
         timeout = min(timeout, max(remaining, 0.1))
 
         state.lock.lock()
+        // 手册：每脚本至多 64 并发 $httpClient。
+        if state.httpCallbacks.count >= 64 {
+            state.lock.unlock()
+            callback.call(withArguments: [
+                "$httpClient 并发超过上限 64", NSNull(), NSNull()])
+            return
+        }
         state.pendingAsync += 1
         state.nextCallbackID += 1
         let callbackID = state.nextCallbackID
@@ -1760,6 +1851,11 @@ public final class ScriptEngine: @unchecked Sendable {
 
         guard remaining > 0 else {
             deliver("脚本剩余时限不足，$httpClient 未发出", nil, nil)
+            return
+        }
+        if let policyDescriptor, policyName == nil {
+            deliver("policy-descriptor 无法映射到已有策略："
+                    + policyDescriptor, nil, nil)
             return
         }
         guard let urlString, let url = URL(string: urlString),
@@ -1941,13 +2037,11 @@ public final class ScriptEngine: @unchecked Sendable {
                     ["field": $0.key, "value": $0.value]
                 }
                 : responseHeaders
+            // 手册：无 trailer 段时 response 无 trailers 键。
             finish(error: nil,
                    response: ["status": http.statusCode,
                               "statusCode": http.statusCode,
-                              "headers": headersValue,
-                              "trailers": fullHeaderMode
-                                  ? [] as [[String: String]]
-                                  : NSNull()],
+                              "headers": headersValue],
                    data: binaryMode
                        ? .binary(buffer)
                        : .text(String(decoding: buffer, as: UTF8.self)))
@@ -1968,6 +2062,13 @@ public final class ScriptEngine: @unchecked Sendable {
                                     state: RunState) {
         guard let notification = JSValue(newObjectIn: context) else { return }
         let block: @convention(block) () -> Void = { [weak self, weak state] in
+            // 手册：notification 事件脚本不得 post，防通知环。
+            if rule.type.lowercased() == "event",
+               rule.options["event-name"] == "notification" {
+                state?.appendLog(
+                    "$notification.post 在 notification 事件中被拒绝")
+                return
+            }
             let args = (JSContext.currentArguments() as? [JSValue]) ?? []
             func stringArg(_ index: Int) -> String {
                 guard args.indices.contains(index) else { return "" }
@@ -1981,6 +2082,9 @@ public final class ScriptEngine: @unchecked Sendable {
             var action: String?
             var actionText: String?
             var soundName: String?
+            var soundEnabled: Bool?
+            var mediaBase64: String?
+            var mediaBase64Mime: String?
             var autoDismiss: Double?
             if let first = args.first, first.isObject,
                let dict = first.toDictionary() as? [String: Any] {
@@ -2006,7 +2110,15 @@ public final class ScriptEngine: @unchecked Sendable {
                             ?? (dict["mediaUrl"] as? String)
                         action = dict["action"] as? String
                         actionText = dict["text"] as? String
+                        // 手册 sound 为 Boolean（是否播默认声）；
+                        // 字符串形为旧兼容（自定义声名）。
                         soundName = dict["sound"] as? String
+                        soundEnabled = (dict["sound"] as? NSNumber)
+                            .map { String(cString: $0.objCType) == "c"
+                                ? $0.boolValue : true }
+                        mediaBase64 = dict["media-base64"] as? String
+                        mediaBase64Mime =
+                            dict["media-base64-mime"] as? String
                         autoDismiss = (dict["auto-dismiss"]
                             as? NSNumber)?.doubleValue
                     }
@@ -2021,16 +2133,30 @@ public final class ScriptEngine: @unchecked Sendable {
             content.title = title.isEmpty ? rule.name : title
             content.subtitle = subtitle
             content.body = body
-            content.sound = soundName.map {
-                UNNotificationSound(named:
-                    UNNotificationSoundName($0))
-            } ?? .default
+            if soundEnabled == false {
+                content.sound = nil
+            } else {
+                content.sound = soundName.map {
+                    UNNotificationSound(named:
+                        UNNotificationSoundName($0))
+                } ?? .default
+            }
             var userInfo: [String: Any] = ["script": rule.name]
             if let url, !url.isEmpty { userInfo["url"] = url }
             if let mediaURL, !mediaURL.isEmpty {
                 userInfo["media-url"] = mediaURL
             }
+            // 手册：只给 url 不给 action 时隐含 open-url。
             if let action { userInfo["action"] = action }
+            else if let url, !url.isEmpty {
+                userInfo["action"] = "open-url"
+            }
+            if let mediaBase64, !mediaBase64.isEmpty {
+                userInfo["media-base64"] = mediaBase64
+                if let mediaBase64Mime {
+                    userInfo["media-base64-mime"] = mediaBase64Mime
+                }
+            }
             if let actionText { userInfo["text"] = actionText }
             if let autoDismiss {
                 userInfo["auto-dismiss"] = autoDismiss
@@ -2135,25 +2261,8 @@ public final class ScriptEngine: @unchecked Sendable {
     /// $environment：system / language / device-model 等。
     /// surge-version/build 如实标本实现，不冒充 Surge 版本。
     private func injectEnvironment(into context: JSContext) {
-        let version = ProcessInfo.processInfo.operatingSystemVersion
-        var machine = "unknown"
-        #if canImport(Darwin)
-        var uts = utsname()
-        if uname(&uts) == 0 {
-            machine = withUnsafePointer(to: &uts.machine) { pointer in
-                pointer.withMemoryRebound(to: CChar.self, capacity: 1) {
-                    String(cString: $0)
-                }
-            }
-        }
-        #endif
-        context.setObject([
-            "system": "iOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)",
-            "surge-version": "Orbit 0.1.0",
-            "surge-build": "1",
-            "language": Locale.current.identifier,
-            "device-model": machine,
-        ], forKeyedSubscript: "$environment" as NSString)
+        context.setObject(Self.environmentDictionary(),
+                          forKeyedSubscript: "$environment" as NSString)
     }
 
     /// $network：接口地址经 getifaddrs 取得；SSID/BSSID/运营商在
@@ -2240,8 +2349,9 @@ public final class ScriptEngine: @unchecked Sendable {
     /// $utils.geoip / ipasn / ipaso / ungzip。
     /// geoip 需 geoip-db-url 库、ipasn/ipaso 需 asn-db-url 库，
     /// 默认内置 DB-IP Lite 库，无库（未打包/=none）返回 null；
-    /// ungzip 输入 base64 gzip 文本，
-    /// 返回解压后的 UTF-8 文本，失败 null。
+    /// ungzip 手册形：Uint8Array 入、Uint8Array 出
+    /// （输出上限 16 MB iOS）；兼容旧 base64 文本入、
+    /// UTF-8 文本出。失败 null。
     private func injectUtils(into context: JSContext) {
         guard let utils = JSValue(newObjectIn: context) else { return }
         let geoipBlock: @convention(block) (String?) -> Any? = { ip in
@@ -2263,12 +2373,32 @@ public final class ScriptEngine: @unchecked Sendable {
                   let org = info.organization else { return NSNull() }
             return org
         }
-        let ungzipBlock: @convention(block) (String?) -> Any? = { text in
-            guard let text, let data = Data(base64Encoded: text),
-                  let out = Self.gunzip(data),
-                  let string = String(data: out, encoding: .utf8)
+        let ungzipBlock: @convention(block) (JSValue?) -> Any? = {
+            value in
+            guard let value, !value.isNull, !value.isUndefined
             else { return NSNull() }
-            return string
+            if value.isString {
+                guard let text = value.toString(),
+                      let data = Data(base64Encoded: text),
+                      let out = Self.gunzip(data),
+                      out.count <= 16 * 1024 * 1024,
+                      let string = String(data: out,
+                                          encoding: .utf8)
+                else { return NSNull() }
+                return string
+            }
+            guard let data = Self.bytesValue(value),
+                  let out = Self.gunzip(data),
+                  out.count <= 16 * 1024 * 1024,
+                  let context = JSContext.current()
+            else { return NSNull() }
+            let base64 = out.base64EncodedString()
+            return context.evaluateScript(
+                "(function(b){var s=atob(b);"
+                + "var a=new Uint8Array(s.length);"
+                + "for(var i=0;i<s.length;i++)"
+                + "a[i]=s.charCodeAt(i);return a;})('\(base64)')")
+                ?? NSNull()
         }
         utils.setObject(geoipBlock, forKeyedSubscript: "geoip" as NSString)
         utils.setObject(ipasnBlock, forKeyedSubscript: "ipasn" as NSString)
@@ -2304,7 +2434,7 @@ public final class ScriptEngine: @unchecked Sendable {
             | Int(bytes[bytes.count - 3]) << 8
             | Int(bytes[bytes.count - 2]) << 16
             | Int(bytes[bytes.count - 1]) << 24
-        guard isize > 0, isize <= 64 * 1024 * 1024 else { return nil }
+        guard isize > 0, isize <= 16 * 1024 * 1024 else { return nil }
         #if canImport(Compression)
         var output = Data(count: isize)
         let decoded = output.withUnsafeMutableBytes { dst -> Int in
@@ -2352,18 +2482,14 @@ public final class ScriptEngine: @unchecked Sendable {
             self.logHandler("[\(rule.name)] 出站模式 -> \(mode.lowercased())")
             return true
         }
-        let logbook: @convention(block) () -> [[String: Any]] = {
-            TrafficStore.loadRecords().suffix(100).map { record in
-                [
-                    "host": record.host,
-                    "port": record.port,
-                    "rule": record.rule,
-                    "policy": record.policy,
-                    "upload": NSNumber(value: record.upload),
-                    "download": NSNumber(value: record.download),
-                    "failed": record.failed,
-                ]
-            }
+        // 手册 $surge.logbook(content)：写一条 Logbook
+        // （Recent Events）记录，挂脚本名下。
+        let logbook: @convention(block) (String?) -> Bool = {
+            [weak self] content in
+            guard let content, !content.isEmpty else { return false }
+            OrbitLog.info(.script, "[\(rule.name)] logbook：\(content)")
+            self?.logHandler("[\(rule.name)] logbook：\(content)")
+            return true
         }
         // selectGroupDetails：{groups, decisions}
         let selectGroupDetails: @convention(block) () -> [String: Any] = {
@@ -2371,20 +2497,16 @@ public final class ScriptEngine: @unchecked Sendable {
             guard let self else { return [:] }
             let profile = self.currentProfile()
             let selections = SharedConfig.loadSelections()
-            var groups: [[String: Any]] = []
+            // 手册形：{groups:{组名:[子策略]},decisions:{组名:选中}}
+            // （仅 select 组）。
+            var groups: [String: [String]] = [:]
             var decisions: [String: Any] = [:]
-            for group in profile.groups {
-                groups.append([
-                    "name": group.name,
-                    "type": group.kind.rawValue,
-                    "policies": group.members,
-                    "selected": selections[group.name]
-                        ?? group.selected ?? NSNull(),
-                ])
-                if let engine = self.ruleEngine {
-                    decisions[group.name] = engine.resolve(
-                        policy: group.name, depth: 0).name
-                }
+            for group in profile.groups
+            where group.kind == .select {
+                groups[group.name] = group.members
+                decisions[group.name] = selections[group.name]
+                    ?? group.selected ?? group.members.first
+                    ?? NSNull()
             }
             return ["groups": groups, "decisions": decisions]
         }
@@ -2400,7 +2522,9 @@ public final class ScriptEngine: @unchecked Sendable {
             guard let self, let groupName = args.first?.toString(),
                   let group = self.currentProfile()
                     .group(named: groupName) else {
-                callback?.call(withArguments: [[] as [String]])
+                callback?.call(withArguments: [
+                    ["availablePolicyNames": [] as [String]]
+                        as [String: Any]])
                 return
             }
             let profile = self.currentProfile()
@@ -2415,7 +2539,9 @@ public final class ScriptEngine: @unchecked Sendable {
                 }
                 _ = members
                 state?.queue.async {
-                    callback?.call(withArguments: [available])
+                    callback?.call(withArguments: [
+                        ["availablePolicyNames": available]
+                            as [String: Any]])
                 }
             }
         }
@@ -2442,6 +2568,13 @@ public final class ScriptEngine: @unchecked Sendable {
         surge.setObject(setMode,
                         forKeyedSubscript: "setOutboundMode" as NSString)
         surge.setObject(logbook, forKeyedSubscript: "logbook" as NSString)
+        // Mac 专属 setter：iOS 上存在但返回 false（手册标注
+        // Mac Only，脚本可判返回值，不抛未定义函数）。
+        let macOnly: @convention(block) (Bool) -> Bool = { _ in false }
+        surge.setObject(macOnly,
+                        forKeyedSubscript: "setEnhancedModeEnabled" as NSString)
+        surge.setObject(macOnly,
+                        forKeyedSubscript: "setCellularModeEnabled" as NSString)
         context.setObject(surge, forKeyedSubscript: "$surge" as NSString)
 
         let httpAPI: @convention(block) () -> Void = { [weak self, weak state] in
@@ -2576,10 +2709,15 @@ public final class ScriptEngine: @unchecked Sendable {
             let rawDelay = args.indices.contains(1)
                 ? args[1].toDouble() : 0
             let delayMS = rawDelay.isFinite ? rawDelay : 0
-            var delay = min(max(delayMS, 0), 3_600_000) / 1000
+            // 手册：最大延迟 24 小时、至多 64 个待办定时器。
+            var delay = min(max(delayMS, 0), 86_400_000) / 1000
             if repeats { delay = max(delay, 0.01) }
             let extraArgs = args.count > 2 ? Array(args.dropFirst(2)) : []
             state.lock.lock()
+            guard state.timerCallbacks.count < 64 else {
+                state.lock.unlock()
+                return 0
+            }
             state.pendingAsync += 1
             state.nextCallbackID += 1
             let id = state.nextCallbackID

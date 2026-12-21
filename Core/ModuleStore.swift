@@ -51,9 +51,11 @@ public enum ModuleStore {
             var updated = module
             updated.id = result[index].id
             updated.enabled = result[index].enabled
-            // 重装/更新未带参数时保留用户已填参数，不被默认值覆盖。
-            if updated.arguments.isEmpty {
-                updated.arguments = result[index].arguments
+            // 用户已填参数优先于新包默认值（旧实现仅在
+            // 新参数为空时保留：更新带默认值时会把
+            // 用户填的值冲回默认）。
+            for (key, value) in result[index].arguments {
+                updated.arguments[key] = value
             }
             result[index] = updated
         } else {
