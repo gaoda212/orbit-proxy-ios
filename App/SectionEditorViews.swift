@@ -17,6 +17,10 @@ struct SectionEntriesView: View {
     /// General 等 key=value 段不提供启用开关（注释掉即删除语义不同）。
     var allowToggle: Bool = true
     var allowReorder: Bool = true
+    /// 敏感段（Keystore/MTProto）：列表行只显示键名 +
+    /// 遮罩值，secret/证书明文不摆在列表里；
+    /// 编辑表单与长按复制仍是原文。
+    var maskValues: Bool = false
 
     @State private var editingEntry: ProfileTextEditor.Entry?
     @State private var showNew = false
@@ -144,10 +148,12 @@ struct SectionEntriesView: View {
             OrbitIconBadge(systemImage: systemImage,
                            tint: entry.enabled ? tint : .gray, size: 28)
             VStack(alignment: .leading, spacing: 2) {
-                Text(entry.name ?? entry.content)
+                Text(maskValues
+                     ? OrbitSensitiveText.maskedEntry(entry.content)
+                     : (entry.name ?? entry.content))
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
-                if entry.name != nil {
+                if entry.name != nil, !maskValues {
                     Text(entry.content)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)

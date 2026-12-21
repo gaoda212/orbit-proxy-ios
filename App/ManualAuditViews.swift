@@ -290,8 +290,9 @@ struct SectionSearchView: View {
                 title: "密钥库", section: "Keystore",
                 systemImage: "key.fill", tint: .orange,
                 example: "my-cert = <base64>",
-                footer: "证书/密钥条目；敏感值请勿提交公开仓库。",
-                allowToggle: false, allowReorder: false)
+                footer: "证书/密钥条目；列表已遮罩显示，点按条目编辑原文；敏感值请勿提交公开仓库。",
+                allowToggle: false, allowReorder: false,
+                maskValues: true)
         case "SSID Setting":
             SectionEntriesView(
                 title: "SSID 策略", section: "SSID Setting",
@@ -303,6 +304,14 @@ struct SectionSearchView: View {
             ScriptEditorListView()
         case "Panel":
             PanelEditorListView()
+        case "MTProto":
+            SectionEntriesView(
+                title: "MTProto", section: "MTProto",
+                systemImage: "paperplane.fill", tint: .indigo,
+                example: "port = 8443\nsecret = dd<32位hex>",
+                footer: "内置 MTProto 服务端：必填 port 与 secret（32 位 hex，可 dd 前缀；ee FakeTLS 不支持）；可选 interface / ipv6 / dc-config-url / enabled。列表已遮罩 secret；改后需重启连接生效。",
+                allowToggle: false, allowReorder: false,
+                maskValues: true)
         case "IP Rewrite":
             SectionEntriesView(
                 title: "IP 改写", section: "IP Rewrite",

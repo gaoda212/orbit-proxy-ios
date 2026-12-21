@@ -976,6 +976,10 @@ struct NodeManagerView: View {
     @State private var selection: Set<String> = []
     @State private var searchText = ""
     @State private var errorMessage: String?
+    /// 分页渲染上限（同策略页口径）：数百节点整表进
+    /// List 是滑动卡顿来源；「全选」仍选全部匹配项，
+    /// 不只已渲染的这一页。搜索变化重置。
+    @State private var renderLimit = OrbitListPaging.nodePageSize
 
     private var nodes: [ProxyNode] {
         guard !searchText.isEmpty else { return state.profile.proxies }
@@ -986,8 +990,12 @@ struct NodeManagerView: View {
 
     var body: some View {
         NavigationStack {
+            // 过滤只算一遍（旧实现 isEmpty/ForEach 各过滤一次）。
+            let allNodes = nodes
+            let shown = OrbitListPaging.visibleCount(
+                limit: renderLimit, total: allNodes.count)
             List(selection: $selection) {
-                if nodes.isEmpty {
+                if allNodes.isEmpty {
                     EmptyStateView(
                         systemImage: searchText.isEmpty
                             ? "server.rack" : "magnifyingglass",
@@ -1001,7 +1009,7 @@ struct NodeManagerView: View {
                         action: { searchText = "" })
                         .orbitSelectionDisabled(true)
                 }
-                ForEach(nodes) { node in
+                ForEach(allNodes.prefix(shown)) { node in
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(node.name).lineLimit(1)
@@ -1022,12 +1030,24 @@ struct NodeManagerView: View {
                     .contextMenu { CopyProxyLineMenuItems(node: node) }
                     .tag(node.name)
                 }
+                if shown < allNodes.count {
+                    OrbitShowMoreButton(shown: shown,
+                                        total: allNodes.count) {
+                        renderLimit = OrbitListPaging.expandedLimit(
+                            current: renderLimit,
+                            total: allNodes.count)
+                    }
+                    .orbitSelectionDisabled(true)
+                }
             }
             .orbitListStyle(accent: .teal)
             .environment(\.editMode, .constant(.active))
             .navigationTitle("管理节点")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "搜索节点")
+            .onChange(of: searchText) { _ in
+                renderLimit = OrbitListPaging.nodePageSize
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") { dismiss() }

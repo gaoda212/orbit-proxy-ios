@@ -763,6 +763,64 @@ struct OrbitShowMoreButton: View {
     }
 }
 
+/// 长列表分页口径（纯函数）：策略页组内成员/全部节点、
+/// 节点管理共用。订阅节点可达数百，整表进 List 时每次
+/// 延迟/选择发布都要 diff 全部行，是滑动卡顿来源之一；
+/// 先渲染一页、「显示更多」逐页展开（与请求/规则页同口径）。
+/// 搜索时由调用处传 bypass=true 全量显示匹配项（搜索已
+/// 收窄结果，分页只会藏住用户正在找的行）。
+enum OrbitListPaging {
+    /// 节点类行（高约 52pt）一页条数：一屏约 12 行，
+    /// 60 条覆盖数屏滚动且 diff 成本可控。
+    static let nodePageSize = 60
+
+    /// 当前应渲染条数：limit 钳制到 [0, total]，
+    /// bypass 时全量。
+    static func visibleCount(limit: Int, total: Int,
+                             bypass: Bool = false) -> Int {
+        if bypass { return max(0, total) }
+        return min(max(0, limit), max(0, total))
+    }
+
+    /// 点「显示更多」后的新上限（不超过 total）。
+    static func expandedLimit(current: Int, total: Int,
+                              pageSize: Int = nodePageSize) -> Int {
+        min(max(0, total), max(0, current) + max(1, pageSize))
+    }
+
+    /// 保证下标 index 的行可见所需的上限：选中/预计出口
+    /// 成员排在分页之外时把上限扩到它为止，避免当前
+    /// 出口在列表里看不见（对勾行被分页藏住）。
+    static func limitCovering(index: Int?, limit: Int,
+                              total: Int) -> Int {
+        let base = visibleCount(limit: limit, total: total)
+        guard let index, index >= base, index < total else {
+            return base
+        }
+        return index + 1
+    }
+}
+
+/// 敏感段落条目展示遮罩（纯函数）：[Keystore]/[MTProto]
+/// 条目行只显示键名 + 遮罩，不把证书 base64 / secret
+/// 明文摆在列表里（编辑表单与长按复制仍是原文，
+/// 由用户主动操作）。无「=」的裸值整行遮罩。
+enum OrbitSensitiveText {
+    static func maskedEntry(_ content: String) -> String {
+        let trimmed = content.trimmingCharacters(
+            in: .whitespaces)
+        guard let eq = trimmed.firstIndex(of: "=") else {
+            return "••••••••"
+        }
+        let key = trimmed[..<eq].trimmingCharacters(
+            in: .whitespaces)
+        let value = trimmed[trimmed.index(after: eq)...]
+            .trimmingCharacters(in: .whitespaces)
+        if value.isEmpty { return "\(key) =" }
+        return "\(key) = ••••••••"
+    }
+}
+
 /// 长按菜单「复制节点行 / 复制节点名称」共用件：策略页
 /// 节点行、首页当前节点卡、节点详情、节点管理、节点质量
 /// 五处同名同口径（复制的是 [Proxy] 段的 Surge 行，

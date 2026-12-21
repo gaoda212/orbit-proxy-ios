@@ -34,6 +34,7 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | [IP Rewrite] | 配置 > IP Rewrite | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | [Keystore] | 配置 > Keystore | ✅ | ✅ | ✅ | — |
 | [SSID Setting] | 配置 > SSID Setting | ✅ | ✅ | ✅ | — |
+| [MTProto]（port/secret/interface/ipv6/dc-config-url/enabled） | 配置 > 内容编辑 > MTProto（列表遮罩 secret） | ✅ | ✅ | ✅ | enabled 键 |
 | 模块 .sgmodule（开关/更新/删除/文本编辑） | 配置 > 模块 | ✅ 导入 | ✅ | ✅ 文本编辑 | ✅ 开关 |
 | 多配置（新建/复制/重命名/删除/切换/托管导入更新） | 配置 > 配置列表 | ✅ | ✅ | ✅ | ✅ 版本快照≤30 |
 | 配置导入导出（文件/剪贴板/URL/订阅/分享/复制） | 配置 > 导入与导出 | ✅ | — | — | 导入审查 |

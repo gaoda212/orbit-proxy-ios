@@ -33,6 +33,12 @@ struct ProxyListView: View {
     @State private var editError: String?
     @State private var hideUnreachable = false
     @State private var showNodeManager = false
+    /// 分页渲染上限：组内成员按组名、全部节点单独一份
+    /// （订阅数百节点时整表 diff 是滑动卡顿来源，见
+    /// OrbitListPaging）；搜索时全量显示匹配项。
+    /// 搜索/排序/隐藏不可达变化时重置回第一页。
+    @State private var groupRenderLimits: [String: Int] = [:]
+    @State private var nodeRenderLimit = OrbitListPaging.nodePageSize
     /// 测速模式名缓存：body 每逢发布重算，不再每次读
     /// UserDefaults + 建 FormatStyle；出现时刷新一次。
     @State private var latencyModeName =
@@ -169,8 +175,21 @@ struct ProxyListView: View {
                 }
                 if !data.nodes.isEmpty {
                     Section {
-                        ForEach(data.nodes) { node in
+                        let shown = OrbitListPaging.visibleCount(
+                            limit: nodeRenderLimit,
+                            total: data.nodes.count,
+                            bypass: !searchText.isEmpty)
+                        ForEach(data.nodes.prefix(shown)) { node in
                             nodeRow(node, group: nil)
+                        }
+                        if shown < data.nodes.count {
+                            OrbitShowMoreButton(
+                                shown: shown, total: data.nodes.count) {
+                                nodeRenderLimit =
+                                    OrbitListPaging.expandedLimit(
+                                        current: nodeRenderLimit,
+                                        total: data.nodes.count)
+                            }
                         }
                     } header: {
                         OrbitSectionHeader(title: "全部节点",
@@ -275,6 +294,11 @@ struct ProxyListView: View {
                 latencyModeName =
                     SharedConfig.latencyMode().displayName
             }
+            // 列表口径变化回第一页，避免旧分页上限套到
+            // 新的过滤/排序结果上（同请求/规则页口径）。
+            .onChange(of: searchText) { _ in resetPaging() }
+            .onChange(of: sortByLatency) { _ in resetPaging() }
+            .onChange(of: hideUnreachable) { _ in resetPaging() }
             .sheet(item: $detailNode) { node in
                 NodeDetailView(node: node)
                     .environmentObject(state)
@@ -353,13 +377,41 @@ struct ProxyListView: View {
 
     // MARK: - 策略组
 
+    private func resetPaging() {
+        groupRenderLimits = [:]
+        nodeRenderLimit = OrbitListPaging.nodePageSize
+    }
+
     @ViewBuilder
     private func groupSection(_ group: ProxyGroup,
                               data: Derived) -> some View {
+        let members = data.membersByGroup[group.name] ?? group.members
+        // 当前选中（select）/预计出口成员必须可见：
+        // 排在分页之外时上限扩到它为止，不藏对勾行。
+        let focusMember = group.kind == .select
+            ? state.selections[group.name]
+            : data.resolvedByGroup[group.name]
+        let focusIndex = focusMember.flatMap {
+            members.firstIndex(of: $0)
+        }
+        let shown = searchText.isEmpty
+            ? OrbitListPaging.limitCovering(
+                index: focusIndex,
+                limit: groupRenderLimits[group.name]
+                    ?? OrbitListPaging.nodePageSize,
+                total: members.count)
+            : members.count
         Section {
-            ForEach(data.membersByGroup[group.name] ?? group.members,
-                    id: \.self) { member in
+            ForEach(members.prefix(shown), id: \.self) { member in
                 memberRow(member, group: group, data: data)
+            }
+            if shown < members.count {
+                OrbitShowMoreButton(shown: shown,
+                                    total: members.count) {
+                    groupRenderLimits[group.name] =
+                        OrbitListPaging.expandedLimit(
+                            current: shown, total: members.count)
+                }
             }
             if group.members.isEmpty {
                 HStack(spacing: 8) {

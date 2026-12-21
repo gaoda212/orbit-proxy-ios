@@ -130,6 +130,68 @@ final class HomePanelUITests: XCTestCase {
 
     // MARK: - 按钮尺寸档位（五档口径不漂移）
 
+    // MARK: - 长列表分页（策略页/节点管理）
+
+    func testListPagingVisibleCountClamps() {
+        XCTAssertEqual(OrbitListPaging.visibleCount(
+            limit: 60, total: 500), 60)
+        XCTAssertEqual(OrbitListPaging.visibleCount(
+            limit: 600, total: 500), 500)
+        XCTAssertEqual(OrbitListPaging.visibleCount(
+            limit: -1, total: 500), 0)
+        XCTAssertEqual(OrbitListPaging.visibleCount(
+            limit: 60, total: 0), 0)
+        // 搜索时全量显示匹配项，不藏正在找的行。
+        XCTAssertEqual(OrbitListPaging.visibleCount(
+            limit: 60, total: 500, bypass: true), 500)
+    }
+
+    func testListPagingExpandedLimit() {
+        XCTAssertEqual(OrbitListPaging.expandedLimit(
+            current: 60, total: 500), 120)
+        XCTAssertEqual(OrbitListPaging.expandedLimit(
+            current: 480, total: 500), 500)
+        XCTAssertEqual(OrbitListPaging.expandedLimit(
+            current: 500, total: 500), 500)
+    }
+
+    func testListPagingLimitCoveringFocus() {
+        // 选中/预计出口在第一页内：上限不变。
+        XCTAssertEqual(OrbitListPaging.limitCovering(
+            index: 3, limit: 60, total: 500), 60)
+        // 排在分页之外：扩到它为止，对勾行不被藏住。
+        XCTAssertEqual(OrbitListPaging.limitCovering(
+            index: 199, limit: 60, total: 500), 200)
+        // 无焦点/越界：回退普通钳制。
+        XCTAssertEqual(OrbitListPaging.limitCovering(
+            index: nil, limit: 60, total: 500), 60)
+        XCTAssertEqual(OrbitListPaging.limitCovering(
+            index: 500, limit: 60, total: 500), 60)
+    }
+
+    // MARK: - 敏感条目遮罩（Keystore/MTProto 列表）
+
+    func testSensitiveMaskedEntry() {
+        XCTAssertEqual(
+            OrbitSensitiveText.maskedEntry(
+                "secret = dd0123456789abcdef0123456789abcdef"),
+            "secret = ••••••••")
+        XCTAssertEqual(
+            OrbitSensitiveText.maskedEntry("my-cert=<base64>"),
+            "my-cert = ••••••••")
+        // 值里带 =（base64 padding）也只遮罩、不漏尾巴。
+        XCTAssertEqual(
+            OrbitSensitiveText.maskedEntry("k = abc=="),
+            "k = ••••••••")
+        XCTAssertEqual(
+            OrbitSensitiveText.maskedEntry("port ="),
+            "port =")
+        // 无 = 的裸值整行遮罩。
+        XCTAssertEqual(
+            OrbitSensitiveText.maskedEntry("bare-secret"),
+            "••••••••")
+    }
+
     func testButtonMetricsTiers() {
         XCTAssertEqual(OrbitButtonMetrics.primaryHeight, 50)
         XCTAssertEqual(OrbitButtonMetrics.secondaryHeight, 44)

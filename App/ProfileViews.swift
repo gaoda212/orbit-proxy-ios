@@ -702,8 +702,9 @@ struct ProfileView: View {
                     title: "密钥库", section: "Keystore",
                     systemImage: "key.fill", tint: .orange,
                     example: "my-cert = <base64>",
-                    footer: "证书/密钥条目；敏感值请勿提交公开仓库。",
-                    allowToggle: false, allowReorder: false)
+                    footer: "证书/密钥条目；列表已遮罩显示，点按条目编辑原文；敏感值请勿提交公开仓库。",
+                    allowToggle: false, allowReorder: false,
+                    maskValues: true)
             } label: {
                 entryLabel("密钥库", subtitle: "[Keystore]",
                            systemImage: "key.fill", tint: .orange,
@@ -720,6 +721,21 @@ struct ProfileView: View {
                 entryLabel("SSID 策略", subtitle: "[SSID Setting]",
                            systemImage: "wifi", tint: .blue,
                            count: state.profile.ssidSettings.count)
+            }
+
+            NavigationLink {
+                SectionEntriesView(
+                    title: "MTProto", section: "MTProto",
+                    systemImage: "paperplane.fill", tint: .indigo,
+                    example: "port = 8443\nsecret = dd<32位hex>",
+                    footer: "内置 MTProto 服务端（本机 Telegram 客户端连 127.0.0.1:port）：必填 port 与 secret（32 位 hex，可 dd 前缀；ee FakeTLS 不支持）；可选 interface / ipv6 / dc-config-url / enabled。列表已遮罩 secret，点按条目编辑原文；改后需重启连接生效。",
+                    allowToggle: false, allowReorder: false,
+                    maskValues: true)
+            } label: {
+                entryLabel("MTProto", subtitle: "[MTProto] · 本地 Telegram 代理服务端",
+                           systemImage: "paperplane.fill",
+                           tint: .indigo,
+                           count: state.profile.serverSections["mtproto"]?.count ?? 0)
             }
 
             // Explain Route / 临时规则唯一主入口在
