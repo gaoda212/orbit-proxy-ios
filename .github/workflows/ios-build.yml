@@ -56,7 +56,7 @@ jobs:
       - name: Fetch bundled data (pinned + sha256 verified)
         run: python3 scripts/fetch_bundled_data.py
       - name: Install XcodeGen
-        run: rm -f $HOME/.local/bin/xcodegen; command -v xcodegen >/dev/null || (curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.38.0/xcodegen.zip -o /tmp/xcodegen.zip && unzip -oq /tmp/xcodegen.zip -d /tmp && mkdir -p $HOME/.local/bin && cp /tmp/xcodegen/bin/xcodegen $HOME/.local/bin/ && echo $HOME/.local/bin >> $GITHUB_PATH)
+        run: brew install xcodegen
       - name: Generate Xcode project
         run: xcodegen generate
       - name: Install Rust iOS targets
