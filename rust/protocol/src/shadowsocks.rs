@@ -1,10 +1,12 @@
 //! Shadowsocks 客户端（Rust 迁移线 A）：
 //! - SIP004 AEAD：aes-128-gcm / aes-192-gcm / aes-256-gcm /
-//!   chacha20-ietf-poly1305。主密钥 EVP_BytesToKey(MD5)，每方向
+//!   chacha20-ietf-poly1305 / xchacha20-ietf-poly1305。
+//!   主密钥 EVP_BytesToKey(MD5)，每方向
 //!   随机 salt（长度 = 密钥长度），子密钥
 //!   HKDF-SHA1(主密钥, salt, info="ss-subkey")；TCP 分块
 //!   [AEAD(2B 大端长度)][AEAD(payload)]，payload 上限 0x3FFF，
-//!   nonce 为 12B 小端计数器逐次 seal/open 递增；UDP 单包
+//!   nonce 为小端计数器逐次 seal/open 递增（12B，
+//!   xchacha 为 24B、计数器占低 8 字节）；UDP 单包
 //!   salt + AEAD(地址头 || payload)，nonce=0。
 //! - SIP022（2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm /
 //!   2022-blake3-chacha20-poly1305）：PSK 为 base64 固定长度原始
@@ -248,23 +250,49 @@ pub async fn open_udp_transform(
     if cfg.host.is_empty() || cfg.port == 0 {
         return Err("ss 节点缺少 host/port".into());
     }
-    let mut addrs =
-        tokio::net::lookup_host((cfg.host.as_str(), cfg.port))
-            .await
-            .map_err(|e| {
-                format!("ss 节点 {} 解析失败：{e}", cfg.host)
-            })?;
-    let addr = addrs
-        .next()
-        .ok_or_else(|| format!("ss 节点 {} 无解析结果", cfg.host))?;
-    let bind: &str = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let socket = tokio::net::UdpSocket::bind(bind)
-        .await
-        .map_err(|e| format!("ss UDP 本地绑定失败：{e}"))?;
-    socket
-        .connect(addr)
-        .await
-        .map_err(|e| format!("ss UDP 连接 {addr} 失败：{e}"))?;
+    // 多地址 + ip-version 过滤/排序（与 TCP 拨号共用
+    // filter_sort 口径）：此前只取解析首个结果，忽略
+    // ip-version 且首地址族不可用时无回退。逐个尝试
+    // bind（族须匹配）+ connect，全部失败才报错并
+    // 失效解析缓存。
+    let addrs = crate::tls_client::filter_sort_socket_addrs(
+        crate::dns_cache::lookup(&cfg.host, cfg.port).await?,
+        &cfg.ip_version,
+        None,
+    );
+    if addrs.is_empty() {
+        return Err(format!(
+            "ss 节点 {} 无符合 ip-version={} 的地址",
+            cfg.host, cfg.ip_version
+        ));
+    }
+    let mut last_err = String::new();
+    let mut socket = None;
+    for addr in &addrs {
+        let bind: &str =
+            if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        match tokio::net::UdpSocket::bind(bind).await {
+            Ok(candidate) => match candidate.connect(addr).await {
+                Ok(()) => {
+                    socket = Some(candidate);
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("ss UDP 连接 {addr} 失败：{e}")
+                }
+            },
+            Err(e) => {
+                last_err = format!("ss UDP 本地绑定失败：{e}")
+            }
+        }
+    }
+    let socket = match socket {
+        Some(socket) => socket,
+        None => {
+            crate::dns_cache::invalidate(&cfg.host, cfg.port);
+            return Err(last_err);
+        }
+    };
     Ok(SsUdp {
         socket,
         inner: UdpInner::from_prepared(&prepared),
@@ -329,6 +357,8 @@ enum CipherKind {
     Aes192,
     Aes256,
     ChaCha,
+    /// SIP004 xchacha20-ietf-poly1305（24B nonce）。
+    XChaCha,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -352,6 +382,9 @@ fn parse_method(raw: &str) -> Option<Method> {
         "aes-256-gcm" => m(32, CipherKind::Aes256, false),
         "chacha20-ietf-poly1305" | "chacha20-poly1305" => {
             m(32, CipherKind::ChaCha, false)
+        }
+        "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => {
+            m(32, CipherKind::XChaCha, false)
         }
         "2022-blake3-aes-128-gcm" => {
             m(16, CipherKind::Aes128, true)
@@ -440,7 +473,8 @@ fn prepare(ss: &SsConfig) -> Result<Prepared, String> {
     let method = parse_method(&ss.method).ok_or_else(|| {
         format!(
             "ss encrypt-method 不支持：{}（支持 aes-128/192/256-gcm、\
-             chacha20-ietf-poly1305、2022-blake3-aes-128/256-gcm、\
+             chacha20-ietf-poly1305、xchacha20-ietf-poly1305、\
+             2022-blake3-aes-128/256-gcm、\
              2022-blake3-chacha20-poly1305、旧流加密 aes-*-cfb/ctr、\
              chacha20、chacha20-ietf、salsa20、rc4-md5）",
             ss.method.trim()
@@ -1369,6 +1403,13 @@ fn aead_seal(
         CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
             .map_err(|e| e.to_string())?
             .encrypt(nonce.into(), payload),
+        CipherKind::XChaCha => {
+            // 24B nonce：12B 计数器 nonce 占低位、其余
+            // 补零（计数器在低 8 字节小端，见 nonce_bytes）。
+            let mut xnonce = [0u8; 24];
+            xnonce[..12].copy_from_slice(nonce);
+            return xchacha_seal(key, &xnonce, plaintext);
+        }
     };
     result.map_err(|_| "ss AEAD 加密失败".to_string())
 }
@@ -1401,6 +1442,15 @@ fn aead_open(
         CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
             .map_err(|e| e.to_string())?
             .decrypt(nonce.into(), payload),
+        CipherKind::XChaCha => {
+            let mut xnonce = [0u8; 24];
+            xnonce[..12].copy_from_slice(nonce);
+            return xchacha_open(key, &xnonce, sealed).map_err(|_| {
+                format!(
+                    "ss {what}解密校验失败（密码或 encrypt-method 可能不正确）"
+                )
+            });
+        }
     };
     result.map_err(|_| {
         format!("ss {what}解密校验失败（密码或 encrypt-method 可能不正确）")
@@ -1515,7 +1565,8 @@ fn gf128_mul(x: u128, y: u128) -> u128 {
     z
 }
 
-/// XChaCha20-Poly1305 seal（SS2022 ChaCha UDP，24B nonce）。
+/// XChaCha20-Poly1305 seal（SIP004 xchacha 方法与
+/// SS2022 ChaCha UDP 共用，24B nonce）。
 fn xchacha_seal(
     key: &[u8],
     nonce: &[u8; 24],
@@ -1530,7 +1581,7 @@ fn xchacha_seal(
                 aad: &[],
             },
         )
-        .map_err(|_| "ss 2022 UDP 加密失败".to_string())
+        .map_err(|_| "ss XChaCha 加密失败".to_string())
 }
 
 fn xchacha_open(
@@ -1539,7 +1590,7 @@ fn xchacha_open(
     sealed: &[u8],
 ) -> Result<Vec<u8>, String> {
     if sealed.len() < TAG_LEN {
-        return Err("ss 2022 UDP 响应过短".into());
+        return Err("ss XChaCha 响应过短".into());
     }
     XChaCha20Poly1305::new_from_slice(key)
         .map_err(|e| e.to_string())?
@@ -1551,7 +1602,7 @@ fn xchacha_open(
             },
         )
         .map_err(|_| {
-            "ss 2022 UDP 响应解密校验失败（PSK 或 encrypt-method \
+            "ss XChaCha 解密校验失败（密码/PSK 或 encrypt-method \
              可能不正确）"
                 .to_string()
         })
@@ -5480,5 +5531,45 @@ mod tests {
             ("example.com", 53, b"query".as_slice())
         );
         server.await.unwrap();
+    }
+    #[test]
+    fn xchacha20_ietf_poly1305_roundtrip() {
+        // 方法解析 + prepare 放行。
+        let method = parse_method("xchacha20-ietf-poly1305").unwrap();
+        assert_eq!(method.key_len, 32);
+        assert_eq!(method.cipher, CipherKind::XChaCha);
+        let prepared =
+            prepare(&ss_cfg("xchacha20-ietf-poly1305", "pw")).unwrap();
+        // TCP 首包 + 分块往返（salt 32B、24B nonce 计数器）。
+        let addr = encode_address("example.com", 443).unwrap();
+        let (wire, mut encoder, _decoder) =
+            build_initial(&prepared, &addr, None).unwrap();
+        assert!(wire.len() > 32);
+        let chunk = encoder.encode(b"hello-xchacha").unwrap();
+        // 服务端侧解码器：以主密钥构造 Decoder 喂全部 wire。
+        let master = match &prepared {
+            Prepared::Aead { master_key, .. } => master_key.clone(),
+            _ => panic!("应为 AEAD"),
+        };
+        let mut decoder = Decoder::Aead {
+            method,
+            base_key: master,
+            request_salt: Vec::new(),
+            stage: Stage::Salt,
+            key: None,
+            nonce: 0,
+        };
+        let mut buf = wire;
+        buf.extend_from_slice(&chunk);
+        let mut plain = Vec::new();
+        while decoder.step(&mut buf, &mut plain).unwrap() {}
+        assert!(plain.starts_with(&addr), "{plain:?}");
+        assert!(plain.ends_with(b"hello-xchacha"), "{plain:?}");
+        // UDP 单包往返。
+        let inner = UdpInner::from_prepared(&prepared);
+        let packet = inner.encode(&addr, b"udp-xchacha", None).unwrap();
+        let (host, port, data) = inner.decode(&packet, None).unwrap();
+        assert_eq!((host.as_str(), port), ("example.com", 443));
+        assert_eq!(data, b"udp-xchacha");
     }
 }

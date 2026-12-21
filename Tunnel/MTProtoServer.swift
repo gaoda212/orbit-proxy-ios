@@ -57,6 +57,10 @@ final class MTProtoServer: @unchecked Sendable {
     static let handshakeTimeout: TimeInterval = 10
     /// 单连接最多尝试的 DC endpoint 数（失败轮换上限）。
     static let maxEndpointAttempts = 6
+    /// 握手 + 全部 DC/节点候选建连的总 deadline（秒）：
+    /// 单次 connect 超时按剩余预算分配，不让 6 个
+    /// endpoint × 多节点候选串行拖到分钟级。
+    static let connectDeadline: TimeInterval = 30
     static let dcFetchSizeLimit = 1024 * 1024
     /// DC 配置拉取失败后的重试间隔（进程内）。
     static let dcFetchRetryInterval: TimeInterval = 3600
@@ -269,6 +273,8 @@ final class MTProtoServer: @unchecked Sendable {
                         generation gen: Int) async {
         let stream = NWConnectionStream(client)
         let reader = StreamReader(stream)
+        let deadline = Date().addingTimeInterval(
+            Self.connectDeadline)
         let handshake: MTProtoHandshake
         do {
             let initData = try await Upstream.withHandshakeDeadline(
@@ -318,7 +324,18 @@ final class MTProtoServer: @unchecked Sendable {
                 finishOnce(id: id)
                 return
             }
-            let decision = engine.decision(
+            // 总 deadline：剩余预算不足即停，不再试新
+            // endpoint（客户端自行重连）。
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.5 else {
+                lastError = Upstream.UpstreamError
+                    .connectFailed("MTProto 建连总超时")
+                break
+            }
+            // smart 组有序候选：建连失败依次换节点并回报
+            // recordConnectionFailure（旧实现只用
+            // decision 单节点，smart 失败不换、不降分）。
+            let decision = engine.decisionCandidates(
                 host: endpoint.ip, port: endpoint.port,
                 context: RuleMatchContext(
                     protocolName: "MTProto",
@@ -328,7 +345,7 @@ final class MTProtoServer: @unchecked Sendable {
                     .withCurrentNetwork(),
                 // 同一客户端连接的轮换重试不重复计规则命中。
                 countHit: attempt == 0)
-            let node = decision.node
+            var node = decision.nodes.first ?? .direct
             if node.kind == .reject {
                 // REJECT 是策略决定，不换其它 DC 地址绕行。
                 rateLogger.log(
@@ -342,19 +359,43 @@ final class MTProtoServer: @unchecked Sendable {
                 return
             }
             do {
-                let upstream = try await Upstream.connect(
-                    node: node, targetHost: endpoint.ip,
-                    targetPort: endpoint.port, timeout: 10)
-                guard isCurrent(generation: gen) else {
+                // 候选内部最多试 4 个节点：单次超时按
+                // 剩余预算均分，保证总时长不超 deadline。
+                let candidateAttempts = max(
+                    1, min(decision.nodes.count, 4))
+                let timeout = min(
+                    10, remaining / Double(candidateAttempts))
+                let connected = try await Upstream.connect(
+                    candidates: decision.nodes,
+                    targetHost: endpoint.ip,
+                    targetPort: endpoint.port,
+                    timeout: timeout,
+                    onFailure: { [weak self] failed, _ in
+                        self?.engine.recordConnectionFailure(
+                            node: failed.name,
+                            host: endpoint.ip)
+                    })
+                let upstream = connected.stream
+                node = connected.node
+                guard isCurrent(generation: gen),
+                      deadline.timeIntervalSinceNow > 0 else {
                     upstream.cancel()
                     client.cancel()
                     finishOnce(id: id)
                     return
                 }
                 // 先发 transport 标识，DC 据此识别 framing；
-                // 随后 Relay 转发解密后的载荷流。
-                try await upstream.send(
-                    handshake.transport.upstreamPrefix)
+                // 随后 Relay 转发解密后的载荷流。首发失败
+                // 同样回报节点失败。
+                do {
+                    try await upstream.send(
+                        handshake.transport.upstreamPrefix)
+                } catch {
+                    engine.recordConnectionFailure(
+                        node: node.name, host: endpoint.ip)
+                    upstream.cancel()
+                    throw error
+                }
                 selector.recordSuccess(endpoint)
                 let clientStream = MTProtoClientStream(
                     base: BufferedByteStream(

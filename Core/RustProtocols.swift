@@ -387,6 +387,7 @@ enum RustProtocols {
         // 与 configJSON 入口校验。
         let commonAllowed: Set<String> = [
             "sni", "skip-cert-verify", "alpn", "udp-relay", "test-url",
+            "test-timeout",
             "password", "username", "block-quic",
         ]
         switch node.kind {
@@ -523,7 +524,8 @@ enum RustProtocols {
             let allowed: Set<String> = Set([
                 "psk", "version", "obfs", "obfs-host", "obfs-uri",
                 "reuse", "udp-port", "mode", "tfo", "udp-relay",
-                "test-url", "password", "username", "block-quic",
+                "test-url", "test-timeout", "password", "username",
+                "block-quic",
                 "underlying-proxy",
             ]).union(shadowTLSOptions)
             try rejectUnknownOptions(node: node, allowed: allowed)
@@ -552,8 +554,49 @@ enum RustProtocols {
             if let mode = node.option("mode"), !mode.isEmpty {
                 dict["mode"] = mode.lowercased()
             }
-            // version/obfs/mode 组合的细校验在 Rust config.rs
-            // （单一事实源），此处只做配置面形状校验。
+            // version/obfs/mode/psk 组合校验镜像 Rust
+            // config.rs + snell.rs：Swift 校验期就明确报错，
+            // 不等连接时 Rust 才拒绝（单一事实源仍在 Rust，
+            // 此处规则须与之同步）。
+            let obfs = (node.option("obfs") ?? "").lowercased()
+            let modeValue = (node.option("mode") ?? "")
+                .lowercased()
+            switch version {
+            case 4, 5:
+                if !modeValue.isEmpty {
+                    throw Upstream.UpstreamError.badNode(
+                        "snell mode 仅 v6 可用（节点 \(node.name) "
+                        + "version=\(version) mode=\(modeValue)，"
+                        + "低版本设置 mode 为配置错误）")
+                }
+                switch obfs {
+                case "", "off", "none", "http":
+                    break
+                case "tls":
+                    throw Upstream.UpstreamError.badNode(
+                        "snell v4/v5 obfs=tls 官方服务端不支持"
+                        + "（仅 http），未实现（节点 \(node.name)）")
+                default:
+                    throw Upstream.UpstreamError.badNode(
+                        "snell obfs=\(obfs) 未实现"
+                        + "（v4/v5 支持 http，节点 \(node.name)）")
+                }
+            case 6:
+                if !(12...255).contains(psk.utf8.count) {
+                    throw Upstream.UpstreamError.badNode(
+                        "snell v6 psk 须为 12-255 字节"
+                        + "（实际 \(psk.utf8.count) 字节，"
+                        + "节点 \(node.name)）")
+                }
+                if !obfs.isEmpty,
+                   !["off", "none"].contains(obfs) {
+                    throw Upstream.UpstreamError.badNode(
+                        "snell v6 不支持 obfs=\(obfs)"
+                        + "（整形由 PSK 派生，节点 \(node.name)）")
+                }
+            default:
+                break
+            }
             if version == 6 {
                 // v6 default：以 v5 整形帧（padding+swap）
                 // 尽力兼容连接，不再校验阻塞；unshaped/
@@ -985,7 +1028,8 @@ enum RustProtocols {
     private static func fillWireGuardConfig(
         node: ProxyNode, dict: inout [String: Any]) throws {
         let allowed: Set<String> = [
-            "section-name", "test-url", "udp-relay", "underlying-proxy",
+            "section-name", "test-url", "test-timeout", "udp-relay",
+            "underlying-proxy",
             "block-quic",
             "wg-private-key", "wg-self-ip", "wg-self-ip-v6",
             "wg-dns-server", "wg-mtu", "wg-peers",
@@ -1468,6 +1512,18 @@ enum RustProtocols {
         case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel:
             do { _ = try configJSON(node: node) }
             catch { issues.append("\(error)") }
+            // snell v6 default（含未写 mode）：实验性整形，
+            // 未与真实 v6 服务端实测，校验期明确警告
+            // （SurgeParser 据「实验性/未实测」降为 warning）。
+            if node.kind == .snell,
+               node.option("version") == "6",
+               ["", "default"].contains(
+                   (node.option("mode") ?? "").lowercased()) {
+                issues.append(
+                    "snell v6 节点 \(node.name) mode=default "
+                    + "为实验性实现，未与真实 v6 服务端实测，"
+                    + "连接失败请改用 version=5")
+            }
             if !isBundled {
                 issues.append("节点 \(node.name) 需 RUST_PROTOCOLS_ENABLED=1 "
                     + "构建才可连接（当前构建未编入 Rust 协议库）")

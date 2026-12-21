@@ -2198,16 +2198,15 @@ fn vless_header(
 /// flow 配置规范化：返回 (线格式 flow, 是否放行 UDP/443)。
 /// xtls-rprx-vision-udp443 是 Xray 客户端本地策略，线格式
 /// addon 仍为 xtls-rprx-vision；未知 flow 明确报错。
-/// 注：NodeConfig::parse 目前只接受空/vision，-udp443 由
-/// Swift 侧在生成配置 JSON 前规范化；此处仍完整处理，
-/// 避免将来放宽配置校验时静默发错 addon。
+/// NodeConfig::parse 已放行 -udp443（config.rs），
+/// 此处规范化为线格式 flow，避免静默发错 addon。
 fn normalize_flow(flow: &str) -> Result<(&'static str, bool), String> {
     match flow.to_ascii_lowercase().as_str() {
         "" => Ok(("", true)),
         "xtls-rprx-vision" => Ok(("xtls-rprx-vision", false)),
         "xtls-rprx-vision-udp443" => Ok(("xtls-rprx-vision", true)),
         other => Err(format!(
-            "vless flow={other} 未实现（仅 xtls-rprx-vision）"
+            "vless flow={other} 未实现（仅 xtls-rprx-vision / xtls-rprx-vision-udp443）"
         )),
     }
 }

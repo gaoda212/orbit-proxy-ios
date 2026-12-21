@@ -159,6 +159,8 @@ final class FrameworkCompletionTests: XCTestCase {
     }
 
     func testPreMatchingRule() {
+        // pre-matching 仅 REJECT 家族优先：DIRECT 的
+        // pre-matching 不提前，按普通顺序命中先写的 REJECT。
         let profile = SurgeParser.parse("""
         [Rule]
         DOMAIN-SUFFIX,example.com,REJECT
@@ -167,6 +169,17 @@ final class FrameworkCompletionTests: XCTestCase {
         """).profile
         let engine = RuleEngine(profile: profile)
         XCTAssertEqual(engine.decision(host: "www.example.com").node.kind,
-                       .direct)
+                       .reject)
+        // REJECT 家族 pre-matching 则优先于先写的普通规则。
+        let rejectProfile = SurgeParser.parse("""
+        [Rule]
+        DOMAIN-SUFFIX,example.com,DIRECT
+        DOMAIN,www.example.com,REJECT-DROP,pre-matching
+        FINAL,DIRECT
+        """).profile
+        XCTAssertEqual(
+            RuleEngine(profile: rejectProfile)
+                .decision(host: "www.example.com").node.kind,
+            .reject)
     }
 }

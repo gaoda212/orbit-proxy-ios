@@ -67,10 +67,44 @@ pub enum StreamCmd {
 
 struct UdpSession {
     shared: Arc<SharedConn>,
-    target_host: String,
-    target_port: u16,
     /// Hy2 session id / TUIC assoc id（统一存 u32）。
     session_id: u32,
+    /// 串行发送队列：每会话一个 worker 顺序发送，
+    /// 此前每包 spawn 独立任务，TUIC quic 模式
+    /// open_uni 与 Hy2 datagram 均可乱序、错误被吞。
+    send_tx: mpsc::Sender<(u16, Vec<u8>)>,
+    /// 下一个 packet_id（单调递增、u16 回绕；分片
+    /// 共用同一 id）。此前非分片恒 0、分片随机，
+    /// 接收端重组/排序无法依赖其单调性。
+    next_packet_id: Mutex<u16>,
+    worker: tokio::task::AbortHandle,
+}
+
+/// 分配 Hy2 session id / TUIC assoc id：单调递增并
+/// 跳过已被占用的 id（TUIC u16 回绕后尤其会撞上
+/// 存活会话，此前直接覆盖 udp_routes 串话）。
+/// 全部占用返回 None。
+fn alloc_udp_session_id(
+    next: &mut u32,
+    routes: &HashMap<u32, u64>,
+    tuic: bool,
+) -> Option<u32> {
+    let attempts = if tuic {
+        0xFFFF
+    } else {
+        routes.len() + 2
+    };
+    for _ in 0..attempts {
+        *next = next.wrapping_add(1);
+        if tuic {
+            *next &= 0xFFFF;
+        }
+        if *next == 0 || routes.contains_key(next) {
+            continue;
+        }
+        return Some(*next);
+    }
+    None
 }
 
 pub struct Manager {
@@ -781,31 +815,93 @@ impl Manager {
                         return;
                     }
                     let session_id = {
-                        let mut next = state.next_session.lock().unwrap();
-                        *next = next.wrapping_add(1).max(1);
-                        // TUIC assoc id 为 u16。
-                        if shared.cfg.protocol == ProtocolKind::Tuic {
-                            *next &= 0xFFFF;
-                            if *next == 0 {
-                                *next = 1;
+                        let mut next =
+                            state.next_session.lock().unwrap();
+                        let mut routes =
+                            state.udp_routes.lock().unwrap();
+                        match alloc_udp_session_id(
+                            &mut next,
+                            &routes,
+                            shared.cfg.protocol
+                                == ProtocolKind::Tuic,
+                        ) {
+                            Some(id) => {
+                                routes.insert(id, conn_id);
+                                id
+                            }
+                            None => {
+                                (inner.sink)(
+                                    conn_id,
+                                    Event::Error(
+                                        "UDP session/assoc id 已耗尽"
+                                            .into(),
+                                    ),
+                                );
+                                return;
                             }
                         }
-                        *next
                     };
-                    state
-                        .udp_routes
+                    // 串行发送 worker：顺序取包发送；cancel
+                    // 时 abort。单包发送失败/连接暂断只丢
+                    // 该包（UDP 语义），绝不发 Event::Error：
+                    // Swift 侧把 Error 当致命错误，会 markError
+                    // 并移除整个 UDP 会话，一包失败杀全会话。
+                    // 连接真死由接收侧/连接任务的 Error/Closed
+                    // 上报拆除会话。
+                    let (send_tx, mut send_rx) =
+                        mpsc::channel::<(u16, Vec<u8>)>(64);
+                    let worker_shared = shared.clone();
+                    let worker = tokio::spawn(async move {
+                        while let Some((packet_id, payload)) =
+                            send_rx.recv().await
+                        {
+                            let state = worker_shared
+                                .state
+                                .lock()
+                                .await
+                                .clone();
+                            let Some(state) = state else {
+                                continue;
+                            };
+                            let _ = send_udp_datagram(
+                                &state,
+                                &worker_shared.cfg,
+                                session_id,
+                                packet_id,
+                                &target_host,
+                                target_port,
+                                &payload,
+                            )
+                            .await;
+                        }
+                    });
+                    let old = inner
+                        .udp_sessions
                         .lock()
                         .unwrap()
-                        .insert(session_id, conn_id);
-                    inner.udp_sessions.lock().unwrap().insert(
-                        conn_id,
-                        UdpSession {
-                            shared: shared.clone(),
-                            target_host,
-                            target_port,
-                            session_id,
-                        },
-                    );
+                        .insert(
+                            conn_id,
+                            UdpSession {
+                                shared: shared.clone(),
+                                session_id,
+                                send_tx,
+                                next_packet_id: Mutex::new(0),
+                                worker: worker.abort_handle(),
+                            },
+                        );
+                    if let Some(old) = old {
+                        // 重复 conn_id：旧 worker 停、旧路由摘。
+                        old.worker.abort();
+                        if let Some(old_state) =
+                            old.shared.state.lock().await.clone()
+                        {
+                            old_state
+                                .udp_routes
+                                .lock()
+                                .unwrap()
+                                .remove(&old.session_id);
+                        }
+                    }
                     (inner.sink)(conn_id, Event::Connected);
                 }
                 Err(e) => (inner.sink)(conn_id, Event::Error(e)),
@@ -865,6 +961,7 @@ impl Manager {
             // Channel drop 即结束 Snell/TrustTunnel UDP 任务。
         }
         if let Some(session) = self.inner.udp_sessions.lock().unwrap().remove(&conn_id) {
+            session.worker.abort();
             let inner = self.inner.clone();
             self.runtime.as_ref().unwrap().spawn(async move {
                 if let Some(state) = session.shared.state.lock().await.clone() {
@@ -904,34 +1001,24 @@ impl Manager {
                 };
             }
         }
-        let (shared, target_host, target_port, session_id) = {
-            let sessions = self.inner.udp_sessions.lock().unwrap();
-            let s = sessions
-                .get(&conn_id)
-                .ok_or_else(|| "UDP 会话不存在或未就绪".to_string())?;
-            (
-                s.shared.clone(),
-                s.target_host.clone(),
-                s.target_port,
-                s.session_id,
-            )
+        // 持会话表锁完成 packet_id 分配 + 入队，保证
+        // 并发 send_udp 的 id 单调且与队列顺序一致；
+        // try_send 非阻塞，不会长时间持锁。队列满/已关
+        // 以 Err 返回调用方，不再 spawn 后吞错。
+        let sessions = self.inner.udp_sessions.lock().unwrap();
+        let session = sessions
+            .get(&conn_id)
+            .ok_or_else(|| "UDP 会话不存在或未就绪".to_string())?;
+        let packet_id = {
+            let mut next = session.next_packet_id.lock().unwrap();
+            let id = *next;
+            *next = next.wrapping_add(1);
+            id
         };
-        self.runtime.as_ref().unwrap().spawn(async move {
-            let state = match shared.state.lock().await.clone() {
-                Some(s) => s,
-                None => return,
-            };
-            let _ = send_udp_datagram(
-                &state,
-                &shared.cfg,
-                session_id,
-                &target_host,
-                target_port,
-                &payload,
-            )
-            .await;
-        });
-        Ok(())
+        session
+            .send_tx
+            .try_send((packet_id, payload))
+            .map_err(|_| "UDP 发送队列满或会话已关闭".to_string())
     }
 }
 
@@ -2120,6 +2207,7 @@ async fn send_udp_datagram(
     state: &Arc<ConnState>,
     cfg: &NodeConfig,
     session_id: u32,
+    packet_id: u16,
     target_host: &str,
     target_port: u16,
     payload: &[u8],
@@ -2130,7 +2218,9 @@ async fn send_udp_datagram(
             let addr = format_host_port(target_host, target_port);
             let overhead = 8 + 2 + addr.len();
             if payload.len() + overhead <= max {
-                let msg = hy2_udp_message(session_id, 0, 0, 1, &addr, payload);
+                let msg = hy2_udp_message(
+                    session_id, packet_id, 0, 1, &addr, payload,
+                );
                 state
                     .conn
                     .send_datagram(Bytes::from(msg))
@@ -2142,7 +2232,6 @@ async fn send_udp_datagram(
                 if chunks.len() > 255 {
                     return Err("UDP 数据报过大，无法分片".into());
                 }
-                let packet_id = (crate::random_u32() & 0xFFFF) as u16;
                 for (i, chunk) in chunks.iter().enumerate() {
                     let msg = hy2_udp_message(
                         session_id,
@@ -2167,7 +2256,7 @@ async fn send_udp_datagram(
             if use_stream || payload.len() + overhead <= max {
                 let msg = tuic_packet(
                     assoc_id,
-                    0,
+                    packet_id,
                     1,
                     0,
                     Some((target_host, target_port)),
@@ -2180,7 +2269,6 @@ async fn send_udp_datagram(
                 if chunks.len() > 255 {
                     return Err("UDP 数据报过大，无法分片".into());
                 }
-                let packet_id = (crate::random_u32() & 0xFFFF) as u16;
                 for (i, chunk) in chunks.iter().enumerate() {
                     let addr = if i == 0 {
                         Some((target_host, target_port))
@@ -3214,5 +3302,34 @@ mod gecko_hpke_tests {
         lossy.decay();
         assert!(lossy.acked + lossy.lost <= 16 * 1024 * 1024);
         assert_eq!(lossy.effective_rate(), before);
+    }
+    #[test]
+    fn alloc_udp_session_id_skips_occupied_and_wraps() {
+        // TUIC assoc id 跳过占用、回绕跳过 0。
+        let mut routes: HashMap<u32, u64> =
+            [(1, 10), (2, 11), (3, 12)].into_iter().collect();
+        let mut next = 0;
+        assert_eq!(
+            alloc_udp_session_id(&mut next, &routes, true),
+            Some(4)
+        );
+        routes.insert(4, 13);
+        let mut next = 0xFFFE;
+        assert_eq!(
+            alloc_udp_session_id(&mut next, &routes, true),
+            Some(0xFFFF)
+        );
+        routes.insert(0xFFFF, 14);
+        // 回绕：0 跳过，1/2/3/4 占用，下一个空闲 5。
+        assert_eq!(
+            alloc_udp_session_id(&mut next, &routes, true),
+            Some(5)
+        );
+        // Hy2 session id 同样跳过占用。
+        let mut next = 1;
+        assert_eq!(
+            alloc_udp_session_id(&mut next, &routes, false),
+            Some(5)
+        );
     }
 }

@@ -270,4 +270,32 @@ fn config_validation() {
         let p = ranged.connect_port();
         assert!((20000..=20010).contains(&p));
     }
+    // VLESS flow=xtls-rprx-vision-udp443 配置放行
+    // （线格式规范化在 reality_tls），未知 flow 拒绝。
+    let vless = |flow: &str| {
+        NodeConfig::parse(&format!(
+            r#"{{"protocol":"vless","host":"h","port":443,
+                "uuid":"11111111-2222-3333-4444-555555555555",
+                "sni":"example.com",
+                "reality_pbk":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "flow":"{flow}"}}"#
+        ))
+    };
+    assert!(vless("xtls-rprx-vision-udp443").is_ok());
+    assert!(vless("xtls-rprx-vision").is_ok());
+    assert!(vless("xtls-rprx-direct").is_err());
+    // SSR 非法组合：2022 一律拒绝、auth+AEAD 拒绝，
+    // origin+AEAD 与 auth+旧流加密放行。
+    let ssr = |method: &str, proto: &str| {
+        NodeConfig::parse(&format!(
+            r#"{{"protocol":"ssr","host":"h","port":8388,
+                "ss_method":"{method}","password":"pw",
+                "ssr_protocol":"{proto}","ssr_obfs":"plain"}}"#
+        ))
+    };
+    assert!(ssr("2022-blake3-aes-256-gcm", "origin").is_err());
+    assert!(ssr("aes-256-gcm", "auth_aes128_md5").is_err());
+    assert!(ssr("xchacha20-ietf-poly1305", "auth_sha1_v4").is_err());
+    assert!(ssr("aes-256-gcm", "origin").is_ok());
+    assert!(ssr("aes-256-cfb", "auth_aes128_md5").is_ok());
 }

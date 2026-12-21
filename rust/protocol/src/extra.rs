@@ -1746,6 +1746,37 @@ fn ssr_ss_cfg(cfg: &NodeConfig) -> crate::shadowsocks::SsConfig {
     }
 }
 
+/// SSR 非法组合防御（与 config.rs 同口径，防绕过配置
+/// 校验直接构造 NodeConfig）：2022 方法一律拒绝，
+/// auth_* protocol 仅可配旧流加密、不得配 AEAD。
+fn ssr_validate_combo(cfg: &NodeConfig) -> Result<(), String> {
+    let method = cfg.ss_method.trim().to_ascii_lowercase();
+    if method.starts_with("2022-") {
+        return Err(format!(
+            "SSR 不支持 SS2022 方法 {}（SSR 线格式无 2022 头）",
+            cfg.ss_method.trim()
+        ));
+    }
+    let proto = ssr_normalize(&cfg.ssr_protocol, "origin");
+    let is_aead = matches!(
+        method.as_str(),
+        "aes-128-gcm"
+            | "aes-192-gcm"
+            | "aes-256-gcm"
+            | "chacha20-ietf-poly1305"
+            | "chacha20-poly1305"
+            | "xchacha20-ietf-poly1305"
+            | "xchacha20-poly1305"
+    );
+    if proto != "origin" && is_aead {
+        return Err(format!(
+            "SSR protocol={proto} 与 AEAD 方法 {} 为非法组合（auth_* 仅可配旧流加密）",
+            cfg.ss_method.trim()
+        ));
+    }
+    Ok(())
+}
+
 fn ssr_transform(
     cfg: &NodeConfig,
 ) -> Result<Option<crate::shadowsocks::BoxPlainTransform>, String> {
@@ -1770,6 +1801,7 @@ async fn ssr_connect(
     host: &str,
     port: u16,
 ) -> Result<BoxStream, String> {
+    ssr_validate_combo(cfg)?;
     let obfs = ssr_normalize(&cfg.ssr_obfs, "plain");
     let raw = crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
     let transport: BoxStream = match obfs.as_str() {
@@ -1803,6 +1835,7 @@ async fn ssr_connect(
 pub(crate) async fn ssr_open_udp(
     cfg: &NodeConfig,
 ) -> Result<crate::shadowsocks::SsUdp, String> {
+    ssr_validate_combo(cfg)?;
     // obfs 只包装 TCP；UDP 只走 protocol 插件形态。
     crate::shadowsocks::open_udp_transform(
         cfg,

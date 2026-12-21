@@ -1128,6 +1128,9 @@ pub struct WgStack {
     next_accept_id: u64,
     next_local_port: u16,
     start: Instant,
+    /// send_udp 失败累计（会话不存在/缓冲满等）：此前
+    /// 调用方普遍 let _ 吞掉，丢包无任何可观测信号。
+    udp_send_errors: u64,
 }
 
 impl WgStack {
@@ -1169,6 +1172,7 @@ impl WgStack {
             next_accept_id: 1 << 40,
             next_local_port: 49152,
             start: Instant::now(),
+            udp_send_errors: 0,
         }
     }
 
@@ -1188,6 +1192,10 @@ impl WgStack {
         dst: IpAddr,
         dst_port: u16,
     ) -> Result<(), String> {
+        // 重复 id 先 cancel 旧连接（TCP/UDP 同 id 亦然）：
+        // 此前 insert 直接覆盖，旧 socket 泄漏在 SocketSet
+        // 里继续收发、事件串话且占连接名额。
+        self.cancel(id);
         if self.tcp_conns.len() + self.udp_conns.len() >= MAX_STACK_CONNS {
             return Err("wireguard 栈连接数达上限".into());
         }
@@ -1244,6 +1252,8 @@ impl WgStack {
         dst: IpAddr,
         dst_port: u16,
     ) -> Result<(), String> {
+        // 重复 id 先 cancel 旧连接，理由同 connect_tcp。
+        self.cancel(id);
         if self.tcp_conns.len() + self.udp_conns.len() >= MAX_STACK_CONNS {
             return Err("wireguard 栈连接数达上限".into());
         }
@@ -1323,15 +1333,26 @@ impl WgStack {
     }
 
     pub fn send_udp(&mut self, id: u64, data: &[u8]) -> Result<(), String> {
-        let conn = self
-            .udp_conns
-            .get(&id)
-            .ok_or("wireguard UDP 会话不存在")?;
+        let Some(conn) = self.udp_conns.get(&id) else {
+            self.udp_send_errors += 1;
+            return Err("wireguard UDP 会话不存在".into());
+        };
         let remote = IpEndpoint::new(to_smol_ip(conn.dst), conn.dst_port);
-        self.sockets
-            .get_mut::<udp::Socket>(conn.handle)
+        let handle = conn.handle;
+        let result = self
+            .sockets
+            .get_mut::<udp::Socket>(handle)
             .send_slice(data, remote)
-            .map_err(|e| format!("wireguard UDP 发送失败：{e}"))
+            .map_err(|e| format!("wireguard UDP 发送失败：{e}"));
+        if result.is_err() {
+            self.udp_send_errors += 1;
+        }
+        result
+    }
+
+    /// send_udp 失败累计计数（诊断/测试可观测）。
+    pub fn udp_send_error_count(&self) -> u64 {
+        self.udp_send_errors
     }
 
     /// 开启 any_ip 拦截：入站 SYN（任意目的）动态监听终结，
@@ -2290,6 +2311,13 @@ impl WgEngine {
         target_port: u16,
         is_tcp: bool,
     ) {
+        // 重复 conn_id 先 cancel 旧连接/旧 DNS 等待，
+        // 避免旧状态与新连接串话（栈层 connect/open
+        // 亦有同口径防御）。
+        self.stack.cancel(conn_id);
+        self.tcp_connected.remove(&conn_id);
+        self.dns_pending
+            .retain(|_, pending| pending.conn_id != conn_id);
         // IP 字面量直接连；域名优先隧道内 DNS。
         if let Ok(ip) = target_host.parse::<IpAddr>() {
             self.start_connect_ip(conn_id, ip, target_port, is_tcp)
@@ -2579,8 +2607,20 @@ impl WgEngine {
                             self.poll_stack().await;
                         }
                         Some(WgCmd::UdpData { conn_id, data }) => {
-                            if self.stack.send_udp(conn_id, &data).is_ok() {
-                                self.poll_stack().await;
+                            match self.stack.send_udp(conn_id, &data) {
+                                Ok(()) => self.poll_stack().await,
+                                Err(e) if e.contains("不存在") => {
+                                    // 会话已不存在：上报让上层
+                                    // 清理，而非静默吞掉。
+                                    (self.sink)(
+                                        conn_id,
+                                        Event::Error(e),
+                                    );
+                                }
+                                // 缓冲满等单包失败：丢包并已
+                                // 在栈层计数（udp_send_errors），
+                                // 不终止 UDP 会话。
+                                Err(_) => {}
                             }
                         }
                         Some(WgCmd::UdpCancel { conn_id }) => {
@@ -3911,5 +3951,45 @@ mod udp_peer_tests {
             .udp_peer_flows
             .keys()
             .any(|k| k.src_port == 60000));
+    }
+    #[test]
+    fn stack_duplicate_id_cancels_old_and_send_udp_counts_errors() {
+        let mut stack = WgStack::new(
+            Some("10.0.0.2".parse().unwrap()),
+            None,
+            1280,
+        );
+        // UDP 同 id 重开：旧会话被 cancel，只剩新目的。
+        stack
+            .open_udp(5, "10.0.0.3".parse().unwrap(), 53)
+            .unwrap();
+        stack
+            .open_udp(5, "10.0.0.4".parse().unwrap(), 5353)
+            .unwrap();
+        assert_eq!(stack.udp_conns.len(), 1);
+        assert_eq!(
+            stack.udp_conns[&5].dst,
+            "10.0.0.4".parse::<IpAddr>().unwrap()
+        );
+        // TCP 同 id 覆盖 UDP：旧 UDP 被 cancel。
+        stack
+            .connect_tcp(5, "10.0.0.5".parse().unwrap(), 80)
+            .unwrap();
+        assert!(stack.udp_conns.is_empty());
+        assert_eq!(stack.tcp_conns.len(), 1);
+        // TCP 同 id 重连：只剩一条、目的为新值。
+        stack
+            .connect_tcp(5, "10.0.0.6".parse().unwrap(), 443)
+            .unwrap();
+        assert_eq!(stack.tcp_conns.len(), 1);
+        assert_eq!(
+            stack.tcp_dst(5),
+            Some("10.0.0.6".parse().unwrap())
+        );
+        // send_udp 失败计数（会话不存在）。
+        assert_eq!(stack.udp_send_error_count(), 0);
+        assert!(stack.send_udp(999, b"x").is_err());
+        assert!(stack.send_udp(5, b"x").is_err());
+        assert_eq!(stack.udp_send_error_count(), 2);
     }
 }

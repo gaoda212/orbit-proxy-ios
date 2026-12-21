@@ -129,7 +129,59 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
             ));
         }
     }
+    if !crate::tls_client::valid_ip_version(&cfg.ip_version) {
+        return Err(format!(
+            "tailscale ip-version={} 未知（prefer-ipv4/prefer-ipv6/v4-only/v6-only）",
+            cfg.ip_version
+        ));
+    }
     Ok(())
+}
+
+/// ip-version 是否允许该地址族（v4/v6-only 过滤，
+/// prefer-* 与空均允许）。IP 字面量/隧道 DNS 结果共用。
+fn ip_version_allows(ip: IpAddr, ip_version: &str) -> bool {
+    !crate::tls_client::filter_sort_ips(vec![ip], ip_version, None)
+        .is_empty()
+}
+
+/// 隧道内 DNS qtype 按 ip-version 选：v4-only 必 A、
+/// v6-only 必 AAAA，prefer-* 优先对应族（本节点无该族
+/// 地址时回退另一族，避免查到也连不上），未声明沿用
+/// prefer_ipv6 布尔语义。
+fn dns_qtype_for(
+    ip_version: &str,
+    prefer_ipv6: bool,
+    has_v4: bool,
+    has_v6: bool,
+) -> u16 {
+    match ip_version.trim().to_ascii_lowercase().as_str() {
+        "v4-only" | "ipv4-only" => 1,
+        "v6-only" | "ipv6-only" => 28,
+        "prefer-ipv6" => {
+            if has_v6 {
+                28
+            } else {
+                1
+            }
+        }
+        "prefer-ipv4" => {
+            if has_v4 {
+                1
+            } else {
+                28
+            }
+        }
+        _ => {
+            if prefer_ipv6 && has_v6 {
+                28
+            } else if has_v4 {
+                1
+            } else {
+                28
+            }
+        }
+    }
 }
 
 /// 解析控制面 URL -> (https, host, port)。
@@ -1196,35 +1248,38 @@ impl Netmap {
         if candidates.is_empty() {
             return None;
         }
-        candidates.sort_by_key(|ip| {
-            if prefer_ipv6 {
-                if ip.is_ipv6() { 0 } else { 1 }
-            } else if ip.is_ipv4() {
-                0
-            } else {
-                1
-            }
-        });
-        candidates.first().copied()
+        crate::tls_client::filter_sort_ips(
+            candidates,
+            "",
+            Some(prefer_ipv6),
+        )
+        .first()
+        .copied()
     }
 
     pub fn resolve_magic_filtered(
         &self, name: &str, prefer_ipv6: bool, ip_version: &str,
     ) -> Option<IpAddr> {
-        // v4/v6-only 时按族过滤：先按偏好取，族不符则
-        // 以相反偏好再取候选，仍不符返回 None。
-        let first = self.resolve_magic(name, prefer_ipv6)?;
-        let want_v6 = match ip_version {
-            "v6-only" | "ipv6-only" => Some(true),
-            "v4-only" | "ipv4-only" => Some(false),
-            _ => None,
-        };
-        match want_v6 {
-            None => Some(first),
-            Some(v6) if first.is_ipv6() == v6 => Some(first),
-            Some(v6) => self.resolve_magic(name, v6)
-                .filter(|ip| ip.is_ipv6() == v6),
+        // 与 TCP 拨号/本地解析共用 filter_sort 口径：
+        // v4/v6-only 按族过滤，prefer-* 排序，未声明用
+        // prefer_ipv6 布尔偏好。候选取两族各自最优
+        // （resolve_magic 两次），再统一 filter_sort。
+        let mut candidates = Vec::new();
+        if let Some(ip) = self.resolve_magic(name, true) {
+            candidates.push(ip);
         }
+        if let Some(ip) = self.resolve_magic(name, false) {
+            if !candidates.contains(&ip) {
+                candidates.push(ip);
+            }
+        }
+        crate::tls_client::filter_sort_ips(
+            candidates,
+            ip_version,
+            Some(prefer_ipv6),
+        )
+        .first()
+        .copied()
     }
 
     pub fn is_magic_name(&self, name: &str) -> bool {
@@ -1349,6 +1404,31 @@ pub fn build_routes(
 }
 
 /// 最长前缀选 peer。
+/// 入站 UDP 转发的源地址归属：源须为该 peer 自身
+/// tailnet 地址，或其非默认 allowed-ips（子网路由后
+/// 的主机）内地址。默认路由（exit peer 的 0.0.0.0/0）
+/// 不算归属——否则 exit peer 可伪造任意源借本节点
+/// exit/allow-peer 转发。出站会话回包（源为互联网
+/// 地址、经 exit peer 返回）由调用方先行识别交栈，
+/// 不走此校验。
+fn peer_owns_source(
+    netmap: &Netmap,
+    peer_key: [u8; 32],
+    src: IpAddr,
+) -> bool {
+    netmap
+        .peers
+        .iter()
+        .find(|peer| peer.node_key == peer_key)
+        .is_some_and(|peer| {
+            peer.addresses.iter().any(|net| net.contains(src))
+                || peer
+                    .allowed_ips
+                    .iter()
+                    .any(|net| net.prefix > 0 && net.contains(src))
+        })
+}
+
 pub fn route_to_peer(
     routes: &[(IpNet, [u8; 32])],
     dst: IpAddr,
@@ -3345,7 +3425,13 @@ impl TsEngine {
             }
             TsCmd::UdpData { conn_id, data } => {
                 if let Some(stack) = &mut self.stack {
-                    let _ = stack.send_udp(conn_id, &data);
+                    // 失败已在栈层计数；会话不存在时上报
+                    // 让上层清理，缓冲满丢包不终止会话。
+                    if let Err(e) = stack.send_udp(conn_id, &data) {
+                        if e.contains("不存在") {
+                            (self.sink)(conn_id, Event::Error(e));
+                        }
+                    }
                 }
                 self.poll_stack().await;
             }
@@ -3366,6 +3452,16 @@ impl TsEngine {
     ) {
         // 1) IP 字面量；2) MagicDNS；3) 隧道内 DNS；4) 本地解析。
         if let Ok(ip) = target_host.parse::<IpAddr>() {
+            if !ip_version_allows(ip, &self.cfg.ip_version) {
+                (self.sink)(
+                    conn_id,
+                    Event::Error(format!(
+                        "tailscale 目标 {ip} 与 ip-version={} 不符",
+                        self.cfg.ip_version
+                    )),
+                );
+                return;
+            }
             self.connect_to_ip(conn_id, ip, target_port, is_tcp).await;
             return;
         }
@@ -3403,30 +3499,42 @@ impl TsEngine {
                 return;
             }
         }
-        // 本地解析回退（域名泄漏到本地 DNS，README 注明）。
+        // 本地解析回退（域名泄漏到本地 DNS，README 注明）：
+        // 与 TCP 拨号共用 filter_sort 按 ip-version 过滤/
+        // 排序，此前直接取解析器首个结果、完全忽略
+        // ip-version 与 prefer_ipv6。
         match tokio::time::timeout(
             Duration::from_secs(5),
             tokio::net::lookup_host((target_host.as_str(), target_port)),
         )
         .await
         {
-            Ok(Ok(mut addrs)) => match addrs.next() {
-                Some(addr) => {
-                    self.connect_to_ip(
+            Ok(Ok(addrs)) => {
+                let addrs =
+                    crate::tls_client::filter_sort_socket_addrs(
+                        addrs.collect(),
+                        &self.cfg.ip_version,
+                        Some(self.cfg.prefer_ipv6),
+                    );
+                match addrs.first() {
+                    Some(addr) => {
+                        self.connect_to_ip(
+                            conn_id,
+                            addr.ip(),
+                            target_port,
+                            is_tcp,
+                        )
+                        .await
+                    }
+                    None => (self.sink)(
                         conn_id,
-                        addr.ip(),
-                        target_port,
-                        is_tcp,
-                    )
-                    .await
+                        Event::Error(format!(
+                            "解析 {target_host} 无符合 ip-version={} 的地址",
+                            self.cfg.ip_version
+                        )),
+                    ),
                 }
-                None => (self.sink)(
-                    conn_id,
-                    Event::Error(format!(
-                        "解析 {target_host} 无结果"
-                    )),
-                ),
-            },
+            }
             _ => (self.sink)(
                 conn_id,
                 Event::Error(format!("解析 {target_host} 失败")),
@@ -3443,13 +3551,12 @@ impl TsEngine {
         resolver: IpAddr,
     ) {
         let (self_v4, self_v6) = self.netmap.self_addresses();
-        let qtype: u16 = if self.cfg.prefer_ipv6 && self_v6.is_some() {
-            28
-        } else if self_v4.is_some() {
-            1
-        } else {
-            28
-        };
+        let qtype = dns_qtype_for(
+            &self.cfg.ip_version,
+            self.cfg.prefer_ipv6,
+            self_v4.is_some(),
+            self_v6.is_some(),
+        );
         let query_id = (crate::random_u32() & 0xFFFF) as u16;
         let dns_conn = DNS_ID_BASE + self.next_dns;
         self.next_dns += 1;
@@ -3842,7 +3949,14 @@ impl TsEngine {
                             &data,
                             pending.query_id,
                         ) {
-                            Some(ip) => {
+                            // qtype 已按 ip-version 选，响应
+                            // 族不符（resolver 乱回）仍拒绝。
+                            Some(ip)
+                                if ip_version_allows(
+                                    ip,
+                                    &self.cfg.ip_version,
+                                ) =>
+                            {
                                 Box::pin(self.connect_to_ip(
                                     pending.conn_id,
                                     ip,
@@ -3851,7 +3965,7 @@ impl TsEngine {
                                 ))
                                 .await;
                             }
-                            None => {
+                            _ => {
                                 (self.sink)(
                                     pending.conn_id,
                                     Event::Error(
@@ -3943,6 +4057,13 @@ impl TsEngine {
                 })
             {
                 return false;
+            }
+            // 源地址归属校验（防御纵深：handle_peer_packet
+            // 的通用校验含默认路由，转发面须更严，见
+            // peer_owns_source）。不归属直接丢弃（消费），
+            // 不交栈、不建 flow。
+            if !peer_owns_source(&self.netmap, peer_key, parsed.src) {
+                return true;
             }
         }
         // 本机交付优先于 exit：目的为本节点时 exit 分类
@@ -5508,6 +5629,11 @@ mod udp_forward_tests {
         cfg.advertise_exit_node = true;
         let sink: EventSink = Arc::new(|_, _| {});
         let mut engine = TsEngine::new(cfg, sink).unwrap();
+        engine.netmap.peers.push(PeerNode {
+            node_key: [7u8; 32],
+            addresses: vec![IpNet::parse("100.64.0.2/32").unwrap()],
+            ..PeerNode::default()
+        });
         let (event_tx, _event_rx) =
             mpsc::channel::<EngineEvent>(16);
         engine.inbound_tx = Some(event_tx);
@@ -5703,6 +5829,15 @@ mod udp_forward_tests {
             ],
             ..PeerNode::default()
         });
+        // 入站源归属校验：peer [7;32] 拥有 100.64.0.2。
+        engine.netmap.peers.push(PeerNode {
+            node_key: [7u8; 32],
+            addresses: vec![
+                IpNet::parse("100.64.0.2/32").unwrap(),
+                IpNet::parse("fd7a:115c:a1e0::2/128").unwrap(),
+            ],
+            ..PeerNode::default()
+        });
         let (event_tx, event_rx) = mpsc::channel::<EngineEvent>(16);
         engine.inbound_tx = Some(event_tx);
         (engine, event_rx)
@@ -5823,5 +5958,92 @@ mod udp_forward_tests {
             v4_packet("100.64.0.2", 9999, "100.64.0.1", 49152, b"hello");
         assert!(engine.try_forward_udp_inbound([7u8; 32], &packet));
         assert_eq!(engine.udp_forward_flows.len(), 1);
+    }
+    #[test]
+    fn ip_version_validate_filter_sort_and_qtype() {
+        let mut cfg = NodeConfig::default();
+        cfg.auth_key = "test-key".into();
+        for ok in ["", "prefer-ipv4", "prefer-ipv6", "v4-only",
+                   "v6-only", "ipv4-only", "ipv6-only", " V6-ONLY "] {
+            cfg.ip_version = ok.into();
+            assert!(validate_config(&cfg).is_ok(), "{ok}");
+        }
+        cfg.ip_version = "ipv5-only".into();
+        assert!(validate_config(&cfg)
+            .unwrap_err()
+            .contains("ip-version"));
+        // filter_sort 共用口径（MagicDNS/本地解析/TCP）。
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let both = vec![v6, v4];
+        assert_eq!(
+            crate::tls_client::filter_sort_ips(
+                both.clone(), "v4-only", Some(true)),
+            vec![v4]
+        );
+        assert_eq!(
+            crate::tls_client::filter_sort_ips(
+                both.clone(), "v6-only", Some(false)),
+            vec![v6]
+        );
+        assert_eq!(
+            crate::tls_client::filter_sort_ips(
+                both.clone(), "prefer-ipv4", Some(true)),
+            vec![v4, v6]
+        );
+        assert_eq!(
+            crate::tls_client::filter_sort_ips(
+                both.clone(), "", Some(true)),
+            vec![v6, v4]
+        );
+        assert!(ip_version_allows(v4, "prefer-ipv6"));
+        assert!(!ip_version_allows(v6, "v4-only"));
+        // 隧道 DNS qtype 按 ip-version。
+        assert_eq!(dns_qtype_for("v4-only", true, true, true), 1);
+        assert_eq!(dns_qtype_for("v6-only", false, true, true), 28);
+        assert_eq!(dns_qtype_for("prefer-ipv6", false, true, true), 28);
+        assert_eq!(dns_qtype_for("prefer-ipv6", false, true, false), 1);
+        assert_eq!(dns_qtype_for("prefer-ipv4", true, true, true), 1);
+        assert_eq!(dns_qtype_for("prefer-ipv4", true, false, true), 28);
+        assert_eq!(dns_qtype_for("", true, true, true), 28);
+        assert_eq!(dns_qtype_for("", false, true, true), 1);
+    }
+
+    #[test]
+    fn inbound_udp_source_ownership() {
+        // peer 自身地址归属；他人 tailnet 地址不归属。
+        let (mut engine, _rx) = peer_engine(true);
+        let packet =
+            v4_packet("100.64.0.99", 53000, "100.64.0.1", 53, b"x");
+        assert!(engine.try_forward_udp_inbound([7u8; 32], &packet));
+        assert!(
+            engine.udp_forward_flows.is_empty(),
+            "伪造源不得建 flow"
+        );
+        // 未知 peer 同样丢弃。
+        let packet =
+            v4_packet("100.64.0.2", 53000, "100.64.0.1", 53, b"x");
+        assert!(engine.try_forward_udp_inbound([9u8; 32], &packet));
+        assert!(engine.udp_forward_flows.is_empty());
+        // peer_owns_source：子网路由非默认 allowed 归属，
+        // 默认路由不算归属。
+        let mut netmap = Netmap::default();
+        netmap.peers.push(PeerNode {
+            node_key: [7u8; 32],
+            addresses: vec![IpNet::parse("100.64.0.2/32").unwrap()],
+            allowed_ips: vec![
+                IpNet::parse("0.0.0.0/0").unwrap(),
+                IpNet::parse("192.168.9.0/24").unwrap(),
+            ],
+            ..PeerNode::default()
+        });
+        assert!(peer_owns_source(
+            &netmap, [7u8; 32], "100.64.0.2".parse().unwrap()));
+        assert!(peer_owns_source(
+            &netmap, [7u8; 32], "192.168.9.5".parse().unwrap()));
+        assert!(!peer_owns_source(
+            &netmap, [7u8; 32], "8.8.8.8".parse().unwrap()));
+        assert!(!peer_owns_source(
+            &netmap, [7u8; 32], "100.64.0.3".parse().unwrap()));
     }
 }

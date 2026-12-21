@@ -29,14 +29,63 @@ public enum LatencyTester {
 
     // MARK: - 单节点测速
 
+    /// TCP 握手探活是否适用于该协议。TS/WG 无 host/port、
+    /// Hy2/TUIC/MASQUE/ShadowQUIC 是 UDP/QUIC：TCP 探活
+    /// 必然失败或无意义，会误判节点死亡（smart 标 failed）。
+    /// 这类节点改走经代理 HTTP 测速；测速失败也不记
+    /// 失败惩罚（见 RuleEngine.mergeLatencies）。
+    public static func tcpProbeApplicable(
+        kind: ProxyNode.Kind) -> Bool {
+        ![.tailscale, .wireguard, .hysteria2, .tuic,
+          .masque, .shadowquic].contains(kind)
+    }
+
+    /// 节点 test-timeout（秒）优先于组/调用方超时；
+    /// 无效值忽略回退。内部钳制在各测速实现里做。
+    static func effectiveTimeout(node: ProxyNode,
+                                 fallback: TimeInterval)
+        -> TimeInterval {
+        if let raw = node.option("test-timeout"),
+           let value = Double(raw.trimmingCharacters(
+               in: .whitespaces)), value > 0 {
+            return value
+        }
+        return fallback
+    }
+
+    /// 节点 test-url 优先于组 test-url；无效回退组/默认。
+    static func effectiveTestURL(node: ProxyNode,
+                                 groupURL: String?) -> String {
+        if let raw = node.option("test-url"),
+           !raw.trimmingCharacters(in: .whitespaces).isEmpty,
+           resolveTestURL(groupURL: raw) == raw {
+            return raw
+        }
+        return resolveTestURL(groupURL: groupURL)
+    }
+
     /// 测单个节点的 TCP 握手延迟（毫秒）。
     /// - direct 返回 0；reject、无 host/port 或连接失败/超时返回 nil。
-    /// - Parameter timeout: 超时秒数，内部钳制到 0.5...30。
-    public static func test(node: ProxyNode, timeout: TimeInterval = 5) async -> Int? {
+    /// - TCP 探活不适用的协议（见 tcpProbeApplicable）
+    ///   改走经代理 HTTP 测速（节点 test-url 或默认地址；
+    ///   https 地址无法经代理套 TLS 时用默认 http 地址）。
+    /// - Parameter timeout: 超时秒数，内部钳制到 0.5...30；
+    ///   节点 test-timeout 优先。
+    public static func test(node: ProxyNode, timeout requestedTimeout: TimeInterval = 5) async -> Int? {
         switch node.kind {
         case .direct: return 0
         case .reject: return nil
         default: break
+        }
+        let timeout = effectiveTimeout(
+            node: node, fallback: requestedTimeout)
+        if !tcpProbeApplicable(kind: node.kind) {
+            var url = effectiveTestURL(node: node, groupURL: nil)
+            if url.lowercased().hasPrefix("https://") {
+                url = defaultTestURL
+            }
+            return await testHTTP(node: node, timeout: timeout,
+                                  testURL: url)
         }
         guard let host = node.host, !host.isEmpty,
               let port = node.port, (1...65535).contains(port),
@@ -75,15 +124,29 @@ public enum LatencyTester {
 
     /// 按模式测单个节点。http 模式经代理发 GET 测试 URL，
     /// 状态码 200...399 视为成功，返回全程耗时毫秒。
-    public static func test(node: ProxyNode, timeout: TimeInterval = 5,
+    public static func test(node: ProxyNode,
+                            timeout requestedTimeout: TimeInterval = 5,
                             mode: LatencyMode,
                             testURL: String? = nil) async -> Int? {
+        // 节点 test-url / test-timeout 优先于组配置。
+        let timeout = effectiveTimeout(
+            node: node, fallback: requestedTimeout)
+        let url = effectiveTestURL(node: node, groupURL: testURL)
         switch mode {
         case .tcp:
-            return await test(node: node, timeout: timeout)
+            if tcpProbeApplicable(kind: node.kind) {
+                return await test(node: node, timeout: timeout)
+            }
+            // UDP/overlay 协议 TCP 探活不适用：经代理测速；
+            // https 测试地址无法套 TLS 时用默认 http 地址，
+            // 不把「测不了」记成节点失败。
+            return await testHTTP(
+                node: node, timeout: timeout,
+                testURL: url.lowercased().hasPrefix("https://")
+                    ? defaultTestURL : url)
         case .http:
             return await testHTTP(node: node, timeout: timeout,
-                                  testURL: resolveTestURL(groupURL: testURL))
+                                  testURL: url)
         }
     }
 
@@ -227,24 +290,28 @@ public enum LatencyTester {
     // MARK: - 策略组测速
 
     /// 把策略组成员递归展开到具体节点（成员是组时继续展开，防环、去重）。
+    /// 成员装配复用 RuleEngine.assembledMembers，与选路
+    /// 同口径：include-all-proxies / include-other-group /
+    /// policy-regex-filter 纳入的节点同样测速。
     /// 展开顺序与配置顺序一致；未知成员名跳过。
     public static func expandedNodes(of group: ProxyGroup, profile: Profile) -> [ProxyNode] {
         var visitedGroups = Set<String>()
         var seenNodes = Set<String>()
         var nodes: [ProxyNode] = []
-        func expand(_ members: [String]) {
-            for member in members {
+        func expand(_ group: ProxyGroup) {
+            for member in RuleEngine.assembledMembers(
+                of: group, profile: profile) {
                 if let node = profile.proxy(named: member) {
                     if seenNodes.insert(node.name).inserted { nodes.append(node) }
                 } else if let sub = profile.group(named: member),
                           visitedGroups.insert(sub.name).inserted {
-                    expand(sub.members)
+                    expand(sub)
                 }
                 // 未知成员：跳过（配置校验阶段已报告）。
             }
         }
         visitedGroups.insert(group.name)
-        expand(group.members)
+        expand(group)
         return nodes
     }
 

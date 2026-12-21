@@ -460,6 +460,71 @@ pub async fn tcp_connect(
     tcp_connect_opts(host, port, false, "").await
 }
 
+/// ip-version 枚举是否合法（空 = 未声明）。大小写/首尾
+/// 空白不敏感，与 filter_sort 的归一口径一致。
+pub(crate) fn valid_ip_version(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "" | "prefer-ipv4"
+            | "prefer-ipv6"
+            | "v4-only"
+            | "v6-only"
+            | "ipv4-only"
+            | "ipv6-only"
+    )
+}
+
+/// 按 ip-version 过滤/排序地址（TCP 拨号、Tailscale
+/// MagicDNS/本地解析、SS UDP 共用同一口径，避免各处
+/// 语义漂移）。prefer_ipv6 仅在 ip_version 未声明时作
+/// 偏好（Tailscale prefer-ipv6 布尔参数）；None 表示
+/// 保持解析器原始顺序。未知枚举不做过滤（由配置校验
+/// 层拒绝，见 tailscale::validate_config）。
+pub(crate) fn filter_sort_by_family<T>(
+    mut addrs: Vec<T>,
+    ip_version: &str,
+    prefer_ipv6: Option<bool>,
+    is_ipv6: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    match ip_version.trim().to_ascii_lowercase().as_str() {
+        "v4-only" | "ipv4-only" => addrs.retain(|a| !is_ipv6(a)),
+        "v6-only" | "ipv6-only" => addrs.retain(|a| is_ipv6(a)),
+        "prefer-ipv6" => {
+            addrs.sort_by_key(|a| if is_ipv6(a) { 0 } else { 1 })
+        }
+        "prefer-ipv4" => {
+            addrs.sort_by_key(|a| if is_ipv6(a) { 1 } else { 0 })
+        }
+        "" => match prefer_ipv6 {
+            Some(true) => {
+                addrs.sort_by_key(|a| if is_ipv6(a) { 0 } else { 1 })
+            }
+            Some(false) => {
+                addrs.sort_by_key(|a| if is_ipv6(a) { 1 } else { 0 })
+            }
+            None => {}
+        },
+        _ => {}
+    }
+    addrs
+}
+
+pub(crate) fn filter_sort_ips(
+    addrs: Vec<std::net::IpAddr>,
+    ip_version: &str,
+    prefer_ipv6: Option<bool>,
+) -> Vec<std::net::IpAddr> {
+    filter_sort_by_family(addrs, ip_version, prefer_ipv6, |a| a.is_ipv6())
+}
+
+pub(crate) fn filter_sort_socket_addrs(
+    addrs: Vec<std::net::SocketAddr>,
+    ip_version: &str,
+    prefer_ipv6: Option<bool>,
+) -> Vec<std::net::SocketAddr> {
+    filter_sort_by_family(addrs, ip_version, prefer_ipv6, |a| a.is_ipv6())
+}
+
 /// 带 tfo（TCP Fast Open）与 ip-version 地址族过滤/排序的拨号。
 pub async fn tcp_connect_opts(
     host: &str,
@@ -467,14 +532,11 @@ pub async fn tcp_connect_opts(
     tfo: bool,
     ip_version: &str,
 ) -> Result<tokio::net::TcpStream, String> {
-    let mut addrs = crate::dns_cache::lookup(host, port).await?;
-    match ip_version {
-        "v4-only" | "ipv4-only" => addrs.retain(|a| a.is_ipv4()),
-        "v6-only" | "ipv6-only" => addrs.retain(|a| a.is_ipv6()),
-        "prefer-ipv6" => addrs.sort_by_key(|a| if a.is_ipv6() {0} else {1}),
-        "prefer-ipv4" => addrs.sort_by_key(|a| if a.is_ipv4() {0} else {1}),
-        _ => {}
-    }
+    let addrs = filter_sort_socket_addrs(
+        crate::dns_cache::lookup(host, port).await?,
+        ip_version,
+        None,
+    );
     if addrs.is_empty() {
         return Err(format!("{host} 无符合 ip-version={ip_version} 的地址"));
     }

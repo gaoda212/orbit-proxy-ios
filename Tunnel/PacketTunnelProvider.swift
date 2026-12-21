@@ -85,6 +85,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var engine: RuleEngine?
     /// 内存自检周期任务。
     private var memoryTask: Task<Void, Never>?
+    /// 其它后台任务（脚本预取、LocalAPI 测速/求值）：
+    /// stop/启动失败时统一取消，不留悬挂任务引用旧引擎。
+    private var trackedTasks: [UUID: Task<Void, Never>] = [:]
+    private let trackedTasksLock = NSLock()
+
+    @discardableResult
+    private func track(_ task: Task<Void, Never>)
+        -> Task<Void, Never> {
+        let id = UUID()
+        trackedTasksLock.lock()
+        trackedTasks[id] = task
+        trackedTasksLock.unlock()
+        Task { [weak self] in
+            await task.value
+            guard let self else { return }
+            self.trackedTasksLock.lock()
+            self.trackedTasks.removeValue(forKey: id)
+            self.trackedTasksLock.unlock()
+        }
+        return task
+    }
+
+    private func cancelTrackedTasks() {
+        trackedTasksLock.lock()
+        let all = Array(trackedTasks.values)
+        trackedTasks.removeAll()
+        trackedTasksLock.unlock()
+        all.forEach { $0.cancel() }
+    }
 
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
@@ -112,16 +141,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // CronSchedule 平台标注；App 补跑到期脚本）。
         WakeSystemScheduler.schedule(profile: engine.profile)
         if !engine.profile.scripts.isEmpty {
-            let adapter = ScriptHookAdapter(profile: engine.profile)
+            let adapter = ScriptHookAdapter(
+                profile: engine.profile, ruleEngine: engine)
             server.scriptHook = adapter
-            Task { _ = await adapter.engine.prefetchScripts() }
+            track(Task {
+                _ = await adapter.engine.prefetchScripts()
+            })
         }
+        // 先登记再启动：启动抛错时统一清理能停到它。
+        proxyServer = server
         do {
             try server.start(port: Self.localProxyPort)
         } catch {
+            // 启动失败统一清理已启动组件/任务/监听，
+            // 不留半启动状态（内存监控、通知观察等）。
+            cleanupAfterStartFailure()
             completionHandler(error); return
         }
-        proxyServer = server
         server.prepareMITMCAIfNeeded()
         let socks5 = Socks5Server(engine: engine)
         socks5.startIfEnabled()
@@ -331,13 +367,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         setTunnelNetworkSettings(settings) { [weak self] error in
             if let error {
                 OrbitLog.error(.system, "设置隧道网络失败：\(error)")
-                server.stop()
-                pump.stop()
-                dnsService.invalidate()
-                if self?.packetPump === pump { self?.packetPump = nil }
-                if self?.tcpBridge === bridge { self?.tcpBridge = nil }
-                if self?.dnsService === dnsService { self?.dnsService = nil }
-                if self?.proxyServer === server { self?.proxyServer = nil }
+                self?.cleanupAfterStartFailure()
             } else {
                 OrbitLog.info(.system,
                     "隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
@@ -348,10 +378,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// 启动失败统一清理：停全部已启动组件与后台任务、
+    /// 注销通知观察、清 LocalAPI 上下文。stopTunnel
+    /// 有自己的完整收尾（含临时规则清理），不共用此路。
+    private func cleanupAfterStartFailure() {
+        cancelTrackedTasks()
+        memoryTask?.cancel(); memoryTask = nil
+        latencyTask?.cancel(); latencyTask = nil
+        packetPump?.stop(); packetPump = nil
+        tcpBridge = nil
+        dnsService?.invalidate(); dnsService = nil
+        proxyServer?.stop(); proxyServer = nil
+        localAPIServer?.stop(); localAPIServer = nil
+        socks5Server?.stop(); socks5Server = nil
+        mtprotoServer?.stop(); mtprotoServer = nil
+        localAPIRPCServer?.stop(); localAPIRPCServer = nil
+        LocalAPI.registerTunnelContext(LocalAPI.Context(),
+                                       engine: nil)
+        engine = nil
+        NetworkInfoProvider.shared.stopMonitoring()
+        CFNotificationCenterRemoveEveryObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque())
+    }
+
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
         OrbitLog.info(.system, "隧道停止：reason=\(reason.rawValue)")
         MemoryGuard.logFootprint(context: "隧道停止")
+        cancelTrackedTasks()
         memoryTask?.cancel()
         memoryTask = nil
         latencyTask?.cancel()
@@ -528,21 +583,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self, let engine = self.engine,
                   let group = engine.profile.group(named: groupName)
             else { return false }
-            Task {
+            track(Task {
                 let results = await LatencyTester.testGroup(
                     group, profile: engine.profile)
                 engine.latencies.merge(results) { _, new in new }
-            }
+            })
             return true
         }
         context.testPolicy = { [weak self] policyName in
             guard let self, let engine = self.engine,
                   let node = engine.profile.proxy(named: policyName)
             else { return false }
-            Task {
+            track(Task {
                 let results = await LatencyTester.testNodes([node])
                 engine.latencies.merge(results) { _, new in new }
-            }
+            })
             return true
         }
         context.evaluateScript = { [weak self] name, code, cronName in
@@ -553,7 +608,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             scriptEngine.ruleEngine = engine
             let semaphore = DispatchSemaphore(value: 0)
             var result: [String: Any] = ["error": "脚本求值超时"]
-            Task {
+            track(Task {
                 let runResult: ScriptRunResult
                 if let code {
                     runResult = await scriptEngine.evaluate(
@@ -576,7 +631,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     "timedOut": runResult.timedOut,
                 ]
                 semaphore.signal()
-            }
+            })
             _ = semaphore.wait(timeout: .now() + 15)
             return result
         }
@@ -610,33 +665,70 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// 重读生效配置并原地更新引擎：节点/策略组/规则/重写/脚本
-    /// 列表即时生效，已建立连接不受影响。DNS 上游/Fake-IP、
-    /// MITM CA、网络设置属启动期组件，改动需重启连接。
+    /// 列表即时生效，已建立连接不受影响。
+    /// - 订阅节点/远程规则集：RemoteResources.applyCached
+    ///   合并缓存后更新引擎（旧实现直接 update 原始
+    ///   profile，policy-path 订阅节点在热重载后消失）。
+    /// - loglevel 立即 apply；latency loop 按新组重启
+    ///   （旧实现旧组继续测速、新组永不测）。
+    /// - DNSService 为启动期组件（上游/Fake-IP/路由）：
+    ///   热重载只清缓存，DNS 相关配置变更明确日志提示
+    ///   需重启隧道，不假装已生效。
     private func reloadProfile() {
         guard let engine else { return }
         let result = SurgeParser.parse(SharedConfig.effectiveProfileText())
-        engine.update(profile: result.profile)
-        Upstream.registerNodes(result.profile.proxies)
+        let merged = RemoteResources.applyCached(
+            profile: result.profile, engine: engine)
+        Upstream.registerNodes(merged.proxies)
         var selections = engine.selections
         selections.merge(SharedConfig.loadSelections()) { _, new in new }
         engine.selections = selections
         engine.outboundMode = SharedConfig.outboundMode()
         engine.applyTemporaryRules(TemporaryRuleStore.load())
+        OrbitLog.applyLoglevel(general: merged.general)
         // [MTProto] 配置热重载：未变不动监听，删除/禁用/
         // 变无效停监听（不让旧 secret 继续服务）。
         mtprotoServer?.reloadIfNeeded()
         if let server = proxyServer {
-            if !result.profile.scripts.isEmpty {
-                let adapter = ScriptHookAdapter(profile: result.profile)
+            if !merged.scripts.isEmpty {
+                let adapter = ScriptHookAdapter(
+                    profile: merged, ruleEngine: engine)
                 server.scriptHook = adapter
-                Task { _ = await adapter.engine.prefetchScripts() }
+                track(Task {
+                    _ = await adapter.engine.prefetchScripts()
+                })
             } else {
                 server.scriptHook = nil
             }
+            server.prepareMITMCAIfNeeded()
         }
+        // DNS：清缓存使新规则/策略不被旧答案遮蔽；上游/
+        // Fake-IP 等启动期配置变更明示需重启。
+        if let dnsService {
+            dnsService.flushCache()
+            let snapshot = NetworkInfoProvider.shared.current()
+            let newDNS = DNSConfig.parse(
+                general: merged.effectiveGeneral(
+                    ssid: snapshot.ssid, bssid: snapshot.bssid,
+                    networkType: snapshot.networkType))
+            let oldDNS = dnsService.config
+            if newDNS.servers.map({ "\($0.host):\($0.port)" })
+                != oldDNS.servers.map({ "\($0.host):\($0.port)" })
+                || newDNS.useSystemServers
+                    != oldDNS.useSystemServers
+                || newDNS.dohURLs != oldDNS.dohURLs
+                || newDNS.fakeIPEnabled != oldDNS.fakeIPEnabled
+                || newDNS.fakeIPRange != oldDNS.fakeIPRange {
+                OrbitLog.warn(.dns,
+                    "DNS 上游/Fake-IP 配置已变更，热重载仅清"
+                    + "缓存，重启隧道后生效")
+            }
+        }
+        // 按新策略组重启周期测速（无自动组时停旧 loop）。
+        startLatencyLoop(engine: engine)
         OrbitLog.info(.profile,
-            "配置已热重载：\(result.profile.proxies.count) 节点 "
-            + "\(result.profile.groups.count) 组 "
-            + "\(result.profile.rules.count) 规则")
+            "配置已热重载：\(merged.proxies.count) 节点 "
+            + "\(merged.groups.count) 组 "
+            + "\(merged.rules.count) 规则")
     }
 }

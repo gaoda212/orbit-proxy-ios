@@ -103,10 +103,10 @@ pub async fn run_tcp_with_factory(
     cfg: NodeConfig,
     target_host: String,
     target_port: u16,
-    mut rx: mpsc::Receiver<StreamCmd>,
+    rx: mpsc::Receiver<StreamCmd>,
     socket_factory: Option<SocketFactory>,
 ) {
-    let mut stream = match connect_with_factory(
+    let stream = match connect_with_factory(
         &cfg,
         &target_host,
         target_port,
@@ -121,6 +121,20 @@ pub async fn run_tcp_with_factory(
         }
     };
     sink(conn_id, Event::Connected);
+    run_tcp_stream(sink, conn_id, stream, rx).await;
+}
+
+/// TCP 泵主体（Connected 已上报后）：半关闭（CloseWrite）
+/// 后仍继续观察命令通道——此前 cmd 分支以 write_open
+/// 为守卫，半关闭后 Cancel/通道关闭永远观察不到，
+/// 对端不关读方向时任务与连接无限滞留。半关闭后到达
+/// 的 Data 直接丢弃（写方向已关），CloseWrite 幂等。
+async fn run_tcp_stream(
+    sink: EventSink,
+    conn_id: u64,
+    mut stream: BoxStream,
+    mut rx: mpsc::Receiver<StreamCmd>,
+) {
     let mut buf = vec![0u8; READ_CHUNK];
     let mut write_open = true;
     loop {
@@ -136,8 +150,11 @@ pub async fn run_tcp_with_factory(
                     }
                 }
             }
-            cmd = rx.recv(), if write_open => {
+            cmd = rx.recv() => {
                 match cmd {
+                    Some(StreamCmd::Data(_)) if !write_open => {
+                        // 半关闭后数据丢弃；继续观察 Cancel。
+                    }
                     Some(StreamCmd::Data(data)) => {
                         // 批处理：排空已入队写命令一并写出，
                         // 只 flush 一次；Writable 只在队列
@@ -182,8 +199,10 @@ pub async fn run_tcp_with_factory(
                         }
                     }
                     Some(StreamCmd::CloseWrite) => {
-                        write_open = false;
-                        let _ = stream.shutdown().await;
+                        if write_open {
+                            write_open = false;
+                            let _ = stream.shutdown().await;
+                        }
                     }
                     Some(StreamCmd::Cancel) | None => return,
                 }
@@ -267,6 +286,12 @@ pub async fn run_udp(
         }
     };
     sink(conn_id, Event::Connected);
+    // SS UDP 为无状态单包编解码：单个坏包（伪造/截断/
+    // 解密校验失败）或单包发送失败只丢该包，不得终止
+    // 整个会话（此前任一错误即 Error+退出，一包垃圾
+    // 就能打死会话）。Trojan/VMess ASSOCIATE 为流式
+    // 会话，错误仍为致命。
+    let single_packet_tolerant = cfg.protocol == ProtocolKind::Ss;
     loop {
         tokio::select! {
             pkt = rx.recv() => {
@@ -276,6 +301,9 @@ pub async fn run_udp(
                             .send_to(&target_host, target_port, &data)
                             .await
                         {
+                            if single_packet_tolerant {
+                                continue;
+                            }
                             sink(conn_id, Event::Error(e));
                             return;
                         }
@@ -289,11 +317,156 @@ pub async fn run_udp(
                         sink(conn_id, Event::UdpData(Bytes::from(data)));
                     }
                     Err(e) => {
+                        if single_packet_tolerant {
+                            continue;
+                        }
                         sink(conn_id, Event::Error(e));
                         return;
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn cancel_observable_after_half_close() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let sink_events = events.clone();
+        let sink: EventSink = Arc::new(move |_, event| {
+            sink_events.lock().unwrap().push(event);
+        });
+        let (tx, rx) = mpsc::channel::<StreamCmd>(8);
+        let task = tokio::spawn(run_tcp_stream(
+            sink,
+            7,
+            Box::pin(client),
+            rx,
+        ));
+        // 半关闭：peer 应看到 EOF，但 peer 不关读方向。
+        tx.send(StreamCmd::CloseWrite).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer.read(&mut buf),
+        )
+        .await
+        .expect("peer 未看到半关闭 EOF")
+        .unwrap();
+        assert_eq!(n, 0);
+        // 半关闭后 Data 丢弃、重复 CloseWrite 幂等，
+        // Cancel 必须仍可观察并结束任务（此前守卫
+        // write_open 使 Cancel 永远观察不到）。
+        tx.send(StreamCmd::Data(vec![1, 2, 3])).await.unwrap();
+        tx.send(StreamCmd::CloseWrite).await.unwrap();
+        tx.send(StreamCmd::Cancel).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("半关闭后 Cancel 未结束泵任务")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ss_udp_single_bad_packet_does_not_kill_session() {
+        // 假 SS UDP 服务端：先回垃圾包，再把客户端原包
+        // echo 回去（同格式可被客户端解码出原 payload）。
+        // 环境预检：UDP loopback 不可用（沙箱限制）时
+        // 跳过，CI/真机正常执行（与既有回环测试同式）。
+        if let Ok(probe) =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await
+        {
+            let addr = probe.local_addr().unwrap();
+            let mut b = [0u8; 8];
+            let ok = probe.send_to(b"ping", addr).await.is_ok()
+                && tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    probe.recv_from(&mut b),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+            if !ok {
+                eprintln!("UDP loopback 不可用，跳过 SS UDP 测试");
+                return;
+            }
+        }
+        let server = match tokio::net::UdpSocket::bind("127.0.0.1:0").await
+        {
+            Ok(socket) => socket,
+            Err(_) => return,
+        };
+        let server_addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            loop {
+                let Ok((n, from)) = server.recv_from(&mut buf).await
+                else {
+                    break;
+                };
+                let packet = buf[..n].to_vec();
+                let _ = server.send_to(b"junk-not-ss", from).await;
+                let _ = server.send_to(&packet, from).await;
+            }
+        });
+        let cfg = NodeConfig::parse(&format!(
+            r#"{{"protocol":"ss","host":"127.0.0.1","port":{},
+                "ss_method":"aes-256-gcm","password":"pw-test"}}"#,
+            server_addr.port()
+        ))
+        .unwrap();
+        let (event_tx, mut event_rx) =
+            mpsc::unbounded_channel::<Event>();
+        let sink: EventSink = Arc::new(move |_, event| {
+            let _ = event_tx.send(event);
+        });
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(8);
+        let task = tokio::spawn(run_udp(
+            sink,
+            9,
+            cfg,
+            "8.8.8.8".into(),
+            53,
+            rx,
+        ));
+        // 连发两包：每包都先收到垃圾包再收到 echo，
+        // 会话不得因垃圾包终止。
+        for payload in [b"first".as_slice(), b"second".as_slice()] {
+            tx.send(payload.to_vec()).await.unwrap();
+            let mut got = None;
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(3);
+            while got.is_none() {
+                match tokio::time::timeout_at(deadline, event_rx.recv())
+                    .await
+                {
+                    Ok(Some(Event::UdpData(data))) => {
+                        got = Some(data.to_vec())
+                    }
+                    Ok(Some(Event::Connected)) => continue,
+                    Ok(Some(other)) => {
+                        panic!("不应出现事件 {other:?}（坏包终止了会话？）")
+                    }
+                    _ => break,
+                }
+            }
+            assert_eq!(
+                got.as_deref(),
+                Some(payload),
+                "坏包后应仍收到 echo（会话存活）"
+            );
+        }
+        drop(tx);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            task,
+        )
+        .await;
+        server_task.abort();
     }
 }

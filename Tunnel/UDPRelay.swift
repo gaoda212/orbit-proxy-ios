@@ -39,9 +39,12 @@ import CryptoKit
 //   Tun2SocksBridge 终结转发，不再进入本类（见 Tun2SocksBridge.swift）。
 //   ICMP/其它协议丢弃（ping 不通）。
 //
-// 会话表按五元组（源/目的地址+端口，协议恒 UDP）+ 节点名复用：
-// 同一流的后续包复用已建立的 NWConnection / SOCKS5 关联；节点变化
-// （切组）则新建会话。空闲 120 秒清理，会话数上限 512。
+// 会话复用：先按四元组（源/目的地址+端口，协议恒 UDP）查
+// 已有会话，命中直转、不重新决策（旧实现每包决策：
+// load-balance/smart 每包换节点拆流、规则命中计数虚增）。
+// 只有新流才决策（含 block-quic 首包判定）；会话 key 另含
+// 节点配置指纹，同名节点改配置后新流不误用旧会话参数。
+// 空闲 120 秒清理，会话数上限 512，满时淘汰最久未活跃。
 // 响应包的源地址恒为客户端原本的目的地址（NAT 式伪装）：即使上游
 // 实际从别的地址回包（域名解析结果、SOCKS5 中继报告的源），客户端
 // 的 UDP socket 也能匹配上。
@@ -143,6 +146,21 @@ struct UDPRelayCounters {
     var udpPrioritizedPackets = 0
 }
 
+/// 节点配置指纹：kind/host/port/凭据/options 的 SHA-256。
+/// 会话 key 用它区分「同名但配置已变」的节点；只进内存
+/// 字典 key，不落日志（凭据不以明文出现在 key 中）。
+func nodeConfigFingerprint(_ node: ProxyNode) -> String {
+    var parts = [node.kind.rawValue, node.host ?? "",
+                 node.port.map(String.init) ?? "",
+                 node.username ?? "", node.password ?? ""]
+    for key in node.options.keys.sorted() {
+        parts.append("\(key)=\(node.options[key] ?? "")")
+    }
+    let digest = SHA256.hash(data: Data(parts.joined(
+        separator: "\u{1}").utf8))
+    return digest.map { String(format: "%02x", $0) }.joined()
+}
+
 final class UDPRelay {
 
     /// 响应包回调：(完整 IP 包, 地址族 AF_INET/AF_INET6)。
@@ -170,16 +188,29 @@ final class UDPRelay {
     private var pendingResponsePackets = 0
     private var pendingResponseBytes = 0
 
-    private struct SessionKey: Hashable {
+    /// 四元组流标识：会话命中查找用（决策前）。
+    private struct FlowKey: Hashable {
         let sourceAddress: [UInt8]
         let sourcePort: UInt16
         let destinationAddress: [UInt8]
         let destinationPort: UInt16
+    }
+
+    /// 会话 key：四元组 + 节点名 + 节点配置指纹。
+    private struct SessionKey: Hashable {
+        let flow: FlowKey
         let nodeName: String
+        let nodeFingerprint: String
     }
 
     // 以下状态只在 queue 上访问。
     private var sessions: [SessionKey: UDPSessionBase] = [:]
+    /// 四元组 -> 会话 key 索引（命中直转不决策）。
+    private var flowIndex: [FlowKey: SessionKey] = [:]
+    /// unsupported/建会话失败的流负缓存（到期时刻）：
+    /// socks5-tls 等不支持类型不为每包重试决策+建会话。
+    private var unsupportedFlows: [FlowKey: Date] = [:]
+    private let unsupportedFlowTTL: TimeInterval = 30
     private var cleanupTimer: DispatchSourceTimer?
     private var running = false
     private var nextIdentification: UInt16 = 0
@@ -297,6 +328,8 @@ final class UDPRelay {
             cleanupTimer = nil
             for session in sessions.values { session.cancel() }
             sessions.removeAll()
+            flowIndex.removeAll()
+            unsupportedFlows.removeAll()
         }
         OrbitLog.info(.connection, "UDP 中继已停止：\(countersSnapshot())")
     }
@@ -434,10 +467,33 @@ final class UDPRelay {
         }
     }
 
-    /// 在 queue 上执行：决策 + 会话查找/创建 + 发送。
+    /// 在 queue 上执行：先按四元组查会话（命中直转），
+    /// 新流才决策 + 创建会话 + 发送。
     private func forwardUDP(parsed: ParsedIPPacket, segment: UDPSegment,
                             protocolKind: UDPProtocolKind) {
         guard running else { return }
+        let flow = FlowKey(
+            sourceAddress: parsed.sourceAddress,
+            sourcePort: segment.sourcePort,
+            destinationAddress: parsed.destinationAddress,
+            destinationPort: segment.destinationPort)
+        if let key = flowIndex[flow],
+           let session = sessions[key] {
+            session.lastActivity = Date()
+            session.send(payload: segment.payload)
+            bump { $0.udpForwarded += 1 }
+            return
+        }
+        // unsupported 负缓存期内直接丢弃，不重复决策/建会话
+        // （配置修复后至多等 TTL 恢复；REJECT/block-quic
+        // 不入负缓存，adaptive 需观察重试包）。
+        if let until = unsupportedFlows[flow] {
+            if until > Date() {
+                bump { $0.unsupportedDropped += 1 }
+                return
+            }
+            unsupportedFlows.removeValue(forKey: flow)
+        }
 
         // 目的为假 IP 时先还原域名，按域名决策并把域名交给代理端解析；
         // 映射已被淘汰则无法路由，丢弃（客户端重新查询可恢复）。
@@ -501,7 +557,10 @@ final class UDPRelay {
             logger.log(category: "reject",
                        "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .http, .https, .ssh, .shadowquic, .naive:
+        case .http, .https, .ssh, .shadowquic, .naive,
+             .socks5TLS:
+            // socks5-tls UDP 未实现：提前 unsupported，
+            // 不进 makeSession 每包抛错重试（负缓存）。
             // udp-policy-not-supported-behaviour：
             // REJECT（默认）丢弃，DIRECT 改直连。
             let behaviour = (engine.profile.general[
@@ -512,11 +571,12 @@ final class UDPRelay {
                 break
             }
             bump { $0.unsupportedDropped += 1 }
+            markUnsupported(flow)
             logger.log(category: "unsupported-\(node.kind.rawValue)",
                        "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发，丢弃 "
                        + "\(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .direct, .socks5, .socks5TLS, .ss, .trojan, .vless,
+        case .direct, .socks5, .ss, .trojan, .vless,
              .vmess, .hysteria2, .tuic, .snell, .wireguard,
              .tailscale, .trusttunnel, .anytls, .h2Connect,
              .masque, .ssr:
@@ -528,34 +588,37 @@ final class UDPRelay {
             do {
                 guard try Upstream.udpRelayEnabled(node: node) else {
                     bump { $0.unsupportedDropped += 1 }
+                    markUnsupported(flow)
                     logger.log(category: "udp-relay-off",
                                "节点 \(node.name) 配置 udp-relay=false，UDP 丢弃")
                     return
                 }
             } catch {
                 bump { $0.unsupportedDropped += 1 }
+                markUnsupported(flow)
                 logger.log(category: "udp-relay-invalid",
                            "UDP 丢弃：\(error)")
                 return
             }
         }
 
-        let key = SessionKey(sourceAddress: parsed.sourceAddress,
-                             sourcePort: segment.sourcePort,
-                             destinationAddress: parsed.destinationAddress,
-                             destinationPort: segment.destinationPort,
-                             nodeName: node.name)
-        if let session = sessions[key] {
-            session.lastActivity = Date()
-            session.send(payload: segment.payload)
-            bump { $0.udpForwarded += 1 }
-            return
-        }
-        guard sessions.count < maxSessions else {
-            bump { $0.unsupportedDropped += 1 }
-            logger.log(category: "session-full",
-                       "UDP 会话数达上限 \(maxSessions)，新流丢弃")
-            return
+        let key = SessionKey(
+            flow: flow, nodeName: node.name,
+            nodeFingerprint: nodeConfigFingerprint(node))
+        // 满时淘汰最久未活跃会话给新流让位，而非丢弃新流
+        // （旧会话多为已结束未清理的 QUIC/游戏流）。
+        if sessions.count >= maxSessions,
+           let (lruKey, lru) = sessions.min(by: {
+               $0.value.lastActivity < $1.value.lastActivity
+           }) {
+            sessions.removeValue(forKey: lruKey)
+            if flowIndex[lruKey.flow] == lruKey {
+                flowIndex.removeValue(forKey: lruKey.flow)
+            }
+            lru.cancel()
+            logger.log(category: "session-evict",
+                       "UDP 会话数达上限 \(maxSessions)，"
+                       + "淘汰最久未活跃会话")
         }
 
         let session: UDPSessionBase
@@ -566,11 +629,13 @@ final class UDPRelay {
                                       parsed: parsed, segment: segment)
         } catch {
             bump { $0.unsupportedDropped += 1 }
+            markUnsupported(flow)
             logger.log(category: "session-create",
                        "UDP 会话创建失败 \(node.name) -> \(targetHost):\(segment.destinationPort)：\(error)")
             return
         }
         sessions[key] = session
+        flowIndex[flow] = key
         session.start()
         session.send(payload: segment.payload)
         // Smart UDP 静默失败：3 秒无响应记一次惩罚
@@ -588,6 +653,15 @@ final class UDPRelay {
             "UDP 新会话 \(parsed.sourceString):\(segment.sourcePort) -> "
             + "\(targetHost):\(segment.destinationPort) 经 \(node.name)"
             + "（\(decision.rule)，PROTOCOL=\(protocolKind.rawValue)）")
+    }
+
+    /// 记录 unsupported 流（有界：超限清空，防洪泛撑爆）。
+    private func markUnsupported(_ flow: FlowKey) {
+        if unsupportedFlows.count > 1024 {
+            unsupportedFlows.removeAll()
+        }
+        unsupportedFlows[flow] = Date().addingTimeInterval(
+            unsupportedFlowTTL)
     }
 
     private func makeSession(key: SessionKey, node: ProxyNode,
@@ -646,6 +720,9 @@ final class UDPRelay {
                       let session = self.sessions[key],
                       session === holder.session else { return }
                 self.sessions.removeValue(forKey: key)
+                if self.flowIndex[key.flow] == key {
+                    self.flowIndex.removeValue(forKey: key.flow)
+                }
                 session.cancel()
                 self.logger.log(category: "session-failed",
                                 "UDP 会话结束 \(node.name) -> \(targetHost):\(targetPort)：\(reason)")
@@ -810,7 +887,13 @@ final class UDPRelay {
         let idle = sessions.filter { $0.value.lastActivity < deadline }
         for (key, session) in idle {
             sessions.removeValue(forKey: key)
+            if flowIndex[key.flow] == key {
+                flowIndex.removeValue(forKey: key.flow)
+            }
             session.cancel()
+        }
+        unsupportedFlows = unsupportedFlows.filter {
+            $0.value > Date()
         }
         if !idle.isEmpty {
             OrbitLog.debug(.connection,

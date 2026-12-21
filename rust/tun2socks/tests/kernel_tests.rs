@@ -794,7 +794,8 @@ fn out_of_order_and_retransmit_data_reassembled() {
 #[test]
 fn server_first_close_timewait_expires() {
     // 上游先 EOF：close_write 发 FIN，客户端随后 FIN，
-    // 连接进 TIME-WAIT，10 秒后 poll 回收并报 Closed(Normal)。
+    // 连接进 TIME-WAIT 即报 Closed(Normal) 并释放名额，
+    // socket 保留到 10 秒后 poll 回收且不重复报 Closed。
     let mut h = Harness::new();
     let (id, isn) = handshake4(&mut h, 59700, SERVER4, 443);
     assert!(h.kernel.close_write(id, h.now));
@@ -815,19 +816,29 @@ fn server_first_close_timewait_expires() {
     h.input(&build_packet(&fin));
     let events = h.take_events();
     assert!(events.contains(&Event::ReadClosed { id }), "{events:?}");
+    // 进 TIME-WAIT 即发 Closed 并释放名额。
     assert!(
-        !events.iter().any(|e| matches!(e, Event::Closed { .. })),
-        "TIME-WAIT 期间不应报 Closed: {events:?}"
+        events.contains(&Event::Closed {
+            id,
+            reason: CloseReason::Normal
+        }),
+        "进 TIME-WAIT 应报 Closed: {events:?}"
     );
-    assert_eq!(h.kernel.connection_count(), 1);
+    assert_eq!(h.kernel.connection_count(), 0);
+    // Closed 后宿主不得再 send/close_write。
+    assert_eq!(h.kernel.send(id, b"x", h.now), None);
+    assert!(!h.kernel.close_write(id, h.now));
 
-    // TIME-WAIT 到期（smoltcp CLOSE_DELAY 10s）后回收
+    // TIME-WAIT 到期（smoltcp CLOSE_DELAY 10s）后回收，
+    // 不得重复报 Closed。
     h.now += 11_000;
     h.kernel.poll(h.now);
-    assert!(h.take_events().contains(&Event::Closed {
-        id,
-        reason: CloseReason::Normal
-    }));
+    assert!(
+        !h.take_events()
+            .iter()
+            .any(|e| matches!(e, Event::Closed { .. })),
+        "TIME-WAIT 到期不得重复报 Closed"
+    );
     assert_eq!(h.kernel.connection_count(), 0);
 }
 

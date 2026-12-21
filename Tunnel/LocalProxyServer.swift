@@ -463,17 +463,23 @@ final class LocalProxyServer {
                 }
 
                 let upstream: any ByteStream
+                // force-http-engine-hosts 只是 hostname 名单的
+                // 补充命中方式，不得绕过 MITM 总开关
+                // （feature 开关 + [MITM] enabled）与
+                // client-source-address 来源限制：三者对
+                // shouldIntercept 与 force 命中一视同仁。
                 if request.isConnect,
                    SharedConfig.featureEnabled("mitm"),
+                   profile.mitm.enabled,
                    MITMHostnameMatcher.sourceAllowed(
                     Self.clientRemoteIP(client) ?? "127.0.0.1",
                     config: profile.mitm),
-                   MITMHostnameMatcher.shouldIntercept(
+                   (MITMHostnameMatcher.shouldIntercept(
                     host: request.host, port: request.port,
                     config: profile.mitm)
                     || Self.forceHTTPEngine(host: request.host,
                                            port: request.port,
-                                           profile: profile) {
+                                           profile: profile)) {
                     caStore.configure(profile: profile, mitm: profile.mitm)
                     // DIRECT 与代理节点均可 MITM（代理节点经 TLSClientStream 再加密）
                     // MITM：先起回环 TLS listener（identity 签发失败在此
@@ -588,6 +594,13 @@ final class LocalProxyServer {
                         effectiveHead = Self.headWithContentLength(
                             effectiveHead, length: collectedRequestBody.count)
                     }
+                    // 普通 HTTP 强制 close 防第二请求绕规则
+                    // （Upgrade 除外，见 headWithConnectionClose）。
+                    if !request.head.lowercased()
+                        .contains("\r\nupgrade:") {
+                        effectiveHead = Self
+                            .headWithConnectionClose(effectiveHead)
+                    }
                     // HTTP 上游：原样转发 absolute-form 请求（不走 CONNECT）。
                     // smart 候选里同为 http/https 的依次重试
                     // （跨协议候选不在此分支混用，CONNECT 路径
@@ -675,6 +688,13 @@ final class LocalProxyServer {
                         effectiveHead = Self.headWithContentLength(
                             effectiveHead, length: collectedRequestBody.count)
                     }
+                    // 普通 HTTP 强制 close 防第二请求绕规则
+                    // （Upgrade 除外，见 headWithConnectionClose）。
+                    if !request.head.lowercased()
+                        .contains("\r\nupgrade:") {
+                        effectiveHead = Self
+                            .headWithConnectionClose(effectiveHead)
+                    }
                     let payload = Data(request.rewrittenHead(effectiveHead: effectiveHead).utf8) + (collectedRequestBody ?? effectiveRest)
                     try await upstream.send(payload)
                     initialUpload += Int64(payload.count)
@@ -682,7 +702,9 @@ final class LocalProxyServer {
 
                 // 响应阶段处理（普通 HTTP）：仅当 Body/Header Rewrite
                 // 或 http-response 脚本命中该 URL 时才走缓冲/组帧
-                // 路径并关连接；否则流式 Relay 保 keep-alive。
+                // 路径并关连接；否则流式 Relay 转发，但请求已
+                // 强制 Connection: close 且 Relay 在上游 EOF
+                // 时立即断开，防止第二请求绕规则（见上）。
                 // Header Rewrite 必须按 URL 命中判断（hasRules
                 // phase:url:），不能只看「配了任意响应头规则」
                 // 就把全部响应拖进缓冲路径。
@@ -734,6 +756,8 @@ final class LocalProxyServer {
                 let relay = Relay(
                     client: clientStream, upstream: upstream,
                     initialUpload: initialUpload,
+                    closeWhenUpstreamEnds: !request.isConnect
+                        && !isUpgradeRequest,
                     connectionStartedAt: startTime,
                     onDownloadMilestone: { [weak self] isFirstMB, ms in
                         guard let engine = self?.engine else { return }
@@ -817,6 +841,23 @@ final class LocalProxyServer {
         return nil
     }
 
+    /// 普通 HTTP 强制 Connection: close：本代理只对首个
+    /// 请求做规则决策，若保 keep-alive，同一连接的第二个
+    /// 请求会经 Relay 直达上游绕过规则/重写/脚本。强制
+    /// 上游响应后关连接，客户端为下一请求重连并重新
+    /// 决策（Relay 侧 closeWhenUpstreamEnds 负责响应后
+    /// 立即断开客户端，不等半关闭宽限期）。CONNECT
+    /// 隧道与 Upgrade（WebSocket）不走此路径。
+    private static func headWithConnectionClose(
+        _ headText: String) -> String {
+        guard var head = HTTPHead.parse(Data(headText.utf8)) else {
+            return headText
+        }
+        head.set("Connection", "close")
+        head.remove("Proxy-Connection")
+        return String(decoding: head.serialized(), as: UTF8.self)
+    }
+
     /// 把请求头 Content-Length 改为收集后 body 长度并去掉 TE。
     private static func headWithContentLength(_ headText: String,
                                               length: Int) -> String {
@@ -865,17 +906,22 @@ final class LocalProxyServer {
                 let lineEnd = buffer.range(of: Data("\r\n".utf8))!.lowerBound
                 let sizeText = String(decoding: buffer[..<lineEnd], as: UTF8.self)
                     .split(separator: ";").first.map(String.init) ?? ""
+                // 负数（"-1" 可被 Int(radix:) 解析）与超 cap 的
+                // chunk 必须在此拒绝：负数会让 prefix(size) 陷阱，
+                // 接近 Int.max 的 size 会让 body.count + size /
+                // size + 2 溢出陷阱，远程一包即可打崩隧道。
+                // 用减法比较避免任何加法溢出（body.count <= cap
+                // 为循环不变量，仍防御性校验）。
                 guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces),
-                                     radix: 16) else {
-                    throw Upstream.UpstreamError.handshakeFailed("chunk 大小无效")
+                                     radix: 16),
+                      size >= 0, body.count <= cap,
+                      size <= cap - body.count else {
+                    throw Upstream.UpstreamError.handshakeFailed("chunk 大小无效或超上限")
                 }
                 buffer = Data(buffer[buffer.index(lineEnd, offsetBy: 2)...])
                 if size == 0 {
                     // 消费 trailers 直到空行（尽力而为，连接随后关闭）。
                     return body
-                }
-                guard body.count + size <= cap else {
-                    throw Upstream.UpstreamError.handshakeFailed("body 超上限")
                 }
                 while buffer.count < size + 2 {
                     guard try await fill() else {
@@ -1066,7 +1112,11 @@ final class LocalProxyServer {
                 let sizeText = String(decoding: line, as: UTF8.self)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .split(separator: ";").first.map(String.init) ?? ""
-                guard let size = Int(sizeText, radix: 16), size >= 0
+                // 单 chunk 上限 64MiB：防 size + 2 溢出陷阱与
+                // 伪造巨型 chunk 让转发无限等待（流式转发不
+                // 缓冲整段，故上限可远大于收集上限）。
+                guard let size = Int(sizeText, radix: 16),
+                      size >= 0, size <= 64 * 1024 * 1024
                 else {
                     throw Upstream.UpstreamError.handshakeFailed(
                         "chunk 大小无效：\(sizeText)")
@@ -1203,6 +1253,9 @@ final class Relay: @unchecked Sendable {
     /// (isFirstMegabyte, 自 connectionStartedAt 起毫秒)。
     /// 只在两个时刻各触发一次，热路径仅整数比较。
     private let connectionStartedAt: Date
+    /// 普通 HTTP：上游 EOF（响应结束且已强制 close）即
+    /// 断开两端，不等半关闭宽限期，防第二请求绕规则。
+    private let closeWhenUpstreamEnds: Bool
     private let onDownloadMilestone: ((Bool, Double) -> Void)?
     private var reportedFirstByte = false
     private var reportedFirstMegabyte = false
@@ -1216,12 +1269,14 @@ final class Relay: @unchecked Sendable {
     private static let halfCloseGraceSeconds: UInt64 = 30
 
     init(client: any ByteStream, upstream: any ByteStream, initialUpload: Int64 = 0,
+         closeWhenUpstreamEnds: Bool = false,
          connectionStartedAt: Date = Date(),
          onDownloadMilestone: ((Bool, Double) -> Void)? = nil,
          onFinish: @escaping (Int64, Int64, Bool) -> Void) {
         self.client = client
         self.upstream = upstream
         self.upload = initialUpload
+        self.closeWhenUpstreamEnds = closeWhenUpstreamEnds
         self.connectionStartedAt = connectionStartedAt
         self.onDownloadMilestone = onDownloadMilestone
         self.onFinish = onFinish
@@ -1276,13 +1331,13 @@ final class Relay: @unchecked Sendable {
             // 正常 EOF：半关闭对端写方向，让另一方向发完剩余数据，
             // 不立即拆连接（旧行为会截断响应尾部）。
             await dst.closeWrite()
-            pumpFinished(failed: false)
+            pumpFinished(failed: false, isUpload: isUpload)
         } catch {
-            pumpFinished(failed: true)
+            pumpFinished(failed: true, isUpload: isUpload)
         }
     }
 
-    private func pumpFinished(failed: Bool) {
+    private func pumpFinished(failed: Bool, isUpload: Bool) {
         lock.lock()
         if firstOutcomeFailed == nil { firstOutcomeFailed = failed }
         finishedPumps += 1
@@ -1294,8 +1349,10 @@ final class Relay: @unchecked Sendable {
             client.cancel()
             upstream.cancel()
             onFinish(up, down, outcomeFailed)
-        } else if failed {
-            // 出错：立即拆两端，另一泵随即退出。
+        } else if failed
+            || (closeWhenUpstreamEnds && !isUpload) {
+            // 出错、或普通 HTTP 上游已结束：立即拆两端，
+            // 另一泵随即退出（第二请求无从绕规则转发）。
             client.cancel()
             upstream.cancel()
         } else {

@@ -114,6 +114,9 @@ public final class RuleEngine: @unchecked Sendable {
         return nil
     }
     private var _asnDatabase: GeoIPDatabase?
+    /// url-test 上次选中成员（组名 -> 成员名）：tolerance
+    /// 防抖用，当前成员延迟在最佳 + tolerance 内不切换。
+    private var urlTestLastPick: [String: String] = [:]
     /// load-balance 轮询计数（组名 -> 下一个序号）。
     private var loadBalanceCounters: [String: Int] = [:]
     /// load-balance persistent=true 时同目标固定成员（组|host -> 成员名）。
@@ -412,6 +415,15 @@ public final class RuleEngine: @unchecked Sendable {
         let now = Date()
         for name in testedNames where results[name] == nil {
             _latencies.removeValue(forKey: name)
+            // TS/WG/Hy2/TUIC/MASQUE 等 UDP/overlay 协议
+            // TCP 探活不适用、经代理测速也可能因 overlay
+            // 无出口而失败：不记失败惩罚、不标 failed
+            // （真实连接失败仍走 recordConnectionFailure）。
+            if let node = _profile.proxy(named: name),
+               !LatencyTester.tcpProbeApplicable(kind: node.kind) {
+                _latencyStats[name]?.lastTestedAt = now
+                continue
+            }
             // URL test 失败与真实连接失败同评分通道：
             // 惩罚较无数据死亡轻，但连续失败同样标记 failed。
             recordFailureLocked(name: name, at: now, penaltyMs: 300)
@@ -447,7 +459,9 @@ public final class RuleEngine: @unchecked Sendable {
     public func matchedRule(host: String, port: Int? = nil,
                             context: RuleMatchContext = .none) -> Rule? {
         lock.lock(); defer { lock.unlock() }
-        let h = host.lowercased()
+        // host 尾点归一（example.com. 与 example.com 同义）。
+        var h = host.lowercased()
+        while h.hasSuffix(".") { h.removeLast() }
         dnsFailedInEvaluation = false
         // 临时规则优先于 [Rule]（Pipe/Surge CLI rule temp），
         // 到期条目求值时即失效。
@@ -457,12 +471,15 @@ public final class RuleEngine: @unchecked Sendable {
                       context: context) {
             return entry.rule
         }
-        // pre-matching 规则优先于普通规则顺序求值。
-        let ordered = _profile.rules.filter {
-            $0.options["pre-matching"] == "true"
-        } + _profile.rules.filter {
-            $0.options["pre-matching"] != "true"
+        // pre-matching 仅 REJECT 家族优先于普通规则求值
+        // （手册）；其它策略的 pre-matching 不提前，
+        // 保持原顺序（校验期警告）。
+        func isPreMatching(_ rule: Rule) -> Bool {
+            rule.options["pre-matching"] == "true"
+                && RejectVariant(policyName: rule.policy) != nil
         }
+        let ordered = _profile.rules.filter(isPreMatching)
+            + _profile.rules.filter { !isPreMatching($0) }
         var finalRule: Rule?
         for rule in ordered {
             if rule.type == "FINAL" { finalRule = rule; continue }
@@ -681,9 +698,21 @@ public final class RuleEngine: @unchecked Sendable {
         return !h.isEmpty && !h.contains(".") && !h.contains(":")
     }
 
-    func matches(_ rule: Rule, host: String, port: Int? = nil,
+    func matches(_ rule: Rule, host rawHost: String,
+                 port: Int? = nil,
                  context: RuleMatchContext = .none) -> Bool {
-        let v = rule.value.lowercased()
+        // host 尾点归一；DOMAIN-SUFFIX 值前导点归一
+        // （解析层已归一，此处兜底程序化构造的规则）。
+        var host = rawHost.lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        var v = rule.value.lowercased()
+        if rule.type == "DOMAIN-SUFFIX" {
+            for prefix in ["+.", "*.", "."] where v.hasPrefix(prefix) {
+                v = String(v.dropFirst(prefix.count))
+                break
+            }
+            while v.hasSuffix(".") { v.removeLast() }
+        }
         switch rule.type {
         case "AND":
             return !rule.subrules.isEmpty && rule.subrules.allSatisfy {
@@ -705,9 +734,16 @@ public final class RuleEngine: @unchecked Sendable {
             // extended-matching：同时匹配 TLS SNI 与 HTTP Host。
             var hosts = [host]
             if rule.options["extended-matching"] == "true" {
-                if let sni = context.sni { hosts.append(sni.lowercased()) }
+                func normalized(_ raw: String) -> String {
+                    var value = raw.lowercased()
+                    while value.hasSuffix(".") { value.removeLast() }
+                    return value
+                }
+                if let sni = context.sni {
+                    hosts.append(normalized(sni))
+                }
                 if let hh = context.hostHeader {
-                    hosts.append(hh.lowercased())
+                    hosts.append(normalized(hh))
                 }
             }
             return hosts.contains { candidate in
@@ -831,18 +867,22 @@ public final class RuleEngine: @unchecked Sendable {
         case "PROTOCOL":
             guard let protocolName = context.protocolName else { return false }
             // 手册伞形匹配：PROTOCOL,TCP 同时命中 HTTP/HTTPS/
-            // MTProto；PROTOCOL,UDP 同时命中 QUIC/STUN。
-            // 其余值（STUN/QUIC/MTProto/DOH/DOH3/DOQ/DOT/
-            // DNS）精确匹配（大小写不敏感，手册要求大写，
-            // 宽容不改变命中集合）。
+            // MTProto/DOH/DOT/SOCKS5（均为 TCP 传输）；
+            // PROTOCOL,UDP 同时命中 QUIC/STUN/DNS/DOQ/DOH3
+            // （均为 UDP 传输；DNSService 以 protocolName=DNS
+            // 决策，漏掉 DNS 会让 PROTOCOL,UDP 规则对 DNS
+            // 查询失效）。其余值精确匹配（大小写不敏感，
+            // 手册要求大写，宽容不改变命中集合）。
             let actual = protocolName.uppercased()
             let wanted = rule.value.uppercased()
             if actual == wanted { return true }
             switch wanted {
             case "TCP":
-                return ["HTTP", "HTTPS", "MTPROTO"].contains(actual)
+                return ["HTTP", "HTTPS", "MTPROTO", "DOH",
+                        "DOT", "SOCKS5"].contains(actual)
             case "UDP":
-                return ["QUIC", "STUN"].contains(actual)
+                return ["QUIC", "STUN", "DNS", "DOQ",
+                        "DOH3"].contains(actual)
             default:
                 return false
             }
@@ -1124,7 +1164,9 @@ public final class RuleEngine: @unchecked Sendable {
         }
         if let node = _profile.proxy(named: policy) { return node }
         guard let rawGroup = _profile.group(named: policy) else {
-            return .direct
+            // 未知策略：REJECT 而非 DIRECT，不静默直连泄漏
+            // （配置校验期已报错，运行时兜底拒绝）。
+            return .reject
         }
         // 临时覆盖（自动组）：覆盖成员直接生效。
         if rawGroup.kind != .select,
@@ -1133,15 +1175,11 @@ public final class RuleEngine: @unchecked Sendable {
                            targetHost: targetHost, context: context)
         }
         let members = assembledMembers(of: rawGroup)
-        // 无可用成员：手册回退 DIRECT（SUBSTITUTE）；
-        // Pipe：组内含 DIRECT 时用 DIRECT，否则拒绝。
-        // 含 include-all-proxies 的空组（默认配置）拒绝，
-        // 不静默直连泄漏。
+        // 空组（尤其自动组 include 后仍无成员）：REJECT，
+        // 不回退 DIRECT 静默直连泄漏。显式含 DIRECT 成员
+        // 的组 members 非空，不受影响。
         if members.isEmpty {
-            if rawGroup.options["include-all-proxies"] == "true" {
-                return .reject
-            }
-            return .direct
+            return .reject
         }
         let group = preparedGroupLocked(rawGroup, members: members)
         // 组级 underlying-proxy：成员节点派生为
@@ -1224,23 +1262,43 @@ public final class RuleEngine: @unchecked Sendable {
     }
 
     func assembledMembers(of group: ProxyGroup) -> [String] {
+        Self.assembledMembers(of: group, profile: _profile) {
+            self.compiledRegex($0)
+        }
+    }
+
+    /// 成员装配静态版（LatencyTester 测速展开复用同一口径：
+    /// include-all-proxies / include-other-group /
+    /// policy-regex-filter 与选路一致，不另写一套）。
+    public static func assembledMembers(
+        of group: ProxyGroup, profile: Profile) -> [String] {
+        assembledMembers(of: group, profile: profile) {
+            RegexSafety.compile($0)
+        }
+    }
+
+    private static func assembledMembers(
+        of group: ProxyGroup, profile: Profile,
+        regexProvider: (String) -> NSRegularExpression?
+    ) -> [String] {
         var explicit = group.members
         var included: [String] = []
         if let others = group.options["include-other-group"] {
             for name in others.split(separator: ",") {
                 let trimmed = name.trimmingCharacters(
                     in: .whitespaces)
-                if let other = _profile.group(named: trimmed) {
-                    included += assembledMembersShallow(of: other)
+                if let other = profile.group(named: trimmed) {
+                    included += assembledMembersShallow(
+                        of: other, profile: profile)
                 }
             }
         }
-        if group.options["include-all-proxies"] == "true" {
-            included += _profile.proxies.map(\.name)
+        if group.boolOption("include-all-proxies") {
+            included += profile.proxies.map(\.name)
         }
         if let pattern = group.options["policy-regex-filter"]
             ?? group.options["external-policy-regex-filter"],
-           let regex = compiledRegex(pattern) {
+           let regex = regexProvider(pattern) {
             included = included.filter {
                 regex.firstMatch(in: $0, range: NSRange(
                     $0.startIndex..., in: $0)) != nil
@@ -1248,7 +1306,7 @@ public final class RuleEngine: @unchecked Sendable {
             // 兼容旧行为：无纳入来源时过滤显式成员，
             // 过滤为空保留原成员不让组变空。
             if included.isEmpty,
-               group.options["include-all-proxies"] != "true",
+               !group.boolOption("include-all-proxies"),
                group.options["include-other-group"] == nil,
                group.policyPath == nil {
                 let filtered = explicit.filter {
@@ -1260,7 +1318,7 @@ public final class RuleEngine: @unchecked Sendable {
         }
         if let pattern = group.options["policy-regex-exclude-filter"]
             ?? group.options["external-policy-regex-exclude-filter"],
-           let regex = compiledRegex(pattern) {
+           let regex = regexProvider(pattern) {
             included = included.filter {
                 regex.firstMatch(in: $0, range: NSRange(
                     $0.startIndex..., in: $0)) == nil
@@ -1283,7 +1341,7 @@ public final class RuleEngine: @unchecked Sendable {
             result = result.enumerated().sorted { a, b in
                 func rank(_ name: String) -> Int {
                     for (index, pattern) in patterns.enumerated() {
-                        if let regex = compiledRegex(pattern),
+                        if let regex = regexProvider(pattern),
                            regex.firstMatch(
                             in: name,
                             range: NSRange(name.startIndex...,
@@ -1300,11 +1358,11 @@ public final class RuleEngine: @unchecked Sendable {
         return result
     }
 
-    private func assembledMembersShallow(of group: ProxyGroup)
-        -> [String] {
+    private static func assembledMembersShallow(
+        of group: ProxyGroup, profile: Profile) -> [String] {
         var members = group.members
-        if group.options["include-all-proxies"] == "true" {
-            members += _profile.proxies.map(\.name)
+        if group.boolOption("include-all-proxies") {
+            members += profile.proxies.map(\.name)
         }
         var seen: Set<String> = []
         return members.filter { seen.insert($0).inserted }
@@ -1315,11 +1373,15 @@ public final class RuleEngine: @unchecked Sendable {
                               context: RuleMatchContext) -> ProxyNode {
         switch group.kind {
         case .select:
-            let chosen = _selections[group.name] ?? group.selected ?? group.members.first ?? "DIRECT"
+            let chosen = _selections[group.name] ?? group.selected ?? group.members.first ?? "REJECT"
             return resolve(policy: chosen, depth: depth + 1,
                            targetHost: targetHost, context: context)
         case .urlTest:
-            var best: (node: ProxyNode, latency: Int)?
+            // 候选：有延迟且不超 timeout（秒->毫秒）；
+            // tolerance 防抖：上次选中仍在最佳 + tolerance
+            // 内则保持不切换，避免出口频繁跳变。
+            var candidates: [(member: String, node: ProxyNode,
+                              latency: Int)] = []
             var firstUsable: ProxyNode?
             for m in group.members {
                 let n = resolve(policy: m, depth: depth + 1,
@@ -1327,12 +1389,26 @@ public final class RuleEngine: @unchecked Sendable {
                 guard n.kind != .reject else { continue }
                 if firstUsable == nil { firstUsable = n }
                 if let l = _latencies[n.name],
-                   group.timeout.map({ l <= $0 * 1000 }) ?? true,
-                   best == nil || l < best!.latency {
-                    best = (n, l)
+                   group.timeout.map({ l <= $0 * 1000 }) ?? true {
+                    candidates.append((m, n, l))
                 }
             }
-            return best?.node ?? firstUsable ?? .reject
+            guard let best = candidates.min(by: {
+                $0.latency < $1.latency
+            }) else {
+                return firstUsable ?? .reject
+            }
+            let tolerance = max(0, group.tolerance ?? 0)
+            if tolerance > 0,
+               let last = urlTestLastPick[group.name],
+               let kept = candidates.first(where: {
+                   $0.member == last
+               }),
+               kept.latency <= best.latency + tolerance {
+                return kept.node
+            }
+            urlTestLastPick[group.name] = best.member
+            return best.node
         case .fallback:
             var firstUsable: ProxyNode?
             for m in group.members {
@@ -1340,7 +1416,12 @@ public final class RuleEngine: @unchecked Sendable {
                                 targetHost: targetHost, context: context)
                 guard n.kind != .reject else { continue }
                 if firstUsable == nil { firstUsable = n }
-                if _latencies[n.name] != nil { return n }
+                // 存活判定含 timeout：延迟超 timeout 视为
+                // 不可用，继续找下一个存活成员。
+                if let l = _latencies[n.name],
+                   group.timeout.map({ l <= $0 * 1000 }) ?? true {
+                    return n
+                }
             }
             return firstUsable ?? .reject
         case .loadBalance:
@@ -1353,7 +1434,12 @@ public final class RuleEngine: @unchecked Sendable {
                 if n.kind != .reject { usable.append((m, n)) }
             }
             guard !usable.isEmpty else { return .reject }
-            let alive = usable.filter { _latencies[$0.node.name] != nil }
+            // 存活判定含 timeout：超 timeout 的延迟不算存活。
+            let alive = usable.filter { entry in
+                guard let l = _latencies[entry.node.name]
+                else { return false }
+                return group.timeout.map { l <= $0 * 1000 } ?? true
+            }
             let pool = alive.isEmpty ? usable : alive
             if group.boolOption("persistent"), let targetHost {
                 let key = group.name + "|" + targetHost.lowercased()
@@ -1421,7 +1507,7 @@ public final class RuleEngine: @unchecked Sendable {
                     break
                 }
             }
-            let member = chosen ?? group.members.first ?? "DIRECT"
+            let member = chosen ?? group.members.first ?? "REJECT"
             return resolve(policy: member, depth: depth + 1,
                            targetHost: targetHost, context: context)
         }
@@ -2249,6 +2335,13 @@ extension RuleEngine {
                 isURLTest: true, isRealConnection: false)
         } else {
             _latencies.removeValue(forKey: node)
+            // 同 mergeLatencies：UDP/overlay 协议测速失败
+            // 不记惩罚（探活不适用），只清延迟与记时刻。
+            if let found = _profile.proxy(named: node),
+               !LatencyTester.tcpProbeApplicable(kind: found.kind) {
+                _latencyStats[node]?.lastTestedAt = at
+                return
+            }
             recordFailureLocked(name: node, at: at, penaltyMs: 300)
             _latencyStats[node]?.lastTestedAt = at
         }
@@ -2259,9 +2352,14 @@ extension RuleEngine {
     /// smart 成员是否可参与（手册：嵌套组与内置策略
     /// 静默忽略）。
     func isSmartMemberLocked(_ member: String) -> Bool {
+        // 嵌套组、内置策略与未定义成员均不参与 smart
+        // （未定义成员此前经 resolve 兜底成 DIRECT 参与
+        // 评分，等于把流量静默直连）。
         _profile.group(named: member) == nil
-            && !["DIRECT", "REJECT", "CELLULAR"]
+            && RejectVariant(policyName: member) == nil
+            && !["DIRECT", "CELLULAR"]
                 .contains(member.uppercased())
+            && _profile.proxies.contains { $0.name == member }
     }
 
     /// smart 选择：评分 -> preferred 集 -> per-site 亲和 /
@@ -2518,7 +2616,7 @@ extension RuleEngine {
            group.kind == .select {
             let members = assembledMembers(of: group)
             let chosen = _selections[group.name]
-                ?? group.selected ?? members.first ?? "DIRECT"
+                ?? group.selected ?? members.first ?? "REJECT"
             var nodes = resolveCandidatesLocked(
                 policy: chosen, depth: depth + 1,
                 targetHost: targetHost, context: context)

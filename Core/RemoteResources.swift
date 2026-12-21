@@ -163,27 +163,60 @@ public enum RemoteResources {
     /// 实际策略由引用它的 RULE-SET / DOMAIN-SET 外层规则决定。
     ///
     /// 支持的行形态（注释 # / // / ; 与空行跳过）：
-    /// - 类型行：DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6
-    ///   （含 HOST* / IP6-CIDR 别名），可带策略列与 no-resolve，策略列忽略；
+    /// - 类型行：全部已知规则类型（DOMAIN* / IP-CIDR* /
+    ///   GEOIP / IP-ASN / DEST-PORT / SRC-* / PROTOCOL /
+    ///   DOMAIN-WILDCARD / DOMAIN-REGEX / USER-AGENT /
+    ///   URL-REGEX / PROCESS-NAME / SUBNET / HOSTNAME-TYPE /
+    ///   CELLULAR-* / SCRIPT / 嵌套 RULE-SET / DOMAIN-SET，
+    ///   含 HOST* / IP6-CIDR / DST-PORT 别名），可带策略列
+    ///   与 no-resolve 等参数，策略列忽略、参数保留；
+    /// - 逻辑行 AND/OR/NOT,((子规则),...)：复用
+    ///   SurgeParser.parseSubruleLine 解析；
     /// - 纯域名行 example.com：DOMAIN-SET 与 RULE-SET 均按 DOMAIN-SUFFIX 语义；
     /// - 前缀点 .example.com、+.example.com、*.example.com：DOMAIN-SUFFIX；
     /// - 纯 IP / CIDR 行：自动识别 v4 / v6，裸 IP 补 /32 或 /128；
     /// - 域名,策略 形式（无类型列）：按 DOMAIN-SUFFIX，策略忽略；
     /// - Clash payload 的 "- 'DOMAIN-SUFFIX,example.com'" 形式亦可。
-    /// 无法识别的行（GEOIP 等暂不支持类型、格式错误）跳过；重复子规则去重。
+    /// FINAL 与未知类型行跳过；重复子规则去重。
     public static func parseRuleSet(text: String, isDomainSet: Bool) -> [Rule] {
         // DOMAIN-SET 与 RULE-SET 当前语义一致（纯域名都按后缀），参数保留供将来区分。
         _ = isDomainSet
         var rules: [Rule] = []
         var seen: Set<String> = []
 
+        func append(_ rule: Rule) {
+            let optionKey = rule.options.keys.sorted()
+                .map { "\($0)=\(rule.options[$0] ?? "")" }
+                .joined(separator: "&")
+            let key = rule.type + "|" + rule.value + "|"
+                + optionKey + "|\(rule.subrules.count)"
+            guard seen.insert(key).inserted else { return }
+            rules.append(rule)
+        }
         func append(type: String, value: String, raw: String,
                     options: [String: String] = [:]) {
-            let key = type + "|" + value
-            guard seen.insert(key).inserted else { return }
-            rules.append(Rule(type: type, value: value, policy: "", raw: raw,
-                              options: options))
+            append(Rule(type: type, value: value, policy: "",
+                        raw: raw, options: options))
         }
+
+        // 已知规则类型（与 SurgeParser.parseRule 同集）：
+        // 远程集里的 GEOIP/DEST-PORT/PROTOCOL 等子规则
+        // 必须保留，不能因不在域名/IP 子集就丢弃。
+        let knownTypes: Set<String> = [
+            "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
+            "DOMAIN-WILDCARD", "DOMAIN-REGEX", "IP-CIDR",
+            "IP-CIDR6", "GEOIP", "IP-ASN", "PROCESS-NAME",
+            "USER-AGENT", "URL-REGEX", "DEST-PORT", "SRC-PORT",
+            "IN-PORT", "SRC-IP", "PROTOCOL", "DEVICE-NAME",
+            "MAC-ADDRESS", "SCRIPT", "RULE-SET", "DOMAIN-SET",
+            "SUBNET", "HOSTNAME-TYPE", "CELLULAR-RADIO",
+            "CELLULAR-CARRIER",
+        ]
+        // 裸参数词（非策略列）：出现时保留为 options。
+        let bareParams: Set<String> = [
+            "no-resolve", "extended-matching", "dns-failed",
+            "requires-resolve", "notification",
+        ]
 
         for rawLine in text.components(separatedBy: .newlines) {
             var line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -202,33 +235,77 @@ public enum RemoteResources {
             }
             if line.isEmpty { continue }
 
-            let parts = line.split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
+            let parts = SurgeParser.splitCSVRespectingQuotes(line)
             guard let first = parts.first else { continue }
             let head = first.uppercased()
 
-            if parts.count >= 2, let type = normalizedRuleType(head) {
-                // 类型行：第二列为值，其余列（策略 / no-resolve 等）忽略策略、保留标志。
-                let options: [String: String] = parts.dropFirst(2)
-                    .contains(where: { $0.lowercased() == "no-resolve" })
-                    ? ["no-resolve": "true"] : [:]
-                switch type {
-                case "DOMAIN", "DOMAIN-SUFFIX":
-                    if let domain = normalizedDomain(parts[1]) {
-                        append(type: type, value: domain, raw: line, options: options)
-                    }
-                case "DOMAIN-KEYWORD":
-                    append(type: type, value: parts[1].lowercased(), raw: line,
-                           options: options)
-                default:   // IP-CIDR / IP-CIDR6：按实际地址族归一，裸 IP 补前缀长度
-                    if let ip = normalizedIPRule(parts[1]) {
-                        append(type: ip.type, value: ip.value, raw: line, options: options)
+            // 逻辑子规则：复用 [Ruleset] 段解析（含嵌套）。
+            if ["AND", "OR", "NOT"].contains(head) {
+                var issues: [ProfileIssue] = []
+                if let rule = SurgeParser.parseSubruleLine(
+                    line, lineNo: 0, issues: &issues) {
+                    append(rule)
+                }
+                continue
+            }
+            if head == "FINAL" { continue }
+
+            let type = normalizedRuleType(head)
+                ?? (knownTypes.contains(head) ? head : nil)
+            if parts.count >= 2, let type {
+                // 类型行：第二列为值；其余列中首个非参数裸词
+                // 是策略列（忽略），参数（no-resolve 等与
+                // k=v）保留。pre-matching 在规则集内无效，忽略。
+                var options: [String: String] = [:]
+                var policyStripped = false
+                for part in parts.dropFirst(2) {
+                    let token = part.trimmingCharacters(
+                        in: .whitespaces)
+                    let lower = token.lowercased()
+                    if lower == "pre-matching" {
+                        continue
+                    } else if bareParams.contains(lower) {
+                        options[lower] = "true"
+                    } else if let eq = token.firstIndex(of: "=") {
+                        options[token[..<eq].lowercased()] =
+                            SurgeParser.unquote(
+                                String(token[token.index(
+                                    after: eq)...]))
+                    } else if !policyStripped {
+                        policyStripped = true
+                    } else {
+                        options[lower] = "true"
                     }
                 }
+                let rawValue = SurgeParser.unquote(parts[1])
+                switch type {
+                case "DOMAIN", "DOMAIN-SUFFIX":
+                    if let domain = normalizedDomain(rawValue) {
+                        append(type: type, value: domain,
+                               raw: line, options: options)
+                    }
+                case "DOMAIN-KEYWORD", "DOMAIN-WILDCARD":
+                    var value = rawValue.lowercased()
+                    while value.hasSuffix(".") { value.removeLast() }
+                    append(type: type, value: value, raw: line,
+                           options: options)
+                case "IP-CIDR", "IP-CIDR6":
+                    if let ip = normalizedIPRule(rawValue) {
+                        append(type: ip.type, value: ip.value,
+                               raw: line, options: options)
+                    }
+                case "GEOIP", "IP-ASN", "PROTOCOL",
+                     "HOSTNAME-TYPE", "CELLULAR-RADIO":
+                    append(type: type,
+                           value: rawValue.uppercased(),
+                           raw: line, options: options)
+                default:
+                    append(type: type, value: rawValue,
+                           raw: line, options: options)
+                }
             } else if isUnsupportedTypeToken(first) {
-                // GEOIP,CN,DIRECT / PROCESS-NAME,... 等暂不支持的类型行，跳过，
-                // 不能误当成域名（GEOIP 本身是合法单标签域名形态）。
+                // 未知类型行跳过，不能误当成域名
+                // （类型词本身是合法单标签域名形态）。
                 continue
             } else if parts.count == 1 {
                 // 纯域名 / 纯 IP 行。
@@ -244,7 +321,7 @@ public enum RemoteResources {
                 // IP/CIDR,策略（无类型列）。
                 append(type: ip.type, value: ip.value, raw: line)
             }
-            // 其余（GEOIP 等不支持类型、垃圾行）跳过。
+            // 其余垃圾行跳过。
         }
         return rules
     }
@@ -257,6 +334,8 @@ public enum RemoteResources {
         case "DOMAIN-KEYWORD", "HOST-KEYWORD": return "DOMAIN-KEYWORD"
         case "IP-CIDR": return "IP-CIDR"
         case "IP-CIDR6", "IP6-CIDR": return "IP-CIDR6"
+        case "DST-PORT": return "DEST-PORT"
+        case "SRC-IP-CIDR": return "SRC-IP"
         default: return nil
         }
     }

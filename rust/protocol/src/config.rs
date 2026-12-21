@@ -111,8 +111,10 @@ pub struct NodeConfig {
     /// Snell PSK（原始 UTF-8，不做 base64 解码）。
     #[serde(default)]
     pub psk: String,
-    /// Snell version：4/5 同线格式；6 外层整形未确认，连接时
-    /// 明确报错（见 snell.rs 文件头）。缺省 0 视为未声明。
+    /// Snell version：4/5 同线格式；6 为实验性（default
+    /// 外层整形无公开可复现规范，以 v5 整形帧尽力兼容、
+    /// 未与真实 v6 服务端实测，见 snell.rs 文件头）。
+    /// 缺省 0 视为未声明。
     #[serde(default)]
     pub snell_version: u32,
     #[serde(default)]
@@ -251,7 +253,9 @@ pub struct NodeConfig {
     /// edge/360/qq/random/randomized，空=chrome）。
     #[serde(default)]
     pub reality_fp: String,
-    /// VLESS flow："" 或 "xtls-rprx-vision"。
+    /// VLESS flow："" / "xtls-rprx-vision" /
+    /// "xtls-rprx-vision-udp443"（线格式同 vision，仅
+    /// 本地放行 UDP/443，见 reality_tls::normalize_flow）。
     #[serde(default)]
     pub flow: String,
     /// 传输："" / "tcp" / "grpc"（VLESS REALITY gRPC 组合）。
@@ -422,6 +426,22 @@ impl NodeConfig {
                 }
             }
             ProtocolKind::Snell => {
+                // obfs-host/obfs-uri 直接拼进 HTTP 请求头，
+                // CR/LF/控制符/空格会造成头注入，配置面拒绝
+                // （snell::obfs_http_header 另有同口径防御）。
+                for (name, value) in [
+                    ("obfs-host", &self.obfs_host),
+                    ("obfs-uri", &self.obfs_uri),
+                ] {
+                    if value
+                        .chars()
+                        .any(|c| c.is_control() || c == ' ')
+                    {
+                        return Err(format!(
+                            "snell {name} 含 CR/LF/控制符/空格，拒绝拼入 obfs HTTP 头"
+                        ));
+                    }
+                }
                 if self.psk.is_empty() {
                     return Err("snell 节点缺少 psk".into());
                 }
@@ -449,9 +469,10 @@ impl NodeConfig {
                         }
                     }
                     6 => {
-                        // v6 已确认：PSK 长度上限、无 obfs、mode 三值；
-                        // 外层整形线格式公开资料不足以确认，连接时
-                        // 明确报错（snell::connect_*），不冒充兼容。
+                        // v6 实验性：PSK 长度、无 obfs、mode 三值
+                        // 在此校验；default 外层整形无公开可复现
+                        // 规范，连接以 v5 整形帧尽力兼容、未与
+                        // 真实 v6 服务端实测（见 snell.rs）。
                         if self.psk.len() > 255 {
                             return Err("snell v6 psk 须为 12-255 字节".into());
                         }
@@ -474,13 +495,13 @@ impl NodeConfig {
                     }
                     0 => {
                         return Err(
-                            "snell 节点缺少 version（Surge 缺省 v1，本实现仅 v4/v5 可连接、v6 实验性报错，请显式声明 version=5）"
+                            "snell 节点缺少 version（Surge 缺省 v1，本实现 v4/v5 可连接、v6 实验性尽力兼容未实测，请显式声明 version=5）"
                                 .into(),
                         )
                     }
                     other => {
                         return Err(format!(
-                            "snell version={other} 未实现（v1-v3 旧线格式未实现，支持 version=4/5，v6 实验性）"
+                            "snell version={other} 未实现（v1-v3 旧线格式未实现，支持 version=4/5，v6 实验性尽力兼容未实测）"
                         ))
                     }
                 }
@@ -519,10 +540,14 @@ impl NodeConfig {
                     }
                 }
                 match self.flow.to_ascii_lowercase().as_str() {
-                    "" | "xtls-rprx-vision" => {}
+                    // -udp443 为 Xray 本地策略变体：线格式
+                    // addon 仍为 xtls-rprx-vision，仅放行
+                    // UDP/443（reality_tls::check_udp_flow）。
+                    "" | "xtls-rprx-vision"
+                    | "xtls-rprx-vision-udp443" => {}
                     other => {
                         return Err(format!(
-                            "vless flow={other} 未实现（仅 xtls-rprx-vision）"
+                            "vless flow={other} 未实现（仅 xtls-rprx-vision / xtls-rprx-vision-udp443）"
                         ))
                     }
                 }
@@ -659,6 +684,34 @@ impl NodeConfig {
                 if !proto_ok || !obfs_ok {
                     return Err(format!(
                         "SSR protocol={proto} obfs={obfs} 未实现（已实现 protocol origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1 + obfs plain/http_simple/http_post；auth_chain_*/tls1.2_ticket_auth/random_head 等未实现，不静默降级）"
+                    ));
+                }
+                // 非法组合：SSR 线格式无 SS2022 头（2022 方法
+                // 一律拒绝，哪怕 origin/plain 也不冒充普通
+                // SS2022）；auth_* protocol 插件按流式明文
+                // 分段设计，与 AEAD 分块不组合（互通实现均
+                // 要求旧流加密），配置面明确拒绝。
+                let method_norm =
+                    self.ss_method.trim().to_ascii_lowercase();
+                if method_norm.starts_with("2022-") {
+                    return Err(format!(
+                        "SSR 不支持 SS2022 方法 {}（SSR 线格式无 2022 头），请改用旧流加密/AEAD 方法或普通 ss 节点",
+                        self.ss_method.trim()
+                    ));
+                }
+                let is_aead = matches!(
+                    method_norm.as_str(),
+                    "aes-128-gcm"
+                        | "aes-192-gcm"
+                        | "aes-256-gcm"
+                        | "chacha20-ietf-poly1305"
+                        | "chacha20-poly1305"
+                        | "xchacha20-ietf-poly1305"
+                );
+                if proto_norm != "origin" && is_aead {
+                    return Err(format!(
+                        "SSR protocol={proto} 与 AEAD 方法 {} 为非法组合（auth_* 仅可配旧流加密），不静默降级",
+                        self.ss_method.trim()
                     ));
                 }
             }

@@ -35,7 +35,15 @@ public struct ProxyNode: Codable, Identifiable, Equatable, Sendable {
     }
     public func option(_ key: String) -> String? { options[key] }
     public func boolOption(_ key: String) -> Bool {
-        ["true", "1", "yes"].contains((options[key] ?? "").lowercased())
+        Self.isTruthyOption(options[key])
+    }
+
+    /// 布尔参数真值集（手册 true/1/yes/on；false/0/no/off
+    /// 及其余值均为假）。节点与策略组共用，避免口径漂移。
+    public static func isTruthyOption(_ raw: String?) -> Bool {
+        ["true", "1", "yes", "on"].contains(
+            (raw ?? "").trimmingCharacters(in: .whitespaces)
+                .lowercased())
     }
     public static let direct = ProxyNode(name: "DIRECT", kind: .direct)
     public static let reject = ProxyNode(name: "REJECT", kind: .reject)
@@ -93,7 +101,7 @@ public struct ProxyGroup: Codable, Identifiable, Equatable, Sendable {
     }
 
     public func boolOption(_ key: String) -> Bool {
-        ["true", "1", "yes"].contains((options[key] ?? "").lowercased())
+        ProxyNode.isTruthyOption(options[key])
     }
 }
 

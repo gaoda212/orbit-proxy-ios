@@ -9,8 +9,12 @@ final class ScriptHookAdapter: MITMScriptHook, @unchecked Sendable {
     /// 脚本错误随请求高频出现时限流，防日志落盘放大。
     private let rateLogger = RateLimitedLogger()
 
-    init(profile: Profile) {
+    /// ruleEngine 必须注入：脚本 $surge.setOutboundMode /
+    /// setSelectGroupPolicy / 临时规则等经它作用到运行中
+    /// 引擎，旧实现未注入时这些 API 静默无效。
+    init(profile: Profile, ruleEngine: RuleEngine? = nil) {
         engine = ScriptEngine(profile: profile)
+        engine.ruleEngine = ruleEngine
     }
 
     func mitmHasRequestScripts(url: String) -> Bool {

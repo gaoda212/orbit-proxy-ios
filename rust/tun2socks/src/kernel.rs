@@ -81,7 +81,10 @@ pub enum Event {
     ReadClosed { id: u64 },
     /// 此前 send 未被完全接受（缓冲满或握手未完成），现在可以重试 send。
     Writable { id: u64 },
-    /// 连接彻底结束，此 id 不会再有任何事件。
+    /// 连接彻底结束，此 id 不会再有任何事件。进入
+    /// TIME-WAIT 时即发（Normal）并释放连接名额，
+    /// socket 本体保留到 TIME-WAIT 到期处理重传 FIN，
+    /// 但宿主侧连接已结束、不得再 send。
     Closed { id: u64, reason: CloseReason },
 }
 
@@ -330,6 +333,9 @@ struct Conn {
     /// listen 备用创建时间（闲置回收用）。
     created_ms: i64,
     eof_emitted: bool,
+    /// Closed 事件已发（TIME-WAIT 提前发或 Closed 态发）：
+    /// 名额已释放，socket 回收时不得重复发/重复计数。
+    closed_emitted: bool,
     read_paused: bool,
     /// 宿主有未被接受的 send 数据，缓冲腾空时需发 Writable。
     want_writable: bool,
@@ -436,7 +442,8 @@ impl Kernel {
         }
     }
 
-    /// 当前活跃连接数（已 announce 且未 Closed，不含 listen 备用）。
+    /// 当前活跃连接数（已 announce 且未发 Closed，
+    /// TIME-WAIT 中已释放名额者不计，不含 listen 备用）。
     pub fn connection_count(&self) -> usize {
         self.announced_count
     }
@@ -450,7 +457,10 @@ impl Kernel {
         self.id_index
             .get(&id)
             .copied()
-            .filter(|&i| self.conns[i].announced)
+            .filter(|&i| {
+                self.conns[i].announced
+                    && !self.conns[i].closed_emitted
+            })
     }
 
     /// 结构变化后重建索引（连接建立/关闭/announce 时调用，
@@ -625,14 +635,19 @@ impl Kernel {
             if state == tcp::State::TimeWait {
                 // 旧连接 TIME-WAIT 期间同四元组新 SYN：静默移除旧
                 // socket（不发 RST，免得误杀新连接），按新连接处理。
-                // 该连接的 Closed 事件此前已在进入 TIME-WAIT 前的
-                // 状态变化中交付（Closed 只在 socket Closed 时发；
-                // TIME-WAIT 中被移除则不再发，与原实现一致）。
+                // Closed 通常已在进入 TIME-WAIT 时发过并释放
+                // 名额；若尚未扫描到（状态刚变），在此补发，
+                // 保证恰好一次且在新连接 NewConnection 之前。
                 let handle = self.conns[i].handle;
                 self.sockets.remove(handle);
                 let removed = self.conns.remove(i);
-                if removed.announced {
+                if removed.announced && !removed.closed_emitted {
                     self.announced_count -= 1;
+                    self.stats.connections_closed += 1;
+                    self.events_scratch.push(Event::Closed {
+                        id: removed.id,
+                        reason: CloseReason::Normal,
+                    });
                 }
                 self.rebuild_indexes();
             } else {
@@ -641,6 +656,9 @@ impl Kernel {
             }
         }
         if self.announced_count >= self.config.max_connections {
+            // 上面可能刚补发 Closed 到 scratch，DroppedFull
+            // 路径不进 pump，先 flush 免得事件滞留。
+            self.flush_events();
             return Err(InputResult::DroppedFull);
         }
         // 该端口已有 listen 备用则直接用；否则新建。
@@ -688,6 +706,7 @@ impl Kernel {
             announced_ms: 0,
             created_ms: now_ms,
             eof_emitted: false,
+            closed_emitted: false,
             read_paused: false,
             want_writable: false,
             aborted_by_us: false,
@@ -992,8 +1011,28 @@ impl Kernel {
             }
         }
 
+        // 进入 TIME-WAIT 即发 Closed 并释放名额：此前
+        // Closed 要等 TIME-WAIT 到期（10s）才发，期间
+        // 连接占 max_connections 名额、宿主上游资源不
+        // 释放，连接 churn 时新 SYN 被 DroppedFull。
+        // socket 保留处理重传 FIN，到期回收不重复发。
+        if state == tcp::State::TimeWait
+            && self.conns[idx].announced
+            && !self.conns[idx].closed_emitted
+        {
+            self.conns[idx].closed_emitted = true;
+            self.announced_count -= 1;
+            self.stats.connections_closed += 1;
+            self.events_scratch.push(Event::Closed {
+                id: self.conns[idx].id,
+                reason: CloseReason::Normal,
+            });
+        }
+
         if state == tcp::State::Closed {
-            if self.conns[idx].announced {
+            if self.conns[idx].announced
+                && !self.conns[idx].closed_emitted
+            {
                 let reason = if self.conns[idx].aborted_by_us {
                     CloseReason::Aborted
                 } else if matches!(

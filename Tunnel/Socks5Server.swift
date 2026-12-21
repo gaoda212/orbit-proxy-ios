@@ -5,10 +5,11 @@ import Network
 /// allow-wifi-access / allow-hotspot-access 开启时监听）。
 ///
 /// 手册语义：TCP CONNECT 按规则决策；UDP ASSOCIATE 每关联
-/// 专用中继端口、仅接受客户端 IP 的包、首包定策略、域名
-/// 目标按名匹配规则、FRAG 非 0 丢弃、QUIC 阻断不适用于
-/// SOCKS5 入站。认证复用 wifi-access-http-auth（user:pass）。
-/// UDP 载荷逐包做 PROTOCOL 判定（STUN/QUIC/UDP，见
+/// 专用中继端口、仅接受客户端 IP 的包、首包定策略（会话
+/// 复用，后续包不再决策）、域名目标按名匹配规则、FRAG
+/// 非 0 丢弃、QUIC 首包受 block-quic 约束。认证复用
+/// wifi-access-http-auth（user:pass）。
+/// UDP 首包做 PROTOCOL 判定（STUN/QUIC/UDP，见
 /// UDPProtocolClassifier）并以 protocolName 传规则引擎，
 /// PROTOCOL,STUN,REJECT 之类规则在转发前命中（丢弃该
 /// 数据报）；PROTOCOL,UDP 伞形匹配由 RuleEngine 做。
@@ -68,13 +69,17 @@ final class Socks5Server: @unchecked Sendable {
         client.start(queue: queue)
         Task {
             let stream = NWConnectionStream(client)
+            // 缓冲读：握手各段可能与后续请求/载荷粘包在同一
+            // TCP 段到达，readExactly 多读的字节必须保留并
+            // 交给 Relay（旧实现 prefix 截断即丢数据）。
+            let reader = Socks5BufferedReader(stream: stream)
             do {
                 // 方法协商：VER NMETHODS METHODS...
-                let greeting = try await Self.readExactly(stream, 2)
+                let greeting = try await reader.readExactly(2)
                 guard greeting.count == 2, greeting[0] == 0x05
                 else { client.cancel(); return }
-                let methods = try await Self.readExactly(
-                    stream, Int(greeting[1]))
+                let methods = try await reader.readExactly(
+                    Int(greeting[1]))
                 let auth = engine.profile.general[
                     "wifi-access-http-auth"]?
                     .trimmingCharacters(in: .whitespaces)
@@ -85,17 +90,20 @@ final class Socks5Server: @unchecked Sendable {
                     }
                     try await stream.send(Data([0x05, 0x02]))
                     // 用户名/密码子协商 RFC1929。
-                    let head = try await Self.readExactly(stream, 2)
-                    guard head.count == 2 else {
+                    let head = try await reader.readExactly(2)
+                    guard head.count == 2, head[0] == 0x01 else {
                         client.cancel(); return
                     }
-                    let user = try await Self.readExactly(
-                        stream, Int(head[1]))
-                    let passLen = try await Self.readExactly(stream, 1)
-                    let pass = try await Self.readExactly(
-                        stream, Int(passLen.first ?? 0))
-                    let credential = String(
-                        bytes: user, encoding: .utf8) ?? ""
+                    let user = try await reader.readExactly(
+                        Int(head[1]))
+                    let passLen = try await reader.readExactly(1)
+                    let pass = try await reader.readExactly(
+                        Int(passLen.first ?? 0))
+                    // 括号不可省：?? 与 + 混写会先拼
+                    // "" + ":" + pass 再与用户名二选一，
+                    // 密码被丢弃、认证恒失败（或恒等空密码）。
+                    let credential = (String(
+                        bytes: user, encoding: .utf8) ?? "")
                         + ":" + (String(bytes: pass,
                                         encoding: .utf8) ?? "")
                     guard credential == auth else {
@@ -107,17 +115,18 @@ final class Socks5Server: @unchecked Sendable {
                     try await stream.send(Data([0x05, 0x00]))
                 }
                 // 请求：VER CMD RSV ATYP DST.ADDR DST.PORT
-                let head = try await Self.readExactly(stream, 4)
+                let head = try await reader.readExactly(4)
                 guard head.count == 4, head[0] == 0x05 else {
                     client.cancel(); return
                 }
                 let command = head[1]
                 let (host, port) = try await Self.readAddress(
-                    stream, atyp: head[3])
+                    reader, atyp: head[3])
                 switch command {
                 case 0x01: // CONNECT
                     try await connect(
                         client: client, stream: stream,
+                        initial: reader.takeBuffered(),
                         host: host, port: port)
                 case 0x03: // UDP ASSOCIATE
                     try await associate(client: client, stream: stream)
@@ -133,6 +142,7 @@ final class Socks5Server: @unchecked Sendable {
 
     private func connect(client: NWConnection,
                          stream: NWConnectionStream,
+                         initial: Data,
                          host: String, port: Int) async throws {
         let decision = engine.decisionCandidates(
             host: host, port: port,
@@ -157,8 +167,12 @@ final class Socks5Server: @unchecked Sendable {
             try await stream.send(Self.reply(code: 0x00))
             let key = UUID()
             let connectStartedAt = Date()
+            // 粘包剩余字节（握手同包到达的载荷）经
+            // BufferedByteStream 先交付 Relay，不丢弃。
             let relay = Relay(
-                client: stream, upstream: upstream,
+                client: BufferedByteStream(
+                    base: stream, initial: initial),
+                upstream: upstream,
                 connectionStartedAt: connectStartedAt,
                 onDownloadMilestone: { [weak self] isFirstMB, ms in
                     guard let engine = self?.engine else { return }
@@ -230,48 +244,77 @@ final class Socks5Server: @unchecked Sendable {
         return nil
     }
 
-    static func readExactly(_ stream: NWConnectionStream,
-                            _ count: Int) async throws -> Data {
-        var buffer = Data()
-        while buffer.count < count {
-            guard let chunk = try await stream.receive(),
-                  !chunk.isEmpty else { break }
-            buffer.append(chunk)
-        }
-        return buffer.prefix(count)
-    }
-
-    static func readAddress(_ stream: NWConnectionStream,
+    static func readAddress(_ reader: Socks5BufferedReader,
                             atyp: UInt8) async throws
         -> (host: String, port: Int) {
         let host: String
         switch atyp {
         case 0x01:
-            let bytes = try await readExactly(stream, 4)
+            let bytes = try await reader.readExactly(4)
+            guard bytes.count == 4 else {
+                throw Upstream.UpstreamError.badNode(
+                    "SOCKS5 地址截断")
+            }
             host = bytes.map(String.init).joined(separator: ".")
         case 0x03:
-            let length = try await readExactly(stream, 1)
-            let name = try await readExactly(
-                stream, Int(length.first ?? 0))
+            let length = try await reader.readExactly(1)
+            let name = try await reader.readExactly(
+                Int(length.first ?? 0))
             host = String(bytes: name, encoding: .utf8) ?? ""
         case 0x04:
-            let bytes = try await readExactly(stream, 16)
+            let bytes = try await reader.readExactly(16)
+            guard bytes.count == 16 else {
+                throw Upstream.UpstreamError.badNode(
+                    "SOCKS5 地址截断")
+            }
             host = IPAddressFormat.string([UInt8](bytes))
         default:
             throw Upstream.UpstreamError.badNode(
                 "SOCKS5 ATYP 不支持：\(atyp)")
         }
-        let portBytes = try await readExactly(stream, 2)
+        let portBytes = try await reader.readExactly(2)
         let port = portBytes.count == 2
             ? Int(portBytes[0]) << 8 | Int(portBytes[1]) : 0
         return (host, port)
     }
 }
 
+/// SOCKS5 握手缓冲读：receive 可能一次拿到多于当前段的
+/// 字节（粘包），剩余字节保留在 buffer，握手完成后经
+/// takeBuffered 交给 Relay 作为首批载荷。
+final class Socks5BufferedReader: @unchecked Sendable {
+    private let stream: NWConnectionStream
+    private var buffer = Data()
+
+    init(stream: NWConnectionStream) { self.stream = stream }
+
+    func readExactly(_ count: Int) async throws -> Data {
+        while buffer.count < count {
+            guard let chunk = try await stream.receive(),
+                  !chunk.isEmpty else { break }
+            buffer.append(chunk)
+        }
+        let out = Data(buffer.prefix(count))
+        buffer = Data(buffer.dropFirst(out.count))
+        return out
+    }
+
+    func takeBuffered() -> Data {
+        defer { buffer = Data() }
+        return buffer
+    }
+}
+
 /// UDP ASSOCIATE 中继：专用端口、仅客户端 IP、FRAG 丢弃、
-/// 首包定策略（域名按名匹配）。DIRECT 直发；trojan/vmess/
-/// vless 经 Upstream.connectUDP；其余节点回 REP 不支持
-/// （关联建立后以丢包表达并记日志）。
+/// 首包定策略（域名按名匹配）。会话按
+/// 客户端端点+目标 host:port 复用：DIRECT 会话 key 含
+/// 客户端（多客户端同目标不串话），代理会话建连后持续
+/// 收包（旧实现每包新建 connectUDP、只收一个响应即
+/// cancel，后续响应全丢）。空闲 120 秒清理，关联取消
+/// 时全部回收；会话数上限 256，满时淘汰最久未活跃。
+/// DIRECT 直发；trojan/vmess/vless/h2-connect 经
+/// Upstream.connectUDP；其余节点首包即丢弃并限流日志
+/// （不为每包反复尝试建连）。
 final class UDPAssociation: @unchecked Sendable {
     private let engine: RuleEngine
     /// 高频失败（UDP 转发）限流日志，防落盘 IO 放大。
@@ -280,13 +323,39 @@ final class UDPAssociation: @unchecked Sendable {
         label: "orbit.socks5.udp", qos: .userInitiated)
     private var listener: NWListener?
     private var clientIP: String?
-    private var sessions: [String: NWConnection] = [:]
     private let lock = NSLock()
+
+    private static let idleTimeout: TimeInterval = 120
+    private static let maxSessions = 256
+    private static let maxPendingDatagrams = 64
+
+    /// 一条复用会话：direct 与 proxy 二选一；proxy 建连
+    /// 完成前载荷排队 pending，完成后按序发出并启动
+    /// 持续收包循环。字段均由 association.lock 保护。
+    private final class Session {
+        let flowKey: String
+        let header: Data
+        let replyTo: NWConnection
+        var lastActivity = Date()
+        var direct: NWConnection?
+        var proxy: (any ProxyUDPSession)?
+        var pending: [Data] = []
+        var sendTask: Task<Void, Never>?
+        var receiveTask: Task<Void, Never>?
+        var cancelled = false
+        init(flowKey: String, header: Data,
+             replyTo: NWConnection) {
+            self.flowKey = flowKey
+            self.header = header
+            self.replyTo = replyTo
+        }
+    }
+    private var sessions: [String: Session] = [:]
 
     init(engine: RuleEngine) { self.engine = engine }
 
     func start(clientIP: String?) throws -> UInt16 {
-        self.clientIP = clientIP
+        self.clientIP = clientIP.map(Self.normalizedIP)
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
         let listener = try NWListener(using: params)
@@ -312,7 +381,34 @@ final class UDPAssociation: @unchecked Sendable {
         lock.lock()
         let all = Array(sessions.values); sessions.removeAll()
         lock.unlock()
-        all.forEach { $0.cancel() }
+        all.forEach { teardown($0) }
+    }
+
+    /// 标记取消并拆除底层连接/任务（幂等，锁外执行拆除）。
+    private func teardown(_ session: Session) {
+        lock.lock()
+        if session.cancelled { lock.unlock(); return }
+        session.cancelled = true
+        let direct = session.direct; session.direct = nil
+        let proxy = session.proxy; session.proxy = nil
+        let receiveTask = session.receiveTask
+        session.receiveTask = nil
+        session.sendTask?.cancel(); session.sendTask = nil
+        session.pending.removeAll()
+        lock.unlock()
+        direct?.cancel()
+        proxy?.cancel()
+        receiveTask?.cancel()
+    }
+
+    /// 从会话表移除（身份校验，防误删同 key 新会话）并拆除。
+    private func removeSession(_ session: Session) {
+        lock.lock()
+        if sessions[session.flowKey] === session {
+            sessions.removeValue(forKey: session.flowKey)
+        }
+        lock.unlock()
+        teardown(session)
     }
 
     private func receiveLoop(_ conn: NWConnection) {
@@ -325,7 +421,33 @@ final class UDPAssociation: @unchecked Sendable {
         }
     }
 
+    private static func normalizedIP(_ ip: String) -> String {
+        let lower = ip.lowercased()
+        return lower.hasPrefix("::ffff:")
+            ? String(lower.dropFirst("::ffff:".count)) : lower
+    }
+
+    private static func endpointKey(_ conn: NWConnection) -> String {
+        if case .hostPort(let host, let port) = conn.endpoint {
+            return "\(normalizedIP("\(host)")):\(port.rawValue)"
+        }
+        return "\(conn.endpoint)"
+    }
+
     private func handleDatagram(_ data: Data, from conn: NWConnection) {
+        // 来源校验：只接受关联 TCP 客户端 IP 的数据报，
+        // 防局域网第三方借中继端口转发/注入响应。
+        if let clientIP {
+            guard case .hostPort(let host, _) = conn.endpoint,
+                  Self.normalizedIP("\(host)") == clientIP
+            else {
+                rateLogger.log(
+                    category: "socks5-udp-source", level: .warn,
+                    orbitCategory: .connection,
+                    "SOCKS5 UDP 来源 IP 与关联客户端不一致，丢弃")
+                return
+            }
+        }
         // SOCKS5 UDP 头：RSV(2) FRAG(1) ATYP DST.ADDR DST.PORT
         guard data.count > 10, data[2] == 0 else { return } // FRAG 丢弃
         var offset = 4
@@ -352,86 +474,272 @@ final class UDPAssociation: @unchecked Sendable {
         // 目标端口 0 无效：直连路径 NWEndpoint.Port(rawValue: 0)
         // 为 nil，强制解包会被局域网客户端一包打崩隧道。
         guard port > 0 else { return }
-        let payload = data[(offset + 2)...]
+        let payload = Data(data[(offset + 2)...])
+        let header = Data(data[..<(offset + 2)])
+        // 会话 key 含客户端端点：多客户端访问同一目标
+        // 各自独立会话，响应不串话。
+        let flowKey = "\(Self.endpointKey(conn))|\(host)|\(port)"
+
+        sweepIdleSessions(except: flowKey)
+        // 已有会话命中直转：首包已定策略，后续包不重新
+        // 决策（不消费 load-balance/smart 选择、不拆流）。
+        lock.lock()
+        if let session = sessions[flowKey], !session.cancelled {
+            session.lastActivity = Date()
+            lock.unlock()
+            send(payload, via: session)
+            return
+        }
+        lock.unlock()
+
         // PROTOCOL 判定：与 TUN UDP 路径同一分类器，
         // protocolName 传 STUN/QUIC/UDP（不再用
         // SOCKS5-UDP 这种规则写不出的名字）。
         let protocolKind = UDPProtocolClassifier.classify(
-            Data(payload), destinationPort: port)
+            payload, destinationPort: port)
         let decision = engine.decision(
             host: host, port: port,
             context: RuleMatchContext(
-                protocolName: protocolKind.rawValue)
+                protocolName: protocolKind.rawValue,
+                sourceIP: clientIP)
                 .withCurrentNetwork())
         let node = decision.node
         guard node.kind != .reject else { return }
+        // block-quic：与 TUN 路径一致，首包 QUIC/443 按
+        // 全局/每策略设置阻断（规则已 REJECT 时上方已返回）。
+        if protocolKind == .quic, port == 443,
+           BlockQUICDecider.shared.shouldBlock(
+            host: host, node: node,
+            general: engine.profile.general) {
+            rateLogger.log(
+                category: "block-quic", level: .debug,
+                orbitCategory: .rule,
+                "SOCKS5 UDP 丢弃 QUIC \(host):443")
+            return
+        }
+        if node.kind != .direct {
+            // connectUDP 本入口仅支持 trojan/vmess/vless/
+            // h2-connect；其余类型首包即明确丢弃，不建
+            // 会话、不每包重试建连。
+            guard [.trojan, .vmess, .vless, .h2Connect]
+                .contains(node.kind) else {
+                rateLogger.log(
+                    category: "socks5-udp-unsupported",
+                    level: .warn, orbitCategory: .node,
+                    "SOCKS5 UDP 不支持经 \(node.kind.rawValue) "
+                    + "节点 \(node.name) 转发，丢弃")
+                return
+            }
+            do {
+                guard try Upstream.udpRelayEnabled(node: node)
+                else {
+                    rateLogger.log(
+                        category: "socks5-udp-relay-off",
+                        level: .warn, orbitCategory: .node,
+                        "节点 \(node.name) 配置 udp-relay=false，"
+                        + "SOCKS5 UDP 丢弃")
+                    return
+                }
+            } catch {
+                rateLogger.log(
+                    category: "socks5-udp-relay-invalid",
+                    level: .warn, orbitCategory: .node,
+                    "SOCKS5 UDP 丢弃：\(error)")
+                return
+            }
+        }
+
+        let session = Session(flowKey: flowKey, header: header,
+                              replyTo: conn)
+        lock.lock()
+        // 并发首包竞态：已有会话则复用，不重复建连。
+        if let existing = sessions[flowKey],
+           !existing.cancelled {
+            existing.lastActivity = Date()
+            lock.unlock()
+            send(payload, via: existing)
+            return
+        }
+        // 满时淘汰最久未活跃会话，而非丢弃新流。
+        if sessions.count >= Self.maxSessions,
+           let lru = sessions.values.min(by: {
+               $0.lastActivity < $1.lastActivity
+           }) {
+            sessions.removeValue(forKey: lru.flowKey)
+            lock.unlock()
+            teardown(lru)
+            lock.lock()
+        }
+        sessions[flowKey] = session
+        lock.unlock()
+
         if node.kind == .direct {
-            forwardDirect(payload: Data(payload), host: host,
-                          port: port, replyTo: conn,
-                          header: Data(data[..<(offset + 2)]))
+            guard let nwPort = NWEndpoint.Port(
+                rawValue: UInt16(port)) else {
+                removeSession(session)
+                return
+            }
+            let direct = NWConnection(
+                host: NWEndpoint.Host(host),
+                port: nwPort, using: .udp)
+            lock.lock()
+            if session.cancelled {
+                lock.unlock()
+                direct.cancel()
+                return
+            }
+            session.direct = direct
+            // 建连窗口内排队的后续包一并发出。
+            let queued = session.pending
+            session.pending.removeAll()
+            lock.unlock()
+            direct.start(queue: queue)
+            receiveDirect(session, conn: direct)
+            send(payload, via: session)
+            for datagram in queued {
+                send(datagram, via: session)
+            }
         } else {
-            let logger = rateLogger
-            Task {
+            // 代理会话异步建连；期间后续包排队 pending，
+            // 建连成功后按序发出并持续收包，失败移除会话
+            // （下一包可重新尝试）。
+            lock.lock()
+            session.pending.append(payload)
+            lock.unlock()
+            Task { [weak self] in
+                guard let self else { return }
                 do {
-                    let session = try await Upstream.connectUDP(
-                        node: node, targetHost: host, targetPort: port)
-                    try await session.sendDatagram(Data(payload))
-                    if let response = try await session.receiveDatagram() {
-                        var packet = Data(data[..<(offset + 2)])
-                        packet.append(response)
-                        conn.send(content: packet,
-                                  completion: .contentProcessed { _ in })
+                    let proxy = try await Upstream.connectUDP(
+                        node: node, targetHost: host,
+                        targetPort: port)
+                    self.lock.lock()
+                    guard !session.cancelled,
+                          self.sessions[flowKey] === session
+                    else {
+                        self.lock.unlock()
+                        proxy.cancel()
+                        return
                     }
-                    session.cancel()
+                    session.proxy = proxy
+                    session.lastActivity = Date()
+                    let queued = session.pending
+                    session.pending.removeAll()
+                    session.receiveTask = Task { [weak self] in
+                        await self?.proxyReceiveLoop(
+                            session: session, proxy: proxy)
+                    }
+                    self.lock.unlock()
+                    for datagram in queued {
+                        self.send(datagram, via: session)
+                    }
                 } catch {
-                    logger.log(
+                    self.rateLogger.log(
                         category: "socks5-udp-fail", level: .warn,
                         orbitCategory: .node,
                         "SOCKS5 UDP 经 \(node.name) 失败：\(error)")
+                    self.removeSession(session)
                 }
             }
         }
     }
 
-    private func forwardDirect(payload: Data, host: String,
-                               port: Int, replyTo: NWConnection,
-                               header: Data) {
-        let key = "\(host):\(port)"
+    /// 经会话发送一个数据报；proxy 未就绪时排队（有界）。
+    private func send(_ payload: Data, via session: Session) {
         lock.lock()
-        let existing = sessions[key]
-        lock.unlock()
-        let conn: NWConnection
-        if let existing {
-            conn = existing
-        } else {
-            guard (1...65535).contains(port),
-                  let nwPort = NWEndpoint.Port(
-                    rawValue: UInt16(port)) else { return }
-            conn = NWConnection(
-                host: NWEndpoint.Host(host),
-                port: nwPort,
-                using: .udp)
-            conn.start(queue: queue)
-            lock.lock(); sessions[key] = conn; lock.unlock()
-            receiveDirect(conn, header: header, replyTo: replyTo)
+        guard !session.cancelled else { lock.unlock(); return }
+        session.lastActivity = Date()
+        if let direct = session.direct {
+            lock.unlock()
+            direct.send(content: payload,
+                        completion: .contentProcessed { _ in })
+            return
         }
-        conn.send(content: payload,
-                  completion: .contentProcessed { _ in })
+        guard let proxy = session.proxy else {
+            if session.pending.count
+                < Self.maxPendingDatagrams {
+                session.pending.append(payload)
+            }
+            lock.unlock()
+            return
+        }
+        // 串行化发送任务保序（数据报顺序对 QUIC 等敏感）。
+        let previous = session.sendTask
+        session.sendTask = Task {
+            await previous?.value
+            try? await proxy.sendDatagram(payload)
+        }
+        lock.unlock()
     }
 
-    private func receiveDirect(_ conn: NWConnection, header: Data,
-                               replyTo: NWConnection) {
+    /// 代理会话持续收包：每个响应封装 SOCKS5 UDP 头回
+    /// 客户端；会话结束/失败移除会话表项。
+    private func proxyReceiveLoop(
+        session: Session,
+        proxy: any ProxyUDPSession) async {
+        do {
+            while let response = try await proxy
+                .receiveDatagram() {
+                if Task.isCancelled { return }
+                lock.lock()
+                let cancelled = session.cancelled
+                if !cancelled {
+                    session.lastActivity = Date()
+                }
+                lock.unlock()
+                if cancelled { return }
+                var packet = session.header
+                packet.append(response)
+                session.replyTo.send(
+                    content: packet,
+                    completion: .contentProcessed { _ in })
+            }
+        } catch {
+            // 落入下方统一清理。
+        }
+        removeSession(session)
+    }
+
+    private func receiveDirect(_ session: Session,
+                               conn: NWConnection) {
         conn.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
             if let data, !data.isEmpty {
-                var packet = header
-                packet.append(data)
-                replyTo.send(content: packet,
-                             completion: .contentProcessed { _ in })
+                self.lock.lock()
+                let cancelled = session.cancelled
+                if !cancelled {
+                    session.lastActivity = Date()
+                }
+                self.lock.unlock()
+                if !cancelled {
+                    var packet = session.header
+                    packet.append(data)
+                    session.replyTo.send(
+                        content: packet,
+                        completion: .contentProcessed { _ in })
+                }
             }
             if error == nil {
-                self?.receiveDirect(conn, header: header,
-                                    replyTo: replyTo)
+                self.receiveDirect(session, conn: conn)
+            } else {
+                self.removeSession(session)
             }
         }
+    }
+
+    /// 机会式清理空闲会话（每包顺带扫一遍，表上限 256
+    /// 扫描成本可忽略；不另起定时器）。
+    private func sweepIdleSessions(except flowKey: String) {
+        let deadline = Date().addingTimeInterval(
+            -Self.idleTimeout)
+        lock.lock()
+        let idle = sessions.values.filter {
+            $0.flowKey != flowKey
+                && $0.lastActivity < deadline
+        }
+        for session in idle {
+            sessions.removeValue(forKey: session.flowKey)
+        }
+        lock.unlock()
+        idle.forEach { teardown($0) }
     }
 }

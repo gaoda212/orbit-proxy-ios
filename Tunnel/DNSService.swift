@@ -67,9 +67,36 @@ final class DNSService {
     /// 总耗时上限 ≈ 服务器数 × 该值，配置多个服务器时注意。
     private let upstreamTimeout: TimeInterval = 2.5
     private let dohTimeout: TimeInterval = 5
-    /// DNS 响应缓存（key 域名|类型，TTL 取响应最小 TTL 上限 3600s）+ 统计。
+    /// DNS 响应缓存（key 含上游指纹|域名|类型，见
+    /// cacheKeyPrefix；TTL 取响应最小 TTL 上限 3600s，
+    /// 命中时按已存时长递减各记录 TTL）+ 统计。
     private var dnsCache: [String: (response: Data, expiry: Date,
-                                    query: Data, ttl: TimeInterval)] = [:]
+                                    query: Data, ttl: TimeInterval,
+                                    storedAt: Date)] = [:]
+
+    /// 普通路径缓存 key 前缀：上游配置指纹。换上游
+    /// （dns-server/DoH/system 等）后旧答案不串用；
+    /// ROUTE 路径另用 route:<服务器名> 前缀隔离，
+    /// 不入共享缓存（见 resolve）。
+    private var cacheKeyPrefix: String {
+        var parts: [String] = []
+        if config.useSystemServers { parts.append("system") }
+        parts += config.servers.map { "\($0.host):\($0.port)" }
+        parts += config.dohURLs.map { "doh:\($0.host ?? "?")" }
+        parts += config.doh3Endpoints.map {
+            "doh3:\($0.host):\($0.port)"
+        }
+        parts += config.dotEndpoints.map {
+            "dot:\($0.host):\($0.port)"
+        }
+        parts += config.doqEndpoints.map {
+            "doq:\($0.host):\($0.port)"
+        }
+        parts += config.tcpServers.map {
+            "tcp:\($0.host):\($0.port)"
+        }
+        return parts.isEmpty ? "default" : parts.joined(separator: ",")
+    }
     /// 预取状态：进行中 key 集 + 每 key 上次预取时刻（限频）。
     private var prefetchInFlight: Set<String> = []
     private var prefetchLastAt: [String: Date] = [:]
@@ -475,6 +502,19 @@ final class DNSService {
                         ? .rejected : .hosts)
             case .route(let server, let options):
                 if let named = dnsRuleEngine.servers[server] {
+                    // ROUTE 答案只进 route:<服务器> 隔离缓存，
+                    // 不污染普通路径共享缓存（不同上游答案
+                    // 可能不同，如内网/分流解析）。
+                    let routeKey = "route:\(server)|\(domain)"
+                        + "|\(question.type)"
+                    if !options.disableCache,
+                       let cached = cachedResponse(
+                        key: routeKey, id: message.id,
+                        query: query) {
+                        return ResolutionOutcome(
+                            cached, source: .cache,
+                            upstream: server)
+                    }
                     do {
                         let result = try await queryNamedServer(
                             named, options: options,
@@ -482,7 +522,7 @@ final class DNSService {
                             expectedID: message.id)
                         if !options.disableCache {
                             storeCache(
-                                key: "\(domain)|\(question.type)",
+                                key: routeKey,
                                 response: result.data,
                                 query: query)
                         }
@@ -578,12 +618,35 @@ final class DNSService {
             }
         }
 
+        // 先查缓存再决策：缓存命中不消费 load-balance/
+        // smart 选择（decision 会推进轮询/记录选择）。
+        // Fake-IP 开启且查询类型会被假 IP 拦截时不走此
+        // 快捷路径（真实答案会绕过假 IP 语义），仍先
+        // 决策；其余类型/未开 Fake-IP 时命中直接应答。
+        // 代价：策略刚改为 REJECT 时，缓存期内仍应答
+        // 旧答案（至多剩余 TTL），热重载已清缓存兜底。
+        let cacheKey = "\(cacheKeyPrefix)|\(domain)"
+            + "|\(question.type)"
+        let fakeIPIntercepted = fakeIPPool != nil
+            && [DNSRecordType.a, DNSRecordType.aaaa,
+                DNSRecordType.https, DNSRecordType.svcb]
+                .contains(question.type)
+        if !ruleOptions.disableCache, !fakeIPIntercepted,
+           let cached = cachedResponse(key: cacheKey,
+                                       id: message.id,
+                                       query: query) {
+            maybePrefetch(key: cacheKey, domain: domain)
+            return ResolutionOutcome(cached, source: .cache)
+        }
+
         // 规则决策：REJECT 域名直接 NXDOMAIN，不发上游查询。
+        // protocolName=DNS：PROTOCOL,DNS 规则可命中，
+        // PROTOCOL,UDP 伞形由 RuleEngine 侧处理。
         // 注：IP-CIDR 类规则对域名不命中；无 FINAL 时默认 DIRECT。
         let decision = engine.decision(
             host: domain, port: 53,
             context: RuleMatchContext(
-                protocolName: "UDP", inboundPort: inboundPort,
+                protocolName: "DNS", inboundPort: inboundPort,
                 sourceIP: sourceIP, sourcePort: sourcePort)
                 .withCurrentNetwork())
         if decision.node.kind == .reject {
@@ -626,15 +689,7 @@ final class DNSService {
             }
         }
 
-        // DNS 缓存命中直接应答（改写 ID）；近过期时后台预取
-        // 刷新（不阻塞本次应答，见 DNSPrefetchPlanner）。
-        let cacheKey = "\(domain)|\(question.type)"
-        if !ruleOptions.disableCache,
-           let cached = cachedResponse(key: cacheKey, id: message.id,
-                                       query: query) {
-            maybePrefetch(key: cacheKey, domain: domain)
-            return ResolutionOutcome(cached, source: .cache)
-        }
+        // 缓存已在决策前查过（见上）；此处直接上游转发。
         // 上游转发：加密 DNS（DoH/DoT/DoQ）优先且不降级；否则明文。
         // ROUTE-OPTIONS 累积选项在此应用（ECS/timeout/
         // rewrite-ttl/disable-cache）。
@@ -1277,13 +1332,60 @@ final class DNSService {
                 source: lastAttempt?.source,
                 upstream: lastAttempt?.upstream)
         }
+        // dns-server=system：用 getaddrinfo 系统解析
+        // （扩展进程绕过自身隧道），不因 servers 为空
+        // 直接 SERVFAIL。明文服务器同时配置时先试明文、
+        // 失败再落系统解析（配置顺序在 DNSConfig 中
+        // 已丢失，此为确定性取舍）。
+        if config.servers.isEmpty, config.useSystemServers {
+            return try await querySystem(query: query)
+        }
         if config.upstreamConfigured, config.servers.isEmpty {
             throw DNSError.noUpstream
         }
         let servers = config.servers.isEmpty
             ? [DNSServerEndpoint(host: "8.8.8.8")] : config.servers
-        return try await queryPlainWithTCFallback(
-            servers: servers, query: query, expectedID: expectedID)
+        do {
+            return try await queryPlainWithTCFallback(
+                servers: servers, query: query,
+                expectedID: expectedID)
+        } catch {
+            if config.useSystemServers {
+                return try await querySystem(query: query)
+            }
+            throw error
+        }
+    }
+
+    /// dns-server=system 的系统解析：getaddrinfo 合成
+    /// A/AAAA 应答；其它类型系统解析器无从查询，回
+    /// NOERROR 空应答（NODATA）而非 SERVFAIL；A/AAAA
+    /// 解析无结果抛错（上层 SERVFAIL，属真实失败）。
+    private func querySystem(query: Data)
+        async throws -> UpstreamResult {
+        guard let parsed = try? DNSPacket.parse(query),
+              let question = parsed.questions.first
+        else { throw DNSError.noUpstream }
+        guard question.type == DNSRecordType.a
+            || question.type == DNSRecordType.aaaa else {
+            guard let empty = try? DNSPacket
+                .makeEmptyResponse(query: query)
+            else { throw DNSError.noUpstream }
+            return UpstreamResult(data: empty, source: .hosts,
+                                  upstream: "system")
+        }
+        let addresses = await Self.systemResolve(
+            host: question.name, questionType: question.type)
+        guard !addresses.isEmpty,
+              let response = try? DNSPacket.makeAddressResponse(
+                query: query, ips: addresses) else {
+            throw UpstreamFailure(
+                underlying: DNSError.badResponse(
+                    "系统解析失败：\(question.name)"),
+                source: .hosts, upstream: "system")
+        }
+        return UpstreamResult(data: response, source: .hosts,
+                              upstream: "system")
     }
 
     /// 明文 UDP 逐个尝试，TC 截断时同服务器 TCP 重查；
@@ -1366,7 +1468,15 @@ final class DNSService {
         }
         cacheHits += 1
         var response = entry.response
+        let elapsed = Date().timeIntervalSince(entry.storedAt)
         cacheLock.unlock()
+        // TTL 递减：按已存时长扣减各记录 TTL，客户端
+        // 不会把旧答案再缓存一个完整 TTL（旧实现原样
+        // 返回，TTL 永不衰减）。
+        if elapsed >= 1 {
+            response = Self.decrementingTTLs(
+                response, by: UInt32(elapsed))
+        }
         if response.count >= 2 {
             response[response.startIndex] = UInt8(id >> 8)
             response[response.index(after: response.startIndex)] =
@@ -1378,21 +1488,54 @@ final class DNSService {
             in: response, withQuery: query)) ?? response
     }
 
+    /// 逐记录递减 TTL（OPT 的 TTL 是 EDNS 标志位不改；
+    /// 畸形报文原样返回）。recordRanges 为 Core 内部
+    /// 遍历器（同模块可见）。
+    private static func decrementingTTLs(
+        _ data: Data, by elapsed: UInt32) -> Data {
+        var bytes = [UInt8](data)
+        guard let records = DNSPacket.recordRanges(bytes)
+        else { return data }
+        for record in records where record.type != 41 {
+            let offset = record.ttlOffset
+            let ttl = UInt32(bytes[offset]) << 24
+                | UInt32(bytes[offset + 1]) << 16
+                | UInt32(bytes[offset + 2]) << 8
+                | UInt32(bytes[offset + 3])
+            let reduced = ttl > elapsed ? ttl - elapsed : 0
+            bytes[offset] = UInt8(reduced >> 24)
+            bytes[offset + 1] = UInt8((reduced >> 16) & 0xFF)
+            bytes[offset + 2] = UInt8((reduced >> 8) & 0xFF)
+            bytes[offset + 3] = UInt8(reduced & 0xFF)
+        }
+        return Data(bytes)
+    }
+
     private func storeCache(key: String, response: Data,
                             query: Data? = nil) {
         // 只缓存 NOERROR 且未截断的响应：NXDOMAIN/SERVFAIL/TC
-        // 缓存会把瞬时失败放大到整个 TTL 窗口。
+        // 不入缓存，瞬时失败不被放大到整个 TTL 窗口。
         guard let parsed = try? DNSPacket.parse(response),
               parsed.responseCode == DNSResponseCode.noError,
               !DNSPacket.isTruncated(response) else { return }
-        // 最小 TTL：解析答案段 TTL（失败则默认 60s，上限 3600s）。
-        let ttl = min(max(DNSPacket.minTTL(response) ?? 60, 5), 3600)
+        // TTL 取答案最小 TTL（上限 3600s），不设下限
+        // 抬升：TTL=1 的答案只缓存 1 秒，TTL=0 不缓存。
+        // 无答案（NODATA 等负响应）至多缓存 30 秒，
+        // 不长缓存（新记录上线可及时恢复）。
+        let ttl: Int
+        if parsed.answers.isEmpty {
+            ttl = min(DNSPacket.minTTL(response) ?? 30, 30)
+        } else {
+            ttl = min(DNSPacket.minTTL(response) ?? 60, 3600)
+        }
+        guard ttl > 0 else { return }
+        let now = Date()
         cacheLock.lock()
         upstreamQueries += 1
         if dnsCache.count > 2048 { dnsCache.removeAll() }
         dnsCache[key] = (response,
-                         Date().addingTimeInterval(TimeInterval(ttl)),
-                         query ?? Data(), TimeInterval(ttl))
+                         now.addingTimeInterval(TimeInterval(ttl)),
+                         query ?? Data(), TimeInterval(ttl), now)
         cacheLock.unlock()
     }
 

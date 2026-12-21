@@ -365,6 +365,26 @@ public enum SurgeParser {
         return nil
     }
 
+    /// DOMAIN / DOMAIN-SUFFIX 值归一：小写、去尾点；
+    /// DOMAIN-SUFFIX 另去前导点与 +. / *. 前缀
+    /// （.example.com 与 example.com 同义，否则后缀
+    /// 匹配要求 "..example.com" 永不命中）。
+    static func normalizedDomainRuleValue(
+        type: String, value: String) -> String {
+        guard type == "DOMAIN" || type == "DOMAIN-SUFFIX"
+        else { return value }
+        var v = value.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        if type == "DOMAIN-SUFFIX" {
+            for prefix in ["+.", "*.", "."] where v.hasPrefix(prefix) {
+                v = String(v.dropFirst(prefix.count))
+                break
+            }
+        }
+        while v.hasSuffix(".") { v.removeLast() }
+        return v
+    }
+
     /// 规则集子规则行（[Ruleset] 段语义）：TYPE,value[,params]，
     /// 无 policy。FINAL / pre-matching 不允许（手册）。
     static func parseSubruleLine(_ line: String, lineNo: Int,
@@ -378,14 +398,24 @@ public enum SurgeParser {
             return nil
         }
         if ["AND", "OR", "NOT"].contains(type) {
-            if let rule = parseLogicalRule(
-                line + ",DIRECT", type: type, lineNo: lineNo,
-                issues: &issues) {
+            // 远程规则集逻辑行可能带策略列
+            // （AND,((...)),Proxy）：先按原行解析并剥离
+            // 策略；无策略列时补 DIRECT 占位再剥离。
+            // 两次尝试只保留成功一次的 issues，避免误报。
+            var attemptIssues: [ProfileIssue] = []
+            let parsed = parseLogicalRule(
+                line, type: type, lineNo: lineNo,
+                issues: &attemptIssues)
+                ?? parseLogicalRule(
+                    line + ",DIRECT", type: type,
+                    lineNo: lineNo, issues: &attemptIssues)
+            if let rule = parsed {
                 return Rule(type: rule.type, value: rule.value,
                             policy: "", raw: line,
                             options: rule.options,
                             subrules: rule.subrules)
             }
+            issues += attemptIssues
             return nil
         }
         guard parts.count >= 2 else {
@@ -405,8 +435,10 @@ public enum SurgeParser {
                 options[p.lowercased()] = "true"
             }
         }
-        return Rule(type: type, value: unquote(parts[1]), policy: "",
-                    raw: line, options: options)
+        return Rule(type: type,
+                    value: normalizedDomainRuleValue(
+                        type: type, value: unquote(parts[1])),
+                    policy: "", raw: line, options: options)
     }
 
     /// [Port Forwarding] 行：`name = listen:port, target:port`
@@ -810,6 +842,18 @@ public enum SurgeParser {
 
 // MARK: - Tailscale（[Proxy] 行 + [Tailscale <name>] 段）
 
+    /// Tailscale 节点通用策略参数（手册每策略通用键）：
+    /// 内联与 [Tailscale] 段合并时都不加 ts- 前缀，
+    /// 否则 block-quic/ip-version 等会被当成未知 ts-* 参数
+    /// 误报且不生效。TS 专有键才加 ts- 前缀。
+    static let tailscaleCommonKeys: Set<String> = [
+        "test-url", "test-timeout", "underlying-proxy",
+        "interface", "udp-relay", "block-quic", "ip-version",
+        "allow-other-interface", "dns-follow-interface",
+        "no-error-alert", "hybrid", "tfo", "tos", "ecn",
+        "test-udp", "section-name",
+    ]
+
     /// 例：TS = tailscale, section-name=my-tailnet
     ///     TS2 = tailscale, auth-key=tskey-auth-example,
     ///           control-url=https://headscale.example.com,
@@ -855,12 +899,9 @@ public enum SurgeParser {
                              options: options)
         }
         var nodeOptions: [String: String] = [:]
-        let commonKeys: Set<String> = [
-            "test-url", "test-timeout", "underlying-proxy",
-            "interface", "udp-relay",
-        ]
         for (k, v) in options {
-            nodeOptions[commonKeys.contains(k) ? k : "ts-" + k] = v
+            nodeOptions[Self.tailscaleCommonKeys.contains(k)
+                        ? k : "ts-" + k] = v
         }
         return ProxyNode(name: name, kind: .tailscale,
                          options: nodeOptions)
@@ -902,7 +943,9 @@ public enum SurgeParser {
             }
             var options = node.options
             for (k, v) in section.options {
-                options["ts-" + k] = v
+                // 段内通用键同样不加前缀（与内联一致）。
+                options[Self.tailscaleCommonKeys.contains(k)
+                        ? k : "ts-" + k] = v
             }
             profile.proxies[i] = ProxyNode(
                 name: node.name, kind: .tailscale, host: node.host,
@@ -966,11 +1009,35 @@ public enum SurgeParser {
                 }
                 switch lowerKey {
                 case "url", "test-url": testURL = value
-                case "interval": interval = Int(value)
+                case "interval", "update-interval",
+                     "timeout", "tolerance":
+                    // 数值参数严格校验：非数字/越界明确报错
+                    // 并置空回退默认，不静默当未配置。
+                    let range: ClosedRange<Int>
+                    switch lowerKey {
+                    case "timeout": range = 1...300
+                    case "tolerance": range = 0...60000
+                    case "update-interval": range = -1...604800
+                    default: range = 0...604800
+                    }
+                    if let parsed = Int(value),
+                       range.contains(parsed) {
+                        switch lowerKey {
+                        case "interval": interval = parsed
+                        case "update-interval":
+                            updateInterval = parsed
+                        case "timeout": timeout = parsed
+                        default: tolerance = parsed
+                        }
+                    } else {
+                        issues.append(.init(
+                            level: .error, line: lineNo,
+                            message: "策略组 \(name) 参数 "
+                                + "\(lowerKey)=\(value) 无效"
+                                + "（应为 \(range.lowerBound)..."
+                                + "\(range.upperBound) 的整数秒/毫秒）"))
+                    }
                 case "policy-path": policyPath = value
-                case "update-interval": updateInterval = Int(value)
-                case "timeout": timeout = Int(value)
-                case "tolerance": tolerance = Int(value)
                 default: options[lowerKey] = value
                 }
             } else if kind == .subnet {
@@ -981,7 +1048,8 @@ public enum SurgeParser {
                 members.append(p)
             }
         }
-        let includesMembers = options["include-all-proxies"] == "true"
+        let includesMembers = ProxyNode.isTruthyOption(
+                options["include-all-proxies"])
             || options["include-other-group"] != nil
         if members.isEmpty && policyPath == nil && !includesMembers {
             issues.append(.init(level: .error, line: lineNo, message: "策略组 \(name) 没有成员")); return nil
@@ -1047,8 +1115,11 @@ public enum SurgeParser {
                 options[p[..<eq].lowercased()] = String(p[p.index(after: eq)...])
             } else { options[p.lowercased()] = "true" }
         }
-        return Rule(type: type, value: unquote(parts[1]),
-                    policy: unquote(parts[2]), raw: line, options: options)
+        return Rule(type: type,
+                    value: normalizedDomainRuleValue(
+                        type: type, value: unquote(parts[1])),
+                    policy: unquote(parts[2]), raw: line,
+                    options: options)
     }
 
     /// 解析顶层逻辑规则。表达式以平衡括号界定，括号后是策略与参数，
@@ -1209,8 +1280,10 @@ public enum SurgeParser {
                 options[p[..<eq].lowercased()] = String(p[p.index(after: eq)...])
             } else { options[p.lowercased()] = "true" }
         }
-        return Rule(type: type, value: unquote(parts[1]), policy: "",
-                    raw: text, options: options)
+        return Rule(type: type,
+                    value: normalizedDomainRuleValue(
+                        type: type, value: unquote(parts[1])),
+                    policy: "", raw: text, options: options)
     }
 
     /// 找与 from 处左括号匹配的右括号（引号内括号不计）。
@@ -1705,10 +1778,19 @@ public enum SurgeParser {
 
     static func validate(_ p: Profile) -> [ProfileIssue] {
         var issues: [ProfileIssue] = []
+        let builtinNames: Set<String> = [
+            "DIRECT", "CELLULAR", "REJECT", "REJECT-TINYGIF",
+            "REJECT-DICT", "REJECT-200", "REJECT-DROP",
+            "REJECT-NO-DROP", "REJECT-IMG",
+        ]
         let names = Set(p.proxies.map(\.name) + p.groups.map(\.name)
-                        + ["DIRECT", "CELLULAR", "REJECT", "REJECT-TINYGIF",
-                           "REJECT-DICT", "REJECT-200",
-                           "REJECT-DROP", "REJECT-NO-DROP"])
+                        + Array(builtinNames))
+        // 内置策略名大小写不敏感（direct/reject 与大写等价，
+        // 见 Profile.proxy(named:)）：校验不得误报不存在。
+        func isKnownPolicy(_ name: String) -> Bool {
+            names.contains(name)
+                || builtinNames.contains(name.uppercased())
+        }
 
         // 重名：节点/组各自重复已在解析时报错并丢弃后者；此处补
         // 跨类冲突（节点名=组名，解析顺序决定谁生效、极易误配）与
@@ -1718,11 +1800,13 @@ public enum SurgeParser {
             issues.append(.init(level: .error, line: 0,
                                 message: "策略组名与节点名冲突：\(g.name)（请改名其一）"))
         }
-        for node in p.proxies where node.name == "DIRECT" || node.name == "REJECT" {
+        for node in p.proxies
+        where builtinNames.contains(node.name.uppercased()) {
             issues.append(.init(level: .error, line: 0,
                                 message: "节点名 \(node.name) 是保留策略名，不能重定义"))
         }
-        for g in p.groups where g.name == "DIRECT" || g.name == "REJECT" {
+        for g in p.groups
+        where builtinNames.contains(g.name.uppercased()) {
             issues.append(.init(level: .error, line: 0,
                                 message: "策略组名 \(g.name) 是保留策略名，不能重定义"))
         }
@@ -1740,8 +1824,26 @@ public enum SurgeParser {
         }
 
         for g in p.groups {
-            for m in g.members where !names.contains(m) {
+            for m in g.members where !isKnownPolicy(m) {
                 issues.append(.init(level: .error, line: 0, message: "策略组 \(g.name) 引用了不存在的成员 \(m)"))
+            }
+            // 组数值参数范围（编辑器等程序化构造同样校验；
+            // 文本解析期已报错并置空的不会重复报）。
+            let numericChecks: [(String, Int?, ClosedRange<Int>)] = [
+                ("interval", g.interval, 0...604800),
+                ("timeout", g.timeout, 1...300),
+                ("tolerance", g.tolerance, 0...60000),
+                ("update-interval", g.updateInterval, -1...604800),
+            ]
+            for (key, value, range) in numericChecks {
+                if let value, !range.contains(value) {
+                    issues.append(.init(
+                        level: .error, line: 0,
+                        message: "策略组 \(g.name) 参数 "
+                            + "\(key)=\(value) 无效（应为 "
+                            + "\(range.lowerBound)..."
+                            + "\(range.upperBound)）"))
+                }
             }
         }
 
@@ -1795,6 +1897,22 @@ public enum SurgeParser {
                     message: "节点 \(node.name) block-quic=\(raw) "
                         + "无效（应为 auto/on/off/adaptive）"))
             }
+            if let raw = node.option("test-timeout"),
+               !raw.isEmpty,
+               Double(raw.trimmingCharacters(in: .whitespaces))
+                   .map({ $0 <= 0 || $0 > 300 }) ?? true {
+                issues.append(.init(
+                    level: .error, line: 0,
+                    message: "节点 \(node.name) test-timeout=\(raw) "
+                        + "无效（应为 0-300 秒的数字）"))
+            }
+            if let raw = node.option("test-url"), !raw.isEmpty,
+               LatencyTester.resolveTestURL(groupURL: raw) != raw {
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "节点 \(node.name) test-url=\(raw) "
+                        + "无效，测速将回退默认测试地址"))
+            }
             if node.kind == .vmess {
                 let method = (node.option("encrypt-method") ?? "").lowercased()
                 if method == "none" {
@@ -1836,19 +1954,23 @@ public enum SurgeParser {
             if [.vless, .hysteria2, .tuic, .snell, .wireguard,
                 .tailscale, .trusttunnel].contains(node.kind) {
                 for message in RustProtocols.validationIssues(node: node) {
-                    let isRealityUnimplemented =
-                        message.contains("snell v6")
+                    // 仅实验性/未实测与未编入降为警告；
+                    // snell v6 的硬错误（psk 长度/obfs/mode）
+                    // 保持 error，不因含 "snell v6" 被误降级。
+                    let isExperimental =
+                        message.contains("实验性")
+                        || message.contains("未实测")
                     let isNotCompiled = message.contains("未编译进本构建")
                         || message.contains("需 RUST_PROTOCOLS_ENABLED")
                     issues.append(.init(
-                        level: (isRealityUnimplemented || isNotCompiled)
+                        level: (isExperimental || isNotCompiled)
                             ? .warning : .error,
                         line: 0, message: message))
                 }
             }
         }
 
-        for r in p.rules where !names.contains(r.policy) {
+        for r in p.rules where !isKnownPolicy(r.policy) {
             issues.append(.init(level: .error, line: 0, message: "规则引用了不存在的策略 \(r.policy)：\(r.raw)"))
         }
         if !p.rules.contains(where: { $0.type == "FINAL" }) {
@@ -1863,6 +1985,16 @@ public enum SurgeParser {
         // 占位/受限规则与正则安全：明确警告，不静默。
         // 逻辑规则递归校验子规则（SCRIPT 引用、端口表达式等）。
         func validateRule(_ r: Rule) {
+            // pre-matching 仅 REJECT 家族优先求值（手册）；
+            // 其它策略写了也不提前，按普通顺序并警告。
+            if r.options["pre-matching"] == "true",
+               !r.policy.isEmpty,
+               RejectVariant(policyName: r.policy) == nil {
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "pre-matching 仅 REJECT 家族生效，"
+                        + "该规则按普通顺序求值：\(r.raw)"))
+            }
             switch r.type {
             case "AND", "OR", "NOT":
                 for sub in r.subrules { validateRule(sub) }
@@ -1890,8 +2022,9 @@ public enum SurgeParser {
                 }
             case "PROTOCOL":
                 // 手册 PROTOCOL 值集：TCP 伞形含 HTTP/HTTPS/
-                // MTProto，UDP 伞形含 QUIC/STUN（RuleEngine
-                // 伞形匹配）；STUN/QUIC 由 UDP 载荷分类判定
+                // MTProto/DOH/DOT/SOCKS5，UDP 伞形含 QUIC/
+                // STUN/DNS/DOQ/DOH3（RuleEngine 伞形匹配）；
+                // STUN/QUIC 由 UDP 载荷分类判定
                 // （Core/NetworkProbes UDPProtocolClassifier）。
                 let supported = ["HTTP", "HTTPS", "TCP", "UDP",
                                  "QUIC", "STUN", "MTPROTO", "DOH",
@@ -2111,6 +2244,19 @@ public enum SurgeParser {
                     }
                 }
             }
+        }
+
+        // DNS 配置问题纳入校验报告：[General] dns-server /
+        // encrypted-dns-server 解析问题与 [DNS Server] /
+        // [DNS Rule] 段问题（此前只在运行时记日志，校验
+        // 报告看不到）。均为警告：无效项已被忽略/回退。
+        for message in DNSConfig.parse(general: p.general).issues {
+            issues.append(.init(level: .warning, line: 0,
+                                message: message))
+        }
+        for message in DNSRuleEngine(profile: p).issues {
+            issues.append(.init(level: .warning, line: 0,
+                                message: message))
         }
 
         return issues

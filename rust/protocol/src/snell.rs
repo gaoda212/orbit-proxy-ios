@@ -24,16 +24,17 @@
 //! 未与真实 snell-server 互通实测（无服务端/真机环境）；
 //! 回环假服务器按上述公开线格式脚本化验证。
 //!
-//! Snell v6：公开资料可确认——内层请求/响应与密码学不变
-//! （Argon2id 同参数、AES-128-GCM、7B 内层头、地址编码）、
-//! 无 obfs、mode=default/unshaped/unsafe-raw、PSK 长度受限、
-//! 无 QUIC Proxy Mode。未确认——default 模式 PSK 派生整形
-//! （salt 打散置换/掩码、header AAD 长度序列、padding 目标
-//! 与 swap 模式的精确派生算法）无公开可复现规范；unshaped /
-//! unsafe-raw 的确切外层帧布局同样无公开规范。因此 v6
-//! 连接一律明确报错（实验性/未确认），不以 v5 线格式冒充
-//! v6 兼容。配置面（version=6/mode/obfs 校验）已实现，待
-//! 公开规范或可验证向量出现后补外层。
+//! Snell v6（实验性）：公开资料可确认——内层请求/响应与
+//! 密码学不变（Argon2id 同参数、AES-128-GCM、7B 内层头、
+//! 地址编码）、无 obfs、mode=default/unshaped/unsafe-raw、
+//! PSK 长度受限、无 QUIC Proxy Mode。default 模式 PSK
+//! 派生整形（salt 打散置换/掩码、header AAD 长度序列、
+//! padding 目标与 swap 模式的精确派生算法）无公开可复现
+//! 规范；当前 default 以 v5 整形帧（padding+swap）尽力
+//! 兼容，unshaped/unsafe-raw 按公开语义推导实现，三者
+//! 均未与真实 v6 服务端实测、均属实验性，不保证互通、
+//! 不冒充已确认兼容。待公开规范或可验证向量出现后修正
+//! default 外层派生。
 
 use std::sync::Arc;
 
@@ -310,6 +311,18 @@ impl FrameDecoder {
             })
     }
 
+    /// 未消费残留字节数（含已解密帧头等待帧体的情形）：
+    /// reuse 回池前断言无残留用，残留说明对端在零帧后
+    /// 又发了数据/半帧，该流不得复用。
+    pub fn residual_len(&self) -> usize {
+        (self.buf.len() - self.pos)
+            + if self.pending.is_some() {
+                HEADER_LEN + TAG_LEN
+            } else {
+                0
+            }
+    }
+
     pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         // 压实：游标已消费过半才搬移，避免每帧 memmove。
         if self.pos > 0 && self.pos * 2 >= self.buf.len() {
@@ -464,7 +477,7 @@ pub fn parse_udp_response(
     Ok(Some((host, port, payload, header_len + data_len)))
 }
 
-// MARK: - Snell v6 框架（参数解析 + 外层结构预留，不冒充实现）
+// MARK: - Snell v6（实验性：参数解析 + 外层尽力兼容）
 //
 // 已确认（公开手册/分析）：内层请求/响应与密码学与 v5 相同
 // （Argon2id 同参数、AES-128-GCM、7B 内层头、地址编码）、
@@ -473,11 +486,12 @@ pub fn parse_udp_response(
 // （见 SnellV6Mode::missing_spec）。因此本节只做三件事：
 // 1. 参数解析与校验（SnellV6Params::from_config），配置错误
 //    给出具体原因，而不是笼统的「未实现」；
-// 2. 外层接口预留（SnellV6OuterLayer）：未来拿到公开规范或
-//    可验证向量后，在此接口后接 PSK 派生整形，内层直接复用
-//    FrameEncoder/FrameDecoder 与 request_header/udp_*；
-// 3. 连接一律以实验性错误明确拒绝（SnellV6Error），绝不以
-//    v5 线格式冒充 v6 发出任何字节。
+// 2. 外层实现（V6OuterLayer）：default 以 v5 整形帧尽力
+//    兼容（实验性、未实测），unshaped/unsafe-raw 按公开
+//    语义推导；内层复用 FrameEncoder/FrameDecoder 与
+//    request_header/udp_*；拿到公开规范后在此修正
+//    default 的 PSK 派生整形；
+// 3. 文案统一标注实验性/未实测，不冒充已确认兼容。
 
 /// Snell v6 mode（Surge 手册三值；空字符串等同 default）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,9 +600,9 @@ impl SnellV6Params {
     }
 }
 
-/// v6 实验性错误：携带 mode 与具体缺失规范条目，连接路径
-/// 原样上报。文案保留「实验性未实现/未确认/不冒充兼容」，
-/// 供上层与测试按关键词识别。
+/// v6 实验性错误：外层编解码失败时上报。文案统一标注
+/// 「实验性、未与真实 v6 服务端实测」，default 另列具体
+/// 缺失规范条目，供上层与测试按关键词识别。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnellV6Error {
     pub mode: SnellV6Mode,
@@ -596,25 +610,32 @@ pub struct SnellV6Error {
 
 impl std::fmt::Display for SnellV6Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "snell v6（mode={}）实验性未实现：内层密码学/帧头已确认与 v5 相同，\
-             但外层线格式未确认（缺：{}），无公开可复现规范，\
-             未确认前不冒充兼容；请改用 version=5 服务端，\
-             或等待公开规范/可验证向量",
-            self.mode.as_str(),
-            self.mode.missing_spec().join("；"),
-        )
+        match self.mode {
+            SnellV6Mode::Default => write!(
+                f,
+                "snell v6（mode=default）实验性：外层 PSK 派生整形\
+                 无公开可复现规范（缺：{}），当前以 v5 整形帧尽力\
+                 兼容、未与真实 v6 服务端实测，不保证互通；\
+                 如不通请改用 version=5 服务端",
+                self.mode.missing_spec().join("；"),
+            ),
+            mode => write!(
+                f,
+                "snell v6（mode={}）实验性：按公开语义推导实现、\
+                 未与真实 v6 服务端实测，编解码失败（psk/mode\
+                 可能不符）",
+                mode.as_str(),
+            ),
+        }
     }
 }
 
 impl std::error::Error for SnellV6Error {}
 
-/// v6 外层（PSK 派生整形）接口预留。未来实现须满足：
-/// - encode_first 产出连接首包（内层首帧经整形后的字节）；
-/// - encode 后续帧、feed 增量解码产出内层明文 payload 列表，
-///   语义与 FrameEncoder/FrameDecoder 对齐，内层复用二者；
-/// - 任一派生细节未确认前，实现不得返回 Ok 字节。
+/// v6 外层接口：encode_first 产出连接首包，encode 后续
+/// 帧，feed 增量解码产出内层明文 payload 列表，语义与
+/// FrameEncoder/FrameDecoder 对齐。default 实现为实验性
+/// 尽力兼容（见 V6OuterLayer），不冒充已确认规范。
 pub trait SnellV6OuterLayer {
     fn mode(&self) -> SnellV6Mode;
     fn encode_first(&mut self, inner_first_frame: &[u8])
@@ -625,40 +646,9 @@ pub trait SnellV6OuterLayer {
         -> Result<Vec<Vec<u8>>, SnellV6Error>;
 }
 
-/// default 模式外层：PSK 派生整形无公开可复现规范，
-/// 一切编码/解码明确报错、不产出任何字节（不冒充）。
-pub struct UnconfirmedV6OuterLayer {
-    pub params: SnellV6Params,
-}
-
-impl UnconfirmedV6OuterLayer {
-    pub fn new(params: SnellV6Params) -> Self {
-        Self { params }
-    }
-
-    fn error(&self) -> SnellV6Error {
-        SnellV6Error { mode: self.params.mode }
-    }
-}
-
-impl SnellV6OuterLayer for UnconfirmedV6OuterLayer {
-    fn mode(&self) -> SnellV6Mode {
-        self.params.mode
-    }
-    fn encode_first(&mut self, _f: &[u8]) -> Result<Vec<u8>, SnellV6Error> {
-        Err(self.error())
-    }
-    fn encode(&mut self, _f: &[u8]) -> Result<Vec<u8>, SnellV6Error> {
-        Err(self.error())
-    }
-    fn feed(&mut self, _w: &[u8]) -> Result<Vec<Vec<u8>>, SnellV6Error> {
-        Err(self.error())
-    }
-}
-
-/// v6 unshaped / unsafe-raw 外层实现（公开语义推导，
-/// 证据链见 docs/snell-v6.md；未与真实 v6 服务端实测，
-/// 如实标注实验性）：
+/// v6 外层实现（实验性，未与真实 v6 服务端实测；
+/// unshaped/unsafe-raw 按公开语义推导，证据链见
+/// docs/snell-v6.md；default 为 v5 整形帧尽力兼容）：
 /// - unshaped：「AES-128-GCM only, no PSK-derived shaping，
 ///   wire looks like plain AEAD (≈ v3)」「skip profile
 ///   derivation」+ 内层与 v5 相同 => salt 明文 + 7B 帧头
@@ -673,7 +663,8 @@ pub enum V6OuterLayer {
         decoder: FrameDecoder,
     },
     UnsafeRaw,
-    /// default：v5 整形帧（padding+swap）尽力兼容。
+    /// default（实验性）：PSK 派生整形无公开规范，
+    /// 以 v5 整形帧（padding+swap）尽力兼容、未实测。
     Default {
         encoder: FrameEncoder,
         decoder: FrameDecoder,
@@ -746,37 +737,83 @@ impl SnellV6OuterLayer for V6OuterLayer {
 }
 
 /// v6 连接入口校验：三 mode 均可连接（default 以 v5
-/// 整形帧尽力兼容，实验性未实测，不再阻塞）。
+/// 整形帧尽力兼容，实验性未实测，不再阻塞）。只做参数
+/// 校验，不构造编码器——此前构造 V6OuterLayer 后即丢弃，
+/// 白跑一轮 Argon2 派生（codec_halves 还要再派生一次）。
 fn ensure_connectable(cfg: &NodeConfig) -> Result<(), String> {
     if cfg.snell_version == 6 {
         let params = SnellV6Params::from_config(cfg)?;
-        V6OuterLayer::new(params)?;
+        if params.mode == SnellV6Mode::UnsafeRaw && params.reuse {
+            return Err(
+                "snell v6 mode=unsafe-raw 不支持 reuse（明文裸流无零帧半关闭信号）"
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
 
-/// obfs=http 首包头（simple-obfs 公开行为，与 ss obfs 同形态）。
-fn obfs_http_header(cfg: &NodeConfig, first_len: usize) -> Vec<u8> {
+/// obfs=http 首包头（simple-obfs 公开行为，与 ss obfs
+/// 同形态）。port 为实际拨号端口（UDP 会话用 udp_port，
+/// 此前恒写 cfg.port，udp_port != port 时 Host 头与实际
+/// 连接端口不符）。obfs-host/obfs-uri 含 CR/LF/控制符/
+/// 空格时拒绝拼头（防头注入，配置面另有同口径校验）。
+fn obfs_http_header(
+    cfg: &NodeConfig,
+    port: u16,
+    first_len: usize,
+) -> Result<Vec<u8>, String> {
     let host = if cfg.obfs_host.is_empty() {
-        "cloudfront.net".to_string()
+        "cloudfront.net"
     } else {
-        cfg.obfs_host.clone()
+        cfg.obfs_host.as_str()
     };
     let uri = if cfg.obfs_uri.is_empty() {
-        "/".to_string()
+        "/"
     } else {
-        cfg.obfs_uri.clone()
+        cfg.obfs_uri.as_str()
     };
+    for (name, value) in [("obfs-host", host), ("obfs-uri", uri)] {
+        if value.chars().any(|c| c.is_control() || c == ' ') {
+            return Err(format!(
+                "snell {name} 含 CR/LF/控制符/空格，拒绝拼入 obfs HTTP 头"
+            ));
+        }
+    }
     // Sec-WebSocket-Key：16 随机字节 base64（自备编码，避免新依赖）。
     let key = base64_encode(&crate::random_bytes(16));
-    format!(
-        "GET {uri} HTTP/1.1\r\nHost: {host}:{}\r\nUser-Agent: Mozilla/5.0\r\n\
+    Ok(format!(
+        "GET {uri} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: Mozilla/5.0\r\n\
          Upgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\
-         Content-Length: {first_len}\r\n\r\n",
-        cfg.port
+         Content-Length: {first_len}\r\n\r\n"
     )
-    .into_bytes()
+    .into_bytes())
+}
+
+/// obfs=http 响应头校验：须以 HTTP/ 开头且每行以 CRLF
+/// 结尾（裸 LF / 裸 CR 视为头不符，防响应走私式错位
+/// 剥离把协议字节当头吞掉或反之）。
+fn validate_obfs_response_head(head: &[u8]) -> Result<(), String> {
+    if !head.starts_with(b"HTTP/") {
+        return Err(format!(
+            "snell obfs http 响应头不符：{}",
+            String::from_utf8_lossy(&head[..head.len().min(40)])
+        ));
+    }
+    for (i, &b) in head.iter().enumerate() {
+        if b == b'\n' && (i == 0 || head[i - 1] != b'\r') {
+            return Err(
+                "snell obfs http 响应头含裸 LF（须 CRLF 分行）".into(),
+            );
+        }
+        if b == b'\r' && head.get(i + 1) != Some(&b'\n') {
+            return Err(
+                "snell obfs http 响应头含裸 CR（须 CRLF 分行）".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -842,16 +879,12 @@ pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
 }
 
 /// 写侧编解码半部：只持有 encoder（v4/v5 整形帧、v6
-/// unshaped 帧、v6 unsafe-raw 明文、v6 default 未确认）。
-/// 与读半部无共享状态，underlying-proxy 链式建连时读写
-/// 可真正并发（见 chain::StreamAdapter）。
+/// default 实验性整形帧、v6 unshaped 帧、v6 unsafe-raw
+/// 明文）。与读半部无共享状态，underlying-proxy 链式
+/// 建连时读写可真正并发（见 chain::StreamAdapter）。
 enum SnellEncoder {
     Frame(FrameEncoder),
     Raw,
-    // v6 default 外层未确认：构造路径明确报错，不冒充实现；
-    // 变体保留给规范确认后接线，故允许 dead_code。
-    #[allow(dead_code)]
-    Default(UnconfirmedV6OuterLayer),
 }
 
 impl SnellEncoder {
@@ -859,9 +892,6 @@ impl SnellEncoder {
         match self {
             Self::Frame(encoder) => Ok(encoder.encode(payload)),
             Self::Raw => Ok(payload.to_vec()),
-            Self::Default(inner) => {
-                inner.encode(payload).map_err(|e| e.to_string())
-            }
         }
     }
     fn is_raw(&self) -> bool {
@@ -873,8 +903,6 @@ impl SnellEncoder {
 enum SnellDecoder {
     Frame(FrameDecoder),
     Raw,
-    #[allow(dead_code)]
-    Default(UnconfirmedV6OuterLayer),
 }
 
 impl SnellDecoder {
@@ -889,9 +917,14 @@ impl SnellDecoder {
                     Ok(vec![data.to_vec()])
                 }
             }
-            Self::Default(inner) => {
-                inner.feed(data).map_err(|e| e.to_string())
-            }
+        }
+    }
+
+    /// 解码器未消费残留（reuse 回池断言用）；Raw 无缓冲。
+    fn residual_len(&self) -> usize {
+        match self {
+            Self::Frame(decoder) => decoder.residual_len(),
+            Self::Raw => 0,
         }
     }
 }
@@ -966,6 +999,17 @@ impl SnellStream {
         (self.read, self.write)
     }
 
+    /// reuse 回池前干净断言：无待交付明文、无 obfs 头
+    /// 残留、解码器无未消费密文/半帧。任一残留说明对端
+    /// 在零帧后又发了数据，该流复用会把旧数据串给下一
+    /// 条连接，必须丢弃而非回池。
+    fn is_clean_for_reuse(&self) -> bool {
+        self.read.pending.is_empty()
+            && !self.read.obfs_pending
+            && self.read.obfs_buf.is_empty()
+            && self.read.decoder.residual_len() == 0
+    }
+
     async fn read_payloads(
         &mut self,
     ) -> Result<Option<Vec<Vec<u8>>>, String> {
@@ -993,7 +1037,7 @@ async fn open_stream(
     let obfs = cfg.obfs.eq_ignore_ascii_case("http");
     let mut wire = Vec::new();
     if obfs {
-        wire.extend_from_slice(&obfs_http_header(cfg, first.len()));
+        wire.extend_from_slice(&obfs_http_header(cfg, port, first.len())?);
     }
     wire.extend_from_slice(&first);
     write_half
@@ -1041,15 +1085,7 @@ impl SnellReadHalf {
                     }
                     continue;
                 };
-                let head =
-                    String::from_utf8_lossy(&self.obfs_buf[..pos])
-                        .into_owned();
-                if !head.starts_with("HTTP/") {
-                    return Err(format!(
-                        "snell obfs http 响应头不符：{}",
-                        &head[..head.len().min(40)]
-                    ));
-                }
+                validate_obfs_response_head(&self.obfs_buf[..pos])?;
                 let rest = self.obfs_buf.split_off(pos + 4);
                 self.obfs_buf.clear();
                 self.obfs_pending = false;
@@ -1230,16 +1266,20 @@ fn reuse_pool() -> &'static std::sync::Mutex<
 }
 
 fn pool_key(cfg: &NodeConfig) -> String {
-    // shadow-tls 参数不同即不同包装流，须进池 key 防串话。
-    format!(
-        "{}:{}:{}:{}:{}:{}",
-        cfg.host,
-        cfg.port,
-        cfg.psk.len(),
-        cfg.shadow_tls_password,
-        cfg.shadow_tls_sni,
-        cfg.shadow_tls_version
-    )
+    // 池 key 哈希全部相关配置：此前只含 host/port/psk
+    // 长度/shadow 明文，同长度不同 psk、version/mode、
+    // obfs/obfs-host/obfs-uri、underlying 前置链不同都会
+    // 串话复用错流（且 shadow 密码明文进 key）。现对完整
+    // NodeConfig 的 Debug 表示（递归含 underlying 与全部
+    // 字段）做 SHA-256，key 只存哈希、不含任何明文凭据；
+    // 无关字段不同至多少命中一次池，不会串话。
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("{cfg:?}").as_bytes());
+    let mut key = String::with_capacity(64);
+    for byte in digest {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
 }
 
 fn pool_take(cfg: &NodeConfig) -> Option<SnellStream> {
@@ -1261,6 +1301,15 @@ fn pool_take(cfg: &NodeConfig) -> Option<SnellStream> {
 }
 
 fn pool_put(cfg: &NodeConfig, stream: SnellStream) {
+    // 回池断言无残留：debug 构建直接断言暴露逻辑错误，
+    // release 构建丢弃该流（drop 关连接）绝不串话复用。
+    debug_assert!(
+        stream.is_clean_for_reuse(),
+        "snell reuse 回池流有残留数据，不得复用"
+    );
+    if !stream.is_clean_for_reuse() {
+        return;
+    }
     if let Ok(mut pool) = reuse_pool().lock() {
         // 总量上限 32 条（每节点 8 条）：多节点轮换时池不无界
         // 占用连接与缓冲；入池时顺带清过期条目。
@@ -1443,12 +1492,19 @@ pub async fn run_tcp(
                             return Ok(());
                         }
                         Some(list) => {
-                            for payload in list {
+                            let mut iter = list.into_iter().peekable();
+                            while let Some(payload) = iter.next() {
                                 if payload.is_empty() {
                                     // 零帧 = 对端半关闭（reuse 语义）；
-                                    // 本端也已半关闭时流干净回池。
+                                    // 本端也已半关闭且零帧后无尾随
+                                    // payload 时流才干净回池（尾随
+                                    // 数据说明对端未按 reuse 语义
+                                    // 收尾，丢弃不复用）。
                                     sink(conn_id, Event::Closed);
-                                    if cfg.reuse && write_closed {
+                                    if cfg.reuse
+                                        && write_closed
+                                        && iter.peek().is_none()
+                                    {
                                         pool_put(&cfg, stream);
                                     }
                                     return Ok(());
@@ -1464,6 +1520,53 @@ pub async fn run_tcp(
     .await;
     if let Err(e) = result {
         sink(conn_id, Event::Error(e));
+    }
+}
+
+/// UDP 首帧回复剥离状态机：服务端可能先发 1B tunnel
+/// 回复（REPLY_TUNNEL=0），且与首个数据报同帧到达
+/// （payload = [0, hostlen, host, ...]）。此前只剥离
+/// payload 恰为 [0] 的情形，同帧时 0 被当 hostlen=0
+/// 报错终止会话。hostlen=0 本身非法，故首字节 0 可
+/// 无歧义判定为回复字节；首字节非 0 则无回复、直接
+/// 按数据报解析。回复字节与数据报跨帧拆分同样处理。
+struct UdpReplyStripper {
+    reply_pending: bool,
+    plain_buf: Vec<u8>,
+}
+
+impl UdpReplyStripper {
+    fn new() -> Self {
+        Self {
+            reply_pending: true,
+            plain_buf: Vec::new(),
+        }
+    }
+
+    /// 喂入一个明文 payload，产出完整数据报 payload 列表。
+    fn feed(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        if payload.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.plain_buf.extend_from_slice(payload);
+        if self.reply_pending {
+            // plain_buf 非空（刚 extend 且 payload 非空）。
+            if self.plain_buf[0] == REPLY_TUNNEL {
+                self.plain_buf.drain(..1);
+            }
+            self.reply_pending = false;
+        }
+        let mut out = Vec::new();
+        loop {
+            match parse_udp_response(&self.plain_buf)? {
+                Some((_h, _p, data, used)) => {
+                    self.plain_buf.drain(..used);
+                    out.push(data);
+                }
+                None => break,
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1483,8 +1586,7 @@ pub async fn run_udp(
         let port = if cfg.udp_port != 0 { cfg.udp_port } else { cfg.port };
         let mut stream = open_stream(&cfg, port, &header).await?;
         sink(conn_id, Event::Connected);
-        let mut plain_buf: Vec<u8> = Vec::new();
-        let mut first_chunk = true;
+        let mut stripper = UdpReplyStripper::new();
         loop {
             tokio::select! {
                 payload = rx.recv() => {
@@ -1506,24 +1608,13 @@ pub async fn run_udp(
                         }
                         Some(list) => {
                             for payload in list {
-                                if payload.is_empty() {
-                                    continue;
-                                }
-                                // 容忍服务端先发 1B tunnel 回复。
-                                if first_chunk && payload == [REPLY_TUNNEL] {
-                                    first_chunk = false;
-                                    continue;
-                                }
-                                first_chunk = false;
-                                plain_buf.extend_from_slice(&payload);
-                                loop {
-                                    match parse_udp_response(&plain_buf)? {
-                                        Some((_h, _p, data, used)) => {
-                                            plain_buf.drain(..used);
-                                            sink(conn_id, Event::UdpData(bytes::Bytes::from(data)));
-                                        }
-                                        None => break,
-                                    }
+                                for data in stripper.feed(&payload)? {
+                                    sink(
+                                        conn_id,
+                                        Event::UdpData(
+                                            bytes::Bytes::from(data),
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -1681,6 +1772,150 @@ mod v6_tests {
         assert_eq!(outer.encode(b"plain").unwrap(), b"plain".to_vec());
         assert_eq!(outer.feed(b"plain").unwrap(), vec![b"plain".to_vec()]);
         let cfg = v6_cfg("unsafe-raw", "placeholder-psk-16", "");
+        assert!(ensure_connectable(&cfg).is_ok());
+    }
+    #[test]
+    fn pool_key_hashes_all_relevant_config() {
+        let base = v6_cfg("default", "placeholder-psk-16", "");
+        let key = pool_key(&base);
+        assert_eq!(key, pool_key(&base.clone()));
+        // key 只存哈希，不含明文 psk。
+        assert!(!key.contains("placeholder"), "{key}");
+        // 同长度不同 psk 不串话（此前只含 psk.len()）。
+        let mut other = base.clone();
+        other.psk = "placeholder-psk-99".into();
+        assert_eq!(other.psk.len(), base.psk.len());
+        assert_ne!(key, pool_key(&other));
+        // version / mode 不同不串话。
+        let mut other = base.clone();
+        other.snell_version = 5;
+        assert_ne!(key, pool_key(&other));
+        let mut other = base.clone();
+        other.mode = "unshaped".into();
+        assert_ne!(key, pool_key(&other));
+        // obfs 三件套不同不串话。
+        for mutate in [
+            |c: &mut NodeConfig| c.obfs = "http".into(),
+            |c: &mut NodeConfig| c.obfs_host = "example.com".into(),
+            |c: &mut NodeConfig| c.obfs_uri = "/x".into(),
+        ] {
+            let mut other = base.clone();
+            mutate(&mut other);
+            assert_ne!(key, pool_key(&other));
+        }
+        // underlying 前置不同不串话。
+        let mut other = base.clone();
+        other.underlying = Some(Box::new(v6_cfg(
+            "default",
+            "placeholder-psk-16",
+            "",
+        )));
+        assert_ne!(key, pool_key(&other));
+        // shadow-tls 参数不同不串话。
+        for mutate in [
+            |c: &mut NodeConfig| {
+                c.shadow_tls_password = "pw-a".into()
+            },
+            |c: &mut NodeConfig| {
+                c.shadow_tls_sni = "example.com".into()
+            },
+            |c: &mut NodeConfig| c.shadow_tls_version = 3,
+        ] {
+            let mut other = base.clone();
+            mutate(&mut other);
+            assert_ne!(key, pool_key(&other));
+        }
+    }
+
+    #[test]
+    fn udp_reply_byte_same_frame_as_datagram() {
+        let datagram = udp_response("8.8.8.8", 53, b"answer");
+        // 回复字节与数据报同帧：此前 hostlen=0 报错。
+        let mut stripper = UdpReplyStripper::new();
+        let mut frame = vec![REPLY_TUNNEL];
+        frame.extend_from_slice(&datagram);
+        assert_eq!(
+            stripper.feed(&frame).unwrap(),
+            vec![b"answer".to_vec()]
+        );
+        // 回复字节单独一帧、数据报随后。
+        let mut stripper = UdpReplyStripper::new();
+        assert!(stripper.feed(&[REPLY_TUNNEL]).unwrap().is_empty());
+        assert_eq!(
+            stripper.feed(&datagram).unwrap(),
+            vec![b"answer".to_vec()]
+        );
+        // 回复字节 + 数据报前半同帧，后半下一帧。
+        let mut stripper = UdpReplyStripper::new();
+        let mut frame = vec![REPLY_TUNNEL];
+        frame.extend_from_slice(&datagram[..3]);
+        assert!(stripper.feed(&frame).unwrap().is_empty());
+        assert_eq!(
+            stripper.feed(&datagram[3..]).unwrap(),
+            vec![b"answer".to_vec()]
+        );
+        // 无回复字节：首帧直接是数据报。
+        let mut stripper = UdpReplyStripper::new();
+        assert_eq!(
+            stripper.feed(&datagram).unwrap(),
+            vec![b"answer".to_vec()]
+        );
+        // 后续数据报首字节不再剥离（hostlen 非零正常解析）。
+        assert_eq!(
+            stripper.feed(&datagram).unwrap(),
+            vec![b"answer".to_vec()]
+        );
+    }
+
+    #[test]
+    fn obfs_header_actual_port_and_crlf_rejected() {
+        let mut cfg = v6_cfg("default", "placeholder-psk-16", "http");
+        cfg.snell_version = 5;
+        cfg.obfs_host = "example.com".into();
+        // 实际拨号端口（UDP udp_port）进 Host 头，非 cfg.port。
+        let head = obfs_http_header(&cfg, 9999, 42).unwrap();
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.contains("Host: example.com:9999\r\n"), "{head}");
+        assert!(!head.contains(":8443"), "{head}");
+        // CR/LF 注入拒绝。
+        cfg.obfs_host = "example.com\r\nInjected: 1".into();
+        assert!(obfs_http_header(&cfg, 9999, 42).is_err());
+        cfg.obfs_host = "example.com".into();
+        cfg.obfs_uri = "/x HTTP/1.1\r\nInjected: 1".into();
+        assert!(obfs_http_header(&cfg, 9999, 42).is_err());
+        // 响应头 CRLF 校验。
+        assert!(validate_obfs_response_head(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket"
+        )
+        .is_ok());
+        assert!(validate_obfs_response_head(
+            b"HTTP/1.1 101 Switching\nUpgrade: websocket"
+        )
+        .is_err());
+        assert!(validate_obfs_response_head(b"GARBAGE\r\nX: y").is_err());
+    }
+
+    #[test]
+    fn v6_default_wording_experimental_and_ensure() {
+        let err = SnellV6Error {
+            mode: SnellV6Mode::Default,
+        }
+        .to_string();
+        assert!(err.contains("实验性"), "{err}");
+        assert!(err.contains("尽力兼容"), "{err}");
+        assert!(err.contains("未与真实 v6 服务端实测"), "{err}");
+        let err = SnellV6Error {
+            mode: SnellV6Mode::Unshaped,
+        }
+        .to_string();
+        assert!(err.contains("实验性"), "{err}");
+        assert!(!err.contains("缺：）"), "{err}");
+        // ensure_connectable 只校验参数：unsafe-raw+reuse
+        // 拒绝，其余 mode 放行（不构造编码器跑 Argon2）。
+        let mut cfg = v6_cfg("unsafe-raw", "placeholder-psk-16", "");
+        cfg.reuse = true;
+        assert!(ensure_connectable(&cfg).is_err());
+        cfg.reuse = false;
         assert!(ensure_connectable(&cfg).is_ok());
     }
 }

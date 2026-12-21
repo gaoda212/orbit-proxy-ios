@@ -688,8 +688,10 @@ public enum NodeURI {
         for (key, value) in query {
             let normalized = key.replacingOccurrences(
                 of: "_", with: "-")
-            if ["test-url", "underlying-proxy", "interface",
-                "udp-relay"].contains(normalized) {
+            // 通用键不加 ts- 前缀（与 SurgeParser 内联/
+            // 段合并同一口径，含 block-quic/ip-version）。
+            if SurgeParser.tailscaleCommonKeys
+                .contains(normalized) {
                 options[normalized] = value
             } else if !value.isEmpty {
                 options["ts-" + normalized] = value

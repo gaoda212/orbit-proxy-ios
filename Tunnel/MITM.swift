@@ -2866,7 +2866,10 @@ final class MITMSession: @unchecked Sendable {
                     try await consumeTrailers(reader: reader)
                     return body
                 }
-                guard body.count + size <= cap else {
+                // 减法比较防 body.count + size 溢出陷阱
+                // （size 已由 parseChunkSize 钳制上限）。
+                guard body.count <= cap,
+                      size <= cap - body.count else {
                     throw MITMError.http("chunked body 超过收集上限 \(cap)")
                 }
                 body += try await reader.readExact(size)
@@ -2941,11 +2944,17 @@ final class MITMSession: @unchecked Sendable {
         return try parseChunkSize(line)
     }
 
+    /// 单 chunk 上限：收集路径另有更小的 cap；流式转发/
+    /// 丢弃路径靠此上限防 size + 2 溢出陷阱与伪造巨型
+    /// chunk 无限等待。64MiB 远超正常 chunk 大小。
+    private static let maxChunkSize = 64 * 1024 * 1024
+
     private func parseChunkSize(_ line: Data) throws -> Int {
         let text = String(decoding: line, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let hex = text.split(separator: ";").first.map(String.init) ?? ""
-        guard let size = Int(hex, radix: 16), size >= 0 else {
+        guard let size = Int(hex, radix: 16),
+              size >= 0, size <= Self.maxChunkSize else {
             throw MITMError.http("chunk 大小无效：\(text)")
         }
         return size
