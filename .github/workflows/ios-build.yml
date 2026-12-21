@@ -43,7 +43,8 @@ jobs:
     permissions:
       contents: write
     env:
-      TUN2SOCKS_ENABLED: ${{ (github.ref_type == 'tag' || inputs.enable_tun2socks) && '1' || '0' }}
+      TUN2SOCKS_ENABLED: ${{ (github.event_name != 'workflow_dispatch' || inputs.enable_tun2socks) && '1' || '0' }}
+      ORBIT_REQUIRE_BUNDLED_DATA: '1'
       RUST_PROTOCOLS_ENABLED: '1'
       PACKAGE_IPA: ${{ (github.ref_type == 'tag' || inputs.package_ipa) && '1' || '0' }}
     steps:
