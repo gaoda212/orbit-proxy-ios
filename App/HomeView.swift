@@ -151,7 +151,7 @@ struct HomeView: View {
             }
             .orbitListStyle(accent: vpn.isOn ? OrbitTheme.success
                                              : OrbitTheme.accent)
-            .navigationTitle("Orbit")
+            .navigationTitle("首页")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     // 与策略页「+」同名同序（新增/导入/订阅），

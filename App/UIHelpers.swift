@@ -127,6 +127,8 @@ struct OrbitCapsuleButton: View {
         // glassEffect（每块玻璃都是一次模糊合成，滚动时最贵）；
         // 玻璃只留关键层（大连接卡/分段/工具栏/整行主次按钮）。
         // 尺寸规范不变：胶囊高 32。
+        .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+        .contentShape(Rectangle())
         .background {
             Capsule().fill(prominent
                            ? (tint ?? OrbitTheme.accent)
@@ -1270,7 +1272,7 @@ struct OrbitGlassSegmentedControl: View {
                     .foregroundStyle(selection == index
                                      ? Color.white : Color.primary)
                     .frame(maxWidth: .infinity,
-                           minHeight: OrbitButtonMetrics.segmentedHeight)
+                           minHeight: OrbitButtonMetrics.segmentedHeight - 8)
                     .background {
                         if selection == index {
                             Capsule().fill(tint.gradient)
