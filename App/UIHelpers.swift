@@ -6,16 +6,18 @@ import UIKit
 // 原则：
 // - 只用系统原生组件与材质：TabView / NavigationStack / List / Form /
 //   toolbar / sheet / searchable 在 iOS 26 SDK 下由系统自动套 Liquid Glass；
-//   自定义功能层（电源按钮、流量卡、延迟胶囊、空状态图标）走
-//   LiquidGlass.swift 的 glassEffect 封装，低版本回退 ultraThinMaterial。
+//   自定义玻璃只留功能层（电源钮、模式分段、工具栏图标钮、整行
+//   主/次按钮），走 LiquidGlass.swift 封装，低版本回退材质。
+//   信息卡/磁贴/胶囊/徽标一律平涂：成排玻璃逐帧模糊合成是
+//   滑动卡顿主因，信息层不需要玻璃。
 // - 不自绘仿玻璃（无贴图、无假高光渐变冒充玻璃）；图标徽标用 iOS
 //   设置式实色圆角方块，曲线是数据绘图，均与玻璃层分工明确。
 // - 颜色全部语义化：系统 grouped 背景、secondary 文字、固定语义色
 //   （下行绿 / 上行橙 / 成功绿 / 警告橙 / 失败红 / 主题靛蓝），
 //   深浅色自动适配，不写死黑白。
 // - 圆角三档：卡片 20、行内徽标胶囊、图标徽标 8；间距以 4 的倍数递进。
-// - 动画只用 iOS 16 可用 API（spring / easeInOut / numericText），
-//   并尊重「减弱动态效果」。
+// - 动画只留按压反馈一处短动画；无常驻呼吸、无数字滚动、
+//   无整屏渐变动画（持续合成 = 持续掉帧与耗电）。
 
 /// 全 App 共享的视觉常量。
 enum OrbitTheme {
@@ -58,20 +60,17 @@ enum OrbitButtonMetrics {
 }
 
 extension View {
-    /// 主按钮：整行、等高 50、液态玻璃 prominent。
+    /// 主按钮：整行、等高 50、着色液态玻璃 + 白字。
+    /// 不用 .buttonStyle(.glassProminent)：系统按钮样式会在
+    /// 标签外再加内边距，实际高度超出五档口径且随系统版本
+    /// 漂移；plain + glassEffect 形状与 frame 严格等高。
     func orbitPrimaryButton() -> some View {
-        font(.body.weight(.semibold))
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, minHeight: OrbitButtonMetrics.primaryHeight)
-            .liquidGlassButtonStyle(prominent: true)
+        modifier(OrbitFullWidthButton(prominent: true))
     }
 
-    /// 次按钮：整行、等高 44、液态玻璃普通。
+    /// 次按钮：整行、等高 44、普通液态玻璃 + 主题色字。
     func orbitSecondaryButton() -> some View {
-        font(.body.weight(.semibold))
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, minHeight: OrbitButtonMetrics.secondaryHeight)
-            .liquidGlassButtonStyle()
+        modifier(OrbitFullWidthButton(prominent: false))
     }
 
     /// 胶囊菜单标签：与 OrbitCapsuleButton 同尺寸（高 32、
@@ -79,7 +78,7 @@ extension View {
     /// Menu 的 label 使用（Menu 不能直接套 OrbitCapsuleButton）。
     /// 列表内不再逐个上 liquidGlassCapsule：每块玻璃都是一次
     /// 模糊合成，组头/过滤行数量一多滑动就掉帧；玻璃只留
-    /// 大连接卡、分段控件、工具栏与整行主次按钮等关键层。
+    /// 电源钮、分段控件、工具栏与整行主次按钮等功能层。
     func orbitCapsuleLabel(tint: Color = OrbitTheme.accent) -> some View {
         font(.footnote.weight(.semibold))
             .lineLimit(1)
@@ -88,7 +87,39 @@ extension View {
             .frame(height: OrbitButtonMetrics.capsuleHeight)
             .foregroundStyle(tint)
             .background(Capsule().fill(tint.opacity(0.14)))
-            .contentShape(Capsule())
+            // 视觉胶囊 32，命中区放大到 44（背景在放大前
+            // 已定型，不会被撑高）。
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+            .contentShape(Rectangle())
+    }
+}
+
+/// 整行主/次按钮实现（见 orbitPrimaryButton 注释）：
+/// 高度严格等于五档口径，禁用时整体降透明度
+/// （.plain 样式本身不处理禁用外观）。
+private struct OrbitFullWidthButton: ViewModifier {
+    let prominent: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content
+            .font(.body.weight(.semibold))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity,
+                   minHeight: prominent
+                       ? OrbitButtonMetrics.primaryHeight
+                       : OrbitButtonMetrics.secondaryHeight)
+            .foregroundStyle(prominent ? Color.white
+                                       : OrbitTheme.accent)
+            .liquidGlassRounded(
+                cornerRadius: OrbitButtonMetrics.cornerRadius,
+                tint: OrbitTheme.accent, interactive: true,
+                tintOpacity: prominent ? 0.85 : 0.12)
+            .contentShape(RoundedRectangle(
+                cornerRadius: OrbitButtonMetrics.cornerRadius,
+                style: .continuous))
+            .buttonStyle(.plain)
+            .opacity(isEnabled ? 1 : 0.45)
     }
 }
 
@@ -102,6 +133,16 @@ struct OrbitCapsuleButton: View {
     var height: CGFloat = OrbitButtonMetrics.capsuleHeight
     let action: () -> Void
 
+    /// 高度归一到五档：只认胶囊 32 与次按钮 44 两档，
+    /// 调用处传任意值也不会长出第六种尺寸。
+    private var tierHeight: CGFloat {
+        height >= OrbitButtonMetrics.secondaryHeight
+            ? OrbitButtonMetrics.secondaryHeight
+            : OrbitButtonMetrics.capsuleHeight
+    }
+
+    @Environment(\.isEnabled) private var isEnabled
+
     var body: some View {
         Button(action: action) {
             HStack(spacing: 4) {
@@ -111,39 +152,39 @@ struct OrbitCapsuleButton: View {
                 Text(title)
             }
             // 字号随档位：胶囊档 footnote；空状态借次按钮档
-            // 高度时同步升到 body，与整行次按钮同口径，
-            // 不出现「44 高、footnote 小字」的尺寸不一致。
-            .font(height >= OrbitButtonMetrics.secondaryHeight
+            // 高度时同步升到 body，与整行次按钮同口径。
+            .font(tierHeight >= OrbitButtonMetrics.secondaryHeight
                   ? .body.weight(.semibold)
                   : .footnote.weight(.semibold))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 12)
-            .frame(height: height)
+            .frame(height: tierHeight)
+            // 平涂着色胶囊（行内小按钮成排出现，不逐个上
+            // 玻璃）。背景必须在命中区放大之前定型：旧版
+            // 背景在 frame(minHeight: 44) 之后，胶囊被撑成
+            // 44 高，与 32 档口径不符，是按钮大小不一的来源。
+            .background(Capsule().fill(prominent
+                ? (tint ?? OrbitTheme.accent)
+                : (tint ?? OrbitTheme.accent).opacity(0.14)))
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(prominent ? Color.white : (tint ?? OrbitTheme.accent))
-        // 行内/组头小按钮数量多：用平涂着色胶囊代替逐个
-        // glassEffect（每块玻璃都是一次模糊合成，滚动时最贵）；
-        // 玻璃只留关键层（大连接卡/分段/工具栏/整行主次按钮）。
-        // 尺寸规范不变：胶囊高 32。
-        .frame(minHeight: OrbitButtonMetrics.iconHitSize)
-        .contentShape(Rectangle())
-        .background {
-            Capsule().fill(prominent
-                           ? (tint ?? OrbitTheme.accent)
-                           : (tint ?? OrbitTheme.accent).opacity(0.14))
-        }
+        .opacity(isEnabled ? 1 : 0.45)
         .accessibilityLabel(title)
     }
 }
 
-/// 图标按钮：36×36 液态玻璃圆，工具栏外行内用。
+/// 图标按钮：视觉 36×36 平涂圆、命中 44×44，行内用
+/// （成排出现不上玻璃；工具栏图标钮才用玻璃版标签）。
 struct OrbitIconButton: View {
     let systemImage: String
     let label: String
     var tint: Color? = nil
     let action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button(action: action) {
@@ -162,6 +203,7 @@ struct OrbitIconButton: View {
         .frame(width: OrbitButtonMetrics.iconHitSize,
                height: OrbitButtonMetrics.iconHitSize)
         .contentShape(Rectangle())
+        .opacity(isEnabled ? 1 : 0.45)
         .accessibilityLabel(label)
     }
 }
@@ -181,26 +223,42 @@ extension View {
 
     /// 页面背景：系统 grouped 底色 + 顶部一抹极淡的主题色氛围光。
     /// 氛围光只是给液态玻璃一个可折射的底，不冒充玻璃本身；
-    /// 深色模式下自动降低强度。accent 变化（如连接成功变绿）时平滑过渡。
+    /// 深色模式下自动降低强度；accent 变化直接切换不动画。
     func orbitPageBackground(accent: Color = OrbitTheme.accent) -> some View {
         modifier(OrbitPageBackground(accent: accent))
     }
 
     /// List / Form 统一外观：insetGrouped + 氛围背景。
     /// 行背景保持系统 secondarySystemGroupedBackground（深浅色自适应），
-    /// 玻璃卡行由调用处自行 listRowBackground(.clear)。
+    /// 平涂卡行由调用处自行 listRowBackground(.clear)。
     func orbitListStyle(accent: Color = OrbitTheme.accent) -> some View {
         listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .orbitPageBackground(accent: accent)
     }
 
-    /// 功能层卡片：液态玻璃圆角矩形（iOS 26）/ 材质回退（低版本）
-    /// + 一层极淡投影托起层级。应在 padding 之后调用。
+    /// 信息卡片：平涂圆角矩形 + 可选淡着色 + 细描边。
+    /// 卡片不可点按、且在列表/宫格里成排出现，不上玻璃/
+    /// 材质/投影（逐卡模糊与离屏渲染是滑动掉帧来源）；
+    /// 玻璃只留可交互的功能层。应在 padding 之后调用。
     func orbitCard(tint: Color? = nil) -> some View {
-        // 不叠投影：卡片在列表/宫格里数量多，shadow 是逐卡
-        // 离屏渲染；玻璃/材质本身已有层级分离。
-        liquidGlassRounded(cornerRadius: OrbitTheme.cardRadius, tint: tint)
+        background {
+            ZStack {
+                RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
+                                 style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                if let tint {
+                    RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
+                                     style: .continuous)
+                        .fill(tint.opacity(0.22))
+                }
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
+                             style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+        }
     }
 
     /// 选中行背景：主题色淡染；未选中恢复系统行底色（深浅色自适应）。
@@ -221,22 +279,14 @@ private struct OrbitPageBackground: ViewModifier {
             .background {
                 ZStack {
                     Color(uiColor: .systemGroupedBackground)
-                    // 顶部渐变氛围带：给玻璃层一个可折射的彩色底
-                    // （仍只是氛围，不冒充玻璃本身）。只留两层
-                    // 全屏渐变：旧版四层径向渐变在滚动时逐帧
-                    // 全屏合成，是滑动掉帧的来源之一；也不再对
-                    // accent 做整屏渐变动画（连接状态切换时
-                    // 0.6 秒全屏重绘），直接切换。
+                    // 只留一层顶部线性氛围带，给功能层玻璃一个
+                    // 可折射的彩色底。旧版多层径向渐变全屏合成
+                    // 是滑动掉帧来源；accent 变化直接切换，
+                    // 不做整屏渐变动画。
                     LinearGradient(
-                        colors: [accent.opacity(colorScheme == .dark ? 0.34 : 0.22),
-                                 Color.teal.opacity(colorScheme == .dark ? 0.18 : 0.10),
+                        colors: [accent.opacity(colorScheme == .dark ? 0.28 : 0.16),
                                  .clear],
-                        startPoint: .topLeading, endPoint: .center)
-                    RadialGradient(
-                        colors: [accent.opacity(colorScheme == .dark ? 0.30 : 0.18),
-                                 .clear],
-                        center: .topTrailing,
-                        startRadius: 0, endRadius: 460)
+                        startPoint: .top, endPoint: .center)
                 }
                 .ignoresSafeArea()
             }
@@ -305,7 +355,7 @@ struct OrbitIconBadge: View {
             .background(
                 RoundedRectangle(cornerRadius: OrbitTheme.iconBadgeRadius,
                                  style: .continuous)
-                    .fill(tint.gradient)
+                    .fill(tint)
             )
             .accessibilityHidden(true)
     }
@@ -360,38 +410,18 @@ struct OrbitSectionHeader: View {
     }
 }
 
-/// 状态圆点：连接中等状态可带呼吸光晕（尊重减弱动态效果）。
+/// 状态圆点：静态圆点。pulsing 参数保留兼容既有调用，
+/// 但不再做呼吸动画——常驻 repeatForever 让每一页都持续
+/// 合成，状态已由颜色与文案表达，不需要动。
 struct OrbitStatusDot: View {
     let color: Color
     var pulsing = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase = false
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(color.opacity(0.35))
-                .frame(width: 9, height: 9)
-                .scaleEffect(phase ? 2.1 : 1)
-                .opacity(phase ? 0 : 1)
-            Circle()
-                .fill(color)
-                .frame(width: 9, height: 9)
-        }
-        .frame(width: 9, height: 9)
-        .onAppear { restart() }
-        // 页面不可见时停掉常驻呼吸动画，避免后台持续合成。
-        .onDisappear { phase = false }
-        .onChange(of: pulsing) { _ in restart() }
-        .accessibilityHidden(true)
-    }
-
-    private func restart() {
-        phase = false
-        guard pulsing, !reduceMotion else { return }
-        withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) {
-            phase = true
-        }
+        Circle()
+            .fill(color)
+            .frame(width: 9, height: 9)
+            .accessibilityHidden(true)
     }
 }
 
@@ -403,7 +433,7 @@ struct OrbitPressButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
             .opacity(configuration.isPressed ? 0.88 : 1)
-            .animation(.spring(response: 0.28, dampingFraction: 0.72),
+            .animation(.easeOut(duration: 0.12),
                        value: configuration.isPressed)
     }
 }
@@ -425,7 +455,6 @@ struct LatencyPill: View, Equatable {
                     Text("—").foregroundStyle(.secondary)
                 }
             }
-            .contentTransition(.numericText())
         }
         .font(.caption.monospacedDigit().weight(.semibold))
         .padding(.horizontal, 8)
@@ -461,7 +490,7 @@ struct LatencyBar: View {
             Capsule().fill(Color.secondary.opacity(0.16))
             if ms != nil {
                 Capsule()
-                    .fill(latencyColor(ms ?? 0).gradient)
+                    .fill(latencyColor(ms ?? 0))
                     .frame(width: width * fraction)
             }
         }
@@ -681,7 +710,7 @@ struct PolicyPill: View {
     }
 }
 
-/// 空状态占位：玻璃圆图标 + 标题 + 说明 + 可选行动按钮。
+/// 空状态占位：平涂圆图标 + 标题 + 说明 + 可选行动按钮。
 /// 放在 List 里时自动去掉行背景与分隔线，像系统空状态一样浮在背景上。
 struct EmptyStateView: View {
     let systemImage: String
@@ -703,7 +732,8 @@ struct EmptyStateView: View {
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(tint)
                 .frame(width: 64, height: 64)
-                .liquidGlassCircle(tint: tint.opacity(0.45))
+                // 装饰图标不上玻璃（不可点按的功能层之外）。
+                .background(Circle().fill(tint.opacity(0.14)))
             Text(title)
                 .font(.headline)
                 .multilineTextAlignment(.center)
@@ -753,7 +783,7 @@ struct OrbitShowMoreButton: View {
     var body: some View {
         Button(action: action) {
             Text("显示更多（已显示 \(shown) / \(total)）")
-                .font(.subheadline.weight(.semibold))
+                .font(.body.weight(.semibold))
                 .lineLimit(1)
                 .frame(maxWidth: .infinity,
                        minHeight: OrbitButtonMetrics.secondaryHeight)
@@ -979,7 +1009,7 @@ enum OrbitPanelIcon {
     }
 }
 
-/// 首页流量等指标卡：图标徽标 + 大数值（数字滚动过渡）+ 速率明细。
+/// 指标卡：图标徽标 + 大数值 + 明细（平涂信息卡）。
 struct StatCard: View {
     let title: String
     let value: String
@@ -999,18 +1029,14 @@ struct StatCard: View {
                 .font(.system(.title2, design: .rounded).weight(.bold).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.65)
-                .contentTransition(.numericText())
-            Text(detail)
+                Text(detail)
                 .font(.caption.monospacedDigit().weight(.medium))
                 .foregroundStyle(tint)
                 .lineLimit(1)
-                .contentTransition(.numericText())
-        }
+            }
         .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
         .padding(14)
-        // iOS 26 液态玻璃卡（轻着色），低版本材质回退，见 LiquidGlass.swift。
         .orbitCard(tint: tint.opacity(0.35))
-        .animation(.easeInOut(duration: 0.35), value: value)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title) \(value)，\(detail)")
     }
@@ -1033,10 +1059,7 @@ struct RateSparkline: View, Equatable {
                 gridLines(size: geo.size)
                 if downloadPoints.count > 1 {
                     areaPath(points: downloadPoints, size: geo.size)
-                        .fill(LinearGradient(
-                            colors: [OrbitTheme.download.opacity(0.22),
-                                     OrbitTheme.download.opacity(0.02)],
-                            startPoint: .top, endPoint: .bottom))
+                        .fill(OrbitTheme.download.opacity(0.12))
                     smoothPath(points: downloadPoints)
                         .stroke(OrbitTheme.download,
                                 style: StrokeStyle(lineWidth: 2.5,
@@ -1051,11 +1074,8 @@ struct RateSparkline: View, Equatable {
             }
         }
         .frame(height: height)
-        // 采样每 2 秒一帧、动画 0.45 秒插值即可（远低于
-        // 10fps 上限）；动画键用末采样 id，不再每次 body
-        // 分配速率数组。页面不可见时父级轮询已停，零重绘。
-        .animation(.easeInOut(duration: 0.45),
-                   value: samples.last?.id)
+        // 无插值动画：采样每 2 秒一帧直接重绘一帧即可，
+        // 动画插值是每帧 Path 重算 + 合成。
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("速率曲线")
         .accessibilityValue(samples.last.map {
@@ -1132,9 +1152,8 @@ struct RateSparkline: View, Equatable {
     }
 }
 
-/// 编辑页液态玻璃头卡：图标 + 标题 + 副标题，功能层玻璃
-/// （iOS 26 glassEffect，低版本 ultraThinMaterial 回退）。
-/// 新增的全部编辑界面统一用它开场，避免普通表单堆砌感。
+/// 编辑页头卡：图标 + 标题 + 副标题，平涂信息卡
+/// （orbitCard）。全部编辑界面统一用它开场。
 struct OrbitEditorHeader: View {
     let systemImage: String
     let title: String
@@ -1147,7 +1166,7 @@ struct OrbitEditorHeader: View {
                 .font(.title2.weight(.semibold))
                 .foregroundStyle(tint)
                 .frame(width: 48, height: 48)
-                // 卡片本身已是玻璃层，图标不再叠第二层玻璃。
+                // 图标平涂圆底，与卡体分层。
                 .background(Circle().fill(tint.opacity(0.16)))
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
@@ -1172,15 +1191,14 @@ struct OrbitEditorHeader: View {
     }
 }
 
-// MARK: - 可发现性组件（快捷宫格 / 玻璃分段 / 大玻璃圆钮）
+// MARK: - 可发现性组件（宫格磁贴 / 玻璃分段 / 玻璃圆钮）
 //
-// 真机反馈「编辑入口藏太深、和旧版没区别」后的统一整改件：
-// 首页快捷入口、配置页编辑宫格共用 OrbitGlassActionTile；
+// 配置页编辑宫格、诊断瓷砖共用 OrbitGlassActionTile（平涂）；
 // 出站模式与请求/运行日志共用 OrbitGlassSegmentedControl；
-// 策略/配置页右上新增入口共用 OrbitGlassPlusLabel。
-// 全部走 LiquidGlass.swift：iOS 26 真玻璃，低版本材质回退。
+// 各页右上新增入口共用 OrbitGlassPlusLabel。后两者是功能层
+// 玻璃（LiquidGlass.swift），磁贴成排出现只平涂。
 
-/// 玻璃快捷宫格磁贴：大玻璃圆图标 + 标题 + 副标题/计数。
+/// 宫格磁贴：平涂卡 + 图标圆 + 标题 + 副标题/计数。
 /// 本身不带动作，调用处套 Button / NavigationLink（.plain）。
 struct OrbitGlassActionTile: View {
     let title: String
@@ -1195,8 +1213,7 @@ struct OrbitGlassActionTile: View {
                 .font(.system(size: compact ? 19 : 22, weight: .semibold))
                 .foregroundStyle(tint)
                 .frame(width: compact ? 44 : 52, height: compact ? 44 : 52)
-                // 磁贴卡片已是玻璃层，图标圆不再叠玻璃
-                // （宫格一屏十余块双层玻璃是滚动重灾区）。
+                // 图标平涂圆底（宫格一屏十余块，不上玻璃）。
                 .background(Circle().fill(tint.opacity(0.16)))
             Text(title)
                 .font(compact ? .caption.weight(.semibold)
@@ -1223,8 +1240,8 @@ struct OrbitGlassActionTile: View {
     }
 }
 
-/// 醒目玻璃胶囊分段控件：整条玻璃胶囊 + 选中项着色实心胶囊，
-/// 比系统 segmented 大一号、带图标与可选计数徽标。
+/// 玻璃胶囊分段控件（功能层）：整条玻璃胶囊 + 选中项
+/// 着色实心胶囊，高 44、每项命中 44，带图标与计数徽标。
 /// 用于出站模式（规则/全局/直连）与请求记录/运行日志切换。
 struct OrbitGlassSegmentedControl: View {
     struct Item: Identifiable {
@@ -1242,10 +1259,7 @@ struct OrbitGlassSegmentedControl: View {
         HStack(spacing: 4) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 Button {
-                    withAnimation(.spring(response: 0.35,
-                                          dampingFraction: 0.82)) {
-                        selection = index
-                    }
+                    selection = index
                 } label: {
                     HStack(spacing: 5) {
                         if let systemImage = item.systemImage {
@@ -1271,31 +1285,32 @@ struct OrbitGlassSegmentedControl: View {
                     }
                     .foregroundStyle(selection == index
                                      ? Color.white : Color.primary)
+                    // 整段高 44 且每项命中高 44（分段档）；
+                    // 选中胶囊在背景内缩 4pt 呈现，不靠外层
+                    // padding 把命中区压到 36。
                     .frame(maxWidth: .infinity,
-                           minHeight: OrbitButtonMetrics.segmentedHeight - 8)
+                           minHeight: OrbitButtonMetrics.segmentedHeight)
                     .background {
                         if selection == index {
-                            Capsule().fill(tint.gradient)
-                                .shadow(color: tint.opacity(0.35),
-                                        radius: 6, y: 3)
+                            Capsule().fill(tint)
+                                .padding(.vertical, 4)
                         }
                     }
-                    .contentShape(Capsule())
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selection == index ? .isSelected : [])
             }
         }
-        .padding(4)
+        .padding(.horizontal, 4)
         .liquidGlassCapsule(tint: tint.opacity(0.22), interactive: true)
         .accessibilityElement(children: .contain)
     }
 }
 
-/// 工具栏次级图标标签（首页编辑、策略排序等）：与右上
-/// 玻璃「+」同为图标档 36×36 圆，避免同一工具栏一侧
-/// 36 玻璃圆、一侧裸小图标的尺寸不一致；次级用淡着色
-/// 玻璃 + 主题色符号，主操作「+」保持实心白符号。
+/// 工具栏次级图标标签：与右上玻璃「+」同为图标档
+/// （视觉 36、命中 44）；次级用淡着色玻璃 + 主题色符号，
+/// 主操作「+」保持实心白符号。
 struct OrbitToolbarIconLabel: View {
     let systemImage: String
     var tint: Color = OrbitTheme.accent
@@ -1308,13 +1323,16 @@ struct OrbitToolbarIconLabel: View {
                    height: OrbitButtonMetrics.iconSize)
             .liquidGlassCircle(tint: tint.opacity(0.35),
                                interactive: true)
+            // 视觉 36，命中放大到 44。
+            .frame(width: OrbitButtonMetrics.iconHitSize,
+                   height: OrbitButtonMetrics.iconHitSize)
+            .contentShape(Rectangle())
             .accessibilityHidden(true)
     }
 }
 
-/// 右上角玻璃圆形「+」标签（策略/配置页新增入口）：
-/// 图标档 36×36 着色玻璃圆 + 粗白加号（按钮五档口径，
-/// 工具栏命中区由系统放大），比系统小图标醒目。
+/// 右上角玻璃圆形「+」标签（各页新增入口）：图标档
+/// 视觉 36×36 着色玻璃圆 + 粗白加号，命中 44×44。
 struct OrbitGlassPlusLabel: View {
     var tint: Color = OrbitTheme.accent
 
@@ -1325,7 +1343,10 @@ struct OrbitGlassPlusLabel: View {
             .frame(width: OrbitButtonMetrics.iconSize,
                    height: OrbitButtonMetrics.iconSize)
             .liquidGlassCircle(tint: tint, interactive: true)
-            .shadow(color: tint.opacity(0.35), radius: 7, y: 3)
+            // 视觉 36，命中放大到 44；无投影（离屏渲染）。
+            .frame(width: OrbitButtonMetrics.iconHitSize,
+                   height: OrbitButtonMetrics.iconHitSize)
+            .contentShape(Rectangle())
             .accessibilityHidden(true)
     }
 }

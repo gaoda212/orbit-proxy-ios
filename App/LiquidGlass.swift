@@ -7,9 +7,13 @@ import SwiftUI
 //    sheet、searchable、List/Form、Menu、Picker 等）不做任何自绘仿玻璃处理，
 //    只要用 iOS 26 SDK（Xcode 26+）编译，系统会自动套用 Liquid Glass；
 //    用旧 SDK 编译或运行在旧系统上时则保持原有原生外观。
-// 2. 只有自定义的「功能层」元素（电源按钮、流量卡、延迟胶囊、测速按钮）
-//    才显式调用 iOS 26 的 glassEffect / GlassEffectContainer /
-//    .buttonStyle(.glass) 等 API，且全部收敛在本文件，调用处不散落 #available。
+// 2. 只有自定义的「功能层」元素才显式调用 iOS 26 的 glassEffect /
+//    GlassEffectContainer / .buttonStyle(.glass)：电源钮、出站模式
+//    分段、工具栏「+」/图标钮、整行主/次按钮。信息卡、磁贴、
+//    延迟胶囊、空状态图标等不可点按或成排出现的一律平涂
+//    （见 UIHelpers 的 orbitCard），不逐个上玻璃——每块玻璃都
+//    是一次背景模糊合成，成排出现是滑动掉帧主因。全部新 API
+//    收敛在本文件，调用处不散落 #available。
 // 3. 低版本（iOS 16–25）回退到 ultraThinMaterial + 细描边，功能与布局不变。
 //
 // 编译开关（关键）：
@@ -53,26 +57,29 @@ private func liquidGlassValue(tint: Color?, interactive: Bool) -> Glass {
 
 extension View {
 
-    /// 胶囊形液态玻璃（如延迟胶囊）。低版本回退 ultraThinMaterial 胶囊。
+    /// 胶囊形液态玻璃（如模式分段控件）。低版本回退 ultraThinMaterial 胶囊。
+    /// tintOpacity 只影响低版本回退的着色浓度（主按钮需浓到白字可读）。
     /// 应在 padding 等布局修饰之后调用，玻璃形状即为当前视图边界。
     @ViewBuilder
-    func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = false) -> some View {
+    func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = false,
+                            tintOpacity: Double = 0.14) -> some View {
         #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
         if #available(iOS 26, *) {
             glassEffect(liquidGlassValue(tint: tint, interactive: interactive), in: .capsule)
         } else {
-            materialFallback(in: Capsule(), tint: tint, tintOpacity: 0.14)
+            materialFallback(in: Capsule(), tint: tint, tintOpacity: tintOpacity)
         }
         #else
-        materialFallback(in: Capsule(), tint: tint, tintOpacity: 0.14)
+        materialFallback(in: Capsule(), tint: tint, tintOpacity: tintOpacity)
         #endif
     }
 
-    /// 圆角矩形液态玻璃（如流量卡）。低版本回退 ultraThinMaterial 圆角矩形。
+    /// 圆角矩形液态玻璃（如整行主/次按钮）。低版本回退 ultraThinMaterial。
     @ViewBuilder
     func liquidGlassRounded(cornerRadius: CGFloat = 20,
                             tint: Color? = nil,
-                            interactive: Bool = false) -> some View {
+                            interactive: Bool = false,
+                            tintOpacity: Double = 0.10) -> some View {
         #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
         if #available(iOS 26, *) {
             glassEffect(liquidGlassValue(tint: tint, interactive: interactive),
@@ -80,12 +87,12 @@ extension View {
         } else {
             materialFallback(in: RoundedRectangle(cornerRadius: cornerRadius,
                                                      style: .continuous),
-                             tint: tint, tintOpacity: 0.10)
+                             tint: tint, tintOpacity: tintOpacity)
         }
         #else
         materialFallback(in: RoundedRectangle(cornerRadius: cornerRadius,
                                                style: .continuous),
-                         tint: tint, tintOpacity: 0.10)
+                         tint: tint, tintOpacity: tintOpacity)
         #endif
     }
 

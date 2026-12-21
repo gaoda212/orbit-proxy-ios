@@ -29,20 +29,36 @@ struct SettingsView: View {
 
     private var appVersion: String { Self.cachedVersion }
 
+    /// 行日期格式化缓存（.formatted() 每次 body 新建 FormatStyle）。
+    private static let rowDateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .medium
+        return f
+    }()
+
     var body: some View {
         NavigationStack {
             List {
-                // 一级页只做目录：每行一个入口、入口名 = 目标页标题。
+                // 一级页只做目录，顺序固定（与文件头口径一致）：
+                // 连接与测速 > 证书与自动化 > 数据 >
+                // 当前网络与维护 > 关于。每行一个入口、
+                // 入口名 = 目标页标题，行内不用玻璃。
                 Section {
-                    hubLink("连接与测速", systemImage: "bolt.horizontal.fill", tint: .orange) {
+                    hubLink("连接与测速", subtitle: "按需连接、测速模式",
+                            systemImage: "bolt.horizontal.fill", tint: .orange) {
                         subpage("连接与测速") { connectionSection }
-                    }
-                    hubLink("当前网络与维护", systemImage: "wifi", tint: .blue) {
-                        subpage("当前网络与维护") { networkSection }
                     }
                 }
                 certificateAutomationSection
                 dataSection
+                Section {
+                    hubLink("当前网络与维护",
+                            subtitle: "SSID、日志级别、隧道维护",
+                            systemImage: "wifi", tint: .blue) {
+                        subpage("当前网络与维护") { networkSection }
+                    }
+                }
                 aboutLinkSection
             }
             .orbitListStyle(accent: .gray)
@@ -70,12 +86,45 @@ struct SettingsView: View {
 
 
     private func hubLink<Destination: View>(
-        _ title: String, systemImage: String, tint: Color,
-        @ViewBuilder destination: () -> Destination
+        _ title: String, subtitle: String, systemImage: String,
+        tint: Color, @ViewBuilder destination: () -> Destination
     ) -> some View {
         NavigationLink { destination() } label: {
-            OrbitIconLabel(title: title, systemImage: systemImage, tint: tint)
+            settingsEntryLabel(title, subtitle: subtitle,
+                               systemImage: systemImage, tint: tint)
         }
+    }
+
+    /// 一级目录行（与配置/工具同语言）：徽标 + 标题 +
+    /// 副标题，整行命中高 44，状态值在右侧不挤压标题。
+    private func settingsEntryLabel(_ title: String, subtitle: String,
+                                    systemImage: String, tint: Color,
+                                    status: String? = nil,
+                                    statusTint: Color = .secondary) -> some View {
+        HStack(spacing: 10) {
+            OrbitIconBadge(systemImage: systemImage, tint: tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 8)
+            if let status {
+                Text(status)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(statusTint)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+        .contentShape(Rectangle())
     }
 
     private func subpage<Content: View>(
@@ -99,6 +148,7 @@ struct SettingsView: View {
                 OrbitIconLabel(title: "按需连接（On Demand）",
                                systemImage: "bolt.horizontal.fill", tint: .orange)
             }
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
             Picker(selection: $latencyMode) {
                 ForEach(LatencyMode.allCases, id: \.self) { mode in
                     Text(mode.displayName).tag(mode)
@@ -107,6 +157,7 @@ struct SettingsView: View {
                 OrbitIconLabel(title: "测速模式", systemImage: "speedometer",
                                tint: .teal)
             }
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
             .onChange(of: latencyMode) { mode in
                 // onAppear 同步已存值时不重复保存/记日志。
                 guard SharedConfig.latencyMode() != mode else { return }
@@ -125,9 +176,6 @@ struct SettingsView: View {
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(OrbitTheme.warning.opacity(0.10)))
             }
-        } header: {
-            OrbitSectionHeader(title: "连接与测速",
-                               systemImage: "bolt.horizontal.fill", tint: .orange)
         } footer: {
             Text("按需连接开启后，系统会在网络变化时按规则自动拉起隧道，"
                  + "手动断开后也可能被重新拉起，关闭开关即可停用。"
@@ -174,6 +222,7 @@ struct SettingsView: View {
             } label: {
                 Label("刷新网络信息", systemImage: "arrow.clockwise")
                     .lineLimit(1)
+                    .settingsActionRow()
             }
             Picker(selection: $loglevel) {
                 Text("详细（verbose）").tag("verbose")
@@ -186,6 +235,7 @@ struct SettingsView: View {
                                systemImage: "list.bullet.rectangle",
                                tint: .gray)
             }
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
             .onChange(of: loglevel) { value in
                 // onAppear 把配置值同步进 @State 也会触发此处：
                 // 与配置现值相同则跳过，避免每次进设置页都
@@ -207,6 +257,7 @@ struct SettingsView: View {
                                systemImage: "hand.raised.fill",
                                tint: .red)
             }
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
             .onChange(of: showRejectErrorPage) { value in
                 // 同上：onAppear 同步不回写配置。
                 guard (state.profile.general[
@@ -224,6 +275,7 @@ struct SettingsView: View {
                 Label("刷新隧道 DNS 缓存",
                       systemImage: "arrow.triangle.2.circlepath")
                     .lineLimit(1)
+                    .settingsActionRow()
             }
             Button {
                 Task {
@@ -233,15 +285,13 @@ struct SettingsView: View {
                 Label("重载配置到运行中的隧道",
                       systemImage: "arrow.down.doc")
                     .lineLimit(1)
+                    .settingsActionRow()
             }
             if let rpcMessage {
                 Text(rpcMessage)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-        } header: {
-            OrbitSectionHeader(title: "当前网络与维护",
-                               systemImage: "wifi", tint: .blue)
         } footer: {
             Text("SSID/BSSID 经 NEHotspotNetwork 获取，用于 subnet "
                  + "策略组、[SSID Setting] 与脚本 $network。"
@@ -264,19 +314,21 @@ struct SettingsView: View {
             NavigationLink {
                 BackupSettingsView()
             } label: {
-                OrbitIconLabel(title: "备份与恢复",
-                               systemImage: "externaldrive.fill.badge.timemachine",
-                               tint: .indigo)
+                settingsEntryLabel(
+                    "备份与恢复", subtitle: "导出与恢复配置备份",
+                    systemImage: "externaldrive.fill.badge.timemachine",
+                    tint: .indigo)
             }
             if let at = state.lastLatencyTestAt {
                 LabeledContent("上次测速",
-                               value: at.formatted(date: .abbreviated, time: .standard))
+                               value: Self.rowDateTimeFormatter.string(from: at))
             }
             Button(role: .destructive) {
                 showClearLatencyConfirm = true
             } label: {
                 Label("清空延迟数据", systemImage: "trash")
                     .lineLimit(1)
+                    .settingsActionRow()
             }
             .disabled(state.latencies.isEmpty)
         } header: {
@@ -296,48 +348,38 @@ struct SettingsView: View {
             NavigationLink {
                 MITMSettingsView()
             } label: {
-                HStack {
-                    OrbitIconLabel(title: "MITM CA 证书",
-                                   systemImage: "lock.shield",
-                                   tint: OrbitTheme.accent)
-                    Spacer()
-                    Text(state.profile.mitm.enabled
-                         ? "已启用 · \(state.profile.mitm.hostnames.count) 个域名"
-                         : "未启用")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(state.profile.mitm.enabled
-                                         ? OrbitTheme.success : .secondary)
-                }
+                settingsEntryLabel(
+                    "MITM CA 证书", subtitle: "证书状态、指纹与导出",
+                    systemImage: "lock.shield", tint: OrbitTheme.accent,
+                    status: state.profile.mitm.enabled
+                        ? "已启用 · \(state.profile.mitm.hostnames.count) 个域名"
+                        : "未启用",
+                    statusTint: state.profile.mitm.enabled
+                        ? OrbitTheme.success : .secondary)
             }
             NavigationLink {
                 AutomationSettingsView()
             } label: {
-                HStack {
-                    OrbitIconLabel(title: "本地 API 与自动化",
-                                   systemImage: "terminal", tint: .indigo)
-                    Spacer()
-                    Text(state.profile.general["http-api"] == nil
-                         ? "未配置" : "已配置")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(state.profile.general["http-api"] == nil
-                                         ? .secondary : OrbitTheme.success)
-                }
+                settingsEntryLabel(
+                    "本地 API 与自动化",
+                    subtitle: "本地 HTTP API、小组件、快捷指令",
+                    systemImage: "terminal", tint: .indigo,
+                    status: state.profile.general["http-api"] == nil
+                        ? "未配置" : "已配置",
+                    statusTint: state.profile.general["http-api"] == nil
+                        ? .secondary : OrbitTheme.success)
             }
             NavigationLink {
                 IntegritySettingsView()
             } label: {
-                HStack {
-                    OrbitIconLabel(title: "完整性与防破解",
-                                   systemImage: "checkmark.shield",
-                                   tint: OrbitTheme.accent)
-                    Spacer()
-                    Text(integritySummary)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(
-                            integritySummary.hasPrefix("不匹配")
-                            || integritySummary.hasPrefix("白名单")
-                            ? OrbitTheme.warning : .secondary)
-                }
+                settingsEntryLabel(
+                    "完整性与防破解", subtitle: "签名白名单与环境检测",
+                    systemImage: "checkmark.shield",
+                    tint: OrbitTheme.accent,
+                    status: integritySummary,
+                    statusTint: integritySummary.hasPrefix("不匹配")
+                        || integritySummary.hasPrefix("白名单")
+                        ? OrbitTheme.warning : .secondary)
             }
         } header: {
             OrbitSectionHeader(title: "证书与自动化",
@@ -351,14 +393,10 @@ struct SettingsView: View {
             NavigationLink {
                 AboutView(version: appVersion)
             } label: {
-                HStack {
-                    OrbitIconLabel(title: "关于 Orbit",
-                                   systemImage: "info.circle.fill", tint: .gray)
-                    Spacer()
-                    Text(appVersion)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
+                settingsEntryLabel(
+                    "关于 Orbit", subtitle: "版本、内置数据与已知限制",
+                    systemImage: "info.circle.fill", tint: .gray,
+                    status: appVersion)
             }
         }
     }
@@ -374,6 +412,8 @@ struct MITMSettingsView: View {
     /// 主线程 IO 随每次发布重复执行。
     @State private var caFingerprint: String?
     @State private var caFileURL: URL?
+    /// MITM 域名列表分页上限（域名可达数百）。
+    @State private var hostnameRenderLimit = OrbitListPaging.nodePageSize
 
     private func refreshCA() {
         caDER = SharedConfig.loadMITMCACertificateDER()
@@ -416,7 +456,11 @@ struct MITMSettingsView: View {
                             .opacity(0.12)))
             }
             if state.profile.mitm.enabled, !state.profile.mitm.hostnames.isEmpty {
-                ForEach(state.profile.mitm.hostnames, id: \.self) { hostname in
+                ForEach(Array(state.profile.mitm.hostnames.prefix(
+                    OrbitListPaging.visibleCount(
+                        limit: hostnameRenderLimit,
+                        total: state.profile.mitm.hostnames.count))),
+                        id: \.self) { hostname in
                     HStack(spacing: 8) {
                         Circle().fill(Color.secondary.opacity(0.5))
                             .frame(width: 5, height: 5)
@@ -427,6 +471,18 @@ struct MITMSettingsView: View {
                             .truncationMode(.middle)
                     }
                     .padding(.leading, 38)
+                }
+                if hostnameRenderLimit
+                    < state.profile.mitm.hostnames.count {
+                    OrbitShowMoreButton(
+                        shown: min(hostnameRenderLimit,
+                                   state.profile.mitm.hostnames.count),
+                        total: state.profile.mitm.hostnames.count) {
+                        hostnameRenderLimit =
+                            OrbitListPaging.expandedLimit(
+                                current: hostnameRenderLimit,
+                                total: state.profile.mitm.hostnames.count)
+                    }
                 }
             }
             if state.profile.mitm.options["ca-p12"] != nil {
@@ -458,6 +514,7 @@ struct MITMSettingsView: View {
                         OrbitIconLabel(title: "导出 CA 证书（.cer）",
                                        systemImage: "square.and.arrow.up",
                                        tint: OrbitTheme.success)
+                            .settingsActionRow()
                     }
                 }
                 Text("导出后在「文件」中点开证书安装描述文件（设置 > 通用 > VPN 与设备管理），"
@@ -481,6 +538,7 @@ struct MITMSettingsView: View {
             } label: {
                 OrbitIconLabel(title: "刷新 CA 状态",
                                systemImage: "arrow.clockwise", tint: .blue)
+                    .settingsActionRow()
             }
         } header: {
             OrbitSectionHeader(title: "MITM CA 证书",
@@ -850,6 +908,7 @@ struct IntegritySettingsView: View {
                 Label("用当前签名填充",
                       systemImage: "doc.on.doc")
                     .lineLimit(1)
+                    .settingsActionRow()
             }
             Button {
                 IntegrityGuard.saveAllowlist(
@@ -865,6 +924,7 @@ struct IntegritySettingsView: View {
             } label: {
                 Label("保存白名单", systemImage: "lock.shield")
                     .lineLimit(1)
+                    .settingsActionRow()
             }
             Button(role: .destructive) {
                 IntegrityGuard.clearAllowlist()
@@ -874,12 +934,14 @@ struct IntegritySettingsView: View {
             } label: {
                 Label("清空白名单", systemImage: "trash")
                     .lineLimit(1)
+                    .settingsActionRow()
             }
             Toggle(isOn: $denyAttach) {
                 OrbitIconLabel(
                     title: "反调试（PT_DENY_ATTACH）",
                     systemImage: "ant.slash", tint: .orange)
             }
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
             .onChange(of: denyAttach) { enabled in
                 // reload() 回填已存值也会触发此处：与已存值
                 // 相同则跳过，避免进页面就误报已开启。
@@ -937,9 +999,17 @@ struct IntegritySettingsView: View {
                                systemImage: "syringe",
                                tint: .orange)
             }
-            ForEach(report.injectedLibraries, id: \.self) { path in
+            ForEach(Array(report.injectedLibraries.prefix(20)),
+                    id: \.self) { path in
                 Text(path)
                     .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if report.injectedLibraries.count > 20 {
+                Text("其余 \(report.injectedLibraries.count - 20) 个注入库未显示。")
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             LabeledContent {
@@ -959,6 +1029,7 @@ struct IntegritySettingsView: View {
             } label: {
                 Label("重新检测", systemImage: "arrow.clockwise")
                     .lineLimit(1)
+                    .settingsActionRow()
             }
         } header: {
             OrbitSectionHeader(title: "环境检测（只提示）",
@@ -1002,5 +1073,17 @@ struct IntegritySettingsView: View {
             $0 == "," || $0 == "，" || $0 == "\n"
                 || $0 == " "
         }).map(String.init)
+    }
+}
+
+
+/// 设置类纯动作行统一命中区：整行高 44、左对齐，
+/// 与目录行同高（旧版裸 Label 行高随字号、大小不一）。
+private extension View {
+    func settingsActionRow() -> some View {
+        frame(maxWidth: .infinity,
+              minHeight: OrbitButtonMetrics.iconHitSize,
+              alignment: .leading)
+            .contentShape(Rectangle())
     }
 }

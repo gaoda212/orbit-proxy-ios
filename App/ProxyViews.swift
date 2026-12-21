@@ -15,6 +15,10 @@ import UIKit
 /// 每行可见铅笔编辑钮 + 左滑（编辑/删除）+
 /// 长按菜单三处口径一致；表单/详情走 sheet，列表 push 只
 /// 发生在 embedded 复用时由宿主页承担。
+/// 策略组默认折叠：摘要行只显组名/类型/当前选中/成员数/
+/// 延迟摘要，点开才展开成员（展开状态持久化，搜索时自动
+/// 展开匹配组）；全部节点同样默认折叠。折叠组不建成员行、
+/// 不排序成员，长列表滚动只剩摘要行。
 /// embedded=true 时不自带 NavigationStack，供首页/配置页 push 复用。
 struct ProxyListView: View {
     var embedded = false
@@ -35,7 +39,7 @@ struct ProxyListView: View {
     @State private var showNodeManager = false
     /// 分页渲染上限：组内成员按组名、全部节点单独一份
     /// （订阅数百节点时整表 diff 是滑动卡顿来源，见
-    /// OrbitListPaging）；搜索时全量显示匹配项。
+    /// OrbitListPaging）；搜索结果同样分页。
     /// 搜索/排序/隐藏不可达变化时重置回第一页。
     @State private var groupRenderLimits: [String: Int] = [:]
     @State private var nodeRenderLimit = OrbitListPaging.nodePageSize
@@ -43,6 +47,40 @@ struct ProxyListView: View {
     /// UserDefaults + 建 FormatStyle；出现时刷新一次。
     @State private var latencyModeName =
         SharedConfig.latencyMode().displayName
+    /// 已展开策略组名（JSON 数组持久化，默认全折叠）。
+    @AppStorage("orbit.proxy.expandedGroups")
+    private var expandedGroupsRaw = "[]"
+    /// 「全部节点」展开状态（默认折叠，与组内成员重复，
+    /// 展开才渲染长列表；搜索时自动展开）。
+    @AppStorage("orbit.proxy.showAllNodes")
+    private var showAllNodes = false
+
+    private var expandedGroups: Set<String> {
+        guard let data = expandedGroupsRaw.data(using: .utf8),
+              let names = try? JSONDecoder().decode(
+                [String].self, from: data) else { return [] }
+        return Set(names)
+    }
+
+    private func isExpanded(_ group: ProxyGroup) -> Bool {
+        !searchText.isEmpty || expandedGroups.contains(group.name)
+    }
+
+    private func toggleGroup(_ group: ProxyGroup) {
+        var names = expandedGroups
+        if names.contains(group.name) {
+            names.remove(group.name)
+        } else {
+            names.insert(group.name)
+        }
+        let sorted = names.sorted()
+        if let data = try? JSONEncoder().encode(sorted),
+           let raw = String(data: data, encoding: .utf8) {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                expandedGroupsRaw = raw
+            }
+        }
+    }
 
     var body: some View {
         Group {
@@ -68,6 +106,20 @@ struct ProxyListView: View {
         var resolvedByGroup: [String: String]
         /// 子策略组成员的预计出口（行内不再逐行解析）。
         var resolvedByMember: [String: String]
+        /// 节点行副标题（协议 · host:port）预计算：行 body
+        /// 不再逐行拼字符串/格式化端口。
+        var subtitleByNodeName: [String: String]
+        /// 折叠摘要（当前选中/成员数/延迟摘要），派生时
+        /// 一次算齐，摘要行 body 只读字典。
+        var summaryByGroup: [String: GroupSummary]
+    }
+
+    private struct GroupSummary: Equatable {
+        var current: String
+        var memberCount: Int
+        var currentLatency: Int?
+        var fastestName: String?
+        var fastestLatency: Int?
     }
 
     /// 派生数据备忘：body 会因日志、撤销提示、测速状态等
@@ -87,6 +139,8 @@ struct ProxyListView: View {
         var searchText: String
         var sortByLatency: Bool
         var hideUnreachable: Bool
+        /// 展开集合变化要重算成员（折叠组不排序成员）。
+        var expandedGroupsRaw: String
     }
 
     @State private var derivedCache = DerivedCache()
@@ -98,7 +152,8 @@ struct ProxyListView: View {
             selectionsVersion: state.selectionsVersion,
             searchText: searchText,
             sortByLatency: sortByLatency,
-            hideUnreachable: hideUnreachable)
+            hideUnreachable: hideUnreachable,
+            expandedGroupsRaw: expandedGroupsRaw)
         if derivedCache.key == key, let cached = derivedCache.value {
             return cached
         }
@@ -124,17 +179,52 @@ struct ProxyListView: View {
         var membersByGroup: [String: [String]] = [:]
         var resolvedByGroup: [String: String] = [:]
         var resolvedByMember: [String: String] = [:]
+        var summaryByGroup: [String: GroupSummary] = [:]
         let allGroupNames = Set(state.profile.groups.map(\.name))
         for group in groups {
+            let resolved = state.resolvedNodeName(
+                policy: group.name)
+            resolvedByGroup[group.name] = resolved
+            // 折叠摘要：当前选中（select）/预计出口（其余）
+            // + 成员数 + 当前/最快延迟，一次扫描算齐。
+            var fastestName: String?
+            var fastestLatency: Int?
+            for member in group.members {
+                if let ms = state.latencies[member],
+                   fastestLatency == nil || ms < fastestLatency! {
+                    fastestName = member
+                    fastestLatency = ms
+                }
+            }
+            let current = group.kind == .select
+                ? (state.selections[group.name]
+                   ?? group.selected ?? resolved)
+                : resolved
+            summaryByGroup[group.name] = GroupSummary(
+                current: current,
+                memberCount: group.members.count,
+                currentLatency: state.latencies[resolved]
+                    ?? state.latencies[current],
+                fastestName: fastestName,
+                fastestLatency: fastestLatency)
+            // 折叠组不排序/不建成员行（长列表滚动热点）；
+            // 展开或搜索时才算成员与子组出口。
+            guard isExpanded(group) else { continue }
             let members = sortedMembers(group, groupNames: allGroupNames)
             membersByGroup[group.name] = members
-            resolvedByGroup[group.name] =
-                state.resolvedNodeName(policy: group.name)
             for member in members where groupByName[member] != nil {
                 if resolvedByMember[member] == nil {
                     resolvedByMember[member] =
                         state.resolvedNodeName(policy: member)
                 }
+            }
+        }
+        var subtitleByNodeName: [String: String] = [:]
+        subtitleByNodeName.reserveCapacity(nodeByName.count)
+        for (name, node) in nodeByName {
+            if let host = node.host {
+                subtitleByNodeName[name] =
+                    "\(node.kind.rawValue) · \(host):\(node.port.map(String.init) ?? "")"
             }
         }
         return Derived(groups: groups,
@@ -143,7 +233,9 @@ struct ProxyListView: View {
                        groupByName: groupByName,
                        membersByGroup: membersByGroup,
                        resolvedByGroup: resolvedByGroup,
-                       resolvedByMember: resolvedByMember)
+                       resolvedByMember: resolvedByMember,
+                       subtitleByNodeName: subtitleByNodeName,
+                       summaryByGroup: summaryByGroup)
     }
 
     private var content: some View {
@@ -174,28 +266,68 @@ struct ProxyListView: View {
                     groupSection(group, data: data)
                 }
                 if !data.nodes.isEmpty {
+                    // 全部节点与组内成员重复，默认折叠只显
+                    // 摘要行；展开/搜索才渲染（分页 60/页）。
                     Section {
-                        let shown = OrbitListPaging.visibleCount(
-                            limit: nodeRenderLimit,
-                            total: data.nodes.count,
-                            bypass: !searchText.isEmpty)
-                        ForEach(data.nodes.prefix(shown)) { node in
-                            nodeRow(node, group: nil)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showAllNodes.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                                    .rotationEffect(.degrees(
+                                        showAllNodes
+                                            || !searchText.isEmpty
+                                            ? 90 : 0))
+                                    .frame(width: 20)
+                                OrbitIconBadge(
+                                    systemImage: "server.rack",
+                                    tint: .teal)
+                                VStack(alignment: .leading,
+                                       spacing: 2) {
+                                    Text("全部节点")
+                                        .font(.subheadline
+                                            .weight(.bold))
+                                        .foregroundStyle(.primary)
+                                    Text("\(data.nodes.count) 个节点")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .frame(minHeight:
+                                OrbitButtonMetrics.iconHitSize)
+                            .contentShape(Rectangle())
                         }
-                        if shown < data.nodes.count {
-                            OrbitShowMoreButton(
-                                shown: shown, total: data.nodes.count) {
-                                nodeRenderLimit =
-                                    OrbitListPaging.expandedLimit(
-                                        current: nodeRenderLimit,
-                                        total: data.nodes.count)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            "全部节点，\(data.nodes.count) 个，"
+                            + (showAllNodes ? "已展开" : "已折叠"))
+                        if showAllNodes || !searchText.isEmpty {
+                            let shown = OrbitListPaging
+                                .visibleCount(
+                                    limit: nodeRenderLimit,
+                                    total: data.nodes.count)
+                            ForEach(data.nodes.prefix(shown)) { node in
+                                nodeRow(node, data: data)
+                            }
+                            if shown < data.nodes.count {
+                                OrbitShowMoreButton(
+                                    shown: shown,
+                                    total: data.nodes.count) {
+                                    nodeRenderLimit =
+                                        OrbitListPaging
+                                            .expandedLimit(
+                                                current:
+                                                    nodeRenderLimit,
+                                                total:
+                                                    data.nodes.count)
+                                }
                             }
                         }
-                    } header: {
-                        OrbitSectionHeader(title: "全部节点",
-                                           systemImage: "server.rack",
-                                           count: data.nodes.count,
-                                           tint: .teal)
                     }
                 }
                 if let at = state.lastLatencyTestAt {
@@ -213,8 +345,9 @@ struct ProxyListView: View {
                 }
             }
             .orbitListStyle(accent: .teal)
-            .animation(.spring(response: 0.4, dampingFraction: 0.85),
-                       value: sortByLatency)
+            // 不对整表挂排序动画：数百行同时 spring 是滑动/
+            // 切换卡顿来源，排序结果直接落位。
+            .scrollDismissesKeyboard(.immediately)
             .navigationTitle("策略")
             .searchable(text: $searchText, prompt: "搜索节点或策略组")
             .toolbar {
@@ -228,6 +361,28 @@ struct ProxyListView: View {
                             Text("延迟优先").tag(true)
                         }
                         Toggle("隐藏不可达", isOn: $hideUnreachable)
+                        Divider()
+                        Button {
+                            let names = state.profile.groups
+                                .map(\.name).sorted()
+                            if let data = try? JSONEncoder()
+                                .encode(names),
+                               let raw = String(
+                                data: data, encoding: .utf8) {
+                                expandedGroupsRaw = raw
+                            }
+                        } label: {
+                            Label("展开全部组",
+                                  systemImage: "chevron.down.square")
+                        }
+                        .disabled(state.profile.groups.isEmpty)
+                        Button {
+                            expandedGroupsRaw = "[]"
+                            showAllNodes = false
+                        } label: {
+                            Label("折叠全部组",
+                                  systemImage: "chevron.right.square")
+                        }
                         Divider()
                         Button {
                             showNodeManager = true
@@ -385,85 +540,153 @@ struct ProxyListView: View {
     @ViewBuilder
     private func groupSection(_ group: ProxyGroup,
                               data: Derived) -> some View {
-        let members = data.membersByGroup[group.name] ?? group.members
-        // 当前选中（select）/预计出口成员必须可见：
-        // 排在分页之外时上限扩到它为止，不藏对勾行。
+        let expanded = isExpanded(group)
+        Section {
+            groupSummaryRow(group, data: data,
+                            expanded: expanded)
+            if expanded {
+                // 展开动作行：用最快/编辑整行可见、胶囊
+                // fixedSize 不挤压竖排；测速在摘要行常驻，
+                // 删除在摘要行溢出菜单（破坏性操作不常驻）。
+                HStack(spacing: 8) {
+                    if group.kind == .select {
+                        OrbitCapsuleButton(
+                            title: "用最快",
+                            systemImage: "bolt.fill",
+                            tint: .teal) {
+                            state.useFastest(group: group)
+                        }
+                    }
+                    OrbitCapsuleButton(
+                        title: "编辑策略组",
+                        systemImage: "pencil", tint: .teal) {
+                        editingGroup = group
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+                groupMembers(group, data: data)
+            }
+        } footer: {
+            if expanded {
+                groupFooter(group, data: data)
+            }
+        }
+    }
+
+    /// 展开后的成员列表（分页 60/页保持；选中/预计出口
+    /// 排在分页外时扩页不藏对勾行）。
+    @ViewBuilder
+    private func groupMembers(_ group: ProxyGroup,
+                              data: Derived) -> some View {
+        let members = data.membersByGroup[group.name] ?? []
         let focusMember = group.kind == .select
             ? state.selections[group.name]
             : data.resolvedByGroup[group.name]
         let focusIndex = focusMember.flatMap {
             members.firstIndex(of: $0)
         }
-        let shown = searchText.isEmpty
-            ? OrbitListPaging.limitCovering(
-                index: focusIndex,
-                limit: groupRenderLimits[group.name]
-                    ?? OrbitListPaging.nodePageSize,
-                total: members.count)
-            : members.count
-        Section {
-            ForEach(members.prefix(shown), id: \.self) { member in
-                memberRow(member, group: group, data: data)
+        let shown = OrbitListPaging.limitCovering(
+            index: focusIndex,
+            limit: groupRenderLimits[group.name]
+                ?? OrbitListPaging.nodePageSize,
+            total: members.count)
+        ForEach(members.prefix(shown), id: \.self) { member in
+            memberRow(member, group: group, data: data)
+        }
+        if shown < members.count {
+            OrbitShowMoreButton(shown: shown,
+                                total: members.count) {
+                groupRenderLimits[group.name] =
+                    OrbitListPaging.expandedLimit(
+                        current: shown, total: members.count)
             }
-            if shown < members.count {
-                OrbitShowMoreButton(shown: shown,
-                                    total: members.count) {
-                    groupRenderLimits[group.name] =
-                        OrbitListPaging.expandedLimit(
-                            current: shown, total: members.count)
-                }
+        }
+        if group.members.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "tray")
+                    .foregroundStyle(.secondary)
+                Text(group.policyPath != nil
+                     ? "订阅节点尚未拉取，刷新远程资源后显示"
+                     : "该组暂无成员")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
             }
-            if group.members.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "tray")
-                        .foregroundStyle(.secondary)
-                    Text(group.policyPath != nil ? "订阅节点尚未拉取，刷新远程资源后显示"
-                                                 : "该组暂无成员")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    if group.policyPath == nil {
-                        OrbitCapsuleButton(title: "编辑策略组",
-                                           systemImage: "pencil") {
-                            editingGroup = group
-                        }
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-        } header: {
-            groupHeader(group)
-        } footer: {
-            groupFooter(group, data: data)
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
         }
     }
 
-    /// 组头一行（FlClash 式卡片组头）：组名 + 类型 + 测速，
-    /// 其余（用最快/编辑/删除）收进溢出菜单，按钮永不挤压竖排。
-    private func groupHeader(_ group: ProxyGroup) -> some View {
-        HStack(spacing: 6) {
-            Text(group.name)
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(.primary)
-                .lineLimit(1).truncationMode(.tail)
-                .layoutPriority(-1)
-            KindBadge(text: group.kind.rawValue)
+    /// 折叠摘要行：chevron + 组名/类型 + 当前选中与延迟
+    /// 摘要 + 当前延迟胶囊 + 测速 + 溢出菜单。左侧整块
+    /// 点按展开/折叠；测速/菜单独立按钮不被整行吞掉。
+    /// 按钮全部 fixedSize，组名先截断、永不竖排。
+    private func groupSummaryRow(_ group: ProxyGroup,
+                                 data: Derived,
+                                 expanded: Bool) -> some View {
+        let summary = data.summaryByGroup[group.name]
+        return HStack(spacing: 6) {
+            Button {
+                toggleGroup(group)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(
+                            .degrees(expanded ? 90 : 0))
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(group.name)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            KindBadge(text: group.kind.rawValue)
+                                .fixedSize(horizontal: true,
+                                           vertical: false)
+                        }
+                        Text(summaryText(group, summary: summary))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .layoutPriority(-1)
+            .accessibilityLabel(
+                "策略组 \(group.name)，"
+                + (expanded ? "已展开" : "已折叠")
+                + "，\(summaryText(group, summary: summary))")
+            LatencyPill(ms: summary?.currentLatency)
+                .equatable()
                 .fixedSize(horizontal: true, vertical: false)
-            Spacer(minLength: 4)
             if state.testingGroups.contains(group.name) {
                 HStack(spacing: 5) {
                     ProgressView().controlSize(.small)
-                    Text("测试中…").font(.footnote.weight(.semibold)).lineLimit(1)
+                    Text("测试中…")
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 12)
-                .frame(height: OrbitButtonMetrics.capsuleHeight)
+                .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+                .background(Capsule().fill(
+                    Color.teal.opacity(0.14)))
+                .fixedSize(horizontal: true, vertical: false)
             } else {
                 OrbitCapsuleButton(title: "测速",
                                    systemImage: "speedometer",
                                    prominent: true, tint: .teal) {
                     Task { await state.testGroup(group) }
                 }
-                .accessibilityLabel("测速策略组 \(group.name) 的全部成员")
+                .accessibilityLabel(
+                    "测速策略组 \(group.name) 的全部成员")
             }
             Menu {
                 if group.kind == .select {
@@ -474,18 +697,35 @@ struct ProxyListView: View {
                 Button { editingGroup = group } label: {
                     Label("编辑策略组", systemImage: "pencil")
                 }
-                Button(role: .destructive) { deletingGroup = group } label: {
+                Button(role: .destructive) {
+                    deletingGroup = group
+                } label: {
                     Label("删除策略组", systemImage: "trash")
                 }
             } label: {
-                // 组头每组一枚：平涂胶囊与测速钮同尺寸同底，
-                // 不逐组上玻璃（滚动合成成本，见 UIHelpers）。
+                // 平涂胶囊与测速钮同尺寸，不逐组上玻璃。
                 Image(systemName: "ellipsis")
                     .orbitCapsuleLabel()
+                    .frame(minWidth: OrbitButtonMetrics.iconHitSize,
+                           minHeight: OrbitButtonMetrics.iconHitSize)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("更多操作，策略组 \(group.name)")
         }
-        .textCase(nil)
+        .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+    }
+
+    private func summaryText(_ group: ProxyGroup,
+                             summary: GroupSummary?) -> String {
+        guard let summary else { return group.kind.rawValue }
+        var parts = ["当前 \(summary.current)",
+                     "\(summary.memberCount) 个成员"]
+        if let fastest = summary.fastestLatency,
+           let name = summary.fastestName,
+           name != summary.current {
+            parts.append("最快 \(name) \(fastest) ms")
+        }
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -537,8 +777,8 @@ struct ProxyListView: View {
                         .fontWeight((isSelected || isResolved) ? .semibold : .regular)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if let node, let host = node.host {
-                        Text("\(node.kind.rawValue) · \(host):\(node.port.map(String.init) ?? "")")
+                    if let subtitle = data.subtitleByNodeName[member] {
+                        Text(subtitle)
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -550,12 +790,13 @@ struct ProxyListView: View {
                             .lineLimit(1)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 if let node, node.kind != .direct, node.kind != .reject {
                     LatencyPill(ms: state.latencies[member]).equatable()
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
-            .padding(.vertical, 2)
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -635,7 +876,7 @@ struct ProxyListView: View {
         .accessibilityAddTraits((isSelected || isResolved) ? .isSelected : [])
     }
 
-    private func nodeRow(_ node: ProxyNode, group: ProxyGroup?) -> some View {
+    private func nodeRow(_ node: ProxyNode, data: Derived) -> some View {
         Button {
             detailNode = node
         } label: {
@@ -646,18 +887,19 @@ struct ProxyListView: View {
                         .fontWeight(.medium)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if let host = node.host {
-                        Text("\(node.kind.rawValue) · \(host):\(node.port.map(String.init) ?? "")")
+                    if let subtitle = data.subtitleByNodeName[node.name] {
+                        Text(subtitle)
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 LatencyPill(ms: state.latencies[node.name]).equatable()
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.vertical, 2)
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -806,6 +1048,8 @@ struct NodeDetailView: View {
     let node: ProxyNode
     @State private var showEditor = false
     @State private var copiedLine = false
+    /// 参数表分页上限（参数可达上百项时不整表渲染）。
+    @State private var optionRenderLimit = OrbitListPaging.nodePageSize
     /// 非敏感参数在 init 时算一次：body 会随延迟发布重算，
     /// 不再每次过滤 + 排序参数表。
     private let visibleOptions: [(key: String, value: String)]
@@ -845,7 +1089,12 @@ struct NodeDetailView: View {
                     }
                     .padding(16)
                     .frame(maxWidth: 760, alignment: .leading)
-                    .orbitCard(tint: Color.teal.opacity(0.28))
+                    // 列表行内不用玻璃：平涂淡染底即可，
+                    // 玻璃只留工具栏/浮层等功能层。
+                    .background(RoundedRectangle(
+                        cornerRadius: OrbitTheme.cardRadius,
+                        style: .continuous)
+                        .fill(Color.teal.opacity(0.10)))
                     .frame(maxWidth: .infinity)
                     .listRowInsets(EdgeInsets(top: 6, leading: 16,
                                               bottom: 6, trailing: 16))
@@ -881,8 +1130,23 @@ struct NodeDetailView: View {
                 }
                 if !visibleOptions.isEmpty {
                     Section {
-                        ForEach(visibleOptions, id: \.key) { option in
+                        ForEach(visibleOptions.prefix(
+                            OrbitListPaging.visibleCount(
+                                limit: optionRenderLimit,
+                                total: visibleOptions.count)),
+                                id: \.key) { option in
                             LabeledContent(option.key, value: option.value)
+                        }
+                        if optionRenderLimit < visibleOptions.count {
+                            OrbitShowMoreButton(
+                                shown: min(optionRenderLimit,
+                                           visibleOptions.count),
+                                total: visibleOptions.count) {
+                                optionRenderLimit =
+                                    OrbitListPaging.expandedLimit(
+                                        current: optionRenderLimit,
+                                        total: visibleOptions.count)
+                            }
                         }
                     } header: {
                         OrbitSectionHeader(title: "参数",

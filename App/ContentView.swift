@@ -1,37 +1,20 @@
 import SwiftUI
 
 /// 根视图：iPhone（compact）五页 Tab；iPad（regular）分栏
-/// （NavigationSplitView 侧边栏 + 详情）。两边都保持原生
-/// TabView/NavigationStack/List/toolbar/sheet/searchable：
-/// 用 iOS 26 SDK 编译时，标签栏、导航栏、工具栏、搜索框与表单会由系统
-/// 自动套用 Liquid Glass，无需（也不应）自绘仿玻璃；自定义功能层元素的
-/// 显式玻璃效果统一走 LiquidGlass.swift。
-/// 信息架构（一级 / 二级，对照 Surge 的功能分区与
-/// Hiddify/sing-box/FlClash/Reka 的浅层级）：
-/// 一级（Tab / 侧边栏，固定五项）：首页（连接、当前节点、
-/// 出站模式、诊断入口）/ 策略（组与节点选择、测速、管理
-/// 节点）/ 请求（请求记录与运行日志）/ 配置（配置库、模块、
-/// 版本快照、内容编辑、导入导出、远程资源）/ 设置（连接
-/// 偏好、证书与自动化、数据、当前网络与维护、关于）。
-/// 二级：一律从所属一级页 push 进入并以系统返回键回退（规则、脚本、重写、
-/// 信息面板、域名映射、本地响应、通用参数、版本快照、
-/// MITM CA 证书、本地 API 与自动化、备份与恢复、关于 Orbit）；
-/// 仅「单条详情速览」（节点详情、请求详情）、「表单编辑」
-/// （节点/策略组编辑、管理节点）与「导入表单」（订阅 / 模块 /
-/// 托管配置 / URL 导入配置）用 sheet + 右上「完成」关闭，
-/// 避免与 push 返回混用。入口名一律等于目标页标题。
-/// 每功能一个主入口，快捷入口只保留两处且同名同序：
-/// 首页右上「+」= 策略页新增/导入的快捷（空状态直达），
-/// 配置「内容编辑 > 策略」磁贴跳转策略页；远程资源刷新
-/// 只在「配置」、MITM CA 证书只在「设置」、诊断只在首页、
-/// 请求/日志清空只在「工具」，不在别处重复。Explain
-/// Route / 临时规则 / 规则命中计数 / DNS 来源唯一主入口
-/// 在「工具 > 诊断 > 路由与规则工具」，配置页与规则页
-/// 不再各设一套（诊断页内汇总区也不再放同目标的
-/// 「全部…」第二入口）。
-/// 底部保持五项 Tab（首页/策略/请求/配置/设置，Orbit 功能
-/// 多于四 Tab 客户端），系统液态玻璃标签栏；视觉层级向
-/// 大标题 + 卡片留白 + 状态色靠拢（借鉴信息组织，不抄素材）。
+/// （NavigationSplitView 侧边栏 + 详情）。系统组件
+/// （TabView/NavigationStack/List/toolbar/sheet/searchable）
+/// 在 iOS 26 SDK 下由系统自动套 Liquid Glass，不自绘仿玻璃；
+/// 自定义玻璃只留功能层，统一走 LiquidGlass.swift。
+/// 信息架构（固定五项，顺序即 Tab 序）：
+/// 首页（只做连接：状态/电源/当前节点/模式/速率波形）｜
+/// 策略（组与节点选择、测速、管理节点）｜配置（配置库、
+/// 内容编辑、导入导出、远程资源）｜工具（请求、日志、
+/// 诊断）｜设置（偏好、证书与自动化、数据、维护、关于）。
+/// 每功能一个主入口：诊断只在工具、远程资源只在配置、
+/// MITM CA 只在设置；仅有两处同名同序快捷入口——首页右上
+/// 「+」= 策略页新增/导入、配置「内容编辑」磁贴跳策略页。
+/// 二级页一律 push + 系统返回；仅单条详情速览、表单编辑与
+/// 导入表单用 sheet + 右上「完成」。入口名等于目标页标题。
 struct ContentView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var vpn: VPNManager
@@ -160,6 +143,7 @@ struct ContentView: View {
                     }
                 }
                 .padding(.vertical, 2)
+                .frame(minHeight: OrbitButtonMetrics.iconHitSize)
                 .tag(section)
             }
             .listStyle(.sidebar)
@@ -168,14 +152,12 @@ struct ContentView: View {
                 sidebarStatusCard
             }
         } detail: {
-            Group {
-                page(for: selection ?? .home)
-            }
-            .animation(.easeInOut(duration: 0.25), value: selection)
+            page(for: selection ?? .home)
         }
     }
 
-    /// 侧边栏底部连接状态卡（玻璃功能层，与首页电源状态同色语言）。
+    /// 侧边栏底部连接状态卡（平涂信息卡，不上玻璃：
+    /// 它不可点按，玻璃只留可交互的功能层）。
     private var sidebarStatusCard: some View {
         HStack(spacing: 10) {
             OrbitStatusDot(color: vpn.isOn ? OrbitTheme.success : .secondary,
@@ -197,7 +179,6 @@ struct ContentView: View {
         .orbitCard(tint: vpn.isOn ? OrbitTheme.success.opacity(0.3) : nil)
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
-        .animation(.easeInOut(duration: 0.35), value: vpn.isOn)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("连接状态 \(vpn.statusText)，预计出口 \(state.currentNodeName)")
     }
