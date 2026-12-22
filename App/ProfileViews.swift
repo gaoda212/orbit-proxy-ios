@@ -1003,14 +1003,18 @@ struct ContentEditView: View {
                 namedEntry("Ruleset " + String(lower.dropFirst(8)),
                            "list.bullet.rectangle", .blue,
                            count: nil)
+            } else if lower.hasPrefix("jq library ") {
+                namedEntry("JQ Library " + String(lower.dropFirst(11)),
+                           "curlybraces.square", .indigo,
+                           count: nil)
             }
         }
         named.append(Entry(
             id: "named-new", group: "具名段落",
             title: "新建具名段落",
-            subtitle: "WireGuard / Tailscale / Ruleset 段",
+            subtitle: "WireGuard / Tailscale / Ruleset / JQ Library 段",
             systemImage: "plus.rectangle.on.rectangle",
-            tint: .teal, keywords: "WireGuard Tailscale Ruleset 新建段落"))
+            tint: .teal, keywords: "WireGuard Tailscale Ruleset JQ Library 新建段落"))
         // 未知段落动态入口（DNS Server/DNS Rule 已有固定
         // 入口）：导入的未知段原样保留，也要有增删改入口，
         // 不能只能去原始文本里找。
@@ -1030,6 +1034,7 @@ struct ContentEditView: View {
                   !lower.hasPrefix("wireguard "),
                   !lower.hasPrefix("tailscale "),
                   !lower.hasPrefix("ruleset "),
+                  !lower.hasPrefix("jq library "),
                   unknownSeen.insert(lower).inserted else { return }
             unknown.append(Entry(
                 id: "unknown:" + name, group: "段落",

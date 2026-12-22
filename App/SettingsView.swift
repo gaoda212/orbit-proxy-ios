@@ -400,15 +400,26 @@ struct SettingsView: View {
 /// always-capture 命中的连接强制记录，不受此处
 /// 过滤与 capture 总开关影响。
 struct CaptureSettingsView: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var scope = "in-memory"
     @State private var type = "off"
     @State private var keywordsText = ""
     @State private var disabledText = ""
     @State private var pattern = ""
     @State private var message: String?
+    @State private var loadedSnapshot = ""
+    @State private var showDiscardConfirm = false
 
     private var defaults: UserDefaults? {
         UserDefaults(suiteName: SharedConstants.appGroup)
+    }
+
+    private var snapshot: String {
+        [scope, type, keywordsText, disabledText, pattern]
+            .joined(separator: "\u{1}")
+    }
+    private var isDirty: Bool {
+        !loadedSnapshot.isEmpty && snapshot != loadedSnapshot
     }
 
     var body: some View {
@@ -459,7 +470,9 @@ struct CaptureSettingsView: View {
                      + "放行条件。")
             }
             Section {
-                Button("保存") { save() }.bold()
+                Button(isDirty ? "保存（有未保存修改）" : "保存") {
+                    save()
+                }.bold()
                 if let message {
                     Text(message)
                         .font(.footnote)
@@ -470,6 +483,29 @@ struct CaptureSettingsView: View {
         .orbitListStyle(accent: .orange)
         .navigationTitle("请求捕获过滤")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(isDirty)
+        .toolbar {
+            if isDirty {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showDiscardConfirm = true
+                    } label: {
+                        Label("数据", systemImage: "chevron.left")
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "放弃未保存修改？",
+            isPresented: $showDiscardConfirm,
+            titleVisibility: .visible) {
+            Button("保存并返回") {
+                save()
+                if !isDirty { dismiss() }
+            }
+            Button("放弃修改", role: .destructive) { dismiss() }
+            Button("继续编辑", role: .cancel) {}
+        }
         .onAppear(perform: load)
     }
 
@@ -487,6 +523,7 @@ struct CaptureSettingsView: View {
         disabledText = settings.disabledKeywords
             .joined(separator: ", ")
         pattern = settings.pattern
+        loadedSnapshot = snapshot
     }
 
     private func save() {
@@ -514,6 +551,7 @@ struct CaptureSettingsView: View {
                         "orbit.capture.disabledKeywords")
         defaults?.set(trimmedPattern,
                       forKey: "orbit.capture.pattern")
+        loadedSnapshot = snapshot
         message = "已保存，运行中的隧道约 2 秒内生效。"
     }
 }

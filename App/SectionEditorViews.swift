@@ -1183,6 +1183,13 @@ struct NamedSectionEntriesView: View {
                 footer: "键：auth-key / control-url / hostname / accept-routes / exit-node / dns-server / mtu / allow-peer-access / accept-incoming / peer-passthrough-ports / listen-port / ephemeral / tags / idle-timeout（空闲超时秒，0 不回收；旧名 idle-keepalive 兼容）。allow-peer-access 允许 peer 访问本机直通端口服务；accept-incoming 允许 peer 入站到其它目的并按 [Rule] 处理；listen-port 为直连监听端口。列表已遮罩 auth-key。节点以 section-name=\(section.dropFirst(kind.count + 1)) 引用本段；保存后热重载，改身份/控制面建议重启连接。",
                 allowToggle: false, allowReorder: false,
                 maskValues: true)
+        case "jq":
+            SectionEntriesView(
+                title: section, section: section,
+                systemImage: "curlybraces.square", tint: .indigo,
+                example: "def clean: del(.ads);",
+                footer: "jq 库源码段：Body Rewrite 的 jq 表达式以 import \"路径\" as $x; 或 include \"路径\"; 引用本段（路径即段名后半，如 [JQ Library ads] 对应 import \"ads\"）。逐行编辑源码，不要开关/排序行序。",
+                allowToggle: false, allowReorder: false)
         default:
             SectionEntriesView(
                 title: section, section: section,
@@ -1216,7 +1223,7 @@ struct NamedSectionCreateView: View {
                 OrbitEditorHeader(
                     systemImage: "plus.rectangle.on.rectangle",
                     title: "新建具名段落",
-                    subtitle: "WireGuard / Tailscale / Ruleset 段",
+                    subtitle: "WireGuard / Tailscale / Ruleset / JQ Library 段",
                     tint: .teal)
             }
             Section {
@@ -1224,6 +1231,7 @@ struct NamedSectionCreateView: View {
                     Text("WireGuard").tag("WireGuard")
                     Text("Tailscale").tag("Tailscale")
                     Text("Ruleset").tag("Ruleset")
+                    Text("JQ Library").tag("JQ Library")
                 }
                 TextField("段名，如 wg-home", text: $name)
                     .autocorrectionDisabled()
@@ -1233,7 +1241,7 @@ struct NamedSectionCreateView: View {
                                    systemImage: "rectangle.stack",
                                    tint: .teal)
             } footer: {
-                Text("段名与节点 section-name（WireGuard/Tailscale）或 [Rule] 的 RULE-SET 引用名（Ruleset）保持一致；进入后新增第一条即建段，空段不会写入配置。")
+                Text("段名与节点 section-name（WireGuard/Tailscale）、[Rule] 的 RULE-SET 引用名（Ruleset）或 jq import/include 路径（JQ Library）保持一致；进入后新增第一条即建段，空段不会写入配置。")
             }
             Section {
                 if isValid {

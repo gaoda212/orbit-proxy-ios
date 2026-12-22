@@ -179,7 +179,7 @@ struct PacketCaptureView: View {
                                systemImage: "record.circle",
                                tint: .red)
         } footer: {
-            Text("抓 TUN 入口与回写的原始 IP 包，导出为"
+            Text("默认关闭，缓冲默认 4 MiB。抓 TUN 入口与回写的原始 IP 包，导出为"
                  + " pcap（LINKTYPE_RAW，Wireshark 可开）。"
                  + "缓冲满后淘汰最旧包；capture 过滤设置"
                  + "同样生效（按协议/地址摘要匹配，"
