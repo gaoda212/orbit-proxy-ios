@@ -63,10 +63,10 @@ struct OverrideLayerView: View {
                     HStack(spacing: 2) {
                         Image(systemName: "chevron.left")
                             .font(.body.weight(.semibold))
-                        Text("配置")
+                        Text("内容编辑")
                     }
                 }
-                .accessibilityLabel("返回配置")
+                .accessibilityLabel("返回内容编辑")
             }
         }
         .confirmationDialog("放弃未保存的覆盖层修改？",

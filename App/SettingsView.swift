@@ -401,7 +401,7 @@ struct SettingsView: View {
 /// On Demand 规则，要等下次开关按需连接或手动连接
 /// 才生效。本页保存细则后立即重应用系统规则。
 /// 入口名 = 本页标题「网络场景」；页内跳转入口同样
-/// 与目标页标题一致（「SSID 策略」「策略」）。
+/// 与目标页标题一致（「SSID 策略」「选节点」）。
 struct NetworkScenarioView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var vpn: VPNManager
@@ -622,10 +622,10 @@ struct NetworkScenarioView: View {
                     count: state.profile.ssidSettings.count)
             }
             NavigationLink {
-                ProxyListView(embedded: true)
+                ProxyListView(embedded: true, title: "选节点")
             } label: {
                 OrbitDirectoryRow(
-                    title: "策略",
+                    title: "选节点",
                     subtitle: "编辑 subnet 策略组与节点",
                     systemImage: "arrow.triangle.branch",
                     tint: .indigo, count: subnetGroups.count)
@@ -835,8 +835,9 @@ struct MITMSettingsView: View {
                     .lineSpacing(2)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 10,
-                                                 style: .continuous)
+                    .background(RoundedRectangle(
+                        cornerRadius: OrbitButtonMetrics.cornerRadius,
+                        style: .continuous)
                         .fill(Color.secondary.opacity(0.08)))
                     .textSelection(.enabled)
                 if let fileURL = caFileURL {

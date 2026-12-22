@@ -6,8 +6,8 @@ import NetworkExtension
 /// （名称 + 状态点/文案 + 次级副标题，右上版本号）→
 /// 电源钮 → 当前节点行卡 → 出站模式 → 双列统计卡
 /// （实时下/上行，峰值作副标题）→ 实时速率图卡。
-/// 右上「+」与策略页同名
-/// 同序（新增/导入/订阅），空状态时不必先切 Tab。
+/// 右上「+」是新增/导入/订阅的快捷入口（订阅导入主入口在
+/// 配置 > 导入导出），空状态时不必先切 Tab。
 /// 不再有编辑首页/可选卡片：诊断在工具页、Tailnet 在策略/
 /// 配置，首页不重复放第二入口。页面可见且已连接时每 2 秒
 /// 刷新流量与延迟（见 body 的 .task）。
@@ -135,9 +135,9 @@ struct HomeView: View {
             }
             .orbitScrollFreeze($isScrolling)
             .orbitPageBackground()
-            .navigationTitle("首页")
-            // 品牌头已是页内大标题，导航栏只留 inline 小标题，
-            // 不叠两个大标题（学面板总览无导航大标题）。
+            // 不设导航标题：品牌头（Orbit + 状态）已是页内
+            // 大标题，导航栏再放「首页」是双层标题；Tab 名
+            // 本身已标明所在页。inline 模式只留右上「+」。
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -407,10 +407,14 @@ struct HomeView: View {
         }
     }
 
-    /// 当前节点卡（Hiddify 式）：一整行点按进策略页切换，
-    /// 不在首页再放编辑铅笔/组编辑等第二套入口。
+    /// 当前节点卡（Hiddify 式）：一整行点按切 Tab 到策略页
+    /// 切换（策略页只有 Tab 一份，不 push 复用），不在首页
+    /// 再放编辑铅笔/组编辑等第二套入口。
     private var connectionInfo: some View {
-        NavigationLink { ProxyListView(embedded: true) } label: {
+        Button {
+            NotificationCenter.default.post(
+                name: .orbitSelectProxyTab, object: nil)
+        } label: {
             HStack(spacing: 12) {
                 NodeRegionBadge(
                     name: state.currentNodeName,
@@ -421,8 +425,8 @@ struct HomeView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1).truncationMode(.middle)
-                    Text(state.currentGroupName.map { "策略组 \($0) · 点按切换" }
-                         ?? "点按切换节点")
+                    Text(state.currentGroupName.map { "策略组 \($0) · 点按到策略页切换" }
+                         ?? "点按到策略页切换节点")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

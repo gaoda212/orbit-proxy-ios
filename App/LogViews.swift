@@ -392,7 +392,9 @@ struct LogView: View {
                         state.refreshTraffic()
                         refreshLogs()
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        OrbitToolbarIconLabel(
+                            systemImage: "arrow.clockwise",
+                            tint: .orange)
                     }
                     .accessibilityLabel(segment == 0
                                         ? "刷新请求记录" : "刷新运行日志")

@@ -7,8 +7,9 @@ import UIKit
 /// （select 组）、组头与右上「全部测速」、搜索、按延迟排序、
 /// 节点详情。
 /// 菜单口径（对照 Surge/FlClash：新增与整理分离）：
-/// 右上大玻璃「+」只管新增/导入（新增节点/导入节点/订阅
-/// 导入/新增策略组，名称 = 目标页标题）；左上菜单管对已有
+/// 右上大玻璃「+」只管新增/导入（新增节点/导入节点/
+/// 新增策略组，名称 = 目标页标题；订阅导入主入口在
+/// 配置 > 导入导出、快捷在首页「+」，本页不重复）；左上菜单管对已有
 /// 节点的整理（排序/隐藏不可达/管理节点多选删除）；右上
 /// 「全部测速」测全部节点，组头「测速」只测本组，行内
 /// 「测速」只测单节点，三者同名不同范围已改名消歧。
@@ -19,9 +20,13 @@ import UIKit
 /// 延迟摘要，点开才展开成员（展开状态持久化，搜索时自动
 /// 展开匹配组）；全部节点同样默认折叠。折叠组不建成员行、
 /// 不排序成员，长列表滚动只剩摘要行。
-/// embedded=true 时不自带 NavigationStack，供首页/配置页 push 复用。
+/// embedded=true 时不自带 NavigationStack，供配置内容编辑
+/// （「节点与策略组」）/设置网络场景（「选节点」）push 复用，
+/// 标题随入口意图走（title 参数，入口名 = 标题）；Tab 本体
+/// 标题「策略」。首页当前节点卡切 Tab，不 push 本页。
 struct ProxyListView: View {
     var embedded = false
+    var title = "策略"
     @EnvironmentObject var state: AppState
     @State private var searchText = ""
     @State private var sortByLatency = false
@@ -29,7 +34,6 @@ struct ProxyListView: View {
     @State private var editingNode: ProxyNode?
     @State private var showNewNode = false
     @State private var showImportNodes = false
-    @State private var showSubscriptionImport = false
     @State private var editingGroup: ProxyGroup?
     @State private var showNewGroup = false
     @State private var deletingNode: ProxyNode?
@@ -250,12 +254,10 @@ struct ProxyListView: View {
                 if state.profile.groups.isEmpty && state.profile.proxies.isEmpty {
                     EmptyStateView(systemImage: "point.3.connected.trianglepath.dotted",
                                    title: "没有节点或策略组",
-                                   message: "先订阅导入或新增一个节点，策略组与节点会显示在这里；分享链接批量导入在右上「+ > 导入节点」。",
+                                   message: "新增一个节点后，策略组与节点会显示在这里；订阅导入在首页「+」或「配置 > 导入导出」，分享链接批量导入在右上「+ > 导入节点」。",
                                    tint: .teal,
-                                   actionTitle: "订阅导入",
-                                   secondaryActionTitle: "新增节点",
-                                   secondaryAction: { showNewNode = true },
-                                   action: { showSubscriptionImport = true })
+                                   actionTitle: "新增节点",
+                                   action: { showNewNode = true })
                 } else if !searchText.isEmpty, data.groups.isEmpty,
                           data.nodes.isEmpty {
                     EmptyStateView(systemImage: "magnifyingglass",
@@ -348,7 +350,7 @@ struct ProxyListView: View {
             // 不对整表挂排序动画：数百行同时 spring 是滑动/
             // 切换卡顿来源，排序结果直接落位。
             .scrollDismissesKeyboard(.immediately)
-            .navigationTitle("策略")
+            .navigationTitle(title)
             .searchable(text: $searchText, prompt: "搜索节点或策略组")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -425,12 +427,6 @@ struct ProxyListView: View {
                         } label: {
                             Label("导入节点", systemImage: "link.badge.plus")
                         }
-                        Button {
-                            showSubscriptionImport = true
-                        } label: {
-                            Label("订阅导入",
-                                  systemImage: "arrow.down.circle")
-                        }
                         Divider()
                         Button {
                             showNewGroup = true
@@ -441,7 +437,7 @@ struct ProxyListView: View {
                     } label: {
                         OrbitGlassPlusLabel(tint: .teal)
                     }
-                    .accessibilityLabel("新增节点、导入节点、订阅导入或新增策略组")
+                    .accessibilityLabel("新增节点、导入节点或新增策略组")
                 }
             }
             .onAppear {
@@ -466,10 +462,6 @@ struct ProxyListView: View {
             }
             .fullScreenCover(isPresented: $showImportNodes) {
                 ImportNodesView().environmentObject(state)
-            }
-            .fullScreenCover(isPresented: $showSubscriptionImport) {
-                SubscriptionImportView()
-                    .environmentObject(state)
             }
             .fullScreenCover(item: $editingGroup) { group in
                 GroupEditorView(editing: group).environmentObject(state)

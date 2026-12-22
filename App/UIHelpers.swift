@@ -57,7 +57,8 @@ enum OrbitTheme {
 // 图标按钮视觉 36×36、命中区 44×44。列表行图标徽标统一 28，
 // 卡片头徽标 48、空状态 64 属层级尺寸，不与行内混用。
 // 字号：主/次 .body semibold，胶囊 .footnote semibold；
-// 内边距：主/次水平 16，胶囊水平 12；圆角：主/次 14，胶囊全圆。
+// 内边距：主/次水平 16，胶囊水平 12；圆角：主/次 12
+// （OrbitButtonMetrics.cornerRadius），胶囊全圆。
 // 文字一律 lineLimit(1)，胶囊 fixedSize 防挤压竖排。
 // 用法：整行按钮套 .orbitPrimaryButton() / .orbitSecondaryButton()，
 // 行内小按钮用 OrbitCapsuleButton，纯图标用 OrbitIconButton。

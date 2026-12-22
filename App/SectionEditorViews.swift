@@ -5,6 +5,19 @@ import UIKit
 /// 列表 + 新增/编辑（原始行表单，带格式示例）+ 删除 + 启用开关
 /// + 拖拽排序。参考 Surge 的段落组织与 FlClash 的列表编辑习惯：
 /// 左滑删除、长按菜单、编辑按钮排序。
+/// 条件导航标题：title 为 nil 时不挂 navigationTitle
+/// （嵌入分段页由宿主设标题）。
+private struct SectionEntriesTitleModifier: ViewModifier {
+    let title: String?
+    func body(content: Content) -> some View {
+        if let title {
+            content.navigationTitle(title)
+        } else {
+            content
+        }
+    }
+}
+
 struct SectionEntriesView: View {
     @EnvironmentObject var state: AppState
     let title: String
@@ -21,6 +34,10 @@ struct SectionEntriesView: View {
     /// 遮罩值，secret/证书明文不摆在列表里；
     /// 编辑表单与长按复制仍是原文。
     var maskValues: Bool = false
+    /// 嵌入分段页（重写三类合并页）时不自设导航标题，
+    /// 标题由宿主页承担（入口名 = 宿主标题「重写」）；
+    /// 搜索/工具栏/新增编辑照常。
+    var embedded: Bool = false
 
     @State private var editingEntry: ProfileTextEditor.Entry?
     @State private var showNew = false
@@ -125,7 +142,9 @@ struct SectionEntriesView: View {
         .onAppear { reloadEntries() }
         .onChange(of: state.profileText) { _ in reloadEntries() }
         .onChange(of: searchText) { _ in renderLimit = OrbitListPaging.nodePageSize }
-        .navigationTitle(title)
+        // embedded 时不设标题，避免盖掉宿主页「重写」。
+        .modifier(SectionEntriesTitleModifier(
+            title: embedded ? nil : title))
         .searchable(text: $searchText, prompt: "搜索")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { EditButton() }
@@ -369,8 +388,14 @@ struct ScriptEditorListView: View {
     }
 }
 
+/// 重写三类合并一页分段切换（学请求与日志）：入口名 =
+/// 标题「重写」，URL/Header/Body 在页内分段，不再钻
+/// 内容编辑 > 重写 > 某类 > 条目 四层。计数显示在分段
+/// 标签上；每类条目编辑（增删改/开关/排序/搜索）复用
+/// SectionEntriesView embedded 模式。
 struct RewriteEditorListView: View {
     @EnvironmentObject var state: AppState
+    @State private var kindIndex = 0
 
     /// 三类重写计数备忘：旧实现 body 内对整份配置文本
     /// 全文扫描解析 3 遍只为数条数；配置版本不变复用。
@@ -395,69 +420,57 @@ struct RewriteEditorListView: View {
 
     var body: some View {
         let counts = counts
-        List {
-            Section {
-                NavigationLink {
-                    SectionEntriesView(
-                        title: "URL 重写", section: "URL Rewrite",
-                        systemImage: "link", tint: .teal,
-                        example: "^https?://example\\.com/old https://example.com/new 302",
-                        footer: "格式：URL正则 替换地址 动作（302/307/reject/reject-200 等）。替换地址支持 $1 捕获与 {{{GATEWAY_ADDRESS}}}（当前默认网关，取不到时占位保留）。")
-                } label: {
-                    detailLabel("URL 重写", systemImage: "link",
-                                tint: .teal,
-                                count: counts.url)
-                }
-                NavigationLink {
-                    SectionEntriesView(
-                        title: "Header 重写", section: "Header Rewrite",
-                        systemImage: "text.badge.plus", tint: .teal,
-                        example: "http-request ^https?://example\\.com header-add X-Test value",
-                        footer: "格式：阶段 URL正则 操作 头名 [值]，操作为 header-add/header-del/header-replace/header-replace-regex（后者为 头名 查找正则 替换模板，含空格时双引号包裹）。")
-                } label: {
-                    detailLabel("Header 重写",
-                                systemImage: "text.badge.plus", tint: .teal,
-                                count: counts.header)
-                }
-                NavigationLink {
-                    SectionEntriesView(
-                        title: "Body 重写", section: "Body Rewrite",
-                        systemImage: "doc.text.magnifyingglass", tint: .teal,
-                        example: "http-response ^https://example\\.com value abc",
-                        footer: "格式：阶段 URL正则 查找正则 替换文本，可在一行写多组查找/替换（依次应用，含空格时双引号包裹）；支持 http-response-jq 变体。")
-                } label: {
-                    detailLabel("Body 重写",
-                                systemImage: "doc.text.magnifyingglass",
-                                tint: .teal, count: counts.body)
-                }
-            } header: {
-                OrbitSectionHeader(title: "重写",
-                                   systemImage: "arrow.triangle.2.circlepath",
-                                   tint: .teal)
-            } footer: {
-                Text("每类重写可增删改、开关与排序；保存后热重载。")
+        return Group {
+            switch kindIndex {
+            case 1:
+                SectionEntriesView(
+                    title: "Header 重写", section: "Header Rewrite",
+                    systemImage: "text.badge.plus", tint: .teal,
+                    example: "http-request ^https?://example\\.com header-add X-Test value",
+                    footer: "格式：阶段 URL正则 操作 头名 [值]，操作为 header-add/header-del/header-replace/header-replace-regex（后者为 头名 查找正则 替换模板，含空格时双引号包裹）。每类重写可增删改、开关与排序；保存后热重载。",
+                    embedded: true)
+            case 2:
+                SectionEntriesView(
+                    title: "Body 重写", section: "Body Rewrite",
+                    systemImage: "doc.text.magnifyingglass",
+                    tint: .teal,
+                    example: "http-response ^https://example\\.com value abc",
+                    footer: "格式：阶段 URL正则 查找正则 替换文本，可在一行写多组查找/替换（依次应用，含空格时双引号包裹）；支持 http-response-jq 变体。每类重写可增删改、开关与排序；保存后热重载。",
+                    embedded: true)
+            default:
+                SectionEntriesView(
+                    title: "URL 重写", section: "URL Rewrite",
+                    systemImage: "link", tint: .teal,
+                    example: "^https?://example\\.com/old https://example.com/new 302",
+                    footer: "格式：URL正则 替换地址 动作（302/307/reject/reject-200 等）。替换地址支持 $1 捕获与 {{{GATEWAY_ADDRESS}}}（当前默认网关，取不到时占位保留）。每类重写可增删改、开关与排序；保存后热重载。",
+                    embedded: true)
             }
         }
-        .orbitListStyle(accent: .teal)
         .navigationTitle("重写")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .top) {
+            OrbitGlassSegmentedControl(
+                items: [
+                    .init(title: "URL",
+                          systemImage: "link",
+                          badge: counts.url),
+                    .init(title: "Header",
+                          systemImage: "text.badge.plus",
+                          badge: counts.header),
+                    .init(title: "Body",
+                          systemImage: "doc.text.magnifyingglass",
+                          badge: counts.body),
+                ],
+                selection: $kindIndex,
+                tint: .teal)
+                .padding(.horizontal, OrbitTheme.pageMargin)
+                .padding(.vertical, 8)
+                .background(.bar)
+        }
     }
 
     private func count(_ section: String) -> Int {
         ProfileTextEditor.entries(in: section, text: state.profileText).count
-    }
-
-    private func detailLabel(_ title: String, systemImage: String,
-                             tint: Color, count: Int) -> some View {
-        HStack {
-            OrbitIconLabel(title: title, systemImage: systemImage, tint: tint)
-            Spacer()
-            Text("\(count)")
-                .font(.caption.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(Color.secondary.opacity(0.12)))
-        }
     }
 }
 
@@ -1033,10 +1046,10 @@ struct GeneralSettingsEditorView: View {
                     HStack(spacing: 2) {
                         Image(systemName: "chevron.left")
                             .font(.body.weight(.semibold))
-                        Text("配置")
+                        Text("内容编辑")
                     }
                 }
-                .accessibilityLabel("返回配置")
+                .accessibilityLabel("返回内容编辑")
             }
         }
         .confirmationDialog("有未保存的通用参数修改，放弃并返回？",

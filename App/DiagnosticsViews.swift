@@ -5,15 +5,17 @@ import UIKit
 //
 // 本文件包含（唯一主入口：工具 > 诊断；首页不再放诊断
 // 入口，请求/日志列表只在工具 > 请求记录 / 运行日志一处）：
-// - DiagnosticsView：诊断单页，只留结论与聚合——一键诊断
-//   结论（STUN NAT / DNS 泄漏主动探测）、路由与规则工具
-//   入口、引擎状况、出站模式、近 60 秒流量图、订阅用量、
-//   DNS 配置与来源汇总、按策略聚合、规则命中计数 Top5、
-//   脚本类型计数。不再设连接/请求/DNS/日志实时分段，
-//   不再重复渲染请求记录与日志行（与工具页去重）。
+// - DiagnosticsView：诊断单页，顶部先放路由与规则工具
+//   目录（解释路由/临时规则/规则命中计数/DNS 来源），
+//   其下才是结论与聚合——一键诊断结论（STUN NAT / DNS
+//   泄漏主动探测）、引擎状况、订阅用量、DNS 配置、
+//   按策略聚合、脚本类型计数。命中计数与 DNS 来源的
+//   数据只在各自全表页展示，本页不重复摊分区。不再设
+//   连接/请求/DNS/日志实时分段，不再重复渲染请求记录
+//   与日志行（与工具页去重）。
 // - OutboundModeCard / TrafficRateChartCard /
 //   SubscriptionUsageCard / EngineStatusCard：概览卡片。
-// Explain Route、临时规则、命中计数全表、DNS 来源全表在
+// 解释路由、临时规则、命中计数全表、DNS 来源全表在
 // ExplainRouteViews.swift。
 //
 // 视觉：系统 List + orbitListStyle，功能层卡片走 orbitCard /
@@ -94,15 +96,10 @@ struct DiagnosticsView: View {
     /// 最多 500 条解析记录（全表在 DNS 来源页现载）。
     @State private var dnsRecordCount = 0
     @State private var latestDNSRecord: DNSResolutionRecord?
-    @State private var dnsSummaryRows: [DNSSourceSummaryRow] = []
-    /// 「解释路由」目标与失败提示。
-    @State private var pasteRouteTarget: ExplainPasteTarget?
-    @State private var pasteRouteMessage: String?
-    /// 规则命中计数 Top 行与总数（同上，后台预计算）。
-    @State private var hitCountRows: [RuleHitCountRow] = []
+    /// 规则命中总数（工具入口副标题用，后台预计算；
+    /// Top 行与重置在「规则命中计数」全表页）。
     @State private var hitCountTotal = 0
     @State private var temporaryRuleCount = 0
-    @State private var showHitResetConfirm = false
     /// 引擎卡需要的最近日志（DNS 错误计数 + Tunnel 内存
     /// 自检解析）：后台 10 秒一刷、无变化不赋值；只喂
     /// 引擎卡聚合，不在诊断页渲染日志行。
@@ -143,8 +140,10 @@ struct DiagnosticsView: View {
     var body: some View {
         let config = dnsConfig
         return List {
-            networkSummarySection()
+            // 工具目录放顶部：进诊断页先看到能点的工具，
+            // 数据分区下沉，不用滚过结论与聚合才找到入口。
             toolsSection
+            networkSummarySection()
             Section {
                 EngineStatusCard(records: traffic.records,
                                  dnsConfig: config,
@@ -164,7 +163,6 @@ struct DiagnosticsView: View {
             subscriptionSection
             dnsSection(config: config)
             policyStatsSection
-            hitCountsSection
             scriptSection
         }
         .orbitListStyle(accent: .teal)
@@ -173,41 +171,17 @@ struct DiagnosticsView: View {
             if !scrolling { refresh() }
         }
         .navigationTitle("诊断")
-        .background {
-            NavigationLink(
-                isActive: Binding(
-                    get: { pasteRouteTarget != nil },
-                    set: { if !$0 { pasteRouteTarget = nil } })) {
-                if let target = pasteRouteTarget {
-                    ExplainRouteView(initialHost: target.host,
-                                     initialPort: target.port,
-                                     autoRun: true)
-                }
-            } label: { EmptyView() }
-            .hidden()
-        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { refresh(forceHeavy: true) } label: {
-                    Image(systemName: "arrow.clockwise")
+                    OrbitToolbarIconLabel(
+                        systemImage: "arrow.clockwise",
+                        tint: .teal)
                 }
                 .accessibilityLabel("刷新诊断数据")
             }
         }
         .refreshable { refresh(forceHeavy: true) }
-        .confirmationDialog(
-            "重置全部命中计数？",
-            isPresented: $showHitResetConfirm,
-            titleVisibility: .visible) {
-            Button("重置", role: .destructive) {
-                resetHitCounts()
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("已保存的计数立即清零；运行中的隧道内存计数"
-                 + "可能在下次落盘时合并回来，重启连接后"
-                 + "彻底清零。")
-        }
         .onDisappear {
             probeTask?.cancel()
             probeTask = nil
@@ -241,8 +215,6 @@ struct DiagnosticsView: View {
                 let records = DNSResolutionLog.load()
                 let counts = RuleHitCountStore.load()
                 return (logs, records,
-                        DNSSourceSummary.rows(records),
-                        RuleHitCountSummary.rows(counts, limit: 5),
                         RuleHitCountSummary.total(counts),
                         TemporaryRuleStore.load().count,
                         RemoteResources.subscriptionUsages(
@@ -256,19 +228,13 @@ struct DiagnosticsView: View {
             if loaded.1.first != latestDNSRecord {
                 latestDNSRecord = loaded.1.first
             }
-            if loaded.2 != dnsSummaryRows {
-                dnsSummaryRows = loaded.2
+            if loaded.2 != hitCountTotal {
+                hitCountTotal = loaded.2
             }
-            if loaded.3 != hitCountRows {
-                hitCountRows = loaded.3
+            if loaded.3 != temporaryRuleCount {
+                temporaryRuleCount = loaded.3
             }
-            if loaded.4 != hitCountTotal {
-                hitCountTotal = loaded.4
-            }
-            if loaded.5 != temporaryRuleCount {
-                temporaryRuleCount = loaded.5
-            }
-            let usages = loaded.6
+            let usages = loaded.4
             if usages.count != subscriptionUsages.count
                 || zip(usages, subscriptionUsages).contains(
                     where: { $0.group != $1.group
@@ -278,56 +244,20 @@ struct DiagnosticsView: View {
         }
     }
 
-    private func resetHitCounts() {
-        RuleHitCountStore.save([:])
-        hitCountRows = []
-        hitCountTotal = 0
-    }
-
-    /// 一键粘贴 URL：剪贴板只在点按时读，提取成功
-    /// 直接跳 Explain Route 并自动求值；失败原地提示，
-    /// 不跳空页。提取口径与 Explain 页共用
-    /// ExplainRouteInput.pasteCandidate。
-    private func pasteURLToExplain() {
-        guard let parsed = ExplainRouteInput.pasteCandidate(
-            from: UIPasteboard.general.string) else {
-            pasteRouteMessage = "剪贴板里没有可识别的 URL "
-                + "或域名，先复制一条链接再试。"
-            return
-        }
-        pasteRouteMessage = nil
-        pasteRouteTarget = ExplainPasteTarget(
-            host: parsed.host, port: parsed.port)
-    }
-
     // MARK: 分区
 
     private var toolsSection: some View {
         Section {
+            // 解释路由只一行（入口名 = 标题）：输入域名/IP
+            // 或在页内「粘贴 URL 并解释」，不再分两个入口。
             NavigationLink {
                 ExplainRouteView()
             } label: {
                 OrbitToolLinkRow(
-                    title: "Explain Route",
-                    subtitle: "输入域名/IP，看命中规则与实际出站",
+                    title: "解释路由",
+                    subtitle: "输入域名/IP 或粘贴链接，看命中规则与实际出站",
                     systemImage: "arrow.triangle.branch",
                     tint: OrbitTheme.accent)
-            }
-            Button {
-                pasteURLToExplain()
-            } label: {
-                OrbitToolLinkRow(
-                    title: "解释路由",
-                    subtitle: "读剪贴板链接，直接看命中规则与出站",
-                    systemImage: "doc.on.clipboard",
-                    tint: OrbitTheme.accent)
-            }
-            .buttonStyle(.plain)
-            if let pasteRouteMessage {
-                Label(pasteRouteMessage,
-                      systemImage: "exclamationmark.circle")
-                    .font(.footnote)
-                    .foregroundStyle(OrbitTheme.warning)
             }
             NavigationLink {
                 TemporaryRulesEditorView()
@@ -411,24 +341,17 @@ struct DiagnosticsView: View {
     @ViewBuilder
     private func dnsSection(config: DNSConfig) -> some View {
         Section {
+            // 本分区只留 DNS 配置；来源汇总与逐条记录只在
+            // 顶部工具入口「DNS 来源」全表页，不重复摊开。
             DNSConfigRows(config: config)
-            if dnsSummaryRows.isEmpty {
-                Text("暂无 DNS 来源记录，开启连接并产生域名解析后，"
-                     + "这里按缓存/Host/Fake-IP/上游等来源汇总。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            } else {
-                ForEach(dnsSummaryRows) { row in
-                    DNSSourceSummaryRowView(row: row)
-                }
-            }
         } header: {
             OrbitSectionHeader(title: "DNS / Fake-IP",
                                systemImage: "network",
                                tint: .teal)
         } footer: {
             Text("配置取自当前配置 [General] 的 dns-server / "
-                 + "encrypted-dns-server / fake-ip；来源汇总为"
-                 + "最近解析记录聚合，逐条记录在「DNS 来源」。")
+                 + "encrypted-dns-server / fake-ip；解析来源"
+                 + "汇总与逐条记录在顶部「DNS 来源」。")
         }
     }
 
@@ -470,39 +393,6 @@ struct DiagnosticsView: View {
                 Text("仅显示流量前 10 个策略，共 \(policyStats.count) 个；"
                      + "逐条请求在「工具 > 请求记录」。")
             }
-        }
-    }
-
-    private var hitCountsSection: some View {
-        Section {
-            if hitCountRows.isEmpty {
-                Text("暂无命中计数，开启连接并产生流量后，"
-                     + "命中最多的规则会出现在这里。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            } else {
-                ForEach(hitCountRows) { row in
-                    RuleHitCountRowView(row: row)
-                }
-            }
-        } header: {
-            HStack(spacing: 8) {
-                OrbitSectionHeader(title: "规则命中计数",
-                                   systemImage: "chart.bar.fill",
-                                   count: hitCountTotal > 0
-                                       ? hitCountTotal : nil,
-                                   tint: .blue)
-                Spacer()
-                if !hitCountRows.isEmpty {
-                    OrbitCapsuleButton(title: "重置",
-                                       systemImage: "trash",
-                                       tint: OrbitTheme.danger) {
-                        showHitResetConfirm = true
-                    }
-                }
-            }
-        } footer: {
-            Text("计数由隧道真实流量累计；Explain Route 求值"
-                 + "不计入。全表在「路由与规则工具 > 规则命中计数」。")
         }
     }
 
@@ -1401,14 +1291,7 @@ struct SubscriptionUsageCard: View {
 
 // MARK: - DNS 配置摘要行
 
-/// DNS/Fake-IP 配置摘要行（概览与 DNS 分段共用）。
-/// 诊断页粘贴 URL 的导航目标（Identifiable 供
-/// navigationDestination(item:) 使用）。
-struct ExplainPasteTarget: Identifiable, Equatable, Hashable {
-    let host: String
-    let port: Int
-    var id: String { "\(host):\(port)" }
-}
+/// DNS/Fake-IP 配置摘要行（诊断页 DNS 分区使用）。
 
 struct DNSConfigRows: View {
     let config: DNSConfig

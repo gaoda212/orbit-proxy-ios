@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Explain Route / 临时规则 / 命中计数 / DNS 来源 / 一键诊断
+// MARK: - 解释路由 / 临时规则 / 命中计数 / DNS 来源 / 一键诊断
 //
 // 本文件把 Core 已有的诊断能力接到界面（project.yml 以目录
 // 方式收录 App/，新文件自动入工程）：
@@ -27,7 +27,7 @@ import UIKit
 
 // MARK: - 纯逻辑：Explain 输入解析
 
-/// Explain Route 输入解析：容忍粘贴完整 URL / host:port /
+/// 解释路由 输入解析：容忍粘贴完整 URL / host:port /
 /// [IPv6]:port，归一化为 (host, port)。纯函数，可单测。
 enum ExplainRouteInput {
     struct Parsed: Equatable, Sendable {
@@ -589,9 +589,9 @@ struct DNSSourceSummaryRowView: View, Equatable {
     }
 }
 
-// MARK: - Explain Route 页
+// MARK: - 解释路由 页
 
-/// Explain Route 输入界面：host/port/TCP-UDP →
+/// 解释路由 输入界面：host/port/TCP-UDP →
 /// 命中规则、策略组展开、实际出站与 DNS 需求。
 struct ExplainRouteView: View {
     @EnvironmentObject var state: AppState
@@ -979,7 +979,7 @@ struct TemporaryRulesEditorView: View {
                 Text("临时规则优先于 [Rule] 匹配，不写入配置文本；"
                      + "时长 1 分钟–24 小时，到期自动失效。"
                      + "新增/删除对运行中的隧道需重启连接生效，"
-                     + "Explain Route 会立即按新规则求值。")
+                     + "解释路由 会立即按新规则求值。")
             }
 
             Section {
@@ -1026,7 +1026,9 @@ struct TemporaryRulesEditorView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { reload() } label: {
-                    Image(systemName: "arrow.clockwise")
+                    OrbitToolbarIconLabel(
+                        systemImage: "arrow.clockwise",
+                        tint: .orange)
                 }
                 .accessibilityLabel("刷新临时规则")
             }
@@ -1177,7 +1179,7 @@ struct RuleHitCountsView: View {
             } footer: {
                 Text("共命中 \(total) 次，\(rows.count) 条规则。"
                      + "计数由隧道真实流量累计并跨进程保存；"
-                     + "Explain Route 求值不计入。")
+                     + "解释路由 求值不计入。")
             }
         }
         .orbitListStyle(accent: .blue)
@@ -1189,7 +1191,9 @@ struct RuleHitCountsView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { reload() } label: {
-                    Image(systemName: "arrow.clockwise")
+                    OrbitToolbarIconLabel(
+                        systemImage: "arrow.clockwise",
+                        tint: .blue)
                 }
                 .accessibilityLabel("刷新命中计数")
             }
@@ -1197,7 +1201,9 @@ struct RuleHitCountsView: View {
                 Button(role: .destructive) {
                     showResetConfirm = true
                 } label: {
-                    Image(systemName: "trash")
+                    OrbitToolbarIconLabel(
+                        systemImage: "trash",
+                        tint: OrbitTheme.danger)
                 }
                 .disabled(rows.isEmpty)
                 .accessibilityLabel("重置命中计数")
@@ -1301,7 +1307,9 @@ struct DNSSourceSummaryView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { reload() } label: {
-                    Image(systemName: "arrow.clockwise")
+                    OrbitToolbarIconLabel(
+                        systemImage: "arrow.clockwise",
+                        tint: .teal)
                 }
                 .accessibilityLabel("刷新 DNS 来源")
             }

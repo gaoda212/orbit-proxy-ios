@@ -11,8 +11,8 @@ import SwiftUI
 /// 内容编辑、导入导出、远程资源）｜工具（请求、日志、
 /// 诊断）｜设置（偏好、证书与自动化、数据、维护、关于）。
 /// 每功能一个主入口：诊断只在工具、远程资源只在配置、
-/// MITM CA 只在设置；快捷入口仅首页右上「+」与首页当前节点卡（同名同序
-/// 跳策略页切换）；其余功能一个主入口。
+/// MITM CA 只在设置；快捷入口仅首页右上「+」；首页当前节点卡
+/// 切 Tab 到策略页（不 push 第二份策略页）；其余功能一个主入口。
 /// 二级页一律 push + 系统返回；仅单条详情速览、表单编辑与
 /// 导入表单全屏呈现（fullScreenCover，无半屏）+ 取消/完成钮。入口名等于目标页标题。
 struct ContentView: View {
@@ -90,6 +90,12 @@ struct ContentView: View {
             }
         }
         .tint(OrbitTheme.accent)
+        // 首页当前节点卡切 Tab 到策略页（见 HomeView）：
+        // 策略页只有 Tab 一份，不再 push 复用。
+        .onReceive(NotificationCenter.default.publisher(
+            for: .orbitSelectProxyTab)) { _ in
+            selection = .proxy
+        }
         .onReceive(state.traffic.failedCountPublisher) {
             failedCount = $0
         }
@@ -193,4 +199,11 @@ struct ContentView: View {
         case .settings: SettingsView()
         }
     }
+}
+
+extension Notification.Name {
+    /// 首页当前节点卡点按：切到策略 Tab（iPhone TabView 与
+    /// iPad 侧边栏共用 selection，一处处理两处生效）。
+    static let orbitSelectProxyTab =
+        Notification.Name("orbit.selectProxyTab")
 }

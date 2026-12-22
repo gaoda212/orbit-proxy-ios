@@ -42,7 +42,7 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | [Panel] | 配置 > 内容编辑 > 信息面板 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | [IP Rewrite] | 配置 > 内容编辑 > 段落 > IP Rewrite | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | [Keystore] | 配置 > 内容编辑 > 段落 > Keystore | ✅ | ✅ | ✅ | — |
-| [SSID Setting] | 配置 > 内容编辑 > 段落 > SSID Setting | ✅ | ✅ | ✅ | — |
+| [SSID Setting] | 设置 > 网络场景 > SSID 策略 | ✅ | ✅ | ✅ | — |
 | [MTProto]（port/secret/interface/ipv6/dc-config-url/enabled） | 配置 > 内容编辑（可搜索目录）> MTProto（列表遮罩 secret） | ✅ | ✅ | ✅ | enabled 键 |
 | [DNS Server] 命名服务器 / [DNS Rule] 有序规则 | 配置 > 内容编辑 > 段落 > DNS Server / DNS Rule | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | [Port Forwarding] | 配置 > 内容编辑 > 段落 > Port Forwarding | ✅ | ✅ | ✅ | ✅ 开关/排序 |

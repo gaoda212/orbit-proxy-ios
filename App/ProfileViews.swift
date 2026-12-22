@@ -224,41 +224,29 @@ struct ProfileView: View {
 
     // MARK: - 当前配置摘要与校验报告
 
+    /// 当前配置一行状态行：校验结论 + 计数压成一行，
+    /// 不占首屏，目录行紧随其后（一级页只做目录）。
     private func summarySection(errors: Int, warnings: Int) -> some View {
         Section {
-            HStack(spacing: 14) {
+            HStack(spacing: 10) {
                 OrbitIconBadge(systemImage: errors > 0
                                    ? "exclamationmark.triangle.fill"
                                    : "checkmark.seal.fill",
                                tint: errors > 0 ? OrbitTheme.warning
-                                                : OrbitTheme.success,
-                               size: 48)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(errors > 0 ? "配置有 \(errors) 个错误" : "配置校验通过")
-                        .font(.headline)
-                    Text("\(activeProfileName) · \(state.profile.proxies.count) 节点 · \(state.profile.groups.count) 策略组 · \(state.profile.rules.count) 规则"
-                         + (warnings > 0 ? " · \(warnings) 警告" : ""))
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                Spacer()
+                                                : OrbitTheme.success)
+                Text((errors > 0 ? "配置有 \(errors) 个错误" : "配置校验通过")
+                     + " · \(activeProfileName)"
+                     + " · \(state.profile.proxies.count) 节点"
+                     + " · \(state.profile.groups.count) 策略组"
+                     + " · \(state.profile.rules.count) 规则"
+                     + (warnings > 0 ? " · \(warnings) 警告" : ""))
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
             }
-            .padding(16)
-            .frame(maxWidth: 760, alignment: .leading)
-            // 列表行内不用玻璃：平涂淡染底，玻璃留功能层。
-            .background(RoundedRectangle(
-                cornerRadius: OrbitTheme.cardRadius, style: .continuous)
-                .fill((errors > 0 ? OrbitTheme.warning
-                                  : OrbitTheme.success).opacity(0.10)))
-            .frame(maxWidth: .infinity)
-            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
             .accessibilityElement(children: .combine)
-        } header: {
-            OrbitSectionHeader(title: "当前配置", systemImage: "doc.text.fill",
-                               tint: .blue)
         }
     }
 
@@ -272,7 +260,8 @@ struct ProfileView: View {
                 // 点按直达编辑配置的出错行，不用自己翻找。
                 NavigationLink {
                     ProfileEditView(initialLine: issue.line > 0
-                                        ? issue.line : nil)
+                                        ? issue.line : nil,
+                                    backTitle: "校验报告")
                 } label: {
                     Label {
                         Text(issue.line > 0 ? "第 \(issue.line) 行：\(issue.message)" : issue.message)
@@ -902,13 +891,25 @@ struct ProfileView: View {
         .accessibilityAddTraits(.isHeader)
     }
 
+    /// 目录行标签：showsChevron=true 表示点按进一页
+    /// （push 或全屏表单），行尾 chevron；直接动作行
+    /// （文件/剪贴板导入、复制等）不传 chevron，靠无
+    /// chevron 与进页行区分。NavigationLink 行由系统
+    /// 自带 chevron，不传 showsChevron 免双 chevron。
     private func entryLabel(_ title: String, subtitle: String,
                             systemImage: String, tint: Color,
                             count: Int? = nil,
                             showsChevron: Bool = false) -> some View {
-        OrbitDirectoryRow(title: title, subtitle: subtitle,
-                          systemImage: systemImage, tint: tint,
-                          count: count)
+        HStack(spacing: 8) {
+            OrbitDirectoryRow(title: title, subtitle: subtitle,
+                              systemImage: systemImage, tint: tint,
+                              count: count)
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.secondary.opacity(0.5))
+            }
+        }
     }
 
     private func emptyRow(systemImage: String, tint: Color,
@@ -1051,7 +1052,7 @@ struct ContentEditView: View {
                   keywords: name)
         }
         return [
-            Entry(id: "proxy", group: "常用", title: "策略",
+            Entry(id: "proxy", group: "常用", title: "节点与策略组",
                   subtitle: "\(profile.proxies.count) 节点 · \(profile.groups.count) 策略组",
                   systemImage: "square.stack.3d.up.fill",
                   tint: OrbitTheme.accent,
@@ -1112,11 +1113,6 @@ struct ContentEditView: View {
                   systemImage: "key.fill", tint: .orange,
                   count: profile.keystore.count,
                   keywords: "Keystore 证书 密钥"),
-            Entry(id: "ssid", group: "段落",
-                  title: "SSID 策略", subtitle: "[SSID Setting]",
-                  systemImage: "wifi", tint: .blue,
-                  count: profile.ssidSettings.count,
-                  keywords: "SSID Setting Wi-Fi"),
             Entry(id: "mtproto", group: "段落",
                   title: "MTProto",
                   subtitle: "[MTProto] · 本地 Telegram 代理服务端",
@@ -1208,7 +1204,7 @@ struct ContentEditView: View {
                         tint: .purple)
                 } footer: {
                     if group == groups.last {
-                        Text("编辑当前配置「\(activeProfileName)」，保存后热重载；「策略」跳转策略页编辑节点与策略组，其余入口编辑对应段落。MITM CA 证书在「设置 > 证书与自动化 > MITM CA 证书」安装与信任。")
+                        Text("编辑当前配置「\(activeProfileName)」，保存后热重载；「节点与策略组」编辑节点与策略组，其余入口编辑对应段落。SSID 策略在「设置 > 网络场景 > SSID 策略」，MITM CA 证书在「设置 > 证书与自动化 > MITM CA 证书」安装与信任。")
                     }
                 }
             }
@@ -1251,7 +1247,7 @@ struct ContentEditView: View {
     private func destination(for entry: Entry) -> some View {
         switch entry.id {
         case "proxy":
-            ProxyListView(embedded: true)
+            ProxyListView(embedded: true, title: "节点与策略组")
         case "rule":
             RuleListView()
         case "script":
@@ -1282,13 +1278,6 @@ struct ContentEditView: View {
                 footer: "证书/密钥条目；列表已遮罩显示，点按条目编辑原文；敏感值请勿提交公开仓库。",
                 allowToggle: false, allowReorder: false,
                 maskValues: true)
-        case "ssid":
-            SectionEntriesView(
-                title: "SSID 策略", section: "SSID Setting",
-                systemImage: "wifi", tint: .blue,
-                example: "SSID:HomeWiFi cellular-fallback=wifi-assist",
-                footer: "按网络覆盖参数：SSID:<名> / BSSID:<地址> / TYPE:CELLULAR 后接 suspend=true、dns-server=… 等；cellular-fallback=wifi-assist 为该 SSID 下 Wi-Fi 不佳时蜂窝辅助、=hybrid 始终并用、=off 关闭（仅新建 TCP 与 DNS）。裸 SSID 名旧写法亦可。iOS 取 SSID 受限，见设置页说明。",
-                allowToggle: false, allowReorder: false)
         case "mtproto":
             SectionEntriesView(
                 title: "MTProto", section: "MTProto",
@@ -1437,6 +1426,8 @@ struct SnapshotListView: View {
 struct ProfileEditView: View {
     /// 从校验报告点入时定位到的出错行（1 基）。
     var initialLine: Int? = nil
+    /// 自绘返回钮文案 = 实际父级（内容编辑 / 校验报告）。
+    var backTitle = "内容编辑"
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
@@ -1555,10 +1546,10 @@ struct ProfileEditView: View {
                     HStack(spacing: 2) {
                         Image(systemName: "chevron.left")
                             .font(.body.weight(.semibold))
-                        Text("配置")
+                        Text(backTitle)
                     }
                 }
-                .accessibilityLabel("返回配置")
+                .accessibilityLabel("返回\(backTitle)")
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
@@ -1736,7 +1727,6 @@ struct SubscriptionImportView: View {
 struct ModuleRewritePreviewSection: View {
     let moduleText: String
     let arguments: [String: String]
-    @State private var selected: ModuleRewritePreview?
     @State private var preview: (
         previews: [ModuleRewritePreview], issues: [String]
     ) = ([], [])
@@ -1759,8 +1749,10 @@ struct ModuleRewritePreviewSection: View {
                     .foregroundStyle(.secondary)
             }
             ForEach(preview.previews) { item in
-                Button {
-                    selected = item
+                // push 进详情（宿主均为 NavigationStack：
+                // 模块预览页 / 导入模块页），不用半屏 sheet。
+                NavigationLink {
+                    ModuleRewriteDetailView(preview: item)
                 } label: {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -1775,15 +1767,10 @@ struct ModuleRewritePreviewSection: View {
                                 .truncationMode(.middle)
                         }
                         Spacer(minLength: 8)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(
-                                Color.secondary.opacity(0.5))
                     }
                     .frame(minHeight: OrbitButtonMetrics.iconHitSize)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .accessibilityLabel(
                     "查看重写详情：\(item.title)，\(item.subtitle)")
             }
@@ -1803,9 +1790,6 @@ struct ModuleRewritePreviewSection: View {
                 tint: .purple)
         } footer: {
             Text("点按任意重写查看全部匹配条件与操作参数。")
-        }
-        .sheet(item: $selected) { item in
-            ModuleRewriteDetailView(preview: item)
         }
         // 防抖解析：导入页逐字输入时不每键重解析整段
         // 模块文本（大模块会卡输入），停顿 300ms 再算。
@@ -1865,37 +1849,30 @@ struct ModulePreviewView: View {
 /// 单条重写详情：匹配条件与操作参数逐项完整展示
 /// （长正则/模板可换行、可选中复制，不截断）。
 struct ModuleRewriteDetailView: View {
-    @Environment(\.dismiss) private var dismiss
     let preview: ModuleRewritePreview
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    LabeledContent("段落", value: "[\(preview.section)]")
-                }
-                fieldSection("匹配条件", fields: preview.matchFields)
-                fieldSection("操作参数",
-                             fields: preview.operationFields)
-                Section {
-                    Text(preview.raw)
-                        .font(.footnote.monospaced())
-                        .textSelection(.enabled)
-                } header: {
-                    OrbitSectionHeader(
-                        title: "原文行",
-                        systemImage: "text.alignleft", tint: .purple)
-                }
+        // push 二级页：系统返回，不自带 NavigationStack/完成钮。
+        List {
+            Section {
+                LabeledContent("段落", value: "[\(preview.section)]")
             }
-            .orbitListStyle(accent: .purple)
-            .navigationTitle(preview.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
+            fieldSection("匹配条件", fields: preview.matchFields)
+            fieldSection("操作参数",
+                         fields: preview.operationFields)
+            Section {
+                Text(preview.raw)
+                    .font(.footnote.monospaced())
+                    .textSelection(.enabled)
+            } header: {
+                OrbitSectionHeader(
+                    title: "原文行",
+                    systemImage: "text.alignleft", tint: .purple)
             }
         }
+        .orbitListStyle(accent: .purple)
+        .navigationTitle(preview.title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func fieldSection(
