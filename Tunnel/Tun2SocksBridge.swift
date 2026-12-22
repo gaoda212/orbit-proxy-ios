@@ -36,6 +36,11 @@ final class Tun2SocksBridge: @unchecked Sendable {
     /// 由 PacketFlowPump 在 start 前设置，转发到 flow.writePackets。
     var onPacket: ((Data, Int32) -> Void)?
 
+    /// 批量回包回调：一轮 pump 的全部回包一次交付，
+    /// PacketFlowPump 一次加锁整批入待写队列。未设置时
+    /// 回退逐包 onPacket。
+    var onPackets: (([(Data, Int32)]) -> Void)?
+
     private let engine: RuleEngine
     private let dnsService: DNSService
     private let logger = RateLimitedLogger()
@@ -63,6 +68,13 @@ final class Tun2SocksBridge: @unchecked Sendable {
     private var drainScheduled = false
     private static let maxPendingPackets = 1024
     private static let maxPendingBytes = 4 * 1024 * 1024
+    /// 批量 FFI 分块上限（与内核 MAX_BATCH_* 一致）：
+    /// 一次 tun2socks_input_packets 至多 64 包/256KB，
+    /// 封顶串行队列占用；拼接缓冲复用容量不反复分配。
+    private static let maxBatchPackets = 64
+    private static let maxBatchBytes = 256 * 1024
+    private var batchBuffer: [UInt8] = []
+    private var batchLens: [UInt32] = []
     /// 每分钟 stats 采样定时器（Usage Timeline 式诊断）。
     private var statsTimer: DispatchSourceTimer?
     private var lastSampledPacketsIn: UInt64 = 0
@@ -104,6 +116,10 @@ final class Tun2SocksBridge: @unchecked Sendable {
                     "tun2socks 内核创建失败，TCP TUN 转发不可用")
                 return
             }
+            // 批量回包：一轮 pump 的回包一次回调，替代逐包
+            // 回调 + 逐包加锁入待写队列。
+            _ = tun2socks_set_packet_batch_callback(
+                kernel, ctx, tun2socksBridgeOnPacketBatch)
             running = true
             setAccepting(true)
             startStatsTimerLocked()
@@ -229,28 +245,55 @@ final class Tun2SocksBridge: @unchecked Sendable {
         drainScheduled = false
         inboundLock.unlock()
         guard running, let kernel else { return }
-        for packet in batch {
-            let rc = packet.withUnsafeBytes { buf -> Int32 in
-                tun2socks_input_packet(
-                    kernel,
-                    buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                    buf.count, Self.nowMs())
+        // 批量 FFI：64 包/256KB 一块拼接后一次调用，内核
+        // 同分片多包只 poll 一次；此前逐包 FFI + 逐包 poll
+        // 扫全部连接。拼接多一次 memcpy，换掉
+        // 每包的 FFI 穿越与协议栈全扫，净收益为正（本地
+        // bench 见 rust/tun2socks/examples/egress_bench.rs）。
+        var index = 0
+        while index < batch.count {
+            batchBuffer.removeAll(keepingCapacity: true)
+            batchLens.removeAll(keepingCapacity: true)
+            var chunkBytes = 0
+            while index < batch.count
+                && batchLens.count < Self.maxBatchPackets
+                && (batchLens.isEmpty
+                    || chunkBytes + batch[index].count
+                        <= Self.maxBatchBytes) {
+                batchBuffer.append(contentsOf: batch[index])
+                batchLens.append(UInt32(batch[index].count))
+                chunkBytes += batch[index].count
+                index += 1
             }
-            switch rc {
-            case 0:
-                break
-            case 3:
-                logger.log(category: "tun2socks-full",
-                           "tun2socks 连接数达上限，新 TCP 连接被丢弃（客户端将重传）")
-            case -100:
+            var counts: [UInt32] = [0, 0, 0, 0]
+            let rc = batchBuffer.withUnsafeBufferPointer { buf in
+                batchLens.withUnsafeBufferPointer { lens in
+                    counts.withUnsafeMutableBufferPointer { out in
+                        tun2socks_input_packets(
+                            kernel, buf.baseAddress, lens.baseAddress,
+                            lens.count, Self.nowMs(), out.baseAddress)
+                    }
+                }
+            }
+            if rc == -100 {
                 OrbitLog.error(.system,
                     "tun2socks 内核内部错误（panic），TCP TUN 转发已停用")
                 running = false
                 setAccepting(false)
                 return
-            default:
+            }
+            if rc != 0 {
                 logger.log(category: "tun2socks-input",
-                           "tun2socks 丢弃 TCP 包，rc=\(rc)")
+                           "tun2socks 批量喂包失败，rc=\(rc)")
+                continue
+            }
+            if counts[3] > 0 {
+                logger.log(category: "tun2socks-full",
+                           "tun2socks 连接数达上限，\(counts[3]) 条新 TCP 连接被丢弃（客户端将重传）")
+            }
+            if counts[1] + counts[2] > 0 {
+                logger.log(category: "tun2socks-input",
+                           "tun2socks 丢弃非 TCP/非法包 \(counts[1] + counts[2]) 个")
             }
         }
         scheduleTimerRefreshLocked()
@@ -276,13 +319,14 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 format: "tun2socks stats resident=%.1fMB conns=%llu "
                     + "peak=%llu in=%llu/%lluB out=%llu/%lluB "
                     + "data=%lluB send=%lluB droppedFull=%llu "
-                    + "malformed=%llu",
+                    + "malformed=%llu batchIn=%llu batchOut=%llu",
                 Self.residentMemoryMB(),
                 stats.currentConnections, stats.peakConnections,
                 stats.packetsIn, stats.bytesIn,
                 stats.packetsOut, stats.bytesOut,
                 stats.dataBytesToHost, stats.sendBytesAccepted,
-                stats.droppedFull, stats.droppedMalformed))
+                stats.droppedFull, stats.droppedMalformed,
+                stats.inputBatchCalls, stats.packetBatchCallbacks))
         }
         timer.resume()
         statsTimer = timer
@@ -307,6 +351,16 @@ final class Tun2SocksBridge: @unchecked Sendable {
 
     fileprivate func kernelPacket(_ packet: Data, ipVersion: Int32) {
         onPacket?(packet, ipVersion == 6 ? AF_INET6 : AF_INET)
+    }
+
+    fileprivate func kernelPacketsBatch(_ packets: [(Data, Int32)]) {
+        if let onPackets {
+            onPackets(packets)
+        } else {
+            for (packet, family) in packets {
+                onPacket?(packet, family)
+            }
+        }
     }
 
     fileprivate func kernelNewConnection(id: UInt64,
@@ -380,7 +434,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
         // 连接 Timeline 式阶段耗时：规则决策 / 上游建连分别计时，
         // 失败日志带阶段名，定位慢/失败卡在哪一步。
         let decisionStart = DispatchTime.now()
-        let decision = engine.decisionCandidates(
+        let decision = engine.decisionCandidatesDetailed(
             host: targetHost, port: dstPort,
             context: RuleMatchContext(protocolName: "TCP",
                                       inboundPort: dstPort)
@@ -389,11 +443,12 @@ final class Tun2SocksBridge: @unchecked Sendable {
         let decisionMs = Self.elapsedMs(since: decisionStart)
         if node.kind == .reject {
             OrbitLog.debug(.rule,
-                "TCP REJECT \(targetHost):\(dstPort)（\(decision.rule)）"
+                "TCP REJECT \(targetHost):\(dstPort)（\(decision.detail.rule)）"
                 + " stage=rule-reject decision=\(decisionMs)ms")
-            TrafficStore.append(TrafficRecord(
+            TrafficStore.append(decision.detail.makeRecord(
                 time: startTime, host: targetHost, port: dstPort,
-                rule: decision.rule, policy: node.name, failed: true))
+                policy: node.name,
+                outboundKind: node.kind.rawValue, failed: true))
             abortConnection(conn)
             return
         }
@@ -412,14 +467,15 @@ final class Tun2SocksBridge: @unchecked Sendable {
             // 建连期间客户端可能已断开或隧道已停止：不再启动 Relay。
             if conn.isClosed || !isRunning {
                 upstream.cancel()
-                TrafficStore.append(TrafficRecord(
+                TrafficStore.append(decision.detail.makeRecord(
                     time: startTime, host: targetHost, port: dstPort,
-                    rule: decision.rule, policy: node.name, failed: true))
+                    policy: node.name,
+                    outboundKind: node.kind.rawValue, failed: true))
                 return
             }
             OrbitLog.debug(.connection,
                 "TCP 新连接 \(srcDescription) -> "
-                + "\(targetHost):\(dstPort) 经 \(node.name)（\(decision.rule)）"
+                + "\(targetHost):\(dstPort) 经 \(node.name)（\(decision.detail.rule)）"
                 + " decision=\(decisionMs)ms"
                 + " connect=\(Self.elapsedMs(since: connectStart))ms")
             let relay = Relay(
@@ -441,9 +497,10 @@ final class Tun2SocksBridge: @unchecked Sendable {
                     self?.engine.recordConnectionFailure(
                         node: node.name, host: targetHost)
                 }
-                TrafficStore.append(TrafficRecord(
+                TrafficStore.append(decision.detail.makeRecord(
                     time: startTime, host: targetHost, port: dstPort,
-                    rule: decision.rule, policy: node.name,
+                    policy: node.name,
+                    outboundKind: node.kind.rawValue,
                     upload: upload, download: download, failed: failed))
                 self?.queue.async { [weak self] in
                     self?.relays.removeValue(forKey: conn.id)
@@ -465,9 +522,10 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 + "经 \(node.name)：\(error)"
                 + " stage=upstream-connect decision=\(decisionMs)ms"
                 + " connect=\(Self.elapsedMs(since: connectStart))ms")
-            TrafficStore.append(TrafficRecord(
+            TrafficStore.append(decision.detail.makeRecord(
                 time: startTime, host: targetHost, port: dstPort,
-                rule: decision.rule, policy: node.name, failed: true))
+                policy: node.name,
+                outboundKind: node.kind.rawValue, failed: true))
             // 各候选失败已在 connect 的 onFailure 逐个回报
             // 降分，此处不重复记首选节点。
             abortConnection(conn)
@@ -616,6 +674,29 @@ private func tun2socksBridgeOnPacket(
     bridge.kernelPacket(Data(bytes: packet, count: len), ipVersion: ipVersion)
 }
 
+private func tun2socksBridgeOnPacketBatch(
+    _ ctx: UnsafeMutableRawPointer?,
+    _ packets: UnsafePointer<Tun2SocksPacketRef>?,
+    _ count: Int
+) {
+    guard let ctx, let packets, count > 0 else { return }
+    let bridge = Unmanaged<Tun2SocksBridge>.fromOpaque(ctx)
+        .takeUnretainedValue()
+    // 指针仅在回调期间有效：逐包拷贝为 Data 后整批交付，
+    // PacketFlowPump 一次加锁入队（此前逐包回调+逐包加锁）。
+    var batch: [(Data, Int32)] = []
+    batch.reserveCapacity(count)
+    for i in 0..<count {
+        let ref = packets[i]
+        guard let ptr = ref.ptr, ref.len > 0 else { continue }
+        batch.append((Data(bytes: ptr, count: ref.len),
+                      ref.ipVersion == 6 ? AF_INET6 : AF_INET))
+    }
+    if !batch.isEmpty {
+        bridge.kernelPacketsBatch(batch)
+    }
+}
+
 private func tun2socksBridgeOnNewConnection(
     _ ctx: UnsafeMutableRawPointer?, _ id: UInt64,
     _ dstAddr: UnsafePointer<UInt8>?, _ dstLen: Int, _ dstPort: UInt16,
@@ -688,10 +769,31 @@ private func tun2socks_create(
 @_silgen_name("tun2socks_destroy")
 private func tun2socks_destroy(_ kernel: UnsafeMutableRawPointer?)
 
-@_silgen_name("tun2socks_input_packet")
-private func tun2socks_input_packet(
-    _ kernel: UnsafeMutableRawPointer?, _ packet: UnsafePointer<UInt8>?,
-    _ len: Int, _ nowMs: Int64
+@_silgen_name("tun2socks_input_packets")
+private func tun2socks_input_packets(
+    _ kernel: UnsafeMutableRawPointer?,
+    _ buffer: UnsafePointer<UInt8>?,
+    _ lens: UnsafePointer<UInt32>?,
+    _ count: Int, _ nowMs: Int64,
+    _ outCounts: UnsafeMutablePointer<UInt32>?
+) -> Int32
+
+/// 与 rust/tun2socks/include/tun2socks.h 的
+/// tun2socks_packet_ref 布局一致（ptr/len/ip_version/reserved）。
+private struct Tun2SocksPacketRef {
+    var ptr: UnsafePointer<UInt8>?
+    var len: Int
+    var ipVersion: Int32
+    var reserved: Int32
+}
+
+@_silgen_name("tun2socks_set_packet_batch_callback")
+private func tun2socks_set_packet_batch_callback(
+    _ kernel: UnsafeMutableRawPointer?,
+    _ ctx: UnsafeMutableRawPointer?,
+    _ onPacketBatch: @convention(c) (UnsafeMutableRawPointer?,
+                                     UnsafePointer<Tun2SocksPacketRef>?,
+                                     Int) -> Void
 ) -> Int32
 
 @_silgen_name("tun2socks_poll")
@@ -722,7 +824,7 @@ private func tun2socks_set_read_paused(
 ) -> Int32
 
 /// 与 rust/tun2socks/include/tun2socks.h 的 tun2socks_stats_t
-/// 布局一致（14 个 u64）。
+/// 布局一致（16 个 u64）。
 private struct Tun2SocksStats {
     var packetsIn: UInt64 = 0
     var bytesIn: UInt64 = 0
@@ -738,6 +840,8 @@ private struct Tun2SocksStats {
     var droppedMalformed: UInt64 = 0
     var fullScans: UInt64 = 0
     var targetedScans: UInt64 = 0
+    var inputBatchCalls: UInt64 = 0
+    var packetBatchCallbacks: UInt64 = 0
 }
 
 @_silgen_name("tun2socks_stats")

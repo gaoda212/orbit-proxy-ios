@@ -462,6 +462,13 @@ fn parse_method(raw: &str) -> Option<Method> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegacyKind {
+    /// SSR encrypt-method=none：无外层加密（key=
+    /// EVP_BytesToKey(password,16)、IV 长 0，与 SSR
+    /// 服务端 server_info.key 同口径），隐藏/认证全靠
+    /// protocol 插件（如
+    /// auth_chain_* 的 RC4 内层）。普通 ss 节点写 none
+    /// 同样按此线格式（与 SSR 服务端一致），不冒充加密。
+    None,
     AesCfb,
     AesCtr,
     ChaCha20,
@@ -498,8 +505,31 @@ fn parse_legacy(raw: &str) -> Option<LegacySpec> {
         }
         "salsa20" => s(LegacyKind::Salsa20, 32, 8),
         "rc4-md5" => s(LegacyKind::Rc4Md5, 16, 16),
+        "none" => s(LegacyKind::None, 16, 0),
         _ => None,
     }
+}
+
+/// SSR obfs 层 HMAC 键材料（服务端 server_info.key 同
+/// 口径）：旧流（含 none，key_len=16）/AEAD 均为
+/// EVP_BytesToKey 派生主密钥。tls1.2_ticket_auth 握手
+/// 在加密层之外、首包前就需要它，故单独暴露。
+pub(crate) fn ssr_server_key(
+    method: &str,
+    password: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(spec) = parse_legacy(method) {
+        return Ok(evp_bytes_to_key(password.as_bytes(), spec.key_len));
+    }
+    let parsed = parse_method(method).ok_or_else(|| {
+        format!("ssr encrypt-method 不支持：{}", method.trim())
+    })?;
+    if parsed.is2022 {
+        return Err(
+            "SSR 不支持 SS2022 方法（SSR 线格式无 2022 头）".into(),
+        );
+    }
+    Ok(evp_bytes_to_key(password.as_bytes(), parsed.key_len))
 }
 
 /// 校验配置并派生密钥材料（建连前完成，配置错误不发包）。
@@ -536,7 +566,7 @@ fn prepare(ss: &SsConfig) -> Result<Prepared, String> {
              chacha20-ietf-poly1305、xchacha20-ietf-poly1305、\
              2022-blake3-aes-128/256-gcm、\
              2022-blake3-chacha20-poly1305、旧流加密 aes-*-cfb/ctr、\
-             chacha20、chacha20-ietf、salsa20、rc4-md5）",
+             chacha20、chacha20-ietf、salsa20、rc4-md5、none）",
             ss.method.trim()
         )
     })?;
@@ -1865,6 +1895,9 @@ impl LegacyCipher {
 
     /// 原地流加密/解密（TCP 热路径免整块分配）。
     fn process_in_place(&mut self, data: &mut [u8], encrypting: bool) {
+        if self.spec.kind == LegacyKind::None {
+            return;
+        }
         if self.spec.kind == LegacyKind::AesCfb {
             self.process_cfb_in_place(data, encrypting);
             return;
@@ -1964,7 +1997,7 @@ impl LegacyCipher {
                 }
                 out
             }
-            LegacyKind::AesCfb => vec![0u8; 16],
+            LegacyKind::AesCfb | LegacyKind::None => vec![0u8; 16],
         }
     }
 }

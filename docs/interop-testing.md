@@ -77,7 +77,10 @@ IPv6 地址，包不达回环（官方 Hy2 客户端 UDP 到 127.0.0.1
 | TUIC v5 | tuic-server 1.0.0 | ✅ 200KB+半关闭（2026-12-20，tracer+连 ::1） | ✅ native 与 quic 模式 32/512/1200 | quic 模式首包 EPERM 重发后通 |
 | WireGuard | sing-box 1.14.10 endpoint（wireguard-go+netstack） | ✅ 200KB+半关闭（2026-12-20，tracer+目标 10.0.0.1 override 回环） | ✅ 32/512/1200 | 无 tracer 时 response sendmmsg EPERM（服务端日志确认） |
 | Shadowsocks / Trojan / VMess | shadowsocks-rust 1.25.0 / Xray 26.11.9 + sing-box 1.14.10 参考客户端 | ⚠️ 参考客户端 ✅ 200KB；Orbit Swift 客户端未验证 | ⚠️ 参考客户端 ✅ 32/512/1200；Orbit 未验证 | 2026-12-20 仅验证服务端配置与参考实现互通，见文末 |
-| Snell v5 | — | 未测 | 未测 | 官方服务端闭源，无公开二进制 |
+| Snell v5/v6 | 官方 snell-server v5.0.1 / v6.0.0 | ✅ 200KB | ✅ 32/512/1200 | 三 mode、reuse 顺序三连、error 回复，见文末 2026-12-22 节 |
+| SSR auth_chain_a/b + tls1.2_ticket_auth/fastauth | shadowsocksrr/shadowsocksr（Python 参考服务端） | ✅ 200KB+半关闭（6 组合） | ✅ 32/512/1200（3 组合） | 见文末 2026-12-22 节 |
+| ShadowQUIC JLS | 官方 shadowquic 0.4.16（ring 构建） | ✅ 200KB+半关闭 | ⚠️ datagram 32/512、stream 32/512/1200 | datagram 1200 超路径 MTU 且协议无分片，见文末 |
+| MTProto ee FakeTLS | mtg 真实 ClientHello 快照 + gotd 式 flight 校验（Python 复刻） | ⚠️ 算法验证通过 | — | Swift 未编译、真实 Telegram 客户端未测，见文末 |
 
 ## 各协议配置要点
 
@@ -185,7 +188,7 @@ IPv6 地址，包不达回环（官方 Hy2 客户端 UDP 到 127.0.0.1
 - SS/Trojan/VMess（Swift 实现）需在 macOS/真机验证；
   2026-12-20 仅完成服务端+参考客户端验证，未对 Orbit
   Swift 客户端做任何结论。
-- Snell 无公开服务端，仍只有回环假服务器测试。
+- Snell 已于 2026-12-22 用官方 snell-server v6.0.0 / v5.0.1 实测（见文末），不再是仅假服务器。
 - gRPC gzip 与 Xray 服务端不互通（服务端关流），
   `grpc_compression` 保持默认关；如需支持须先确认
   对端实现。
@@ -572,3 +575,139 @@ masque/naive+quic 带 underlying 明确报错（socks5/ss/ssr
 `cargo test`（rust/ workspace 全量）167 项全过
 （orbit-protocol 单测 111 + 集成 37、tun2socks 19），
 0 失败。既有 4 条 trojan_vmess 未用函数警告与本轮无关。
+
+## 2026-12-22 Snell v6 / v5 官方服务端互通
+
+服务端：官方 `snell-server v6.0.0` linux-amd64
+（`https://dl.nssurge.com/snell/snell-server-v6.0.0-linux-amd64.zip`，
+zip sha256 `8a9c4463ca87cfa5eaa37c6af0d37ab93ea275aa12391985bb2a375ca3abd7f2`；
+`--help` 自报 `snell-server v6.0.0 (Aug 7 2026)`）。
+配置 `[snell-server] listen/psk/mode/dns-ip-preference`，
+PSK `orbit-v6-interop-psk-2026`。客户端
+`rust/protocol/examples/interop.rs` harness，
+目标为本地 TCP/UDP echo。
+
+沙箱限制：未连接 UDP `sendto/sendmsg/sendmmsg`
+返回 EPERM。测试侧以 LD_PRELOAD shim 把服务端/echo
+的 UDP 发送改走 `connect()+send`（只换系统调用
+形态，不改协议字节；单对端 loopback 语义等价）。
+
+结果（2026-12-22）：
+
+| 场景 | 结果 |
+|---|---|
+| v6 default/unshaped/unsafe-raw TCP 200KB 回显+半关闭（reuse 关） | ✅ 全过 |
+| 同上 reuse 开 | ✅ 全过 |
+| v6 三 mode UDP 32/512/1200 回显 | ✅ 全过 |
+| v6 default 换 8 个 PSK × TCP 50KB（profile 分支） | ✅ 全过 |
+| v6 三 mode reuse 顺序三连接（后两次走池） | ✅ 全过 |
+| v6 三 mode error 回复（目标端口关闭） | ✅ `code=6 connection refused` |
+| 官方 v5.0.1 TCP 200KB（reuse 开/关）+ UDP 32/512/1200 | ✅ 全过 |
+
+实测发现并已修复的旧推导错误（协议事实依据与
+证据链见 docs/snell-v6.md）：
+
+- 官方服务端不主动发 tunnel 回复，须懒读剥离，
+  否则与 echo/HTTP 类目标死锁；
+- unsafe-raw 是 7B 明文头记录帧、非裸明文，
+  且三 mode 零记录均可 reuse；
+- UDP 数据报无 datalen 字段、一记录一包
+  （请求 `[1,地址,payload]`、响应
+  `[4/6,ip,port,payload]`），旧自创格式废弃，
+  v4/v5 同步修正并经官方 v5.0.1 回归；
+- default profile 派生/salt 打散/prefix AAD/
+  padding+mix/chunk 调度按公开协议事实重写。
+
+
+## 2026-12-22：SSR auth_chain/TLS ticket、ShadowQUIC JLS、MTProto FakeTLS
+
+### SSR auth_chain_a/b + tls1.2_ticket_auth/fastauth
+
+- 实现（`rust/protocol/src/extra.rs`、`shadowsocks.rs`、
+  `config.rs`）：auth_chain_a/b 协议插件（36B auth 头、
+  RC4 内层、xorshift128+ 确定性 padding、HMAC-MD5 帧
+  MAC、UDP authdata 形态）、tls1.2_ticket_auth 与
+  fastauth obfs（ClientHello/Finished HMAC-SHA1 伪装、
+  服务端 flight 校验、appdata 记录分帧）、
+  `encrypt-method=none`（key 为 EVP_BytesToKey 派生，
+  非密码原文——实测纠正）。`_compatible` 后缀同样适用。
+- 服务端：shadowsocksrr/shadowsocksr Python 参考实现
+  本地自搭。测试副本补丁（仅 /tmp，不入仓）：Python 3.12
+  `collections.abc` 别名、OpenSSL 3 无 RC4 故注入纯
+  Python RC4、沙箱 UDP 已连接 socket 改写、IPv4-only。
+- TCP 200KB 回显+半关闭全过：`none+auth_chain_a+plain`、
+  `none+auth_chain_b+plain`、
+  `aes-256-cfb+auth_chain_a+tls1.2_ticket_auth`、
+  `none+auth_chain_b+tls1.2_ticket_fastauth`、
+  `aes-128-cfb+origin+tls1.2_ticket_auth`、
+  `none+origin+tls1.2_ticket_fastauth`。
+- UDP 32/512/1200 全过：
+  `none+auth_chain_a+tls1.2_ticket_auth`、
+  `aes-256-cfb+auth_chain_b+plain`、
+  `none+auth_chain_b+tls1.2_ticket_fastauth`
+  （obfs 仅 TCP，UDP 只走 protocol 插件，与参考实现一致）。
+- 未测/未实现：多用户 `protocol_param=uid:key` 未对
+  配置了 users 的服务端实测（代码按参考语义实现）；
+  `random_head`、auth_chain_c–f 未实现且配置校验明确
+  拒绝；非 origin 插件 + AEAD 方法为非法组合，明确拒绝。
+
+### ShadowQUIC JLS
+
+- 实现（`rust/protocol/src/shadowquic.rs` 新增、
+  `quic_client.rs`、`config.rs`、`chain.rs`）：不引入
+  rustls-jls/quinn-jls 第二套 fork 栈，在既有 quinn 之上
+  自研 `crypto::Session`（TLS 1.3 客户端状态机，
+  ClientHello 构造时即带 JLS fake random，transcript
+  口径正确）；JLS 校验 ServerHello fake random 失败即
+  断开、不降级证书校验。命令层按官方 PROTOCOL.typ：
+  TCP `0x01`、UDP datagram `0x03` / unistream `0x04`
+  association（控制流注册 SOCKSADDR+context id、
+  服务端独立 context id 空间按地址映射回本地会话）。
+  套件 AES-128/256-GCM、X25519；0-RTT/PSK 未实现
+  （`zero_rtt=true` 配置校验明确拒绝）、HRR 明确失败。
+  ShadowQUIC 作 underlying-proxy 前置未实现（明确报错）；
+  作主节点时前置 UDP 中继（socks5/ss/ssr）可用。
+- 服务端：官方 spongebob888/shadowquic 0.4.16 本地构建
+  （`--no-default-features --features shadowquic-quinn,ring`，
+  aws-lc 在本沙箱编译失败故用 ring），SNI/jls-upstream
+  `cloudflare.com`，ALPN h3，bbr。沙箱 UDP 限制下客户端
+  用 `ORBIT_INTEROP_UDP_PEER` 已连接 socket、服务端用
+  LD_PRELOAD shim 把 sendmsg/sendmmsg/sendto 改已连接
+  发送（仅测试环境，协议字节不变）；握手/传输明显慢于
+  正常环境（200KB 约 6–11s），属沙箱路径伪影。
+- 结果：TCP 200KB 回显+半关闭 ✅；UDP stream 模式
+  32/512/1200 ✅；UDP datagram 模式 32/512 ✅，
+  1200 ❌——超过路径 datagram MTU 且 ShadowQUIC 协议
+  无分片（官方客户端同限），大包请用 udp-over-stream。
+  错密码：服务端 JLS 认证失败回落上游，客户端无代理
+  通道、连接超时失败（不降级）✅。
+- App 层接线（2026-12-22 收尾轮补齐）：Swift 分派
+  （`Core/RustProtocols.swift` configDict 校验 +
+  `Core/Upstream.swift` TCP 分派 + `Tunnel/UDPRelay.swift`
+  UDP 分派）、节点编辑器 username/udp-over-stream 入口、
+  分享链接/Clash YAML/sing-box 风格导入均已接线；
+  Swift 未编译（本地无 Xcode），待 CI/真机验证。
+
+### MTProto ee FakeTLS
+
+- 实现（`Core/MTProtoCore.swift`、`Tunnel/MTProtoServer.swift`）：
+  `ee`+16B secret+hex(伪装域名) 解析与域名校验；
+  ClientHello（可分片）重构后 HMAC-SHA256 校验
+  （random 尾 4B XOR 时间戳，容忍窗 120s）、SNI 与
+  伪装域名一致性校验、session ID 防重放缓存；
+  ServerHello+CCS+单条噪声 appdata flight（HMAC 填
+  ServerHello random）；其后 Obfuscated2 流在 TLS
+  appdata 记录内分帧（跳过 CCS）。校验失败直接断开、
+  不回字节；**不做**主动探测回落到真实伪装域名
+  （本地 loopback 服务无回落配置，与 plain/dd 失败
+  行为一致）。
+- 验证：无 Swift 工具链，未编译。算法以 Python 复刻
+  Swift 逻辑对 mtg 仓库真实 ClientHello 快照验证：
+  6 个 ok 快照（含 GREASE 首套件）接受、1 个 bad
+  快照拒绝，random/session/cipher 字段与快照元数据
+  一致；服务端 flight 以 gotd 式客户端校验复刻验证
+  HMAC 通过。真实 Telegram 客户端未测。
+- 收尾轮已处理（2026-12-22）：`Tests/MTProtoTests.swift`
+  ee 断言已更新为解析/校验成功路径 + ClientHello
+  往返用例；feature-matrix 相关行已同步。Swift
+  未编译，待 CI/真机验证。

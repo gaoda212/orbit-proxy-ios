@@ -2,7 +2,7 @@ import Foundation
 
 /// Clash YAML 订阅子集解析（proxies: 列表）。
 /// 支持 ss/trojan/vless/vmess/hysteria2/tuic/snell/wireguard/http/
-/// socks5 常见字段；未知类型/字段跳过该节点或保留 options，
+/// socks5/shadowquic 常见字段；未知类型/字段跳过该节点或保留 options，
 /// 不假装完整 YAML（仅处理订阅常见缩进结构与 flow 映射）。
 public enum ClashYAML {
     public static func looksLikeClash(_ text: String) -> Bool {
@@ -301,6 +301,51 @@ public enum ClashYAML {
             guard let password = fields["password"] else { return nil }
             return ProxyNode(name: name, kind: .anytls, host: server,
                              port: port, password: password,
+                             options: options)
+        case "shadowquic":
+            // mihomo 字段：username/password 必填（JLS
+            // 凭据）、sni 伪装域名、alpn、udp-over-stream、
+            // congestion-controller（cubic/new_reno/bbr）、
+            // zero-rtt（本实现拒绝 true，保留键由配置校验
+            // 明确报错）。quic-versions/up/down/cwnd 等
+            // mihomo 私有字段未实现：原样保留 options，
+            // 配置校验明确拒绝，不静默丢弃。
+            guard let username = fields["username"],
+                  !username.isEmpty,
+                  let password = fields["password"],
+                  !password.isEmpty else { return nil }
+            if options["sni"] == nil,
+               let serverName = fields["server-name"] {
+                options["sni"] = serverName
+            }
+            if let cc = fields["congestion-controller"]
+                ?? fields["congestion-control"] {
+                options["congestion-control"] = cc
+            }
+            for key in ["udp-over-stream", "over-stream"] {
+                if let value = fields[key] {
+                    options["udp-over-stream"] =
+                        value.lowercased()
+                }
+            }
+            if bool("zero-rtt") {
+                options["zero-rtt"] = "true"
+            }
+            for key in ["quic-versions", "keep-alive-interval",
+                        "cwnd", "up", "down",
+                        "max-datagram-frame-size",
+                        "max-open-streams", "bbr-profile",
+                        "recv-window-conn", "recv-window-stream",
+                        "initial-mtu", "min-mtu", "gso",
+                        "mtu-discovery"] {
+                if let value = fields[key] {
+                    options[key] = value
+                }
+            }
+            return ProxyNode(name: name, kind: .shadowquic,
+                             host: server, port: port,
+                             username: username,
+                             password: password,
                              options: options)
         case "masque":
             if let hopping = fields["port-hopping"] {

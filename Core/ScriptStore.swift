@@ -73,6 +73,13 @@ public enum ScriptStore {
             return cachedSource(for: scriptPath, directory: directory)?.text
         }
         guard let fileURL = resolveLocalPath(scriptPath) else { return nil }
+        // 本地脚本同样封顶：先看文件大小再读，
+        // 超限不整份进隧道内存（下载路径已有上限）。
+        if let size = (try? FileManager.default
+            .attributesOfItem(atPath: fileURL.path))?[.size]
+            as? NSNumber, size.intValue > maxScriptBytes {
+            return nil
+        }
         return try? String(contentsOf: fileURL, encoding: .utf8)
     }
 
@@ -127,6 +134,7 @@ public enum ScriptStore {
         let key = cacheKey(for: urlString)
         let textURL = dir.appendingPathComponent(key + ".js")
         guard let data = SharedFileCoordinator.read(textURL),
+              data.count <= maxScriptBytes,
               let text = String(data: data, encoding: .utf8) else {
             return nil
         }

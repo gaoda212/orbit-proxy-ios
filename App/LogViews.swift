@@ -14,18 +14,17 @@ enum OrbitRenderCaps {
     static let temporaryRulesPage = OrbitListPaging.nodePageSize
 }
 
-/// 请求详情「分流」还原结果（纯函数，可单测）。
+/// 请求详情「分流」展示结果（纯函数，可单测）。
 ///
-/// 数据现状：TrafficRecord 只存命中规则原文（rule）与
-/// 最终出站名（policy），没有规则序号、类型、规则策略、
-/// 策略组展开链与出站类型。因此这里按「当前生效配置」
-/// 还原：原文在 [Rule] 中精确匹配得序号/类型/匹配值/
-/// 规则策略，策略链沿当前组嵌套找通向记录出站的路径，
-/// 出站类型查当前节点表。配置在记录产生后改过时，
-/// 还原结果可能与当时不一致，界面 footer 必须如实标注；
-/// 要精确历史，需 Tunnel 记录时新增字段（ruleIndex/
-/// ruleType/policyPath/outboundKind），本轮只动 App 层
-/// 未改记录格式。
+/// 新记录带记录时精确字段（ruleIndex/ruleType/
+/// ruleValue/rulePolicy/policyChain/outboundKind，
+/// Tunnel 决策时落盘），derive 优先原样使用，
+/// 配置事后变更不影响历史展示（isPrecise=true）。
+/// 旧记录无精确字段时回退旧还原：按「当前生效
+/// 配置」以原文精确匹配得序号/类型/匹配值/规则
+/// 策略，策略链沿当前组嵌套找通向记录出站的
+/// 路径，出站类型查当前节点表；配置改过时还原
+/// 可能与当时不一致，界面 footer 如实标注。
 struct TrafficRuleDetail: Equatable, Sendable {
     /// 当前配置 [Rule] 中的 1 起序号；未找到为 nil。
     let ruleIndex: Int?
@@ -54,6 +53,8 @@ struct TrafficRuleDetail: Equatable, Sendable {
     let viaTemporaryRule: Bool
     /// 是否为出站模式/本地处理等特殊标记（无配置序号）。
     let isSpecialMarker: Bool
+    /// 是否来自记录时精确字段（false = 按当前配置还原）。
+    var isPrecise: Bool = false
 
     static func derive(record: TrafficRecord, profile: Profile,
                        temporaryRuleRaws: [String] = [])
@@ -61,6 +62,33 @@ struct TrafficRuleDetail: Equatable, Sendable {
         let raw = record.rule.trimmingCharacters(
             in: .whitespacesAndNewlines)
         let outbound = record.policy
+        if record.hasPreciseRuleDetail {
+            let chain = record.policyChain
+                ?? [record.rulePolicy, outbound]
+                    .compactMap { $0 }
+            return TrafficRuleDetail(
+                ruleIndex: record.ruleIndex,
+                ruleTotal: record.ruleTotal
+                    ?? profile.rules.count,
+                duplicateCount: 0,
+                ruleType: record.ruleType ?? "未知",
+                ruleValue: (record.ruleValue?.isEmpty
+                    == true) ? nil : record.ruleValue,
+                rulePolicy: record.rulePolicy,
+                policyChain: chain.isEmpty
+                    ? [outbound] : chain,
+                chainComplete: true,
+                outbound: outbound,
+                outboundKind: record.outboundKind == "local"
+                    ? "本地处理（未出站）"
+                    : record.outboundKind,
+                viaTemporaryRule: false,
+                isSpecialMarker: record.ruleIndex == nil
+                    && ["OUTBOUND", "SSID-SETTING", "PONTE",
+                        "URL-REWRITE", "MAP-LOCAL", "SCRIPT"]
+                        .contains(record.ruleType ?? ""),
+                isPrecise: true)
+        }
         let outboundKind = Self.outboundKind(
             outbound: outbound, profile: profile)
         let viaTemporary = temporaryRuleRaws.contains {
@@ -802,9 +830,9 @@ private struct ExportTextItem: Identifiable {
     let text: String
 }
 
-/// 单条请求详情。profile 为打开详情时的当前配置快照，
-/// 分流区据此还原规则序号/类型/策略链（见
-/// TrafficRuleDetail 的数据现状说明）。
+/// 单条请求详情。分流区优先用记录时精确字段；
+/// profile 为打开详情时的当前配置快照，仅旧记录
+/// 回退还原时使用（见 TrafficRuleDetail）。
 struct TrafficRecordDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var copiedCurl = false
@@ -936,9 +964,16 @@ struct TrafficRecordDetailView: View {
                                        systemImage: "arrow.triangle.branch",
                                        tint: OrbitTheme.accent)
                 } footer: {
-                    Text("记录只保存命中规则原文与最终出站；"
-                         + "序号、类型与策略链按当前配置还原，"
-                         + "配置变更后可能与当时不一致。")
+                    if detail.isPrecise {
+                        Text("序号、类型与策略链为连接当时"
+                             + "记录的精确字段，配置变更"
+                             + "不影响本条历史。")
+                    } else {
+                        Text("旧记录只保存命中规则原文与"
+                             + "最终出站；序号、类型与策略链"
+                             + "按当前配置还原，配置变更后"
+                             + "可能与当时不一致。")
+                    }
                 }
                 Section {
                     HStack {
@@ -1015,7 +1050,9 @@ struct TrafficRecordDetailView: View {
             return "特殊标记（不在 [Rule] 中）"
         }
         guard let index = detail.ruleIndex else {
-            return "未在当前配置中找到"
+            return detail.isPrecise
+                ? "无序号（临时规则或特殊标记）"
+                : "未在当前配置中找到"
         }
         var text = "第 \(index) 条 / 共 \(detail.ruleTotal) 条"
         if detail.duplicateCount > 1 {

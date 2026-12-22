@@ -2373,6 +2373,10 @@ final class MITMSession: @unchecked Sendable {
             // 任一需要即整段收集；Body Rewrite 先于脚本应用。
             var collectedBody: Data?
             var bodyConsumed = false
+            // Content-Encoding 解码状态：Body Rewrite/
+            // 脚本看明文，发送前按原编码回写（br/zstd
+            // 无公开 API 解不了，原样透传并提示一次）。
+            var requestDecoded: HTTPContentCoding.Decoded?
             let bodyRewriteRequest = bodyEngine.matches(
                 phase: "http-request", url: url)
             var hostRetargeted = false
@@ -2383,8 +2387,24 @@ final class MITMSession: @unchecked Sendable {
                     let collected = try await collectBody(
                         reader: clientReader, stream: client,
                         framing: framing, cap: Self.requestBodyCap)
+                    var plain = collected
+                    if let decoded = HTTPContentCoding.decode(
+                        body: collected, headers: head.headers,
+                        maxDecodedBytes: Self.requestBodyCap) {
+                        requestDecoded = decoded
+                        plain = decoded.body
+                    } else if HTTPContentCoding
+                        .hasUnsupportedCoding(
+                            headers: head.headers) {
+                        OrbitLog.warnOnce(
+                            "mitm-unsupported-coding-req",
+                            .mitm,
+                            "请求 Content-Encoding 不支持解码"
+                            + "（br/zstd/多重编码），改写/脚本"
+                            + "按压缩原文处理")
+                    }
                     collectedBody = bodyEngine.apply(
-                        phase: "http-request", url: url, body: collected)
+                        phase: "http-request", url: url, body: plain)
                     bodyConsumed = true
                 } catch {
                     try await sendError(statusCode: 413,
@@ -2405,6 +2425,24 @@ final class MITMSession: @unchecked Sendable {
                         return
                     }
                     bodyConsumed = true
+                    if let collected = collectedBody,
+                       let decoded = HTTPContentCoding.decode(
+                           body: collected,
+                           headers: head.headers,
+                           maxDecodedBytes:
+                               Self.requestBodyCap) {
+                        requestDecoded = decoded
+                        collectedBody = decoded.body
+                    } else if HTTPContentCoding
+                        .hasUnsupportedCoding(
+                            headers: head.headers) {
+                        OrbitLog.warnOnce(
+                            "mitm-unsupported-coding-req",
+                            .mitm,
+                            "请求 Content-Encoding 不支持解码"
+                            + "（br/zstd/多重编码），改写/脚本"
+                            + "按压缩原文处理")
+                    }
                     if bodyRewriteRequest, let collected = collectedBody {
                         collectedBody = bodyEngine.apply(
                             phase: "http-request", url: url, body: collected)
@@ -2461,6 +2499,14 @@ final class MITMSession: @unchecked Sendable {
             if head.value("Expect")?.lowercased() == "100-continue" {
                 try await client.send(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
                 head.remove("Expect")
+            }
+            if let body = collectedBody,
+               let decoded = requestDecoded {
+                var headers = head.headers
+                collectedBody = HTTPContentCoding.reencode(
+                    body: body, decoded: decoded,
+                    headers: &headers)
+                head.headers = headers
             }
             let isUpgrade = head.value("Upgrade") != nil
             sanitize(&head, keepChunked: collectedBody == nil && framing == .chunked,
@@ -2584,6 +2630,7 @@ final class MITMSession: @unchecked Sendable {
 
         var collectedBody: Data?
         var bodyConsumed = false
+        var responseDecoded: HTTPContentCoding.Decoded?
         let bodyRewriteResponse = bodyEngine.matches(
             phase: "http-response", url: url)
         let responseHookActive = context.scriptHook?
@@ -2593,8 +2640,23 @@ final class MITMSession: @unchecked Sendable {
                 let collected = try await collectBody(
                     reader: reader, stream: upstream,
                     framing: framing, cap: Self.responseBodyCap)
+                var plain = collected
+                if let decoded = HTTPContentCoding.decode(
+                    body: collected, headers: head.headers,
+                    maxDecodedBytes: Self.responseBodyCap) {
+                    responseDecoded = decoded
+                    plain = decoded.body
+                } else if HTTPContentCoding
+                    .hasUnsupportedCoding(
+                        headers: head.headers) {
+                    OrbitLog.warnOnce(
+                        "mitm-unsupported-coding-resp", .mitm,
+                        "响应 Content-Encoding 不支持解码"
+                        + "（br/zstd/多重编码），改写/脚本"
+                        + "按压缩原文处理")
+                }
                 collectedBody = bodyEngine.apply(
-                    phase: "http-response", url: url, body: collected)
+                    phase: "http-response", url: url, body: plain)
                 bodyConsumed = true
             } catch {
                 try await sendError(statusCode: 502, reason: "Bad Gateway")
@@ -2614,6 +2676,21 @@ final class MITMSession: @unchecked Sendable {
                     return false
                 }
                 bodyConsumed = true
+                if let collected = collectedBody,
+                   let decoded = HTTPContentCoding.decode(
+                       body: collected, headers: head.headers,
+                       maxDecodedBytes: Self.responseBodyCap) {
+                    responseDecoded = decoded
+                    collectedBody = decoded.body
+                } else if HTTPContentCoding
+                    .hasUnsupportedCoding(
+                        headers: head.headers) {
+                    OrbitLog.warnOnce(
+                        "mitm-unsupported-coding-resp", .mitm,
+                        "响应 Content-Encoding 不支持解码"
+                        + "（br/zstd/多重编码），改写/脚本"
+                        + "按压缩原文处理")
+                }
                 if bodyRewriteResponse, let collected = collectedBody {
                     collectedBody = bodyEngine.apply(
                         phase: "http-response", url: url, body: collected)
@@ -2659,6 +2736,14 @@ final class MITMSession: @unchecked Sendable {
             }
         }
 
+        if let body = collectedBody,
+           let decoded = responseDecoded {
+            var headers = head.headers
+            collectedBody = HTTPContentCoding.reencode(
+                body: body, decoded: decoded,
+                headers: &headers)
+            head.headers = headers
+        }
         sanitize(&head, keepChunked: collectedBody == nil && framing == .chunked)
         if let collectedBody {
             head.remove("Transfer-Encoding")
@@ -3854,8 +3939,22 @@ final class MITMSession: @unchecked Sendable {
                 && (hook?.mitmWantsRequestBody(url: url) ?? false)
             // 仅 Body Rewrite / wantsBody 脚本收集整段
             // （语义必须）；其余流式，双向流边发边收。
+            var requestDecoded: HTTPContentCoding.Decoded?
             if bodyRewriteRequest || scriptWantsBody {
                 var collected = try await h2CollectBody(stream)
+                if let decoded = HTTPContentCoding.decode(
+                    body: collected, headers: headers,
+                    maxDecodedBytes: Self.requestBodyCap) {
+                    requestDecoded = decoded
+                    collected = decoded.body
+                } else if HTTPContentCoding
+                    .hasUnsupportedCoding(headers: headers) {
+                    OrbitLog.warnOnce(
+                        "mitm-unsupported-coding-req", .mitm,
+                        "请求 Content-Encoding 不支持解码"
+                        + "（br/zstd/多重编码），改写/脚本"
+                        + "按压缩原文处理")
+                }
                 if bodyRewriteRequest {
                     collected = bodyEngine.apply(
                         phase: "http-request", url: url, body: collected)
@@ -3902,6 +4001,12 @@ final class MITMSession: @unchecked Sendable {
                 }
             }
 
+            if let body = collectedBody,
+               let decoded = requestDecoded {
+                collectedBody = HTTPContentCoding.reencode(
+                    body: body, decoded: decoded,
+                    headers: &headers)
+            }
             // 上游 HTTP/1.1 请求组帧：流式用 chunked
             // （长度未知/未结束），收集用 Content-Length。
             h2Lock.lock()
@@ -4043,6 +4148,23 @@ final class MITMSession: @unchecked Sendable {
                 var collected = try await collectBody(
                     reader: reader, stream: upstream,
                     framing: framing, cap: Self.responseBodyCap)
+                var responseDecoded:
+                    HTTPContentCoding.Decoded?
+                if let decoded = HTTPContentCoding.decode(
+                    body: collected,
+                    headers: responseHead.headers,
+                    maxDecodedBytes: Self.responseBodyCap) {
+                    responseDecoded = decoded
+                    collected = decoded.body
+                } else if HTTPContentCoding
+                    .hasUnsupportedCoding(
+                        headers: responseHead.headers) {
+                    OrbitLog.warnOnce(
+                        "mitm-unsupported-coding-resp", .mitm,
+                        "响应 Content-Encoding 不支持解码"
+                        + "（br/zstd/多重编码），改写/脚本"
+                        + "按压缩原文处理")
+                }
                 if bodyRewriteResponse {
                     collected = bodyEngine.apply(
                         phase: "http-response", url: url, body: collected)
@@ -4079,6 +4201,11 @@ final class MITMSession: @unchecked Sendable {
                             statusCode = modifiedStatus
                         }
                     }
+                }
+                if let decoded = responseDecoded {
+                    collected = HTTPContentCoding.reencode(
+                        body: collected, decoded: decoded,
+                        headers: &responseHeaders)
                 }
                 // HEAD/304 保留上游 Content-Length 语义
                 // （body 本身为空，长度指若为 GET 的长度）。

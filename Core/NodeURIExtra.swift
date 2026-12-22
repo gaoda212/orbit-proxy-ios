@@ -105,11 +105,50 @@ enum NodeURIExtra {
                              username: username,
                              password: password, options: options)
         case "shadowquic":
-            let (username, password) = splitCredential()
+            // shadowquic://username:password@host:port
+            // ?sni=&alpn=h3&udp-over-stream=true
+            // &congestion-control=bbr#name
+            // username/password 为 JLS 凭据，必填（也可写
+            // 在 query）；别名参数归一到 Surge 风格键名，
+            // 未知参数保留 options 由配置校验明确拒绝。
+            var (username, password) = splitCredential()
+            if username == nil || username?.isEmpty == true {
+                username = options.removeValue(forKey: "username")
+            } else {
+                options.removeValue(forKey: "username")
+            }
+            if password == nil || password?.isEmpty == true {
+                password = options.removeValue(forKey: "password")
+            } else {
+                options.removeValue(forKey: "password")
+            }
+            guard let username, !username.isEmpty,
+                  let password, !password.isEmpty else {
+                return nil
+            }
+            let aliases: [(String, [String])] = [
+                ("udp-over-stream",
+                 ["udp_over_stream", "over-stream",
+                  "over_stream"]),
+                ("congestion-control",
+                 ["congestion_control",
+                  "congestion-controller", "cc"]),
+                ("zero-rtt", ["zero_rtt"]),
+                ("sni", ["server-name"]),
+            ]
+            for (canonical, names) in aliases {
+                for alias in names {
+                    if let value = options.removeValue(
+                        forKey: alias), options[canonical] == nil {
+                        options[canonical] = value
+                    }
+                }
+            }
             return ProxyNode(name: name, kind: .shadowquic,
                              host: parsed.host, port: parsed.port,
                              username: username,
-                             password: password, options: options)
+                             password: password,
+                             options: options)
         case "ssr":
             return parseSSR(authority: authority,
                             fragmentName: fragmentName)
@@ -406,6 +445,47 @@ enum SingBoxImport {
                 username: outbound["user"] as? String,
                 password: outbound["password"] as? String,
                 options: options)
+        case "shadowquic":
+            // sing-box 上游无 shadowquic outbound，此为
+            // fork/自研配置的容错导入：username/password
+            // 必填（JLS 凭据），tls.server_name 为伪装
+            // 域名（通用 TLS 解析已填 sni/alpn），
+            // udp_over_stream/over_stream、congestion_
+            // control、zero_rtt（true 由配置校验明确
+            // 拒绝）、detour 作 underlying-proxy。
+            guard let username = outbound["username"]
+                    as? String, !username.isEmpty,
+                  let password = outbound["password"]
+                    as? String, !password.isEmpty else {
+                return nil
+            }
+            options.removeValue(forKey: "tls")
+            if options["sni"] == nil,
+               let serverName = outbound["server_name"]
+                   as? String {
+                options["sni"] = serverName
+            }
+            if let cc = outbound["congestion_control"]
+                as? String {
+                options["congestion-control"] = cc
+            }
+            for key in ["udp_over_stream", "over_stream"] {
+                if let value = outbound[key] as? Bool {
+                    options["udp-over-stream"] =
+                        value ? "true" : "false"
+                }
+            }
+            if outbound["zero_rtt"] as? Bool == true {
+                options["zero-rtt"] = "true"
+            }
+            if let detour = outbound["detour"] as? String,
+               !detour.isEmpty {
+                options["underlying-proxy"] = detour
+            }
+            return ProxyNode(
+                name: tag, kind: .shadowquic, host: server,
+                port: port, username: username,
+                password: password, options: options)
         case "wireguard":
             options["wg-private-key"] =
                 outbound["private_key"] as? String ?? ""

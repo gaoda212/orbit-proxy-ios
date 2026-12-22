@@ -89,6 +89,74 @@ public struct RuleScriptRequest: Equatable, Sendable {
 }
 
 /// 规则引擎：按配置顺序逐条匹配，返回策略名，再把策略组解析到具体节点。
+/// 一次决策的精确分流字段（记录时落盘，见
+/// TrafficRecord 同名字段）。alwaysCapture 来自
+/// 命中规则的 always-capture 参数（裸标志或
+/// =true/1/yes/on）；RULE-SET 子规则内部的
+/// always-capture 不上浮（matchedRule 只回集规则
+/// 本身），需写在集规则行上才强制记录。
+public struct DecisionDetail: Equatable, Sendable {
+    public let rule: String
+    public let ruleIndex: Int?
+    public let ruleTotal: Int
+    public let ruleType: String
+    public let ruleValue: String?
+    public let rulePolicy: String?
+    public let policyChain: [String]
+    public let outboundKind: String
+    public let alwaysCapture: Bool
+    public let viaTemporaryRule: Bool
+
+    public init(rule: String, ruleIndex: Int?,
+                ruleTotal: Int, ruleType: String,
+                ruleValue: String?, rulePolicy: String?,
+                policyChain: [String], outboundKind: String,
+                alwaysCapture: Bool,
+                viaTemporaryRule: Bool = false) {
+        self.rule = rule
+        self.ruleIndex = ruleIndex
+        self.ruleTotal = ruleTotal
+        self.ruleType = ruleType
+        self.ruleValue = ruleValue
+        self.rulePolicy = rulePolicy
+        self.policyChain = policyChain
+        self.outboundKind = outboundKind
+        self.alwaysCapture = alwaysCapture
+        self.viaTemporaryRule = viaTemporaryRule
+    }
+
+    /// 以本详情构造流量记录：policy 为实际出站名
+    /// （retry 换节点时与决策首选不同），策略链尾
+    /// 与出站类型据实际出站校正，链中间组不变。
+    public func makeRecord(
+        time: Date = Date(), host: String, port: Int,
+        policy: String, outboundKind actualKind: String? = nil,
+        upload: Int64 = 0, download: Int64 = 0,
+        failed: Bool = false,
+        requestBodyPreview: String? = nil,
+        responseBodyPreview: String? = nil) -> TrafficRecord {
+        var chain = policyChain
+        if chain.last != policy {
+            if chain.count > 1 {
+                chain[chain.count - 1] = policy
+            } else {
+                chain = [policy]
+            }
+        }
+        return TrafficRecord(
+            time: time, host: host, port: port, rule: rule,
+            policy: policy, upload: upload,
+            download: download, failed: failed,
+            requestBodyPreview: requestBodyPreview,
+            responseBodyPreview: responseBodyPreview,
+            ruleIndex: ruleIndex, ruleTotal: ruleTotal,
+            ruleType: ruleType, ruleValue: ruleValue,
+            rulePolicy: rulePolicy, policyChain: chain,
+            outboundKind: actualKind ?? outboundKind,
+            alwaysCapture: alwaysCapture)
+    }
+}
+
 public final class RuleEngine: @unchecked Sendable {
     // 线程安全：代理转发（多队列）、UDP/DNS、测速任务、远程资源刷新会
     // 并发读写本类状态，全部经递归锁保护（resolve 递归展开策略组，
@@ -785,44 +853,170 @@ public final class RuleEngine: @unchecked Sendable {
                          context: RuleMatchContext = .none,
                          countHit: Bool = true)
         -> (node: ProxyNode, rule: String) {
+        // 热路径（DNS/UDP）只取节点+原文，不做
+        // 策略链 DFS/序号扫描（precise=false）。
+        let detailed = decisionCandidatesDetailed(
+            host: host, port: port, context: context,
+            countHit: countHit, candidates: false,
+            precise: false)
+        return (detailed.nodes.first ?? .direct,
+                detailed.detail.rule)
+    }
+
+    /// decision 的精确版：同时产出记录时分流字段
+    /// （规则序号/类型/匹配值/策略链/出站类型/
+    /// always-capture），供 TrafficRecord 落盘，
+    /// 详情页不再靠当前配置重构历史。求值路径与
+    /// decision 完全一致（同一实现），只多做一次
+    /// 有界的策略链 DFS（深度 ≤8、展开 ≤256 组）。
+    public func decisionDetailed(
+        host: String, port: Int? = nil,
+        context: RuleMatchContext = .none,
+        countHit: Bool = true)
+        -> (node: ProxyNode, detail: DecisionDetail) {
+        let result = decisionCandidatesDetailed(
+            host: host, port: port, context: context,
+            countHit: countHit, candidates: false,
+            precise: true)
+        return (result.nodes.first ?? .direct, result.detail)
+    }
+
+    /// 与 decision 同一求值路径，但返回有序 retry 候选：
+    /// 命中策略是 smart 组（或 select 组选中 smart 组）时
+    /// 返回选中 + preferred 其余 + 健康 + failed 的有序
+    /// 节点，数据路径建连失败依次换下一个（见
+    /// Upstream.connect(candidates:)）；其它策略返回单
+    /// 元素，与 decision 的节点一致。调用消费一次 smart
+    /// 选择，不要与 decision 重复调用同一连接。
+    /// 候选上限 8：组再大也不让单连接串行试遍全部成员。
+    public func decisionCandidates(
+        host: String, port: Int? = nil,
+        context: RuleMatchContext = .none,
+        countHit: Bool = true)
+        -> (nodes: [ProxyNode], rule: String) {
+        let detailed = decisionCandidatesDetailed(
+            host: host, port: port, context: context,
+            countHit: countHit, candidates: true,
+            precise: false)
+        return (detailed.nodes, detailed.detail.rule)
+    }
+
+    /// decisionCandidates 的精确版（见 decisionDetailed）。
+    /// 策略链以首选候选为尾；retry 换节点后记录时
+    /// 经 DecisionDetail.makeRecord 把链尾校正为
+    /// 实际出站名。
+    public func decisionCandidatesDetailed(
+        host: String, port: Int? = nil,
+        context: RuleMatchContext = .none,
+        countHit: Bool = true)
+        -> (nodes: [ProxyNode], detail: DecisionDetail) {
+        decisionCandidatesDetailed(
+            host: host, port: port, context: context,
+            countHit: countHit, candidates: true,
+            precise: true)
+    }
+
+    private func decisionCandidatesDetailed(
+        host: String, port: Int?,
+        context: RuleMatchContext,
+        countHit: Bool, candidates: Bool,
+        precise: Bool)
+        -> (nodes: [ProxyNode], detail: DecisionDetail) {
         lock.lock(); defer { lock.unlock() }
+        func finish(nodes: [ProxyNode], raw: String,
+                    type: String, value: String?,
+                    policy: String?, rule: Rule?,
+                    viaTemporary: Bool = false)
+            -> (nodes: [ProxyNode], detail: DecisionDetail) {
+            let node = nodes.first ?? .direct
+            let index: Int? = {
+                guard precise, let rule,
+                      !viaTemporary else { return nil }
+                return _profile.rules.firstIndex {
+                    $0.raw == rule.raw
+                        && $0.type == rule.type
+                        && $0.policy == rule.policy
+                }.map { $0 + 1 }
+            }()
+            let chain = precise
+                ? policyChainLocked(from: policy,
+                                    to: node.name)
+                : [policy, node.name].compactMap { $0 }
+            return (nodes, DecisionDetail(
+                rule: raw, ruleIndex: index,
+                ruleTotal: _profile.rules.count,
+                ruleType: type, ruleValue: value,
+                rulePolicy: policy, policyChain: chain,
+                outboundKind: node.kind.rawValue,
+                alwaysCapture: rule.map {
+                    ProxyNode.isTruthyOption(
+                        $0.options["always-capture"])
+                } ?? false,
+                viaTemporaryRule: viaTemporary))
+        }
+        func resolveNodes(policy: String) -> [ProxyNode] {
+            if candidates {
+                return resolveCandidates(
+                    policy: policy,
+                    targetHost: host.lowercased(),
+                    context: context)
+            }
+            return [resolve(policy: policy, depth: 0,
+                            targetHost: host.lowercased(),
+                            context: context)]
+        }
         // [SSID Setting] suspend=true：命中网络整体直连
         // （家用 Wi-Fi 暂停代理）。SSID 取不到时不生效。
         if !_profile.ssidSettings.isEmpty,
            _profile.isSuspended(ssid: context.ssid,
                                 bssid: context.bssid,
                                 networkType: context.networkType) {
-            return (.direct, "SSID-SETTING-SUSPEND")
+            return finish(nodes: [.direct],
+                          raw: "SSID-SETTING-SUSPEND",
+                          type: "SSID-SETTING", value: nil,
+                          policy: "DIRECT", rule: nil)
         }
         // Ponte <name>.sgponte（手册）：设备主机名隐式
         // 经该设备寻址，不走规则/outbound 模式（直连
         // 模式下该名也无从解析）；拨号目标由 Rust
         // MagicDNS 剥后缀解析 peer 地址。
         if let device = Ponte.sgponteDevice(host: host) {
-            return (resolve(policy: "DEVICE:\(device)",
-                            depth: 0,
-                            targetHost: host.lowercased(),
-                            context: context),
-                    "PONTE-SGPONTE")
+            let policy = "DEVICE:\(device)"
+            return finish(
+                nodes: [resolve(policy: policy, depth: 0,
+                                targetHost: host.lowercased(),
+                                context: context)],
+                raw: "PONTE-SGPONTE", type: "PONTE",
+                value: device, policy: policy, rule: nil)
         }
         if _outboundMode == "direct" {
-            return (.direct, "OUTBOUND-DIRECT")
+            return finish(nodes: [.direct],
+                          raw: "OUTBOUND-DIRECT",
+                          type: "OUTBOUND", value: nil,
+                          policy: "DIRECT", rule: nil)
         }
         if _outboundMode == "global-proxy" {
             // Pipe Global：本地目的地（私网/回环/链路本地/CGNAT/
             // 组播/.local/单标签名）仍直连。
             if Self.isLocalDestination(host) {
-                return (.direct, "OUTBOUND-GLOBAL-LOCAL-DIRECT")
+                return finish(
+                    nodes: [.direct],
+                    raw: "OUTBOUND-GLOBAL-LOCAL-DIRECT",
+                    type: "OUTBOUND", value: nil,
+                    policy: "DIRECT", rule: nil)
             }
             let policy = _globalPolicy
                 ?? _profile.groups.first { $0.kind == .select }?.name
                 ?? _profile.rules.last { $0.type == "FINAL" }?.policy
                 ?? "DIRECT"
-            return (resolve(policy: policy, depth: 0,
-                            targetHost: host.lowercased(), context: context),
-                    "OUTBOUND-GLOBAL-PROXY")
+            return finish(
+                nodes: resolveNodes(policy: policy),
+                raw: "OUTBOUND-GLOBAL-PROXY",
+                type: "OUTBOUND", value: nil,
+                policy: policy, rule: nil)
         }
-        let rule = matchedRule(host: host, port: port, context: context)
+        let rule = matchedRule(host: host, port: port,
+                               context: context)
         if countHit, let rule {
             recordHitLocked(ruleRaw: rule.raw)
         }
@@ -839,77 +1033,72 @@ public final class RuleEngine: @unchecked Sendable {
                                    text: nil, interval: 300)
             }
         }
-        return (resolve(policy: rule?.policy ?? "DIRECT", depth: 0,
-                        targetHost: host.lowercased(),
-                        context: context),
-                rule?.raw ?? "FINAL,DIRECT")
+        let viaTemporary = rule.map { matched in
+            _temporaryRules.contains {
+                $0.rule.raw == matched.raw
+                    && $0.rule.type == matched.type
+            }
+        } ?? false
+        return finish(
+            nodes: resolveNodes(
+                policy: rule?.policy ?? "DIRECT"),
+            raw: rule?.raw ?? "FINAL,DIRECT",
+            type: rule?.type ?? "FINAL",
+            value: (rule?.value.isEmpty == false)
+                ? rule?.value : nil,
+            policy: rule?.policy ?? "DIRECT",
+            rule: rule, viaTemporary: viaTemporary)
     }
 
-    /// 与 decision 同一求值路径，但返回有序 retry 候选：
-    /// 命中策略是 smart 组（或 select 组选中 smart 组）时
-    /// 返回选中 + preferred 其余 + 健康 + failed 的有序
-    /// 节点，数据路径建连失败依次换下一个（见
-    /// Upstream.connect(candidates:)）；其它策略返回单
-    /// 元素，与 decision 的节点一致。调用消费一次 smart
-    /// 选择，不要与 decision 重复调用同一连接。
-    /// 候选上限 8：组再大也不让单连接串行试遍全部成员。
-    public func decisionCandidates(
-        host: String, port: Int? = nil,
-        context: RuleMatchContext = .none,
-        countHit: Bool = true)
-        -> (nodes: [ProxyNode], rule: String) {
-        lock.lock(); defer { lock.unlock() }
-        if !_profile.ssidSettings.isEmpty,
-           _profile.isSuspended(ssid: context.ssid,
-                                bssid: context.bssid,
-                                networkType: context.networkType) {
-            return ([.direct], "SSID-SETTING-SUSPEND")
+    /// 记录时策略链：沿当时组嵌套 DFS 找
+    /// policy → … → outbound 的通路（select 组当前
+    /// 选择优先试；深度 ≤8 与 resolve 同口径，展开
+    /// 组数封顶 256 防大配置每连接爆炸）。找不到
+    /// 通路（组外选优/派生名等）回退 [policy, outbound]
+    /// 去重。调用方持锁。
+    private func policyChainLocked(from policy: String?,
+                                   to outbound: String)
+        -> [String] {
+        guard let policy, !policy.isEmpty else {
+            return [outbound]
         }
-        if let device = Ponte.sgponteDevice(host: host) {
-            return ([resolve(policy: "DEVICE:\(device)",
-                              depth: 0,
-                              targetHost: host.lowercased(),
-                              context: context)],
-                    "PONTE-SGPONTE")
-        }
-        if _outboundMode == "direct" {
-            return ([.direct], "OUTBOUND-DIRECT")
-        }
-        if _outboundMode == "global-proxy" {
-            if Self.isLocalDestination(host) {
-                return ([.direct], "OUTBOUND-GLOBAL-LOCAL-DIRECT")
+        if policy == outbound { return [outbound] }
+        var expansions = 0
+        func search(_ name: String, depth: Int,
+                    visited: Set<String>) -> [String]? {
+            if name == outbound { return [name] }
+            guard depth < 8, !visited.contains(name),
+                  expansions < 256,
+                  let group = _profile.group(named: name)
+            else { return nil }
+            expansions += 1
+            var members = assembledMembers(of: group)
+            if group.kind == .select {
+                let chosen = _selections[group.name]
+                    ?? group.selected
+                if let chosen,
+                   let index = members.firstIndex(
+                       of: chosen) {
+                    members.remove(at: index)
+                    members.insert(chosen, at: 0)
+                }
             }
-            let policy = _globalPolicy
-                ?? _profile.groups.first { $0.kind == .select }?.name
-                ?? _profile.rules.last { $0.type == "FINAL" }?.policy
-                ?? "DIRECT"
-            return (resolveCandidates(
-                        policy: policy,
-                        targetHost: host.lowercased(),
-                        context: context),
-                    "OUTBOUND-GLOBAL-PROXY")
-        }
-        let rule = matchedRule(host: host, port: port,
-                               context: context)
-        if countHit, let rule {
-            recordHitLocked(ruleRaw: rule.raw)
-        }
-        if let rule {
-            if let text = rule.options["notification-text"] {
-                let interval = rule.options["notification-interval"]
-                    .flatMap(Double.init) ?? 300
-                Self.notifyRuleHit(host: host, rule: rule.raw,
-                                   text: text, interval: interval)
-            } else if rule.options["notification"] == "true" {
-                Self.notifyRuleHit(host: host, rule: rule.raw,
-                                   text: nil, interval: 300)
+            var next = visited
+            next.insert(name)
+            for member in members {
+                if let rest = search(member,
+                                     depth: depth + 1,
+                                     visited: next) {
+                    return [name] + rest
+                }
             }
+            return nil
         }
-        return (resolveCandidates(
-                    policy: rule?.policy ?? "DIRECT",
-                    targetHost: host.lowercased(),
-                    context: context),
-                rule?.raw ?? "FINAL,DIRECT")
+        if let path = search(policy, depth: 0,
+                             visited: []) {
+            return path
+        }
+        return [policy, outbound]
     }
 
     public static func isLocalDestination(_ host: String) -> Bool {

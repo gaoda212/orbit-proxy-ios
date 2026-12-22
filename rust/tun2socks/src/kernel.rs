@@ -25,10 +25,19 @@
 //! 定时器只负责无流量时的重传与清理。
 //!
 //! 热路径与内存（Tunnel Extension 约 50MB jetsam 上限）：
-//! - 喂包/send 只扫描该包/该连接对应的一个 socket（定向扫描），
-//!   不再每包全扫全部连接；其它连接的定时器状态变化（重传超时、
-//!   TIME-WAIT 到期等）在 [`Kernel::poll`] 的全扫中交付，宿主须
-//!   按 poll 返回延迟驱动定时器（契约不变）。
+//! - 连接按最少负载分到 16 个分片（每分片一份 smoltcp
+//!   Interface + SocketSet）：smoltcp 的 ingress accepts 扫描与
+//!   egress dispatch 都是 O(分片内 socket 数)，喂包/send 只
+//!   poll 目标连接所在分片，不再每包扫全部连接；宿主侧事件
+//!   扫描同样只扫被触及的连接。其它连接的定时器状态变化
+//!   （重传超时、TIME-WAIT 到期等）在 [`Kernel::poll`] 的
+//!   全扫中交付，宿主须按 poll 返回延迟驱动定时器（契约不变）。
+//! - [`Kernel::input_packets`] 批量喂包：同分片多包只 poll
+//!   一次；回包可经批量回调一次交付多包（见
+//!   [`Kernel::set_packet_batch_callback`]）。
+//! - poll 截止时间缓存：未到期时 poll 直接返回剩余延迟、
+//!   不做全扫（定向活动把截止保守拉近到 250ms 内，smoltcp
+//!   最小 RTO 为 1s，不会错过重传/探活定时器）。
 //! - id / 四元组 / listen 端口都走索引表 O(1) 定位，索引只在连接
 //!   建立/关闭时增量维护（删除为 swap_remove + 修正被搬者），
 //!   不在每包路径上维护、也无整表重建。
@@ -45,7 +54,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
-use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration, Instant};
@@ -88,6 +97,15 @@ pub enum Event {
     /// socket 本体保留到 TIME-WAIT 到期处理重传 FIN，
     /// 但宿主侧连接已结束、不得再 send。
     Closed { id: u64, reason: CloseReason },
+}
+
+/// input_packets 一批的处理计数（与逐包 InputResult 一一对应汇总）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BatchCounts {
+    pub accepted: u32,
+    pub not_tcp: u32,
+    pub malformed: u32,
+    pub dropped_full: u32,
 }
 
 /// input_packet 的处理结果。
@@ -157,6 +175,9 @@ pub struct KernelStats {
     /// 全扫次数（poll 定时器路径）与定向扫描次数（每包路径）。
     pub full_scans: u64,
     pub targeted_scans: u64,
+    /// 批量喂包调用次数与批量回包回调次数（验证批处理是否生效）。
+    pub input_batch_calls: u64,
+    pub packet_batch_callbacks: u64,
 }
 
 /// listen 备用 socket 上限：每个曾用过的目的端口至多留一个备用，
@@ -172,6 +193,25 @@ const MAX_PUMP_ITERS: usize = 32;
 /// 144KB。池满时多余缓冲直接释放，不无界囤积。
 const MAX_POOLED_BUFFERS: usize = 96;
 const MAX_POOLED_CAPACITY: usize = 9216;
+/// 分片数：256 连接上限时每分片约 16 个 socket，smoltcp
+/// ingress/egress 扫描从 O(256) 降到 O(16)。分片本身的
+/// 固定开销是 16 份 Interface（地址/路由小表）+ SocketSet
+/// 容量，合计远小于一条连接的 rx+tx 缓冲（48KB）；listen
+/// 备用 socket 按 (分片, 端口) 建、总数仍受
+/// MAX_LISTEN_SPARES 上限约束，不随分片数放大。
+const SHARD_COUNT: usize = 16;
+/// 定向活动（喂包/send 等）把下一次全扫截止保守拉近的
+/// 上限：smoltcp 最小 RTO 1s（RTTE_MIN_RTO）、零窗口探活
+/// 用 RTO、TIME-WAIT 10s、keep-alive/timeout 由本内核设
+/// 120s/180s、半开回收下限 1s，均远大于 250ms；延迟 ACK
+/// 已关闭。故未到期跳过全扫不会错过任何定时器，只是把
+/// 精确截止的计算推迟到 250ms 后的那次全扫。
+const FULL_POLL_PULL_IN_MS: i64 = 250;
+/// 批量喂包单次 pump 的包数/字节上限：封顶 rx 队列拷贝与
+/// 单轮回包（ACK）数量，控制串行队列占用与瞬时内存；
+/// 超限的批次在内核内切分顺序处理，语义不变。
+const MAX_BATCH_PACKETS: usize = 64;
+const MAX_BATCH_BYTES: usize = 256 * 1024;
 
 /// 简单乘法哈希：键是顺序递增的 id 与已编码的四元组，
 /// 不需要 SipHash 的抗碰撞性，省每包哈希成本。每轮只做
@@ -349,6 +389,9 @@ impl Device for TunDevice {
 struct Conn {
     id: u64,
     handle: SocketHandle,
+    /// 所属分片（socket 在 socket_sets[shard] 里，handle 只在
+    /// 该分片内有意义）；连接存活期不变。
+    shard: usize,
     listen_port: u16,
     /// 是否已向宿主发过 NewConnection。
     announced: bool,
@@ -378,34 +421,62 @@ enum ScanScope {
     /// 只扫一个连接（喂包/send 路径：只有该连接可能因本次操作变化；
     /// 其它连接的定时器变化等下一次 poll 全扫交付）。
     One(Option<usize>),
+    /// 只扫批量喂包触及的连接（以 id 记：扫描中删除连接会
+    /// swap_remove 搬动下标，id 定位不受影响）。
+    Many(Vec<u64>),
+}
+
+/// 批量喂包按分片分组攒的包与被触及连接 id。
+struct BatchGroup<'a> {
+    shard: usize,
+    /// (包, 目标连接 id)：flush 时按连接字节数切片，
+    /// 避免整批 ingress 超过单连接接收窗口被丢弃。
+    packets: Vec<(&'a [u8], Option<u64>)>,
+    touched: Vec<u64>,
 }
 
 pub struct Kernel {
     config: KernelConfig,
-    iface: Interface,
+    /// 每分片一份 Interface + SocketSet（配置完全一致）；
+    /// 设备（rx/tx 队列 + 包缓冲池）全分片共享，任一时刻
+    /// rx 队列只装当前正在 pump 的那个分片的包。
+    ifaces: Vec<Interface>,
     device: TunDevice,
-    sockets: SocketSet<'static>,
+    socket_sets: Vec<SocketSet<'static>>,
+    /// 每分片的 conns 数（含 listen 备用），新 SYN 按最少
+    /// 负载选分片；只在建/删连接时增减。
+    shard_loads: [usize; SHARD_COUNT],
     conns: Vec<Conn>,
-    /// id → conns 下标；四元组 → 下标；listen 端口 → 备用下标。
-    /// 结构变化（建/删/announce）时增量维护，热路径只读。
+    /// id → conns 下标；四元组 → 下标；(分片, listen 端口)
+    /// → 备用下标。结构变化（建/删/announce）时增量维护，
+    /// 热路径只读。
     id_index: FastMap<u64, usize>,
     tuple_index: FastMap<TupleKey, usize>,
-    spare_index: FastMap<u16, usize>,
+    spare_index: FastMap<(usize, u16), usize>,
     announced_count: usize,
     /// listen 备用 socket 数（未 announce 的 conns）。
     /// 维护计数使「新端口 SYN 是否需回收最旧备用」
     /// 免于每 SYN 全扫 conns；只在建/announce/删除时增减。
     spare_count: usize,
-    /// 本轮全扫中 SYN-RECEIVED 连接的最早回收截止
-    /// （scan_all 开始时清零、scan_conn 更新），poll
-    /// 据此算定时器延迟，免于再单独扫一趟 conns。
+    /// 本轮全扫中 SYN-RECEIVED 连接的最早回收截止与
+    /// listen 备用最早闲置回收截止（scan_all 开始时清零、
+    /// scan_conn/scan_all 更新），poll 据此算定时器延迟，
+    /// 免于再单独扫一趟 conns。
     syn_deadline_min: Option<i64>,
+    spare_deadline_min: Option<i64>,
+    /// 下一次必须全扫的截止时刻（poll 缓存）：全扫后按
+    /// 精确 poll_delay 计算；定向活动只把它拉近到
+    /// now+FULL_POLL_PULL_IN_MS 之内。None = 无任何定时器。
+    next_full_poll_ms: Option<i64>,
     stats: KernelStats,
     events_scratch: Vec<Event>,
     next_id: u64,
     on_event: Box<dyn FnMut(Event)>,
     /// (完整 IP 包, IP 版本 4/6)
     on_packet: Box<dyn FnMut(&[u8], u8)>,
+    /// 批量回包回调：设置后回包只经它交付（一轮 pump 的
+    /// 全部回包一次回调），on_packet 不再触发。
+    on_packet_batch: Option<Box<dyn FnMut(&[(&[u8], u8)])>>,
 }
 
 impl Kernel {
@@ -433,35 +504,48 @@ impl Kernel {
             pool: Rc::new(RefCell::new(Vec::new())),
             mtu: config.mtu.clamp(576, 9000),
         };
-        let mut iface_config = Config::new(HardwareAddress::Ip);
-        iface_config.random_seed = config.random_seed;
-        let mut iface = Interface::new(iface_config, &mut device, Instant::from_millis(0));
-        // any_ip：接受任意目的 IP 的包（透明拦截的核心）。
-        iface.set_any_ip(true);
-        // 接口地址仅作 any_ip 的锚点与默认路由网关：egress 需要路由
-        // 命中才肯发包（has_neighbor 检查），故加 0.0.0.0/0、::/0
-        // 经自身地址的默认路由。地址与 Swift 侧隧道虚拟地址一致。
-        iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::new(
-                IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)),
-                32,
-            ));
-            let _ = addrs.push(IpCidr::new(
-                IpAddress::Ipv6(Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)),
-                128,
-            ));
-        });
-        let _ = iface
-            .routes_mut()
-            .add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 2));
-        let _ = iface
-            .routes_mut()
-            .add_default_ipv6_route(Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2));
+        // 每分片一份同配置 Interface。random_seed 按分片
+        // 派生，避免各分片 ISN 序列同源相关。
+        let ifaces = (0..SHARD_COUNT)
+            .map(|shard| {
+                let mut iface_config = Config::new(HardwareAddress::Ip);
+                iface_config.random_seed = config
+                    .random_seed
+                    .wrapping_add((shard as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let mut iface =
+                    Interface::new(iface_config, &mut device, Instant::from_millis(0));
+                // any_ip：接受任意目的 IP 的包（透明拦截的核心）。
+                iface.set_any_ip(true);
+                // 接口地址仅作 any_ip 的锚点与默认路由网关：egress 需要路由
+                // 命中才肯发包（has_neighbor 检查），故加 0.0.0.0/0、::/0
+                // 经自身地址的默认路由。地址与 Swift 侧隧道虚拟地址一致。
+                iface.update_ip_addrs(|addrs| {
+                    let _ = addrs.push(IpCidr::new(
+                        IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)),
+                        32,
+                    ));
+                    let _ = addrs.push(IpCidr::new(
+                        IpAddress::Ipv6(Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)),
+                        128,
+                    ));
+                });
+                let _ = iface
+                    .routes_mut()
+                    .add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 2));
+                let _ = iface.routes_mut().add_default_ipv6_route(Ipv6Address::new(
+                    0xfd00, 0, 0, 0, 0, 0, 0, 2,
+                ));
+                iface
+            })
+            .collect();
         Kernel {
             config,
-            iface,
+            ifaces,
             device,
-            sockets: SocketSet::new(Vec::new()),
+            socket_sets: (0..SHARD_COUNT)
+                .map(|_| SocketSet::new(Vec::new()))
+                .collect(),
+            shard_loads: [0; SHARD_COUNT],
             conns: Vec::new(),
             id_index: FastMap::default(),
             tuple_index: FastMap::default(),
@@ -469,12 +553,38 @@ impl Kernel {
             announced_count: 0,
             spare_count: 0,
             syn_deadline_min: None,
+            spare_deadline_min: None,
+            next_full_poll_ms: None,
             stats: KernelStats::default(),
             events_scratch: Vec::new(),
             next_id: 1,
             on_event,
             on_packet,
+            on_packet_batch: None,
         }
+    }
+
+    /// 设置批量回包回调：设置后一轮 pump 生成的全部回包
+    /// 经一次回调交付（每项为 (完整 IP 包, IP 版本 4/6)，
+    /// 指针仅在回调期间有效），逐包 on_packet 不再触发。
+    /// 传 None 恢复逐包回调。
+    pub fn set_packet_batch_callback(
+        &mut self,
+        callback: Option<Box<dyn FnMut(&[(&[u8], u8)])>>,
+    ) {
+        self.on_packet_batch = callback;
+    }
+
+    /// 取 conns[idx] 的 socket（只读）。
+    fn sock(&self, idx: usize) -> &tcp::Socket<'static> {
+        let conn = &self.conns[idx];
+        self.socket_sets[conn.shard].get::<tcp::Socket>(conn.handle)
+    }
+
+    /// 取 conns[idx] 的 socket（可写）。
+    fn sock_mut(&mut self, idx: usize) -> &mut tcp::Socket<'static> {
+        let (shard, handle) = (self.conns[idx].shard, self.conns[idx].handle);
+        self.socket_sets[shard].get_mut::<tcp::Socket>(handle)
     }
 
     /// 当前活跃连接数（已 announce 且未发 Closed，
@@ -507,7 +617,8 @@ impl Kernel {
     /// 它尚未被扫到，同一 idx 继续扫即可，不漏不重）。
     fn remove_conn(&mut self, idx: usize) -> Conn {
         let removed = self.conns.swap_remove(idx);
-        self.sockets.remove(removed.handle);
+        self.socket_sets[removed.shard].remove(removed.handle);
+        self.shard_loads[removed.shard] -= 1;
         self.id_index.remove(&removed.id);
         if let (Some((src, sp)), Some((dst, dp))) = (removed.src, removed.dst) {
             let key = tuple_key(src, sp, dst, dp);
@@ -517,17 +628,18 @@ impl Kernel {
         }
         if !removed.announced {
             self.spare_count -= 1;
-            if self.spare_index.get(&removed.listen_port) == Some(&idx) {
-                self.spare_index.remove(&removed.listen_port);
-                // 同端口可能还有另一个未登记的备用（旧备用
-                // 非 Listen 时新建过）：补登记，免得下条 SYN
-                // 再建一个。此扫描仅在此罕见情形发生。
-                if let Some(repl) = self
-                    .conns
-                    .iter()
-                    .position(|c| !c.announced && c.listen_port == removed.listen_port)
-                {
-                    self.spare_index.insert(removed.listen_port, repl);
+            let spare_key = (removed.shard, removed.listen_port);
+            if self.spare_index.get(&spare_key) == Some(&idx) {
+                self.spare_index.remove(&spare_key);
+                // 同分片同端口可能还有另一个未登记的备用
+                // （旧备用非 Listen 时新建过）：补登记，免得
+                // 下条 SYN 再建一个。此扫描仅在此罕见情形发生。
+                if let Some(repl) = self.conns.iter().position(|c| {
+                    !c.announced
+                        && c.shard == removed.shard
+                        && c.listen_port == removed.listen_port
+                }) {
+                    self.spare_index.insert(spare_key, repl);
                 }
             }
         }
@@ -539,10 +651,11 @@ impl Kernel {
                 self.tuple_index
                     .insert(tuple_key(src, sp, dst, dp), idx);
             }
+            let spare_key = (moved.shard, moved.listen_port);
             if !moved.announced
-                && self.spare_index.get(&moved.listen_port) == Some(&self.conns.len())
+                && self.spare_index.get(&spare_key) == Some(&self.conns.len())
             {
-                self.spare_index.insert(moved.listen_port, idx);
+                self.spare_index.insert(spare_key, idx);
             }
         }
         removed
@@ -558,9 +671,9 @@ impl Kernel {
             }
             Peek::Tcp(p) => p,
         };
-        if peek.syn && !peek.ack {
+        let syn_shard = if peek.syn && !peek.ack {
             match self.prepare_for_syn(&peek, now_ms) {
-                Ok(()) => {}
+                Ok(shard) => Some(shard),
                 Err(result) => {
                     if result == InputResult::DroppedFull {
                         self.stats.dropped_full += 1;
@@ -568,49 +681,267 @@ impl Kernel {
                     return result;
                 }
             }
-        }
+        } else {
+            None
+        };
         self.stats.packets_in += 1;
         self.stats.bytes_in += packet.len() as u64;
-        // 定向扫描目标：已有连接按四元组定位；新 SYN 定位到将
-        // 接受它的 listen 备用；未知四元组（smoltcp 回 RST）无目标。
-        let focus = self
+        // 定向目标：已有连接按四元组定位（分片随连接）；
+        // 新 SYN 定位到将接受它的 listen 备用；未知四元组
+        // （smoltcp 回 RST）无目标，固定走 0 号分片回 RST。
+        let (shard, focus) = match self
             .tuple_index
             .get(&tuple_key(peek.src, peek.src_port, peek.dst, peek.dst_port))
             .copied()
-            .or_else(|| {
-                if peek.syn && !peek.ack {
-                    self.spare_index.get(&peek.dst_port).copied()
-                } else {
-                    None
+        {
+            Some(idx) => (self.conns[idx].shard, Some(idx)),
+            None => match syn_shard {
+                Some(shard) => (
+                    shard,
+                    self.spare_index.get(&(shard, peek.dst_port)).copied(),
+                ),
+                None => (0, None),
+            },
+        };
+        self.queue_rx(packet);
+        self.pump(now_ms, Some(shard), ScanScope::One(focus));
+        InputResult::Accepted
+    }
+
+    /// 批量喂入 TUN 包：同分片的包合并为一次 smoltcp poll
+    /// （ingress/egress 扫描从每包一次降到每批每分片一次），
+    /// 事件只扫被触及的连接。语义与逐包 input_packet 一致：
+    /// - 每连接包序不变；跨连接事件顺序可能与逐包路径不同
+    ///   （事件顺序契约只保证同一 id 内，见 Event 文档）；
+    /// - SYN 先 flush 已攒的组再做上限/去重判断，FIN/RST
+    ///   入组后立即 flush，保证同批内「关闭后同四元组新
+    ///   SYN」等结构变化被后续包的判断看到；
+    /// - 同批内新连接的后续包（ACK/数据）按待 announce
+    ///   四元组路由到 SYN 所在分片，不会误回 RST。
+    /// 批次在内核内按 MAX_BATCH_PACKETS/MAX_BATCH_BYTES
+    /// 切分，调用方传多大都不会无界占用串行队列/内存。
+    pub fn input_packets(&mut self, packets: &[&[u8]], now_ms: i64) -> BatchCounts {
+        self.stats.input_batch_calls += 1;
+        let mut counts = BatchCounts::default();
+        let mut start = 0;
+        while start < packets.len() {
+            let mut end = start;
+            let mut bytes = 0usize;
+            while end < packets.len()
+                && end - start < MAX_BATCH_PACKETS
+                && (end == start || bytes + packets[end].len() <= MAX_BATCH_BYTES)
+            {
+                bytes += packets[end].len();
+                end += 1;
+            }
+            self.input_packets_chunk(&packets[start..end], now_ms, &mut counts);
+            start = end;
+        }
+        counts
+    }
+
+    fn input_packets_chunk(
+        &mut self,
+        packets: &[&[u8]],
+        now_ms: i64,
+        counts: &mut BatchCounts,
+    ) {
+        // 按分片分组攒包；pending_syns 记本组内已 prepare
+        // 但尚未 announce（四元组未入索引）的新连接路由。
+        let mut groups: Vec<BatchGroup<'_>> = Vec::new();
+        let mut pending_syns: Vec<(TupleKey, usize, u64)> = Vec::new();
+        for packet in packets {
+            let peek = match peek_tcp(packet) {
+                Peek::NotTcp => {
+                    counts.not_tcp += 1;
+                    continue;
                 }
-            });
+                Peek::Malformed => {
+                    counts.malformed += 1;
+                    self.stats.dropped_malformed += 1;
+                    continue;
+                }
+                Peek::Tcp(p) => p,
+            };
+            let key = tuple_key(peek.src, peek.src_port, peek.dst, peek.dst_port);
+            let is_syn = peek.syn && !peek.ack;
+            let (shard, focus_id) = if is_syn {
+                if let Some(&(_, shard, id)) =
+                    pending_syns.iter().find(|(k, _, _)| *k == key)
+                {
+                    // 同批重复 SYN：与逐包路径一样喂给同一
+                    // socket 重发 SYN-ACK，不新建连接。
+                    (shard, Some(id))
+                } else {
+                    // 结构判断前先 flush：让此前包造成的
+                    // 关闭/TIME-WAIT 等状态变化生效。
+                    self.flush_groups(&mut groups, now_ms);
+                    pending_syns.clear();
+                    match self.prepare_for_syn(&peek, now_ms) {
+                        Ok(shard) => {
+                            let focus = self
+                                .tuple_index
+                                .get(&key)
+                                .copied()
+                                .or_else(|| {
+                                    self.spare_index
+                                        .get(&(shard, peek.dst_port))
+                                        .copied()
+                                });
+                            let focus_id = focus.map(|idx| self.conns[idx].id);
+                            if let Some(id) = focus_id {
+                                pending_syns.push((key, shard, id));
+                            }
+                            (shard, focus_id)
+                        }
+                        Err(result) => {
+                            match result {
+                                InputResult::DroppedFull => {
+                                    counts.dropped_full += 1;
+                                    self.stats.dropped_full += 1;
+                                }
+                                InputResult::Malformed => counts.malformed += 1,
+                                InputResult::NotTcp => counts.not_tcp += 1,
+                                InputResult::Accepted => {}
+                            }
+                            continue;
+                        }
+                    }
+                }
+            } else if let Some(&(_, shard, id)) =
+                pending_syns.iter().find(|(k, _, _)| *k == key)
+            {
+                (shard, Some(id))
+            } else if let Some(&idx) = self.tuple_index.get(&key) {
+                (self.conns[idx].shard, Some(self.conns[idx].id))
+            } else {
+                (0, None)
+            };
+            counts.accepted += 1;
+            self.stats.packets_in += 1;
+            self.stats.bytes_in += packet.len() as u64;
+            let group = match groups.iter_mut().find(|g| g.shard == shard) {
+                Some(group) => group,
+                None => {
+                    groups.push(BatchGroup {
+                        shard,
+                        packets: Vec::new(),
+                        touched: Vec::new(),
+                    });
+                    groups.last_mut().unwrap()
+                }
+            };
+            group.packets.push((packet, focus_id));
+            if let Some(id) = focus_id {
+                if !group.touched.contains(&id) {
+                    group.touched.push(id);
+                }
+            }
+            if peek.fin || peek.rst {
+                // 关闭类包入组后立即 flush，后续同四元组
+                // 包的判断要看到关闭结果。
+                self.flush_groups(&mut groups, now_ms);
+                pending_syns.clear();
+            }
+        }
+        self.flush_groups(&mut groups, now_ms);
+    }
+
+    /// 把攒好的分片组逐组喂给协议栈（每组一次或多次 poll）。
+    /// 切片约束：单连接在一片内的字节数不超过接收缓冲的
+    /// 3/4——整批先 ingress 后排空会让超过窗口的数据被
+    /// smoltcp 丢弃等重传（逐包路径每包排空、无此问题）；
+    /// 切片后每片 pump+扫描排空一次，窗口及时重开。
+    fn flush_groups(&mut self, groups: &mut Vec<BatchGroup<'_>>, now_ms: i64) {
+        let per_conn_cap = (self.config.rx_buffer_size * 3 / 4).max(4096);
+        for group in groups.drain(..) {
+            let mut slice_start = 0;
+            while slice_start < group.packets.len() {
+                let mut slice_end = slice_start;
+                let mut per_conn: Vec<(u64, usize)> = Vec::new();
+                while slice_end < group.packets.len()
+                    && slice_end - slice_start < MAX_BATCH_PACKETS
+                {
+                    let (packet, focus_id) = group.packets[slice_end];
+                    if let Some(id) = focus_id {
+                        let used = per_conn
+                            .iter()
+                            .find(|(cid, _)| *cid == id)
+                            .map_or(0, |(_, bytes)| *bytes);
+                        if used > 0 && used + packet.len() > per_conn_cap {
+                            break;
+                        }
+                        match per_conn.iter_mut().find(|(cid, _)| *cid == id) {
+                            Some(entry) => entry.1 += packet.len(),
+                            None => per_conn.push((id, packet.len())),
+                        }
+                    }
+                    slice_end += 1;
+                }
+                for (packet, _) in &group.packets[slice_start..slice_end] {
+                    self.queue_rx(packet);
+                }
+                self.pump(
+                    now_ms,
+                    Some(group.shard),
+                    ScanScope::Many(group.touched.clone()),
+                );
+                slice_start = slice_end;
+            }
+        }
+    }
+
+    fn queue_rx(&mut self, packet: &[u8]) {
         let mut buf = pool_take(&self.device.pool);
         buf.clear();
         buf.extend_from_slice(packet);
         self.device.rx.push_back(buf);
-        self.pump(now_ms, ScanScope::One(focus));
-        InputResult::Accepted
     }
 
     /// 驱动定时器（重传、keep-alive、TIME-WAIT、半开回收），
     /// 返回下一次 poll 的建议延迟毫秒数；None 表示无需定时器。
+    /// 未到全扫截止时直接返回剩余延迟、不做全扫：宿主每批
+    /// 包后刷新定时器都调 poll，旧实现每次都付 O(连接数)
+    /// 的全扫 + poll_delay（128 空闲连接实测约 5.7us/次）。
     pub fn poll(&mut self, now_ms: i64) -> Option<i64> {
+        if let Some(deadline) = self.next_full_poll_ms {
+            if now_ms < deadline {
+                return Some(deadline - now_ms);
+            }
+        } else if self.conns.is_empty() {
+            return None;
+        }
         // 全扫一趟同时完成：事件扫描、闲置备用回收、
-        // SYN-RECEIVED 回收截止收集（见 scan_all）。
-        // 宿主每批包后都调 poll 刷新定时器，旧实现在此
-        // 之外再扫两趟 conns（回收 + 半开截止），纯浪费。
-        self.pump(now_ms, ScanScope::Full);
+        // SYN-RECEIVED/备用回收截止收集（见 scan_all）。
+        self.pump(now_ms, None, ScanScope::Full);
         self.trim_idle_capacities();
         let now = Instant::from_millis(now_ms);
-        let mut delay = self
-            .iface
-            .poll_delay(now, &self.sockets)
-            .map(|d| d.total_millis() as i64);
-        // 半开回收是内核自有定时器，smoltcp 的 poll_delay 不包含它。
-        if let Some(deadline) = self.syn_deadline_min {
-            let remain = (deadline - now_ms).max(0);
-            delay = Some(delay.map_or(remain, |d| d.min(remain)));
+        let mut delay: Option<i64> = None;
+        for shard in 0..SHARD_COUNT {
+            if self.shard_loads[shard] == 0 {
+                continue;
+            }
+            if let Some(d) = self.ifaces[shard]
+                .poll_delay(now, &self.socket_sets[shard])
+            {
+                let d = d.total_millis() as i64;
+                delay = Some(delay.map_or(d, |cur| cur.min(d)));
+            }
         }
+        // 半开/备用回收是内核自有定时器，poll_delay 不包含。
+        for deadline in [self.syn_deadline_min, self.spare_deadline_min] {
+            if let Some(deadline) = deadline {
+                let remain = (deadline - now_ms).max(0);
+                delay = Some(delay.map_or(remain, |d| d.min(remain)));
+            }
+        }
+        // delay=0 来自 smoltcp PollAt::Now（窗口待更新/
+        // 待发数据被窗口挡住等 ingress 驱动情形，egress
+        // 本轮已尽力）；按 0 返回会让宿主 5ms 定时器忙循环
+        // 全扫。真正的定时器下限是 RTO 1s（见
+        // FULL_POLL_PULL_IN_MS），钳到 250ms 不错过重传。
+        let delay = delay.map(|d| if d == 0 { FULL_POLL_PULL_IN_MS } else { d });
+        self.next_full_poll_ms = delay.map(|d| now_ms + d);
         delay
     }
 
@@ -622,21 +953,20 @@ impl Kernel {
         if data.is_empty() {
             return Some(0);
         }
-        let handle = self.conns[idx].handle;
-        let sock = self.sockets.get_mut::<tcp::Socket>(handle);
-        match sock.send_slice(data) {
+        match self.sock_mut(idx).send_slice(data) {
             Ok(n) => {
                 self.stats.send_bytes_accepted += n as u64;
                 if n < data.len() {
                     self.conns[idx].want_writable_bytes = data.len() - n;
                 }
-                self.pump(now_ms, ScanScope::One(Some(idx)));
+                let shard = self.conns[idx].shard;
+                self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)));
                 Some(n)
             }
             Err(_) => {
                 // InvalidState：SYN-RECEIVED 时数据先由宿主排队，
                 // Established 后经 Writable 通知重试；其余状态视为已关闭。
-                if sock.state() == tcp::State::SynReceived {
+                if self.sock(idx).state() == tcp::State::SynReceived {
                     self.conns[idx].want_writable_bytes = data.len();
                     Some(0)
                 } else {
@@ -651,9 +981,9 @@ impl Kernel {
         let Some(idx) = self.conn_idx(id) else {
             return false;
         };
-        let handle = self.conns[idx].handle;
-        self.sockets.get_mut::<tcp::Socket>(handle).close();
-        self.pump(now_ms, ScanScope::One(Some(idx)));
+        self.sock_mut(idx).close();
+        let shard = self.conns[idx].shard;
+        self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)));
         true
     }
 
@@ -663,9 +993,9 @@ impl Kernel {
             return false;
         };
         self.conns[idx].aborted_by_us = true;
-        let handle = self.conns[idx].handle;
-        self.sockets.get_mut::<tcp::Socket>(handle).abort();
-        self.pump(now_ms, ScanScope::One(Some(idx)));
+        self.sock_mut(idx).abort();
+        let shard = self.conns[idx].shard;
+        self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)));
         true
     }
 
@@ -678,7 +1008,8 @@ impl Kernel {
         if self.conns[idx].read_paused != paused {
             self.conns[idx].read_paused = paused;
             if !paused {
-                self.pump(now_ms, ScanScope::One(Some(idx)));
+                let shard = self.conns[idx].shard;
+                self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)));
             }
         }
         true
@@ -686,18 +1017,20 @@ impl Kernel {
 
     // MARK: - 内部
 
-    /// SYN 到达前确保有可接受它的 listen socket，并做上限/去重判断。
+    /// SYN 到达前确保有可接受它的 listen socket，并做上限/去重
+    /// 判断；返回该连接所在分片（已有连接为其原分片，新连接
+    /// 按最少负载选分片）。
     fn prepare_for_syn(
         &mut self,
         peek: &TcpPeek,
         now_ms: i64,
-    ) -> Result<(), InputResult> {
+    ) -> Result<usize, InputResult> {
         // 同四元组已有连接（SYN 重传或端口复用）：
         if let Some(&i) = self
             .tuple_index
             .get(&tuple_key(peek.src, peek.src_port, peek.dst, peek.dst_port))
         {
-            let state = self.sockets.get::<tcp::Socket>(self.conns[i].handle).state();
+            let state = self.sock(i).state();
             if state == tcp::State::TimeWait {
                 // 旧连接 TIME-WAIT 期间同四元组新 SYN：静默移除旧
                 // socket（不发 RST，免得误杀新连接），按新连接处理。
@@ -715,7 +1048,7 @@ impl Kernel {
                 }
             } else {
                 // SYN 重传：直接喂包，smoltcp 会重发 SYN-ACK。
-                return Ok(());
+                return Ok(self.conns[i].shard);
             }
         }
         if self.announced_count >= self.config.max_connections {
@@ -724,19 +1057,23 @@ impl Kernel {
             self.flush_events();
             return Err(InputResult::DroppedFull);
         }
-        // 该端口已有 listen 备用则直接用；否则新建。
-        let has_spare = self.spare_index.get(&peek.dst_port).is_some_and(|&i| {
-            self.sockets.get::<tcp::Socket>(self.conns[i].handle).state()
-                == tcp::State::Listen
-        });
+        // 新连接按最少负载选分片（并列取编号小者）；该分片
+        // 该端口已有 listen 备用则直接用，否则新建。
+        let shard = (0..SHARD_COUNT)
+            .min_by_key(|&shard| self.shard_loads[shard])
+            .unwrap_or(0);
+        let has_spare = self
+            .spare_index
+            .get(&(shard, peek.dst_port))
+            .is_some_and(|&i| self.sock(i).state() == tcp::State::Listen);
         if !has_spare {
             self.evict_oldest_spare_if_needed();
-            self.create_listen_socket(peek.dst_port, now_ms);
+            self.create_listen_socket(shard, peek.dst_port, now_ms);
         }
-        Ok(())
+        Ok(shard)
     }
 
-    fn create_listen_socket(&mut self, port: u16, now_ms: i64) {
+    fn create_listen_socket(&mut self, shard: usize, port: u16, now_ms: i64) {
         let mut sock = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; self.config.rx_buffer_size]),
             tcp::SocketBuffer::new(vec![0u8; self.config.tx_buffer_size]),
@@ -757,13 +1094,14 @@ impl Kernel {
         {
             return;
         }
-        let handle = self.sockets.add(sock);
+        let handle = self.socket_sets[shard].add(sock);
         let id = self.next_id;
         self.next_id += 1;
         let idx = self.conns.len();
         self.conns.push(Conn {
             id,
             handle,
+            shard,
             listen_port: port,
             announced: false,
             announced_ms: 0,
@@ -778,8 +1116,11 @@ impl Kernel {
             dst: None,
         });
         self.spare_count += 1;
+        self.shard_loads[shard] += 1;
         self.id_index.insert(id, idx);
-        self.spare_index.entry(port).or_insert(idx);
+        // 覆盖登记：旧备用非 Listen 时新建的备用才是下条
+        // SYN 的接受者，focus 扫描必须指向它。
+        self.spare_index.insert((shard, port), idx);
     }
 
     fn evict_oldest_spare_if_needed(&mut self) {
@@ -791,9 +1132,8 @@ impl Kernel {
         if self.spare_count < MAX_LISTEN_SPARES {
             return;
         }
-        let oldest = self.conns.iter().position(|c| {
-            !c.announced
-                && self.sockets.get::<tcp::Socket>(c.handle).state() == tcp::State::Listen
+        let oldest = (0..self.conns.len()).find(|&i| {
+            !self.conns[i].announced && self.sock(i).state() == tcp::State::Listen
         });
         if let Some(idx) = oldest {
             self.remove_conn(idx);
@@ -801,38 +1141,52 @@ impl Kernel {
     }
 
     /// 驱动协议栈并把回包/事件回调宿主，直到无新进展。
-    /// 回调不在 smoltcp poll 内部触发，且回调期间不持有 socket 借用。
-    fn pump(&mut self, now_ms: i64, scope: ScanScope) {
+    /// shard 为 Some 时只 poll 该分片（定向路径），None 时
+    /// poll 全部非空分片（poll 定时器全扫）。回调不在
+    /// smoltcp poll 内部触发，且回调期间不持有 socket 借用。
+    fn pump(&mut self, now_ms: i64, shard: Option<usize>, scope: ScanScope) {
+        if shard.is_some() {
+            // 定向活动可能新建定时器（重传/探活等，下限
+            // RTO 1s）：把全扫截止保守拉近，poll 缓存据此
+            // 保证不错过（见 FULL_POLL_PULL_IN_MS）。
+            let pull_in = now_ms + FULL_POLL_PULL_IN_MS;
+            self.next_full_poll_ms = Some(
+                self.next_full_poll_ms
+                    .map_or(pull_in, |d| d.min(pull_in)),
+            );
+        }
         let now = Instant::from_millis(now_ms);
-        let mut scope = scope;
+        let scope = scope;
         for _ in 0..MAX_PUMP_ITERS {
             // smoltcp poll 内部已循环处理全部 ingress/egress，
             // 一次调用即排空；无需外层重复 poll 到 None。
-            let changed = matches!(
-                self.iface.poll(now, &mut self.device, &mut self.sockets),
-                PollResult::SocketStateChanged
-            );
-            // 先交回包（如 SYN-ACK），再发事件（如 NewConnection）。
-            // 回包缓冲回调后回池复用，tx Vec 容量保留。
-            let mut packets = std::mem::take(&mut self.device.tx);
-            for packet in packets.drain(..) {
-                self.stats.packets_out += 1;
-                self.stats.bytes_out += packet.len() as u64;
-                let version = if packet.first().map(|b| b >> 4) == Some(6) {
-                    6
-                } else {
-                    4
-                };
-                (self.on_packet)(&packet, version);
-                pool_put(&self.device.pool, packet);
+            // 分片内 socket 数约总连接数/SHARD_COUNT，ingress
+            // accepts 与 egress dispatch 扫描随之缩小。
+            match shard {
+                Some(shard) => {
+                    self.ifaces[shard].poll(
+                        now,
+                        &mut self.device,
+                        &mut self.socket_sets[shard],
+                    );
+                }
+                None => {
+                    for shard in 0..SHARD_COUNT {
+                        if self.shard_loads[shard] == 0 {
+                            continue;
+                        }
+                        self.ifaces[shard].poll(
+                            now,
+                            &mut self.device,
+                            &mut self.socket_sets[shard],
+                        );
+                    }
+                }
             }
-            self.device.tx = packets;
-            // 定向扫描且协议栈保证无状态变化时跳过扫描；
-            // 全扫（poll）永远执行，回收无包触发的定时器变化。
-            // 例外：close/abort/恢复读等本地状态变化不经 poll
-            // 报告，调用方以 One(Some(idx)) 传入时 changed 可能
-            // 为 false 但仍须扫描——故 One(Some) 不跳过，只有
-            // One(None)（未知四元组）且无变化时才跳过。
+            self.flush_tx_packets();
+            // 全扫（poll）永远执行，回收无包触发的定时器变化；
+            // 定向扫描只扫被触及的连接。One(None)（未知四元组
+            // 回 RST）无连接可扫。
             let needs_repoll = match &scope {
                 ScanScope::Full => {
                     self.stats.full_scans += 1;
@@ -842,9 +1196,10 @@ impl Kernel {
                     self.stats.targeted_scans += 1;
                     self.scan_one(*idx, now_ms)
                 }
-                ScanScope::One(None) => {
-                    let _ = changed;
-                    false
+                ScanScope::One(None) => false,
+                ScanScope::Many(ids) => {
+                    self.stats.targeted_scans += 1;
+                    self.scan_many(ids, now_ms)
                 }
             };
             if !needs_repoll {
@@ -852,11 +1207,51 @@ impl Kernel {
             }
             // 排空接收缓冲/回收半开后需要再 poll 把 ACK/RST 发出；
             // 后续轮次仍只扫同一目标（全扫保持全扫）。
-            scope = match scope {
-                ScanScope::Full => ScanScope::Full,
-                ScanScope::One(idx) => ScanScope::One(idx),
-            };
         }
+    }
+
+    /// 把本轮生成的回包回调宿主：设置了批量回调时整轮一次
+    /// 回调（指针数组指向池缓冲，零额外拷贝），否则逐包回调。
+    /// 先交回包（如 SYN-ACK），再发事件（如 NewConnection）。
+    /// 回包缓冲回调后回池复用，tx Vec 容量保留。
+    fn flush_tx_packets(&mut self) {
+        if self.device.tx.is_empty() {
+            return;
+        }
+        let mut packets = std::mem::take(&mut self.device.tx);
+        for packet in &packets {
+            self.stats.packets_out += 1;
+            self.stats.bytes_out += packet.len() as u64;
+        }
+        if let Some(callback) = &mut self.on_packet_batch {
+            let refs: Vec<(&[u8], u8)> = packets
+                .iter()
+                .map(|packet| {
+                    let version =
+                        if packet.first().map(|b| b >> 4) == Some(6) {
+                            6
+                        } else {
+                            4
+                        };
+                    (packet.as_slice(), version)
+                })
+                .collect();
+            self.stats.packet_batch_callbacks += 1;
+            callback(&refs);
+        } else {
+            for packet in &packets {
+                let version = if packet.first().map(|b| b >> 4) == Some(6) {
+                    6
+                } else {
+                    4
+                };
+                (self.on_packet)(packet, version);
+            }
+        }
+        for packet in packets.drain(..) {
+            pool_put(&self.device.pool, packet);
+        }
+        self.device.tx = packets;
     }
 
     /// 回收突发流量后闲置的容器容量：连接/事件/回包容器
@@ -910,17 +1305,21 @@ impl Kernel {
     fn scan_all(&mut self, now_ms: i64) -> bool {
         const SPARE_IDLE_MS: i64 = 120_000;
         self.syn_deadline_min = None;
+        self.spare_deadline_min = None;
         let mut needs_repoll = false;
         let mut idx = 0;
         while idx < self.conns.len() {
             let conn = &self.conns[idx];
-            if !conn.announced
-                && now_ms - conn.created_ms > SPARE_IDLE_MS
-                && self.sockets.get::<tcp::Socket>(conn.handle).state()
-                    == tcp::State::Listen
-            {
-                self.remove_conn(idx);
-                continue;
+            if !conn.announced && self.sock(idx).state() == tcp::State::Listen {
+                if now_ms - conn.created_ms > SPARE_IDLE_MS {
+                    self.remove_conn(idx);
+                    continue;
+                }
+                let deadline = conn.created_ms + SPARE_IDLE_MS + 1;
+                self.spare_deadline_min = Some(
+                    self.spare_deadline_min
+                        .map_or(deadline, |d| d.min(deadline)),
+                );
             }
             let (repoll, removed) = self.scan_conn(idx, now_ms);
             needs_repoll |= repoll;
@@ -943,6 +1342,20 @@ impl Kernel {
         needs_repoll
     }
 
+    /// 定向扫描批量喂包触及的连接（按 id 定位，删除搬动
+    /// 下标不影响）。返回是否需要再 poll 一轮。
+    fn scan_many(&mut self, ids: &[u64], now_ms: i64) -> bool {
+        let mut needs_repoll = false;
+        for &id in ids {
+            if let Some(&idx) = self.id_index.get(&id) {
+                let (repoll, _) = self.scan_conn(idx, now_ms);
+                needs_repoll |= repoll;
+            }
+        }
+        self.flush_events();
+        needs_repoll
+    }
+
     fn flush_events(&mut self) {
         let mut events = std::mem::take(&mut self.events_scratch);
         for event in events.drain(..) {
@@ -955,8 +1368,7 @@ impl Kernel {
     /// 事件写入 events_scratch（由调用方 flush）；返回
     /// (是否需要再 poll, 本连接是否已被移除)。
     fn scan_conn(&mut self, idx: usize, now_ms: i64) -> (bool, bool) {
-        let handle = self.conns[idx].handle;
-        let state = self.sockets.get::<tcp::Socket>(handle).state();
+        let state = self.sock(idx).state();
         let mut needs_repoll = false;
         let mut structure_changed = false;
 
@@ -966,7 +1378,7 @@ impl Kernel {
             && now_ms - self.conns[idx].announced_ms > self.config.syn_received_timeout_ms
         {
             self.conns[idx].aborted_by_us = true;
-            self.sockets.get_mut::<tcp::Socket>(handle).abort();
+            self.sock_mut(idx).abort();
             return (true, false);
         }
 
@@ -974,7 +1386,7 @@ impl Kernel {
         if !self.conns[idx].announced
             && !matches!(state, tcp::State::Listen | tcp::State::Closed)
         {
-            let sock = self.sockets.get::<tcp::Socket>(handle);
+            let sock = self.sock(idx);
             if let (Some(local), Some(remote)) = (sock.local_endpoint(), sock.remote_endpoint()) {
                 self.spare_count -= 1;
                 let conn = &mut self.conns[idx];
@@ -1024,12 +1436,15 @@ impl Kernel {
                 // 占用过半（含暂停期间填满、恢复后排空）
                 // 才立即 repoll 重开窗口。
                 let (queue_before, capacity) = {
-                    let sock = self.sockets.get::<tcp::Socket>(handle);
+                    let sock = self.sock(idx);
                     (sock.recv_queue(), sock.recv_capacity())
                 };
                 let mut drained = 0usize;
                 loop {
-                    let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+                    // 先克隆池句柄再借 socket（sock_mut 借
+                    // 整个 self，顺序反了借用冲突）。
+                    let pool = self.device.pool.clone();
+                    let sock = self.sock_mut(idx);
                     if !sock.can_recv() {
                         break;
                     }
@@ -1038,7 +1453,6 @@ impl Kernel {
                     // 最大 16KB 的 Data 必然 realloc 且
                     // 白白耗掉一个包缓冲。容量不够时按
                     // 精确大小分配（所有权交宿主、不回池）。
-                    let pool = self.device.pool.clone();
                     match sock.recv(|buf| {
                         let n = buf.len().min(DATA_CHUNK);
                         let pooled = {
@@ -1069,13 +1483,24 @@ impl Kernel {
                     needs_repoll = true; // 窗口更新 ACK
                 }
             }
-            let sock = self.sockets.get::<tcp::Socket>(handle);
+            // 先把 socket 状态摘成值再改 conns/events
+            // （sock() 借整个 self，不能与可变借用并存）。
+            let (can_recv, may_recv, can_send, send_free, send_queue) = {
+                let sock = self.sock(idx);
+                (
+                    sock.can_recv(),
+                    sock.may_recv(),
+                    sock.can_send(),
+                    sock.send_capacity() - sock.send_queue(),
+                    sock.send_queue(),
+                )
+            };
             // 读半关闭：数据已排空且对端不再发送（FIN 语义）。
             // Closed 状态不发 ReadClosed：abort/RST 只发 Closed，
             // 避免宿主误把重置当正常 EOF 继续等上游数据。
             if !self.conns[idx].eof_emitted
-                && !sock.can_recv()
-                && !sock.may_recv()
+                && !can_recv
+                && !may_recv
                 && !matches!(
                     state,
                     tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed
@@ -1098,13 +1523,13 @@ impl Kernel {
             // 空间暂不够只是延迟通知，队列继续被 ACK
             // 腾空后必然跨过阈值。
             let want = self.conns[idx].want_writable_bytes;
-            if want > 0 && sock.can_send() {
-                let free = sock.send_capacity() - sock.send_queue();
+            if want > 0 && can_send {
+                let free = send_free;
                 let threshold = want
                     .min(8 * 1024)
                     .min(self.config.tx_buffer_size / 2)
                     .max(1);
-                if free >= threshold || sock.send_queue() == 0 {
+                if free >= threshold || send_queue == 0 {
                     self.conns[idx].want_writable_bytes = 0;
                     self.events_scratch.push(Event::Writable {
                         id: self.conns[idx].id,
@@ -1169,8 +1594,9 @@ impl Kernel {
                 self.tuple_index
                     .insert(tuple_key(src, sp, dst, dp), idx);
             }
-            if self.spare_index.get(&conn.listen_port) == Some(&idx) {
-                self.spare_index.remove(&conn.listen_port);
+            let spare_key = (conn.shard, conn.listen_port);
+            if self.spare_index.get(&spare_key) == Some(&idx) {
+                self.spare_index.remove(&spare_key);
             }
         }
         (needs_repoll, false)
@@ -1186,6 +1612,8 @@ struct TcpPeek {
     dst_port: u16,
     syn: bool,
     ack: bool,
+    fin: bool,
+    rst: bool,
 }
 
 enum Peek {
@@ -1329,5 +1757,7 @@ fn peek_tcp_header(segment: &[u8], src: IpAddress, dst: IpAddress) -> Peek {
         dst_port,
         syn: flags & 0x02 != 0,
         ack: flags & 0x10 != 0,
+        fin: flags & 0x01 != 0,
+        rst: flags & 0x04 != 0,
     })
 }

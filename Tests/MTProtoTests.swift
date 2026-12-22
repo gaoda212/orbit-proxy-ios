@@ -2,9 +2,11 @@ import XCTest
 import CryptoKit
 @testable import Orbit
 
-/// [MTProto] 内置服务端核心单测：secret/config 解析、DC 配置
-/// 解析与选择/轮换、Obfuscated2 握手往返（构造客户端 init）。
-/// 服务端监听/转发在 Tunnel target，不在此测。
+/// [MTProto] 内置服务端核心单测：secret/config 解析（含 ee
+/// FakeTLS）、DC 配置解析与选择/轮换、Obfuscated2 握手往返
+/// （构造客户端 init）、FakeTLS ClientHello 校验往返。
+/// 服务端监听/转发在 Tunnel target，不在此测；真实 Telegram
+/// 客户端未测（见 docs/feature-matrix.md）。
 final class MTProtoSecretTests: XCTestCase {
     func testPlainSecret() throws {
         let secret = try MTProtoSecret.parse(
@@ -42,16 +44,57 @@ final class MTProtoSecretTests: XCTestCase {
         XCTAssertEqual(secret.bytes.first, 0x00)
     }
 
-    func testEESecretUnsupported() {
-        // ee + 32 hex（FakeTLS 无域名）与 ee + 32 hex + hex 域名。
+    func testEESecretFakeTLS() throws {
+        // ee + 32 hex + hex(伪装域名)：FakeTLS 模式，
+        // secret 本体与域名分别解出（域名小写归一）。
+        let secret = try MTProtoSecret.parse(
+            "ee00112233445566778899aabbccddeeff"
+                + "7777772e6578616d706c652e636f6d")
+        XCTAssertEqual(secret.mode, .fakeTLS)
+        XCTAssertEqual(secret.bytes.count, 16)
+        XCTAssertEqual(secret.bytes.first, 0x00)
+        XCTAssertEqual(secret.bytes.last, 0xFF)
+        XCTAssertEqual(secret.fakeTLSDomain, "www.example.com")
+        // 大写 hex 与大写域名同样接受。
+        let upper = try MTProtoSecret.parse(
+            "EE00112233445566778899AABBCCDDEEFF"
+                + "5757572E4558414D504C452E434F4D")
+        XCTAssertEqual(upper.mode, .fakeTLS)
+        XCTAssertEqual(upper.fakeTLSDomain, "www.example.com")
+        // plain/dd 模式无伪装域名。
+        XCTAssertNil(try MTProtoSecret.parse(
+            "00112233445566778899aabbccddeeff").fakeTLSDomain)
+        XCTAssertNil(try MTProtoSecret.parse(
+            "dd00112233445566778899aabbccddeeff").fakeTLSDomain)
+    }
+
+    func testEESecretInvalid() {
+        // ee 无域名、域名为 IP/无点/含下划线/标签连字符
+        // 边缘/非 UTF-8：均为 invalidSecret，不回显输入。
+        func ee(_ domain: String) -> String {
+            "ee00112233445566778899aabbccddeeff"
+                + domain.utf8.map {
+                    String(format: "%02x", $0)
+                }.joined()
+        }
         for raw in [
             "ee00112233445566778899aabbccddeeff",
-            "ee00112233445566778899aabbccddeeff"
-                + "7777772e6578616d706c652e636f6d",
+            ee("203.0.113.7"),
+            ee("localhost"),
+            ee("www_ex.example.com"),
+            ee("-www.example.com"),
+            ee("www-.example.com"),
+            ee("www..example.com"),
+            "ee00112233445566778899aabbccddeeff" + "fffe",
+            "ee00112233445566778899aabbccddeeff" + "777",
         ] {
-            XCTAssertThrowsError(try MTProtoSecret.parse(raw)) {
-                XCTAssertEqual($0 as? MTProtoError,
-                               .fakeTLSUnsupported)
+            XCTAssertThrowsError(
+                try MTProtoSecret.parse(raw), raw) {
+                guard case .invalidSecret =
+                        $0 as? MTProtoError else {
+                    return XCTFail(
+                        "应为 invalidSecret：\($0)")
+                }
             }
         }
     }
@@ -170,12 +213,27 @@ final class MTProtoConfigTests: XCTestCase {
                 try MTProtoServerConfig.parse(section: section),
                 "\(section)")
         }
-        // ee secret 经配置解析明确报 FakeTLS 不支持。
+        // ee secret 无伪装域名经配置解析明确报 invalidSecret。
         XCTAssertThrowsError(try MTProtoServerConfig.parse(
             section: ["port": "8443",
                       "secret": "ee" + secretHex])) {
-            XCTAssertEqual($0 as? MTProtoError, .fakeTLSUnsupported)
+            guard case .invalidSecret = $0 as? MTProtoError
+            else {
+                return XCTFail("应为 invalidSecret：\($0)")
+            }
         }
+    }
+
+    func testEESecretConfigAccepted() throws {
+        let config = try XCTUnwrap(MTProtoServerConfig.parse(
+            section: [
+                "port": "8443",
+                "secret": "ee" + secretHex
+                    + "7777772e6578616d706c652e636f6d",
+            ]))
+        XCTAssertEqual(config.secret.mode, .fakeTLS)
+        XCTAssertEqual(config.secret.fakeTLSDomain,
+                       "www.example.com")
     }
 
     /// 与 SurgeParser 的段解析对接：[MTProto] 原文进
@@ -500,5 +558,113 @@ final class MTProtoObfuscated2Tests: XCTestCase {
         XCTAssertEqual(server.transport, .intermediate)
         XCTAssertEqual(server.dcID, 4)
         XCTAssertTrue(server.isMedia)
+    }
+}
+
+final class MTProtoFakeTLSTests: XCTestCase {
+    private let eeSecretHex =
+        "ee00112233445566778899aabbccddeeff"
+        + "7777772e6578616d706c652e636f6d"
+    private let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private func clientHello(
+        secret: MTProtoSecret, timestamp: UInt32
+    ) -> Data {
+        // makeClientHello 返回整条 TLS 记录；校验入口吃
+        // handshake 载荷（去掉 5 字节记录头）。
+        let record = MTProtoFakeTLS.makeClientHello(
+            secret: secret,
+            sessionID: Data((0..<32).map { UInt8($0) }),
+            keyShare: Data(count: 32),
+            timestamp: timestamp)
+        return Data(record.dropFirst(5))
+    }
+
+    func testClientHelloAccepted() throws {
+        let secret = try MTProtoSecret.parse(eeSecretHex)
+        let hello = clientHello(
+            secret: secret,
+            timestamp: UInt32(now.timeIntervalSince1970))
+        let info = try MTProtoFakeTLS.validateClientHello(
+            handshake: hello, secret: secret, now: now)
+        XCTAssertEqual(info.serverNames, ["www.example.com"])
+        XCTAssertEqual(info.sessionID.count, 32)
+        XCTAssertEqual(info.cipherSuite, 0x1301)
+        XCTAssertEqual(info.random.count, 32)
+    }
+
+    func testClientHelloRejected() throws {
+        let secret = try MTProtoSecret.parse(eeSecretHex)
+        let timestamp = UInt32(now.timeIntervalSince1970)
+        // 时间戳超出容忍窗（重放/时钟偏差过大）。
+        XCTAssertThrowsError(try MTProtoFakeTLS
+            .validateClientHello(
+                handshake: clientHello(
+                    secret: secret,
+                    timestamp: timestamp - 3600),
+                secret: secret, now: now))
+        // 错 secret：HMAC 不符。
+        let wrong = try MTProtoSecret.parse(
+            "eeffeeddccbbaa99887766554433221100"
+                + "7777772e6578616d706c652e636f6d")
+        XCTAssertThrowsError(try MTProtoFakeTLS
+            .validateClientHello(
+                handshake: clientHello(
+                    secret: secret, timestamp: timestamp),
+                secret: wrong, now: now))
+        // SNI 与伪装域名不一致（同 secret 本体、异域名）。
+        let otherDomain = try MTProtoSecret.parse(
+            "ee00112233445566778899aabbccddeeff"
+                + "63646e2e6578616d706c652e636f6d")
+        XCTAssertThrowsError(try MTProtoFakeTLS
+            .validateClientHello(
+                handshake: clientHello(
+                    secret: otherDomain,
+                    timestamp: timestamp),
+                secret: secret, now: now))
+        // 非 ee secret 不能做 FakeTLS 校验。
+        let plain = try MTProtoSecret.parse(
+            "00112233445566778899aabbccddeeff")
+        XCTAssertThrowsError(try MTProtoFakeTLS
+            .validateClientHello(
+                handshake: clientHello(
+                    secret: secret, timestamp: timestamp),
+                secret: plain, now: now))
+        // 截断的 ClientHello。
+        XCTAssertThrowsError(try MTProtoFakeTLS
+            .validateClientHello(
+                handshake: Data(clientHello(
+                    secret: secret,
+                    timestamp: timestamp).dropLast(10)),
+                secret: secret, now: now))
+    }
+
+    func testServerFlightAndRecordDecoder() throws {
+        let secret = try MTProtoSecret.parse(eeSecretHex)
+        let info = try MTProtoFakeTLS.validateClientHello(
+            handshake: clientHello(
+                secret: secret,
+                timestamp: UInt32(now.timeIntervalSince1970)),
+            secret: secret, now: now)
+        let flight = MTProtoFakeTLS.makeServerFlight(
+            secret: secret, hello: info,
+            keyShare: Data(count: 32),
+            noise: Data(count: 1024))
+        // ServerHello 记录 + CCS + 噪声 appdata 记录。
+        XCTAssertEqual(flight.first, 0x16)
+        XCTAssertNotNil(flight.range(
+            of: Data([0x14, 0x03, 0x03, 0x00, 0x01, 0x01])))
+        // appdata 记录解码：跳过 CCS、拼回载荷、支持分片喂入。
+        var decoder = MTProtoFakeTLSRecordDecoder()
+        let payload = Data("obfuscated2-bytes".utf8)
+        let wire = Data([0x14, 0x03, 0x03, 0x00, 0x01, 0x01])
+            + MTProtoFakeTLS.appDataRecord(payload)
+        var decoded: [Data] = []
+        for chunk in [Data(wire.prefix(3)),
+                      Data(wire.dropFirst(3))] {
+            decoded += try decoder.append(chunk)
+        }
+        XCTAssertEqual(decoded, [payload])
+        XCTAssertEqual(decoder.bufferedCount, 0)
     }
 }

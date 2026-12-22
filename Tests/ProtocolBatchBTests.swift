@@ -274,3 +274,142 @@ final class TUICConfigTests: XCTestCase {
         })
     }
 }
+
+final class ShadowQUICConfigTests: XCTestCase {
+    private func node(host: String = "sq.example.com",
+                      username: String? = "user",
+                      password: String? = "secret",
+                      options: [String: String] = [:]) -> ProxyNode {
+        ProxyNode(name: "SQ", kind: .shadowquic, host: host,
+                  port: 443, username: username,
+                  password: password, options: options)
+    }
+
+    func testConfigLineAndJSON() throws {
+        let profile = """
+        [Proxy]
+        SQ = shadowquic, 203.0.113.7, 443, username=user, password=<redacted>, sni=www.example.com, udp-over-stream=true, congestion-control=new_reno
+        [Rule]
+        FINAL,SQ
+        """
+        let result = SurgeParser.parse(profile)
+        let parsed = try XCTUnwrap(result.profile.proxy(named: "SQ"))
+        XCTAssertEqual(parsed.kind, .shadowquic)
+        XCTAssertEqual(parsed.username, "user")
+        let json = try RustProtocols.configJSON(node: parsed)
+        XCTAssertTrue(json.contains("\"protocol\":\"shadowquic\""))
+        XCTAssertTrue(json.contains("\"username\":\"user\""))
+        XCTAssertTrue(json.contains("\"sni\":\"www.example.com\""))
+        XCTAssertTrue(json.contains("\"udp_over_stream\":true"))
+        // new_reno 归一为 Rust cc 值集的 reno。
+        XCTAssertTrue(json.contains("\"cc\":\"reno\""))
+        XCTAssertTrue(json.contains("\"zero_rtt\":false"))
+        XCTAssertTrue(
+            RustProtocols.validationIssues(node: parsed)
+                .filter { !$0.contains("RUST_PROTOCOLS") }
+                .isEmpty)
+    }
+
+    func testSNIDefaultsToServerDomain() throws {
+        let json = try RustProtocols.configJSON(node: node())
+        XCTAssertTrue(json.contains("\"sni\":\"sq.example.com\""))
+        XCTAssertTrue(json.contains("\"udp_over_stream\":false"))
+    }
+
+    func testValidationRejections() {
+        let cases: [(ProxyNode, String)] = [
+            (node(username: nil), "缺少 username"),
+            (node(username: "  "), "缺少 username"),
+            (node(password: nil), "缺少 password"),
+            (node(options: ["sni": "off"]), "sni=off"),
+            (node(host: "203.0.113.7"), "不是伪装域名"),
+            (node(options: ["sni": "203.0.113.7"]),
+             "不是伪装域名"),
+            (node(options: ["zero-rtt": "true"]), "zero-rtt"),
+            (node(options: ["congestion-control": "brutal"]),
+             "congestion-control"),
+            (node(options: ["pinsha256": String(
+                repeating: "ab", count: 32)]), "不适用"),
+            (node(options: ["ech": "true"]), "不适用"),
+            (node(options: ["quic-versions": "v2"]), "未实现"),
+            (node(options: ["udp-over-stream": "true",
+                            "over_stream": "false"]), "冲突"),
+        ]
+        for (candidate, fragment) in cases {
+            XCTAssertThrowsError(
+                try RustProtocols.configJSON(node: candidate),
+                fragment) {
+                XCTAssertTrue("\($0)".contains(fragment),
+                              "\($0) 应含 \(fragment)")
+            }
+        }
+        // 配置行缺凭据在解析期明确报错并丢弃该行。
+        let result = SurgeParser.parse("""
+        [Proxy]
+        SQ = shadowquic, sq.example.com, 443, password=<redacted>
+        [Rule]
+        FINAL,DIRECT
+        """)
+        XCTAssertNil(result.profile.proxy(named: "SQ"))
+        XCTAssertTrue(result.issues.contains {
+            $0.message.contains("shadowquic 缺少 username")
+        })
+    }
+
+    func testShareLinkClashAndSingBoxImport() throws {
+        let link = NodeURI.parse(
+            "shadowquic://user:secret@203.0.113.7:443"
+            + "?sni=www.example.com&alpn=h3"
+            + "&udp_over_stream=true&congestion_control=bbr#SQ")
+        let fromLink = try XCTUnwrap(link)
+        XCTAssertEqual(fromLink.kind, .shadowquic)
+        XCTAssertEqual(fromLink.username, "user")
+        XCTAssertEqual(fromLink.option("udp-over-stream"), "true")
+        XCTAssertEqual(fromLink.option("congestion-control"),
+                       "bbr")
+        _ = try RustProtocols.configJSON(node: fromLink)
+        // 缺凭据的链接不导入。
+        XCTAssertNil(NodeURI.parse(
+            "shadowquic://203.0.113.7:443?sni=www.example.com#SQ"))
+
+        let clash = ClashYAML.parseProxies("""
+        proxies:
+          - name: SQ
+            type: shadowquic
+            server: 203.0.113.7
+            port: 443
+            username: user
+            password: secret
+            sni: www.example.com
+            alpn: [h3]
+            udp-over-stream: true
+            congestion-controller: new_reno
+        """)
+        XCTAssertEqual(clash.count, 1)
+        XCTAssertEqual(clash.first?.kind, .shadowquic)
+        let clashJSON = try RustProtocols.configJSON(
+            node: XCTUnwrap(clash.first))
+        XCTAssertTrue(clashJSON.contains("\"cc\":\"reno\""))
+        XCTAssertTrue(
+            clashJSON.contains("\"udp_over_stream\":true"))
+
+        let singBox = SingBoxImport.parseProxies("""
+        {"outbounds": [{
+          "type": "shadowquic", "tag": "SQ",
+          "server": "203.0.113.7", "server_port": 443,
+          "username": "user", "password": "secret",
+          "udp_over_stream": true,
+          "congestion_control": "bbr",
+          "tls": {"enabled": true,
+                  "server_name": "www.example.com",
+                  "alpn": ["h3"]}
+        }]}
+        """)
+        XCTAssertEqual(singBox.count, 1)
+        XCTAssertEqual(singBox.first?.kind, .shadowquic)
+        XCTAssertEqual(singBox.first?.option("sni"),
+                       "www.example.com")
+        _ = try RustProtocols.configJSON(
+            node: XCTUnwrap(singBox.first))
+    }
+}

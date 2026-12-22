@@ -175,6 +175,9 @@ struct ConnState {
     /// Hy2 h3 driver 保活（drop 会关 HTTP/3 控制流，服务端可能断连）。
     _h3_keepalive: Option<tokio::task::JoinHandle<()>>,
     reassembly: Mutex<Reassembly>,
+    /// ShadowQUIC UDP association（每连接一条控制流，
+    /// 懒创建；见 SqAssoc）。
+    sq_assoc: tokio::sync::Mutex<Option<Arc<SqAssoc>>>,
 }
 
 
@@ -656,12 +659,6 @@ impl Manager {
                 });
                 return Ok(());
             }
-            ProtocolKind::Shadowquic => {
-                return Err(
-                    "shadowquic 未实现（JLS 认证未完成，见 config 校验）"
-                        .into(),
-                );
-            }
             ProtocolKind::Socks5 | ProtocolKind::Http => {
                 // https/socks5-tls 主节点（指纹路由）。
                 let sink = self.inner.sink.clone();
@@ -687,7 +684,9 @@ impl Manager {
                         .into(),
                 );
             }
-            ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
+            ProtocolKind::Hysteria2
+            | ProtocolKind::Tuic
+            | ProtocolKind::Shadowquic => {}
         }
         let shared = self.shared_conn(cfg, cfg_json.to_string());
         let inner = self.inner.clone();
@@ -953,12 +952,6 @@ impl Manager {
                 });
                 return Ok(());
             }
-            ProtocolKind::Shadowquic => {
-                return Err(
-                    "shadowquic 未实现（JLS 认证未完成，见 config 校验）"
-                        .into(),
-                );
-            }
             ProtocolKind::Socks5 | ProtocolKind::Http
             | ProtocolKind::Direct => {
                 return Err(
@@ -966,7 +959,9 @@ impl Manager {
                         .into(),
                 );
             }
-            ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {}
+            ProtocolKind::Hysteria2
+            | ProtocolKind::Tuic
+            | ProtocolKind::Shadowquic => {}
         }
         let shared = self.shared_conn(cfg, cfg_json.to_string());
         let inner = self.inner.clone();
@@ -994,8 +989,11 @@ impl Manager {
                         match alloc_udp_session_id(
                             &mut next,
                             &routes,
-                            shared.cfg.protocol
-                                == ProtocolKind::Tuic,
+                            matches!(
+                                shared.cfg.protocol,
+                                ProtocolKind::Tuic
+                                    | ProtocolKind::Shadowquic
+                            ),
                         ) {
                             Some(id) => {
                                 routes.insert(id, conn_id);
@@ -1029,11 +1027,22 @@ impl Manager {
                     // 新状态），免每包取 tokio Mutex+克隆 Arc。
                     let hy2_addr =
                         format_host_port(&target_host, target_port);
-                    let tuic_addr = tuic_encode_address(
-                        &target_host,
-                        target_port,
-                    )
-                    .ok();
+                    let tuic_addr =
+                        if shared.cfg.protocol
+                            == ProtocolKind::Shadowquic
+                        {
+                            crate::shadowquic::socks_addr_encode(
+                                &target_host,
+                                target_port,
+                            )
+                            .ok()
+                        } else {
+                            tuic_encode_address(
+                                &target_host,
+                                target_port,
+                            )
+                            .ok()
+                        };
                     let worker = tokio::spawn(async move {
                         let mut cached: Option<Arc<ConnState>> = None;
                         while let Some((packet_id, payload)) =
@@ -1557,6 +1566,9 @@ async fn dial_addr(
                 });
             }
         }
+        ProtocolKind::Shadowquic => {
+            // JLS 认证在 TLS 握手内完成，无握手后认证命令。
+        }
         ProtocolKind::Snell
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
@@ -1572,8 +1584,7 @@ async fn dial_addr(
         | ProtocolKind::H2connect
         | ProtocolKind::Naive
         | ProtocolKind::Ssh
-        | ProtocolKind::Ssr
-        | ProtocolKind::Shadowquic => {
+        | ProtocolKind::Ssr => {
             unreachable!("非 QUIC 协议不走 QUIC dial")
         }
     }
@@ -1586,6 +1597,7 @@ async fn dial_addr(
         next_session: Mutex::new(crate::random_u32()),
         _h3_keepalive: h3_keepalive,
         reassembly: Mutex::new(Reassembly::default()),
+        sq_assoc: tokio::sync::Mutex::new(None),
     });
 
     // QUIC datagram 接收分派（Hy2 UDP / TUIC native UDP）。
@@ -1597,6 +1609,27 @@ async fn dial_addr(
             loop {
                 match state2.conn.read_datagram().await {
                     Ok(data) => dispatch_udp(&inner2, &state2, protocol, data),
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    // ShadowQUIC stream 模式回程单向流接收。
+    if cfg.protocol == ProtocolKind::Shadowquic
+        && cfg.udp_over_stream
+    {
+        let state2 = state.clone();
+        let inner2 = inner.clone();
+        tokio::spawn(async move {
+            loop {
+                match state2.conn.accept_uni().await {
+                    Ok(recv) => {
+                        tokio::spawn(sq_handle_uni_stream(
+                            inner2.clone(),
+                            state2.clone(),
+                            recv,
+                        ));
+                    }
                     Err(_) => break,
                 }
             }
@@ -1693,6 +1726,49 @@ pub(crate) fn ech_mode(
 }
 
 fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> {
+    if cfg.protocol == ProtocolKind::Shadowquic {
+        // JLS 自研 crypto session（shadowquic.rs）：ALPN
+        // 缺省 h3（官方配置口径），拥塞控制 cubic 缺省
+        // （quinn 默认）/bbr/reno 按 cc 映射。
+        let alpn = if cfg.alpn.is_empty() {
+            vec!["h3".to_string()]
+        } else {
+            cfg.alpn.clone()
+        };
+        let crypto = crate::shadowquic::JlsClientConfig::new(
+            cfg.username.clone(),
+            cfg.password.clone(),
+            alpn,
+        );
+        let mut client =
+            quinn::ClientConfig::new(Arc::new(crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(Duration::from_secs(30))
+                .unwrap(),
+        ));
+        transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        transport.datagram_receive_buffer_size(Some(1 << 20));
+        transport.datagram_send_buffer_size(1 << 20);
+        apply_quic_windows(&mut transport);
+        transport.max_concurrent_bidi_streams(256u32.into());
+        transport.max_concurrent_uni_streams(256u32.into());
+        match cfg.cc.trim().to_ascii_lowercase().as_str() {
+            "bbr" => {
+                transport.congestion_controller_factory(Arc::new(
+                    quinn::congestion::BbrConfig::default(),
+                ));
+            }
+            "reno" | "new_reno" => {
+                transport.congestion_controller_factory(Arc::new(
+                    quinn::congestion::NewRenoConfig::default(),
+                ));
+            }
+            _ => {}
+        }
+        client.transport_config(Arc::new(transport));
+        return Ok(client);
+    }
     // 统一 TLS 选项：sni=off 不发 SNI、预期证书名分离
     // 校验、pin、ALPN（显式优先/缺省 h3）；QUIC 忽略
     // client-fingerprint（自建 ClientHello）。
@@ -2002,6 +2078,21 @@ async fn open_tcp_stream(
             // TUIC 无服务端响应，立即开始转发（认证失败表现为流重置）。
             Ok((send, recv, Vec::new()))
         }
+        ProtocolKind::Shadowquic => {
+            let mut command =
+                vec![crate::shadowquic::CMD_TCP_CONNECT];
+            command.extend(crate::shadowquic::socks_addr_encode(
+                target_host,
+                target_port,
+            )?);
+            send.write_all(&command)
+                .await
+                .map_err(|e| {
+                    format!("发送 shadowquic TCP Connect 失败：{e}")
+                })?;
+            // 无服务端响应头，立即开始转发。
+            Ok((send, recv, Vec::new()))
+        }
         ProtocolKind::Snell
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
@@ -2017,8 +2108,7 @@ async fn open_tcp_stream(
         | ProtocolKind::H2connect
         | ProtocolKind::Naive
         | ProtocolKind::Ssh
-        | ProtocolKind::Ssr
-        | ProtocolKind::Shadowquic => {
+        | ProtocolKind::Ssr => {
             unreachable!("非 QUIC 协议不走 QUIC 流")
         }
     }
@@ -2458,6 +2548,241 @@ async fn send_tuic_packet(
     }
 }
 
+
+// MARK: - ShadowQUIC UDP association
+//
+// 每条 QUIC 连接一条控制 bistream：首发命令
+// 0x03（datagram）/0x04（unistream）+ 绑定 SOCKSADDR
+// （127.0.0.1:0，服务端据此绑远程 socket）；之后每个
+// 目标在控制流注册 SOCKSADDR + 客户端 context id
+// （= 本地 UDP session id，u16），数据报只带
+// context id + payload。服务端回程用独立 context id
+// 空间：先在同一控制流发 SOCKSADDR + 服务端 context
+// id，客户端按 SOCKSADDR 线格式字节映射回本地会话。
+// 协议无注销命令：会话结束只摘本地路由，context
+// 注册随连接关闭释放（官方实现同口径）。
+
+struct SqAssoc {
+    control_send: tokio::sync::Mutex<quinn::SendStream>,
+    /// 目标 SOCKSADDR 线格式 -> 客户端 context id。
+    client_ctx: Mutex<HashMap<Vec<u8>, u16>>,
+    /// 服务端 context id -> 目标 SOCKSADDR 线格式。
+    server_ctx: Mutex<HashMap<u16, Vec<u8>>>,
+    /// stream 模式每 context 复用的单向流（首包带
+    /// context id，后续只带 LEN+payload）。
+    uni_streams:
+        tokio::sync::Mutex<HashMap<u16, quinn::SendStream>>,
+}
+
+/// 取或建 association（控制流懒创建 + 回程映射读任务）。
+async fn sq_ensure_assoc(
+    state: &Arc<ConnState>,
+    cfg: &NodeConfig,
+) -> Result<Arc<SqAssoc>, String> {
+    let mut guard = state.sq_assoc.lock().await;
+    if let Some(assoc) = guard.as_ref() {
+        return Ok(assoc.clone());
+    }
+    let (mut send, mut recv) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        state.conn.open_bi(),
+    )
+    .await
+    .map_err(|_| "打开 shadowquic UDP 控制流超时".to_string())?
+    .map_err(|e| format!("打开 shadowquic UDP 控制流失败：{e}"))?;
+    let mut command = vec![if cfg.udp_over_stream {
+        crate::shadowquic::CMD_UDP_STREAM
+    } else {
+        crate::shadowquic::CMD_UDP_DATAGRAM
+    }];
+    command.extend(crate::shadowquic::socks_addr_encode(
+        "127.0.0.1", 0,
+    )?);
+    send.write_all(&command)
+        .await
+        .map_err(|e| format!("发送 shadowquic UDP Associate 失败：{e}"))?;
+    let assoc = Arc::new(SqAssoc {
+        control_send: tokio::sync::Mutex::new(send),
+        client_ctx: Mutex::new(HashMap::new()),
+        server_ctx: Mutex::new(HashMap::new()),
+        uni_streams: tokio::sync::Mutex::new(HashMap::new()),
+    });
+    // 控制流回程映射读任务：SOCKSADDR + context id 串。
+    {
+        let assoc2 = assoc.clone();
+        tokio::spawn(async move {
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match recv.read(&mut chunk).await {
+                    Ok(Some(n)) => {
+                        buffer.extend_from_slice(&chunk[..n]);
+                        if buffer.len() > 64 * 1024 {
+                            break;
+                        }
+                        loop {
+                            match crate::shadowquic::socks_addr_len(
+                                &buffer,
+                            ) {
+                                Ok(Some(addr_len))
+                                    if buffer.len()
+                                        >= addr_len + 2 =>
+                                {
+                                    let addr =
+                                        buffer[..addr_len].to_vec();
+                                    let ctx = u16::from_be_bytes([
+                                        buffer[addr_len],
+                                        buffer[addr_len + 1],
+                                    ]);
+                                    assoc2
+                                        .server_ctx
+                                        .lock()
+                                        .unwrap()
+                                        .insert(ctx, addr);
+                                    buffer.drain(..addr_len + 2);
+                                }
+                                Ok(_) => break,
+                                Err(_) => return,
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+    }
+    *guard = Some(assoc.clone());
+    Ok(assoc)
+}
+
+/// 注册目标 context（已注册同 id 直接返回；同目标被
+/// 另一会话占用时改用既有 context 并同步本地路由键
+/// 由调用方处理——此处以 session id 为准覆盖登记，
+/// 服务端按最新注册转发）。
+async fn sq_register(
+    assoc: &SqAssoc,
+    dest_addr: &[u8],
+    session_id: u16,
+) -> Result<(), String> {
+    {
+        let map = assoc.client_ctx.lock().unwrap();
+        if map.get(dest_addr) == Some(&session_id) {
+            return Ok(());
+        }
+    }
+    let mut message = dest_addr.to_vec();
+    message.extend_from_slice(&session_id.to_be_bytes());
+    assoc
+        .control_send
+        .lock()
+        .await
+        .write_all(&message)
+        .await
+        .map_err(|e| format!("shadowquic UDP context 注册失败：{e}"))?;
+    assoc
+        .client_ctx
+        .lock()
+        .unwrap()
+        .insert(dest_addr.to_vec(), session_id);
+    Ok(())
+}
+
+/// 服务端 context id -> 本地 session id（经目标地址
+/// 映射）。映射未到（控制流与数据报竞态）返回 None，
+/// 调用方短暂等待重试。
+fn sq_local_session(
+    state: &ConnState,
+    server_ctx: u16,
+) -> Option<u32> {
+    let assoc = state
+        .sq_assoc
+        .try_lock()
+        .ok()?
+        .as_ref()?
+        .clone();
+    let dest = assoc
+        .server_ctx
+        .lock()
+        .unwrap()
+        .get(&server_ctx)
+        .cloned()?;
+    let session = assoc
+        .client_ctx
+        .lock()
+        .unwrap()
+        .get(&dest)
+        .map(|id| *id as u32);
+    session
+}
+
+/// stream 模式回程单向流处理：首 2 字节服务端
+/// context id，之后 LEN+payload 串。
+async fn sq_handle_uni_stream(
+    inner: Arc<ManagerInner>,
+    state: Arc<ConnState>,
+    mut recv: quinn::RecvStream,
+) {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16384];
+    let mut server_ctx: Option<u16> = None;
+    loop {
+        // 先消费 buffer 里的完整帧。
+        loop {
+            if server_ctx.is_none() {
+                if buffer.len() < 2 {
+                    break;
+                }
+                server_ctx = Some(u16::from_be_bytes([
+                    buffer[0], buffer[1],
+                ]));
+                buffer.drain(..2);
+                continue;
+            }
+            if buffer.len() < 2 {
+                break;
+            }
+            let len =
+                u16::from_be_bytes([buffer[0], buffer[1]]) as usize;
+            if buffer.len() < 2 + len {
+                break;
+            }
+            let payload =
+                Bytes::copy_from_slice(&buffer[2..2 + len]);
+            buffer.drain(..2 + len);
+            // 映射可能晚于数据到达：短暂等待后放弃该包。
+            let mut session = None;
+            for _ in 0..20 {
+                session =
+                    sq_local_session(&state, server_ctx.unwrap());
+                if session.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if let Some(session_id) = session {
+                let conn_id = state
+                    .udp_routes
+                    .lock()
+                    .unwrap()
+                    .get(&session_id)
+                    .copied();
+                if let Some(conn_id) = conn_id {
+                    (inner.sink)(conn_id, Event::UdpData(payload));
+                }
+            }
+        }
+        match recv.read(&mut chunk).await {
+            Ok(Some(n)) => {
+                buffer.extend_from_slice(&chunk[..n]);
+                if buffer.len() > 256 * 1024 {
+                    return;
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
 // MARK: - UDP 发送 / 分片 / 重组 / 分派
 
 async fn send_udp_datagram(
@@ -2551,6 +2876,74 @@ async fn send_udp_datagram(
                 Ok(())
             }
         }
+        ProtocolKind::Shadowquic => {
+            // 目标 SOCKSADDR 由 open_udp worker 预编码
+            // 后经 tuic_addr 槽位传入（见预编码分支）。
+            let dest = tuic_addr.ok_or_else(|| {
+                "shadowquic 目标地址编码失败".to_string()
+            })?;
+            let assoc = sq_ensure_assoc(state, cfg).await?;
+            sq_register(&assoc, dest, session_id as u16).await?;
+            if cfg.udp_over_stream {
+                if payload.len() > u16::MAX as usize {
+                    return Err(
+                        "shadowquic UDP 数据报过大（stream 模式上限 65535）"
+                            .into(),
+                    );
+                }
+                let mut streams = assoc.uni_streams.lock().await;
+                let ctx = session_id as u16;
+                let mut frame = Vec::with_capacity(
+                    payload.len() + 4,
+                );
+                if !streams.contains_key(&ctx) {
+                    let send = state
+                        .conn
+                        .open_uni()
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "打开 shadowquic UDP 单向流失败：{e}"
+                            )
+                        })?;
+                    streams.insert(ctx, send);
+                    frame.extend_from_slice(&ctx.to_be_bytes());
+                }
+                frame.extend_from_slice(
+                    &(payload.len() as u16).to_be_bytes(),
+                );
+                frame.extend_from_slice(payload);
+                let send = streams.get_mut(&ctx).unwrap();
+                if let Err(e) = send.write_all(&frame).await {
+                    streams.remove(&ctx);
+                    return Err(format!(
+                        "发送 shadowquic UDP stream 失败：{e}"
+                    ));
+                }
+                Ok(())
+            } else {
+                if payload.len() + 2 > max {
+                    return Err(format!(
+                        "shadowquic UDP 数据报 {} 字节超过 QUIC datagram 上限 {max}（无分片，请改 udp-over-stream）",
+                        payload.len() + 2
+                    ));
+                }
+                let mut message =
+                    Vec::with_capacity(payload.len() + 2);
+                message.extend_from_slice(
+                    &(session_id as u16).to_be_bytes(),
+                );
+                message.extend_from_slice(payload);
+                state
+                    .conn
+                    .send_datagram(Bytes::from(message))
+                    .map_err(|e| {
+                        format!(
+                            "发送 shadowquic UDP datagram 失败：{e}"
+                        )
+                    })
+            }
+        }
         ProtocolKind::Snell
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale
@@ -2566,8 +2959,7 @@ async fn send_udp_datagram(
         | ProtocolKind::H2connect
         | ProtocolKind::Naive
         | ProtocolKind::Ssh
-        | ProtocolKind::Ssr
-        | ProtocolKind::Shadowquic => {
+        | ProtocolKind::Ssr => {
             unreachable!("非 QUIC 协议不走 QUIC datagram")
         }
     }
@@ -2715,6 +3107,13 @@ fn parse_udp_dispatch(
                 data.slice(start..start + size),
             ))
         }
+        ProtocolKind::Shadowquic => {
+            if data.len() < 2 {
+                return None;
+            }
+            let ctx = u16::from_be_bytes([data[0], data[1]]);
+            Some((ctx as u32, 0, 0, 1, data.slice(2..)))
+        }
         _ => None,
     }
 }
@@ -2744,6 +3143,16 @@ fn dispatch_udp(
         )
     };
     if let Some(payload) = payload {
+        // ShadowQUIC 回程 context id 是服务端空间，
+        // 先经目标地址映射回本地 session id。
+        let session_id = if protocol == ProtocolKind::Shadowquic {
+            match sq_local_session(state, session_id as u16) {
+                Some(id) => id,
+                None => return,
+            }
+        } else {
+            session_id
+        };
         let conn_id = state
             .udp_routes
             .lock()

@@ -150,9 +150,14 @@ struct NodeEditorView: View {
             [("sni", "SNI（off=不发送）", false),
                     ("padding", "Padding", false)]
         case .shadowquic:
-            [("sni", "SNI（off=不发送）", false),
-                    ("alpn", "ALPN", false),
-                    ("congestion-control", "拥塞控制", false)]
+            // username/password 在上方「认证」区（JLS
+            // user_iv/user_pwd，必填）；sni 为伪装域名
+            // （必填语义：留空以服务器域名为伪装域名，
+            // 服务器为 IP 时必须填；不支持 off）。
+            [("sni", "SNI 伪装域名（与服务端 jls-upstream 一致）", false),
+                    ("alpn", "ALPN（默认 h3）", false),
+                    ("congestion-control",
+                     "拥塞控制（cubic/bbr/reno）", false)]
         case .socks5, .http, .direct, .reject:
             []
         }
@@ -164,7 +169,9 @@ struct NodeEditorView: View {
             .trojan, .vless, .vmess, .https, .socks5TLS,
             .h2Connect, .anytls, .naive, .trusttunnel]
         let quicTLS: [ProxyNode.Kind] = [
-            .hysteria2, .tuic, .masque, .shadowquic]
+            .hysteria2, .tuic, .masque]
+        // ShadowQUIC JLS 认证替代证书校验：只给 ALPN，
+        // 不给预期证书名/pin（填了配置校验明确拒绝）。
         if tcpTLS.contains(kind) || quicTLS.contains(kind) {
             if tcpTLS.contains(kind) {
                 specs.append((
@@ -199,8 +206,14 @@ struct NodeEditorView: View {
         if kind == .trojan { specs.append(("ws", "WebSocket")) }
         if [.trojan, .vless, .vmess, .hysteria2, .tuic, .https,
             .trusttunnel, .anytls, .naive, .masque, .h2Connect,
-            .socks5TLS, .shadowquic].contains(kind) {
+            .socks5TLS].contains(kind) {
             specs.append(("skip-cert-verify", "跳过证书校验"))
+        }
+        if kind == .shadowquic {
+            // 关=QUIC datagram（大包受路径 MTU 限制），
+            // 开=UDP over stream（大包可用）。
+            specs.append(("udp-over-stream",
+                          "UDP over stream（大包推荐）"))
         }
         if ![.direct, .reject, .wireguard, .tailscale].contains(kind) {
             specs.append(("udp-relay", "UDP 转发"))
@@ -227,11 +240,12 @@ struct NodeEditorView: View {
         ![.direct, .reject, .wireguard, .tailscale].contains(kind)
     }
     private var needsUsername: Bool {
-        // 与 SurgeParser 必填/运行时消费口径一致：ssh 必填
-        // 用户名，masque/naive/h2-connect/socks5-tls 的
+        // 与 SurgeParser 必填/运行时消费口径一致：ssh 与
+        // shadowquic（JLS user_iv）必填用户名，
+        // masque/naive/h2-connect/socks5-tls 的
         // Basic/代理认证用户名可选但须有入口填写。
         [.socks5, .http, .https, .trusttunnel, .ssh, .masque,
-         .naive, .h2Connect, .socks5TLS].contains(kind)
+         .naive, .h2Connect, .socks5TLS, .shadowquic].contains(kind)
     }
     private var needsPassword: Bool {
         // anytls/ssr 解析必填 password，ssh 密码与私钥二选一，
@@ -440,6 +454,11 @@ struct NodeEditorView: View {
             let value = node.options[key] ?? ""
             // wg-*/ts-* 段内容不进表单，避免误改密钥结构。
             if key.hasPrefix("wg-") || key.hasPrefix("ts-") { continue }
+            // username/password 已在认证区（options 里的
+            // 同名键载入时归位，见下），不重复进高级参数，
+            // 避免保存写出重复键。
+            if key == "username", needsUsername { continue }
+            if key == "password", needsPassword { continue }
             if toggleSpecs(for: node.kind).contains(where: { $0.key == key }) {
                 toggles[key] = ProxyNode.isTruthyOption(value)
             } else if knownKeys.contains(key) {
@@ -461,6 +480,33 @@ struct NodeEditorView: View {
            (fields["psk"] ?? "").isEmpty,
            let pass = node.password, !pass.isEmpty {
             fields["psk"] = pass
+        }
+        // 导入节点 username 可能只在 options：归位到
+        // 认证区，避免保存时丢弃（shadowquic 必填）。
+        if username.isEmpty,
+           let optionUser = node.option("username"),
+           !optionUser.isEmpty {
+            username = optionUser
+        }
+        if password.isEmpty,
+           let optionPass = node.option("password"),
+           !optionPass.isEmpty {
+            password = optionPass
+        }
+        // udp-over-stream 别名（导入形态）归位到开关，
+        // 并从高级参数移除别名行，避免保存时别名冲突。
+        if node.kind == .shadowquic {
+            for alias in ["udp_over_stream", "over-stream",
+                          "over_stream"] {
+                if let value = node.option(alias) {
+                    toggles["udp-over-stream"] =
+                        ProxyNode.isTruthyOption(value)
+                    extraOptions = extraOptions
+                        .components(separatedBy: "\n")
+                        .filter { !$0.hasPrefix(alias + "=") }
+                        .joined(separator: "\n")
+                }
+            }
         }
     }
 
@@ -678,6 +724,12 @@ struct GroupEditorView: View {
     @State private var updateInterval = ""
     @State private var extraOptions = ""
     @State private var conditionsText = ""
+    // 订阅转换（sub-* 组参数，见 SubscriptionTransform）
+    @State private var subProtocols = ""
+    @State private var subFilter = ""
+    @State private var subExcludeFilter = ""
+    @State private var subRenamePattern = ""
+    @State private var subRenameTemplate = ""
     @State private var errorMessage: String?
     @State private var loaded = false
     @State private var showMemberPicker = false
@@ -803,6 +855,44 @@ struct GroupEditorView: View {
                                        systemImage: "speedometer", tint: .orange)
                 }
                 Section {
+                    TextField("只保留协议（如 ss,trojan）",
+                              text: $subProtocols)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    TextField("保留正则 sub-filter",
+                              text: $subFilter)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.system(.footnote,
+                                      design: .monospaced))
+                    TextField("排除正则 sub-exclude-filter",
+                              text: $subExcludeFilter)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.system(.footnote,
+                                      design: .monospaced))
+                    TextField("重命名正则 sub-rename-pattern",
+                              text: $subRenamePattern)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.system(.footnote,
+                                      design: .monospaced))
+                    TextField("重命名模板（如 HK-$1 / {name}）",
+                              text: $subRenameTemplate)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } header: {
+                    OrbitSectionHeader(
+                        title: "订阅转换",
+                        systemImage: "arrow.triangle.2.circlepath",
+                        tint: .indigo)
+                } footer: {
+                    Text("对 policy-path 订阅节点生效：协议"
+                         + "过滤、名称正则保留/排除、重命名"
+                         + "（模板支持 $1 捕获与 {name}/"
+                         + "{index}/{protocol}）。留空不转换。")
+                }
+                Section {
                     TextEditor(text: $extraOptions)
                         .font(.system(.footnote, design: .monospaced))
                         .frame(minHeight: 60)
@@ -857,7 +947,19 @@ struct GroupEditorView: View {
         tolerance = group.tolerance.map(String.init) ?? ""
         policyPath = group.policyPath ?? ""
         updateInterval = group.updateInterval.map(String.init) ?? ""
+        subProtocols = group.options["sub-protocols"] ?? ""
+        subFilter = group.options["sub-filter"] ?? ""
+        subExcludeFilter =
+            group.options["sub-exclude-filter"] ?? ""
+        subRenamePattern =
+            group.options["sub-rename-pattern"] ?? ""
+        subRenameTemplate =
+            group.options["sub-rename-template"] ?? ""
         extraOptions = group.options.keys.sorted()
+            .filter {
+                !SubscriptionTransform.optionKeys
+                    .contains($0)
+            }
             .map { "\($0)=\(group.options[$0] ?? "")" }
             .joined(separator: "\n")
         conditionsText = group.conditions.keys.sorted {
@@ -887,6 +989,24 @@ struct GroupEditorView: View {
             let value = trimmed[trimmed.index(after: eq)...]
                 .trimmingCharacters(in: .whitespaces)
             if !key.isEmpty, !value.isEmpty { options[key] = value }
+        }
+        for (key, raw) in [
+            ("sub-protocols", subProtocols),
+            ("sub-filter", subFilter),
+            ("sub-exclude-filter", subExcludeFilter),
+            ("sub-rename-pattern", subRenamePattern),
+            ("sub-rename-template", subRenameTemplate),
+        ] {
+            let value = raw.trimmingCharacters(
+                in: .whitespaces)
+            if !value.isEmpty { options[key] = value }
+        }
+        let transformIssues = SubscriptionTransform(
+            options: options).validate()
+        guard transformIssues.isEmpty else {
+            errorMessage = transformIssues
+                .joined(separator: "；")
+            return
         }
         var conditions: [String: String] = [:]
         if kind == .subnet {

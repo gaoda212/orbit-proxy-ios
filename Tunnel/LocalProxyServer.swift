@@ -197,7 +197,9 @@ final class LocalProxyServer {
             let startTime = Date()
             // 流量记录上下文：解析出目标并决策后才有；此前失败（400/客户端
             // 断开）无 host/rule 可记，不写记录。
-            var recordContext: (host: String, port: Int, rule: String, policy: String)?
+            var recordContext: (host: String, port: Int,
+                                detail: DecisionDetail,
+                                policy: String, kind: String)?
             var initialUpload: Int64 = 0     // Relay 启动前已发往上游的字节
             var upstreamRef: (any ByteStream)?
             var sentConnectOK = false
@@ -311,7 +313,9 @@ final class LocalProxyServer {
                             time: startTime, host: request.host, port: request.port,
                             rule: rewrite.matchedRule ?? "URL Rewrite",
                             policy: "REWRITE", download: Int64(payload.count),
-                            failed: false))
+                            failed: false, ruleType: "URL-REWRITE",
+                            policyChain: ["REWRITE"],
+                            outboundKind: "local"))
                         client.cancel(); return
                     }
                 }
@@ -325,7 +329,10 @@ final class LocalProxyServer {
                     TrafficStore.append(TrafficRecord(
                         time: startTime, host: request.host, port: request.port,
                         rule: mapped.rule, policy: "MAP-LOCAL",
-                        download: Int64(payload.count), failed: false))
+                        download: Int64(payload.count), failed: false,
+                        ruleType: "MAP-LOCAL",
+                        policyChain: ["MAP-LOCAL"],
+                        outboundKind: "local"))
                     client.cancel(); return
                 }
 
@@ -333,6 +340,10 @@ final class LocalProxyServer {
                 // 未命中维持流式 Relay 不缓冲。超上限/组帧失败回 413/400。
                 var collectedRequestBody: Data?
                 var effectiveRest = rest
+                // Content-Encoding 解码状态（同 MITM：
+                // 改写/脚本看明文，发送前回写原编码）。
+                var requestDecoded: HTTPContentCoding.Decoded?
+                var requestBodyPreviewText: String?
                 if !request.isConnect,
                    engines.body.matches(phase: "http-request",
                                         url: request.target),
@@ -343,9 +354,29 @@ final class LocalProxyServer {
                             initial: rest, stream: clientStream,
                             framing: framing,
                             cap: BodyRewriteEngine.maxBodyBytes)
+                        var plain = collected
+                        if let decoded = HTTPContentCoding
+                            .decode(
+                                body: collected,
+                                headers: head.headers,
+                                maxDecodedBytes:
+                                    BodyRewriteEngine
+                                        .maxBodyBytes) {
+                            requestDecoded = decoded
+                            plain = decoded.body
+                        } else if HTTPContentCoding
+                            .hasUnsupportedCoding(
+                                headers: head.headers) {
+                            OrbitLog.warnOnce(
+                                "http-unsupported-coding-req",
+                                .mitm,
+                                "请求 Content-Encoding 不支持"
+                                + "解码（br/zstd/多重编码），"
+                                + "改写/脚本按压缩原文处理")
+                        }
                         collectedRequestBody = engines.body.apply(
                             phase: "http-request", url: request.target,
-                            body: collected)
+                            body: plain)
                         effectiveRest = Data()
                     } catch {
                         Self.rateLogger.log(
@@ -367,10 +398,34 @@ final class LocalProxyServer {
                        let head = HTTPHead.parse(Data(request.head.utf8)) {
                         do {
                             let framing = try HTTPFraming.requestFraming(head)
-                            collectedRequestBody = try await Self.collectBody(
+                            let collected = try await Self.collectBody(
                                 initial: effectiveRest, stream: clientStream,
                                 framing: framing,
                                 cap: BodyRewriteEngine.maxBodyBytes)
+                            if let decoded = HTTPContentCoding
+                                .decode(
+                                    body: collected,
+                                    headers: head.headers,
+                                    maxDecodedBytes:
+                                        BodyRewriteEngine
+                                            .maxBodyBytes) {
+                                requestDecoded = decoded
+                                collectedRequestBody =
+                                    decoded.body
+                            } else {
+                                if HTTPContentCoding
+                                    .hasUnsupportedCoding(
+                                        headers: head.headers) {
+                                    OrbitLog.warnOnce(
+                                        "http-unsupported-coding-req",
+                                        .mitm,
+                                        "请求 Content-Encoding "
+                                        + "不支持解码（br/zstd/"
+                                        + "多重编码），改写/脚本"
+                                        + "按压缩原文处理")
+                                }
+                                collectedRequestBody = collected
+                            }
                             effectiveRest = Data()
                         } catch {
                             try? await clientStream.send(Data(
@@ -392,7 +447,10 @@ final class LocalProxyServer {
                                 time: startTime, host: request.host,
                                 port: request.port, rule: "SCRIPT",
                                 policy: "SCRIPT",
-                                download: Int64(payload.count), failed: false))
+                                download: Int64(payload.count), failed: false,
+                                ruleType: "SCRIPT",
+                                policyChain: ["SCRIPT"],
+                                outboundKind: "local"))
                             client.cancel(); return
                         case .abort(let reason):
                             OrbitLog.debug(.script,
@@ -440,6 +498,27 @@ final class LocalProxyServer {
                     }
                 }
 
+                // 解码过的请求体回写原编码（脚本改/删
+                // Content-Encoding 时尊重脚本）；预览
+                // 文本在回写前取明文。
+                if let body = collectedRequestBody {
+                    requestBodyPreviewText = String(
+                        data: body, encoding: .utf8)
+                    if let decoded = requestDecoded,
+                       var head = HTTPHead.parse(
+                           Data(request.head.utf8)) {
+                        var headers = head.headers
+                        collectedRequestBody =
+                            HTTPContentCoding.reencode(
+                                body: body, decoded: decoded,
+                                headers: &headers)
+                        head.headers = headers
+                        request.head = String(
+                            decoding: head.serialized(),
+                            as: UTF8.self)
+                    }
+                }
+
                 // [IP Rewrite] reject/drop 手册语义仅 VIF 入口
                 // 生效（PacketFlowPump），代理服务器请求不受
                 // 影响，此处不执行。
@@ -469,7 +548,7 @@ final class LocalProxyServer {
                 // smart 组给有序候选：建连失败依次换下一个
                 // （见 Upstream.connect(candidates:)），其余
                 // 策略单候选、行为与 decision 一致。
-                let decision = engine.decisionCandidates(
+                let decision = engine.decisionCandidatesDetailed(
                     host: request.host, port: request.port,
                     context: RuleMatchContext(
                         userAgent: request.userAgent,
@@ -482,9 +561,11 @@ final class LocalProxyServer {
                 let candidates = decision.nodes
                 var node = candidates.first ?? .direct
                 BlockQUICDecider.shared.noteTCP(host: request.host)
-                recordContext = (request.host, request.port, decision.rule, node.name)
+                recordContext = (request.host, request.port,
+                                 decision.detail, node.name,
+                                 node.kind.rawValue)
                 OrbitLog.debug(.connection,
-                    "\(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.rule)]")
+                    "\(request.method) \(request.host):\(request.port) -> \(node.name) [\(decision.detail.rule)]")
                 if node.kind == .reject {
                     // REJECT 族语义：自动升级 DROP、错误页、
                     // TINYGIF/DICT/200 合成响应（明文 HTTP）；
@@ -507,9 +588,11 @@ final class LocalProxyServer {
                         showErrorPage: showErrorPage) {
                         try? await clientStream.send(payload)
                     }
-                    TrafficStore.append(TrafficRecord(time: startTime, host: request.host,
-                                                      port: request.port, rule: decision.rule,
-                                                      policy: variant.policyName, failed: true))
+                    TrafficStore.append(decision.detail.makeRecord(
+                        time: startTime, host: request.host,
+                        port: request.port,
+                        policy: variant.policyName,
+                        outboundKind: "reject", failed: true))
                     client.cancel(); return
                 }
 
@@ -554,11 +637,17 @@ final class LocalProxyServer {
                                 self.terminators.removeValue(forKey: terminatorKey)
                                 self.lock.unlock()
                             }
-                            TrafficStore.append(TrafficRecord(
-                                time: startTime, host: request.host,
-                                port: request.port, rule: decision.rule,
-                                policy: node.name, upload: result.upload,
-                                download: result.download, failed: result.failed))
+                            TrafficStore.append(
+                                decision.detail.makeRecord(
+                                    time: startTime,
+                                    host: request.host,
+                                    port: request.port,
+                                    policy: node.name,
+                                    outboundKind:
+                                        node.kind.rawValue,
+                                    upload: result.upload,
+                                    download: result.download,
+                                    failed: result.failed))
                         }
                     } catch {
                         Self.rateLogger.log(
@@ -602,7 +691,8 @@ final class LocalProxyServer {
                     upstream = connected.stream
                     node = connected.node
                     recordContext = (request.host, request.port,
-                                     decision.rule, node.name)
+                                     decision.detail, node.name,
+                                     node.kind.rawValue)
                     upstreamRef = upstream
                     try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
                     sentConnectOK = true
@@ -623,7 +713,8 @@ final class LocalProxyServer {
                     upstream = connected.stream
                     node = connected.node
                     recordContext = (request.host, request.port,
-                                     decision.rule, node.name)
+                                     decision.detail, node.name,
+                                     node.kind.rawValue)
                     upstreamRef = upstream
                     try await clientStream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
                     sentConnectOK = true
@@ -677,8 +768,9 @@ final class LocalProxyServer {
                             node = candidate
                             recordContext = (request.host,
                                              request.port,
-                                             decision.rule,
-                                             node.name)
+                                             decision.detail,
+                                             node.name,
+                                             node.kind.rawValue)
                             break
                         } catch {
                             lastError = error
@@ -717,7 +809,8 @@ final class LocalProxyServer {
                     upstream = connected.stream
                     node = connected.node
                     recordContext = (request.host, request.port,
-                                     decision.rule, node.name)
+                                     decision.detail, node.name,
+                                     node.kind.rawValue)
                     upstreamRef = upstream
                     // Header Rewrite 已在管线头部应用；改 origin-form。
                     var effectiveHead = request.head
@@ -764,23 +857,36 @@ final class LocalProxyServer {
                             bodyEngine: engines.body,
                             headerEngine: engines.header,
                             scriptHook: scriptHook)
-                        TrafficStore.append(TrafficRecord(
-                            time: startTime, host: request.host,
-                            port: request.port, rule: decision.rule,
-                            policy: node.name, upload: initialUpload,
-                            download: download, failed: false,
-                            requestBodyPreview: collectedRequestBody
-                                .flatMap { String(data: $0, encoding: .utf8) }))
+                        TrafficStore.append(
+                            decision.detail.makeRecord(
+                                time: startTime,
+                                host: request.host,
+                                port: request.port,
+                                policy: node.name,
+                                outboundKind: node.kind.rawValue,
+                                upload: initialUpload,
+                                download: download, failed: false,
+                                requestBodyPreview:
+                                    requestBodyPreviewText
+                                    ?? collectedRequestBody
+                                        .flatMap {
+                                            String(data: $0,
+                                                   encoding: .utf8)
+                                        }))
                     } catch {
                         Self.rateLogger.log(
                             category: "buffered-response-fail",
                             level: .warn, orbitCategory: .connection,
                             "响应体改写转发失败 \(request.target)：\(error)")
-                        TrafficStore.append(TrafficRecord(
-                            time: startTime, host: request.host,
-                            port: request.port, rule: decision.rule,
-                            policy: node.name, upload: initialUpload,
-                            failed: true))
+                        TrafficStore.append(
+                            decision.detail.makeRecord(
+                                time: startTime,
+                                host: request.host,
+                                port: request.port,
+                                policy: node.name,
+                                outboundKind: node.kind.rawValue,
+                                upload: initialUpload,
+                                failed: true))
                         try? await clientStream.send(Data(
                             "HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8))
                     }
@@ -817,11 +923,12 @@ final class LocalProxyServer {
                     if let self {
                         self.lock.lock(); self.relays.removeValue(forKey: relayKey); self.lock.unlock()
                     }
-                    TrafficStore.append(TrafficRecord(time: startTime, host: request.host,
-                                                      port: request.port, rule: decision.rule,
-                                                      policy: node.name,
-                                                      upload: upload, download: download,
-                                                      failed: failed))
+                    TrafficStore.append(decision.detail.makeRecord(
+                        time: startTime, host: request.host,
+                        port: request.port, policy: node.name,
+                        outboundKind: node.kind.rawValue,
+                        upload: upload, download: download,
+                        failed: failed))
                 }
                 lock.lock(); relays[relayKey] = relay; lock.unlock()
                 ActiveRequestRegistry.shared.register(
@@ -836,10 +943,11 @@ final class LocalProxyServer {
                     orbitCategory: .connection,
                     "代理连接失败：\(error)")
                 if let ctx = recordContext {
-                    TrafficStore.append(TrafficRecord(time: startTime, host: ctx.host,
-                                                      port: ctx.port, rule: ctx.rule,
-                                                      policy: ctx.policy,
-                                                      upload: initialUpload, failed: true))
+                    TrafficStore.append(ctx.detail.makeRecord(
+                        time: startTime, host: ctx.host,
+                        port: ctx.port, policy: ctx.policy,
+                        outboundKind: ctx.kind,
+                        upload: initialUpload, failed: true))
                 }
                 upstreamRef?.cancel()
                 if !sentConnectOK {
@@ -1072,6 +1180,20 @@ final class LocalProxyServer {
             var body = try await collectBody(
                 initial: initial, stream: upstream, framing: framing,
                 cap: BodyRewriteEngine.maxBodyBytes)
+            var responseDecoded: HTTPContentCoding.Decoded?
+            if let decoded = HTTPContentCoding.decode(
+                body: body, headers: head.headers,
+                maxDecodedBytes: BodyRewriteEngine.maxBodyBytes) {
+                responseDecoded = decoded
+                body = decoded.body
+            } else if HTTPContentCoding.hasUnsupportedCoding(
+                headers: head.headers) {
+                OrbitLog.warnOnce(
+                    "http-unsupported-coding-resp", .mitm,
+                    "响应 Content-Encoding 不支持解码"
+                    + "（br/zstd/多重编码），改写/脚本"
+                    + "按压缩原文处理")
+            }
             body = bodyEngine.apply(phase: "http-response", url: url,
                                     body: body)
             if let scriptHook {
@@ -1095,6 +1217,13 @@ final class LocalProxyServer {
                         level: .warn, orbitCategory: .script,
                         "http-response 脚本失败，放行：\(error)")
                 }
+            }
+            if let decoded = responseDecoded {
+                var headers = head.headers
+                body = HTTPContentCoding.reencode(
+                    body: body, decoded: decoded,
+                    headers: &headers)
+                head.headers = headers
             }
             head.remove("Transfer-Encoding")
             head.set("Content-Length", String(body.count))

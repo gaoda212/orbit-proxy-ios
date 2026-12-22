@@ -113,12 +113,39 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
     /// HTTP 捕获 body 预览（UTF-8 截断 4KB，仅缓冲路径记录）。
     public var requestBodyPreview: String?
     public var responseBodyPreview: String?
+    // MARK: 记录时精确分流字段（2026-12 新增；旧记录
+    // 无这些键，合成 Codable 对可选字段 decodeIfPresent，
+    // 兼容解码为 nil，详情页回退按当前配置还原）。
+    /// 命中规则在当时 [Rule] 中的 1 起序号；临时规则/
+    /// 特殊标记（出站模式等）为 nil。
+    public var ruleIndex: Int?
+    /// 当时 [Rule] 总数（序号分母）。
+    public var ruleTotal: Int?
+    public var ruleType: String?
+    public var ruleValue: String?
+    /// 规则指向的策略名（组/节点/DIRECT…）。
+    public var rulePolicy: String?
+    /// 策略链：规则策略 → … → 实际出站（含两端，
+    /// 记录时展开，不随后续配置变更漂移）。
+    public var policyChain: [String]?
+    /// 实际出站节点类型（ProxyNode.Kind rawValue；
+    /// 本地处理为 "local"）。
+    public var outboundKind: String?
+    /// 命中规则带 always-capture 参数（强制记录，
+    /// 见 CaptureFilterSettings）。
+    public var alwaysCapture: Bool?
 
     public init(time: Date = Date(), host: String, port: Int, rule: String,
                 policy: String, upload: Int64 = 0, download: Int64 = 0,
                 failed: Bool = false,
                 requestBodyPreview: String? = nil,
-                responseBodyPreview: String? = nil) {
+                responseBodyPreview: String? = nil,
+                ruleIndex: Int? = nil, ruleTotal: Int? = nil,
+                ruleType: String? = nil, ruleValue: String? = nil,
+                rulePolicy: String? = nil,
+                policyChain: [String]? = nil,
+                outboundKind: String? = nil,
+                alwaysCapture: Bool? = nil) {
         self.time = time; self.host = host; self.port = port; self.rule = rule
         self.policy = policy; self.upload = upload; self.download = download
         self.failed = failed
@@ -127,6 +154,136 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
         }
         self.responseBodyPreview = responseBodyPreview.map {
             String($0.prefix(4096))
+        }
+        self.ruleIndex = ruleIndex
+        self.ruleTotal = ruleTotal
+        self.ruleType = ruleType.map { String($0.prefix(64)) }
+        self.ruleValue = ruleValue.map { String($0.prefix(512)) }
+        self.rulePolicy = rulePolicy.map { String($0.prefix(256)) }
+        self.policyChain = policyChain.map {
+            Array($0.prefix(16).map { String($0.prefix(256)) })
+        }
+        self.outboundKind = outboundKind.map {
+            String($0.prefix(64))
+        }
+        self.alwaysCapture = alwaysCapture
+    }
+
+    /// 是否带记录时精确字段（详情页优先用、footer
+    /// 不再标注「按当前配置还原」）。
+    public var hasPreciseRuleDetail: Bool {
+        ruleType != nil || policyChain != nil
+            || outboundKind != nil
+    }
+}
+
+/// Capture 过滤设置（LocalAPI /v1/capture/filters 与
+/// App 设置页共用同一组 App Group 键，此前只存储
+/// 未消费，现由 TrafficStore.append 在记录路径消费）。
+///
+/// 语义（本实现定义，值大小写不敏感）：
+/// - scope: "in-memory"（默认，记录）/ "off"|"none"
+///   （不记录）；其余值按 in-memory。
+/// - type: "off"|"all"|"" 记录全部（含 body 预览）；
+///   "metadata"|"headers" 记录但剥 body 预览；
+///   "keywords" 仅 keywords 任一子串命中（host+规则+
+///   策略，不分大小写）才记录；"pattern"|"regex"
+///   仅 pattern 正则命中才记录（pattern 为空/非法
+///   不记录）；"none" 不记录。
+/// - disabledKeywords: 任一命中即不记录（优先级
+///   高于 type 的放行，低于 always-capture）。
+/// - alwaysCapture（规则参数 always-capture）：
+///   强制记录含 body，覆盖 feature capture 开关、
+///   scope/type/disabledKeywords 全部过滤。
+/// 被过滤掉的连接不计入累计流量（与 feature
+/// capture 关闭时口径一致）。
+public struct CaptureFilterSettings: Equatable, Sendable {
+    public var scope: String
+    public var type: String
+    public var keywords: [String]
+    public var disabledKeywords: [String]
+    public var pattern: String
+
+    public init(scope: String = "in-memory",
+                type: String = "off",
+                keywords: [String] = [],
+                disabledKeywords: [String] = [],
+                pattern: String = "") {
+        self.scope = scope
+        self.type = type
+        self.keywords = keywords
+        self.disabledKeywords = disabledKeywords
+        self.pattern = pattern
+    }
+
+    public static func load(
+        defaults: UserDefaults? = UserDefaults(
+            suiteName: SharedConstants.appGroup)
+    ) -> CaptureFilterSettings {
+        CaptureFilterSettings(
+            scope: defaults?.string(
+                forKey: "orbit.capture.scope") ?? "in-memory",
+            type: defaults?.string(
+                forKey: "orbit.capture.type") ?? "off",
+            keywords: defaults?.stringArray(
+                forKey: "orbit.capture.keywords") ?? [],
+            disabledKeywords: defaults?.stringArray(
+                forKey: "orbit.capture.disabledKeywords") ?? [],
+            pattern: defaults?.string(
+                forKey: "orbit.capture.pattern") ?? "")
+    }
+
+    /// 记录判定：(是否记录, 是否保留 body 预览)。
+    /// featureEnabled 为 /v1/features/capture 开关。
+    public func decision(host: String, rule: String,
+                         policy: String,
+                         alwaysCapture: Bool,
+                         featureEnabled: Bool = true)
+        -> (record: Bool, includeBody: Bool) {
+        if alwaysCapture { return (true, true) }
+        guard featureEnabled else { return (false, false) }
+        let scopeValue = scope.lowercased()
+        if scopeValue == "off" || scopeValue == "none" {
+            return (false, false)
+        }
+        let haystack = (host + " " + rule + " " + policy)
+            .lowercased()
+        func hits(_ list: [String]) -> Bool {
+            list.contains { keyword in
+                let needle = keyword.trimmingCharacters(
+                    in: .whitespaces).lowercased()
+                return !needle.isEmpty
+                    && haystack.contains(needle)
+            }
+        }
+        if hits(disabledKeywords) { return (false, false) }
+        switch type.lowercased() {
+        case "", "off", "all":
+            return (true, true)
+        case "metadata", "headers":
+            return (true, false)
+        case "keywords":
+            return hits(keywords) ? (true, true)
+                : (false, false)
+        case "pattern", "regex":
+            let text = pattern.trimmingCharacters(
+                in: .whitespaces)
+            guard !text.isEmpty, text.count <= 1024,
+                  let regex = try? NSRegularExpression(
+                      pattern: text,
+                      options: [.caseInsensitive])
+            else { return (false, false) }
+            let matched = regex.firstMatch(
+                in: haystack,
+                range: NSRange(haystack.startIndex...,
+                               in: haystack)) != nil
+            return matched ? (true, true) : (false, false)
+        case "none":
+            return (false, false)
+        default:
+            // 未知 type 不静默丢记录：按全部记录，
+            // 与旧存储未消费时的行为一致。
+            return (true, true)
         }
     }
 }
@@ -175,23 +332,40 @@ public enum TrafficStore {
     /// capture 开关缓存（2 秒节流读 UserDefaults，
     /// 此前每条记录构造 suite 并查一次）。
     private static var captureEnabled = true
+    private static var captureFilters =
+        CaptureFilterSettings()
     private static var captureCheckedAt = Date.distantPast
 
     public static func append(_ record: TrafficRecord) {
-        // LocalAPI /v1/features/capture 开关（默认开）：
-        // 关闭时不记录请求明细与流量统计。
+        // LocalAPI /v1/features/capture 开关（默认开）+
+        // /v1/capture/filters 过滤 + 规则 always-capture
+        // 强制记录（见 CaptureFilterSettings 语义）。
+        // 关闭/被过滤时不记录请求明细与流量统计。
         pendingLock.lock()
         let now = Date()
         if now.timeIntervalSince(captureCheckedAt) >= 2 {
             captureCheckedAt = now
-            captureEnabled = UserDefaults(
-                suiteName: SharedConstants.appGroup)?
+            let defaults = UserDefaults(
+                suiteName: SharedConstants.appGroup)
+            captureEnabled = defaults?
                 .object(forKey: "orbit.feature.capture")
                 as? Bool ?? true
+            captureFilters = CaptureFilterSettings.load(
+                defaults: defaults)
         }
-        guard captureEnabled else {
+        let verdict = captureFilters.decision(
+            host: record.host, rule: record.rule,
+            policy: record.policy,
+            alwaysCapture: record.alwaysCapture == true,
+            featureEnabled: captureEnabled)
+        guard verdict.record else {
             pendingLock.unlock()
             return
+        }
+        var record = record
+        if !verdict.includeBody {
+            record.requestBodyPreview = nil
+            record.responseBodyPreview = nil
         }
         pending.append(record)
         if pending.count > 1024 {

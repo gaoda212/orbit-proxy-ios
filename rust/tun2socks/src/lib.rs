@@ -9,4 +9,4 @@
 pub mod ffi;
 pub mod kernel;
 
-pub use kernel::{CloseReason, Event, InputResult, Kernel, KernelConfig};
+pub use kernel::{BatchCounts, CloseReason, Event, InputResult, Kernel, KernelConfig};

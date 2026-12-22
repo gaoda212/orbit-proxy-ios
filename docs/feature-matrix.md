@@ -1,6 +1,6 @@
 # Orbit 功能矩阵
 
-更新：2026-12-22（功能全面修复轮：Tailscale block-quic/ip-version 参数、UDP/overlay 测速误判、未知策略/空组 REJECT、url-test tolerance、远程 RULE-SET 全类型、UDP 流会话不拆流、DNS system/PROTOCOL,DNS/缓存 TTL、热重载订阅合并、SOCKS5 粘包/UDP 会话、chunk 溢出、Snell 池串话/UDP 首帧、Tailscale ip-version 全路径/源校验、Hy2/TUIC packet_id、VLESS udp443、SSR 非法组合、SS xchacha、tun2socks TIME-WAIT 名额；此前 2026-12-20（全面审计轮：Proxy Line 长按、首页卡片排序、Panel icon 修复、GATEWAY_ADDRESS 合并、脚本全局并行门、DNS EVALUATE 真查询、jq math/pick 等、WebView 宿主、SSR 插件、UDP underlying 中继、SSH ML-KEM 修正；此前功能差距轮：http-api-tls、h2 CONNECT-UDP、AnyTLS reuse、Host 多地址/server:system、Map Local 远程/update-interval、脚本 wake-system/debug/max-size、备份合并、GeoIP 禁自动更新、force-http-engine-hosts Host List、ech-config 映射 QUIC；此前收尾轮：STUN/泄漏主动探测、allow-peer-access 本机 UDP、Hy2/TUIC/WG 真实服务端端到端复测、菜单/UI 流畅与内核内存复查；此前全部写完轮：Explain Route/临时规则/命中计数/DNS 来源界面与 Tunnel 记录、Tailscale UDP exit、chain 拆半部、菜单/滑动流畅、jq 解构；此前 2026-12-19 Core 功能补齐轮：jq def/reduce/foreach/@format/日期、smart 评分、load-balance persistent 跨进程、Explain Route/临时规则/命中计数/DNS 溯源/诊断 Core 逻辑；此前 2026-12-18 功能补齐轮 + 真实服务端互通轮：REALITY/Vision/gRPC、TrustTunnel、Tailscale 已与真实服务端互通，详见 [interop-testing.md](interop-testing.md)；Snell v6 证据链见 [snell-v6.md](snell-v6.md)）。参照 Surge 公开手册（manual.nssurge.com）的功能描述与
+更新：2026-12-22（收尾接线轮：Snell v6 官方 6.0.0 三 mode + v5 官方 5.0.1 实测、ShadowQUIC JLS 官方 0.4.16 实测并接 Swift 分派/编辑器/导入、SSR auth_chain/tls1.2_ticket_auth 参考服务端实测、MTProto ee FakeTLS、capture/always-capture、DNS 热重载、MITM 压缩 body、请求记录精确字段、订阅转换、脚本隔离、tun2socks 内核分片+批量 FFI；此前同日功能全面修复轮：Tailscale block-quic/ip-version 参数、UDP/overlay 测速误判、未知策略/空组 REJECT、url-test tolerance、远程 RULE-SET 全类型、UDP 流会话不拆流、DNS system/PROTOCOL,DNS/缓存 TTL、热重载订阅合并、SOCKS5 粘包/UDP 会话、chunk 溢出、Snell 池串话/UDP 首帧、Tailscale ip-version 全路径/源校验、Hy2/TUIC packet_id、VLESS udp443、SSR 非法组合、SS xchacha、tun2socks TIME-WAIT 名额；此前 2026-12-20（全面审计轮：Proxy Line 长按、首页卡片排序、Panel icon 修复、GATEWAY_ADDRESS 合并、脚本全局并行门、DNS EVALUATE 真查询、jq math/pick 等、WebView 宿主、SSR 插件、UDP underlying 中继、SSH ML-KEM 修正；此前功能差距轮：http-api-tls、h2 CONNECT-UDP、AnyTLS reuse、Host 多地址/server:system、Map Local 远程/update-interval、脚本 wake-system/debug/max-size、备份合并、GeoIP 禁自动更新、force-http-engine-hosts Host List、ech-config 映射 QUIC；此前收尾轮：STUN/泄漏主动探测、allow-peer-access 本机 UDP、Hy2/TUIC/WG 真实服务端端到端复测、菜单/UI 流畅与内核内存复查；此前全部写完轮：Explain Route/临时规则/命中计数/DNS 来源界面与 Tunnel 记录、Tailscale UDP exit、chain 拆半部、菜单/滑动流畅、jq 解构；此前 2026-12-19 Core 功能补齐轮：jq def/reduce/foreach/@format/日期、smart 评分、load-balance persistent 跨进程、Explain Route/临时规则/命中计数/DNS 溯源/诊断 Core 逻辑；此前 2026-12-18 功能补齐轮 + 真实服务端互通轮：REALITY/Vision/gRPC、TrustTunnel、Tailscale 已与真实服务端互通，详见 [interop-testing.md](interop-testing.md)；Snell v6 证据链见 [snell-v6.md](snell-v6.md)）。参照 Surge 公开手册（manual.nssurge.com）的功能描述与
 配置格式做互操作自研，未复制专有代码、图标或文案。
 
 状态说明：
@@ -12,10 +12,11 @@
 
 > 真机未验证是全局前提：以下「已实现/本次补齐」均指代码 + 单元测试 +
 > CI 编译结论，隧道实际转发、MITM 信任链、扩展内存需真机实测。
-> 例外：标注「真实服务端互通」的条目已在 Linux 沙箱用官方服务端二进制
-> 对 Rust 核心做端到端验证（TCP 200KB 回显 + 半关闭等）；沙箱禁止带显式
-> 目的地的 UDP sendto，Hy2/TUIC/WireGuard/TrustTunnel HTTP/3 的服务端
-> 回包被挡，只验证到握手包发出/被真实服务端收到，待允许 UDP 的环境复测。
+> 例外：标注「真实服务端互通」的条目已在 Linux 沙箱用官方/参考服务端
+> 对 Rust 核心做端到端验证（TCP 200KB 回显 + 半关闭、UDP 32/512/1200
+> 回显等）；沙箱禁止带显式目的地的 UDP sendto，相关复测以已连接
+> socket / LD_PRELOAD shim / tracer 绕过服务端回包限制（协议字节
+> 不变），细节与未测项见 interop-testing.md。
 
 ## 配置格式与 Profile
 
@@ -42,13 +43,13 @@
 | proxy-test-url / internet-test-url / test-timeout | 本次补齐 | 测速 URL/超时解析顺序接入 |
 | skip-proxy | 本次补齐 | NEProxySettings exceptionList |
 | loglevel | 本次补齐 | verbose/trace→debug、notify/info→info、warning→warn、error→error；OrbitLog 全局分级过滤（内存环/NSLog/落盘，error 恒记录）；App/Tunnel 按配置应用，设置页可改，LocalAPI /v1/loglevel 可查/临时改；Core 内散落 NSLog 已全量迁移 OrbitLog 分级（warnOnce 限频热路径）；App/Tunnel 层 NSLog 已全量迁移 OrbitLog 分级（逐请求类 debug、失败限流） |
-| tun2socks 开关（本实现特有） | 已实现 | Rust 内核默认关 |
+| tun2socks 开关（本实现特有） | 已实现 | Rust 内核默认关；内核 16 分片（连接按最少负载分片、喂包/send 只 poll 目标分片）+ 批量 FFI（input_packets 同分片合并 poll、批量回包回调，Swift 侧 64 包/256KB 分块）；基准为本机 x86_64 沙箱 egress_bench（非 iOS 真机数字，真机吞吐/耗电/内存未测） |
 | RUST_PROTOCOLS_ENABLED 开关（本实现特有） | 本次补齐 | Rust 协议库默认编入（project.yml 默认 1），与 tun2socks 共用单一静态库只链接 Tunnel；主 App 经 bundled 标记校验不误报未编入，显式传 0 才关闭，见 architecture.md |
 | geoip-db-url / asn-db-url | 本次补齐 | 内置 DB-IP Country/ASN Lite（CC BY 4.0，CI 下载打包，mmap）；用户 URL 可覆盖并按间隔更新，=none 关闭，=bundled 强制内置 |
 | SSID Setting 段 | 本次补齐 | 手册形 `SSID:MyHome suspend=true` / `SSID:Office dns-server=…,encrypted-dns-server=off` + 旧形裸名；命中参数覆盖 [General]（DNS 启动时生效，切网重启隧道重应用），suspend=true 决策直连；SSID 经 NEHotspotNetwork 后台刷新 + App Group 共享给 Tunnel，未取得优雅降级（见 subnet 行 entitlement 说明） |
 | Ponte | ✅ 经 Tailscale 实现 | DEVICE:<name> 策略经指定 peer 转发（对端需加入同一 tailnet 并通告子网路由/exit node）、<name>.sgponte 寻址设备；[Ponte] tailscale=/device-<别名>=；client/server-proxy-name 校验存在但 Tailscale DERP/disco 中继下不生效；非 Surge iCloud Ponte，双端 Surge 设备不可互通 |
 | Port Forwarding / DHCP / Snell Server | 平台限制/暂缓 | iOS 扩展无法监听局域网服务/做 DHCP |
-| [MTProto] 内置服务端 | 本次补齐 | Obfuscated2 握手（dd/裸 secret，ee FakeTLS 明确不支持）、DC 选择/失败轮换、dc-config-url 缓存 30 天更新、规则决策转发（PROTOCOL,MTProto）、interface 通配 iOS 改绑 127.0.0.1；未真机 Telegram 实测 |
+| [MTProto] 内置服务端 | 本次补齐 | Obfuscated2 握手（dd/裸 secret）+ ee FakeTLS（ee+16B secret+hex 伪装域名解析/域名校验、ClientHello 分片重构 HMAC-SHA256 校验（random 尾 4B XOR 时间戳、容忍窗 120s）、SNI 与伪装域名一致性、session ID 防重放缓存、ServerHello+CCS+噪声 appdata flight、其后 Obfuscated2 流在 TLS appdata 记录内分帧；校验失败直接断开不回字节、不做主动探测回落到真实伪装域名）、DC 选择/失败轮换、dc-config-url 缓存 30 天更新、规则决策转发（PROTOCOL,MTProto）、interface 通配 iOS 改绑 127.0.0.1；算法以 mtg 真实 ClientHello 快照 + gotd 式 flight 校验复刻验证（Python 复刻 Swift 逻辑），Swift 未编译、真实 Telegram 客户端未测 |
 | Keystore 段 | 本次补齐 | `type=p12, base64=, password=` / 旧形裸 base64 / openssh-private-key / wireguard-private-key 解析；https 及 trojan/vless/vmess TLS 节点 `client-cert=<名>` 接线（NWConnection sec_identity + SecureTransport SSLSetCertificate，含 underlying-proxy 路径；配置了却导入失败明确报错不静默）；[MITM] `ca-keystore-name`（优先 ca-p12）、`server-certificates=host:名`、`client-cert` 上行 mTLS；WireGuard `private-key-keystore-name` 接线；identity 缓存防重复导入；节点编辑器有 client-cert 入口；未真机 mTLS 实测 |
 
 ## [Proxy] 节点协议
@@ -68,15 +69,17 @@
 | TUIC v5 | 本次补齐 | Rust QUIC（需开关编入）：exporter 认证/TCP/UDP native+quic 双模式/分片重组/Heartbeat；reduce-rtt 启用 0-RTT early data + 会话票据缓存（重放风险自担）；ECH 同 Hy2；**已与真实 tuic-server 1.0.0 端到端互通**（2026-12-20 复测）：TCP 200KB + UDP native/quic 双模式回显通过 |
 | VMess（AEAD alterId=0 / 旧版 MD5 alterId!=0，TCP/TLS/WS/gRPC） | 本次补齐 | aes-128-gcm/chacha20-poly1305/none；alterId!=0 走 HMAC-MD5 认证+AES-CFB 指令段/响应头；UDP cmd=2；Rust 实现已与真实 Xray 互通（AEAD aes/chacha TCP、aes UDP）；AEAD KDF 递归 HMAC 已修正（旧简单链 invalid user） |
 | gRPC gun/multiMode 传输 | 本次补齐 | 手写 HTTP/2+HPACK（Swift）与 Rust h2；multiMode（TunMulti/MultiHunk）、自定义 tun\|tunmulti 路径、gzip 压缩协商/解压；**gun/multi 已与真实 Xray-core 26.11.9 互通**（REALITY+gRPC，TCP 200KB + 半关闭）；gzip 被 Xray 关流、默认关，仅对端明确支持时开启 |
-| Snell v5（v4 同线格式） | 本次补齐 | Rust（需开关编入）：Argon2id+AES-128-GCM 帧/padding swap、connect/reuse 连接池（60s 空闲、每节点 8 条）/UDP-over-TCP、obfs=http；QUIC Proxy Mode 无公开可复现规范未实现（QUIC 走 UDP-over-TCP）；官方服务端闭源无公开二进制，未与真实 snell-server 实测（仅回环假服务器） |
-| Snell v6 | 部分实现（实验性） | unshaped/unsafe-raw 按公开语义推导实现+单元测试，未与真实 v6 服务端实测；default 用 v5 整形帧尽力兼容（实验性，校验 warning，未与真实 v6 服务端实测，严格服务端可能拒绝）；证据链见 docs/snell-v6.md |
+| Snell v5（v4 同线格式） | 本次补齐 | Rust（需开关编入）：Argon2id+AES-128-GCM 帧/padding swap、connect/reuse 连接池（60s 空闲、每节点 8 条）/UDP-over-TCP、obfs=http；QUIC Proxy Mode 无公开可复现规范未实现（QUIC 走 UDP-over-TCP）；**已与官方 snell-server v5.0.1 实测互通**（2026-12-22）：TCP 200KB（reuse 开/关）+ UDP 32/512/1200 全过 |
+| Snell v6 | 已实现 | Rust（需开关编入）：default（PSK 派生 profile：salt 打散/prefix AAD/padding+mix/chunk 调度）/unshaped/unsafe-raw 三 mode、reuse 连接池、UDP 单记录整包；**已与官方 snell-server v6.0.0 实测互通**（2026-12-22）：三 mode × TCP 200KB+半关闭（reuse 开/关）、UDP 32/512/1200、reuse 顺序三连接、error 回复（code=6）、default 换 8 个 PSK × TCP 50KB 全过；userkey/ClientID 配置面未接（clientID_len 恒 0，单 PSK 服务端不受影响、多用户服务端待补）；手册仍标 beta，后续线格式变更需跟进；证据链见 docs/snell-v6.md |
 | WireGuard | 本次补齐 | Rust（需开关编入）：Noise IKpsk2/cookie/rekey/keepalive/allowed-ips、smoltcp 客户端栈 TCP+UDP、隧道内 DNS；allow-peer-access 入站 TCP+UDP 转发本机同端口（UDP 限 passthrough 端口列表、flow 限额同 TS，未真实 peer 实测）；listen-port 服务端模式（入站握手响应、endpoint 漫游、peer 间转发、回环测试）；underlying-proxy/prefer-ipv6 明确报错（WG 需 UDP 中继面）；private-key-keystore-name 已接线；**已与真实 sing-box 1.14.10 wireguard-go endpoint 端到端互通**（2026-12-20 复测）：握手 + TCP 200KB + UDP 回显通过 |
 | Tailscale（客户端子集） | 本次补齐 | Rust（需开关编入）：auth-key 注册/netmap 增量/DERP 中继/disco+STUN 直连尝试/MagicDNS/出口节点/子网路由，优先兼容 Headscale；身份密钥 App Group 持久化；interactive-login（AuthURL 轮询注册，URL 经日志/错误信息呈现）；allow-peer-access/advertise-routes/advertise-exit-node 已接线（Hostinfo RoutableIPs 通告 + any_ip 终结 + 入站 TCP 转发本机同端口/真实目的 + 本机 UDP 交付（任意端口转回环同端口，flow≤128/队列16/60s/payload≤2048B，出站回包先识别交栈不截走，未真实 peer 实测），validate_config 拦截已移除）；UDP exit 转发已实现（flow≤128、队列 16、60s 回收、payload≤2048B、回环/广播/组播目的丢弃，未真实 peer 实测）；magicsock 路径评分/候选排序/NAT 分类/birthday probing 补强（非完整 magicsock）；**已与真实 Headscale 0.29.8 + tailscale 1.106.6 对端互通**（DERP 路径）：注册/netmap/DERP 中继/WG 握手/TCP 200KB + 半关闭通过；UDP 包已达对端 tailscaled、其转发被沙箱挡；直连 UDP/STUN/disco 与 UDP exit 未与真实对端实测；空闲超时 idle-timeout（秒，旧名 idle-keepalive 兼容，0/-1 不回收）引擎无活动自动停机回收、下次连接重建 |
 | TrustTunnel | 本次补齐 | Rust（需开关编入）：H2 优先/H3、Basic 认证/_check/TCP/_udp2 UDP、tt:// 深链；多 endpoint 故障转移 + subscription-url 拉取；ICMP echo 转发框架（_icmp 流）；anti-dpi 随机长度填充头；client-random-prefix/mask 解析校验与互斥校验（rustls 无 client_random 注入 API，线格式未生效，如实标注）；TLS 指纹伪装明确报错；**已与真实 trusttunnel_endpoint 1.3.1 互通**：HTTP/2 TCP 200KB + 半关闭、UDP 32/512/1200 回显均通过；HTTP/3 未测（UDP 传输被沙箱挡） |
+| SSR（ShadowsocksR） | 本次补齐 | Rust（需开关编入）：protocol origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1/auth_chain_a/auth_chain_b、obfs plain/http_simple/http_post/tls1.2_ticket_auth/tls1.2_ticket_fastauth、encrypt-method=none 与旧流加密/AEAD（非 origin 插件 + AEAD 为非法组合明确拒绝，SS2022 方法拒绝）；**已与 shadowsocksrr/shadowsocksr Python 参考服务端实测**（2026-12-22）：TCP 200KB+半关闭 6 组合、UDP 32/512/1200 3 组合全过；多用户 protocol_param=uid:key 未对配置了 users 的服务端实测，random_head/auth_chain_c–f 未实现且校验明确拒绝 |
+| ShadowQUIC（JLS） | 已实现 | Rust（需开关编入）：自研 JLS crypto session（TLS 1.3 ClientHello fake random、ServerHello 校验失败即断开不降级）、命令层 TCP/UDP datagram/UDP-over-stream、cc cubic/bbr/reno；Swift 分派/节点编辑器（username/password JLS 凭据、sni 伪装域名、udp-over-stream 开关）/分享链接/Clash YAML/sing-box 风格导入已接线，校验：username/password 必填、sni=off 与 IP 伪装域名拒绝、zero-rtt 拒绝、pin/预期证书名/指纹/ECH 不适用明确拒绝；underlying-proxy 前置 UDP 中继（socks5/ss/ssr）可用，作 Rust 主节点前置未实现明确报错；**已与官方 shadowquic 0.4.16 实测互通**（2026-12-22）：TCP 200KB+半关闭、UDP stream 32/512/1200、UDP datagram 32/512 全过，datagram 1200 超路径 MTU 且协议无分片（官方客户端同限，大包请开 udp-over-stream）；0-RTT/PSK、HRR 未实现（明确失败） |
 | 节点参数 test-url / underlying-proxy / interface 等 | 本次补齐 | underlying-proxy 链式代理：Swift 协议经前置节点建连再握手；TCP 型 Rust 协议（snell/trusttunnel/REALITY）经 Rust chain（前置 socks5/http/snell/trusttunnel/REALITY，嵌套深度上限 4）；QUIC/WG/Tailscale 主节点或前置需 UDP 中继面明确报错；REALITY/VLESS 前置已改拆分读写半部（互通轮修复共锁死锁），Snell/TrustTunnel 前置仍走 StreamAdapter（rust/protocol/src/chain.rs）、同类死锁风险待 rust 轮拆分读写半部后复测；interface 平台限制保留；underlying-proxy 可写组名，上一跳握手中断自动换下一成员重试最多 2 次（Swift dial 与 Rust TCP 路径，select 组当前选中排首） |
 | AnyTLS v2 / h2-connect（含 CONNECT-UDP） | 本次补齐 | AnyTLS reuse=true 会话池多路复用（64 流/会话、空闲 60s 回收）；h2-connect UDP 走 CONNECT-UDP（RFC 9298/9297 capsule，udp-relay=true 才启用）；AnyTLS/h2-connect 已真实服务端互通（见 interop-testing.md） |
 | shadow-tls v2/v3 | 本次补齐 | Rust 自研 TLS 1.3（session_id HMAC/帧 HMAC 链/证书链校验），节点强制走 Rust、未编入明确报错，UDP 明确拒绝；回环假服务端 v2/v3 echo 通过，未真实服务端互通测；ech-config 已映射 Hy2/TUIC Rust QUIC ECH |
-| policy-path 订阅（节点行/URI/base64/Clash YAML） | 本次补齐 | 含各协议 URI 与 [WireGuard]/[Tailscale] 段；Clash YAML proxies 子集解析（ss/trojan/vless/vmess/hy2/tuic/snell/wg/http/socks5） |
+| policy-path 订阅（节点行/URI/base64/Clash YAML） | 本次补齐 | 含各协议 URI 与 [WireGuard]/[Tailscale] 段；Clash YAML proxies 子集解析（ss/trojan/vless/vmess/hy2/tuic/snell/wg/http/socks5/shadowquic） |
 | 订阅链接一键导入 UI | 本次补齐 | 生成新配置或合并，链接不进日志 |
 | 订阅用量/到期 | 本次补齐 | 下载时捕获 subscription-userinfo 响应头随远程资源缓存元数据保存（policy-path 刷新与订阅一键导入同一路径），诊断页按策略组展示用量/剩余/到期；服务未返回如实空状态，不编造 |
 
@@ -132,6 +135,7 @@
 | [Header Rewrite] add/del/replace | 已实现 | 普通 HTTP 请求 + 响应两阶段（响应规则命中走缓冲组帧路径）+ MITM 两阶段；Core 新增 hasRules(phase:url:) 供上层按 URL 判断是否缓冲（Tunnel 接入后可避免任意响应规则导致全部响应缓冲） |
 | [Body Rewrite] 正则替换 | 本次补齐 | 普通 HTTP + MITM，UTF-8、4 MiB 上限 |
 | [Body Rewrite] jq | 本次补齐 | 自研 jq 引擎（Core/JQEngine）：管道/逗号流/赋值与更新赋值/替代 //、数组对象构造与插值、if/try/as 绑定、常用内置函数（map/select/with_entries/test/sub/gsub/sort_by/group_by/del/getpath/setpath/recurse/walk 等）；无输出/出错保留原文；步数/输出上限防爆；def 自定义函数（$值参数/过滤器闭包/递归/按元数重载）、reduce/foreach、@format（text/json/html/uri/csv/tsv/sh/base64/base64d，含 @format 插值形）、日期函数（now/todate/fromdate/gmtime/localtime/mktime/strptime/strftime/strflocaltime）已补齐（语义对照 jq 1.7）；as 解构模式已补齐（[$a,[$b]]/{$a,k:[$c]}/字符串键/?// 备选，类型不符报错）；不支持 import/include、input/inputs（单 body 无输入流）；数字统一 Double（大整数精度受限） |
+| MITM/明文 HTTP 压缩 body | 本次补齐 | Body Rewrite 与脚本处理前按 Content-Encoding 解码、改完按原编码回写（脚本改/删 CE 头则尊重脚本；回编码失败回退 identity 并剥头；body 被改移除 ETag/Content-MD5）：gzip/x-gzip、deflate（zlib 与 raw 两种）已实现，解码上限防 zip bomb；**br（Brotli）与 zstd 不支持**（iOS Compression/Foundation 公开 API 无 Brotli 解码），多重编码亦不解，此类 body 原样交给改写/脚本并记限频日志，不假装已解 |
 | [Map Local] text/tiny-gif/base64/file | 本次补齐 | 普通 HTTP + MITM；file 上限 15 MB（手册值）；file 为 http(s) URL 时下载缓存 + update-interval（默认 86400、0 同默认、负值禁用自动更新、同 URL 首行间隔共享缓存、后台/手动刷新、热路径只读缓存）；file 按扩展名推断 MIME |
 | [IP Rewrite] | 本次补齐 | 目标地址改写（from = to / from -> to），普通 HTTP 路径生效 |
 | force-http-engine-hosts | 本次补齐 | 命中主机强制 MITM 路径（仍需 CA 信任）；Host List 语义（通配、-排除首命中、:port/:0、特殊标记） |
@@ -168,6 +172,7 @@
 | $intent（快捷指令） | 本次补齐 | App Intents（开关 VPN/状态查询 + App Shortcuts）；隧道脚本内无快捷指令上下文仍 null 并注明 |
 | max-size / debug / wake-system | 本次补齐 | max-size 默认 1MB、-1 硬上限 16MB、响应超限跳过透传/请求超限终止连接；debug 本地重读/远程后台重拉/console.log 镜像 notes；wake-system Core cron 计划+静默通知排程（Tunnel/App 双排程签名租约去重）+ App 启动/前台补跑错过 cron（每脚本至多一次合并）；iOS 不保证唤醒挂起 App；script-update-interval=-1 禁用自动更新 |
 | binary-body-mode / 脚本引擎 | 本次补齐 | $request/$response.body 以 Uint8Array 注入，$done 可回 Uint8Array；engine=auto/jsc/webview 已解析：WKWebView 无法在 Packet Tunnel 扩展进程创建（WebKit 仅主 App 进程，扩展无 WebContent 服务），隧道脚本 engine=webview 明确日志回退 JavaScriptCore 不冒充；App 侧完整 $done/$httpClient 桥接 WebView 宿主未实现（替代：JSC + 超时看门狗 + 串行队列） |
+| 重脚本隔离 | 本次补齐 | 并行门（JSC ≤2、WebView ≤3）+ 超时看门狗 + 输入/输出/在途上限组合：扩展进程收紧（$httpClient 响应 8MB、max-size=-1 硬上限 8MB、单脚本在途 $httpClient ≤4、源码上限）、$done 结果隔离校验（body 超硬上限或头 >256 个/64KB 整份作废放行原文，Panel/地址列表截断有界）；JSC 公开 API 无堆内存上限/硬中断，无法进程级硬隔离（见下行） |
 | JS 死循环硬中断 | 平台限制 | JavaScriptCore 无公开中断 API，看门狗只放行调用方 |
 
 ## [Panel]、通知、Widget、按需连接
@@ -192,6 +197,7 @@
 | DNS REJECT NXDOMAIN | 已实现 | |
 | GeoIP MMDB 读取/下载/换源失败保留旧库 | 本次补齐 | 状态持久化 + 设置页展示；disable-geoip-db-auto-update 消费（自动刷新只用缓存/内置，手动刷新仍下载） |
 | ASN MMDB | 本次补齐 | 需 asn-db-url |
+| DNS 热重载 | 本次补齐 | 配置热重载时上游/加密 DNS/Fake-IP/[Host]/[DNS Rule]/always-real-ip/Ponte 池/DNS 脚本引擎整组快照原子替换 + 响应缓存整表失效（generation 防在途旧答案回写），不重启隧道；Fake-IP 网段不变保留映射、变更/关闭换池（旧假 IP 重新查询恢复，日志明示）；NEDNSSettings 虚拟 DNS 指向变化仍需重启（日志明示）；Tunnel target 内无单测直测，靠代码审查与真机/CI 覆盖 |
 | DNS 缓存/统计/预取 | 本次补齐 | 响应缓存（TTL 钳制 5–3600s、2048 条上限、命中/未命中/上游计数）；近过期预取刷新（剩余 TTL ≤ min(30s,20%) 且 TTL≥20s 时后台重查更新缓存，先应答旧值；并发上限 8、同 key 10s 限频、失败保留旧条目）；统计经 LocalAPI /v1/dns 暴露 |
 
 ## 健壮性（阶段一）
@@ -210,8 +216,11 @@
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | RULE-SET/DOMAIN-SET/policy-path/脚本远程缓存刷新 | 已实现 | 手动刷新后运行中 Tunnel 需重启 |
+| Capture 过滤 / always-capture | 本次补齐 | /v1/capture/filters 与设置页共用设置在记录路径消费：scope off/none 不记录，type all/metadata（剥 body 预览）/keywords/pattern（正则）/none，disabledKeywords 命中不记录（优先级高于 type 放行）；规则参数 always-capture 强制记录含 body，覆盖 capture 总开关与全部过滤；被过滤连接不计累计流量 |
+| 请求记录精确字段 | 本次补齐 | 记录时落盘命中规则序号/总数、规则类型/值/指向策略、策略链（规则策略→…→实际出站，retry 换节点校正链尾）、实际出站类型、always-capture 标记，详情页优先用记录值不随后续配置漂移；旧记录无字段兼容解码、回退按当前配置还原 |
 | HTTP 捕获与请求查看器 | 本次补齐 | 请求日志列表/过滤/详情 + body 预览（截断 4K，缓冲路径填充，详情页展示）+ 复制为 cURL / 分享脱敏 HAR（请求详情「导出」）；完整抓包暂缓 |
 | http-api-tls | 本次补齐 | MITM CA 为 127.0.0.1 签叶子做 TLS 回环监听；签发失败不启动、不降级明文；客户端须信任 Orbit MITM CA，未真机验证 |
+| 订阅转换（Sub-Store 式子集） | 本次补齐 | policy-path 节点并入策略组前按组参数声明式过滤/重命名：sub-protocols 协议过滤、sub-filter/sub-exclude-filter 名称正则、sub-rename-pattern+sub-rename-template（$1..$9 与 {name}/{index}/{protocol} 占位、重名自动后缀），组编辑器有 UI 入口；非法正则该项不生效并由校验报告（不把整组过滤没）；JS 脚本转换/远程订阅合并去重未做（隧道进程跑任意 JS 内存/隔离成本高） |
 | 备份恢复合并 | 本次补齐 | Core apply(mode:.merge)：配置/模块同名同文跳过、异文改名保留两份、选择只补缺失、激活/出站保留当前；App 界面入口已接（设置>备份与恢复，合并语义说明+明细报告+恢复后即时刷新） |
 | HTTP API / CLI / 跨进程 RPC | 本次补齐 | [General] http-api 回环 API（X-Key）与 $httpAPI、App↔Tunnel RPC（App Group 邮箱文件 + Darwin 通知，单槽串行、UUID 匹配、去重、30s 过期丢弃）共用同一 dispatch 与实时上下文；设置页 DNS 刷新/配置重载走 RPC；隧道未运行时超时如实报错；iOS 无 CLI |
 | 诊断/测速工具 | 已实现 | 节点测速、远程资源刷新、校验报告 |

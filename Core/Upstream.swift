@@ -1303,7 +1303,7 @@ enum Upstream {
                     targetPort: targetPort, timeout: timeout)
             }
             return try await TrojanVLESS.connectVLESS(node: effectiveNode, targetHost: targetHost, targetPort: targetPort, timeout: timeout)
-        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel, .masque:
+        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel, .masque, .shadowquic:
             // Rust 协议客户端（统一 FFI 事件模型）。
             return try await RustProtocols.connectTCP(
                 node: node, targetHost: targetHost,
@@ -1391,11 +1391,6 @@ enum Upstream {
             return try await Shadowsocks.connect(
                 node: ssNode, targetHost: targetHost,
                 targetPort: targetPort, timeout: timeout)
-        case .shadowquic:
-            throw UpstreamError.badNode(
-                "shadowquic 未实现：命令层有公开规范，但 JLS "
-                + "认证客户端未完成，不冒充兼容"
-                + "（节点 \(node.name)）")
         }
     }
 

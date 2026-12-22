@@ -376,12 +376,12 @@ pub struct NodeConfig {
     pub alter_id: u32,
     // MARK: AnyTLS / h2-connect / Naive / SSH / SSR / ShadowQUIC
     // （extra.rs / ssh.rs；Swift 实现保留作未编入 Rust 时回退）
-    /// SSR protocol（origin/auth_aes128_*/auth_chain_* 等）；
-    /// 非 origin 明确报错，不静默按 SS 处理。
+    /// SSR protocol（origin/auth_sha1_v4/auth_aes128_*/
+    /// auth_chain_a/b）；未实现值明确报错，不静默按 SS 处理。
     #[serde(default)]
     pub ssr_protocol: String,
-    /// SSR obfs（plain/http_simple/tls1.2_ticket_auth 等）；
-    /// 非 plain 明确报错。
+    /// SSR obfs（plain/http_simple/http_post/
+    /// tls1.2_ticket_auth/fastauth）；未实现值明确报错。
     #[serde(default)]
     pub ssr_obfs: String,
     #[serde(default)]
@@ -407,6 +407,12 @@ pub struct NodeConfig {
     /// SSH 空闲 keepalive 间隔秒（0=默认 180，负数由 Swift 拦截）。
     #[serde(default)]
     pub ssh_idle_timeout: u64,
+    /// ShadowQUIC UDP 模式：false=QUIC datagram（命令
+    /// 0x03，默认），true=单向流（命令 0x04，官方
+    /// over-stream）。username/password 复用上方字段
+    /// （JLS user_iv/user_pwd），sni 为伪装域名。
+    #[serde(default)]
+    pub udp_over_stream: bool,
     /// underlying-proxy 前置节点（嵌套配置，深度上限 4，
     /// 见 chain.rs）。TCP 类 Rust 协议经前置建连。
     #[serde(default)]
@@ -811,11 +817,13 @@ impl NodeConfig {
                     self.ssr_obfs.as_str()
                 };
                 // 已实现：protocol origin / auth_sha1_v4 /
-                // auth_aes128_md5 / auth_aes128_sha1，obfs
-                // plain / http_simple / http_post（均可带
-                // _compatible 后缀，客户端行为相同）。其余
-                // （auth_chain_*、tls1.2_ticket_auth、
-                // random_head 等）明确报错，不静默降级。
+                // auth_aes128_md5 / auth_aes128_sha1 /
+                // auth_chain_a / auth_chain_b，obfs plain /
+                // http_simple / http_post /
+                // tls1.2_ticket_auth / tls1.2_ticket_fastauth
+                // （均可带 _compatible 后缀，客户端行为
+                // 相同）。其余（auth_chain_c-f、random_head
+                // 等）明确报错，不静默降级。
                 let proto_norm = proto
                     .to_ascii_lowercase()
                     .trim_end_matches("_compatible")
@@ -830,14 +838,20 @@ impl NodeConfig {
                         | "auth_sha1_v4"
                         | "auth_aes128_md5"
                         | "auth_aes128_sha1"
+                        | "auth_chain_a"
+                        | "auth_chain_b"
                 );
                 let obfs_ok = matches!(
                     obfs_norm.as_str(),
-                    "plain" | "http_simple" | "http_post"
+                    "plain"
+                        | "http_simple"
+                        | "http_post"
+                        | "tls1.2_ticket_auth"
+                        | "tls1.2_ticket_fastauth"
                 );
                 if !proto_ok || !obfs_ok {
                     return Err(format!(
-                        "SSR protocol={proto} obfs={obfs} 未实现（已实现 protocol origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1 + obfs plain/http_simple/http_post；auth_chain_*/tls1.2_ticket_auth/random_head 等未实现，不静默降级）"
+                        "SSR protocol={proto} obfs={obfs} 未实现（已实现 protocol origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1/auth_chain_a/auth_chain_b + obfs plain/http_simple/http_post/tls1.2_ticket_auth/tls1.2_ticket_fastauth；auth_chain_c-f/random_head 等未实现，不静默降级）"
                     ));
                 }
                 // 非法组合：SSR 线格式无 SS2022 头（2022 方法
@@ -870,10 +884,49 @@ impl NodeConfig {
                 }
             }
             ProtocolKind::Shadowquic => {
-                return Err(
-                    "shadowquic 未实现：命令层有公开规范（官方 PROTOCOL.typ），但其明确把认证交给 JLS，而 JLS 算法未规范化、仅存在于 rustls-jls/quinn-jls fork crate；本工程单 TLS/QUIC 栈（rustls+quinn）无法在不引入第二套 fork 栈的前提下实现，不冒充兼容"
-                        .into(),
-                );
+                // JLS 凭据：username=user_iv、password=user_pwd，
+                // 两者必填；SNI 是伪装域名（服务端按此回落
+                // 上游），sni=off/IP 字面量无伪装语义，拒绝。
+                if self.username.trim().is_empty() {
+                    return Err(
+                        "shadowquic 节点缺少 username（JLS user_iv）"
+                            .into(),
+                    );
+                }
+                if self.password.is_empty() {
+                    return Err(
+                        "shadowquic 节点缺少 password（JLS user_pwd）"
+                            .into(),
+                    );
+                }
+                if self.sni_is_off() {
+                    return Err(
+                        "shadowquic 不支持 sni=off（SNI 是 JLS 伪装域名，必填）"
+                            .into(),
+                    );
+                }
+                let sni = self.tls_connect_name();
+                if sni.is_empty()
+                    || sni.parse::<std::net::IpAddr>().is_ok()
+                {
+                    return Err(format!(
+                        "shadowquic SNI {sni} 不是伪装域名（须为域名且与服务端 jls-upstream 一致）"
+                    ));
+                }
+                match self.cc.trim().to_ascii_lowercase().as_str() {
+                    "" | "cubic" | "bbr" | "reno" | "new_reno" => {}
+                    other => {
+                        return Err(format!(
+                            "shadowquic congestion-control={other} 不支持（cubic/bbr/reno）"
+                        ));
+                    }
+                }
+                if self.zero_rtt {
+                    return Err(
+                        "shadowquic zero-rtt 未实现（JLS 客户端不发 PSK/0-RTT），请关闭 zero-rtt"
+                            .into(),
+                    );
+                }
             }
             ProtocolKind::Socks5 | ProtocolKind::Http => {}
             // 直连类内置策略前置：仅 bind_ip 语义，无协议参数。
@@ -888,6 +941,7 @@ impl NodeConfig {
             ProtocolKind::Hysteria2
                 | ProtocolKind::Tuic
                 | ProtocolKind::Masque
+                | ProtocolKind::Shadowquic
         ) || (self.protocol == ProtocolKind::Naive
             && self.transport.eq_ignore_ascii_case("quic"));
         if quic_main {
@@ -910,6 +964,7 @@ impl NodeConfig {
             match underlying.protocol {
                 ProtocolKind::Hysteria2
                 | ProtocolKind::Tuic
+                | ProtocolKind::Shadowquic
                 | ProtocolKind::Wireguard
                 | ProtocolKind::Tailscale => {
                     return Err(

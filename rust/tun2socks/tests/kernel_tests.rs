@@ -672,21 +672,27 @@ fn syn_ack_retransmit_via_poll() {
     h.input(&build_packet(&syn));
     assert_eq!(h.take_packets().len(), 1);
     h.take_events();
-    // poll 应给出重传定时器（SYN-ACK RTO 约 1s 量级）
-    let delay = h.kernel.poll(h.now).expect("应有定时器");
-    assert!(delay > 0 && delay <= 5000, "delay={delay}");
-    // 推进时间到重传点：应再次发出 SYN-ACK
-    h.now += delay + 10;
-    h.kernel.poll(h.now);
-    let packets = h.take_packets();
-    assert!(
-        packets.iter().any(|p| {
+    // poll 应给出下一次唤醒延迟：定向活动后先保守拉近到
+    // 250ms（poll 缓存），全扫后给出精确 RTO（约 1s 量级）。
+    // 按契约逐次按返回延迟推进，直到 SYN-ACK 重传。
+    let mut total_delay = 0i64;
+    let mut retransmitted = false;
+    for _ in 0..10 {
+        let delay = h.kernel.poll(h.now).expect("应有定时器");
+        assert!(delay > 0 && delay <= 5000, "delay={delay}");
+        total_delay += delay;
+        h.now += delay + 10;
+        h.kernel.poll(h.now);
+        if h.take_packets().iter().any(|p| {
             let parsed = parse_packet(p);
             parsed.syn && parsed.ack_flag
-        }),
-        "超时应重传 SYN-ACK，实际包数 {}",
-        packets.len()
-    );
+        }) {
+            retransmitted = true;
+            break;
+        }
+    }
+    assert!(retransmitted, "超时应重传 SYN-ACK");
+    assert!(total_delay <= 5000, "重传总延迟 {total_delay}ms 过大");
 }
 
 #[test]
@@ -857,4 +863,230 @@ fn egress_segments_within_mtu() {
     }
     let total: usize = packets.iter().map(|p| parse_packet(p).payload.len()).sum();
     assert_eq!(total, 32 * 1024);
+}
+
+// MARK: - 分片 / 批量喂包 / 批量回包 / poll 缓存
+
+#[test]
+fn batch_data_packets_delivered_in_order() {
+    let mut h = Harness::new();
+    let (id, isn) = handshake4(&mut h, 60100, SERVER4, 443);
+    // 一批 10 个数据包（同连接）：一次批量喂入，数据按序全交付。
+    let mut packets = Vec::new();
+    let mut seq = 1001u32;
+    for i in 0..10u8 {
+        let mut data = TcpSpec::new(CLIENT4, SERVER4, 60100, 443);
+        data.ack_flag = true;
+        data.seq = seq;
+        data.ack = isn.wrapping_add(1);
+        data.payload = vec![b'a' + i; 100];
+        seq += 100;
+        packets.push(build_packet(&data));
+    }
+    let refs: Vec<&[u8]> = packets.iter().map(|p| p.as_slice()).collect();
+    let counts = h.kernel.input_packets(&refs, h.now);
+    assert_eq!(counts.accepted, 10);
+    assert_eq!(counts.malformed + counts.not_tcp + counts.dropped_full, 0);
+    let delivered: Vec<u8> = h
+        .take_events()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Data { id: eid, data } if *eid == id => Some(data.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    assert_eq!(delivered.len(), 1000);
+    assert_eq!(delivered[0], b'a');
+    assert_eq!(delivered[999], b'j');
+    assert_eq!(h.kernel.stats().input_batch_calls, 1);
+}
+
+#[test]
+fn batch_duplicate_syn_creates_one_connection() {
+    let mut h = Harness::new();
+    let mut syn = TcpSpec::new(CLIENT4, SERVER4, 60200, 443);
+    syn.syn = true;
+    let packet = build_packet(&syn);
+    // 同批重复 SYN 不得建两条连接（待 announce 路由去重）。
+    let counts = h.kernel.input_packets(&[&packet, &packet], h.now);
+    assert_eq!(counts.accepted, 2);
+    let new_conns = h
+        .take_events()
+        .iter()
+        .filter(|e| matches!(e, Event::NewConnection { .. }))
+        .count();
+    assert_eq!(new_conns, 1);
+    assert_eq!(h.kernel.connection_count(), 1);
+}
+
+#[test]
+fn batch_rst_then_syn_reuses_tuple() {
+    let mut h = Harness::new();
+    let (old_id, isn) = handshake4(&mut h, 60300, SERVER4, 443);
+    let mut rst = TcpSpec::new(CLIENT4, SERVER4, 60300, 443);
+    rst.rst = true;
+    rst.seq = 1001;
+    rst.ack = isn.wrapping_add(1);
+    let mut syn = TcpSpec::new(CLIENT4, SERVER4, 60300, 443);
+    syn.syn = true;
+    // 同批内 RST 关闭后同四元组新 SYN：结构 flush 保证
+    // SYN 判断看到关闭结果，新建连接而非喂给已死 socket。
+    let rst_packet = build_packet(&rst);
+    let syn_packet = build_packet(&syn);
+    let counts = h
+        .kernel
+        .input_packets(&[&rst_packet, &syn_packet], h.now);
+    assert_eq!(counts.accepted, 2);
+    let events = h.take_events();
+    assert!(
+        events.contains(&Event::Closed {
+            id: old_id,
+            reason: CloseReason::Reset
+        }),
+        "{events:?}"
+    );
+    let new_id = events.iter().find_map(|e| match e {
+        Event::NewConnection { id, .. } => Some(*id),
+        _ => None,
+    });
+    assert!(new_id.is_some() && new_id != Some(old_id), "{events:?}");
+    assert_eq!(h.kernel.connection_count(), 1);
+}
+
+#[test]
+fn batch_many_connections_across_shards() {
+    let mut h = Harness::new();
+    // 40 条连接（跨多个分片）各发一个数据包，同批喂入。
+    let mut conns = Vec::new();
+    for i in 0..40u16 {
+        conns.push(handshake4(&mut h, 61000 + i, SERVER4, 443));
+    }
+    let mut packets = Vec::new();
+    for (i, (_, isn)) in conns.iter().enumerate() {
+        let mut data = TcpSpec::new(CLIENT4, SERVER4, 61000 + i as u16, 443);
+        data.ack_flag = true;
+        data.seq = 1001;
+        data.ack = isn.wrapping_add(1);
+        data.payload = vec![i as u8; 50];
+        packets.push(build_packet(&data));
+    }
+    let refs: Vec<&[u8]> = packets.iter().map(|p| p.as_slice()).collect();
+    let counts = h.kernel.input_packets(&refs, h.now);
+    assert_eq!(counts.accepted, 40);
+    let events = h.take_events();
+    for (i, (id, _)) in conns.iter().enumerate() {
+        let delivered: Vec<u8> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Data { id: eid, data } if eid == id => Some(data.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(delivered, vec![i as u8; 50], "连接 {i} 数据不完整");
+    }
+}
+
+#[test]
+fn packet_batch_callback_coalesces_egress() {
+    use std::cell::Cell;
+    let per_packet = Rc::new(Cell::new(0usize));
+    let batch_calls = Rc::new(Cell::new(0usize));
+    let batch_packets = Rc::new(Cell::new(0usize));
+    let recorded = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+    let pp = per_packet.clone();
+    let rec = recorded.clone();
+    let mut kernel = Kernel::new(
+        KernelConfig {
+            random_seed: 0x1234_5678,
+            ..KernelConfig::default()
+        },
+        Box::new(|_| {}),
+        Box::new(move |packet, _| {
+            pp.set(pp.get() + 1);
+            rec.borrow_mut().push(packet.to_vec());
+        }),
+    );
+    let bc = batch_calls.clone();
+    let bp = batch_packets.clone();
+    let rec2 = recorded.clone();
+    kernel.set_packet_batch_callback(Some(Box::new(move |packets| {
+        bc.set(bc.get() + 1);
+        bp.set(bp.get() + packets.len());
+        for (packet, _) in packets {
+            rec2.borrow_mut().push(packet.to_vec());
+        }
+    })));
+    // SYN -> SYN-ACK 经批量回调交付，逐包回调不触发。
+    let mut syn = TcpSpec::new(CLIENT4, SERVER4, 62000, 443);
+    syn.syn = true;
+    kernel.input_packet(&build_packet(&syn), 1_000);
+    assert_eq!(per_packet.get(), 0);
+    assert_eq!(batch_calls.get(), 1);
+    let syn_ack = parse_packet(&recorded.borrow()[0]);
+    let mut ack = TcpSpec::new(CLIENT4, SERVER4, 62000, 443);
+    ack.ack_flag = true;
+    ack.seq = 1001;
+    ack.ack = syn_ack.seq.wrapping_add(1);
+    kernel.input_packet(&build_packet(&ack), 1_000);
+    // send 32KB 分段为多包：一轮 pump 一次批量回调。
+    let calls_before = batch_calls.get();
+    let packets_before = batch_packets.get();
+    let id = 1u64; // 本内核第一条连接
+    assert_eq!(kernel.send(id, &vec![0x5Au8; 32 * 1024], 1_000), Some(32 * 1024));
+    assert_eq!(batch_calls.get() - calls_before, 1, "整轮回包应一次回调");
+    assert!(batch_packets.get() - packets_before > 1, "32KB 应分多包");
+    assert_eq!(per_packet.get(), 0);
+    assert_eq!(kernel.stats().packet_batch_callbacks as usize, batch_calls.get());
+}
+
+#[test]
+fn poll_cache_skips_full_scan_until_deadline() {
+    let mut h = Harness::new();
+    let _ = handshake4(&mut h, 63000, SERVER4, 443);
+    let full_before = h.kernel.stats().full_scans;
+    // 活动刚发生：poll 只返回保守截止剩余，不做全扫。
+    let delay = h.kernel.poll(h.now).expect("应有定时器");
+    assert!(delay > 0 && delay <= 250, "delay={delay}");
+    assert_eq!(h.kernel.stats().full_scans, full_before);
+    // 未到期重复 poll 同样跳过（Swift 每批刷新定时器的模式）。
+    assert_eq!(h.kernel.poll(h.now), Some(delay));
+    assert_eq!(h.kernel.stats().full_scans, full_before);
+    // 到期后 poll 做一次全扫并给出精确延迟。
+    h.now += delay;
+    let next = h.kernel.poll(h.now).expect("应有定时器");
+    assert!(next > 0, "next={next}");
+    assert_eq!(h.kernel.stats().full_scans, full_before + 1);
+}
+
+#[test]
+fn batch_beyond_rx_window_still_delivered() {
+    // 回归：整批 ingress 后才排空会超过 16KB 接收窗口丢包；
+    // flush 按连接字节切片后，32 个满 MSS 包同批全交付。
+    let mut h = Harness::new();
+    let (id, isn) = handshake4(&mut h, 64000, SERVER4, 443);
+    let mut packets = Vec::new();
+    let mut seq = 1001u32;
+    for _ in 0..32 {
+        let mut data = TcpSpec::new(CLIENT4, SERVER4, 64000, 443);
+        data.ack_flag = true;
+        data.seq = seq;
+        data.ack = isn.wrapping_add(1);
+        data.payload = vec![0xABu8; 1460];
+        seq += 1460;
+        packets.push(build_packet(&data));
+    }
+    let refs: Vec<&[u8]> = packets.iter().map(|p| p.as_slice()).collect();
+    let counts = h.kernel.input_packets(&refs, h.now);
+    assert_eq!(counts.accepted, 32);
+    let delivered: usize = h
+        .take_events()
+        .iter()
+        .filter_map(|e| match e {
+            Event::Data { id: eid, data } if *eid == id => Some(data.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(delivered, 32 * 1460);
 }

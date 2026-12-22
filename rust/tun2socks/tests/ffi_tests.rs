@@ -124,3 +124,108 @@ fn ffi_create_syn_abort_destroy() {
     tun2socks_destroy(kernel);
     tun2socks_destroy(std::ptr::null_mut()); // NULL 销毁安全
 }
+
+static BATCH_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+static BATCH_PACKETS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn on_packet_batch(
+    _ctx: *mut c_void,
+    packets: *const Tun2SocksPacketRef,
+    count: usize,
+) {
+    assert!(!packets.is_null() && count > 0);
+    let refs = unsafe { std::slice::from_raw_parts(packets, count) };
+    for r in refs {
+        assert!(!r.ptr.is_null() && r.len > 0);
+        assert_eq!(r.ip_version, 4);
+    }
+    BATCH_CALLBACKS.fetch_add(1, Ordering::SeqCst);
+    BATCH_PACKETS.fetch_add(count, Ordering::SeqCst);
+}
+
+fn build_syn(src_port: u16) -> Vec<u8> {
+    let mut segment = Vec::new();
+    segment.extend_from_slice(&src_port.to_be_bytes());
+    segment.extend_from_slice(&443u16.to_be_bytes());
+    segment.extend_from_slice(&1000u32.to_be_bytes());
+    segment.extend_from_slice(&0u32.to_be_bytes());
+    segment.push(5 << 4);
+    segment.push(0x02);
+    segment.extend_from_slice(&65535u16.to_be_bytes());
+    segment.extend_from_slice(&[0, 0, 0, 0]);
+    let mut pseudo = vec![10, 0, 0, 2, 93, 184, 216, 34, 0, 6];
+    pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+    pseudo.extend_from_slice(&segment);
+    let csum = checksum(&pseudo);
+    segment[16..18].copy_from_slice(&csum.to_be_bytes());
+    let mut packet = vec![0x45, 0];
+    packet.extend_from_slice(&((20 + segment.len()) as u16).to_be_bytes());
+    packet.extend_from_slice(&[0, 1, 0x40, 0, 64, 6, 0, 0]);
+    packet.extend_from_slice(&[10, 0, 0, 2]);
+    packet.extend_from_slice(&[93, 184, 216, 34]);
+    let ip_csum = checksum(&packet);
+    packet[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    packet.extend_from_slice(&segment);
+    packet
+}
+
+#[test]
+fn ffi_batch_input_and_packet_batch_callback() {
+    let kernel = tun2socks_create(
+        std::ptr::null_mut(),
+        1500,
+        Some(on_packet),
+        Some(on_new_connection),
+        Some(on_data),
+        None,
+        None,
+        Some(on_closed),
+    );
+    assert!(!kernel.is_null());
+    assert_eq!(
+        tun2socks_set_packet_batch_callback(
+            kernel,
+            std::ptr::null_mut(),
+            Some(on_packet_batch)
+        ),
+        0
+    );
+    // 两条 SYN 拼接成一批喂入：accepted=2，两条连接。
+    let syn1 = build_syn(51000);
+    let syn2 = build_syn(51001);
+    let mut buffer = syn1.clone();
+    buffer.extend_from_slice(&syn2);
+    let lens = [syn1.len() as u32, syn2.len() as u32];
+    let mut counts = [0u32; 4];
+    let rc = tun2socks_input_packets(
+        kernel,
+        buffer.as_ptr(),
+        lens.as_ptr(),
+        lens.len(),
+        1_000,
+        counts.as_mut_ptr(),
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(counts, [2, 0, 0, 0]);
+    assert_eq!(tun2socks_connection_count(kernel), 2);
+    // 回包经批量回调（每条 SYN 各一轮 pump，各一次回调）。
+    assert_eq!(BATCH_PACKETS.load(Ordering::SeqCst), 2);
+    assert!(BATCH_CALLBACKS.load(Ordering::SeqCst) >= 1);
+    // 参数上限：count 超限拒绝。
+    assert_eq!(
+        tun2socks_input_packets(
+            kernel,
+            buffer.as_ptr(),
+            lens.as_ptr(),
+            257,
+            1_000,
+            std::ptr::null_mut()
+        ),
+        -1
+    );
+    let mut stats = Tun2SocksStats::default();
+    assert_eq!(tun2socks_stats(kernel, &mut stats), 0);
+    assert_eq!(stats.input_batch_calls, 1);
+    assert!(stats.packet_batch_callbacks >= 1);
+    tun2socks_destroy(kernel);
+}

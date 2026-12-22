@@ -1035,7 +1035,7 @@ public enum SurgeParser {
                 }
                 if options["version"] == nil {
                     issues.append(.init(level: .warning, line: lineNo,
-                        message: "\(name) snell 未声明 version（Surge 缺省 v1，本实现需显式 version=4/5，v6 实验性）"))
+                        message: "\(name) snell 未声明 version（Surge 缺省 v1，本实现需显式 version=4/5/6）"))
                 }
             }
             if typeStr == "trusttunnel" || typeStr == "trust-tunnel" {
@@ -1044,6 +1044,14 @@ public enum SurgeParser {
                 }
                 if (pass ?? "").isEmpty {
                     issues.append(.init(level: .error, line: lineNo, message: "\(name) trusttunnel 缺少 password")); return nil
+                }
+            }
+            if typeStr == "shadowquic" {
+                if (user ?? "").isEmpty {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) shadowquic 缺少 username（JLS user_iv）")); return nil
+                }
+                if (pass ?? "").isEmpty {
+                    issues.append(.init(level: .error, line: lineNo, message: "\(name) shadowquic 缺少 password（JLS user_pwd）")); return nil
                 }
             }
             if typeStr == "anytls", pass == nil {
@@ -2822,7 +2830,8 @@ public enum SurgeParser {
             if let raw = node.option("block-quic"), !raw.isEmpty,
                !BlockQUICDecider.isValidPolicyValue(raw),
                ![.vless, .hysteria2, .tuic, .snell, .wireguard,
-                 .tailscale, .trusttunnel].contains(node.kind) {
+                 .tailscale, .trusttunnel, .masque,
+                 .shadowquic].contains(node.kind) {
                 issues.append(.init(level: .error, line: 0,
                     message: "节点 \(node.name) block-quic=\(raw) "
                         + "无效（应为 auto/on/off/adaptive）"))
@@ -2878,11 +2887,12 @@ public enum SurgeParser {
                 }
             }
             // Vision/REALITY/Hysteria2/TUIC/Snell/WireGuard/
-            // Tailscale/TrustTunnel 参数
-            // 校验（未知参数、未编译 Rust 库、Snell v6 未实现
-            // 均明确提示不静默）。
+            // Tailscale/TrustTunnel/MASQUE/ShadowQUIC 参数
+            // 校验（未知参数、未编译 Rust 库均明确提示
+            // 不静默）。
             if [.vless, .hysteria2, .tuic, .snell, .wireguard,
-                .tailscale, .trusttunnel].contains(node.kind) {
+                .tailscale, .trusttunnel, .masque,
+                .shadowquic].contains(node.kind) {
                 for message in RustProtocols.validationIssues(node: node) {
                     // 仅实验性/未实测与未编入降为警告；
                     // snell v6 的硬错误（psk 长度/obfs/mode）

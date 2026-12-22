@@ -51,6 +51,20 @@ typedef struct tun2socks_kernel tun2socks_kernel;
 typedef void (*tun2socks_on_packet_fn)(void *ctx, const uint8_t *packet,
 size_t len, int32_t ip_version);
 
+/* 批量回包中的一包。ptr 仅在回调期间有效。 */
+typedef struct {
+const uint8_t *ptr;
+size_t len;
+int32_t ip_version;
+int32_t reserved;
+} tun2socks_packet_ref;
+
+/* 批量回包：一轮 pump 生成的全部回包一次回调。经
+* tun2socks_set_packet_batch_callback 设置后，on_packet
+* 不再触发；传 NULL 恢复逐包回调。 */
+typedef void (*tun2socks_on_packet_batch_fn)(
+void *ctx, const tun2socks_packet_ref *packets, size_t count);
+
 /* 新连接。dst 为客户端原本的目的地址（4 或 16 字节网络序，
 * 可能是 Fake-IP，宿主负责还原域名），src 为客户端地址。 */
 typedef void (*tun2socks_on_new_connection_fn)(void *ctx, uint64_t id,
@@ -101,6 +115,26 @@ const uint8_t *packet, size_t len,
 int64_t now_ms);
 
 /*
+* 批量喂入 TUN 包：buffer 为多包拼接，lens 为每包长度
+* （count 项）。同分片多包只驱动一次协议栈 poll，语义与
+* 逐包喂入一致（每连接包序不变；跨连接事件顺序可能不同）。
+* out_counts（可为 NULL）依次写入 accepted / not_tcp /
+* malformed / dropped_full 计数。返回 0 成功；-1 参数错误
+* （count>256、总字节>1MiB、单包>65535）；-100 panic。
+* 宿主应按 64 包/256KB 分块，封顶队列占用与瞬时内存。
+*/
+int32_t tun2socks_input_packets(tun2socks_kernel *kernel,
+const uint8_t *buffer,
+const uint32_t *lens, size_t count,
+int64_t now_ms, uint32_t *out_counts);
+
+/* 设置批量回包回调（见 tun2socks_on_packet_batch_fn）。
+* ctx 须与 create 时一致。0 成功，-1 参数错误，-100 panic。 */
+int32_t tun2socks_set_packet_batch_callback(
+tun2socks_kernel *kernel, void *ctx,
+tun2socks_on_packet_batch_fn on_packet_batch);
+
+/*
 * 驱动定时器（重传/keep-alive/超时/TIME-WAIT/半开回收）。
 * 返回下一次 poll 的建议延迟毫秒数；-1=无需定时器；-100=panic。
 * 宿主在每次喂包/send 后也应调用本函数刷新定时器。
@@ -149,6 +183,8 @@ uint64_t dropped_full;
 uint64_t dropped_malformed;
 uint64_t full_scans;
 uint64_t targeted_scans;
+uint64_t input_batch_calls;
+uint64_t packet_batch_callbacks;
 } tun2socks_stats_t;
 
 /* 读取运行计数快照。0 成功，-1 参数错误，-100 panic。 */

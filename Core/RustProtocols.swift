@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Rust 协议库桥接（Vision/Hysteria2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel）
+// MARK: - Rust 协议库桥接（Vision/Hysteria2/TUIC/Snell/WireGuard/Tailscale/TrustTunnel/ShadowQUIC）
 //
 // 架构（docs/architecture.md）：新协议实现在 Rust workspace
 // （rust/protocol），与 tun2socks 组装成唯一静态库
@@ -36,7 +36,7 @@ enum RustProtocols {
 
     static var notCompiledError: Upstream.UpstreamError {
         .badNode("Rust 协议库未编译进本构建（Vision/Hysteria2/TUIC/"
-            + "Snell/WireGuard/Tailscale/TrustTunnel/shadow-tls 需以 "
+            + "Snell/WireGuard/Tailscale/TrustTunnel/ShadowQUIC/shadow-tls 需以 "
             + "RUST_PROTOCOLS_ENABLED=1 构建，"
             + "见 README「Rust 核心」）")
     }
@@ -254,6 +254,24 @@ enum RustProtocols {
                 + values.joined(separator: " / "))
         }
         return values.first ?? ""
+    }
+
+    /// 布尔别名归一：多键同值放行，异值明确报错不静默取一；
+    /// 非布尔值由 parseBoolOption 明确报错。全未写返回 nil。
+    static func aliasedBoolOption(node: ProxyNode, keys: [String],
+                                  label: String) throws -> Bool? {
+        var values: [Bool] = []
+        for key in keys {
+            if let value = try Upstream.parseBoolOption(
+                node: node, key: key), !values.contains(value) {
+                values.append(value)
+            }
+        }
+        guard values.count <= 1 else {
+            throw Upstream.UpstreamError.badNode(
+                "节点 \(node.name) \(label) 别名取值冲突")
+        }
+        return values.first
     }
 
     /// REALITY 参数校验：pbk 须 32 字节 base64url、sid 偶数 hex
@@ -517,7 +535,7 @@ enum RustProtocols {
         let tlsKinds: [ProxyNode.Kind] = [
             .hysteria2, .tuic, .masque, .trusttunnel, .vless,
             .trojan, .vmess, .anytls, .h2Connect, .naive,
-            .https, .socks5TLS,
+            .https, .socks5TLS, .shadowquic,
         ]
         if tlsKinds.contains(node.kind) {
             try TLSFingerprint.validateCommon(node: node)
@@ -815,7 +833,7 @@ enum RustProtocols {
             guard let version = Int(versionRaw) else {
                 throw Upstream.UpstreamError.badNode(
                     "snell 节点 \(node.name) 缺少有效 version"
-                    + "（请显式声明 version=4/5，v6 实验性）")
+                    + "（请显式声明 version=4/5/6）")
             }
             dict["snell_version"] = version
             if let obfs = node.option("obfs"), !obfs.isEmpty {
@@ -879,10 +897,9 @@ enum RustProtocols {
                 break
             }
             if version == 6 {
-                // v6 default：以 v5 整形帧（padding+swap）
-                // 尽力兼容连接，不再校验阻塞；unshaped/
-                // unsafe-raw 按公开语义。未与真实 v6 服务端
-                // 实测，见 docs/snell-v6.md。
+                // v6 三 mode（default/unshaped/unsafe-raw）
+                // 已与官方 snell-server 6.0.0 实测互通，
+                // 见 docs/snell-v6.md。
                 let mode = (node.option("mode") ?? "default")
                     .lowercased()
                 guard ["default", "unshaped", "unsafe-raw"]
@@ -897,7 +914,7 @@ enum RustProtocols {
             guard [4, 5, 6].contains(version) else {
                 throw Upstream.UpstreamError.badNode(
                     "snell version=\(version) 未实现（节点 \(node.name)，"
-                    + "支持 version=4/5，v6 实验性）")
+                    + "支持 version=4/5/6）")
             }
         case .wireguard:
             dict["protocol"] = "wireguard"
@@ -1355,16 +1372,127 @@ enum RustProtocols {
                     "ech", "ech-config", "ech-config-list",
                 ]).union(shadowTLSOptions))
         case .shadowquic:
-            throw Upstream.UpstreamError.badNode(
-                "shadowquic 节点 \(node.name) 未实现：命令层有公开"
-                + "规范，但 JLS 认证客户端未完成，不冒充兼容")
+            // Rust JLS 客户端（rust/protocol/src/shadowquic.rs，
+            // 已与官方 shadowquic 0.4.16 实测互通，见
+            // docs/interop-testing.md）：username/password 为
+            // JLS user_iv/user_pwd，sni 为伪装域名（须与服务端
+            // jls-upstream 一致；未写时以服务器域名为伪装域名，
+            // 服务器为 IP 时必须显式写 sni）。JLS 认证替代证书
+            // 校验：pin/预期证书名/指纹/ECH 无从生效，显式拒绝
+            // 不静默忽略；skip-cert-verify 同理无作用但为导入
+            // 兼容放行（JLS 本就不校验伪装站点证书）。
+            dict["protocol"] = "shadowquic"
+            guard let username = (node.username
+                    ?? node.option("username"))?
+                    .trimmingCharacters(in: .whitespaces),
+                  !username.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "shadowquic 节点 \(node.name) 缺少 username"
+                    + "（JLS user_iv）")
+            }
+            guard let password = node.password
+                    ?? node.option("password"), !password.isEmpty else {
+                throw Upstream.UpstreamError.badNode(
+                    "shadowquic 节点 \(node.name) 缺少 password"
+                    + "（JLS user_pwd）")
+            }
+            dict["username"] = username
+            dict["password"] = password
+            let sni = (node.option("sni") ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            guard sni.lowercased() != "off" else {
+                throw Upstream.UpstreamError.badNode(
+                    "shadowquic 节点 \(node.name) 不支持 sni=off"
+                    + "（SNI 是 JLS 伪装域名，必填）")
+            }
+            let effectiveSNI = sni.isEmpty ? host : sni
+            guard isValidShadowSNI(effectiveSNI) else {
+                throw Upstream.UpstreamError.badNode(
+                    "shadowquic 节点 \(node.name) SNI "
+                    + "\(effectiveSNI) 不是伪装域名（须为域名"
+                    + "且与服务端 jls-upstream 一致；服务器为 "
+                    + "IP 时请显式写 sni=伪装域名）")
+            }
+            dict["sni"] = effectiveSNI
+            for key in ["server-cert-verify-name", "vcn",
+                        "server-cert-fingerprint-sha256",
+                        "pinsha256", "pin-sha256", "pinSHA256",
+                        "pcs", "client-fingerprint", "fp",
+                        "ech", "ech-config", "ech-config-list"] {
+                // ech=false / client-fingerprint=auto 为
+                // 缺省语义，放行；其余显式值拒绝。
+                let rawValue = (node.option(key) ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                let isDefault = rawValue.isEmpty
+                    || (key.hasPrefix("ech")
+                        && ["false", "0", "no", "off"]
+                            .contains(rawValue))
+                    || (key == "client-fingerprint"
+                        && rawValue == "auto")
+                if !isDefault {
+                    throw Upstream.UpstreamError.badNode(
+                        "shadowquic 节点 \(node.name) 参数 "
+                        + "\(key) 不适用（JLS 认证替代证书校验，"
+                        + "无 pin/预期证书名/指纹/ECH 语义），"
+                        + "请移除")
+                }
+            }
+            // zero-rtt：JLS 客户端不发 PSK/0-RTT，显式拒绝
+            // （与 Rust config.rs 同口径，不静默按 1-RTT 连）。
+            for key in ["zero-rtt", "zero_rtt", "reduce-rtt"] {
+                if try Upstream.parseBoolOption(
+                    node: node, key: key) == true {
+                    throw Upstream.UpstreamError.badNode(
+                        "shadowquic 节点 \(node.name) zero-rtt "
+                        + "未实现（JLS 客户端不发 PSK/0-RTT），"
+                        + "请关闭 zero-rtt")
+                }
+            }
+            dict["zero_rtt"] = false
+            dict["udp_over_stream"] = try aliasedBoolOption(
+                node: node,
+                keys: ["udp-over-stream", "udp_over_stream",
+                       "over-stream", "over_stream"],
+                label: "udp-over-stream") ?? false
+            if let cc = node.option("cc")
+                ?? node.option("congestion-controller")
+                ?? node.option("congestion-control")
+                ?? node.option("congestion_control"),
+               !cc.trimmingCharacters(in: .whitespaces).isEmpty {
+                // mihomo 值集 cubic/new_reno/bbr；Rust 通用
+                // cc 校验只认 reno，new_reno 在此归一。
+                let normalized = cc.trimmingCharacters(
+                    in: .whitespaces).lowercased()
+                guard ["cubic", "bbr", "reno", "new_reno"]
+                    .contains(normalized) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "shadowquic 节点 \(node.name) "
+                        + "congestion-control=\(normalized) "
+                        + "不支持（cubic/bbr/reno）")
+                }
+                dict["cc"] = normalized == "new_reno"
+                    ? "reno" : normalized
+            }
+            try rejectUnknownOptions(
+                node: node,
+                allowed: commonAllowed.union([
+                    "udp-over-stream", "udp_over_stream",
+                    "over-stream", "over_stream",
+                    "zero-rtt", "zero_rtt", "reduce-rtt",
+                    "cc", "congestion-controller",
+                    "congestion-control", "congestion_control",
+                    "underlying-proxy",
+                ]))
         default:
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 类型 \(node.kind.rawValue) 不是 Rust 协议")
         }
         // underlying-proxy 链式：TCP 型 Rust 协议（snell/
-        // trusttunnel/REALITY）经 Rust chain 建连，前置节点
-        // 递归序列化为嵌套 NodeConfig。QUIC/WG/Tailscale
+        // trusttunnel/REALITY 等）经 Rust chain 建连，前置节点
+        // 递归序列化为嵌套 NodeConfig；ShadowQUIC 主节点经
+        // 前置 UDP 中继（socks5/ss/ssr，Rust chain
+        // open_udp_relay_socket）。其余 QUIC/WG/Tailscale
         // 主节点需 UDP 中继面，明确报错（见 rejectUnknownOptions
         // 与各 fill 函数）。
         if let underlyingName = node.option("underlying-proxy")?
@@ -1391,7 +1519,8 @@ enum RustProtocols {
                 return dict
             }
             guard [.snell, .trusttunnel, .vless, .ss, .trojan, .vmess,
-                   .anytls, .h2Connect, .naive, .ssh, .ssr].contains(node.kind)
+                   .anytls, .h2Connect, .naive, .ssh, .ssr,
+                   .shadowquic].contains(node.kind)
             else {
                 throw Upstream.UpstreamError.badNode(
                     "\(node.kind.rawValue) 节点 \(node.name) "
@@ -2134,7 +2263,7 @@ enum RustProtocols {
                 // REALITY 参数无效/未编译 Rust 库时作警告。
                 issues.append("\(error)")
             }
-        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel, .masque:
+        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel, .masque, .shadowquic:
             do { _ = try configJSON(node: node) }
             catch { issues.append("\(error)") }
             if let hybrid = node.option("hybrid"),
@@ -2145,18 +2274,6 @@ enum RustProtocols {
                     + "Wi-Fi/蜂窝并用仅 Swift TCP 与 DNS "
                     + "路径生效，\(node.kind.rawValue) 的 "
                     + "Rust 连接不并用（实验性提示）")
-            }
-            // snell v6 default（含未写 mode）：实验性整形，
-            // 未与真实 v6 服务端实测，校验期明确警告
-            // （SurgeParser 据「实验性/未实测」降为 warning）。
-            if node.kind == .snell,
-               node.option("version") == "6",
-               ["", "default"].contains(
-                   (node.option("mode") ?? "").lowercased()) {
-                issues.append(
-                    "snell v6 节点 \(node.name) mode=default "
-                    + "为实验性实现，未与真实 v6 服务端实测，"
-                    + "连接失败请改用 version=5")
             }
             if !isBundled {
                 issues.append("节点 \(node.name) 需 RUST_PROTOCOLS_ENABLED=1 "

@@ -169,12 +169,40 @@ public final class ScriptEngine: @unchecked Sendable {
     /// 未写 timeout 选项时的默认脚本时限（秒）。含 $httpClient 的脚本
     /// 需要等网络往返，故默认给 10 秒；纯改写脚本建议在配置里写小 timeout。
     public static let defaultTimeout: TimeInterval = 10
-    /// $httpClient 响应体上限（字节，手册 iOS 32 MB），超限回调 error。
-    public static let maxHTTPClientBytes = 32 * 1024 * 1024
+    /// 是否在扩展进程（Tunnel 约 50MB 内存上限）：
+    /// 重脚本隔离的上限按进程收紧。JSC 公开 API
+    /// 无堆内存上限/硬中断（见类注释），隔离靠
+    /// 并行门 + 超时看门狗 + 输入/输出/在途上限
+    /// 组合，无法做到进程级硬隔离。
+    public static var isExtensionProcess: Bool {
+        Bundle.main.bundleURL.pathExtension == "appex"
+    }
+    /// $httpClient 响应体上限：手册 iOS 32 MB；
+    /// 隧道扩展内收紧到 8 MB（2 会话并行时峰值
+    /// 16 MB，守约 50 MB 上限），超限回调 error。
+    public static var maxHTTPClientBytes: Int {
+        isExtensionProcess ? 8 * 1024 * 1024
+            : 32 * 1024 * 1024
+    }
     /// max-size 未写时的默认 body 上限（手册 iOS 1 MB）。
     public static let defaultMaxBodyBytes = 1024 * 1024
-    /// max-size=-1（不限）时的硬上限，守 Tunnel 约 50 MB。
-    public static let hardMaxBodyBytes = 16 * 1024 * 1024
+    /// max-size=-1（不限）时的硬上限：App 16 MB，
+    /// 隧道扩展 8 MB（同上峰值口径）。
+    public static var hardMaxBodyBytes: Int {
+        isExtensionProcess ? 8 * 1024 * 1024
+            : 16 * 1024 * 1024
+    }
+    /// 单脚本源码上限（与 ScriptStore 下载上限
+    /// 一致）：超限不运行、放行，不占并行名额。
+    public static let maxScriptSourceBytes =
+        ScriptStore.maxScriptBytes
+    /// 单会话 $httpClient 在途上限：防一个脚本
+    /// 并发拉满响应体上限 × N 撑爆扩展内存。
+    public static let maxInFlightHTTPPerScript = 4
+    /// $done 结果头上限（个数/总字节）：超限整份
+    /// 结果作废放行，不把异常头写进转发路径。
+    public static let maxResultHeaders = 256
+    public static let maxResultHeaderBytes = 64 * 1024
     /// engine 并行上限（手册）：JSC 至多 2 会话并行。
     public static let maxParallelJSCSessions = 2
     /// 手册 WebView 上限 3：App 进程 WebView 宿主
@@ -904,13 +932,21 @@ public final class ScriptEngine: @unchecked Sendable {
         guard SharedConfig.featureEnabled("scripting") else {
             return RunOutcome(error: "脚本功能已被开关关闭，已放行")
         }
+        guard source.utf8.count
+                <= Self.maxScriptSourceBytes else {
+            return RunOutcome(
+                error: "脚本源码 \(source.utf8.count) 字节"
+                    + "超过 \(Self.maxScriptSourceBytes / 1024 / 1024) MB"
+                    + "上限，未运行已放行")
+        }
         if rule.options["engine"]?.lowercased() == "webview" {
             if WebViewScriptHost.isAvailable,
                rule.options["binary-body-mode"] != "true" {
-                return await runWebView(
+                return Self.sanitizedOutcome(
+                    await runWebView(
                     rule: rule, source: source,
                     request: request, response: response,
-                    globals: globals)
+                    globals: globals))
             }
             logHandler("[\(rule.name)] engine=webview 在当前进程"
                 + "不可用（扩展进程无 WebKit 或 binary-body-mode），"
@@ -933,7 +969,7 @@ public final class ScriptEngine: @unchecked Sendable {
                 timedOut: true)
         }
         state.onSessionEnd = { gate.release() }
-        return await withCheckedContinuation { continuation in
+        let outcome = await withCheckedContinuation { continuation in
             state.lock.lock()
             state.continuation = continuation
             state.lock.unlock()
@@ -949,6 +985,70 @@ public final class ScriptEngine: @unchecked Sendable {
                              state: state)
             }
         }
+        return Self.sanitizedOutcome(outcome)
+    }
+
+    /// $done 结果隔离校验/截断：body 超硬上限或
+    /// 头异常庞大时整份结果作废（error 放行原文，
+    /// 不截断 HTTP body 造坏报文）；Panel 内容/
+    /// rawDescription/地址列表截断到有界大小。
+    static func sanitizedPayload(
+        _ payload: DonePayload)
+        -> (payload: DonePayload?, error: String?) {
+        var payload = payload
+        func headersTooBig(
+            _ headers: [String: String]?) -> Bool {
+            guard let headers else { return false }
+            if headers.count > maxResultHeaders {
+                return true
+            }
+            return headers.reduce(0) {
+                $0 + $1.key.utf8.count + $1.value.utf8.count
+            } > maxResultHeaderBytes
+        }
+        let bodyBytes = max(
+            payload.body?.utf8.count ?? 0,
+            payload.bodyData?.count ?? 0,
+            payload.response?.body?.count ?? 0)
+        if bodyBytes > hardMaxBodyBytes
+            || headersTooBig(payload.headers)
+            || headersTooBig(payload.response?.headers) {
+            return (nil,
+                    "脚本结果超过隔离上限"
+                    + "（body \(bodyBytes) 字节/头过大），"
+                    + "已作废放行原文")
+        }
+        payload.addresses = Array(
+            payload.addresses.prefix(64))
+        payload.servers = Array(payload.servers.prefix(64))
+        if let content = payload.panelContent,
+           content.count > 16384 {
+            payload.panelContent =
+                String(content.prefix(16384))
+        }
+        if let raw = payload.rawDescription,
+           raw.count > 4096 {
+            payload.rawDescription =
+                String(raw.prefix(4096))
+        }
+        return (payload, nil)
+    }
+
+    private static func sanitizedOutcome(
+        _ outcome: RunOutcome) -> RunOutcome {
+        guard let payload = outcome.payload else {
+            return outcome
+        }
+        let checked = sanitizedPayload(payload)
+        if let error = checked.error {
+            return RunOutcome(
+                logs: outcome.logs, error: error,
+                timedOut: outcome.timedOut)
+        }
+        var result = outcome
+        result.payload = checked.payload
+        result.logs = Array(outcome.logs.prefix(501))
+        return result
     }
 
     // MARK: - WebView 宿主（App 进程）
@@ -2046,6 +2146,15 @@ public final class ScriptEngine: @unchecked Sendable {
                 "HTTPSProxy": "127.0.0.1",
                 "HTTPSPort": 6152,
             ]
+        }
+        state.lock.lock()
+        let inFlight = state.httpSessions.count
+        state.lock.unlock()
+        guard inFlight < Self.maxInFlightHTTPPerScript else {
+            deliver("$httpClient 在途请求超过 "
+                    + "\(Self.maxInFlightHTTPPerScript) 个上限",
+                    nil, nil)
+            return
         }
         // 流式接收 + 累计限长：超限立即取消，不把大响应全量进内存。
         let delegate = HTTPClientDelegate(

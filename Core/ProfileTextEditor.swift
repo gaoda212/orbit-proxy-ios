@@ -356,10 +356,12 @@ public enum ProfileTextEditor {
             parts += members.filter { !$0.isEmpty }
         }
         if let policyPath, !policyPath.isEmpty {
-            parts.append("policy-path=\(policyPath)")
+            parts.append("policy-path="
+                + SubscriptionImport.quotedValue(policyPath))
         }
         if let testURL, !testURL.isEmpty {
-            parts.append("url=\(testURL)")
+            parts.append("url="
+                + SubscriptionImport.quotedValue(testURL))
         }
         if let interval { parts.append("interval=\(interval)") }
         if let timeout { parts.append("timeout=\(timeout)") }
@@ -369,7 +371,13 @@ public enum ProfileTextEditor {
         }
         for key in options.keys.sorted() {
             let value = options[key] ?? ""
-            if !value.isEmpty { parts.append("\(key)=\(value)") }
+            // 含逗号的值（如 sub-protocols=ss,trojan、
+            // 正则）引号包裹，解析侧 splitTopLevel+
+            // unquote 还原，不切错段。
+            if !value.isEmpty {
+                parts.append("\(key)="
+                    + SubscriptionImport.quotedValue(value))
+            }
         }
         return "\(name) = " + parts.joined(separator: ", ")
     }

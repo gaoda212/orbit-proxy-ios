@@ -655,6 +655,19 @@ public enum RemoteResources {
     /// - select 组 selected 为空或已不在 members 中时，重置为第一个成员。
     public static func merge(profile: Profile,
                              withCachedNodes cachedNodes: [String: [ProxyNode]]) -> Profile {
+        merge(profile: profile) { group in
+            group.policyPath.flatMap { cachedNodes[$0] }
+        }
+    }
+
+    /// merge 的按组取节点版：applyCached 在此应用
+    /// 每组的订阅转换（SubscriptionTransform，
+    /// 同一 policy-path 被多组引用时各组过滤/重命名
+    /// 互不影响）。finalName 映射键含组名，转换后
+    /// 同名不同内容仍走既有改名去重。
+    static func merge(profile: Profile,
+                      nodesForGroup: (ProxyGroup) -> [ProxyNode]?)
+        -> Profile {
         var merged = profile
         let groupNames = Set(profile.groups.map(\.name))
         // (policyPath, 原节点名) -> 合并后的最终名，保证多组引用同一订阅时映射一致。
@@ -663,9 +676,9 @@ public enum RemoteResources {
         var mergedGroups: [ProxyGroup] = []
         for group in profile.groups {
             var members = group.members
-            if let path = group.policyPath, let nodes = cachedNodes[path] {
+            if let nodes = nodesForGroup(group) {
                 for node in nodes {
-                    let mapKey = path + "\u{1}" + node.name
+                    let mapKey = group.name + "\u{1}" + node.name
                     let name: String
                     if let mapped = finalName[mapKey] {
                         name = mapped
@@ -720,9 +733,24 @@ public enum RemoteResources {
     public static func applyCached(profile: Profile, engine: RuleEngine,
                                    directory: URL? = nil) -> Profile {
         engine.ruleSets = cachedRuleSets(profile: profile, directory: directory)
-        let merged = merge(profile: profile,
-                           withCachedNodes: cachedNodesByPolicyPath(profile: profile,
-                                                                    directory: directory))
+        let byPath = cachedNodesByPolicyPath(
+            profile: profile, directory: directory)
+        let merged = merge(profile: profile) { group in
+            guard let path = group.policyPath,
+                  let nodes = byPath[path] else { return nil }
+            // Sub-Store 式转换子集：按组 sub-* 参数
+            // 过滤/重命名（无参数原样）。
+            let transform = SubscriptionTransform(
+                options: group.options)
+            if transform.isEmpty { return nodes }
+            let issues = transform.validate()
+            if !issues.isEmpty {
+                OrbitLog.warn(.profile,
+                    "订阅转换参数问题（组 \(group.name)）："
+                    + issues.joined(separator: "；"))
+            }
+            return transform.apply(nodes: nodes)
+        }
         engine.update(profile: merged)
         return merged
     }

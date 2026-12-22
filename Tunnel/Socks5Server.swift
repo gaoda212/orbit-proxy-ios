@@ -144,7 +144,7 @@ final class Socks5Server: @unchecked Sendable {
                          stream: NWConnectionStream,
                          initial: Data,
                          host: String, port: Int) async throws {
-        let decision = engine.decisionCandidates(
+        let decision = engine.decisionCandidatesDetailed(
             host: host, port: port,
             context: RuleMatchContext(protocolName: "SOCKS5")
                 .withCurrentNetwork())
@@ -195,9 +195,10 @@ final class Socks5Server: @unchecked Sendable {
                     self.relays.removeValue(forKey: key)
                     self.lock.unlock()
                 }
-                TrafficStore.append(TrafficRecord(
+                TrafficStore.append(decision.detail.makeRecord(
                     time: Date(), host: host, port: port,
-                    rule: decision.rule, policy: node.name,
+                    policy: node.name,
+                    outboundKind: node.kind.rawValue,
                     upload: upload, download: download,
                     failed: failed))
             }

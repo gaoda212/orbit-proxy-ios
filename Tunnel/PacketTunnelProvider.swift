@@ -735,9 +735,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ///   profile，policy-path 订阅节点在热重载后消失）。
     /// - loglevel 立即 apply；latency loop 按新组重启
     ///   （旧实现旧组继续测速、新组永不测）。
-    /// - DNSService 为启动期组件（上游/Fake-IP/路由）：
-    ///   热重载只清缓存，DNS 相关配置变更明确日志提示
-    ///   需重启隧道，不假装已生效。
+    /// - DNSService 热重载：上游/Fake-IP/[Host]/
+    ///   [DNS Rule] 快照替换不重启生效；NEDNSSettings
+    ///   虚拟 DNS 指向变化仍需重启（日志明示）。
     /// WireGuard/Tailscale accept-incoming 入站按
     /// [Rule] 处理：以目的 IP:端口决策（TCP 上下文），
     /// REJECT 关闭，其余经候选节点建连后由桥中继。
@@ -789,28 +789,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             server.prepareMITMCAIfNeeded()
         }
-        // DNS：清缓存使新规则/策略不被旧答案遮蔽；上游/
-        // Fake-IP 等启动期配置变更明示需重启。
+        // DNS 热重载（不重启隧道）：上游/Fake-IP/
+        // [Host]/[DNS Rule]/always-real-ip 整组快照
+        // 替换 + 缓存失效（见 DNSService.reload）。
+        // NEDNSSettings 虚拟 DNS 指向变化仍需重启，
+        // reload 摘要会明示。
         if let dnsService {
-            dnsService.flushCache()
             let snapshot = NetworkInfoProvider.shared.current()
             let newDNS = DNSConfig.parse(
                 general: merged.effectiveGeneral(
                     ssid: snapshot.ssid, bssid: snapshot.bssid,
                     networkType: snapshot.networkType,
                     router: snapshot.primaryRouter))
-            let oldDNS = dnsService.config
-            if newDNS.servers.map({ "\($0.host):\($0.port)" })
-                != oldDNS.servers.map({ "\($0.host):\($0.port)" })
-                || newDNS.useSystemServers
-                    != oldDNS.useSystemServers
-                || newDNS.dohURLs != oldDNS.dohURLs
-                || newDNS.fakeIPEnabled != oldDNS.fakeIPEnabled
-                || newDNS.fakeIPRange != oldDNS.fakeIPRange {
-                OrbitLog.warn(.dns,
-                    "DNS 上游/Fake-IP 配置已变更，热重载仅清"
-                    + "缓存，重启隧道后生效")
-            }
+            dnsService.reload(profile: merged,
+                              config: newDNS)
         }
         // 按新策略组重启周期测速（无自动组时停旧 loop）。
         startLatencyLoop(engine: engine)

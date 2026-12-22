@@ -25,9 +25,9 @@ import Darwin
 //   aes-256-ctr（MTProto 规范所指实现）一致；keystream 偏移
 //   跨 process 调用连续，满足 init 后流式续加解密。
 // - secret 为 16 字节（32 hex）；"dd" 前缀（17 字节）表示
-//   padded intermediate；"ee" 前缀是 FakeTLS，本实现明确不支持，
-//   配置阶段即报错，不静默降级。注意恰好 32 hex 且以 ee/dd
-//   开头的是普通 secret，不是前缀形式（按长度区分）。
+//   padded intermediate；"ee" 前缀 + 32 hex + hex 编码的伪装
+//   域名是 FakeTLS（见 MTProtoFakeTLS）。注意恰好 32 hex 且
+//   以 ee/dd 开头的是普通 secret，不是前缀形式（按长度区分）。
 // - 错误 secret / tag / DC 一律直接断开、不回任何字节（不给
 //   探测者可区分的回显），日志也不记录 secret 与 init 内容。
 
@@ -37,7 +37,8 @@ public enum MTProtoError: Error, Equatable, CustomStringConvertible {
     case invalidConfig(String)
     /// secret 格式无效（不回显 secret 本身）。
     case invalidSecret(String)
-    /// ee 前缀 FakeTLS secret：明确不支持。
+    /// 旧版 ee FakeTLS 不支持错误（保留 case 兼容既有引用；
+    /// 现已实现 FakeTLS，parse 不再抛此错）。
     case fakeTLSUnsupported
     /// init 长度/前缀不合 Obfuscated2 规范。
     case invalidHandshake(String)
@@ -58,7 +59,6 @@ public enum MTProtoError: Error, Equatable, CustomStringConvertible {
         case .invalidSecret(let m): return "[MTProto] secret 无效：\(m)"
         case .fakeTLSUnsupported:
             return "[MTProto] ee 前缀 FakeTLS secret 不支持"
-                + "（请改用 32 hex 或 dd 前缀 secret）"
         case .invalidHandshake(let m):
             return "MTProto 握手无效：\(m)"
         case .unknownTransportTag:
@@ -87,21 +87,28 @@ public struct MTProtoSecret: Equatable, Sendable {
     public enum Mode: String, Equatable, Sendable {
         case plain
         case paddedIntermediate
+        case fakeTLS
     }
 
     /// 16 字节 secret 本体。仅供握手派生，禁止写入日志。
     let bytes: Data
     public let mode: Mode
+    /// FakeTLS 伪装域名（ee secret 尾部 hex 解码，小写）；
+    /// 非 fakeTLS 模式为 nil。客户端 ClientHello 的 SNI
+    /// 必须与之相等才接受。
+    public let fakeTLSDomain: String?
 
-    init(bytes: Data, mode: Mode) {
+    init(bytes: Data, mode: Mode, fakeTLSDomain: String? = nil) {
         self.bytes = bytes
         self.mode = mode
+        self.fakeTLSDomain = fakeTLSDomain
     }
 
     /// 解析配置里的 secret 字符串（大小写不敏感、容忍首尾空白）。
     /// - 32 hex：plain（即使以 ee/dd 开头也是普通 secret）。
     /// - "dd" + 32 hex：padded intermediate。
-    /// - "ee" + 32 hex（+ 可选 hex 域名）：FakeTLS，明确报错。
+    /// - "ee" + 32 hex + hex(伪装域名)：FakeTLS；域名须为
+    ///   合法主机名（非 IP、标签合规），否则 invalidSecret。
     /// - 其余：invalidSecret，不回显输入。
     public static func parse(_ raw: String) throws -> MTProtoSecret {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,12 +121,22 @@ public struct MTProtoSecret: Equatable, Sendable {
             return MTProtoSecret(bytes: bytes,
                                  mode: .paddedIntermediate)
         }
-        if value.hasPrefix("ee"), value.count >= 34,
-           decodeHex(value) != nil {
-            throw MTProtoError.fakeTLSUnsupported
+        if value.hasPrefix("ee"), value.count > 34,
+           let decoded = decodeHex(value) {
+            let bytes = Data(decoded[1..<17])
+            let domainData = Data(decoded[17...])
+            guard let domain = String(data: domainData,
+                                      encoding: .utf8),
+                  isValidFakeTLSDomain(domain) else {
+                throw MTProtoError.invalidSecret(
+                    "ee FakeTLS secret 尾部不是合法伪装域名")
+            }
+            return MTProtoSecret(bytes: bytes, mode: .fakeTLS,
+                                 fakeTLSDomain: domain.lowercased())
         }
         throw MTProtoError.invalidSecret(
-            "应为 32 位 hex（或 dd 前缀 + 32 位 hex），"
+            "应为 32 位 hex（dd 前缀 + 32 位 hex，或 ee 前缀"
+            + " + 32 位 hex + hex 伪装域名），"
             + "实际长度 \(value.count)")
     }
 
@@ -145,6 +162,33 @@ public struct MTProtoSecret: Equatable, Sendable {
             index += 2
         }
         return out
+    }
+
+    /// FakeTLS 伪装域名校验：合法主机名（标签 1-63、字母数字
+    /// 与连字符、首尾非连字符、总长 <=253、至少一个点、末段
+    /// 非全数字以排除 IP 形态）。域名只作 SNI 比对，不解析。
+    static func isValidFakeTLSDomain(_ domain: String) -> Bool {
+        let host = domain.lowercased()
+        guard host.count >= 4, host.count <= 253,
+              host.contains("."),
+              !host.hasPrefix("."), !host.hasSuffix("."),
+              !host.hasPrefix("-"), !host.hasSuffix("-")
+        else { return false }
+        let labels = host.split(separator: ".",
+                                omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63,
+                  !label.hasPrefix("-"), !label.hasSuffix("-"),
+                  label.allSatisfy({ $0.isASCII
+                      && ($0.isLetter || $0.isNumber || $0 == "-") })
+            else { return false }
+        }
+        // 末段全数字视为 IP 形态，拒绝（SNI 不应填 IP）。
+        if labels.last?.allSatisfy({ $0.isNumber }) == true {
+            return false
+        }
+        return true
     }
 }
 
@@ -562,6 +606,422 @@ enum MTProtoObfuscated2 {
             secret: secret)
         return MTProtoClientInit(wire: wire, encryptor: encryptor,
                                  decryptor: decryptor)
+    }
+}
+
+// MARK: - FakeTLS（ee secret）
+//
+// 协议要点（Telegram FakeTLS / MTProxy 公开规范，mtg、
+// tdlib TlsInit 同口径；只参考协议事实自研实现）：
+// - 客户端发 TLS 1.3 形态 ClientHello（可分片在多个
+//   handshake 记录里），SNI = ee secret 里的伪装域名；
+//   ClientRandom 字段 = HMAC-SHA256(secret, 整条重构记录
+//   且 random 置零)，末 4 字节再 XOR 小端 Unix 时间戳。
+//   服务端重算 HMAC、XOR 回 random：前 28 字节须为零、
+//   末 4 字节解出时间戳须在容忍窗内（抗重放的一环；
+//   另一环是服务端对 session ID 的重放缓存，见 Tunnel）。
+// - 服务端回 ServerHello（random 置零、回显 session ID 与
+//   客户端首个非 GREASE cipher suite、supported_versions
+//   =TLS1.3、x25519 key_share 随机 32 字节）+ CCS 记录 +
+//   一条随机噪声 appdata 记录（模拟加密的证书 flight，
+//   必须恰好一条）；整段 flight 的 ServerHello random =
+//   HMAC-SHA256(secret, clientRandom || flight(random 置零))，
+//   客户端据此确认服务端持有 secret。
+// - 之后 Obfuscated2 流（首 64 字节 init 在内）封在
+//   appdata 记录（17 03 03）里；客户端首发 appdata 前
+//   先发一条 CCS 记录，解码端须跳过 CCS。
+// - 本地回环场景无主动探测回落：校验失败直接断开、不回
+//   任何字节（与 plain/dd 握手失败同口径），不把探测流量
+//   转发到真实伪装域名——回落需要对外监听与域名转发配置，
+//   超出 [MTProto] 本机服务端定位，明确不做。
+
+enum MTProtoFakeTLS {
+    /// ClientRandom 在重构记录中的偏移：
+    /// 记录头 5 + handshake 头 4 + client_version 2。
+    static let randomOffset = 11
+    static let randomLength = 32
+    /// ClientHello handshake 载荷上限（真实客户端约
+    /// 0.5-2KB；封顶防内存堆积，守隧道内存预算）。
+    static let maxClientHelloLength = 16 * 1024
+    /// appdata 记录载荷上限（客户端分片通常 <=16KB，
+    /// 放宽到 64KB-5 兼容大记录实现；单连接缓冲有界）。
+    static let maxRecordPayload = 64 * 1024 - 5
+    /// 时间戳容忍窗（秒）。mtg 默认 3 秒、teleproxy
+    /// 120 秒；本机客户端与隧道同时钟，取 120 秒兼容
+    /// 客户端时钟微偏，重放另有 session ID 缓存兜底。
+    static let timestampTolerance: TimeInterval = 120
+
+    struct ClientHelloInfo: Equatable {
+        let random: Data
+        let sessionID: Data
+        let cipherSuite: UInt16
+        let serverNames: [String]
+    }
+
+    /// 校验一条 ClientHello 的 handshake 载荷（已把分片
+    /// 记录拼回：01 + uint24 长度 + body）。依次查结构、
+    /// SNI 与伪装域名相等、HMAC、时间戳；任一失败抛
+    /// invalidHandshake（消息不含 secret/random 内容）。
+    static func validateClientHello(handshake: Data,
+                                    secret: MTProtoSecret,
+                                    now: Date = Date())
+        throws -> ClientHelloInfo {
+        guard secret.mode == .fakeTLS,
+              let domain = secret.fakeTLSDomain else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS 校验需要 ee secret")
+        }
+        let bytes = [UInt8](handshake)
+        guard bytes.count >= 4, bytes[0] == 0x01 else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS 首记录不是 ClientHello")
+        }
+        let bodyLength = Int(bytes[1]) << 16
+            | Int(bytes[2]) << 8 | Int(bytes[3])
+        guard bodyLength == bytes.count - 4,
+              bodyLength <= maxClientHelloLength else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS ClientHello 长度不符")
+        }
+        var cursor = 4
+        func take(_ count: Int) throws -> [UInt8] {
+            guard count >= 0, cursor + count <= bytes.count
+            else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS ClientHello 截断")
+            }
+            defer { cursor += count }
+            return Array(bytes[cursor..<cursor + count])
+        }
+        func takeU8() throws -> Int { Int(try take(1)[0]) }
+        func takeU16() throws -> Int {
+            let pair = try take(2)
+            return Int(pair[0]) << 8 | Int(pair[1])
+        }
+        let version = try take(2)
+        guard version[0] == 0x03 else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS ClientHello 版本不符")
+        }
+        let random = Data(try take(randomLength))
+        let sessionID = Data(try take(try takeU8()))
+        guard sessionID.count <= 32 else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS session ID 过长")
+        }
+        let cipherLength = try takeU16()
+        guard cipherLength >= 2, cipherLength % 2 == 0 else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS cipher suites 不符")
+        }
+        let ciphers = try take(cipherLength)
+        var cipherSuite: UInt16?
+        for index in stride(from: 0, to: ciphers.count, by: 2) {
+            let suite = UInt16(ciphers[index]) << 8
+                | UInt16(ciphers[index + 1])
+            // 跳过 GREASE（0x?a?a），真实服务端不会选它。
+            if suite & 0x0F0F != 0x0A0A {
+                cipherSuite = suite
+                break
+            }
+        }
+        guard let cipherSuite else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS 无可用 cipher suite")
+        }
+        _ = try take(try takeU8())  // compression methods
+        var serverNames: [String] = []
+        if cursor < bytes.count {
+            let extensionsLength = try takeU16()
+            guard cursor + extensionsLength == bytes.count
+            else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS extensions 长度不符")
+            }
+            while cursor < bytes.count {
+                let extType = try takeU16()
+                let extLength = try takeU16()
+                let extData = try take(extLength)
+                if extType == 0 {
+                    serverNames = try parseServerNames(extData)
+                }
+            }
+        }
+        let expected = domain.lowercased()
+        guard serverNames.contains(where: {
+            $0.lowercased().trimmingCharacters(
+                in: CharacterSet(charactersIn: ".")) == expected
+        }) else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS SNI 与伪装域名不符")
+        }
+        // HMAC over 重构单记录（random 置零）：分片与否
+        // 口径一致，与客户端计算方式相同。
+        var record = Data([0x16, 0x03, 0x01])
+        let recordLength = handshake.count
+        record.append(UInt8(recordLength >> 8))
+        record.append(UInt8(recordLength & 0xFF))
+        record += handshake
+        record.replaceSubrange(
+            randomOffset..<randomOffset + randomLength,
+            with: Data(count: randomLength))
+        let mac = hmacSHA256(key: secret.bytes, data: record)
+        var diff = [UInt8](repeating: 0, count: randomLength)
+        for index in 0..<randomLength {
+            diff[index] = mac[index] ^ random[index]
+        }
+        guard diff[..<randomLength - 4]
+            .allSatisfy({ $0 == 0 }) else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS HMAC 校验失败（secret 可能错误）")
+        }
+        let timestamp = UInt32(diff[28])
+            | UInt32(diff[29]) << 8
+            | UInt32(diff[30]) << 16
+            | UInt32(diff[31]) << 24
+        let skew = abs(now.timeIntervalSince1970
+                       - TimeInterval(timestamp))
+        guard skew <= timestampTolerance else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS 时间戳超出容忍窗（客户端时钟偏差过大）")
+        }
+        return ClientHelloInfo(random: random,
+                               sessionID: sessionID,
+                               cipherSuite: cipherSuite,
+                               serverNames: serverNames)
+    }
+
+    /// 解析 SNI extension：list 长度 + 条目（类型 0 +
+    /// 长度 + 主机名）。结构不符抛错，不猜测修复。
+    private static func parseServerNames(_ data: [UInt8])
+        throws -> [String] {
+        var cursor = 0
+        func take(_ count: Int) throws -> [UInt8] {
+            guard count >= 0, cursor + count <= data.count
+            else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS SNI 截断")
+            }
+            defer { cursor += count }
+            return Array(data[cursor..<cursor + count])
+        }
+        func takeU16() throws -> Int {
+            let pair = try take(2)
+            return Int(pair[0]) << 8 | Int(pair[1])
+        }
+        let listLength = try takeU16()
+        guard cursor + listLength == data.count else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS SNI 长度不符")
+        }
+        var names: [String] = []
+        while cursor < data.count {
+            let nameType = try take(1)[0]
+            let nameLength = try takeU16()
+            let nameBytes = try take(nameLength)
+            if nameType == 0 {
+                guard let name = String(bytes: nameBytes,
+                                        encoding: .utf8),
+                      !name.isEmpty else {
+                    throw MTProtoError.invalidHandshake(
+                        "FakeTLS SNI 主机名无效")
+                }
+                names.append(name)
+            }
+        }
+        return names
+    }
+
+    /// 构造服务端 flight：ServerHello + CCS + 一条噪声
+    /// appdata 记录，ServerHello random 填 HMAC。
+    /// keyShare/noise 由调用方注入随机材料（便于单测
+    /// 确定性）；noise 长度建议 2500-4700 模拟证书
+    /// flight 大小。sessionID 过长时截到 32（客户端
+    /// 校验已保证 <=32，此处防御）。
+    static func makeServerFlight(secret: MTProtoSecret,
+                                 hello: ClientHelloInfo,
+                                 keyShare: Data,
+                                 noise: Data) -> Data {
+        let sessionID = Data(hello.sessionID.prefix(32))
+        var body = Data([0x03, 0x03])
+        body += Data(count: randomLength)
+        body.append(UInt8(sessionID.count))
+        body += sessionID
+        body.append(UInt8(hello.cipherSuite >> 8))
+        body.append(UInt8(hello.cipherSuite & 0xFF))
+        // compression=0；extensions：supported_versions
+        // (TLS1.3) + key_share(x25519, 32 字节)。
+        body += Data([
+            0x00,
+            0x00, 0x2E,
+            0x00, 0x2B, 0x00, 0x02, 0x03, 0x04,
+            0x00, 0x33, 0x00, 0x24, 0x00, 0x1D, 0x00, 0x20,
+        ])
+        var share = Data(keyShare.prefix(32))
+        if share.count < 32 {
+            share += Data(count: 32 - share.count)
+        }
+        body += share
+        var flight = Data([0x16, 0x03, 0x03])
+        let handshakeLength = body.count + 4
+        flight.append(UInt8(handshakeLength >> 8))
+        flight.append(UInt8(handshakeLength & 0xFF))
+        flight.append(0x02)
+        flight.append(UInt8(body.count >> 16))
+        flight.append(UInt8(body.count >> 8))
+        flight.append(UInt8(body.count & 0xFF))
+        flight += body
+        flight += Data([0x14, 0x03, 0x03, 0x00, 0x01, 0x01])
+        flight += appDataRecord(noise)
+        let mac = hmacSHA256(key: secret.bytes,
+                             data: hello.random + flight)
+        flight.replaceSubrange(
+            randomOffset..<randomOffset + randomLength,
+            with: mac)
+        return flight
+    }
+
+    /// 一条 appdata 记录（调用方保证 payload 不超上限；
+    /// 超限时截断防御，正常路径由分片保证不触发）。
+    static func appDataRecord(_ payload: Data) -> Data {
+        let body = Data(payload.prefix(maxRecordPayload))
+        var record = Data([0x17, 0x03, 0x03,
+                           UInt8(body.count >> 8),
+                           UInt8(body.count & 0xFF)])
+        record += body
+        return record
+    }
+
+    /// 把载荷按记录上限分片成 appdata 记录串。
+    static func appDataRecords(_ payload: Data) -> Data {
+        var out = Data()
+        var offset = 0
+        let chunkSize = 16 * 1024 - 5
+        while offset < payload.count {
+            let end = min(offset + chunkSize, payload.count)
+            out += appDataRecord(Data(payload[offset..<end]))
+            offset = end
+        }
+        return out
+    }
+
+    static func hmacSHA256(key: Data, data: Data) -> Data {
+        let mac = HMAC<SHA256>.authenticationCode(
+            for: data, using: SymmetricKey(data: key))
+        return Data(mac)
+    }
+
+    /// 构造客户端 ClientHello（单测/自检用，形态与
+    /// Telegram 客户端同口径：SNI + supported_versions
+    /// + key_share，random 填 HMAC^时间戳）。返回整条
+    /// 记录字节。
+    static func makeClientHello(secret: MTProtoSecret,
+                                sessionID: Data,
+                                keyShare: Data,
+                                timestamp: UInt32) -> Data {
+        let domain = secret.fakeTLSDomain ?? ""
+        var body = Data([0x03, 0x03])
+        body += Data(count: randomLength)
+        let sid = Data(sessionID.prefix(32))
+        body.append(UInt8(sid.count))
+        body += sid
+        // cipher suites: TLS_AES_128_GCM_SHA256 + ECDHE
+        body += Data([0x00, 0x04, 0x13, 0x01, 0xC0, 0x2F])
+        body += Data([0x01, 0x00])  // compression: null
+        var extensions = Data()
+        let name = [UInt8](domain.utf8)
+        var sni = Data([0x00])
+        sni.append(UInt8(name.count >> 8))
+        sni.append(UInt8(name.count & 0xFF))
+        sni += Data(name)
+        extensions += Data([0x00, 0x00])
+        let sniExtLength = sni.count + 2
+        extensions.append(UInt8(sniExtLength >> 8))
+        extensions.append(UInt8(sniExtLength & 0xFF))
+        extensions.append(UInt8(sni.count >> 8))
+        extensions.append(UInt8(sni.count & 0xFF))
+        extensions += sni
+        // supported_versions: TLS1.3
+        extensions += Data([0x00, 0x2B, 0x00, 0x03,
+                            0x02, 0x03, 0x04])
+        // key_share: x25519
+        var share = Data(keyShare.prefix(32))
+        if share.count < 32 {
+            share += Data(count: 32 - share.count)
+        }
+        extensions += Data([0x00, 0x33, 0x00, 0x26,
+                            0x00, 0x24, 0x00, 0x1D, 0x00, 0x20])
+        extensions += share
+        body.append(UInt8(extensions.count >> 8))
+        body.append(UInt8(extensions.count & 0xFF))
+        body += extensions
+        var record = Data([0x16, 0x03, 0x01])
+        let handshakeLength = body.count + 4
+        record.append(UInt8(handshakeLength >> 8))
+        record.append(UInt8(handshakeLength & 0xFF))
+        record.append(0x01)
+        record.append(UInt8(body.count >> 16))
+        record.append(UInt8(body.count >> 8))
+        record.append(UInt8(body.count & 0xFF))
+        record += body
+        var mac = [UInt8](hmacSHA256(key: secret.bytes,
+                                     data: record))
+        for index in 0..<4 {
+            mac[randomLength - 4 + index] ^=
+                UInt8(timestamp >> (8 * index) & 0xFF)
+        }
+        record.replaceSubrange(
+            randomOffset..<randomOffset + randomLength,
+            with: Data(mac))
+        return record
+    }
+}
+
+/// FakeTLS appdata 记录解码器（纯状态机）：喂入原始字节，
+/// 吐出完整 appdata 载荷；跳过 CCS 记录；其余记录类型/
+/// 版本/超长一律抛错。缓冲有界（一条最大记录 + 头）。
+struct MTProtoFakeTLSRecordDecoder {
+    private var buffer = Data()
+    /// 已缓冲未消费字节数（EOF 时非零表示记录截断）。
+    var bufferedCount: Int { buffer.count }
+
+    mutating func append(_ chunk: Data) throws -> [Data] {
+        buffer += chunk
+        var payloads: [Data] = []
+        while buffer.count >= 5 {
+            let header = [UInt8](buffer.prefix(5))
+            let length = Int(header[3]) << 8 | Int(header[4])
+            guard length <= MTProtoFakeTLS.maxRecordPayload
+            else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS appdata 记录过长")
+            }
+            guard buffer.count >= 5 + length else { break }
+            let payload = Data(buffer[5..<5 + length])
+            buffer = Data(buffer.dropFirst(5 + length))
+            switch header[0] {
+            case 0x17:  // application_data
+                guard header[1] == 0x03, header[2] == 0x03
+                else {
+                    throw MTProtoError.invalidHandshake(
+                        "FakeTLS appdata 版本不符")
+                }
+                if !payload.isEmpty { payloads.append(payload) }
+            case 0x14:  // change_cipher_spec（客户端首发）
+                guard payload == Data([0x01]) else {
+                    throw MTProtoError.invalidHandshake(
+                        "FakeTLS CCS 记录不符")
+                }
+            default:
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS 记录类型不符")
+            }
+        }
+        if buffer.count > MTProtoFakeTLS.maxRecordPayload + 5 {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS 记录缓冲超限")
+        }
+        return payloads
     }
 }
 

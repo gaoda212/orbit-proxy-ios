@@ -62,7 +62,7 @@ struct SettingsView: View {
                             certificateAutomationSection
                         }
                     }
-                    hubLink("数据", subtitle: "备份与恢复、延迟数据",
+                    hubLink("数据", subtitle: "备份与恢复、请求捕获过滤、延迟数据",
                             systemImage: "externaldrive.fill", tint: .blue) {
                         subpage("数据") { dataSection }
                     }
@@ -322,6 +322,15 @@ struct SettingsView: View {
     private var dataSection: some View {
         Section {
             NavigationLink {
+                CaptureSettingsView()
+            } label: {
+                settingsEntryLabel(
+                    "请求捕获过滤",
+                    subtitle: "capture 过滤与 always-capture",
+                    systemImage: "line.3.horizontal.decrease.circle",
+                    tint: .orange)
+            }
+            NavigationLink {
                 BackupSettingsView()
             } label: {
                 settingsEntryLabel(
@@ -388,6 +397,130 @@ struct SettingsView: View {
                         ? OrbitTheme.warning : .secondary)
             }
         }
+    }
+}
+
+/// 请求捕获过滤设置：与 LocalAPI /v1/capture/filters
+/// 同一组 App Group 键，隧道记录路径消费
+/// （CaptureFilterSettings 语义）。规则参数
+/// always-capture 命中的连接强制记录，不受此处
+/// 过滤与 capture 总开关影响。
+struct CaptureSettingsView: View {
+    @State private var scope = "in-memory"
+    @State private var type = "off"
+    @State private var keywordsText = ""
+    @State private var disabledText = ""
+    @State private var pattern = ""
+    @State private var message: String?
+
+    private var defaults: UserDefaults? {
+        UserDefaults(suiteName: SharedConstants.appGroup)
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("范围 scope", selection: $scope) {
+                    Text("记录（in-memory）").tag("in-memory")
+                    Text("不记录（off）").tag("off")
+                }
+                Picker("过滤类型 type", selection: $type) {
+                    Text("全部记录（含 body）").tag("off")
+                    Text("只记元数据（剥 body）")
+                        .tag("metadata")
+                    Text("关键词命中才记录").tag("keywords")
+                    Text("正则命中才记录").tag("pattern")
+                    Text("不记录").tag("none")
+                }
+            } header: {
+                OrbitSectionHeader(
+                    title: "捕获过滤",
+                    systemImage:
+                        "line.3.horizontal.decrease.circle",
+                    tint: .orange)
+            } footer: {
+                Text("过滤作用于请求记录与累计流量；"
+                     + "命中规则带 always-capture 参数的"
+                     + "连接始终强制记录（含 body）。")
+            }
+            Section {
+                TextField("关键词（逗号分隔）",
+                          text: $keywordsText)
+                    .autocorrectionDisabled()
+                TextField("排除关键词（逗号分隔）",
+                          text: $disabledText)
+                    .autocorrectionDisabled()
+                TextField("正则 pattern", text: $pattern)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .font(.system(.footnote,
+                                  design: .monospaced))
+            } header: {
+                OrbitSectionHeader(title: "匹配条件",
+                                   systemImage: "text.magnifyingglass",
+                                   tint: .teal)
+            } footer: {
+                Text("匹配对象为 主机 + 命中规则 + 策略，"
+                     + "不分大小写；排除关键词优先于"
+                     + "放行条件。")
+            }
+            Section {
+                Button("保存") { save() }.bold()
+                if let message {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .orbitListStyle(accent: .orange)
+        .navigationTitle("请求捕获过滤")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear(perform: load)
+    }
+
+    private func load() {
+        let settings = CaptureFilterSettings.load(
+            defaults: defaults)
+        scope = settings.scope == "off"
+            || settings.scope == "none" ? "off" : "in-memory"
+        type = ["off", "metadata", "keywords",
+                "pattern", "none"].contains(
+                    settings.type.lowercased())
+            ? settings.type.lowercased() : "off"
+        keywordsText = settings.keywords
+            .joined(separator: ", ")
+        disabledText = settings.disabledKeywords
+            .joined(separator: ", ")
+        pattern = settings.pattern
+    }
+
+    private func save() {
+        let trimmedPattern = pattern.trimmingCharacters(
+            in: .whitespaces)
+        if type == "pattern", !trimmedPattern.isEmpty,
+           (try? NSRegularExpression(
+               pattern: trimmedPattern)) == nil {
+            message = "pattern 不是合法正则，未保存。"
+            return
+        }
+        func list(_ text: String) -> [String] {
+            Array(text.split(whereSeparator: {
+                $0 == "," || $0 == "\n"
+            }).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }.filter { !$0.isEmpty }.prefix(128))
+        }
+        defaults?.set(scope, forKey: "orbit.capture.scope")
+        defaults?.set(type, forKey: "orbit.capture.type")
+        defaults?.set(list(keywordsText),
+                      forKey: "orbit.capture.keywords")
+        defaults?.set(list(disabledText),
+                      forKey:
+                        "orbit.capture.disabledKeywords")
+        defaults?.set(trimmedPattern,
+                      forKey: "orbit.capture.pattern")
+        message = "已保存，运行中的隧道约 2 秒内生效。"
     }
 }
 
@@ -968,8 +1101,8 @@ struct AboutView: View {
         Section {
             Text("TCP 走系统 HTTP/HTTPS 代理与 Rust tun2socks TUN 内核"
                  + "（[General] tun2socks=false 可关，关后不经系统代理的 TCP 被丢弃）；"
-                 + "UDP 做 TUN 包级中继。Snell v6 default 与 ShadowQUIC 无公开规范，"
-                 + "为实验性/明确报错，不冒充完整实现。")
+                 + "UDP 做 TUN 包级中继。Snell v6 三 mode 与 ShadowQUIC JLS "
+                 + "已与官方服务端实测互通；真机吞吐/耗电/内存仍待实测。")
                 .font(.footnote).foregroundStyle(.secondary)
             Text("测速默认 TCP 握手延迟，可在「设置 > 连接与测速」切换为经代理 HTTP（generate_204）全程延迟。")
                 .font(.footnote).foregroundStyle(.secondary)

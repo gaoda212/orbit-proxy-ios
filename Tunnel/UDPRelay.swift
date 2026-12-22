@@ -680,7 +680,7 @@ final class UDPRelay {
             logger.log(category: "reject",
                        "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
             return
-        case .http, .https, .ssh, .shadowquic, .naive,
+        case .http, .https, .ssh, .naive,
              .socks5TLS:
             // socks5-tls UDP 未实现：提前 unsupported，
             // 不进 makeSession 每包抛错重试（负缓存）。
@@ -702,7 +702,7 @@ final class UDPRelay {
         case .direct, .socks5, .ss, .trojan, .vless,
              .vmess, .hysteria2, .tuic, .snell, .wireguard,
              .tailscale, .trusttunnel, .anytls, .h2Connect,
-             .masque, .ssr:
+             .masque, .ssr, .shadowquic:
             break
         }
         // 节点参数 udp-relay/udp=false 表示该节点不中继 UDP，
@@ -930,7 +930,7 @@ final class UDPRelay {
                     targetPort: targetPort, logger: logger,
                     onPayload: onPayload, onFailure: onFailure)
             }
-        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel, .masque:
+        case .hysteria2, .tuic, .snell, .wireguard, .tailscale, .trusttunnel, .masque, .shadowquic:
             session = try RustQUICUDPSession(node: node,
                                              targetHost: targetHost,
                                              targetPort: targetPort,
@@ -1695,6 +1695,11 @@ final class PacketFlowPump {
         tcpBridge?.onPacket = { [weak self] packet, family in
             self?.enqueueWrite(packet: packet, family: family)
         }
+        // tun2socks 批量回包：一轮 pump 的回包整批入队，
+        // 一次加锁替代逐包回调 + 逐包加锁。
+        tcpBridge?.onPackets = { [weak self] packets in
+            self?.enqueueWriteBatch(packets)
+        }
         relay.start()
         tcpBridge?.start()
         readLoop()
@@ -1709,6 +1714,7 @@ final class PacketFlowPump {
         guard wasRunning else { return }
         relay.onResponsePacket = nil
         tcpBridge?.onPacket = nil
+        tcpBridge?.onPackets = nil
         // 已接受的待写包先落 TUN 再拆组件（与逐包写
         // 时「已生成即已写」语义一致）。
         flushWrites()
@@ -1730,6 +1736,33 @@ final class PacketFlowPump {
             family == AF_INET6
                 ? Self.ipv6Protocol : Self.ipv4Protocol)
         pendingWriteBytes += packet.count
+        let full = pendingWritePackets.count
+                >= Self.maxPendingWritePackets
+            || pendingWriteBytes >= Self.maxPendingWriteBytes
+        let shouldSchedule = !writeFlushScheduled && !full
+        if shouldSchedule { writeFlushScheduled = true }
+        writeLock.unlock()
+        if full {
+            flushWrites()
+        } else if shouldSchedule {
+            writeQueue.async { [weak self] in
+                self?.flushWrites()
+            }
+        }
+    }
+
+    /// 整批入待写队列（tun2socks 批量回包）：一次加锁
+    /// 追加全部包，flush 规则与逐包入队一致。
+    private func enqueueWriteBatch(_ packets: [(Data, Int32)]) {
+        guard isRunning, !packets.isEmpty else { return }
+        writeLock.lock()
+        for (packet, family) in packets {
+            pendingWritePackets.append(packet)
+            pendingWriteProtocols.append(
+                family == AF_INET6
+                    ? Self.ipv6Protocol : Self.ipv4Protocol)
+            pendingWriteBytes += packet.count
+        }
         let full = pendingWritePackets.count
                 >= Self.maxPendingWritePackets
             || pendingWriteBytes >= Self.maxPendingWriteBytes

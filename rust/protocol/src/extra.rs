@@ -1,7 +1,8 @@
 //! AnyTLS v2 / h2-connect（HTTP/2 CONNECT + CONNECT-UDP）/
 //! Naive（naive+https HTTP/2、naive+quic HTTP/3）/ SSR
-//! （origin/auth_sha1_v4/auth_aes128_* + plain/http_simple/
-//! http_post）的 Rust 客户端（自 Swift ExtraProtocols 迁移，
+//! （origin/auth_sha1_v4/auth_aes128_*/auth_chain_a/b +
+//! plain/http_simple/http_post/tls1.2_ticket_auth/
+//! tls1.2_ticket_fastauth）的 Rust 客户端（自 Swift ExtraProtocols 迁移，
 //! 与真实服务端互通验证见 docs/interop-testing.md）。
 //!
 //! 与旧 Swift 实现的差异（均为实测发现的真 bug 修复，Swift
@@ -1724,11 +1725,13 @@ async fn anytls_open_udp(
 // 线格式按 ShadowsocksR 公开协议行为独立实现（参考实现
 // Apache-2.0，仅核对字段布局，未搬代码）：
 // - protocol（明文层，加密前/解密后）：origin /
-//   auth_sha1_v4 / auth_aes128_md5 / auth_aes128_sha1。
+//   auth_sha1_v4 / auth_aes128_md5 / auth_aes128_sha1 /
+//   auth_chain_a / auth_chain_b。
 // - obfs（传输层，加密后）：plain / http_simple / http_post
-//   （首包头数据 %xx 编码进请求行，响应剥 HTTP 头）。
-// auth_chain_* / tls1.2_ticket_auth / random_head 未实现，
-// 配置校验明确报错。
+//   （首包头数据 %xx 编码进请求行，响应剥 HTTP 头）/
+//   tls1.2_ticket_auth / tls1.2_ticket_fastauth（伪 TLS1.2
+//   session-ticket 握手 + appdata 记录分帧）。
+// random_head 及未知组合未实现，配置校验明确报错。
 
 fn ssr_normalize(raw: &str, default: &str) -> String {
     let value = if raw.is_empty() { default } else { raw };
@@ -1793,6 +1796,25 @@ fn ssr_transform(
             false,
             cfg.ssr_protocol_param.clone(),
         )))),
+        "auth_chain_a" | "auth_chain_b" => {
+            // overhead = protocol 4 + obfs（tls 类 5、其余 0），
+            // 与服务端 server_info.overhead 同口径；auth 头与
+            // auth_chain_b 填充长度都依赖它。
+            let obfs = ssr_normalize(&cfg.ssr_obfs, "plain");
+            let obfs_overhead = if matches!(
+                obfs.as_str(),
+                "tls1.2_ticket_auth" | "tls1.2_ticket_fastauth"
+            ) {
+                5
+            } else {
+                0
+            };
+            Ok(Some(Box::new(AuthChain::new(
+                proto == "auth_chain_b",
+                cfg.ssr_protocol_param.clone(),
+                4 + obfs_overhead,
+            ))))
+        }
         other => Err(format!("SSR protocol={other} 未实现")),
     }
 }
@@ -1807,6 +1829,14 @@ async fn ssr_connect(
     let raw = crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
     let transport: BoxStream = match obfs.as_str() {
         "plain" => raw,
+        "tls1.2_ticket_auth" | "tls1.2_ticket_fastauth" => {
+            tls_ticket_wrap(
+                raw,
+                cfg,
+                obfs == "tls1.2_ticket_fastauth",
+            )
+            .await?
+        }
         "http_simple" | "http_post" => {
             let (read, write) = tokio::io::split(raw);
             let read_half = HttpObfsReadHalf {
@@ -2496,6 +2526,993 @@ impl crate::shadowsocks::PlainTransform for AuthAes128 {
     }
 }
 
+// MARK: SSR auth_chain_a / auth_chain_b
+//
+// 线格式（ShadowsocksR 公开协议行为，Apache-2.0 参考实现
+// 仅核对字段布局，未搬代码）：
+// - 首包 auth 头 36B：check_head(4 随机 +
+//   HMAC-MD5(iv+key, check_head)[:8]) + uid^HMAC[8..12](4) +
+//   AES-128-CBC(iv=0, key=EVP(base64(user_key)+salt,16))
+//   加密的 [time LE | client_id | connection_id |
+//   overhead u16 LE | 0 u16](16) +
+//   HMAC-MD5(user_key, uid_enc+ct)[:4]。
+//   user_key：protocol_param=uid:key 时为 key 原文
+//   （TCP 形态），否则主密钥；salt 为插件名。
+// - 数据帧：[len^u16LE(last_hash[14..16]) LE |
+//   随机填充与 RC4 密文交错（填充长/插入点由
+//   xorshift128+ 以 last_hash+明文长为种子确定性派生，
+//   双端各自复算）| HMAC-MD5(user_key+pack_id LE,
+//   帧头+帧体)[:2]]，该 HMAC 全文成为下一帧 last_hash
+//   （链式认证，pack_id 自 1 递增）。RC4 密钥为
+//   EVP(base64(user_key)+base64(首包 last_client_hash),16)，
+//   收发两条独立 keystream（同密钥）。
+// - 服务端首帧明文前置 tcp_mss u16 LE，客户端剥除。
+// - auth_chain_b 与 a 的差异仅 salt 与填充长算法
+//   （以主密钥派生的两张尺寸表对齐帧长）。
+// - UDP 形态：RC4(明文)+随机填充+authdata(3)+
+//   uid^HMAC[:4] + HMAC-MD5(user_key, 全包)[:1]；
+//   UDP user_key 为 md5(key)（与 TCP 原文不同，参考
+//   实现即如此），回程 authdata 为 7 字节。
+
+/// xorshift128+（auth_chain 填充派生专用 PRNG，种子与
+/// 步进与参考实现逐位一致，否则双端填充长对不上）。
+struct XorShift128Plus {
+    v0: u64,
+    v1: u64,
+}
+
+impl XorShift128Plus {
+    fn new() -> Self {
+        Self { v0: 0, v1: 0 }
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.v0;
+        let y = self.v1;
+        self.v0 = y;
+        x ^= (x & ((1u64 << 41) - 1)) << 23;
+        x ^= y ^ (x >> 17) ^ (y >> 26);
+        self.v1 = x;
+        x.wrapping_add(y)
+    }
+    fn init_from_bin(&mut self, bin: &[u8]) {
+        let mut seed = [0u8; 16];
+        let take = bin.len().min(16);
+        seed[..take].copy_from_slice(&bin[..take]);
+        self.v0 = u64::from_le_bytes(seed[0..8].try_into().unwrap());
+        self.v1 = u64::from_le_bytes(seed[8..16].try_into().unwrap());
+    }
+    fn init_from_bin_len(&mut self, bin: &[u8], length: usize) {
+        let mut seed = [0u8; 16];
+        let take = bin.len().min(16);
+        seed[..take].copy_from_slice(&bin[..take]);
+        seed[0..2].copy_from_slice(&(length as u16).to_le_bytes());
+        self.v0 = u64::from_le_bytes(seed[0..8].try_into().unwrap());
+        self.v1 = u64::from_le_bytes(seed[8..16].try_into().unwrap());
+        for _ in 0..4 {
+            self.next();
+        }
+    }
+}
+
+/// RC4 流（auth_chain 内层；收发各一份状态）。
+struct Rc4Stream {
+    state: [u8; 256],
+    i: usize,
+    j: usize,
+}
+
+impl Rc4Stream {
+    fn new(key: &[u8]) -> Self {
+        let mut state = [0u8; 256];
+        for (i, slot) in state.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        let mut j = 0usize;
+        for i in 0..256 {
+            j = (j + state[i] as usize
+                + key[i % key.len()] as usize)
+                & 0xFF;
+            state.swap(i, j);
+        }
+        Self { state, i: 0, j: 0 }
+    }
+    fn process(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        for byte in out.iter_mut() {
+            self.i = (self.i + 1) & 0xFF;
+            self.j = (self.j + self.state[self.i] as usize) & 0xFF;
+            self.state.swap(self.i, self.j);
+            let sum = (self.state[self.i] as usize
+                + self.state[self.j] as usize)
+                & 0xFF;
+            *byte ^= self.state[sum];
+        }
+        out
+    }
+}
+
+struct AuthChain {
+    variant_b: bool,
+    protocol_param: String,
+    overhead: u16,
+    key: Vec<u8>,
+    iv: Vec<u8>,
+    user_key: Option<Vec<u8>>,
+    user_id: Option<[u8; 4]>,
+    sent_header: bool,
+    recv_buf: Vec<u8>,
+    pack_id: u32,
+    recv_id: u32,
+    last_client_hash: [u8; 16],
+    last_server_hash: [u8; 16],
+    rc4_enc: Option<Rc4Stream>,
+    rc4_dec: Option<Rc4Stream>,
+    client_id: [u8; 4],
+    connection_id: u32,
+    data_size_list: Vec<usize>,
+    data_size_list2: Vec<usize>,
+}
+
+impl AuthChain {
+    fn new(
+        variant_b: bool,
+        protocol_param: String,
+        overhead: u16,
+    ) -> Self {
+        let mut client_id = [0u8; 4];
+        client_id.copy_from_slice(&crate::random_bytes(4));
+        let conn = crate::random_bytes(4);
+        Self {
+            variant_b,
+            protocol_param,
+            overhead,
+            key: Vec::new(),
+            iv: Vec::new(),
+            user_key: None,
+            user_id: None,
+            sent_header: false,
+            recv_buf: Vec::new(),
+            pack_id: 1,
+            recv_id: 1,
+            last_client_hash: [0; 16],
+            last_server_hash: [0; 16],
+            rc4_enc: None,
+            rc4_dec: None,
+            client_id,
+            connection_id: u32::from_le_bytes([
+                conn[0], conn[1], conn[2], conn[3],
+            ]) & 0x00FF_FFFF,
+            data_size_list: Vec::new(),
+            data_size_list2: Vec::new(),
+        }
+    }
+
+    fn salt(&self) -> &'static [u8] {
+        if self.variant_b {
+            b"auth_chain_b"
+        } else {
+            b"auth_chain_a"
+        }
+    }
+
+    /// auth_chain_b 尺寸表：以主密钥为种子派生（双端一致）。
+    fn init_data_size(&mut self) {
+        if !self.variant_b {
+            return;
+        }
+        let mut random = XorShift128Plus::new();
+        random.init_from_bin(&self.key);
+        let list_len = (random.next() % 8 + 4) as usize;
+        self.data_size_list = (0..list_len)
+            .map(|_| (random.next() % 2340 % 2040 % 1440) as usize)
+            .collect();
+        self.data_size_list.sort_unstable();
+        let list_len2 = (random.next() % 16 + 8) as usize;
+        self.data_size_list2 = (0..list_len2)
+            .map(|_| (random.next() % 2340 % 2040 % 1440) as usize)
+            .collect();
+        self.data_size_list2.sort_unstable();
+    }
+
+    fn rnd_data_len(
+        &self,
+        buf_size: usize,
+        last_hash: &[u8; 16],
+        random: &mut XorShift128Plus,
+    ) -> usize {
+        if self.variant_b {
+            if buf_size >= 1440 {
+                return 0;
+            }
+            random.init_from_bin_len(last_hash, buf_size);
+            for list in [&self.data_size_list, &self.data_size_list2] {
+                if list.is_empty() {
+                    continue;
+                }
+                let pos = list
+                    .partition_point(|v| *v < buf_size + self.overhead as usize);
+                let final_pos =
+                    pos + (random.next() % list.len() as u64) as usize;
+                if final_pos < list.len() {
+                    return list[final_pos]
+                        - buf_size
+                        - self.overhead as usize;
+                }
+                if std::ptr::eq(list, &self.data_size_list2)
+                    && final_pos < pos + list.len() - 1
+                {
+                    return 0;
+                }
+            }
+        } else {
+            if buf_size > 1440 {
+                return 0;
+            }
+            random.init_from_bin_len(last_hash, buf_size);
+        }
+        if buf_size > 1300 {
+            (random.next() % 31) as usize
+        } else if buf_size > 900 {
+            (random.next() % 127) as usize
+        } else if buf_size > 400 {
+            (random.next() % 521) as usize
+        } else {
+            (random.next() % 1021) as usize
+        }
+    }
+
+    fn udp_rnd_data_len(
+        last_hash: &[u8; 16],
+        random: &mut XorShift128Plus,
+    ) -> usize {
+        random.init_from_bin(last_hash);
+        (random.next() % 127) as usize
+    }
+
+    /// 填充交错：随机填充中插入密文，插入点由同一 PRNG
+    /// 状态续算（rnd_data_len 已消费若干步）。
+    fn rnd_data(
+        &self,
+        buf: &[u8],
+        last_hash: &[u8; 16],
+        random: &mut XorShift128Plus,
+    ) -> Vec<u8> {
+        let rand_len = self.rnd_data_len(buf.len(), last_hash, random);
+        if rand_len == 0 {
+            return buf.to_vec();
+        }
+        let start = if buf.is_empty() {
+            0
+        } else {
+            ((random.next() % 8_589_934_609) % rand_len as u64)
+                as usize
+        };
+        let padding = crate::random_bytes(rand_len);
+        let mut out = Vec::with_capacity(rand_len + buf.len());
+        out.extend_from_slice(&padding[..start]);
+        out.extend_from_slice(buf);
+        out.extend_from_slice(&padding[start..]);
+        out
+    }
+
+    /// 组一帧数据（client_dir=true 为客户端->服务端，
+    /// 用 last_client_hash/pack_id/rc4_enc；false 仅单测
+    /// 模拟服务端帧）。
+    fn pack_data(&mut self, buf: &[u8], client_dir: bool) -> Vec<u8> {
+        let user_key = self.user_key.clone().unwrap_or_default();
+        let (last_hash, pack_id) = if client_dir {
+            (self.last_client_hash, self.pack_id)
+        } else {
+            (self.last_server_hash, self.pack_id)
+        };
+        let encrypted = if client_dir {
+            self.rc4_enc
+                .as_mut()
+                .expect("auth_chain rc4 未初始化")
+                .process(buf)
+        } else {
+            self.rc4_dec
+                .as_mut()
+                .expect("auth_chain rc4 未初始化")
+                .process(buf)
+        };
+        let mut random = XorShift128Plus::new();
+        let data = self.rnd_data(&encrypted, &last_hash, &mut random);
+        let length = (buf.len() as u16)
+            ^ u16::from_le_bytes([last_hash[14], last_hash[15]]);
+        let mut frame = length.to_le_bytes().to_vec();
+        frame.extend_from_slice(&data);
+        let mut mac_key = user_key;
+        mac_key.extend_from_slice(&pack_id.to_le_bytes());
+        let hash = crate::shadowsocks::hmac_md5(&mac_key, &frame);
+        frame.extend_from_slice(&hash[..2]);
+        if client_dir {
+            self.last_client_hash = hash;
+        } else {
+            self.last_server_hash = hash;
+        }
+        self.pack_id = self.pack_id.wrapping_add(1);
+        frame
+    }
+
+    fn pack_auth_data(&mut self, buf: &[u8]) -> Vec<u8> {
+        // protocol_param=uid:key（多用户）：user_key 为 key
+        // 原文；解析失败按单用户（随机 uid + 主密钥）。
+        let mut uid = {
+            let bytes = crate::random_bytes(4);
+            [bytes[0], bytes[1], bytes[2], bytes[3]]
+        };
+        if let Some((uid_raw, key_raw)) =
+            self.protocol_param.split_once(':')
+        {
+            if let Ok(parsed) = uid_raw.trim().parse::<u32>() {
+                uid = parsed.to_le_bytes();
+                // key 取冒号后首段（与参考实现 split 一致）。
+                let key_part =
+                    key_raw.split(':').next().unwrap_or_default();
+                self.user_key = Some(key_part.as_bytes().to_vec());
+            }
+        }
+        if self.user_key.is_none() {
+            self.user_key = Some(self.key.clone());
+        }
+        let user_key = self.user_key.clone().unwrap_or_default();
+        self.user_id = Some(uid);
+
+        let check_head = crate::random_bytes(4);
+        let mut mac_key = self.iv.clone();
+        mac_key.extend_from_slice(&self.key);
+        self.last_client_hash =
+            crate::shadowsocks::hmac_md5(&mac_key, &check_head);
+        let mut out = check_head;
+        out.extend_from_slice(&self.last_client_hash[..8]);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let mut auth_plain = [0u8; 16];
+        auth_plain[0..4].copy_from_slice(&now.to_le_bytes());
+        auth_plain[4..8].copy_from_slice(&self.client_id);
+        auth_plain[8..12].copy_from_slice(
+            &self.connection_id.wrapping_add(1).to_le_bytes(),
+        );
+        auth_plain[12..14]
+            .copy_from_slice(&self.overhead.to_le_bytes());
+        let mut password =
+            crate::shadowsocks::base64_encode(&user_key).into_bytes();
+        password.extend_from_slice(self.salt());
+        let aes_key =
+            crate::shadowsocks::evp_bytes_to_key(&password, 16);
+        let encrypted =
+            crate::shadowsocks::aes_block_encrypt(&aes_key, &auth_plain);
+        let uid_enc = (u32::from_le_bytes(uid)
+            ^ u32::from_le_bytes(
+                self.last_client_hash[8..12].try_into().unwrap(),
+            ))
+        .to_le_bytes();
+        let mut data = uid_enc.to_vec();
+        data.extend_from_slice(&encrypted);
+        self.last_server_hash =
+            crate::shadowsocks::hmac_md5(&user_key, &data);
+        out.extend_from_slice(&data);
+        out.extend_from_slice(&self.last_server_hash[..4]);
+
+        let mut rc4_password =
+            crate::shadowsocks::base64_encode(&user_key).into_bytes();
+        rc4_password.extend_from_slice(
+            crate::shadowsocks::base64_encode(&self.last_client_hash)
+                .as_bytes(),
+        );
+        let rc4_key =
+            crate::shadowsocks::evp_bytes_to_key(&rc4_password, 16);
+        self.rc4_enc = Some(Rc4Stream::new(&rc4_key));
+        self.rc4_dec = Some(Rc4Stream::new(&rc4_key));
+        out.extend(self.pack_data(buf, true));
+        out
+    }
+
+    /// UDP user_key 派生（md5(key)，与 TCP 不同）。
+    fn ensure_udp_user(&mut self) {
+        if self.user_key.is_some() {
+            return;
+        }
+        if let Some((uid_raw, key_raw)) =
+            self.protocol_param.split_once(':')
+        {
+            if let Ok(parsed) = uid_raw.trim().parse::<u32>() {
+                let key_part =
+                    key_raw.split(':').next().unwrap_or_default();
+                self.user_key = Some(
+                    crate::shadowsocks::md5(key_part.as_bytes())
+                        .to_vec(),
+                );
+                self.user_id = Some(parsed.to_le_bytes());
+                return;
+            }
+        }
+        let bytes = crate::random_bytes(4);
+        self.user_id = Some([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        self.user_key = Some(self.key.clone());
+    }
+
+    fn udp_rc4(&self, md5data: &[u8; 16]) -> Rc4Stream {
+        let user_key = self.user_key.clone().unwrap_or_default();
+        let mut password =
+            crate::shadowsocks::base64_encode(&user_key).into_bytes();
+        password.extend_from_slice(
+            crate::shadowsocks::base64_encode(md5data).as_bytes(),
+        );
+        let key = crate::shadowsocks::evp_bytes_to_key(&password, 16);
+        Rc4Stream::new(&key)
+    }
+}
+
+impl crate::shadowsocks::PlainTransform for AuthChain {
+    fn set_key_iv(&mut self, key: &[u8], iv: &[u8]) {
+        self.key = key.to_vec();
+        self.iv = iv.to_vec();
+        self.init_data_size();
+    }
+    fn max_input_chunk(&self) -> usize {
+        2800
+    }
+    fn pre_encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut rest = data;
+        if !self.sent_header {
+            self.sent_header = true;
+            let head = ssr_head_size(data);
+            let take = data.len().min(head + ssr_random_below(32));
+            out.extend(self.pack_auth_data(&data[..take]));
+            rest = &data[take..];
+        }
+        while rest.len() > 2800 {
+            let chunk = rest[..2800].to_vec();
+            out.extend(self.pack_data(&chunk, true));
+            rest = &rest[2800..];
+        }
+        let tail = rest.to_vec();
+        out.extend(self.pack_data(&tail, true));
+        Ok(out)
+    }
+    fn post_decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        let user_key = self.user_key.clone().unwrap_or_default();
+        self.recv_buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        while self.recv_buf.len() > 4 {
+            let data_len = (u16::from_le_bytes([
+                self.recv_buf[0],
+                self.recv_buf[1],
+            ]) ^ u16::from_le_bytes([
+                self.last_server_hash[14],
+                self.last_server_hash[15],
+            ])) as usize;
+            let mut random = XorShift128Plus::new();
+            let rand_len = self.rnd_data_len(
+                data_len,
+                &self.last_server_hash,
+                &mut random,
+            );
+            let length = data_len + rand_len;
+            if length >= 4096 {
+                return Err(
+                    "SSR auth_chain 回程长度非法（密码/协议可能不正确）"
+                        .into(),
+                );
+            }
+            if length + 4 > self.recv_buf.len() {
+                break;
+            }
+            let mut mac_key = user_key.clone();
+            mac_key.extend_from_slice(&self.recv_id.to_le_bytes());
+            let hash = crate::shadowsocks::hmac_md5(
+                &mac_key,
+                &self.recv_buf[..length + 2],
+            );
+            if hash[..2] != self.recv_buf[length + 2..length + 4] {
+                return Err(
+                    "SSR auth_chain 回程 MAC 不符（密码/协议可能不正确）"
+                        .into(),
+                );
+            }
+            let pos = if data_len > 0 && rand_len > 0 {
+                2 + ((random.next() % 8_589_934_609)
+                    % rand_len as u64) as usize
+            } else {
+                2
+            };
+            if pos + data_len > length + 2 {
+                return Err("SSR auth_chain 回程填充长度非法".into());
+            }
+            let encrypted =
+                self.recv_buf[pos..pos + data_len].to_vec();
+            let plain = self
+                .rc4_dec
+                .as_mut()
+                .ok_or("SSR auth_chain 回程先于 auth 头")?
+                .process(&encrypted);
+            self.last_server_hash = hash;
+            if self.recv_id == 1 {
+                // 服务端首帧前置 tcp_mss u16 LE，剥除。
+                if plain.len() < 2 {
+                    return Err(
+                        "SSR auth_chain 首帧缺少 tcp_mss".into(),
+                    );
+                }
+                out.extend_from_slice(&plain[2..]);
+            } else {
+                out.extend_from_slice(&plain);
+            }
+            self.recv_id = self.recv_id.wrapping_add(1);
+            self.recv_buf.drain(..length + 4);
+        }
+        Ok(out)
+    }
+    fn udp_pre_encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        self.ensure_udp_user();
+        let user_key = self.user_key.clone().unwrap_or_default();
+        let authdata = crate::random_bytes(3);
+        let md5data =
+            crate::shadowsocks::hmac_md5(&self.key, &authdata);
+        let uid = self.user_id.unwrap_or([0; 4]);
+        let uid_enc = (u32::from_le_bytes(uid)
+            ^ u32::from_le_bytes(md5data[0..4].try_into().unwrap()))
+        .to_le_bytes();
+        let mut random = XorShift128Plus::new();
+        let rand_len = Self::udp_rnd_data_len(&md5data, &mut random);
+        let mut out = self.udp_rc4(&md5data).process(data);
+        out.extend(crate::random_bytes(rand_len));
+        out.extend_from_slice(&authdata);
+        out.extend_from_slice(&uid_enc);
+        let mac = crate::shadowsocks::hmac_md5(&user_key, &out);
+        out.push(mac[0]);
+        Ok(out)
+    }
+    fn udp_post_decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        self.ensure_udp_user();
+        let user_key = self.user_key.clone().unwrap_or_default();
+        if data.len() <= 8 {
+            return Err("SSR auth_chain UDP 回程过短".into());
+        }
+        let mac =
+            crate::shadowsocks::hmac_md5(&user_key, &data[..data.len() - 1]);
+        if mac[0] != data[data.len() - 1] {
+            return Err("SSR auth_chain UDP 回程 MAC 不符".into());
+        }
+        let authdata = &data[data.len() - 8..data.len() - 1];
+        let md5data =
+            crate::shadowsocks::hmac_md5(&self.key, authdata);
+        let mut random = XorShift128Plus::new();
+        let rand_len = Self::udp_rnd_data_len(&md5data, &mut random);
+        if data.len() < 8 + rand_len {
+            return Err("SSR auth_chain UDP 回程填充长度非法".into());
+        }
+        Ok(self
+            .udp_rc4(&md5data)
+            .process(&data[..data.len() - 8 - rand_len]))
+    }
+}
+
+// MARK: SSR tls1.2_ticket_auth / tls1.2_ticket_fastauth obfs
+//
+// 伪 TLS1.2 session-ticket 握手（传输层，加密后）：
+// - ClientHello random = [time BE u32 | 18 随机 |
+//   HMAC-SHA1(key+client_id, 前 22B)[:10]]，session id
+//   即 32B client_id，扩展含 SNI（obfs_param 首选域名）
+//   与随机 session ticket。key 为主密钥（见
+//   shadowsocks::ssr_server_key）。
+// - 服务端回 ServerHello（random 同法认证）+ 可选
+//   NewSessionTicket + ChangeCipherSpec + Finished
+//   （尾 10B 为 HMAC-SHA1(key+client_id, 此前全部)[:10]）。
+// - 客户端回 CCS + Finished（同法尾 HMAC），此后双向
+//   TLS appdata 记录（0x17 0303 len）分帧。
+// - fastauth：ClientHello 与 CCS/Finished 同批发出、
+//   不等服务端 flight（服务端仍回 flight，客户端照常
+//   校验）；ticket_auth：等 flight 校验后再发 Finished。
+
+struct TlsTicketAuth {
+    key: Vec<u8>,
+    client_id: [u8; 32],
+}
+
+impl TlsTicketAuth {
+    fn new(key: Vec<u8>) -> Self {
+        let mut client_id = [0u8; 32];
+        client_id.copy_from_slice(&crate::random_bytes(32));
+        Self { key, client_id }
+    }
+
+    fn hmac_key(&self) -> Vec<u8> {
+        let mut key = self.key.clone();
+        key.extend_from_slice(&self.client_id);
+        key
+    }
+
+    fn auth_random(&self) -> [u8; 32] {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let mut data = Vec::with_capacity(32);
+        data.extend_from_slice(&now.to_be_bytes());
+        data.extend(crate::random_bytes(18));
+        let mac =
+            crate::shadowsocks::hmac_sha1(&self.hmac_key(), &data);
+        data.extend_from_slice(&mac[..10]);
+        data.try_into().unwrap()
+    }
+
+    fn client_hello(&self, cfg: &NodeConfig) -> Vec<u8> {
+        // SNI 主机：obfs_param 优先、逗号列表随机取一；
+        // 末字符为数字（IP 形态）时不发域名（空 SNI）。
+        let param = if cfg.ssr_obfs_param.is_empty() {
+            cfg.host.clone()
+        } else {
+            cfg.ssr_obfs_param.clone()
+        };
+        let hosts: Vec<&str> = param.split(',').collect();
+        let mut host = hosts[ssr_random_below(hosts.len())].trim();
+        if host.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+            host = "";
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&self.auth_random());
+        body.push(0x20);
+        body.extend_from_slice(&self.client_id);
+        // cipher suites + compression（参考客户端固定集）。
+        body.extend_from_slice(&[
+            0x00, 0x1c, 0xc0, 0x2b, 0xc0, 0x2f, 0xcc, 0xa9, 0xcc,
+            0xa8, 0xcc, 0x14, 0xcc, 0x13, 0xc0, 0x0a, 0xc0, 0x14,
+            0xc0, 0x09, 0xc0, 0x13, 0x00, 0x9c, 0x00, 0x35, 0x00,
+            0x2f, 0x00, 0x0a, 0x01, 0x00,
+        ]);
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&[0xff, 0x01, 0x00, 0x01, 0x00]);
+        // SNI
+        let name = host.as_bytes();
+        let mut sni_data = vec![0u8];
+        sni_data.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        sni_data.extend_from_slice(name);
+        ext.extend_from_slice(&[0x00, 0x00]);
+        ext.extend_from_slice(
+            &((sni_data.len() + 2) as u16).to_be_bytes(),
+        );
+        ext.extend_from_slice(&(sni_data.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&sni_data);
+        // extended master secret
+        ext.extend_from_slice(&[0x00, 0x17, 0x00, 0x00]);
+        // session ticket（随机长随机内容）
+        let ticket_len = (ssr_random_below(17) + 8) * 16;
+        ext.extend_from_slice(&[0x00, 0x23]);
+        ext.extend_from_slice(&(ticket_len as u16).to_be_bytes());
+        ext.extend(crate::random_bytes(ticket_len));
+        // signature algorithms / status request / SCT /
+        // channel id / ec point formats / supported groups
+        ext.extend_from_slice(&[
+            0x00, 0x0d, 0x00, 0x16, 0x00, 0x14, 0x06, 0x01, 0x06,
+            0x03, 0x05, 0x01, 0x05, 0x03, 0x04, 0x01, 0x04, 0x03,
+            0x03, 0x01, 0x03, 0x03, 0x02, 0x01, 0x02, 0x03,
+        ]);
+        ext.extend_from_slice(&[
+            0x00, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        ext.extend_from_slice(&[0x00, 0x12, 0x00, 0x00]);
+        ext.extend_from_slice(&[0x75, 0x50, 0x00, 0x00]);
+        ext.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+        ext.extend_from_slice(&[
+            0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x17, 0x00,
+            0x18,
+        ]);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(
+            &((body.len() + 4) as u16).to_be_bytes(),
+        );
+        record.push(0x01);
+        record.extend_from_slice(&[0x00]);
+        record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        record.extend_from_slice(&body);
+        record
+    }
+
+    fn finished(&self) -> Vec<u8> {
+        let mut data = vec![0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
+        data.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x20]);
+        data.extend(crate::random_bytes(22));
+        let mac =
+            crate::shadowsocks::hmac_sha1(&self.hmac_key(), &data);
+        data.extend_from_slice(&mac[..10]);
+        data
+    }
+
+    /// 校验服务端 flight（SH [+NST] + CCS + Finished 全文）。
+    fn verify_server_flight(&self, flight: &[u8]) -> Result<(), String> {
+        if flight.len() < 11 + 32 + 1 + 32 {
+            return Err("SSR tls1.2_ticket_auth 服务端 flight 过短".into());
+        }
+        if flight[0] != 0x16 || flight[5] != 0x02 {
+            return Err(
+                "SSR tls1.2_ticket_auth 服务端首记录不是 ServerHello"
+                    .into(),
+            );
+        }
+        let mac = crate::shadowsocks::hmac_sha1(
+            &self.hmac_key(),
+            &flight[11..33],
+        );
+        if mac[..10] != flight[33..43] {
+            return Err(
+                "SSR tls1.2_ticket_auth ServerHello 认证不符\
+                 （密码/obfs 可能不正确）"
+                    .into(),
+            );
+        }
+        let tail = crate::shadowsocks::hmac_sha1(
+            &self.hmac_key(),
+            &flight[..flight.len() - 10],
+        );
+        if tail[..10] != flight[flight.len() - 10..] {
+            return Err(
+                "SSR tls1.2_ticket_auth Finished 认证不符".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// 读服务端 flight 直到 Finished 记录完整；返回
+/// (flight, 其后已读到的 appdata 余量)。
+async fn read_tls_ticket_flight(
+    stream: &mut BoxStream,
+    auth: &TlsTicketAuth,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt as _;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut flight_len: Option<usize> = None;
+    loop {
+        if let Some(total) = flight_len {
+            if buf.len() >= total {
+                let rest = buf.split_off(total);
+                auth.verify_server_flight(&buf)?;
+                return Ok(rest);
+            }
+        } else {
+            // 逐记录扫描：SH/NST/CCS 后跟 Finished(0x16)
+            // 即 flight 结束。记录长有界防内存堆积。
+            let mut offset = 0usize;
+            let mut seen_ccs = false;
+            while buf.len() >= offset + 5 {
+                let record_len = u16::from_be_bytes([
+                    buf[offset + 3],
+                    buf[offset + 4],
+                ]) as usize;
+                if record_len > 18 * 1024 {
+                    return Err(
+                        "SSR tls1.2_ticket_auth 记录过长".into(),
+                    );
+                }
+                if buf.len() < offset + 5 + record_len {
+                    break;
+                }
+                let record_type = buf[offset];
+                offset += 5 + record_len;
+                if record_type == 0x14 {
+                    seen_ccs = true;
+                } else if record_type == 0x16 && seen_ccs {
+                    flight_len = Some(offset);
+                    break;
+                } else if record_type == 0x17 {
+                    return Err(
+                        "SSR tls1.2_ticket_auth 握手未完先到 appdata"
+                            .into(),
+                    );
+                }
+            }
+            if buf.len() > 64 * 1024 {
+                return Err(
+                    "SSR tls1.2_ticket_auth flight 过大".into(),
+                );
+            }
+            if flight_len.is_some() {
+                continue;
+            }
+        }
+        let mut chunk = vec![0u8; 8192];
+        let n = tokio::time::timeout(
+            crate::tls_client::IO_TIMEOUT,
+            stream.read(&mut chunk),
+        )
+        .await
+        .map_err(|_| {
+            "SSR tls1.2_ticket_auth 等待服务端 flight 超时".to_string()
+        })?
+        .map_err(|e| format!("SSR tls1.2_ticket_auth 读取失败：{e}"))?;
+        if n == 0 {
+            return Err(
+                "SSR tls1.2_ticket_auth 服务端在握手中关闭".into(),
+            );
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+struct TlsObfsReadHalf {
+    inner: Pin<Box<dyn tokio::io::AsyncRead + Send>>,
+    buf: Vec<u8>,
+    plain: Vec<u8>,
+}
+
+impl ChunkReadHalf for TlsObfsReadHalf {
+    fn read_chunk(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, String>> + Send + '_>>
+    {
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt as _;
+            loop {
+                if !self.plain.is_empty() {
+                    return Ok(Some(Bytes::from(std::mem::take(
+                        &mut self.plain,
+                    ))));
+                }
+                if self.buf.len() >= 5 {
+                    if self.buf[0] != 0x17 {
+                        return Err(format!(
+                            "SSR tls obfs 回程记录类型 {:#04x} 不是 appdata",
+                            self.buf[0]
+                        ));
+                    }
+                    let size = u16::from_be_bytes([
+                        self.buf[3],
+                        self.buf[4],
+                    ]) as usize;
+                    if size > 18 * 1024 {
+                        return Err(
+                            "SSR tls obfs 回程记录过长".into(),
+                        );
+                    }
+                    if self.buf.len() >= 5 + size {
+                        self.plain =
+                            self.buf[5..5 + size].to_vec();
+                        self.buf.drain(..5 + size);
+                        continue;
+                    }
+                }
+                let mut chunk = vec![0u8; 32 * 1024];
+                let n = self
+                    .inner
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| {
+                        format!("SSR tls obfs 读取失败：{e}")
+                    })?;
+                if n == 0 {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(
+                        "SSR tls obfs 记录未完整即关闭".into(),
+                    );
+                }
+                self.buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+    }
+}
+
+struct TlsObfsWriteHalf {
+    inner: Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+}
+
+impl ChunkWriteHalf for TlsObfsWriteHalf {
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt as _;
+            for chunk in data.chunks(4096) {
+                let mut record =
+                    Vec::with_capacity(chunk.len() + 5);
+                record.extend_from_slice(&[0x17, 0x03, 0x03]);
+                record.extend_from_slice(
+                    &(chunk.len() as u16).to_be_bytes(),
+                );
+                record.extend_from_slice(chunk);
+                self.inner
+                    .write_all(&record)
+                    .await
+                    .map_err(|e| {
+                        format!("SSR tls obfs 发送失败：{e}")
+                    })?;
+            }
+            Ok(())
+        })
+    }
+    fn close_write(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = self.inner.shutdown().await;
+        })
+    }
+}
+
+/// tls1.2_ticket_auth/fastauth 握手后把传输包成
+/// appdata 记录流。握手在建连期完成（服务端 flight
+/// 认证失败即建连失败，不把坏连接交给上层）。
+async fn tls_ticket_wrap(
+    mut raw: BoxStream,
+    cfg: &NodeConfig,
+    fast: bool,
+) -> Result<BoxStream, String> {
+    use tokio::io::AsyncWriteExt as _;
+    let key = crate::shadowsocks::ssr_server_key(
+        &cfg.ss_method,
+        &cfg.password,
+    )?;
+    let auth = TlsTicketAuth::new(key);
+    let hello = auth.client_hello(cfg);
+    if fast {
+        let mut flight = hello;
+        flight.extend(auth.finished());
+        tokio::time::timeout(
+            crate::tls_client::IO_TIMEOUT,
+            raw.write_all(&flight),
+        )
+        .await
+        .map_err(|_| {
+            "SSR tls1.2_ticket_fastauth ClientHello 发送超时"
+                .to_string()
+        })?
+        .map_err(|e| {
+            format!("SSR tls1.2_ticket_fastauth 发送失败：{e}")
+        })?;
+    } else {
+        tokio::time::timeout(
+            crate::tls_client::IO_TIMEOUT,
+            raw.write_all(&hello),
+        )
+        .await
+        .map_err(|_| {
+            "SSR tls1.2_ticket_auth ClientHello 发送超时".to_string()
+        })?
+        .map_err(|e| {
+            format!("SSR tls1.2_ticket_auth 发送失败：{e}")
+        })?;
+    }
+    let rest = read_tls_ticket_flight(&mut raw, &auth).await?;
+    if !fast {
+        tokio::time::timeout(
+            crate::tls_client::IO_TIMEOUT,
+            raw.write_all(&auth.finished()),
+        )
+        .await
+        .map_err(|_| {
+            "SSR tls1.2_ticket_auth Finished 发送超时".to_string()
+        })?
+        .map_err(|e| {
+            format!("SSR tls1.2_ticket_auth 发送失败：{e}")
+        })?;
+    }
+    let (read, write) = tokio::io::split(raw);
+    Ok(Box::pin(StreamAdapter::new(
+        TlsObfsReadHalf {
+            inner: Box::pin(read),
+            buf: rest,
+            plain: Vec::new(),
+        },
+        TlsObfsWriteHalf {
+            inner: Box::pin(write),
+        },
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2573,9 +3590,15 @@ mod tests {
         node.ssr_obfs = "http_simple".into();
         assert!(node.validate().is_ok(), "{:?}", node.validate());
         node.ssr_protocol = "auth_chain_a".into();
+        node.ssr_obfs = "tls1.2_ticket_auth".into();
+        assert!(node.validate().is_ok(), "{:?}", node.validate());
+        node.ssr_protocol = "auth_chain_b".into();
+        node.ssr_obfs = "tls1.2_ticket_fastauth".into();
+        assert!(node.validate().is_ok(), "{:?}", node.validate());
+        node.ssr_protocol = "auth_chain_c".into();
         assert!(node.validate().unwrap_err().contains("未实现"));
         node.ssr_protocol = "origin".into();
-        node.ssr_obfs = "tls1.2_ticket_auth".into();
+        node.ssr_obfs = "random_head".into();
         assert!(node.validate().unwrap_err().contains("未实现"));
     }
 
@@ -2637,4 +3660,145 @@ mod tests {
         }
         assert_eq!(out, b"hello-v4");
     }
+    #[test]
+    fn ssr_auth_chain_pack_and_post_decrypt() {
+        use crate::shadowsocks::PlainTransform as _;
+        for variant_b in [false, true] {
+            // method=none 形态：key=EVP(password,16)、iv 空。
+            let key =
+                crate::shadowsocks::evp_bytes_to_key(b"pw", 16);
+            let mut client = AuthChain::new(
+                variant_b,
+                String::new(),
+                9, // protocol 4 + tls obfs 5
+            );
+            client.set_key_iv(&key, &[]);
+            let addr = [1u8, 127, 0, 0, 1, 0, 80];
+            let wire = client.pre_encrypt(&addr).unwrap();
+            // auth 头：check_head HMAC + auth HMAC 可复算。
+            let check = crate::shadowsocks::hmac_md5(&key, &wire[..4]);
+            assert_eq!(&check[..8], &wire[4..12], "b={variant_b}");
+            let auth_mac =
+                crate::shadowsocks::hmac_md5(&key, &wire[12..32]);
+            assert_eq!(&auth_mac[..4], &wire[32..36], "b={variant_b}");
+            // 服务端回程帧（pack_id=1、last_server_hash 与
+            // 客户端一致、RC4 同密钥新流）：首帧前置 mss。
+            let mut server = AuthChain::new(
+                variant_b,
+                String::new(),
+                9,
+            );
+            server.set_key_iv(&key, &[]);
+            server.user_key = Some(key.clone());
+            server.last_server_hash = client.last_server_hash;
+            let rc4_key = {
+                let mut pw = crate::shadowsocks::base64_encode(&key)
+                    .into_bytes();
+                pw.extend_from_slice(
+                    // RC4 密钥材料是首包 check_head 的 HMAC
+                    // （初始 last_client_hash，数据帧后已推进）。
+                    crate::shadowsocks::base64_encode(&check)
+                    .as_bytes(),
+                );
+                crate::shadowsocks::evp_bytes_to_key(&pw, 16)
+            };
+            server.rc4_dec = Some(Rc4Stream::new(&rc4_key));
+            let mut payload = 1460u16.to_le_bytes().to_vec();
+            payload.extend_from_slice(b"hello-chain");
+            let frame = server.pack_data(&payload, false);
+            let frame2 = server.pack_data(b"second", false);
+            let mut out = Vec::new();
+            for byte in frame.iter().chain(frame2.iter()) {
+                out.extend(client.post_decrypt(&[*byte]).unwrap());
+            }
+            assert_eq!(out, b"hello-chainsecond", "b={variant_b}");
+            // UDP 形态往返（服务端回程 authdata 7B）。
+            let udp = client.udp_pre_encrypt(b"payload").unwrap();
+            assert!(udp.len() > 7 + 8);
+            let mut resp_client = AuthChain::new(
+                variant_b,
+                String::new(),
+                9,
+            );
+            resp_client.set_key_iv(&key, &[]);
+            // 手工构造服务端 UDP 回程并校验解码。
+            resp_client.ensure_udp_user();
+            let user_key =
+                resp_client.user_key.clone().unwrap();
+            let authdata = crate::random_bytes(7);
+            let md5data =
+                crate::shadowsocks::hmac_md5(&key, &authdata);
+            let mut random = XorShift128Plus::new();
+            let rand_len =
+                AuthChain::udp_rnd_data_len(&md5data, &mut random);
+            let mut resp =
+                resp_client.udp_rc4(&md5data).process(b"reply");
+            resp.extend(crate::random_bytes(rand_len));
+            resp.extend_from_slice(&authdata);
+            let mac =
+                crate::shadowsocks::hmac_md5(&user_key, &resp);
+            resp.push(mac[0]);
+            assert_eq!(
+                resp_client.udp_post_decrypt(&resp).unwrap(),
+                b"reply",
+                "b={variant_b}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssr_tls_ticket_hello_and_flight_verify() {
+        let mut cfg = NodeConfig::default();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = 8388;
+        cfg.ssr_obfs_param = "example.com".into();
+        let auth = TlsTicketAuth::new(b"pw".to_vec());
+        let hello = auth.client_hello(&cfg);
+        assert_eq!(&hello[..3], &[0x16, 0x03, 0x01]);
+        let record_len =
+            u16::from_be_bytes([hello[3], hello[4]]) as usize;
+        assert_eq!(record_len + 5, hello.len());
+        assert_eq!(hello[5], 0x01);
+        // random 认证字段可复算、session id = client_id。
+        let mac = crate::shadowsocks::hmac_sha1(
+            &auth.hmac_key(),
+            &hello[11..33],
+        );
+        assert_eq!(&mac[..10], &hello[33..43]);
+        assert_eq!(&hello[44..76], &auth.client_id);
+        assert!(hello
+            .windows(b"example.com".len())
+            .any(|w| w == b"example.com"));
+        // 构造服务端 flight 并校验；篡改后须失败。
+        let mut flight = vec![0x16, 0x03, 0x03, 0x00, 0x51];
+        flight.extend_from_slice(&[0x02, 0x00, 0x00, 0x4d, 0x03, 0x03]);
+        flight.extend_from_slice(&auth.auth_random());
+        flight.push(0x20);
+        flight.extend_from_slice(&auth.client_id);
+        flight.extend_from_slice(&[
+            0xc0, 0x2f, 0x00, 0x00, 0x05, 0xff, 0x01, 0x00, 0x01,
+            0x00,
+        ]);
+        assert_eq!(flight.len(), 5 + 0x51);
+        flight.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        flight.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x20]);
+        flight.extend(crate::random_bytes(22));
+        let tail = crate::shadowsocks::hmac_sha1(
+            &auth.hmac_key(),
+            &flight,
+        );
+        flight.extend_from_slice(&tail[..10]);
+        auth.verify_server_flight(&flight).unwrap();
+        let mut bad = flight.clone();
+        bad[20] ^= 1;
+        assert!(auth.verify_server_flight(&bad).is_err());
+        // Finished 尾 HMAC 可复算。
+        let fin = auth.finished();
+        let mac = crate::shadowsocks::hmac_sha1(
+            &auth.hmac_key(),
+            &fin[..fin.len() - 10],
+        );
+        assert_eq!(&mac[..10], &fin[fin.len() - 10..]);
+    }
+
 }

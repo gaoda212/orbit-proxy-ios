@@ -1,6 +1,6 @@
 # 参数编辑覆盖清单
 
-更新：2026-12-22（UI 编辑入口覆盖审计补缺口：具名段落 [WireGuard 名]/[Tailscale 名]/[Ruleset 名] 按段名动态入口 + 新建入口、节点编辑内直达段内容；[DNS Server]/[DNS Rule]/[Port Forwarding]/[Testing]/[Ponte]/[DHCP]/[Snell Server] 与未知段落由原始文本改为结构化条目编辑；节点通用参数 underlying-proxy/interface/block-quic/test-url/test-timeout/ip-version 表单化；select 组测速字段、规则未知类型与 REJECT-DICT/200/IMG 策略、[General] loglevel 与 GeoIP/ASN 更新间隔补入口。此前：出站模式热生效、节点编辑补齐 AnyTLS/SSR/SSH/MASQUE/Naive/ShadowQUIC/H2-CONNECT/SOCKS5-TLS 凭据入口、规则编辑补齐 DOMAIN-REGEX/HOSTNAME-TYPE/SUBNET/CELLULAR-*/PROCESS-NAME 等类型、REJECT 变体回写不丢、通用参数默认开与 iOS 不支持开关标注）。
+更新：2026-12-22（收尾接线：ShadowQUIC 节点编辑补 username（JLS user_iv，认证区必填）与 udp-over-stream 开关，sni 改伪装域名口径（不支持 off、服务器为 IP 时必填），JLS 无 pin/预期证书名/skip-cert-verify 入口（填了校验明确拒绝）；DNS 热重载生效口径同步。此前同日：UI 编辑入口覆盖审计补缺口：具名段落 [WireGuard 名]/[Tailscale 名]/[Ruleset 名] 按段名动态入口 + 新建入口、节点编辑内直达段内容；[DNS Server]/[DNS Rule]/[Port Forwarding]/[Testing]/[Ponte]/[DHCP]/[Snell Server] 与未知段落由原始文本改为结构化条目编辑；节点通用参数 underlying-proxy/interface/block-quic/test-url/test-timeout/ip-version 表单化；select 组测速字段、规则未知类型与 REJECT-DICT/200/IMG 策略、[General] loglevel 与 GeoIP/ASN 更新间隔补入口。此前：出站模式热生效、节点编辑补齐 AnyTLS/SSR/SSH/MASQUE/Naive/ShadowQUIC/H2-CONNECT/SOCKS5-TLS 凭据入口、规则编辑补齐 DOMAIN-REGEX/HOSTNAME-TYPE/SUBNET/CELLULAR-*/PROCESS-NAME 等类型、REJECT 变体回写不丢、通用参数默认开与 iOS 不支持开关标注）。
 菜单分级：一级五 Tab 首页｜策略｜配置｜工具｜设置；
 配置 > 内容编辑 为可搜索目录，二级分组固定为
 常用｜段落｜具名段落｜工具，
@@ -24,6 +24,7 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | [Proxy] Hysteria2（obfs/port-range/带宽/alpn/pin） | 同上 | ✅ | ✅ | ✅ | 同上 |
 | [Proxy] TUIC（uuid/拥塞控制/alpn/心跳） | 同上 | ✅ | ✅ | ✅ | 同上 |
 | [Proxy] Snell（psk/version/obfs） | 同上 | ✅ | ✅ | ✅ | 同上 |
+| [Proxy] ShadowQUIC（username/password JLS 凭据、sni 伪装域名、alpn、congestion-control cubic/bbr/reno、udp-over-stream 开关） | 同上（username/password 在认证区） | ✅ | ✅ | ✅ | udp-over-stream/udp-relay 开关 |
 | [Proxy] WireGuard/Tailscale（section-name） | 策略 > 节点编辑 > 段内容 | ✅ | ✅ | ✅ | 同上 |
 | [WireGuard 名]（private-key/self-ip/dns-server/mtu/peer/allow-peer-access/listen-port） | 配置 > 内容编辑 > 具名段落 > WireGuard 名（动态列出，含空段）；新建具名段落可新建 | ✅ 首条建段 | ✅ | ✅ 列表遮罩密钥 | — |
 | [Tailscale 名]（auth-key/control-url/hostname/accept-routes/exit-node 等） | 同上 Tailscale 名 | ✅ 首条建段 | ✅ | ✅ 列表遮罩 auth-key | — |
@@ -31,8 +32,8 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | 节点通用参数（underlying-proxy/interface/block-quic/test-url/test-timeout/ip-version） | 策略 > 节点编辑 > 通用参数 | ✅ | ✅ 留空删 | ✅ | — |
 | [Proxy] TrustTunnel/SOCKS5/HTTP/HTTPS/DIRECT/REJECT | 同上 | ✅ | ✅ | ✅ | 同上 |
 | 节点高级参数（表单未覆盖的 key=value） | 节点编辑 > 高级参数 | ✅ | ✅ | ✅ | — |
-| 分享链接导入（ss/trojan/vless/vmess/hy2/tuic/snell…） | 策略 > + 导入分享链接（审查报告） | ✅ | — | — | — |
-| [Proxy Group] select/url-test/fallback/load-balance/smart/subnet（成员增删排序、url/interval/timeout/tolerance/policy-path/update-interval/高级参数/subnet 条件） | 策略 > 组头编辑 / + 新增策略组 | ✅ | ✅ 替代预览+Undo | ✅ 类型切换 | 用最快/测速 |
+| 分享链接导入（ss/trojan/vless/vmess/hy2/tuic/snell/shadowquic…） | 策略 > + 导入分享链接（审查报告） | ✅ | — | — | — |
+| [Proxy Group] select/url-test/fallback/load-balance/smart/subnet（成员增删排序、url/interval/timeout/tolerance/policy-path/update-interval/订阅转换 sub-protocols/sub-filter/sub-exclude-filter/sub-rename-pattern/sub-rename-template/高级参数/subnet 条件） | 策略 > 组头编辑 / + 新增策略组 | ✅ | ✅ 替代预览+Undo | ✅ 类型切换 | 用最快/测速 |
 | [Rule] 全部类型（DOMAIN/IP/GEOIP/逻辑/RULE-SET 订阅等，未知类型编辑保留） | 配置 > 内容编辑 > 规则 | ✅ 表单+预设 | ✅ Undo | ✅ | ✅ 开关/拖拽排序/搜索/类型+策略筛选 |
 | [Host] 本地映射 | 配置 > 内容编辑 > 本地映射 | ✅ | ✅ | ✅ | ✅ 开关/排序 |
 | [MITM] enable/hostname/高级参数 | 配置 > 内容编辑 > MITM；设置 > 证书与自动化 > MITM CA 证书 | ✅ | ✅ | ✅ | ✅ 总开关 |
@@ -59,8 +60,9 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 - 所有结构化编辑先校验整份配置，新增错误则拒绝保存并报错，
   原配置不丢；保存前自动留版本快照。
 - 保存后经 Darwin 通知热重载 Tunnel（节点/组/规则/重写/脚本
-  即时生效）；DNS 上游/Fake-IP/MITM CA/网络设置需重启连接，
-  UI 文案已注明。
+  即时生效）；DNS 上游/Fake-IP/[Host]/[DNS Rule] 已支持热重载
+  （快照整组替换 + 清缓存，不重启隧道）；MITM CA/网络设置
+  仍需重启连接，UI 文案已注明。
 
 ## 内存与日志
 

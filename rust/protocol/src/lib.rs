@@ -22,6 +22,7 @@ pub mod quic_client;
 pub mod reality;
 pub mod reality_tls;
 pub mod shadow_tls;
+pub mod shadowquic;
 pub mod shadowsocks;
 pub mod snell;
 pub mod trojan_vmess;

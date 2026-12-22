@@ -50,21 +50,68 @@ final class DNSService {
     /// 进入 TUN 后由 UDPRelay 拦截处理；它本身不是真实主机。
     static let virtualDNSAddress = "10.0.0.1"
 
-    let config: DNSConfig
-    let dnsRuleEngine: DNSRuleEngine?
+    /// 热重载快照：config/[DNS Rule]/[Host]/Fake-IP/
+    /// Ponte 池/DNS 脚本引擎整组原子替换（stateLock
+    /// 保护，读者取整份快照不混新旧）。此前这些是
+    /// 启动期 let，改上游/Fake-IP/[Host] 须重启隧道；
+    /// 现 reload(profile:config:) 不重启生效：
+    /// - 上游/加密 DNS/always-real-ip 等 config 字段
+    ///   下一查询即用新值（在途查询的上游重试亦读
+    ///   新 config，Host/Fake-IP 判定用查询开始时
+    ///   快照，不中途换池）；
+    /// - Fake-IP 网段不变保留同一池（已发假 IP 映射
+    ///   不丢）；网段变更/关闭换新池，旧假 IP 无法
+    ///   还原（客户端重新查询恢复），日志明示；
+    /// - 响应缓存整表失效 + generation 递增，在途
+    ///   旧查询完成时不再回写缓存（防旧上游/旧
+    ///   [Host] 答案复活）。
+    /// NEDNSSettings 虚拟 DNS 指向与 TUN 路由是
+    /// 隧道网络设置，热重载不重设：hasExplicitDNS
+    /// Settings 开关变化、或新 Fake-IP 网段落在
+    /// excluded 私网段内时仍需重启（调用方日志）。
+    private struct Snapshot {
+        var config: DNSConfig
+        var dnsRuleEngine: DNSRuleEngine?
+        var hostMatcher: HostMatcher
+        var fakeIPPool: FakeIPPool?
+        var ponteFakeIPPool: FakeIPPool?
+        var scriptEngine: ScriptEngine?
+        var cacheKeyPrefix: String
+        var generation: Int
+    }
+    private let stateLock = NSLock()
+    private var snapshot: Snapshot
+
+    private func currentSnapshot() -> Snapshot {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return snapshot
+    }
+
+    var config: DNSConfig { currentSnapshot().config }
+    var dnsRuleEngine: DNSRuleEngine? {
+        currentSnapshot().dnsRuleEngine
+    }
     /// Fake-IP 映射池；fake-ip 未开启或网段非法时为 nil。
     /// UDPRelay 凭它把目的假 IP 还原成域名。
-    let fakeIPPool: FakeIPPool?
+    var fakeIPPool: FakeIPPool? {
+        currentSnapshot().fakeIPPool
+    }
     /// Ponte <name>.sgponte 专用假 IP 池（198.19.0.0/16，
     /// 与默认 Fake-IP 198.18 段分开）：peer 真实地址只
     /// 在 Rust netmap 内，Swift 侧无从应答，故恒以假 IP
     /// 应答、连接时凭映射还原域名再经 DEVICE: 拨号
     /// （MagicDNS 解析 peer）。仅 Ponte 有承载节点时建。
-    let ponteFakeIPPool: FakeIPPool?
+    var ponteFakeIPPool: FakeIPPool? {
+        currentSnapshot().ponteFakeIPPool
+    }
 
     private let engine: RuleEngine
-    private let hostMatcher: HostMatcher
-    private let scriptEngine: ScriptEngine?
+    private var hostMatcher: HostMatcher {
+        currentSnapshot().hostMatcher
+    }
+    private var scriptEngine: ScriptEngine? {
+        currentSnapshot().scriptEngine
+    }
     private let dohSession: URLSession
     /// skip-cert-verification 专用 DoH 会话（仅配置
     /// 显式要求时使用，默认会话仍严格校验）。
@@ -88,12 +135,14 @@ final class DNSService {
                                     query: Data, ttl: TimeInterval,
                                     storedAt: Date)] = [:]
 
-    /// 普通路径缓存 key 前缀：上游配置指纹。换上游
+    /// 普通路径缓存 key 前缀：上游配置指纹（快照内
+    /// 预计算，热重载随 config 一起换）。换上游
     /// （dns-server/DoH/system 等）后旧答案不串用；
     /// ROUTE 路径另用 route:<服务器名> 前缀隔离，
-    /// 不入共享缓存（见 resolve）。config 启动后
-    /// 不变，init 时算一次（此前每查询重建数组拼接）。
-    private let cacheKeyPrefix: String
+    /// 不入共享缓存（见 resolve）。
+    private var cacheKeyPrefix: String {
+        currentSnapshot().cacheKeyPrefix
+    }
 
     private static func makeCacheKeyPrefix(
         config: DNSConfig) -> String {
@@ -121,6 +170,9 @@ final class DNSService {
     private var prefetchLastAt: [String: Date] = [:]
     private(set) var prefetchCount = 0
     private let cacheLock = NSLock()
+    /// 缓存世代（cacheLock 保护）：flush/热重载递增，
+    /// 旧世代在途查询的 storeCache 丢弃。
+    private var cacheGeneration = 0
     private(set) var cacheHits = 0
     private(set) var cacheMisses = 0
     private(set) var upstreamQueries = 0
@@ -324,43 +376,9 @@ final class DNSService {
 
     init(engine: RuleEngine, config: DNSConfig) {
         self.engine = engine
-        self.config = config
-        self.cacheKeyPrefix = Self.makeCacheKeyPrefix(
-            config: config)
-        let ruleEngine = DNSRuleEngine(profile: engine.profile)
-        self.dnsRuleEngine = ruleEngine.isEmpty ? nil : ruleEngine
-        // Host 集合前缀读引擎当前 ruleSets（远程集刷新后
-        // 即时生效，不必重建 DNSService）。
-        self.hostMatcher = HostMatcher(
-            mappings: engine.profile.hosts,
-            ruleSetsProvider: { [weak engine] in
-                engine?.ruleSets ?? [:]
-            })
-        if engine.profile.scripts.contains(where: {
-            $0.type.lowercased() == "dns"
-        }) {
-            let scriptEngine = ScriptEngine(profile: engine.profile)
-            scriptEngine.ruleEngine = engine
-            self.scriptEngine = scriptEngine
-            Task { _ = await scriptEngine.prefetchScripts() }
-        } else {
-            self.scriptEngine = nil
-        }
-        if config.fakeIPEnabled {
-            self.fakeIPPool = FakeIPPool(cidr: config.fakeIPRange)
-            if fakeIPPool == nil {
-                OrbitLog.error(.dns,
-                    "fake-ip-range 非法：\(config.fakeIPRange)，Fake-IP 已禁用")
-            }
-        } else {
-            self.fakeIPPool = nil
-        }
-        let ponteConfig = Ponte.config(profile: engine.profile)
-        self.ponteFakeIPPool = ponteConfig.enabled
-            && Ponte.carrierNode(profile: engine.profile,
-                                 config: ponteConfig) != nil
-            ? FakeIPPool(cidr: "198.19.0.1/16", capacity: 1024)
-            : nil
+        self.snapshot = Self.makeSnapshot(
+            engine: engine, profile: engine.profile,
+            config: config, previous: nil, generation: 0)
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.timeoutIntervalForRequest = dohTimeout
         sessionConfig.timeoutIntervalForResource = dohTimeout
@@ -377,6 +395,140 @@ final class DNSService {
         for issue in config.issues {
             OrbitLog.warn(.dns, "DNS 配置：\(issue)")
         }
+    }
+
+    /// 构建一份快照。previous 非 nil（热重载）时：
+    /// Fake-IP 网段未变保留旧池、Ponte 仍启用保留
+    /// 旧池、DNS 脚本集未变复用旧 ScriptEngine
+    /// （update profile），避免无谓丢映射/重下脚本。
+    private static func makeSnapshot(
+        engine: RuleEngine, profile: Profile,
+        config: DNSConfig, previous: Snapshot?,
+        generation: Int) -> Snapshot {
+        let ruleEngine = DNSRuleEngine(profile: profile)
+        // Host 集合前缀读引擎当前 ruleSets（远程集刷新后
+        // 即时生效，不必重建 DNSService）。
+        let hostMatcher = HostMatcher(
+            mappings: profile.hosts,
+            ruleSetsProvider: { [weak engine] in
+                engine?.ruleSets ?? [:]
+            })
+        let dnsScripts = profile.scripts.filter {
+            $0.type.lowercased() == "dns"
+        }
+        let scriptEngine: ScriptEngine?
+        if dnsScripts.isEmpty {
+            scriptEngine = nil
+        } else if let previousEngine = previous?.scriptEngine {
+            previousEngine.update(profile: profile)
+            scriptEngine = previousEngine
+        } else {
+            let created = ScriptEngine(profile: profile)
+            created.ruleEngine = engine
+            scriptEngine = created
+            Task { _ = await created.prefetchScripts() }
+        }
+        let fakeIPPool: FakeIPPool?
+        if config.fakeIPEnabled {
+            if let previousPool = previous?.fakeIPPool,
+               previous?.config.fakeIPEnabled == true,
+               previous?.config.fakeIPRange
+                   == config.fakeIPRange {
+                fakeIPPool = previousPool
+            } else {
+                fakeIPPool = FakeIPPool(
+                    cidr: config.fakeIPRange)
+                if fakeIPPool == nil {
+                    OrbitLog.error(.dns,
+                        "fake-ip-range 非法：\(config.fakeIPRange)，Fake-IP 已禁用")
+                }
+            }
+        } else {
+            fakeIPPool = nil
+        }
+        let ponteConfig = Ponte.config(profile: profile)
+        let ponteEnabled = ponteConfig.enabled
+            && Ponte.carrierNode(profile: profile,
+                                 config: ponteConfig) != nil
+        let pontePool: FakeIPPool? = ponteEnabled
+            ? (previous?.ponteFakeIPPool
+                ?? FakeIPPool(cidr: "198.19.0.1/16",
+                              capacity: 1024))
+            : nil
+        return Snapshot(
+            config: config,
+            dnsRuleEngine: ruleEngine.isEmpty
+                ? nil : ruleEngine,
+            hostMatcher: hostMatcher,
+            fakeIPPool: fakeIPPool,
+            ponteFakeIPPool: pontePool,
+            scriptEngine: scriptEngine,
+            cacheKeyPrefix: makeCacheKeyPrefix(
+                config: config),
+            generation: generation)
+    }
+
+    /// 配置热重载（不重启隧道）：整组替换快照 +
+    /// 清响应缓存，返回变更摘要供调用方日志。
+    /// 并发安全：新快照在锁外构建（脚本预取/池
+    /// 创建不阻塞查询），锁内只换引用；读者要么
+    /// 整份旧、要么整份新。缓存 generation 递增，
+    /// 在途旧查询的 storeCache 被丢弃。
+    @discardableResult
+    func reload(profile: Profile,
+                config newConfig: DNSConfig) -> [String] {
+        let old = currentSnapshot()
+        var changes: [String] = []
+        let oldPrefix = old.cacheKeyPrefix
+        let newPrefix = Self.makeCacheKeyPrefix(
+            config: newConfig)
+        if oldPrefix != newPrefix {
+            changes.append("上游已更新")
+        }
+        if old.config.fakeIPEnabled
+            != newConfig.fakeIPEnabled
+            || old.config.fakeIPRange
+                != newConfig.fakeIPRange {
+            changes.append(newConfig.fakeIPEnabled
+                ? "Fake-IP 网段 \(newConfig.fakeIPRange)"
+                    + "（旧假 IP 映射失效，重新查询恢复）"
+                : "Fake-IP 已关闭")
+        }
+        if old.hostMatcher.mappings != profile.hosts {
+            changes.append("[Host] 已更新"
+                + "（\(profile.hosts.count) 条）")
+        }
+        if old.config.alwaysRealIPPatterns
+            != newConfig.alwaysRealIPPatterns {
+            changes.append("always-real-ip 已更新")
+        }
+        if old.config.hasExplicitDNSSettings
+            != newConfig.hasExplicitDNSSettings {
+            changes.append("NEDNSSettings 虚拟 DNS 开关"
+                + "变化需重启隧道才改系统指向")
+        }
+        let next = Self.makeSnapshot(
+            engine: engine, profile: profile,
+            config: newConfig, previous: old,
+            generation: old.generation + 1)
+        stateLock.lock()
+        // 并发 reload 时后到者以最新 generation 为准，
+        // 不回退（热重载实际由单一入口串行触发，
+        // 此为防御）。
+        if snapshot.generation <= old.generation {
+            snapshot = next
+        }
+        stateLock.unlock()
+        flushCache()
+        for issue in newConfig.issues {
+            OrbitLog.warn(.dns, "DNS 配置：\(issue)")
+        }
+        OrbitLog.info(.dns,
+            "DNS 热重载生效（不重启隧道）："
+            + (changes.isEmpty
+                ? "无 DNS 相关变化，缓存已清"
+                : changes.joined(separator: "；")))
+        return changes
     }
 
     convenience init(engine: RuleEngine) {
@@ -451,6 +603,12 @@ final class DNSService {
                          domain: String, question: DNSQuestion,
                          sourceIP: String?, sourcePort: Int?,
                          inboundPort: Int) async -> ResolutionOutcome {
+        // 查询开始时整份快照：热重载中途不换
+        // [Host]/Fake-IP 池/[DNS Rule]（上游重试
+        // 读新 config，见 Snapshot 注释）。
+        let snap = currentSnapshot()
+        let dnsRuleEngine = snap.dnsRuleEngine
+        let cacheGen = currentCacheGeneration()
         // Pipe [DNS Rule]：REJECT/PREDEFINED 直接应答，
         // ROUTE 指定命名服务器上游，EVALUATE 真查询
         // 保存响应后继续（响应条件/RESPOND），优先于
@@ -561,7 +719,8 @@ final class DNSService {
                             storeCache(
                                 key: routeKey,
                                 response: result.data,
-                                query: query)
+                                query: query,
+                                generation: cacheGen)
                         }
                         return ResolutionOutcome(
                             result.data, source: result.source,
@@ -638,7 +797,7 @@ final class DNSService {
 
         // [Host] 本地映射优先于规则/Fake-IP：固定 IP 直接应答，
         // 别名/指定服务器/DNS 脚本走各自解析路径。
-        if let hostResolution = hostMatcher.resolve(host: domain) {
+        if let hostResolution = snap.hostMatcher.resolve(host: domain) {
             if let outcome = await resolveHostMapping(
                 hostResolution, query: query, domain: domain,
                 questionType: question.type, messageID: message.id) {
@@ -662,10 +821,10 @@ final class DNSService {
         // 决策；其余类型/未开 Fake-IP 时命中直接应答。
         // 代价：策略刚改为 REJECT 时，缓存期内仍应答
         // 旧答案（至多剩余 TTL），热重载已清缓存兜底。
-        let cacheKey = "\(cacheKeyPrefix)|\(domain)"
+        let cacheKey = "\(snap.cacheKeyPrefix)|\(domain)"
             + "|\(question.type)|"
             + DNSPacket.cacheDiscriminator(query: query)
-        let fakeIPIntercepted = (fakeIPPool != nil
+        let fakeIPIntercepted = (snap.fakeIPPool != nil
             || Ponte.sgponteDevice(host: domain) != nil)
             && [DNSRecordType.a, DNSRecordType.aaaa,
                 DNSRecordType.https, DNSRecordType.svcb]
@@ -712,7 +871,7 @@ final class DNSService {
         // 时 decision 同为 REJECT，不会走到这里。
         if Ponte.sgponteDevice(host: domain) != nil,
            decision.node.option("ponte-device") != nil {
-            let pool = ponteFakeIPPool ?? fakeIPPool
+            let pool = snap.ponteFakeIPPool ?? snap.fakeIPPool
             if let pool {
                 switch question.type {
                 case DNSRecordType.a:
@@ -741,8 +900,8 @@ final class DNSService {
         // always-real-ip 命中的域名始终真实解析。
         // always-real-ip 通配匹配只在真要发假 IP 时算
         // （此前每查询都逐 pattern 匹配）。
-        if let pool = fakeIPPool, decision.node.kind != ProxyNode.Kind.direct,
-           !config.alwaysRealIPPatterns.contains(where: {
+        if let pool = snap.fakeIPPool, decision.node.kind != ProxyNode.Kind.direct,
+           !snap.config.alwaysRealIPPatterns.contains(where: {
                RuleEngine.wildcardMatch(pattern: $0, value: domain)
            }) {
             switch question.type {
@@ -774,7 +933,8 @@ final class DNSService {
             }
             if !ruleOptions.disableCache {
                 storeCache(key: cacheKey, response: result.data,
-                           query: query)
+                           query: query,
+                           generation: cacheGen)
             }
             if let message = try? DNSPacket.parse(result.data),
                let answer = message.answers.first(where: {
@@ -1538,6 +1698,11 @@ final class DNSService {
             || (ponteFakeIPPool?.contains(ip) ?? false)
     }
 
+    private func currentCacheGeneration() -> Int {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return cacheGeneration
+    }
+
     private func cachedResponse(key: String, id: UInt16,
                                 query: Data) -> Data? {
         cacheLock.lock()
@@ -1595,7 +1760,8 @@ final class DNSService {
     }
 
     private func storeCache(key: String, response: Data,
-                            query: Data? = nil) {
+                            query: Data? = nil,
+                            generation: Int? = nil) {
         // 只缓存 NOERROR 且未截断的响应：NXDOMAIN/SERVFAIL/TC
         // 不入缓存，瞬时失败不被放大到整个 TTL 窗口。
         guard let parsed = try? DNSPacket.parse(response),
@@ -1617,6 +1783,11 @@ final class DNSService {
         guard ttl > 0 else { return }
         let now = Date()
         cacheLock.lock()
+        if let generation, generation != cacheGeneration {
+            // 热重载/flush 前开始的查询：旧答案不回写。
+            cacheLock.unlock()
+            return
+        }
         if dnsCache.count > 2048 {
             // 先清过期条目；仍超限才整表清（旧实现
             // 一到 2049 条无条件全清，缓存命中率悬崖）。
@@ -1632,6 +1803,7 @@ final class DNSService {
     /// 清空 DNS 缓存（LocalAPI /v1/dns/flush 经隧道进程内调用）。
     func flushCache() {
         cacheLock.lock()
+        cacheGeneration += 1
         dnsCache.removeAll()
         prefetchInFlight.removeAll()
         prefetchLastAt.removeAll()
@@ -1677,6 +1849,7 @@ final class DNSService {
         prefetchLastAt[key] = now
         if prefetchLastAt.count > 4096 { prefetchLastAt.removeAll() }
         let refreshQuery = entry.query
+        let generation = cacheGeneration
         cacheLock.unlock()
         Task { [weak self] in
             guard let self else { return }
@@ -1695,7 +1868,8 @@ final class DNSService {
                 let result = try await self.queryUpstream(
                     query: refreshQuery, expectedID: expectedID)
                 self.storeCache(key: key, response: result.data,
-                                query: refreshQuery)
+                                query: refreshQuery,
+                                generation: generation)
                 self.cacheLock.lock()
                 self.prefetchCount += 1
                 self.cacheLock.unlock()

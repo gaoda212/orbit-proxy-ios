@@ -192,11 +192,9 @@ pub(crate) async fn connect_via(
             crate::legacy_pump::connect(via, target_host, target_port)
                 .await
         }
-        ProtocolKind::Shadowquic => Err(
-            "shadowquic 未实现（JLS 认证未完成），不能作前置".into(),
-        ),
         ProtocolKind::Hysteria2
         | ProtocolKind::Tuic
+        | ProtocolKind::Shadowquic
         | ProtocolKind::Masque
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale => Err(

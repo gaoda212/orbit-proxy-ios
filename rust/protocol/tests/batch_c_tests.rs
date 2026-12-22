@@ -50,7 +50,8 @@ fn snell_wrong_psk_fails() {
 fn snell_udp_packet_formats() {
     let req = udp_request("8.8.8.8", 53, b"dns-query").unwrap();
     assert_eq!(req[0], CMD_UDP_FORWARD);
-    assert_eq!(req[1], 7);
+    // IP 字面量地址 [0,4,ip,port]，无 datalen。
+    assert_eq!(&req[1..9], &[0, 4, 8, 8, 8, 8, 0, 53]);
     let resp = udp_response("8.8.8.8", 53, b"dns-answer");
     let (host, port, payload, used) =
         parse_udp_response(&resp).unwrap().unwrap();
@@ -171,10 +172,12 @@ async fn fake_snell_server(
                 continue;
             }
             if udp_mode {
-                // 请求 [1, hostlen, host, port, len, data] -> 响应
-                // [hostlen, host, port, len, data]（echo）。
+                // 请求 [1, 0, 4, ip, port, data] -> 响应
+                // [4, ip, port, data]（echo），先发 tunnel 回复。
                 assert_eq!(payload[0], CMD_UDP_FORWARD);
-                let resp = payload[1..].to_vec();
+                let wire = enc.encode(&[REPLY_TUNNEL]);
+                stream.write_all(&wire).await.unwrap();
+                let resp = payload[2..].to_vec();
                 let wire = enc.encode(&resp);
                 stream.write_all(&wire).await.unwrap();
             } else if !payload.is_empty() {

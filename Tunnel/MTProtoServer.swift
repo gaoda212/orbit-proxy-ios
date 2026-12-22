@@ -10,11 +10,17 @@ import Network
 ///
 /// 语义与边界：
 /// - 未配置 [MTProto] / enabled=false：不监听，静默。
-/// - 配置无效（含 ee FakeTLS secret）：记 error 日志、不监听；
+/// - 配置无效：记 error 日志、不监听；
 ///   热重载时配置变无效/被删除则停掉旧监听，不让旧 secret
 ///   继续服务。
 /// - interface 通配（0.0.0.0 等）在 iOS 改绑 127.0.0.1
 ///   （见 MTProtoServerConfig.bindHost）。
+/// - ee FakeTLS secret：先做 FakeTLS 握手（ClientHello
+///   SNI/HMAC/时间戳校验 + session ID 重放缓存，见
+///   Core/MTProtoCore.swift 的 MTProtoFakeTLS），回
+///   ServerHello flight 后 Obfuscated2 流封在 appdata
+///   记录里；校验失败直接断开、不回落真实伪装域名
+///   （本机回环定位，无主动探测回落配置）。
 /// - 握手失败（secret/tag/DC 错误）直接断开、不回任何字节。
 /// - 规则决策以 DC endpoint 的 IP:port 为目标、protocolName
 ///   为 "MTProto"；REJECT 直接断开且不换其它 DC 地址绕行。
@@ -52,6 +58,10 @@ final class MTProtoServer: @unchecked Sendable {
     private var activeIDs: Set<UUID> = []
     private var pendingClients: [UUID: NWConnection] = [:]
     private var relays: [UUID: Relay] = [:]
+    /// FakeTLS 重放缓存：session ID（为空时用 client
+    /// random）-> 过期时间。lock 保护，容量有界。
+    private var fakeTLSSeenSessions: [Data: Date] = [:]
+    static let fakeTLSReplayCacheLimit = 4096
 
     static let maxConcurrentConnections = 128
     static let handshakeTimeout: TimeInterval = 10
@@ -276,16 +286,19 @@ final class MTProtoServer: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(
             Self.connectDeadline)
         let handshake: MTProtoHandshake
+        var fakeTLSContext: (decoder: MTProtoFakeTLSRecordDecoder,
+                             initialCiphertext: Data)?
         do {
-            let initData = try await Upstream.withHandshakeDeadline(
+            let result = try await Upstream.withHandshakeDeadline(
                 Self.handshakeTimeout,
                 onTimeout: { client.cancel() }
-            ) {
-                try await reader.readExact(
-                    MTProtoObfuscated2.initLength)
+            ) { [self] in
+                try await performHandshake(
+                    stream: stream, reader: reader,
+                    config: config)
             }
-            handshake = try MTProtoObfuscated2.accept(
-                initData: initData, secret: config.secret)
+            handshake = result.handshake
+            fakeTLSContext = result.fakeTLS
         } catch {
             // secret/tag/DC 错误或超时：直接断开，不回显。
             rateLogger.log(
@@ -335,7 +348,7 @@ final class MTProtoServer: @unchecked Sendable {
             // smart 组有序候选：建连失败依次换节点并回报
             // recordConnectionFailure（旧实现只用
             // decision 单节点，smart 失败不换、不降分）。
-            let decision = engine.decisionCandidates(
+            let decision = engine.decisionCandidatesDetailed(
                 host: endpoint.ip, port: endpoint.port,
                 context: RuleMatchContext(
                     protocolName: "MTProto",
@@ -353,7 +366,7 @@ final class MTProtoServer: @unchecked Sendable {
                     level: .debug, orbitCategory: .rule,
                     "MTProto DC\(handshake.dcID) "
                     + "\(endpoint.ip):\(endpoint.port) "
-                    + "命中 REJECT（\(decision.rule)），已断开")
+                    + "命中 REJECT（\(decision.detail.rule)），已断开")
                 client.cancel()
                 finishOnce(id: id)
                 return
@@ -401,7 +414,11 @@ final class MTProtoServer: @unchecked Sendable {
                     base: BufferedByteStream(
                         base: stream,
                         initial: reader.takeBuffered()),
-                    handshake: handshake)
+                    handshake: handshake,
+                    fakeTLSDecoder: fakeTLSContext?.decoder,
+                    initialCiphertext:
+                        fakeTLSContext?.initialCiphertext
+                        ?? Data())
                 let startTime = Date()
                 let relay = Relay(
                     client: clientStream, upstream: upstream,
@@ -423,10 +440,11 @@ final class MTProtoServer: @unchecked Sendable {
                         self?.engine.recordConnectionFailure(
                             node: node.name, host: endpoint.ip)
                     }
-                    TrafficStore.append(TrafficRecord(
+                    TrafficStore.append(decision.detail.makeRecord(
                         time: startTime, host: endpoint.ip,
-                        port: endpoint.port, rule: decision.rule,
-                        policy: node.name, upload: upload,
+                        port: endpoint.port, policy: node.name,
+                        outboundKind: node.kind.rawValue,
+                        upload: upload,
                         download: download, failed: failed))
                     self?.finishOnce(id: id)
                 }
@@ -439,7 +457,7 @@ final class MTProtoServer: @unchecked Sendable {
                     "MTProto DC\(handshake.rawDCID) "
                     + "\(handshake.transport.rawValue) -> "
                     + "\(endpoint.ip):\(endpoint.port) "
-                    + "via \(node.name)（\(decision.rule)）")
+                    + "via \(node.name)（\(decision.detail.rule)）")
                 relay.start()
                 return
             } catch {
@@ -459,6 +477,158 @@ final class MTProtoServer: @unchecked Sendable {
             + "\(lastError.map { "\($0)" } ?? "未知错误")")
         client.cancel()
         finishOnce(id: id)
+    }
+
+    /// 握手阶段（10 秒 deadline 内）：plain/dd 直接读
+    /// 64 字节 init；ee FakeTLS 先读 ClientHello（可
+    /// 分片）、校验 SNI/HMAC/时间戳与重放、回
+    /// ServerHello flight，再从 appdata 记录里取
+    /// 64 字节 init。返回握手结果与 FakeTLS 记录层
+    /// 状态（解码器 + init 后多出的密文字节）。
+    private func performHandshake(
+        stream: NWConnectionStream, reader: StreamReader,
+        config: MTProtoServerConfig
+    ) async throws -> (handshake: MTProtoHandshake,
+                       fakeTLS: (decoder:
+                           MTProtoFakeTLSRecordDecoder,
+                           initialCiphertext: Data)?) {
+        guard config.secret.mode == .fakeTLS else {
+            let initData = try await reader.readExact(
+                MTProtoObfuscated2.initLength)
+            return (try MTProtoObfuscated2.accept(
+                initData: initData, secret: config.secret), nil)
+        }
+        // 读 ClientHello：逐 handshake 记录拼载荷，直到
+        // 01 + uint24 长度声明的 body 齐全。记录数与
+        // 总长有界，防慢速/超大 hello 占内存。
+        var handshakePayload = Data()
+        var fragments = 0
+        while true {
+            fragments += 1
+            guard fragments <= 10 else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS ClientHello 分片过多")
+            }
+            let header = try await reader.readExact(5)
+            let headerBytes = [UInt8](header)
+            guard headerBytes[0] == 0x16,
+                  headerBytes[1] == 0x03,
+                  headerBytes[2] == 0x01 else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS 首记录不是 ClientHello")
+            }
+            let recordLength = Int(headerBytes[3]) << 8
+                | Int(headerBytes[4])
+            guard recordLength > 0,
+                  recordLength
+                      <= MTProtoFakeTLS.maxClientHelloLength
+            else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS ClientHello 记录过长")
+            }
+            handshakePayload += try await reader.readExact(
+                recordLength)
+            guard handshakePayload.count
+                    <= MTProtoFakeTLS.maxClientHelloLength + 4
+            else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS ClientHello 过长")
+            }
+            if handshakePayload.count >= 4 {
+                let head = [UInt8](handshakePayload.prefix(4))
+                guard head[0] == 0x01 else {
+                    throw MTProtoError.invalidHandshake(
+                        "FakeTLS 首记录不是 ClientHello")
+                }
+                let declared = 4 + (Int(head[1]) << 16
+                    | Int(head[2]) << 8 | Int(head[3]))
+                if handshakePayload.count == declared {
+                    break
+                }
+                guard handshakePayload.count < declared else {
+                    throw MTProtoError.invalidHandshake(
+                        "FakeTLS ClientHello 长度不符")
+                }
+            }
+        }
+        let hello = try MTProtoFakeTLS.validateClientHello(
+            handshake: handshakePayload, secret: config.secret)
+        let replayKey = hello.sessionID.isEmpty
+            ? hello.random : hello.sessionID
+        guard !checkAndRecordFakeTLSSession(replayKey) else {
+            throw MTProtoError.invalidHandshake(
+                "FakeTLS 重放的 ClientHello 已拒绝")
+        }
+        let noiseLength = 2500
+            + Int(ProxyRandom.bytes(2).reduce(0) {
+                ($0 << 8) | Int($1) }) % 2200
+        let flight = MTProtoFakeTLS.makeServerFlight(
+            secret: config.secret, hello: hello,
+            keyShare: ProxyRandom.bytes(32),
+            noise: ProxyRandom.bytes(noiseLength))
+        try await stream.send(flight)
+        // 从 appdata 记录取 Obfuscated2 init（客户端
+        // 先发 CCS，解码器跳过）。记录逐条读，init 后
+        // 多出的密文交给 Relay 先行消费。
+        var decoder = MTProtoFakeTLSRecordDecoder()
+        var plain = Data()
+        var records = 0
+        while plain.count < MTProtoObfuscated2.initLength {
+            records += 1
+            guard records <= 64 else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS init 记录过多")
+            }
+            let header = try await reader.readExact(5)
+            let headerBytes = [UInt8](header)
+            let recordLength = Int(headerBytes[3]) << 8
+                | Int(headerBytes[4])
+            guard recordLength
+                    <= MTProtoFakeTLS.maxRecordPayload else {
+                throw MTProtoError.invalidHandshake(
+                    "FakeTLS appdata 记录过长")
+            }
+            let payload = try await reader.readExact(
+                recordLength)
+            for chunk in try decoder.append(header + payload) {
+                plain += chunk
+            }
+        }
+        let initData = Data(plain.prefix(
+            MTProtoObfuscated2.initLength))
+        let extra = Data(plain.dropFirst(
+            MTProtoObfuscated2.initLength))
+        let handshake = try MTProtoObfuscated2.accept(
+            initData: initData, secret: config.secret)
+        return (handshake, (decoder, extra))
+    }
+
+    /// FakeTLS 重放检查并登记：已见且未过期返回 true
+    /// （拒绝）；否则登记并返回 false。过期条目顺带
+    /// 清理；缓存满时先清过期，仍满则拒绝新连接
+    /// （返回 true），不无界增长。
+    private func checkAndRecordFakeTLSSession(_ key: Data)
+        -> Bool {
+        let now = Date()
+        let expiry = now.addingTimeInterval(
+            MTProtoFakeTLS.timestampTolerance * 2)
+        lock.lock()
+        defer { lock.unlock() }
+        if let seen = fakeTLSSeenSessions[key], seen > now {
+            return true
+        }
+        if fakeTLSSeenSessions.count
+            >= Self.fakeTLSReplayCacheLimit {
+            fakeTLSSeenSessions = fakeTLSSeenSessions.filter {
+                $0.value > now
+            }
+            guard fakeTLSSeenSessions.count
+                    < Self.fakeTLSReplayCacheLimit else {
+                return true
+            }
+        }
+        fakeTLSSeenSessions[key] = expiry
+        return false
     }
 
     private static func remoteEndpoint(_ client: NWConnection)
@@ -626,23 +796,57 @@ extension MTProtoServer {
 
 /// 把客户端连接包成明文字节流供 Relay 使用：receive 解密
 /// 客户端->上游，send 加密上游->客户端。半关闭透传底层。
+/// FakeTLS 模式另有记录层：send 把密文封 appdata 记录，
+/// receive 先解记录（跳 CCS）再解密；init 后多出的密文
+/// （initialCiphertext）优先消费。解码器只在 receive
+/// 方向使用，Relay 单消费者保证无并发访问。
 private final class MTProtoClientStream: ByteStream,
     @unchecked Sendable {
     private let base: any ByteStream
     private let handshake: MTProtoHandshake
+    private var fakeTLSDecoder: MTProtoFakeTLSRecordDecoder?
+    private var pendingCiphertext: [Data] = []
 
-    init(base: any ByteStream, handshake: MTProtoHandshake) {
+    init(base: any ByteStream, handshake: MTProtoHandshake,
+         fakeTLSDecoder: MTProtoFakeTLSRecordDecoder? = nil,
+         initialCiphertext: Data = Data()) {
         self.base = base
         self.handshake = handshake
+        self.fakeTLSDecoder = fakeTLSDecoder
+        if !initialCiphertext.isEmpty {
+            pendingCiphertext = [initialCiphertext]
+        }
     }
 
     func send(_ data: Data) async throws {
-        try await base.send(handshake.encryptToClient(data))
+        let encrypted = handshake.encryptToClient(data)
+        if fakeTLSDecoder != nil {
+            try await base.send(
+                MTProtoFakeTLS.appDataRecords(encrypted))
+        } else {
+            try await base.send(encrypted)
+        }
     }
 
     func receive() async throws -> Data? {
-        guard let chunk = try await base.receive() else { return nil }
-        return handshake.decryptFromClient(chunk)
+        guard fakeTLSDecoder != nil else {
+            guard let chunk = try await base.receive()
+            else { return nil }
+            return handshake.decryptFromClient(chunk)
+        }
+        while pendingCiphertext.isEmpty {
+            guard let chunk = try await base.receive() else {
+                if fakeTLSDecoder!.bufferedCount > 0 {
+                    throw MTProtoError.invalidHandshake(
+                        "FakeTLS 记录未完整即关闭")
+                }
+                return nil
+            }
+            pendingCiphertext = try fakeTLSDecoder!
+                .append(chunk)
+        }
+        return handshake.decryptFromClient(
+            pendingCiphertext.removeFirst())
     }
 
     func cancel() { base.cancel() }

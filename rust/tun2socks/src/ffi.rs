@@ -30,6 +30,20 @@ pub type OnReadClosedFn = Option<extern "C" fn(ctx: *mut c_void, id: u64)>;
 pub type OnWritableFn = Option<extern "C" fn(ctx: *mut c_void, id: u64)>;
 pub type OnClosedFn = Option<extern "C" fn(ctx: *mut c_void, id: u64, reason: i32)>;
 
+/// 批量回包中的一包（与头文件 tun2socks_packet_ref 布局一致）。
+/// ptr 仅在回调期间有效，宿主需要保留时自行拷贝。
+#[repr(C)]
+pub struct Tun2SocksPacketRef {
+    pub ptr: *const u8,
+    pub len: usize,
+    pub ip_version: i32,
+    pub reserved: i32,
+}
+
+pub type OnPacketBatchFn = Option<
+    extern "C" fn(ctx: *mut c_void, packets: *const Tun2SocksPacketRef, count: usize),
+>;
+
 const ERR_PANIC: i32 = -100;
 const ERR_BAD_ARG: i32 = -1;
 
@@ -191,6 +205,104 @@ pub extern "C" fn tun2socks_input_packet(
     result.unwrap_or(ERR_PANIC)
 }
 
+/// 批量喂入 TUN 包：buffer 为多包拼接、lens 为每包长度
+/// （count 项）。同分片多包只驱动一次协议栈 poll，语义与
+/// 逐包 tun2socks_input_packet 一致（见 Kernel::input_packets）。
+/// out_counts（可为 NULL）依次写入 accepted / not_tcp /
+/// malformed / dropped_full 计数。返回 0 成功，-1 参数错误
+/// （count>256、总字节>1MiB、单包>65535 或指针为空），
+/// -100 内部 panic。上限封顶串行队列占用与瞬时内存，
+/// 宿主应按 64 包/256KB 分块调用。
+#[no_mangle]
+pub extern "C" fn tun2socks_input_packets(
+    kernel: *mut Kernel,
+    buffer: *const u8,
+    lens: *const u32,
+    count: usize,
+    now_ms: i64,
+    out_counts: *mut u32,
+) -> i32 {
+    if kernel.is_null() || count > 256 || (count > 0 && (buffer.is_null() || lens.is_null())) {
+        return ERR_BAD_ARG;
+    }
+    if count == 0 {
+        return 0;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let lens = unsafe { std::slice::from_raw_parts(lens, count) };
+        let mut total = 0usize;
+        for &len in lens {
+            if len > 65535 {
+                return ERR_BAD_ARG;
+            }
+            total += len as usize;
+            if total > 1024 * 1024 {
+                return ERR_BAD_ARG;
+            }
+        }
+        let buffer = unsafe { std::slice::from_raw_parts(buffer, total) };
+        let mut packets: Vec<&[u8]> = Vec::with_capacity(count);
+        let mut offset = 0usize;
+        for &len in lens {
+            let len = len as usize;
+            packets.push(&buffer[offset..offset + len]);
+            offset += len;
+        }
+        let kernel = unsafe { &mut *kernel };
+        let counts = kernel.input_packets(&packets, now_ms);
+        if !out_counts.is_null() {
+            let out = unsafe { std::slice::from_raw_parts_mut(out_counts, 4) };
+            out[0] = counts.accepted;
+            out[1] = counts.not_tcp;
+            out[2] = counts.malformed;
+            out[3] = counts.dropped_full;
+        }
+        0
+    }));
+    result.unwrap_or(ERR_PANIC)
+}
+
+/// 设置批量回包回调：设置后一轮 pump 生成的全部回包经一次
+/// 回调交付（packets 数组与其中 ptr 仅在回调期间有效），
+/// create 时的 on_packet 不再触发；传 NULL 恢复逐包回调。
+/// ctx 须与 create 时一致且活到 destroy 之后。返回 0 成功，
+/// -1 参数错误，-100 内部 panic。
+#[no_mangle]
+pub extern "C" fn tun2socks_set_packet_batch_callback(
+    kernel: *mut Kernel,
+    ctx: *mut c_void,
+    on_packet_batch: OnPacketBatchFn,
+) -> i32 {
+    if kernel.is_null() {
+        return ERR_BAD_ARG;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kernel = unsafe { &mut *kernel };
+        match on_packet_batch {
+            Some(callback) => {
+                let ctx = CallbackCtx(ctx);
+                kernel.set_packet_batch_callback(Some(Box::new(
+                    move |packets: &[(&[u8], u8)]| {
+                        let refs: Vec<Tun2SocksPacketRef> = packets
+                            .iter()
+                            .map(|(packet, version)| Tun2SocksPacketRef {
+                                ptr: packet.as_ptr(),
+                                len: packet.len(),
+                                ip_version: *version as i32,
+                                reserved: 0,
+                            })
+                            .collect();
+                        callback(ctx.0, refs.as_ptr(), refs.len());
+                    },
+                )));
+            }
+            None => kernel.set_packet_batch_callback(None),
+        }
+        0
+    }));
+    result.unwrap_or(ERR_PANIC)
+}
+
 /// 驱动定时器。返回下一次 poll 的建议延迟毫秒数，
 /// -1 表示无需定时器，-100 表示内部 panic。
 #[no_mangle]
@@ -297,7 +409,7 @@ pub extern "C" fn tun2socks_connection_count(kernel: *const Kernel) -> usize {
 
 /// 内核运行计数（与头文件 tun2socks_stats 布局一致）。
 /// 宿主每分钟采样一次，与 resident memory 一起记录定位内存问题；
-/// 采样本身只拷贝 14 个 u64，不进热路径。
+/// 采样本身只拷贝 16 个 u64，不进热路径。
 #[repr(C)]
 #[derive(Default)]
 pub struct Tun2SocksStats {
@@ -315,6 +427,8 @@ pub struct Tun2SocksStats {
     pub dropped_malformed: u64,
     pub full_scans: u64,
     pub targeted_scans: u64,
+    pub input_batch_calls: u64,
+    pub packet_batch_callbacks: u64,
 }
 
 /// 读取运行计数快照。返回 0 成功，-1 参数错误，-100 panic。
@@ -344,6 +458,8 @@ pub extern "C" fn tun2socks_stats(
             dropped_malformed: s.dropped_malformed,
             full_scans: s.full_scans,
             targeted_scans: s.targeted_scans,
+            input_batch_calls: s.input_batch_calls,
+            packet_batch_callbacks: s.packet_batch_callbacks,
         };
         unsafe { *out = stats };
         0
