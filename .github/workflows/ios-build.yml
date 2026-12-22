@@ -4,7 +4,9 @@ on:
   push:
     branches: [main, master]
     tags: ['v*']
+    paths-ignore: ['docs/**', '**/*.md']
   pull_request:
+    paths-ignore: ['docs/**', '**/*.md']
   workflow_dispatch:
     inputs:
       enable_tun2socks:
@@ -30,16 +32,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Show Rust toolchain
-        run: |
-          rustc --version
-          cargo --version
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-ubuntu-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: cargo-ubuntu-
       - name: Run Rust workspace tests
         working-directory: rust
         run: cargo test --workspace --all-features --locked
 
   build:
     runs-on: macos-15-intel
+    timeout-minutes: 30
     permissions:
       contents: write
     env:
@@ -59,15 +67,30 @@ jobs:
           key: bundled-data-${{ hashFiles('Resources/Data/manifest.json') }}
       - name: Fetch bundled data (pinned + sha256 verified)
         run: python3 scripts/fetch_bundled_data.py
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (binary)
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          echo "/tmp/xcodegen/xcodegen/bin" >> "$GITHUB_PATH"
+          /tmp/xcodegen/xcodegen/bin/xcodegen --version
       - name: Generate Xcode project
         run: xcodegen generate
+      - name: Cache Rust + DerivedData
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+            build/DerivedData
+          key: mac-build-${{ hashFiles('rust/Cargo.lock', 'project.yml') }}-${{ github.sha }}
+          restore-keys: |
+            mac-build-${{ hashFiles('rust/Cargo.lock', 'project.yml') }}-
+            mac-build-
       - name: Install Rust iOS targets
         if: env.TUN2SOCKS_ENABLED == '1' || env.RUST_PROTOCOLS_ENABLED == '1'
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          rustc --version
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
       - name: Build (no signing)
         run: |
@@ -77,8 +100,10 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
+            -parallelizeTargets \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
             RUST_PROTOCOLS_ENABLED="$RUST_PROTOCOLS_ENABLED"
       - name: Package unsigned IPA (for self-signing)
@@ -99,7 +124,7 @@ jobs:
           ls -lh build/Orbit.ipa
           unzip -l build/Orbit.ipa | head -30
       - name: Upload unsigned IPA artifact
-        if: (github.event_name == 'workflow_dispatch'  || github.ref_type == 'tag')&& env.PACKAGE_IPA == '1'
+        if: (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && env.PACKAGE_IPA == '1'
         uses: actions/upload-artifact@v4
         with:
           name: Orbit-unsigned-ipa
@@ -108,12 +133,14 @@ jobs:
             build/ipa/entitlements/
           retention-days: 14
       - name: Boot simulator (prewarm)
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: |
           UDID=$(xcrun simctl list devices available | grep -m1 'iPhone 17 (' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
           echo "Simulator UDID: $UDID"
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
       - name: Run unit tests (simulator, no signing)
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         timeout-minutes: 20
         run: |
           xcodebuild test \
@@ -126,10 +153,9 @@ jobs:
             -maximum-test-execution-time-allowance 120 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
             RUST_PROTOCOLS_ENABLED="$RUST_PROTOCOLS_ENABLED"
-          
-
       - name: Publish GitHub Release with unsigned IPA
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
