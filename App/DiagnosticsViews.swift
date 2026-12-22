@@ -173,10 +173,18 @@ struct DiagnosticsView: View {
             if !scrolling { refresh() }
         }
         .navigationTitle("诊断")
-        .navigationDestination(item: $pasteRouteTarget) { target in
-            ExplainRouteView(initialHost: target.host,
-                             initialPort: target.port,
-                             autoRun: true)
+        .background {
+            NavigationLink(
+                isActive: Binding(
+                    get: { pasteRouteTarget != nil },
+                    set: { if !$0 { pasteRouteTarget = nil } })) {
+                if let target = pasteRouteTarget {
+                    ExplainRouteView(initialHost: target.host,
+                                     initialPort: target.port,
+                                     autoRun: true)
+                }
+            } label: { EmptyView() }
+            .hidden()
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
