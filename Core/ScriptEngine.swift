@@ -706,7 +706,7 @@ public final class ScriptEngine: @unchecked Sendable {
     // MARK: - 单次运行
 
     /// $done 参数解析结果（在 JS 队列上从 JSValue 转成 Swift 值）。
-    private struct DonePayload {
+    struct DonePayload {
         var url: String?
         var method: String?
         var headers: [String: String]?

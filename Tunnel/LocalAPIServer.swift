@@ -47,8 +47,7 @@ final class LocalAPIServer {
             guard let close = text.firstIndex(of: "]"),
                   text[text.index(after: close)...]
                       .hasPrefix(":") else { return nil }
-            host = String(text[text.index(after: text.startIndex)
-                               ..<close])
+            host = String(text[text.index(after: text.startIndex)..<close])
             portText = text[text.index(close, offsetBy: 2)...]
         } else if let colon = text.lastIndex(of: ":") {
             host = String(text[..<colon])

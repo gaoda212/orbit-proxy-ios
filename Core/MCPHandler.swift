@@ -41,8 +41,7 @@ enum MCPHandler {
             // 同版本，否则回本端最新支持版本。
             let supported = ["2024-11-05", "2025-03-26",
                              "2025-06-18"]
-            let requested = (body["params"] as? [String: Any])?
-                ["protocolVersion"] as? String
+            let requested = (body["params"] as? [String: Any])?["protocolVersion"] as? String
             return result([
                 "protocolVersion": requested.flatMap {
                     supported.contains($0) ? $0 : nil
