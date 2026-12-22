@@ -1396,7 +1396,7 @@ struct SubscriptionUsageCard: View {
 /// DNS/Fake-IP 配置摘要行（概览与 DNS 分段共用）。
 /// 诊断页粘贴 URL 的导航目标（Identifiable 供
 /// navigationDestination(item:) 使用）。
-struct ExplainPasteTarget: Identifiable, Equatable {
+struct ExplainPasteTarget: Identifiable, Equatable, Hashable {
     let host: String
     let port: Int
     var id: String { "\(host):\(port)" }

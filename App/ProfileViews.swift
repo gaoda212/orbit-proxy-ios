@@ -1686,12 +1686,6 @@ struct SubscriptionImportView: View {
                          ? "节点与新策略组插入当前配置，现有规则不改动。"
                          : "生成一份新配置并覆盖当前配置（节点组 Subscription / Auto）。")
                 }
-                if !moduleText.trimmingCharacters(
-                    in: .whitespacesAndNewlines).isEmpty {
-                    ModuleRewritePreviewSection(
-                        moduleText: moduleText,
-                        arguments: argumentValues)
-                }
                 if let resultMessage {
                     Section {
                         Label(resultMessage, systemImage: "info.circle.fill")
@@ -2029,6 +2023,12 @@ struct ModuleImportView: View {
                                            count: metadata.arguments.count,
                                            tint: .purple)
                     }
+                }
+                if !moduleText.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty {
+                    ModuleRewritePreviewSection(
+                        moduleText: moduleText,
+                        arguments: argumentValues)
                 }
                 if let resultMessage {
                     Section {
