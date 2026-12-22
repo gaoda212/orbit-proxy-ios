@@ -145,6 +145,9 @@ targets:
           - ProxyStream.swift
           - Shadowsocks.swift
           - TrojanVLESS.swift
+          - IPPacket.swift
+          - PacketCapture.swift
+          - TLSRelay.swift
       - Core
     dependencies:
       - sdk: JavaScriptCore.framework
