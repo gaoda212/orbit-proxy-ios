@@ -829,21 +829,24 @@ private final class MTProtoClientStream: ByteStream,
     }
 
     func receive() async throws -> Data? {
-        guard fakeTLSDecoder != nil else {
+        // decoder 为 struct 值类型：本地 var 推进后
+        // 必须写回属性，否则跨 receive 的分片状态丢失。
+        guard var fakeTLSDecoder else {
             guard let chunk = try await base.receive()
             else { return nil }
             return handshake.decryptFromClient(chunk)
         }
         while pendingCiphertext.isEmpty {
             guard let chunk = try await base.receive() else {
-                if fakeTLSDecoder!.bufferedCount > 0 {
+                if fakeTLSDecoder.bufferedCount > 0 {
                     throw MTProtoError.invalidHandshake(
                         "FakeTLS 记录未完整即关闭")
                 }
                 return nil
             }
-            pendingCiphertext = try fakeTLSDecoder!
+            pendingCiphertext = try fakeTLSDecoder
                 .append(chunk)
+            self.fakeTLSDecoder = fakeTLSDecoder
         }
         return handshake.decryptFromClient(
             pendingCiphertext.removeFirst())

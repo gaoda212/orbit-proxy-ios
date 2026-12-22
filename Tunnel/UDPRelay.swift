@@ -39,6 +39,16 @@ import CryptoKit
 //   Tun2SocksBridge 终结转发，不再进入本类（见 Tun2SocksBridge.swift）。
 //   ICMP/其它协议丢弃（ping 不通）。
 //
+// smart 候选 retry：新流用 decisionCandidates
+// 取有序候选（非 smart 单候选，行为不变）。
+// 首响应前静默超时（3 秒）/会话显式失败时
+// 换下一候选（最多 4 个）并重发缓冲的未确认
+// 数据报（8 包/16KB 上限），失败逐个回报降分
+// （静默 recordUDPSilentFailure、显式失败
+// recordConnectionFailure，与 TCP 口径一致）；
+// 收到首响应即确认、永不重放已确认流。纯
+// 状态机见 Core/UDPRetry.swift。
+//
 // 会话复用：先按四元组（源/目的地址+端口，协议恒 UDP）查
 // 已有会话，命中直转、不重新决策（旧实现每包决策：
 // load-balance/smart 每包换节点拆流、规则命中计数虚增）。
@@ -144,6 +154,10 @@ struct UDPRelayCounters {
     var responseOverLimitDropped = 0
     /// udp-priority 生效时被提前到同批 TCP 之前的 UDP 包数。
     var udpPrioritizedPackets = 0
+    /// smart UDP retry 换候选次数。
+    var udpRetrySwitched = 0
+    /// smart UDP retry 全部候选静默/失败耗尽次数。
+    var udpRetryExhausted = 0
 }
 
 /// 节点配置指纹：kind/host/port/凭据/options 的 SHA-256。
@@ -206,10 +220,33 @@ final class UDPRelay {
         let nodeFingerprint: String
     }
 
+    /// 一条流的 smart retry 上下文（只在 queue
+    /// 上访问）：确认/耗尽/会话结束即从 retries
+    /// 移除，缓冲与包上下文随之释放。
+    private final class FlowRetry {
+        var state: UDPRetryState
+        let targetHost: String
+        let parsed: ParsedIPPacket
+        let segment: UDPSegment
+        /// 当前尝试序号，静默定时器凭此+对象
+        /// 身份识别过期回调。
+        var generation = 0
+        init(state: UDPRetryState, targetHost: String,
+             parsed: ParsedIPPacket,
+             segment: UDPSegment) {
+            self.state = state
+            self.targetHost = targetHost
+            self.parsed = parsed
+            self.segment = segment
+        }
+    }
+
     // 以下状态只在 queue 上访问。
     private var sessions: [SessionKey: UDPSessionBase] = [:]
     /// 四元组 -> 会话 key 索引（命中直转不决策）。
     private var flowIndex: [FlowKey: SessionKey] = [:]
+    /// 四元组 -> 未确认流的 retry 上下文。
+    private var retries: [FlowKey: FlowRetry] = [:]
     /// unsupported/建会话失败的流负缓存（到期时刻）：
     /// socks5-tls 等不支持类型不为每包重试决策+建会话。
     private var unsupportedFlows: [FlowKey: Date] = [:]
@@ -385,6 +422,7 @@ final class UDPRelay {
             for session in sessions.values { session.cancel() }
             sessions.removeAll()
             flowIndex.removeAll()
+            retries.removeAll()
             unsupportedFlows.removeAll()
         }
         OrbitLog.info(.connection, "UDP 中继已停止：\(countersSnapshot())")
@@ -600,6 +638,11 @@ final class UDPRelay {
         if let key = flowIndex[flow],
            let session = sessions[key] {
             session.lastActivity = Date()
+            // 未确认阶段的新数据报进 retry 缓冲，
+            // 换候选时一并重发（超限只丢缓冲副本）。
+            if let retry = retries[flow] {
+                retry.state.noteSent(segment.payload)
+            }
             session.send(payload: segment.payload)
             bump { $0.udpForwarded += 1 }
             return
@@ -631,7 +674,10 @@ final class UDPRelay {
             targetHost = parsed.destinationString
         }
 
-        let decision = engine.decision(
+        // 有序候选：smart 组（或 select 选中 smart）
+        // 给 retry 顺序，其余策略单候选。与旧
+        // decision 同一求值、同样消费一次选择。
+        let decision = engine.decisionCandidates(
             host: targetHost, port: Int(segment.destinationPort),
             context: RuleMatchContext(
                 protocolName: protocolKind.rawValue,
@@ -639,7 +685,7 @@ final class UDPRelay {
                 sourceIP: parsed.sourceString,
                 sourcePort: Int(segment.sourcePort))
                 .withCurrentNetwork())
-        var node = decision.node
+        let firstNode = decision.nodes.first ?? .direct
         // block-quic：UDP/443（QUIC）按手册语义丢弃
         // （per-policy/all-proxy/all/always-allow + 每策略
         // auto/on/off/adaptive）。
@@ -661,121 +707,360 @@ final class UDPRelay {
         // 的 UDP/443，STUN/普通 UDP over 443 不误阻断。
         // 显式 PROTOCOL,QUIC,DIRECT 仍受 block-quic
         // 全局开关约束（既有语义不变）。
-        if protocolKind == .quic,
-           segment.destinationPort == 443,
-           node.kind != .reject,
-           mitmAutoBlock
-            || BlockQUICDecider.shared.shouldBlock(
-            host: targetHost, node: node,
-            general: profile.general) {
+        if firstNode.kind == .reject {
+            bump { $0.rejectedDropped += 1 }
+            logger.log(category: "reject",
+                       "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
+            return
+        }
+        if mitmAutoBlock {
             bump { $0.rejectedDropped += 1 }
             logger.log(category: "block-quic",
                        "丢弃 QUIC \(targetHost):443")
             return
         }
-
-        switch node.kind {
-        case .reject:
-            bump { $0.rejectedDropped += 1 }
-            logger.log(category: "reject",
-                       "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
+        // 候选过滤：UDP 不支持的协议、udp-relay
+        // 关闭/非法、per-policy block-quic 命中的
+        // 候选跳过（配置原因，不回报降分），其余
+        // 按序 retry。首选被跳过时日志说明，不
+        // 静默换出口。
+        let candidates = decision.nodes.filter { node in
+            Self.udpCandidateEligible(
+                node: node, targetHost: targetHost,
+                protocolKind: protocolKind,
+                destinationPort: segment.destinationPort,
+                general: profile.general)
+        }
+        guard let node = candidates.first else {
+            // 无可用候选：沿用旧单节点口径处理
+            // 首选（unsupported 行为开关/负缓存/
+            // block-quic/udp-relay 日志）。
+            handleNoUDPCandidate(
+                flow: flow, node: firstNode,
+                targetHost: targetHost, parsed: parsed,
+                segment: segment, protocolKind: protocolKind,
+                profile: profile, rule: decision.rule)
             return
-        case .http, .https, .ssh, .naive,
-             .socks5TLS:
-            // socks5-tls UDP 未实现：提前 unsupported，
-            // 不进 makeSession 每包抛错重试（负缓存）。
-            // udp-policy-not-supported-behaviour：
-            // REJECT（默认）丢弃，DIRECT 改直连。
-            let behaviour = (profile.general[
-                "udp-policy-not-supported-behaviour"] ?? "REJECT")
-                .uppercased()
-            if behaviour == "DIRECT" {
-                node = .direct
-                break
-            }
+        }
+        if node.name != firstNode.name {
+            logger.log(category: "udp-candidate-skip",
+                       "UDP 首选 \(firstNode.name) 不可用"
+                       + "（协议不支持/udp-relay 关闭/"
+                       + "block-quic），改用候选 \(node.name)")
+        }
+        let retry = FlowRetry(
+            state: UDPRetryState(candidates: candidates),
+            targetHost: targetHost, parsed: parsed,
+            segment: segment)
+        retries[flow] = retry
+        retry.state.noteSent(segment.payload)
+        guard startAttempts(flow: flow, retry: retry,
+                            replay: [segment.payload])
+        else {
+            // 全部候选建会话抛错（已逐个回报
+            // 降分）：负缓存防每包重试。
+            retries.removeValue(forKey: flow)
             bump { $0.unsupportedDropped += 1 }
             markUnsupported(flow)
-            logger.log(category: "unsupported-\(node.kind.rawValue)",
-                       "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发，丢弃 "
-                       + "\(targetHost):\(segment.destinationPort)（\(decision.rule)）")
-            return
-        case .direct, .socks5, .ss, .trojan, .vless,
-             .vmess, .hysteria2, .tuic, .snell, .wireguard,
-             .tailscale, .trusttunnel, .anytls, .h2Connect,
-             .masque, .ssr, .shadowquic:
-            break
-        }
-        // 节点参数 udp-relay/udp=false 表示该节点不中继 UDP，
-        // 尊重配置丢弃（不直连）；值非法/冲突明确日志。
-        if node.kind != .direct {
-            do {
-                guard try Upstream.udpRelayEnabled(node: node) else {
-                    bump { $0.unsupportedDropped += 1 }
-                    markUnsupported(flow)
-                    logger.log(category: "udp-relay-off",
-                               "节点 \(node.name) 配置 udp-relay=false，UDP 丢弃")
-                    return
-                }
-            } catch {
-                bump { $0.unsupportedDropped += 1 }
-                markUnsupported(flow)
-                logger.log(category: "udp-relay-invalid",
-                           "UDP 丢弃：\(error)")
-                return
-            }
-        }
-
-        let key = SessionKey(
-            flow: flow, nodeName: node.name,
-            nodeFingerprint: nodeConfigFingerprint(node))
-        // 满时淘汰最久未活跃会话给新流让位，而非丢弃新流
-        // （旧会话多为已结束未清理的 QUIC/游戏流）。
-        if sessions.count >= maxSessions,
-           let (lruKey, lru) = sessions.min(by: {
-               $0.value.lastActivity < $1.value.lastActivity
-           }) {
-            sessions.removeValue(forKey: lruKey)
-            if flowIndex[lruKey.flow] == lruKey {
-                flowIndex.removeValue(forKey: lruKey.flow)
-            }
-            lru.cancel()
-            logger.log(category: "session-evict",
-                       "UDP 会话数达上限 \(maxSessions)，"
-                       + "淘汰最久未活跃会话")
-        }
-
-        let session: UDPSessionBase
-        do {
-            session = try makeSession(key: key, node: node,
-                                      targetHost: targetHost,
-                                      targetPort: segment.destinationPort,
-                                      parsed: parsed, segment: segment)
-        } catch {
-            bump { $0.unsupportedDropped += 1 }
-            markUnsupported(flow)
+            let candidateNames = candidates
+                .map(\.name).joined(separator: ",")
             logger.log(category: "session-create",
-                       "UDP 会话创建失败 \(node.name) -> \(targetHost):\(segment.destinationPort)：\(error)")
+                       "UDP 会话创建全部失败 -> "
+                       + "\(targetHost):\(segment.destinationPort)"
+                       + "（候选 \(candidateNames)）")
             return
-        }
-        sessions[key] = session
-        flowIndex[flow] = key
-        session.start()
-        session.send(payload: segment.payload)
-        // Smart UDP 静默失败：3 秒无响应记一次惩罚
-        // （会话已结束/已响应则不记）。
-        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, self.running,
-                  let current = self.sessions[key],
-                  current === session,
-                  !session.hasRespondedForSmart else { return }
-            self.engine.recordUDPSilentFailure(
-                node: node.name, host: targetHost)
         }
         bump { $0.udpForwarded += 1 }
         OrbitLog.debug(.connection,
             "UDP 新会话 \(parsed.sourceString):\(segment.sourcePort) -> "
             + "\(targetHost):\(segment.destinationPort) 经 \(node.name)"
-            + "（\(decision.rule)，PROTOCOL=\(protocolKind.rawValue)）")
+            + "（\(decision.rule)，PROTOCOL=\(protocolKind.rawValue)"
+            + (candidates.count > 1
+                ? "，retry 候选 \(candidates.count) 个" : "")
+            + "）")
+    }
+
+    /// 候选是否可走 UDP：协议支持、udp-relay
+    /// 未关闭/合法、QUIC/443 未被 per-policy
+    /// block-quic 阻断。REJECT 不入候选。
+    private static func udpCandidateEligible(
+        node: ProxyNode, targetHost: String,
+        protocolKind: UDPProtocolKind,
+        destinationPort: UInt16,
+        general: [String: String]) -> Bool {
+        switch node.kind {
+        case .direct, .socks5, .ss, .trojan, .vless,
+             .vmess, .hysteria2, .tuic, .snell,
+             .wireguard, .tailscale, .trusttunnel,
+             .anytls, .h2Connect, .masque, .ssr,
+             .shadowquic:
+            break
+        case .reject, .http, .https, .ssh, .naive,
+             .socks5TLS:
+            return false
+        }
+        if node.kind != .direct,
+           (try? Upstream.udpRelayEnabled(node: node))
+            != true {
+            return false
+        }
+        if protocolKind == .quic,
+           destinationPort == 443,
+           BlockQUICDecider.shared.shouldBlock(
+               host: targetHost, node: node,
+               general: general) {
+            return false
+        }
+        return true
+    }
+
+    /// 无可用 UDP 候选时的旧口径处理（须在
+    /// queue 上）：unsupported 协议看
+    /// udp-policy-not-supported-behaviour，
+    /// DIRECT 时直连建会话；其余丢弃+负缓存。
+    private func handleNoUDPCandidate(
+        flow: FlowKey, node: ProxyNode,
+        targetHost: String, parsed: ParsedIPPacket,
+        segment: UDPSegment,
+        protocolKind: UDPProtocolKind,
+        profile: Profile, rule: String) {
+        switch node.kind {
+        case .http, .https, .ssh, .naive, .socks5TLS:
+            let behaviour = (profile.general[
+                "udp-policy-not-supported-behaviour"]
+                ?? "REJECT").uppercased()
+            if behaviour == "DIRECT" {
+                let retry = FlowRetry(
+                    state: UDPRetryState(
+                        candidates: [.direct]),
+                    targetHost: targetHost,
+                    parsed: parsed, segment: segment)
+                retries[flow] = retry
+                retry.state.noteSent(segment.payload)
+                if startAttempts(
+                    flow: flow, retry: retry,
+                    replay: [segment.payload]) {
+                    bump { $0.udpForwarded += 1 }
+                } else {
+                    retries.removeValue(forKey: flow)
+                    bump { $0.unsupportedDropped += 1 }
+                    markUnsupported(flow)
+                }
+                return
+            }
+            bump { $0.unsupportedDropped += 1 }
+            markUnsupported(flow)
+            logger.log(
+                category: "unsupported-\(node.kind.rawValue)",
+                "UDP 不支持经 \(node.kind.rawValue) 节点 "
+                + "\(node.name) 转发，丢弃 "
+                + "\(targetHost):\(segment.destinationPort)"
+                + "（\(rule)）")
+        default:
+            // 协议支持但候选全被过滤：block-quic
+            // 或 udp-relay 关闭/非法，日志区分。
+            if protocolKind == .quic,
+               segment.destinationPort == 443,
+               BlockQUICDecider.shared.shouldBlock(
+                   host: targetHost, node: node,
+                   general: profile.general) {
+                bump { $0.rejectedDropped += 1 }
+                logger.log(category: "block-quic",
+                           "丢弃 QUIC \(targetHost):443")
+                return
+            }
+            bump { $0.unsupportedDropped += 1 }
+            markUnsupported(flow)
+            do {
+                _ = try Upstream.udpRelayEnabled(node: node)
+                logger.log(category: "udp-relay-off",
+                           "节点 \(node.name) 配置 "
+                           + "udp-relay=false，UDP 丢弃")
+            } catch {
+                logger.log(category: "udp-relay-invalid",
+                           "UDP 丢弃：\(error)")
+            }
+        }
+    }
+
+    /// 从 retry.state.current 起逐候选建会话
+    /// 并重发 replay 数据报（须在 queue 上）：
+    /// 建会话抛错即回报 recordConnectionFailure
+    /// 降分（与 TCP 建连失败一致）并换下一
+    /// 候选；成功后挂静默定时器。全部抛错
+    /// 返回 false（state 已耗尽）。
+    private func startAttempts(flow: FlowKey,
+                               retry: FlowRetry,
+                               replay: [Data]) -> Bool {
+        while let node = retry.state.current {
+            let key = SessionKey(
+                flow: flow, nodeName: node.name,
+                nodeFingerprint: nodeConfigFingerprint(node))
+            // 满时淘汰最久未活跃会话给新流让位，
+            // 而非丢弃新流（旧会话多为已结束未
+            // 清理的 QUIC/游戏流）。
+            if sessions[key] == nil,
+               sessions.count >= maxSessions,
+               let (lruKey, lru) = sessions.min(by: {
+                   $0.value.lastActivity
+                       < $1.value.lastActivity
+               }) {
+                sessions.removeValue(forKey: lruKey)
+                if flowIndex[lruKey.flow] == lruKey {
+                    flowIndex.removeValue(
+                        forKey: lruKey.flow)
+                }
+                if lruKey.flow != flow {
+                    retries.removeValue(forKey: lruKey.flow)
+                }
+                lru.cancel()
+                logger.log(category: "session-evict",
+                           "UDP 会话数达上限 "
+                           + "\(maxSessions)，淘汰最久未活跃会话")
+            }
+            do {
+                let session = try makeSession(
+                    key: key, node: node,
+                    targetHost: retry.targetHost,
+                    targetPort: retry.segment
+                        .destinationPort,
+                    parsed: retry.parsed,
+                    segment: retry.segment)
+                sessions[key] = session
+                flowIndex[flow] = key
+                retry.generation += 1
+                session.start()
+                for payload in replay {
+                    session.send(payload: payload)
+                }
+                scheduleSilentCheck(flow: flow,
+                                    retry: retry)
+                return true
+            } catch {
+                engine.recordConnectionFailure(
+                    node: node.name,
+                    host: retry.targetHost)
+                logger.log(category: "session-create",
+                           "UDP 会话创建失败 \(node.name) -> "
+                           + "\(retry.targetHost):"
+                           + "\(retry.segment.destinationPort)"
+                           + "：\(error)")
+                guard let step = retry.state
+                    .advanceAfterFailure(),
+                      step.next != nil else {
+                    return false
+                }
+                bump { $0.udpRetrySwitched += 1 }
+            }
+        }
+        return false
+    }
+
+    /// 静默窗定时器：到点仍无首响应则判当前
+    /// 候选静默失败并换候选（单候选只降分、
+    /// 会话保留，见 failCurrentAttempt）。
+    private func scheduleSilentCheck(flow: FlowKey,
+                                     retry: FlowRetry) {
+        let generation = retry.generation
+        queue.asyncAfter(
+            deadline: .now()
+                + UDPRetryState.silentTimeout
+        ) { [weak self, weak retry] in
+            guard let self, let retry, self.running,
+                  self.retries[flow] === retry,
+                  retry.generation == generation,
+                  !retry.state.confirmed,
+                  let key = self.flowIndex[flow],
+                  let session = self.sessions[key],
+                  !session.hasRespondedForSmart
+            else { return }
+            self.failCurrentAttempt(
+                flow: flow, retry: retry,
+                explicitReason: nil)
+        }
+    }
+
+    /// 当前候选失败（须在 queue 上）：
+    /// explicitReason 非 nil 为会话显式失败，
+    /// nil 为静默超时。失败回报降分与 TCP
+    /// 一致：显式失败 recordConnectionFailure、
+    /// 静默 recordUDPSilentFailure，各候选只
+    /// 回报一次。有下一候选时拆旧会话、换
+    /// 候选重发未确认数据；无下一候选时
+    /// 静默失败保留会话（迟到响应仍可达，
+    /// 旧口径），显式失败拆会话。
+    private func failCurrentAttempt(
+        flow: FlowKey, retry: FlowRetry,
+        explicitReason: String?) {
+        guard let step = retry.state
+            .advanceAfterFailure() else {
+            retries.removeValue(forKey: flow)
+            return
+        }
+        if explicitReason != nil {
+            engine.recordConnectionFailure(
+                node: step.failed.name,
+                host: retry.targetHost)
+        } else {
+            engine.recordUDPSilentFailure(
+                node: step.failed.name,
+                host: retry.targetHost)
+        }
+        guard let next = step.next else {
+            if retry.state.candidates.count > 1 {
+                bump { $0.udpRetryExhausted += 1 }
+            }
+            retries.removeValue(forKey: flow)
+            if explicitReason != nil {
+                removeSession(flow: flow)
+            }
+            logger.log(
+                category: "udp-retry-exhausted",
+                "UDP \(retry.targetHost):"
+                + "\(retry.segment.destinationPort) "
+                + "候选 \(step.failed.name) "
+                + (explicitReason.map {
+                    "失败（\($0)）"
+                } ?? "静默超时")
+                + "，无更多候选")
+            return
+        }
+        bump { $0.udpRetrySwitched += 1 }
+        logger.log(
+            category: "udp-retry-switch",
+            "UDP \(retry.targetHost):"
+            + "\(retry.segment.destinationPort) 候选 "
+            + "\(step.failed.name) "
+            + (explicitReason.map { "失败（\($0)）" }
+                ?? "静默超时")
+            + "，换候选 \(next.name) 重发 "
+            + "\(step.replay.count) 个未确认数据报")
+        removeSession(flow: flow)
+        if !startAttempts(flow: flow, retry: retry,
+                          replay: step.replay) {
+            retries.removeValue(forKey: flow)
+            bump { $0.unsupportedDropped += 1 }
+            markUnsupported(flow)
+        }
+    }
+
+    /// 拆掉该流当前会话（须在 queue 上）。
+    private func removeSession(flow: FlowKey) {
+        guard let key = flowIndex[flow] else { return }
+        flowIndex.removeValue(forKey: flow)
+        if let session = sessions.removeValue(
+            forKey: key) {
+            session.cancel()
+        }
+    }
+
+    /// 首响应确认（makeSession 回包路径调用，
+    /// 须在 queue 上）：清缓冲并移除 retry
+    /// 上下文，之后永不重放。
+    private func noteRetryConfirmed(flow: FlowKey) {
+        guard let retry = retries[flow] else { return }
+        retry.state.noteResponse()
+        retries.removeValue(forKey: flow)
     }
 
     /// 记录 unsupported 流（有界：超限清空，防洪泛撑爆）。
@@ -823,7 +1108,11 @@ final class UDPRelay {
                 if !holder.responded {
                     holder.responded = true
                     session.hasRespondedForSmart = true
-                    // Smart UDP 反馈：首响应延迟进入评分。
+                    // 首响应确认当前候选：清 retry
+                    // 缓冲，之后永不重放已确认流。
+                    self.noteRetryConfirmed(flow: key.flow)
+                    // Smart UDP 反馈：首响应延迟
+                    // （自本候选建会话起）进入评分。
                     self.engine.recordUDPResponse(
                         node: node.name, host: targetHost,
                         latencyMs: Date().timeIntervalSince(
@@ -842,10 +1131,23 @@ final class UDPRelay {
                 guard let self,
                       let session = self.sessions[key],
                       session === holder.session else { return }
+                // 未确认阶段显式失败：换下一候选
+                // 重发未确认数据（无候选则拆会话，
+                // 均在 failCurrentAttempt 内处理）。
+                if let retry = self.retries[key.flow],
+                   !holder.responded,
+                   !retry.state.confirmed,
+                   retry.state.current?.name == node.name {
+                    self.failCurrentAttempt(
+                        flow: key.flow, retry: retry,
+                        explicitReason: reason)
+                    return
+                }
                 self.sessions.removeValue(forKey: key)
                 if self.flowIndex[key.flow] == key {
                     self.flowIndex.removeValue(forKey: key.flow)
                 }
+                self.retries.removeValue(forKey: key.flow)
                 session.cancel()
                 self.logger.log(category: "session-failed",
                                 "UDP 会话结束 \(node.name) -> \(targetHost):\(targetPort)：\(reason)")
@@ -1022,6 +1324,7 @@ final class UDPRelay {
             sessions.removeValue(forKey: key)
             if flowIndex[key.flow] == key {
                 flowIndex.removeValue(forKey: key.flow)
+                retries.removeValue(forKey: key.flow)
             }
             session.cancel()
         }
@@ -1702,6 +2005,9 @@ final class PacketFlowPump {
         }
         relay.start()
         tcpBridge?.start()
+        // 逐包实时统计/抓包接入（关闭时每批零成本，
+        // 见 Core/PacketCapture.swift）。
+        PacketTap.shared.setRunning(true)
         readLoop()
         OrbitLog.info(.system, "TUN 包泵已启动")
     }
@@ -1718,6 +2024,7 @@ final class PacketFlowPump {
         // 已接受的待写包先落 TUN 再拆组件（与逐包写
         // 时「已生成即已写」语义一致）。
         flushWrites()
+        PacketTap.shared.setRunning(false)
         tcpBridge?.stop()
         relay.stop()
         OrbitLog.info(.system, "TUN 包泵已停止")
@@ -1789,6 +2096,8 @@ final class PacketFlowPump {
         writeFlushScheduled = false
         writeLock.unlock()
         if !packets.isEmpty {
+            PacketTap.shared.observe(packets: packets,
+                                     direction: .down)
             flow.writePackets(packets, withProtocols: protocols)
         }
         flushLock.unlock()
@@ -1817,6 +2126,11 @@ final class PacketFlowPump {
     private func readLoop() {
         flow.readPackets { [weak self] packets, _ in
             guard let self, self.isRunning else { return }
+            // L3 抓包/逐流统计：按原始到达序整批入账
+            // （含随后被 IP Rewrite 丢弃的包，与真实
+            // TUN 入口一致）。
+            PacketTap.shared.observe(packets: packets,
+                                     direction: .up)
             // udp-priority（默认开，游戏模式）：同批 UDP 先于
             // TCP 处理，避免大批 TCP 包进 tun2socks 的同步
             // 处理把游戏/语音 UDP 压在批尾；批内稳定序，

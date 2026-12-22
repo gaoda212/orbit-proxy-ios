@@ -53,7 +53,10 @@ final class LocalProxyServer {
         let url = URLRewriteEngine(rules: profile.urlRewrites)
         let header = HeaderRewriteEngine(rules: profile.headerRewrites)
         let mapLocal = MapLocalEngine(rules: profile.mapLocals)
-        let body = BodyRewriteEngine(rules: profile.bodyRewrites)
+        let body = BodyRewriteEngine(
+            rules: profile.bodyRewrites,
+            jqModules: JQEngine.libraryModules(
+                fromSections: profile.unknownSections))
         for raw in url.invalidRules + header.invalidRules
             + mapLocal.invalidRules + body.invalidRules {
             OrbitLog.warn(.profile, "重写规则正则无效，已跳过：\(raw)")
@@ -633,9 +636,9 @@ final class LocalProxyServer {
                     // TLS 握手失败换下一个并回报降分；
                     // 实际选中节点校正流量记录）。
                     mitmContext.candidates = candidates
-                    mitmContext.onCandidateFailure = {
+                    mitmContext.onCandidateFailure = { [weak self]
                         failed, _ in
-                        engine.recordConnectionFailure(
+                        self?.engine.recordConnectionFailure(
                             node: failed.name,
                             host: request.host)
                     }

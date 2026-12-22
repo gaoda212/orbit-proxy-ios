@@ -90,7 +90,9 @@ public enum ModuleImporter {
                 current = String(line.dropFirst().dropLast())
                     .trimmingCharacters(in: .whitespaces)
                     .lowercased()
-                if counts[current!] == nil { counts[current!] = 0 }
+                if let current, counts[current] == nil {
+                    counts[current] = 0
+                }
                 continue
             }
             if let current, !line.isEmpty,

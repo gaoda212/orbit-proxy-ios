@@ -32,6 +32,18 @@
 //! 128、队列 16、60s idle、payload <=2048B 不分片重组，
 //! 回环/广播/组播目的与伪造源丢弃），本机服务看到的源
 //! 为回环临时端口。
+//!
+//! underlying-proxy：WG 的 UDP 数据报可经前置节点中继
+//! （chain::open_udp_relay_socket 的 UDP 中继面：socks5
+//! UDP ASSOCIATE / ss / ssr UDP 会话，direct 为接口绑定
+//! 直连）；每 peer 一条中继关联，发送目的为 peer 当前
+//! endpoint（域名每次握手前重解析、地址变化重建关联；
+//! 中继回包源地址作 endpoint 漫游更新）。无 UDP 中继面
+//! 的前置（http/snell/trusttunnel/vless/trojan/vmess/
+//! anytls/h2/naive/hy2/tuic/wireguard/tailscale/
+//! shadowquic/ssh）配置校验明确报错，不静默直连。
+//! listen-port 服务端模式与 underlying 互斥（中继关联
+//! 无入站监听面），组合出现明确报错。
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -385,6 +397,33 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
         {
             return Err("wireguard client-id 应为 3 字节 hex".into());
         }
+    }
+    // underlying-proxy：WG 数据报经前置 UDP 中继面
+    // （socks5/ss/ssr，direct 为接口绑定直连）；其余前置
+    // 无 UDP 中继面，明确报错，不静默直连 endpoint。
+    if let Some(underlying) = &cfg.underlying {
+        use crate::config::ProtocolKind;
+        if !matches!(
+            underlying.protocol,
+            ProtocolKind::Socks5
+                | ProtocolKind::Ss
+                | ProtocolKind::Ssr
+                | ProtocolKind::Direct
+        ) {
+            return Err(format!(
+                "wireguard underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr 前置），不静默直连",
+                underlying.protocol
+            ));
+        }
+        if cfg.wg_listen_port != 0 {
+            return Err(
+                "wireguard listen-port 服务端模式不能与 underlying-proxy 组合（中继关联无入站监听面）"
+                    .into(),
+            );
+        }
+        // 前置自身再带 underlying：socks5 前置的 TCP 控制
+        // 连接可链式（chain dial_tcp）；ss/ssr 前置的 UDP
+        // 层不嵌套，chain 层明确报错，此处不重复拦截。
     }
     Ok(())
 }
@@ -1688,13 +1727,116 @@ pub enum WgCmd {
     InboundUdpClosed { key: UdpPeerKey, flow_id: u64 },
 }
 
+/// peer 的 UDP 传输面：直连已连接 socket，或经
+/// underlying-proxy 前置的 UDP 中继（chain 的 channel 型
+/// AsyncUdpSocket，socks5/ss/ssr）。中继发送须带目的
+/// endpoint，回包带真实源地址（endpoint 漫游用）。
+#[derive(Clone)]
+enum PeerSocket {
+    Direct(Arc<tokio::net::UdpSocket>),
+    Relay(Arc<dyn quinn::AsyncUdpSocket>),
+}
+
+impl PeerSocket {
+    async fn send(
+        &self,
+        msg: &[u8],
+        dest: Option<SocketAddr>,
+    ) -> std::io::Result<()> {
+        match self {
+            PeerSocket::Direct(socket) => {
+                socket.send(msg).await.map(|_| ())
+            }
+            PeerSocket::Relay(socket) => {
+                let destination = dest.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "wireguard 中继发送缺少 peer endpoint 地址",
+                    )
+                })?;
+                socket.try_send(&quinn::udp::Transmit {
+                    destination,
+                    ecn: None,
+                    contents: msg,
+                    segment_size: None,
+                    src_ip: None,
+                })
+            }
+        }
+    }
+
+    /// 收一包：直连不回报源地址（已连接 socket 只收
+    /// endpoint 的包，漫游语义与既有一致）；中继回报
+    /// 回包源地址供 endpoint 漫游更新。
+    async fn recv(&self) -> Option<(Vec<u8>, Option<SocketAddr>)> {
+        match self {
+            PeerSocket::Direct(socket) => {
+                let mut buf = vec![0u8; 65535];
+                match socket.recv(&mut buf).await {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((buf, None))
+                    }
+                    Err(_) => None,
+                }
+            }
+            PeerSocket::Relay(socket) => {
+                // WG transport 上限为 MTU(<=1420)+头，8KiB
+                // 足够；超限数据报截断后解密失败丢弃。
+                let mut buf = vec![0u8; 8192];
+                let socket = socket.clone();
+                let result = futures::future::poll_fn(|cx| {
+                    let mut iov =
+                        [std::io::IoSliceMut::new(&mut buf[..])];
+                    let mut meta = [quinn::udp::RecvMeta {
+                        addr: "0.0.0.0:0".parse().unwrap(),
+                        len: 0,
+                        stride: 0,
+                        ecn: None,
+                        dst_ip: None,
+                    }];
+                    match socket.poll_recv(cx, &mut iov, &mut meta) {
+                        std::task::Poll::Ready(Ok(count))
+                            if count > 0 =>
+                        {
+                            std::task::Poll::Ready(Ok((
+                                meta[0].len,
+                                meta[0].addr,
+                            )))
+                        }
+                        std::task::Poll::Ready(Ok(_)) => {
+                            std::task::Poll::Pending
+                        }
+                        std::task::Poll::Ready(Err(e)) => {
+                            std::task::Poll::Ready(Err(e))
+                        }
+                        std::task::Poll::Pending => {
+                            std::task::Poll::Pending
+                        }
+                    }
+                })
+                .await;
+                match result {
+                    Ok((n, src)) => {
+                        buf.truncate(n.min(buf.len()));
+                        Some((buf, Some(src)))
+                    }
+                    Err(_) => None,
+                }
+            }
+        }
+    }
+}
+
 struct PeerEngine {
     crypto: PeerCrypto,
     allowed: Vec<IpNet>,
     endpoint_host: String,
     endpoint_port: u16,
     endpoint_addr: Option<SocketAddr>,
-    socket: Option<Arc<tokio::net::UdpSocket>>,
+    socket: Option<PeerSocket>,
+    /// 传输面建立失败是否已上报（防每包刷日志；成功后重置）。
+    transport_error_reported: bool,
     keepalive: u64,
     /// 会话未建立时排队的内层包（上限 64，超限丢弃）。
     queued: VecDeque<Vec<u8>>,
@@ -1807,6 +1949,7 @@ impl WgEngine {
                 endpoint_port: port,
                 endpoint_addr: None,
                 socket: None,
+                transport_error_reported: false,
                 keepalive: peer.keepalive,
                 queued: VecDeque::new(),
                 passive_keepalive_due: None,
@@ -1853,7 +1996,7 @@ impl WgEngine {
     async fn ensure_socket(
         &mut self,
         peer_idx: usize,
-    ) -> Result<Arc<tokio::net::UdpSocket>, String> {
+    ) -> Result<PeerSocket, String> {
         if let Some(sock) = &self.peers[peer_idx].socket {
             return Ok(sock.clone());
         }
@@ -1863,6 +2006,28 @@ impl WgEngine {
         };
         let addr =
             resolve_host(&host, port, self.cfg.prefer_ipv6).await?;
+        // underlying-proxy：经前置 UDP 中继面发往 peer
+        // endpoint（socks5/ss/ssr/direct，校验已拦截其余
+        // 前置）；中继建立失败明确返回错误，不回退直连。
+        // bind_ip 接口绑定语义在中继路径不适用（出口由
+        // 前置决定；direct 前置的 bind_* 在 chain 内处理）。
+        if let Some(underlying) = self.cfg.underlying.clone() {
+            let relay = crate::chain::open_udp_relay_socket(
+                &underlying,
+                addr,
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "wireguard underlying-proxy UDP 中继建立失败（不静默直连）：{e}"
+                )
+            })?;
+            let socket = PeerSocket::Relay(relay);
+            self.peers[peer_idx].endpoint_addr = Some(addr);
+            self.peers[peer_idx].socket = Some(socket.clone());
+            self.peers[peer_idx].transport_error_reported = false;
+            return Ok(socket);
+        }
         // 出口接口绑定（CELLULAR 上一跳/interface=）：
         // 以接口源地址绑定 UDP socket；偏好语义绑定
         // 失败回退默认，必需语义失败即报错。
@@ -1905,9 +2070,10 @@ impl WgEngine {
             .connect(addr)
             .await
             .map_err(|e| format!("wireguard UDP connect 失败：{e}"))?;
-        let socket = Arc::new(socket);
+        let socket = PeerSocket::Direct(Arc::new(socket));
         self.peers[peer_idx].endpoint_addr = Some(addr);
         self.peers[peer_idx].socket = Some(socket.clone());
+        self.peers[peer_idx].transport_error_reported = false;
         Ok(socket)
     }
 
@@ -1925,8 +2091,21 @@ impl WgEngine {
                 return; // 尚不知 peer endpoint，无法主动发送
             }
         }
-        if let Ok(socket) = self.ensure_socket(peer_idx).await {
-            let _ = socket.send(msg).await;
+        match self.ensure_socket(peer_idx).await {
+            Ok(socket) => {
+                let dest = self.peers[peer_idx].endpoint_addr;
+                let _ = socket.send(msg, dest).await;
+            }
+            Err(e) => {
+                // 传输面建立失败（如 underlying 中继被拒）
+                // 上报一次（conn_id 0 引擎级日志），不静默
+                // 吞掉后只剩握手超时；成功建立后重置。
+                if !self.peers[peer_idx].transport_error_reported {
+                    self.peers[peer_idx].transport_error_reported =
+                        true;
+                    (self.sink)(0, Event::Error(e));
+                }
+            }
         }
     }
 
@@ -2160,10 +2339,6 @@ impl WgEngine {
                 self.send_raw(peer_idx, &msg).await;
             }
         }
-    }
-
-    async fn handle_datagram(&mut self, peer_idx: usize, data: &[u8]) {
-        self.handle_datagram_from(peer_idx, data, None).await;
     }
 
     async fn handle_datagram_from(
@@ -2739,7 +2914,7 @@ impl WgEngine {
             tokio::time::interval(Duration::from_millis(250));
         loop {
             // 收集各 peer socket 以便 select 接收。
-            let sockets: Vec<Option<Arc<tokio::net::UdpSocket>>> =
+            let sockets: Vec<Option<PeerSocket>> =
                 self.peers.iter().map(|p| p.socket.clone()).collect();
             tokio::select! {
                 cmd = cmd_rx.recv() => {
@@ -2850,8 +3025,15 @@ impl WgEngine {
                     self.tick().await;
                 }
                 received = recv_any(sockets) => {
-                    if let Some((peer_idx, data)) = received {
-                        self.handle_datagram(peer_idx, &data).await;
+                    if let Some((peer_idx, data, source)) = received {
+                        // 中继回包带源地址：endpoint 漫游
+                        // 更新（直连已连接 socket 为 None）。
+                        self.handle_datagram_from(
+                            peer_idx,
+                            &data,
+                            source,
+                        )
+                        .await;
                     }
                 }
                 listened = recv_listen(self.listen_socket.clone()) => {
@@ -3349,23 +3531,27 @@ async fn recv_listen(
 }
 
 async fn recv_any(
-    sockets: Vec<Option<Arc<tokio::net::UdpSocket>>>,
-) -> Option<(usize, Vec<u8>)> {
+    sockets: Vec<Option<PeerSocket>>,
+) -> Option<(usize, Vec<u8>, Option<SocketAddr>)> {
     let mut futs = Vec::new();
     for (idx, socket) in sockets.into_iter().enumerate() {
         if let Some(socket) = socket {
             futs.push(Box::pin(async move {
-                let mut buf = vec![0u8; 65535];
-                match socket.recv(&mut buf).await {
-                    Ok(n) => {
-                        buf.truncate(n);
-                        Some((idx, buf))
-                    }
-                    Err(_) => None,
-                }
+                socket
+                    .recv()
+                    .await
+                    .map(|(data, source)| (idx, data, source))
             })
                 as std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Option<(usize, Vec<u8>)>> + Send>,
+                    Box<
+                        dyn std::future::Future<
+                                Output = Option<(
+                                    usize,
+                                    Vec<u8>,
+                                    Option<SocketAddr>,
+                                )>,
+                            > + Send,
+                    >,
                 >);
         }
     }
@@ -4234,5 +4420,501 @@ mod network_interface_tests {
         let json = r#"{"protocol":"wireguard","private_key":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=","self_ip":"10.0.0.2","peers":[{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.0.0.0/24"],"endpoint":"a.example.com:51820"},{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["192.168.0.0/24"],"endpoint":"b.example.com:51820"}]}"#;
         // NodeConfig::parse 已含 validate_config。
         assert!(NodeConfig::parse(json).is_err());
+    }
+}
+
+#[cfg(test)]
+mod underlying_tests {
+    use super::*;
+    use crate::config::{ProtocolKind, WgPeerConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn base_cfg(
+        client_private: &[u8; 32],
+        server_public: &[u8; 32],
+        endpoint: SocketAddr,
+    ) -> NodeConfig {
+        let mut cfg = NodeConfig::default();
+        cfg.protocol = ProtocolKind::Wireguard;
+        cfg.private_key = hex(client_private);
+        cfg.self_ip = "10.0.0.2".into();
+        cfg.peers = vec![WgPeerConfig {
+            public_key: hex(server_public),
+            preshared_key: String::new(),
+            allowed_ips: vec!["10.0.0.0/24".into()],
+            endpoint: endpoint.to_string(),
+            keepalive: 0,
+            client_id: String::new(),
+        }];
+        cfg
+    }
+
+    #[test]
+    fn underlying_front_matrix_validated() {
+        let client_private = random_key();
+        let server_public = public_from_private(&random_key());
+        let endpoint: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+        // 有 UDP 中继面的前置放行。
+        for kind in [
+            ProtocolKind::Socks5,
+            ProtocolKind::Ss,
+            ProtocolKind::Ssr,
+            ProtocolKind::Direct,
+        ] {
+            let mut cfg =
+                base_cfg(&client_private, &server_public, endpoint);
+            let mut via = NodeConfig::default();
+            via.protocol = kind;
+            cfg.underlying = Some(Box::new(via));
+            assert!(
+                validate_config(&cfg).is_ok(),
+                "{kind:?} 前置应放行"
+            );
+        }
+        // 无 UDP 中继面的前置明确报错，不静默直连。
+        for kind in [
+            ProtocolKind::Http,
+            ProtocolKind::Snell,
+            ProtocolKind::Trusttunnel,
+            ProtocolKind::Vless,
+            ProtocolKind::Trojan,
+            ProtocolKind::Vmess,
+            ProtocolKind::Hysteria2,
+            ProtocolKind::Tuic,
+            ProtocolKind::Wireguard,
+            ProtocolKind::Tailscale,
+            ProtocolKind::Shadowquic,
+        ] {
+            let mut cfg =
+                base_cfg(&client_private, &server_public, endpoint);
+            let mut via = NodeConfig::default();
+            via.protocol = kind;
+            cfg.underlying = Some(Box::new(via));
+            let err = validate_config(&cfg)
+                .expect_err("无 UDP 中继面前置应报错");
+            assert!(
+                err.contains("不静默直连"),
+                "{kind:?} 错误应说明不静默直连：{err}"
+            );
+        }
+        // listen-port 服务端模式与 underlying 互斥。
+        let mut cfg =
+            base_cfg(&client_private, &server_public, endpoint);
+        cfg.wg_listen_port = 51821;
+        let mut via = NodeConfig::default();
+        via.protocol = ProtocolKind::Socks5;
+        cfg.underlying = Some(Box::new(via));
+        assert!(validate_config(&cfg).is_err());
+    }
+
+    /// 假 WG 对端：握手应答 + 内层 UDP 回显（src/dst 互换
+    /// 合成回复包）。socket 先 recv_from 再 connect 回源，
+    /// 发送走已连接形态（沙箱 sendto 限制下亦可跑）。
+    async fn spawn_fake_peer(
+        server_private: [u8; 32],
+        client_public: [u8; 32],
+    ) -> SocketAddr {
+        let socket =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut crypto = PeerCrypto::new(
+                server_private,
+                client_public,
+                [0u8; 32],
+                None,
+            );
+            let mut buf = vec![0u8; 4096];
+            let mut connected = false;
+            loop {
+                let (n, src) = match socket.recv_from(&mut buf).await
+                {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                if !connected {
+                    if socket.connect(src).await.is_err() {
+                        return;
+                    }
+                    connected = true;
+                }
+                match buf[0] {
+                    MSG_INITIATION => {
+                        if let Ok(resp) =
+                            crypto.handle_initiation(&buf[..n])
+                        {
+                            let _ = socket.send(&resp).await;
+                        }
+                    }
+                    MSG_TRANSPORT => {
+                        if let Ok(packet) =
+                            crypto.decrypt_transport(&buf[..n])
+                        {
+                            if let UdpParse::Parsed(parsed) =
+                                parse_udp_packet(&packet)
+                            {
+                                let reply = build_udp_ip_packet(
+                                    parsed.dst,
+                                    parsed.dst_port,
+                                    parsed.src,
+                                    parsed.src_port,
+                                    parsed.payload,
+                                );
+                                if let Ok(msg) =
+                                    crypto.encrypt_transport(&reply)
+                                {
+                                    let _ =
+                                        socket.send(&msg).await;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        addr
+    }
+
+    /// 假 socks5 前置：TCP 控制面 UDP ASSOCIATE + UDP 中继
+    /// 转发到请求目的、回包带 socks5 UDP 头。记录中继目的
+    /// 供断言数据报确实经前置发往 WG endpoint。
+    async fn spawn_fake_socks5(
+    ) -> (u16, Arc<std::sync::Mutex<Option<SocketAddr>>>) {
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let relay =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let relay = Arc::new(relay);
+        let seen_dest =
+            Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+        // 回程：fwd socket 收对端回包，套 socks5 头经 relay
+        // 发回客户端（relay 已 connect 到客户端源地址）。
+        let fwd =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fwd = Arc::new(fwd);
+        {
+            let relay = relay.clone();
+            let fwd = fwd.clone();
+            let seen_dest = seen_dest.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let (n, src) =
+                        match fwd.recv_from(&mut buf).await {
+                            Ok(v) => v,
+                            Err(_) => return,
+                        };
+                    let _ = src;
+                    let dest = *seen_dest.lock().unwrap();
+                    if let Some(dest) = dest {
+                        let mut packet = vec![0, 0, 0, 0x01];
+                        if let IpAddr::V4(ip) = dest.ip() {
+                            packet.extend_from_slice(&ip.octets());
+                        }
+                        packet.extend_from_slice(
+                            &dest.port().to_be_bytes(),
+                        );
+                        packet.extend_from_slice(&buf[..n]);
+                        let _ = relay.send(&packet).await;
+                    }
+                }
+            });
+        }
+        {
+            let relay = relay.clone();
+            let fwd = fwd.clone();
+            let seen_dest = seen_dest.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut connected = false;
+                loop {
+                    let (n, src) =
+                        match relay.recv_from(&mut buf).await {
+                            Ok(v) => v,
+                            Err(_) => return,
+                        };
+                    if !connected {
+                        if relay.connect(src).await.is_err() {
+                            return;
+                        }
+                        connected = true;
+                    }
+                    // socks5 UDP 头：RSV(2)+FRAG+ATYP+ADDR+PORT。
+                    if n < 10 || buf[3] != 0x01 {
+                        continue;
+                    }
+                    let dest = SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(
+                            buf[4], buf[5], buf[6], buf[7],
+                        )),
+                        u16::from_be_bytes([buf[8], buf[9]]),
+                    );
+                    let first = {
+                        let mut guard = seen_dest.lock().unwrap();
+                        let first = guard.is_none();
+                        *guard = Some(dest);
+                        first
+                    };
+                    if first && fwd.connect(dest).await.is_err() {
+                        return;
+                    }
+                    let _ = fwd.send(&buf[10..n]).await;
+                }
+            });
+        }
+        tokio::spawn(async move {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let mut greeting = [0u8; 3];
+            if stream.read_exact(&mut greeting).await.is_err() {
+                return;
+            }
+            if stream.write_all(&[0x05, 0x00]).await.is_err() {
+                return;
+            }
+            let mut request = [0u8; 10];
+            if stream.read_exact(&mut request).await.is_err() {
+                return;
+            }
+            assert_eq!(request[1], 0x03, "应为 UDP ASSOCIATE");
+            let mut reply = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+            reply.extend_from_slice(&relay_addr.port().to_be_bytes());
+            if stream.write_all(&reply).await.is_err() {
+                return;
+            }
+            // 控制连接保活到测试结束。
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        (proxy_port, seen_dest)
+    }
+
+    /// WG 经 socks5 underlying 前置：握手 + 内层 UDP 回显
+    /// 全程经中继（假对端 + 假 socks5，回环已连接 socket
+    /// 形态，沙箱可跑；真实 sing-box 实测见
+    /// docs/interop-testing.md）。
+    #[tokio::test]
+    async fn underlying_socks5_relay_handshake_and_udp_echo() {
+        let client_private = random_key();
+        let client_public = public_from_private(&client_private);
+        let server_private = random_key();
+        let server_public = public_from_private(&server_private);
+        let server_addr =
+            spawn_fake_peer(server_private, client_public).await;
+        let (proxy_port, seen_dest) = spawn_fake_socks5().await;
+
+        let mut cfg =
+            base_cfg(&client_private, &server_public, server_addr);
+        let mut via = NodeConfig::default();
+        via.protocol = ProtocolKind::Socks5;
+        via.host = "127.0.0.1".into();
+        via.port = proxy_port;
+        cfg.underlying = Some(Box::new(via));
+
+        let (event_tx, mut event_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(u64, Event)>();
+        let sink: EventSink = Arc::new(move |id, ev| {
+            let _ = event_tx.send((id, ev));
+        });
+        let engine = WgEngine::new(cfg, sink).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WgCmd>(16);
+        tokio::spawn(engine.run(cmd_rx));
+
+        cmd_tx
+            .send(WgCmd::OpenUdp {
+                conn_id: 7,
+                target_host: "10.0.0.1".into(),
+                target_port: 5353,
+            })
+            .await
+            .unwrap();
+        // 等 Connected 后发数据报（握手经中继完成前内层包
+        // 会排队，Connected 只代表栈会话已开）。
+        let payload = b"wg-underlying-echo".to_vec();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut sent = false;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "经 socks5 前置的 WG UDP 回显超时"
+            );
+            match tokio::time::timeout(
+                Duration::from_millis(200),
+                event_rx.recv(),
+            )
+            .await
+            {
+                Ok(Some((7, Event::Connected))) if !sent => {
+                    sent = true;
+                    cmd_tx
+                        .send(WgCmd::UdpData {
+                            conn_id: 7,
+                            data: payload.clone(),
+                        })
+                        .await
+                        .unwrap();
+                }
+                Ok(Some((7, Event::UdpData(data)))) => {
+                    assert_eq!(&data[..], &payload[..]);
+                    break;
+                }
+                Ok(Some((_, Event::Error(e)))) => {
+                    panic!("WG underlying 出错：{e}");
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("事件通道断开"),
+                Err(_) => {
+                    // UDP 无可靠语义：握手未完成时首包可能
+                    // 排队过期，重发保活。
+                    if sent {
+                        let _ = cmd_tx
+                            .send(WgCmd::UdpData {
+                                conn_id: 7,
+                                data: payload.clone(),
+                            })
+                            .await;
+                    }
+                }
+            }
+        }
+        // 数据报确实经 socks5 中继发往 WG endpoint。
+        assert_eq!(*seen_dest.lock().unwrap(), Some(server_addr));
+    }
+
+    /// allow-peer-access 真实 peer 形态（回环）：对端经 WG
+    /// 会话向本机 self-ip:passthrough 端口发 UDP，本机同
+    /// 端口 UDP 服务回显，回复经会话回到对端。引擎主动
+    /// 握手（keepalive），对端应答后发包。
+    #[tokio::test]
+    async fn allow_peer_access_udp_local_delivery_echo() {
+        // 本机 UDP echo 服务（回环同端口交付目标）。
+        let echo =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let mut connected = false;
+            loop {
+                let (n, src) = match echo.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                if !connected {
+                    if echo.connect(src).await.is_err() {
+                        return;
+                    }
+                    connected = true;
+                }
+                let _ = echo.send(&buf[..n]).await;
+            }
+        });
+
+        let client_private = random_key();
+        let client_public = public_from_private(&client_private);
+        let peer_private = random_key();
+        let peer_public = public_from_private(&peer_private);
+
+        // 对端 socket：应答引擎握手后向 self-ip:echo_port
+        // 发内层 UDP，校验回显。
+        let peer_socket =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_socket.local_addr().unwrap();
+
+        let mut cfg =
+            base_cfg(&client_private, &peer_public, peer_addr);
+        cfg.wg_allow_peer_access = true;
+        cfg.wg_peer_ports = vec![echo_port];
+        cfg.peers[0].keepalive = 1;
+
+        let sink: EventSink = Arc::new(|_, _| {});
+        let engine = WgEngine::new(cfg, sink).unwrap();
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<WgCmd>(16);
+        tokio::spawn(engine.run(cmd_rx));
+
+        let mut crypto =
+            PeerCrypto::new(peer_private, client_public, [0u8; 32], None);
+        let mut buf = vec![0u8; 4096];
+        let payload = b"peer-access-udp".to_vec();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut connected = false;
+        let mut sent_at: Option<Instant> = None;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "allow-peer-access UDP 本机交付回显超时"
+            );
+            match tokio::time::timeout(
+                Duration::from_millis(300),
+                peer_socket.recv_from(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok((n, src))) => {
+                    if !connected {
+                        peer_socket.connect(src).await.unwrap();
+                        connected = true;
+                    }
+                    match buf[0] {
+                        MSG_INITIATION => {
+                            if let Ok(resp) =
+                                crypto.handle_initiation(&buf[..n])
+                            {
+                                let _ =
+                                    peer_socket.send(&resp).await;
+                            }
+                        }
+                        MSG_TRANSPORT => {
+                            if let Ok(packet) =
+                                crypto.decrypt_transport(&buf[..n])
+                            {
+                                if let UdpParse::Parsed(parsed) =
+                                    parse_udp_packet(&packet)
+                                {
+                                    assert_eq!(
+                                        parsed.payload,
+                                        &payload[..]
+                                    );
+                                    assert_eq!(
+                                        parsed.src_port, echo_port
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {}
+            }
+            // 会话建立后（responder 需先收 initiator 的
+            // transport 确认才能发送：引擎 flush_queued
+            // 会发空包确认）周期重发内层包直到回显。
+            if connected
+                && crypto.has_session()
+                && sent_at
+                    .map(|t| t.elapsed() > Duration::from_millis(500))
+                    .unwrap_or(true)
+            {
+                let packet = build_udp_ip_packet(
+                    "10.0.0.1".parse().unwrap(),
+                    40000,
+                    "10.0.0.2".parse().unwrap(),
+                    echo_port,
+                    &payload,
+                );
+                if let Ok(msg) = crypto.encrypt_transport(&packet) {
+                    let _ = peer_socket.send(&msg).await;
+                    sent_at = Some(Instant::now());
+                }
+            }
+        }
     }
 }

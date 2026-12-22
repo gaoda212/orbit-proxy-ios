@@ -336,6 +336,28 @@ public enum SurgeParser {
                 .applying(to: rawLine) else { continue }
             var line = stripComment(applicable)
                 .trimmingCharacters(in: importWhitespace)
+            // [JQ Library <path>] 段内为 jq 源码原文：
+            // 不剥注释/不归一（jq 的 // 替代、; 分隔、
+            // # 注释都会被配置注释规则截断），整行
+            // 原样存入 unknownSections 供 JQEngine
+            // import/include 解析。仅段头行（[...] 独占
+            // 一行）仍按段头处理——库源码避免独占一行
+            // 的 [...] 表达式。
+            if section.hasPrefix("jq library:") {
+                let isHeader = (line.hasPrefix("[")
+                    && line.hasSuffix("]"))
+                    || ((line.hasPrefix("【")
+                            || line.hasPrefix("［"))
+                        && (line.hasSuffix("】")
+                            || line.hasSuffix("］")))
+                if !isHeader {
+                    let key = String(section.dropFirst(
+                        "jq library:".count))
+                    profile.unknownSections[key, default: []]
+                        .append(rawLine)
+                    continue
+                }
+            }
             if line.isEmpty { continue }
             // 全角段头【Proxy】/［Proxy］（中文输入法）。
             if (line.hasPrefix("【") || line.hasPrefix("［"))
@@ -365,7 +387,7 @@ public enum SurgeParser {
                     rawSection = foldedSection
                 } else {
                     for keyword in ["WireGuard", "Tailscale",
-                                    "Ruleset"]
+                                    "Ruleset", "JQ Library"]
                     where foldedLower.hasPrefix(
                         keyword.lowercased() + " ") {
                         rawSection = keyword + " " + String(
@@ -425,6 +447,25 @@ public enum SurgeParser {
                             profile.rulesetSections[name] = []
                         }
                         section = "ruleset " + name
+                    }
+                } else if section.hasPrefix("jq library ") {
+                    // [JQ Library <path>]：内嵌 jq 库段，
+                    // 原文行存 unknownSections（见上方
+                    // 行处理），JQEngine.libraryModules
+                    // 按段名提取。path 大小写保留。
+                    let name = String(rawSection.dropFirst(
+                        "jq library ".count))
+                        .trimmingCharacters(in: .whitespaces)
+                    if name.isEmpty {
+                        issues.append(.init(level: .error, line: lineNo,
+                                            message: "[JQ Library] 段缺少路径名"))
+                        section = ""
+                    } else {
+                        let key = "JQ Library " + name
+                        if profile.unknownSections[key] == nil {
+                            profile.unknownSections[key] = []
+                        }
+                        section = "jq library:" + key
                     }
                 } else if !["general", "proxy", "proxy group", "rule", "mitm", "url rewrite",
                          "header rewrite", "script", "host", "map local",
@@ -3212,6 +3253,8 @@ public enum SurgeParser {
                                     message: "Map Local base64 data 无效，该行将被跳过：\(rule.raw)"))
             }
         }
+        let jqModules = JQEngine.libraryModules(
+            fromSections: p.unknownSections)
         for rule in p.bodyRewrites {
             if let reason = RegexSafety.rejectionReason(pattern: rule.pattern) {
                 issues.append(.init(level: .error, line: 0,
@@ -3224,6 +3267,25 @@ public enum SurgeParser {
                         issues.append(.init(
                             level: .error, line: 0,
                             message: "Body Rewrite 查找正则 \(reason)，该组替换将被跳过：\(rule.raw)"))
+                    }
+                }
+            } else {
+                // jq 程序加载期校验（含 import/include
+                // 内嵌库解析）：缺库/语法错误明确报出，
+                // 不等请求命中才静默不生效。
+                for replacement in rule.replacements {
+                    do {
+                        try JQEngine.validate(
+                            program: JQSubset
+                                .normalizedExpression(
+                                    replacement.find),
+                            modules: jqModules)
+                    } catch {
+                        issues.append(.init(
+                            level: .error, line: 0,
+                            message: "Body Rewrite jq 无效"
+                                + "（\(error)），该组替换将"
+                                + "被跳过：\(rule.raw)"))
                     }
                 }
             }

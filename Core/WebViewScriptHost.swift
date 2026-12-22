@@ -17,11 +17,16 @@ import Foundation
 /// 类无法静态遵循其协议）：页面内 shim 把
 /// $done / console / $notification /
 /// $persistentStore 写 / $surge 动作收集到
-/// window.__orbit，$httpClient 请求入队；原生
+/// window.__orbit，$httpClient/$httpAPI 请求入队；
+/// 原生
 /// 侧在主线程以 30ms 间隔轮询 __orbitPoll()
 /// 取走增量，$httpClient 由原生 URLSession
 /// 真发（绕开页面 CORS，响应上限 8 MiB 流式
-/// 截断）后以 __orbitDeliver 回调页面。
+/// 截断）后以 __orbitDeliver 回调页面；$httpAPI
+/// 由调用方注入的 handler 分发（与 JSC 同一
+/// LocalAPI dispatch/RPC 路径）后以
+/// __orbitDeliverAPI 回调，回调形态与 JSC 一致
+/// (error, {status}, data, {status, data, error})。
 /// $persistentStore 以启动快照注入、结束写回
 /// （调用方负责快照/写回与校验）。
 ///
@@ -52,6 +57,16 @@ public enum WebViewScriptHost {
     public static let maxSourceBytes = 2 * 1024 * 1024
     public static let maxPollBytes = 4 * 1024 * 1024
     public static let maxHTTPRequests = 32
+    public static let maxAPIRequests = 32
+
+    /// $httpAPI 分发 handler：入参 body 为 JSON
+    /// 对象文本（无 body 为 "{}"），返回 HTTP 状态
+    /// 与响应 JSON 文本。由 ScriptEngine 注入，
+    /// 与 JSC $httpAPI 共用同一 dispatch。
+    public typealias HTTPAPIHandler = @Sendable (
+        _ method: String, _ path: String,
+        _ bodyJSON: String) async -> (status: Int,
+                                      json: String)
     public static let maxHTTPResponseBytes = 8 * 1024 * 1024
 
     /// 当前进程是否可创建 WKWebView：主 App 且
@@ -70,7 +85,8 @@ public enum WebViewScriptHost {
         source: String, timeout: TimeInterval,
         bootstrapJSON: String,
         storeSnapshot: [String: String],
-        defaultStoreKey: String
+        defaultStoreKey: String,
+        httpAPIHandler: HTTPAPIHandler? = nil
     ) async -> Result {
         guard isAvailable else {
             return Result(
@@ -85,8 +101,9 @@ public enum WebViewScriptHost {
             source: source, bootstrapJSON: bootstrapJSON,
             storeSnapshot: storeSnapshot,
             defaultStoreKey: defaultStoreKey)
-        return await Session(html: html, timeout: timeout)
-            .run()
+        return await Session(
+            html: html, timeout: timeout,
+            httpAPIHandler: httpAPIHandler).run()
     }
 
     // MARK: - 页面构造
@@ -146,7 +163,8 @@ public enum WebViewScriptHost {
     window.__orbit = {logs: [], done: null, hasDone: false,
       error: null, storeWrites: {}, notifications: [],
       surgeActions: [], httpQueue: [], httpCallbacks: {},
-      httpSeq: 0, logTruncated: false};
+      httpSeq: 0, apiQueue: [], apiCallbacks: {},
+      apiSeq: 0, logTruncated: false};
     (function() {
       var O = window.__orbit;
       function formatArg(a) {
@@ -351,7 +369,8 @@ public enum WebViewScriptHost {
           return true;
         },
         selectGroupDetails: function() {
-          return {groups: {}, decisions: {}};
+          return window.__orbitSelectGroups
+            || {groups: {}, decisions: {}};
         },
       };
       window.$utils = {
@@ -360,11 +379,50 @@ public enum WebViewScriptHost {
         ipaso: function() { return null; },
         ungzip: function() { return null; }
       };
-      window.$httpAPI = function() {
-        var cb = arguments[arguments.length - 1];
-        if (typeof cb === "function") {
-          cb("$httpAPI 在 WebView 宿主未桥接", null, null);
+      window.$httpAPI = function(method, path, body,
+                                 callback) {
+        if (typeof callback !== "function") {
+          logLine(["$httpAPI 缺少 callback，已忽略"]);
+          return;
         }
+        if (typeof method !== "string" || !method
+            || typeof path !== "string" || !path) {
+          callback("$httpAPI 参数无效：需 "
+            + "(method, path, body, callback)",
+            null, null);
+          return;
+        }
+        if (O.apiSeq >= 32) {
+          callback("$httpAPI 请求数超过上限 32",
+                   null, null);
+          return;
+        }
+        var bodyJSON = "{}";
+        if (body !== undefined && body !== null) {
+          try {
+            bodyJSON = JSON.stringify(body) || "{}";
+          } catch (e) {
+            callback("$httpAPI body 不可序列化：" + e,
+                     null, null);
+            return;
+          }
+        }
+        var id = ++O.apiSeq;
+        O.apiCallbacks[id] = callback;
+        O.apiQueue.push({id: id, method: method,
+          path: path, body: bodyJSON});
+      };
+      window.__orbitDeliverAPI = function(id, error,
+          status, jsonText) {
+        var callback = O.apiCallbacks[id];
+        delete O.apiCallbacks[id];
+        if (!callback) { return; }
+        var data = null;
+        try {
+          data = JSON.parse(jsonText || "null");
+        } catch (e) { data = null; }
+        callback(error, {status: status}, data,
+          {status: status, data: data, error: error});
       };
       function http(method) {
         return function(options, callback) {
@@ -446,9 +504,12 @@ public enum WebViewScriptHost {
           notifications: O.notifications,
           surgeActions: O.surgeActions,
           httpQueue: O.httpQueue,
-          pendingHTTP: Object.keys(O.httpCallbacks).length};
+          apiQueue: O.apiQueue,
+          pendingHTTP: Object.keys(O.httpCallbacks).length
+            + Object.keys(O.apiCallbacks).length};
         O.logs = []; O.notifications = [];
         O.surgeActions = []; O.httpQueue = [];
+        O.apiQueue = [];
         O.storeWrites = {};
         return JSON.stringify(payload);
       };
@@ -468,10 +529,14 @@ public enum WebViewScriptHost {
         private let timeout: TimeInterval
         private var webView: NSObject?
         private var httpTaskCount = 0
+        private var apiTaskCount = 0
+        private let httpAPIHandler: HTTPAPIHandler?
 
-        init(html: String, timeout: TimeInterval) {
+        init(html: String, timeout: TimeInterval,
+             httpAPIHandler: HTTPAPIHandler? = nil) {
             self.html = html
             self.timeout = min(max(timeout, 0.1), 120)
+            self.httpAPIHandler = httpAPIHandler
         }
 
         func run() async -> Result {
@@ -538,6 +603,43 @@ public enum WebViewScriptHost {
                         response: outcome.response,
                         data: outcome.data)
                 }
+                for request in payload.apiQueue {
+                    apiTaskCount += 1
+                    guard apiTaskCount
+                            <= WebViewScriptHost
+                                .maxAPIRequests else {
+                        await deliverAPI(
+                            view, id: request.id,
+                            error: "$httpAPI 请求数超过上限",
+                            status: 0, json: "{}")
+                        continue
+                    }
+                    guard let httpAPIHandler else {
+                        await deliverAPI(
+                            view, id: request.id,
+                            error: "$httpAPI 在 WebView "
+                                + "宿主未桥接",
+                            status: 0, json: "{}")
+                        continue
+                    }
+                    // 与 $httpClient 同样串行分发，
+                    // 总时限由 deadline 约束（handler
+                    // 自带 RPC 超时，不无限等待）。
+                    let outcome = await httpAPIHandler(
+                        request.method, request.path,
+                        request.body)
+                    let error: String? =
+                        outcome.status >= 400
+                        ? Self.apiErrorText(
+                            status: outcome.status,
+                            json: outcome.json)
+                        : nil
+                    await deliverAPI(
+                        view, id: request.id,
+                        error: error,
+                        status: outcome.status,
+                        json: outcome.json)
+                }
                 if let error = payload.error, !error.isEmpty {
                     result.error = "JS 异常：\(error)"
                     return result
@@ -575,6 +677,14 @@ public enum WebViewScriptHost {
             var notifications: [[String: String]] = []
             var surgeActions: [[String: String]] = []
             var httpQueue: [HTTPFetcher.Request] = []
+            var apiQueue: [APIRequest] = []
+        }
+
+        private struct APIRequest {
+            var id: Int
+            var method: String
+            var path: String
+            var body: String
         }
 
         private func poll(_ view: NSObject) async
@@ -613,6 +723,26 @@ public enum WebViewScriptHost {
                     HTTPFetcher.Request(json: $0)
                 }
             }
+            if let queue = object["apiQueue"] as? [[String: Any]] {
+                payload.apiQueue = queue.compactMap { item in
+                    guard let id = item["id"] as? Int,
+                          let method = item["method"]
+                              as? String,
+                          let path = item["path"] as? String,
+                          method.utf8.count <= 16,
+                          path.utf8.count <= 2048
+                    else { return nil }
+                    let body = item["body"] as? String
+                        ?? "{}"
+                    guard body.utf8.count
+                            <= 1024 * 1024 else {
+                        return nil
+                    }
+                    return APIRequest(
+                        id: id, method: method,
+                        path: path, body: body)
+                }
+            }
             return payload
         }
 
@@ -643,6 +773,35 @@ public enum WebViewScriptHost {
                 view,
                 "window.__orbitDeliver(\(id), \(errorJSON), "
                     + "\(responseJSON), \(dataJSON))")
+        }
+
+        private func deliverAPI(
+            _ view: NSObject, id: Int,
+            error: String?, status: Int,
+            json: String) async {
+            let errorJSON = Self.jsonLiteral(error)
+            // json 为 handler 返回的 JSON 文本，
+            // 以字符串字面量传回页面再 JSON.parse，
+            // 避免把不可信文本直接拼进脚本。
+            let jsonJSON = Self.jsonLiteral(json)
+            _ = await evaluate(
+                view,
+                "window.__orbitDeliverAPI(\(id), "
+                    + "\(errorJSON), \(status), "
+                    + "\(jsonJSON))")
+        }
+
+        private static func apiErrorText(
+            status: Int, json: String) -> String {
+            if let data = json.data(using: .utf8),
+               let object = try? JSONSerialization
+                   .jsonObject(with: data)
+                   as? [String: Any],
+               let message = object["error"] as? String,
+               !message.isEmpty {
+                return message
+            }
+            return "HTTP \(status)"
         }
 
         private static func jsonLiteral(_ value: String?)

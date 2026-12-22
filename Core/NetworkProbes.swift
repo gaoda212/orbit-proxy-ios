@@ -197,7 +197,7 @@ public enum STUNCodec {
                 return nil
             }
             let value = Array(
-                bytes[valueStart..<valueStart + attrLength])
+                bytes[valueStart..<(valueStart + attrLength)])
             switch attrType {
             case 0x0020:  // XOR-MAPPED-ADDRESS
                 response.mapped = parseAddress(
@@ -1112,7 +1112,9 @@ public enum STUNProbe {
             result.observations = NATProbeObservations(
                 stunReachable: false)
             result.natType = NATClassifier.classify(
-                result.observations!)
+                result.observations
+                    ?? NATProbeObservations(
+                        stunReachable: false))
             result.failureReason =
                 "全部 STUN 服务器无响应（已试 "
                 + result.serversTried.joined(separator: "、")
@@ -1647,7 +1649,7 @@ public enum DNSLeakProbe {
         let triggerDomain: String
         if config.usesCustomService {
             probeID = randomHexID()
-            triggerDomain = config.customTriggerDomain!
+            triggerDomain = (config.customTriggerDomain ?? "")
                 .trimmingCharacters(in: .whitespaces)
                 .lowercased()
         } else {
@@ -1684,8 +1686,8 @@ public enum DNSLeakProbe {
         // 3) 拉结果：权威记录有延迟，最多拉 3 次。
         let resultURL: URL?
         if config.usesCustomService {
-            let template = config.customResultURLTemplate!
-                .trimmingCharacters(in: .whitespaces)
+            let template = (config.customResultURLTemplate
+                ?? "").trimmingCharacters(in: .whitespaces)
             resultURL = URL(string: template.replacingOccurrences(
                 of: "{id}", with: probeID))
         } else {

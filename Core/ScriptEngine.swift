@@ -1056,7 +1056,7 @@ public final class ScriptEngine: @unchecked Sendable {
     /// engine=webview 在主 App 的真运行：WebView
     /// 门（至多 3 并行，排队超时按脚本 timeout）
     /// + WebViewScriptHost；$done/$httpClient/
-    /// $persistentStore/$notification/$surge 动作
+    /// $httpAPI/$persistentStore/$notification/$surge 动作
     /// 经收集式桥回原生应用（见宿主文件头）。
     private func runWebView(
         rule: ScriptRule, source: String,
@@ -1080,6 +1080,10 @@ public final class ScriptEngine: @unchecked Sendable {
             "$script": Self.scriptDictionary(rule: rule),
             "$environment": Self.environmentDictionary(),
             "$network": networkDictionary(),
+            // $surge.selectGroupDetails 的数据面：
+            // shim 同步返回此快照（与 JSC 同形）。
+            "__orbitSelectGroups":
+                selectGroupDetailsDictionary(),
         ]
         if let argument = rule.options["argument"] {
             bootstrap["$argument"] = argument
@@ -1114,7 +1118,27 @@ public final class ScriptEngine: @unchecked Sendable {
             source: source, timeout: limit,
             bootstrapJSON: bootstrapJSON,
             storeSnapshot: Self.storeSnapshot(),
-            defaultStoreKey: defaultKey)
+            defaultStoreKey: defaultKey,
+            httpAPIHandler: { [weak self] method, path,
+                bodyJSON in
+                guard let self else {
+                    return (status: 503,
+                            json: "{\"error\":\"$httpAPI "
+                                + "引擎已释放\"}")
+                }
+                let body = (try? JSONSerialization
+                    .jsonObject(
+                        with: Data(bodyJSON.utf8)))
+                    as? [String: Any] ?? [:]
+                let response = await self.httpAPIDispatch(
+                    method: method, path: path, body: body)
+                let data = (try? JSONSerialization.data(
+                    withJSONObject: response.json))
+                    ?? Data("{}".utf8)
+                return (status: response.status,
+                        json: String(
+                            decoding: data, as: UTF8.self))
+            })
         for line in result.logs {
             // WebView shim 给 warn/error/debug 行加级别
             // 标记前缀，据此按级别写脚本日志（与 JSC 一致）。
@@ -1284,8 +1308,9 @@ public final class ScriptEngine: @unchecked Sendable {
         rule: ScriptRule) {
         for item in notifications.prefix(32) {
             let content = UNMutableNotificationContent()
-            content.title = (item["title"]?.isEmpty == false)
-                ? item["title"]! : rule.name
+            content.title = item["title"].flatMap {
+                $0.isEmpty ? nil : $0
+            } ?? rule.name
             content.subtitle = item["subtitle"] ?? ""
             content.body = item["body"] ?? ""
             content.sound = .default
@@ -2721,6 +2746,57 @@ public final class ScriptEngine: @unchecked Sendable {
         #endif
     }
 
+    /// $surge.selectGroupDetails 数据面（JSC 同步
+    /// 返回与 WebView bootstrap 快照共用）：手册形
+    /// {groups:{组名:[子策略]},decisions:{组名:选中}}
+    /// （仅 select 组）。
+    private func selectGroupDetailsDictionary()
+        -> [String: Any] {
+        let profile = currentProfile()
+        let selections = SharedConfig.loadSelections()
+        var groups: [String: [String]] = [:]
+        var decisions: [String: Any] = [:]
+        for group in profile.groups
+        where group.kind == .select {
+            groups[group.name] = group.members
+            decisions[group.name] = selections[group.name]
+                ?? group.selected ?? group.members.first
+                ?? NSNull()
+        }
+        return ["groups": groups, "decisions": decisions]
+    }
+
+    /// $httpAPI 分发（JSC 与 WebView 共用）：隧道
+    /// 进程内（已注册上下文）直接 dispatch；App
+    /// 进程经 RPC 到运行中的隧道执行（DNS flush
+    /// 等真正跨进程生效），RPC 不通时回退进程内
+    /// dispatch（写操作落共享存储，实时动作返回
+    /// 503 如实报错，不假装成功）。
+    private func httpAPIDispatch(
+        method: String, path: String,
+        body: [String: Any]
+    ) async -> (status: Int, json: [String: Any]) {
+        if LocalAPI.tunnelContext().0 != nil {
+            let response = LocalAPI.dispatch(
+                method: method, path: path, body: body,
+                profile: currentProfile(),
+                ruleEngine: ruleEngine)
+            return (response.status, response.json)
+        }
+        do {
+            let rpc = try await LocalAPIRPC.call(
+                method: method, path: path, body: body,
+                timeout: 2)
+            return (rpc.status, rpc.json)
+        } catch {
+            let response = LocalAPI.dispatch(
+                method: method, path: path, body: body,
+                profile: currentProfile(),
+                ruleEngine: ruleEngine)
+            return (response.status, response.json)
+        }
+    }
+
     /// $surge.setSelectGroupPolicy / setOutboundMode / logbook；
     /// $httpAPI 进程内分发 LocalAPI（与回环 HTTP API 同端点子集）。
     private func injectSurge(into context: JSContext, rule: ScriptRule,
@@ -2761,21 +2837,7 @@ public final class ScriptEngine: @unchecked Sendable {
         // selectGroupDetails：{groups, decisions}
         let selectGroupDetails: @convention(block) () -> [String: Any] = {
             [weak self] in
-            guard let self else { return [:] }
-            let profile = self.currentProfile()
-            let selections = SharedConfig.loadSelections()
-            // 手册形：{groups:{组名:[子策略]},decisions:{组名:选中}}
-            // （仅 select 组）。
-            var groups: [String: [String]] = [:]
-            var decisions: [String: Any] = [:]
-            for group in profile.groups
-            where group.kind == .select {
-                groups[group.name] = group.members
-                decisions[group.name] = selections[group.name]
-                    ?? group.selected ?? group.members.first
-                    ?? NSNull()
-            }
-            return ["groups": groups, "decisions": decisions]
+            self?.selectGroupDetailsDictionary() ?? [:]
         }
         // retestGroup(groupName, callback)：触发组测速，
         // 回调 availablePolicyNames。
@@ -2875,35 +2937,21 @@ public final class ScriptEngine: @unchecked Sendable {
                      "error": error] as [String: Any],
                 ])
             }
-            // 隧道进程内（已注册上下文）直接 dispatch；
-            // App 进程经 RPC 到运行中的隧道执行（DNS flush
-            // 等真正跨进程生效），RPC 不通时回退进程内
-            // dispatch（写操作落共享存储，实时动作返回
-            // 503 如实报错，不假装成功）。
             if LocalAPI.tunnelContext().0 != nil {
+                // 隧道内同步 dispatch，回调仍在
+                // 脚本队列语义内（与旧行为一致）。
                 let response = LocalAPI.dispatch(
                     method: method, path: path, body: body,
                     profile: self.currentProfile(),
                     ruleEngine: self.ruleEngine)
                 deliver(response.status, response.json)
             } else {
-                let profile = self.currentProfile()
-                let engine = self.ruleEngine
-                Task { [weak self] in
-                    do {
-                        let rpc = try await LocalAPIRPC.call(
-                            method: method, path: path, body: body,
-                            timeout: 2)
-                        state?.queue.async {
-                            deliver(rpc.status, rpc.json)
-                        }
-                    } catch {
-                        let response = LocalAPI.dispatch(
-                            method: method, path: path, body: body,
-                            profile: profile, ruleEngine: engine)
-                        state?.queue.async {
-                            deliver(response.status, response.json)
-                        }
+                Task { [weak self, weak state] in
+                    guard let self else { return }
+                    let response = await self.httpAPIDispatch(
+                        method: method, path: path, body: body)
+                    state?.queue.async {
+                        deliver(response.status, response.json)
                     }
                 }
             }

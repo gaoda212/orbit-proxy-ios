@@ -615,7 +615,7 @@ enum ChaChaPoly1305 {
         var offset = 0
         while offset < messageBytes.count {
             let blockLength = min(16, messageBytes.count - offset)
-            var block = [UInt8](messageBytes[offset..<offset + blockLength])
+            var block = [UInt8](messageBytes[offset..<(offset + blockLength)])
             block.append(1)   // 2^(8*blockLength) 项
             let blockLimbs = limbs(from: block)
             for i in 0..<5 { h[i] += blockLimbs[i] }

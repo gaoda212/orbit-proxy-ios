@@ -20,6 +20,13 @@ final class VisionConfigTests: XCTestCase {
         XCTAssertEqual(String(decoding: addon.dropFirst(2), as: UTF8.self),
                        "xtls-rprx-vision")
         XCTAssertTrue(RustProtocols.vlessAddon(flow: "").isEmpty)
+        // 异常超长 flow：长度按 protobuf varint 编码，
+        // 不得 UInt8(count) 陷阱（300 = 0xAC 0x02）。
+        let long = RustProtocols.vlessAddon(
+            flow: String(repeating: "x", count: 300))
+        XCTAssertEqual(long.count, 303)
+        XCTAssertEqual([UInt8](long.prefix(3)),
+                       [0x0A, 0xAC, 0x02])
     }
 
     func testVisionRequiresTLSAndTCP() {

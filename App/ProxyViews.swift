@@ -195,7 +195,7 @@ struct ProxyListView: View {
             var fastestLatency: Int?
             for member in group.members {
                 if let ms = state.latencies[member],
-                   fastestLatency == nil || ms < fastestLatency! {
+                   ms < (fastestLatency ?? .max) {
                     fastestName = member
                     fastestLatency = ms
                 }

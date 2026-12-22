@@ -48,7 +48,12 @@ enum Shadowsocks2022 {
 
     /// 解析 PSK 并返回 uPSK（链末段，兼容旧调用）。
     static func parsePSK(_ raw: String, keyLength: Int) throws -> Data {
-        try parsePSKChain(raw, keyLength: keyLength).last!
+        guard let last = try parsePSKChain(
+            raw, keyLength: keyLength).last else {
+            throw Upstream.UpstreamError.badNode(
+                "ss 2022 PSK 为空")
+        }
+        return last
     }
 
     private static func parseSinglePSK(_ raw: String,
@@ -618,9 +623,16 @@ struct ReplayWindow {
 // MARK: - simple-obfs plugin（http / tls 模式）
 
 /// ss plugin 解析结果：simple-obfs http/tls、v2ray-plugin
-/// websocket（tls/host/path，mux 须为 0）；其余插件/模式
-/// 明确报错，不静默忽略。SIP003 插件为 TCP 隧道，无 UDP
-/// 线格式，UDP 使用时明确报错（见 UDPRelay）。
+/// websocket（tls/host/path/mux）；其余插件/模式
+/// 明确报错，不静默忽略。v2ray-plugin 服务端恒按
+/// Mux.Cool 解帧（真实服务端实测，见
+/// docs/interop-testing.md），故 Swift 回退路径同样
+/// 恒封装 Mux.Cool 单会话，mux 取值不影响线格式
+/// （mux>1 的多连接共享池仅 Rust 路径有，Swift 每
+/// 连接一条 WS，语义等价、只是不共享）。SIP003
+/// 插件为 TCP 隧道，UDP 按 tcp_only 直连节点端口
+/// （Rust 路径已实测；Swift UDP 路径明确报错，
+/// 见 UDPRelay）。
 enum ShadowsocksPlugin {
     case obfs(mode: String, host: String)
     case v2rayWebSocket(tls: Bool, host: String, path: String)
@@ -705,10 +717,13 @@ enum ShadowsocksPlugin {
                 "v2ray-plugin mode=\(mode) 未实现（节点 \(node.name)，"
                 + "仅 websocket）")
         }
-        if let mux = opts["mux"], mux != "0" {
-            throw Upstream.UpstreamError.badNode(
-                "v2ray-plugin mux=\(mux) 未实现（节点 \(node.name)）；"
-                + "请将插件选项改为 mux=0 并同步服务端")
+        if let mux = opts["mux"] {
+            guard let value = Int(mux), value >= 0,
+                  value <= 256 else {
+                throw Upstream.UpstreamError.badNode(
+                    "v2ray-plugin mux=\(mux) 无效（节点 "
+                    + "\(node.name)，须为 0...256）")
+            }
         }
         let tls = flags.contains("tls")
             || ["true", "1", "yes"].contains(
@@ -743,7 +758,9 @@ enum ShadowsocksPlugin {
             throw Upstream.UpstreamError.badNode(
                 "ss obfs 模式 \(mode) 未实现（节点 \(node.name)，支持 http/tls）")
         }
-        let effectiveHost = (host?.isEmpty == false) ? host! : (node.host ?? "")
+        let effectiveHost = host.flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? (node.host ?? "")
         guard !effectiveHost.isEmpty else {
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) obfs 缺少 obfs-host")
@@ -757,9 +774,10 @@ enum ShadowsocksPlugin {
         case .obfs(let mode, let host):
             return ObfsStream(base: base, mode: mode, host: host)
         case .v2rayWebSocket(_, let host, let path):
-            return try await WebSocketStream.handshake(
+            let ws = try await WebSocketStream.handshake(
                 over: base, path: path,
                 headers: [("Host", host)], defaultHost: host)
+            return V2rayMuxStream(base: ws)
         }
     }
 }
@@ -771,8 +789,10 @@ enum ShadowsocksPlugin {
 ///   （SNI = obfs-host），之后数据装 TLS application data 记录；
 ///   接收侧剥离服务端伪造 ServerHello 等握手/CCS 记录，
 ///   application data 记录载荷即数据。
-/// 未与真实 obfs-server 做互通实测（无真机/服务端环境），
-/// 帧格式按 simple-obfs 公开行为实现并有单元测试覆盖编解码。
+/// Rust 路径已与真实 obfs-server/v2ray-plugin 服务端
+/// 互通实测（docs/interop-testing.md）；Swift 回退路径
+/// 按同一线格式实现并有单元测试覆盖编解码，Swift
+/// 本身未在真机/真实服务端验证。
 final class ObfsStream: ByteStream, @unchecked Sendable {
     private let base: any ByteStream
     private let mode: String
@@ -1017,6 +1037,180 @@ final class ObfsStream: ByteStream, @unchecked Sendable {
 
     func closeWrite() async {
         try? await sendMutex.withLock { [self] in
+            await base.closeWrite()
+        }
+    }
+}
+
+/// v2ray-plugin Mux.Cool 单会话封装（session id=1）：
+/// 首帧 New（目标 127.0.0.1:0，服务端转发到 ss
+/// 后端不看目标），后续 Keep，closeWrite 发 End。
+/// 帧格式：[2B meta len][meta][2B data len][data]
+/// （option bit0 置位时带数据段）。与 Rust
+/// shadowsocks.rs MuxState 同线格式（真实
+/// v2ray-plugin 服务端实测互通的是 Rust 路径）。
+final class V2rayMuxStream: ByteStream, @unchecked Sendable {
+    private let base: any ByteStream
+    private let sendMutex = AsyncMutex()
+    private var sentNew = false
+    private var sentEnd = false
+
+    private let lock = NSLock()
+    private var wireBuffer: [UInt8] = []
+    private var plainBuffer = Data()
+    private var ended = false
+    private var sawEOF = false
+
+    init(base: any ByteStream) {
+        self.base = base
+    }
+
+    /// 一帧 Mux.Cool（status 1=New/2=Keep/3=End）。
+    static func frame(status: UInt8, data: Data?) -> Data {
+        var meta: [UInt8] = [0, 1, status,
+                             data == nil ? 0 : 1]
+        if status == 1 {
+            // network=TCP(1)、port=0、addrType=IPv4(1)、
+            // 127.0.0.1（服务端不看目标）。
+            meta += [0x01, 0x00, 0x00, 0x01, 127, 0, 0, 1]
+        }
+        var out = Data([UInt8(meta.count >> 8),
+                        UInt8(meta.count & 0xFF)])
+        out += Data(meta)
+        if let data {
+            out += Data([UInt8(data.count >> 8),
+                         UInt8(data.count & 0xFF)])
+            out += data
+        }
+        return out
+    }
+
+    func send(_ data: Data) async throws {
+        if data.isEmpty { return }
+        let data = Data(data)
+        try await sendMutex.withLock { [self] in
+            guard !sentEnd else {
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "v2ray mux 会话已结束")
+            }
+            // 数据段长度 u16，分片封顶 16 KiB 守内存。
+            var offset = 0
+            var wire = Data()
+            while offset < data.count {
+                let n = min(16 * 1024, data.count - offset)
+                let chunk = Data(
+                    data[offset..<(offset + n)])
+                wire += Self.frame(
+                    status: sentNew ? 2 : 1, data: chunk)
+                sentNew = true
+                offset += n
+            }
+            try await base.send(wire)
+        }
+    }
+
+    func receive() async throws -> Data? {
+        while true {
+            let step = try withStateLock {
+                () -> (plain: Data?, progressed: Bool,
+                       done: Bool, buffered: Int) in
+                if !plainBuffer.isEmpty {
+                    let out = plainBuffer
+                    plainBuffer = Data()
+                    return (out, false, false,
+                            wireBuffer.count)
+                }
+                if ended {
+                    return (nil, false, true,
+                            wireBuffer.count)
+                }
+                let progressed = try decodeStepLocked()
+                return (nil, progressed,
+                        ended && plainBuffer.isEmpty,
+                        wireBuffer.count)
+            }
+            if let plain = step.plain { return plain }
+            if step.progressed { continue }
+            if step.done { return nil }
+            let eof = withStateLock { sawEOF }
+            if eof {
+                if step.buffered == 0 { return nil }
+                throw Upstream.UpstreamError.handshakeFailed(
+                    "v2ray mux 连接被截断（残留 "
+                    + "\(step.buffered) 字节）")
+            }
+            if let chunk = try await base.receive() {
+                withStateLock {
+                    wireBuffer += [UInt8](chunk)
+                }
+            } else {
+                withStateLock { sawEOF = true }
+            }
+        }
+    }
+
+    private func withStateLock<T>(
+        _ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    /// 推进一帧解码。调用方须持有 lock。
+    private func decodeStepLocked() throws -> Bool {
+        guard wireBuffer.count >= 2 else { return false }
+        let metaLength = (Int(wireBuffer[0]) << 8)
+            | Int(wireBuffer[1])
+        guard metaLength >= 4, metaLength <= 1024 else {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "v2ray mux meta 长度非法：\(metaLength)")
+        }
+        guard wireBuffer.count >= 2 + metaLength else {
+            return false
+        }
+        let status = wireBuffer[2 + 2]
+        let option = wireBuffer[2 + 3]
+        var pos = 2 + metaLength
+        var dataLength = 0
+        if option & 0x01 != 0 {
+            guard wireBuffer.count >= pos + 2 else {
+                return false
+            }
+            dataLength = (Int(wireBuffer[pos]) << 8)
+                | Int(wireBuffer[pos + 1])
+            pos += 2
+            guard wireBuffer.count >= pos + dataLength
+            else { return false }
+        }
+        let payload = Data(
+            wireBuffer[pos..<(pos + dataLength)])
+        wireBuffer.removeFirst(pos + dataLength)
+        switch status {
+        case 1, 2:   // New / Keep：数据交付
+            if !payload.isEmpty {
+                plainBuffer += payload
+            }
+        case 3:      // End
+            ended = true
+            wireBuffer = []
+        case 4:      // KeepAlive：忽略
+            break
+        default:
+            throw Upstream.UpstreamError.handshakeFailed(
+                "v2ray mux status 未知：\(status)")
+        }
+        return true
+    }
+
+    func cancel() { base.cancel() }
+
+    func closeWrite() async {
+        try? await sendMutex.withLock { [self] in
+            if sentNew, !sentEnd {
+                sentEnd = true
+                try? await base.send(
+                    Self.frame(status: 3, data: nil))
+            }
             await base.closeWrite()
         }
     }

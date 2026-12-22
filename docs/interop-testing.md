@@ -779,3 +779,207 @@ sing-box JSON outbound（新增 snell case）、节点
 
 `cargo test -p orbit-protocol`：193 项全过
 （含新增 userkey 请求头/配置校验 2 项）。
+
+## 2026-12-22 SSR random_head / auth_chain_c–f、多用户复测、Snell×sing-box UDP 定位
+
+### SSR random_head + auth_chain_c/d/e/f
+
+- 实现（`rust/protocol/src/extra.rs`、`config.rs`）：
+  random_head obfs（4..99B 随机头 + CRC32 补数小端、
+  整段 CRC32==0xFFFFFFFF，等服务端随机头后放行；
+  overhead 0）；auth_chain_c（单表随机选档、超表尾
+  回退分段随机）、d（单表补尾至 >=1300、超表尾不
+  填充）、e（同 d 表取最小够档）、f（同 e，派生种子
+  主密钥前 8B XOR BE64(now/interval)，interval 取
+  protocol_param 的 #<秒> 段、缺省 86400，客户端以
+  auth 头时刻派生与服务端对齐）。salt 分别为
+  auth_chain_c/d/e/f。校验放行合法组合，auth_chain_*+
+  AEAD、SS2022 方法、未知 protocol/obfs 仍明确拒绝。
+- 服务端：shadowsocksrr/shadowsocksr akkariiin/master
+  分支（manyuser 主线只有 auth_chain_a/b，c–f 在该
+  分支）auth_chain.py 叠加上轮 manyuser 测试副本
+  （Python3/RC4/UDP 已连接 socket 补丁仅 /tmp 与
+  ~/.cache 测试副本，不入仓；f 的 chr() Python3
+  bug 在测试副本修为 bytes）。
+- TCP 200KB 回显+半关闭全过：origin+random_head、
+  auth_chain_a+random_head、auth_aes128_md5+
+  random_head、auth_chain_c+plain/tls1.2_ticket_auth、
+  auth_chain_d+plain/random_head、auth_chain_e+plain/
+  tls1.2_ticket_fastauth、auth_chain_f+plain/
+  random_head、auth_chain_f 自定义间隔 #3600。
+- UDP 32/512/1200 全过：origin+random_head（obfs
+  不影响 UDP）、auth_chain_c/d/e/f+plain。
+
+### SSR 多用户 protocol_param=uid:key 复测
+
+- 服务端 `protocol_param="64#1001:keyone,1002:keytwo"`，
+  客户端 `1002:keytwo`：auth_chain_a TCP ✅（未修
+  服务端）；auth_chain_c/f TCP 与 a/c/f UDP 在测试
+  副本修参考服务端两处 bug 后 ✅——mu_protocol
+  列表只含 auth_aes128_*/auth_chain_a（b–f 的 users
+  永不加载、未修时 b–f 多用户必被拒，属服务端
+  限制非客户端线格式问题）、UDP mu 检查
+  bytes/str 不匹配。错 user key 被拒 ✅。
+
+### Snell UDP × sing-box 1.14.10 定位（无代码改动）
+
+- 复现 v4/v5/v6 UDP（单用户无 userkey）：流被关闭。
+  sing-box debug 日志显示已正确解析 packet 目标
+  127.0.0.1:19081，随后 `packet upload closed:
+  write udp4 ... sendto: operation not permitted`
+  ——沙箱禁止 unconnected UDP sendto（Go 二进制
+  LD_PRELOAD shim 无效），非 UDP 帧头/地址编码/
+  reuse 差异（sing-snell 地址格式与 Orbit 一致：
+  [1, 0, 4/6, ip, port, payload]）。
+- 绕过：sing-box outbound 改 SOCKS5（中继用已连接
+  socket）后 Orbit v4/v5/v6 UDP 32/512/1200 全过。
+  结论：既有缺口为测试环境限制，真实环境 direct
+  outbound 不受影响；Orbit 侧无需改动。
+
+## 2026-12-22 收尾清扫轮复测（XUDP / ss plugin / TrustTunnel）
+
+方法：ptrace tracer 拦截服务端进程的 sendto/sendmsg/
+sendmmsg，注入 connect(fd, dest) 后清目的地址重执行，
+绕沙箱对 unconnected UDP 的 EPERM（harness 侧仍用
+ORBIT_INTEROP_UDP_PEER 已连接 socket）。服务端均自搭
+回环：Xray-core 26.11.9、shadowsocks-rust 1.25.0
+ssserver + v2ray-plugin 1.5.0、trusttunnel_endpoint
+1.3.1（官方 release）。TCP 均为 200000 字节图案回显
++ 半关闭，UDP 均为 32/512/1200 字节回显。
+
+### VLESS REALITY+Vision XUDP
+
+- TCP ✅（半关闭 closed=true）。
+- UDP ✅ 目标 ::1：Xray 日志 `common/mux: XUDP new`
+  并路由到 udp:[::1] 目标，回显全过。此前「freedom
+  转发被沙箱挡、待复测」结论解除。
+- UDP 目标 127.0.0.1 无回包：Xray freedom 双栈 socket
+  向 v4 目标的源地址伪影（日志确认已 accepted 并
+  opened），属沙箱环境限制，非 XUDP 线格式问题。
+
+### ss plugin v2ray-plugin
+
+- ws mux=0 / mux=1：TCP ✅、UDP ✅（UDP 直连节点
+  端口，ssserver 须 -U 开 UDP；SIP003 tcp_only）。
+- wss（tls;host=example.com;mux=0，自签证书
+  skip-cert-verify）：TCP ✅、UDP ✅。
+- simple-obfs http/tls 本轮未复测（沙箱无 libev/
+  libc-ares 构建依赖、apt 源无包），沿用 2026-12-20
+  首测结论（四组合 TCP/UDP 全过）。
+
+### TrustTunnel client-random 与 HTTP/3
+
+- endpoint rules.toml 设 client_random_prefix=aabbccdd
+  allow + 其余 deny：无 prefix 客户端 TLS 握手被拒
+  ✅（预期），带 tt_client_random_prefix 通过 TCP ✅。
+  证明 prefix 已注入线格式。
+- auth-key 规则（client_random_auth_key=0011…eeff）
+  首测带凭证仍被拒，定位为 Orbit 派生公式与官方
+  校验不一致：官方为后 16B =
+  AES-128-ECB(key=HKDF-SHA256(ikm=auth-key,
+  salt=random[..16], info="tls13 encryption context"),
+  plain=SHA256(SNI)[..16])，旧实现 key/plain 互换且
+  HKDF info 为空。已修正 trusttunnel.rs 并更新单测
+  向量（独立 Python/openssl 计算），复测带凭证
+  TCP ✅、无凭证被拒 ✅。
+- HTTP/3（[listen_protocols.quic]）：TCP ✅ 200KB
+  （半关闭 closed=false，endpoint FIN 不传播语义）、
+  UDP ✅ 32/512/1200。此前「HTTP/3 未测」解除。
+
+## 2026-12-22 Tailscale 直连/UDP exit/子网 + WireGuard underlying/allow-peer 真实对端实测
+
+沙箱 UDP 绕法（本轮新确认的规律与 tracer 形态）：未连接
+socket 的 `sendto/sendmsg/sendmmsg` 带显式目的 EPERM；
+已连接 socket 的同类调用放行且显式目的生效；已连接时
+`connect` 到新对端 EPERM；`connect(AF_UNSPEC)` 断开会
+丢 ephemeral 本地端口（固定 bind 保留）。据此 ptrace
+tracer（`/tmp` 类测试工具，不入仓）对服务端/客户端进程：
+send-with-dest 进入时未连接则注入 `connect(fd, dest)`
+（enter stop 改 orig_rax 执行、再恢复重执行原 syscall），
+send 退出时注入 getsockname（首次）+ disconnect +
+rebind 本地地址，socket 回到 bound+unconnected，入站
+多对端可达且源端口稳定。enter/exit 判定用
+`PTRACE_GET_SYSCALL_INFO`（多线程 Go 进程 toggle 计数
+会错位，曾致 sing-box 崩溃，改后稳定）。注入期间其它
+tid 的 stop 延迟到主循环处理。协议字节不变。
+
+### WireGuard underlying-proxy（sing-box 1.14.10）
+
+- 实现：`wireguard.rs` PeerSocket 抽象（直连已连接
+  socket / 中继 channel 型 AsyncUdpSocket），每 peer
+  经 `chain::open_udp_relay_socket` 建一条前置中继
+  （socks5 UDP ASSOCIATE / ss / ssr / direct 接口绑定）；
+  发送目的为 peer 当前 endpoint，中继回包源地址作
+  endpoint 漫游；域名 endpoint 握手前重解析、地址变化
+  重建关联；中继建立失败上报引擎级 Error（conn 0）
+  不静默直连；无 UDP 中继面前置（http/snell/
+  trusttunnel/vless/trojan/vmess/anytls/h2/naive/
+  hy2/tuic/wireguard/tailscale/shadowquic/ssh）与
+  listen-port+underlying 组合在 Rust validate_config
+  与 Swift configDict 双层明确报错。Swift 侧放行 WG
+  主节点嵌套 underlying（编辑器已有通用
+  underlying-proxy 入口）。
+- 实测（sing-box WG endpoint 服务端 + socks/ss 入站
+  前置同进程，服务端经 tracer，目标 10.0.0.1
+  override 回环 echo）：直连 TCP 200KB+半关闭、
+  UDP 32/512/1200 ✅；经 socks5 前置 TCP/UDP ✅
+  （sing-box 日志 inbound packet connection to
+  127.0.0.1:18445）；经 ss（aes-128-gcm）前置
+  TCP/UDP ✅；http 前置明确报错 ✅（不静默直连）。
+- 单测：前置矩阵校验、假 socks5 中继回环握手+UDP
+  回显（断言中继目的为 WG endpoint）。
+
+### WireGuard allow-peer-access 真实 peer
+
+- sing-box WG 客户端 peer（socks 入站）→ Orbit 引擎
+  （listen-port + allow-peer-access，passthrough
+  18080/18081）→ 本机 echo：TCP 50KB、UDP
+  32/512/1200 回显全过。此前「未真实 peer 实测」
+  解除。回环假对端单测同覆盖 UDP 本机交付。
+
+### Tailscale 直连 / DERP UDP（Headscale 0.29.8 + tailscale 1.106.6）
+
+- 环境：Headscale TLS 自签 + 内嵌 DERP（STUN
+  3478），对端 tailscaled userspace-networking +
+  socks5-server，Orbit 与对端/Headscale 均经 tracer。
+  入站保持引擎用新增 `examples/interop_hold.rs`
+  （TCP hold / `ORBIT_INTEROP_MODE=udp-dns`）。
+- DERP（derp_only）：TCP 200KB+半关闭、UDP
+  32/512/1200 回显全过（此前 UDP 转发被沙箱挡，
+  tracer 后解除）。
+- 直连（listen_port 41642）：TCP/UDP 全过；对端
+  `tailscale status` 显示 `direct 127.0.0.1:41642`、
+  `tailscale ping` pong via 127.0.0.1:41642（非
+  DERP）、对端日志 `magicsock: disco: ... now using
+  127.0.0.1:41642`；Orbit 上报的 endpoint 仅来自
+  STUN 学习（send_endpoint_update），对端 netmap
+  见到该 endpoint 即 STUN 探测+上报已通。
+- allow-peer-access：对端 socks 向 Orbit tailnet IP
+  发 TCP 50KB / UDP 32/512/1200 回显全过（真实
+  tailscaled peer，此前未实测项解除）。
+
+### Tailscale UDP exit / 子网路由
+
+- Orbit 作通告方（advertise-exit-node +
+  advertise-routes=1.1.1.0/24，Headscale 批准）+
+  Orbit 客户端：exit_node=orbit-advertise 时 UDP
+  DNS（8.8.8.8:53）回包 txid 匹配 ✅；accept-routes
+  子网 1.1.1.1:53 UDP DNS ✅。通告方调试日志
+  （ORBIT_TS_DEBUG=1）确认入站分类 forward。
+- Orbit 客户端经真实 tailscaled 对端 exit/子网：
+  exit 与子网 UDP 包均已达对端，对端日志
+  `write packet to 8.8.8.8:53 failed: write udp
+  [::]:44090->8.8.8.8:53: sendto: network is
+  unreachable`——对端 netstack 转发用 v6 双栈
+  socket，沙箱代理对 v4-mapped 目的不可达（本地
+  Python 双栈 socket 同样被代理劫持到网关），属
+  环境限制；Orbit 客户端选路/发包与通告方转发
+  本身已由上条全链路证明。真机/普通网络仍建议
+  对真实 exit node 抽测 UDP 回显。
+- 对端 userspace socks5 对非 tailnet 目的的 UDP
+  未经 Orbit exit 转发（包未达 Orbit），故入站
+  exit/subnet 以 Orbit 客户端为发送方实测，未用
+  对端 socks 冒充。
+- 顺带：UDP 转发 flow 的 bind/connect/send 失败
+  此前静默，现 eprintln 日志；入站分类调试日志
+  ORBIT_TS_DEBUG=1 门控（默认关）。

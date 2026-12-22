@@ -488,6 +488,60 @@ final class ObfsPluginTests: XCTestCase {
 
         let none = ProxyNode(name: "D", kind: .ss, host: "h", port: 1)
         XCTAssertNil(try ShadowsocksPlugin.parse(node: none))
+
+        // mux 任意合法值均可解析（服务端恒 Mux.Cool
+        // 解帧，mux 不影响线格式）；非法值明确报错。
+        for mux in ["0", "1", "8"] {
+            let node = ProxyNode(
+                name: "M", kind: .ss, host: "h", port: 1,
+                options: ["plugin": "v2ray-plugin",
+                          "plugin-opts":
+                            "host=cdn.example.com;mux=" + mux])
+            XCTAssertNotNil(
+                try ShadowsocksPlugin.parse(node: node))
+        }
+        let badMux = ProxyNode(
+            name: "M", kind: .ss, host: "h", port: 1,
+            options: ["plugin": "v2ray-plugin",
+                      "plugin-opts":
+                        "host=cdn.example.com;mux=abc"])
+        XCTAssertThrowsError(
+            try ShadowsocksPlugin.parse(node: badMux))
+    }
+
+    func testV2rayMuxStream() async throws {
+        let fake = FakeStream()
+        let stream = V2rayMuxStream(base: fake)
+        try await stream.send(Data("hello".utf8))
+        // 首帧 New：meta 12B（sid=1/status=1/option=1/
+        // TCP/127.0.0.1:0）+ data len + payload。
+        XCTAssertEqual(
+            [UInt8](fake.sent),
+            [0, 12, 0, 1, 1, 1, 1, 0, 0, 1, 127, 0, 0, 1,
+             0, 5] + [UInt8]("hello".utf8))
+        try await stream.send(Data("world".utf8))
+        // 后续 Keep：meta 4B。
+        XCTAssertTrue(fake.sent.hasSuffix(
+            Data([0, 4, 0, 1, 2, 1, 0, 5])
+                + Data("world".utf8)))
+
+        // 接收：Keep 帧分片到达 + KeepAlive 忽略 +
+        // End 后 EOF。
+        let reply = V2rayMuxStream.frame(
+            status: 2, data: Data("resp".utf8))
+        fake.feed(Data(reply.prefix(3)))
+        fake.feed(Data(reply.dropFirst(3))
+            + V2rayMuxStream.frame(status: 4, data: nil)
+            + V2rayMuxStream.frame(status: 3, data: nil))
+        let received = try await stream.receive()
+        XCTAssertEqual(received, Data("resp".utf8))
+        let eof = try await stream.receive()
+        XCTAssertNil(eof)
+
+        // closeWrite 发 End 帧。
+        await stream.closeWrite()
+        XCTAssertTrue(fake.sent.hasSuffix(
+            Data([0, 4, 0, 1, 3, 0])))
     }
 
     func testObfsHTTPStream() async throws {

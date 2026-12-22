@@ -427,6 +427,8 @@ enum VMess {
             .prefix(12))
         let lengthPlain = Data([UInt8(content.count >> 8),
                                 UInt8(content.count & 0xFF)])
+        // 同请求头：key/nonce 为 KDF 定长派生，
+        // AES-GCM seal 参数合法时不会失败。
         let sealedLength = try! aesGCMSeal(lengthPlain, key: lengthKey,
                                            nonce: lengthNonce, aad: nil)
         let sealedContent = try! aesGCMSeal(content, key: contentKey,
@@ -781,7 +783,9 @@ final class VMessStream: ByteStream, @unchecked Sendable {
             return true
         }
 
-        let length = pendingChunkLength!
+        guard let length = pendingChunkLength else {
+            return false
+        }
         guard wireBuffer.count >= length else { return false }
         let sealed = Data(wireBuffer.prefix(length))
         wireBuffer.removeFirst(length)

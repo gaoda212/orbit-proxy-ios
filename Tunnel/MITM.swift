@@ -1369,7 +1369,7 @@ enum HTTPFraming {
             .map { $0.trimmingCharacters(in: .whitespaces) }
         guard !raw.isEmpty else { return nil }
         let parsed = raw.map { Int($0) }
-        guard parsed.allSatisfy({ $0 != nil && $0! >= 0 }),
+        guard parsed.allSatisfy({ ($0 ?? -1) >= 0 }),
               Set(parsed.compactMap { $0 }).count == 1 else {
             throw MITMError.http("Content-Length 无效或不一致：\(raw)")
         }
@@ -1646,11 +1646,11 @@ final class MITMTerminator: @unchecked Sendable {
 // MARK: - HTTP/2 MITM（帧解析 / 伪头处理 / 流控）
 //
 // 架构：客户端侧 h2 终止（ALPN 协商 "h2"），每条 stream
-// 转译为一条上游 HTTP/1.1 请求（独立上游 TLS 连接），响应
-// 再转译回 h2 HEADERS/DATA/trailers。选转译而非 h2<->h2
-// 帧透传的原因：上游是否支持 h2 取决于其 ALPN（经代理节点
-// 时协商结果不可见），转译可复用既有重写/脚本引擎与
-// HTTP/1.1 上游路径，且上游只支持 1.1 时同样工作。
+// 一条独立上游连接：上游 ALPN 协商 h2 时原生 h2 转发
+// （HTTP2UpstreamClient），否则转译为上游 HTTP/1.1
+// 请求、响应再转译回 h2 HEADERS/DATA/trailers。两条
+// 路径共用重写/脚本引擎；上游只支持 1.1 时转译同样
+// 工作。
 // HPACK 解码复用 Core/GRPCStream.swift 的 HPACKDecoder
 // （静态/动态表 + Huffman）；编码侧 GRPCStream 的
 // HPACKEncoder 仅有 gRPC 请求头专用入口且 literal 助手为
@@ -1664,10 +1664,15 @@ final class MITMTerminator: @unchecked Sendable {
 // WINDOW_UPDATE 只在消费端取走数据后补发。仅 Body
 // Rewrite / 声明 wantsBody 的请求脚本走收集路径
 // （上限 16 MiB，语义上必须整段）。
+// 上游原生 h2：TLS ALPN 协商 h2 时经
+// HTTP2UpstreamClient 原生转发（HEADERS/DATA/
+// trailers 双向流，gRPC 服务端可用），协商
+// http/1.1/无 ALPN/明文上游仍转译 HTTP/1.1
+// chunked。Expect: 100-continue 先回 1xx。
 // 限制（如实标注）：
-// - 上游仍转译为 HTTP/1.1 chunked：要求原生 h2 的
-//   gRPC 服务端不适用（需上游 h2 客户端，见
-//   feature-matrix）；Expect: 100-continue 先回 1xx。
+// - 上游 h2 每 stream 一条连接单 stream，不做
+//   上游连接复用/多路复用；h2c 明文上游不做
+//   prior-knowledge 探测（明文走 HTTP/1.1）。
 // - 无 server push（SETTINGS ENABLE_PUSH=0，收到
 //   PUSH_PROMISE 按协议错误处理）；PRIORITY 忽略。
 // - 每 stream 一条上游连接，不做上游连接复用。
@@ -2020,7 +2025,7 @@ enum HTTP2HeaderValidation {
         var contentLength: Int?
         if !lengths.isEmpty {
             let parsed = lengths.map { Int($0) }
-            guard parsed.allSatisfy({ $0 != nil && $0! >= 0 }),
+            guard parsed.allSatisfy({ ($0 ?? -1) >= 0 }),
                   Set(parsed.compactMap { $0 }).count == 1 else {
                 throw streamError(streamID, "Content-Length 无效或不一致")
             }
@@ -2789,7 +2794,7 @@ final class MITMSession: @unchecked Sendable {
         if let upstreamStream, let upstreamReader {
             return (upstreamStream, upstreamReader)
         }
-        let (stream, reader) = try await connectUpstream(
+        let (stream, reader, _) = try await connectUpstream(
             host: context.host, port: context.port)
         upstreamStream = stream
         upstreamReader = reader
@@ -2798,11 +2803,16 @@ final class MITMSession: @unchecked Sendable {
 
     /// 新建一条上游 TLS 连接（HTTP/1.1 路径复用一条；
     /// h2 路径每 stream 一条，目标可为 :authority/脚本改写
-    /// 后的 host）。SNI/校验名用目标 host；上游 ALPN 只给
-    /// http/1.1（转译架构，见 HTTP2 类型注释）。
-    private func connectUpstream(host: String, port: Int,
-                                 useTLS: Bool? = nil)
-        async throws -> (any ByteStream, StreamReader) {
+    /// 后的 host）。SNI/校验名用目标 host。ALPN 由
+    /// 调用方给：HTTP/1.1 路径只给 http/1.1，h2 路径
+    /// 给 [h2, http/1.1] 并按协商结果决定原生 h2
+    /// 转发还是转译；第三个返回值即协商 ALPN
+    /// （无协商/明文为 nil）。
+    private func connectUpstream(
+        host: String, port: Int, useTLS: Bool? = nil,
+        alpn: [String] = ["http/1.1"]
+    ) async throws
+        -> (any ByteStream, StreamReader, String?) {
         let useTLS = useTLS ?? context.upstreamUseTLS
         // [MITM] client-cert=<Keystore名>：上行 mTLS，
         // 向真实服务器呈现客户端证书。配置了却导入失败
@@ -2819,6 +2829,7 @@ final class MITMSession: @unchecked Sendable {
             clientIdentity = identity
         }
         let stream: any ByteStream
+        var negotiatedALPN: String?
         let attempts = Array(
             (context.candidates.isEmpty
                 ? [context.node].compactMap { $0 }
@@ -2842,6 +2853,7 @@ final class MITMSession: @unchecked Sendable {
                 }
                 do {
                     let candidateStream: any ByteStream
+                    var candidateALPN: String?
                     if node.kind == .direct {
                         let conn = try await Upstream
                             .tcpConnect(
@@ -2850,9 +2862,12 @@ final class MITMSession: @unchecked Sendable {
                                 tlsServerName: host,
                                 skipCertVerify:
                                     skipServerCertVerify,
-                                tlsALPN: ["http/1.1"],
+                                tlsALPN: alpn,
                                 clientIdentity:
                                     clientIdentity)
+                        candidateALPN = useTLS
+                            ? Self.negotiatedALPN(conn)
+                            : nil
                         candidateStream =
                             NWConnectionStream(conn)
                     } else {
@@ -2865,18 +2880,21 @@ final class MITMSession: @unchecked Sendable {
                                 inner: raw, serverName: host,
                                 skipCertVerify:
                                     skipServerCertVerify,
-                                alpn: ["http/1.1"],
+                                alpn: alpn,
                                 clientIdentity:
                                     clientIdentity,
                                 handshakeTimeout:
                                     attemptTimeout)
                             try await tls.handshake()
+                            candidateALPN =
+                                tls.negotiatedALPN
                             candidateStream = tls
                         } else {
                             candidateStream = raw
                         }
                     }
                     connected = candidateStream
+                    negotiatedALPN = candidateALPN
                     context.node = node
                     context.onUpstreamSelected?(node)
                     break
@@ -2897,11 +2915,29 @@ final class MITMSession: @unchecked Sendable {
             let conn = try await Upstream.tcpConnect(
                 host: host, port: port, useTLS: useTLS,
                 tlsServerName: host,
-                skipCertVerify: skipServerCertVerify, tlsALPN: ["http/1.1"],
+                skipCertVerify: skipServerCertVerify,
+                tlsALPN: alpn,
                 clientIdentity: clientIdentity)
+            negotiatedALPN = useTLS
+                ? Self.negotiatedALPN(conn) : nil
             stream = NWConnectionStream(conn)
         }
-        return (stream, StreamReader(stream))
+        return (stream, StreamReader(stream),
+                negotiatedALPN)
+    }
+
+    /// NWConnection TLS 协商 ALPN（握手已完成时读
+    /// metadata；无协商返回 nil）。
+    private static func negotiatedALPN(
+        _ conn: NWConnection) -> String? {
+        guard let metadata = conn.metadata(
+                definition: NWProtocolTLS.definition)
+                as? NWProtocolTLS.Metadata,
+              let namePtr =
+                sec_protocol_metadata_get_negotiated_protocol(
+                    metadata.securityProtocolMetadata)
+        else { return nil }
+        return String(cString: namePtr)
     }
 
     private func closeUpstream() {
@@ -4087,6 +4123,33 @@ final class MITMSession: @unchecked Sendable {
             let receivedBytes = stream.receivedBodyBytes
             h2Lock.unlock()
             let streaming = collectedBody == nil
+            // 上游先建连：TLS 时 ALPN 给 [h2, http/1.1]，
+            // 协商 h2 走原生 h2 客户端转发（gRPC 等
+            // 要求原生 h2 的服务端），协商 1.1/无
+            // ALPN/明文走下方 HTTP/1.1 转译。
+            let upstreamUseTLS =
+                !(url.lowercased().hasPrefix("http://")
+                  || url.lowercased().hasPrefix("ws://"))
+            let (upstream, reader, negotiatedALPN) =
+                try await connectUpstream(
+                    host: targetHost, port: targetPort,
+                    useTLS: upstreamUseTLS,
+                    alpn: upstreamUseTLS
+                        ? ["h2", "http/1.1"]
+                        : ["http/1.1"])
+            defer { upstream.cancel() }
+            if negotiatedALPN == "h2" {
+                try await h2RelayUpstreamH2(
+                    stream: stream, upstream: upstream,
+                    method: method, url: url,
+                    headers: headers, head: head,
+                    targetHost: targetHost,
+                    targetPort: targetPort,
+                    collectedBody: collectedBody,
+                    remoteEnded: remoteEnded,
+                    receivedBytes: receivedBytes)
+                return
+            }
             let useChunked = streaming
                 && (!remoteEnded || receivedBytes > 0
                     || ["POST", "PUT", "PATCH"]
@@ -4121,11 +4184,6 @@ final class MITMSession: @unchecked Sendable {
             }
             upstreamHead.set("Connection", "close")
 
-            let (upstream, reader) = try await connectUpstream(
-                host: targetHost, port: targetPort,
-                useTLS: !(url.lowercased().hasPrefix("http://")
-                          || url.lowercased().hasPrefix("ws://")))
-            defer { upstream.cancel() }
             try await upstream.send(upstreamHead.serialized())
             var pumpTask: Task<Void, Never>?
             if let collectedBody {
@@ -4352,6 +4410,390 @@ final class MITMSession: @unchecked Sendable {
                                value: "text/plain")],
                     body: Data("Bad Gateway".utf8))
             }
+        }
+    }
+
+    /// 上游原生 h2 转发（ALPN 协商 h2 时）：请求头/
+    /// DATA/trailers 原生组帧，响应 HEADERS/DATA/
+    /// trailers 回客户端 stream。重写/脚本语义与
+    /// HTTP/1.1 转译路径一致：请求侧决策已在
+    /// h2ProcessStream 完成，响应侧 Header/Body
+    /// Rewrite 与响应脚本在此同样应用（收集路径
+    /// 上限 responseBodyCap，流式路径边收边发）。
+    private func h2RelayUpstreamH2(
+        stream: HTTP2StreamContext,
+        upstream: any ByteStream,
+        method: String, url: String,
+        headers: [(name: String, value: String)],
+        head: HTTP2RequestHead,
+        targetHost: String, targetPort: Int,
+        collectedBody: Data?,
+        remoteEnded: Bool, receivedBytes: Int
+    ) async throws {
+        let client = HTTP2UpstreamClient(stream: upstream)
+        defer {
+            client.cancel()
+            if collectedBody == nil {
+                h2DiscardRemainingBody(stream)
+            }
+        }
+        try await client.start()
+
+        let streaming = collectedBody == nil
+        let hasBody = collectedBody.map { !$0.isEmpty }
+            ?? (!remoteEnded || receivedBytes > 0
+                || ["POST", "PUT", "PATCH"]
+                    .contains(method.uppercased()))
+        var fields: [(name: String, value: String)] = [
+            (name: ":method", value: method),
+            (name: ":scheme", value: "https"),
+            (name: ":authority",
+             value: Self.authorityHeader(
+                host: targetHost, port: targetPort)),
+            (name: ":path",
+             value: Self.h2OriginForm(
+                url: url, path: head.path)),
+        ]
+        for header in headers {
+            let name = header.name.lowercased()
+            switch name {
+            case "connection", "keep-alive",
+                 "proxy-connection", "transfer-encoding",
+                 "upgrade", "host", "expect",
+                 "content-length":
+                continue
+            case "te":
+                if header.value.lowercased()
+                    == "trailers" {
+                    fields.append(
+                        (name: name, value: header.value))
+                }
+            default:
+                fields.append(
+                    (name: name, value: header.value))
+            }
+        }
+        if let collectedBody {
+            fields.append((
+                name: "content-length",
+                value: String(collectedBody.count)))
+        }
+        try await client.sendHead(
+            fields: fields, endStream: !hasBody)
+
+        var pumpTask: Task<Void, Never>?
+        if let collectedBody {
+            if !collectedBody.isEmpty {
+                try await client.sendData(collectedBody)
+                try await client.finishRequest()
+            }
+        } else if hasBody {
+            // 请求泵与下方响应读取并发（双向流）；
+            // 泵失败取消上游，响应读取随之报错。
+            pumpTask = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    while let chunk = try await stream
+                        .bodyQueue.dequeue() {
+                        await self.h2ReplenishWindow(
+                            streamID: stream.id,
+                            count: chunk.count)
+                        try await client.sendData(chunk)
+                    }
+                    self.h2Lock.lock()
+                    let trailers = stream.trailers
+                    self.h2Lock.unlock()
+                    let trailerFields = trailers.map {
+                        (name: $0.name.lowercased(),
+                         value: $0.value)
+                    }.filter {
+                        !["connection", "keep-alive",
+                          "proxy-connection",
+                          "transfer-encoding", "upgrade",
+                          "te", "trailer",
+                          "content-length"]
+                            .contains($0.name)
+                    }
+                    if trailerFields.isEmpty {
+                        try await client.finishRequest()
+                    } else {
+                        try await client.sendTrailers(
+                            fields: trailerFields)
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        OrbitLog.debug(.mitm,
+                            "MITM h2 stream \(stream.id) "
+                            + "上游 h2 请求泵结束：\(error)")
+                        client.cancel()
+                    }
+                }
+            }
+        } else {
+            h2DiscardRemainingBody(stream)
+        }
+        defer { pumpTask?.cancel() }
+
+        // 响应：1xx 转发，final 后按收集/流式分流。
+        var statusCode = 0
+        var responseHeaders:
+            [(name: String, value: String)] = []
+        var responseEndStream = false
+        while statusCode == 0 {
+            guard let event = await client.nextEvent()
+            else {
+                throw MITMError.http(
+                    "上游 h2 响应头未到达即关闭")
+            }
+            switch event {
+            case .headers(let status, let fields,
+                          let endStream):
+                if (100..<200).contains(status) {
+                    let interimFields =
+                        HTTP2HeaderValidation
+                        .responseFields(
+                            statusCode: status,
+                            headers: fields,
+                            contentLength: nil)
+                    try await h2SendHeaders(
+                        streamID: stream.id,
+                        fields: interimFields,
+                        endStream: false,
+                        markFinal: false)
+                    continue
+                }
+                statusCode = status
+                responseHeaders = fields
+                responseEndStream = endStream
+            case .failure(let message):
+                throw MITMError.http(message)
+            default:
+                throw MITMError.http(
+                    "上游 h2 响应事件顺序非法")
+            }
+        }
+        responseHeaders = headerEngine.apply(
+            phase: .response, url: url,
+            headers: responseHeaders)
+        let bodyRewriteResponse = bodyEngine.matches(
+            phase: "http-response", url: url)
+        let responseHookActive = context.scriptHook?
+            .mitmHasResponseScripts(url: url) ?? false
+
+        if bodyRewriteResponse || responseHookActive {
+            var collected = Data()
+            var trailers:
+                [(name: String, value: String)] = []
+            if !responseEndStream {
+                collectLoop: while let event =
+                    await client.nextEvent() {
+                    switch event {
+                    case .data(let data):
+                        collected += data
+                        guard collected.count
+                                <= Self.responseBodyCap
+                        else {
+                            throw MITMError.http(
+                                "上游 h2 响应体超过收集"
+                                + "上限 "
+                                + "\(Self.responseBodyCap)")
+                        }
+                    case .trailers(let fields):
+                        trailers = fields
+                    case .end:
+                        break collectLoop
+                    case .failure(let message):
+                        throw MITMError.http(message)
+                    case .headers:
+                        throw MITMError.http(
+                            "上游 h2 响应头重复")
+                    }
+                }
+            }
+            var responseDecoded: HTTPContentCoding.Decoded?
+            if let decoded = HTTPContentCoding.decode(
+                body: collected,
+                headers: responseHeaders,
+                maxDecodedBytes: Self.responseBodyCap) {
+                responseDecoded = decoded
+                collected = decoded.body
+            } else if HTTPContentCoding
+                .hasDeclaredCoding(
+                    headers: responseHeaders) {
+                OrbitLog.warnOnce(
+                    "mitm-unsupported-coding-resp", .mitm,
+                    "响应 Content-Encoding 未能解码"
+                    + "（多重/未知编码、窗口超限、带字典、"
+                    + "损坏或超上限），改写/脚本"
+                    + "按压缩原文处理")
+            }
+            if bodyRewriteResponse {
+                collected = bodyEngine.apply(
+                    phase: "http-response", url: url,
+                    body: collected)
+            }
+            if let hook = context.scriptHook,
+               responseHookActive {
+                let wantsBody = hook
+                    .mitmWantsResponseBody(
+                        url: url, statusCode: statusCode)
+                    || bodyRewriteResponse
+                let message = MITMHTTPMessage(
+                    url: url, statusCode: statusCode,
+                    headers: responseHeaders,
+                    body: wantsBody ? collected : nil)
+                switch try await hook
+                    .mitmProcessResponse(message) {
+                case .abort(let why):
+                    throw MITMError.http(
+                        "脚本中断响应：\(why)")
+                case .respond(let replacement):
+                    try await h2SendSynthetic(
+                        streamID: stream.id,
+                        method: method,
+                        statusCode:
+                            replacement.statusCode
+                            ?? statusCode,
+                        headers: replacement.headers,
+                        body: replacement.body ?? Data())
+                    return
+                case .proceed(let modified):
+                    responseHeaders = modified.headers
+                    if let body = modified.body {
+                        collected =
+                            method.uppercased() == "HEAD"
+                            ? Data() : body
+                    } else if wantsBody {
+                        collected = Data()
+                    }
+                    if let modifiedStatus =
+                        modified.statusCode {
+                        statusCode = modifiedStatus
+                    }
+                }
+            }
+            if let decoded = responseDecoded {
+                collected = HTTPContentCoding.reencode(
+                    body: collected, decoded: decoded,
+                    headers: &responseHeaders)
+            }
+            let preservedLength =
+                (method.uppercased() == "HEAD"
+                 || statusCode == 304)
+                ? responseHeaders.first {
+                    $0.name.lowercased()
+                        == "content-length"
+                }.flatMap { Int($0.value) }
+                : nil
+            // trailers 透传：合成响应不带 trailers
+            // 时 gRPC 状态会丢，收集路径同样回送。
+            let trailerFields = trailers.map {
+                (name: $0.name.lowercased(),
+                 value: $0.value)
+            }.filter {
+                !["connection", "keep-alive",
+                  "proxy-connection",
+                  "transfer-encoding", "upgrade",
+                  "te", "trailer", "content-length"]
+                    .contains($0.name)
+            }
+            if trailerFields.isEmpty {
+                try await h2SendSynthetic(
+                    streamID: stream.id, method: method,
+                    statusCode: statusCode,
+                    headers: responseHeaders,
+                    body: collected,
+                    contentLength: preservedLength)
+            } else {
+                let noBody =
+                    method.uppercased() == "HEAD"
+                    || statusCode == 204
+                    || statusCode == 304
+                let fields = HTTP2HeaderValidation
+                    .responseFields(
+                        statusCode: statusCode,
+                        headers: responseHeaders,
+                        contentLength: statusCode == 204
+                            ? nil
+                            : (preservedLength
+                               ?? collected.count))
+                try await h2SendHeaders(
+                    streamID: stream.id, fields: fields,
+                    endStream: false)
+                if !noBody, !collected.isEmpty {
+                    try await h2SendData(
+                        streamID: stream.id,
+                        data: collected, endStream: false)
+                }
+                try await h2SendHeaders(
+                    streamID: stream.id,
+                    fields: trailerFields,
+                    endStream: true)
+            }
+            return
+        }
+
+        // 流式路径：HEADERS -> DATA -> trailers。
+        let noBody = responseEndStream
+            || method.uppercased() == "HEAD"
+            || statusCode == 204 || statusCode == 304
+        let declaredLength = responseHeaders.first {
+            $0.name.lowercased() == "content-length"
+        }.flatMap { Int($0.value) }
+        let streamFields = HTTP2HeaderValidation
+            .responseFields(
+                statusCode: statusCode,
+                headers: responseHeaders,
+                contentLength:
+                    noBody
+                    && method.uppercased() != "HEAD"
+                    && statusCode != 304
+                    ? nil : declaredLength)
+        try await h2SendHeaders(
+            streamID: stream.id, fields: streamFields,
+            endStream: responseEndStream)
+        if responseEndStream { return }
+        var sentTrailers = false
+        eventLoop: while let event =
+            await client.nextEvent() {
+            switch event {
+            case .data(let data):
+                if !noBody {
+                    try await h2SendData(
+                        streamID: stream.id, data: data,
+                        endStream: false)
+                }
+            case .trailers(let trailers):
+                let trailerFields = trailers.map {
+                    (name: $0.name.lowercased(),
+                     value: $0.value)
+                }.filter {
+                    !["connection", "keep-alive",
+                      "proxy-connection",
+                      "transfer-encoding", "upgrade",
+                      "te", "trailer", "content-length"]
+                        .contains($0.name)
+                }
+                if !trailerFields.isEmpty {
+                    try await h2SendHeaders(
+                        streamID: stream.id,
+                        fields: trailerFields,
+                        endStream: true)
+                    sentTrailers = true
+                }
+            case .end:
+                break eventLoop
+            case .failure(let message):
+                throw MITMError.http(message)
+            case .headers:
+                throw MITMError.http(
+                    "上游 h2 响应头重复")
+            }
+        }
+        if !sentTrailers {
+            try await h2SendData(
+                streamID: stream.id, data: Data(),
+                endStream: true)
         }
     }
 

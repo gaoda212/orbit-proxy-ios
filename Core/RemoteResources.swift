@@ -650,6 +650,10 @@ public enum RemoteResources {
     /// - cachedNodes 的 key 为 policy-path URL；
     /// - 节点并入 proxies：同名同内容复用，同名不同内容自动改名加 " 2" / " 3" 后缀
     ///   （与策略组名、DIRECT / REJECT 冲突同样改名）；
+    /// - 合并去重（默认开，组参数 sub-dedupe=false 关）：异名同身份
+    ///   （协议+地址+端口+凭据指纹，见 SubscriptionTransform
+    ///   .nodeIdentity）只留首个，后到组成员指向首个最终名；
+    ///   配置已有节点优先于订阅节点、先合并的组优先；
     /// - 对应策略组 members 追加订阅节点名（去重）；同一 policy-path 被多个组引用时
     ///   节点只入一份、各组都追加；
     /// - select 组 selected 为空或已不在 members 中时，重置为第一个成员。
@@ -670,18 +674,45 @@ public enum RemoteResources {
         -> Profile {
         var merged = profile
         let groupNames = Set(profile.groups.map(\.name))
-        // (policyPath, 原节点名) -> 合并后的最终名，保证多组引用同一订阅时映射一致。
+        // (组名, 原节点名, 身份) -> 合并后的最终名，
+        // 保证多组引用同一订阅时映射一致；键含身份，
+        // 同组同名不同身份不误映射到首个（走改名）。
         var finalName: [String: String] = [:]
+        // 身份 -> 首个最终名（合并去重索引）：
+        // 配置已有节点先入索引（优先保留），
+        // 订阅节点按合并顺序登记，先到者胜。
+        var identityIndex: [String: String] = [:]
+        for proxy in profile.proxies {
+            if let identity = SubscriptionTransform
+                .nodeIdentity(proxy),
+               identityIndex[identity] == nil {
+                identityIndex[identity] = proxy.name
+            }
+        }
 
         var mergedGroups: [ProxyGroup] = []
         for group in profile.groups {
             var members = group.members
             if let nodes = nodesForGroup(group) {
+                let dedupe = SubscriptionTransform(
+                    options: group.options).dedupe
                 for node in nodes {
-                    let mapKey = group.name + "\u{1}" + node.name
+                    let identity = SubscriptionTransform
+                        .nodeIdentity(node)
+                    let mapKey = group.name + "\u{1}"
+                        + node.name + "\u{1}"
+                        + (identity ?? "")
                     let name: String
                     if let mapped = finalName[mapKey] {
                         name = mapped
+                    } else if dedupe, let identity,
+                              let first = identityIndex[identity],
+                              merged.proxies.contains(
+                                  where: { $0.name == first }) {
+                        // 异名同身份：复用首个节点，
+                        // 本组成员指向其最终名。
+                        name = first
+                        finalName[mapKey] = name
                     } else if let existing = merged.proxies.first(where: { $0.name == node.name }),
                               existing == node {
                         name = node.name          // 同名同内容：复用已有节点
@@ -699,6 +730,12 @@ public enum RemoteResources {
                         name = node.name
                         merged.proxies.append(node)
                         finalName[mapKey] = name
+                    }
+                    // 登记身份（关去重的组也登记，
+                    // 供后续开去重的组复用首个）。
+                    if let identity,
+                       identityIndex[identity] == nil {
+                        identityIndex[identity] = name
                     }
                     if !members.contains(name) { members.append(name) }
                 }

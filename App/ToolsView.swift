@@ -16,6 +16,12 @@ struct ToolsView: View {
                                   systemImage: "arrow.up.arrow.down.circle",
                                   tint: .orange)
                     }
+                    NavigationLink { PacketCaptureView() } label: {
+                        toolLabel("实时流量与抓包",
+                                  subtitle: "TUN 逐包速率、逐流统计与 pcap 抓包导出",
+                                  systemImage: "waveform.path.ecg",
+                                  tint: .red)
+                    }
                 } header: {
                     OrbitSectionHeader(title: "观察", systemImage: "eye", tint: .orange)
                 }

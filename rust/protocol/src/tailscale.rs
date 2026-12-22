@@ -138,6 +138,16 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// 入站 UDP 转发调试日志开关（ORBIT_TS_DEBUG=1，默认关；
+/// 真机/互通排障用，生产不输出）。
+fn ts_debug() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> =
+        std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| {
+        std::env::var("ORBIT_TS_DEBUG").as_deref() == Ok("1")
+    })
+}
+
 /// ip-version 是否允许该地址族（v4/v6-only 过滤，
 /// prefer-* 与空均允许）。IP 字面量/隧道 DNS 结果共用。
 fn ip_version_allows(ip: IpAddr, ip_version: &str) -> bool {
@@ -4324,6 +4334,26 @@ impl TsEngine {
             ),
             decision => decision,
         };
+        if ts_debug() {
+            if let UdpParse::Parsed(parsed) =
+                parse_udp_packet(packet)
+            {
+                eprintln!(
+                    "[Orbit] ts udp inbound {}:{} -> {}:{} decision={}",
+                    parsed.src,
+                    parsed.src_port,
+                    parsed.dst,
+                    parsed.dst_port,
+                    match &decision {
+                        UdpForwardDecision::NotConsumed =>
+                            "not-consumed",
+                        UdpForwardDecision::Dropped => "dropped",
+                        UdpForwardDecision::Forward { .. } =>
+                            "forward",
+                    }
+                );
+            }
+        }
         let (key, target, payload) = match decision {
             UdpForwardDecision::NotConsumed => return false,
             UdpForwardDecision::Dropped => return true,
@@ -5278,16 +5308,30 @@ async fn udp_forward_flow_task(
     };
     let socket = match tokio::net::UdpSocket::bind(bind).await {
         Ok(socket) => socket,
-        Err(_) => {
+        Err(e) => {
+            eprintln!(
+                "[Orbit] tailscale UDP 转发 socket 绑定失败 {bind} -> {target}：{e}"
+            );
             let _ = event_tx
                 .try_send(EngineEvent::UdpForwardClosed { key, flow_id });
             return;
         }
     };
-    if socket.connect(target).await.is_err() {
+    if let Err(e) = socket.connect(target).await {
+        eprintln!(
+            "[Orbit] tailscale UDP 转发 connect 失败 {target}：{e}"
+        );
         let _ = event_tx
             .try_send(EngineEvent::UdpForwardClosed { key, flow_id });
         return;
+    }
+    if ts_debug() {
+        eprintln!(
+            "[Orbit] ts udp forward flow {}:{} -> {target} via {:?}",
+            key.src,
+            key.src_port,
+            socket.local_addr()
+        );
     }
     let mut buf = vec![0u8; MAX_UDP_FORWARD_PAYLOAD + 1];
     let mut last_activity = Instant::now();
@@ -5302,7 +5346,12 @@ async fn udp_forward_flow_task(
                 match payload {
                     Some(payload) => {
                         last_activity = Instant::now();
-                        if socket.send(&payload).await.is_err() {
+                        if let Err(e) =
+                            socket.send(&payload).await
+                        {
+                            eprintln!(
+                                "[Orbit] tailscale UDP 转发发送失败 {target}：{e}"
+                            );
                             break;
                         }
                     }
@@ -5332,7 +5381,14 @@ async fn udp_forward_flow_task(
                     Ok(_) => {
                         last_activity = Instant::now();
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        if ts_debug() {
+                            eprintln!(
+                                "[Orbit] ts udp forward recv err {target}：{e}"
+                            );
+                        }
+                        break;
+                    }
                 }
             }
             _ = tokio::time::sleep(idle_left) => break,

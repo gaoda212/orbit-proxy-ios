@@ -292,6 +292,15 @@ struct DiagnosticsView: View {
                     systemImage: "network",
                     tint: .teal)
             }
+            NavigationLink {
+                PacketCaptureView()
+            } label: {
+                OrbitToolLinkRow(
+                    title: "实时流量与抓包",
+                    subtitle: "TUN 逐包速率、逐流统计与 pcap 抓包导出",
+                    systemImage: "waveform.path.ecg",
+                    tint: .red)
+            }
         } header: {
             OrbitSectionHeader(title: "路由与规则工具",
                                systemImage: "wrench.and.screwdriver",

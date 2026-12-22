@@ -139,7 +139,7 @@ enum LocalAPIExtra {
                 current = (String(trimmed.dropFirst().dropLast()),
                            [])
             } else if current != nil {
-                current!.1.append(line)
+                current?.1.append(line)
             }
         }
         if let current { result.append(current) }

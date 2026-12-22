@@ -387,7 +387,9 @@ final class ShadowsocksStream: ByteStream, @unchecked Sendable {
         }
 
         // 阶段三：等 payload 块（length 字节明文 + 16 字节 tag）。
-        let length = pendingPayloadLength!
+        guard let length = pendingPayloadLength else {
+            return false
+        }
         let need = length + Self.tagLength
         guard wireBuffer.count >= need else { return false }
         let sealed = Data(wireBuffer.prefix(need))

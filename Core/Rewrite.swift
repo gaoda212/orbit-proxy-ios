@@ -840,6 +840,9 @@ public struct BodyRewriteEngine {
         let finds: [NSRegularExpression?]
     }
     private let compiled: [Compiled]
+    /// 内嵌 jq 库（[JQ Library <path>] 段提取），
+    /// jq 规则的 import/include 从中解析。
+    private let jqModules: [String: String]
     public let invalidRules: [String]
     public static let maxBodyBytes = 4 * 1024 * 1024
     /// 手册 iOS 响应体改写上限 1 MB（请求 32 MB，本实现
@@ -847,7 +850,9 @@ public struct BodyRewriteEngine {
     /// 超限不改写原样透传/由接线方决定终止）。
     public static let maxResponseBodyBytes = 1024 * 1024
 
-    public init(rules: [BodyRewriteRule]) {
+    public init(rules: [BodyRewriteRule],
+                jqModules: [String: String] = [:]) {
+        self.jqModules = jqModules
         var ok: [Compiled] = []
         var bad: [String] = []
         for rule in rules {
@@ -858,6 +863,20 @@ public struct BodyRewriteEngine {
             var finds: [NSRegularExpression?] = []
             if rule.phase.hasSuffix("-jq") {
                 finds = rule.replacements.map { _ in nil }
+                // jq 程序构建期校验（含 import/include
+                // 缺库）：无效进 invalidRules 由接线方
+                // 日志明确报出，不静默。
+                for replacement in rule.replacements {
+                    do {
+                        try JQEngine.validate(
+                            program: JQSubset
+                                .normalizedExpression(
+                                    replacement.find),
+                            modules: jqModules)
+                    } catch {
+                        bad.append("\(rule.raw)（jq：\(error)）")
+                    }
+                }
             } else {
                 for replacement in rule.replacements {
                     let compiledFind = RegexSafety.compile(replacement.find)
@@ -907,7 +926,9 @@ public struct BodyRewriteEngine {
             if c.rule.phase.hasSuffix("-jq") {
                 for replacement in c.rule.replacements {
                     if let result = JQSubset.apply(
-                        expression: replacement.find, toJSONText: text) {
+                        expression: replacement.find,
+                        toJSONText: text,
+                        modules: jqModules) {
                         text = result
                         changed = true
                     }
@@ -937,14 +958,25 @@ public struct BodyRewriteEngine {
 /// jq 入口（兼容旧名）：完整子集引擎见 Core/JQEngine.swift。
 /// 表达式无输出/出错时返回 nil，调用方保留原文（Surge 语义）。
 public enum JQSubset {
-    public static func apply(expression: String,
-                             toJSONText text: String) -> String? {
-        // 配置里表达式常带单引号包裹（'del(.x) | .y = []'），剥离。
-        var expr = expression.trimmingCharacters(in: .whitespaces)
-        if expr.count >= 2, expr.hasPrefix("'"), expr.hasSuffix("'") {
+    /// 配置里表达式常带单引号包裹
+    /// （'del(.x) | .y = []'），剥离后为 jq 程序。
+    public static func normalizedExpression(
+        _ expression: String) -> String {
+        var expr = expression
+            .trimmingCharacters(in: .whitespaces)
+        if expr.count >= 2, expr.hasPrefix("'"),
+           expr.hasSuffix("'") {
             expr = String(expr.dropFirst().dropLast())
         }
-        return JQEngine.applyFirst(program: expr, toJSONText: text)
+        return expr
+    }
+
+    public static func apply(
+        expression: String, toJSONText text: String,
+        modules: [String: String] = [:]) -> String? {
+        JQEngine.applyFirst(
+            program: normalizedExpression(expression),
+            toJSONText: text, modules: modules)
     }
 }
 

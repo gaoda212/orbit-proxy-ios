@@ -622,11 +622,12 @@ fn tls_options(cfg: &NodeConfig) -> TlsOptions {
 
 /// 按 client-random-prefix/auth-key 构造本连接的 TLS
 /// client_random（32B）；两者皆空返回 None（真随机）。
-/// auth-key 线格式（TrustTunnel CONFIGURATION.md）：
-/// 前 16B 随机，后 16B =
-/// AES-128-ECB(key=SHA256(SNI)[0:16],
-///   plain=HKDF-SHA256(secret=auth_key, salt=random[0:16],
-///   info="", L=16))。
+/// auth-key 线格式（与官方 endpoint 1.3.1 规则
+/// 校验实测对齐）：前 16B 随机，后 16B =
+/// AES-128-ECB(
+///   key=HKDF-SHA256(ikm=auth-key, salt=random[0:16],
+///     info="tls13 encryption context", L=16),
+///   plain=SHA256(SNI)[0:16])。
 pub fn crafted_client_random(
     cfg: &NodeConfig,
 ) -> Result<Option<[u8; 32]>, String> {
@@ -665,11 +666,14 @@ pub fn client_random_with_auth_key(
         auth_key,
     );
     let mut okm = [0u8; 16];
-    hkdf.expand(&[], &mut okm)
+    hkdf.expand(b"tls13 encryption context", &mut okm)
         .map_err(|_| "trusttunnel HKDF expand 失败".to_string())?;
     let sni_hash = sha2::Sha256::digest(sni.as_bytes());
+    let plain: [u8; 16] = sni_hash[..16]
+        .try_into()
+        .map_err(|_| "trusttunnel SNI hash 截断失败".to_string())?;
     let sealed =
-        crate::proto_ext::aes_encrypt_block(&sni_hash[..16], &okm)?;
+        crate::proto_ext::aes_encrypt_block(&okm, &plain)?;
     random[16..].copy_from_slice(&sealed);
     Ok(random)
 }
@@ -1613,7 +1617,9 @@ mod client_random_tests {
     fn auth_key_derivation_vector() {
         // 独立计算（Python hmac/hashlib + openssl AES-128-ECB）：
         // auth=00..0f，SNI=example.com，random 前半 00..0f，
-        // HKDF okm=7e9ffb56…，AES 后半=7effc9da…。
+        // HKDF(info="tls13 encryption context") okm=fe0ca3a8…，
+        // AES(key=okm, plain=SHA256(SNI)[..16]) 后半=2141dea2…。
+        // 官方 endpoint 1.3.1 auth-key 规则实测对齐。
         let auth: Vec<u8> = (0..16).collect();
         let random: [u8; 32] = std::array::from_fn(|i| i as u8);
         let out =
@@ -1623,8 +1629,8 @@ mod client_random_tests {
         assert_eq!(
             out[16..],
             [
-                0x7e, 0xff, 0xc9, 0xda, 0x76, 0xab, 0x55, 0x4b, 0xd2,
-                0x5e, 0xb4, 0x06, 0xcb, 0xcc, 0x18, 0x37
+                0x21, 0x41, 0xde, 0xa2, 0x01, 0x1b, 0x71, 0x14, 0x7f,
+                0x7f, 0x65, 0x65, 0x0d, 0x38, 0xc2, 0x65
             ]
         );
         // SNI 绑定：换 SNI 后半必变。

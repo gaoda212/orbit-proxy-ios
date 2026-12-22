@@ -43,6 +43,10 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
     /// 靠它换下一个候选。
     private let handshakeTimeout: TimeInterval
     private var context: SSLContext?
+    /// 握手协商出的 ALPN（handshake 成功后有效；
+    /// 无协商为 nil）。MITM 上游据此决定走 h2
+    /// 客户端还是 HTTP/1.1 转译。
+    private(set) var negotiatedALPN: String?
     private let sslQueue = DispatchQueue(label: "orbit.tlsclient")
     // 内层字节泵：后台 Task 把 inner 数据灌入缓冲，SSL 读回调阻塞取用。
     private let lock = NSLock()
@@ -214,7 +218,16 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
                     "TLS 握手超时（\(Int(handshakeTimeout))s）")
             }
             status = SSLHandshake(ctx)
-            if status == noErr { return }
+            if status == noErr {
+                var protocols: CFArray?
+                if SSLCopyALPNProtocols(
+                    ctx, &protocols) == noErr,
+                   let list = protocols as? [String],
+                   list.count == 1 {
+                    negotiatedALPN = list.first
+                }
+                return
+            }
             if status == OSStatus(-9803) { continue }  // errSSLWouldBlock
             if status == OSStatus(-9841) {  // errSSLPeerAuthCompleted
                 if pinSHA256 != nil {

@@ -316,6 +316,13 @@ public enum DNSPacket {
         var out = Data()
         out += u16Bytes(message.id)
         out += u16Bytes(flags)
+        // 计数为 u16：异常多问题/应答（脚本或上游
+        // 构造）不得让 UInt16(count) 陷阱崩隧道。
+        guard message.questions.count <= 0xFFFF,
+              answers.count <= 0xFFFF else {
+            throw DNSPacketError.truncated(
+                "问题/应答数超过 u16 上限")
+        }
         out += u16Bytes(UInt16(message.questions.count))
         out += u16Bytes(UInt16(answers.count))
         out += u16Bytes(0)   // NSCOUNT
@@ -333,6 +340,10 @@ public enum DNSPacket {
             out += u16Bytes(answer.recordClass)
             out += u16Bytes(UInt16(answer.ttl >> 16))
             out += u16Bytes(UInt16(answer.ttl & 0xFFFF))
+            guard answer.rdata.count <= 0xFFFF else {
+                throw DNSPacketError.truncated(
+                    "应答 rdata 超过 u16 上限")
+            }
             out += u16Bytes(UInt16(answer.rdata.count))
             out += answer.rdata
         }
@@ -936,16 +947,17 @@ public struct DNSConfig {
                     switch url?.scheme?.lowercased() {
                     case "https" where url?.host != nil
                             && validPort(443) != nil:
+                        guard let url else { break }
                         // URL 内嵌凭据/fragment 不进配置：
                         // dohURLs 会经 LocalAPI /v1/dns 与
                         // 日志暴露，凭据须剥离并提示。
-                        if url?.user != nil
-                            || url?.password != nil
-                            || url?.fragment != nil {
+                        if url.user != nil
+                            || url.password != nil
+                            || url.fragment != nil {
                             config.issues.append(
                                 "encrypted-dns-server DoH URL 含凭据/fragment，已剥离")
                             var components = URLComponents(
-                                url: url!,
+                                url: url,
                                 resolvingAgainstBaseURL: false)
                             components?.user = nil
                             components?.password = nil
@@ -954,13 +966,14 @@ public struct DNSConfig {
                                 config.dohURLs.append(cleaned)
                             }
                         } else {
-                            config.dohURLs.append(url!)
+                            config.dohURLs.append(url)
                         }
                     case "h3":
                         if let host = url?.host,
                            let port = validPort(443) {
-                            let path = (url?.path.isEmpty == false)
-                                ? url!.path : "/dns-query"
+                            let path = url.flatMap {
+                                $0.path.isEmpty ? nil : $0.path
+                            } ?? "/dns-query"
                             config.doh3Endpoints.append(
                                 (host, port, path))
                         } else {

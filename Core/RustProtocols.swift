@@ -377,7 +377,16 @@ enum RustProtocols {
     /// vision::encode_addon 同格式（Rust 侧有向量测试）。
     static func vlessAddon(flow: String) -> Data {
         guard !flow.isEmpty else { return Data() }
-        var out = Data([0x0A, UInt8(flow.utf8.count)])
+        // protobuf 长度为 varint：flow 异常超长时
+        // UInt8(count) 会陷阱崩隧道，按 varint 编码，
+        // 总长上限由调用方 addonLen 单字节校验。
+        var out = Data([0x0A])
+        var length = flow.utf8.count
+        while length >= 0x80 {
+            out.append(UInt8(length & 0x7F) | 0x80)
+            length >>= 7
+        }
+        out.append(UInt8(length))
         out += Data(flow.utf8)
         return out
     }
@@ -1502,9 +1511,9 @@ enum RustProtocols {
         }
         // underlying-proxy 链式：TCP 型 Rust 协议（snell/
         // trusttunnel/REALITY 等）经 Rust chain 建连，前置节点
-        // 递归序列化为嵌套 NodeConfig；ShadowQUIC 主节点经
-        // 前置 UDP 中继（socks5/ss/ssr，Rust chain
-        // open_udp_relay_socket）。其余 QUIC/WG/Tailscale
+        // 递归序列化为嵌套 NodeConfig；ShadowQUIC/WireGuard
+        // 主节点经前置 UDP 中继（socks5/ss/ssr，Rust chain
+        // open_udp_relay_socket）。其余 QUIC/Tailscale
         // 主节点需 UDP 中继面，明确报错（见 rejectUnknownOptions
         // 与各 fill 函数）。
         if let underlyingName = node.option("underlying-proxy")?
@@ -1532,11 +1541,11 @@ enum RustProtocols {
             }
             guard [.snell, .trusttunnel, .vless, .ss, .trojan, .vmess,
                    .anytls, .h2Connect, .naive, .ssh, .ssr,
-                   .shadowquic].contains(node.kind)
+                   .shadowquic, .wireguard].contains(node.kind)
             else {
                 throw Upstream.UpstreamError.badNode(
                     "\(node.kind.rawValue) 节点 \(node.name) "
-                    + "underlying-proxy 链式未实现（QUIC/WG/"
+                    + "underlying-proxy 链式未实现（QUIC/"
                     + "Tailscale 需 UDP 中继面；"
                     + "CELLULAR/CELLULAR-ONLY 上一跳可用）")
             }
@@ -1550,6 +1559,22 @@ enum RustProtocols {
                 throw Upstream.UpstreamError.badNode(
                     "underlying-proxy=\(underlyingName) 节点/组不存在"
                     + "或组无可用成员（节点 \(node.name)）")
+            }
+            // WireGuard/ShadowQUIC 主节点的数据报经前置
+            // UDP 中继面，前置只支持 socks5/ss/ssr（与
+            // Rust validate_config 同口径）；其余前置
+            // 明确报错，不静默直连。
+            if node.kind == .wireguard
+                || node.kind == .shadowquic {
+                guard [.socks5, .ss, .ssr]
+                    .contains(underlying.kind) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "\(node.kind.rawValue) 节点 \(node.name) "
+                        + "underlying-proxy 前置 "
+                        + "\(underlying.name)（\(underlying.kind.rawValue)）"
+                        + "的 UDP 中继未实现（已实现 socks5/ss/ssr "
+                        + "前置），不静默直连")
+                }
             }
             dict["underlying"] = try underlyingDict(
                 node: underlying, depth: depth + 1,
@@ -1689,14 +1714,12 @@ enum RustProtocols {
             "wg-private-key-keystore-name",
         ]
         try rejectUnknownOptions(node: node, allowed: allowed)
-        if let underlying = node.option("underlying-proxy"),
-           !underlying.isEmpty,
-           builtinDirectNode(named: underlying) == nil {
-            throw Upstream.UpstreamError.badNode(
-                "wireguard 节点 \(node.name) underlying-proxy=\(underlying) "
-                + "未实现（WG UDP 只能直连 endpoint，"
-                + "CELLULAR/CELLULAR-ONLY 上一跳可用）")
-        }
+        // underlying-proxy：WG 数据报经前置 UDP 中继面
+        // （socks5/ss/ssr，Rust chain open_udp_relay_socket；
+        // CELLULAR/CELLULAR-ONLY 上一跳走 bind_* 接口
+        // 绑定）。嵌套序列化与前置类型校验在 configDict
+        // 尾部统一处理，无 UDP 中继面的前置明确报错，
+        // 不静默直连 endpoint。
         // allow-peer-access（peer 访问本机服务）与
         // accept-incoming（peer 入站按 [Rule] 处理）
         // 为两个独立开关，不再合并。
@@ -2245,12 +2268,13 @@ enum RustProtocols {
 
     private static func rejectUnknownOptions(
         node: ProxyNode, allowed: Set<String>) throws {
-        // QUIC/WG/Tailscale 主节点 underlying 需 UDP 中继面，
-        // 明确报错；TCP 型 Rust 协议在 configDict 嵌套处理。
+        // QUIC/Tailscale 主节点 underlying 需 UDP 中继面，
+        // 明确报错；TCP 型 Rust 协议与 WireGuard（UDP
+        // 中继面 socks5/ss/ssr）在 configDict 嵌套处理。
         if let underlying = node.option("underlying-proxy"),
            !underlying.isEmpty,
            builtinDirectNode(named: underlying) == nil,
-           [.hysteria2, .tuic, .wireguard, .tailscale]
+           [.hysteria2, .tuic, .tailscale]
             .contains(node.kind) {
             throw Upstream.UpstreamError.badNode(
                 "\(node.kind.rawValue) 节点 \(node.name) "

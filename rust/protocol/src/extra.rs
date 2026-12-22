@@ -1,8 +1,8 @@
 //! AnyTLS v2 / h2-connect（HTTP/2 CONNECT + CONNECT-UDP）/
 //! Naive（naive+https HTTP/2、naive+quic HTTP/3）/ SSR
-//! （origin/auth_sha1_v4/auth_aes128_*/auth_chain_a/b +
-//! plain/http_simple/http_post/tls1.2_ticket_auth/
-//! tls1.2_ticket_fastauth）的 Rust 客户端（自 Swift ExtraProtocols 迁移，
+//! （origin/auth_sha1_v4/auth_aes128_*/auth_chain_a..f +
+//! plain/http_simple/http_post/random_head/
+//! tls1.2_ticket_auth/tls1.2_ticket_fastauth）的 Rust 客户端（自 Swift ExtraProtocols 迁移，
 //! 与真实服务端互通验证见 docs/interop-testing.md）。
 //!
 //! 与旧 Swift 实现的差异（均为实测发现的真 bug 修复，Swift
@@ -1726,12 +1726,13 @@ async fn anytls_open_udp(
 // Apache-2.0，仅核对字段布局，未搬代码）：
 // - protocol（明文层，加密前/解密后）：origin /
 //   auth_sha1_v4 / auth_aes128_md5 / auth_aes128_sha1 /
-//   auth_chain_a / auth_chain_b。
+//   auth_chain_a..f。
 // - obfs（传输层，加密后）：plain / http_simple / http_post
 //   （首包头数据 %xx 编码进请求行，响应剥 HTTP 头）/
 //   tls1.2_ticket_auth / tls1.2_ticket_fastauth（伪 TLS1.2
-//   session-ticket 握手 + appdata 记录分帧）。
-// random_head 及未知组合未实现，配置校验明确报错。
+//   session-ticket 握手 + appdata 记录分帧）/ random_head
+//   （随机头 + CRC32 补数握手，见 random_head_wrap）。
+// 未知组合未实现，配置校验明确报错。
 
 fn ssr_normalize(raw: &str, default: &str) -> String {
     let value = if raw.is_empty() { default } else { raw };
@@ -1796,10 +1797,12 @@ fn ssr_transform(
             false,
             cfg.ssr_protocol_param.clone(),
         )))),
-        "auth_chain_a" | "auth_chain_b" => {
-            // overhead = protocol 4 + obfs（tls 类 5、其余 0），
-            // 与服务端 server_info.overhead 同口径；auth 头与
-            // auth_chain_b 填充长度都依赖它。
+        "auth_chain_a" | "auth_chain_b" | "auth_chain_c"
+        | "auth_chain_d" | "auth_chain_e" | "auth_chain_f" => {
+            // overhead = protocol 4 + obfs（tls 类 5、其余 0，
+            // random_head 继承 plain 为 0），与服务端
+            // server_info.overhead 同口径；auth 头与
+            // auth_chain_b..f 填充长度都依赖它。
             let obfs = ssr_normalize(&cfg.ssr_obfs, "plain");
             let obfs_overhead = if matches!(
                 obfs.as_str(),
@@ -1810,7 +1813,7 @@ fn ssr_transform(
                 0
             };
             Ok(Some(Box::new(AuthChain::new(
-                proto == "auth_chain_b",
+                proto.as_bytes()[11],
                 cfg.ssr_protocol_param.clone(),
                 4 + obfs_overhead,
             ))))
@@ -1829,6 +1832,7 @@ async fn ssr_connect(
     let raw = crate::chain::dial_tcp(cfg, &cfg.host, cfg.port).await?;
     let transport: BoxStream = match obfs.as_str() {
         "plain" => raw,
+        "random_head" => random_head_wrap(raw).await?,
         "tls1.2_ticket_auth" | "tls1.2_ticket_fastauth" => {
             tls_ticket_wrap(
                 raw,
@@ -1861,6 +1865,47 @@ async fn ssr_connect(
         ssr_transform(cfg)?,
     )
     .await
+}
+
+/// random_head obfs（传输层）：客户端先发 4..=99B 随机头 +
+/// CRC32 补数（小端，使整段 CRC32 == 0xFFFF_FFFF），服务端
+/// 校验后回一段同形态随机头（无 CRC），其后裸传。参考
+/// 客户端把首个 recv 块整段丢弃并在此前缓冲待发数据；
+/// 服务端在收到合法头前不发任何数据、且客户端数据未发
+/// 前无下行，故等回复头到达再放行 SS 首包等价且不死锁。
+/// 回复头无长度字段：单次 read 整段丢弃（与参考客户端
+/// 同口径；分片到达的极端情况参考实现同样会错位）。
+async fn random_head_wrap(
+    mut raw: BoxStream,
+) -> Result<BoxStream, String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let head_len = 4 + ssr_random_below(96);
+    let mut head = crate::random_bytes(head_len);
+    let crc = 0xFFFF_FFFFu32
+        .wrapping_sub(crate::shadowsocks::crc32(&head));
+    head.extend_from_slice(&crc.to_le_bytes());
+    tokio::time::timeout(
+        crate::tls_client::IO_TIMEOUT,
+        raw.write_all(&head),
+    )
+    .await
+    .map_err(|_| "SSR random_head 头发送超时".to_string())?
+    .map_err(|e| format!("SSR random_head 头发送失败：{e}"))?;
+    let mut reply = [0u8; 128];
+    let n = tokio::time::timeout(
+        crate::tls_client::IO_TIMEOUT,
+        raw.read(&mut reply),
+    )
+    .await
+    .map_err(|_| "SSR random_head 等服务端头超时".to_string())?
+    .map_err(|e| format!("SSR random_head 读服务端头失败：{e}"))?;
+    if n == 0 {
+        return Err(
+            "SSR random_head 服务端未回头即关闭（obfs 可能不正确）"
+                .into(),
+        );
+    }
+    Ok(raw)
 }
 
 pub(crate) async fn ssr_open_udp(
@@ -2526,7 +2571,7 @@ impl crate::shadowsocks::PlainTransform for AuthAes128 {
     }
 }
 
-// MARK: SSR auth_chain_a / auth_chain_b
+// MARK: SSR auth_chain_a..f
 //
 // 线格式（ShadowsocksR 公开协议行为，Apache-2.0 参考实现
 // 仅核对字段布局，未搬代码）：
@@ -2547,8 +2592,14 @@ impl crate::shadowsocks::PlainTransform for AuthAes128 {
 //   EVP(base64(user_key)+base64(首包 last_client_hash),16)，
 //   收发两条独立 keystream（同密钥）。
 // - 服务端首帧明文前置 tcp_mss u16 LE，客户端剥除。
-// - auth_chain_b 与 a 的差异仅 salt 与填充长算法
-//   （以主密钥派生的两张尺寸表对齐帧长）。
+// - auth_chain_b..f 与 a 的差异仅 salt 与填充长算法
+//   （以主密钥派生的尺寸表对齐帧长）：b 双表随机选档、
+//   c 单表随机选档（超表尾回退 a 式分段随机）、d 单表
+//   随机选档且表尾补到 >=1300（超表尾不填充）、e 同 d
+//   表但取最小够档、f 同 e 但派生种子为主密钥前 8B XOR
+//   BE64(now/interval)（interval 取 protocol_param 的
+//   #<秒> 段、缺省 86400；服务端以 auth 头 utc_time
+//   派生，客户端以发 auth 头时刻派生，两端对齐）。
 // - UDP 形态：RC4(明文)+随机填充+authdata(3)+
 //   uid^HMAC[:4] + HMAC-MD5(user_key, 全包)[:1]，
 //   回程 authdata 为 7 字节。多用户 user_key 与 TCP
@@ -2635,7 +2686,8 @@ impl Rc4Stream {
 }
 
 struct AuthChain {
-    variant_b: bool,
+    /// 变体字母 b'a'..=b'f'（salt 与填充长算法区分）。
+    variant: u8,
     protocol_param: String,
     overhead: u16,
     key: Vec<u8>,
@@ -2654,11 +2706,13 @@ struct AuthChain {
     connection_id: u32,
     data_size_list: Vec<usize>,
     data_size_list2: Vec<usize>,
+    /// auth_chain_c..f 单表（b 用上面双表）。
+    data_size_list0: Vec<usize>,
 }
 
 impl AuthChain {
     fn new(
-        variant_b: bool,
+        variant: u8,
         protocol_param: String,
         overhead: u16,
     ) -> Self {
@@ -2666,7 +2720,7 @@ impl AuthChain {
         client_id.copy_from_slice(&crate::random_bytes(4));
         let conn = crate::random_bytes(4);
         Self {
-            variant_b,
+            variant,
             protocol_param,
             overhead,
             key: Vec::new(),
@@ -2687,34 +2741,94 @@ impl AuthChain {
             ]) & 0x00FF_FFFF,
             data_size_list: Vec::new(),
             data_size_list2: Vec::new(),
+            data_size_list0: Vec::new(),
         }
     }
 
     fn salt(&self) -> &'static [u8] {
-        if self.variant_b {
-            b"auth_chain_b"
-        } else {
-            b"auth_chain_a"
+        match self.variant {
+            b'b' => b"auth_chain_b",
+            b'c' => b"auth_chain_c",
+            b'd' => b"auth_chain_d",
+            b'e' => b"auth_chain_e",
+            b'f' => b"auth_chain_f",
+            _ => b"auth_chain_a",
         }
     }
 
-    /// auth_chain_b 尺寸表：以主密钥为种子派生（双端一致）。
-    fn init_data_size(&mut self) {
-        if !self.variant_b {
-            return;
+    /// auth_chain_f 换钥间隔（秒）：protocol_param 的
+    /// #<秒> 段（参考实现 split('#')[1] 口径，如
+    /// "#3600" 或 "uid:key#3600" 的尾段），缺失/非法/
+    /// 非正回退 86400。
+    fn key_change_interval(&self) -> u64 {
+        self.protocol_param
+            .split('#')
+            .nth(1)
+            .and_then(|seg| {
+                seg.split('#').next().unwrap_or_default().parse::<i64>().ok()
+            })
+            .filter(|v| *v > 0)
+            .map(|v| v as u64)
+            .unwrap_or(60 * 60 * 24)
+    }
+
+    /// 尺寸表派生（b 双表 / c..f 单表）：以主密钥为
+    /// xorshift128+ 种子（f 先 XOR 日期钥），双端一致。
+    /// f 在 set_key_iv 时以当前时刻预派生、发 auth 头时
+    /// 以 auth utc_time 重派生（跨间隔边界仍与服务端
+    /// 对齐）；其余变体 now 参数不用。
+    fn init_data_size(&mut self, now: u64) {
+        let mut seed_key = self.key.clone();
+        if self.variant == b'f' {
+            let datetime_key =
+                now / self.key_change_interval().max(1);
+            for (i, byte) in
+                datetime_key.to_be_bytes().iter().enumerate()
+            {
+                if i < seed_key.len() {
+                    seed_key[i] ^= byte;
+                }
+            }
         }
         let mut random = XorShift128Plus::new();
-        random.init_from_bin(&self.key);
-        let list_len = (random.next() % 8 + 4) as usize;
-        self.data_size_list = (0..list_len)
-            .map(|_| (random.next() % 2340 % 2040 % 1440) as usize)
-            .collect();
-        self.data_size_list.sort_unstable();
-        let list_len2 = (random.next() % 16 + 8) as usize;
-        self.data_size_list2 = (0..list_len2)
-            .map(|_| (random.next() % 2340 % 2040 % 1440) as usize)
-            .collect();
-        self.data_size_list2.sort_unstable();
+        random.init_from_bin(&seed_key);
+        let draw = |random: &mut XorShift128Plus| {
+            (random.next() % 2340 % 2040 % 1440) as usize
+        };
+        match self.variant {
+            b'b' => {
+                let list_len = (random.next() % 8 + 4) as usize;
+                self.data_size_list =
+                    (0..list_len).map(|_| draw(&mut random)).collect();
+                self.data_size_list.sort_unstable();
+                let list_len2 = (random.next() % 16 + 8) as usize;
+                self.data_size_list2 =
+                    (0..list_len2).map(|_| draw(&mut random)).collect();
+                self.data_size_list2.sort_unstable();
+            }
+            b'c' | b'd' | b'e' | b'f' => {
+                let list_len = (random.next() % 24 + 12) as usize;
+                self.data_size_list0 =
+                    (0..list_len).map(|_| draw(&mut random)).collect();
+                self.data_size_list0.sort_unstable();
+                if self.variant != b'c' {
+                    // d/e/f：表尾不足 1300 时续抽补齐（上限
+                    // 64 项），补后重排。
+                    let old_len = self.data_size_list0.len();
+                    while *self.data_size_list0.last().unwrap_or(&0)
+                        < 1300
+                        && self.data_size_list0.len() < 64
+                    {
+                        let v = draw(&mut random);
+                        self.data_size_list0.push(v);
+                    }
+                    if self.data_size_list0.len() != old_len {
+                        self.data_size_list0.sort_unstable();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn rnd_data_len(
@@ -2723,44 +2837,101 @@ impl AuthChain {
         last_hash: &[u8; 16],
         random: &mut XorShift128Plus,
     ) -> usize {
-        if self.variant_b {
-            if buf_size >= 1440 {
-                return 0;
+        // a 式分段随机（a 本体与 b/c 超表回退共用）；
+        // 调用前 random 须已 init_from_bin_len。
+        fn tiered(
+            buf_size: usize,
+            random: &mut XorShift128Plus,
+        ) -> usize {
+            if buf_size > 1300 {
+                (random.next() % 31) as usize
+            } else if buf_size > 900 {
+                (random.next() % 127) as usize
+            } else if buf_size > 400 {
+                (random.next() % 521) as usize
+            } else {
+                (random.next() % 1021) as usize
             }
-            random.init_from_bin_len(last_hash, buf_size);
-            for list in [&self.data_size_list, &self.data_size_list2] {
-                if list.is_empty() {
-                    continue;
+        }
+        let other = buf_size + self.overhead as usize;
+        match self.variant {
+            b'b' => {
+                if buf_size >= 1440 {
+                    return 0;
                 }
-                let pos = list
-                    .partition_point(|v| *v < buf_size + self.overhead as usize);
-                let final_pos =
-                    pos + (random.next() % list.len() as u64) as usize;
-                if final_pos < list.len() {
-                    return list[final_pos]
-                        - buf_size
-                        - self.overhead as usize;
+                random.init_from_bin_len(last_hash, buf_size);
+                for list in
+                    [&self.data_size_list, &self.data_size_list2]
+                {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    let pos =
+                        list.partition_point(|v| *v < other);
+                    let final_pos = pos
+                        + (random.next() % list.len() as u64)
+                            as usize;
+                    if final_pos < list.len() {
+                        return list[final_pos] - other;
+                    }
+                    if std::ptr::eq(list, &self.data_size_list2)
+                        && final_pos < pos + list.len() - 1
+                    {
+                        return 0;
+                    }
                 }
-                if std::ptr::eq(list, &self.data_size_list2)
-                    && final_pos < pos + list.len() - 1
+                tiered(buf_size, random)
+            }
+            b'c' => {
+                // 先 init 再判超表（参考实现 a6c1f69 修正：
+                // 否则插入点 PRNG 与对端失步）；超表尾回退
+                // 分段随机，分段阈值以 other 计。
+                random.init_from_bin_len(last_hash, buf_size);
+                let list = &self.data_size_list0;
+                if list.is_empty() || other >= *list.last().unwrap()
+                {
+                    if other >= 1440 {
+                        return 0;
+                    }
+                    return tiered(other, random);
+                }
+                let pos = list.partition_point(|v| *v < other);
+                let final_pos = pos
+                    + (random.next() % (list.len() - pos) as u64)
+                        as usize;
+                list[final_pos] - other
+            }
+            b'd' => {
+                let list = &self.data_size_list0;
+                if list.is_empty() || other >= *list.last().unwrap()
                 {
                     return 0;
                 }
+                random.init_from_bin_len(last_hash, buf_size);
+                let pos = list.partition_point(|v| *v < other);
+                let final_pos = pos
+                    + (random.next() % (list.len() - pos) as u64)
+                        as usize;
+                list[final_pos] - other
             }
-        } else {
-            if buf_size > 1440 {
-                return 0;
+            b'e' | b'f' => {
+                // init 仍须执行：插入点由同一 PRNG 续算。
+                random.init_from_bin_len(last_hash, buf_size);
+                let list = &self.data_size_list0;
+                if list.is_empty() || other >= *list.last().unwrap()
+                {
+                    return 0;
+                }
+                let pos = list.partition_point(|v| *v < other);
+                list[pos] - other
             }
-            random.init_from_bin_len(last_hash, buf_size);
-        }
-        if buf_size > 1300 {
-            (random.next() % 31) as usize
-        } else if buf_size > 900 {
-            (random.next() % 127) as usize
-        } else if buf_size > 400 {
-            (random.next() % 521) as usize
-        } else {
-            (random.next() % 1021) as usize
+            _ => {
+                if buf_size > 1440 {
+                    return 0;
+                }
+                random.init_from_bin_len(last_hash, buf_size);
+                tiered(buf_size, random)
+            }
         }
     }
 
@@ -2874,6 +3045,11 @@ impl AuthChain {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as u32)
             .unwrap_or(0);
+        if self.variant == b'f' {
+            // 服务端以 auth 头 utc_time 派生尺寸表，客户端
+            // 同刻重派生（跨换钥边界与预派生可能不同）。
+            self.init_data_size(now as u64);
+        }
         let mut auth_plain = [0u8; 16];
         auth_plain[0..4].copy_from_slice(&now.to_le_bytes());
         auth_plain[4..8].copy_from_slice(&self.client_id);
@@ -2954,7 +3130,11 @@ impl crate::shadowsocks::PlainTransform for AuthChain {
     fn set_key_iv(&mut self, key: &[u8], iv: &[u8]) {
         self.key = key.to_vec();
         self.iv = iv.to_vec();
-        self.init_data_size();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.init_data_size(now);
     }
     fn max_input_chunk(&self) -> usize {
         2800
@@ -3597,10 +3777,30 @@ mod tests {
         node.ssr_protocol = "auth_chain_b".into();
         node.ssr_obfs = "tls1.2_ticket_fastauth".into();
         assert!(node.validate().is_ok(), "{:?}", node.validate());
+        for proto in [
+            "auth_chain_c",
+            "auth_chain_d",
+            "auth_chain_e",
+            "auth_chain_f",
+            "auth_chain_f_compatible",
+        ] {
+            node.ssr_protocol = proto.into();
+            node.ssr_obfs = "random_head".into();
+            assert!(
+                node.validate().is_ok(),
+                "{proto}: {:?}",
+                node.validate()
+            );
+        }
+        // 非法组合仍明确拒绝：auth_chain_* + AEAD、未知值。
         node.ssr_protocol = "auth_chain_c".into();
+        node.ss_method = "aes-256-gcm".into();
+        assert!(node.validate().is_err());
+        node.ss_method = "aes-256-cfb".into();
+        node.ssr_protocol = "auth_chain_g".into();
         assert!(node.validate().unwrap_err().contains("未实现"));
         node.ssr_protocol = "origin".into();
-        node.ssr_obfs = "random_head".into();
+        node.ssr_obfs = "random_head2".into();
         assert!(node.validate().unwrap_err().contains("未实现"));
     }
 
@@ -3665,12 +3865,12 @@ mod tests {
     #[test]
     fn ssr_auth_chain_pack_and_post_decrypt() {
         use crate::shadowsocks::PlainTransform as _;
-        for variant_b in [false, true] {
+        for variant in [b'a', b'b', b'c', b'd', b'e', b'f'] {
             // method=none 形态：key=EVP(password,16)、iv 空。
             let key =
                 crate::shadowsocks::evp_bytes_to_key(b"pw", 16);
             let mut client = AuthChain::new(
-                variant_b,
+                variant,
                 String::new(),
                 9, // protocol 4 + tls obfs 5
             );
@@ -3679,14 +3879,14 @@ mod tests {
             let wire = client.pre_encrypt(&addr).unwrap();
             // auth 头：check_head HMAC + auth HMAC 可复算。
             let check = crate::shadowsocks::hmac_md5(&key, &wire[..4]);
-            assert_eq!(&check[..8], &wire[4..12], "b={variant_b}");
+            assert_eq!(&check[..8], &wire[4..12], "variant={}", variant as char);
             let auth_mac =
                 crate::shadowsocks::hmac_md5(&key, &wire[12..32]);
-            assert_eq!(&auth_mac[..4], &wire[32..36], "b={variant_b}");
+            assert_eq!(&auth_mac[..4], &wire[32..36], "variant={}", variant as char);
             // 服务端回程帧（pack_id=1、last_server_hash 与
             // 客户端一致、RC4 同密钥新流）：首帧前置 mss。
             let mut server = AuthChain::new(
-                variant_b,
+                variant,
                 String::new(),
                 9,
             );
@@ -3713,12 +3913,12 @@ mod tests {
             for byte in frame.iter().chain(frame2.iter()) {
                 out.extend(client.post_decrypt(&[*byte]).unwrap());
             }
-            assert_eq!(out, b"hello-chainsecond", "b={variant_b}");
+            assert_eq!(out, b"hello-chainsecond", "variant={}", variant as char);
             // UDP 形态往返（服务端回程 authdata 7B）。
             let udp = client.udp_pre_encrypt(b"payload").unwrap();
             assert!(udp.len() > 7 + 8);
             let mut resp_client = AuthChain::new(
-                variant_b,
+                variant,
                 String::new(),
                 9,
             );
@@ -3743,9 +3943,37 @@ mod tests {
             assert_eq!(
                 resp_client.udp_post_decrypt(&resp).unwrap(),
                 b"reply",
-                "b={variant_b}"
+                "variant={}", variant as char
             );
         }
+    }
+
+    #[test]
+    fn ssr_random_head_crc_property() {
+        // 头 + CRC32 补数小端整段 CRC32 == 0xFFFF_FFFF
+        // （服务端校验口径），长度 4..=99 + 4。
+        for _ in 0..64 {
+            let head_len = 4 + ssr_random_below(96);
+            assert!((4..=99).contains(&head_len));
+            let mut head = crate::random_bytes(head_len);
+            let crc = 0xFFFF_FFFFu32
+                .wrapping_sub(crate::shadowsocks::crc32(&head));
+            head.extend_from_slice(&crc.to_le_bytes());
+            assert_eq!(
+                crate::shadowsocks::crc32(&head),
+                0xFFFF_FFFF
+            );
+        }
+        // f 换钥间隔解析：#<秒> 段、缺省与非法回退。
+        let f = |param: &str| {
+            AuthChain::new(b'f', param.into(), 4)
+                .key_change_interval()
+        };
+        assert_eq!(f(""), 86_400);
+        assert_eq!(f("#3600"), 3600);
+        assert_eq!(f("64#7200"), 7200);
+        assert_eq!(f("#0"), 86_400);
+        assert_eq!(f("#abc"), 86_400);
     }
 
     #[test]

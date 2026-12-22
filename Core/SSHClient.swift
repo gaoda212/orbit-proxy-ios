@@ -724,13 +724,19 @@ final class SSHStream: ByteStream, @unchecked Sendable {
         var out = Data([tag])
         if content.count < 128 {
             out.append(UInt8(content.count))
-        } else if content.count < 256 {
-            out.append(0x81)
-            out.append(UInt8(content.count))
         } else {
-            out.append(0x82)
-            out.append(UInt8(content.count >> 8))
-            out.append(UInt8(content.count & 0xFF))
+            // DER 长形长度：内容 >= 64KiB 时旧 0x82
+            // 两字节写法 UInt8(count >> 8) 会陷阱，
+            // 按实际字节数通用编码。
+            var lengthBytes: [UInt8] = []
+            var remaining = content.count
+            while remaining > 0 {
+                lengthBytes.insert(
+                    UInt8(remaining & 0xFF), at: 0)
+                remaining >>= 8
+            }
+            out.append(0x80 | UInt8(lengthBytes.count))
+            out += Data(lengthBytes)
         }
         out.append(content)
         return out

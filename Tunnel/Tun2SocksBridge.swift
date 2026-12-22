@@ -676,10 +676,12 @@ private func tun2socksBridgeOnPacket(
 
 private func tun2socksBridgeOnPacketBatch(
     _ ctx: UnsafeMutableRawPointer?,
-    _ packets: UnsafePointer<Tun2SocksPacketRef>?,
+    _ packetsRaw: UnsafeRawPointer?,
     _ count: Int
 ) {
-    guard let ctx, let packets, count > 0 else { return }
+    guard let ctx, let packetsRaw, count > 0 else { return }
+    let packets = packetsRaw.assumingMemoryBound(
+        to: Tun2SocksPacketRef.self)
     let bridge = Unmanaged<Tun2SocksBridge>.fromOpaque(ctx)
         .takeUnretainedValue()
     // 指针仅在回调期间有效：逐包拷贝为 Data 后整批交付，
@@ -792,7 +794,7 @@ private func tun2socks_set_packet_batch_callback(
     _ kernel: UnsafeMutableRawPointer?,
     _ ctx: UnsafeMutableRawPointer?,
     _ onPacketBatch: @convention(c) (UnsafeMutableRawPointer?,
-                                     UnsafePointer<Tun2SocksPacketRef>?,
+                                     UnsafeRawPointer?,
                                      Int) -> Void
 ) -> Int32
 

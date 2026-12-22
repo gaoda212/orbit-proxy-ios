@@ -66,6 +66,10 @@ enum TrojanVLESS {
         var header = Data([0x00])
         header += uuid
         let addon = RustProtocols.vlessAddon(flow: flow)
+        guard addon.count <= 255 else {
+            throw Upstream.UpstreamError.badNode(
+                "VLESS flow 过长：\(flow.prefix(64))")
+        }
         header.append(UInt8(addon.count))
         header += addon
         header.append(command)

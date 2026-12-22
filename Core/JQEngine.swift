@@ -24,9 +24,23 @@ import Glibc
 /// 不保留源码位置）、input（单 body 无后续输入，
 /// 按 jq 语义抛 "break"，try 可捕获）/inputs（空流）/
 /// input_filename（"<stdin>"）已按单输入流语义实现。
-/// 未实现（明确报错、规则不生效，不假装）：
-/// 模块 import/include。env/$ENV 恒为空对象
-/// （不泄漏扩展进程环境变量）。
+/// 模块 import/include 已实现（语义对照 jq 1.7）：
+/// 单 body 场景无文件系统模块源，模块源码只能来自
+/// 配置内嵌库段 [JQ Library <path>]（见
+/// libraryModules(fromSections:)），经 evaluate 的
+/// modules 参数传入；无源时明确报错（不静默跳过）。
+/// import "path" as $x; 后以 $x::f 调用（jq 1.7
+/// 只许 0 元命名空间调用，本引擎为超集、也接受
+/// $x::f(args)）；include "path"; 把库函数并入
+/// 当前命名空间；.json 路径为数据导入，$x 绑定为
+/// JSON 值数组（与 jq 一致）；库内可再 import/
+/// include（循环导入明确报错）；库文件只许 def/
+/// import/include/module 指令，含主表达式报错
+/// （与 jq 一致）；库内 def 互相可见（含前向引用，
+/// jq 要求先定义后用，此为超集）；module {...};
+/// 元数据指令接受并忽略，modulemeta 对已定义库
+/// 返回空对象（不解析元数据内容）。env/$ENV 恒为
+/// 空对象（不泄漏扩展进程环境变量）。
 /// as 解构模式（as [$a, [$b]] / as {$a, k: [$c]}，含 ?// 备选模式）已实现。
 /// 求值有步数与输出数上限，防恶意表达式卡死 Tunnel。
 public enum JQEngine {
@@ -77,28 +91,96 @@ public enum JQEngine {
     public static let maxSteps = 3_000_000
     public static let maxOutputs = 10_000
     public static let maxExpressionLength = 65_536
+    /// 单个内嵌 jq 库源码上限（字符）与库个数上限：
+    /// 配置可来自订阅/模块，防超大库撑爆隧道内存。
+    public static let maxModuleLength = 262_144
+    public static let maxModuleCount = 64
+    /// import/include 嵌套深度上限（循环另行报错）。
+    public static let maxModuleDepth = 16
 
     /// 对 JSON 文本运行 jq 程序，返回全部输出的 JSON 文本
     /// 数组（空数组 = 无输出，调用方按 Surge 语义保留原文）。
-    public static func evaluate(program: String,
-                                jsonText: String) throws -> [String] {
+    /// modules 为内嵌模块源（path -> jq/JSON 源码，
+    /// import/include 从中解析；缺省为空，程序用到
+    /// import/include 时明确报错）。
+    public static func evaluate(
+        program: String, jsonText: String,
+        modules: [String: String] = [:]) throws -> [String] {
         let values = try evaluateValues(program: program,
-                                        jsonText: jsonText)
+                                        jsonText: jsonText,
+                                        modules: modules)
         return values.map { $0.jsonText }
     }
 
     /// Body Rewrite 入口：取第一个输出替换 body；
     /// 无输出/解析失败返回 nil（保留原文）。
-    public static func applyFirst(program: String,
-                                  toJSONText text: String) -> String? {
+    public static func applyFirst(
+        program: String, toJSONText text: String,
+        modules: [String: String] = [:]) -> String? {
         guard let outputs = try? evaluate(program: program,
-                                          jsonText: text),
+                                          jsonText: text,
+                                          modules: modules),
               let first = outputs.first else { return nil }
         return first
     }
 
-    static func evaluateValues(program: String,
-                               jsonText: String) throws -> [JQValue] {
+    /// 只校验不求值：解析程序并递归解析其 import/
+    /// include 引用的全部内嵌库（缺库/循环/库语法
+    /// 错误在此暴露）。配置加载期调用，错误可日志
+    /// 明确报出，而不是等请求命中才静默不生效。
+    public static func validate(
+        program: String,
+        modules: [String: String] = [:]) throws {
+        guard program.count <= maxExpressionLength else {
+            throw JQError.limitExceeded(
+                "表达式超过 \(maxExpressionLength) 字符")
+        }
+        var parser = JQParser(program: program)
+        let expr = try parser.parseProgram()
+        let evaluator = JQEvaluator(context: JQContext(),
+                                    modules: modules)
+        try evaluator.resolveImports(in: expr)
+    }
+
+    /// 从配置未知段提取内嵌 jq 库：段名形如
+    /// [JQ Library <path>]（关键字大小写不敏感，
+    /// path 原样保留），段内行原文拼接为库源码
+    /// （SurgeParser 对该段不剥注释，jq 的 // 与 ;
+    /// 不被截断）。例：
+    ///   [JQ Library ads]
+    ///   def strip: del(.ads);
+    /// 程序以 import "ads" as $ads; / include "ads";
+    /// 引用。超限库（个数/单库长度）跳过，引用它时
+    /// 按缺库明确报错。
+    public static func libraryModules(
+        fromSections sections: [String: [String]])
+        -> [String: String] {
+        var modules: [String: String] = [:]
+        for title in sections.keys.sorted() {
+            let lower = title.lowercased()
+            guard lower.hasPrefix("jq library ") else {
+                continue
+            }
+            let path = String(title.dropFirst(
+                "jq library ".count))
+                .trimmingCharacters(in: .whitespaces)
+            guard !path.isEmpty,
+                  modules[path] == nil,
+                  modules.count < maxModuleCount
+            else { continue }
+            let source = (sections[title] ?? [])
+                .joined(separator: "\n")
+            guard source.count <= maxModuleLength else {
+                continue
+            }
+            modules[path] = source
+        }
+        return modules
+    }
+
+    static func evaluateValues(
+        program: String, jsonText: String,
+        modules: [String: String] = [:]) throws -> [JQValue] {
         guard program.count <= maxExpressionLength else {
             throw JQError.limitExceeded(
                 "表达式超过 \(maxExpressionLength) 字符")
@@ -107,7 +189,8 @@ public enum JQEngine {
         var parser = JQParser(program: program)
         let expr = try parser.parseProgram()
         let context = JQContext()
-        let outputs = try JQEvaluator(context: context).eval(
+        let outputs = try JQEvaluator(
+            context: context, modules: modules).eval(
             expr, input: input, variables: [:])
         guard outputs.count <= maxOutputs else {
             throw JQError.limitExceeded("输出超过 \(maxOutputs) 个")
@@ -501,6 +584,11 @@ indirect enum JQExpr {
     case reduce(JQExpr, JQPattern, JQExpr, JQExpr)
     case foreach(JQExpr, JQPattern, JQExpr, JQExpr, JQExpr?)
     case format(String)                      // @csv 等
+    /// import "path" as $alias; rest（.json 路径为
+    /// 数据导入，alias 绑定 JSON 值数组）。
+    case importModule(String, String, JQExpr)
+    /// include "path"; rest（库函数并入当前命名空间）。
+    case includeModule(String, JQExpr)
 }
 
 // MARK: - 词法
@@ -567,7 +655,19 @@ private struct JQLexer {
                 guard !name.isEmpty else {
                     throw JQEngine.JQError.parse("$ 后缺变量名")
                 }
-                tokens.append(.variable(name))
+                // $alias::f 命名空间函数调用（import 后）：
+                // 词法合并为单个 ident "$alias::f"，求值按
+                // 函数表 key "$alias::f/元数" 查找。
+                if peek(0) == ":", peek(1) == ":",
+                   let after = peek(2),
+                   after.isLetter || after == "_" {
+                    index += 2
+                    let function = readIdent()
+                    tokens.append(
+                        .ident("$\(name)::\(function)"))
+                } else {
+                    tokens.append(.variable(name))
+                }
             case "\"":
                 tokens.append(.stringParts(try readStringParts()))
             case "@":
@@ -824,6 +924,23 @@ private struct JQParser {
         if current == .ident("def") {
             return try parseDefine()
         }
+        // 模块指令（jq 只许出现在程序/库开头；本引擎
+        // 在管道级一律接受，为超集，语义相同）。
+        if current == .ident("import") {
+            let directive = try parseImportDirective()
+            let rest = try parsePipe()
+            return .importModule(directive.path,
+                                 directive.alias, rest)
+        }
+        if current == .ident("include") {
+            let path = try parseIncludeDirective()
+            let rest = try parsePipe()
+            return .includeModule(path, rest)
+        }
+        if current == .ident("module") {
+            try parseModuleDirective()
+            return try parsePipe()
+        }
         var left = try parseComma()
         // expr as $x | body
         if matchIdent("as") {
@@ -842,8 +959,20 @@ private struct JQParser {
     /// def name: body; rest / def name($x; f): body; rest。
     /// body 以 ; 结束（parsePipe 不吃 ;）；rest 为其后管道级表达式。
     mutating func parseDefine() throws -> JQExpr {
+        let header = try parseDefineHeader()
+        let rest = try parsePipe()
+        return .define(header.name, header.params,
+                       header.body, rest)
+    }
+
+    /// def 头 + body + 结尾 ;（程序内 def 与库文件
+    /// def 共用；库文件 def 后无 rest）。
+    mutating func parseDefineHeader() throws
+        -> (name: String, params: [(String, Bool)],
+            body: JQExpr) {
         pos += 1  // def
-        guard case .ident(let name)? = advance() else {
+        guard case .ident(let name)? = advance(),
+              !name.hasPrefix("$") else {
             throw JQEngine.JQError.parse("def 后需函数名")
         }
         var params: [(String, Bool)] = []
@@ -867,8 +996,95 @@ private struct JQParser {
         try expectSymbol(":")
         let body = try parsePipe()
         try expectSymbol(";")
-        let rest = try parsePipe()
-        return .define(name, params, body, rest)
+        return (name, params, body)
+    }
+
+    /// 模块路径字符串字面量（不许插值）。
+    private mutating func parseModulePath(
+        _ directive: String) throws -> String {
+        guard case .stringParts(let parts)? = advance(),
+              parts.count == 1, parts[0].1 == nil else {
+            throw JQEngine.JQError.parse(
+                "\(directive) 后需字符串路径")
+        }
+        return parts[0].0
+    }
+
+    /// 指令尾可选元数据对象 {search: ...}：内嵌库
+    /// 无搜索路径概念，解析后忽略（与 jq 语法兼容）。
+    private mutating func parseDirectiveMetadata() throws {
+        if current == .symbol("{") {
+            _ = try parseTerm()
+        }
+        try expectSymbol(";")
+    }
+
+    /// import "path" as $alias [{...}];
+    mutating func parseImportDirective() throws
+        -> (path: String, alias: String) {
+        pos += 1  // import
+        let path = try parseModulePath("import")
+        guard matchIdent("as") else {
+            throw JQEngine.JQError.parse("import 后缺 as")
+        }
+        guard case .variable(let alias)? = advance() else {
+            throw JQEngine.JQError.parse(
+                "import as 后需 $别名")
+        }
+        try parseDirectiveMetadata()
+        return (path, alias)
+    }
+
+    /// include "path" [{...}];
+    mutating func parseIncludeDirective() throws -> String {
+        pos += 1  // include
+        let path = try parseModulePath("include")
+        try parseDirectiveMetadata()
+        return path
+    }
+
+    /// module [{...}]; 元数据指令：接受并忽略。
+    mutating func parseModuleDirective() throws {
+        pos += 1  // module
+        try parseDirectiveMetadata()
+    }
+
+    /// 解析内嵌库文件：只许 module/import/include/
+    /// def 指令序列；含主表达式明确报错（jq：
+    /// "library should only have function definitions,
+    /// not a main expression"）。
+    mutating func parseModuleFile() throws
+        -> (imports: [(path: String, alias: String?)],
+            defs: [(name: String,
+                    params: [(String, Bool)],
+                    body: JQExpr)]) {
+        var lexer = JQLexer(program)
+        tokens = try lexer.tokenize()
+        pos = 0
+        var imports: [(path: String, alias: String?)] = []
+        var defs: [(name: String,
+                    params: [(String, Bool)],
+                    body: JQExpr)] = []
+        while pos < tokens.count {
+            switch current {
+            case .ident("def"):
+                defs.append(try parseDefineHeader())
+            case .ident("import"):
+                let directive = try parseImportDirective()
+                imports.append((directive.path,
+                                directive.alias))
+            case .ident("include"):
+                let path = try parseIncludeDirective()
+                imports.append((path, nil))
+            case .ident("module"):
+                try parseModuleDirective()
+            default:
+                throw JQEngine.JQError.parse(
+                    "jq 库只应包含 def/import/include，"
+                    + "不应有主表达式")
+            }
+        }
+        return (imports, defs)
     }
 
     /// reduce/foreach TERM as $x (init; update[; extract])。
@@ -1158,8 +1374,13 @@ private struct JQParser {
                 return try parseReduceForeach(foreach: false)
             case "foreach":
                 return try parseReduceForeach(foreach: true)
-            case "import", "include", "module", "modulemeta":
-                throw JQEngine.JQError.unsupported(name)
+            case "import", "include", "module":
+                // 指令只许在管道级（程序/库开头）出现，
+                // 与 jq 一致；此处明确语法报错。
+                throw JQEngine.JQError.parse(
+                    "\(name) 指令只能出现在程序开头")
+            case "modulemeta":
+                return .call("modulemeta", [])
             default:
                 // 函数调用：name / name(arg; arg)
                 var args: [JQExpr] = []
@@ -1301,9 +1522,243 @@ final class JQFunctionDef {
 
 final class JQEvaluator {
     let context: JQContext
-    /// 当前可见的 def 函数，key 为 "名/元数"（同名不同元数并存）。
+    /// 当前可见的 def 函数，key 为 "名/元数"（同名不同元数并存；
+    /// import 的库函数 key 为 "$别名::名/元数"）。
     var functions: [String: JQFunctionDef] = [:]
-    init(context: JQContext) { self.context = context }
+    /// 内嵌模块源（path -> 源码），import/include 从中解析。
+    let modules: [String: String]
+    /// 已解析库的函数表缓存（key 为命中的模块源键，
+    /// 表内 key 未加别名前缀，别名在合并时加）。
+    private var moduleCache: [String: [String: JQFunctionDef]]
+        = [:]
+    /// 正在解析的库链（循环导入检测）。
+    private var resolving: [String] = []
+
+    init(context: JQContext,
+         modules: [String: String] = [:]) {
+        self.context = context
+        self.modules = modules
+    }
+
+    // MARK: 模块解析
+
+    /// 模块源查找：精确键、去 ./ 前缀、补/去 .jq
+    /// 后缀依次尝试（jq 的文件搜索简化为内嵌键
+    /// 匹配）；返回命中的键与源码。
+    func moduleSource(for path: String)
+        -> (key: String, source: String)? {
+        var candidates = [path]
+        if path.hasPrefix("./") {
+            candidates.append(String(path.dropFirst(2)))
+        }
+        let stripped = candidates.last ?? path
+        if stripped.hasSuffix(".jq") {
+            candidates.append(String(stripped.dropLast(3)))
+        } else if !stripped.hasSuffix(".json") {
+            candidates.append(stripped + ".jq")
+        }
+        for candidate in candidates {
+            if let source = modules[candidate] {
+                return (candidate, source)
+            }
+        }
+        return nil
+    }
+
+    private func moduleNotFound(_ path: String)
+        -> JQEngine.JQError {
+        .runtime("jq 模块未找到：\(path)"
+            + "（无文件系统模块源；请在配置中添加 "
+            + "[JQ Library \(path)] 段定义该库）")
+    }
+
+    /// 数据导入（.json 路径）：$alias 绑定为库内
+    /// 全部 JSON 值组成的数组（与 jq 一致）。
+    func importData(path: String) throws -> JQValue {
+        guard let found = moduleSource(for: path) else {
+            throw moduleNotFound(path)
+        }
+        guard found.source.count
+                <= JQEngine.maxModuleLength else {
+            throw JQEngine.JQError.limitExceeded(
+                "jq 数据模块 \(path) 超过 "
+                + "\(JQEngine.maxModuleLength) 字符")
+        }
+        var parser = JSONValueParser(text: found.source)
+        var values: [JQValue] = []
+        parser.skipWhitespace()
+        while !parser.atEnd {
+            values.append(try parser.parseValue(depth: 0))
+            parser.skipWhitespace()
+            if values.count > JQEngine.maxOutputs {
+                throw JQEngine.JQError.limitExceeded(
+                    "jq 数据模块 \(path) 值过多")
+            }
+        }
+        return .array(values)
+    }
+
+    /// 解析一个库为函数表（未加别名前缀）：库内
+    /// import 以 $别名:: 前缀、include 并入、数据
+    /// 导入绑定为库 def 的捕获变量；库自身 def
+    /// 互相可见（含前向引用与递归，超集于 jq 的
+    /// 先定义后用）。循环/超深/缺库明确报错。
+    func resolveModule(path: String) throws
+        -> [String: JQFunctionDef] {
+        guard let found = moduleSource(for: path) else {
+            throw moduleNotFound(path)
+        }
+        if let cached = moduleCache[found.key] {
+            return cached
+        }
+        if resolving.contains(found.key) {
+            throw JQEngine.JQError.runtime(
+                "jq 模块循环导入："
+                + (resolving + [found.key])
+                    .joined(separator: " -> "))
+        }
+        guard resolving.count < JQEngine.maxModuleDepth else {
+            throw JQEngine.JQError.limitExceeded(
+                "jq 模块导入深度超过 "
+                + "\(JQEngine.maxModuleDepth)")
+        }
+        guard found.source.count
+                <= JQEngine.maxModuleLength else {
+            throw JQEngine.JQError.limitExceeded(
+                "jq 库 \(path) 超过 "
+                + "\(JQEngine.maxModuleLength) 字符")
+        }
+        resolving.append(found.key)
+        defer { resolving.removeLast() }
+        var parser = JQParser(program: found.source)
+        let file = try parser.parseModuleFile()
+        // exported 为对外可见表（include 并入的 +
+        // 自身 def）；visible 另含库内 import 的
+        // $别名:: 前缀键，只供库内 def 词法环境，
+        // 不随 include/import 泄漏到导入方（与 jq
+        // 命名空间隔离一致）。
+        var exported: [String: JQFunctionDef] = [:]
+        var visible: [String: JQFunctionDef] = [:]
+        var dataVariables: [String: JQValue] = [:]
+        for directive in file.imports {
+            if let alias = directive.alias {
+                if directive.path.hasSuffix(".json") {
+                    dataVariables[alias] = try importData(
+                        path: directive.path)
+                } else {
+                    let sub = try resolveModule(
+                        path: directive.path)
+                    for (key, definition) in sub {
+                        visible["$\(alias)::\(key)"]
+                            = definition
+                    }
+                }
+            } else {
+                let sub = try resolveModule(
+                    path: directive.path)
+                for (key, definition) in sub {
+                    exported[key] = definition
+                    visible[key] = definition
+                }
+            }
+        }
+        var own: [JQFunctionDef] = []
+        for definition in file.defs {
+            let function = JQFunctionDef(
+                params: definition.params,
+                body: definition.body,
+                capturedVariables: dataVariables,
+                capturedFunctions: [:])
+            own.append(function)
+            let key = "\(definition.name)/"
+                + "\(definition.params.count)"
+            exported[key] = function
+            visible[key] = function
+        }
+        // 库内 def 的词法环境 = visible（含其
+        // import/include），不捕获导入方变量/函数。
+        for function in own {
+            function.capturedFunctions = visible
+        }
+        moduleCache[found.key] = exported
+        return exported
+    }
+
+    /// 校验用：递归解析表达式中全部 import/include
+    /// （含 def 体与参数内的指令），缺库/循环在此抛错。
+    func resolveImports(in expr: JQExpr) throws {
+        switch expr {
+        case .importModule(let path, _, let rest):
+            if path.hasSuffix(".json") {
+                _ = try importData(path: path)
+            } else {
+                _ = try resolveModule(path: path)
+            }
+            try resolveImports(in: rest)
+        case .includeModule(let path, let rest):
+            _ = try resolveModule(path: path)
+            try resolveImports(in: rest)
+        case .pipe(let a, let b), .comma(let a, let b),
+             .postfix(let a, let b):
+            try resolveImports(in: a)
+            try resolveImports(in: b)
+        case .binary(_, let a, let b),
+             .assign(_, let a, let b):
+            try resolveImports(in: a)
+            try resolveImports(in: b)
+        case .index(let a), .negate(let a),
+             .optional(let a):
+            try resolveImports(in: a)
+        case .slice(let a, let b):
+            if let a { try resolveImports(in: a) }
+            if let b { try resolveImports(in: b) }
+        case .arrayConstruct(let inner):
+            if let inner { try resolveImports(in: inner) }
+        case .objectConstruct(let pairs):
+            for (key, value) in pairs {
+                try resolveImports(in: key)
+                try resolveImports(in: value)
+            }
+        case .stringParts(let parts):
+            for (_, interpolation) in parts {
+                if let interpolation {
+                    try resolveImports(in: interpolation)
+                }
+            }
+        case .ifElse(let branches, let elseExpr):
+            for (condition, body) in branches {
+                try resolveImports(in: condition)
+                try resolveImports(in: body)
+            }
+            if let elseExpr {
+                try resolveImports(in: elseExpr)
+            }
+        case .tryCatch(let body, let handler):
+            try resolveImports(in: body)
+            if let handler { try resolveImports(in: handler) }
+        case .bind(let source, _, let body):
+            try resolveImports(in: source)
+            try resolveImports(in: body)
+        case .call(_, let args):
+            for arg in args { try resolveImports(in: arg) }
+        case .define(_, _, let body, let rest):
+            try resolveImports(in: body)
+            try resolveImports(in: rest)
+        case .reduce(let source, _, let initial, let update):
+            try resolveImports(in: source)
+            try resolveImports(in: initial)
+            try resolveImports(in: update)
+        case .foreach(let source, _, let initial,
+                      let update, let extract):
+            try resolveImports(in: source)
+            try resolveImports(in: initial)
+            try resolveImports(in: update)
+            if let extract { try resolveImports(in: extract) }
+        case .identity, .literal, .field, .iterate,
+             .recurse, .variable, .format:
+            break
+        }
+    }
 
     /// 把值按 as 模式绑定进变量表。数组模式要求数组（缺位为
     /// null）、对象模式要求对象（缺键为 null），类型不符抛
@@ -1569,6 +2024,30 @@ final class JQEvaluator {
             let previous = functions[key]
             functions[key] = definition
             defer { functions[key] = previous }
+            return try eval(rest, input: input,
+                            variables: variables)
+        case .importModule(let path, let alias, let rest):
+            if path.hasSuffix(".json") {
+                var bound = variables
+                bound[alias] = try importData(path: path)
+                return try eval(rest, input: input,
+                                variables: bound)
+            }
+            let table = try resolveModule(path: path)
+            let saved = functions
+            for (key, definition) in table {
+                functions["$\(alias)::\(key)"] = definition
+            }
+            defer { functions = saved }
+            return try eval(rest, input: input,
+                            variables: variables)
+        case .includeModule(let path, let rest):
+            let table = try resolveModule(path: path)
+            let saved = functions
+            for (key, definition) in table {
+                functions[key] = definition
+            }
+            defer { functions = saved }
             return try eval(rest, input: input,
                             variables: variables)
         case .reduce(let source, let name, let initial, let update):
@@ -2251,6 +2730,17 @@ extension JQEvaluator {
             return [input]
         case "env", "$ENV":
             return [.object([])]
+        case "modulemeta":
+            // 输入为模块名；内嵌库不解析 module {...}
+            // 元数据内容，已定义返回空对象、未定义
+            // 返回 null（jq 对未找到模块返回 null）。
+            guard case .string(let path) = input else {
+                throw JQEngine.JQError.runtime(
+                    "modulemeta input module name "
+                    + "must be a string")
+            }
+            return [moduleSource(for: path) != nil
+                ? .object([]) : .null]
         case "tostring":
             if case .string = input { return [input] }
             return [.string(input.jsonText)]

@@ -1523,7 +1523,7 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
         // 名称净化+去重后再生成：组员表与节点行同名，
         // 含逗号中文名不再把组员表切碎；组名同理，
         // policy-path 含逗号/中文时引号包裹防切段。
-        let nodes = NodeURI.deduplicated(nodes)
+        var nodes = NodeURI.deduplicated(nodes)
         var groupName = SurgeParser.sanitizedPolicyName(groupName)
         if groupName.isEmpty { groupName = "Subscription" }
         let names = nodes.map(\.name)
@@ -1568,7 +1568,8 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
 
     /// 合并进现有配置文本：节点行插入 [Proxy] 段（无段则新建），
     /// 策略组插入 [Proxy Group] 段；与现有节点/组重名时自动改名
-    /// 加后缀。规则不改动——用户自行把 FINAL/规则指向新组，
+    /// 加后缀，异名同身份（协议+地址+端口+凭据指纹）去重不
+    /// 重复写入。规则不改动——用户自行把 FINAL/规则指向新组，
     /// 避免导入悄悄改掉现有分流。
     /// 返回新文本与实际组名。
     public static func mergeProfileText(existing: String,
@@ -1579,7 +1580,20 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
         let profile = SurgeParser.parse(existing).profile
         // 先净化+内部去重，再与现有名称比对（含现有名
         // 的净化形，避免「香港,01」与「香港，01」并存）。
-        let nodes = NodeURI.deduplicated(nodes)
+        var nodes = NodeURI.deduplicated(nodes)
+        // 身份去重（与 policy-path 合并同口径，
+        // 见 SubscriptionTransform.nodeIdentity）：
+        // 与配置已有节点或本批先到节点异名同身份
+        // 的不重复写入（组运行时合并时成员会指向
+        // 已有节点名，见 RemoteResources.merge）。
+        var seenIdentities = Set(
+            profile.proxies.compactMap(
+                SubscriptionTransform.nodeIdentity))
+        nodes = nodes.filter { node in
+            guard let identity = SubscriptionTransform
+                .nodeIdentity(node) else { return true }
+            return seenIdentities.insert(identity).inserted
+        }
         var groupName = SurgeParser.sanitizedPolicyName(groupName)
         if groupName.isEmpty { groupName = "Subscription" }
         var used = Set(profile.proxies.map(\.name)

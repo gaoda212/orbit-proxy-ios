@@ -1145,8 +1145,9 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
                 }
             } else {
                 withStateLock {
-                    if headerBlockBuffer == nil { headerBlockBuffer = [] }
-                    headerBlockBuffer! += [UInt8](block)
+                    headerBlockBuffer =
+                        (headerBlockBuffer ?? [])
+                        + [UInt8](block)
                 }
             }
             if flags & 0x4 != 0 {   // END_HEADERS

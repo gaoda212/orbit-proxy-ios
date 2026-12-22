@@ -691,7 +691,7 @@ enum MTProtoFakeTLS {
                     "FakeTLS ClientHello 截断")
             }
             defer { cursor += count }
-            return Array(bytes[cursor..<cursor + count])
+            return Array(bytes[cursor..<(cursor + count)])
         }
         func takeU8() throws -> Int { Int(try take(1)[0]) }
         func takeU16() throws -> Int {
@@ -763,7 +763,7 @@ enum MTProtoFakeTLS {
         record.append(UInt8(recordLength & 0xFF))
         record += handshake
         record.replaceSubrange(
-            randomOffset..<randomOffset + randomLength,
+            randomOffset..<(randomOffset + randomLength),
             with: Data(count: randomLength))
         let mac = hmacSHA256(key: secret.bytes, data: record)
         var diff = [UInt8](repeating: 0, count: randomLength)
@@ -803,7 +803,7 @@ enum MTProtoFakeTLS {
                     "FakeTLS SNI 截断")
             }
             defer { cursor += count }
-            return Array(data[cursor..<cursor + count])
+            return Array(data[cursor..<(cursor + count)])
         }
         func takeU16() throws -> Int {
             let pair = try take(2)
@@ -876,7 +876,7 @@ enum MTProtoFakeTLS {
         let mac = hmacSHA256(key: secret.bytes,
                              data: hello.random + flight)
         flight.replaceSubrange(
-            randomOffset..<randomOffset + randomLength,
+            randomOffset..<(randomOffset + randomLength),
             with: mac)
         return flight
     }
@@ -971,7 +971,7 @@ enum MTProtoFakeTLS {
                 UInt8(timestamp >> (8 * index) & 0xFF)
         }
         record.replaceSubrange(
-            randomOffset..<randomOffset + randomLength,
+            randomOffset..<(randomOffset + randomLength),
             with: Data(mac))
         return record
     }
@@ -997,7 +997,7 @@ struct MTProtoFakeTLSRecordDecoder {
                     "FakeTLS appdata 记录过长")
             }
             guard buffer.count >= 5 + length else { break }
-            let payload = Data(buffer[5..<5 + length])
+            let payload = Data(buffer[5..<(5 + length)])
             buffer = Data(buffer.dropFirst(5 + length))
             switch header[0] {
             case 0x17:  // application_data

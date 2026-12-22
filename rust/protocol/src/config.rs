@@ -383,10 +383,10 @@ pub struct NodeConfig {
     // MARK: AnyTLS / h2-connect / Naive / SSH / SSR / ShadowQUIC
     // （extra.rs / ssh.rs；Swift 实现保留作未编入 Rust 时回退）
     /// SSR protocol（origin/auth_sha1_v4/auth_aes128_*/
-    /// auth_chain_a/b）；未实现值明确报错，不静默按 SS 处理。
+    /// auth_chain_a..f）；未实现值明确报错，不静默按 SS 处理。
     #[serde(default)]
     pub ssr_protocol: String,
-    /// SSR obfs（plain/http_simple/http_post/
+    /// SSR obfs（plain/http_simple/http_post/random_head/
     /// tls1.2_ticket_auth/fastauth）；未实现值明确报错。
     #[serde(default)]
     pub ssr_obfs: String,
@@ -834,12 +834,11 @@ impl NodeConfig {
                 };
                 // 已实现：protocol origin / auth_sha1_v4 /
                 // auth_aes128_md5 / auth_aes128_sha1 /
-                // auth_chain_a / auth_chain_b，obfs plain /
-                // http_simple / http_post /
+                // auth_chain_a..f，obfs plain / http_simple /
+                // http_post / random_head /
                 // tls1.2_ticket_auth / tls1.2_ticket_fastauth
                 // （均可带 _compatible 后缀，客户端行为
-                // 相同）。其余（auth_chain_c-f、random_head
-                // 等）明确报错，不静默降级。
+                // 相同）。其余明确报错，不静默降级。
                 let proto_norm = proto
                     .to_ascii_lowercase()
                     .trim_end_matches("_compatible")
@@ -856,18 +855,23 @@ impl NodeConfig {
                         | "auth_aes128_sha1"
                         | "auth_chain_a"
                         | "auth_chain_b"
+                        | "auth_chain_c"
+                        | "auth_chain_d"
+                        | "auth_chain_e"
+                        | "auth_chain_f"
                 );
                 let obfs_ok = matches!(
                     obfs_norm.as_str(),
                     "plain"
                         | "http_simple"
                         | "http_post"
+                        | "random_head"
                         | "tls1.2_ticket_auth"
                         | "tls1.2_ticket_fastauth"
                 );
                 if !proto_ok || !obfs_ok {
                     return Err(format!(
-                        "SSR protocol={proto} obfs={obfs} 未实现（已实现 protocol origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1/auth_chain_a/auth_chain_b + obfs plain/http_simple/http_post/tls1.2_ticket_auth/tls1.2_ticket_fastauth；auth_chain_c-f/random_head 等未实现，不静默降级）"
+                        "SSR protocol={proto} obfs={obfs} 未实现（已实现 protocol origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1/auth_chain_a..f + obfs plain/http_simple/http_post/random_head/tls1.2_ticket_auth/tls1.2_ticket_fastauth；其余未实现，不静默降级）"
                     ));
                 }
                 // 非法组合：SSR 线格式无 SS2022 头（2022 方法

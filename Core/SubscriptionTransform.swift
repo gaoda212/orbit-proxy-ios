@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Sub-Store 式订阅转换：policy-path 订阅节点
 /// 并入策略组前，按组参数过滤/重命名，并可选跑
@@ -22,15 +23,32 @@ import Foundation
 ///   编辑原文、保存时编码）。脚本契约与沙箱
 ///   上限见 SubscriptionScriptTransform；
 /// - sub-script-timeout=<秒>：脚本时限，默认
-///   2 秒、最高 5 秒。
+///   2 秒、最高 5 秒；
+/// - sub-dedupe=false：关闭合并去重（默认开，
+///   见下）。
 /// 顺序：声明式过滤/重命名先行，JS 拿到结果做
 /// 最后一道转换，两者并存。正则非法时该项不
 /// 生效并由 validate() 报告（不静默把整组节点
 /// 过滤没）；JS 失败（异常/超时/输出非法）保留
 /// 声明式转换后的节点并报错，不丢订阅。改名后
 /// 重名自动加 " 2"/" 3" 后缀；改名为空回退原名。
-/// 未做的 Sub-Store 能力：远程订阅合并/去重
-/// 策略、流量信息改名、异步脚本等。
+///
+/// 合并去重（默认开）：多个 policy-path/远程
+/// 订阅合并进同一 Profile 时（RemoteResources
+/// .merge，含一键导入 mergeProfileText），按
+/// 节点身份（协议+地址+端口+凭据指纹，见
+/// nodeIdentity）去重——异名同身份只留首个
+/// （先到者胜：配置已有节点优先于订阅节点、
+/// 先合并的组优先），后到组的成员指向首个
+/// 节点的最终名；同名不同身份沿用既有
+/// " 2"/" 3" 改名口径。默认开的理由：同一
+/// 节点被多订阅重复收录是常态，重复成员只会
+/// 稀释 smart/url-test 选优并重复测速；确需
+/// 同一服务器多份成员（如手动负载均衡）时
+/// 组参数 sub-dedupe=false 关闭该组的去重
+/// （同名同内容复用是既有口径，不受开关
+/// 影响）。未做的 Sub-Store 能力：流量信息
+/// 改名、异步脚本等。
 public struct SubscriptionTransform: Equatable, Sendable {
     public var protocols: [String]
     public var includePattern: String?
@@ -43,12 +61,17 @@ public struct SubscriptionTransform: Equatable, Sendable {
     /// sub-script-timeout 原文（validate 报告
     /// 非法值；scriptTimeout 给钳制后的时限）。
     public var scriptTimeoutRaw: String?
+    /// 合并去重开关（sub-dedupe，默认开）。
+    public var dedupe: Bool
+    /// sub-dedupe 原文（validate 报告非法值；
+    /// 非法时 dedupe 回退默认开）。
+    public var dedupeRaw: String?
 
     public static let optionKeys = [
         "sub-protocols", "sub-filter",
         "sub-exclude-filter", "sub-rename-pattern",
         "sub-rename-template", "sub-script-b64",
-        "sub-script-timeout",
+        "sub-script-timeout", "sub-dedupe",
     ]
 
     public init(protocols: [String] = [],
@@ -57,7 +80,8 @@ public struct SubscriptionTransform: Equatable, Sendable {
                 renamePattern: String? = nil,
                 renameTemplate: String? = nil,
                 scriptSource: String? = nil,
-                scriptTimeout: TimeInterval? = nil) {
+                scriptTimeout: TimeInterval? = nil,
+                dedupe: Bool = true) {
         self.protocols = protocols
         self.includePattern = includePattern
         self.excludePattern = excludePattern
@@ -68,6 +92,8 @@ public struct SubscriptionTransform: Equatable, Sendable {
         self.scriptTimeoutRaw = scriptTimeout.map {
             $0 == $0.rounded() ? String(Int($0)) : String($0)
         }
+        self.dedupe = dedupe
+        self.dedupeRaw = dedupe ? nil : "false"
     }
 
     /// JS 脚本源码编码为配置行安全的 base64
@@ -116,6 +142,54 @@ public struct SubscriptionTransform: Equatable, Sendable {
         renameTemplate = value("sub-rename-template")
         scriptBase64 = value("sub-script-b64")
         scriptTimeoutRaw = value("sub-script-timeout")
+        dedupeRaw = value("sub-dedupe")
+        // 非法值回退默认开并由 validate 报告，
+        // 不静默关掉去重。
+        dedupe = dedupeRaw.map {
+            !["false", "0", "no", "off"].contains(
+                $0.lowercased())
+        } ?? true
+    }
+
+    /// 节点身份指纹：协议+地址（小写、去尾点/
+    /// IPv6 方括号）+端口+凭据指纹（username/
+    /// password 与全部 options 的 SHA-256）。
+    /// options 计入指纹：sni/ws-path/flow 等
+    /// 传输参数不同即实际路由不同，不算重复
+    /// （宁可漏去重，不误合并）。无地址/端口
+    /// 的节点（DIRECT/REJECT 等）返回 nil，
+    /// 永不参与去重。指纹只进内存索引，
+    /// 不落日志/配置（凭据不以明文出现）。
+    public static func nodeIdentity(
+        _ node: ProxyNode) -> String? {
+        guard node.kind != .direct,
+              node.kind != .reject,
+              var host = node.host?
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased(),
+              !host.isEmpty,
+              let port = node.port
+        else { return nil }
+        if host.hasPrefix("["), host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host = String(host.dropLast())
+        }
+        guard !host.isEmpty else { return nil }
+        var parts = [node.kind.rawValue, host,
+                     String(port), node.username ?? "",
+                     node.password ?? ""]
+        for key in node.options.keys.sorted() {
+            parts.append(
+                "\(key.lowercased())=\(node.options[key] ?? "")")
+        }
+        let digest = SHA256.hash(
+            data: Data(parts.joined(
+                separator: "\u{1}").utf8))
+        return digest.map {
+            String(format: "%02x", $0)
+        }.joined()
     }
 
     /// 是否有声明式过滤/重命名（JS 脚本不算）。
@@ -126,7 +200,7 @@ public struct SubscriptionTransform: Equatable, Sendable {
     }
 
     public var isEmpty: Bool {
-        !hasDeclarative && scriptBase64 == nil
+        !hasDeclarative && scriptBase64 == nil && dedupe
     }
 
     static func normalizedProtocol(_ raw: String) -> String {
@@ -157,6 +231,12 @@ public struct SubscriptionTransform: Equatable, Sendable {
         let known = Set(ProxyNode.Kind.allCasesForTransform)
         for proto in protocols where !known.contains(proto) {
             issues.append("sub-protocols 未知协议：\(proto)")
+        }
+        if let raw = dedupeRaw,
+           !["true", "false", "1", "0", "yes", "no",
+             "on", "off"].contains(raw.lowercased()) {
+            issues.append(
+                "sub-dedupe 应为 true/false：\(raw)")
         }
         if renamePattern != nil, renameTemplate == nil {
             issues.append(

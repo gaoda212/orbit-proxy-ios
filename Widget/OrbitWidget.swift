@@ -206,10 +206,9 @@ enum WidgetGroupParser {
             // 选择已不在成员中（配置改过）时回退首成员，
             // 不展示已不存在的节点名。
             let selected = selections[group.name]
-            let member = (selected != nil
-                    && group.members.contains(selected!))
-                ? selected!
-                : group.members.first ?? "DIRECT"
+            let member = selected.flatMap {
+                group.members.contains($0) ? $0 : nil
+            } ?? group.members.first ?? "DIRECT"
             return resolveMember(member)
         case "url-test", "smart":
             if let best = leafMembers
@@ -228,10 +227,9 @@ enum WidgetGroupParser {
             return firstMember()
         case "subnet", "ssid":
             let fallback = group.options["default"]
-            let member = (fallback != nil
-                    && group.members.contains(fallback!))
-                ? fallback!
-                : group.members.first ?? "DIRECT"
+            let member = fallback.flatMap {
+                group.members.contains($0) ? $0 : nil
+            } ?? group.members.first ?? "DIRECT"
             return resolveMember(member)
         default: // load-balance 等
             return firstMember()

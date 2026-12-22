@@ -181,7 +181,11 @@ final class StreamReader: @unchecked Sendable {
             }
             buffer += chunk
         }
-        let end = buffer.range(of: separator)!.upperBound
+        guard let end = buffer.range(of: separator)?
+            .upperBound else {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "响应头分隔符丢失")
+        }
         let out = Data(buffer[..<end])
         buffer = Data(buffer[end...])
         return out

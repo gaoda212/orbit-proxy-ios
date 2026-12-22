@@ -752,6 +752,8 @@ struct GroupEditorView: View {
     @State private var subExcludeFilter = ""
     @State private var subRenamePattern = ""
     @State private var subRenameTemplate = ""
+    // 合并去重默认开，关时写 sub-dedupe=false。
+    @State private var subDedupe = true
     // JS 脚本转换原文（保存时 base64 进
     // sub-script-b64，见 SubscriptionTransform）。
     @State private var subScriptSource = ""
@@ -911,6 +913,8 @@ struct GroupEditorView: View {
                               text: $subRenameTemplate)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                    Toggle("合并去重（同服务器只留一个）",
+                           isOn: $subDedupe)
                     NavigationLink {
                         SubscriptionScriptEditorView(
                             source: $subScriptSource,
@@ -940,7 +944,11 @@ struct GroupEditorView: View {
                          + "（模板支持 $1 捕获与 {name}/"
                          + "{index}/{protocol}），JS 脚本在"
                          + "声明式转换后运行。留空不转换；"
-                         + "脚本失败保留转换前节点并记日志。")
+                         + "脚本失败保留转换前节点并记日志。"
+                         + "合并去重默认开：多订阅异名同"
+                         + "服务器（协议+地址+端口+凭据）"
+                         + "只留首个；需同服务器多份成员时"
+                         + "关闭。")
                 }
                 Section {
                     TextEditor(text: $extraOptions)
@@ -1016,6 +1024,8 @@ struct GroupEditorView: View {
             group.options["sub-rename-pattern"] ?? ""
         subRenameTemplate =
             group.options["sub-rename-template"] ?? ""
+        subDedupe = SubscriptionTransform(
+            options: group.options).dedupe
         subScriptTimeout =
             group.options["sub-script-timeout"] ?? ""
         if let raw = group.options["sub-script-b64"],
@@ -1074,6 +1084,9 @@ struct GroupEditorView: View {
                 in: .whitespaces)
             if !value.isEmpty { options[key] = value }
         }
+        // 去重默认开：只在关闭时落盘
+        // sub-dedupe=false，配置行保持干净。
+        if !subDedupe { options["sub-dedupe"] = "false" }
         // JS 脚本原文 base64 进组行；已有损坏
         // 脚本且用户未改写/清除时原样保留，
         // 不静默丢弃。超时只随脚本一起保存。
