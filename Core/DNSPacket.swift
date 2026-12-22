@@ -472,12 +472,10 @@ public enum DNSPacket {
         let queryRange = try questionSectionRange(query)
         let rBase = response.startIndex
         let qBase = query.startIndex
-        let responseQuestion = response[
-            (rBase + responseRange.lowerBound)..<
-                (rBase + responseRange.upperBound)]
-        let queryQuestion = query[
-            (qBase + queryRange.lowerBound)..<
-                (qBase + queryRange.upperBound)]
+        let responseSlice = (rBase + responseRange.lowerBound)..<(rBase + responseRange.upperBound)
+        let querySlice = (qBase + queryRange.lowerBound)..<(qBase + queryRange.upperBound)
+        let responseQuestion = response[responseSlice]
+        let queryQuestion = query[querySlice]
         if responseQuestion == queryQuestion,
            response[rBase + 4] == query[qBase + 4],
            response[rBase + 5] == query[qBase + 5] {
