@@ -248,12 +248,17 @@ struct TrafficRuleDetail: Equatable, Sendable {
 /// 运行日志分段（initialSegment=1）。
 struct LogView: View {
     var embedded = false
+    /// 入口名 = 标题：工具页「最近请求」/「日志本」
+    /// 两入口进同一页不同分段，标题随入口。
+    var title = "请求与日志"
     @EnvironmentObject var state: AppState
     @EnvironmentObject var traffic: TrafficState
     @State private var segment: Int
 
-    init(initialSegment: Int = 0, embedded: Bool = false) {
+    init(initialSegment: Int = 0, embedded: Bool = false,
+         title: String = "请求与日志") {
         self.embedded = embedded
+        self.title = title
         _segment = State(initialValue: initialSegment)
     }
     @State private var searchText = ""
@@ -411,7 +416,7 @@ struct LogView: View {
             .onChange(of: logCategoryFilter) { _ in
                 logRenderLimit = OrbitListPaging.nodePageSize
             }
-            .navigationTitle("请求与日志")
+            .navigationTitle(title)
             .searchable(text: $searchText,
                         prompt: segment == 0 ? "搜索主机、策略或规则" : "搜索运行日志")
             .toolbar {

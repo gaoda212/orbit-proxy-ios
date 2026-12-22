@@ -332,6 +332,9 @@ public final class NetworkInfoProvider: @unchecked Sendable {
                 self.lock.unlock()
             }
             SharedConfig.saveNetworkSnapshot(updated)
+            // Wi-Fi 时间线：只记网络身份变化（store 内
+            // 去重，两进程重复调用不重复落条）。
+            WifiTimelineStore.record(updated)
             if network == nil {
                 OrbitLog.debug(
                     .system,

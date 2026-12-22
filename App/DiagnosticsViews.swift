@@ -85,6 +85,8 @@ struct ConnectionStats {
 /// 诊断单页：结论与聚合（见文件头去重口径）。
 /// 作为 push 二级页使用（自带 List，不嵌 NavigationStack）。
 struct DiagnosticsView: View {
+    /// 入口名 = 标题（工具页入口「网络诊断」）。
+    var title = "网络诊断"
     @EnvironmentObject var state: AppState
     @EnvironmentObject var traffic: TrafficState
     @EnvironmentObject var liveRate: LiveRateState
@@ -170,7 +172,7 @@ struct DiagnosticsView: View {
         .onChange(of: isScrolling) { scrolling in
             if !scrolling { refresh() }
         }
-        .navigationTitle("诊断")
+        .navigationTitle(title)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { refresh(forceHeavy: true) } label: {
@@ -259,17 +261,7 @@ struct DiagnosticsView: View {
                     systemImage: "arrow.triangle.branch",
                     tint: OrbitTheme.accent)
             }
-            NavigationLink {
-                TemporaryRulesEditorView()
-            } label: {
-                OrbitToolLinkRow(
-                    title: "临时规则",
-                    subtitle: temporaryRuleCount > 0
-                        ? "\(temporaryRuleCount) 条生效中"
-                        : "1 分钟–24 小时，到期自动失效",
-                    systemImage: "clock.badge",
-                    tint: .orange)
-            }
+            // 临时规则主入口在工具一级页（当前会话组），诊断页不重复。
             NavigationLink {
                 RuleHitCountsView()
             } label: {
@@ -292,7 +284,7 @@ struct DiagnosticsView: View {
                     systemImage: "network",
                     tint: .teal)
             }
-            // 实时流量与抓包主入口在工具一级页，诊断页不重复。
+            // 实时统计主入口在工具一级页，诊断页不重复。
         } header: {
             OrbitSectionHeader(title: "路由与规则工具",
                                systemImage: "wrench.and.screwdriver",

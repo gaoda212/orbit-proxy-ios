@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 实时流量与抓包页（工具 > 实时流量与抓包）：
+/// 实时统计页（工具 > 当前会话 > 实时统计）：
 /// 隧道侧逐包/逐流统计快照 + L3 pcap 抓包开关/
 /// 环形缓冲状态/导出分享。数据经 App Group 文件
 /// 1 秒节流发布（Core/PacketCapture.swift），本页
@@ -10,6 +10,9 @@ import SwiftUI
 /// IP 包，系统 HTTP 代理路径不在内；字节含 IP/
 /// 传输层包头，与请求记录的载荷累计不同。
 struct PacketCaptureView: View {
+    /// 入口名 = 标题（工具页入口「实时统计」；
+    /// 页内含逐流统计与 L3 抓包控制）。
+    var title = "实时统计"
     @EnvironmentObject var vpn: VPNManager
 
     @State private var snapshot: LiveTrafficSnapshot?
@@ -39,7 +42,7 @@ struct PacketCaptureView: View {
             exportSection
         }
         .orbitListStyle(accent: .orange)
-        .navigationTitle("实时流量与抓包")
+        .navigationTitle(title)
         .task {
             loadSettings()
             while !Task.isCancelled {
