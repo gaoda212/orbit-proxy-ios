@@ -219,10 +219,11 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
             }
             status = SSLHandshake(ctx)
             if status == noErr {
-                var protocols: CFArray?
+                var protocols: Unmanaged<CFArray>?
                 if SSLCopyALPNProtocols(
                     ctx, &protocols) == noErr,
-                   let list = protocols as? [String],
+                   let list = protocols?.takeRetainedValue()
+                    as? [String],
                    list.count == 1 {
                     negotiatedALPN = list.first
                 }

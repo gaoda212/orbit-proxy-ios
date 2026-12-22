@@ -35,7 +35,7 @@ public enum PacketDirection: String, Codable {
 
 /// IP 包头解析结果（只解析到传输层端口，不验校验和，
 /// 抓包/统计口径与原始包一致）。
-public struct ParsedIPPacket: Equatable {
+public struct FlowPacketHeader: Equatable {
     public let version: Int
     public let proto: UInt8
     public let source: String
@@ -72,7 +72,7 @@ public enum IPFlowParser {
     /// 分片非首片无端口（记 0）；IPv6 扩展头链
     /// 最多走 8 个，ESP/未知扩展头停在该协议号。
     public static func parse(_ packet: Data)
-        -> ParsedIPPacket? {
+        -> FlowPacketHeader? {
         guard let first = packet.first else { return nil }
         switch first >> 4 {
         case 4: return parseIPv4(packet)
@@ -98,7 +98,7 @@ public enum IPFlowParser {
     }
 
     private static func parseIPv4(_ packet: Data)
-        -> ParsedIPPacket? {
+        -> FlowPacketHeader? {
         guard packet.count >= 20,
               let first = byte(packet, 0) else { return nil }
         let headerLength = Int(first & 0x0F) * 4
@@ -119,7 +119,7 @@ public enum IPFlowParser {
             destinationPort = uint16(packet,
                                      headerLength + 2)
         }
-        return ParsedIPPacket(
+        return FlowPacketHeader(
             version: 4, proto: proto,
             source: address(12), destination: address(16),
             sourcePort: sourcePort,
@@ -127,7 +127,7 @@ public enum IPFlowParser {
     }
 
     private static func parseIPv6(_ packet: Data)
-        -> ParsedIPPacket? {
+        -> FlowPacketHeader? {
         guard packet.count >= 40,
               var nextHeader = byte(packet, 6) else {
             return nil
@@ -175,7 +175,7 @@ public enum IPFlowParser {
                     destinationPort = uint16(packet,
                                              offset + 2)
                 }
-                return ParsedIPPacket(
+                return FlowPacketHeader(
                     version: 6, proto: nextHeader,
                     source: address(8),
                     destination: address(24),
@@ -184,7 +184,7 @@ public enum IPFlowParser {
             }
             guard offset <= packet.count else { return nil }
         }
-        return ParsedIPPacket(
+        return FlowPacketHeader(
             version: 6, proto: nextHeader,
             source: address(8), destination: address(24),
             sourcePort: 0, destinationPort: 0)

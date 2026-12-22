@@ -763,7 +763,7 @@ final class UDPRelay {
             bump { $0.unsupportedDropped += 1 }
             markUnsupported(flow)
             let candidateNames = candidates
-                .map(\.name).joined(separator: ",")
+                .map { $0.name }.joined(separator: ",")
             logger.log(category: "session-create",
                        "UDP 会话创建全部失败 -> "
                        + "\(targetHost):\(segment.destinationPort)"
