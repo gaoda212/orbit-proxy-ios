@@ -127,7 +127,7 @@ pub struct NodeConfig {
     pub ech: bool,
     #[serde(default)]
     pub ech_config_list: String,
-    /// TUIC reduce-rtt / 0-RTT early data。
+    /// TUIC reduce-rtt / ShadowQUIC 0-RTT early data。
     #[serde(default)]
     pub zero_rtt: bool,
     /// TUIC UDP 模式："native"（QUIC datagram，默认）或
@@ -141,9 +141,9 @@ pub struct NodeConfig {
     /// Snell PSK（原始 UTF-8，不做 base64 解码）。
     #[serde(default)]
     pub psk: String,
-    /// Snell version：4/5 同线格式；6 为实验性（default
-    /// 外层整形无公开可复现规范，以 v5 整形帧尽力兼容、
-    /// 未与真实 v6 服务端实测，见 snell.rs 文件头）。
+    /// Snell version：4/5 同线格式；6 为 PSK 派生 profile
+    /// 整形（已与官方 snell-server v6.0.0 实测互通，
+    /// 见 snell.rs 文件头与 docs/snell-v6.md）。
     /// 缺省 0 视为未声明。
     #[serde(default)]
     pub snell_version: u32,
@@ -159,6 +159,12 @@ pub struct NodeConfig {
     /// Snell v6 mode：default/unshaped/unsafe-raw（仅 v6）。
     #[serde(default)]
     pub mode: String,
+    /// Snell userkey（多用户服务端用户密钥，mihomo/sing-box/
+    /// Stash 同名字段；Surge 手册无此参数）：作请求头
+    /// ClientID 原样发送（UTF-8，≤255B，空=不发送，
+    /// clientID_len=0）。psk 仍是传输共享密钥，两者独立。
+    #[serde(default)]
+    pub userkey: String,
     /// tfo：TCP Fast Open（拨号 socket 尝试开启，失败回退普通连接）。
     #[serde(default)]
     pub tfo: bool,
@@ -554,6 +560,17 @@ impl NodeConfig {
                 if self.psk.is_empty() {
                     return Err("snell 节点缺少 psk".into());
                 }
+                // userkey 作 ClientID 发送，长度字段 1B：
+                // 超 255B 明确报错，不截断（截断会静默变成
+                // 另一个用户）。v4/v5/v6 请求头均有 ClientID
+                // 字段（sing-box v5 多用户亦用），不按版本拒绝；
+                // mihomo 限 v6 是其配置策略，非线格式限制。
+                if self.userkey.len() > 255 {
+                    return Err(format!(
+                        "snell userkey 须为至多 255 字节（实际 {} 字节）",
+                        self.userkey.len()
+                    ));
+                }
                 match self.snell_version {
                     4 | 5 => {
                         if !self.mode.is_empty() {
@@ -578,10 +595,9 @@ impl NodeConfig {
                         }
                     }
                     6 => {
-                        // v6 实验性：PSK 长度、无 obfs、mode 三值
-                        // 在此校验；default 外层整形无公开可复现
-                        // 规范，连接以 v5 整形帧尽力兼容、未与
-                        // 真实 v6 服务端实测（见 snell.rs）。
+                        // v6：PSK 长度、无 obfs、mode 三值在此
+                        // 校验（已与官方 snell-server v6.0.0
+                        // 实测互通，见 docs/snell-v6.md）。
                         if self.psk.len() > 255 {
                             return Err("snell v6 psk 须为 12-255 字节".into());
                         }
@@ -604,13 +620,13 @@ impl NodeConfig {
                     }
                     0 => {
                         return Err(
-                            "snell 节点缺少 version（Surge 缺省 v1，本实现 v4/v5 可连接、v6 实验性尽力兼容未实测，请显式声明 version=5）"
+                            "snell 节点缺少 version（Surge 缺省 v1，本实现支持 version=4/5/6，请显式声明）"
                                 .into(),
                         )
                     }
                     other => {
                         return Err(format!(
-                            "snell version={other} 未实现（v1-v3 旧线格式未实现，支持 version=4/5，v6 实验性尽力兼容未实测）"
+                            "snell version={other} 未实现（v1-v3 旧线格式未实现，支持 version=4/5/6）"
                         ))
                     }
                 }
@@ -921,12 +937,7 @@ impl NodeConfig {
                         ));
                     }
                 }
-                if self.zero_rtt {
-                    return Err(
-                        "shadowquic zero-rtt 未实现（JLS 客户端不发 PSK/0-RTT），请关闭 zero-rtt"
-                            .into(),
-                    );
-                }
+                // zero-rtt：PSK 票据恢复 + 0-RTT early data（shadowquic.rs）。
             }
             ProtocolKind::Socks5 | ProtocolKind::Http => {}
             // 直连类内置策略前置：仅 bind_ip 语义，无协议参数。

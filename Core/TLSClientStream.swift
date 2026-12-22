@@ -38,6 +38,10 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
     private let skipCertVerify: Bool
     private let alpn: [String]
     private let clientIdentity: SecIdentity?
+    /// 握手上限秒：对端黑洞（无握手确认协议首字节
+    /// 前死亡）时不无限挂起，MITM smart 候选 retry
+    /// 靠它换下一个候选。
+    private let handshakeTimeout: TimeInterval
     private var context: SSLContext?
     private let sslQueue = DispatchQueue(label: "orbit.tlsclient")
     // 内层字节泵：后台 Task 把 inner 数据灌入缓冲，SSL 读回调阻塞取用。
@@ -51,7 +55,8 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
     init(inner: any ByteStream, serverName: String?,
          skipCertVerify: Bool = false, alpn: [String] = ["http/1.1"],
          clientIdentity: SecIdentity? = nil,
-         verifyName: String? = nil, pinSHA256: String? = nil) {
+         verifyName: String? = nil, pinSHA256: String? = nil,
+         handshakeTimeout: TimeInterval = 15) {
         self.inner = inner
         self.serverName = serverName
         self.verifyName = verifyName
@@ -59,6 +64,7 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
         self.skipCertVerify = skipCertVerify
         self.alpn = alpn
         self.clientIdentity = clientIdentity
+        self.handshakeTimeout = handshakeTimeout
     }
 
     /// 建立 TLS（握手含证书校验）。失败抛错并取消内层连接。
@@ -200,7 +206,13 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
             }
         }
         _ = SSLSetSessionOption(ctx, .breakOnServerAuth, true)
+        let deadline = Date().addingTimeInterval(
+            max(1, handshakeTimeout))
         while true {
+            if Date() > deadline {
+                throw TLSError.context(
+                    "TLS 握手超时（\(Int(handshakeTimeout))s）")
+            }
             status = SSLHandshake(ctx)
             if status == noErr { return }
             if status == OSStatus(-9803) { continue }  // errSSLWouldBlock

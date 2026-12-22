@@ -4,7 +4,7 @@ import CryptoKit
 /// 本地 API 分发（$httpAPI、回环 HTTP 服务、App↔Tunnel
 /// 跨进程 RPC 共用同一 dispatch，保证三条路径行为一致）。
 /// 路径参照 Surge HTTP API 公开文档；Mac 专属端点
-/// （system_proxy/enhanced_mode/配置切换等）返回 501
+/// （system_proxy/enhanced_mode）返回 501
 /// 说明平台限制，未知端点 404，不假装成功。
 ///
 /// 跨进程：App 侧经 LocalAPIRPC（App Group 邮箱文件 +
@@ -174,6 +174,67 @@ public enum LocalAPI {
             }
             reload()
             return .init(status: 200, json: ["ok": true])
+        case ("GET", "/v1/profiles/list"):
+            // iOS 本地多配置库可列（此前误标 Mac 专属 501）。
+            return .init(status: 200, json: Self.profileListJSON(
+                library: SharedConfig.loadProfileLibrary(),
+                fallbackName: SharedConfig.loadProfileLibrary()?
+                    .active?.name ?? "默认配置"))
+        case ("GET", "/v1/profiles/check"),
+             ("POST", "/v1/profiles/check"):
+            // 校验指定配置（body.profile 文本 / body.name
+            // 库内配置 / 缺省当前生效配置），只报告不切换。
+            let text: String
+            if let raw = body["profile"] as? String {
+                text = raw
+            } else if let name = (body["name"] as? String)
+                        ?? query["name"] {
+                guard let stored = SharedConfig
+                    .loadProfileLibrary()?.profiles.first(
+                        where: { $0.name == name }) else {
+                    return .init(status: 404, json: [
+                        "error": "配置不存在：\(name)"])
+                }
+                text = stored.text
+            } else {
+                text = SharedConfig.effectiveProfileText()
+            }
+            return .init(status: 200,
+                         json: Self.profileCheckJSON(text: text))
+        case ("POST", "/v1/profiles/switch"):
+            // 切换激活配置：写配置库 + 同步激活文本，
+            // 隧道上下文在场时立即热重载；无上下文时
+            // 如实回 reloaded=false（下次启动生效），
+            // 不假装已生效。目标以 name 或 id 指定。
+            guard var library = SharedConfig
+                .loadProfileLibrary() else {
+                return .init(status: 404, json: [
+                    "error": "本地配置库为空，无可切换配置"])
+            }
+            let targetName = (body["name"] as? String)
+                ?? (body["profile"] as? String) ?? query["name"]
+            let targetID = body["id"] as? String
+            guard let target = library.profiles.first(where: {
+                (targetID != nil && $0.id == targetID)
+                    || (targetName != nil
+                        && $0.name == targetName)
+            }), let activated = library.activate(id: target.id)
+            else {
+                return .init(status: 404, json: [
+                    "error": "配置不存在："
+                        + (targetName ?? targetID ?? "")])
+            }
+            SharedConfig.saveProfileLibrary(library)
+            SharedConfig.saveProfileText(activated.text)
+            let reloaded = effectiveContext?.reloadProfile != nil
+            effectiveContext?.reloadProfile?()
+            LocalAPIExtra.recordEvent(
+                "profiles",
+                message: "switch name=\(activated.name)")
+            return .init(status: 200, json: [
+                "ok": true, "name": activated.name,
+                "reloaded": reloaded,
+            ])
         case ("GET", "/v1/policies"):
             var json: [String: Any] = [
                 "proxies": profile.proxies.map(\.name),
@@ -886,11 +947,11 @@ public enum LocalAPI {
                 ruleEngine: ruleEngine,
                 context: effectiveContext)
         default:
+            // 真桌面专属（系统代理开关/增强模式）；
+            // profiles/list|check|switch 已在上方实现。
             let macOnly = [
                 "/v1/features/system_proxy",
                 "/v1/features/enhanced_mode",
-                "/v1/profiles/switch", "/v1/profiles/list",
-                "/v1/profiles/check",
             ]
             if macOnly.contains(cleanPath) {
                 return .init(status: 501, json: [
@@ -901,6 +962,48 @@ public enum LocalAPI {
                 "error": "端点未实现：\(method) \(cleanPath)",
             ])
         }
+    }
+
+    /// profiles/list 响应体（纯函数，库为空时只报
+    /// 当前名一份，不编造其它配置）。
+    static func profileListJSON(library: ProfileLibrary?,
+                                fallbackName: String)
+        -> [String: Any] {
+        guard let library else {
+            return ["profiles": [fallbackName],
+                    "active": fallbackName,
+                    "items": [["name": fallbackName,
+                               "active": true]]]
+        }
+        return [
+            "profiles": library.profiles.map(\.name),
+            "active": library.active?.name ?? fallbackName,
+            "items": library.profiles.map { stored in
+                ["name": stored.name, "id": stored.id,
+                 "active": stored.id == library.activeID,
+                 "managed": stored.sourceURL != nil]
+                    as [String: Any]
+            },
+        ]
+    }
+
+    /// profiles/check 响应体：解析校验报告（错误/
+    /// 警告分级），ok = 无 error 级问题。
+    static func profileCheckJSON(text: String) -> [String: Any] {
+        let result = SurgeParser.parse(text)
+        let issues = result.issues.map { issue in
+            ["level": issue.level == .error
+                ? "error" : "warning",
+             "message": issue.message] as [String: Any]
+        }
+        return [
+            "ok": !result.issues.contains {
+                $0.level == .error },
+            "issues": issues,
+            "proxies": result.profile.proxies.count,
+            "groups": result.profile.groups.count,
+            "rules": result.profile.rules.count,
+        ]
     }
 
     private static func tunnelUnavailable(_ action: String)

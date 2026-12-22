@@ -39,6 +39,15 @@
 //! 明文 payload，三 mode 零记录均无 payload seal。
 //! 与官方 snell-server v6.0.0 的本地实测结果见
 //! docs/interop-testing.md。
+//!
+//! userkey / ClientID：Surge 手册无此客户端参数；
+//! mihomo（v6）、sing-box、Stash 的 `userkey`（Clash
+//! `user-key`）为多用户服务端分配的用户密钥，作请求头
+//! ClientID 原样发送（UTF-8，≤255B），psk 仍是传输
+//! 共享密钥。TCP connect/connect-v2 与 UDP-over-TCP
+//! 请求头均携带；空 userkey 发送 clientID_len=0，
+//! 与此前行为一致。官方 snell-server 为单 PSK 服务端，
+//! 带 userkey 连接的实测结果见 docs/interop-testing.md。
 
 use std::sync::Arc;
 
@@ -405,12 +414,26 @@ impl FrameDecoder {
     }
 }
 
-/// 请求头：[0x01, cmd, clientID_len=0, (hostlen, host, port_be)?]
+/// 请求头：[0x01, cmd, clientID_len, clientID,
+/// (hostlen, host, port_be)?]。client_id 为 userkey 的
+/// UTF-8 字节（空=clientID_len 0）；超 255B 明确报错
+/// 不截断（config 校验另有同口径防御）。
 pub fn request_header(
     cmd: u8,
+    client_id: &[u8],
     host: Option<(&str, u16)>,
 ) -> Result<Vec<u8>, String> {
-    let mut out = vec![0x01, cmd, 0];
+    if client_id.len() > 255 {
+        return Err(format!(
+            "snell userkey 须为至多 255 字节（实际 {} 字节）",
+            client_id.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(3 + client_id.len() + 32);
+    out.push(0x01);
+    out.push(cmd);
+    out.push(client_id.len() as u8);
+    out.extend_from_slice(client_id);
     if let Some((host, port)) = host {
         let hb = host.as_bytes();
         if hb.is_empty() || hb.len() > 255 {
@@ -2568,7 +2591,11 @@ pub async fn connect_stream(
     target_port: u16,
 ) -> Result<SnellStream, String> {
     let cmd = if cfg.reuse { CMD_CONNECT_V2 } else { CMD_CONNECT };
-    let header = request_header(cmd, Some((target_host, target_port)))?;
+    let header = request_header(
+        cmd,
+        cfg.userkey.as_bytes(),
+        Some((target_host, target_port)),
+    )?;
     open_stream(cfg, cfg.port, &header, true).await
 }
 
@@ -2673,7 +2700,11 @@ pub async fn run_tcp(
 ) {
     let result = async {
         let cmd = if cfg.reuse { CMD_CONNECT_V2 } else { CMD_CONNECT };
-        let header = request_header(cmd, Some((&target_host, target_port)))?;
+        let header = request_header(
+            cmd,
+            cfg.userkey.as_bytes(),
+            Some((&target_host, target_port)),
+        )?;
         let mut stream = if cfg.reuse {
             match pool_take(&cfg) {
                 Some(mut pooled) => {
@@ -2850,7 +2881,8 @@ pub async fn run_udp(
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) {
     let result = async {
-        let header = request_header(CMD_UDP, None)?;
+        let header =
+            request_header(CMD_UDP, cfg.userkey.as_bytes(), None)?;
         let port = if cfg.udp_port != 0 { cfg.udp_port } else { cfg.port };
         let mut stream = open_stream(&cfg, port, &header, false).await?;
         sink(conn_id, Event::Connected);
@@ -3334,6 +3366,74 @@ mod v6_tests {
             cfg.reuse = true;
             assert!(ensure_connectable(&cfg).is_ok(), "{mode}");
         }
+    }
+
+    #[test]
+    fn userkey_client_id_in_request_header() {
+        // 空 userkey：clientID_len=0，与此前线格式一致。
+        let empty = request_header(
+            CMD_CONNECT,
+            b"",
+            Some(("example.com", 443)),
+        )
+        .unwrap();
+        assert_eq!(
+            empty,
+            [vec![0x01, CMD_CONNECT, 0, 11],
+             b"example.com".to_vec(),
+             443u16.to_be_bytes().to_vec()]
+            .concat()
+        );
+        // 非空：[0x01, cmd, len, userkey, hostlen, host, port]。
+        let key = "user-key-placeholder";
+        for cmd in [CMD_CONNECT, CMD_CONNECT_V2] {
+            let header = request_header(
+                cmd,
+                key.as_bytes(),
+                Some(("example.com", 443)),
+            )
+            .unwrap();
+            assert_eq!(header[0], 0x01);
+            assert_eq!(header[1], cmd);
+            assert_eq!(header[2] as usize, key.len());
+            assert_eq!(&header[3..3 + key.len()], key.as_bytes());
+            assert_eq!(header[3 + key.len()], 11);
+        }
+        // UDP 请求头无 host 段，ClientID 同样携带。
+        let udp = request_header(CMD_UDP, key.as_bytes(), None).unwrap();
+        assert_eq!(udp.len(), 3 + key.len());
+        assert_eq!(udp[1], CMD_UDP);
+        // 255B 上限：恰好放行、超限明确报错不截断。
+        assert!(request_header(CMD_CONNECT, &[b'k'; 255], None).is_ok());
+        let err = request_header(CMD_CONNECT, &[b'k'; 256], None)
+            .unwrap_err();
+        assert!(err.contains("255"), "{err}");
+    }
+
+    #[test]
+    fn userkey_config_validate() {
+        // JSON userkey 字段解析 + 校验：v4/v5/v6 均可，
+        // 超 255B 拒绝（多字节按 UTF-8 字节计）。
+        for version in [4, 5, 6] {
+            let json = format!(
+                r#"{{"protocol":"snell","host":"127.0.0.1",
+                    "port":8443,"psk":"placeholder-psk-16",
+                    "snell_version":{version},
+                    "userkey":"user-key-placeholder"}}"#
+            );
+            let cfg: NodeConfig =
+                serde_json::from_str(&json).unwrap();
+            assert_eq!(cfg.userkey, "user-key-placeholder");
+            assert!(cfg.validate().is_ok(), "v{version}");
+        }
+        let mut cfg = v6_cfg("default", "placeholder-psk-16", "");
+        cfg.userkey = "k".repeat(256);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("userkey"), "{err}");
+        cfg.userkey = "用".repeat(85); // 255B
+        assert!(cfg.validate().is_ok());
+        cfg.userkey = "用".repeat(86); // 258B
+        assert!(cfg.validate().is_err());
     }
 
 }

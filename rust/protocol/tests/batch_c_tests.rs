@@ -18,7 +18,8 @@ fn snell_frame_roundtrip_fragmented() {
     let psk = b"test-psk-placeholder";
     let mut enc = FrameEncoder::with_salt(psk, [7u8; 16]).unwrap();
     let mut dec = FrameDecoder::new(psk);
-    let header = request_header(CMD_CONNECT, Some(("example.com", 443))).unwrap();
+    let header =
+        request_header(CMD_CONNECT, b"", Some(("example.com", 443))).unwrap();
     assert_eq!(header[0], 0x01);
     assert_eq!(header[1], CMD_CONNECT);
     assert_eq!(header[2], 0);

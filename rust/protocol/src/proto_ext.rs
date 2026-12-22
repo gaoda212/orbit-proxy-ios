@@ -1169,7 +1169,11 @@ fn vmess_legacy_iv(timestamp: u64) -> [u8; 16] {
 }
 
 /// legacy 请求头：auth(16) || AES-128-CFB(instruction)，
-/// auth=HMAC-MD5(alterUUID, ts_be64)，key=CmdKey(alterUUID)，
+/// auth=HMAC-MD5(alterUUID, ts_be64)，key=CmdKey(主 UUID)
+/// （不是 alter UUID：2026-12-22 与真实 v2ray-core
+/// 5.41.0 互通抓包核对，auth 用 alter UUID、指令段
+/// key 恒为 CmdKey(主 UUID)；此前用 CmdKey(alter)
+/// 被服务端以 userHash tainted 拒绝），
 /// iv=MD5(ts_be64 ×4)。
 pub fn vmess_legacy_request_header(
     uuid: &[u8; 16],
@@ -1185,7 +1189,7 @@ pub fn vmess_legacy_request_header(
     let mut out =
         hmac_md5(&alter, &timestamp.to_be_bytes()).to_vec();
     let mut cipher = AesCfb128::new(
-        &vmess_cmd_key(&alter),
+        &vmess_cmd_key(uuid),
         &vmess_legacy_iv(timestamp),
     )?;
     out.extend_from_slice(&cipher.encrypt(instruction));
@@ -1212,8 +1216,10 @@ pub fn vmess_legacy_open_request_header(
             if hmac_md5(candidate, &ts.to_be_bytes()).as_slice()
                 == &wire[..16]
             {
+                // 指令段 key 恒为 CmdKey(主 UUID)，
+                // 与 auth 命中的 alter 候选无关（见上）。
                 let mut cipher = AesCfb128::new(
-                    &vmess_cmd_key(candidate),
+                    &vmess_cmd_key(uuid),
                     &vmess_legacy_iv(ts),
                 )?;
                 return Ok(cipher

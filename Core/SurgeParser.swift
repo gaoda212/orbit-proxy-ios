@@ -1037,6 +1037,22 @@ public enum SurgeParser {
                     issues.append(.init(level: .warning, line: lineNo,
                         message: "\(name) snell 未声明 version（Surge 缺省 v1，本实现需显式 version=4/5/6）"))
                 }
+                // userkey（多用户用户密钥，作 ClientID 发送；
+                // Surge 手册无此参数，mihomo/sing-box 同名，
+                // Clash 写 user-key）：别名归一为 userkey，
+                // 超 255B 明确报错不截断。
+                if options["userkey"] == nil {
+                    options["userkey"] = options["user-key"]
+                        ?? options["user_key"]
+                }
+                options["user-key"] = nil
+                options["user_key"] = nil
+                if let userkey = options["userkey"],
+                   userkey.utf8.count > 255 {
+                    issues.append(.init(level: .error, line: lineNo,
+                        message: "\(name) snell userkey 须为至多 255 字节（实际 \(userkey.utf8.count) 字节）"))
+                    return nil
+                }
             }
             if typeStr == "trusttunnel" || typeStr == "trust-tunnel" {
                 if (user ?? "").isEmpty {
@@ -1436,7 +1452,7 @@ public enum SurgeParser {
         var options: [String: String] = [:]
         var conditions: [String: String] = [:]
         var conditionOrder: [String] = []
-        let parameterKeys: Set<String> = [
+        var parameterKeys: Set<String> = [
             "url", "test-url", "interval", "policy-path", "update-interval",
             "timeout", "tolerance", "persistent", "policy-regex-filter",
             "policy-regex-exclude-filter", "external-policy-regex-filter",
@@ -1446,6 +1462,11 @@ public enum SurgeParser {
             "include-other-group", "external-policy-modifier",
             "external-policy-name-prefix",
         ]
+        // 订阅转换 sub-* 是组参数而非 subnet 条件，
+        // 否则 subnet 组带 policy-path 时会被误当
+        // 条件=策略名吞掉。
+        parameterKeys.formUnion(
+            SubscriptionTransform.optionKeys)
         for part in parts.dropFirst() {
             let p = unquote(part)
             if let e = p.firstIndex(of: "=") {

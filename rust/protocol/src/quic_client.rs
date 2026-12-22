@@ -1739,6 +1739,8 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
             cfg.username.clone(),
             cfg.password.clone(),
             alpn,
+            cfg.zero_rtt,
+            format!("{}:{}", cfg.host, cfg.port),
         );
         let mut client =
             quinn::ClientConfig::new(Arc::new(crypto));

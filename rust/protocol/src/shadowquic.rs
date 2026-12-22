@@ -18,16 +18,35 @@
 //! rustls-jls/quinn-jls 第二套 fork 栈。套件只提供
 //! AES-128-GCM-SHA256 / AES-256-GCM-SHA384（header
 //! protection 复用 shadowsocks 的 AES 单块实现），
-//! 密钥交换只提供 X25519；不做 0-RTT/PSK 恢复、
-//! HelloRetryRequest 明确失败（JLS 认证路径不允许
-//! HRR，服务端选了未提供 key_share 的组即报错）。
+//! 密钥交换首发 X25519+secp256r1+secp384r1 三组
+//! key_share（与 rustls 客户端同形）：官方 JLS 服务端
+//! 明确拒绝已认证连接的 HelloRetryRequest（转上游
+//! 伪装，0.4.16 自搭强制 HRR 实测），故不能靠 HRR
+//! 补份额，三组份额齐备使服务端任一偏好组都无需
+//! HRR。客户端仍实现 RFC 8446 HRR 处理（其他 JLS
+//! 实现可能发出）：重发 ClientHello（新 fake random、
+//! cookie 回带、transcript 换 synthetic message_hash、
+//! PSK 报价保留并重算 binder、early_data 移除；HRR
+//! 本身 random 为固定魔数不做 JLS 校验，最终
+//! ServerHello 仍必须 JLS 校验通过才代理，不降级）。
+//! 选已提供 share 的组/未声明组/二次 HRR 明确失败。
+//! 0-RTT（zero-rtt=true 时）：NewSessionTicket 存入
+//! 进程级票据缓存（按节点+凭据哈希键控、单次使用、
+//! 上限 32 张），下次连接发 PSK + early_data 扩展与
+//! 0-RTT keys（quinn into_0rtt）；JLS auth_data 口径
+//! 与官方一致：random 与 PSK binders 均置零后算 fake
+//! random，binder 再按 RFC 8446 对含 fake random 的
+//! partial ClientHello 计算。服务端拒绝 early data
+//! 时 quinn 自动以 1-RTT 重传流数据。票据仅在
+//! max_early_data_size=0xffffffff（QUIC 口径）时存。
 //! EncryptedExtensions/Certificate/CertificateVerify
 //! 只解析跳过（JLS 成功替代证书链信任），Finished
 //! 必须校验通过。
 
 use std::any::Any;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::AesGcm;
@@ -117,6 +136,117 @@ fn is_illegal_fake_random(random: &[u8; 32]) -> bool {
         [0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C],
     ];
     SUFFIXES.iter().any(|s| &random[24..] == s)
+}
+
+// MARK: - 0-RTT 会话票据缓存（进程级）
+
+const GROUP_X25519: u16 = 0x001D;
+const GROUP_SECP256R1: u16 = 0x0017;
+const GROUP_SECP384R1: u16 = 0x0018;
+/// RFC 8446 HelloRetryRequest 固定 random。
+const HRR_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D,
+    0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16,
+    0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8,
+    0x33, 0x9C,
+];
+/// 票据缓存上限（隧道内存约束：每张票据+参数 < 数 KB）。
+const MAX_STORED_TICKETS: usize = 32;
+
+struct StoredTicket {
+    ticket: Vec<u8>,
+    /// 由 resumption_master_secret 派生的 PSK。
+    psk: Vec<u8>,
+    cipher: Cipher,
+    age_add: u32,
+    lifetime_secs: u32,
+    received: Instant,
+    peer_params: TransportParameters,
+}
+
+static TICKET_STORE: Mutex<Vec<(String, StoredTicket)>> =
+    Mutex::new(Vec::new());
+
+/// 票据键：节点作用域（host:port）+ username + SNI +
+/// password 哈希。密码变更即换键，旧票据不会被误用；
+/// 明文密码不进缓存键。
+fn ticket_store_key(
+    scope: &str,
+    username: &str,
+    server_name: &str,
+    password: &str,
+) -> String {
+    let digest = Sha256::digest(password.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    format!("{scope}\0{username}\0{server_name}\0{hex}")
+}
+
+/// 取票据（单次使用：取出即删，防重放/关联）；过期
+/// 票据顺带清理。lifetime 上限 7 天（RFC 8446）。
+fn take_ticket(key: &str) -> Option<StoredTicket> {
+    let mut store = TICKET_STORE.lock().unwrap();
+    store.retain(|(_, t)| {
+        t.received.elapsed()
+            < Duration::from_secs(t.lifetime_secs.min(7 * 86400) as u64)
+    });
+    let pos = store.iter().position(|(k, _)| k == key)?;
+    Some(store.remove(pos).1)
+}
+
+fn store_ticket(key: String, ticket: StoredTicket) {
+    let mut store = TICKET_STORE.lock().unwrap();
+    store.retain(|(k, _)| k != &key);
+    store.push((key, ticket));
+    while store.len() > MAX_STORED_TICKETS {
+        store.remove(0);
+    }
+}
+
+/// PSK 报价（ClientHello pre_shared_key 扩展内容）。
+#[derive(Clone)]
+struct PskOffer {
+    ticket: Vec<u8>,
+    obfuscated_age: u32,
+    binder_len: usize,
+}
+
+/// 已报价 PSK 的密钥调度材料。
+struct OfferedPsk {
+    cipher: Cipher,
+    early_secret: Vec<u8>,
+    offer: PskOffer,
+}
+
+/// 用 early_secret 对 partial ClientHello 算 binder 并
+/// 填入。transcript_prefix 为 HRR 时的 synthetic
+/// message_hash + HRR（普通连接为空）。
+fn fill_psk_binder(
+    message: &mut [u8],
+    binder_range: (usize, usize),
+    cipher: Cipher,
+    early_secret: &[u8],
+    transcript_prefix: &[u8],
+) {
+    let binder_key = cipher.derive_secret(
+        early_secret,
+        "res binder",
+        &cipher.empty_hash(),
+    );
+    // partial ClientHello：排除 binders 向量（含其长度
+    // 字段与 binder 长度字节）。
+    let partial_end = binder_range.0 - 3;
+    let mut partial =
+        Vec::with_capacity(transcript_prefix.len() + partial_end);
+    partial.extend_from_slice(transcript_prefix);
+    partial.extend_from_slice(&message[..partial_end]);
+    let binder = cipher.finished_verify_data(
+        &binder_key,
+        &cipher.hash(&partial),
+    );
+    message[binder_range.0..binder_range.1].copy_from_slice(&binder);
 }
 
 // MARK: - 命令层 codec（PROTOCOL.typ）
@@ -369,14 +499,26 @@ pub struct JlsClientConfig {
     username: String,
     password: String,
     alpn: Vec<Vec<u8>>,
+    zero_rtt: bool,
+    /// 票据作用域（host:port），与 username/SNI/密码
+    /// 哈希共同键控 0-RTT 票据缓存。
+    ticket_scope: String,
 }
 
 impl JlsClientConfig {
-    pub fn new(username: String, password: String, alpn: Vec<String>) -> Self {
+    pub fn new(
+        username: String,
+        password: String,
+        alpn: Vec<String>,
+        zero_rtt: bool,
+        ticket_scope: String,
+    ) -> Self {
         Self {
             username,
             password,
             alpn: alpn.into_iter().map(|s| s.into_bytes()).collect(),
+            zero_rtt,
+            ticket_scope,
         }
     }
 }
@@ -397,6 +539,8 @@ impl ClientConfig for JlsClientConfig {
             server_name.to_string(),
             self.alpn.clone(),
             params,
+            self.zero_rtt,
+            &self.ticket_scope,
         )
         .map_err(|_| ConnectError::InvalidServerName(
             server_name.to_string(),
@@ -415,6 +559,99 @@ enum Stage {
     Failed,
 }
 
+/// 临时密钥交换私钥（首发 X25519，HRR 后 EC 组）。
+enum Ephemeral {
+    X25519(x25519_dalek::StaticSecret),
+    Ec(ring::agreement::EphemeralPrivateKey, u16),
+}
+
+impl Ephemeral {
+    fn generate(group: u16) -> Result<(Self, Vec<u8>), String> {
+        match group {
+            GROUP_X25519 => {
+                let secret = x25519_dalek::StaticSecret::from(
+                    <[u8; 32]>::try_from(
+                        crate::random_bytes(32).as_slice(),
+                    )
+                    .expect("32 字节"),
+                );
+                let public =
+                    x25519_dalek::PublicKey::from(&secret);
+                Ok((
+                    Self::X25519(secret),
+                    public.as_bytes().to_vec(),
+                ))
+            }
+            GROUP_SECP256R1 | GROUP_SECP384R1 => {
+                let algorithm = if group == GROUP_SECP256R1 {
+                    &ring::agreement::ECDH_P256
+                } else {
+                    &ring::agreement::ECDH_P384
+                };
+                let private =
+                    ring::agreement::EphemeralPrivateKey::generate(
+                        algorithm,
+                        &ring::rand::SystemRandom::new(),
+                    )
+                    .map_err(|_| {
+                        "shadowquic EC 临时密钥生成失败".to_string()
+                    })?;
+                let public = private
+                    .compute_public_key()
+                    .map_err(|_| {
+                        "shadowquic EC 公钥计算失败".to_string()
+                    })?
+                    .as_ref()
+                    .to_vec();
+                Ok((Self::Ec(private, group), public))
+            }
+            other => Err(format!(
+                "shadowquic 不支持的 key share 组 {other:#06x}"
+            )),
+        }
+    }
+
+    fn agree(self, peer_share: &[u8]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::X25519(secret) => {
+                let peer: [u8; 32] =
+                    peer_share.try_into().map_err(|_| {
+                        "shadowquic X25519 key share 长度不符"
+                            .to_string()
+                    })?;
+                let shared = secret.diffie_hellman(
+                    &x25519_dalek::PublicKey::from(peer),
+                );
+                if shared.as_bytes().iter().all(|b| *b == 0) {
+                    return Err(
+                        "shadowquic X25519 共享密钥为零".into()
+                    );
+                }
+                Ok(shared.as_bytes().to_vec())
+            }
+            Self::Ec(private, group) => {
+                let algorithm = if group == GROUP_SECP256R1 {
+                    &ring::agreement::ECDH_P256
+                } else {
+                    &ring::agreement::ECDH_P384
+                };
+                let peer = ring::agreement::UnparsedPublicKey::new(
+                    algorithm,
+                    peer_share,
+                );
+                ring::agreement::agree_ephemeral(
+                    private,
+                    &peer,
+                    |secret| secret.to_vec(),
+                )
+                .map_err(|_| {
+                    "shadowquic ECDH 共享密钥计算失败".to_string()
+                })
+            }
+        }
+    }
+}
+
 struct JlsSession {
     username: String,
     password: String,
@@ -428,7 +665,27 @@ struct JlsSession {
     /// transcript 全文（CH..当前），hash 按套件现算；
     /// 握手消息总量有界（证书链封顶见 read 路径）。
     transcript: Vec<u8>,
-    ephemeral: x25519_dalek::StaticSecret,
+    ephemeral: Vec<(u16, Ephemeral)>,
+    /// 重发 ClientHello（HRR）所需参数。
+    server_name: String,
+    alpn: Vec<Vec<u8>>,
+    transport_params_bytes: Vec<u8>,
+    session_id: [u8; 32],
+    /// 当前 ClientHello 提供的 key_share 组集合。
+    offered_share_groups: Vec<u16>,
+    hrr_done: bool,
+    hrr_cipher: Option<Cipher>,
+    zero_rtt: bool,
+    ticket_key: String,
+    offered_psk: Option<OfferedPsk>,
+    /// 0-RTT client early traffic secret（套件+secret）。
+    early_traffic: Option<(Cipher, Vec<u8>)>,
+    /// 票据记忆的对端 transport parameters（0-RTT 期
+    /// quinn 必需，握手后以 EE 实值为准）。
+    remembered_params: Option<TransportParameters>,
+    psk_accepted: bool,
+    early_accepted: bool,
+    resumption_master_secret: Vec<u8>,
     cipher: Option<Cipher>,
     client_hs_secret: Vec<u8>,
     server_hs_secret: Vec<u8>,
@@ -452,27 +709,97 @@ impl JlsSession {
         server_name: String,
         alpn: Vec<Vec<u8>>,
         params: &TransportParameters,
+        zero_rtt: bool,
+        ticket_scope: &str,
     ) -> Result<Self, String> {
         if server_name.is_empty()
             || server_name.parse::<std::net::IpAddr>().is_ok()
         {
             return Err("shadowquic SNI 须为伪装域名".into());
         }
-        let ephemeral = x25519_dalek::StaticSecret::from(
-            <[u8; 32]>::try_from(crate::random_bytes(32).as_slice())
-                .expect("32 字节"),
+        let ticket_key = ticket_store_key(
+            ticket_scope,
+            &username,
+            &server_name,
+            &password,
         );
-        let public = x25519_dalek::PublicKey::from(&ephemeral);
+        // 0-RTT：有未过期票据才报价 PSK + early data；
+        // 无票据普通 1-RTT 握手（into_0rtt 自然失败回退）。
+        let stored = if zero_rtt {
+            take_ticket(&ticket_key)
+        } else {
+            None
+        };
+        let (offered_psk, remembered_params) = match stored {
+            Some(ticket) => {
+                let age_ms =
+                    ticket.received.elapsed().as_millis() as u64;
+                let obfuscated_age = (age_ms as u32)
+                    .wrapping_add(ticket.age_add);
+                let zeros = vec![0u8; ticket.cipher.hash_len()];
+                let early_secret =
+                    ticket.cipher.hkdf_extract(&zeros, &ticket.psk);
+                (
+                    Some(OfferedPsk {
+                        cipher: ticket.cipher,
+                        early_secret,
+                        offer: PskOffer {
+                            ticket: ticket.ticket,
+                            obfuscated_age,
+                            binder_len: ticket.cipher.hash_len(),
+                        },
+                    }),
+                    Some(ticket.peer_params),
+                )
+            }
+            None => (None, None),
+        };
+        let mut ephemeral = Vec::new();
+        let mut shares: Vec<(u16, Vec<u8>)> = Vec::new();
+        for group in [
+            GROUP_X25519,
+            GROUP_SECP256R1,
+            GROUP_SECP384R1,
+        ] {
+            let (key, public) = Ephemeral::generate(group)?;
+            ephemeral.push((group, key));
+            shares.push((group, public));
+        }
         let mut tp = Vec::new();
         params.write(&mut tp);
-        let hello = build_client_hello(
+        let session_id: [u8; 32] =
+            crate::random_bytes(32).try_into().expect("32 字节");
+        let (mut hello, binder_range) = build_client_hello(
             &username,
             &password,
             &server_name,
             &alpn,
-            public.as_bytes(),
+            &session_id,
+            &shares,
+            None,
             &tp,
+            offered_psk.as_ref().map(|o| &o.offer),
+            offered_psk.is_some(),
+            zero_rtt,
         );
+        let early_traffic = match (&offered_psk, binder_range) {
+            (Some(offered), Some(range)) => {
+                fill_psk_binder(
+                    &mut hello,
+                    range,
+                    offered.cipher,
+                    &offered.early_secret,
+                    &[],
+                );
+                let secret = offered.cipher.derive_secret(
+                    &offered.early_secret,
+                    "c e traffic",
+                    &offered.cipher.hash(&hello),
+                );
+                Some((offered.cipher, secret))
+            }
+            _ => None,
+        };
         Ok(Self {
             username,
             password,
@@ -482,6 +809,25 @@ impl JlsSession {
             pending_keys: None,
             inbox: Vec::new(),
             ephemeral,
+            server_name,
+            alpn,
+            transport_params_bytes: tp,
+            session_id,
+            offered_share_groups: vec![
+                GROUP_X25519,
+                GROUP_SECP256R1,
+                GROUP_SECP384R1,
+            ],
+            hrr_done: false,
+            hrr_cipher: None,
+            zero_rtt,
+            ticket_key,
+            offered_psk,
+            early_traffic,
+            remembered_params,
+            psk_accepted: false,
+            early_accepted: false,
+            resumption_master_secret: Vec::new(),
             cipher: None,
             client_hs_secret: Vec::new(),
             server_hs_secret: Vec::new(),
@@ -519,19 +865,25 @@ impl JlsSession {
         &mut self,
         message: &[u8],
     ) -> Result<(), TransportError> {
-        // JLS 校验：random 置零的整条消息为 auth_data。
         if message.len() < 4 + 2 + 32 {
             return self.fail("shadowquic ServerHello 过短".into());
         }
         let fake_random: [u8; 32] = message[6..38]
             .try_into()
             .expect("32 字节");
+        // HelloRetryRequest：random 为固定魔数，不做 JLS
+        // 校验（最终 ServerHello 仍须校验）；其余降级
+        // 哨兵后缀明确拒绝。
+        if fake_random == HRR_RANDOM {
+            return self.process_hello_retry_request(message);
+        }
         if is_illegal_fake_random(&fake_random) {
             return self.fail(
-                "shadowquic 服务端要求 HelloRetryRequest/降级，JLS 不支持"
+                "shadowquic 服务端要求降级（哨兵 random），拒绝"
                     .into(),
             );
         }
+        // JLS 校验：random 置零的整条消息为 auth_data。
         let mut auth_data = message.to_vec();
         auth_data[6..38].fill(0);
         if !jls_check_fake_random(
@@ -546,7 +898,12 @@ impl JlsSession {
             );
         }
         let parsed = parse_server_hello(message)
-            .map_err(|e| protocol_violation(e))?;
+            .map_err(protocol_violation)?;
+        if parsed.session_id != self.session_id {
+            return self.fail(
+                "shadowquic ServerHello session_id 未回显".into(),
+            );
+        }
         let cipher = Cipher::from_id(parsed.cipher_suite)
             .filter(|c| *c != Cipher::ChaChaSha256)
             .ok_or_else(|| {
@@ -555,40 +912,77 @@ impl JlsSession {
                         .into(),
                 )
             })?;
-        if parsed.key_share_group != 0x001D {
+        if let Some(hrr_cipher) = self.hrr_cipher {
+            if cipher != hrr_cipher {
+                return self.fail(
+                    "shadowquic ServerHello 套件与 HRR 不一致"
+                        .into(),
+                );
+            }
+        }
+        // PSK 选中（pre_shared_key 扩展，selected_identity
+        // 必须为 0）：未报价却被选中即协议违规。
+        let psk_selected = match parsed.psk_selected_identity {
+            Some(0) => true,
+            Some(_) => {
+                return self.fail(
+                    "shadowquic PSK selected_identity 不符".into(),
+                )
+            }
+            None => false,
+        };
+        if psk_selected && self.offered_psk.is_none() {
+            return self.fail(
+                "shadowquic 服务端选中未报价的 PSK".into(),
+            );
+        }
+        if !self
+            .offered_share_groups
+            .contains(&parsed.key_share_group)
+        {
             return self.fail(
                 "shadowquic 服务端选了未提供的 key share 组".into(),
             );
         }
-        let peer_public: [u8; 32] = parsed
-            .key_share
-            .as_slice()
-            .try_into()
-            .map_err(|_| {
+        let pos = self
+            .ephemeral
+            .iter()
+            .position(|(g, _)| *g == parsed.key_share_group)
+            .ok_or_else(|| {
                 protocol_violation(
-                    "shadowquic X25519 key share 长度不符".into(),
+                    "shadowquic 临时密钥缺失（握手状态不符）".into(),
                 )
             })?;
-        let shared = self.ephemeral.diffie_hellman(
-            &x25519_dalek::PublicKey::from(peer_public),
-        );
-        if shared.as_bytes().iter().all(|b| *b == 0) {
-            return self.fail(
-                "shadowquic X25519 共享密钥为零".into(),
-            );
-        }
+        let (_, ephemeral) = self.ephemeral.swap_remove(pos);
+        let shared = ephemeral
+            .agree(&parsed.key_share)
+            .map_err(protocol_violation)?;
         self.cipher = Some(cipher);
+        self.psk_accepted = psk_selected;
         self.transcript.extend_from_slice(message);
         let transcript_hash = cipher.hash(&self.transcript);
         let zeros = vec![0u8; cipher.hash_len()];
-        let early_secret = cipher.hkdf_extract(&zeros, &zeros);
+        // PSK 被选中时 early_secret 来自 PSK（套件哈希
+        // 必须与票据一致）；未选中按无 PSK 重新派生。
+        let early_secret = if psk_selected {
+            let offered = self.offered_psk.as_ref().expect("已校验");
+            if offered.cipher != cipher {
+                return self.fail(
+                    "shadowquic PSK 套件与 ServerHello 不一致"
+                        .into(),
+                );
+            }
+            offered.early_secret.clone()
+        } else {
+            cipher.hkdf_extract(&zeros, &zeros)
+        };
         let derived = cipher.derive_secret(
             &early_secret,
             "derived",
             &cipher.empty_hash(),
         );
         let handshake_secret =
-            cipher.hkdf_extract(&derived, shared.as_bytes());
+            cipher.hkdf_extract(&derived, &shared);
         self.client_hs_secret = cipher.derive_secret(
             &handshake_secret,
             "c hs traffic",
@@ -613,6 +1007,124 @@ impl JlsSession {
             &self.server_hs_secret.clone(),
         ));
         self.stage = Stage::WaitEncryptedFlight;
+        Ok(())
+    }
+
+    /// HelloRetryRequest：按被选组生成新 key_share 重发
+    /// ClientHello。transcript 换 synthetic message_hash
+    /// (CH1) + HRR + CH2；cookie 原样回带；early_data
+    /// 扩展移除（0-RTT 被拒，quinn 以 1-RTT 重传）；
+    /// PSK 仅在 HRR 选中时保留并按新 transcript 重算
+    /// binder，未选中则丢弃报价。
+    fn process_hello_retry_request(
+        &mut self,
+        message: &[u8],
+    ) -> Result<(), TransportError> {
+        if self.hrr_done {
+            return self
+                .fail("shadowquic 服务端二次 HelloRetryRequest".into());
+        }
+        let parsed = parse_server_hello(message)
+            .map_err(protocol_violation)?;
+        if parsed.session_id != self.session_id {
+            return self.fail(
+                "shadowquic HRR session_id 未回显".into(),
+            );
+        }
+        let cipher = Cipher::from_id(parsed.cipher_suite)
+            .filter(|c| *c != Cipher::ChaChaSha256)
+            .ok_or_else(|| {
+                protocol_violation(
+                    "shadowquic HRR 选了未提供的 cipher suite"
+                        .into(),
+                )
+            })?;
+        // HRR key_share 扩展仅含被选组（2 字节）。
+        let selected_group = parsed.key_share_group;
+        if self.offered_share_groups.contains(&selected_group) {
+            return self.fail(
+                "shadowquic HRR 选了已提供 key_share 的组（非法）"
+                    .into(),
+            );
+        }
+        if !matches!(
+            selected_group,
+            GROUP_X25519 | GROUP_SECP256R1 | GROUP_SECP384R1
+        ) {
+            return self.fail(format!(
+                "shadowquic HRR 选了未提供的组 {selected_group:#06x}"
+            ));
+        }
+        let cookie = match &parsed.cookie {
+            Some(cookie) if !cookie.is_empty() => {
+                Some(cookie.clone())
+            }
+            Some(_) => {
+                return self
+                    .fail("shadowquic HRR cookie 为空".into())
+            }
+            None => None,
+        };
+        // CH2 不得撤回 PSK 报价（RFC 9846 §4.2.2，rustls
+        // 服务端会拒绝）；无论 HRR 是否选中都保留并按新
+        // transcript 重算 binder。
+        let keep_psk = self.offered_psk.is_some();
+        match parsed.psk_selected_identity {
+            Some(0) if keep_psk => {}
+            Some(_) => {
+                return self.fail(
+                    "shadowquic HRR PSK selected_identity 不符"
+                        .into(),
+                )
+            }
+            _ => {}
+        }
+        // synthetic transcript 前缀：message_hash(CH1)+HRR。
+        // 当前 transcript 即 CH1 全文。
+        let ch1_hash = cipher.hash(&self.transcript);
+        let mut prefix = vec![0xFE, 0x00, 0x00, ch1_hash.len() as u8];
+        prefix.extend_from_slice(&ch1_hash);
+        prefix.extend_from_slice(message);
+        let (ephemeral, public) = Ephemeral::generate(selected_group)
+            .map_err(protocol_violation)?;
+        let (mut hello, binder_range) = build_client_hello(
+            &self.username.clone(),
+            &self.password.clone(),
+            &self.server_name.clone(),
+            &self.alpn.clone(),
+            &self.session_id,
+            &[(selected_group, public)],
+            cookie.as_deref(),
+            &self.transport_params_bytes.clone(),
+            if keep_psk {
+                self.offered_psk.as_ref().map(|o| &o.offer)
+            } else {
+                None
+            },
+            false,
+            self.zero_rtt,
+        );
+        if keep_psk {
+            if let (Some(offered), Some(range)) =
+                (&self.offered_psk, binder_range)
+            {
+                fill_psk_binder(
+                    &mut hello,
+                    range,
+                    offered.cipher,
+                    &offered.early_secret,
+                    &prefix,
+                );
+            }
+        }
+        self.early_accepted = false;
+        self.ephemeral = vec![(selected_group, ephemeral)];
+        self.offered_share_groups = vec![selected_group];
+        self.hrr_done = true;
+        self.hrr_cipher = Some(cipher);
+        self.transcript = prefix;
+        self.transcript.extend_from_slice(&hello);
+        self.outbox = hello;
         Ok(())
     }
 
@@ -647,6 +1159,19 @@ impl JlsSession {
                         0x0010 => {
                             self.alpn_negotiated =
                                 parse_alpn_selection(data);
+                        }
+                        // early_data 被接受的标志（空扩展）；
+                        // PSK 未选中却出现即协议违规。未出现
+                        // = early data 被拒，quinn 重传。
+                        0x002A => {
+                            if !self.psk_accepted || !data.is_empty()
+                            {
+                                return self.fail(
+                                    "shadowquic EncryptedExtensions early_data 不符"
+                                        .into(),
+                                );
+                            }
+                            self.early_accepted = true;
                         }
                         _ => {}
                     }
@@ -699,6 +1224,15 @@ impl JlsSession {
                     &(verify.len() as u32).to_be_bytes()[1..],
                 );
                 finished.extend_from_slice(&verify);
+                // resumption_master_secret 供 NST 派生 PSK
+                // （transcript 含 client Finished）。
+                let mut full_transcript = self.transcript.clone();
+                full_transcript.extend_from_slice(&finished);
+                self.resumption_master_secret = cipher.derive_secret(
+                    &self.master_secret,
+                    "res master",
+                    &cipher.hash(&full_transcript),
+                );
                 self.outbox.extend_from_slice(&finished);
                 self.pending_keys = Some(keys_from_secrets(
                     cipher,
@@ -713,6 +1247,51 @@ impl JlsSession {
                 "shadowquic 握手消息类型 {other:#04x} 不符"
             )),
         }
+    }
+
+    /// NewSessionTicket：仅 zero-rtt 且
+    /// max_early_data_size=0xffffffff（QUIC 0-RTT 口径）
+    /// 时存票；解析失败/不合规静默丢弃（不影响已建立
+    /// 连接，下次普通握手）。
+    fn process_new_session_ticket(&mut self, message: &[u8]) {
+        if !self.zero_rtt
+            || self.resumption_master_secret.is_empty()
+        {
+            return;
+        }
+        let Some(cipher) = self.cipher else { return };
+        let Some(peer_params) = self.peer_params.clone() else {
+            return;
+        };
+        let Some(ticket) = parse_new_session_ticket(message) else {
+            return;
+        };
+        if ticket.max_early_data != u32::MAX
+            || ticket.lifetime_secs == 0
+            || ticket.lifetime_secs > 7 * 86400
+            || ticket.ticket.is_empty()
+            || ticket.ticket.len() > 8192
+        {
+            return;
+        }
+        let psk = cipher.expand_label(
+            &self.resumption_master_secret,
+            "resumption",
+            &ticket.nonce,
+            cipher.hash_len(),
+        );
+        store_ticket(
+            self.ticket_key.clone(),
+            StoredTicket {
+                ticket: ticket.ticket,
+                psk,
+                cipher,
+                age_add: ticket.age_add,
+                lifetime_secs: ticket.lifetime_secs,
+                received: Instant::now(),
+                peer_params,
+            },
+        );
     }
 }
 
@@ -740,11 +1319,13 @@ impl Session for JlsSession {
     fn early_crypto(
         &self,
     ) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
-        None
+        self.early_traffic
+            .as_ref()
+            .map(|(cipher, secret)| directional_keys(*cipher, secret))
     }
 
     fn early_data_accepted(&self) -> Option<bool> {
-        Some(false)
+        Some(self.early_accepted)
     }
 
     fn is_handshaking(&self) -> bool {
@@ -780,8 +1361,11 @@ impl Session for JlsSession {
                     }
                 }
                 Stage::Done => {
-                    // NewSessionTicket 等：忽略（不做 0-RTT
-                    // 恢复，票据无用）。
+                    // NewSessionTicket：zero-rtt 时存票供
+                    // 下次 0-RTT；其余握手后消息忽略。
+                    if message[0] == 0x04 {
+                        self.process_new_session_ticket(&message);
+                    }
                 }
                 Stage::Failed => {
                     return self
@@ -795,7 +1379,16 @@ impl Session for JlsSession {
     fn transport_parameters(
         &self,
     ) -> Result<Option<TransportParameters>, TransportError> {
-        Ok(self.peer_params.clone())
+        // 握手前（0-RTT）quinn 需要票据记忆的参数；
+        // EE 到达后以实值为准，握手完成仍缺失则报缺失
+        // （不拿记忆值冒充）。
+        if self.peer_params.is_some() {
+            return Ok(self.peer_params.clone());
+        }
+        if self.stage == Stage::Done {
+            return Ok(None);
+        }
+        Ok(self.remembered_params.clone())
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
@@ -913,21 +1506,30 @@ fn push_extension(out: &mut Vec<u8>, ext_type: u16, data: &[u8]) {
 /// 构造带 JLS fake random 的 ClientHello handshake 消息。
 /// 扩展集与 rustls 客户端同形（SNI/ALPN/supported
 /// versions/groups/key_share/sigalgs/QUIC transport
-/// parameters），不发 PSK（无 binder、无 0-RTT）。
+/// parameters）。psk 非空时追加 psk_key_exchange_modes
+/// (+early_data) + pre_shared_key（必须最后，binder 先
+/// 置零）；返回 (消息, binder 字节区间)。fake random 的
+/// auth_data 为 random 与 binders 均置零的消息全文
+/// （与官方 JLS 口径一致），binder 由调用方随后填入。
+#[allow(clippy::too_many_arguments)]
 fn build_client_hello(
     username: &str,
     password: &str,
     server_name: &str,
     alpn: &[Vec<u8>],
-    key_share: &[u8; 32],
+    session_id: &[u8; 32],
+    shares: &[(u16, Vec<u8>)],
+    cookie: Option<&[u8]>,
     transport_params: &[u8],
-) -> Vec<u8> {
+    psk: Option<&PskOffer>,
+    early_data: bool,
+    psk_modes: bool,
+) -> (Vec<u8>, Option<(usize, usize)>) {
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
     body.extend_from_slice(&[0u8; 32]); // random 占位
-    let session_id = crate::random_bytes(32);
     body.push(32);
-    body.extend_from_slice(&session_id);
+    body.extend_from_slice(session_id);
     // cipher suites: AES-128-GCM, AES-256-GCM
     body.extend_from_slice(&[0x00, 0x04, 0x13, 0x01, 0x13, 0x02]);
     body.extend_from_slice(&[0x01, 0x00]); // compression null
@@ -948,12 +1550,16 @@ fn build_client_hello(
         0x000A,
         &[0x00, 0x06, 0x00, 0x1D, 0x00, 0x17, 0x00, 0x18],
     );
-    // key_share: x25519
+    // key_share: 首发三组份额（HRR 后仅被选组）
     let mut share = Vec::new();
-    push_u16(&mut share, 2 + 2 + 32);
-    share.extend_from_slice(&[0x00, 0x1D]);
-    push_u16(&mut share, 32);
-    share.extend_from_slice(key_share);
+    let entries_len: usize =
+        shares.iter().map(|(_, b)| 2 + 2 + b.len()).sum();
+    push_u16(&mut share, entries_len);
+    for (group, bytes) in shares {
+        share.extend_from_slice(&group.to_be_bytes());
+        push_u16(&mut share, bytes.len());
+        share.extend_from_slice(bytes);
+    }
     push_extension(&mut extensions, 0x0033, &share);
     // signature_algorithms
     push_extension(
@@ -979,12 +1585,53 @@ fn build_client_hello(
     }
     // QUIC transport parameters
     push_extension(&mut extensions, 0x0039, transport_params);
+    // cookie（HRR 回带）
+    if let Some(cookie) = cookie {
+        let mut data = Vec::new();
+        push_u16(&mut data, cookie.len());
+        data.extend_from_slice(cookie);
+        push_extension(&mut extensions, 0x002C, &data);
+    }
+    // psk_key_exchange_modes：zero-rtt 时始终发送——
+    // 服务端只对声明 PSK 支持的客户端发 NewSessionTicket，
+    // 首连不发则永远拿不到票据。
+    if psk_modes {
+        push_extension(&mut extensions, 0x002D, &[0x01, 0x01]);
+    }
+    let mut binder_range = None;
+    if let Some(psk) = psk {
+        if early_data {
+            push_extension(&mut extensions, 0x002A, &[]);
+        }
+        // pre_shared_key（必须最后）：identities + binders
+        // （binder 置零，fake random 算完后由调用方填）。
+        let mut data = Vec::new();
+        let identities_len = 2 + psk.ticket.len() + 4;
+        push_u16(&mut data, identities_len);
+        push_u16(&mut data, psk.ticket.len());
+        data.extend_from_slice(&psk.ticket);
+        data.extend_from_slice(&psk.obfuscated_age.to_be_bytes());
+        push_u16(&mut data, 1 + psk.binder_len);
+        data.push(psk.binder_len as u8);
+        // binder 在最终消息中的偏移：消息头 4 + body 前段
+        // （2+32+1+32+2+4+2 = 75）+ extensions 长度 2 +
+        // 已有 extensions + 本扩展头 4 + data 内 binder 前
+        // 偏移。extensions 总长含本扩展，先算总长。
+        let ext_total = extensions.len() + 4 + data.len() + psk.binder_len;
+        let binder_start = 4 + 75 + 2 + extensions.len() + 4
+            + data.len();
+        binder_range = Some((binder_start, binder_start + psk.binder_len));
+        data.extend(std::iter::repeat_n(0u8, psk.binder_len));
+        push_extension(&mut extensions, 0x0029, &data);
+        debug_assert_eq!(extensions.len(), ext_total);
+    }
     push_u16(&mut body, extensions.len());
     body.extend_from_slice(&extensions);
     let mut message = vec![0x01];
     message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
     message.extend_from_slice(&body);
-    // fake random（撞非法后缀换真随机重算）
+    // fake random（撞非法后缀换真随机重算；auth_data 为
+    // random/binders 均置零的当前消息）
     loop {
         let random16: [u8; 16] =
             crate::random_bytes(16).try_into().expect("16 字节");
@@ -993,15 +1640,19 @@ fn build_client_hello(
         );
         if !is_illegal_fake_random(&fake) {
             message[6..38].copy_from_slice(&fake);
-            return message;
+            return (message, binder_range);
         }
     }
 }
 
 struct ParsedServerHello {
     cipher_suite: u16,
+    session_id: Vec<u8>,
+    /// key_share 组；HRR 时扩展仅含组、key_share 为空。
     key_share_group: u16,
     key_share: Vec<u8>,
+    cookie: Option<Vec<u8>>,
+    psk_selected_identity: Option<u16>,
 }
 
 fn parse_server_hello(
@@ -1020,9 +1671,9 @@ fn parse_server_hello(
     if take(2)? != [0x03, 0x03] {
         return Err("shadowquic ServerHello 版本不符".into());
     }
-    take(32)?; // random（已 JLS 校验）
+    take(32)?; // random（已 JLS/HRR 校验）
     let session_len = take(1)?[0] as usize;
-    take(session_len)?;
+    let session_id = take(session_len)?.to_vec();
     let suite_bytes = take(2)?;
     let cipher_suite =
         u16::from_be_bytes([suite_bytes[0], suite_bytes[1]]);
@@ -1031,28 +1682,55 @@ fn parse_server_hello(
     let mut supported_version = false;
     let mut key_share_group = 0u16;
     let mut key_share = Vec::new();
+    let mut cookie = None;
+    let mut psk_selected_identity = None;
     for (ext_type, data) in extensions {
         match ext_type {
             0x002B => {
                 supported_version = data == [0x03, 0x04];
             }
             0x0033 => {
-                if data.len() < 4 {
+                if data.len() == 2 {
+                    // HRR 形态：仅被选组。
+                    key_share_group =
+                        u16::from_be_bytes([data[0], data[1]]);
+                } else if data.len() >= 4 {
+                    key_share_group =
+                        u16::from_be_bytes([data[0], data[1]]);
+                    let len =
+                        u16::from_be_bytes([data[2], data[3]])
+                            as usize;
+                    if data.len() != 4 + len {
+                        return Err(
+                            "shadowquic key_share 长度不符".into()
+                        );
+                    }
+                    key_share = data[4..].to_vec();
+                } else {
                     return Err(
                         "shadowquic key_share 截断".into()
                     );
                 }
-                key_share_group =
-                    u16::from_be_bytes([data[0], data[1]]);
+            }
+            0x002C => {
+                if data.len() < 2 {
+                    return Err("shadowquic cookie 截断".into());
+                }
                 let len =
-                    u16::from_be_bytes([data[2], data[3]])
-                        as usize;
-                if data.len() != 4 + len {
+                    u16::from_be_bytes([data[0], data[1]]) as usize;
+                if data.len() != 2 + len {
+                    return Err("shadowquic cookie 长度不符".into());
+                }
+                cookie = Some(data[2..].to_vec());
+            }
+            0x0029 => {
+                if data.len() != 2 {
                     return Err(
-                        "shadowquic key_share 长度不符".into()
+                        "shadowquic pre_shared_key 长度不符".into()
                     );
                 }
-                key_share = data[4..].to_vec();
+                psk_selected_identity =
+                    Some(u16::from_be_bytes([data[0], data[1]]));
             }
             _ => {}
         }
@@ -1064,8 +1742,53 @@ fn parse_server_hello(
     }
     Ok(ParsedServerHello {
         cipher_suite,
+        session_id,
         key_share_group,
         key_share,
+        cookie,
+        psk_selected_identity,
+    })
+}
+
+struct ParsedTicket {
+    lifetime_secs: u32,
+    age_add: u32,
+    nonce: Vec<u8>,
+    ticket: Vec<u8>,
+    max_early_data: u32,
+}
+
+/// 解析 NewSessionTicket；形态不符返回 None（丢弃）。
+fn parse_new_session_ticket(message: &[u8]) -> Option<ParsedTicket> {
+    let body = message.get(4..)?;
+    let mut cursor = 0usize;
+    let mut take = |count: usize| -> Option<&[u8]> {
+        let out = body.get(cursor..cursor + count)?;
+        cursor += count;
+        Some(out)
+    };
+    let lifetime_secs =
+        u32::from_be_bytes(take(4)?.try_into().ok()?);
+    let age_add = u32::from_be_bytes(take(4)?.try_into().ok()?);
+    let nonce_len = take(1)?[0] as usize;
+    let nonce = take(nonce_len)?.to_vec();
+    let ticket_len =
+        u16::from_be_bytes(take(2)?.try_into().ok()?) as usize;
+    let ticket = take(ticket_len)?.to_vec();
+    let extensions = parse_extensions(&body[cursor..]).ok()?;
+    let mut max_early_data = 0u32;
+    for (ext_type, data) in extensions {
+        if ext_type == 0x002A && data.len() == 4 {
+            max_early_data =
+                u32::from_be_bytes(data.try_into().ok()?);
+        }
+    }
+    Some(ParsedTicket {
+        lifetime_secs,
+        age_add,
+        nonce,
+        ticket,
+        max_early_data,
     })
 }
 
@@ -1157,14 +1880,20 @@ mod tests {
 
     #[test]
     fn client_hello_jls_and_shape() {
-        let hello = build_client_hello(
+        let (hello, binder) = build_client_hello(
             "admin",
             "secret",
             "cloudflare.com",
             &[b"h3".to_vec()],
-            &[9u8; 32],
+            &[5u8; 32],
+            &[(GROUP_X25519, vec![9u8; 32])],
+            None,
             &[0x01, 0x02, 0x03],
+            None,
+            false,
+            false,
         );
+        assert!(binder.is_none());
         assert_eq!(hello[0], 0x01);
         let body_len = ((hello[1] as usize) << 16)
             | ((hello[2] as usize) << 8)
@@ -1179,5 +1908,240 @@ mod tests {
         assert!(!jls_check_fake_random(
             "admin", "wrong", &fake, &auth
         ));
+    }
+
+    #[test]
+    fn client_hello_psk_binder_and_jls() {
+        // PSK 报价：binder 在消息末尾、pre_shared_key 为
+        // 最后扩展；JLS auth_data 为 random+binders 置零；
+        // binder 按 RFC 8446 对 partial CH 可复算。
+        let cipher = Cipher::Aes128Sha256;
+        let psk = vec![7u8; 32];
+        let zeros = vec![0u8; 32];
+        let early_secret = cipher.hkdf_extract(&zeros, &psk);
+        let offer = PskOffer {
+            ticket: vec![0xAB; 100],
+            obfuscated_age: 12345,
+            binder_len: 32,
+        };
+        let (mut hello, binder_range) = build_client_hello(
+            "admin",
+            "secret",
+            "cloudflare.com",
+            &[b"h3".to_vec()],
+            &[5u8; 32],
+            &[(GROUP_X25519, vec![9u8; 32])],
+            None,
+            &[0x01, 0x02, 0x03],
+            Some(&offer),
+            true,
+            true,
+        );
+        let range = binder_range.expect("binder 区间");
+        assert_eq!(range.1, hello.len());
+        assert!(hello[range.0..range.1].iter().all(|b| *b == 0));
+        // JLS 校验（binder 置零口径）
+        let fake: [u8; 32] = hello[6..38].try_into().unwrap();
+        let mut auth = hello.clone();
+        auth[6..38].fill(0);
+        assert!(jls_check_fake_random(
+            "admin", "secret", &fake, &auth
+        ));
+        // 填 binder 后复算一致，且 JLS 校验须先把 binder
+        // 置零才通过（官方口径）。
+        fill_psk_binder(
+            &mut hello,
+            range,
+            cipher,
+            &early_secret,
+            &[],
+        );
+        let binder_key = cipher.derive_secret(
+            &early_secret,
+            "res binder",
+            &cipher.empty_hash(),
+        );
+        let expected = cipher.finished_verify_data(
+            &binder_key,
+            &cipher.hash(&hello[..range.0 - 3]),
+        );
+        assert_eq!(&hello[range.0..range.1], &expected[..]);
+        let mut auth2 = hello.clone();
+        auth2[6..38].fill(0);
+        assert!(!jls_check_fake_random(
+            "admin", "secret", &fake, &auth2
+        ));
+        auth2[range.0..range.1].fill(0);
+        assert!(jls_check_fake_random(
+            "admin", "secret", &fake, &auth2
+        ));
+    }
+
+    #[test]
+    fn new_session_ticket_parse() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&86400u32.to_be_bytes());
+        body.extend_from_slice(&0xDEADBEEFu32.to_be_bytes());
+        body.push(4);
+        body.extend_from_slice(&[1, 2, 3, 4]);
+        body.extend_from_slice(&3u16.to_be_bytes());
+        body.extend_from_slice(&[9, 8, 7]);
+        let mut ext = Vec::new();
+        push_extension(
+            &mut ext,
+            0x002A,
+            &u32::MAX.to_be_bytes(),
+        );
+        push_u16(&mut body, ext.len());
+        body.extend_from_slice(&ext);
+        let mut message = vec![0x04];
+        message
+            .extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        message.extend_from_slice(&body);
+        let parsed =
+            parse_new_session_ticket(&message).expect("解析");
+        assert_eq!(parsed.lifetime_secs, 86400);
+        assert_eq!(parsed.age_add, 0xDEADBEEF);
+        assert_eq!(parsed.nonce, vec![1, 2, 3, 4]);
+        assert_eq!(parsed.ticket, vec![9, 8, 7]);
+        assert_eq!(parsed.max_early_data, u32::MAX);
+        assert!(parse_new_session_ticket(&[0x04, 0, 0, 2, 1, 2])
+            .is_none());
+    }
+
+    fn make_session() -> JlsSession {
+        JlsSession::new(
+            "admin".into(),
+            "secret".into(),
+            "cloudflare.com".into(),
+            vec![b"h3".to_vec()],
+            &TransportParameters::read(Side::Client, &mut io::Cursor::new(&[][..])).unwrap(),
+            false,
+            "127.0.0.1:18443",
+        )
+        .expect("session")
+    }
+
+    fn craft_hrr(
+        session_id: &[u8; 32],
+        group: u16,
+        cookie: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&HRR_RANDOM);
+        body.push(32);
+        body.extend_from_slice(session_id);
+        body.extend_from_slice(&[0x13, 0x01, 0x00]);
+        let mut ext = Vec::new();
+        push_extension(&mut ext, 0x002B, &[0x03, 0x04]);
+        push_extension(&mut ext, 0x0033, &group.to_be_bytes());
+        if let Some(cookie) = cookie {
+            let mut data = Vec::new();
+            push_u16(&mut data, cookie.len());
+            data.extend_from_slice(cookie);
+            push_extension(&mut ext, 0x002C, &data);
+        }
+        push_u16(&mut body, ext.len());
+        body.extend_from_slice(&ext);
+        let mut message = vec![0x02];
+        message
+            .extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        message.extend_from_slice(&body);
+        message
+    }
+
+    #[test]
+    fn hrr_rebuilds_client_hello() {
+        let mut session = make_session();
+        let mut buf = Vec::new();
+        assert!(session.write_handshake(&mut buf).is_none());
+        let ch1 = buf.clone();
+        // 模拟只提供 x25519 份额的旧形态 CH1。
+        session.offered_share_groups = vec![GROUP_X25519];
+        let hrr = craft_hrr(
+            &session.session_id,
+            GROUP_SECP256R1,
+            Some(b"cookie-bytes"),
+        );
+        session.read_handshake(&hrr).expect("HRR 处理");
+        let mut buf2 = Vec::new();
+        assert!(session.write_handshake(&mut buf2).is_none());
+        let ch2 = buf2;
+        assert_eq!(ch2[0], 0x01);
+        // session_id 不变、JLS fake random 有效、cookie 回带、
+        // key_share 为 secp256r1（65 字节未压缩点）。
+        assert_eq!(&ch2[39..71], &ch1[39..71]);
+        let fake: [u8; 32] = ch2[6..38].try_into().unwrap();
+        let mut auth = ch2.clone();
+        auth[6..38].fill(0);
+        assert!(jls_check_fake_random(
+            "admin", "secret", &fake, &auth
+        ));
+        assert!(ch2
+            .windows(b"cookie-bytes".len())
+            .any(|w| w == b"cookie-bytes"));
+        assert_eq!(session.offered_share_groups, vec![GROUP_SECP256R1]);
+        // transcript = synthetic(CH1) + HRR + CH2
+        let cipher = Cipher::Aes128Sha256;
+        let mut expected = vec![0xFE, 0, 0, 32];
+        expected.extend_from_slice(&cipher.hash(&ch1));
+        expected.extend_from_slice(&hrr);
+        expected.extend_from_slice(&ch2);
+        assert_eq!(session.transcript, expected);
+        // 二次 HRR 拒绝。
+        assert!(session.read_handshake(&hrr).is_err());
+    }
+
+    #[test]
+    fn hrr_illegal_groups_rejected() {
+        // 选已提供 share 的 x25519：非法。
+        let mut session = make_session();
+        let mut buf = Vec::new();
+        session.write_handshake(&mut buf);
+        let hrr =
+            craft_hrr(&session.session_id, GROUP_X25519, None);
+        assert!(session.read_handshake(&hrr).is_err());
+        // 选未提供组（x448）：拒绝。
+        let mut session = make_session();
+        let mut buf = Vec::new();
+        session.write_handshake(&mut buf);
+        let hrr = craft_hrr(&session.session_id, 0x001E, None);
+        assert!(session.read_handshake(&hrr).is_err());
+    }
+
+    #[test]
+    fn ticket_store_single_use() {
+        let key = ticket_store_key(
+            "127.0.0.1:1",
+            "u",
+            "example.com",
+            "pw-test-single-use",
+        );
+        store_ticket(
+            key.clone(),
+            StoredTicket {
+                ticket: vec![1, 2, 3],
+                psk: vec![4; 32],
+                cipher: Cipher::Aes128Sha256,
+                age_add: 5,
+                lifetime_secs: 3600,
+                received: Instant::now(),
+                peer_params: TransportParameters::read(Side::Client, &mut io::Cursor::new(&[][..])).unwrap(),
+            },
+        );
+        let taken = take_ticket(&key).expect("取票");
+        assert_eq!(taken.ticket, vec![1, 2, 3]);
+        assert!(take_ticket(&key).is_none());
+        // 密码不同键不同。
+        assert_ne!(
+            key,
+            ticket_store_key(
+                "127.0.0.1:1",
+                "u",
+                "example.com",
+                "other"
+            )
+        );
     }
 }

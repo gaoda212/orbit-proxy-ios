@@ -16,7 +16,9 @@ import UIKit
 //   （下行绿 / 上行橙 / 成功绿 / 警告橙 / 失败红 / 主题靛蓝），
 //   深浅色自动适配，不写死黑白。
 // - 圆角一律 continuous（Apple 连续曲率）：卡片 16、按钮 12、
-//   图标徽标 7、排行条 5；间距以 4 的倍数递进。
+//   图标徽标 7、排行条 5；唯一例外扫码取景框 24
+//   （OrbitTheme.viewfinderRadius，见 token 注释）；
+//   间距以 4 的倍数递进。
 // - 动画只留按压反馈一处短动画；无常驻呼吸、无数字滚动、
 //   无整屏渐变动画（持续合成 = 持续掉帧与耗电）。
 
@@ -40,6 +42,11 @@ enum OrbitTheme {
 
     static let cardRadius: CGFloat = 16
     static let iconBadgeRadius: CGFloat = 7
+    /// 扫码取景框圆角（例外 token）：210pt 大框
+    /// 非信息卡，cardRadius 16 与框尺寸不成比例、
+    /// 观感偏方，故单列 24；全 App 仅 QRImportView
+    /// 取景框一处使用，不要扩散到卡片/按钮。
+    static let viewfinderRadius: CGFloat = 24
     static let pageSpacing: CGFloat = 16
     static let pageMargin: CGFloat = 16
     static let cardPadding: CGFloat = 14

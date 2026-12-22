@@ -1,0 +1,19 @@
+[package]
+name = "orbit-content-coding"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "HTTP Content-Encoding 解码（br/zstd，纯 Rust 解码-only）：供 MITM/明文 HTTP 改写路径把压缩 body 解成明文，改写后由 Swift 侧回写 gzip/identity"
+
+# rlib：由 rust/ffi 门面 crate 无条件组装进唯一静态库
+# liborbit_rust.a（只要静态库被链接——tun2socks/protocols
+# 任一开关开启——br/zstd 解码就在；两开关都关的构建不链接
+# 静态库，Swift 侧编译期标记关闭、保持透传+日志）。
+[lib]
+name = "orbit_content_coding"
+crate-type = ["rlib"]
+
+[dependencies]
+# 版本与 features 在 workspace.dependencies 统一声明。
+brotli-decompressor.workspace = true
+ruzstd.workspace = true

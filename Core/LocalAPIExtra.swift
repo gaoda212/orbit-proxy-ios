@@ -93,7 +93,8 @@ enum LocalAPIExtra {
 
     private static func maskSecretPair(_ part: String) -> String {
         let lower = part.lowercased()
-        for key in ["password=", "psk=", "uuid=", "private-key=",
+        for key in ["password=", "psk=", "userkey=", "user-key=",
+                    "uuid=", "private-key=",
                     "auth-key=", "token=", "secret="] {
             if lower.hasPrefix(key) {
                 return String(part.prefix(key.count)) + "<masked>"
@@ -104,7 +105,8 @@ enum LocalAPIExtra {
 
     private static func maskSecrets(_ line: String) -> String {
         var result = line
-        for key in ["password=", "psk=", "private-key=",
+        for key in ["password=", "psk=", "userkey=", "user-key=",
+                    "private-key=",
                     "auth-key=", "ca-p12=", "ca-passphrase="] {
             var searchStart = result.startIndex
             while let range = result.range(

@@ -936,13 +936,22 @@ final class DNSService {
                            query: query,
                            generation: cacheGen)
             }
-            if let message = try? DNSPacket.parse(result.data),
-               let answer = message.answers.first(where: {
-                   $0.type == DNSRecordType.a && $0.rdata.count == 4
-               }) {
-                let ip = answer.rdata.map(String.init)
-                    .joined(separator: ".")
-                engine.recordResolvedIP(domain: domain, ip: ip)
+            // A/AAAA 答案全部回填规则引擎域名地址缓存
+            // （双栈并存，IP-CIDR/IP-CIDR6/GEOIP 任一
+            // 地址命中；每域名上限见 RuleEngine）。
+            if let message = try? DNSPacket.parse(result.data) {
+                for answer in message.answers
+                where (answer.type == DNSRecordType.a
+                        && answer.rdata.count == 4)
+                    || (answer.type == DNSRecordType.aaaa
+                        && answer.rdata.count == 16) {
+                    let ip = IPAddressFormat.string(
+                        [UInt8](answer.rdata))
+                    if !ip.isEmpty {
+                        engine.recordResolvedIP(
+                            domain: domain, ip: ip)
+                    }
+                }
             }
             return ResolutionOutcome(result.data,
                                      source: result.source,

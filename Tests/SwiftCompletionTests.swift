@@ -275,6 +275,37 @@ final class SwiftCompletionTests: XCTestCase {
             method: "GET", path: "/v1/features/mitm", body: [:],
             profile: p, ruleEngine: nil, context: context)
         XCTAssertEqual(feature.status, 200)
+
+        // profiles/list|check 不再误标 Mac 专属 501；
+        // check 对给定文本只报告不切换。
+        let list = LocalAPI.dispatch(
+            method: "GET", path: "/v1/profiles/list", body: [:],
+            profile: p, ruleEngine: nil, context: context)
+        XCTAssertEqual(list.status, 200)
+        XCTAssertNotNil(list.json["profiles"])
+        let check = LocalAPI.dispatch(
+            method: "POST", path: "/v1/profiles/check",
+            body: ["profile": "[Proxy]\nA = direct\n"
+                + "[Rule]\nFINAL,A\n"],
+            profile: p, ruleEngine: nil, context: context)
+        XCTAssertEqual(check.status, 200)
+        XCTAssertEqual(check.json["ok"] as? Bool, true)
+        let missing = LocalAPI.dispatch(
+            method: "POST", path: "/v1/profiles/switch",
+            body: ["name": "不存在的配置-xyz"],
+            profile: p, ruleEngine: nil, context: context)
+        XCTAssertEqual(missing.status, 404)
+        // 纯函数：多配置库列表与激活标记。
+        var library = ProfileLibrary(
+            singleName: "甲", text: "[Rule]\nFINAL,DIRECT\n")
+        library.add(name: "乙",
+                    text: "[Rule]\nFINAL,DIRECT\n",
+                    activate: false)
+        let listed = LocalAPI.profileListJSON(
+            library: library, fallbackName: "默认配置")
+        XCTAssertEqual(listed["profiles"] as? [String],
+                       ["甲", "乙"])
+        XCTAssertEqual(listed["active"] as? String, "甲")
     }
 
     // MARK: 5. jq 扩展

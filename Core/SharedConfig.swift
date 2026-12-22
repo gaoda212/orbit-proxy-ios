@@ -1083,7 +1083,9 @@ public enum SharedConfig {
 
     /// App 侧手动刷新远程资源：读当前保存的配置文本，无视 update-interval
     /// 全部重拉并写缓存，返回错误列表（空数组表示全部成功）。
-    /// 注：只更新缓存；正在运行的 Tunnel 引擎需重启或等其下次启动刷新才生效。
+    /// 注：只更新缓存；App 调用方刷新后经 RPC 热重载
+    /// 运行中 Tunnel 重新应用（AppState.refreshResources），
+    /// 隧道未运行时下次启动应用。
     public static func refreshRemoteResources() async -> [String] {
         guard let text = loadProfileText() else {
             return ["没有已保存的配置，无法刷新远程资源"]

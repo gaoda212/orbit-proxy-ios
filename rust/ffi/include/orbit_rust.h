@@ -14,8 +14,30 @@
 extern "C" {
 #endif
 
-// bit0=tun2socks 编入，bit1=protocols 编入。
+// bit0=tun2socks 编入，bit1=protocols 编入，
+// bit2=content-coding 编入（恒为 1）。
 uint32_t orbit_rust_features(void);
+
+// ---- HTTP Content-Encoding 解码（br/zstd）----
+// 无条件编入静态库：任一 Rust 开关开启时可用。
+// coding: 1=br(Brotli) 2=zstd。max_decoded 为输出
+// 上限（内部再钳 64MiB；zstd 窗口 >8MiB 拒绝，
+// 见 rust/content-coding）。*ok=1 成功（返回明文，
+// 可能为空）；*ok=0 失败/不支持/超限（返回空
+// buffer，调用方透传原始 body）。成功 buffer 须用
+// orbit_coding_buffer_free 释放。
+typedef struct {
+  uint8_t *ptr;
+  size_t len;
+  size_t cap;
+} OrbitCodingBuffer;
+
+OrbitCodingBuffer orbit_coding_decode(int32_t coding,
+                                      const uint8_t *data,
+                                      size_t len,
+                                      size_t max_decoded,
+                                      int32_t *ok);
+void orbit_coding_buffer_free(OrbitCodingBuffer buf);
 
 // ---- 统一连接事件模型 ----
 // event_type: 1=Connected 2=Data 3=UdpData 4=Closed

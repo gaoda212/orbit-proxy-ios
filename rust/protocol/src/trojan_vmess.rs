@@ -2223,7 +2223,7 @@ async fn vmess_dial(
     let header = if legacy {
         // 旧版 MD5 认证（proto_ext）：随机选 alter UUID，
         // auth=HMAC-MD5(alterUUID, ts)，指令段 AES-128-CFB
-        // （key=CmdKey(alterUUID)）。
+        // （key=CmdKey(主 UUID)，见 proto_ext）。
         let alter_index =
             (crate::random_u32() % tv.alter_id) as usize;
         crate::proto_ext::vmess_legacy_request_header(

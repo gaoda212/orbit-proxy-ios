@@ -365,13 +365,14 @@ final class LocalProxyServer {
                             requestDecoded = decoded
                             plain = decoded.body
                         } else if HTTPContentCoding
-                            .hasUnsupportedCoding(
+                            .hasDeclaredCoding(
                                 headers: head.headers) {
                             OrbitLog.warnOnce(
                                 "http-unsupported-coding-req",
                                 .mitm,
-                                "请求 Content-Encoding 不支持"
-                                + "解码（br/zstd/多重编码），"
+                                "请求 Content-Encoding 未能"
+                                + "解码（多重/未知编码、窗口"
+                                + "超限、带字典、损坏或超上限），"
                                 + "改写/脚本按压缩原文处理")
                         }
                         collectedRequestBody = engines.body.apply(
@@ -414,14 +415,15 @@ final class LocalProxyServer {
                                     decoded.body
                             } else {
                                 if HTTPContentCoding
-                                    .hasUnsupportedCoding(
+                                    .hasDeclaredCoding(
                                         headers: head.headers) {
                                     OrbitLog.warnOnce(
                                         "http-unsupported-coding-req",
                                         .mitm,
                                         "请求 Content-Encoding "
-                                        + "不支持解码（br/zstd/"
-                                        + "多重编码），改写/脚本"
+                                        + "未能解码（多重/未知编码、"
+                                        + "窗口超限、带字典、损坏或"
+                                        + "超上限），改写/脚本"
                                         + "按压缩原文处理")
                                 }
                                 collectedRequestBody = collected
@@ -620,13 +622,28 @@ final class LocalProxyServer {
                     // 抛错、尚未回 200，可回退透传），再回 200 并把客户端
                     // 与拼接端点原始转发；解密会话内部应用重写/脚本并
                     // 重新加密转发，流量按解密后字节记录。
+                    var mitmContext = MITMContext(
+                        host: request.host, port: request.port,
+                        profile: profile, scriptHook: scriptHook,
+                        urlEngine: engines.url,
+                        headerEngine: engines.header,
+                        mapLocalEngine: engines.mapLocal,
+                        bodyEngine: engines.body, node: node)
+                    // smart 候选随 MITM 上行 retry（建连/
+                    // TLS 握手失败换下一个并回报降分；
+                    // 实际选中节点校正流量记录）。
+                    mitmContext.candidates = candidates
+                    mitmContext.onCandidateFailure = {
+                        failed, _ in
+                        engine.recordConnectionFailure(
+                            node: failed.name,
+                            host: request.host)
+                    }
+                    mitmContext.onUpstreamSelected = {
+                        selected in node = selected
+                    }
                     let terminator = MITMTerminator(
-                        context: MITMContext(host: request.host, port: request.port,
-                                             profile: profile, scriptHook: scriptHook,
-                                             urlEngine: engines.url,
-                                             headerEngine: engines.header,
-                                             mapLocalEngine: engines.mapLocal,
-                                             bodyEngine: engines.body, node: node),
+                        context: mitmContext,
                         caStore: caStore, queue: queue)
                     let terminatorKey = UUID()
                     var splice: NWConnection?
@@ -1186,12 +1203,13 @@ final class LocalProxyServer {
                 maxDecodedBytes: BodyRewriteEngine.maxBodyBytes) {
                 responseDecoded = decoded
                 body = decoded.body
-            } else if HTTPContentCoding.hasUnsupportedCoding(
+            } else if HTTPContentCoding.hasDeclaredCoding(
                 headers: head.headers) {
                 OrbitLog.warnOnce(
                     "http-unsupported-coding-resp", .mitm,
-                    "响应 Content-Encoding 不支持解码"
-                    + "（br/zstd/多重编码），改写/脚本"
+                    "响应 Content-Encoding 未能解码"
+                    + "（多重/未知编码、窗口超限、带字典、"
+                    + "损坏或超上限），改写/脚本"
                     + "按压缩原文处理")
             }
             body = bodyEngine.apply(phase: "http-response", url: url,

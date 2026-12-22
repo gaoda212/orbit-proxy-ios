@@ -2,8 +2,9 @@ import SwiftUI
 import CryptoKit
 
 /// 设置页只放系统项，顺序固定：连接偏好 > 证书与自动化 >
-/// 数据 > 当前网络与维护 > 网络场景 > 关于。MITM CA 证书、本地 API
-/// 与自动化、备份与恢复、关于 Orbit 为 push 二级页。
+/// 数据 > 当前网络与维护 > 网络场景 > 关于。MITM CA 证书状态
+/// 与导出直接摊在「证书与自动化」页内（不再多一层 push）；
+/// 本地 API 与自动化、备份与恢复、关于 Orbit 为 push 二级页。
 /// 活动类不在此重复：请求记录/运行日志/累计流量与清空在「工具」，
 /// 诊断只有一个主入口（「工具 > 诊断」），远程资源刷新在
 /// 「配置 > 远程资源」。扫码导入在「配置 > 导入导出」，MITM
@@ -356,22 +357,15 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 证书与自动化（二级页入口）
+    // MARK: - 证书与自动化（二级页内容）
 
+    /// MITM CA 证书状态/指纹/导出直接摊在本页
+    /// 首段，不再 push 第三层；本地 API 与防破解
+    /// 仍为目录行（入口名 = 目标页标题）。
+    @ViewBuilder
     private var certificateAutomationSection: some View {
+        MITMCertificateSection()
         Section {
-            NavigationLink {
-                MITMSettingsView()
-            } label: {
-                settingsEntryLabel(
-                    "MITM CA 证书", subtitle: "证书状态、指纹与导出",
-                    systemImage: "lock.shield", tint: OrbitTheme.accent,
-                    status: state.profile.mitm.enabled
-                        ? "已启用 · \(state.profile.mitm.hostnames.count) 个域名"
-                        : "未启用",
-                    statusTint: state.profile.mitm.enabled
-                        ? OrbitTheme.success : .secondary)
-            }
             NavigationLink {
                 AutomationSettingsView()
             } label: {
@@ -865,8 +859,11 @@ struct NetworkScenarioView: View {
     }
 }
 
-/// MITM CA 证书二级页：状态、域名、指纹与导出（原设置页内嵌段落）。
-struct MITMSettingsView: View {
+/// MITM CA 证书段：状态、域名、指纹与导出，
+/// 直接摊在「设置 > 证书与自动化」页内首段
+/// （原为再 push 一层的 MITMSettingsView，
+/// 证书是高频查看/导出项，减少一层）。
+struct MITMCertificateSection: View {
     @EnvironmentObject var state: AppState
     /// Tunnel 已发布的 MITM CA 证书（DER）；nil 表示尚未生成。
     @State private var caDER: Data?
@@ -885,16 +882,10 @@ struct MITMSettingsView: View {
     }
 
     var body: some View {
-        List {
-            mitmSection
-            Section {
-            } footer: {
-                Text("MITM 开关与域名在「配置 > 内容编辑 > MITM」编辑；此处只管证书。")
-            }
-        }
-        .orbitListStyle(accent: OrbitTheme.accent)
-        .navigationTitle("MITM CA 证书")
-        .onAppear { refreshCA() }
+        // onAppear 挂段内首行而非 Section 本身：
+        // 给 Section 加 modifier 可能破坏 List
+        // 对分段的识别。
+        mitmSection
     }
 
     // MARK: - MITM CA
@@ -918,6 +909,7 @@ struct MITMSettingsView: View {
                                                     : Color.secondary)
                             .opacity(0.12)))
             }
+            .onAppear { refreshCA() }
             if state.profile.mitm.enabled, !state.profile.mitm.hostnames.isEmpty {
                 ForEach(Array(state.profile.mitm.hostnames.prefix(
                     OrbitListPaging.visibleCount(
@@ -1009,7 +1001,9 @@ struct MITMSettingsView: View {
                                systemImage: "lock.shield",
                                tint: OrbitTheme.accent)
         } footer: {
-            Text("CA 私钥只保存在 Keychain 中，这里导出的是公开证书。")
+            Text("CA 私钥只保存在 Keychain 中，这里导出的是公开证书。"
+                 + "MITM 开关与域名在「配置 > 内容编辑 > MITM」"
+                 + "编辑；此处只管证书。")
         }
     }
 

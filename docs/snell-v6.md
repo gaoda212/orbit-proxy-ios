@@ -136,11 +136,23 @@ echo 目标，Orbit interop harness：
 
 ## 剩余不确定点
 
-- **userkey / ClientID**：mihomo/sing-box 支持 v6
-  userkey（作 ClientID 区分多用户）；Orbit 配置面
-  无此字段，请求头 clientID_len 恒 0。单 PSK 服务端
-  不受影响，多用户服务端需补配置面（不在本轮
-  snell.rs 范围）。
+- **userkey / ClientID**（2026-12-22 已接线）：
+  Surge 手册无此客户端参数；mihomo（v6）、sing-box、
+  Stash 的 `userkey`（Clash `user-key`）为多用户
+  服务端用户密钥，作请求头 ClientID 原样发送
+  （UTF-8，≤255B），psk 仍是传输共享密钥。Orbit
+  配置行 `userkey=`（别名 user-key/user_key 归一）、
+  snell:// URI、Clash YAML、sing-box JSON 导入与
+  节点编辑器均已接；TCP connect/connect-v2 与
+  UDP-over-TCP 请求头均携带，空值发送
+  clientID_len=0。v4/v5/v6 均允许（请求头各版本
+  均有 ClientID 字段，sing-box v5 多用户亦用；
+  mihomo 限 v6 为其配置策略）。实测：官方
+  snell-server v6.0.0/v5.0.1 单 PSK 服务端忽略
+  ClientID（三 mode TCP/UDP 带 userkey 全通）；
+  sing-box 1.14.10 多用户 inbound（v6/v5）正确
+  区分用户、错/空 userkey 拒绝（bad user key）。
+  细节见 docs/interop-testing.md 同日节。
 - **Surge 客户端作对端**（Orbit 作服务端）：Orbit
   无 snell 入站，未测；mihomo inbound 同样未测
   Surge 客户端。

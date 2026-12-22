@@ -70,9 +70,23 @@ impl Harness {
     }
 
     fn run_tcp(&self, cfg: &str, host: &str, port: u16) -> Result<String, String> {
+        self.run_tcp_id(CONN_ID, cfg, host, port)
+    }
+
+    fn run_tcp_id(
+        &self,
+        conn_id: u64,
+        cfg: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<String, String> {
         let start = Instant::now();
-        self.mgr.connect_tcp(CONN_ID, cfg, host, port)?;
+        self.mgr.connect_tcp(conn_id, cfg, host, port)?;
         self.wait_connected()?;
+        eprintln!(
+            "[interop] conn={conn_id} Connected in {:?}",
+            start.elapsed()
+        );
         let payload_len = std::env::var("ORBIT_INTEROP_TCP_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -85,7 +99,7 @@ impl Harness {
         while received.len() < payload.len() {
             if sent < payload.len() {
                 let end = (sent + 16 * 1024).min(payload.len());
-                match self.mgr.send(CONN_ID, payload[sent..end].to_vec()) {
+                match self.mgr.send(conn_id, payload[sent..end].to_vec()) {
                     Ok(true) => sent = end,
                     Ok(false) => {} // 背压：等事件（Data/Writable）
                     Err(e) => return Err(format!("send 失败: {e}")),
@@ -129,7 +143,7 @@ impl Harness {
             return Err(format!("回显内容不一致，首个差异偏移 {first_diff}"));
         }
         // 半关闭：echo 服务见 EOF 后应关闭，期望收到 Closed。
-        self.mgr.close_write(CONN_ID);
+        self.mgr.close_write(conn_id);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut closed = false;
         while Instant::now() < deadline {
@@ -305,36 +319,94 @@ fn main() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(25),
     );
-    let (tx, rx) = mpsc::channel::<(u64, Event)>();
-    let sink = Arc::new(move |id: u64, ev: Event| {
-        let _ = tx.send((id, ev));
-    });
-    let mgr = Manager::new(sink).expect("Manager::new 失败");
-    if let Ok(peer) = std::env::var("ORBIT_INTEROP_UDP_PEER") {
-        let peer: std::net::SocketAddr =
-            peer.parse().expect("ORBIT_INTEROP_UDP_PEER 应为 ip:port");
-        mgr.set_socket_factory(Arc::new(move || {
-            let bind: std::net::SocketAddr = if peer.is_ipv6() {
-                "[::]:0".parse().unwrap()
-            } else {
-                "0.0.0.0:0".parse().unwrap()
-            };
-            let std_sock =
-                std::net::UdpSocket::bind(bind).expect("bind udp");
-            std_sock.connect(peer).expect("connect udp");
-            std_sock.set_nonblocking(true).expect("set_nonblocking");
-            let dup = std_sock.try_clone().expect("dup udp");
-            let sock =
-                tokio::net::UdpSocket::from_std(dup).expect("from_std");
-            Arc::new(ConnectedUdpSocket { sock, std_sock, peer })
-                as Arc<dyn quinn::AsyncUdpSocket>
-        }));
-        eprintln!("[interop] 使用已连接 UDP socket -> {peer}");
-    }
-    let harness = Harness { mgr, rx, timeout };
+    // ORBIT_INTEROP_REPEAT=n：同进程重复 TCP，每轮新建
+    // Manager（新 QUIC 连接；进程级票据缓存保留，供
+    // 0-RTT 恢复测试）。ORBIT_INTEROP_LOCAL_PORT 固定
+    // 本地 UDP 端口（沙箱 shim 按对端过滤入站时复用同一
+    // 源地址，见 docs/interop-testing.md）。
+    let repeat: u64 = std::env::var("ORBIT_INTEROP_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let make_harness = |timeout: Duration| -> Harness {
+        let (tx, rx) = mpsc::channel::<(u64, Event)>();
+        let sink = Arc::new(move |id: u64, ev: Event| {
+            let _ = tx.send((id, ev));
+        });
+        let mgr = Manager::new(sink).expect("Manager::new 失败");
+        if let Ok(peer) = std::env::var("ORBIT_INTEROP_UDP_PEER") {
+            let peer: std::net::SocketAddr = peer
+                .parse()
+                .expect("ORBIT_INTEROP_UDP_PEER 应为 ip:port");
+            let local_port: u16 =
+                std::env::var("ORBIT_INTEROP_LOCAL_PORT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+            mgr.set_socket_factory(Arc::new(move || {
+                let bind: std::net::SocketAddr = if peer.is_ipv6() {
+                    format!("[::]:{local_port}").parse().unwrap()
+                } else {
+                    format!("0.0.0.0:{local_port}").parse().unwrap()
+                };
+                // 上一轮 endpoint 释放端口可能滞后，重试绑定。
+                let std_sock = {
+                    let mut attempt = 0;
+                    loop {
+                        match std::net::UdpSocket::bind(bind) {
+                            Ok(sock) => break sock,
+                            Err(e) if attempt < 300 => {
+                                attempt += 1;
+                                std::thread::sleep(
+                                    Duration::from_millis(100),
+                                );
+                                let _ = e;
+                            }
+                            Err(e) => panic!("bind udp: {e}"),
+                        }
+                    }
+                };
+                std_sock.connect(peer).expect("connect udp");
+                std_sock
+                    .set_nonblocking(true)
+                    .expect("set_nonblocking");
+                let dup =
+                    std_sock.try_clone().expect("dup udp");
+                let sock = tokio::net::UdpSocket::from_std(dup)
+                    .expect("from_std");
+                Arc::new(ConnectedUdpSocket {
+                    sock,
+                    std_sock,
+                    peer,
+                }) as Arc<dyn quinn::AsyncUdpSocket>
+            }));
+            eprintln!("[interop] 使用已连接 UDP socket -> {peer}");
+        }
+        Harness { mgr, rx, timeout }
+    };
     let result = match mode.as_str() {
-        "tcp" => harness.run_tcp(&cfg, host, port),
-        "udp" => harness.run_udp(&cfg, host, port),
+        "tcp" if repeat > 1 => {
+            let mut last = String::new();
+            let mut outcome = Ok(String::new());
+            for i in 0..repeat {
+                let harness = make_harness(timeout);
+                match harness.run_tcp_id(CONN_ID, &cfg, host, port) {
+                    Ok(msg) => {
+                        eprintln!("[interop] repeat {i}: {msg}");
+                        last = msg;
+                    }
+                    Err(e) => {
+                        outcome = Err(format!("repeat {i}: {e}"));
+                        break;
+                    }
+                }
+                drop(harness);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            outcome.map(|_| format!("repeat x{repeat}: {last}"))
+        }
+        "tcp" => make_harness(timeout).run_tcp(&cfg, host, port),
+        "udp" => make_harness(timeout).run_udp(&cfg, host, port),
         other => Err(format!("未知 mode {other}")),
     };
     match result {

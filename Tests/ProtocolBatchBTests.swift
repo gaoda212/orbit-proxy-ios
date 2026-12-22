@@ -314,6 +314,10 @@ final class ShadowQUICConfigTests: XCTestCase {
         let json = try RustProtocols.configJSON(node: node())
         XCTAssertTrue(json.contains("\"sni\":\"sq.example.com\""))
         XCTAssertTrue(json.contains("\"udp_over_stream\":false"))
+        // zero-rtt 已实现（PSK/0-RTT），放行并透传。
+        let zeroRtt = try RustProtocols.configJSON(
+            node: node(options: ["zero-rtt": "true"]))
+        XCTAssertTrue(zeroRtt.contains("\"zero_rtt\":true"))
     }
 
     func testValidationRejections() {
@@ -325,7 +329,6 @@ final class ShadowQUICConfigTests: XCTestCase {
             (node(host: "203.0.113.7"), "不是伪装域名"),
             (node(options: ["sni": "203.0.113.7"]),
              "不是伪装域名"),
-            (node(options: ["zero-rtt": "true"]), "zero-rtt"),
             (node(options: ["congestion-control": "brutal"]),
              "congestion-control"),
             (node(options: ["pinsha256": String(

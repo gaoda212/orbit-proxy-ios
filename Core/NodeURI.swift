@@ -722,7 +722,7 @@ public enum NodeURI {
 
     // MARK: - snell
 
-    /// snell://psk@host:port?version=5&obfs=http&obfs-host=&reuse=1#name
+    /// snell://psk@host:port?version=6&userkey=&reuse=1#name
     /// （社区 URI 形态；psk 也可放 query psk=，userinfo 可空缺省
     /// 需 psk query。未知参数保留待连接时明确报错。）
     private static func parseSnell(authority: String,
@@ -756,6 +756,12 @@ public enum NodeURI {
         if psk.isEmpty { psk = options["psk"] ?? "" }
         guard !psk.isEmpty, !host.isEmpty else { return nil }
         options["psk"] = psk
+        // userkey 别名 user-key/user_key 归一（query 的
+        // 下划线已转连字符，故只需处理 user-key）。
+        if options["userkey"] == nil {
+            options["userkey"] = options["user-key"]
+        }
+        options["user-key"] = nil
         if options["version"] == nil { options["version"] = "5" }
         return ProxyNode(
             name: nodeName(fragmentName, host: host, port: port),

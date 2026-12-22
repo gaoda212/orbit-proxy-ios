@@ -23,7 +23,7 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | [Proxy] VMess（uuid/encrypt-method/alter-id/ws/grpc） | 同上 | ✅ | ✅ | ✅ | 同上 |
 | [Proxy] Hysteria2（obfs/port-range/带宽/alpn/pin） | 同上 | ✅ | ✅ | ✅ | 同上 |
 | [Proxy] TUIC（uuid/拥塞控制/alpn/心跳） | 同上 | ✅ | ✅ | ✅ | 同上 |
-| [Proxy] Snell（psk/version/obfs） | 同上 | ✅ | ✅ | ✅ | 同上 |
+| [Proxy] Snell（psk/version/userkey/mode/obfs/obfs-host/obfs-uri/udp-port/reuse） | 同上 | ✅ | ✅ | ✅ userkey 敏感字段遮罩 | 同上 |
 | [Proxy] ShadowQUIC（username/password JLS 凭据、sni 伪装域名、alpn、congestion-control cubic/bbr/reno、udp-over-stream 开关） | 同上（username/password 在认证区） | ✅ | ✅ | ✅ | udp-over-stream/udp-relay 开关 |
 | [Proxy] WireGuard/Tailscale（section-name） | 策略 > 节点编辑 > 段内容 | ✅ | ✅ | ✅ | 同上 |
 | [WireGuard 名]（private-key/self-ip/dns-server/mtu/peer/allow-peer-access/listen-port） | 配置 > 内容编辑 > 具名段落 > WireGuard 名（动态列出，含空段）；新建具名段落可新建 | ✅ 首条建段 | ✅ | ✅ 列表遮罩密钥 | — |

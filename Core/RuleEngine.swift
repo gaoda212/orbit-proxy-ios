@@ -167,31 +167,62 @@ public final class RuleEngine: @unchecked Sendable {
     private var _ruleSets: [String: [Rule]] = [:]
     private var _latencies: [String: Int] = [:]
     private var _geoIP: GeoIPDatabase?
-    /// 域名->IP 解析缓存（DNSService 填充，GEOIP/IP-CIDR 域名匹配用）。
-    private var _domainIPs: [String: String] = [:]
+    /// 域名->IP 解析缓存（DNSService 填充 A/AAAA，
+    /// GEOIP/IP-CIDR/IP-CIDR6 域名匹配用）。每域名
+    /// 最多留 8 个地址（双栈域名 A 与 AAAA 并存，
+    /// 此前单值缓存后查的家族会覆盖先查的，
+    /// IP-CIDR6 对只查过 A 的域名恒不命中）。
+    private var _domainIPs: [String: [String]] = [:]
     public func recordResolvedIP(domain: String, ip: String) {
         lock.lock()
         if _domainIPs.count > 4096 { _domainIPs.removeAll() }
-        _domainIPs[domain.lowercased()] = ip
+        let key = domain.lowercased()
+        var list = _domainIPs[key] ?? []
+        if !list.contains(ip) {
+            list.append(ip)
+            if list.count > 8 {
+                list.removeFirst(list.count - 8)
+            }
+            _domainIPs[key] = list
+        }
         lock.unlock()
     }
     /// 本次求值是否发生 DNS 解析失败（dns-failed 语义）。
     private var dnsFailedInEvaluation = false
-    func resolvedIP(for host: String, rule: Rule) -> String? {
-        if GeoIPDatabase.isIPAddress(host) { return host }
-        if rule.options["no-resolve"] == "true" { return nil }
-        if let cached = _domainIPs[host.lowercased()] { return cached }
+    /// 域名全部已知地址（IP 字面量为自身单元素；
+    /// no-resolve 返回空；缓存未命中时按手册触发
+    /// 一次 DNS 解析并回填）。
+    func resolvedIPs(for host: String, rule: Rule) -> [String] {
+        if GeoIPDatabase.isIPAddress(host) { return [host] }
+        if rule.options["no-resolve"] == "true" { return [] }
+        if let cached = _domainIPs[host.lowercased()],
+           !cached.isEmpty { return cached }
         // 手册：IP 类规则对域名触发一次 DNS 解析后继续求值。
         // requires-resolve 的 SCRIPT 规则同理在 matches 内处理。
         if let resolver = _dnsResolver {
             if let ip = resolver(host) {
-                if _domainIPs.count > 4096 { _domainIPs.removeAll() }
-                _domainIPs[host.lowercased()] = ip
-                return ip
+                if _domainIPs.count > 4096 {
+                    _domainIPs.removeAll()
+                }
+                _domainIPs[host.lowercased()] = [ip]
+                return [ip]
             }
             dnsFailedInEvaluation = true
         }
-        return nil
+        return []
+    }
+    func resolvedIP(for host: String, rule: Rule) -> String? {
+        let ips = resolvedIPs(for: host, rule: rule)
+        // 按规则家族优先：IP-CIDR 取 v4、IP-CIDR6 取
+        // v6，其余取首个已知地址。
+        switch rule.type {
+        case "IP-CIDR":
+            return ips.first { !$0.contains(":") } ?? ips.first
+        case "IP-CIDR6":
+            return ips.first { $0.contains(":") } ?? ips.first
+        default:
+            return ips.first
+        }
     }
     private var _asnDatabase: GeoIPDatabase?
     /// smart 直连 IP 的 ASN 查询覆盖（测试/注入用）：nil 时
@@ -1243,17 +1274,16 @@ public final class RuleEngine: @unchecked Sendable {
                   let radio = context.cellularRadio else { return false }
             return radio == rule.value
         case "IP-CIDR":
-            guard let ip = resolvedIP(for: host, rule: rule) else {
-                return false
+            // 双栈域名任一 A 地址命中即命中。
+            return resolvedIPs(for: host, rule: rule).contains {
+                Self.ipv4($0).map {
+                    Self.cidrContains(network: v, ip: $0)
+                } ?? false
             }
-            return Self.ipv4(ip).map {
-                Self.cidrContains(network: v, ip: $0)
-            } ?? false
         case "IP-CIDR6":
-            guard let ip = resolvedIP(for: host, rule: rule) else {
-                return false
+            return resolvedIPs(for: host, rule: rule).contains {
+                Self.ipv6CIDRContains(network: v, host: $0)
             }
-            return Self.ipv6CIDRContains(network: v, host: ip)
         case "SUBNET":
             // SUBNET,SSID:MyHome,DIRECT / SUBNET,TYPE:WIFI,DIRECT
             let snapshot = NetworkSnapshot(
@@ -1269,9 +1299,8 @@ public final class RuleEngine: @unchecked Sendable {
             // 域名不命中。GEOIP,UNKNOWN：无库或查不到时命中。
             // 手册：未解析域名不是 UNKNOWN（no-resolve/
             // 解析失败时不命中），只有查库无结果才命中。
-            guard let ip = resolvedIP(for: host, rule: rule) else {
-                return false
-            }
+            let ips = resolvedIPs(for: host, rule: rule)
+            guard !ips.isEmpty else { return false }
             guard let geoIP = _geoIP else {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
                 if !didLogMissingGeoIP {
@@ -1281,7 +1310,11 @@ public final class RuleEngine: @unchecked Sendable {
                 }
                 return false
             }
-            guard let code = geoIP.countryCode(forIP: ip) else {
+            // 双栈域名任一地址的国家命中即命中；
+            // 全部地址查不到才算 UNKNOWN。
+            let codes = ips.compactMap {
+                geoIP.countryCode(forIP: $0) }
+            guard !codes.isEmpty else {
                 return rule.value.uppercased() == "UNKNOWN"
             }
             if rule.value.uppercased() == "REGION" {
@@ -1289,16 +1322,18 @@ public final class RuleEngine: @unchecked Sendable {
                 guard let region = context.regionCode
                     ?? _profile.generalValue("direct-region")
                 else { return false }
-                return code.caseInsensitiveCompare(region)
-                    == .orderedSame
+                return codes.contains {
+                    $0.caseInsensitiveCompare(region)
+                        == .orderedSame }
             }
-            return code.caseInsensitiveCompare(rule.value) == .orderedSame
+            return codes.contains {
+                $0.caseInsensitiveCompare(rule.value)
+                    == .orderedSame }
         case "IP-ASN":
             // 手册：未解析域名不是 UNKNOWN（no-resolve/
             // 解析失败时不命中），只有查库无结果才命中。
-            guard let ip = resolvedIP(for: host, rule: rule) else {
-                return false
-            }
+            let ips = resolvedIPs(for: host, rule: rule)
+            guard !ips.isEmpty else { return false }
             guard let asnDatabase = _asnDatabase else {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
                 if !didLogMissingASN {
@@ -1308,14 +1343,17 @@ public final class RuleEngine: @unchecked Sendable {
                 }
                 return false
             }
-            guard let info = asnDatabase.asnInfo(forIP: ip) else {
+            let infos = ips.compactMap {
+                asnDatabase.asnInfo(forIP: $0) }
+            guard !infos.isEmpty else {
                 return rule.value.uppercased() == "UNKNOWN"
             }
             var wanted = rule.value.uppercased()
             if wanted.hasPrefix("AS") {
                 wanted = String(wanted.dropFirst(2))
             }
-            return UInt64(wanted) == info.number
+            return infos.contains {
+                UInt64(wanted) == $0.number }
         case "DEST-PORT":
             guard let port else { return false }
             return Self.portExpressionMatches(rule.value, port: port)
@@ -3607,7 +3645,7 @@ extension RuleEngine {
         }
         let h = host.lowercased()
         let isIP = GeoIPDatabase.isIPAddress(h)
-        let cachedIP = isIP ? h : _domainIPs[h]
+        let cachedIP = isIP ? h : _domainIPs[h]?.first
         // 是否需要 DNS：非 IP、未缓存，且配置含需解析的
         // IP 类规则（无 no-resolve）或 requires-resolve 脚本。
         let needsDNS = !isIP && cachedIP == nil
@@ -3634,7 +3672,7 @@ extension RuleEngine {
                 isIPLiteral: isIP,
                 needsDNSResolution: needsDNS,
                 dnsCacheHit: !isIP && cachedIP != nil,
-                resolvedIP: cachedIP ?? _domainIPs[h],
+                resolvedIP: cachedIP ?? _domainIPs[h]?.first,
                 dnsFailed: dnsFailedInEvaluation)
         }
         if _profile.isSuspended(ssid: ctx.ssid,

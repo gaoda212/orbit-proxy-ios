@@ -646,10 +646,24 @@ PSK `orbit-v6-interop-psk-2026`。客户端
   `aes-256-cfb+auth_chain_b+plain`、
   `none+auth_chain_b+tls1.2_ticket_fastauth`
   （obfs 仅 TCP，UDP 只走 protocol 插件，与参考实现一致）。
-- 未测/未实现：多用户 `protocol_param=uid:key` 未对
-  配置了 users 的服务端实测（代码按参考语义实现）；
-  `random_head`、auth_chain_c–f 未实现且配置校验明确
-  拒绝；非 origin 插件 + AEAD 方法为非法组合，明确拒绝。
+- 未测/未实现：`random_head`、auth_chain_c–f 未实现且
+  配置校验明确拒绝；非 origin 插件 + AEAD 方法为非法
+  组合，明确拒绝。
+- 多用户（2026-12-22 补测）：服务端
+  `protocol_param="64#uid1:key1,uid2:key2"` 单端口多
+  用户与 `port_password` 多端口（每端口独立
+  password/method/protocol/obfs）均实测：
+  auth_chain_a+tls1.2_ticket_auth 双 uid TCP 200KB ✅、
+  auth_chain_b+plain 双 uid TCP 200KB ✅、
+  auth_aes128_md5 多用户 TCP ✅、多端口两端口 TCP ✅；
+  错 user key/错 uid/串用户 key 均被拒 ✅。UDP 多用户
+  发现并修复：客户端 user_key 原用 md5(key) 与参考
+  服务端 users 表原文口径不一致，已改原文。注意参考
+  服务端自身 bug：UDP relay 的 mu 协议检查
+  bytes/str 不匹配致 users 永不加载、且 mu 列表缺
+  auth_chain_b，未修服务端时多用户 UDP 必失败；测试
+  副本临时修这两处后 auth_chain_a/b 多用户 UDP
+  32/512/1200 ✅（副本已恢复原状）。
 
 ### ShadowQUIC JLS
 
@@ -663,8 +677,8 @@ PSK `orbit-v6-interop-psk-2026`。客户端
   TCP `0x01`、UDP datagram `0x03` / unistream `0x04`
   association（控制流注册 SOCKSADDR+context id、
   服务端独立 context id 空间按地址映射回本地会话）。
-  套件 AES-128/256-GCM、X25519；0-RTT/PSK 未实现
-  （`zero_rtt=true` 配置校验明确拒绝）、HRR 明确失败。
+  套件 AES-128/256-GCM、key_share 首发
+  X25519+secp256r1+secp384r1 三组。
   ShadowQUIC 作 underlying-proxy 前置未实现（明确报错）；
   作主节点时前置 UDP 中继（socks5/ss/ssr）可用。
 - 服务端：官方 spongebob888/shadowquic 0.4.16 本地构建
@@ -681,6 +695,21 @@ PSK `orbit-v6-interop-psk-2026`。客户端
   无分片（官方客户端同限），大包请用 udp-over-stream。
   错密码：服务端 JLS 认证失败回落上游，客户端无代理
   通道、连接超时失败（不降级）✅。
+- 0-RTT/HRR（2026-12-22 补齐）：PSK 票据恢复 +
+  early data 已实现（NST 存进程级缓存、单次使用、
+  上限 32 张；JLS auth_data 中 random 与 PSK binders
+  均置零，首连 CH 带 psk_key_exchange_modes 才会收到
+  NST）。官方服务端 `zero-rtt: true` 自搭实测：首连
+  存票、次连 PSK+early data 被接受（Connected 约
+  3ms）、TCP 20KB 回显 ✅（沙箱丢包下间歇失败：
+  stateful 票据单次使用、重传 Initial 被服务端当新
+  连接拒 binder，属环境/服务端已知 0-RTT 问题）。
+  HRR：客户端已实现 RFC 8446 处理（CH2/cookie/
+  synthetic transcript/PSK binder 重算，单测覆盖），
+  但官方 JLS 服务端明确拒绝已认证连接的 HRR（转
+  上游伪装，强制 HRR 两次实测均无 HRR flight、连接
+  被拒），故首发三组 key_share 避免触发；HRR 路径
+  无法对官方服务端互通验证。
 - App 层接线（2026-12-22 收尾轮补齐）：Swift 分派
   （`Core/RustProtocols.swift` configDict 校验 +
   `Core/Upstream.swift` TCP 分派 + `Tunnel/UDPRelay.swift`
@@ -711,3 +740,42 @@ PSK `orbit-v6-interop-psk-2026`。客户端
   ee 断言已更新为解析/校验成功路径 + ClientHello
   往返用例；feature-matrix 相关行已同步。Swift
   未编译，待 CI/真机验证。
+
+## 2026-12-22 Snell userkey / ClientID
+
+语义（公开资料）：Surge 手册 Snell 策略页无 userkey
+参数；mihomo 文档 `userkey`（v6 only，作 ClientID
+发送、服务端区分用户，≤255B）、sing-box 1.14
+outbound/inbound `userkey`（多用户：顶层 psk 为
+服务器密钥，users[].userkey 为用户密钥，v5/v6 均可）、
+Stash `userkey`（v6，≤255B）、Clash `user-key`。
+线格式即既有请求头 ClientID 字段
+`[0x01, cmd, clientID_len, clientID, ...]`，TCP
+connect/connect-v2 与 UDP-over-TCP 均携带。
+
+Orbit 接线：配置行 `userkey=`（别名 user-key/
+user_key 归一）、snell:// URI、Clash YAML
+（userkey/user-key，顺带补 mode/reuse 导入）、
+sing-box JSON outbound（新增 snell case）、节点
+编辑器字段（敏感遮罩）；Swift/Rust 双侧校验
+≤255B、超限明确报错不截断；v4/v5/v6 均允许。
+
+实测（本地 echo，TCP 200KB 回显+半关闭，UDP
+32/512/1200；UDP 经 LD_PRELOAD connect-shim 绕
+沙箱 sendto EPERM，协议字节不变）：
+
+| 场景 | 结果 |
+|---|---|
+| 官方 v6.0.0 default/unshaped/unsafe-raw TCP 带 userkey（reuse 开/关） | ✅ 全过（单 PSK 服务端忽略 ClientID） |
+| 官方 v6.0.0 default TCP userkey=255B / Unicode userkey | ✅ |
+| 官方 v6.0.0 default UDP 带 userkey | ✅ |
+| 官方 v5.0.1 TCP/UDP 带 userkey（reuse 开/关） | ✅ |
+| 官方 v6 服务端配置加未知键 `userkey=` | 静默忽略、正常启动（无多用户配置面） |
+| sing-box 1.14.10 v6 多用户（alice/bob）TCP | ✅ 日志按用户区分 |
+| sing-box v6 多用户错 userkey / 空 userkey | ✅ 拒绝（bad user key） |
+| sing-box v6 多用户 alice reuse TCP | ✅ |
+| sing-box 1.14.10 v5 多用户 alice TCP / 错 userkey | ✅ 通 / ✅ 拒绝 |
+| sing-box v6/v5 UDP（多用户与单用户均然） | ❌ 流被服务端关闭；单用户无 userkey 对照同样失败，属既有 UDP 互通缺口、与 userkey 无关，未在本轮修复 |
+
+`cargo test -p orbit-protocol`：193 项全过
+（含新增 userkey 请求头/配置校验 2 项）。

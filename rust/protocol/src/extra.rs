@@ -2550,9 +2550,12 @@ impl crate::shadowsocks::PlainTransform for AuthAes128 {
 // - auth_chain_b 与 a 的差异仅 salt 与填充长算法
 //   （以主密钥派生的两张尺寸表对齐帧长）。
 // - UDP 形态：RC4(明文)+随机填充+authdata(3)+
-//   uid^HMAC[:4] + HMAC-MD5(user_key, 全包)[:1]；
-//   UDP user_key 为 md5(key)（与 TCP 原文不同，参考
-//   实现即如此），回程 authdata 为 7 字节。
+//   uid^HMAC[:4] + HMAC-MD5(user_key, 全包)[:1]，
+//   回程 authdata 为 7 字节。多用户 user_key 与 TCP
+//   同为 key 原文：参考服务端 users 表存原文并以此
+//   验 MAC/派生 RC4（参考客户端 UDP 用 md5(key) 与
+//   其服务端不一致，多用户 UDP 互通实测确认按服务端
+//   口径，2026-12-22）。
 
 /// xorshift128+（auth_chain 填充派生专用 PRNG，种子与
 /// 步进与参考实现逐位一致，否则双端填充长对不上）。
@@ -2912,7 +2915,8 @@ impl AuthChain {
         out
     }
 
-    /// UDP user_key 派生（md5(key)，与 TCP 不同）。
+    /// UDP 多用户 user_key：key 原文（与 TCP 相同，
+    /// 与参考服务端 users 表口径一致；见文件头注）。
     fn ensure_udp_user(&mut self) {
         if self.user_key.is_some() {
             return;
@@ -2923,10 +2927,8 @@ impl AuthChain {
             if let Ok(parsed) = uid_raw.trim().parse::<u32>() {
                 let key_part =
                     key_raw.split(':').next().unwrap_or_default();
-                self.user_key = Some(
-                    crate::shadowsocks::md5(key_part.as_bytes())
-                        .to_vec(),
-                );
+                self.user_key =
+                    Some(key_part.as_bytes().to_vec());
                 self.user_id = Some(parsed.to_le_bytes());
                 return;
             }

@@ -65,6 +65,104 @@ final class SnellConfigTests: XCTestCase {
         }
     }
 
+    func testSnellUserkeyConfigLineAndJSON() throws {
+        // userkey（多用户用户密钥，作 ClientID）：
+        // Surge 风格行、别名 user-key 归一、JSON 下发。
+        let profile = """
+        [Proxy]
+        SN6 = snell, sn.example.com, 8443, psk=placeholder-psk-16, version=6, userkey=user-key-placeholder, reuse=true
+        SN6B = snell, sn.example.com, 8443, psk=placeholder-psk-16, version=6, user-key=alias-placeholder
+        [Rule]
+        FINAL,SN6
+        """
+        let result = SurgeParser.parse(profile)
+        XCTAssertFalse(result.hasErrors, "\(result.issues)")
+        let node = result.profile.proxies.first
+        XCTAssertEqual(node?.option("userkey"),
+                       "user-key-placeholder")
+        let json = try RustProtocols.configJSON(node: node!)
+        XCTAssertTrue(
+            json.contains("\"userkey\":\"user-key-placeholder\""),
+            json)
+        let aliasNode = result.profile.proxies.dropFirst().first
+        XCTAssertEqual(aliasNode?.option("userkey"),
+                       "alias-placeholder")
+        XCTAssertNil(aliasNode?.option("user-key"))
+    }
+
+    func testSnellUserkeyTooLongRejected() {
+        // 超 255B：解析期报错、configJSON 亦拒绝（不截断）。
+        let longKey = String(repeating: "k", count: 256)
+        let profile = """
+        [Proxy]
+        SN6 = snell, sn.example.com, 8443, psk=placeholder-psk-16, version=6, userkey=\(longKey)
+        [Rule]
+        FINAL,SN6
+        """
+        let result = SurgeParser.parse(profile)
+        XCTAssertTrue(result.issues.contains {
+            $0.message.contains("userkey")
+        }, "\(result.issues)")
+        let node = ProxyNode(
+            name: "SN6", kind: .snell, host: "sn.example.com",
+            port: 8443,
+            options: ["psk": "placeholder-psk-16", "version": "6",
+                      "userkey": longKey])
+        XCTAssertThrowsError(try RustProtocols.configJSON(node: node)) {
+            XCTAssertTrue("\($0)".contains("userkey"))
+        }
+        // 恰好 255B 放行。
+        let okNode = ProxyNode(
+            name: "SN6", kind: .snell, host: "sn.example.com",
+            port: 8443,
+            options: ["psk": "placeholder-psk-16", "version": "6",
+                      "userkey": String(repeating: "k", count: 255)])
+        XCTAssertNoThrow(try RustProtocols.configJSON(node: okNode))
+    }
+
+    func testSnellUserkeyURIAndClash() throws {
+        let uri = "snell://placeholder-psk-16@sn.example.com:8443"
+            + "?version=6&userkey=user-key-placeholder#SN6"
+        let node = NodeURI.parse(uri)
+        XCTAssertEqual(node?.option("userkey"),
+                       "user-key-placeholder")
+        let clash = """
+        proxies:
+          - name: SN6
+            type: snell
+            server: sn.example.com
+            port: 8443
+            psk: placeholder-psk-16
+            version: 6
+            userkey: user-key-placeholder
+            mode: unshaped
+            reuse: true
+        """
+        let clashNode = ClashYAML.parseProxies(clash).first
+        XCTAssertEqual(clashNode?.option("userkey"),
+                       "user-key-placeholder")
+        XCTAssertEqual(clashNode?.option("mode"), "unshaped")
+        XCTAssertEqual(clashNode?.option("reuse"), "true")
+        let json = try RustProtocols.configJSON(node: clashNode!)
+        XCTAssertTrue(
+            json.contains("\"userkey\":\"user-key-placeholder\""),
+            json)
+        // sing-box JSON outbound（userkey 原生字段形态）。
+        let singBox = """
+        {"outbounds":[{"type":"snell","tag":"SN6",
+          "server":"sn.example.com","server_port":8443,
+          "version":6,"psk":"placeholder-psk-16",
+          "userkey":"user-key-placeholder",
+          "mode":"default","reuse":true}]}
+        """
+        let sbNode = SingBoxImport.parseProxies(singBox).first
+        XCTAssertEqual(sbNode?.kind, .snell)
+        XCTAssertEqual(sbNode?.option("userkey"),
+                       "user-key-placeholder")
+        XCTAssertEqual(sbNode?.option("version"), "6")
+        XCTAssertEqual(sbNode?.option("reuse"), "true")
+    }
+
     func testSnellURIAndSubscription() {
         let uri = "snell://placeholder-psk@sn.example.com:8443"
             + "?version=5&obfs=http&obfs-host=cdn.example.com#SN"
@@ -143,7 +241,7 @@ final class WireGuardConfigTests: XCTestCase {
         })
     }
 
-    func testWireGuardListenPortWiredAndUnimplementedKeys() throws {
+    func testWireGuardListenPortAndPreferIPv6Wired() throws {
         // listen-port 已接线（wg_listen_port 传 Rust，服务端
         // 模式未完整见 README）：放行并原样传递。
         let profile = """
@@ -161,8 +259,9 @@ final class WireGuardConfigTests: XCTestCase {
         let node = result.profile.proxies.first!
         let json = try RustProtocols.configJSON(node: node)
         XCTAssertTrue(json.contains("\"wg_listen_port\":51820"))
-        // 仍未实现的段键（prefer-ipv6）明确报错，不静默忽略。
-        let unimplemented = """
+        // prefer-ipv6 已接线：段键传 Rust prefer_ipv6，
+        // endpoint 解析优先 IPv6（无 v6 结果回退 v4）。
+        let preferV6 = """
         [Proxy]
         WG = wireguard, section-name=home
         [WireGuard home]
@@ -173,12 +272,13 @@ final class WireGuardConfigTests: XCTestCase {
         [Rule]
         FINAL,WG
         """
-        let badNode = SurgeParser.parse(unimplemented)
+        let preferNode = SurgeParser.parse(preferV6)
             .profile.proxies.first!
-        XCTAssertThrowsError(
-            try RustProtocols.configJSON(node: badNode)) {
-            XCTAssertTrue("\($0)".contains("prefer-ipv6"))
-        }
+        let preferJSON = try RustProtocols.configJSON(
+            node: preferNode)
+        XCTAssertTrue(
+            preferJSON.contains("\"prefer_ipv6\":true"),
+            preferJSON)
     }
 
     func testWireGuardURIAndSubscriptionRoundtrip() throws {

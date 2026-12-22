@@ -1042,6 +1042,7 @@ struct NodeDetailView: View {
     init(node: ProxyNode) {
         self.node = node
         let sensitive: Set<String> = ["password", "uuid", "psk", "token",
+                         "userkey", "user-key", "user_key",
                          "private-key", "preshared-key",
                          "wg-private-key", "wg-peers",
                          "ts-auth-key", "ts-machine-key",

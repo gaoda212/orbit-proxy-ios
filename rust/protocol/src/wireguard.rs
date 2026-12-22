@@ -1861,7 +1861,8 @@ impl WgEngine {
             let p = &self.peers[peer_idx];
             (p.endpoint_host.clone(), p.endpoint_port)
         };
-        let addr = resolve_host(&host, port).await?;
+        let addr =
+            resolve_host(&host, port, self.cfg.prefer_ipv6).await?;
         // 出口接口绑定（CELLULAR 上一跳/interface=）：
         // 以接口源地址绑定 UDP socket；偏好语义绑定
         // 失败回退默认，必需语义失败即报错。
@@ -1945,7 +1946,13 @@ impl WgEngine {
                 let p = &self.peers[peer_idx];
                 (p.endpoint_host.clone(), p.endpoint_port)
             };
-            if let Ok(addr) = resolve_host(&host, port).await {
+            if let Ok(addr) = resolve_host(
+                &host,
+                port,
+                self.cfg.prefer_ipv6,
+            )
+            .await
+            {
                 if self.peers[peer_idx].endpoint_addr != Some(addr) {
                     self.peers[peer_idx].socket = None;
                     self.peers[peer_idx].endpoint_addr = None;
@@ -2437,7 +2444,17 @@ impl WgEngine {
             let dns_id = DNS_ID_BASE + self.next_dns;
             self.next_dns += 1;
             let query_id = (crate::random_u32() & 0xFFFF) as u16;
-            let qtype = if self.cfg.self_ip.is_empty() { 28 } else { 1 };
+            // prefer-ipv6 且配了 v6 自身地址时隧道 DNS
+            // 优先查 AAAA（无 v6 自身地址时查到 AAAA
+            // 也无源地址可用，保持 A）。
+            let qtype = if self.cfg.self_ip.is_empty()
+                || (self.cfg.prefer_ipv6
+                    && !self.cfg.self_ip_v6.is_empty())
+            {
+                28
+            } else {
+                1
+            };
             let query = build_dns_query(query_id, &target_host, qtype);
             if let Err(e) = self.stack.open_udp(dns_id, dns_ip, 53) {
                 (self.sink)(conn_id, Event::Error(e));
@@ -2459,7 +2476,13 @@ impl WgEngine {
             return;
         }
         // 无 dns-server：本地解析（README 注明泄漏面）。
-        match resolve_host(&target_host, target_port).await {
+        match resolve_host(
+            &target_host,
+            target_port,
+            self.cfg.prefer_ipv6,
+        )
+        .await
+        {
             Ok(addr) => {
                 self.start_connect_ip(conn_id, addr.ip(), target_port, is_tcp)
                     .await
@@ -3355,8 +3378,25 @@ async fn recv_any(
     result
 }
 
-async fn resolve_host(host: &str, port: u16) -> Result<SocketAddr, String> {
-    Ok(crate::dns_cache::lookup(host, port).await?[0])
+/// 地址族偏好选址：prefer_ipv6 时取首个 IPv6 结果，
+/// 无 IPv6 结果回退首个（偏好语义不硬失败）；否则
+/// 保持解析器顺序首个（与 prefer-ipv6 关闭时一致）。
+fn pick_addr(addrs: &[SocketAddr], prefer_ipv6: bool) -> SocketAddr {
+    if prefer_ipv6 {
+        if let Some(addr) = addrs.iter().find(|a| a.is_ipv6()) {
+            return *addr;
+        }
+    }
+    addrs[0]
+}
+
+async fn resolve_host(
+    host: &str,
+    port: u16,
+    prefer_ipv6: bool,
+) -> Result<SocketAddr, String> {
+    let addrs = crate::dns_cache::lookup(host, port).await?;
+    Ok(pick_addr(&addrs, prefer_ipv6))
 }
 
 fn ip_packet_dst(packet: &[u8]) -> Option<IpAddr> {
@@ -4174,6 +4214,19 @@ mod network_interface_tests {
         assert_eq!(
             route_peer(&peers, "8.8.8.8".parse().unwrap()),
             Some(0));
+    }
+
+    #[test]
+    fn pick_addr_prefer_ipv6() {
+        let v4: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:51820".parse().unwrap();
+        let v4b: SocketAddr = "192.0.2.2:51820".parse().unwrap();
+        // 偏好 v6：取首个 v6；无 v6 回退首个不硬失败。
+        assert_eq!(pick_addr(&[v4, v6, v4b], true), v6);
+        assert_eq!(pick_addr(&[v4, v4b], true), v4);
+        // 不偏好：保持解析器顺序。
+        assert_eq!(pick_addr(&[v4, v6], false), v4);
+        assert_eq!(pick_addr(&[v6, v4], false), v6);
     }
 
     #[test]

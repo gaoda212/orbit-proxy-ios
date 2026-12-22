@@ -232,7 +232,9 @@ struct QRImportView: View {
         case .authorized:
             ZStack {
                 scannerView
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                RoundedRectangle(
+                    cornerRadius: OrbitTheme.viewfinderRadius,
+                    style: .continuous)
                     .stroke(Color.white.opacity(0.9), lineWidth: 2)
                     .frame(width: 210, height: 210)
                 VStack {

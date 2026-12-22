@@ -127,6 +127,14 @@ struct MITMContext {
     let bodyEngine: BodyRewriteEngine
     /// 规则决策节点：DIRECT 直连，其余经节点建连。
     var node: ProxyNode? = nil
+    /// smart 组有序候选（决策时刻快照）：MITM 上行
+    /// 建连/TLS 握手失败依次换下一个（最多 4 个，
+    /// 与普通 CONNECT 路径同口径）；空 = 只用 node。
+    var candidates: [ProxyNode] = []
+    /// 候选失败回报（smart 降分），调用方注入。
+    var onCandidateFailure: ((ProxyNode, Error) -> Void)? = nil
+    /// 实际选中的上行节点回报（流量记录校正链尾）。
+    var onUpstreamSelected: ((ProxyNode) -> Void)? = nil
     /// 上游是否套 TLS：CONNECT 目标默认 true；URL Rewrite
     /// header/脚本把 URL 改为 http/ws 时 false（明文上游，
     /// 与 Surge 一致），改回 https/wss 时 true。
@@ -2374,8 +2382,9 @@ final class MITMSession: @unchecked Sendable {
             var collectedBody: Data?
             var bodyConsumed = false
             // Content-Encoding 解码状态：Body Rewrite/
-            // 脚本看明文，发送前按原编码回写（br/zstd
-            // 无公开 API 解不了，原样透传并提示一次）。
+            // 脚本看明文，发送前回写（gzip/deflate 按
+            // 原编码，br/zstd 未改原样、改了转 gzip；
+            // 解不了透传并提示一次）。
             var requestDecoded: HTTPContentCoding.Decoded?
             let bodyRewriteRequest = bodyEngine.matches(
                 phase: "http-request", url: url)
@@ -2394,13 +2403,14 @@ final class MITMSession: @unchecked Sendable {
                         requestDecoded = decoded
                         plain = decoded.body
                     } else if HTTPContentCoding
-                        .hasUnsupportedCoding(
+                        .hasDeclaredCoding(
                             headers: head.headers) {
                         OrbitLog.warnOnce(
                             "mitm-unsupported-coding-req",
                             .mitm,
-                            "请求 Content-Encoding 不支持解码"
-                            + "（br/zstd/多重编码），改写/脚本"
+                            "请求 Content-Encoding 未能解码"
+                            + "（多重/未知编码、窗口超限、带字典、"
+                            + "损坏或超上限），改写/脚本"
                             + "按压缩原文处理")
                     }
                     collectedBody = bodyEngine.apply(
@@ -2434,13 +2444,14 @@ final class MITMSession: @unchecked Sendable {
                         requestDecoded = decoded
                         collectedBody = decoded.body
                     } else if HTTPContentCoding
-                        .hasUnsupportedCoding(
+                        .hasDeclaredCoding(
                             headers: head.headers) {
                         OrbitLog.warnOnce(
                             "mitm-unsupported-coding-req",
                             .mitm,
-                            "请求 Content-Encoding 不支持解码"
-                            + "（br/zstd/多重编码），改写/脚本"
+                            "请求 Content-Encoding 未能解码"
+                            + "（多重/未知编码、窗口超限、带字典、"
+                            + "损坏或超上限），改写/脚本"
                             + "按压缩原文处理")
                     }
                     if bodyRewriteRequest, let collected = collectedBody {
@@ -2647,12 +2658,13 @@ final class MITMSession: @unchecked Sendable {
                     responseDecoded = decoded
                     plain = decoded.body
                 } else if HTTPContentCoding
-                    .hasUnsupportedCoding(
+                    .hasDeclaredCoding(
                         headers: head.headers) {
                     OrbitLog.warnOnce(
                         "mitm-unsupported-coding-resp", .mitm,
-                        "响应 Content-Encoding 不支持解码"
-                        + "（br/zstd/多重编码），改写/脚本"
+                        "响应 Content-Encoding 未能解码"
+                        + "（多重/未知编码、窗口超限、带字典、"
+                        + "损坏或超上限），改写/脚本"
                         + "按压缩原文处理")
                 }
                 collectedBody = bodyEngine.apply(
@@ -2683,12 +2695,13 @@ final class MITMSession: @unchecked Sendable {
                     responseDecoded = decoded
                     collectedBody = decoded.body
                 } else if HTTPContentCoding
-                    .hasUnsupportedCoding(
+                    .hasDeclaredCoding(
                         headers: head.headers) {
                     OrbitLog.warnOnce(
                         "mitm-unsupported-coding-resp", .mitm,
-                        "响应 Content-Encoding 不支持解码"
-                        + "（br/zstd/多重编码），改写/脚本"
+                        "响应 Content-Encoding 未能解码"
+                        + "（多重/未知编码、窗口超限、带字典、"
+                        + "损坏或超上限），改写/脚本"
                         + "按压缩原文处理")
                 }
                 if bodyRewriteResponse, let collected = collectedBody {
@@ -2806,21 +2819,80 @@ final class MITMSession: @unchecked Sendable {
             clientIdentity = identity
         }
         let stream: any ByteStream
-        if let node = context.node, node.kind != .direct {
-            // 代理节点：先经节点建连到目标，https 再套 TLS。
-            let raw = try await Upstream.connect(
-                node: node, targetHost: host, targetPort: port)
-            if useTLS {
-                let tls = TLSClientStream(
-                    inner: raw, serverName: host,
-                    skipCertVerify: skipServerCertVerify,
-                    alpn: ["http/1.1"],
-                    clientIdentity: clientIdentity)
-                try await tls.handshake()
-                stream = tls
-            } else {
-                stream = raw
+        let attempts = Array(
+            (context.candidates.isEmpty
+                ? [context.node].compactMap { $0 }
+                : context.candidates)
+            .filter { $0.kind != .reject }
+            .prefix(4))
+        if attempts.contains(where: { $0.kind != .direct }) {
+            // 代理节点：先经节点建连到目标，https 再套
+            // TLS；smart 候选依次尝试，建连或 TLS 握手
+            // 失败回报降分后换下一个（请求尚未发出，
+            // 无数据重放问题）。多候选单次超时收紧
+            // 6 秒，与 Upstream.connect(candidates:) 一致。
+            let attemptTimeout: TimeInterval =
+                attempts.count > 1
+                ? 6 : Upstream.connectTimeout
+            var lastError: Error?
+            var connected: (any ByteStream)?
+            for node in attempts {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                do {
+                    let candidateStream: any ByteStream
+                    if node.kind == .direct {
+                        let conn = try await Upstream
+                            .tcpConnect(
+                                host: host, port: port,
+                                useTLS: useTLS,
+                                tlsServerName: host,
+                                skipCertVerify:
+                                    skipServerCertVerify,
+                                tlsALPN: ["http/1.1"],
+                                clientIdentity:
+                                    clientIdentity)
+                        candidateStream =
+                            NWConnectionStream(conn)
+                    } else {
+                        let raw = try await Upstream.connect(
+                            node: node, targetHost: host,
+                            targetPort: port,
+                            timeout: attemptTimeout)
+                        if useTLS {
+                            let tls = TLSClientStream(
+                                inner: raw, serverName: host,
+                                skipCertVerify:
+                                    skipServerCertVerify,
+                                alpn: ["http/1.1"],
+                                clientIdentity:
+                                    clientIdentity,
+                                handshakeTimeout:
+                                    attemptTimeout)
+                            try await tls.handshake()
+                            candidateStream = tls
+                        } else {
+                            candidateStream = raw
+                        }
+                    }
+                    connected = candidateStream
+                    context.node = node
+                    context.onUpstreamSelected?(node)
+                    break
+                } catch {
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    lastError = error
+                    context.onCandidateFailure?(node, error)
+                }
             }
+            guard let connected else {
+                throw lastError ?? MITMError.http(
+                    "MITM 上行候选节点全部建连失败")
+            }
+            stream = connected
         } else {
             let conn = try await Upstream.tcpConnect(
                 host: host, port: port, useTLS: useTLS,
@@ -3948,11 +4020,12 @@ final class MITMSession: @unchecked Sendable {
                     requestDecoded = decoded
                     collected = decoded.body
                 } else if HTTPContentCoding
-                    .hasUnsupportedCoding(headers: headers) {
+                    .hasDeclaredCoding(headers: headers) {
                     OrbitLog.warnOnce(
                         "mitm-unsupported-coding-req", .mitm,
-                        "请求 Content-Encoding 不支持解码"
-                        + "（br/zstd/多重编码），改写/脚本"
+                        "请求 Content-Encoding 未能解码"
+                        + "（多重/未知编码、窗口超限、带字典、"
+                        + "损坏或超上限），改写/脚本"
                         + "按压缩原文处理")
                 }
                 if bodyRewriteRequest {
@@ -4157,12 +4230,13 @@ final class MITMSession: @unchecked Sendable {
                     responseDecoded = decoded
                     collected = decoded.body
                 } else if HTTPContentCoding
-                    .hasUnsupportedCoding(
+                    .hasDeclaredCoding(
                         headers: responseHead.headers) {
                     OrbitLog.warnOnce(
                         "mitm-unsupported-coding-resp", .mitm,
-                        "响应 Content-Encoding 不支持解码"
-                        + "（br/zstd/多重编码），改写/脚本"
+                        "响应 Content-Encoding 未能解码"
+                        + "（多重/未知编码、窗口超限、带字典、"
+                        + "损坏或超上限），改写/脚本"
                         + "按压缩原文处理")
                 }
                 if bodyRewriteResponse {

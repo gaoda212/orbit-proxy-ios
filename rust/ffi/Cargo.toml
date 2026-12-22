@@ -9,7 +9,11 @@ description = "Rust 门面 crate：把 tun2socks 内核与 protocol 协议库组
 # - tun2socks：smoltcp TCP TUN 内核（原 TUN2SOCKS_ENABLED 开关）
 # - protocols：Vision/REALITY 原语 + Hysteria2/TUIC QUIC
 #   （RUST_PROTOCOLS_ENABLED 开关）
-# 两者都关时只剩 ABI 版本符号，默认构建不链接本库。
+# - content-coding（br/zstd 解码）：无条件编入——只要
+#   静态库被链接（任一开关开启）MITM 就能解 br/zstd，
+#   不再单设开关；两者都关时只剩 ABI 版本符号 +
+#   content-coding，默认构建不链接本库、Swift 侧
+#   编译期标记关闭保持透传。
 [lib]
 name = "orbit_rust"
 crate-type = ["staticlib", "rlib"]
@@ -22,3 +26,4 @@ protocols = ["dep:orbit-protocol"]
 [dependencies]
 tun2socks = { path = "../tun2socks", optional = true }
 orbit-protocol = { path = "../protocol", optional = true }
+orbit-content-coding = { path = "../content-coding" }

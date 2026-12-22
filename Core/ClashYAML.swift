@@ -276,6 +276,17 @@ public enum ClashYAML {
             guard let psk = fields["psk"] else { return nil }
             options["psk"] = psk
             options["version"] = fields["version"] ?? "5"
+            // mihomo v6 字段：userkey（Clash 写 user-key，
+            // 作 ClientID）、mode、reuse。此前导入即丢弃，
+            // 多用户节点导入后连不上且无提示。
+            if let userkey = fields["userkey"]
+                ?? fields["user-key"] {
+                options["userkey"] = userkey
+            }
+            if let mode = fields["mode"] {
+                options["mode"] = mode.lowercased()
+            }
+            if bool("reuse") { options["reuse"] = "true" }
             return ProxyNode(name: name, kind: .snell, host: server,
                              port: port, password: psk, options: options)
         case "wireguard":
@@ -306,8 +317,8 @@ public enum ClashYAML {
             // mihomo 字段：username/password 必填（JLS
             // 凭据）、sni 伪装域名、alpn、udp-over-stream、
             // congestion-controller（cubic/new_reno/bbr）、
-            // zero-rtt（本实现拒绝 true，保留键由配置校验
-            // 明确报错）。quic-versions/up/down/cwnd 等
+            // zero-rtt（PSK/0-RTT 已实现）。quic-versions/
+            // up/down/cwnd 等
             // mihomo 私有字段未实现：原样保留 options，
             // 配置校验明确拒绝，不静默丢弃。
             guard let username = fields["username"],

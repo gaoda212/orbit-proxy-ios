@@ -770,7 +770,7 @@ enum MTProtoFakeTLS {
         for index in 0..<randomLength {
             diff[index] = mac[index] ^ random[index]
         }
-        guard diff[..<randomLength - 4]
+        guard diff[..<(randomLength - 4)]
             .allSatisfy({ $0 == 0 }) else {
             throw MTProtoError.invalidHandshake(
                 "FakeTLS HMAC 校验失败（secret 可能错误）")

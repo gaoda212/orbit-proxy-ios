@@ -738,8 +738,10 @@ public enum RemoteResources {
         let merged = merge(profile: profile) { group in
             guard let path = group.policyPath,
                   let nodes = byPath[path] else { return nil }
-            // Sub-Store 式转换子集：按组 sub-* 参数
-            // 过滤/重命名（无参数原样）。
+            // Sub-Store 式转换：按组 sub-* 参数
+            // 声明式过滤/重命名 + 可选 JS 脚本
+            // （无参数原样）。JS 失败保留转换前
+            // 节点并报错，不丢订阅。
             let transform = SubscriptionTransform(
                 options: group.options)
             if transform.isEmpty { return nodes }
@@ -749,7 +751,18 @@ public enum RemoteResources {
                     "订阅转换参数问题（组 \(group.name)）："
                     + issues.joined(separator: "；"))
             }
-            return transform.apply(nodes: nodes)
+            let result = transform.applyWithScript(
+                nodes: nodes, groupName: group.name)
+            if let error = result.error {
+                // 同组同错只记一次：applyCached 在
+                // 刷新/重载时反复调用，防刷屏。
+                OrbitLog.warnOnce(
+                    "sub-script-\(group.name)-\(error)",
+                    .profile,
+                    "订阅 JS 转换失败（组 \(group.name)）："
+                    + "\(error)；保留 \(result.nodes.count) 个节点")
+            }
+            return result.nodes
         }
         engine.update(profile: merged)
         return merged

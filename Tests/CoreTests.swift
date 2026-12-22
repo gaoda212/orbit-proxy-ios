@@ -63,6 +63,41 @@ final class RuleEngineTests: XCTestCase {
         XCTAssertEqual(e.decide(host: "www.google.com").kind, .direct)
     }
 
+    func testDualStackDomainIPRules() {
+        // 双栈域名 A/AAAA 并存缓存：IP-CIDR 与
+        // IP-CIDR6 都能命中（此前单值缓存互相覆盖）。
+        let text = """
+        [Rule]
+        IP-CIDR6,2001:db8::/32,REJECT
+        IP-CIDR,192.0.2.0/24,REJECT
+        FINAL,DIRECT
+        """
+        let e = RuleEngine(profile: SurgeParser.parse(text).profile)
+        XCTAssertEqual(e.decide(host: "dual.example.com").kind,
+                       .direct)
+        e.recordResolvedIP(domain: "dual.example.com",
+                           ip: "192.0.2.9")
+        e.recordResolvedIP(domain: "dual.example.com",
+                           ip: "2001:db8::9")
+        XCTAssertEqual(e.decide(host: "dual.example.com").kind,
+                       .reject)
+        // 只记录 A 的域名不误命中 IP-CIDR6，但命中 IP-CIDR。
+        let v4Only = RuleEngine(
+            profile: SurgeParser.parse(text).profile)
+        v4Only.recordResolvedIP(domain: "v4.example.com",
+                                ip: "192.0.2.9")
+        XCTAssertEqual(v4Only.decide(host: "v4.example.com").kind,
+                       .reject)
+        let v6Miss = RuleEngine(
+            profile: SurgeParser.parse(
+                "[Rule]\nIP-CIDR6,2001:db8::/32,REJECT\n"
+                    + "FINAL,DIRECT\n").profile)
+        v6Miss.recordResolvedIP(domain: "v4.example.com",
+                                ip: "192.0.2.9")
+        XCTAssertEqual(v6Miss.decide(host: "v4.example.com").kind,
+                       .direct)
+    }
+
     func testIPv6CIDR() {
         let text = "[Rule]\nIP-CIDR6,fd00::/8,REJECT\nFINAL,DIRECT\n"
         let e = RuleEngine(profile: SurgeParser.parse(text).profile)

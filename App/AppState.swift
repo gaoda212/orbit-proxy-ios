@@ -1178,17 +1178,30 @@ final class AppState: ObservableObject {
         isTestingAllNodes = false
     }
 
-    /// 手动刷新远程资源缓存（规则集/订阅），结果写入 resourceRefreshErrors。
+    /// 手动刷新远程资源缓存（规则集/订阅），结果写入
+    /// resourceRefreshErrors；刷新后经 RPC 让运行中
+    /// 隧道热重载重新应用缓存（此前只更新缓存、须
+    /// 重启隧道才生效）。隧道未运行时 RPC 失败属
+    /// 正常（下次启动应用新缓存），只记日志不报错。
     func refreshResources() async {
         guard !isRefreshingResources else { return }
         isRefreshingResources = true
         resourceRefreshErrors = await SharedConfig.refreshRemoteResources()
         lastResourceRefreshAt = Date()
         isRefreshingResources = false
+        var reloaded = false
+        if let response = try? await LocalAPIRPC.call(
+            method: "POST", path: "/v1/profiles/reload",
+            timeout: 3), response.status == 200 {
+            reloaded = true
+        }
         if resourceRefreshErrors.isEmpty {
-            log("远程资源刷新完成")
+            log(reloaded
+                ? "远程资源刷新完成，运行中隧道已热重载应用"
+                : "远程资源刷新完成（隧道未运行，下次启动应用）")
         } else {
-            log("远程资源刷新有 \(resourceRefreshErrors.count) 个错误")
+            log("远程资源刷新有 \(resourceRefreshErrors.count) 个错误"
+                + (reloaded ? "，运行中隧道已热重载应用" : ""))
         }
     }
 

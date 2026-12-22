@@ -451,8 +451,8 @@ enum SingBoxImport {
             // 必填（JLS 凭据），tls.server_name 为伪装
             // 域名（通用 TLS 解析已填 sni/alpn），
             // udp_over_stream/over_stream、congestion_
-            // control、zero_rtt（true 由配置校验明确
-            // 拒绝）、detour 作 underlying-proxy。
+            // control、zero_rtt（PSK/0-RTT 已实现）、
+            // detour 作 underlying-proxy。
             guard let username = outbound["username"]
                     as? String, !username.isEmpty,
                   let password = outbound["password"]
@@ -486,6 +486,40 @@ enum SingBoxImport {
                 name: tag, kind: .shadowquic, host: server,
                 port: port, username: username,
                 password: password, options: options)
+        case "snell":
+            // sing-box 1.14+ snell outbound：psk/userkey/
+            // version/mode/reuse/obfs_mode。此前无此 case，
+            // snell 节点导入即被丢弃。
+            guard let psk = outbound["psk"] as? String,
+                  !psk.isEmpty else { return nil }
+            options["psk"] = psk
+            if let userkey = outbound["userkey"] as? String,
+               !userkey.isEmpty {
+                options["userkey"] = userkey
+            }
+            if let version = outbound["version"] as? NSNumber {
+                options["version"] = String(version.intValue)
+            } else if let version = outbound["version"] as? String {
+                options["version"] = version
+            }
+            if let mode = outbound["mode"] as? String,
+               !mode.isEmpty {
+                options["mode"] = mode.lowercased()
+            }
+            if outbound["reuse"] as? Bool == true {
+                options["reuse"] = "true"
+            }
+            if let obfsMode = outbound["obfs_mode"] as? String,
+               !obfsMode.isEmpty, obfsMode != "none" {
+                options["obfs"] = obfsMode.lowercased()
+            }
+            if let obfsHost = outbound["obfs_host"] as? String,
+               !obfsHost.isEmpty {
+                options["obfs-host"] = obfsHost
+            }
+            return ProxyNode(
+                name: tag, kind: .snell, host: server,
+                port: port, password: psk, options: options)
         case "wireguard":
             options["wg-private-key"] =
                 outbound["private_key"] as? String ?? ""

@@ -407,7 +407,8 @@ public enum OrbitLog {
         pattern: "(?i)((?:subscription-url|preshared-key"
             + "|ca-passphrase|private-key|access-token"
             + "|auth-key|api-key|password|passwd|secret"
-            + "|token|uuid|psk)\\s*[=:]\\s*)[^,\\s\"']+")
+            + "|userkey|user-key|token|uuid|psk)"
+            + "\\s*[=:]\\s*)[^,\\s\"']+")
     private static let urlQueryRegex = try? NSRegularExpression(
         pattern: "(https?://[^\\s?]+)\\?[^\\s\"']+")
     private static let shareLinkRegex = try? NSRegularExpression(

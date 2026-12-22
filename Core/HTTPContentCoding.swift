@@ -11,34 +11,65 @@ import Compression
 ///
 /// 支持：gzip / x-gzip、deflate（zlib 包装与
 /// raw DEFLATE 两种都认，回写用 zlib 包装，
-/// RFC 9110 的 deflate 本义）、identity（不处理）。
-/// 不支持（如实标注，不假装）：br（Brotli）与
-/// zstd——iOS Compression 框架只有 LZ4/ZLIB/
-/// LZMA/LZFSE，Foundation NSData 压缩算法同样
-/// 无 Brotli，公开 API 无从解码；多重编码
-/// （如 "gzip, br"）亦不解。此类 body 原样交给
-/// 改写/脚本（多半非 UTF-8 而不生效），调用方
-/// 记限频日志提示。
+/// RFC 9110 的 deflate 本义）、br（Brotli）与
+/// zstd、identity（不处理）。
+/// br/zstd：iOS Compression/Foundation 无公开
+/// API，经 Rust content-coding crate 纯 Rust
+/// 解码（brotli-decompressor + ruzstd，解码
+/// only，见 rust/content-coding）。Rust 静态库
+/// 只链接进 Tunnel（任一 Rust 开关开启即编入）；
+/// 主 App/两开关都关的构建无解码器，br/zstd
+/// 保持透传。回写：body 未改时原样回写原始
+/// 压缩字节；改了无 br/zstd 编码器，回写 gzip
+/// 并修正 Content-Encoding（gzip 失败回退
+/// identity 剥头）；Content-Length 始终按最终
+/// 发送 body 修正。
+/// 不支持（如实标注，不假装）：多重编码
+/// （如 "gzip, br"）、未知编码、zstd 窗口
+/// >8MiB（RFC 9659 上限）或带 dictionary ID、
+/// brotli large-window 扩展。此类 body 原样
+/// 交给改写/脚本（多半非 UTF-8 而不生效），
+/// 调用方记限频日志提示。
 ///
 /// 内存：解码输出上限由调用方给（与收集 cap
 /// 同口径），超限不解码（防 zip bomb 撑爆隧道
-/// 约 50MB）；gzip 先看 ISIZE 快速拒绝。
+/// 约 50MB）；gzip 先看 ISIZE 快速拒绝，zstd
+/// 先校验帧头窗口/content size，br 窗口
+/// ≤24（环形缓冲 ≤16MiB）。
 public enum HTTPContentCoding {
 
     public enum Coding: String, Equatable, Sendable {
         case gzip
         case deflate
+        case br
+        case zstd
     }
 
+    /// 本进程是否链接了 Rust br/zstd 解码器：
+    /// Tunnel 任一 Rust 开关开启时静态库编入
+    /// content-coding 且 Swift 标记开启；主 App
+    /// 不链接静态库，为 false（br/zstd 透传）。
+    #if TUN2SOCKS_ENABLED || RUST_PROTOCOLS_ENABLED
+    public static let isRustDecoderCompiledIn = true
+    #else
+    public static let isRustDecoderCompiledIn = false
+    #endif
+
     /// 一次成功解码的结果：明文 body + 原编码。
-    /// originalDecoded 保留解码原文供回写时判
-    /// body 是否被改（ETag 失效判定）。
+    /// body 保留解码原文供回写时判是否被改
+    /// （ETag 失效判定）；originalEncoded 仅
+    /// br/zstd 且压缩后不大于明文时保留原始
+    /// 压缩字节，body 未改时原样回写（无编码器
+    /// 也不必转 gzip），否则为 nil。
     public struct Decoded: Equatable, Sendable {
         public let body: Data
         public let coding: Coding
-        public init(body: Data, coding: Coding) {
+        public let originalEncoded: Data?
+        public init(body: Data, coding: Coding,
+                    originalEncoded: Data? = nil) {
             self.body = body
             self.coding = coding
+            self.originalEncoded = originalEncoded
         }
     }
 
@@ -57,16 +88,35 @@ public enum HTTPContentCoding {
             .filter { !$0.isEmpty && $0 != "identity" }
     }
 
-    /// 是否声明了本实现解不了的编码（br/zstd/
-    /// 多重编码等），供调用方日志提示。
+    /// 是否声明了本实现解不了的编码（多重/未知
+    /// 编码，或 br/zstd 但本进程未编入 Rust
+    /// 解码器）。注意：编码受支持但本次解码失败
+    /// （窗口超限/带字典/损坏/超上限）不在此列，
+    /// 调用方日志用 hasDeclaredCoding 覆盖。
     public static func hasUnsupportedCoding(
         headers: [(name: String, value: String)]) -> Bool {
         let codings = declaredCodings(headers: headers)
         guard codings.count == 1 else {
             return !codings.isEmpty
         }
-        return Coding(rawValue: codings[0]) == nil
-            && codings[0] != "x-gzip"
+        switch codings[0] {
+        case "gzip", "x-gzip", "deflate":
+            return false
+        case "br", "zstd":
+            return !isRustDecoderCompiledIn
+        default:
+            return true
+        }
+    }
+
+    /// 是否声明了任何非 identity 编码。decode
+    /// 返回 nil 且此项为真时，说明声明了编码却
+    /// 没解成（不支持/窗口超限/带字典/损坏/
+    /// 超上限/解码器未编入），调用方据此记限频
+    /// 日志并透传压缩原文。
+    public static func hasDeclaredCoding(
+        headers: [(name: String, value: String)]) -> Bool {
+        !declaredCodings(headers: headers).isEmpty
     }
 
     /// 按 Content-Encoding 解码；无编码/identity/
@@ -83,6 +133,8 @@ public enum HTTPContentCoding {
         switch codings[0] {
         case "gzip", "x-gzip": coding = .gzip
         case "deflate": coding = .deflate
+        case "br": coding = .br
+        case "zstd": coding = .zstd
         default: return nil
         }
         let decoded: Data?
@@ -91,18 +143,35 @@ public enum HTTPContentCoding {
             decoded = gunzip(body, maxBytes: maxDecodedBytes)
         case .deflate:
             decoded = inflate(body, maxBytes: maxDecodedBytes)
+        case .br, .zstd:
+            decoded = rustDecode(
+                coding: coding, body: body,
+                maxDecodedBytes: maxDecodedBytes)
         }
         guard let decoded else { return nil }
-        return Decoded(body: decoded, coding: coding)
+        // br/zstd 无编码器：压缩后不大于明文时保留
+        // 原始字节供未改回写原样发送；不可压缩的
+        // body 不保留（多占一份内存），未改也走
+        // gzip 回写。
+        let originalEncoded: Data? =
+            (coding == .br || coding == .zstd)
+                && body.count <= decoded.count ? body : nil
+        return Decoded(body: decoded, coding: coding,
+                       originalEncoded: originalEncoded)
     }
 
     /// 改写/脚本后的回写：headers 仍声明原编码时
-    /// 按原编码压缩（失败回退 identity 并剥
-    /// Content-Encoding）；脚本已改/删该头则原样
-    /// 返回 body（脚本对编码负责）。body 与解码
-    /// 原文不同时移除 ETag/Content-MD5（校验值
-    /// 已失效）。返回最终要发送的 body，headers
-    /// 就地修正。
+    /// 按原编码压缩（gzip/deflate）；br/zstd 无
+    /// 编码器，body 未改且保留了原始压缩字节时
+    /// 原样回写，改了（或未保留）回写 gzip 并把
+    /// Content-Encoding 改为 gzip。编码失败回退
+    /// identity 并剥 Content-Encoding。脚本已改/
+    /// 删该头则原样返回 body（脚本对编码负责）。
+    /// body 与解码原文不同时移除 ETag/Content-MD5
+    /// （校验值已失效）。headers 里已有
+    /// Content-Length 时按最终发送 body 修正
+    /// （无此头不新增，组帧由调用方负责）。
+    /// 返回最终要发送的 body，headers 就地修正。
     public static func reencode(
         body: Data, decoded: Decoded,
         headers: inout [(name: String, value: String)])
@@ -118,27 +187,105 @@ public enum HTTPContentCoding {
             && (declared[0] == decoded.coding.rawValue
                 || (decoded.coding == .gzip
                     && declared[0] == "x-gzip"))
-        guard stillDeclared else { return body }
+        guard stillDeclared else {
+            return finalize(body, headers: &headers)
+        }
         if body.isEmpty {
             // 空 body 不必压缩：剥头按 identity 发，
-            // 避免某些客户端对空 gzip 的兼容问题。
+            // 避免某些客户端对空压缩体的兼容问题。
             headers.removeAll {
                 $0.name.lowercased() == "content-encoding"
             }
-            return body
+            return finalize(body, headers: &headers)
         }
-        let encoded: Data?
+        // br/zstd 未改且保留了原始字节：原样回写，
+        // 不转码、不耗 CPU，ETag 等校验头继续有效。
+        if body == decoded.body,
+           let original = decoded.originalEncoded {
+            return finalize(original, headers: &headers)
+        }
         switch decoded.coding {
-        case .gzip: encoded = gzip(body)
-        case .deflate: encoded = deflate(body)
-        }
-        guard let encoded else {
+        case .gzip, .deflate:
+            let encoded = decoded.coding == .gzip
+                ? gzip(body) : deflate(body)
+            guard let encoded else {
+                headers.removeAll {
+                    $0.name.lowercased() == "content-encoding"
+                }
+                return finalize(body, headers: &headers)
+            }
+            return finalize(encoded, headers: &headers)
+        case .br, .zstd:
+            // 改写后回写 gzip：能解 br/zstd 的客户端/
+            // 服务端普遍也能解 gzip（基线编码）；脚本
+            // 若需 identity 可自行删 Content-Encoding
+            // 头（上面 stillDeclared 分支尊重脚本）。
+            guard let encoded = gzip(body) else {
+                headers.removeAll {
+                    $0.name.lowercased() == "content-encoding"
+                }
+                return finalize(body, headers: &headers)
+            }
             headers.removeAll {
                 $0.name.lowercased() == "content-encoding"
             }
-            return body
+            headers.append((name: "Content-Encoding",
+                            value: "gzip"))
+            return finalize(encoded, headers: &headers)
         }
-        return encoded
+    }
+
+    /// 回写收尾：已有 Content-Length 时修正为
+    /// 最终 body 长度（多值合并为一），避免改写/
+    /// 转码后长度与实际发送不一致破坏组帧。
+    private static func finalize(
+        _ body: Data,
+        headers: inout [(name: String, value: String)])
+        -> Data {
+        if headers.contains(where: {
+            $0.name.lowercased() == "content-length"
+        }) {
+            headers.removeAll {
+                $0.name.lowercased() == "content-length"
+            }
+            headers.append((name: "Content-Length",
+                            value: String(body.count)))
+        }
+        return body
+    }
+
+    // MARK: - br / zstd（Rust content-coding）
+
+    /// 经 Rust FFI 解码 br/zstd；本进程未编入
+    /// 解码器（主 App/两 Rust 开关都关）或解码
+    /// 失败/超上限返回 nil，调用方透传原文。
+    private static func rustDecode(
+        coding: Coding, body: Data,
+        maxDecodedBytes: Int) -> Data? {
+        #if TUN2SOCKS_ENABLED || RUST_PROTOCOLS_ENABLED
+        let codingID: Int32 = coding == .br ? 1 : 2
+        var ok: Int32 = 0
+        let buffer = withUnsafeMutablePointer(to: &ok) { okPtr in
+            body.withUnsafeBytes { raw in
+                orbit_coding_decode(
+                    codingID,
+                    raw.baseAddress?.assumingMemoryBound(
+                        to: UInt8.self),
+                    body.count, maxDecodedBytes, okPtr)
+            }
+        }
+        defer { orbit_coding_buffer_free(buffer) }
+        guard ok == 1, buffer.len >= 0,
+              buffer.len <= maxDecodedBytes else {
+            return nil
+        }
+        guard let ptr = buffer.ptr, buffer.len > 0 else {
+            return Data()
+        }
+        return Data(bytes: ptr, count: buffer.len)
+        #else
+        return nil
+        #endif
     }
 
     // MARK: - gzip / deflate 原语
@@ -339,3 +486,27 @@ public enum HTTPContentCoding {
         return (b << 16) | a
     }
 }
+
+#if TUN2SOCKS_ENABLED || RUST_PROTOCOLS_ENABLED
+// Rust content-coding FFI（rust/ffi/include/
+// orbit_rust.h 的 orbit_coding_*），@_silgen_name
+// 直接声明（与 RustQUICBridge 同模式）。静态库
+// 任一 Rust 开关开启即链接且无条件编入
+// content-coding，故两标记任一开启即可声明；
+// 主 App 不链接静态库、标记皆关，不声明。
+private struct OrbitCodingBuffer {
+    var ptr: UnsafeMutablePointer<UInt8>?
+    var len: Int
+    var cap: Int
+}
+
+@_silgen_name("orbit_coding_decode")
+private func orbit_coding_decode(
+    _ coding: Int32, _ data: UnsafePointer<UInt8>?,
+    _ len: Int, _ maxDecoded: Int,
+    _ ok: UnsafeMutablePointer<Int32>) -> OrbitCodingBuffer
+
+@_silgen_name("orbit_coding_buffer_free")
+private func orbit_coding_buffer_free(
+    _ buf: OrbitCodingBuffer)
+#endif

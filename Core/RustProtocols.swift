@@ -822,7 +822,8 @@ enum RustProtocols {
             dict["psk"] = psk
             let allowed: Set<String> = Set([
                 "psk", "version", "obfs", "obfs-host", "obfs-uri",
-                "reuse", "udp-port", "mode", "tfo", "udp-relay",
+                "reuse", "udp-port", "mode", "userkey", "user-key",
+                "user_key", "tfo", "udp-relay",
                 "test-url", "test-timeout", "password", "username",
                 "block-quic",
                 "underlying-proxy",
@@ -852,6 +853,23 @@ enum RustProtocols {
             }
             if let mode = node.option("mode"), !mode.isEmpty {
                 dict["mode"] = mode.lowercased()
+            }
+            // userkey（多用户服务端用户密钥，Surge 手册无此
+            // 参数，mihomo/sing-box/Stash 同名；Clash 写
+            // user-key）：作请求头 ClientID 发送，psk 仍是
+            // 传输共享密钥。≤255B（长度字段 1B），超限明确
+            // 报错不截断；v4/v5/v6 请求头均有 ClientID
+            // 字段，不按版本拒绝（镜像 Rust config.rs）。
+            if let userkey = node.option("userkey")
+                ?? node.option("user-key")
+                ?? node.option("user_key"), !userkey.isEmpty {
+                guard userkey.utf8.count <= 255 else {
+                    throw Upstream.UpstreamError.badNode(
+                        "snell userkey 须为至多 255 字节"
+                        + "（实际 \(userkey.utf8.count) 字节，"
+                        + "节点 \(node.name)）")
+                }
+                dict["userkey"] = userkey
             }
             // version/obfs/mode/psk 组合校验镜像 Rust
             // config.rs + snell.rs：Swift 校验期就明确报错，
@@ -1438,18 +1456,12 @@ enum RustProtocols {
                         + "请移除")
                 }
             }
-            // zero-rtt：JLS 客户端不发 PSK/0-RTT，显式拒绝
-            // （与 Rust config.rs 同口径，不静默按 1-RTT 连）。
-            for key in ["zero-rtt", "zero_rtt", "reduce-rtt"] {
-                if try Upstream.parseBoolOption(
-                    node: node, key: key) == true {
-                    throw Upstream.UpstreamError.badNode(
-                        "shadowquic 节点 \(node.name) zero-rtt "
-                        + "未实现（JLS 客户端不发 PSK/0-RTT），"
-                        + "请关闭 zero-rtt")
-                }
-            }
-            dict["zero_rtt"] = false
+            // zero-rtt：PSK 票据恢复 + 0-RTT early data
+            // （Rust shadowquic.rs；无票据回退 1-RTT）。
+            dict["zero_rtt"] = try aliasedBoolOption(
+                node: node,
+                keys: ["zero-rtt", "zero_rtt", "reduce-rtt"],
+                label: "zero-rtt") ?? false
             dict["udp_over_stream"] = try aliasedBoolOption(
                 node: node,
                 keys: ["udp-over-stream", "udp_over_stream",
@@ -1658,7 +1670,7 @@ enum RustProtocols {
     /// WireGuard 节点 options（wg-* 前缀，段合并/内联/URI 同形）
     /// -> Rust NodeConfig 字段。未知段键/peer 字段明确报错；
     /// allow-peer-access/listen-port 已接线传 Rust；
-    /// prefer-ipv6 等未实现功能明确报错；Keystore 私钥已接线。
+    /// prefer-ipv6 已接线传 Rust；Keystore 私钥已接线。
     private static func fillWireGuardConfig(
         node: ProxyNode, dict: inout [String: Any]) throws {
         let allowed: Set<String> = [
@@ -1669,7 +1681,8 @@ enum RustProtocols {
             "tfo", "tos", "ecn", "test-udp", "ip-version",
             "wg-private-key", "wg-self-ip", "wg-self-ip-v6",
             "wg-dns-server", "wg-mtu", "wg-peers",
-            // 以下为已知但未实现的 Surge 段键，单独报错说明。
+            // 以下段键已接线传 Rust（allow-peer-access/
+            // listen-port/prefer-ipv6 等）。
             "wg-allow-peer-access", "wg-accept-incoming",
             "wg-listen-port", "wg-prefer-ipv6",
             "wg-peer-passthrough-ports",
@@ -1740,12 +1753,16 @@ enum RustProtocols {
             }
             keystorePrivateKey = key
         }
-        // prefer-ipv6：已解析但不改变选路（目标 IP 字面量/隧道
-        // DNS 按 self-ip 家族查询），明确报错不静默。
-        if node.boolOption("wg-prefer-ipv6") {
-            throw Upstream.UpstreamError.badNode(
-                "wireguard 节点 \(node.name) prefer-ipv6 未实现")
-        }
+        // prefer-ipv6（段键或通用 ip-version=prefer-ipv6/
+        // v6-only）：endpoint 域名解析优先 IPv6 结果、
+        // 隧道 DNS 在配了 self-ip-v6 时优先查 AAAA；
+        // 无 IPv6 结果回退 IPv4（偏好语义，Rust 侧
+        // wireguard::pick_addr）。
+        let ipVersion = (node.option("ip-version") ?? "")
+            .lowercased()
+        dict["prefer_ipv6"] = node.boolOption("wg-prefer-ipv6")
+            || ipVersion == "prefer-ipv6"
+            || ipVersion == "v6-only"
         guard let privateKey = keystorePrivateKey
                 ?? node.option("wg-private-key"),
               !privateKey.isEmpty else {

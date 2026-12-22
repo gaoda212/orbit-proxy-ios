@@ -105,9 +105,13 @@ struct NodeEditorView: View {
                     ("heartbeat-interval", "心跳间隔 ms", false)]
         case .snell:
             [("psk", "PSK", true),
-                    ("version", "版本（4/5，6 实验性）", false),
-                    ("obfs", "混淆 obfs（http/tls）", false),
-                    ("obfs-host", "混淆域名", false)]
+                    ("version", "版本（4/5/6）", false),
+                    ("userkey", "用户密钥 userkey（多用户服务端，留空不发送）", true),
+                    ("mode", "v6 模式 mode（default/unshaped/unsafe-raw）", false),
+                    ("obfs", "混淆 obfs（v4/v5 http）", false),
+                    ("obfs-host", "混淆域名", false),
+                    ("obfs-uri", "混淆 URI obfs-uri", false),
+                    ("udp-port", "UDP 端口 udp-port（留空同 TCP）", false)]
         case .wireguard:
             [("section-name", "段名 section-name", false)]
         case .tailscale:
@@ -208,6 +212,9 @@ struct NodeEditorView: View {
             .trusttunnel, .anytls, .naive, .masque, .h2Connect,
             .socks5TLS].contains(kind) {
             specs.append(("skip-cert-verify", "跳过证书校验"))
+        }
+        if kind == .snell {
+            specs.append(("reuse", "连接复用 reuse（v4+）"))
         }
         if kind == .shadowquic {
             // 关=QUIC datagram（大包受路径 MTU 限制），
@@ -481,6 +488,21 @@ struct NodeEditorView: View {
            let pass = node.password, !pass.isEmpty {
             fields["psk"] = pass
         }
+        // userkey 别名 user-key/user_key 归位到表单字段，
+        // 并从高级参数移除别名行，避免保存写出重复键。
+        if node.kind == .snell,
+           (fields["userkey"] ?? "").isEmpty {
+            for alias in ["user-key", "user_key"] {
+                if let value = node.option(alias), !value.isEmpty {
+                    fields["userkey"] = value
+                    extraOptions = extraOptions
+                        .components(separatedBy: "\n")
+                        .filter { !$0.hasPrefix(alias + "=") }
+                        .joined(separator: "\n")
+                    break
+                }
+            }
+        }
         // 导入节点 username 可能只在 options：归位到
         // 认证区，避免保存时丢弃（shadowquic 必填）。
         if username.isEmpty,
@@ -730,6 +752,14 @@ struct GroupEditorView: View {
     @State private var subExcludeFilter = ""
     @State private var subRenamePattern = ""
     @State private var subRenameTemplate = ""
+    // JS 脚本转换原文（保存时 base64 进
+    // sub-script-b64，见 SubscriptionTransform）。
+    @State private var subScriptSource = ""
+    @State private var subScriptTimeout = ""
+    /// 配置里已有 sub-script-b64 但解码失败：
+    /// 原文保留，编辑页警告、保存时不覆盖，
+    /// 除非用户写入新脚本或清除。
+    @State private var subScriptInvalidRaw: String?
     @State private var errorMessage: String?
     @State private var loaded = false
     @State private var showMemberPicker = false
@@ -881,6 +911,24 @@ struct GroupEditorView: View {
                               text: $subRenameTemplate)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                    NavigationLink {
+                        SubscriptionScriptEditorView(
+                            source: $subScriptSource,
+                            timeout: $subScriptTimeout,
+                            invalidRaw: $subScriptInvalidRaw)
+                    } label: {
+                        OrbitDirectoryRow(
+                            title: "JS 脚本转换",
+                            subtitle: "transform(nodes) 自定义过滤/重命名",
+                            systemImage: "curlybraces.square",
+                            tint: .indigo,
+                            status: subScriptStatus,
+                            statusTint: subScriptInvalidRaw != nil
+                                ? OrbitTheme.warning
+                                : (subScriptSource.isEmpty
+                                    ? .secondary
+                                    : OrbitTheme.success))
+                    }
                 } header: {
                     OrbitSectionHeader(
                         title: "订阅转换",
@@ -890,7 +938,9 @@ struct GroupEditorView: View {
                     Text("对 policy-path 订阅节点生效：协议"
                          + "过滤、名称正则保留/排除、重命名"
                          + "（模板支持 $1 捕获与 {name}/"
-                         + "{index}/{protocol}）。留空不转换。")
+                         + "{index}/{protocol}），JS 脚本在"
+                         + "声明式转换后运行。留空不转换；"
+                         + "脚本失败保留转换前节点并记日志。")
                 }
                 Section {
                     TextEditor(text: $extraOptions)
@@ -934,6 +984,17 @@ struct GroupEditorView: View {
         }
     }
 
+    private var subScriptStatus: String {
+        if subScriptInvalidRaw != nil { return "脚本损坏" }
+        if subScriptSource.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty {
+            return "未配置"
+        }
+        let lines = subScriptSource
+            .components(separatedBy: .newlines).count
+        return "已配置 · \(lines) 行"
+    }
+
     private func load() {
         guard !loaded else { return }
         loaded = true
@@ -955,6 +1016,18 @@ struct GroupEditorView: View {
             group.options["sub-rename-pattern"] ?? ""
         subRenameTemplate =
             group.options["sub-rename-template"] ?? ""
+        subScriptTimeout =
+            group.options["sub-script-timeout"] ?? ""
+        if let raw = group.options["sub-script-b64"],
+           !raw.isEmpty {
+            let transform = SubscriptionTransform(
+                options: group.options)
+            if let source = transform.scriptSource {
+                subScriptSource = source
+            } else {
+                subScriptInvalidRaw = raw
+            }
+        }
         extraOptions = group.options.keys.sorted()
             .filter {
                 !SubscriptionTransform.optionKeys
@@ -1001,8 +1074,39 @@ struct GroupEditorView: View {
                 in: .whitespaces)
             if !value.isEmpty { options[key] = value }
         }
-        let transformIssues = SubscriptionTransform(
+        // JS 脚本原文 base64 进组行；已有损坏
+        // 脚本且用户未改写/清除时原样保留，
+        // 不静默丢弃。超时只随脚本一起保存。
+        if !subScriptSource.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty {
+            options["sub-script-b64"] =
+                SubscriptionTransform.encodeScript(
+                    subScriptSource)
+            let timeout = subScriptTimeout
+                .trimmingCharacters(in: .whitespaces)
+            if !timeout.isEmpty {
+                options["sub-script-timeout"] = timeout
+            }
+        } else if let invalidRaw = subScriptInvalidRaw {
+            options["sub-script-b64"] = invalidRaw
+            let timeout = subScriptTimeout
+                .trimmingCharacters(in: .whitespaces)
+            if !timeout.isEmpty {
+                options["sub-script-timeout"] = timeout
+            }
+        }
+        var transformIssues = SubscriptionTransform(
             options: options).validate()
+        if subScriptInvalidRaw != nil,
+           subScriptSource.trimmingCharacters(
+               in: .whitespacesAndNewlines).isEmpty {
+            // 损坏脚本原样保留时不挡组其它字段
+            // 保存（编辑页已警告，运行时记日志
+            // 并保留节点）；改写新脚本则照常校验。
+            transformIssues.removeAll {
+                $0.contains("sub-script-b64")
+            }
+        }
         guard transformIssues.isEmpty else {
             errorMessage = transformIssues
                 .joined(separator: "；")
@@ -1047,6 +1151,208 @@ struct GroupEditorView: View {
             errorMessage = error
         } else {
             dismiss()
+        }
+    }
+}
+
+/// JS 脚本转换编辑页（组编辑器「订阅转换」段
+/// 入口，入口名 = 本页标题）：编辑脚本原文与
+/// 超时，保存组时 base64 进 sub-script-b64。
+/// 试运行用内置示例节点，不动真实订阅。
+struct SubscriptionScriptEditorView: View {
+    @Binding var source: String
+    @Binding var timeout: String
+    @Binding var invalidRaw: String?
+    @State private var testMessage: String?
+    @State private var testFailed = false
+    @State private var isTesting = false
+
+    private var sourceBytes: Int { source.utf8.count }
+    private var overLimit: Bool {
+        sourceBytes
+            > SubscriptionScriptTransform.maxSourceBytes
+    }
+
+    var body: some View {
+        Form {
+            if invalidRaw != nil {
+                Section {
+                    Label("配置中的脚本已损坏（Base64/UTF-8 "
+                          + "非法），运行时会跳过并保留节点。"
+                          + "写入新脚本或清除后恢复。",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(OrbitTheme.warning)
+                }
+            }
+            Section {
+                TextEditor(text: $source)
+                    .font(.system(.footnote, design: .monospaced))
+                    .frame(minHeight: 220)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                HStack {
+                    Text("源码 \(sourceBytes) / "
+                         + "\(SubscriptionScriptTransform.maxSourceBytes / 1024)KB")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(overLimit
+                            ? OrbitTheme.danger : .secondary)
+                    Spacer()
+                    if source.isEmpty {
+                        Button("插入示例") {
+                            source = Self.example
+                            invalidRaw = nil
+                        }
+                        .font(.footnote.weight(.semibold))
+                    }
+                }
+            } header: {
+                OrbitSectionHeader(
+                    title: "脚本",
+                    systemImage: "curlybraces.square",
+                    tint: .indigo)
+            } footer: {
+                Text("定义 function transform(nodes) 并 return "
+                     + "节点数组（也认 Sub-Store 式 operator、"
+                     + "给 $result 赋值或原地改 $nodes）。"
+                     + "节点字段：name/type/server/port/"
+                     + "username/password/options；$group "
+                     + "为组名；console.log 进运行日志。"
+                     + "同步执行、不支持 Promise，无网络/"
+                     + "文件/定时器。脚本能看到节点密码，"
+                     + "只粘贴可信脚本。失败时保留转换前"
+                     + "节点并记日志，不丢订阅。")
+            }
+            Section {
+                TextField("超时（秒，默认 2，最高 5）",
+                          text: $timeout)
+                    .keyboardType(.decimalPad)
+                    .autocorrectionDisabled()
+            } header: {
+                OrbitSectionHeader(
+                    title: "运行限制",
+                    systemImage: "timer", tint: .orange)
+            } footer: {
+                Text("转换在订阅合并时同步运行，超时按"
+                     + "失败回退。源码、节点数与输出大小"
+                     + "均有上限，见脚本段说明。")
+            }
+            Section {
+                Button {
+                    runTest()
+                } label: {
+                    if isTesting {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("试运行中…")
+                        }
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        Label("用示例节点试运行",
+                              systemImage: "play.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .orbitSecondaryButton()
+                .disabled(isTesting || overLimit
+                          || source.trimmingCharacters(
+                              in: .whitespacesAndNewlines)
+                              .isEmpty)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                if let testMessage {
+                    Text(testMessage)
+                        .font(.footnote)
+                        .foregroundStyle(testFailed
+                            ? OrbitTheme.danger : .secondary)
+                        .textSelection(.enabled)
+                }
+            } header: {
+                OrbitSectionHeader(
+                    title: "试运行",
+                    systemImage: "play.circle", tint: .teal)
+            } footer: {
+                Text("示例节点：香港 01（ss）、日本 01"
+                     + "（trojan）、剩余流量 100G（ss）。"
+                     + "试运行不改动配置与真实订阅。")
+            }
+            if !source.isEmpty || invalidRaw != nil {
+                Section {
+                    Button(role: .destructive) {
+                        source = ""
+                        timeout = ""
+                        invalidRaw = nil
+                        testMessage = nil
+                    } label: {
+                        Label("清除脚本", systemImage: "trash")
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+        .orbitListStyle(accent: .indigo)
+        .navigationTitle("JS 脚本转换")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: source) { _ in
+            // 写入新脚本即视为替换损坏脚本。
+            if invalidRaw != nil,
+               !source.trimmingCharacters(
+                   in: .whitespacesAndNewlines).isEmpty {
+                invalidRaw = nil
+            }
+            testMessage = nil
+        }
+    }
+
+    private static let example = """
+        function transform(nodes) {
+          return nodes
+            .filter(n => !/剩余|到期/.test(n.name))
+            .map(n => ({ ...n, name: n.name + " [" + n.type + "]" }));
+        }
+        """
+
+    private func runTest() {
+        isTesting = true
+        testMessage = nil
+        let script = source
+        let limit = TimeInterval(
+            timeout.trimmingCharacters(in: .whitespaces))
+            ?? SubscriptionScriptTransform.defaultTimeout
+        let sample = [
+            ProxyNode(name: "香港 01", kind: .ss,
+                      host: "hk.example.com", port: 8388),
+            ProxyNode(name: "日本 01", kind: .trojan,
+                      host: "jp.example.com", port: 443),
+            ProxyNode(name: "剩余流量 100G", kind: .ss,
+                      host: "info.example.com", port: 8388),
+        ]
+        Task {
+            // 脚本在专用队列跑、调用方等超时，
+            // 放后台任务避免卡住界面。
+            let result = await Task.detached(
+                priority: .userInitiated) {
+                SubscriptionScriptTransform.run(
+                    source: script, nodes: sample,
+                    groupName: "试运行", timeout: limit)
+            }.value
+            isTesting = false
+            if let error = result.error {
+                testFailed = true
+                testMessage = "失败：\(error)\n"
+                    + "（真实运行时会保留转换前 "
+                    + "\(result.nodes.count) 个节点）"
+            } else {
+                testFailed = false
+                var lines = [
+                    "成功：输出 \(result.nodes.count) 个节点",
+                ]
+                lines += result.nodes.map {
+                    "· \($0.name)（\($0.kind.rawValue)）"
+                }
+                lines += result.logs.map { "日志：\($0)" }
+                testMessage = lines.joined(separator: "\n")
+            }
         }
     }
 }
