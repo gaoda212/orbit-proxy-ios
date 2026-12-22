@@ -31,8 +31,23 @@ import UIKit
 /// 配色用系统语义色（下行蓝/上行绿与面板一致），
 /// 深浅色自动适配；信息层平涂，玻璃只在功能层。
 enum OrbitTheme {
-    /// 主题色：Orbit 深空蓝（App 级 .tint 同步此色）。
-    static let accent = Color(red: 0.10, green: 0.32, blue: 0.92)
+    /// 主题色：当前种子色预设（设置 > 外观与个性化，
+    /// 默认深空蓝；App 级 .tint 同步此色，切换即时生效）。
+    static var accent: Color {
+        OrbitAppearanceStore.shared.preset.color
+    }
+
+    /// 出站模式语义色（学 AsteriskBOX 服务模式语义色，
+    /// 落地 Apple 系统色）：规则紫（分流判定）/ 全局蓝
+    /// （VPN 出口）/ 直连青绿（绕过）。首页分段与诊断页
+    /// 模式卡共用，固定不随种子色变化。
+    static func modeColor(_ mode: OutboundMode) -> Color {
+        switch mode {
+        case .rule: return Color(red: 0.45, green: 0.25, blue: 0.85)
+        case .globalProxy: return Color(red: 0.10, green: 0.32, blue: 0.92)
+        case .direct: return Color(red: 0.05, green: 0.60, blue: 0.55)
+        }
+    }
     // 与面板一致的语义色：下载 systemBlue / 上传 systemGreen。
     static let download = Color.blue
     static let upload = Color.green
@@ -40,7 +55,13 @@ enum OrbitTheme {
     static let warning = Color(red: 0.92, green: 0.55, blue: 0.08)
     static let danger = Color(red: 0.88, green: 0.22, blue: 0.24)
 
+    /// 圆角分档（continuous）：Hero 24 / 卡 16 /
+    /// 内层 12 / 小 8 / 排行条 5；图标徽标 7。
+    static let heroRadius: CGFloat = 24
     static let cardRadius: CGFloat = 16
+    static let innerRadius: CGFloat = 12
+    static let smallRadius: CGFloat = 8
+    static let barRadius: CGFloat = 5
     static let iconBadgeRadius: CGFloat = 7
     /// 扫码取景框圆角（例外 token）：210pt 大框
     /// 非信息卡，cardRadius 16 与框尺寸不成比例、
@@ -55,6 +76,13 @@ enum OrbitTheme {
     static let statGridSpacing: CGFloat = 12
     /// 卡底：中性灰 14%（浅色浅灰、深色深灰，深浅色同口径）。
     static let cardBackground = Color.gray.opacity(0.14)
+
+    /// 字阶（语义样式 + 弱化色拉开层级，不靠堆字号）：
+    /// 页标题 headline / 卡标题 15 semibold / 正文 body /
+    /// 次要说明 subheadline+secondary / 脚注 caption+secondary。
+    static let cardTitleFont = Font.system(size: 15, weight: .semibold)
+    static let captionFont = Font.system(size: 13)
+    static let footnoteFont = Font.system(size: 12)
 }
 
 // MARK: - 按钮尺寸规范（全 App 唯一口径，禁止各写各的）
@@ -249,8 +277,18 @@ extension View {
     /// 不加氛围渐变——渐变全屏合成费帧且非 Apple 原生语言）。
     /// accent 参数保留兼容既有调用，不再参与渲染。
     func orbitPageBackground(accent: Color = OrbitTheme.accent) -> some View {
-        background(Color(uiColor: .systemBackground)
-            .ignoresSafeArea())
+        background {
+            if OrbitAppearanceStore.shared.glassSurface {
+                LinearGradient(
+                    colors: [accent.opacity(0.16),
+                             Color(uiColor: .systemBackground)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .ignoresSafeArea()
+            } else {
+                Color(uiColor: .systemBackground)
+                    .ignoresSafeArea()
+            }
+        }
     }
 
     /// List / Form 统一外观：insetGrouped + 系统 grouped 底
@@ -259,8 +297,19 @@ extension View {
     func orbitListStyle(accent: Color = OrbitTheme.accent) -> some View {
         listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .background(Color(uiColor: .systemGroupedBackground)
-                .ignoresSafeArea())
+            .background {
+                if OrbitAppearanceStore.shared.glassSurface {
+                    LinearGradient(
+                        colors: [accent.opacity(0.14),
+                                 Color(uiColor: .systemGroupedBackground)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing)
+                        .ignoresSafeArea()
+                } else {
+                    Color(uiColor: .systemGroupedBackground)
+                        .ignoresSafeArea()
+                }
+            }
     }
 
     /// 信息卡片：中性灰 14% 平涂 + 16 continuous 圆角，
@@ -268,14 +317,27 @@ extension View {
     /// 卡片成排出现不上玻璃/材质（逐卡模糊是滑动掉帧
     /// 来源）；玻璃只留可交互的功能层。应在 padding 后调用。
     /// tint 只作极淡着色（状态卡），不改变卡底口径。
-    func orbitCard(tint: Color? = nil) -> some View {
+    func orbitCard(tint: Color? = nil,
+                   radius: CGFloat = OrbitTheme.cardRadius) -> some View {
         background {
             ZStack {
-                RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
-                                 style: .continuous)
-                    .fill(OrbitTheme.cardBackground)
+                if OrbitAppearanceStore.shared.glassSurface {
+                    // 玻璃表面（个性化开关，默认关）：半透明
+                    // 系统材质 + 极淡描边，透出页面渐变。
+                    RoundedRectangle(cornerRadius: radius,
+                                     style: .continuous)
+                        .fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: radius,
+                                     style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08),
+                                      lineWidth: 1)
+                } else {
+                    RoundedRectangle(cornerRadius: radius,
+                                     style: .continuous)
+                        .fill(OrbitTheme.cardBackground)
+                }
                 if let tint {
-                    RoundedRectangle(cornerRadius: OrbitTheme.cardRadius,
+                    RoundedRectangle(cornerRadius: radius,
                                      style: .continuous)
                         .fill(tint.opacity(0.10))
                 }
@@ -513,10 +575,10 @@ struct OrbitGradientBar: View {
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 5,
+                    RoundedRectangle(cornerRadius: OrbitTheme.barRadius,
                                      style: .continuous)
                         .fill(Color.gray.opacity(0.22))
-                    RoundedRectangle(cornerRadius: 5,
+                    RoundedRectangle(cornerRadius: OrbitTheme.barRadius,
                                      style: .continuous)
                         .fill(LinearGradient(
                             colors: colors,
@@ -1424,6 +1486,8 @@ struct OrbitGlassSegmentedControl: View {
         let title: String
         var systemImage: String?
         var badge: Int?
+        /// 每项语义色（出站模式用）；nil 跟随控件 tint。
+        var tint: Color?
         var id: String { title }
     }
 
@@ -1450,7 +1514,7 @@ struct OrbitGlassSegmentedControl: View {
                             Text("\(badge)")
                                 .font(.caption2.monospacedDigit().weight(.bold))
                                 .foregroundStyle(selection == index
-                                                 ? tint : .white)
+                                                 ? (item.tint ?? tint) : .white)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1)
                                 .background(Capsule().fill(
@@ -1468,7 +1532,12 @@ struct OrbitGlassSegmentedControl: View {
                            minHeight: OrbitButtonMetrics.segmentedHeight)
                     .background {
                         if selection == index {
-                            Capsule().fill(tint)
+                            // 选中胶囊：语义色实心 + 1pt 主色描边。
+                            Capsule().fill(item.tint ?? tint)
+                                .padding(.vertical, 4)
+                            Capsule()
+                                .strokeBorder(item.tint ?? tint,
+                                              lineWidth: 1)
                                 .padding(.vertical, 4)
                         }
                     }

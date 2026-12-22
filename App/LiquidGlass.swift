@@ -76,7 +76,7 @@ extension View {
 
     /// 圆角矩形液态玻璃（如整行主/次按钮）。低版本回退 ultraThinMaterial。
     @ViewBuilder
-    func liquidGlassRounded(cornerRadius: CGFloat = 16,
+    func liquidGlassRounded(cornerRadius: CGFloat = OrbitTheme.cardRadius,
                             tint: Color? = nil,
                             interactive: Bool = false,
                             tintOpacity: Double = 0.10) -> some View {

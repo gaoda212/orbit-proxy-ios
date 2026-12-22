@@ -35,6 +35,12 @@ struct ProfileView: View {
     @State private var previewingModule: InstalledModule?
     @State private var showURLImport = false
     @State private var renameText = ""
+    /// 添加配置五选一（顶部大按钮/右上「+」共用）与
+    /// 选完后待执行的导入动作（全屏页关闭后再呈现，
+    /// 避免两个 fullScreenCover 同帧冲突）。
+    @State private var showAddProfile = false
+    @State private var pendingAddAction: AddProfileAction?
+    @State private var showQRImport = false
 
     private var activeProfileName: String {
         state.profiles.first { $0.id == state.activeProfileID }?.name ?? "当前配置"
@@ -49,6 +55,7 @@ struct ProfileView: View {
         let resources = memoizedResources
         return NavigationStack {
             List {
+                addProfileSection
                 summarySection(errors: errors, warnings: warnings)
                 if !state.issues.isEmpty {
                     // 校验报告收成一行目录：一级页只做目录，
@@ -96,11 +103,11 @@ struct ProfileView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        showNewProfile = true
+                        showAddProfile = true
                     } label: {
                         OrbitGlassPlusLabel(tint: .blue)
                     }
-                    .accessibilityLabel("新建配置")
+                    .accessibilityLabel("添加配置")
                 }
             }
             .fileImporter(isPresented: $showImporter,
@@ -136,6 +143,23 @@ struct ProfileView: View {
             .fullScreenCover(isPresented: $showModuleImport) {
                 ModuleImportView()
                     .environmentObject(state)
+            }
+            .fullScreenCover(isPresented: $showAddProfile,
+                             onDismiss: runPendingAddAction) {
+                AddProfileView { pendingAddAction = $0 }
+            }
+            .fullScreenCover(isPresented: $showQRImport) {
+                NavigationStack {
+                    QRImportView()
+                        .environmentObject(state)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                OrbitCloseButton {
+                                    showQRImport = false
+                                }
+                            }
+                        }
+                }
             }
             .alert("新建配置", isPresented: $showNewProfile) {
                 TextField("配置名称", text: $newProfileName)
@@ -220,6 +244,55 @@ struct ProfileView: View {
             .orbitListStyle(accent: .blue)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - 添加配置（一级大按钮）
+
+    /// 配置页第一眼就是「添加配置」大按钮（学 AsteriskBOX
+    /// 仪表盘主操作前置）：点开五选一卡片直达订阅/扫码/
+    /// URL/文件/新建，不再藏进「导入导出」二级页。
+    /// 无节点时先给空状态说明 + 同一个大按钮。
+    private var addProfileSection: some View {
+        Section {
+            if state.profile.proxies.isEmpty {
+                VStack(spacing: 10) {
+                    OrbitIconBadge(
+                        systemImage: "doc.badge.plus",
+                        tint: .blue, size: 48)
+                    Text("还没有节点").font(.headline)
+                    Text("添加一份配置后即可在首页连接、"
+                         + "在「策略」页切换节点。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    OrbitAddProfileButton {
+                        showAddProfile = true
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            } else {
+                OrbitAddProfileButton { showAddProfile = true }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(
+                        top: 4, leading: 0, bottom: 4, trailing: 0))
+            }
+        }
+    }
+
+    private func runPendingAddAction() {
+        guard let action = pendingAddAction else { return }
+        pendingAddAction = nil
+        switch action {
+        case .subscription: showSubscriptionImport = true
+        case .qrScan: showQRImport = true
+        case .urlImport: showURLImport = true
+        case .fileImport: showImporter = true
+        case .newProfile: showNewProfile = true
+        }
     }
 
     // MARK: - 当前配置摘要与校验报告
@@ -346,7 +419,7 @@ struct ProfileView: View {
                 }
             }
         } footer: {
-            Text("点按配置切换，左滑或长按可重命名、复制、删除，托管配置还可更新；点按模块编辑内容，左滑或长按可预览模块重写。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照在此显示最近 3 个，全部在「版本快照」页。新建配置在配置页右上角 +，导入在配置页「导入导出」。")
+            Text("点按配置切换，左滑或长按可重命名、复制、删除，托管配置还可更新；点按模块编辑内容，左滑或长按可预览模块重写。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照在此显示最近 3 个，全部在「版本快照」页。添加配置在配置页顶部大按钮（订阅/扫码/URL/文件/新建）。")
         }
     }
 

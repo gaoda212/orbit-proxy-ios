@@ -53,6 +53,12 @@ struct SettingsView: View {
                             systemImage: "bolt.horizontal.fill", tint: .orange) {
                         subpage("连接与测速") { connectionSection }
                     }
+                    hubLink("外观与个性化",
+                            subtitle: "主题色、玻璃表面",
+                            systemImage: "paintpalette.fill",
+                            tint: OrbitTheme.accent) {
+                        AppearanceSettingsView()
+                    }
                     hubLink("证书与自动化",
                             subtitle: "MITM CA、本地 API、防破解",
                             systemImage: "lock.shield",

@@ -16,6 +16,7 @@ import SwiftUI
 /// 二级页一律 push + 系统返回；仅单条详情速览、表单编辑与
 /// 导入表单全屏呈现（fullScreenCover，无半屏）+ 取消/完成钮。入口名等于目标页标题。
 struct ContentView: View {
+    @ObservedObject private var appearance = OrbitAppearanceStore.shared
     @EnvironmentObject var state: AppState
     @EnvironmentObject var vpn: VPNManager
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -89,12 +90,18 @@ struct ContentView: View {
                 tabView
             }
         }
-        .tint(OrbitTheme.accent)
+        .tint(appearance.preset.color)
+        .animation(.easeInOut(duration: 0.25), value: appearance.preset)
+        .animation(.easeInOut(duration: 0.25), value: appearance.glassSurface)
         // 首页当前节点卡切 Tab 到策略页（见 HomeView）：
         // 策略页只有 Tab 一份，不再 push 复用。
         .onReceive(NotificationCenter.default.publisher(
             for: .orbitSelectProxyTab)) { _ in
             selection = .proxy
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .orbitSelectToolsTab)) { _ in
+            selection = .logs
         }
         .onReceive(state.traffic.failedCountPublisher) {
             failedCount = $0
@@ -206,4 +213,7 @@ extension Notification.Name {
     /// iPad 侧边栏共用 selection，一处处理两处生效）。
     static let orbitSelectProxyTab =
         Notification.Name("orbit.selectProxyTab")
+    /// 首页快捷行「日志本」：切到工具 Tab。
+    static let orbitSelectToolsTab =
+        Notification.Name("orbit.selectToolsTab")
 }

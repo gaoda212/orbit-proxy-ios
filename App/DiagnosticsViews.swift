@@ -707,7 +707,9 @@ struct OutboundModeSegmented: View {
         VStack(alignment: .leading, spacing: 8) {
             OrbitGlassSegmentedControl(
                 items: OutboundModeCard.displayModes.map {
-                    .init(title: $0.shortName, systemImage: $0.systemImage)
+                    .init(title: $0.shortName,
+                          systemImage: $0.systemImage,
+                          tint: OrbitTheme.modeColor($0))
                 },
                 selection: Binding(
                     get: {
@@ -715,7 +717,7 @@ struct OutboundModeSegmented: View {
                             .firstIndex(of: mode) ?? 0
                     },
                     set: { mode = OutboundModeCard.displayModes[$0] }),
-                tint: OrbitTheme.accent)
+                tint: OrbitTheme.modeColor(mode))
             Text(mode.subtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)

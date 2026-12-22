@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import NetworkExtension
+import UniformTypeIdentifiers
 
 /// 首页只做连接，版式学 Surge Panel Pro 总览：品牌头
 /// （名称 + 状态点/文案 + 次级副标题，右上版本号）→
@@ -84,6 +85,16 @@ struct HomeView: View {
     @State private var showNewNode = false
     @State private var showSubscriptionImport = false
     @State private var showImportNodes = false
+    /// 添加配置五选一（空状态大按钮/快捷行/右上「+」共用，
+    /// 与配置页同一入口同一分发）。
+    @State private var showAddProfile = false
+    @State private var pendingAddAction: AddProfileAction?
+    @State private var showQRImport = false
+    @State private var showURLImport = false
+    @State private var showFileImporter = false
+    @State private var showNewProfile = false
+    @State private var newProfileName = ""
+    @State private var importMessage: String?
     /// 出站模式（副标题与分段控件共用；持久化口径与设置页
     /// 一致，见 onChange）。
     @State private var outboundMode: OutboundMode =
@@ -100,6 +111,13 @@ struct HomeView: View {
         vpn.isOn ? OrbitTheme.success : OrbitTheme.accent
     }
 
+    /// Hero 渐变状态色：已连接绿、连接中橙、未连接主题色。
+    private var heroTint: Color {
+        if vpn.status == .connected { return OrbitTheme.success }
+        if isBusy { return OrbitTheme.warning }
+        return OrbitTheme.accent
+    }
+
     var body: some View {
         NavigationStack {
             // 首页只做连接，单列排布（品牌头 → 电源钮 →
@@ -108,23 +126,52 @@ struct HomeView: View {
             // 在电源钮与模式分段两个功能层控件上。
             ScrollView {
                 VStack(spacing: OrbitTheme.pageSpacing) {
-                    statusHeader
-                    powerButton
-                    connectionInfo
-                    VStack(alignment: .leading, spacing: 6) {
-                        OutboundModeSegmented(profile: state.profile,
-                                              mode: $outboundMode)
-                        Text("切换出站模式立即生效（已建立的连接不受影响）。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    // Hero 区（学 AsteriskBOX 首页 Hero 背景层 +
+                    // 状态控制区，落地 Apple 语义色低对比渐变）：
+                    // 品牌头/电源钮/当前节点/出站模式收进一层
+                    // 24 圆角渐变背景，状态色随连接状态变化；
+                    // 下方信息卡保持扁平。
+                    VStack(spacing: OrbitTheme.pageSpacing) {
+                        statusHeader
+                        powerButton
+                        connectionInfo
+                        VStack(alignment: .leading, spacing: 6) {
+                            OutboundModeSegmented(profile: state.profile,
+                                                  mode: $outboundMode)
+                            Text("切换出站模式立即生效（已建立的连接不受影响）。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(OrbitTheme.pageMargin)
+                    .background {
+                        RoundedRectangle(
+                            cornerRadius: OrbitTheme.heroRadius,
+                            style: .continuous)
+                            .fill(LinearGradient(
+                                colors: [heroTint.opacity(0.20),
+                                         heroTint.opacity(0.06)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing))
+                    }
+                    .overlay {
+                        RoundedRectangle(
+                            cornerRadius: OrbitTheme.heroRadius,
+                            style: .continuous)
+                            .strokeBorder(heroTint.opacity(0.18),
+                                          lineWidth: 1)
+                    }
+                    .animation(.easeInOut(duration: 0.3),
+                               value: vpn.isOn)
+                    if state.profile.proxies.isEmpty {
+                        emptyNodesSection
                     }
                     statGrid
                     rateChartCard
+                    groupOverviewCard
+                    shortcutRow
                     if let error = vpn.lastError {
                         errorBanner(error)
-                    }
-                    if state.profile.proxies.isEmpty {
-                        emptyNodesSection
                     }
                 }
                 .padding(.horizontal, OrbitTheme.pageMargin)
@@ -144,6 +191,10 @@ struct HomeView: View {
                     // 与策略页「+」同名同序（新增/导入/订阅），
                     // 两处菜单肌肉记忆一致。
                     Menu {
+                        Button { showAddProfile = true } label: {
+                            Label("添加配置",
+                                  systemImage: "doc.badge.plus")
+                        }
                         Button { showNewNode = true } label: {
                             Label("新增节点", systemImage: "plus")
                         }
@@ -156,7 +207,7 @@ struct HomeView: View {
                     } label: {
                         OrbitGlassPlusLabel(tint: OrbitTheme.accent)
                     }
-                    .accessibilityLabel("新增节点、导入节点或订阅导入")
+                    .accessibilityLabel("添加配置、新增节点、导入节点或订阅导入")
                 }
             }
             .refreshable {
@@ -205,6 +256,48 @@ struct HomeView: View {
             .fullScreenCover(isPresented: $showImportNodes) {
                 ImportNodesView().environmentObject(state)
             }
+            .fullScreenCover(isPresented: $showAddProfile,
+                             onDismiss: runPendingAddAction) {
+                AddProfileView { pendingAddAction = $0 }
+            }
+            .fullScreenCover(isPresented: $showQRImport) {
+                NavigationStack {
+                    QRImportView()
+                        .environmentObject(state)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                OrbitCloseButton {
+                                    showQRImport = false
+                                }
+                            }
+                        }
+                }
+            }
+            .fullScreenCover(isPresented: $showURLImport) {
+                ProfileURLImportView().environmentObject(state)
+            }
+            .fileImporter(isPresented: $showFileImporter,
+                          allowedContentTypes: ProfileView.importTypes) {
+                result in
+                handleFileImport(result)
+            }
+            .alert("新建配置", isPresented: $showNewProfile) {
+                TextField("配置名称", text: $newProfileName)
+                Button("创建") {
+                    state.createProfile(
+                        name: newProfileName.isEmpty
+                            ? "新配置" : newProfileName)
+                    newProfileName = ""
+                }
+                Button("取消", role: .cancel) { newProfileName = "" }
+            }
+            .alert("提示", isPresented: Binding(
+                get: { importMessage != nil },
+                set: { if !$0 { importMessage = nil } })) {
+                Button("好", role: .cancel) { importMessage = nil }
+            } message: {
+                Text(importMessage ?? "")
+            }
         }
     }
 
@@ -212,14 +305,13 @@ struct HomeView: View {
     /// 不让用户先去别的 Tab 找入口。
     private var emptyNodesSection: some View {
             VStack(spacing: 10) {
+                OrbitIconBadge(systemImage: "doc.badge.plus",
+                               tint: OrbitTheme.accent, size: 48)
                 Text("还没有节点").font(.headline)
-                Text("导入订阅，或手动新增一个节点后即可连接。")
+                Text("添加一份配置（订阅、扫码、URL、文件或新建）后即可连接。")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                Button { showSubscriptionImport = true } label: {
-                    Label("订阅导入", systemImage: "arrow.down.circle")
-                }
-                .orbitPrimaryButton()
+                OrbitAddProfileButton { showAddProfile = true }
                 Button { showNewNode = true } label: {
                     Label("新增节点", systemImage: "plus")
                 }
@@ -227,7 +319,153 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(OrbitTheme.cardPadding)
+            .orbitCard(radius: OrbitTheme.heroRadius)
+    }
+
+    private func runPendingAddAction() {
+        guard let action = pendingAddAction else { return }
+        pendingAddAction = nil
+        switch action {
+        case .subscription: showSubscriptionImport = true
+        case .qrScan: showQRImport = true
+        case .urlImport: showURLImport = true
+        case .fileImport: showFileImporter = true
+        case .newProfile: showNewProfile = true
+        }
+    }
+
+    private func handleFileImport(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            Task {
+                let text = await Task.detached(priority: .utility) {
+                    () -> String? in
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                    }
+                    return try? String(contentsOf: url, encoding: .utf8)
+                }.value
+                if let text {
+                    state.replaceProfileText(
+                        text, snapshotLabel: "文件导入前")
+                    importMessage = "已导入并保存：\(url.lastPathComponent)"
+                } else {
+                    importMessage = "导入失败：无法以 UTF-8 读取该文件。"
+                }
+            }
+        case .failure(let error):
+            importMessage = "导入失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 出站组概览卡（学 AsteriskBOX 仪表盘出站组列表）：
+    /// 最多三组，组名 + 当前出口 + 延迟徽标，整卡点按切
+    /// 策略 Tab 切换，不在首页再做一套选择器。
+    private var groupOverviewCard: some View {
+        OrbitPanelCard(title: "出站组",
+                       caption: state.profile.groups.isEmpty
+                           ? nil
+                           : "\(state.profile.groups.count) 个策略组") {
+            if state.profile.groups.isEmpty {
+                Text("暂无策略组，添加配置后显示在这里。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(state.profile.groups.prefix(3))) {
+                        group in
+                        Button {
+                            NotificationCenter.default.post(
+                                name: .orbitSelectProxyTab, object: nil)
+                        } label: {
+                            HStack(spacing: 10) {
+                                OrbitIconBadge(
+                                    systemImage:
+                                        "point.3.connected.trianglepath.dotted",
+                                    tint: .teal)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(group.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(state.resolvedNodeName(
+                                        policy: group.name))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 8)
+                                LatencyPill(ms: state.latencies[
+                                    state.resolvedNodeName(
+                                        policy: group.name)])
+                                    .equatable()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12,
+                                                  weight: .semibold))
+                                    .foregroundStyle(Color(
+                                        uiColor: .tertiaryLabel))
+                            }
+                            .frame(minHeight:
+                                OrbitButtonMetrics.iconHitSize)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            "策略组 \(group.name)，点按到策略页切换")
+                    }
+                }
+            }
+        }
+    }
+
+    /// 快捷入口行：一级高频动作全部首页可见——添加配置、
+    /// 新增节点、全部测速、日志本（切工具 Tab）。
+    private var shortcutRow: some View {
+        HStack(spacing: OrbitTheme.statGridSpacing) {
+            shortcutButton("添加配置", systemImage: "doc.badge.plus",
+                           tint: .blue) { showAddProfile = true }
+            shortcutButton("新增节点", systemImage: "plus.circle.fill",
+                           tint: .teal) { showNewNode = true }
+            shortcutButton(state.isTestingLatencies ? "测速中" : "全部测速",
+                           systemImage: "speedometer",
+                           tint: .orange) {
+                Task { await state.testAllNodes() }
+            }
+            shortcutButton("日志本", systemImage: "book.fill",
+                           tint: .indigo) {
+                NotificationCenter.default.post(
+                    name: .orbitSelectToolsTab, object: nil)
+            }
+        }
+    }
+
+    private func shortcutButton(_ title: String, systemImage: String,
+                                tint: Color,
+                                action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                OrbitIconBadge(systemImage: systemImage,
+                               tint: tint, size: 40)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .contentShape(RoundedRectangle(
+                cornerRadius: OrbitTheme.cardRadius,
+                style: .continuous))
             .orbitCard()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     // MARK: - 统计卡与速率图卡（面板式）

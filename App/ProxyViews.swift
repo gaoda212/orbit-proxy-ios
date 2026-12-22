@@ -41,6 +41,7 @@ struct ProxyListView: View {
     @State private var editError: String?
     @State private var hideUnreachable = false
     @State private var showNodeManager = false
+    @State private var showSubscriptionImport = false
     /// 分页渲染上限：组内成员按组名、全部节点单独一份
     /// （订阅数百节点时整表 diff 是滑动卡顿来源，见
     /// OrbitListPaging）；搜索结果同样分页。
@@ -251,10 +252,45 @@ struct ProxyListView: View {
 
     private func content(_ data: Derived) -> some View {
             List {
+                // 顶部动作行（学 AsteriskBOX 代理页主操作前置）：
+                // 新增节点/导入节点/订阅导入/全部测速一级可见，
+                // 不只藏在右上「+」菜单里。
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        OrbitCapsuleButton(
+                            title: "新增节点", systemImage: "plus",
+                            tint: .teal) { showNewNode = true }
+                        OrbitCapsuleButton(
+                            title: "导入节点",
+                            systemImage: "link.badge.plus",
+                            tint: .teal) { showImportNodes = true }
+                        OrbitCapsuleButton(
+                            title: "订阅导入",
+                            systemImage: "arrow.down.circle",
+                            tint: .teal) {
+                            showSubscriptionImport = true
+                        }
+                        Spacer(minLength: 0)
+                        OrbitCapsuleButton(
+                            title: state.isTestingLatencies
+                                ? "测速中" : "全部测速",
+                            systemImage: "speedometer",
+                            tint: .orange) {
+                            Task { await state.testAllNodes() }
+                        }
+                    }
+                    }
+                    .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(
+                        top: 4, leading: 0, bottom: 4, trailing: 0))
+                }
                 if state.profile.groups.isEmpty && state.profile.proxies.isEmpty {
                     EmptyStateView(systemImage: "point.3.connected.trianglepath.dotted",
                                    title: "没有节点或策略组",
-                                   message: "新增一个节点后，策略组与节点会显示在这里；订阅导入在首页「+」或「配置 > 导入导出」，分享链接批量导入在右上「+ > 导入节点」。",
+                                   message: "新增一个节点后，策略组与节点会显示在这里；订阅导入、导入节点与新增节点都在本页顶部，添加整份配置在「配置」页顶部大按钮。",
                                    tint: .teal,
                                    actionTitle: "新增节点",
                                    action: { showNewNode = true })
@@ -462,6 +498,9 @@ struct ProxyListView: View {
             }
             .fullScreenCover(isPresented: $showImportNodes) {
                 ImportNodesView().environmentObject(state)
+            }
+            .fullScreenCover(isPresented: $showSubscriptionImport) {
+                SubscriptionImportView().environmentObject(state)
             }
             .fullScreenCover(item: $editingGroup) { group in
                 GroupEditorView(editing: group).environmentObject(state)
@@ -858,6 +897,18 @@ struct ProxyListView: View {
             }
         }
         .orbitRowBackground(selected: isSelected || isResolved)
+        .overlay {
+            // 选中节点 1pt 主色描边（与淡染行底叠加，
+            // 选中态在长列表里一眼可辨）。
+            if isSelected || isResolved {
+                RoundedRectangle(cornerRadius: OrbitTheme.innerRadius,
+                                 style: .continuous)
+                    .strokeBorder(OrbitTheme.accent, lineWidth: 1)
+                    .padding(.horizontal, -10)
+                    .padding(.vertical, -4)
+                    .allowsHitTesting(false)
+            }
+        }
         .accessibilityAddTraits((isSelected || isResolved) ? .isSelected : [])
     }
 
