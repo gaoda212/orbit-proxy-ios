@@ -1394,8 +1394,19 @@ public enum SubscriptionImport {
                 + quotedValue(isTailscale
                     ? tailscaleSectionName(for: node)
                     : wireguardSectionName(for: node))
-            if let testURL = node.option("test-url") {
-                line += ", test-url=\(quotedValue(testURL))"
+            // 通用策略参数保留在节点行（段专有 wg-*/ts-*
+            // 在段内）：此前只写 test-url，编辑保存会丢
+            // underlying-proxy/block-quic/ip-version 等。
+            for key in node.options.keys.sorted() {
+                if key == "section-name"
+                    || key.hasPrefix("wg-")
+                    || key.hasPrefix("ts-") { continue }
+                guard let safeKey = sanitizedOptionKey(key)
+                else { continue }
+                let value = node.options[key] ?? ""
+                if !value.isEmpty {
+                    line += ", \(safeKey)=\(quotedValue(value))"
+                }
             }
             return line
         }

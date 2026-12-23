@@ -27,7 +27,8 @@ Clash YAML 仅作导入转换入口。参考 Surge/FlClash/Pipe 的
 | [Proxy] ShadowQUIC（username/password JLS 凭据、sni 伪装域名、alpn、congestion-control cubic/bbr/reno、udp-over-stream 开关） | 同上（username/password 在认证区） | ✅ | ✅ | ✅ | udp-over-stream/udp-relay 开关 |
 | [Proxy] WireGuard/Tailscale（section-name） | 策略 > 节点编辑 > 段内容 | ✅ | ✅ | ✅ | 同上 |
 | [WireGuard 名]（private-key/self-ip/dns-server/mtu/peer/allow-peer-access/listen-port） | 配置 > 内容编辑 > 具名段落 > WireGuard 名（动态列出，含空段）；新建具名段落可新建 | ✅ 首条建段 | ✅ | ✅ 列表遮罩密钥 | — |
-| [Tailscale 名]（auth-key/control-url/hostname/accept-routes/exit-node 等） | 同上 Tailscale 名 | ✅ 首条建段 | ✅ | ✅ 列表遮罩 auth-key | — |
+| [Tailscale 名]（auth-key/control-url/hostname/accept-routes/accept-dns/exit-node/advertise-*/tags/ephemeral 等） | 策略 > 节点编辑 > 加入 Tailscale（三选一卡片+状态+选项开关）；段内容页兜底 | ✅ 首条建段 | ✅ | ✅ 列表遮罩 auth-key，状态加密落盘 | — |
+| [WireGuard 名]（private-key/self-ip/peer 等） | 策略 > 节点编辑 > WireGuard 本机/对端（生成密钥对/公钥复制/peer 表单）；段内容页多 peer | ✅ | ✅ | ✅ 私钥遮罩 | — |
 | [Ruleset 名] 内联子规则 | 同上 Ruleset 名 | ✅ 首条建段 | ✅ | ✅ | ✅ 开关/排序 |
 | 节点通用参数（underlying-proxy/interface/block-quic/test-url/test-timeout/ip-version） | 策略 > 节点编辑 > 通用参数 | ✅ | ✅ 留空删 | ✅ | — |
 | [Proxy] TrustTunnel/SOCKS5/HTTP/HTTPS/DIRECT/REJECT | 同上 | ✅ | ✅ | ✅ | 同上 |

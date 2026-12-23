@@ -32,7 +32,8 @@
 //!   （accept-routes）参数解析与选路。
 //!
 //! 未实现/限制（配置出现明确报错或 README 注明）：
-//! - interactive-login（浏览器 SSO）未实现，需 auth key；
+//! - interactive-login（浏览器 SSO）：AuthURL 经
+//!   Event::Notice 回报 App 显示/打开，轮询注册至批准；
 //! - allow-peer-access / advertise-exit-node /
 //!   advertise-routes 已接线（RoutableIPs 通告 + 入站 TCP
 //!   转发 + 入站 UDP 转发：exit/子网路由目的按 4 元组建
@@ -92,7 +93,7 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
     let has_keys = !cfg.machine_key.is_empty() && !cfg.node_key.is_empty();
     if cfg.auth_key.is_empty() && !has_keys && !cfg.interactive_login {
         return Err(
-            "tailscale 缺少 auth-key（interactive-login 未实现；\
+            "tailscale 缺少 auth-key（或开启 interactive-login 账号登录；\
              或同时提供 machine-key/node-key 复用已注册身份）"
                 .into(),
         );
@@ -2540,10 +2541,12 @@ impl ControlConn {
 
     /// 注册节点。interactive-login 时 AuthURL 打印日志并轮询
     /// 注册直至批准（最长 5 分钟）；否则 AuthURL 明确报错。
-    pub async fn register(
+    #[allow(private_interfaces)]
+    pub(crate) async fn register(
         &self,
         cfg: &NodeConfig,
         identity: &Identity,
+        event_tx: Option<&mpsc::Sender<EngineEvent>>,
     ) -> Result<(), String> {
         let response = self
             .post_json(
@@ -2565,8 +2568,18 @@ impl ControlConn {
         {
             if !auth_url.is_empty() {
                 if cfg.interactive_login {
+                    // AuthURL 回报 App（UI 显示链接/打开浏览器/
+                    // 复制）；日志只记等待状态不记完整链接，
+                    // 链接含一次性授权凭据不进日志。
+                    if let Some(tx) = event_tx {
+                        let _ = tx
+                            .send(EngineEvent::AuthURL(
+                                auth_url.to_string(),
+                            ))
+                            .await;
+                    }
                     eprintln!(
-                        "[Orbit] tailscale 交互登录：请打开 {auth_url} 批准，等待中…"
+                        "[Orbit] tailscale 交互登录：等待用户在浏览器批准…"
                     );
                     for _ in 0..60 {
                         tokio::time::sleep(
@@ -2589,11 +2602,11 @@ impl ControlConn {
                         }
                     }
                     return Err(format!(
-                        "tailscale 交互登录等待超时（5 分钟），授权地址：{auth_url}"
+                        "tailscale 交互登录等待超时（5 分钟），请在节点页重新发起登录"
                     ));
                 }
                 return Err(format!(
-                    "tailscale 需要交互登录（请开启 interactive-login 或改用 auth key）；授权地址：{auth_url}"
+                    "tailscale 需要交互登录（请开启 interactive-login 或改用 auth key）"
                 ));
             }
         }
@@ -2944,6 +2957,8 @@ pub enum TsCmd {
 #[allow(dead_code)]
 enum EngineEvent {
     MapFrame(Value),
+    /// 交互登录等待授权：AuthURL 回报 App 显示。
+    AuthURL(String),
     ControlError(String),
     DerpPacket {
         region: i64,
@@ -3005,6 +3020,9 @@ pub struct TsEngine {
     next_dns: u64,
     pending_cmds: VecDeque<(Instant, TsCmd)>,
     control_error: Option<String>,
+    /// 上次已上报的状态摘要 JSON（变化才发 Notice，
+    /// netmap 高频增量不刷屏）。
+    last_status_notice: String,
     stun_txid: Option<[u8; 12]>,
     learned_endpoint: Option<SocketAddr>,
     last_stun: Option<Instant>,
@@ -3068,6 +3086,7 @@ impl TsEngine {
             next_dns: 0,
             pending_cmds: VecDeque::new(),
             control_error: None,
+            last_status_notice: String::new(),
             stun_txid: None,
             learned_endpoint: None,
             last_stun: None,
@@ -3271,6 +3290,7 @@ impl TsEngine {
                 self.routes_cache =
                     build_routes(&self.netmap, &self.cfg);
                 self.ensure_stack().await;
+                self.emit_joined_notice();
                 self.ensure_derp(event_tx);
                 self.maybe_stun().await;
                 if self.ready() {
@@ -3284,8 +3304,26 @@ impl TsEngine {
                     }
                 }
             }
+            EngineEvent::AuthURL(url) => {
+                self.emit_status_notice(json!({
+                    "kind": "tailscale-status",
+                    "scope": self.cfg.status_scope,
+                    "state": "waiting-auth",
+                    "auth_url": url,
+                    "control_url": self.cfg.control_url,
+                    "hostname": self.cfg.hostname,
+                }));
+            }
             EngineEvent::ControlError(error) => {
-                self.control_error = Some(error);
+                self.control_error = Some(error.clone());
+                self.emit_status_notice(json!({
+                    "kind": "tailscale-status",
+                    "scope": self.cfg.status_scope,
+                    "state": "error",
+                    "message": error,
+                    "control_url": self.cfg.control_url,
+                    "hostname": self.cfg.hostname,
+                }));
             }
             EngineEvent::DerpPacket {
                 region: _,
@@ -3349,6 +3387,48 @@ impl TsEngine {
                 }
             }
         }
+    }
+
+    /// 状态摘要上报 App（Event::Notice，conn_id=0）：
+    /// 同内容不重复发。摘要不含密钥/auth key。
+    fn emit_status_notice(&mut self, value: Value) {
+        let text = value.to_string();
+        if text == self.last_status_notice {
+            return;
+        }
+        self.last_status_notice = text.clone();
+        (self.sink)(0, Event::Notice(text));
+    }
+
+    /// netmap 到达后上报已加入摘要：tailnet 域名、
+    /// 本机 tailnet IP、在线对端数。
+    fn emit_joined_notice(&mut self) {
+        let Some(self_node) = &self.netmap.self_node else {
+            return;
+        };
+        let addresses: Vec<String> = self_node
+            .addresses
+            .iter()
+            .map(|net| net.addr.to_string())
+            .collect();
+        let online = self
+            .netmap
+            .peers
+            .iter()
+            .filter(|peer| peer.online == Some(true))
+            .count();
+        self.emit_status_notice(json!({
+            "kind": "tailscale-status",
+            "scope": self.cfg.status_scope,
+            "state": "joined",
+            "tailnet": self.netmap.domain,
+            "self_name": self_node.name,
+            "addresses": addresses,
+            "peer_count": self.netmap.peers.len(),
+            "online_peer_count": online,
+            "control_url": self.cfg.control_url,
+            "hostname": self.cfg.hostname,
+        }));
     }
 
     fn rebuild_peers(&mut self) {
@@ -3657,14 +3737,22 @@ impl TsEngine {
                 .await;
             return;
         }
-        if let Some(ip) = self.netmap.resolve_magic_filtered(
-            &target_host, self.cfg.prefer_ipv6, &self.cfg.ip_version,
-        ) {
-            self.connect_to_ip(conn_id, ip, target_port, is_tcp, via_peer)
+        // accept-dns=false（官方语义）：不用 MagicDNS
+        // 与控制面 resolver，仅显式 dns-server 生效。
+        if self.cfg.accept_dns {
+            if let Some(ip) = self.netmap.resolve_magic_filtered(
+                &target_host, self.cfg.prefer_ipv6,
+                &self.cfg.ip_version,
+            ) {
+                self.connect_to_ip(
+                    conn_id, ip, target_port, is_tcp, via_peer,
+                )
                 .await;
-            return;
+                return;
+            }
         }
-        if self.netmap.is_magic_name(&target_host) {
+        if self.cfg.accept_dns
+            && self.netmap.is_magic_name(&target_host) {
             (self.sink)(
                 conn_id,
                 Event::Error(format!(
@@ -3678,7 +3766,13 @@ impl TsEngine {
             .dns_servers
             .first()
             .and_then(|s| s.parse::<IpAddr>().ok())
-            .or_else(|| self.netmap.resolvers.first().copied());
+            .or_else(|| {
+                if self.cfg.accept_dns {
+                    self.netmap.resolvers.first().copied()
+                } else {
+                    None
+                }
+            });
         if let Some(resolver) = resolver {
             if route_to_peer(&self.routes_cache, resolver).is_some() {
                 self.start_tunnel_dns(
@@ -5452,7 +5546,7 @@ async fn control_task(
                 {
                     Ok(())
                 } else {
-                    control.register(&cfg, &identity).await
+                    control.register(&cfg, &identity, Some(&event_tx)).await
                 };
                 match register_result {
                     Ok(()) => {
@@ -5928,6 +6022,7 @@ mod udp_forward_tests {
     async fn flow_cap_evicts_oldest() {
         let mut cfg = NodeConfig::default();
         cfg.auth_key = "test-key".into();
+        cfg.accept_dns = true;
         cfg.advertise_exit_node = true;
         let sink: EventSink = Arc::new(|_, _| {});
         let mut engine = TsEngine::new(cfg, sink).unwrap();
@@ -6122,6 +6217,7 @@ mod udp_forward_tests {
     ) -> (TsEngine, mpsc::Receiver<EngineEvent>) {
         let mut cfg = NodeConfig::default();
         cfg.auth_key = "test-key".into();
+        cfg.accept_dns = true;
         cfg.allow_peer_access = allow_peer_access;
         let sink: EventSink = Arc::new(|_, _| {});
         let mut engine = TsEngine::new(cfg, sink).unwrap();
@@ -6266,6 +6362,7 @@ mod udp_forward_tests {
     fn ip_version_validate_filter_sort_and_qtype() {
         let mut cfg = NodeConfig::default();
         cfg.auth_key = "test-key".into();
+        cfg.accept_dns = true;
         for ok in ["", "prefer-ipv4", "prefer-ipv6", "v4-only",
                    "v6-only", "ipv4-only", "ipv6-only", " V6-ONLY "] {
             cfg.ip_version = ok.into();

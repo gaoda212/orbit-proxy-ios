@@ -1394,8 +1394,11 @@ public enum SurgeParser {
         }
         if options["section-name"] != nil {
             let inlineKeys = ["auth-key", "control-url", "hostname",
-                              "accept-routes", "exit-node",
-                              "interactive-login"]
+                              "accept-routes", "accept-dns",
+                              "exit-node", "interactive-login",
+                              "advertise-routes",
+                              "advertise-exit-node", "tags",
+                              "ephemeral"]
             if inlineKeys.contains(where: { options[$0] != nil }) {
                 issues.append(.init(level: .error, line: lineNo,
                     message: "\(name) tailscale 同时使用 section-name 与内联参数，请只用一种"))

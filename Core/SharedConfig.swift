@@ -749,6 +749,90 @@ public enum SharedConfig {
         return identity
     }
 
+    // MARK: - Tailscale 加入状态（隧道上报 -> App 显示）
+
+    /// 隧道内 Rust 引擎经 Event::Notice 上报的加入状态。
+    /// authURL 含一次性授权凭据：整份状态加密落盘
+    /// （writeSensitive），不进日志。scope 为身份存储键，
+    /// 与 tailscaleIdentityStorageKey 同口径归属节点。
+    public struct TailscaleStatus: Codable, Equatable, Sendable {
+        public var state: String        // waiting-auth/joined/error
+        public var authURL: String?
+        public var tailnet: String?
+        public var selfName: String?
+        public var addresses: [String] = []
+        public var peerCount: Int?
+        public var onlinePeerCount: Int?
+        public var message: String?
+        public var updatedAt: Date = Date()
+        public init(state: String) { self.state = state }
+    }
+
+    private static func tailscaleStatusKey(scope: String) -> String {
+        "tailscaleStatus." + scope
+    }
+
+    /// 处理 Rust Notice JSON（kind=tailscale-status）：
+    /// 解析后按 scope 加密保存；格式不符忽略不崩。
+    public static func handleTailscaleNotice(_ data: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any],
+              obj["kind"] as? String == "tailscale-status",
+              let scope = obj["scope"] as? String, !scope.isEmpty,
+              let state = obj["state"] as? String else { return }
+        var status = TailscaleStatus(state: state)
+        status.authURL = obj["auth_url"] as? String
+        status.tailnet = obj["tailnet"] as? String
+        status.selfName = obj["self_name"] as? String
+        status.addresses = obj["addresses"] as? [String] ?? []
+        status.peerCount = obj["peer_count"] as? Int
+        status.onlinePeerCount = obj["online_peer_count"] as? Int
+        status.message = obj["message"] as? String
+        status.updatedAt = Date()
+        guard let encoded = try? JSONEncoder().encode(status)
+        else { return }
+        let key = tailscaleStatusKey(scope: scope)
+        writeSensitive(encoded, forKey: key) {
+            defaults?.set(encoded, forKey: key)
+        }
+        // 日志只记状态变化，不记 authURL/地址明细。
+        OrbitLog.feedback(.node,
+            "Tailscale 状态更新：\(state)")
+    }
+
+    public static func tailscaleStatus(
+        nodeName: String, controlURL: String = "",
+        sectionName: String? = nil
+    ) -> TailscaleStatus? {
+        let scope = tailscaleIdentityStorageKey(
+            nodeName: nodeName, controlURL: controlURL,
+            sectionName: sectionName)
+        let key = tailscaleStatusKey(scope: scope)
+        let data = readSensitiveData(forKey: key)
+            ?? defaults?.data(forKey: key)
+        guard let data else { return nil }
+        return try? JSONDecoder().decode(
+            TailscaleStatus.self, from: data)
+    }
+
+    /// 登出：删除本作用域身份私钥与加入状态，下次连接
+    /// 以新身份重新注册（需重新登录/auth key）。
+    /// 不通知控制面注销设备（官方登出会失效节点密钥；
+    /// 本地删身份后旧设备在管理后台仍可见，可手动删除）。
+    public static func deleteTailscaleIdentity(
+        nodeName: String, controlURL: String = "",
+        sectionName: String? = nil
+    ) {
+        let scope = tailscaleIdentityStorageKey(
+            nodeName: nodeName, controlURL: controlURL,
+            sectionName: sectionName)
+        defaults?.removeObject(forKey: scope)
+        defaults?.removeObject(
+            forKey: tailscaleStatusKey(scope: scope))
+        OrbitLog.feedback(.node,
+            "Tailscale 已登出（本地身份已删除）：\(nodeName)")
+    }
+
     public static func saveSelections(_ selections: [String: String]) {
         defaults?.set(selections, forKey: selectionsKey)
         postProfileChangedNotification()

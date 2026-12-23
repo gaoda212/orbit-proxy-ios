@@ -59,6 +59,10 @@ pub enum Event {
     /// Swift 按 [Rule] 决策建连后双向中继（数据经
     /// Data 事件交付、发送经 send 通道回引擎）。
     Inbound { dst: String, port: u16 },
+    /// 引擎级状态通知（conn_id=0）：UTF-8 JSON，如
+    /// Tailscale 等待授权（AuthURL）/已加入摘要。
+    /// 不含密钥；Swift 落 App Group 供 UI 读取。
+    Notice(String),
 }
 
 pub type EventSink = Arc<dyn Fn(u64, Event) + Send + Sync>;

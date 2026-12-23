@@ -167,6 +167,8 @@ final class RustQUICManager: @unchecked Sendable {
             tcp?.markWritable()
         case 7: // Inbound（accept-incoming 入站）
             handleInbound(connID: connID, payload: payload)
+        case 8: // Notice（引擎状态 JSON，conn_id=0）
+            SharedConfig.handleTailscaleNotice(payload)
         default:
             break
         }

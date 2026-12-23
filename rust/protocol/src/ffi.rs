@@ -12,6 +12,7 @@
 //! - 事件类型：1=Connected 2=Data 3=UdpData 4=Closed
 //!   5=Error（data 为 UTF-8 消息）6=Writable（背压解除）
 //!   7=Inbound（accept-incoming 入站，data 为
+//!   8=Notice（引擎状态 JSON，conn_id=0）
 //!   "dst:port" UTF-8，IPv6 目的带方括号）。
 //! - Vision 编解码是同步变换，单独句柄：
 //!   `sc_vision_create/encode/decode/finish/destroy`，输出经
@@ -35,6 +36,7 @@ pub const SC_EVENT_CLOSED: i32 = 4;
 pub const SC_EVENT_ERROR: i32 = 5;
 pub const SC_EVENT_WRITABLE: i32 = 6;
 pub const SC_EVENT_INBOUND: i32 = 7;
+pub const SC_EVENT_NOTICE: i32 = 8;
 
 pub type ScEventCallback = extern "C" fn(
     ctx: *mut c_void,
@@ -160,6 +162,9 @@ pub extern "C" fn sc_proto_create(
                     (SC_EVENT_ERROR, bytes::Bytes::from(m.into_bytes()))
                 }
                 Event::Writable => (SC_EVENT_WRITABLE, bytes::Bytes::new()),
+                Event::Notice(m) => {
+                    (SC_EVENT_NOTICE, bytes::Bytes::from(m.into_bytes()))
+                }
                 Event::Inbound { dst, port } => {
                     let text = if dst.contains(':') {
                         format!("[{dst}]:{port}")

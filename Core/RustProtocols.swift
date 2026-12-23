@@ -1894,7 +1894,7 @@ enum RustProtocols {
             "dns-follow-interface", "no-error-alert",
             "tfo", "tos", "ecn", "test-udp",
             "ts-auth-key", "ts-control-url", "ts-hostname",
-            "ts-accept-routes", "ts-exit-node", "ts-derp-only",
+            "ts-accept-routes", "ts-accept-dns", "ts-exit-node", "ts-derp-only",
             "ts-dns-server", "ts-mtu", "ts-prefer-ipv6",
             "ts-listen-port", "ts-ephemeral", "ts-tags",
             "ts-machine-key", "ts-node-key", "ts-disco-key",
@@ -2034,6 +2034,16 @@ enum RustProtocols {
         dict["control_url"] = controlURL
         dict["hostname"] = node.option("ts-hostname") ?? ""
         dict["accept_routes"] = node.boolOption("ts-accept-routes")
+        // accept-dns 官方默认开：未写即开，显式 false 才关。
+        dict["accept_dns"] = try Upstream.parseBoolOption(
+            node: node, key: "ts-accept-dns") ?? true
+        // 状态上报作用域 = 身份存储键，App 据此把
+        // 等待授权/已加入状态归属到本节点。
+        dict["status_scope"] =
+            SharedConfig.tailscaleIdentityStorageKey(
+                nodeName: node.option("ponte-carrier") ?? node.name,
+                controlURL: controlURL,
+                sectionName: sectionName)
         dict["exit_node"] = node.option("ts-exit-node") ?? ""
         // Ponte DEVICE: 每连接强制 peer 选择器（Rust
         // 引擎缓存键剔除此字段，同身份复用单引擎）。

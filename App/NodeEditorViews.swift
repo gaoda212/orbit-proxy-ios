@@ -28,6 +28,10 @@ struct NodeEditorView: View {
     /// password 或 options 键），行内红字定位，不静默失败。
     @State private var missingKeys: Set<String> = []
     @State private var showAdvanced = false
+    /// Tailscale 官方加入方式表单（账号登录/Auth Key/
+    /// Headscale）与 WireGuard 密钥/Peer 表单。
+    @State private var tsJoin = TailscaleJoinState.load(from: nil)
+    @State private var wgEdit = WireGuardEditState.load(from: nil)
     @FocusState private var focusedField: String?
 
     private static let kinds: [(kind: ProxyNode.Kind, title: String)] = [
@@ -52,7 +56,8 @@ struct NodeEditorView: View {
             [("encrypt-method", "加密方式", false),
                     ("obfs", "混淆 obfs（http/tls）", false),
                     ("obfs-host", "混淆域名", false),
-                    ("plugin", "插件 plugin", false)]
+                    ("plugin", "插件 plugin", false),
+                    ("plugin-opts", "插件参数 plugin-opts", false)]
         case .trojan:
             [("sni", "SNI（off=不发送）", false),
                     ("ws-path", "WebSocket 路径", false),
@@ -64,6 +69,7 @@ struct NodeEditorView: View {
         case .vless:
             [("uuid", "UUID", true),
                     ("flow", "Flow（xtls-rprx-vision）", false),
+                    ("encryption", "加密 encryption（none 或 ML-KEM 串）", false),
                     ("sni", "SNI（off=不发送）", false),
                     ("security", "安全（tls/reality）", false),
                     ("pbk", "REALITY 公钥 pbk", true),
@@ -104,12 +110,16 @@ struct NodeEditorView: View {
                      "Gecko 最小包长（默认 512）", false),
                     ("gecko-max-packet-size",
                      "Gecko 最大包长（默认 1200）", false),
+                    ("congestion-control", "拥塞控制（bbr/cubic/reno）", false),
+                    ("ech-config", "ECH 配置 ech-config（base64，可选）", false),
                     ("pinsha256", "证书指纹 pinsha256", false)]
         case .tuic:
             [("uuid", "UUID", true),
                     ("sni", "SNI（off=不发送）", false),
                     ("congestion-control", "拥塞控制", false),
                     ("alpn", "ALPN", false),
+                    ("udp-relay-mode", "UDP 中继模式（native/quic）", false),
+                    ("ech-config", "ECH 配置 ech-config（base64，可选）", false),
                     ("heartbeat-interval", "心跳间隔 ms", false)]
         case .snell:
             [("psk", "PSK", true),
@@ -127,7 +137,10 @@ struct NodeEditorView: View {
         case .trusttunnel:
             [("protocol", "协议（http2/http3）", false),
                     ("sni", "SNI（off=不发送）", false),
-                    ("addresses", "地址列表 addresses", false)]
+                    ("addresses", "地址列表 addresses", false),
+                    ("dns-upstreams", "DNS 上游 dns-upstreams", false),
+                    ("certificate", "服务端证书 certificate（DER base64）", true),
+                    ("subscription-url", "订阅地址 subscription-url", false)]
         case .https:
             [("sni", "SNI（off=不发送）", false),
                     ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
@@ -143,15 +156,18 @@ struct NodeEditorView: View {
                     ("idle-session-timeout", "空闲超时 s", false),
                     ("min-idle-session", "最小空闲会话", false)]
         case .ssh:
-            [("private-key", "私钥 private-key", true),
+            [("private-key", "私钥条目名 private-key（[Keystore]）", true),
                     ("private-key-passphrase", "私钥口令", true),
-                    ("host-key", "主机公钥 host-key", false)]
+                    ("host-key", "主机公钥 host-key", false),
+                    ("server-fingerprint", "主机指纹 server-fingerprint（SHA256:…）", false),
+                    ("idle-timeout", "空闲超时 idle-timeout（秒）", false)]
         case .masque:
             [("sni", "SNI（off=不发送）", false),
                     ("port-hopping",
                      "端口跳跃（如 5000;5001-5003）", false),
                     ("port-hopping-interval",
-                     "端口跳跃间隔（秒）", false)]
+                     "端口跳跃间隔（秒）", false),
+                    ("ech-config", "ECH 配置 ech-config（base64，可选）", false)]
         case .ssr:
             [("encrypt-method", "加密方式", false),
                     ("protocol", "协议 protocol", false),
@@ -160,7 +176,7 @@ struct NodeEditorView: View {
                     ("obfs-param", "混淆参数", false)]
         case .naive:
             [("sni", "SNI（off=不发送）", false),
-                    ("padding", "Padding", false)]
+                    ("transport", "传输（https/quic）", false)]
         case .shadowquic:
             // username/password 在上方「认证」区（JLS
             // user_iv/user_pwd，必填）；sni 为伪装域名
@@ -170,7 +186,11 @@ struct NodeEditorView: View {
                     ("alpn", "ALPN（默认 h3）", false),
                     ("congestion-control",
                      "拥塞控制（cubic/bbr/reno）", false)]
-        case .socks5, .http, .direct, .reject:
+        case .reject:
+            [("reject-variant",
+              "拒绝方式（reject/reject-drop/reject-200/"
+              + "reject-dict/reject-tinygif）", false)]
+        case .socks5, .http, .direct:
             []
         }
         // TLS 通用字段：TCP 类给客户端指纹（默认 Apple，
@@ -205,6 +225,24 @@ struct NodeEditorView: View {
                     "证书指纹 SHA256（pin）", false))
             }
         }
+        // gRPC 传输官方参数（gun/multi 模式 + 压缩）。
+        if [.trojan, .vless, .vmess].contains(kind) {
+            specs.append(("grpc-mode",
+                          "gRPC 模式（gun/multi）", false))
+            specs.append(("compression",
+                          "gRPC 压缩（none/gzip）", false))
+        }
+        // shadow-tls 伪装层（v2/v3，官方字段）：
+        // 填了密码即启用，SNI 为伪装域名。
+        if [.ss, .ssr, .trojan, .vmess, .snell, .anytls,
+            .naive, .ssh, .h2Connect].contains(kind) {
+            specs.append(("shadow-tls-password",
+                          "shadow-tls 密码（填了即启用）", true))
+            specs.append(("shadow-tls-sni",
+                          "shadow-tls 伪装域名", false))
+            specs.append(("shadow-tls-version",
+                          "shadow-tls 版本（2/3）", false))
+        }
         return specs
     }
 
@@ -223,6 +261,22 @@ struct NodeEditorView: View {
         }
         if kind == .snell {
             specs.append(("reuse", "连接复用 reuse（v4+）"))
+        }
+        if kind == .anytls {
+            specs.append(("reuse", "会话复用 reuse"))
+        }
+        if kind == .tuic {
+            specs.append(("disable-sni", "不发送 SNI disable-sni"))
+            specs.append(("reduce-rtt", "0-RTT reduce-rtt"))
+        }
+        if kind == .shadowquic {
+            specs.append(("zero-rtt", "0-RTT zero-rtt"))
+        }
+        if kind == .naive {
+            specs.append(("padding", "流量填充 padding"))
+        }
+        if kind == .trusttunnel {
+            specs.append(("anti-dpi", "抗 DPI 填充 anti-dpi"))
         }
         if kind == .shadowquic {
             // 关=QUIC datagram（大包受路径 MTU 限制），
@@ -283,15 +337,20 @@ struct NodeEditorView: View {
                            "protocol": "origin", "obfs": "plain"]
         case .vmess: return ["encrypt-method": "auto",
                              "alter-id": "0", "transport": "tcp"]
-        case .vless: return ["security": "tls", "transport": "tcp"]
+        case .vless: return ["security": "tls", "transport": "tcp",
+                             "encryption": "none"]
         case .trojan: return ["transport": "tcp"]
-        case .hysteria2: return ["alpn": "h3"]
+        case .hysteria2: return ["alpn": "h3",
+                                 "congestion-control": "bbr"]
         case .tuic: return ["congestion-control": "bbr",
-                            "alpn": "h3"]
+                            "alpn": "h3",
+                            "udp-relay-mode": "native"]
         case .snell: return ["version": "5"]
         case .trusttunnel: return ["protocol": "http2"]
         case .shadowquic: return ["alpn": "h3",
                                   "congestion-control": "bbr"]
+        case .naive: return ["transport": "https"]
+        case .reject: return ["reject-variant": "reject"]
         default: return [:]
         }
     }
@@ -312,8 +371,19 @@ struct NodeEditorView: View {
         result["ws"] = false
         result["skip-cert-verify"] = false
         result["tfo"] = false
-        result["reuse"] = true
+        // Snell 复用默认开；AnyTLS 会话复用默认关
+        // （与运行时缺省一致，服务端支持再开）。
+        result["reuse"] = kind != .anytls
         result["udp-over-stream"] = true
+        // TUIC 官方默认发 SNI、0-RTT 关；ShadowQUIC
+        // 0-RTT 关（票据恢复需服务端开启）；Naive
+        // padding 默认开（官方流量填充）；TrustTunnel
+        // anti-dpi 默认关。
+        result["disable-sni"] = false
+        result["reduce-rtt"] = false
+        result["zero-rtt"] = false
+        result["padding"] = true
+        result["anti-dpi"] = false
         return result
     }
 
@@ -328,6 +398,10 @@ struct NodeEditorView: View {
         }
         for (key, value) in Self.defaultFields(for: kind) {
             if !forNew, key == "security" { continue }
+            // WS 节点 transport 留空靠 ws 开关表达，
+            // 预填 tcp 会与 ws 语义冲突。
+            if !forNew, key == "transport",
+               toggles["ws"] == true { continue }
             if (fields[key] ?? "").isEmpty { fields[key] = value }
         }
         for spec in toggleSpecs(for: kind) {
@@ -370,7 +444,11 @@ struct NodeEditorView: View {
         "private-key-passphrase", "padding", "addresses",
         "client-fingerprint", "server-cert-verify-name",
         "server-cert-fingerprint-sha256", "alpn",
-        "port-hopping-interval",
+        "port-hopping-interval", "grpc-mode", "compression",
+        "shadow-tls-password", "shadow-tls-sni",
+        "shadow-tls-version", "plugin-opts", "ech-config",
+        "certificate", "subscription-url", "dns-upstreams",
+        "server-fingerprint",
     ]
 
     /// 占位示例（灰字提示填什么样，不当真值保存）。
@@ -423,6 +501,16 @@ struct NodeEditorView: View {
         case "ws": return "走 WebSocket 传输时开，并填路径。"
         case "reuse": return "复用连接更快，服务端不支持时关掉。"
         case "udp-over-stream": return "开=UDP 走流、大包可用；关=QUIC datagram。"
+        case "disable-sni": return "默认关；服务端证书与域名不一致时才开。"
+        case "reduce-rtt", "zero-rtt": return "默认关；服务端开启 0-RTT 时开，首包更快。"
+        case "padding": return "默认开；官方流量填充，抗流量分析。"
+        case "anti-dpi": return "默认关；TrustTunnel 抗 DPI 填充，服务端支持时开。"
+        case "encryption": return "VLESS 加密：none 为标准写法，ML-KEM 串照抄服务端。"
+        case "plugin-opts": return "插件参数，如 obfs=http;obfs-host=example.com。"
+        case "udp-relay-mode": return "native 走 QUIC datagram，quic 走流；与服务端一致。"
+        case "congestion-control": return "与服务端一致，常用 bbr。"
+        case "server-fingerprint": return "填了就严格校验主机指纹，防中间人。"
+        case "ech-config": return "ECHConfigList 的 base64，服务端提供时填。"
         default: return nil
         }
     }
@@ -616,6 +704,17 @@ struct NodeEditorView: View {
                     Text("带 * 为必填；已预填的默认值与服务端不一致时改。高级参数在下方折叠区，一般不用动。")
                 }
                 }
+                if kind == .tailscale {
+                    TailscaleJoinSection(
+                        join: $tsJoin,
+                        nodeName: name.trimmingCharacters(
+                            in: .whitespaces),
+                        sectionName: (fields["section-name"] ?? "")
+                            .trimmingCharacters(in: .whitespaces))
+                }
+                if kind == .wireguard {
+                    WireGuardEditSection(wg: $wgEdit)
+                }
                 Section {
                     DisclosureGroup(isExpanded: $showAdvanced) {
                         ForEach(fieldSpecs(for: kind).filter {
@@ -724,6 +823,47 @@ struct NodeEditorView: View {
                 set: { toggles[key] = $0 })
     }
 
+    /// 段名预填：节点名净化 + -ts/-wg（与 NodeURI
+    /// 段名生成同口径）。
+    private static func defaultSectionName(
+        nodeName: String, kind: ProxyNode.Kind
+    ) -> String {
+        let sanitized = nodeName.map {
+            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_"
+                ? $0 : "-"
+        }
+        let base = String(sanitized)
+            .trimmingCharacters(in: CharacterSet(
+                charactersIn: "-"))
+        return (base.isEmpty ? "node" : base)
+            + (kind == .tailscale ? "-ts" : "-wg")
+    }
+
+    /// 把段条目写入配置文本：空值删条目，非空 upsert。
+    /// 密钥值只进配置文本，不记日志。
+    private func applySectionEntries(
+        _ entries: [(String, String)], section: String,
+        text: String
+    ) -> String {
+        var result = text
+        for (key, value) in entries {
+            if value.isEmpty {
+                if let entry = ProfileTextEditor.entry(
+                    named: key, in: section, text: result),
+                   let deleted = ProfileTextEditor.delete(
+                       entry, text: result) {
+                    result = deleted
+                }
+            } else {
+                result = ProfileTextEditor.upsertNamed(
+                    section: section,
+                    line: "\(key) = \(value)",
+                    text: result)
+            }
+        }
+        return result
+    }
+
     private func load() {
         guard !loaded else { return }
         loaded = true
@@ -732,6 +872,8 @@ struct NodeEditorView: View {
             // 新建即预填：端口/加密/传输/TLS/UDP 等
             // 全部有默认值，不留一排空白。
             applyDefaults(for: presetKind, forNew: true)
+            tsJoin = TailscaleJoinState.load(from: nil)
+            wgEdit = WireGuardEditState.load(from: nil)
             return
         }
         name = node.name
@@ -802,6 +944,49 @@ struct NodeEditorView: View {
            !optionPass.isEmpty {
             password = optionPass
         }
+        // Tailscale/WireGuard 加入表单回填（段合并后
+        // ts-*/wg-* options）；内联形态无段名时预填段名，
+        // 保存时统一写成段形态。
+        tsJoin = TailscaleJoinState.load(from: node)
+        wgEdit = WireGuardEditState.load(from: node)
+        if [.tailscale, .wireguard].contains(node.kind),
+           (fields["section-name"] ?? "")
+               .trimmingCharacters(in: .whitespaces).isEmpty {
+            fields["section-name"] = Self.defaultSectionName(
+                nodeName: node.name, kind: node.kind)
+        }
+        // 别名键归位到表单字段（cipher/cc/aid 等导入形态），
+        // 避免默认值预填覆盖别名语义、保存写双键。
+        let aliases: [(String, [String])] = [
+            ("encrypt-method", ["cipher", "security-cipher", "method"]),
+            ("alter-id", ["aid", "alterid"]),
+            ("congestion-control",
+             ["cc", "congestion-controller", "congestion_control"]),
+            ("transport", ["type"]),
+            ("ws-path", ["path"]),
+            ("grpc-service-name", ["service-name", "servicename"]),
+            ("pbk", ["reality-public-key"]),
+            ("sid", ["reality-short-id"]),
+            ("plugin-opts", ["plugin_opts"]),
+            ("heartbeat-interval", ["heartbeat"]),
+            ("ech-config", ["ech-config-list"]),
+        ]
+        for (canonical, names) in aliases
+        where (fields[canonical] ?? "").isEmpty {
+            for alias in names {
+                if let value = node.option(alias), !value.isEmpty {
+                    fields[canonical] = value
+                    extraOptions = extraOptions
+                        .components(separatedBy: "\n")
+                        .filter { !$0.hasPrefix(alias + "=") }
+                        .joined(separator: "\n")
+                    break
+                }
+            }
+        }
+        // 编辑已有节点空位预填语义默认值（不改义项已在
+        // applyDefaults 内排除），表单不留一排空白。
+        applyDefaults(for: node.kind, forNew: false)
         // udp-over-stream 别名（导入形态）归位到开关，
         // 并从高级参数移除别名行，避免保存时别名冲突。
         if node.kind == .shadowquic {
@@ -819,8 +1004,214 @@ struct NodeEditorView: View {
         }
     }
 
+
+    /// 逐协议官方格式校验（保存前）：字段名/语义/取值
+    /// 按各协议官方标准，错误大白话指出改哪项。
+    /// 与运行时校验口径一致，提前到保存时报，不等连接。
+    private func protocolValidationError() -> String? {
+        func field(_ key: String) -> String {
+            (fields[key] ?? "").trimmingCharacters(in: .whitespaces)
+        }
+        func isUUID(_ text: String) -> Bool {
+            UUID(uuidString: text) != nil
+        }
+        switch kind {
+        case .tailscale:
+            return tsJoin.validationError()
+        case .wireguard:
+            return wgEdit.validationError()
+        case .ss:
+            let method = field("encrypt-method").lowercased()
+            let known = [
+                "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+                "chacha20-ietf-poly1305", "chacha20-poly1305",
+                "2022-blake3-aes-128-gcm",
+                "2022-blake3-aes-256-gcm",
+                "2022-blake3-chacha20-poly1305",
+                "2022-blake3-chacha20-ietf-poly1305",
+                "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
+                "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+                "camellia-128-cfb", "camellia-192-cfb",
+                "camellia-256-cfb", "chacha20-ietf",
+                "chacha20", "salsa20", "rc4-md5", "none",
+            ]
+            if !known.contains(method) {
+                return "加密方式 \(method) 不是 Shadowsocks "
+                    + "官方方法，常用 aes-256-gcm 或 "
+                    + "2022-blake3-aes-256-gcm。"
+            }
+            // SS2022（SIP022）PSK 必须是对应长度的 base64
+            // 密钥（可冒号拼接 iPSK:uPSK 多用户）。
+            if method.hasPrefix("2022-blake3-") {
+                let want = method.contains("aes-128") ? 16 : 32
+                for part in password.split(separator: ":") {
+                    let text = String(part)
+                    guard let data = Data(base64Encoded: text),
+                          data.count == want else {
+                        return "SS2022 密码须为 \(want) 字节密钥的 "
+                            + "base64（服务端 ssserver 生成），"
+                            + "普通口令不行。"
+                    }
+                }
+            }
+        case .ssr:
+            let protocols = [
+                "origin", "auth_sha1_v4", "auth_aes128_md5",
+                "auth_aes128_sha1", "auth_chain_a",
+                "auth_chain_b", "auth_chain_c", "auth_chain_d",
+                "auth_chain_e", "auth_chain_f",
+            ]
+            let obfsList = [
+                "plain", "http_simple", "http_post",
+                "random_head", "tls1.2_ticket_auth",
+                "tls1.2_ticket_fastauth",
+            ]
+            if !protocols.contains(field("protocol").lowercased()) {
+                return "SSR protocol 应为 origin / auth_chain_a 等官方值。"
+            }
+            if !obfsList.contains(field("obfs").lowercased()) {
+                return "SSR obfs 应为 plain / http_simple / "
+                    + "tls1.2_ticket_auth 等官方值。"
+            }
+        case .vless, .vmess, .tuic:
+            if !isUUID(field("uuid")) {
+                return "UUID 格式不对，应为 "
+                    + "123e4567-e89b-12d3-a456-426614174000 形式。"
+            }
+            if kind == .vless {
+                let security = field("security").lowercased()
+                if !["", "tls", "reality", "none"]
+                    .contains(security) {
+                    return "security 应为 tls / reality / none。"
+                }
+                if security == "reality", field("pbk").isEmpty {
+                    return "REALITY 还缺公钥 pbk（服务端 x25519 公钥）。"
+                }
+                let flow = field("flow").lowercased()
+                if !flow.isEmpty, flow != "xtls-rprx-vision" {
+                    return "flow 只支持 xtls-rprx-vision 或留空。"
+                }
+            }
+            if kind == .vmess {
+                let method = field("encrypt-method").lowercased()
+                if !["auto", "aes-128-gcm", "chacha20-poly1305",
+                     "none", "zero"]
+                    .contains(method) {
+                    return "VMess 加密应为 auto / aes-128-gcm / "
+                        + "chacha20-poly1305 / none。"
+                }
+                if Int(field("alter-id")) == nil {
+                    return "Alter ID 应为数字，新服务端填 0。"
+                }
+            }
+            if kind == .tuic {
+                let cc = field("congestion-control").lowercased()
+                if !cc.isEmpty,
+                   !["bbr", "cubic", "new_reno", "reno"]
+                       .contains(cc) {
+                    return "拥塞控制应为 bbr / cubic / new_reno。"
+                }
+                let mode = field("udp-relay-mode").lowercased()
+                if !mode.isEmpty,
+                   !["native", "quic"].contains(mode) {
+                    return "UDP 中继模式应为 native 或 quic。"
+                }
+            }
+        case .trojan:
+            let transport = field("transport").lowercased()
+            if !["", "tcp", "ws", "grpc"].contains(transport) {
+                return "传输应为 tcp / ws / grpc。"
+            }
+        case .hysteria2:
+            let obfs = field("obfs").lowercased()
+            if !obfs.isEmpty,
+               !["salamander", "gecko"].contains(obfs) {
+                return "混淆 obfs 应为 salamander 或 gecko，或留空不用。"
+            }
+            if !obfs.isEmpty,
+               field("obfs-password").utf8.count < 4,
+               field("gecko-password").isEmpty,
+               field("salamander-password").isEmpty {
+                return "混淆密码至少 4 字节。"
+            }
+            for key in ["up", "down"] {
+                let value = field(key)
+                if !value.isEmpty,
+                   Double(value.replacingOccurrences(
+                       of: "Mbps", with: "")
+                       .trimmingCharacters(in: .whitespaces))
+                       .map({ $0 <= 0 }) ?? true {
+                    return "带宽应为 Mbps 数字，如 50。"
+                }
+            }
+        case .snell:
+            guard let version = Int(field("version")),
+                  [4, 5, 6].contains(version) else {
+                return "Snell 版本应为 4 / 5 / 6，与服务端一致。"
+            }
+            if version < 6, !field("mode").isEmpty {
+                return "mode 仅 Snell v6 可用。"
+            }
+            if field("userkey").utf8.count > 255 {
+                return "userkey 至多 255 字节。"
+            }
+        case .ssh:
+            if password.isEmpty, field("private-key").isEmpty {
+                return "SSH 选一种认证：填密码，或填 [Keystore] "
+                    + "里的私钥条目名。"
+            }
+            if !field("private-key-passphrase").isEmpty {
+                return "加密私钥口令暂不支持，请用未加密私钥。"
+            }
+        case .shadowquic:
+            let sni = field("sni")
+            if sni.lowercased() == "off" {
+                return "ShadowQUIC 的 SNI 是伪装域名，不能填 off。"
+            }
+            if sni.isEmpty,
+               host.trimmingCharacters(in: .whitespaces)
+                   .allSatisfy({ $0.isNumber || $0 == "." }) {
+                return "服务器是 IP 时必须填 SNI 伪装域名"
+                    + "（与服务端 jls-upstream 一致）。"
+            }
+        case .naive:
+            let transport = field("transport").lowercased()
+            if !["", "https", "quic"].contains(transport) {
+                return "Naive 传输应为 https 或 quic。"
+            }
+        case .trusttunnel:
+            let proto = field("protocol").lowercased()
+            if !["", "http2", "h2", "http3", "h3"]
+                .contains(proto) {
+                return "TrustTunnel 协议应为 http2 或 http3。"
+            }
+        case .reject:
+            let variant = field("reject-variant").lowercased()
+            if !variant.isEmpty,
+               !["reject", "reject-drop", "reject-no-drop",
+                 "reject-200", "reject-dict", "reject-tinygif",
+                 "reject-img"].contains(variant) {
+                return "拒绝方式应为 reject / reject-drop / "
+                    + "reject-200 / reject-dict / reject-tinygif。"
+            }
+        case .direct, .http, .https, .socks5,
+             .socks5TLS, .h2Connect, .anytls, .masque:
+            break
+        }
+        return nil
+    }
+
     private func save() {
         let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        // Tailscale/WireGuard 段名未填时按节点名自动生成，
+        // 不让用户先想段名才能保存。
+        if [.tailscale, .wireguard].contains(kind),
+           (fields["section-name"] ?? "")
+               .trimmingCharacters(in: .whitespaces).isEmpty,
+           !trimmedName.isEmpty {
+            fields["section-name"] = Self.defaultSectionName(
+                nodeName: trimmedName, kind: kind)
+        }
         // 必填逐项校验：缺哪项明确指出并定位聚焦，
         // 不静默失败、不只报一句笼统错误。
         var missing: [(id: String, label: String)] = []
@@ -867,6 +1258,10 @@ struct NodeEditorView: View {
             return
         }
         missingKeys = []
+        if let validation = protocolValidationError() {
+            errorMessage = validation
+            return
+        }
         guard !trimmedName.contains(","), !trimmedName.contains("=") else {
             errorMessage = "节点名称不能包含逗号或等号。"; return
         }
@@ -922,6 +1317,25 @@ struct NodeEditorView: View {
         if let old = editing, old.name != trimmedName {
             newText = ProfileTextEditor.renameReferences(
                 from: old.name, to: trimmedName, text: newText)
+        }
+        // Tailscale/WireGuard 段条目写入对应具名段
+        // （加入方式/密钥/peer 在段内，节点行只引用段名）。
+        let sectionName = (fields["section-name"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if kind == .tailscale, !sectionName.isEmpty {
+            newText = applySectionEntries(
+                tsJoin.sectionEntries(),
+                section: "Tailscale \(sectionName)",
+                text: newText)
+        }
+        if kind == .wireguard, !sectionName.isEmpty {
+            newText = applySectionEntries(
+                wgEdit.sectionEntries(),
+                section: "WireGuard \(sectionName)",
+                text: newText)
+            newText = ProfileTextEditor.upsertNamed(
+                section: "WireGuard \(sectionName)",
+                line: wgEdit.peerLine(), text: newText)
         }
         if let error = state.applyEditedText(
             newText, action: editing == nil ? "新增节点" : "编辑节点") {

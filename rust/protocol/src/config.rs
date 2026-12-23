@@ -258,6 +258,16 @@ pub struct NodeConfig {
     /// 接受子网路由（AllowedIPs 非默认路由部分）。
     #[serde(default)]
     pub accept_routes: bool,
+    /// 接受 tailnet DNS（官方 --accept-dns，默认开）：
+    /// 关时不用 MagicDNS 与控制面下发的 resolver，
+    /// 仅显式 dns_servers 生效。
+    #[serde(default = "default_true")]
+    pub accept_dns: bool,
+    /// 状态上报作用域标识（Swift 身份存储键）：引擎经
+    /// Event::Notice 回报等待授权/已加入状态时原样带回，
+    /// App 据此归属到对应节点。不含任何密钥。
+    #[serde(default)]
+    pub status_scope: String,
     /// 出口节点选择器："" / "none" / "auto" / 名称 / IP / StableID。
     #[serde(default)]
     pub exit_node: String,
