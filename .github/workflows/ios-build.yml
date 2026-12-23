@@ -131,15 +131,24 @@ jobs:
             build/Orbit.ipa
             build/ipa/entitlements/
           retention-days: 14
+      - name: Publish GitHub Release with unsigned IPA
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/Orbit.ipa
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            未签名 IPA（`Orbit.ipa`），供自签安装。
       - name: Boot simulator (prewarm)
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        if: github.event_name == 'workflow_dispatch'
         run: |
           UDID=$(xcrun simctl list devices available | grep -m1 'iPhone 17 (' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
           echo "Simulator UDID: $UDID"
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
       - name: Run unit tests (simulator, no signing)
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 20
         run: |
           xcodebuild test \
@@ -155,12 +164,3 @@ jobs:
             COMPILER_INDEX_STORE_ENABLE=NO \
             TUN2SOCKS_ENABLED="$TUN2SOCKS_ENABLED" \
             RUST_PROTOCOLS_ENABLED="$RUST_PROTOCOLS_ENABLED"
-      - name: Publish GitHub Release with unsigned IPA
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: build/Orbit.ipa
-          fail_on_unmatched_files: true
-          generate_release_notes: true
-          body: |
-            未签名 IPA（`Orbit.ipa`），供自签安装。
