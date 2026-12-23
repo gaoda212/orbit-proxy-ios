@@ -25,8 +25,6 @@ struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selection: Section? = .home
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
-    /// 药丸底栏选中胶囊的滑动动画命名空间。
-    @Namespace private var pillNamespace
     /// 键盘弹出时收起药丸底栏并释放底部预留，
     /// 不遮编辑器/输入框（见 tabView）。
     @State private var keyboardVisible = false
@@ -128,7 +126,7 @@ struct ContentView: View {
         }
     }
 
-    /// 药丸底栏预留高：栏体约 56 + 上下悬浮间距，
+    /// 药丸底栏预留高：栏体 64 + 底部悬浮 6 + 上方间隙 6，
     /// 各页底部留白由此统一预留，滚动最后一行不被遮。
     private static let pillReserveHeight: CGFloat = 76
 
@@ -153,65 +151,152 @@ struct ContentView: View {
                         ? 0 : Self.pillReserveHeight)
             }
             if !keyboardVisible {
-                pillTabBar
+                PillTabBar(
+                    selection: Binding(
+                        get: { selection ?? .home },
+                        set: { selection = $0 }),
+                    failedCount: failedCount)
+                    .padding(.horizontal, OrbitTheme.pageMargin)
+                    .padding(.bottom, 6)
                     .transition(.move(edge: .bottom)
                         .combined(with: .opacity))
             }
         }
     }
 
-    /// 悬浮药丸底栏：全圆角胶囊、液态玻璃（iOS 26 原生
-    /// glassEffect，低版本 ultraThinMaterial + 细描边）、
-    /// 五 Tab 图标 + 小字、选中项胶囊高亮滑动跟随。
-    private var pillTabBar: some View {
-        HStack(spacing: 2) {
-            ForEach(Section.allCases) { section in
-                pillTabItem(section)
-            }
-        }
-        .padding(6)
-        .liquidGlassCapsule(interactive: true)
-        .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
-        .padding(.horizontal, OrbitTheme.pageMargin)
-        .padding(.bottom, 6)
-    }
+    /// 悬浮液态玻璃药丸底栏（iPhone 15 Pro Max 430×932pt
+    /// 为基准：页边距 16 → 药丸宽 398、高 64，五项每项
+    /// 约 75.6×52，图标 20pt + 小字 10pt，不挤不空；
+    /// 底部落在安全区上方 6pt，避开 Home 指示条）。
+    /// 交互学 iOS 自带分段控件/底栏：手指按住横向滑动，
+    /// 选中胶囊实时跟随手指（连续位置驱动 offset），
+    /// 图标/文字按胶囊距离渐变高亮放大，跨过 Tab 时轻
+    /// 触感反馈，松手弹簧吸附到最近 Tab 并切换（甩动
+    /// 按预测落点吸附）；轻点同样吸附切换。非滑动时
+    /// 选中胶囊仍走 matchedGeometry 弹簧滑动（含首页
+    /// 快捷入口外部切 Tab）。液态玻璃材质不变。
+    private struct PillTabBar: View {
+        @Binding var selection: Section
+        let failedCount: Int
+        @Namespace private var namespace
+        @Environment(\.accessibilityReduceMotion)
+        private var reduceMotion
+        /// 滑动中的胶囊连续位置（Tab 下标为单位，
+        /// 如 1.5 = 一、二项正中间）；nil = 未滑动。
+        @State private var dragPosition: CGFloat?
+        @State private var lastHapticIndex: Int?
+        @State private var dragSession = 0
 
-    private func pillTabItem(_ section: Section) -> some View {
-        let selected = (selection ?? .home) == section
-        return Button {
-            withAnimation(.spring(response: 0.34,
-                                  dampingFraction: 0.82)) {
-                selection = section
-            }
-        } label: {
-            VStack(spacing: 2) {
-                Image(systemName: selected
-                      ? section.systemImage
-                      : section.inactiveSystemImage)
-                    .font(.system(size: 19, weight: .semibold))
-                    .frame(height: 22)
-                    .overlay(alignment: .topTrailing) {
-                        if section == .logs, failedCount > 0 {
-                            Text("\(failedCount)")
-                                .font(.system(size: 10,
-                                              weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Capsule()
-                                    .fill(OrbitTheme.danger))
-                                .offset(x: 14, y: -6)
+        private let spacing: CGFloat = 2
+        private let itemHeight: CGFloat = 52
+        private var sections: [Section] { Section.allCases }
+        private var selectedIndex: Int {
+            sections.firstIndex(of: selection) ?? 0
+        }
+        private var effectivePosition: CGFloat {
+            dragPosition ?? CGFloat(selectedIndex)
+        }
+        private var snapAnimation: Animation {
+            reduceMotion
+                ? .easeOut(duration: 0.15)
+                : .spring(response: 0.38, dampingFraction: 0.78)
+        }
+
+        var body: some View {
+            GeometryReader { geo in
+                let count = CGFloat(sections.count)
+                let itemWidth =
+                    (geo.size.width - spacing * (count - 1)) / count
+                let step = itemWidth + spacing
+                ZStack(alignment: .leading) {
+                    dragCapsule(itemWidth: itemWidth, step: step)
+                    HStack(spacing: spacing) {
+                        ForEach(Array(sections.enumerated()),
+                                id: \.offset) { index, section in
+                            item(section, index: index,
+                                 width: itemWidth)
                         }
                     }
-                Text(section.title)
-                    .font(.system(size: 10,
-                                  weight: selected
-                                      ? .semibold : .regular))
+                }
+                .contentShape(Capsule())
+                .gesture(dragGesture(step: step,
+                                     itemWidth: itemWidth))
             }
-            .foregroundStyle(selected
-                             ? OrbitTheme.accent : Color.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
+            .frame(height: itemHeight)
+            .padding(6)
+            .liquidGlassCapsule(interactive: true)
+            .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
+            .animation(snapAnimation, value: selection)
+        }
+
+        /// 滑动胶囊：与静止选中胶囊同尺寸同配色，
+        /// 滑动时显形跟随手指，吸附完成后淡出、
+        /// 静止胶囊在同一位置接棒，无跳变。
+        private func dragCapsule(itemWidth: CGFloat,
+                                 step: CGFloat) -> some View {
+            Capsule()
+                .fill(OrbitTheme.accent.opacity(0.16))
+                .overlay {
+                    Capsule().stroke(
+                        OrbitTheme.accent.opacity(0.35),
+                        lineWidth: 0.5)
+                }
+                .frame(width: itemWidth, height: itemHeight)
+                .scaleEffect(dragPosition == nil || reduceMotion
+                             ? 1 : 1.02)
+                .offset(x: effectivePosition * step)
+                .opacity(dragPosition == nil ? 0 : 1)
+                .animation(.easeOut(duration: 0.15),
+                           value: dragPosition == nil)
+        }
+
+        private func item(_ section: Section, index: Int,
+                          width: CGFloat) -> some View {
+            // 高亮强度：胶囊正对该项为 1，偏离一项为 0，
+            // 滑动中连续渐变（变色 + 放大）。
+            let intensity = max(
+                0, 1 - abs(effectivePosition - CGFloat(index)))
+            let selected = selection == section
+            return VStack(spacing: 2) {
+                ZStack {
+                    Image(systemName: section.inactiveSystemImage)
+                        .foregroundStyle(Color.secondary)
+                        .opacity(1 - intensity)
+                    Image(systemName: section.systemImage)
+                        .foregroundStyle(OrbitTheme.accent)
+                        .opacity(intensity)
+                }
+                .font(.system(size: 20, weight: .semibold))
+                .frame(height: 24)
+                .scaleEffect(reduceMotion
+                             ? 1 : 1 + 0.10 * intensity)
+                .overlay(alignment: .topTrailing) {
+                    if section == .logs, failedCount > 0 {
+                        Text("\(failedCount)")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule()
+                                .fill(OrbitTheme.danger))
+                            .offset(x: 14, y: -6)
+                    }
+                }
+                ZStack {
+                    Text(section.title)
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundStyle(Color.secondary)
+                        .opacity(1 - intensity)
+                    Text(section.title)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(OrbitTheme.accent)
+                        .opacity(intensity)
+                }
+                .lineLimit(1)
+                .scaleEffect(reduceMotion
+                             ? 1 : 1 + 0.05 * intensity)
+            }
+            .frame(width: width, height: itemHeight)
             .background {
                 if selected {
                     Capsule()
@@ -222,15 +307,101 @@ struct ContentView: View {
                                 lineWidth: 0.5)
                         }
                         .matchedGeometryEffect(
-                            id: "pillSelection",
-                            in: pillNamespace)
+                            id: "pillSelection", in: namespace)
+                        .opacity(dragPosition == nil ? 1 : 0)
                 }
             }
             .contentShape(Capsule())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(section.title)
+            .accessibilityAddTraits(
+                selected ? [.isButton, .isSelected] : [.isButton])
+            .accessibilityAction {
+                withAnimation(snapAnimation) {
+                    selection = section
+                }
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(section.title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+
+        /// 手指 x → 胶囊连续位置；两端橡皮筋阻尼，
+        /// 胶囊最多探出内边距，不冲出药丸。
+        private func position(forX x: CGFloat, step: CGFloat,
+                              itemWidth: CGFloat) -> CGFloat {
+            let raw = (x - itemWidth / 2) / step
+            let maxPosition = CGFloat(sections.count - 1)
+            if raw < 0 { return max(raw * 0.35, -0.08) }
+            if raw > maxPosition {
+                return min(maxPosition + (raw - maxPosition) * 0.35,
+                           maxPosition + 0.08)
+            }
+            return raw
+        }
+
+        private func dragGesture(step: CGFloat,
+                                 itemWidth: CGFloat)
+            -> some Gesture {
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    let pos = position(forX: value.location.x,
+                                       step: step,
+                                       itemWidth: itemWidth)
+                    if dragPosition == nil {
+                        // 按下：胶囊弹簧滑到手指下
+                        // （同系统分段控件按下即选中反馈），
+                        // 之后实时跟随。
+                        dragSession += 1
+                        lastHapticIndex = nearestIndex(pos)
+                        withAnimation(snapAnimation) {
+                            dragPosition = pos
+                        }
+                    } else {
+                        dragPosition = pos
+                        let nearest = nearestIndex(pos)
+                        if nearest != lastHapticIndex {
+                            lastHapticIndex = nearest
+                            UISelectionFeedbackGenerator()
+                                .selectionChanged()
+                        }
+                    }
+                }
+                .onEnded { value in
+                    let current = dragPosition
+                        ?? CGFloat(selectedIndex)
+                    // 甩动按预测落点吸附，但最多越过
+                    // 当前位置一项多，避免轻甩跳两页。
+                    let predicted = position(
+                        forX: value.predictedEndLocation.x,
+                        step: step, itemWidth: itemWidth)
+                    let limited = min(max(predicted,
+                                          current - 1.25),
+                                      current + 1.25)
+                    let target = nearestIndex(limited)
+                    let changed = sections[target] != selection
+                    let session = dragSession
+                    withAnimation(snapAnimation) {
+                        dragPosition = CGFloat(target)
+                        selection = sections[target]
+                    }
+                    if changed {
+                        UISelectionFeedbackGenerator()
+                            .selectionChanged()
+                    }
+                    // 吸附动画落定后撤下滑动胶囊，
+                    // 静止胶囊同位接棒；期间若开始
+                    // 新一轮滑动则不撤。
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.42) {
+                        if dragSession == session {
+                            dragPosition = nil
+                            lastHapticIndex = nil
+                        }
+                    }
+                }
+        }
+
+        private func nearestIndex(_ pos: CGFloat) -> Int {
+            min(max(Int(pos.rounded()), 0), sections.count - 1)
+        }
     }
 
     /// iPad 分栏：侧边栏选页（图标徽标 + 状态提示），
