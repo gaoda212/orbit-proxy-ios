@@ -545,7 +545,17 @@ final class AppState: ObservableObject {
     }
 
     /// 懒人模板一键生成：以模板文本新建配置并切换。
-    func createProfile(name: String, text: String) {
+    /// 导入闸口：错误拦截不建配置，返回拦截文案；
+    /// 成功返回 nil（警告记日志，不拦）。
+    @discardableResult
+    func createProfile(name: String, text: String) -> String? {
+        let gate = ImportGate.check(text: text)
+        if gate.isBlocked {
+            let message = gate.blockedMessage(action: "新建配置")
+            log(message)
+            return message
+        }
+        if let note = gate.warningNote { log(note) }
         let created = library.add(
             name: Self.sanitizedProfileName(name),
             text: text)
@@ -555,6 +565,7 @@ final class AppState: ObservableObject {
         reloadSnapshotsForActiveProfile()
         profileText = created.text
         log("已新建配置：\(created.name)")
+        return nil
     }
 
     func duplicateProfile(id: String) {
@@ -601,6 +612,14 @@ final class AppState: ObservableObject {
         // QX/Loon 模块先转换再安装（Surge 原样）。
         let trimmed = ForeignModuleConverter.convertToSurgeModule(
             text: rawTrimmed, fallbackName: "转换模块")
+        // 导入闸口：模块文本（转换后）先校验，错误
+        // 带行号拦截不安装，警告随结果文案提醒。
+        let gate = ImportGate.check(text: trimmed)
+        if gate.isBlocked {
+            let message = gate.blockedMessage(action: "模块导入")
+            log(message)
+            return message
+        }
         let metadata = ModuleImporter.parseMetadata(trimmed)
         let name = Self.sanitizedProfileName(
             metadata.name ?? "", fallback: "未命名模块")
@@ -620,7 +639,7 @@ final class AppState: ObservableObject {
             message += "\n提示：\n" + probe.warnings.joined(separator: "\n")
         }
         message += "\n运行中的隧道需重启后生效。"
-        return message
+        return gate.appendingWarnings(to: message)
     }
 
     func importModule(urlString: String,
@@ -665,16 +684,32 @@ final class AppState: ObservableObject {
                 where: { $0.id == id }) else {
                 return "模块已被删除，更新取消。"
             }
-            modules[index].text = text
+            // 与首次导入同口径：QX/Loon 先转换，
+            // 再过导入闸口；错误拦截、保留旧模块。
+            let converted = ForeignModuleConverter
+                .convertToSurgeModule(
+                    text: text.trimmingCharacters(
+                        in: .whitespacesAndNewlines),
+                    fallbackName: modules[index].name)
+            let gate = ImportGate.check(text: converted)
+            if gate.isBlocked {
+                let message = gate.blockedMessage(
+                    action: "模块更新")
+                    + "\n已保留旧模块，未更新。"
+                log(message)
+                return message
+            }
+            modules[index].text = converted
             modules[index].updatedAt = Date()
-            if let name = ModuleImporter.parseMetadata(text).name {
+            if let name = ModuleImporter.parseMetadata(converted).name {
                 modules[index].name = Self.sanitizedProfileName(
                     name, fallback: modules[index].name)
             }
             SharedConfig.saveModules(modules)
             reparse()
             log("模块已更新：\(modules[index].name)")
-            return "模块「\(modules[index].name)」已更新（隧道需重启生效）。"
+            return gate.appendingWarnings(
+                to: "模块「\(modules[index].name)」已更新（隧道需重启生效）。")
         } catch {
             return "模块更新失败：\(error.localizedDescription)"
         }
@@ -689,6 +724,15 @@ final class AppState: ObservableObject {
         let url = Self.normalizedImportURLString(urlString)
         do {
             let text = try await RemoteResources.downloadText(urlString: url)
+            // 导入闸口：拉到的整份配置先校验，错误
+            // 带行号拦截不建配置。
+            let gate = ImportGate.check(text: text)
+            if gate.isBlocked {
+                let message = gate.blockedMessage(
+                    action: "托管配置导入")
+                log(message)
+                return message
+            }
             // 中文文件名 percent 解码后作配置名，
             // 去常见扩展名并净化换行/超长。
             var rawName = URL(string: url)?.lastPathComponent
@@ -751,7 +795,7 @@ final class AppState: ObservableObject {
             note += "。Surge 手册未定义签名规范，未做服务端签名校验，"
                 + "已记录 SHA-256 指纹可在配置详情锁定；"
                 + "运行中的隧道需重启生效。"
-            return note
+            return gate.appendingWarnings(to: note)
         } catch {
             return "托管配置拉取失败：\(error.localizedDescription)"
         }
@@ -792,6 +836,16 @@ final class AppState: ObservableObject {
                     + "\(actual.prefix(12))…）。如确为正常更新，"
                     + "请先解除指纹锁定。"
             case .ok(let changed):
+                // 导入闸口：远程新版先校验，错误拦截、
+                // 保留旧配置（自动更新同样走这里）。
+                let gate = ImportGate.check(text: text)
+                if gate.isBlocked {
+                    let message = gate.blockedMessage(
+                        action: "托管配置更新")
+                        + "\n更新被拒绝，已保留旧配置。"
+                    log(message)
+                    return message
+                }
                 let header = ManagedProfile.parseHeader(text: text)
                 library.profiles[index].text = text
                 library.profiles[index].updatedAt = Date()
@@ -803,9 +857,9 @@ final class AppState: ObservableObject {
                 SharedConfig.saveProfileLibrary(library)
                 if id == activeProfileID { profileText = text }
                 log("托管配置已更新：\(library.profiles[index].name)")
-                return changed
+                return gate.appendingWarnings(to: changed
                     ? "托管配置已更新（内容指纹已变化，隧道需重启生效）。"
-                    : "托管配置无变化（指纹相同）。"
+                    : "托管配置无变化（指纹相同）。")
             }
         } catch {
             return "托管配置更新失败：\(error.localizedDescription)"
@@ -929,13 +983,47 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 生效配置预览的唯一合并路径：基础文本（内存）
+    /// + 模块 + 订阅叠加修改层，经
+    /// SharedConfig.effectiveProfileText 同一合并函数，
+    /// 再叠 policy-path 订阅缓存节点（与 Tunnel
+    /// applyCached 同一函数/同一缓存）。override 传
+    /// 已保存层 = 当前生效预览；传草稿层 = 保存前预览，
+    /// 保存后隧道跑的就是这份结果。
+    func effectivePreview(override layer: OverrideLayer)
+        -> (text: String, profile: Profile,
+            issues: [ProfileIssue]) {
+        let merged = SharedConfig.effectiveProfileText(
+            base: profileText, library: library,
+            modules: modules, override: layer)
+        let parsed = SurgeParser.parse(merged.text)
+        let profile = RemoteResources
+            .mergedProfileWithCachedSubscriptions(
+                profile: parsed.profile)
+        return (merged.text, profile, parsed.issues)
+    }
+
+    /// 覆盖层保存/清除后刷新生效预览（此前只落盘，
+    /// 策略页/首页仍是旧合并结果，要等重启才对齐）。
+    func refreshEffectiveProfile() {
+        reparse()
+        log("订阅叠加修改层已保存，生效预览已刷新"
+            + "（节点 \(profile.proxies.count)"
+            + "，策略组 \(profile.groups.count)"
+            + "，规则 \(profile.rules.count)"
+            + "；运行中的隧道需重启连接生效）")
+    }
+
     private func reparse() {
         resolvedCache.removeAll()
         nodeKindCache.removeAll()
         profileVersion += 1
-        let r = SurgeParser.parse(ModuleStore.effectiveProfileText(base: ProfileInclude.expand(profileText, library: library), modules: modules).text)
-        profile = r.profile
-        issues = r.issues
+        // 与隧道同一合并：含订阅叠加修改层与订阅缓存
+        // 节点（此前漏叠加层，预览与实际不一致）。
+        let preview = effectivePreview(
+            override: OverrideStore.load())
+        profile = preview.profile
+        issues = preview.issues
         logValidationIssuesIfChanged()
         // 发布小组件非敏感策略组快照（生效配置，含模块
         // 合并结果）；变化时刷新小组件时间线。
@@ -1283,21 +1371,43 @@ final class AppState: ObservableObject {
                     + "（支持 ss/trojan/vless 等 URI、base64 订阅、"
                     + "Surge 节点行与 Clash YAML proxies）。"
             }
+            // 导入闸口：校验合并/生成后的整份配置
+            // （订阅原文是 URI/base64，行号以生成后
+            // 配置为准）；合并只拦新引入的错误，
+            // 新配置全文校验。错误不写入。
             if merge {
                 let result = SubscriptionImport.mergeProfileText(
                     existing: profileText, nodes: nodes,
                     subscriptionURL: trimmed)
+                let gate = ImportGate.checkMerged(
+                    before: profileText, after: result.text)
+                if gate.isBlocked {
+                    let message = gate.blockedMessage(
+                        action: "订阅导入")
+                    log(message)
+                    return message
+                }
                 profileText = result.text
                 log("订阅导入（合并）：\(nodes.count) 个节点，组 \(result.groupName)")
-                return "已合并 \(nodes.count) 个节点到当前配置，"
+                return gate.appendingWarnings(
+                    to: "已合并 \(nodes.count) 个节点到当前配置，"
                     + "新策略组「\(result.groupName)」；规则未改动，"
-                    + "需要时把 FINAL 指向该组。"
+                    + "需要时把 FINAL 指向该组。")
             } else {
-                profileText = SubscriptionImport.makeProfileText(
+                let newText = SubscriptionImport.makeProfileText(
                     nodes: nodes, subscriptionURL: trimmed)
+                let gate = ImportGate.check(text: newText)
+                if gate.isBlocked {
+                    let message = gate.blockedMessage(
+                        action: "订阅导入")
+                    log(message)
+                    return message
+                }
+                profileText = newText
                 log("订阅导入（新配置）：\(nodes.count) 个节点")
-                return "已生成新配置：\(nodes.count) 个节点，"
-                    + "策略组 Subscription / Auto，FINAL 走 Subscription。"
+                return gate.appendingWarnings(
+                    to: "已生成新配置：\(nodes.count) 个节点，"
+                    + "策略组 Subscription / Auto，FINAL 走 Subscription。")
             }
         } catch {
             log("订阅导入失败：\(error.localizedDescription)")
@@ -1343,6 +1453,16 @@ final class AppState: ObservableObject {
             let message = "保存失败，配置未改动：\n"
                 + newErrors.prefix(5).joined(separator: "\n")
             log("\(action)被校验拦截：\(newErrors.first ?? "")")
+            return message
+        }
+        // 导入闸口差分校验（与导入入口同一校验器）：
+        // 结构化编辑/节点导入新引入的明显错误同样
+        // 带行号拦截，旧错误不连带。
+        let gate = ImportGate.checkMerged(
+            before: profileText, after: newText)
+        if gate.isBlocked {
+            let message = gate.blockedMessage(action: action)
+            log(message)
             return message
         }
         // 新文本的错误集 = 旧错误集减去已修复项，供下次编辑备忘。
@@ -1425,15 +1545,25 @@ final class AppState: ObservableObject {
                     members: renamed.map(\.name) + ["DIRECT"]),
                 into: "Proxy Group", text: newText)
         }
+        // 导入闸口：合并后差分校验，错误带行号
+        // 拦截（applyEditedText 还会再差分复核）。
+        let gate = ImportGate.checkMerged(
+            before: profileText, after: newText)
+        if gate.isBlocked {
+            let message = gate.blockedMessage(action: "节点导入")
+            log(message)
+            return message
+        }
         if let error = applyEditedText(newText, action: "导入节点") {
             return error
         }
         // 结果文案限长：上千节点时不拼超长字符串。
         let preview = renamed.prefix(20).map(\.name)
             .joined(separator: "、")
-        return "已导入 \(renamed.count) 个节点：\(preview)"
+        return gate.appendingWarnings(
+            to: "已导入 \(renamed.count) 个节点：\(preview)"
             + (renamed.count > 20
-               ? " 等 \(renamed.count) 个" : "")
+               ? " 等 \(renamed.count) 个" : ""))
     }
 
     /// 单节点测速（节点行长按/左滑触发）。
@@ -1448,6 +1578,15 @@ final class AppState: ObservableObject {
         else { return "模块不存在。" }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "模块内容不能为空。" }
+        // 导入闸口：编辑保存同样先校验，错误带
+        // 行号拦截、保留旧模块文本。
+        let gate = ImportGate.check(text: trimmed)
+        if gate.isBlocked {
+            let message = gate.blockedMessage(action: "模块编辑")
+            log(message)
+            return message
+        }
+        if let note = gate.warningNote { log(note) }
         modules[index].text = trimmed
         modules[index].updatedAt = Date()
         if let name = ModuleImporter.parseMetadata(trimmed).name {
@@ -1492,11 +1631,33 @@ final class AppState: ObservableObject {
     /// 文本编辑器保存、恢复示例）：替换前先留快照，
     /// 误导入可在「配置 > 配置库 > 版本快照」恢复，
     /// 不再无痕覆盖。内容相同则不留快照不重复解析。
-    func replaceProfileText(_ text: String, snapshotLabel: String) {
+    ///
+    /// 导入闸口：默认全文校验，错误带行号拦截
+    /// （applied=false，配置不动），警告放行并在
+    /// message 里提醒。allowErrors 只给已在界面上
+    /// 明确确认过错误的保存（文本编辑器「仍要保存」）；
+    /// onlyNewErrors 给往现有配置追加的路径
+    /// （如 MITM 安全默认），旧错误不连带拦截。
+    @discardableResult
+    func replaceProfileText(
+        _ text: String, snapshotLabel: String,
+        allowErrors: Bool = false,
+        onlyNewErrors: Bool = false
+    ) -> (applied: Bool, message: String?) {
         guard text != profileText else {
             log("配置导入：内容与当前配置相同，未替换"
                 + "（\(snapshotLabel)）")
-            return
+            return (false, "内容与当前配置相同，未替换。")
+        }
+        let gate = onlyNewErrors
+            ? ImportGate.checkMerged(before: profileText,
+                                     after: text)
+            : ImportGate.check(text: text)
+        if gate.isBlocked, !allowErrors {
+            let message = gate.blockedMessage(
+                action: "配置导入")
+            log(message)
+            return (false, message)
         }
         recordSnapshot(label: snapshotLabel)
         profileText = text
@@ -1509,12 +1670,34 @@ final class AppState: ObservableObject {
             + "，策略组 \(profile.groups.count)"
             + "，规则 \(profile.rules.count)"
             + "，校验错误 \(errorCount)")
+        if gate.isBlocked {
+            // 用户已确认仍要保存：错误记日志可导出，
+            // 不静默。
+            log(gate.blockedMessage(action: "配置导入")
+                + "\n（用户已确认仍要保存）")
+        }
+        return (true, gate.warningNote)
     }
 
-    func restoreSnapshot(_ snapshot: ProfileSnapshot) {
+    /// 快照恢复是内部已知状态的回滚（恢复前有确认、
+    /// 且自动留新快照）：校验结果记日志并返回提醒，
+    /// 不拦截——拦下会让用户连坏配置都退不回去。
+    @discardableResult
+    func restoreSnapshot(_ snapshot: ProfileSnapshot) -> String? {
+        let gate = ImportGate.check(text: snapshot.text)
         recordSnapshot(label: "恢复快照前")
         profileText = snapshot.text
         log("已恢复快照：\(snapshot.label)")
+        if gate.isBlocked {
+            let note = "提醒：这份快照本身有 "
+                + "\(gate.errors.count) 个错误（"
+                + (gate.errors.first?.plainText ?? "")
+                + "），已按你的确认恢复，可在编辑配置里改。"
+            log(note)
+            return note
+        }
+        if let note = gate.warningNote { log(note) }
+        return gate.warningNote
     }
 
     func deleteSnapshot(_ snapshot: ProfileSnapshot) {
@@ -1595,9 +1778,10 @@ final class AppState: ObservableObject {
 
     /// 恢复内置示例配置（替换前留快照，可恢复）。
     func restoreSampleProfile() {
-        replaceProfileText(SampleProfile.text,
-                           snapshotLabel: "恢复示例配置前")
-        log("已恢复示例配置")
+        let result = replaceProfileText(
+            SampleProfile.text,
+            snapshotLabel: "恢复示例配置前")
+        if result.applied { log("已恢复示例配置") }
     }
 
     /// 清空共享延迟表。

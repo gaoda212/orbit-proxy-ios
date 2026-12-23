@@ -177,6 +177,111 @@ private enum ShareContentClassifier {
     }
 }
 
+// MARK: - 整份配置导入前校验（镜像）
+
+/// 分享扩展不编入 Core，这里镜像
+/// Core/RekaLogic.swift ImportValidator 的错误判定
+/// （段落头缺 ]、节点/策略组行缺 = 或名称/类型、
+/// 规则字段不足、FINAL 缺策略），在分享当下就带
+/// 行号拦下明显写错的整份配置，不入队。主 App
+/// 消费队列时还会用完整校验器再查一次
+/// （AppState.replaceProfileText 导入闸口），
+/// 两处判定改动时须同步。节点链接/订阅链接扩展内
+/// 不解析，校验在主 App 导入时完成。
+private enum ShareProfileValidator {
+    /// 返回前 5 条错误（大白话带行号）；无错误为空。
+    static func errors(in text: String) -> [String] {
+        var errors: [String] = []
+        var section = ""
+        for (index, raw) in text.components(
+            separatedBy: "\n").enumerated() {
+            if errors.count >= 5 { break }
+            let lineNo = index + 1
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            while let first = line.unicodeScalars.first,
+                  [0xFEFF, 0x200B, 0x200C, 0x200D, 0x2060]
+                    .contains(first.value) {
+                line.removeFirst()
+            }
+            if (line.hasPrefix("【") || line.hasPrefix("［"))
+                && (line.hasSuffix("】") || line.hasSuffix("］")) {
+                line = "[" + String(line.dropFirst().dropLast()) + "]"
+            }
+            // 全角结构符与主 App 校验器同口径归一。
+            if ["proxy", "proxy group", "rule"].contains(section) {
+                line = line.replacingOccurrences(of: "＝", with: "=")
+                    .replacingOccurrences(of: "，", with: ",")
+                    .replacingOccurrences(of: "、", with: ",")
+            }
+            if line.isEmpty || line.hasPrefix("#")
+                || line.hasPrefix("//") || line.hasPrefix(";") {
+                continue
+            }
+            if line.hasPrefix("[") {
+                if line.hasSuffix("]") {
+                    section = String(line.dropFirst().dropLast())
+                        .trimmingCharacters(in: .whitespaces)
+                        .lowercased()
+                } else {
+                    errors.append(
+                        "第 \(lineNo) 行：段落头缺少右括号 ]")
+                }
+                continue
+            }
+            switch section {
+            case "proxy", "proxy group":
+                guard let eq = line.firstIndex(of: "=") else {
+                    errors.append(section == "proxy"
+                        ? "第 \(lineNo) 行：节点行缺少 =，格式应为 名称 = 类型, 地址, 端口"
+                        : "第 \(lineNo) 行：策略组行缺少 =")
+                    continue
+                }
+                let name = String(line[..<eq])
+                    .trimmingCharacters(in: .whitespaces)
+                if name.isEmpty {
+                    errors.append(section == "proxy"
+                        ? "第 \(lineNo) 行：节点行缺少名称"
+                        : "第 \(lineNo) 行：策略组行缺少名称")
+                }
+                if section == "proxy" {
+                    let rest = String(
+                        line[line.index(after: eq)...])
+                    let type = rest.split(separator: ",")
+                        .first?.trimmingCharacters(
+                            in: .whitespaces) ?? ""
+                    if type.isEmpty {
+                        errors.append(
+                            "第 \(lineNo) 行：节点「\(name)」缺少协议类型")
+                    }
+                }
+            case "rule":
+                let parts = line.split(separator: ",")
+                    .map { $0.trimmingCharacters(
+                        in: .whitespaces) }
+                guard let type = parts.first?.uppercased()
+                else { continue }
+                if type == "FINAL" || type == "MATCH" {
+                    if parts.count < 2 {
+                        errors.append(
+                            "第 \(lineNo) 行：FINAL 缺少目标策略")
+                    }
+                } else if ["AND", "OR", "NOT"].contains(type) {
+                    if parts.count < 2 {
+                        errors.append(
+                            "第 \(lineNo) 行：逻辑规则 \(type) 缺少子规则")
+                    }
+                } else if parts.count < 3 {
+                    errors.append(
+                        "第 \(lineNo) 行：规则字段不足，应为 类型,匹配值,策略")
+                }
+            default:
+                break
+            }
+        }
+        return errors
+    }
+}
+
 // MARK: - 视图控制器（系统材质卡片，液态玻璃语义）
 
 final class ShareViewController: UIViewController {
@@ -309,6 +414,19 @@ final class ShareViewController: UIViewController {
             show("没有识别出可导入的内容。\n"
                  + "支持订阅链接、节点分享链接与配置文件。")
             return
+        }
+        // 整份配置分享当下先校验：有错误带行号拦下
+        // 不入队，用户改好再分享；警告不拦（主 App
+        // 导入时会再提醒）。
+        if classified.kind == "profileText" {
+            let errors = ShareProfileValidator.errors(
+                in: classified.payload)
+            if !errors.isEmpty {
+                show("这份配置有错误，没有加入待导入队列。\n"
+                     + errors.joined(separator: "\n")
+                     + "\n改好后再分享，或在 Orbit 内导入查看校验报告。")
+                return
+            }
         }
         let kindTitle: String
         switch classified.kind {

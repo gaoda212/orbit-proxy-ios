@@ -81,6 +81,12 @@ struct BackupSettingsView: View {
         text += "出站模式不变，选择只补缺失。"
         text += "\n覆盖恢复：以备份替换当前全部。"
         text += "\n恢复前会自动在本地留一份当前状态的安全副本。"
+        let validationErrors = pendingRestore.package
+            .importValidationErrors()
+        if !validationErrors.isEmpty {
+            text += "\n\n注意：备份里有校验错误，恢复后出错的行会被跳过：\n"
+                + validationErrors.joined(separator: "\n")
+        }
         return text
     }
 

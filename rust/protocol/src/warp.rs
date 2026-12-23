@@ -126,6 +126,40 @@ fn parse_self_ip_v6(raw: &str) -> Option<Ipv6Addr> {
     addr.parse().ok()
 }
 
+
+/// 密钥材料校验缓存：NodeConfig::parse 在每条连接都
+/// validate，WARP 私钥/endpoint 公钥的 DER 解析与
+/// P-256 点校验是其中最贵的一步。同材料成功结果按
+/// SHA-256 哈希缓存（私钥不落明文键），上限 8 条、
+/// 满时整体清空；失败不缓存，改对配置立即生效。
+fn validate_key_material(cfg: &NodeConfig) -> Result<(), String> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(cfg.private_key.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(cfg.endpoint_pub_key.as_bytes());
+    let key: [u8; 32] = hasher.finalize().into();
+    fn cache() -> &'static std::sync::Mutex<
+        std::collections::HashSet<[u8; 32]>,
+    > {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+        > = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()))
+    }
+    if cache().lock().unwrap().contains(&key) {
+        return Ok(());
+    }
+    parse_private_key(&cfg.private_key)?;
+    parse_endpoint_pub_key(&cfg.endpoint_pub_key)?;
+    let mut guard = cache().lock().unwrap();
+    if guard.len() >= 8 {
+        guard.clear();
+    }
+    guard.insert(key);
+    Ok(())
+}
+
 pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
     if cfg.private_key.trim().is_empty() {
         return Err(
@@ -133,14 +167,13 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
                 .into(),
         );
     }
-    parse_private_key(&cfg.private_key)?;
     if cfg.endpoint_pub_key.trim().is_empty() {
         return Err(
             "WARP 节点缺少 endpoint-public-key（endpoint 公钥：base64 的 SPKI DER）"
                 .into(),
         );
     }
-    parse_endpoint_pub_key(&cfg.endpoint_pub_key)?;
+    validate_key_material(cfg)?;
     if cfg.self_ip.trim().is_empty() && cfg.self_ip_v6.trim().is_empty() {
         return Err(
             "WARP 节点缺少 self-ip/self-ip-v6（注册分配的隧道地址，至少填一个）"
@@ -2522,6 +2555,778 @@ impl WarpEngine {
     }
 }
 
+
+// MARK: - underlying-proxy 前置（链式落地）
+//
+// 其他节点 underlying-proxy=WARP 节点时，TCP 经本节
+// 共享引擎的内层 TCP 会话建连到主节点服务器（或目标），
+// UDP（QUIC/WG 主节点的数据报）经内层 UDP 会话中继
+// （chain::open_udp_relay_socket 分派）。与 Manager 的
+// WARP 主节点引擎相互独立：同一 WARP 节点同时作主节点
+// 与前置时会有两条 cf-connect-ip 连接（各自空闲关闭），
+// 换取事件路由互不耦合；仅作前置时全程一条共享连接，
+// 不逐连接重拨 QUIC（耗电/内存）。
+//
+// 边界：目标域名在本地解析（同主节点引擎，见文件头）；
+// 接收队列有界，慢消费者积压超限时该连接明确失败，
+// 不无界堆积撑爆隧道扩展内存，也不静默丢字节。
+
+/// 链式共享引擎上限（不同 WARP 配置数）：超限明确
+/// 报错，不无界新建 QUIC 连接。空闲引擎在下次取用时
+/// 顺带回收（无常驻定时器）。
+const MAX_CHAIN_ENGINES: usize = 4;
+const CHAIN_ENGINE_IDLE: Duration = Duration::from_secs(180);
+/// 每条链式 TCP 连接的事件队列（块数）：单块至多
+/// 32KiB（WgStack poll 上限），最坏驻留约 2MiB/连接，
+/// 正常泵持续消费远低于此；超限判慢消费者失败。
+const CHAIN_EVENT_QUEUE: usize = 64;
+/// UDP 中继回程队列（数据报数）：满时丢弃（UDP 语义）。
+const CHAIN_UDP_QUEUE: usize = 256;
+/// 单个 UDP 中继 socket 的目的地址会话上限（QUIC
+/// port-hopping 换端口会产生新目的）：超限淘汰最久
+/// 未用会话。
+const MAX_CHAIN_UDP_DESTS: usize = 16;
+/// 链式 TCP 写窗口：未被 Writable 确认的在途字节上限。
+/// WgStack pending_send 上限 512KiB 且超限 abort 连接，
+/// 此处取其一半并等待 Writable，把背压传回上层泵，
+/// 不让上层把数据无界灌进栈。
+const CHAIN_WRITE_WINDOW: usize = 256 * 1024;
+const CHAIN_WRITE_CHUNK: usize = 16 * 1024;
+
+struct ChainWriteState {
+    inflight: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+struct ChainRoute {
+    /// TCP 事件交付（UDP 路由为 None）。
+    tcp_tx: Option<mpsc::Sender<Event>>,
+    /// UDP 回程交付（目的地址, 载荷）。
+    udp_tx: Option<mpsc::Sender<(SocketAddr, Bytes)>>,
+    udp_dest: Option<SocketAddr>,
+    /// UDP 会话表（socket 共享）：Error/Closed 时摘除
+    /// 本会话，使下次 try_send 重建而非粘住死会话。
+    udp_sessions: Option<
+        Arc<std::sync::Mutex<HashMap<SocketAddr, (u64, Instant)>>>,
+    >,
+    /// UDP 建立结果（仅首个目的等待，其余为 None）。
+    udp_status: Option<
+        Arc<
+            std::sync::Mutex<
+                Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+            >,
+        >,
+    >,
+    overflow: Arc<std::sync::atomic::AtomicBool>,
+    write_state: Option<Arc<ChainWriteState>>,
+}
+
+struct ChainEngine {
+    tx: mpsc::Sender<WgCmd>,
+    routes: Arc<std::sync::Mutex<HashMap<u64, ChainRoute>>>,
+    next_id: std::sync::atomic::AtomicU64,
+    last_used: std::sync::Mutex<Instant>,
+}
+
+impl ChainEngine {
+    fn alloc_id(&self) -> u64 {
+        // 高位命名空间与 Manager/Swift conn_id 区分
+        // （本引擎内独立路由，仅为日志可辨）。
+        0x5741_5250_0000_0000
+            | self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+    fn touch(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+    }
+}
+
+fn chain_engines() -> &'static std::sync::Mutex<
+    HashMap<String, Arc<ChainEngine>>,
+> {
+    static ENGINES: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, Arc<ChainEngine>>>,
+    > = std::sync::OnceLock::new();
+    ENGINES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// 测试注入的内存 UDP socket 工厂（生产恒为 None）。
+#[cfg(test)]
+static CHAIN_TEST_FACTORY: std::sync::Mutex<Option<SocketFactory>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_chain_test_factory(factory: Option<SocketFactory>) {
+    *CHAIN_TEST_FACTORY.lock().unwrap() = factory;
+    // 换工厂即清注册表，避免旧引擎（旧 hub）被复用串话。
+    chain_engines().lock().unwrap().clear();
+}
+
+fn chain_engine_key(cfg: &NodeConfig) -> String {
+    // 完整配置（含嵌套 underlying 与全部字段）哈希：
+    // 任一实质差异都不串用引擎；私钥只进哈希不落键明文。
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("{cfg:?}").as_bytes());
+    let mut key = String::with_capacity(64);
+    for byte in digest {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
+}
+
+fn chain_engine(cfg: &NodeConfig) -> Result<Arc<ChainEngine>, String> {
+    let key = chain_engine_key(cfg);
+    let mut engines = chain_engines().lock().unwrap();
+    // 顺带回收：引擎任务已退出或空闲且无路由的条目
+    // （drop 命令通道使引擎任务结束，不常驻唤醒）。
+    engines.retain(|_, engine| {
+        !engine.tx.is_closed()
+            && !(engine.routes.lock().unwrap().is_empty()
+                && engine.last_used.lock().unwrap().elapsed()
+                    > CHAIN_ENGINE_IDLE)
+    });
+    if let Some(engine) = engines.get(&key) {
+        engine.touch();
+        return Ok(engine.clone());
+    }
+    if engines.len() >= MAX_CHAIN_ENGINES {
+        return Err(format!(
+            "WARP 前置引擎数达上限 {MAX_CHAIN_ENGINES}（不同 WARP 配置过多）"
+        ));
+    }
+    let routes: Arc<std::sync::Mutex<HashMap<u64, ChainRoute>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let sink_routes = routes.clone();
+    let sink: EventSink = Arc::new(move |conn_id, event| {
+        if conn_id == 0 {
+            // 引擎级事件（丢包计数等）：链式路径无日志
+            // 出口，连接级失败另行上报，此处忽略。
+            return;
+        }
+        let route = {
+            let guard = sink_routes.lock().unwrap();
+            guard.get(&conn_id).map(|route| ChainRoute {
+                tcp_tx: route.tcp_tx.clone(),
+                udp_tx: route.udp_tx.clone(),
+                udp_dest: route.udp_dest,
+                udp_sessions: route.udp_sessions.clone(),
+                udp_status: route.udp_status.clone(),
+                overflow: route.overflow.clone(),
+                write_state: route.write_state.clone(),
+            })
+        };
+        let Some(route) = route else { return };
+        let terminal = matches!(event, Event::Closed | Event::Error(_));
+        match event {
+            Event::Writable => {
+                if let Some(state) = &route.write_state {
+                    state
+                        .inflight
+                        .store(0, std::sync::atomic::Ordering::SeqCst);
+                    state.notify.notify_waiters();
+                }
+            }
+            Event::UdpData(data) => {
+                if let (Some(tx), Some(dest)) =
+                    (&route.udp_tx, route.udp_dest)
+                {
+                    // UDP 语义：回程队列满丢弃单包。
+                    let _ = tx.try_send((dest, data));
+                }
+            }
+            Event::Connected if route.udp_tx.is_some() => {
+                if let Some(status) = &route.udp_status {
+                    if let Some(tx) = status.lock().unwrap().take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+            }
+            Event::Error(reason) if route.udp_tx.is_some() => {
+                if let Some(status) = &route.udp_status {
+                    if let Some(tx) = status.lock().unwrap().take() {
+                        let _ = tx.send(Err(reason));
+                    }
+                }
+            }
+            event => {
+                if let Some(tx) = &route.tcp_tx {
+                    if tx.try_send(event).is_err() {
+                        // 慢消费者积压超限：标记溢出并摘
+                        // 路由，读半部排空后以明确错误
+                        // 结束（不静默截断冒充 EOF）。
+                        route.overflow.store(
+                            true,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                        sink_routes.lock().unwrap().remove(&conn_id);
+                        return;
+                    }
+                }
+            }
+        }
+        if terminal {
+            sink_routes.lock().unwrap().remove(&conn_id);
+            if let (Some(sessions), Some(dest)) =
+                (&route.udp_sessions, route.udp_dest)
+            {
+                let mut sessions = sessions.lock().unwrap();
+                if sessions
+                    .get(&dest)
+                    .is_some_and(|(id, _)| *id == conn_id)
+                {
+                    sessions.remove(&dest);
+                }
+            }
+        }
+    });
+    #[cfg(test)]
+    let factory = CHAIN_TEST_FACTORY.lock().unwrap().clone();
+    #[cfg(not(test))]
+    let factory: Option<SocketFactory> = None;
+    let engine = WarpEngine::new(cfg.clone(), sink, factory)
+        .map_err(|e| format!("WARP 前置配置无效：{e}"))?;
+    let (tx, rx) = mpsc::channel::<WgCmd>(256);
+    tokio::spawn(engine.run(rx));
+    let shared = Arc::new(ChainEngine {
+        tx,
+        routes,
+        next_id: std::sync::atomic::AtomicU64::new(1),
+        last_used: std::sync::Mutex::new(Instant::now()),
+    });
+    engines.insert(key, shared.clone());
+    Ok(shared)
+}
+
+/// 链式 TCP 连接的共享状态：两半部都 drop 后摘路由
+/// 并取消引擎内连接（半关闭只关写方向不走此处）。
+struct ChainConnShared {
+    engine: Arc<ChainEngine>,
+    conn_id: u64,
+    write_state: Arc<ChainWriteState>,
+}
+
+impl Drop for ChainConnShared {
+    fn drop(&mut self) {
+        self.engine.routes.lock().unwrap().remove(&self.conn_id);
+        let _ = self.engine.tx.try_send(WgCmd::TcpCancel {
+            conn_id: self.conn_id,
+        });
+        self.engine.touch();
+    }
+}
+
+struct ChainReadHalf {
+    rx: mpsc::Receiver<Event>,
+    initial: VecDeque<Bytes>,
+    overflow: Arc<std::sync::atomic::AtomicBool>,
+    finished: bool,
+    _shared: Arc<ChainConnShared>,
+}
+
+impl crate::chain::ChunkReadHalf for ChainReadHalf {
+    fn read_chunk(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<Bytes>, String>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            if let Some(data) = self.initial.pop_front() {
+                return Ok(Some(data));
+            }
+            if self.finished {
+                return Ok(None);
+            }
+            loop {
+                match self.rx.recv().await {
+                    Some(Event::Data(data)) => {
+                        if !data.is_empty() {
+                            return Ok(Some(data));
+                        }
+                    }
+                    Some(Event::Closed) => {
+                        self.finished = true;
+                        return Ok(None);
+                    }
+                    Some(Event::Error(reason)) => {
+                        self.finished = true;
+                        return Err(format!(
+                            "underlying-proxy 前置 WARP 连接失败：{reason}"
+                        ));
+                    }
+                    Some(_) => continue,
+                    None => {
+                        self.finished = true;
+                        if self
+                            .overflow
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return Err(
+                                "underlying-proxy 前置 WARP 接收队列满（上层消费过慢），连接已终止"
+                                    .into(),
+                            );
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+        })
+    }
+}
+
+struct ChainWriteHalf {
+    shared: Arc<ChainConnShared>,
+    closed: bool,
+}
+
+impl crate::chain::ChunkWriteHalf for ChainWriteHalf {
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(), String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if self.closed {
+                return Err(
+                    "underlying-proxy 前置 WARP 写方向已关闭".into(),
+                );
+            }
+            for chunk in data.chunks(CHAIN_WRITE_CHUNK) {
+                // 写窗口背压：等 Writable 清零在途计数。
+                // 先登记 notified 再复查，避免错过唤醒。
+                loop {
+                    let inflight = self
+                        .shared
+                        .write_state
+                        .inflight
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if inflight < CHAIN_WRITE_WINDOW {
+                        break;
+                    }
+                    let notified =
+                        self.shared.write_state.notify.notified();
+                    tokio::pin!(notified);
+                    let _ = notified.as_mut().enable();
+                    if self
+                        .shared
+                        .write_state
+                        .inflight
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        < CHAIN_WRITE_WINDOW
+                    {
+                        break;
+                    }
+                    tokio::time::timeout(IO_TIMEOUT, notified)
+                        .await
+                        .map_err(|_| {
+                            "underlying-proxy 前置 WARP 发送超时（对端窗口长期关闭或隧道中断）"
+                                .to_string()
+                        })?;
+                }
+                self.shared
+                    .write_state
+                    .inflight
+                    .fetch_add(
+                        chunk.len(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                self.shared
+                    .engine
+                    .tx
+                    .send(WgCmd::TcpData {
+                        conn_id: self.shared.conn_id,
+                        data: chunk.to_vec(),
+                    })
+                    .await
+                    .map_err(|_| {
+                        "underlying-proxy 前置 WARP 引擎已退出"
+                            .to_string()
+                    })?;
+            }
+            Ok(())
+        })
+    }
+
+    fn close_write(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = ()> + Send + '_>,
+    > {
+        Box::pin(async move {
+            if !self.closed {
+                self.closed = true;
+                let _ = self
+                    .shared
+                    .engine
+                    .tx
+                    .send(WgCmd::TcpCloseWrite {
+                        conn_id: self.shared.conn_id,
+                    })
+                    .await;
+            }
+        })
+    }
+}
+
+/// 经 WARP 前置建 TCP 连接到 target（underlying-proxy
+/// 链式落地）。失败原因带「前置 WARP」前缀，Swift 侧
+/// 据此判定上一跳失败并换组内下一成员重试。
+pub(crate) async fn connect_tcp_stream(
+    cfg: &NodeConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<crate::chain::BoxStream, String> {
+    if !cfg.is_warp() {
+        return Err(
+            "underlying-proxy 前置 masque 非 WARP 模式不走 WARP 链式"
+                .into(),
+        );
+    }
+    let engine = chain_engine(cfg)
+        .map_err(|e| format!("underlying-proxy 前置 {e}"))?;
+    let conn_id = engine.alloc_id();
+    let (tx, mut rx) = mpsc::channel::<Event>(CHAIN_EVENT_QUEUE);
+    let overflow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let write_state = Arc::new(ChainWriteState {
+        inflight: std::sync::atomic::AtomicUsize::new(0),
+        notify: tokio::sync::Notify::new(),
+    });
+    engine.routes.lock().unwrap().insert(
+        conn_id,
+        ChainRoute {
+            tcp_tx: Some(tx),
+            udp_tx: None,
+            udp_dest: None,
+            udp_sessions: None,
+            udp_status: None,
+            overflow: overflow.clone(),
+            write_state: Some(write_state.clone()),
+        },
+    );
+    let shared = Arc::new(ChainConnShared {
+        engine: engine.clone(),
+        conn_id,
+        write_state,
+    });
+    let cleanup = |shared: &Arc<ChainConnShared>| {
+        shared.engine.routes.lock().unwrap().remove(&conn_id);
+        let _ = shared
+            .engine
+            .tx
+            .try_send(WgCmd::TcpCancel { conn_id });
+    };
+    if engine
+        .tx
+        .send(WgCmd::ConnectTcp {
+            conn_id,
+            target_host: target_host.to_string(),
+            target_port,
+        })
+        .await
+        .is_err()
+    {
+        cleanup(&shared);
+        return Err("underlying-proxy 前置 WARP 引擎已退出".into());
+    }
+    // 等内层 TCP Established（隧道拨号 + SYN 全程）：
+    // 超时/错误在此同步上报，组换成员重试才有依据。
+    let mut initial: VecDeque<Bytes> = VecDeque::new();
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(Event::Connected)) => break,
+            Ok(Some(Event::Data(data))) => initial.push_back(data),
+            Ok(Some(Event::Error(reason))) => {
+                cleanup(&shared);
+                return Err(format!(
+                    "underlying-proxy 前置 WARP 建连失败：{reason}"
+                ));
+            }
+            Ok(Some(Event::Closed)) | Ok(None) => {
+                cleanup(&shared);
+                return Err(
+                    "underlying-proxy 前置 WARP 建连前连接关闭".into(),
+                );
+            }
+            Ok(Some(_)) => continue,
+            Err(_) => {
+                cleanup(&shared);
+                return Err(
+                    "underlying-proxy 前置 WARP 建连超时（检查 WARP endpoint 与目标可达性）"
+                        .into(),
+                );
+            }
+        }
+    }
+    engine.touch();
+    let read_half = ChainReadHalf {
+        rx,
+        initial,
+        overflow,
+        finished: false,
+        _shared: shared.clone(),
+    };
+    let write_half = ChainWriteHalf {
+        shared,
+        closed: false,
+    };
+    Ok(Box::pin(crate::chain::StreamAdapter::new(
+        read_half, write_half,
+    )))
+}
+
+/// WARP 前置的 UDP 中继 socket（QUIC/WG 主节点数据报）：
+/// 按目的地址在共享引擎内开内层 UDP 会话，quinn 侧
+/// try_send/poll_recv 与 chain 的 RelayUdpSocket 同形。
+struct WarpUdpRelaySocket {
+    engine: Arc<ChainEngine>,
+    local: SocketAddr,
+    inbound_tx: mpsc::Sender<(SocketAddr, Bytes)>,
+    inbound: std::sync::Mutex<mpsc::Receiver<(SocketAddr, Bytes)>>,
+    sessions:
+        Arc<std::sync::Mutex<HashMap<SocketAddr, (u64, Instant)>>>,
+}
+
+impl std::fmt::Debug for WarpUdpRelaySocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarpUdpRelaySocket")
+            .field("local", &self.local)
+            .finish()
+    }
+}
+
+impl WarpUdpRelaySocket {
+    /// 取或建目的会话（同步：命令通道 try_send，数据报
+    /// 在隧道建立前由引擎有界排队）。返回 conn_id。
+    fn session_for(
+        &self,
+        dest: SocketAddr,
+        status: Option<
+            Arc<
+                std::sync::Mutex<
+                    Option<
+                        tokio::sync::oneshot::Sender<
+                            Result<(), String>,
+                        >,
+                    >,
+                >,
+            >,
+        >,
+    ) -> Result<u64, String> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some((conn_id, last_used)) = sessions.get_mut(&dest) {
+            *last_used = Instant::now();
+            return Ok(*conn_id);
+        }
+        if sessions.len() >= MAX_CHAIN_UDP_DESTS {
+            // 淘汰最久未用目的会话（port-hopping 旧端口）。
+            if let Some((old_dest, (old_id, _))) = sessions
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(dest, value)| (*dest, *value))
+            {
+                sessions.remove(&old_dest);
+                self.engine.routes.lock().unwrap().remove(&old_id);
+                let _ = self
+                    .engine
+                    .tx
+                    .try_send(WgCmd::UdpCancel { conn_id: old_id });
+            }
+        }
+        let conn_id = self.engine.alloc_id();
+        self.engine.routes.lock().unwrap().insert(
+            conn_id,
+            ChainRoute {
+                tcp_tx: None,
+                udp_tx: Some(self.inbound_tx.clone()),
+                udp_dest: Some(dest),
+                udp_sessions: Some(self.sessions.clone()),
+                udp_status: status,
+                overflow: Arc::new(
+                    std::sync::atomic::AtomicBool::new(false),
+                ),
+                write_state: None,
+            },
+        );
+        if self
+            .engine
+            .tx
+            .try_send(WgCmd::OpenUdp {
+                conn_id,
+                target_host: dest.ip().to_string(),
+                target_port: dest.port(),
+            })
+            .is_err()
+        {
+            self.engine.routes.lock().unwrap().remove(&conn_id);
+            return Err("underlying-proxy 前置 WARP 引擎已退出".into());
+        }
+        sessions.insert(dest, (conn_id, Instant::now()));
+        self.engine.touch();
+        Ok(conn_id)
+    }
+}
+
+impl Drop for WarpUdpRelaySocket {
+    fn drop(&mut self) {
+        let sessions: Vec<(SocketAddr, (u64, Instant))> =
+            self.sessions.lock().unwrap().drain().collect();
+        for (_, (conn_id, _)) in sessions {
+            self.engine.routes.lock().unwrap().remove(&conn_id);
+            let _ = self
+                .engine
+                .tx
+                .try_send(WgCmd::UdpCancel { conn_id });
+        }
+        self.engine.touch();
+    }
+}
+
+#[derive(Debug)]
+struct WarpUdpPoller;
+impl quinn::UdpPoller for WarpUdpPoller {
+    fn poll_writable(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl quinn::AsyncUdpSocket for WarpUdpRelaySocket {
+    fn create_io_poller(
+        self: Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(WarpUdpPoller)
+    }
+
+    fn try_send(
+        &self,
+        transmit: &quinn::udp::Transmit,
+    ) -> std::io::Result<()> {
+        let conn_id = self
+            .session_for(transmit.destination, None)
+            .map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::Other, e)
+            })?;
+        let segment = transmit
+            .segment_size
+            .unwrap_or(transmit.contents.len());
+        for chunk in transmit.contents.chunks(segment.max(1)) {
+            self.engine
+                .tx
+                .try_send(WgCmd::UdpData {
+                    conn_id,
+                    data: chunk.to_vec(),
+                })
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "underlying-proxy 前置 WARP UDP 队列满/已关闭",
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut rx = self.inbound.lock().unwrap();
+        match rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some((addr, data))) => {
+                let n = data.len().min(bufs[0].len());
+                bufs[0][..n].copy_from_slice(&data[..n]);
+                meta[0] = quinn::udp::RecvMeta {
+                    addr,
+                    len: n,
+                    stride: n,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                std::task::Poll::Ready(Ok(1))
+            }
+            std::task::Poll::Ready(None) => {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "underlying-proxy 前置 WARP UDP 中继已关闭",
+                )))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+}
+
+/// 经 WARP 前置打开 UDP 中继 socket。首个目的会话等
+/// 隧道建立结果同步上报失败（组换成员/主节点报错有
+/// 依据），后续新目的（port-hopping）异步建立、数据报
+/// 由引擎排队。
+pub(crate) async fn open_udp_relay_socket(
+    cfg: &NodeConfig,
+    target: SocketAddr,
+) -> Result<Arc<dyn quinn::AsyncUdpSocket>, String> {
+    if !cfg.is_warp() {
+        return Err(
+            "underlying-proxy 前置 masque 非 WARP 模式无 UDP 中继面"
+                .into(),
+        );
+    }
+    let engine = chain_engine(cfg)
+        .map_err(|e| format!("underlying-proxy 前置 {e}"))?;
+    let (inbound_tx, inbound_rx) =
+        mpsc::channel::<(SocketAddr, Bytes)>(CHAIN_UDP_QUEUE);
+    let local: SocketAddr = if target.is_ipv6() {
+        "[::1]:49152".parse().unwrap()
+    } else {
+        "127.0.0.1:49152".parse().unwrap()
+    };
+    let socket = Arc::new(WarpUdpRelaySocket {
+        engine,
+        local,
+        inbound_tx,
+        inbound: std::sync::Mutex::new(inbound_rx),
+        sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+    });
+    let (status_tx, status_rx) =
+        tokio::sync::oneshot::channel::<Result<(), String>>();
+    let status = Arc::new(std::sync::Mutex::new(Some(status_tx)));
+    socket
+        .session_for(target, Some(status))
+        .map_err(|e| format!("underlying-proxy 前置 WARP UDP 中继失败：{e}"))?;
+    match tokio::time::timeout(IO_TIMEOUT, status_rx).await {
+        Ok(Ok(Ok(()))) => Ok(socket),
+        Ok(Ok(Err(reason))) => Err(format!(
+            "underlying-proxy 前置 WARP UDP 中继建立失败：{reason}"
+        )),
+        Ok(Err(_)) => Err(
+            "underlying-proxy 前置 WARP UDP 中继建立失败：引擎已退出"
+                .into(),
+        ),
+        Err(_) => Err(
+            "underlying-proxy 前置 WARP UDP 中继建立超时（检查 WARP endpoint）"
+                .into(),
+        ),
+    }
+}
+
+
 // MARK: - 测试（测试密钥现场生成，不含真实 WARP 私钥）
 
 #[cfg(test)]
@@ -3430,5 +4235,262 @@ mod tests {
             .await;
             assert!(matches!(event, Event::Error(_)));
         }
+    }
+
+    /// WARP 作 underlying-proxy 前置：TCP 经 chain
+    /// dial_tcp（主节点 underlying=WARP）回显、第二次
+    /// 连接复用共享引擎（单 QUIC accept）、UDP 中继
+    /// socket 回显、错 pin 失败原因带「前置 WARP」。
+    #[tokio::test]
+    async fn warp_as_underlying_proxy_tcp_and_udp_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hub = Arc::new(Hub::default());
+        let cert = rcgen::generate_simple_self_signed(vec![
+            DEFAULT_SNI.to_string(),
+        ])
+        .unwrap();
+        let server_cert_der = cert.cert.der().clone();
+        let endpoint_b64 = crate::snell::base64_encode(
+            extract_spki_from_cert(server_cert_der.as_ref()).unwrap(),
+        );
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(Arc::new(CaptureClientVerifier {
+            captured,
+        }))
+        .with_single_cert(
+            vec![server_cert_der],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(
+                cert.key_pair.serialize_der().into(),
+            ),
+        )
+        .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_tls =
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
+                .unwrap();
+        let mut server_config =
+            quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+        let mut transport = quinn::TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(256 * 1024));
+        transport.datagram_send_buffer_size(256 * 1024);
+        transport.max_concurrent_bidi_streams(16u32.into());
+        transport.max_concurrent_uni_streams(16u32.into());
+        server_config.transport_config(Arc::new(transport));
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            hub.make_socket(8443),
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        let seen_headers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accept_count =
+            Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let seen_headers = seen_headers.clone();
+            let accept_count = accept_count.clone();
+            tokio::spawn(async move {
+                while let Some(connecting) = endpoint.accept().await {
+                    let seen_headers = seen_headers.clone();
+                    let accept_count = accept_count.clone();
+                    tokio::spawn(async move {
+                        if let Ok(conn) = connecting.await {
+                            run_fake_warp_server(
+                                conn,
+                                seen_headers,
+                                accept_count,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            });
+        }
+        let (_, private_b64) = generate_test_key();
+        let warp_json = format!(
+            r#"{{"protocol":"masque","host":"127.0.0.1","port":8443,
+            "masque_mode":"warp","private_key":"{private_b64}",
+            "endpoint_pub_key":"{endpoint_b64}",
+            "self_ip":"172.16.0.2"}}"#
+        );
+        set_chain_test_factory(Some(hub.client_factory()));
+
+        // 主节点 underlying=WARP：chain dial_tcp 到
+        // 内层 172.16.0.1:80 并回显两次。
+        let main_json = format!(
+            r#"{{"protocol":"ss","host":"172.16.0.1","port":80,
+            "password":"x","ss_method":"aes-128-gcm",
+            "underlying":{warp_json}}}"#
+        );
+        let main_cfg = NodeConfig::parse(&main_json).unwrap();
+        for payload in [b"via warp 1".as_slice(), b"via warp 2".as_slice()] {
+            let mut stream =
+                crate::chain::dial_tcp(&main_cfg, "172.16.0.1", 80)
+                    .await
+                    .unwrap();
+            stream.write_all(payload).await.unwrap();
+            let mut buf = vec![0u8; payload.len()];
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                stream.read_exact(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf, payload);
+            drop(stream);
+        }
+        assert_eq!(
+            accept_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "链式前置应共享一条 WARP QUIC 连接"
+        );
+
+        // UDP 中继 socket：try_send/poll_recv 回显。
+        let warp_cfg = NodeConfig::parse(&warp_json).unwrap();
+        let target: SocketAddr = "172.16.0.1:5353".parse().unwrap();
+        let socket =
+            crate::chain::open_udp_relay_socket(&warp_cfg, target)
+                .await
+                .unwrap();
+        socket
+            .try_send(&quinn::udp::Transmit {
+                destination: target,
+                ecn: None,
+                contents: b"udp via warp",
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        let mut meta = [quinn::udp::RecvMeta::default()];
+        let n = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let mut bufs = [std::io::IoSliceMut::new(&mut buf)];
+                match socket.poll_recv(
+                    &mut std::task::Context::from_waker(
+                        futures::task::noop_waker_ref(),
+                    ),
+                    &mut bufs,
+                    &mut meta,
+                ) {
+                    std::task::Poll::Ready(Ok(n)) => return n,
+                    std::task::Poll::Ready(Err(e)) => panic!("{e}"),
+                    std::task::Poll::Pending => {
+                        tokio::time::sleep(Duration::from_millis(10))
+                            .await;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(&buf[..meta[0].len], b"udp via warp");
+        drop(socket);
+
+        // 错 pin：TCP 前置失败原因带「前置 WARP」
+        // （Swift 据此换组内下一成员重试）。
+        let (_, other_key_b64) = generate_test_key();
+        let other_key = parse_private_key(&other_key_b64).unwrap();
+        let wrong_b64 = crate::snell::base64_encode(
+            &build_spki(&other_key.public_point),
+        );
+        let wrong_main = NodeConfig::parse(&format!(
+            r#"{{"protocol":"ss","host":"172.16.0.1","port":80,
+            "password":"x","ss_method":"aes-128-gcm",
+            "underlying":{}}}"#,
+            warp_json.replace(&endpoint_b64, &wrong_b64)
+        ))
+        .unwrap();
+        let err = crate::chain::dial_tcp(&wrong_main, "172.16.0.1", 80)
+            .await
+            .err()
+            .expect("错 pin 应失败");
+        assert!(err.contains("前置"), "错误应带前置语义：{err}");
+        set_chain_test_factory(None);
+    }
+
+    /// 配置校验：各主节点 underlying=WARP 放行、通用
+    /// masque 作 UDP 前置拒绝、hy2/tailscale 作前置/
+    /// 主节点拒绝、深嵌套超上限拒绝。
+    #[test]
+    fn warp_underlying_config_validation() {
+        let (_, private_b64) = generate_test_key();
+        let (_, other_b64) = generate_test_key();
+        let other_key = parse_private_key(&other_b64).unwrap();
+        let endpoint_b64 = crate::snell::base64_encode(
+            &build_spki(&other_key.public_point),
+        );
+        let warp = format!(
+            r#"{{"protocol":"masque","host":"162.159.198.2","port":443,
+            "masque_mode":"warp","private_key":"{private_b64}",
+            "endpoint_pub_key":"{endpoint_b64}",
+            "self_ip":"172.16.0.2"}}"#
+        );
+        // TCP 主节点 + WARP 前置。
+        for main in [
+            format!(
+                r#"{{"protocol":"ss","host":"example.com","port":8388,
+                "password":"x","ss_method":"aes-128-gcm",
+                "underlying":{warp}}}"#
+            ),
+            format!(
+                r#"{{"protocol":"trojan","host":"example.com","port":443,
+                "password":"x","underlying":{warp}}}"#
+            ),
+        ] {
+            NodeConfig::parse(&main).unwrap();
+        }
+        // QUIC/WG 主节点 + WARP UDP 前置。
+        for main in [
+            format!(
+                r#"{{"protocol":"hysteria2","host":"example.com",
+                "port":443,"password":"x","underlying":{warp}}}"#
+            ),
+            format!(
+                r#"{{"protocol":"tuic","host":"example.com","port":443,
+                "uuid":"00000000-0000-4000-8000-000000000001",
+                "password":"x","underlying":{warp}}}"#
+            ),
+            format!(
+                r#"{{"protocol":"masque","host":"example.com","port":443,
+                "underlying":{warp}}}"#
+            ),
+        ] {
+            NodeConfig::parse(&main).unwrap();
+        }
+        // 通用 masque 作 QUIC 主节点 UDP 前置：拒绝。
+        let generic = r#"{"protocol":"masque","host":"example.com","port":443}"#;
+        let err = NodeConfig::parse(&format!(
+            r#"{{"protocol":"hysteria2","host":"example.com","port":443,
+            "password":"x","underlying":{generic}}}"#
+        ))
+        .unwrap_err();
+        assert!(err.contains("underlying-proxy"), "{err}");
+        // hy2 作前置：拒绝。
+        let err = NodeConfig::parse(&format!(
+            r#"{{"protocol":"ss","host":"example.com","port":8388,
+            "password":"x","ss_method":"aes-128-gcm",
+            "underlying":{{"protocol":"hysteria2","host":"example.com",
+            "port":443,"password":"x"}}}}"#
+        ))
+        .unwrap_err();
+        assert!(err.contains("underlying-proxy"), "{err}");
+        // 深嵌套超上限：direct 套 6 层。
+        let mut nested = warp.clone();
+        for _ in 0..6 {
+            nested = format!(
+                r#"{{"protocol":"direct","host":"example.com",
+                "port":443,"underlying":{nested}}}"#
+            );
+        }
+        let err = NodeConfig::parse(&nested).unwrap_err();
+        assert!(err.contains("链过深"), "{err}");
     }
 }

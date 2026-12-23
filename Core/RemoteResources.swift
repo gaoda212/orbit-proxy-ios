@@ -618,15 +618,65 @@ public enum RemoteResources {
         return nil
     }
 
+    /// 订阅原文解析备忘：App 预览每次编辑重算合并、
+    /// Tunnel 每次重载都走这里，原文未变不重复读盘
+    /// 解析（大订阅数千节点）。以缓存文件大小+修改
+    /// 时间为戳（store 原子写会更新 mtime）；最多
+    /// 8 份、单份超 20000 节点不缓存，内存有界。
+    private static var parsedSubscriptionCache:
+        [String: (stamp: String, nodes: [ProxyNode])] = [:]
+    private static let parsedSubscriptionCacheLimit = 8
+
+    private static func cachedSubscriptionNodes(
+        for path: String, directory: URL?
+    ) -> [ProxyNode]? {
+        guard let dir = resolvedDirectory(directory)
+        else { return nil }
+        let file = dir.appendingPathComponent(
+            cacheKey(for: path) + ".txt")
+        // 缓存文件已清掉：备忘一并失效，不返回旧节点。
+        guard let attrs = try? FileManager.default
+            .attributesOfItem(atPath: file.path) else {
+            lock.lock()
+            parsedSubscriptionCache.removeValue(
+                forKey: dir.path + "|" + path)
+            lock.unlock()
+            return nil
+        }
+        let stamp = "\((attrs[.size] as? NSNumber)?.int64Value ?? -1)"
+            + "|\((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? -1)"
+        let key = dir.path + "|" + path
+        lock.lock()
+        let hit = parsedSubscriptionCache[key]
+        lock.unlock()
+        if let hit, hit.stamp == stamp { return hit.nodes }
+        guard let text = cachedText(for: path,
+                                    directory: directory)
+        else { return nil }
+        let nodes = NodeURI.parseSubscription(text: text)
+        if nodes.count <= 20_000 {
+            lock.lock()
+            if parsedSubscriptionCache.count
+                >= parsedSubscriptionCacheLimit,
+               parsedSubscriptionCache[key] == nil {
+                parsedSubscriptionCache.removeAll()
+            }
+            parsedSubscriptionCache[key] = (stamp, nodes)
+            lock.unlock()
+        }
+        return nodes
+    }
+
     /// 从缓存读出各 policy-path 的订阅节点，key 为 policy-path URL。
     public static func cachedNodesByPolicyPath(profile: Profile,
                                                directory: URL? = nil) -> [String: [ProxyNode]] {
         var out: [String: [ProxyNode]] = [:]
         for group in profile.groups {
             guard let path = group.policyPath, out[path] == nil,
-                  let text = cachedText(for: path, directory: directory)
+                  let nodes = cachedSubscriptionNodes(
+                    for: path, directory: directory)
             else { continue }
-            out[path] = NodeURI.parseSubscription(text: text)
+            out[path] = nodes
         }
         return out
     }
@@ -767,13 +817,20 @@ public enum RemoteResources {
                   username: node.username, password: node.password, options: node.options)
     }
 
-    /// 同步把缓存应用到引擎：填充 engine.ruleSets，并把 policy-path 缓存节点
-    /// 合并进 profile 后更新 engine.profile。engine 的 selections / latencies 不受影响。
-    /// 返回合并后的 Profile。传入的 profile 应为原始解析结果（重复调用幂等）。
-    @discardableResult
-    public static func applyCached(profile: Profile, engine: RuleEngine,
-                                   directory: URL? = nil) -> Profile {
-        engine.ruleSets = cachedRuleSets(profile: profile, directory: directory)
+    /// 订阅叠加合并的唯一实现：policy-path 缓存节点
+    /// 经每组 sub-* 转换后合并进 Profile。Tunnel
+    /// （applyCached）与 App 预览（AppState.reparse /
+    /// 覆盖层预览）共用同一函数、同一缓存数据源，
+    /// 预览看到的组员就是隧道实际跑的组员——此前
+    /// App 预览不合并缓存订阅，组里看不到订阅节点。
+    public static func mergedProfileWithCachedSubscriptions(
+        profile: Profile, directory: URL? = nil
+    ) -> Profile {
+        // 无 policy-path 组时原样返回，不读缓存。
+        guard profile.groups.contains(
+            where: { $0.policyPath != nil }) else {
+            return profile
+        }
         let byPath = cachedNodesByPolicyPath(
             profile: profile, directory: directory)
         let merged = merge(profile: profile) { group in
@@ -805,6 +862,18 @@ public enum RemoteResources {
             }
             return result.nodes
         }
+        return merged
+    }
+
+    /// 同步把缓存应用到引擎：填充 engine.ruleSets，并把 policy-path 缓存节点
+    /// 合并进 profile 后更新 engine.profile。engine 的 selections / latencies 不受影响。
+    /// 返回合并后的 Profile。传入的 profile 应为原始解析结果（重复调用幂等）。
+    @discardableResult
+    public static func applyCached(profile: Profile, engine: RuleEngine,
+                                   directory: URL? = nil) -> Profile {
+        engine.ruleSets = cachedRuleSets(profile: profile, directory: directory)
+        let merged = mergedProfileWithCachedSubscriptions(
+            profile: profile, directory: directory)
         engine.update(profile: merged)
         return merged
     }

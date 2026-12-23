@@ -562,6 +562,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 启动失败清理路径 flush，正常停止会丢最近一批）。
         engine?.flushRuleHitCounts()
         engine?.flushLoadBalanceSticky()
+        // UDP 流结束/DNS explain 记录在停包泵时
+        // 入待写批，同步落盘不丢（与启动失败
+        // 清理路径同口径）。
+        TrafficStore.flush()
+        OrbitLog.flush()
         engine = nil
         NetworkInfoProvider.shared.stopMonitoring()
         CFNotificationCenterRemoveEveryObserver(

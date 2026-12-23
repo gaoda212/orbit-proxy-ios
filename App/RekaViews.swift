@@ -345,13 +345,18 @@ struct TroubleshootView: View {
 struct TemplatePickerView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @State private var blockedMessage: String?
     var body: some View {
         List {
             ForEach(ProfileTemplates.all) { template in
                 Button {
-                    state.createProfile(name: template.name,
-                                        text: template.text)
-                    dismiss()
+                    if let message = state.createProfile(
+                        name: template.name,
+                        text: template.text) {
+                        blockedMessage = message
+                    } else {
+                        dismiss()
+                    }
                 } label: {
                     OrbitDirectoryRow(title: template.name,
                                       subtitle: template.subtitle,
@@ -365,6 +370,15 @@ struct TemplatePickerView: View {
             }
         }
         .orbitListStyle(accent: .teal)
+        .alert("模板未生成", isPresented: Binding(
+            get: { blockedMessage != nil },
+            set: { if !$0 { blockedMessage = nil } })) {
+            Button("好", role: .cancel) {
+                blockedMessage = nil
+            }
+        } message: {
+            Text(blockedMessage ?? "")
+        }
         .navigationTitle("懒人模板")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -445,10 +459,14 @@ struct MITMSafetyView: View {
                         .filter { !$0.isEmpty }
                     let section = MITMSafety.safeSectionText(
                         whitelist: hosts)
-                    state.replaceProfileText(
+                    let result = state.replaceProfileText(
                         state.profileText + "\n\n" + section,
-                        snapshotLabel: "MITM 安全默认")
-                    message = "已追加 [MITM] 安全默认段（敏感主机已排除、正文不录制）。重启隧道生效。"
+                        snapshotLabel: "MITM 安全默认",
+                        onlyNewErrors: true)
+                    message = result.applied
+                        ? "已追加 [MITM] 安全默认段（敏感主机已排除、正文不录制）。重启隧道生效。"
+                            + (result.message.map { "\n" + $0 } ?? "")
+                        : (result.message ?? "写入被校验拦下。")
                 }
                 if !message.isEmpty {
                     Text(message).font(.footnote)

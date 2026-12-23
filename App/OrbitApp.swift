@@ -139,8 +139,11 @@ extension OrbitApp {
                 || target.hasPrefix("https://"),
               target.count <= 2048 else { return }
         Task {
-            _ = await state.importSubscription(
+            // 深链无界面承接结果：成功/被导入闸口
+            // 拦截都记运行日志（可导出），不静默。
+            let result = await state.importSubscription(
                 urlString: target, merge: false)
+            OrbitLog.info(.system, "深链订阅导入：\(result)")
         }
     }
 }
@@ -167,10 +170,16 @@ extension OrbitApp {
                         action: "分享配置导入") {
                         result = block
                     } else {
-                        state.replaceProfileText(
+                        // 导入闸口：分享来的整份配置错误
+                        // 带行号拦截，结果记日志可导出。
+                        let replaced = state.replaceProfileText(
                             item.payload,
                             snapshotLabel: "分享配置导入前")
-                        result = "已导入分享的配置文件（替换当前配置）。"
+                        result = replaced.applied
+                            ? "已导入分享的配置文件（替换当前配置）。"
+                                + (replaced.message.map {
+                                    "\n" + $0 } ?? "")
+                            : (replaced.message ?? "分享配置导入失败。")
                     }
                 }
                 OrbitLog.info(.system, "分享导入：\(result)")

@@ -228,16 +228,21 @@ final class UDPRelay {
         let targetHost: String
         let parsed: ParsedIPPacket
         let segment: UDPSegment
+        /// 本流 explain 记录状态（跨候选共用，
+        /// 确认后由会话持有，流结束落盘一条）。
+        let tracker: UDPFlowExplainTracker
         /// 当前尝试序号，静默定时器凭此+对象
         /// 身份识别过期回调。
         var generation = 0
         init(state: UDPRetryState, targetHost: String,
              parsed: ParsedIPPacket,
-             segment: UDPSegment) {
+             segment: UDPSegment,
+             tracker: UDPFlowExplainTracker) {
             self.state = state
             self.targetHost = targetHost
             self.parsed = parsed
             self.segment = segment
+            self.tracker = tracker
         }
     }
 
@@ -251,6 +256,14 @@ final class UDPRelay {
     /// socks5-tls 等不支持类型不为每包重试决策+建会话。
     private var unsupportedFlows: [FlowKey: Date] = [:]
     private let unsupportedFlowTTL: TimeInterval = 30
+    /// REJECT/block-quic/假 IP 无映射等即时失败
+    /// 记录的去重表（流 -> 上次记录时刻）：这类
+    /// 流不建会话、客户端会逐包重试，不去重会
+    /// 逐包落盘刷掉流量记录。有界：上限 1024，
+    /// 超限清过期、仍满则整表清空（与
+    /// unsupportedFlows 同口径）；30 秒内同流
+    /// 只记一条，之后重试再记。
+    private var immediateRecordFlows: [FlowKey: Date] = [:]
     private var cleanupTimer: DispatchSourceTimer?
     private var running = false
     private var nextIdentification: UInt16 = 0
@@ -419,11 +432,25 @@ final class UDPRelay {
             running = false
             cleanupTimer?.cancel()
             cleanupTimer = nil
-            for session in sessions.values { session.cancel() }
+            for session in sessions.values {
+                // 流结束落盘 explain 记录（无响应
+                // 记失败并注明隧道停止）。
+                if let tracker = session.explainTracker,
+                   let record = tracker.finish(
+                       failed: tracker.download == 0,
+                       failureReason: tracker.download == 0
+                           ? (tracker.pendingFailureReason
+                               ?? "隧道停止时 UDP 流未收到响应")
+                           : nil) {
+                    TrafficStore.append(record)
+                }
+                session.cancel()
+            }
             sessions.removeAll()
             flowIndex.removeAll()
             retries.removeAll()
             unsupportedFlows.removeAll()
+            immediateRecordFlows.removeAll()
         }
         OrbitLog.info(.connection, "UDP 中继已停止：\(countersSnapshot())")
     }
@@ -643,6 +670,8 @@ final class UDPRelay {
             if let retry = retries[flow] {
                 retry.state.noteSent(segment.payload)
             }
+            session.explainTracker?.noteSent(
+                bytes: segment.payload.count)
             session.send(payload: segment.payload)
             bump { $0.udpForwarded += 1 }
             return
@@ -667,6 +696,18 @@ final class UDPRelay {
                 bump { $0.malformedDropped += 1 }
                 logger.log(category: "fake-ip-unknown",
                            "假 IP \(parsed.destinationString) 无映射（可能已被淘汰），丢弃")
+                if shouldRecordImmediate(flow) {
+                    TrafficStore.append(TrafficRecord(
+                        host: parsed.destinationString,
+                        port: Int(segment.destinationPort),
+                        rule: "FAKE-IP-UNKNOWN",
+                        policy: "REJECT",
+                        upload: Int64(segment.payload.count),
+                        failed: true, outboundKind: "local",
+                        dnsResult: "假 IP \(parsed.destinationString) 无映射",
+                        failureReason: "假 IP 无映射（可能已被淘汰），UDP 丢弃",
+                        durationMs: 0))
+                }
                 return
             }
             targetHost = domain
@@ -677,7 +718,13 @@ final class UDPRelay {
         // 有序候选：smart 组（或 select 选中 smart）
         // 给 retry 顺序，其余策略单候选。与旧
         // decision 同一求值、同样消费一次选择。
-        let decision = engine.decisionCandidates(
+        let flowStartedAt = Date()
+        // 精确版决策：多一次有界策略链展开（仅
+        // 新流，逐包命中会话不决策），换
+        // DecisionDetail 落盘 explain 三字段，
+        // dnsResult 为决策时缓存摘要，不为记录
+        // 额外解析 DNS。
+        let decision = engine.decisionCandidatesDetailed(
             host: targetHost, port: Int(segment.destinationPort),
             context: RuleMatchContext(
                 protocolName: protocolKind.rawValue,
@@ -710,13 +757,33 @@ final class UDPRelay {
         if firstNode.kind == .reject {
             bump { $0.rejectedDropped += 1 }
             logger.log(category: "reject",
-                       "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.rule)）")
+                       "UDP REJECT \(targetHost):\(segment.destinationPort)（\(decision.detail.rule)）")
+            if shouldRecordImmediate(flow) {
+                TrafficStore.append(decision.detail.makeRecord(
+                    time: flowStartedAt, host: targetHost,
+                    port: Int(segment.destinationPort),
+                    policy: firstNode.name,
+                    outboundKind: firstNode.kind.rawValue,
+                    upload: Int64(segment.payload.count),
+                    failed: true,
+                    failureReason: "规则 REJECT 拦截 UDP"))
+            }
             return
         }
         if mitmAutoBlock {
             bump { $0.rejectedDropped += 1 }
             logger.log(category: "block-quic",
                        "丢弃 QUIC \(targetHost):443")
+            if shouldRecordImmediate(flow) {
+                TrafficStore.append(decision.detail.makeRecord(
+                    time: flowStartedAt, host: targetHost,
+                    port: Int(segment.destinationPort),
+                    policy: firstNode.name,
+                    outboundKind: firstNode.kind.rawValue,
+                    upload: Int64(segment.payload.count),
+                    failed: true,
+                    failureReason: "MITM auto-quic-block 阻断 QUIC/443"))
+            }
             return
         }
         // 候选过滤：UDP 不支持的协议、udp-relay
@@ -739,7 +806,8 @@ final class UDPRelay {
                 flow: flow, node: firstNode,
                 targetHost: targetHost, parsed: parsed,
                 segment: segment, protocolKind: protocolKind,
-                profile: profile, rule: decision.rule)
+                profile: profile, detail: decision.detail,
+                startedAt: flowStartedAt)
             return
         }
         if node.name != firstNode.name {
@@ -748,10 +816,17 @@ final class UDPRelay {
                        + "（协议不支持/udp-relay 关闭/"
                        + "block-quic），改用候选 \(node.name)")
         }
+        let tracker = UDPFlowExplainTracker(
+            detail: decision.detail, host: targetHost,
+            port: Int(segment.destinationPort),
+            policy: node.name,
+            outboundKind: node.kind.rawValue,
+            startedAt: flowStartedAt)
+        tracker.noteSent(bytes: segment.payload.count)
         let retry = FlowRetry(
             state: UDPRetryState(candidates: candidates),
             targetHost: targetHost, parsed: parsed,
-            segment: segment)
+            segment: segment, tracker: tracker)
         retries[flow] = retry
         retry.state.noteSent(segment.payload)
         guard startAttempts(flow: flow, retry: retry,
@@ -762,6 +837,10 @@ final class UDPRelay {
             retries.removeValue(forKey: flow)
             bump { $0.unsupportedDropped += 1 }
             markUnsupported(flow)
+            if let record = tracker.finish(
+                failed: true, endAt: Date()) {
+                TrafficStore.append(record)
+            }
             let candidateNames = candidates
                 .map { $0.name }.joined(separator: ",")
             logger.log(category: "session-create",
@@ -774,7 +853,7 @@ final class UDPRelay {
         OrbitLog.debug(.connection,
             "UDP 新会话 \(parsed.sourceString):\(segment.sourcePort) -> "
             + "\(targetHost):\(segment.destinationPort) 经 \(node.name)"
-            + "（\(decision.rule)，PROTOCOL=\(protocolKind.rawValue)"
+            + "（\(decision.detail.rule)，PROTOCOL=\(protocolKind.rawValue)"
             + (candidates.count > 1
                 ? "，retry 候选 \(candidates.count) 个" : "")
             + "）")
@@ -823,18 +902,42 @@ final class UDPRelay {
         targetHost: String, parsed: ParsedIPPacket,
         segment: UDPSegment,
         protocolKind: UDPProtocolKind,
-        profile: Profile, rule: String) {
+        profile: Profile, detail: DecisionDetail,
+        startedAt: Date) {
+        // 即时失败记录（unsupported/block-quic/
+        // udp-relay 关闭）共用：三字段齐全，原因
+        // 如实；同流后续包进 unsupported 负缓存
+        // 不再重复记录。
+        func recordFailure(_ reason: String) {
+            TrafficStore.append(detail.makeRecord(
+                time: startedAt, host: targetHost,
+                port: Int(segment.destinationPort),
+                policy: node.name,
+                outboundKind: node.kind.rawValue,
+                upload: Int64(segment.payload.count),
+                failed: true, failureReason: reason))
+        }
         switch node.kind {
         case .http, .https, .ssh, .naive, .socks5TLS:
             let behaviour = (profile.general[
                 "udp-policy-not-supported-behaviour"]
                 ?? "REJECT").uppercased()
             if behaviour == "DIRECT" {
+                let tracker = UDPFlowExplainTracker(
+                    detail: detail, host: targetHost,
+                    port: Int(segment.destinationPort),
+                    policy: ProxyNode.direct.name,
+                    outboundKind: ProxyNode.Kind.direct
+                        .rawValue,
+                    startedAt: startedAt)
+                tracker.noteSent(
+                    bytes: segment.payload.count)
                 let retry = FlowRetry(
                     state: UDPRetryState(
                         candidates: [.direct]),
                     targetHost: targetHost,
-                    parsed: parsed, segment: segment)
+                    parsed: parsed, segment: segment,
+                    tracker: tracker)
                 retries[flow] = retry
                 retry.state.noteSent(segment.payload)
                 if startAttempts(
@@ -845,6 +948,10 @@ final class UDPRelay {
                     retries.removeValue(forKey: flow)
                     bump { $0.unsupportedDropped += 1 }
                     markUnsupported(flow)
+                    if let record = tracker.finish(
+                        failed: true, endAt: Date()) {
+                        TrafficStore.append(record)
+                    }
                 }
                 return
             }
@@ -855,7 +962,9 @@ final class UDPRelay {
                 "UDP 不支持经 \(node.kind.rawValue) 节点 "
                 + "\(node.name) 转发，丢弃 "
                 + "\(targetHost):\(segment.destinationPort)"
-                + "（\(rule)）")
+                + "（\(detail.rule)）")
+            recordFailure(
+                "UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发")
         default:
             // 协议支持但候选全被过滤：block-quic
             // 或 udp-relay 关闭/非法，日志区分。
@@ -867,6 +976,10 @@ final class UDPRelay {
                 bump { $0.rejectedDropped += 1 }
                 logger.log(category: "block-quic",
                            "丢弃 QUIC \(targetHost):443")
+                if shouldRecordImmediate(flow) {
+                    recordFailure(
+                        "block-quic 阻断 QUIC/443")
+                }
                 return
             }
             bump { $0.unsupportedDropped += 1 }
@@ -876,9 +989,12 @@ final class UDPRelay {
                 logger.log(category: "udp-relay-off",
                            "节点 \(node.name) 配置 "
                            + "udp-relay=false，UDP 丢弃")
+                recordFailure(
+                    "节点 \(node.name) 配置 udp-relay=false，UDP 丢弃")
             } catch {
                 logger.log(category: "udp-relay-invalid",
                            "UDP 丢弃：\(error)")
+                recordFailure("UDP 丢弃：\(error)")
             }
         }
     }
@@ -913,11 +1029,22 @@ final class UDPRelay {
                 if lruKey.flow != flow {
                     retries.removeValue(forKey: lruKey.flow)
                 }
+                if let tracker = lru.explainTracker,
+                   let record = tracker.finish(
+                       failed: tracker.download == 0,
+                       failureReason: tracker.download == 0
+                           ? "UDP 会话数达上限被淘汰，未收到响应"
+                           : nil) {
+                    TrafficStore.append(record)
+                }
                 lru.cancel()
                 logger.log(category: "session-evict",
                            "UDP 会话数达上限 "
                            + "\(maxSessions)，淘汰最久未活跃会话")
             }
+            retry.tracker.noteCandidate(
+                policy: node.name,
+                outboundKind: node.kind.rawValue)
             do {
                 let session = try makeSession(
                     key: key, node: node,
@@ -926,6 +1053,7 @@ final class UDPRelay {
                         .destinationPort,
                     parsed: retry.parsed,
                     segment: retry.segment)
+                session.explainTracker = retry.tracker
                 sessions[key] = session
                 flowIndex[flow] = key
                 retry.generation += 1
@@ -937,6 +1065,8 @@ final class UDPRelay {
                                     retry: retry)
                 return true
             } catch {
+                retry.tracker.noteFailure(
+                    "UDP 会话创建失败（\(node.name)）：\(error)")
                 engine.recordConnectionFailure(
                     node: node.name,
                     host: retry.targetHost)
@@ -997,6 +1127,10 @@ final class UDPRelay {
             retries.removeValue(forKey: flow)
             return
         }
+        retry.tracker.noteFailure(
+            explicitReason.map {
+                "UDP 会话失败（\(step.failed.name)）：\($0)"
+            } ?? "UDP 首响应静默超时（\(step.failed.name)）")
         if explicitReason != nil {
             engine.recordConnectionFailure(
                 node: step.failed.name,
@@ -1013,7 +1147,14 @@ final class UDPRelay {
             retries.removeValue(forKey: flow)
             if explicitReason != nil {
                 removeSession(flow: flow)
+                if let record = retry.tracker.finish(
+                    failed: true, endAt: Date()) {
+                    TrafficStore.append(record)
+                }
             }
+            // 静默超时单候选保留会话：不落盘，
+            // 迟到响应 noteReceived 清失败原因，
+            // 空闲清理时按最终结局落盘。
             logger.log(
                 category: "udp-retry-exhausted",
                 "UDP \(retry.targetHost):"
@@ -1041,6 +1182,10 @@ final class UDPRelay {
             retries.removeValue(forKey: flow)
             bump { $0.unsupportedDropped += 1 }
             markUnsupported(flow)
+            if let record = retry.tracker.finish(
+                failed: true, endAt: Date()) {
+                TrafficStore.append(record)
+            }
         }
     }
 
@@ -1061,6 +1206,27 @@ final class UDPRelay {
         guard let retry = retries[flow] else { return }
         retry.state.noteResponse()
         retries.removeValue(forKey: flow)
+    }
+
+    /// 即时失败记录去重判定（须在 queue 上）：
+    /// 同流 30 秒内只记一条；表有界（1024），
+    /// 满时先清过期、仍满整表清空。
+    private func shouldRecordImmediate(
+        _ flow: FlowKey) -> Bool {
+        let now = Date()
+        if let last = immediateRecordFlows[flow],
+           now.timeIntervalSince(last) < 30 {
+            return false
+        }
+        if immediateRecordFlows.count > 1024 {
+            immediateRecordFlows = immediateRecordFlows
+                .filter { now.timeIntervalSince($0.value) < 30 }
+            if immediateRecordFlows.count > 1024 {
+                immediateRecordFlows.removeAll()
+            }
+        }
+        immediateRecordFlows[flow] = now
+        return true
     }
 
     /// 记录 unsupported 流（有界：超限清空，防洪泛撑爆）。
@@ -1105,6 +1271,8 @@ final class UDPRelay {
                       let session = self.sessions[key],
                       session === holder.session else { return }
                 session.lastActivity = Date()
+                session.explainTracker?.noteReceived(
+                    bytes: payload.count)
                 if !holder.responded {
                     holder.responded = true
                     session.hasRespondedForSmart = true
@@ -1148,6 +1316,13 @@ final class UDPRelay {
                     self.flowIndex.removeValue(forKey: key.flow)
                 }
                 self.retries.removeValue(forKey: key.flow)
+                if let tracker = session.explainTracker,
+                   let record = tracker.finish(
+                       failed: true,
+                       failureReason: "UDP 会话结束（\(node.name)）：\(reason)",
+                       endAt: Date()) {
+                    TrafficStore.append(record)
+                }
                 session.cancel()
                 self.logger.log(category: "session-failed",
                                 "UDP 会话结束 \(node.name) -> \(targetHost):\(targetPort)：\(reason)")
@@ -1326,6 +1501,19 @@ final class UDPRelay {
                 flowIndex.removeValue(forKey: key.flow)
                 retries.removeValue(forKey: key.flow)
             }
+            // 流结束落盘：无响应记失败（原因取
+            // 待报的静默超时/会话失败，无则注明
+            // 未收到响应），有响应记成功；
+            // durationMs 只算到末次活跃。
+            if let tracker = session.explainTracker,
+               let record = tracker.finish(
+                   failed: tracker.download == 0,
+                   failureReason: tracker.download == 0
+                       ? (tracker.pendingFailureReason
+                           ?? "UDP 流结束前未收到响应")
+                       : nil) {
+                TrafficStore.append(record)
+            }
             session.cancel()
         }
         unsupportedFlows = unsupportedFlows.filter {
@@ -1347,6 +1535,9 @@ class UDPSessionBase {
     var lastActivity = Date()
     /// Smart UDP 反馈：是否已收到首响应（queue 上读写）。
     var hasRespondedForSmart = false
+    /// 本流 explain 记录状态（queue 上读写，
+    /// retry 换候选时新会话接同一 tracker）。
+    var explainTracker: UDPFlowExplainTracker?
     let onPayload: (Data) -> Void
     let onFailure: (String) -> Void
 

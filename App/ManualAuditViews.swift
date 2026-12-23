@@ -12,6 +12,10 @@ struct OverrideLayerView: View {
     @State private var loaded = false
     @State private var saved = false
     @State private var showExitConfirm = false
+    /// 生效预览（草稿层合并结果）与保存拦截文案。
+    @State private var previewProfile: Profile?
+    @State private var previewGate: ImportGate.Outcome?
+    @State private var saveMessage: String?
 
     private var isDirty: Bool {
         loadedLayer != nil && layer != loadedLayer
@@ -53,17 +57,23 @@ struct OverrideLayerView: View {
                     OverrideStore.save(layer)
                     loadedLayer = layer
                     saved = true
+                    saveMessage = nil
+                    state.refreshEffectiveProfile()
                 }
             } header: {
                 OrbitSectionHeader(title: "订阅叠加修改层",
                                    systemImage: "square.stack.3d.up.fill",
                                    tint: .purple)
             }
+            previewSection
             Section {
+                if let saveMessage {
+                    Text(saveMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Button(saved && !isDirty ? "已保存" : "保存覆盖层") {
-                    OverrideStore.save(layer)
-                    loadedLayer = layer
-                    saved = true
+                    saveLayer()
                 }
                 .orbitPrimaryButton()
             }
@@ -98,6 +108,93 @@ struct OverrideLayerView: View {
             layer = OverrideStore.load()
             loadedLayer = layer
         }
+        // 草稿变化防抖 300ms 后重算生效预览：
+        // 合并走 AppState.effectivePreview（与隧道
+        // 同一合并函数/同一订阅缓存），预览即保存后
+        // 隧道实际跑的结果。
+        .task(id: layer) {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            let draft = state.effectivePreview(override: layer)
+            var disabled = layer
+            disabled.enabled = false
+            let base = state.effectivePreview(
+                override: disabled)
+            previewProfile = draft.profile
+            previewGate = ImportGate.checkMerged(
+                before: base.text, after: draft.text)
+        }
+    }
+
+    /// 生效预览：合并后节点/组/规则规模与前几条，
+    /// 显示有界（各前 5 条），不整表渲染。
+    @ViewBuilder
+    private var previewSection: some View {
+        Section {
+            if let previewProfile {
+                LabeledContent(
+                    "合并后",
+                    value: "节点 \(previewProfile.proxies.count)"
+                        + " · 策略组 \(previewProfile.groups.count)"
+                        + " · 规则 \(previewProfile.rules.count)")
+                if !previewProfile.rules.isEmpty {
+                    Text("最前面几条规则（覆盖层规则插顶部）：\n"
+                         + previewProfile.rules.prefix(5)
+                            .map(\.raw).joined(separator: "\n"))
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                if let previewGate, previewGate.isBlocked {
+                    Label(previewGate.blockedMessage(
+                            action: "覆盖层保存"),
+                          systemImage: "xmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                } else if let note = previewGate?.warningNote {
+                    Label(note,
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+                Text(isDirty
+                     ? "这是未保存草稿的预览，保存后隧道重启连接即按这份合并结果运行。"
+                     : "这就是隧道重启连接后实际运行的合并结果（基础配置 + 模块 + 覆盖层 + 订阅缓存节点）。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("计算生效预览…").font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            OrbitSectionHeader(title: "生效预览",
+                               systemImage: "eye",
+                               tint: .purple)
+        }
+    }
+
+    /// 保存前差分校验：覆盖层新引入的错误带行号
+    /// 拦截不落盘（行号以合并后配置为准），
+    /// 警告放行并提醒；保存后刷新全局生效预览。
+    private func saveLayer() {
+        let draft = state.effectivePreview(override: layer)
+        var disabled = layer
+        disabled.enabled = false
+        let base = state.effectivePreview(override: disabled)
+        let gate = ImportGate.checkMerged(
+            before: base.text, after: draft.text)
+        if gate.isBlocked {
+            saveMessage = gate.blockedMessage(
+                action: "覆盖层保存")
+            state.log(saveMessage ?? "")
+            return
+        }
+        OverrideStore.save(layer)
+        loadedLayer = layer
+        saved = true
+        saveMessage = gate.warningNote
+        state.refreshEffectiveProfile()
     }
 
     private func editorSection(title: String,

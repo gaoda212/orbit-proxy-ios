@@ -845,6 +845,15 @@ async fn h2_open_udp(
 
 const ANYTLS_DEFAULT_SCHEME: &str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
 const ANYTLS_MAX_STREAMS: usize = 64;
+/// 每流事件队列上限（块）：慢消费者时读泵 await 背压
+/// 整个 session，不无界积压（隧道 ~50MB 预算）。
+const ANYTLS_STREAM_QUEUE: usize = 64;
+/// 全局 pooled session 总量上限（跨节点 key）；超限
+/// 新建非 pooled session，连接语义不变、流结束即关。
+const ANYTLS_MAX_POOLED: usize = 16;
+/// 服务端 padding scheme 缓存 key 上限；满时清表
+/// （后续会话回落默认 scheme 并重新学习）。
+const ANYTLS_MAX_SCHEMES: usize = 16;
 
 #[derive(Clone, Debug)]
 enum SchemeSegment {
@@ -1100,7 +1109,7 @@ impl AnytlsWriter {
 
 struct AnytlsSession {
     writer: Arc<tokio::sync::Mutex<AnytlsWriter>>,
-    streams: Mutex<HashMap<u32, mpsc::UnboundedSender<AnytlsMsg>>>,
+    streams: Mutex<HashMap<u32, mpsc::Sender<AnytlsMsg>>>,
     next_id: AtomicU32,
     closed: AtomicBool,
     last_used: Mutex<Instant>,
@@ -1185,6 +1194,7 @@ impl AnytlsSession {
                     if let Some(list) = map.get_mut(&session.key) {
                         list.retain(|s| !Arc::ptr_eq(s, &session));
                     }
+                    anytls_pool_cleanup(map);
                 }
             }
         });
@@ -1197,7 +1207,9 @@ impl AnytlsSession {
         let streams: Vec<_> =
             self.streams.lock().unwrap().drain().map(|(_, tx)| tx).collect();
         for tx in streams {
-            let _ = tx.send(AnytlsMsg::Eof);
+            // 同步上下文 try_send：队列满时丢弃终局事件，
+            // sender 已摘除，消费者排空后得通道关闭=EOF。
+            let _ = tx.try_send(AnytlsMsg::Eof);
         }
     }
     fn shutdown_write(&self) {
@@ -1219,7 +1231,7 @@ impl AnytlsSession {
         let streams: Vec<_> =
             self.streams.lock().unwrap().drain().map(|(_, tx)| tx).collect();
         for tx in streams {
-            let _ = tx.send(AnytlsMsg::Error(error.to_string()));
+            let _ = tx.try_send(AnytlsMsg::Error(error.to_string()));
         }
     }
 }
@@ -1304,28 +1316,35 @@ async fn anytls_new_session(
                     // SYNACK：带 data = 打开失败原因。
                     if payload.is_empty() {
                         if let Some(tx) = tx {
-                            let _ = tx.send(AnytlsMsg::Open);
+                            let _ = tx.send(AnytlsMsg::Open).await;
                         }
                     } else if let Some(tx) = tx {
-                        let _ = tx.send(AnytlsMsg::Error(format!(
-                            "anytls 打开流失败：{}",
-                            String::from_utf8_lossy(&payload)
-                        )));
+                        let _ = tx
+                            .send(AnytlsMsg::Error(format!(
+                                "anytls 打开流失败：{}",
+                                String::from_utf8_lossy(&payload)
+                            )))
+                            .await;
                     }
                 }
                 2 => {
                     if let Some(tx) = tx {
-                        let _ = tx.send(AnytlsMsg::Open);
+                        // 有界队列 await：慢消费者背压读泵
+                        // （同 SS mux 头阻塞语义），不无界堆积。
+                        let _ = tx.send(AnytlsMsg::Open).await;
                         if !payload.is_empty() {
                             let _ = tx
-                                .send(AnytlsMsg::Data(Bytes::from(payload)));
+                                .send(AnytlsMsg::Data(Bytes::from(payload)))
+                                .await;
                         }
                     }
                 }
                 3 => {
                     if let Some(tx) = tx {
-                        let _ = tx.send(AnytlsMsg::Eof);
+                        let _ = tx.try_send(AnytlsMsg::Eof);
                     }
+                    // unregister 摘 sender：Eof 被满队列丢弃
+                    // 时消费者排空后仍得 EOF，不挂死。
                     reader_session.unregister(sid);
                 }
                 8 => {
@@ -1347,9 +1366,14 @@ async fn anytls_new_session(
                     if let Ok(text) = String::from_utf8(payload) {
                         if let Some(scheme) = PaddingScheme::parse(&text) {
                             let mut guard = ANYTLS_SCHEMES.lock().unwrap();
-                            guard
-                                .get_or_insert_with(HashMap::new)
-                                .insert(reader_session.key.clone(), scheme);
+                            let map =
+                                guard.get_or_insert_with(HashMap::new);
+                            if map.len() >= ANYTLS_MAX_SCHEMES
+                                && !map.contains_key(&reader_session.key)
+                            {
+                                map.clear();
+                            }
+                            map.insert(reader_session.key.clone(), scheme);
                         }
                     }
                 }
@@ -1363,7 +1387,7 @@ async fn anytls_new_session(
 struct AnytlsStream {
     session: Arc<AnytlsSession>,
     stream_id: u32,
-    rx: mpsc::UnboundedReceiver<AnytlsMsg>,
+    rx: mpsc::Receiver<AnytlsMsg>,
     queue: VecDeque<Bytes>,
     opened: bool,
     finished: bool,
@@ -1398,7 +1422,7 @@ impl AnytlsStream {
             return Err("anytls 会话流数达上限 64".into());
         }
         let stream_id = session.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(ANYTLS_STREAM_QUEUE);
         session.streams.lock().unwrap().insert(stream_id, tx);
         *session.last_used.lock().unwrap() = Instant::now();
         // 首个流带 settings（packet 1 整形批次）。
@@ -1551,33 +1575,50 @@ impl ChunkWriteHalf for AnytlsWriteHalf {
     }
 }
 
+fn anytls_pool_cleanup(
+    map: &mut HashMap<String, Vec<Arc<AnytlsSession>>>,
+) {
+    for list in map.values_mut() {
+        list.retain(|s| !s.is_closed());
+    }
+    map.retain(|_, list| !list.is_empty());
+}
+
+fn anytls_pool_total(
+    map: &HashMap<String, Vec<Arc<AnytlsSession>>>,
+) -> usize {
+    map.values().map(|list| list.len()).sum()
+}
+
 async fn anytls_acquire_session(
     cfg: &NodeConfig,
 ) -> Result<Arc<AnytlsSession>, String> {
     if cfg.reuse {
         let key = anytls_key(cfg);
+        let pooled_room;
         {
             let mut guard = ANYTLS_POOL.lock().unwrap();
-            if let Some(list) =
-                guard.get_or_insert_with(HashMap::new).get_mut(&key)
-            {
-                list.retain(|s| !s.is_closed());
-                if let Some(session) = list
-                    .iter()
+            let map = guard.get_or_insert_with(HashMap::new);
+            anytls_pool_cleanup(map);
+            if let Some(session) = map.get(&key).and_then(|list| {
+                list.iter()
                     .find(|s| s.stream_count() < ANYTLS_MAX_STREAMS)
                     .cloned()
-                {
-                    return Ok(session);
-                }
+            }) {
+                return Ok(session);
+            }
+            pooled_room = anytls_pool_total(map) < ANYTLS_MAX_POOLED;
+        }
+        // 池满：非 pooled 新建（流结束即关），不拒绝连接。
+        let session = anytls_new_session(cfg, pooled_room).await?;
+        if pooled_room {
+            let mut guard = ANYTLS_POOL.lock().unwrap();
+            let map = guard.get_or_insert_with(HashMap::new);
+            anytls_pool_cleanup(map);
+            if anytls_pool_total(map) < ANYTLS_MAX_POOLED {
+                map.entry(key).or_default().push(session.clone());
             }
         }
-        let session = anytls_new_session(cfg, true).await?;
-        let mut guard = ANYTLS_POOL.lock().unwrap();
-        guard
-            .get_or_insert_with(HashMap::new)
-            .entry(key)
-            .or_default()
-            .push(session.clone());
         Ok(session)
     } else {
         anytls_new_session(cfg, false).await
@@ -1600,12 +1641,15 @@ async fn anytls_connect(
                 let fresh = anytls_new_session(cfg, true).await?;
                 {
                     let mut guard = ANYTLS_POOL.lock().unwrap();
-                    if let Some(list) = guard
-                        .get_or_insert_with(HashMap::new)
-                        .get_mut(&anytls_key(cfg))
-                    {
+                    let map = guard.get_or_insert_with(HashMap::new);
+                    if let Some(list) = map.get_mut(&anytls_key(cfg)) {
                         list.retain(|s| !Arc::ptr_eq(s, &session));
-                        list.push(fresh.clone());
+                    }
+                    anytls_pool_cleanup(map);
+                    if anytls_pool_total(map) < ANYTLS_MAX_POOLED {
+                        map.entry(anytls_key(cfg))
+                            .or_default()
+                            .push(fresh.clone());
                     }
                 }
                 AnytlsStream::open(fresh, cfg, host, port).await?

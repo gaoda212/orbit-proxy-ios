@@ -382,9 +382,12 @@ struct HomeView: View {
                     return try? String(contentsOf: url, encoding: .utf8)
                 }.value
                 if let text {
-                    state.replaceProfileText(
+                    let result = state.replaceProfileText(
                         text, snapshotLabel: "文件导入前")
-                    importMessage = "已导入并保存：\(url.lastPathComponent)"
+                    importMessage = result.applied
+                        ? "已导入并保存：\(url.lastPathComponent)"
+                            + (result.message.map { "\n" + $0 } ?? "")
+                        : (result.message ?? "导入失败。")
                 } else {
                     importMessage = "导入失败：无法以 UTF-8 读取该文件。"
                 }

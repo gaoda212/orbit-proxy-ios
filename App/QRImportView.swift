@@ -18,6 +18,7 @@ import UIKit
 /// 扫到/粘贴文本的分类结果。
 enum QRImportPayload: Equatable {
     case nodes([ProxyNode], raw: String)
+    case profileText(String)
     case subscriptionURL(String)
     case moduleURL(String)
     case managedProfileURL(String)
@@ -27,6 +28,7 @@ enum QRImportPayload: Equatable {
         switch self {
         case .nodes(let nodes, _):
             return nodes.count == 1 ? "节点分享链接" : "\(nodes.count) 个节点"
+        case .profileText: return "整份配置文件"
         case .subscriptionURL: return "订阅链接"
         case .moduleURL: return "模块链接（.sgmodule）"
         case .managedProfileURL: return "托管配置链接（.conf）"
@@ -44,6 +46,9 @@ enum QRImportPayload: Equatable {
                 return "\(node.name)（\(node.kind.rawValue)\(host)）"
             }.joined(separator: "\n")
                 + (nodes.count > 8 ? "\n…共 \(nodes.count) 个" : "")
+        case .profileText(let text):
+            // 只报行数不回显原文（里面有节点密码）。
+            return "共 \(text.components(separatedBy: "\n").count) 行，导入将覆盖当前配置（导入前自动留快照）"
         case .subscriptionURL(let url),
              .moduleURL(let url),
              .managedProfileURL(let url):
@@ -89,6 +94,13 @@ enum QRImportClassifier {
                 return .managedProfileURL(trimmed)
             }
             return .subscriptionURL(trimmed)
+        }
+        // 整份段落配置：走整份导入闸口，不按节点解析。
+        let lower = trimmed.lowercased()
+        if lower.contains("[proxy]") || lower.contains("[general]")
+            || lower.contains("[rule]")
+            || lower.contains("[proxy group]") {
+            return .profileText(trimmed)
         }
         // 整段订阅文本（base64 / 多行 URI / Surge 节点行 / Clash YAML）。
         let nodes = NodeURI.parseSubscription(text: trimmed)
@@ -309,7 +321,25 @@ struct QRImportView: View {
             }
             .padding(.vertical, 4)
 
+            if case .profileText(let text) = payload {
+                profileGateLabel(text: text)
+            }
+
             switch payload {
+            case .profileText(let text):
+                Button {
+                    let result = state.replaceProfileText(
+                        text, snapshotLabel: "扫码导入前")
+                    resultMessage = result.applied
+                        ? "已导入整份配置（覆盖当前配置，导入前已留快照）。"
+                            + (result.message.map { "\n" + $0 } ?? "")
+                        : (result.message ?? "导入失败。")
+                } label: {
+                    Label("导入并覆盖当前配置",
+                          systemImage: "square.and.arrow.down")
+                }
+                .orbitPrimaryButton()
+                .disabled(ImportGate.check(text: text).isBlocked)
             case .nodes(_, let raw):
                 Button {
                     resultMessage = state.importNodes(fromText: raw)
@@ -367,6 +397,30 @@ struct QRImportView: View {
             OrbitSectionHeader(title: "识别结果",
                                systemImage: "text.viewfinder",
                                tint: .teal)
+        }
+    }
+
+    /// 整份配置先过导入闸口并把行号问题摆在导入
+    /// 按钮上方：有错误直接禁用按钮，不等点了才
+    /// 发现被拦（AppState 侧还会再校验一次）。
+    @ViewBuilder
+    private func profileGateLabel(text: String) -> some View {
+        let gate = ImportGate.check(text: text)
+        if gate.isBlocked {
+            Label(gate.blockedMessage(action: "扫码导入"),
+                  systemImage: "xmark.circle.fill")
+                .font(.footnote)
+                .foregroundStyle(OrbitTheme.danger)
+        } else if let note = gate.warningNote {
+            Label(note,
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.footnote)
+                .foregroundStyle(OrbitTheme.warning)
+        } else {
+            Label("校验通过，没有发现明显错误",
+                  systemImage: "checkmark.circle.fill")
+                .font(.footnote)
+                .foregroundStyle(OrbitTheme.success)
         }
     }
 

@@ -399,8 +399,8 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
         }
     }
     // underlying-proxy：WG 数据报经前置 UDP 中继面
-    // （socks5/ss/ssr，direct 为接口绑定直连）；其余前置
-    // 无 UDP 中继面，明确报错，不静默直连 endpoint。
+    // （socks5/ss/ssr/WARP，direct 为接口绑定直连）；
+    // 其余前置无 UDP 中继面，明确报错，不静默直连。
     if let Some(underlying) = &cfg.underlying {
         use crate::config::ProtocolKind;
         if !matches!(
@@ -409,9 +409,10 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
                 | ProtocolKind::Ss
                 | ProtocolKind::Ssr
                 | ProtocolKind::Direct
-        ) {
+        ) && !underlying.is_warp()
+        {
             return Err(format!(
-                "wireguard underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr 前置），不静默直连",
+                "wireguard underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/WARP 前置），不静默直连",
                 underlying.protocol
             ));
         }
@@ -2874,7 +2875,35 @@ impl WgEngine {
         self.poll_stack().await;
     }
 
-    /// 引擎主循环：命令 + 各 peer UDP 接收 + 250ms tick。
+    /// 自适应 tick 间隔：有栈连接/probe/DNS/排队包/
+    /// 握手 pending 时 250ms（TCP 重传与握手重试粒度
+    /// 不变）；仅会话/keepalive/listen 时 1s（keepalive
+    /// 与 rekey 均为秒级）；完全空闲 2s。命令与入站包
+    /// 仍经 select 立即唤醒，不受 tick 间隔影响。
+    fn tick_interval(&self) -> Duration {
+        let active = !self.stack.is_empty()
+            || !self.probes.is_empty()
+            || !self.dns_pending.is_empty()
+            || !self.udp_peer_flows.is_empty()
+            || self.peers.iter().any(|peer| {
+                !peer.queued.is_empty()
+                    || peer.crypto.pending_age_secs().is_some()
+            });
+        if active {
+            return Duration::from_millis(250);
+        }
+        let warm = self.listen_socket.is_some()
+            || self.peers.iter().any(|peer| {
+                peer.keepalive > 0 || peer.crypto.has_session()
+            });
+        if warm {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(2)
+        }
+    }
+
+    /// 引擎主循环：命令 + 各 peer UDP 接收 + 自适应 tick。
     pub async fn run(mut self, mut cmd_rx: mpsc::Receiver<WgCmd>) {
         let (inbound_tx, mut inbound_rx) = mpsc::channel::<WgCmd>(256);
         self.inbound_tx = Some(inbound_tx);
@@ -2919,9 +2948,8 @@ impl WgEngine {
                 self.initiate_handshake(idx).await;
             }
         }
-        let mut ticker =
-            tokio::time::interval(Duration::from_millis(250));
         loop {
+            let tick_after = self.tick_interval();
             // 收集各 peer socket 以便 select 接收。
             let sockets: Vec<Option<PeerSocket>> =
                 self.peers.iter().map(|p| p.socket.clone()).collect();
@@ -3030,7 +3058,7 @@ impl WgEngine {
                         _ => {}
                     }
                 }
-                _ = ticker.tick() => {
+                _ = tokio::time::sleep(tick_after) => {
                     self.tick().await;
                 }
                 received = recv_any(sockets) => {

@@ -218,10 +218,15 @@ struct ProfileView: View {
                     return try? String(contentsOf: url, encoding: .utf8)
                 }.value
                 if let text {
-                    state.replaceProfileText(
+                    let result = state.replaceProfileText(
                         text, snapshotLabel: "文件导入前")
-                    state.log("已导入配置文件 \(url.lastPathComponent)")
-                    importMessage = "已导入并保存：\(url.lastPathComponent)"
+                    if result.applied {
+                        state.log("已导入配置文件 \(url.lastPathComponent)")
+                    }
+                    importMessage = result.applied
+                        ? "已导入并保存：\(url.lastPathComponent)"
+                            + (result.message.map { "\n" + $0 } ?? "")
+                        : (result.message ?? "导入失败。")
                 } else {
                     importMessage = "导入失败：无法以 UTF-8 读取该文件。"
                 }
@@ -753,7 +758,9 @@ struct ProfileView: View {
             }
             Spacer()
             OrbitCapsuleButton(title: "恢复") {
-                state.restoreSnapshot(snapshot)
+                if let note = state.restoreSnapshot(snapshot) {
+                    importMessage = note
+                }
             }
         }
         .frame(minHeight: OrbitButtonMetrics.iconHitSize)
@@ -818,10 +825,15 @@ struct ProfileView: View {
             .buttonStyle(.plain)
             Button {
                 if let text = UIPasteboard.general.string, !text.isEmpty {
-                    state.replaceProfileText(
+                    let result = state.replaceProfileText(
                         text, snapshotLabel: "剪贴板导入前")
-                    state.log("已从剪贴板导入配置")
-                    importMessage = "已从剪贴板导入并保存。"
+                    if result.applied {
+                        state.log("已从剪贴板导入配置")
+                    }
+                    importMessage = result.applied
+                        ? "已从剪贴板导入并保存。"
+                            + (result.message.map { "\n" + $0 } ?? "")
+                        : (result.message ?? "导入失败。")
                 } else {
                     importMessage = "剪贴板里没有文本。"
                 }
@@ -1492,6 +1504,7 @@ struct ContentEditView: View {
 struct SnapshotListView: View {
     @EnvironmentObject var state: AppState
     @State private var restoring: ProfileSnapshot?
+    @State private var restoreNote: String?
 
     var body: some View {
         List {
@@ -1537,12 +1550,21 @@ struct SnapshotListView: View {
                                 set: { if !$0 { restoring = nil } }),
                             titleVisibility: .visible) {
             Button("恢复快照", role: .destructive) {
-                if let restoring { state.restoreSnapshot(restoring) }
+                if let restoring {
+                    restoreNote = state.restoreSnapshot(restoring)
+                }
                 restoring = nil
             }
             Button("取消", role: .cancel) { restoring = nil }
         } message: {
             Text("当前配置将被快照内容覆盖；恢复前会自动留一份新快照，可再恢复回来。运行中的隧道需重启连接生效。")
+        }
+        .alert("提示", isPresented: Binding(
+            get: { restoreNote != nil },
+            set: { if !$0 { restoreNote = nil } })) {
+            Button("好", role: .cancel) { restoreNote = nil }
+        } message: {
+            Text(restoreNote ?? "")
         }
     }
 }
@@ -1561,6 +1583,7 @@ struct ProfileEditView: View {
     @State private var showDiscardConfirm = false
     @State private var showExitConfirm = false
     @State private var scrollToLine: Int?
+    @State private var saveBlockedMessage: String?
 
     private var isDirty: Bool { draft != state.profileText }
     /// 校验结果缓存：打字时防抖 250ms 后解析一次。
@@ -1575,8 +1598,15 @@ struct ProfileEditView: View {
     private func revalidate() {
         let result = SurgeParser.parse(draft)
         draftIssues = result.issues
-        draftErrorCount = result.issues.lazy
-            .filter { $0.level == .error }.count
+        // 错误计数含导入闸口（ImportValidator）：
+        // 保存确认与拦截判定同一口径，不出现界面说
+        // 校验通过、保存却被拦。
+        let gateErrors = ImportGate.check(text: draft)
+            .errors.count
+        draftErrorCount = max(
+            result.issues.lazy
+                .filter { $0.level == .error }.count,
+            gateErrors)
         draftLineCount = 1 + draft.utf8.lazy.filter { $0 == 10 }.count
     }
 
@@ -1736,7 +1766,9 @@ struct ProfileEditView: View {
         }
         .confirmationDialog("配置仍有 \(draftErrorCount) 个错误，仍要保存？",
                             isPresented: $showSaveWithErrors, titleVisibility: .visible) {
-            Button("仍要保存", role: .destructive) { save() }
+            Button("仍要保存", role: .destructive) {
+                save(allowErrors: true)
+            }
             Button("取消", role: .cancel) {}
         } message: {
             Text("保存后隧道将按这份配置运行，出错的行会被跳过。")
@@ -1752,10 +1784,28 @@ struct ProfileEditView: View {
             Button("放弃修改", role: .destructive) { dismiss() }
             Button("继续编辑", role: .cancel) {}
         }
+        .alert("保存被拦下", isPresented: Binding(
+            get: { saveBlockedMessage != nil },
+            set: { if !$0 { saveBlockedMessage = nil } })) {
+            Button("好", role: .cancel) {
+                saveBlockedMessage = nil
+            }
+        } message: {
+            Text(saveBlockedMessage ?? "")
+        }
     }
 
-    private func save() {
-        state.replaceProfileText(draft, snapshotLabel: "编辑配置前")
+    private func save(allowErrors: Bool = false) {
+        let result = state.replaceProfileText(
+            draft, snapshotLabel: "编辑配置前",
+            allowErrors: allowErrors)
+        guard result.applied else {
+            // 被导入闸口拦下：留在编辑页报行号，
+            // 不假装保存成功退出。
+            saveBlockedMessage = result.message
+                ?? "保存被校验拦下，配置未改动。"
+            return
+        }
         state.log("配置已保存（\(draftErrorCount) 个错误）")
         dismiss()
     }
@@ -2350,13 +2400,17 @@ struct ProfileURLImportView: View {
             let text = try await RemoteResources.downloadText(
                 urlString: urlText.trimmingCharacters(
                     in: .whitespacesAndNewlines))
-            let errors = SurgeParser.parse(text).issues
-                .filter { $0.level == .error }.count
-            state.replaceProfileText(text, snapshotLabel: "URL 导入前")
-            state.log("已从 URL 导入配置（\(errors) 个错误）")
-            resultMessage = errors == 0
-                ? "导入成功，校验通过。"
-                : "已导入，但有 \(errors) 个校验错误，请到配置页查看校验报告。"
+            // 导入闸口在 replaceProfileText 内：
+            // 错误带行号拦截不覆盖，警告随文案提醒。
+            let result = state.replaceProfileText(
+                text, snapshotLabel: "URL 导入前")
+            if result.applied {
+                state.log("已从 URL 导入配置")
+                resultMessage = "导入成功，校验通过。"
+                    + (result.message.map { "\n" + $0 } ?? "")
+            } else {
+                resultMessage = result.message ?? "导入失败。"
+            }
         } catch {
             resultMessage = "拉取失败：\(error.localizedDescription)"
         }

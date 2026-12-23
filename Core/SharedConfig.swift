@@ -535,7 +535,28 @@ public enum SharedConfig {
         }
     }
 
-    /// 基础配置 + 启用模块的生效文本（Tunnel/App 共用）。
+    /// 生效配置合并的唯一实现：基础文本展开
+    /// #!include → 启用模块依次合并 → 订阅叠加修改层
+    /// （OverrideLayer）叠加。Tunnel 实际运行、App
+    /// 预览（AppState.reparse / 覆盖层预览）都走这里，
+    /// 只差数据源（存储现读 vs 内存/草稿），合并顺序
+    /// 与函数不再各写一份——此前 App 预览漏叠加层，
+    /// 看到的节点/规则与隧道实际跑的不一致。
+    public static func effectiveProfileText(
+        base: String, library: ProfileLibrary?,
+        modules: [InstalledModule], override: OverrideLayer
+    ) -> (text: String, warnings: [String]) {
+        let expanded = ProfileInclude.expand(
+            base, library: library)
+        let withModules = ModuleStore.effectiveProfileText(
+            base: expanded, modules: modules)
+        return (OverrideStore.apply(override,
+                                    to: withModules.text),
+                withModules.warnings)
+    }
+
+    /// 基础配置 + 启用模块 + 叠加层的生效文本
+    /// （Tunnel/App 共用，数据源为共享存储现读）。
     public static func effectiveProfileText() -> String {
         // Tunnel 侧损坏恢复：profileText 损坏/不可用但
         // 配置库激活配置完好时用后者，不带着空引擎启动，
@@ -551,12 +572,10 @@ public enum SharedConfig {
         } else {
             base = stored ?? ""
         }
-        let expanded = ProfileInclude.expand(
-            base, library: library)
-        let withModules = ModuleStore.effectiveProfileText(
-            base: expanded, modules: loadModules()).text
-        return OverrideStore.apply(OverrideStore.load(),
-                                   to: withModules)
+        return effectiveProfileText(
+            base: base, library: library,
+            modules: loadModules(),
+            override: OverrideStore.load()).text
     }
 
     /// Tailscale 身份持久化（多实例隔离）：身份按

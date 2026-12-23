@@ -140,7 +140,9 @@ public struct DecisionDetail: Equatable, Sendable {
         failed: Bool = false,
         requestBodyPreview: String? = nil,
         responseBodyPreview: String? = nil,
-        failureReason: String? = nil) -> TrafficRecord {
+        failureReason: String? = nil,
+        dnsResultOverride: String? = nil,
+        durationMsOverride: Int? = nil) -> TrafficRecord {
         var chain = policyChain
         if chain.last != policy {
             if chain.count > 1 {
@@ -160,14 +162,133 @@ public struct DecisionDetail: Equatable, Sendable {
             rulePolicy: rulePolicy, policyChain: chain,
             outboundKind: actualKind ?? outboundKind,
             alwaysCapture: alwaysCapture,
-            dnsResult: dnsResult,
+            // dnsResultOverride：DNS 请求以实际应答
+            // 摘要为准（答案/rcode），不用决策时缓存
+            // 摘要；两者都不为记录额外触发解析。
+            dnsResult: dnsResultOverride ?? dnsResult,
             failureReason: failureReason ?? (failed
                 ? (download == 0
                     ? "建连/转发失败，无下载数据"
                     : "转发中途异常中断")
                 : nil),
-            durationMs: max(0, Int(
+            // durationMsOverride：UDP 流以首包→末次
+            // 活跃计时，不把空闲清理等待（120 秒）
+            // 算进耗时；缺省为记录时刻-开始时刻。
+            durationMs: durationMsOverride.map {
+                min(max(0, $0), 86_400_000)
+            } ?? max(0, Int(
                 Date().timeIntervalSince(time) * 1000)))
+    }
+}
+
+/// 一条 UDP 流的 explain 记录状态（TUN 中继与
+/// SOCKS5 UDP ASSOCIATE 共用）：首包决策时创建，
+/// 逐数据报只累加字节数与末次活跃（不逐包落盘、
+/// 不逐包决策），流结束（空闲清理/显式失败/
+/// 候选耗尽/淘汰/隧道停止）时 finish 一次产出
+/// TrafficRecord，dnsResult/failureReason/
+/// durationMs 三字段齐全（成功时 failureReason
+/// 为 nil，与 TCP 口径一致）。finish 幂等：重复
+/// 调用返回 nil，一条流只记一条。状态仅含详情
+/// 字段与计数，单流常驻远小于 1KB；流数由各
+/// 中继的会话上限（256）封顶，内存有界。
+/// 线程：调用方串行化（UDPRelay 的 queue /
+/// UDPAssociation 的 lock），本类不自带锁。
+public final class UDPFlowExplainTracker {
+    public let detail: DecisionDetail
+    public let host: String
+    public let port: Int
+    public let startedAt: Date
+    public private(set) var policy: String
+    public private(set) var outboundKind: String
+    public private(set) var upload: Int64 = 0
+    public private(set) var download: Int64 = 0
+    public private(set) var lastActivityAt: Date
+    public private(set) var responded = false
+    /// 最近一次候选失败/静默超时原因；收到响应
+    /// 后清空（最终成功不误报失败原因）。
+    public private(set) var pendingFailureReason: String?
+    private var finished = false
+
+    public init(detail: DecisionDetail, host: String,
+                port: Int, policy: String,
+                outboundKind: String,
+                startedAt: Date = Date()) {
+        self.detail = detail
+        self.host = host
+        self.port = port
+        self.policy = policy
+        self.outboundKind = outboundKind
+        self.startedAt = startedAt
+        self.lastActivityAt = startedAt
+    }
+
+    /// 客户端数据报发出（重放的未确认数据报不
+    /// 重复计数，调用方只在新数据报时调用）。
+    public func noteSent(bytes: Int, at: Date = Date()) {
+        guard !finished, bytes > 0 else { return }
+        upload = TrafficStore.saturatingAdd(
+            upload, Int64(bytes))
+        if at > lastActivityAt { lastActivityAt = at }
+    }
+
+    /// 上游响应数据报到达：确认流可用，清待报
+    /// 失败原因。
+    public func noteReceived(bytes: Int,
+                             at: Date = Date()) {
+        guard !finished, bytes > 0 else { return }
+        download = TrafficStore.saturatingAdd(
+            download, Int64(bytes))
+        responded = true
+        pendingFailureReason = nil
+        if at > lastActivityAt { lastActivityAt = at }
+    }
+
+    /// 候选切换（smart retry 换节点）：记录最终
+    /// 实际出站，策略链尾由 makeRecord 校正。
+    public func noteCandidate(policy: String,
+                              outboundKind: String) {
+        guard !finished else { return }
+        self.policy = policy
+        self.outboundKind = outboundKind
+    }
+
+    /// 候选显式失败/静默超时：先记原因，流最终
+    /// 失败时如实写入 failureReason；后续候选
+    /// 成功收到响应则清空。
+    public func noteFailure(_ reason: String) {
+        guard !finished else { return }
+        pendingFailureReason = String(reason.prefix(256))
+    }
+
+    /// 流结束产出记录（只产出一次）。failed 为
+    /// nil 时按「无下载且有待报失败原因」判定；
+    /// durationMs 为首包→末次活跃（不含空闲
+    /// 清理等待），立即失败的流传 endAt=now。
+    public func finish(failed: Bool? = nil,
+                       failureReason: String? = nil,
+                       endAt: Date? = nil) -> TrafficRecord? {
+        guard !finished else { return nil }
+        finished = true
+        let isFailed = failed
+            ?? (download == 0
+                && (failureReason != nil
+                    || pendingFailureReason != nil))
+        let end = endAt ?? lastActivityAt
+        let duration = max(0, Int(
+            end.timeIntervalSince(startedAt) * 1000))
+        return detail.makeRecord(
+            time: startedAt, host: host, port: port,
+            policy: policy, outboundKind: outboundKind,
+            upload: upload, download: download,
+            failed: isFailed,
+            failureReason: isFailed
+                ? (failureReason ?? pendingFailureReason
+                    ?? (download == 0
+                        ? "UDP 转发失败，无响应数据"
+                        : "UDP 转发中途异常中断"))
+                : nil,
+            durationMsOverride: duration)
     }
 }
 
@@ -463,7 +584,10 @@ public final class RuleEngine: @unchecked Sendable {
     /// 无库提示是否已打过：只提示一次，注入/更换库后重置，避免刷屏。
     private var didLogMissingGeoIP = false
     /// URL-REGEX 编译缓存（pattern -> 正则，nil 为不安全/无效）。
+    /// 上限 256，满时整体清空（pattern 来自规则集，
+    /// 重编译语义不变；防远程规则集轮换无界累积）。
     private var regexCache: [String: NSRegularExpression?] = [:]
+    static let regexCacheLimit = 256
     /// Profile 世代号：每次 update 递增，供调用方以
     /// 世代号判缓存失效（免整份 Profile 等值比较）。
     private var _profileGeneration = 0
@@ -2374,6 +2498,9 @@ public final class RuleEngine: @unchecked Sendable {
     private func compiledRegex(_ pattern: String) -> NSRegularExpression? {
         if let cached = regexCache[pattern] { return cached }
         let compiled = RegexSafety.compile(pattern)
+        if regexCache.count >= Self.regexCacheLimit {
+            regexCache.removeAll()
+        }
         regexCache[pattern] = compiled
         return compiled
     }

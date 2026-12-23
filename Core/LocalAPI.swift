@@ -156,10 +156,19 @@ public enum LocalAPI {
                     "error": "段落不存在或只读"])
             }
             let check = SurgeParser.parse(updated)
-            if check.issues.contains(where: { $0.level == .error }) {
+            // 与 App 导入入口同一校验器差分复核：
+            // 新引入的错误带行号拒绝写入。
+            let gate = ImportGate.checkMerged(
+                before: text, after: updated)
+            if check.issues.contains(where: { $0.level == .error })
+                || gate.isBlocked {
                 return .init(status: 400, json: [
                     "error": "段落校验失败",
-                    "issues": check.issues.map(\.message),
+                    "issues": check.issues.map {
+                        $0.line > 0
+                            ? "第 \($0.line) 行：\($0.message)"
+                            : $0.message
+                    } + gate.errors.map(\.plainText),
                 ])
             }
             SharedConfig.saveProfileText(updated)

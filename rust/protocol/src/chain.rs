@@ -4,10 +4,11 @@
 //! TCP 类协议（Snell / VLESS REALITY / TrustTunnel H2）
 //! 建连时先经前置节点连到目标 host:port，再在该字节流上
 //! 做自身握手。前置支持 socks5 / http CONNECT / snell /
-//! vless-reality / trusttunnel，嵌套深度上限 4 防环。
-//! QUIC 主节点带 underlying 时 UDP 数据报经 socks5/ss/ssr
-//! 前置中继（open_udp_relay_socket）；其余前置配置校验/
-//! 建连明确报错，不静默直连。
+//! vless-reality / trusttunnel / masque（通用 CONNECT 与
+//! WARP CONNECT-IP 内层 TCP），嵌套深度上限 4 防环。
+//! QUIC 主节点带 underlying 时 UDP 数据报经 socks5/ss/ssr/
+//! WARP 前置中继（open_udp_relay_socket）；其余前置配置
+//! 校验/建连明确报错，不静默直连。
 
 use std::future::Future;
 use std::sync::Arc;
@@ -192,13 +193,32 @@ pub(crate) async fn connect_via(
             crate::legacy_pump::connect(via, target_host, target_port)
                 .await
         }
+        ProtocolKind::Masque => {
+            // WARP：CONNECT-IP 内层 TCP 会话（共享引擎）；
+            // 通用：classic CONNECT 隧道。两者失败原因
+            // 均带「前置」供 Swift 换组内下一成员重试。
+            if via.is_warp() {
+                crate::warp::connect_tcp_stream(
+                    via,
+                    target_host,
+                    target_port,
+                )
+                .await
+            } else {
+                crate::masque::connect_stream(
+                    via,
+                    target_host,
+                    target_port,
+                )
+                .await
+            }
+        }
         ProtocolKind::Hysteria2
         | ProtocolKind::Tuic
         | ProtocolKind::Shadowquic
-        | ProtocolKind::Masque
         | ProtocolKind::Wireguard
         | ProtocolKind::Tailscale => Err(
-            "underlying-proxy 前置为 QUIC/WireGuard/Tailscale 协议时链式 TCP 未实现"
+            "underlying-proxy 前置为 hy2/tuic/shadowquic/WireGuard/Tailscale 时链式 TCP 未实现（masque 通用/WARP 前置可用）"
                 .into(),
         ),
     }
@@ -688,7 +708,8 @@ impl<R: ChunkReadHalf, W: ChunkWriteHalf> AsyncWrite
 // underlying-proxy 时，QUIC 的 UDP 数据报经前置节点中继，
 // 而不是静默直连。已实现前置：
 // - socks5：UDP ASSOCIATE（RFC 1928），控制连接保活；
-// - ss / ssr：复用 SS UDP 会话（ssr 含 auth_aes128 形态）。
+// - ss / ssr：复用 SS UDP 会话（ssr 含 auth_aes128 形态）；
+// - masque WARP：CONNECT-IP 内层 UDP 会话（warp.rs）。
 // 其余前置（http/ssh/snell/trusttunnel/vless/trojan/vmess/
 // anytls/h2/naive/hy2/tuic/wireguard/tailscale/shadowquic）
 // 明确报错。socks5 前置可再带 underlying（TCP 控制连接经
@@ -850,6 +871,19 @@ pub async fn open_udp_relay_socket(
     via: &NodeConfig,
     target: std::net::SocketAddr,
 ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, String> {
+    // WARP 前置：内层 UDP 会话中继（共享引擎）；通用
+    // masque 无 UDP 中继面（CONNECT-UDP 是主节点会话
+    // 模型，未接中继），明确报错不静默直连。
+    if via.protocol == ProtocolKind::Masque {
+        if via.is_warp() {
+            return crate::warp::open_udp_relay_socket(via, target)
+                .await;
+        }
+        return Err(
+            "underlying-proxy 前置 masque 通用模式的 UDP 中继未实现（WARP 模式 mode=warp 可用；不静默直连）"
+                .into(),
+        );
+    }
     let (out_tx, mut out_rx) =
         tokio::sync::mpsc::channel::<(std::net::SocketAddr, Vec<u8>)>(256);
     let (in_tx, in_rx) =
@@ -1007,7 +1041,7 @@ pub async fn open_udp_relay_socket(
         }
         other => {
             return Err(format!(
-                "underlying-proxy 前置 {other:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr 前置；不静默直连）"
+                "underlying-proxy 前置 {other:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/WARP 前置；不静默直连）"
             ));
         }
     }

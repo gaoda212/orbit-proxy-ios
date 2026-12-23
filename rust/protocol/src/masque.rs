@@ -260,6 +260,7 @@ fn authority(host: &str, port: u16) -> String {
 // 数据走 DATA 帧。CONNECT-UDP（扩展 CONNECT）仍走
 // h3 crate（其伪头形态正确，volto 实测通过）。
 
+#[derive(Clone)]
 pub struct RawH3Keepalive {
     _endpoint: Arc<quinn::Endpoint>,
     _conn: quinn::Connection,
@@ -856,6 +857,120 @@ pub fn h3_data_frame(data: &[u8]) -> Vec<u8> {
     encode_varint(data.len() as u64, &mut frame);
     frame.extend_from_slice(data);
     frame
+}
+
+
+/// 通用 MASQUE 作 underlying-proxy 前置：classic
+/// CONNECT 到目标，返回字节流（与 WARP 前置同为
+/// masque 节点，线格式不同：通用走 CONNECT 隧道，
+/// WARP 走 CONNECT-IP 内层栈）。auth 头同 run_tcp。
+pub async fn connect_stream(
+    cfg: &NodeConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<crate::chain::BoxStream, String> {
+    let mut headers = Vec::new();
+    if let Some(auth) = auth_header(cfg) {
+        headers.push(("proxy-authorization".to_string(), auth));
+    }
+    let stream = classic_connect(
+        cfg,
+        None,
+        &authority(target_host, target_port),
+        &headers,
+    )
+    .await
+    .map_err(|e| format!("underlying-proxy 前置 masque 建连失败：{e}"))?;
+    if stream.status != 200 {
+        return Err(format!(
+            "underlying-proxy 前置 masque CONNECT 被拒（HTTP {}）",
+            stream.status
+        ));
+    }
+    struct ReadHalf {
+        recv: RawH3Recv,
+        _keepalive: RawH3Keepalive,
+    }
+    impl crate::chain::ChunkReadHalf for ReadHalf {
+        fn read_chunk(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Option<Bytes>, String>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move { self.recv.next_data().await })
+        }
+    }
+    struct WriteHalf {
+        send: quinn::SendStream,
+        closed: bool,
+        _keepalive: RawH3Keepalive,
+    }
+    impl crate::chain::ChunkWriteHalf for WriteHalf {
+        fn write_all<'a>(
+            &'a mut self,
+            data: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if self.closed {
+                    return Err(
+                        "underlying-proxy 前置 masque 写方向已关闭"
+                            .into(),
+                    );
+                }
+                for chunk in data.chunks(16 * 1024) {
+                    self.send
+                        .write_all(&h3_data_frame(chunk))
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "underlying-proxy 前置 masque 发送失败：{e}"
+                            )
+                        })?;
+                }
+                Ok(())
+            })
+        }
+        fn close_write(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = ()> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if !self.closed {
+                    self.closed = true;
+                    let _ = self.send.finish();
+                }
+            })
+        }
+    }
+    let RawH3Stream {
+        send,
+        recv,
+        keepalive,
+        ..
+    } = stream;
+    Ok(Box::pin(crate::chain::StreamAdapter::new(
+        ReadHalf {
+            recv,
+            _keepalive: keepalive.clone(),
+        },
+        WriteHalf {
+            send,
+            closed: false,
+            _keepalive: keepalive,
+        },
+    )))
 }
 
 pub async fn run_tcp(

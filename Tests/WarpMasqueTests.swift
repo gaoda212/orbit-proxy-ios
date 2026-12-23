@@ -330,4 +330,127 @@ final class WarpMasqueTests: XCTestCase {
                 fakePrivateKey), issue.message)
         }
     }
+
+    // MARK: - WARP 作 underlying-proxy 前置
+
+    func testWarpAsUnderlyingProxySerialization() throws {
+        let warp = warpNode()
+        let generic = ProxyNode(
+            name: "M", kind: .masque, host: "m.example.com",
+            port: 443, username: "user", password: "pass",
+            options: [:])
+        Upstream.registerNodes([warp, generic])
+        Upstream.registerGroups([
+            ProxyGroup(name: "Front", kind: .select,
+                       members: ["WARP", "M"], selected: "WARP"),
+        ])
+        defer {
+            Upstream.registerNodes([])
+            Upstream.registerGroups([])
+        }
+        // TCP 主节点 US02 underlying-proxy=WARP：嵌套
+        // masque warp 配置（含私钥只进 dict）。
+        let us02 = ProxyNode(
+            name: "US02", kind: .ss, host: "us.example.com",
+            port: 8388, password: "secret",
+            options: ["encrypt-method": "aes-128-gcm",
+                      "underlying-proxy": "WARP"])
+        let object = try configObject(us02)
+        let underlying = try XCTUnwrap(
+            object["underlying"] as? [String: Any])
+        XCTAssertEqual(underlying["protocol"] as? String,
+                       "masque")
+        XCTAssertEqual(underlying["masque_mode"] as? String,
+                       "warp")
+        XCTAssertEqual(underlying["private_key"] as? String,
+                       fakePrivateKey)
+        XCTAssertEqual(
+            underlying["endpoint_pub_key"] as? String,
+            fakeEndpointPublicKey)
+        XCTAssertEqual(underlying["self_ip"] as? String,
+                       "172.16.0.2")
+        // 组名作前置：首候选（选中成员）序列化。
+        let viaGroup = ProxyNode(
+            name: "US03", kind: .ss, host: "us.example.com",
+            port: 8388, password: "secret",
+            options: ["encrypt-method": "aes-128-gcm",
+                      "underlying-proxy": "Front"])
+        let groupObject = try configObject(viaGroup)
+        let groupUnderlying = try XCTUnwrap(
+            groupObject["underlying"] as? [String: Any])
+        XCTAssertEqual(groupUnderlying["masque_mode"] as? String,
+                       "warp")
+        // 通用 masque 作 TCP 前置放行（classic CONNECT）。
+        let viaGeneric = ProxyNode(
+            name: "US04", kind: .ss, host: "us.example.com",
+            port: 8388, password: "secret",
+            options: ["encrypt-method": "aes-128-gcm",
+                      "underlying-proxy": "M"])
+        let genericUnderlying = try XCTUnwrap(
+            try configObject(viaGeneric)["underlying"]
+                as? [String: Any])
+        XCTAssertEqual(genericUnderlying["protocol"] as? String,
+                       "masque")
+        XCTAssertNil(genericUnderlying["masque_mode"])
+    }
+
+    func testWarpAsUDPUnderlyingAndGenericRejected() throws {
+        let warp = warpNode()
+        let generic = ProxyNode(
+            name: "M", kind: .masque, host: "m.example.com",
+            port: 443, username: "user", password: "pass",
+            options: [:])
+        Upstream.registerNodes([warp, generic])
+        Upstream.registerGroups([])
+        defer {
+            Upstream.registerNodes([])
+            Upstream.registerGroups([])
+        }
+        // QUIC 主节点 underlying=WARP 放行（UDP 中继）。
+        let hy2 = ProxyNode(
+            name: "H", kind: .hysteria2, host: "h.example.com",
+            port: 443, password: "secret",
+            options: ["underlying-proxy": "WARP"])
+        let underlying = try XCTUnwrap(
+            try configObject(hy2)["underlying"]
+                as? [String: Any])
+        XCTAssertEqual(underlying["masque_mode"] as? String,
+                       "warp")
+        // 通用 masque 作 QUIC 主节点 UDP 前置：明确报错。
+        let hy2Generic = ProxyNode(
+            name: "H2", kind: .hysteria2, host: "h.example.com",
+            port: 443, password: "secret",
+            options: ["underlying-proxy": "M"])
+        XCTAssertThrowsError(
+            try RustProtocols.configJSON(node: hy2Generic)) {
+            error in
+            XCTAssertTrue("\(error)".contains("UDP 中继"),
+                          "\(error)")
+            XCTAssertFalse("\(error)".contains(fakePrivateKey))
+        }
+        // Tailscale 主节点 underlying 仍明确拒绝。
+        let ts = ProxyNode(
+            name: "TS", kind: .tailscale, host: nil, port: nil,
+            options: ["section-name": "home",
+                      "underlying-proxy": "WARP"])
+        XCTAssertThrowsError(
+            try RustProtocols.configJSON(node: ts))
+    }
+
+    func testUnderlyingHopFailureClassification() {
+        // Rust 前置失败（带「前置」）触发组换成员重试；
+        // 主节点自身失败不误判。
+        XCTAssertTrue(RustProtocols.isUnderlyingHopFailure(
+            Upstream.UpstreamError.handshakeFailed(
+                "underlying-proxy 前置 WARP 建连失败：pin 不符")))
+        XCTAssertTrue(RustProtocols.isUnderlyingHopFailure(
+            Upstream.UpstreamError.connectFailed(
+                "underlying-proxy 前置 masque CONNECT 被拒")))
+        XCTAssertFalse(RustProtocols.isUnderlyingHopFailure(
+            Upstream.UpstreamError.handshakeFailed(
+                "ss 服务端关闭连接")))
+        XCTAssertFalse(RustProtocols.isUnderlyingHopFailure(
+            Upstream.UpstreamError.badNode(
+                "underlying-proxy 前置 WARP 缺少 private-key")))
+    }
 }

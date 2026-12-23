@@ -32,13 +32,24 @@ public struct DNSResolutionRecord: Codable, Equatable, Sendable {
     public var answers: [String]
     public var elapsedMs: Int
     public var timestamp: Date
+    /// explain 三字段（与 TrafficRecord 同口径；
+    /// 旧记录无此三键，解码为 nil）：dnsResult 为
+    /// 应答摘要（答案/rcode），failureReason 仅
+    /// 失败时有值，durationMs 与 elapsedMs 同值
+    /// 显式落盘供详情页统一读取。
+    public var dnsResult: String?
+    public var failureReason: String?
+    public var durationMs: Int?
 
     public init(domain: String, queryType: String,
                 source: DNSResolutionSource,
                 upstream: String? = nil,
                 answers: [String] = [],
                 elapsedMs: Int,
-                timestamp: Date = Date()) {
+                timestamp: Date = Date(),
+                dnsResult: String? = nil,
+                failureReason: String? = nil,
+                durationMs: Int? = nil) {
         var normalized = domain.lowercased()
             .trimmingCharacters(in: .whitespaces)
         while normalized.hasSuffix(".") {
@@ -53,6 +64,130 @@ public struct DNSResolutionRecord: Codable, Equatable, Sendable {
         }
         self.elapsedMs = min(max(0, elapsedMs), 600_000)
         self.timestamp = timestamp
+        self.dnsResult = dnsResult.map {
+            String($0.prefix(256))
+        }
+        self.failureReason = failureReason.map {
+            String($0.prefix(256))
+        }
+        self.durationMs = durationMs.map {
+            min(max(0, $0), 600_000)
+        }
+    }
+}
+
+/// 一次 DNS 应答的 explain 摘要（纯逻辑）：只解析
+/// 已拿到的应答报文抽答案/rcode，不为记录额外
+/// 发起解析。failed 口径：无应答（静默丢弃）或
+/// rcode 非 NOERROR 记失败并给如实原因；NOERROR
+/// 无答案（NODATA）是正常应答，不记失败。
+public struct DNSExplainSummary: Equatable, Sendable {
+    public let dnsResult: String
+    public let failureReason: String?
+    public let failed: Bool
+    /// 应答中的 A/AAAA 地址（至多 8 个，与
+    /// DNSResolutionRecord.answers 同口径）。
+    public let answers: [String]
+}
+
+public enum DNSExplain {
+    /// explicitFailure 为调用方已知的失败原因
+    /// （上游全部失败的原始错误等），优先于按
+    /// rcode 推导的原因；source 为 .rejected 时
+    /// 原因标注规则拦截，不误报上游故障。
+    public static func summarize(
+        response: Data?,
+        source: DNSResolutionSource?,
+        upstream: String? = nil,
+        explicitFailure: String? = nil
+    ) -> DNSExplainSummary {
+        let upstreamSuffix = upstream.map {
+            "（上游 \($0)）"
+        } ?? ""
+        guard let response else {
+            let reason = explicitFailure
+                ?? (source == .rejected
+                    ? "规则 REJECT 静默丢弃 DNS 查询"
+                    : "DNS 查询被丢弃，无应答")
+            return DNSExplainSummary(
+                dnsResult: "无应答（丢弃）",
+                failureReason: reason, failed: true,
+                answers: [])
+        }
+        guard let message = try? DNSPacket.parse(response)
+        else {
+            return DNSExplainSummary(
+                dnsResult: "应答报文无法解析",
+                failureReason: explicitFailure
+                    ?? "DNS 应答报文无法解析",
+                failed: true, answers: [])
+        }
+        let answers = Array(message.answers.prefix(8)
+            .compactMap { $0.ipString })
+        switch message.responseCode {
+        case DNSResponseCode.noError:
+            if answers.isEmpty {
+                let hasAnyAnswer = !message.answers.isEmpty
+                return DNSExplainSummary(
+                    dnsResult: hasAnyAnswer
+                        ? "NOERROR，\(message.answers.count) 条非地址记录"
+                        : "NOERROR 无答案（NODATA）",
+                    failureReason: explicitFailure,
+                    failed: explicitFailure != nil,
+                    answers: answers)
+            }
+            return DNSExplainSummary(
+                dnsResult: answers.prefix(4)
+                    .joined(separator: ", "),
+                failureReason: explicitFailure,
+                failed: explicitFailure != nil,
+                answers: answers)
+        case DNSResponseCode.nameError:
+            return DNSExplainSummary(
+                dnsResult: "NXDOMAIN（域名不存在）",
+                failureReason: explicitFailure
+                    ?? (source == .rejected
+                        ? "规则 REJECT 拦截（NXDOMAIN）"
+                        : "DNS NXDOMAIN（域名不存在）"
+                            + upstreamSuffix),
+                failed: true, answers: answers)
+        case DNSResponseCode.serverFailure:
+            return DNSExplainSummary(
+                dnsResult: "SERVFAIL（解析失败）",
+                failureReason: explicitFailure
+                    ?? "DNS SERVFAIL（上游解析失败）"
+                        + upstreamSuffix,
+                failed: true, answers: answers)
+        case DNSResponseCode.refused:
+            return DNSExplainSummary(
+                dnsResult: "REFUSED（拒绝查询）",
+                failureReason: explicitFailure
+                    ?? (source == .rejected
+                        ? "规则 REJECT 拦截（REFUSED）"
+                        : "DNS REFUSED（上游拒绝查询）"
+                            + upstreamSuffix),
+                failed: true, answers: answers)
+        case DNSResponseCode.formatError:
+            return DNSExplainSummary(
+                dnsResult: "FORMERR（查询格式错误）",
+                failureReason: explicitFailure
+                    ?? "DNS FORMERR（查询格式错误）",
+                failed: true, answers: answers)
+        case DNSResponseCode.notImplemented:
+            return DNSExplainSummary(
+                dnsResult: "NOTIMP（查询类型不支持）",
+                failureReason: explicitFailure
+                    ?? "DNS NOTIMP（上游不支持该查询）"
+                        + upstreamSuffix,
+                failed: true, answers: answers)
+        default:
+            return DNSExplainSummary(
+                dnsResult: "rcode=\(message.responseCode)",
+                failureReason: explicitFailure
+                    ?? "DNS 应答 rcode=\(message.responseCode)"
+                        + upstreamSuffix,
+                failed: true, answers: answers)
+        }
     }
 }
 

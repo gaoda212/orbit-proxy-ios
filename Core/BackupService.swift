@@ -299,6 +299,41 @@ public struct OrbitBackupPackage: Codable, Equatable, Sendable {
         }
     }
 
+    /// 导入校验（与其它导入入口同一校验器）：备份里
+    /// 每份配置/模块文本的错误带行号列出（最多 5 条
+    /// + 总数）。恢复是用户自有数据的回滚，不硬拦
+    /// （备份里可能就是一份带错但能跑的配置），
+    /// 由恢复确认弹窗把错误摆出来、用户确认后恢复。
+    public func importValidationErrors() -> [String] {
+        var errors: [String] = []
+        var total = 0
+        func collect(label: String, text: String) {
+            for issue in ImportGate.check(text: text).errors {
+                total += 1
+                if errors.count < 5 {
+                    errors.append(
+                        "「\(label)」\(issue.plainText)")
+                }
+            }
+        }
+        if let profiles = profileLibrary?.profiles,
+           !profiles.isEmpty {
+            for profile in profiles {
+                collect(label: profile.name, text: profile.text)
+            }
+        } else {
+            collect(label: "恢复的配置",
+                    text: activeProfileText)
+        }
+        for module in modules {
+            collect(label: module.name, text: module.text)
+        }
+        if total > errors.count {
+            errors.append("…共 \(total) 个错误")
+        }
+        return errors
+    }
+
     /// 把本备份合并进 current，返回合并后整包与明细
     /// （纯函数，不碰存储，供 apply(mode:.merge) 与测试）。
     /// 规则：配置按名比对（同名同文跳过、同名异文改名

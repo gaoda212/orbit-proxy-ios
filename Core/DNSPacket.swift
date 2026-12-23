@@ -1138,9 +1138,11 @@ public final class FakeIPPool: @unchecked Sendable {
     private let lock = NSLock()
     private var domainToIP: [String: UInt32] = [:]
     private var ipToDomain: [UInt32: String] = [:]
-    /// LRU 顺序：队首最久未用。容量为数千量级，数组线性维护可接受；
-    /// 每次命中移动到队尾是 O(n)，n≤capacity（默认 8192），DNS 频率下无碍。
-    private var lruOrder: [String] = []
+    /// LRU 最近使用计数（单调递增）：命中只更新计数 O(1)，
+    /// 不再数组线性查找+搬移（容量默认 8192，DNS/连接
+    /// 热路径）；池满淘汰时才线性扫描最小计数。
+    private var lastUsed: [String: UInt64] = [:]
+    private var useCounter: UInt64 = 0
     private var nextOffset: UInt32
 
     private var networkValue: UInt32 { Self.value(of: networkAddress) }
@@ -1188,7 +1190,8 @@ public final class FakeIPPool: @unchecked Sendable {
             return Self.bytes(of: existing)
         }
         // 池满先淘汰最久未用的映射，腾出名额。
-        while domainToIP.count >= capacity, let victim = lruOrder.first {
+        while domainToIP.count >= capacity,
+              let victim = lastUsed.min(by: { $0.value < $1.value })?.key {
             removeLocked(domain: victim)
         }
         // 顺序寻找空闲偏移（此时必有空闲：映射数 < capacity ≤ 可用数）。
@@ -1200,7 +1203,7 @@ public final class FakeIPPool: @unchecked Sendable {
         let ip = networkValue | offset
         domainToIP[key] = ip
         ipToDomain[ip] = key
-        lruOrder.append(key)
+        touchLocked(key)
         nextOffset = offset >= maxOffset ? 1 : offset + 1
         return Self.bytes(of: ip)
     }
@@ -1240,19 +1243,15 @@ public final class FakeIPPool: @unchecked Sendable {
     // MARK: 内部
 
     private func touchLocked(_ domain: String) {
-        if let index = lruOrder.firstIndex(of: domain) {
-            lruOrder.remove(at: index)
-            lruOrder.append(domain)
-        }
+        useCounter &+= 1
+        lastUsed[domain] = useCounter
     }
 
     private func removeLocked(domain: String) {
         if let ip = domainToIP.removeValue(forKey: domain) {
             ipToDomain.removeValue(forKey: ip)
         }
-        if let index = lruOrder.firstIndex(of: domain) {
-            lruOrder.remove(at: index)
-        }
+        lastUsed.removeValue(forKey: domain)
     }
 
     /// 清空全部映射（DNS flush/诊断用；已发出的假 IP
@@ -1261,7 +1260,7 @@ public final class FakeIPPool: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         domainToIP.removeAll()
         ipToDomain.removeAll()
-        lruOrder.removeAll()
+        lastUsed.removeAll()
     }
 
     static func normalize(_ domain: String) -> String {

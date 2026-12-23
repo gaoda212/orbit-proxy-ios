@@ -218,17 +218,44 @@ final class DNSService {
 
     /// 一次解析的结局：应答报文（nil = 静默丢弃）+ 溯源。
     /// source 为 nil 表示无可归因来源（如上游未配置的
-    /// SERVFAIL），不记记录，避免误标来源。
+    /// SERVFAIL）：解析溯源记录不记（避免误标来源），
+    /// 但 explain 流量记录照记（失败原因如实）。
+    /// detail/policy/ruleLabel/explicitFailure 为
+    /// explain 落盘字段：detail 是规则决策精确字段
+    /// （仅走决策的分支有，缓存/[Host] 命中不为
+    /// 记录额外决策、不消费 smart/load-balance
+    /// 选择），policy 是实际 DNS 出口（上游/本地/
+    /// REJECT/假 IP 对应节点），explicitFailure 是
+    /// 调用方已知的原始失败原因。
     private struct ResolutionOutcome {
         var response: Data?
         var source: DNSResolutionSource?
         var upstream: String?
+        var detail: DecisionDetail?
+        var policy: String?
+        var ruleLabel: String?
+        var explicitFailure: String?
         init(_ response: Data?,
              source: DNSResolutionSource? = nil,
              upstream: String? = nil) {
             self.response = response
             self.source = source
             self.upstream = upstream
+        }
+        func explained(
+            detail: DecisionDetail? = nil,
+            policy: String? = nil,
+            ruleLabel: String? = nil,
+            explicitFailure: String? = nil
+        ) -> ResolutionOutcome {
+            var copy = self
+            if let detail { copy.detail = detail }
+            if let policy { copy.policy = policy }
+            if let ruleLabel { copy.ruleLabel = ruleLabel }
+            if let explicitFailure {
+                copy.explicitFailure = explicitFailure
+            }
+            return copy
         }
     }
 
@@ -274,21 +301,70 @@ final class DNSService {
         }
     }
 
-    /// 记录一条应答（handle 单点调用）：只做答案抽取
-    /// （至多 8 条）+ 入环形缓冲，落盘在后台限频进行。
+    /// 记录一条应答（handle 单点调用）：explain
+    /// 流量记录（TrafficStore，三字段齐全）+
+    /// 解析溯源记录（环形缓冲，后台限频落盘）。
+    /// 只解析已拿到的应答抽答案/rcode，不为记录
+    /// 额外发起解析；两类存储均有界（流量记录
+    /// 200 条环形 + 待写批上限，溯源 256/500）。
     private func recordResolution(domain: String,
                                   queryType: UInt16,
                                   outcome: ResolutionOutcome,
-                                  startedAt: DispatchTime) {
+                                  queryBytes: Int,
+                                  startedAt: DispatchTime,
+                                  startedDate: Date) {
+        let elapsedMs = Int(
+            (DispatchTime.now().uptimeNanoseconds
+                - startedAt.uptimeNanoseconds) / 1_000_000)
+        let summary = DNSExplain.summarize(
+            response: outcome.response,
+            source: outcome.source,
+            upstream: outcome.upstream,
+            explicitFailure: outcome.explicitFailure)
+        // explain 流量记录：每条已解析出域名的
+        // DNS 请求都记（含 SERVFAIL/静默丢弃）。
+        let policy = outcome.policy
+            ?? (outcome.source == .rejected
+                ? "REJECT"
+                : (outcome.upstream ?? "local"))
+        let upload = Int64(queryBytes)
+        let download = Int64(outcome.response?.count ?? 0)
+        if let detail = outcome.detail {
+            TrafficStore.append(detail.makeRecord(
+                time: startedDate, host: domain, port: 53,
+                policy: policy,
+                outboundKind: outcome.source == .rejected
+                    ? "reject" : "dns",
+                upload: upload, download: download,
+                failed: summary.failed,
+                failureReason: summary.failureReason,
+                dnsResultOverride: summary.dnsResult,
+                durationMsOverride: elapsedMs))
+        } else {
+            let ruleLabel = outcome.ruleLabel
+                ?? Self.dnsRuleLabel(source: outcome.source)
+            TrafficStore.append(TrafficRecord(
+                time: startedDate, host: domain, port: 53,
+                rule: ruleLabel, policy: policy,
+                upload: upload, download: download,
+                failed: summary.failed,
+                ruleType: "DNS",
+                ruleValue: Self.queryTypeName(queryType),
+                rulePolicy: policy,
+                policyChain: [policy],
+                outboundKind: outcome.source == .rejected
+                    ? "reject" : "dns",
+                dnsResult: summary.dnsResult,
+                failureReason: summary.failureReason,
+                durationMs: elapsedMs))
+        }
+        // 解析溯源记录：无来源不记（避免误标）。
         guard let source = outcome.source else { return }
         let answers = outcome.response
             .flatMap { try? DNSPacket.parse($0) }?
             .answers.prefix(8)
             .map { $0.ipString ?? Self.queryTypeName($0.type) }
             ?? []
-        let elapsedMs = Int(
-            (DispatchTime.now().uptimeNanoseconds
-                - startedAt.uptimeNanoseconds) / 1_000_000)
         let record = DNSResolutionRecord(
             domain: String(domain.prefix(253)),
             queryType: Self.queryTypeName(queryType),
@@ -297,7 +373,10 @@ final class DNSService {
                 String($0.prefix(128))
             },
             answers: answers,
-            elapsedMs: elapsedMs)
+            elapsedMs: elapsedMs,
+            dnsResult: summary.dnsResult,
+            failureReason: summary.failureReason,
+            durationMs: elapsedMs)
         resolutionLogLock.lock()
         if resolutionLogStopped {
             droppedResolutionRecords += 1
@@ -316,6 +395,23 @@ final class DNSService {
         if shouldSchedule { resolutionLogFlushScheduled = true }
         resolutionLogLock.unlock()
         if shouldSchedule { scheduleResolutionLogFlush() }
+    }
+
+    /// 无规则决策分支的 explain 规则标签（按来源）。
+    private static func dnsRuleLabel(
+        source: DNSResolutionSource?) -> String {
+        switch source {
+        case .cache: return "DNS-CACHE"
+        case .hosts: return "DNS-HOST"
+        case .fakeIP: return "DNS-FAKE-IP"
+        case .script: return "DNS-SCRIPT"
+        case .rejected: return "DNS-REJECT"
+        case .upstreamPlain: return "DNS-UPSTREAM"
+        case .upstreamDoH: return "DNS-DOH"
+        case .upstreamDoT: return "DNS-DOT"
+        case .upstreamDoQ: return "DNS-DOQ"
+        case nil: return "DNS"
+        }
     }
 
     private func scheduleResolutionLogFlush() {
@@ -557,6 +653,7 @@ final class DNSService {
                 sourcePort: Int? = nil,
                 inboundPort: Int? = 53) async -> Data? {
         let startedAt = DispatchTime.now()
+        let startedDate = Date()
         guard query.count <= Self.maxQueryBytes else {
             logDropRateLimited("DNS 查询过大（\(query.count) 字节），丢弃")
             return nil
@@ -589,7 +686,10 @@ final class DNSService {
             question: question, sourceIP: sourceIP,
             sourcePort: sourcePort, inboundPort: inboundPort ?? 53)
         recordResolution(domain: domain, queryType: question.type,
-                         outcome: outcome, startedAt: startedAt)
+                         outcome: outcome,
+                         queryBytes: query.count,
+                         startedAt: startedAt,
+                         startedDate: startedDate)
         return outcome.response
     }
 
@@ -660,6 +760,7 @@ final class DNSService {
             case .reject(let drop, _):
                 if drop {
                     return ResolutionOutcome(nil, source: .rejected)
+                        .explained(ruleLabel: "DNS-RULE-REJECT")
                 }
                 // 手册 REJECT = REFUSED（非 NXDOMAIN）。
                 return ResolutionOutcome(
@@ -667,6 +768,7 @@ final class DNSService {
                         query: query,
                         responseCode: DNSResponseCode.refused),
                     source: .rejected)
+                    .explained(ruleLabel: "DNS-RULE-REJECT")
             case .predefined(let rcode, let answers):
                 let code = UInt8(clamping:
                     DNSRuleEngine.rcodeNumber(rcode) ?? 0)
@@ -679,6 +781,8 @@ final class DNSService {
                            query: query, ips: answers) {
                     return ResolutionOutcome(
                         response, source: .hosts)
+                        .explained(
+                            ruleLabel: "DNS-RULE-PREDEFINED")
                 }
                 if !answers.isEmpty {
                     rateLogger.log(
@@ -694,6 +798,8 @@ final class DNSService {
                     source: code == DNSResponseCode.nameError
                         || code == DNSResponseCode.refused
                         ? .rejected : .hosts)
+                    .explained(
+                        ruleLabel: "DNS-RULE-PREDEFINED")
             case .route(let server, let options):
                 if let named = dnsRuleEngine.servers[server] {
                     // ROUTE 答案只进 route:<服务器> 隔离缓存，
@@ -709,6 +815,8 @@ final class DNSService {
                         return ResolutionOutcome(
                             cached, source: .cache,
                             upstream: server)
+                            .explained(
+                                ruleLabel: "DNS-RULE-ROUTE")
                     }
                     do {
                         let result = try await queryNamedServer(
@@ -725,6 +833,8 @@ final class DNSService {
                         return ResolutionOutcome(
                             result.data, source: result.source,
                             upstream: result.upstream)
+                            .explained(
+                                ruleLabel: "DNS-RULE-ROUTE")
                     } catch {
                         rateLogger.log(
                             category: "dns-rule-route-fail",
@@ -738,6 +848,11 @@ final class DNSService {
                                     DNSResponseCode.serverFailure),
                             source: failure?.source,
                             upstream: failure?.upstream)
+                            .explained(
+                                policy: failure?.upstream
+                                    ?? server,
+                                ruleLabel: "DNS-RULE-ROUTE",
+                                explicitFailure: "DNS 规则服务器 \(server) 查询失败：\(error)")
                     }
                 }
                 rateLogger.log(
@@ -751,6 +866,8 @@ final class DNSService {
                         payload,
                         source: response?.source ?? .hosts,
                         upstream: response?.upstream)
+                        .explained(
+                            ruleLabel: "DNS-RULE-RESPOND")
                 }
                 rateLogger.log(
                     category: "dns-rule-respond-no-payload",
@@ -764,6 +881,9 @@ final class DNSService {
                             DNSResponseCode.serverFailure),
                     source: response?.source,
                     upstream: response?.upstream)
+                    .explained(
+                        ruleLabel: "DNS-RULE-RESPOND",
+                        explicitFailure: "DNS Rule RESPOND 无保存响应（超限丢弃）")
             case .unhandled(let options):
                 ruleOptions = options
             }
@@ -785,6 +905,8 @@ final class DNSService {
                         query: query),
                     source: .hosts,
                     upstream: "dns-strategy")
+                    .explained(ruleLabel: "DNS-STRATEGY",
+                               policy: "local")
             case "prefer_ipv4", "prefer_ipv6":
                 OrbitLog.warnOnce(
                     "dns-strategy-prefer", .dns,
@@ -801,7 +923,8 @@ final class DNSService {
             if let outcome = await resolveHostMapping(
                 hostResolution, query: query, domain: domain,
                 questionType: question.type, messageID: message.id) {
-                return outcome
+                return outcome.explained(
+                    ruleLabel: "DNS-HOST")
             }
             // 映射解析失败已在内部记日志，落回正常规则路径不静默。
         } else if domain.lowercased().hasSuffix(".local") {
@@ -810,7 +933,8 @@ final class DNSService {
             if let outcome = await resolveHostMapping(
                 .system, query: query, domain: domain,
                 questionType: question.type, messageID: message.id) {
-                return outcome
+                return outcome.explained(
+                    ruleLabel: "DNS-HOST")
             }
         }
 
@@ -841,7 +965,11 @@ final class DNSService {
         // protocolName=DNS：PROTOCOL,DNS 规则可命中，
         // PROTOCOL,UDP 伞形由 RuleEngine 侧处理。
         // 注：IP-CIDR 类规则对域名不命中；无 FINAL 时默认 DIRECT。
-        let decision = engine.decision(
+        // 精确版决策：detail 落盘 explain 字段
+        // （缓存/[Host] 命中不走到这里，不为记录
+        // 额外决策）；dnsResult 以实际应答摘要
+        // 覆盖，不额外解析。
+        let decision = engine.decisionDetailed(
             host: domain, port: 53,
             context: RuleMatchContext(
                 protocolName: "DNS", inboundPort: inboundPort,
@@ -852,16 +980,20 @@ final class DNSService {
                 .effectiveVariant(decision.node.rejectVariant,
                                   host: domain)
             OrbitLog.debug(.dns,
-                "DNS 拒绝 \(domain)（\(decision.rule)，\(variant.policyName)）")
+                "DNS 拒绝 \(domain)（\(decision.detail.rule)，\(variant.policyName)）")
             // REJECT-DROP 静默丢弃查询；其余 NXDOMAIN 快速失败。
             if variant == .drop {
                 return ResolutionOutcome(nil, source: .rejected)
+                    .explained(detail: decision.detail,
+                               policy: "REJECT")
             }
             return ResolutionOutcome(
                 try? DNSPacket.makeErrorResponse(
                     query: query,
                     responseCode: DNSResponseCode.nameError),
                 source: .rejected)
+                .explained(detail: decision.detail,
+                           policy: "REJECT")
         }
 
         // Ponte <name>.sgponte：内部名不发上游（上游必
@@ -881,17 +1013,23 @@ final class DNSService {
                             fakeIPv4: pool.fakeIP(
                                 forDomain: domain)),
                         source: .fakeIP)
+                        .explained(detail: decision.detail,
+                                   policy: decision.node.name)
                 case DNSRecordType.aaaa, DNSRecordType.https,
                      DNSRecordType.svcb:
                     return ResolutionOutcome(
                         try? DNSPacket.makeEmptyResponse(
                             query: query),
                         source: .fakeIP)
+                        .explained(detail: decision.detail,
+                                   policy: decision.node.name)
                 default:
                     return ResolutionOutcome(
                         try? DNSPacket.makeEmptyResponse(
                             query: query),
                         source: .fakeIP)
+                        .explained(detail: decision.detail,
+                                   policy: decision.node.name)
                 }
             }
         }
@@ -911,10 +1049,14 @@ final class DNSService {
                     try? DNSPacket.makeFakeIPResponse(
                         query: query, fakeIPv4: fakeIP),
                     source: .fakeIP)
+                    .explained(detail: decision.detail,
+                               policy: decision.node.name)
             case DNSRecordType.aaaa, DNSRecordType.https, DNSRecordType.svcb:
                 return ResolutionOutcome(
                     try? DNSPacket.makeEmptyResponse(query: query),
                     source: .fakeIP)
+                    .explained(detail: decision.detail,
+                               policy: decision.node.name)
             default:
                 break   // 其它类型落到上游转发
             }
@@ -956,6 +1098,8 @@ final class DNSService {
             return ResolutionOutcome(result.data,
                                      source: result.source,
                                      upstream: result.upstream)
+                .explained(detail: decision.detail,
+                           policy: result.upstream)
         } catch {
             rateLogger.log(
                 category: "dns-upstream-all-fail", level: .warn,
@@ -969,6 +1113,10 @@ final class DNSService {
                     responseCode: DNSResponseCode.serverFailure),
                 source: failure?.source,
                 upstream: failure?.upstream)
+                .explained(
+                    detail: decision.detail,
+                    policy: failure?.upstream ?? "local",
+                    explicitFailure: "DNS 上游全部失败：\(error)")
         }
     }
 

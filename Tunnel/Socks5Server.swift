@@ -374,14 +374,27 @@ final class UDPAssociation: @unchecked Sendable {
         var sendTask: Task<Void, Never>?
         var receiveTask: Task<Void, Never>?
         var cancelled = false
+        /// 本流 explain 记录状态（lock 保护，
+        /// teardown 时 finish 落盘一条）。
+        let tracker: UDPFlowExplainTracker
+        /// teardown 失败原因（lock 保护，拆除前
+        /// 由失败路径写入）。
+        var failureReason: String?
         init(flowKey: String, header: Data,
-             replyTo: NWConnection) {
+             replyTo: NWConnection,
+             tracker: UDPFlowExplainTracker) {
             self.flowKey = flowKey
             self.header = header
             self.replyTo = replyTo
+            self.tracker = tracker
         }
     }
     private var sessions: [String: Session] = [:]
+    /// REJECT/block-quic/不支持等即时失败记录
+    /// 去重表（flowKey -> 上次记录时刻，lock
+    /// 保护）：不建会话的流逐包重试不逐包落盘。
+    /// 有界 1024、30 秒窗口，与 TUN UDP 同口径。
+    private var immediateRecordFlows: [String: Date] = [:]
     /// 空闲扫描节流时刻（lock 保护）：此前每数据报
     /// 全表扫描+filter 分配，会话多时压在收包路径。
     private var lastSweepAt = Date.distantPast
@@ -419,10 +432,23 @@ final class UDPAssociation: @unchecked Sendable {
     }
 
     /// 标记取消并拆除底层连接/任务（幂等，锁外执行拆除）。
+    /// 流结束在此统一落盘 explain 记录：有失败
+    /// 原因或无响应记失败（原因如实），有响应
+    /// 且无失败原因记成功；finish 幂等只记一条。
     private func teardown(_ session: Session) {
         lock.lock()
         if session.cancelled { lock.unlock(); return }
         session.cancelled = true
+        let tracker = session.tracker
+        let record = tracker.finish(
+            failed: session.failureReason != nil
+                || tracker.download == 0,
+            failureReason: session.failureReason
+                ?? (tracker.download == 0
+                    ? "UDP 流结束前未收到响应" : nil))
+        lock.unlock()
+        if let record { TrafficStore.append(record) }
+        lock.lock()
         let direct = session.direct; session.direct = nil
         let proxy = session.proxy; session.proxy = nil
         let receiveTask = session.receiveTask
@@ -531,14 +557,50 @@ final class UDPAssociation: @unchecked Sendable {
         // SOCKS5-UDP 这种规则写不出的名字）。
         let protocolKind = UDPProtocolClassifier.classify(
             payload, destinationPort: port)
-        let decision = engine.decision(
+        let flowStartedAt = Date()
+        // 精确版决策（仅首包）：DecisionDetail
+        // 落盘 explain 三字段，dnsResult 为决策
+        // 时缓存摘要，不额外解析 DNS。
+        let decision = engine.decisionDetailed(
             host: host, port: port,
             context: RuleMatchContext(
                 protocolName: protocolKind.rawValue,
                 sourceIP: clientIP)
                 .withCurrentNetwork())
         let node = decision.node
-        guard node.kind != .reject else { return }
+        // 即时失败记录（不建会话的流）：去重有界，
+        // 三字段齐全、原因如实。
+        func recordImmediateFailure(_ reason: String) {
+            lock.lock()
+            let now = Date()
+            let shouldRecord = immediateRecordFlows[flowKey]
+                .map { now.timeIntervalSince($0) >= 30 }
+                ?? true
+            if shouldRecord {
+                if immediateRecordFlows.count > 1024 {
+                    immediateRecordFlows = immediateRecordFlows
+                        .filter {
+                            now.timeIntervalSince($0.value) < 30
+                        }
+                    if immediateRecordFlows.count > 1024 {
+                        immediateRecordFlows.removeAll()
+                    }
+                }
+                immediateRecordFlows[flowKey] = now
+            }
+            lock.unlock()
+            guard shouldRecord else { return }
+            TrafficStore.append(decision.detail.makeRecord(
+                time: flowStartedAt, host: host, port: port,
+                policy: node.name,
+                outboundKind: node.kind.rawValue,
+                upload: Int64(payload.count),
+                failed: true, failureReason: reason))
+        }
+        guard node.kind != .reject else {
+            recordImmediateFailure("规则 REJECT 拦截 UDP")
+            return
+        }
         // block-quic：与 TUN 路径一致，首包 QUIC/443 按
         // 全局/每策略设置阻断（规则已 REJECT 时上方已返回）。
         if protocolKind == .quic, port == 443,
@@ -549,6 +611,7 @@ final class UDPAssociation: @unchecked Sendable {
                 category: "block-quic", level: .debug,
                 orbitCategory: .rule,
                 "SOCKS5 UDP 丢弃 QUIC \(host):443")
+            recordImmediateFailure("block-quic 阻断 QUIC/443")
             return
         }
         if node.kind != .direct {
@@ -562,6 +625,8 @@ final class UDPAssociation: @unchecked Sendable {
                     level: .warn, orbitCategory: .node,
                     "SOCKS5 UDP 不支持经 \(node.kind.rawValue) "
                     + "节点 \(node.name) 转发，丢弃")
+                recordImmediateFailure(
+                    "SOCKS5 UDP 不支持经 \(node.kind.rawValue) 节点 \(node.name) 转发")
                 return
             }
             do {
@@ -572,6 +637,8 @@ final class UDPAssociation: @unchecked Sendable {
                         level: .warn, orbitCategory: .node,
                         "节点 \(node.name) 配置 udp-relay=false，"
                         + "SOCKS5 UDP 丢弃")
+                    recordImmediateFailure(
+                        "节点 \(node.name) 配置 udp-relay=false，SOCKS5 UDP 丢弃")
                     return
                 }
             } catch {
@@ -579,12 +646,19 @@ final class UDPAssociation: @unchecked Sendable {
                     category: "socks5-udp-relay-invalid",
                     level: .warn, orbitCategory: .node,
                     "SOCKS5 UDP 丢弃：\(error)")
+                recordImmediateFailure(
+                    "SOCKS5 UDP 丢弃：\(error)")
                 return
             }
         }
 
+        let tracker = UDPFlowExplainTracker(
+            detail: decision.detail, host: host,
+            port: port, policy: node.name,
+            outboundKind: node.kind.rawValue,
+            startedAt: flowStartedAt)
         let session = Session(flowKey: flowKey, header: header,
-                              replyTo: conn)
+                              replyTo: conn, tracker: tracker)
         lock.lock()
         // 并发首包竞态：已有会话则复用，不重复建连。
         if let existing = sessions[flowKey],
@@ -610,6 +684,10 @@ final class UDPAssociation: @unchecked Sendable {
         if node.kind == .direct {
             guard let nwPort = NWEndpoint.Port(
                 rawValue: UInt16(port)) else {
+                lock.lock()
+                session.failureReason =
+                    "SOCKS5 UDP 目标端口无效：\(port)"
+                lock.unlock()
                 removeSession(session)
                 return
             }
@@ -631,7 +709,9 @@ final class UDPAssociation: @unchecked Sendable {
             receiveDirect(session, conn: direct)
             send(payload, via: session)
             for datagram in queued {
-                send(datagram, via: session)
+                // 排队时已计数， flush 不重复计上行。
+                send(datagram, via: session,
+                     countUpload: false)
             }
         } else {
             // 代理会话异步建连；期间后续包排队 pending，
@@ -639,6 +719,7 @@ final class UDPAssociation: @unchecked Sendable {
             // （下一包可重新尝试）。
             lock.lock()
             session.pending.append(payload)
+            session.tracker.noteSent(bytes: payload.count)
             lock.unlock()
             Task { [weak self] in
                 guard let self else { return }
@@ -664,13 +745,19 @@ final class UDPAssociation: @unchecked Sendable {
                     }
                     self.lock.unlock()
                     for datagram in queued {
-                        self.send(datagram, via: session)
+                        // 入队时已计数，flush 不重复计。
+                        self.send(datagram, via: session,
+                                  countUpload: false)
                     }
                 } catch {
                     self.rateLogger.log(
                         category: "socks5-udp-fail", level: .warn,
                         orbitCategory: .node,
                         "SOCKS5 UDP 经 \(node.name) 失败：\(error)")
+                    self.lock.lock()
+                    session.failureReason =
+                        "SOCKS5 UDP 经 \(node.name) 建连失败：\(error)"
+                    self.lock.unlock()
                     self.removeSession(session)
                 }
             }
@@ -678,10 +765,16 @@ final class UDPAssociation: @unchecked Sendable {
     }
 
     /// 经会话发送一个数据报；proxy 未就绪时排队（有界）。
-    private func send(_ payload: Data, via session: Session) {
+    /// countUpload=false 用于排队数据报 flush
+    /// （入队时已计数，不重复计）。
+    private func send(_ payload: Data, via session: Session,
+                      countUpload: Bool = true) {
         lock.lock()
         guard !session.cancelled else { lock.unlock(); return }
         session.lastActivity = Date()
+        if countUpload {
+            session.tracker.noteSent(bytes: payload.count)
+        }
         if let direct = session.direct {
             lock.unlock()
             direct.send(content: payload,
@@ -718,6 +811,8 @@ final class UDPAssociation: @unchecked Sendable {
                 let cancelled = session.cancelled
                 if !cancelled {
                     session.lastActivity = Date()
+                    session.tracker.noteReceived(
+                        bytes: response.count)
                 }
                 lock.unlock()
                 if cancelled { return }
@@ -728,7 +823,12 @@ final class UDPAssociation: @unchecked Sendable {
                     completion: .contentProcessed { _ in })
             }
         } catch {
-            // 落入下方统一清理。
+            lock.lock()
+            if session.failureReason == nil {
+                session.failureReason =
+                    "SOCKS5 UDP 代理会话结束：\(error)"
+            }
+            lock.unlock()
         }
         removeSession(session)
     }
@@ -742,6 +842,8 @@ final class UDPAssociation: @unchecked Sendable {
                 let cancelled = session.cancelled
                 if !cancelled {
                     session.lastActivity = Date()
+                    session.tracker.noteReceived(
+                        bytes: data.count)
                 }
                 self.lock.unlock()
                 if !cancelled {
@@ -755,6 +857,12 @@ final class UDPAssociation: @unchecked Sendable {
             if error == nil {
                 self.receiveDirect(session, conn: conn)
             } else {
+                self.lock.lock()
+                if session.failureReason == nil {
+                    session.failureReason =
+                        "SOCKS5 UDP 直连接收失败：\(error!.localizedDescription)"
+                }
+                self.lock.unlock()
                 self.removeSession(session)
             }
         }

@@ -481,6 +481,19 @@ impl NodeConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_depth(0)
+    }
+
+    /// underlying 嵌套深度上限 4（与 Swift configDict /
+    /// chain::MAX_DEPTH 同口径）：配置是树形结构无环，
+    /// 但深嵌套 JSON 的递归校验/拨号可撑爆栈，配置面
+    /// 直接拒绝，不等建连时才失败。
+    fn validate_depth(&self, depth: usize) -> Result<(), String> {
+        if depth > 4 {
+            return Err(
+                "underlying-proxy 链过深/成环（深度上限 4）".into(),
+            );
+        }
         if !self.masque_mode.trim().is_empty()
             && self.protocol != ProtocolKind::Masque
         {
@@ -1002,9 +1015,12 @@ impl NodeConfig {
             ProtocolKind::Direct => {}
         }
         // QUIC 主节点（hy2/tuic/masque/naive+quic）带
-        // underlying：UDP 数据报经 socks5/ss/ssr 前置中继
+        // underlying：UDP 数据报经 socks5/ss/ssr/WARP
+        // （masque mode=warp，内层 UDP 会话）前置中继
         // （chain::open_udp_relay_socket）；其他前置无 UDP
         // 中继面，明确报错，不静默直连/忽略前置。
+        // Direct 为接口绑定直连（CELLULAR 等，Swift 通常
+        // 已映射 bind_* 不嵌套，此处同样放行）。
         let quic_main = matches!(
             self.protocol,
             ProtocolKind::Hysteria2
@@ -1020,16 +1036,30 @@ impl NodeConfig {
                     ProtocolKind::Socks5
                         | ProtocolKind::Ss
                         | ProtocolKind::Ssr
-                ) {
+                        | ProtocolKind::Direct
+                ) && !underlying.is_warp()
+                {
                     return Err(format!(
-                        "QUIC 主节点 underlying 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr 前置），不静默直连",
+                        "QUIC 主节点 underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/WARP 前置），不静默直连",
                         underlying.protocol
                     ));
                 }
             }
         }
+        // Tailscale 主节点 underlying 无中继面（控制面/
+        // DERP 直连）：与 Swift 同口径明确拒绝，不静默
+        // 忽略前置直连。CELLULAR 等内置上一跳由 Swift
+        // 映射 bind_*，不以嵌套 underlying 下发。
+        if self.protocol == ProtocolKind::Tailscale
+            && self.underlying.is_some()
+        {
+            return Err(
+                "tailscale 节点 underlying-proxy 链式未实现（控制面/DERP 只能直连；CELLULAR/CELLULAR-ONLY 上一跳可用）"
+                    .into(),
+            );
+        }
         if let Some(underlying) = &self.underlying {
-            underlying.validate()?;
+            underlying.validate_depth(depth + 1)?;
             match underlying.protocol {
                 ProtocolKind::Hysteria2
                 | ProtocolKind::Tuic
@@ -1037,7 +1067,7 @@ impl NodeConfig {
                 | ProtocolKind::Wireguard
                 | ProtocolKind::Tailscale => {
                     return Err(
-                        "underlying-proxy 前置为 QUIC/WireGuard/Tailscale 协议时链式未实现（其 UDP 会话模型未接中继面）；请改用 socks5/http/snell/vless-reality/trusttunnel 前置（QUIC 主节点可用 socks5/ss/ssr 前置走 UDP 中继）"
+                        "underlying-proxy 前置为 hy2/tuic/shadowquic/WireGuard/Tailscale 时链式未实现；请改用 socks5/http/snell/vless-reality/trusttunnel/masque（通用 CONNECT 或 WARP）前置（QUIC 主节点可用 socks5/ss/ssr/WARP 前置走 UDP 中继）"
                             .into(),
                     );
                 }
