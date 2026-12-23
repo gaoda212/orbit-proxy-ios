@@ -166,7 +166,7 @@ public enum OrbitLog {
         else { return }
         let entry = Entry(level: level, category: category,
                           process: processName,
-                          message: redact(message()))
+                          message: redact(message))
         lock.lock()
         memoryRing.append(entry)
         if memoryRing.count > maxMemoryEntries {
