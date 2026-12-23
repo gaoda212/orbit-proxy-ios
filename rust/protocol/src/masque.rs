@@ -23,6 +23,22 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
     if cfg.host.is_empty() {
         return Err("masque 节点缺少 host".into());
     }
+    match cfg.masque_mode.trim().to_ascii_lowercase().as_str() {
+        "" => {
+            if !cfg.endpoint_pub_key.trim().is_empty() {
+                return Err(
+                    "endpoint-public-key 仅 mode=warp 时可用（通用 masque 请去掉，或补 mode=warp）"
+                        .into(),
+                );
+            }
+        }
+        "warp" => return crate::warp::validate_config(cfg),
+        other => {
+            return Err(format!(
+                "masque mode={other} 未知（留空=通用 CONNECT/CONNECT-UDP，warp=Cloudflare WARP）"
+            ));
+        }
+    }
     if !cfg.pin_sha256.is_empty()
         && crate::config::parse_pin_sha256(&cfg.pin_sha256).is_none()
     {
@@ -268,6 +284,15 @@ pub struct RawH3Recv {
 }
 
 impl RawH3Recv {
+    pub(crate) fn new(recv: quinn::RecvStream) -> Self {
+        Self {
+            recv,
+            buffer: Vec::new(),
+            data_left: 0,
+            finished: false,
+        }
+    }
+
     async fn fill(&mut self, need: usize) -> Result<bool, String> {
         while self.buffer.len() < need {
             let mut chunk = [0u8; 16384];
@@ -347,7 +372,7 @@ impl RawH3Recv {
         }
     }
     /// 读响应 HEADERS 帧并 QPACK 解码。
-    async fn read_response_headers(
+    pub(crate) async fn read_response_headers(
         &mut self,
     ) -> Result<Vec<(String, String)>, String> {
         loop {
@@ -412,6 +437,22 @@ fn qpack_encode_connect(
     qpack_encode_string(&mut out, authority.as_bytes());
     for (name, value) in headers {
         // literal without name ref: 001 N H name-len(3+)
+        qpack_encode_prefixed_int(&mut out, 3, 0x20, name.len());
+        out.extend_from_slice(name.as_bytes());
+        qpack_encode_string(&mut out, value.as_bytes());
+    }
+    out
+}
+
+/// 通用 QPACK 头块编码（RIC=0、无动态表，全部 literal
+/// without name ref）：WARP 扩展 CONNECT 的
+/// :protocol=cf-connect-ip 等伪头 h3 crate 不支持，
+/// 走此手写编码（伪头须排在普通头之前由调用方保证）。
+pub(crate) fn qpack_encode_headers(
+    headers: &[(&str, &str)],
+) -> Vec<u8> {
+    let mut out = vec![0x00, 0x00]; // RIC=0, delta base=0
+    for (name, value) in headers {
         qpack_encode_prefixed_int(&mut out, 3, 0x20, name.len());
         out.extend_from_slice(name.as_bytes());
         qpack_encode_string(&mut out, value.as_bytes());
@@ -642,7 +683,7 @@ fn qpack_huffman_decode(data: &[u8]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn qpack_decode(data: &[u8]) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn qpack_decode(data: &[u8]) -> Result<Vec<(String, String)>, String> {
     let mut reader = QpackReader { data, offset: 0 };
     // 前缀：Required Insert Count（8 位前缀）、
     // Sign+Delta Base（7 位前缀）。
@@ -913,7 +954,7 @@ pub async fn run_tcp(
 }
 
 /// QUIC varint 编码（RFC 9000 §16）。
-fn encode_varint(value: u64, out: &mut Vec<u8>) {
+pub(crate) fn encode_varint(value: u64, out: &mut Vec<u8>) {
     if value < 64 {
         out.push(value as u8);
     } else if value < 16384 {
@@ -929,7 +970,7 @@ fn encode_varint(value: u64, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_varint(data: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn decode_varint(data: &[u8]) -> Option<(u64, usize)> {
     let first = *data.first()?;
     let length = 1usize << (first >> 6);
     if data.len() < length {

@@ -246,6 +246,21 @@ pub struct NodeConfig {
     /// port-hopping-interval 秒，0=默认 30。
     #[serde(default)]
     pub port_hopping_interval: u64,
+    /// MASQUE 模式：""=通用 CONNECT/CONNECT-UDP，
+    /// "warp"=Cloudflare WARP cf-connect-ip（配置文本
+    /// mode=warp，见 warp.rs）。WARP 复用字段：host=
+    /// endpoint IP、port（0=443）、private_key=设备
+    /// ECDSA P-256 私钥 base64（SEC1/PKCS8 DER 或 PEM）、
+    /// self_ip/self_ip_v6=分配地址、sni（空=
+    /// consumer-masque.cloudflareclient.com）、mtu
+    /// （0=1280）。
+    #[serde(default)]
+    pub masque_mode: String,
+    /// WARP endpoint 公钥：base64 的 SPKI DER，服务端
+    /// 叶子证书 SPKI 与此 pin 比对（不走 WebPKI 链；
+    /// 配置文本 endpoint-public-key）。
+    #[serde(default)]
+    pub endpoint_pub_key: String,
     // MARK: Tailscale（批次 D，客户端子集）
     #[serde(default)]
     pub auth_key: String,
@@ -459,7 +474,32 @@ impl NodeConfig {
         Ok(cfg)
     }
 
+    /// MASQUE WARP 模式（mode=warp，cf-connect-ip）。
+    pub fn is_warp(&self) -> bool {
+        self.protocol == ProtocolKind::Masque
+            && self.masque_mode.trim().eq_ignore_ascii_case("warp")
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if !self.masque_mode.trim().is_empty()
+            && self.protocol != ProtocolKind::Masque
+        {
+            return Err(
+                "mode=warp 仅 masque 节点可用（其他协议请去掉 mode 参数）"
+                    .into(),
+            );
+        }
+        if self.protocol == ProtocolKind::Masque
+            && !matches!(
+                self.masque_mode.trim().to_ascii_lowercase().as_str(),
+                "" | "warp"
+            )
+        {
+            return Err(format!(
+                "masque mode={} 未知（留空=通用 CONNECT/CONNECT-UDP，warp=Cloudflare WARP）",
+                self.masque_mode.trim()
+            ));
+        }
         if !matches!(
             self.protocol,
             ProtocolKind::Wireguard | ProtocolKind::Tailscale
@@ -467,7 +507,11 @@ impl NodeConfig {
             if self.host.is_empty() {
                 return Err("节点缺少 host".into());
             }
-            if self.port == 0 && self.port_range.is_none() {
+            // WARP port 缺省 443（warp::effective_port）。
+            if self.port == 0
+                && self.port_range.is_none()
+                && !self.is_warp()
+            {
                 return Err("节点缺少有效 port".into());
             }
         }

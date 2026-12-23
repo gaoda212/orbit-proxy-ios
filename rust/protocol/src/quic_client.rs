@@ -148,6 +148,10 @@ struct ManagerInner {
     /// Tailscale 引擎按节点配置缓存（同节点共享控制面/netmap）。
     ts_engines:
         Mutex<HashMap<String, mpsc::Sender<crate::tailscale::TsCmd>>>,
+    /// MASQUE WARP 引擎按节点配置缓存（同节点共享一条
+    /// cf-connect-ip QUIC 连接，命令面复用 WgCmd）。
+    warp_engines:
+        Mutex<HashMap<String, mpsc::Sender<crate::wireguard::WgCmd>>>,
     /// TrustTunnel 会话缓存（同节点复用一条 H2/H3 会话）。
     tt_sessions: Arc<crate::trusttunnel::SessionCache>,
     /// accept-incoming 入站连接路由：conn_id -> 引擎
@@ -244,6 +248,47 @@ fn wg_engine_key(cfg: &crate::config::NodeConfig) -> String {
     )
 }
 
+/// MASQUE WARP 引擎缓存键：影响引擎行为的字段全量
+/// SHA-256（私钥/前置密码只进哈希，键本身不含明文、
+/// 不进日志）。任一实质字段变化即新引擎。
+fn warp_engine_key(cfg: &crate::config::NodeConfig) -> String {
+    use sha2::Digest;
+    let underlying = match &cfg.underlying {
+        Some(u) => format!(
+            "{:?}|{}|{}|{}|{}|{}|{}|{}",
+            u.protocol,
+            u.host,
+            u.port,
+            u.username,
+            u.password,
+            u.ss_method,
+            u.psk,
+            u.uuid
+        ),
+        None => String::new(),
+    };
+    let material = format!(
+        "warp:{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        cfg.host,
+        crate::warp::effective_port(cfg),
+        cfg.sni,
+        cfg.private_key,
+        cfg.endpoint_pub_key,
+        cfg.self_ip,
+        cfg.self_ip_v6,
+        cfg.mtu,
+        cfg.prefer_ipv6,
+        underlying
+    );
+    let digest = sha2::Sha256::digest(material.as_bytes());
+    let mut key = String::with_capacity(5 + 64);
+    key.push_str("warp:");
+    for byte in digest {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
+}
+
 impl Manager {
     pub fn new(sink: EventSink) -> std::io::Result<Self> {
         // 单一 runtime：2 worker 线程。扩展内存上限下避免默认
@@ -264,6 +309,7 @@ impl Manager {
                 generic_udp: Mutex::new(HashMap::new()),
                 wg_engines: Mutex::new(HashMap::new()),
                 ts_engines: Mutex::new(HashMap::new()),
+                warp_engines: Mutex::new(HashMap::new()),
                 tt_sessions: Arc::new(
                     crate::trusttunnel::SessionCache::new(),
                 ),
@@ -411,6 +457,99 @@ impl Manager {
         Ok(tx)
     }
 
+    /// 取得（或创建）MASQUE WARP 引擎命令通道。
+    fn warp_engine(
+        &self,
+        cfg: NodeConfig,
+        key: &str,
+    ) -> Result<mpsc::Sender<crate::wireguard::WgCmd>, String> {
+        if let Some(tx) =
+            self.inner.warp_engines.lock().unwrap().get(key).cloned()
+        {
+            if !tx.is_closed() {
+                return Ok(tx);
+            }
+            self.inner.warp_engines.lock().unwrap().remove(key);
+        }
+        {
+            let mut engines = self.inner.warp_engines.lock().unwrap();
+            engines.retain(|_, tx| !tx.is_closed());
+            if engines.len() >= MAX_ENGINES {
+                return Err("WARP 引擎数达上限".into());
+            }
+        }
+        let (tx, rx) = mpsc::channel::<crate::wireguard::WgCmd>(256);
+        let factory =
+            self.inner.socket_factory.lock().unwrap().clone();
+        let engine = crate::warp::WarpEngine::new(
+            cfg,
+            self.inner.sink.clone(),
+            factory,
+        )?;
+        self.runtime.as_ref().unwrap().spawn(engine.run(rx));
+        self.inner
+            .warp_engines
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), tx.clone());
+        Ok(tx)
+    }
+
+    /// WgCmd 引擎（WireGuard / MASQUE WARP）TCP 接入：
+    /// StreamCmd 转发为引擎命令 + ConnectTcp 下发。
+    /// 调用方已登记 streams[conn_id] 的发送端。
+    fn spawn_engine_tcp(
+        &self,
+        conn_id: u64,
+        engine_tx: mpsc::Sender<crate::wireguard::WgCmd>,
+        target_host: String,
+        target_port: u16,
+        mut rx: mpsc::Receiver<StreamCmd>,
+        label: &'static str,
+    ) {
+        let fwd_tx = engine_tx.clone();
+        self.runtime.as_ref().unwrap().spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                let wg_cmd = match cmd {
+                    StreamCmd::Data(data) => {
+                        crate::wireguard::WgCmd::TcpData {
+                            conn_id,
+                            data,
+                        }
+                    }
+                    StreamCmd::CloseWrite => {
+                        crate::wireguard::WgCmd::TcpCloseWrite {
+                            conn_id,
+                        }
+                    }
+                    StreamCmd::Cancel => {
+                        crate::wireguard::WgCmd::TcpCancel { conn_id }
+                    }
+                };
+                if fwd_tx.send(wg_cmd).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let sink = self.inner.sink.clone();
+        self.runtime.as_ref().unwrap().spawn(async move {
+            if engine_tx
+                .send(crate::wireguard::WgCmd::ConnectTcp {
+                    conn_id,
+                    target_host,
+                    target_port,
+                })
+                .await
+                .is_err()
+            {
+                sink(
+                    conn_id,
+                    Event::Error(format!("{label} 引擎已退出")),
+                );
+            }
+        });
+    }
+
     /// 发起 TCP 连接（异步，事件上报 Connected/Error）。
     pub fn connect_tcp(
         &self,
@@ -459,52 +598,33 @@ impl Manager {
                         return Err(e);
                     }
                 };
-                // StreamCmd 转发为引擎命令（背压由 streams 通道
-                // 64 块上限承担，引擎侧 pending_send 再缓冲）。
-                let fwd_tx = engine_tx.clone();
-                self.runtime.as_ref().unwrap().spawn(async move {
-                    let mut rx = rx;
-                    while let Some(cmd) = rx.recv().await {
-                        let wg_cmd = match cmd {
-                            StreamCmd::Data(data) => {
-                                crate::wireguard::WgCmd::TcpData {
-                                    conn_id,
-                                    data,
-                                }
-                            }
-                            StreamCmd::CloseWrite => {
-                                crate::wireguard::WgCmd::TcpCloseWrite {
-                                    conn_id,
-                                }
-                            }
-                            StreamCmd::Cancel => {
-                                crate::wireguard::WgCmd::TcpCancel {
-                                    conn_id,
-                                }
-                            }
-                        };
-                        if fwd_tx.send(wg_cmd).await.is_err() {
-                            break;
-                        }
+                self.spawn_engine_tcp(
+                    conn_id,
+                    engine_tx,
+                    target_host_owned,
+                    target_port,
+                    rx,
+                    "wireguard",
+                );
+                return Ok(());
+            }
+            ProtocolKind::Masque if cfg.is_warp() => {
+                let key = warp_engine_key(&cfg);
+                let engine_tx = match self.warp_engine(cfg, &key) {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        self.inner.streams.lock().unwrap().remove(&conn_id);
+                        return Err(e);
                     }
-                });
-                let sink = self.inner.sink.clone();
-                self.runtime.as_ref().unwrap().spawn(async move {
-                    if engine_tx
-                        .send(crate::wireguard::WgCmd::ConnectTcp {
-                            conn_id,
-                            target_host: target_host_owned,
-                            target_port,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        sink(
-                            conn_id,
-                            Event::Error("wireguard 引擎已退出".into()),
-                        );
-                    }
-                });
+                };
+                self.spawn_engine_tcp(
+                    conn_id,
+                    engine_tx,
+                    target_host_owned,
+                    target_port,
+                    rx,
+                    "WARP",
+                );
                 return Ok(());
             }
             ProtocolKind::Tailscale => {
@@ -856,6 +976,33 @@ impl Manager {
                 });
                 return Ok(());
             }
+            ProtocolKind::Masque if cfg.is_warp() => {
+                let key = warp_engine_key(&cfg);
+                let engine_tx = self.warp_engine(cfg, &key)?;
+                self.inner.generic_udp.lock().unwrap().insert(
+                    conn_id,
+                    GenericUdpSender::Wireguard(engine_tx.clone()),
+                );
+                let sink = self.inner.sink.clone();
+                let target_host = target_host.to_string();
+                self.runtime.as_ref().unwrap().spawn(async move {
+                    if engine_tx
+                        .send(crate::wireguard::WgCmd::OpenUdp {
+                            conn_id,
+                            target_host,
+                            target_port,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        sink(
+                            conn_id,
+                            Event::Error("WARP 引擎已退出".into()),
+                        );
+                    }
+                });
+                return Ok(());
+            }
             ProtocolKind::Masque => {
                 let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
                 self.inner.generic_udp.lock().unwrap().insert(
@@ -1187,19 +1334,26 @@ impl Manager {
         }
     }
 
-    /// WireGuard 握手探活：事件模型同 TCP 连接
-    /// （Connected=握手完成，Error=失败/超时）。
+    /// WireGuard / MASQUE WARP 握手探活：事件模型同
+    /// TCP 连接（Connected=握手/隧道建立完成，
+    /// Error=失败/超时）。测速路径经此触发 WARP 懒连接。
     pub fn probe_handshake(
         &self,
         conn_id: u64,
         cfg_json: &str,
     ) -> Result<(), String> {
         let cfg = NodeConfig::parse(cfg_json)?;
-        if cfg.protocol != ProtocolKind::Wireguard {
-            return Err("握手探活仅 WireGuard 节点".into());
-        }
-        let key = wg_engine_key(&cfg);
-        let engine_tx = self.wg_engine(cfg, &key)?;
+        let engine_tx = if cfg.protocol == ProtocolKind::Wireguard {
+            let key = wg_engine_key(&cfg);
+            self.wg_engine(cfg, &key)?
+        } else if cfg.is_warp() {
+            let key = warp_engine_key(&cfg);
+            self.warp_engine(cfg, &key)?
+        } else {
+            return Err(
+                "握手探活仅 WireGuard / MASQUE WARP 节点".into(),
+            );
+        };
         let (tx, rx) = mpsc::channel::<StreamCmd>(SEND_QUEUE_CHUNKS);
         self.inner.streams.lock().unwrap().insert(conn_id, tx);
         let fwd_tx = engine_tx.clone();
@@ -1221,7 +1375,7 @@ impl Manager {
                 crate::wireguard::WgCmd::ProbeHandshake { conn_id },
             ).await.is_err() {
                 sink(conn_id, Event::Error(
-                    "wireguard 引擎已退出".into()));
+                    "引擎已退出".into()));
             }
         });
         Ok(())

@@ -524,11 +524,24 @@ enum RustProtocols {
                 "trusttunnel 节点 \(node.name) tt:// subscription-url "
                 + "拉取未实现，请用静态 hostname/addresses 链接")
         }
-        // WireGuard/Tailscale 无 host/port。
-        let host = node.host ?? ""
-        let port = node.port ?? 0
+        // WireGuard/Tailscale 无 host/port。MASQUE WARP
+        // 模式 host/port 有官方默认 endpoint
+        // （162.159.198.2:443），未写时按默认下发；
+        // 配置文本行本身仍要求 host, port 位置参数。
+        let isWarpMasque = WarpMasque.isWarp(node: node)
+        var host = (node.host ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        var port = node.port ?? 0
+        if isWarpMasque {
+            if host.isEmpty {
+                host = WarpMasque.defaultEndpointHost
+            }
+            if node.port == nil {
+                port = WarpMasque.defaultPort
+            }
+        }
         if node.kind != .wireguard, node.kind != .tailscale,
-           node.host == nil || node.port == nil {
+           host.isEmpty || port == 0 {
             throw Upstream.UpstreamError.badNode(
                 "节点 \(node.name) 缺少 host/port")
         }
@@ -951,6 +964,60 @@ enum RustProtocols {
             try fillTailscaleConfig(node: node, dict: &dict)
         case .masque:
             dict["protocol"] = "masque"
+            // 模式：不写 mode / mode=generic 为通用
+            // CONNECT-UDP（username/password 认证）；
+            // mode=warp 为 Cloudflare WARP cf-connect-ip
+            // （设备私钥 + endpoint 公钥钉扎，无账号密码，
+            // 见 WarpMasque）。未知值明确报错，不静默
+            // 按通用模式连。
+            let masqueMode = (node.option("mode") ?? "")
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            guard ["", "generic", "warp"].contains(masqueMode)
+            else {
+                throw Upstream.UpstreamError.badNode(
+                    "masque 节点 \(node.name) mode=\(masqueMode) "
+                    + "未知（通用模式不写 mode，Cloudflare WARP "
+                    + "写 mode=warp）")
+            }
+            if let rawMTU = node.option("mtu")?
+                .trimmingCharacters(in: .whitespaces),
+               !rawMTU.isEmpty {
+                guard let mtu = Int(rawMTU),
+                      (576...9000).contains(mtu) else {
+                    throw Upstream.UpstreamError.badNode(
+                        "masque 节点 \(node.name) mtu=\(rawMTU) "
+                        + "无效（应为 576-9000 的整数，如 WARP "
+                        + "常用 1280）")
+                }
+                dict["mtu"] = mtu
+            }
+            if masqueMode == "warp" {
+                try fillWarpMasqueConfig(
+                    node: node, dict: &dict)
+                try rejectUnknownOptions(
+                    node: node,
+                    allowed: commonAllowed.union([
+                        "mode", "private-key",
+                        "endpoint-public-key", "self-ip",
+                        "self-ip-v6", "mtu",
+                        "underlying-proxy",
+                    ]).union(shadowTLSOptions))
+                break
+            }
+            // 通用模式写了 WARP 专有参数多半是漏了
+            // mode=warp：明确指出，不静默忽略私钥等
+            // 参数按通用模式连。
+            for key in ["private-key", "endpoint-public-key",
+                        "self-ip", "self-ip-v6"]
+            where !(node.option(key) ?? "")
+                .trimmingCharacters(in: .whitespaces)
+                .isEmpty {
+                throw Upstream.UpstreamError.badNode(
+                    "masque 节点 \(node.name) 参数 \(key) "
+                    + "仅 Cloudflare WARP 模式可用，请加 "
+                    + "mode=warp，或删掉该参数走通用模式")
+            }
             let masqueUsername = node.username
                 ?? node.option("username") ?? ""
             dict["username"] = masqueUsername
@@ -1035,6 +1102,11 @@ enum RustProtocols {
                     "server-cert-fingerprint-sha256", "pinsha256",
                     "path", "underlying-proxy",
                     "ech", "ech-config", "ech-config-list",
+                    // mode/mtu 两模式共用；WARP 专有键
+                    // 非空时已在上方明确报错，空值容忍。
+                    "mode", "mtu", "private-key",
+                    "endpoint-public-key", "self-ip",
+                    "self-ip-v6",
                 ]).union(shadowTLSOptions))
         case .trusttunnel:
             dict["protocol"] = "trusttunnel"
@@ -1691,6 +1763,95 @@ enum RustProtocols {
         }
     }
 
+
+    /// MASQUE WARP 模式（mode=warp）options -> Rust
+    /// NodeConfig：masque_mode / endpoint_pub_key 为
+    /// WARP 新字段，private_key / self_ip / self_ip_v6
+    /// 与 host / port / sni / mtu 复用既有字段。
+    /// 认证靠设备私钥签名 + endpoint 公钥钉扎，
+    /// username/password 不用；通用模式专有参数
+    /// （port-hopping/ECH/证书 pin 等）写了明确报错，
+    /// 不静默忽略。私钥只进 dict，不进错误信息。
+    private static func fillWarpMasqueConfig(
+        node: ProxyNode, dict: inout [String: Any]) throws {
+        func option(_ key: String) -> String {
+            (node.option(key) ?? "")
+                .trimmingCharacters(in: .whitespaces)
+        }
+        let username = node.username ?? option("username")
+        let password = node.password ?? option("password")
+        if !username.isEmpty || !password.isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "masque WARP 节点 \(node.name) 不用 "
+                + "username/password（靠设备私钥认证），"
+                + "请删掉账号密码；要用账号密码请去掉 mode=warp")
+        }
+        // 通用 CONNECT-UDP 专有参数与 WARP 不兼容：
+        // endpoint 固定、证书靠公钥钉扎、ALPN 固定 h3。
+        for key in ["port-hopping", "port-hopping-interval",
+                    "ech-config", "ech-config-list", "path",
+                    "server-cert-verify-name", "vcn",
+                    "server-cert-fingerprint-sha256",
+                    "pinsha256", "pin-sha256", "pinSHA256",
+                    "pcs"]
+        where !option(key).isEmpty {
+            throw Upstream.UpstreamError.badNode(
+                "masque WARP 节点 \(node.name) 参数 \(key) "
+                + "不适用于 WARP 模式（endpoint 与证书由 "
+                + "endpoint-public-key 钉扎），请删掉该参数")
+        }
+        if node.boolOption("ech") {
+            throw Upstream.UpstreamError.badNode(
+                "masque WARP 节点 \(node.name) 不支持 ech，"
+                + "请删掉 ech 参数")
+        }
+        if dict["skip_cert_verify"] as? Bool == true {
+            throw Upstream.UpstreamError.badNode(
+                "masque WARP 节点 \(node.name) 不能开 "
+                + "skip-cert-verify（证书靠 endpoint 公钥"
+                + "钉扎校验），请关掉该开关")
+        }
+        let alpn = option("alpn").lowercased()
+        if !alpn.isEmpty, alpn != "h3" {
+            throw Upstream.UpstreamError.badNode(
+                "masque WARP 节点 \(node.name) alpn 固定为 "
+                + "h3，请删掉 alpn 或改成 h3")
+        }
+        let privateKey = option("private-key")
+        let endpointPublicKey = option("endpoint-public-key")
+        let selfIPv4 = option("self-ip")
+        let selfIPv6 = option("self-ip-v6")
+        if let error = WarpMasque.validationError(
+            privateKey: privateKey,
+            endpointPublicKey: endpointPublicKey,
+            selfIPv4: selfIPv4, selfIPv6: selfIPv6) {
+            throw Upstream.UpstreamError.badNode(
+                "masque WARP 节点 \(node.name)：\(error)")
+        }
+        // SNI 缺省官方域名；WARP 必须发 SNI 选站，
+        // sni=off 明确报错不静默改义。
+        let sni = (dict["sni"] as? String ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if sni.lowercased() == "off" {
+            throw Upstream.UpstreamError.badNode(
+                "masque WARP 节点 \(node.name) sni 不能填 "
+                + "off（需发 SNI 选站，默认 "
+                + "\(WarpMasque.defaultSNI)）")
+        }
+        dict["sni"] = sni.isEmpty ? WarpMasque.defaultSNI : sni
+        dict["masque_mode"] = "warp"
+        dict["private_key"] = WarpMasque.normalizedBase64(
+            privateKey) ?? privateKey
+        dict["endpoint_pub_key"] = WarpMasque
+            .normalizedBase64(endpointPublicKey)
+            ?? endpointPublicKey
+        dict["self_ip"] = selfIPv4
+        dict["self_ip_v6"] = selfIPv6
+        dict["username"] = ""
+        dict["password"] = ""
+        dict["ech"] = false
+        dict["ech_config_list"] = ""
+    }
 
     /// WireGuard 节点 options（wg-* 前缀，段合并/内联/URI 同形）
     /// -> Rust NodeConfig 字段。未知段键/peer 字段明确报错；

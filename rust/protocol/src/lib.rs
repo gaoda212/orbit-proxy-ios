@@ -31,6 +31,7 @@ pub mod tls_client;
 pub mod masque;
 pub mod trusttunnel;
 pub mod vision;
+pub mod warp;
 pub mod wireguard;
 
 /// 系统 CSPRNG 随机字节（getrandom）。

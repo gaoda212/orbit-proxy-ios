@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// 节点编辑表单（参考 sing-box SFI / Hiddify / NekoBox 的动态字段）：
 /// 协议切换时字段随之变化；未覆盖的高级参数在「高级参数」里
@@ -32,6 +33,17 @@ struct NodeEditorView: View {
     /// Headscale）与 WireGuard 密钥/Peer 表单。
     @State private var tsJoin = TailscaleJoinState.load(from: nil)
     @State private var wgEdit = WireGuardEditState.load(from: nil)
+    /// MASQUE WARP：导入 usque config.json 的 sheet。
+    @State private var showWarpImport = false
+
+    /// MASQUE 当前是否选了 WARP 模式（mode=warp）。
+    /// 字段集/必填/认证区都随它切换；通用模式不写
+    /// mode 参数，与既有节点完全兼容。
+    private var masqueWarpMode: Bool {
+        (fields["mode"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased() == "warp"
+    }
     @FocusState private var focusedField: String?
 
     private static let kinds: [(kind: ProxyNode.Kind, title: String)] = [
@@ -162,7 +174,24 @@ struct NodeEditorView: View {
                     ("server-fingerprint", "主机指纹 server-fingerprint（SHA256:…）", false),
                     ("idle-timeout", "空闲超时 idle-timeout（秒）", false)]
         case .masque:
-            [("sni", "SNI（off=不发送）", false),
+            // 模式二选一：通用 CONNECT-UDP（上方认证区
+            // 用户名/密码）或 Cloudflare WARP
+            // cf-connect-ip（设备私钥 + endpoint 公钥，
+            // 无账号密码）。切换模式只换字段集，另一
+            // 模式已填的值保留在内存、保存时不写出。
+            masqueWarpMode
+            ? [("mode", "模式", false),
+                    ("private-key",
+                     "设备私钥 private-key", true),
+                    ("endpoint-public-key",
+                     "Endpoint 公钥 endpoint-public-key",
+                     false),
+                    ("self-ip", "分配 IPv4 self-ip", false),
+                    ("self-ip-v6",
+                     "分配 IPv6 self-ip-v6", false),
+                    ("sni", "SNI", false)]
+            : [("mode", "模式", false),
+                    ("sni", "SNI（off=不发送）", false),
                     ("port-hopping",
                      "端口跳跃（如 5000;5001-5003）", false),
                     ("port-hopping-interval",
@@ -204,7 +233,11 @@ struct NodeEditorView: View {
             .hysteria2, .tuic, .masque]
         // ShadowQUIC JLS 认证替代证书校验：只给 ALPN，
         // 不给预期证书名/pin（填了配置校验明确拒绝）。
-        if tcpTLS.contains(kind) || quicTLS.contains(kind) {
+        // WARP 证书靠 endpoint 公钥钉扎、ALPN 固定 h3，
+        // 通用 TLS 字段（预期证书名/pin/ALPN）不适用，
+        // 不展示以免填出运行时必报错的组合。
+        if (tcpTLS.contains(kind) || quicTLS.contains(kind)),
+           !(kind == .masque && masqueWarpMode) {
             if tcpTLS.contains(kind) {
                 specs.append((
                     "client-fingerprint",
@@ -256,7 +289,9 @@ struct NodeEditorView: View {
         if kind == .trojan { specs.append(("ws", "WebSocket")) }
         if [.trojan, .vless, .vmess, .hysteria2, .tuic, .https,
             .trusttunnel, .anytls, .naive, .masque, .h2Connect,
-            .socks5TLS].contains(kind) {
+            .socks5TLS].contains(kind),
+           // WARP 靠公钥钉扎校验，不能跳过。
+           !(kind == .masque && masqueWarpMode) {
             specs.append(("skip-cert-verify", "跳过证书校验"))
         }
         if kind == .snell {
@@ -365,7 +400,11 @@ struct NodeEditorView: View {
         var result: [String: Bool] = [:]
         let udpOn: [ProxyNode.Kind] = [
             .ss, .ssr, .trojan, .vless, .vmess, .hysteria2,
-            .tuic, .snell, .socks5, .shadowquic]
+            .tuic, .snell, .socks5, .shadowquic,
+            // MASQUE（含 WARP connect-ip）运行时默认开
+            // UDP，表单默认与之对齐，避免保存写出
+            // udp-relay=false 把 UDP 关掉。
+            .masque]
         result["udp-relay"] = udpOn.contains(kind)
         result["tls"] = true
         result["ws"] = false
@@ -410,6 +449,26 @@ struct NodeEditorView: View {
             toggles[spec.key] =
                 Self.defaultToggles(for: kind)[spec.key] ?? false
         }
+        // MASQUE WARP 官方默认值预填（只填空位）：
+        // endpoint 162.159.198.2:443、SNI 官方域名、
+        // 分配 IPv4 常见为 172.16.0.2；导入 usque
+        // config.json 时以文件里的值为准覆盖。
+        if kind == .masque, masqueWarpMode {
+            if host.trimmingCharacters(
+                in: .whitespaces).isEmpty {
+                host = WarpMasque.defaultEndpointHost
+            }
+            if port.trimmingCharacters(
+                in: .whitespaces).isEmpty {
+                port = String(WarpMasque.defaultPort)
+            }
+            if (fields["sni"] ?? "").isEmpty {
+                fields["sni"] = WarpMasque.defaultSNI
+            }
+            if (fields["self-ip"] ?? "").isEmpty {
+                fields["self-ip"] = WarpMasque.defaultSelfIPv4
+            }
+        }
     }
 
     /// 必填 options 键（与 SurgeParser/RustProtocols
@@ -421,6 +480,14 @@ struct NodeEditorView: View {
         case .vless, .vmess, .tuic: return ["uuid"]
         case .snell: return ["psk", "version"]
         case .wireguard, .tailscale: return ["section-name"]
+        case .masque:
+            // WARP 必填三项（self-ip-v6 可选、sni/host/
+            // port 有默认值预填）；通用模式无必填字段，
+            // 账号密码可选。
+            return masqueWarpMode
+                ? ["private-key", "endpoint-public-key",
+                   "self-ip"]
+                : []
         default: return []
         }
     }
@@ -454,7 +521,10 @@ struct NodeEditorView: View {
     /// 占位示例（灰字提示填什么样，不当真值保存）。
     private func placeholder(for key: String) -> String {
         switch key {
-        case "sni": return "如 example.com，留空用服务器域名"
+        case "sni":
+            return kind == .masque && masqueWarpMode
+                ? WarpMasque.defaultSNI
+                : "如 example.com，留空用服务器域名"
         case "uuid": return "如 123e4567-e89b-12d3-a456-426614174000"
         case "encrypt-method": return "如 aes-256-gcm"
         case "psk": return "服务端设置的预共享密钥"
@@ -480,7 +550,14 @@ struct NodeEditorView: View {
         case "underlying-proxy": return "前置节点或策略组名"
         case "interface": return "cellular / wifi"
         case "block-quic": return "all-proxy / always-allow"
-        case "private-key": return "SSH 私钥（与密码二选一）"
+        case "private-key":
+            return kind == .masque
+                ? "usque config.json 的 private_key（base64）"
+                : "SSH 私钥（与密码二选一）"
+        case "endpoint-public-key":
+            return "usque config.json 的 endpoint_pub_key（base64）"
+        case "self-ip": return "如 172.16.0.2"
+        case "self-ip-v6": return "如 2606:4700:110:xxxx::2，可留空"
         default: return "可选，留空用默认"
         }
     }
@@ -514,6 +591,22 @@ struct NodeEditorView: View {
         case "congestion-control": return "与服务端一致，常用 bbr。"
         case "server-fingerprint": return "填了就严格校验主机指纹，防中间人。"
         case "ech-config": return "ECHConfigList 的 base64，服务端提供时填。"
+        case "mode":
+            return kind == .masque
+                ? "通用=自建 MASQUE 服务（用户名/密码）；"
+                    + "Cloudflare WARP=usque 注册的设备凭据，"
+                    + "可用下方「导入 WARP 配置」一键填充。"
+                : nil
+        case "private-key":
+            return kind == .masque
+                ? "设备私钥，只保存在本机配置里，不要分享给别人。"
+                : nil
+        case "endpoint-public-key":
+            return "用来校验 WARP endpoint 真伪，照抄 config.json 的 endpoint_pub_key。"
+        case "self-ip":
+            return "WARP 分配给这台设备的 IPv4，照抄 config.json 的 ipv4。"
+        case "self-ip-v6":
+            return "WARP 分配的 IPv6，照抄 config.json 的 ipv6；留空只用 IPv4。"
         default: return nil
         }
     }
@@ -525,9 +618,11 @@ struct NodeEditorView: View {
         // 与 SurgeParser 必填/运行时消费口径一致：ssh 与
         // shadowquic（JLS user_iv）必填用户名，
         // masque/naive/h2-connect/socks5-tls 的
-        // Basic/代理认证用户名可选但须有入口填写。
+        // Basic/代理认证用户名可选但须有入口填写；
+        // MASQUE WARP 靠设备私钥认证，无账号密码。
         [.socks5, .http, .https, .trusttunnel, .ssh, .masque,
          .naive, .h2Connect, .socks5TLS, .shadowquic].contains(kind)
+            && !(kind == .masque && masqueWarpMode)
     }
     private var needsPassword: Bool {
         // anytls/ssr 解析必填 password，ssh 密码与私钥二选一，
@@ -537,6 +632,7 @@ struct NodeEditorView: View {
          .socks5, .http, .https, .anytls, .ssr, .ssh, .masque,
          .naive, .shadowquic, .h2Connect, .socks5TLS]
             .contains(kind)
+            && !(kind == .masque && masqueWarpMode)
     }
 
 
@@ -638,6 +734,12 @@ struct NodeEditorView: View {
         case "version":
             return plain(["4", "5", "6"])
         case "mode":
+            // MASQUE 模式二选一（通用不写 mode 参数，
+            // 与既有节点兼容）；Snell v6 mode 值域不变。
+            if kind == .masque {
+                return [("", "通用（用户名/密码）"),
+                        ("warp", "Cloudflare WARP")]
+            }
             return [("", "默认（default）"),
                     ("default", "default"),
                     ("unshaped", "unshaped"),
@@ -791,11 +893,23 @@ struct NodeEditorView: View {
                 }
                 if needsHostPort {
                     Section {
-                        editorRow(id: "host", label: "服务器地址",
-                                  required: true,
-                                  placeholder: "域名或 IP，如 hk.example.com",
-                                  hint: "填服务端的域名或 IP，不要带 http:// 前缀。",
-                                  text: $host)
+                        editorRow(
+                            id: "host",
+                            label: kind == .masque
+                                && masqueWarpMode
+                                ? "Endpoint 地址" : "服务器地址",
+                            required: true,
+                            placeholder: kind == .masque
+                                && masqueWarpMode
+                                ? WarpMasque.defaultEndpointHost
+                                : "域名或 IP，如 hk.example.com",
+                            hint: kind == .masque
+                                && masqueWarpMode
+                                ? "WARP endpoint，默认 "
+                                    + "\(WarpMasque.defaultEndpointHost)"
+                                    + "；导入 config.json 时自动填 endpoint_v4。"
+                                : "填服务端的域名或 IP，不要带 http:// 前缀。",
+                            text: $host)
                             .keyboardType(.URL)
                         editorRow(id: "port", label: "端口",
                                   required: true,
@@ -854,6 +968,24 @@ struct NodeEditorView: View {
                 } footer: {
                     Text("带 * 为必填；已预填的默认值与服务端不一致时改。高级参数在下方折叠区，一般不用动。")
                 }
+                }
+                if kind == .masque {
+                    Section {
+                        Button {
+                            showWarpImport = true
+                        } label: {
+                            OrbitIconLabel(
+                                title: "导入 WARP 配置",
+                                systemImage: "square.and.arrow.down",
+                                tint: .orange)
+                        }
+                    } header: {
+                        OrbitSectionHeader(
+                            title: "Cloudflare WARP",
+                            systemImage: "cloud", tint: .orange)
+                    } footer: {
+                        Text("粘贴或选择 usque 注册生成的 config.json，一键填充 endpoint、私钥、公钥与分配地址并切到 WARP 模式；文件里的 id 与 access_token 不会保存。")
+                    }
                 }
                 if kind == .tailscale {
                     TailscaleJoinSection(
@@ -957,12 +1089,95 @@ struct NodeEditorView: View {
                 if defaults.contains(port) {
                     port = Self.defaultPort(for: newKind)
                 }
+                // mode 在 MASQUE（warp）与 Snell v6
+                // （default/unshaped/unsafe-raw）值域不同，
+                // 跨协议残留会写出必报错的组合，切换时清掉
+                // 不属于新协议的值。
+                let modeValue = (fields["mode"] ?? "")
+                    .lowercased()
+                if newKind == .masque,
+                   !["", "generic", "warp"].contains(modeValue) {
+                    fields["mode"] = nil
+                } else if newKind == .snell,
+                          !["", "default", "unshaped",
+                            "unsafe-raw"].contains(modeValue) {
+                    fields["mode"] = nil
+                } else if newKind != .masque,
+                          newKind != .snell,
+                          !modeValue.isEmpty {
+                    fields["mode"] = nil
+                }
                 applyDefaults(for: newKind,
                               forNew: editing == nil)
                 missingKeys = []
                 errorMessage = nil
             }
+            .onChange(of: fields["mode"]) { _ in
+                // MASQUE 切到 WARP：预填官方默认值
+                // （endpoint/SNI/分配 IPv4），不覆盖
+                // 已填值；切回通用不清理 WARP 字段，
+                // 保存时按模式决定写出哪些参数。
+                guard kind == .masque else { return }
+                applyDefaults(for: .masque,
+                              forNew: editing == nil)
+                missingKeys = []
+                errorMessage = nil
+            }
+            .sheet(isPresented: $showWarpImport) {
+                WarpImportView { imported in
+                    applyWarpImport(imported)
+                }
+            }
         }
+    }
+
+    /// usque config.json 导入填充：切 WARP 模式并
+    /// 覆盖 endpoint/密钥/分配地址；账号密码与通用
+    /// 模式专有参数清掉，避免保存时组合报错。
+    /// id/access_token 在解析层已丢弃，不进表单。
+    private func applyWarpImport(
+        _ imported: WarpMasque.ImportedConfig) {
+        kind = .masque
+        host = imported.host
+        port = String(imported.port)
+        username = ""
+        password = ""
+        for (key, value) in imported.options {
+            fields[key] = value
+        }
+        if imported.selfIPv6.isEmpty {
+            fields["self-ip-v6"] = ""
+        }
+        for key in ["port-hopping", "port-hopping-interval",
+                    "ech-config", "alpn",
+                    "server-cert-verify-name",
+                    "server-cert-fingerprint-sha256"] {
+            fields[key] = nil
+        }
+        toggles["skip-cert-verify"] = nil
+        let conflictKeys: Set<String> = [
+            "port-hopping", "port-hopping-interval",
+            "ech", "ech-config", "ech-config-list", "path",
+            "username", "password", "skip-cert-verify",
+        ]
+        extraOptions = extraOptions
+            .components(separatedBy: "\n")
+            .filter { line in
+                guard let eq = line.firstIndex(of: "=")
+                else { return true }
+                let key = line[..<eq]
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                return !conflictKeys.contains(key)
+            }
+            .joined(separator: "\n")
+        if editing == nil,
+           name.trimmingCharacters(in: .whitespaces)
+               .isEmpty {
+            name = "Cloudflare WARP"
+        }
+        missingKeys = []
+        errorMessage = nil
     }
 
     private func fieldBinding(_ key: String) -> Binding<String> {
@@ -1033,6 +1248,12 @@ struct NodeEditorView: View {
         port = node.port.map(String.init) ?? ""
         username = node.username ?? ""
         password = node.password ?? ""
+        // MASQUE 先归位 mode：字段集随模式切换，
+        // 不先定模式，WARP 的 private-key 等会被
+        // 误判为未知参数塞进高级参数区。
+        if node.kind == .masque {
+            fields["mode"] = node.option("mode") ?? ""
+        }
         let knownKeys = Set(fieldSpecs(for: node.kind).map(\.key)
                             + toggleSpecs(for: node.kind).map(\.key)
                             + Self.commonFieldSpecs.map(\.key))
@@ -1345,8 +1566,29 @@ struct NodeEditorView: View {
                 return "拒绝方式应为 reject / reject-drop / "
                     + "reject-200 / reject-dict / reject-tinygif。"
             }
+        case .masque:
+            let mode = field("mode").lowercased()
+            if !["", "generic", "warp"].contains(mode) {
+                return "模式应为「通用」或「Cloudflare WARP」，"
+                    + "请在上方模式里重新选择。"
+            }
+            if mode == "warp" {
+                if let error = WarpMasque.validationError(
+                    privateKey: field("private-key"),
+                    endpointPublicKey: field(
+                        "endpoint-public-key"),
+                    selfIPv4: field("self-ip"),
+                    selfIPv6: field("self-ip-v6")) {
+                    return error
+                }
+                if field("sni").lowercased() == "off" {
+                    return "WARP 的 SNI 不能填 off"
+                        + "（需发 SNI 选站），默认 "
+                        + WarpMasque.defaultSNI + "。"
+                }
+            }
         case .direct, .http, .https, .socks5,
-             .socks5TLS, .h2Connect, .anytls, .masque:
+             .socks5TLS, .h2Connect, .anytls:
             break
         }
         return nil
@@ -1493,6 +1735,143 @@ struct NodeEditorView: View {
             errorMessage = error
         } else {
             dismiss()
+        }
+    }
+}
+
+/// 导入 usque config.json 一键填充 WARP 节点：
+/// 粘贴文本 / 剪贴板 / 文件选择三种入口与既有导入
+/// UI 一致。解析在 Core/WarpMasque，id/access_token
+/// 不保存；粘贴内容含私钥，绝不进日志，sheet 关闭
+/// 即随 @State 释放。
+private struct WarpImportView: View {
+    @Environment(\.dismiss) private var dismiss
+    let onImport: (WarpMasque.ImportedConfig) -> Void
+    @State private var text = ""
+    @State private var errorMessage: String?
+    @State private var showFileImporter = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    OrbitEditorHeader(
+                        systemImage: "cloud",
+                        title: "导入 WARP 配置",
+                        subtitle: "粘贴或选择 usque 注册生成的 config.json",
+                        tint: .orange)
+                }
+                Section {
+                    TextEditor(text: $text)
+                        .font(.system(.footnote,
+                                      design: .monospaced))
+                        .frame(minHeight: 160)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            text = clip
+                            errorMessage = nil
+                        }
+                    } label: {
+                        OrbitIconLabel(title: "从剪贴板粘贴",
+                                       systemImage: "doc.on.clipboard",
+                                       tint: .orange)
+                    }
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        OrbitIconLabel(title: "选择 config.json 文件",
+                                       systemImage: "folder",
+                                       tint: .teal)
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "config.json",
+                                       systemImage: "doc.text",
+                                       tint: .orange)
+                } footer: {
+                    Text("只读取 endpoint_v4、private_key、endpoint_pub_key、ipv4、ipv6 填充节点；id 与 access_token 不会保存。私钥只进本机配置，不要把这份文件分享给别人。")
+                }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage,
+                              systemImage: "xmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(OrbitTheme.danger)
+                    }
+                }
+                Section {
+                    Button {
+                        parseAndFill()
+                    } label: {
+                        Text("解析并填充")
+                    }
+                    .orbitPrimaryButton()
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .disabled(text.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .orbitListStyle(accent: .orange)
+            .navigationTitle("导入 WARP 配置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .fileImporter(isPresented: $showFileImporter,
+                          allowedContentTypes: [.json,
+                                                .plainText]) {
+                result in
+                handleFile(result)
+            }
+        }
+    }
+
+    private func parseAndFill() {
+        do {
+            let imported = try WarpMasque.parseUsqueConfig(
+                jsonText: text)
+            onImport(imported)
+            dismiss()
+        } catch let error as WarpMasque.ImportError {
+            errorMessage = error.message
+        } catch {
+            errorMessage = "解析失败，请确认粘贴的是 usque "
+                + "注册生成的 config.json 全文。"
+        }
+    }
+
+    private func handleFile(
+        _ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            Task {
+                let content = await Task.detached(
+                    priority: .utility) { () -> String? in
+                    let scoped = url
+                        .startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                    }
+                    return try? String(contentsOf: url,
+                                       encoding: .utf8)
+                }.value
+                if let content {
+                    text = content
+                    errorMessage = nil
+                } else {
+                    errorMessage = "这个文件读不出来"
+                        + "（应为 UTF-8 文本的 config.json），"
+                        + "请换个文件或直接粘贴内容。"
+                }
+            }
+        case .failure:
+            errorMessage = "没有选到文件，可重新选择或直接粘贴内容。"
         }
     }
 }
