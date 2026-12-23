@@ -145,8 +145,8 @@ impl Default for KernelConfig {
         KernelConfig {
             mtu: 1500,
             rx_buffer_size: 16 * 1024,
-            tx_buffer_size: 32 * 1024,
-            max_connections: 256,
+            tx_buffer_size: 16 * 1024,
+            max_connections: 192,
             syn_received_timeout_ms: 30_000,
             random_seed: 0,
         }
@@ -495,7 +495,7 @@ impl Kernel {
             config.rx_buffer_size.clamp(4096, 64 * 1024);
         config.tx_buffer_size =
             config.tx_buffer_size.clamp(4096, 128 * 1024);
-        config.max_connections = config.max_connections.clamp(1, 512);
+        config.max_connections = config.max_connections.clamp(1, 256);
         config.syn_received_timeout_ms =
             config.syn_received_timeout_ms.clamp(1_000, 120_000);
         let mut device = TunDevice {

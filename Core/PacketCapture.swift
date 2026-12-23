@@ -746,14 +746,14 @@ public final class PacketTap {
     private let lock = NSLock()
     private let meter = LiveTrafficMeter()
     private let ring = PacketCaptureRing(
-        maxBytes: 4 * 1024 * 1024)
+        maxBytes: 2 * 1024 * 1024)
     private var running = false
     private var active = false
     private var recording = false
     private var enabled = false
     private var featureCaptureEnabled = true
     private var filters = CaptureFilterSettings()
-    private var maxMiB = 4
+    private var maxMiB = 2
     private var capturingSince: Date?
     private var exportedAt: Date?
     private var exportPackets = 0
@@ -796,6 +796,12 @@ public final class PacketTap {
             exportPcap()
         }
         publishStatus()
+    }
+
+    /// 内存压力时释放抓包环与流表（可再生数据）。
+    public func releaseMemory() {
+        ring.clear()
+        meter.reset()
     }
 
     /// 整批观察（direction 整批一致）。关闭时快速
@@ -930,8 +936,10 @@ public final class PacketTap {
             forKey: PacketCaptureKeys.enabled) ?? false
         let storedMiB = defaults?.integer(
             forKey: PacketCaptureKeys.maxMiB) ?? 0
-        let newMaxMiB = [1, 2, 4, 8].contains(storedMiB)
-            ? storedMiB : 4
+        // 隧道 50MB 上限：抓包环钳到 2MiB（设置里的
+        // 4/8MiB 在扩展内不生效，避免挤爆常驻内存）。
+        let newMaxMiB = [1, 2].contains(storedMiB)
+            ? storedMiB : 2
         let watchUntil = defaults?.double(
             forKey: PacketCaptureKeys.watchUntil) ?? 0
         let watching = watchUntil

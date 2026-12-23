@@ -388,6 +388,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             } else {
                 OrbitLog.info(.system,
                     "隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
+                MemoryGuard.logFootprint(context: "隧道连接后")
                 pump.start()
                 self?.startLatencyLoop(engine: engine)
             }
@@ -552,6 +553,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "系统内存压力 \(event.contains(.critical) ? "critical" : "warning")，释放缓存")
             self?.dnsService?.flushCache()
             self?.engine?.clearTransientCaches()
+            PacketTap.shared.releaseMemory()
             MemoryGuard.logFootprint(context: "内存压力释放后")
         }
         memoryTask?.cancel()

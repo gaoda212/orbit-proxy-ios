@@ -112,8 +112,8 @@ public enum OrbitLog {
         minimumFileLevel = level
     }
 
-    private static let maxFileBytes = 2 * 1024 * 1024
-    private static let maxMemoryEntries = 1000
+    private static let maxFileBytes = 1024 * 1024
+    private static let maxMemoryEntries = 500
     private static let lock = NSLock()
     private static var memoryRing: [Entry] = []
     /// 落盘串行队列：文件句柄/字节计数/编码器只在此队列

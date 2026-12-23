@@ -1688,10 +1688,10 @@ pub(crate) fn apply_quic_windows(
     transport: &mut quinn::TransportConfig,
 ) {
     transport.stream_receive_window(
-        quinn::VarInt::from_u32(4 * 1024 * 1024),
+        quinn::VarInt::from_u32(512 * 1024),
     );
     transport.receive_window(quinn::VarInt::from_u32(
-        16 * 1024 * 1024,
+        2 * 1024 * 1024,
     ));
 }
 
@@ -1750,11 +1750,11 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
                 .unwrap(),
         ));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.datagram_receive_buffer_size(Some(1 << 20));
-        transport.datagram_send_buffer_size(1 << 20);
+        transport.datagram_receive_buffer_size(Some(256 * 1024));
+        transport.datagram_send_buffer_size(256 * 1024);
         apply_quic_windows(&mut transport);
-        transport.max_concurrent_bidi_streams(256u32.into());
-        transport.max_concurrent_uni_streams(256u32.into());
+        transport.max_concurrent_bidi_streams(64u32.into());
+        transport.max_concurrent_uni_streams(64u32.into());
         match cfg.cc.trim().to_ascii_lowercase().as_str() {
             "bbr" => {
                 transport.congestion_controller_factory(Arc::new(
@@ -1794,11 +1794,11 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
         quinn::IdleTimeout::try_from(Duration::from_secs(30)).unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    transport.datagram_receive_buffer_size(Some(1 << 20));
-    transport.datagram_send_buffer_size(1 << 20);
+    transport.datagram_receive_buffer_size(Some(256 * 1024));
+    transport.datagram_send_buffer_size(256 * 1024);
     apply_quic_windows(&mut transport);
-    transport.max_concurrent_bidi_streams(256u32.into());
-    transport.max_concurrent_uni_streams(256u32.into());
+    transport.max_concurrent_bidi_streams(64u32.into());
+    transport.max_concurrent_uni_streams(64u32.into());
     // 拥塞控制：cc=brutal 或设置 upload 带宽 -> Brutal 固定速率
     // （丢包补偿）；cc=reno -> NewReno；cc=bbr/默认 -> BBR。
     let cc = cfg.cc.to_ascii_lowercase();
@@ -1861,7 +1861,7 @@ impl quinn::congestion::ControllerFactory for BrutalConfig {
 /// Brutal 窗口上限：rate×RTT 在高带宽高 RTT 时可达
 /// 上百 MB 在途数据，扩展内存下封顶 16MiB（pacing
 /// 速率不变，窗口只限突发在途量）。
-const BRUTAL_MAX_WINDOW: u64 = 16 * 1024 * 1024;
+const BRUTAL_MAX_WINDOW: u64 = 4 * 1024 * 1024;
 
 impl Brutal {
     /// acked/lost 衰减：累计值永不衰减时早期丢包会

@@ -259,7 +259,7 @@ final class UDPRelay {
     private var counters = UDPRelayCounters()
 
     private let sessionIdleTimeout: TimeInterval = 120
-    private let maxSessions = 512
+    private let maxSessions = 256
     /// DNS 在途查询上限（Task  spawn 前拦截，与 DNSService 内部
     /// 并发上限双层背压）：超限丢弃，客户端自行重试。
     private let maxInFlightDNS = 128

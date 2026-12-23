@@ -197,8 +197,12 @@ public enum RemoteResources {
         }
         func append(type: String, value: String, raw: String,
                     options: [String: String] = [:]) {
+            // raw 与 type+value 重复：大规则集十万条时
+            // 每条多一份字符串分配，隧道内存大户。子规则
+            // 展示需要时由 type+value 现拼，不驻留。
+            _ = raw
             append(Rule(type: type, value: value, policy: "",
-                        raw: raw, options: options))
+                        raw: "", options: options))
         }
 
         // 已知规则类型（与 SurgeParser.parseRule 同集）：
@@ -220,8 +224,8 @@ public enum RemoteResources {
             "requires-resolve", "notification",
         ]
 
-        for rawLine in text.components(separatedBy: .newlines) {
-            var line = rawLine.trimmingCharacters(in: .whitespaces)
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = String(rawLine).trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//")
                 || line.hasPrefix(";") { continue }
             // 行内注释：值里不会出现 " #"，可安全剥离。
@@ -539,8 +543,8 @@ public enum RemoteResources {
         var seen: Set<String> = []
         var inTargetList = false
         var found = false
-        for rawLine in text.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("- name:") {
                 let name = line.dropFirst("- name:".count)
                     .trimmingCharacters(in: .whitespaces)
@@ -572,7 +576,7 @@ public enum RemoteResources {
                 continue
             }
             rules.append(Rule(type: type, value: normalized, policy: "",
-                              raw: "\(type),\(normalized)"))
+                              raw: ""))
         }
         return found ? rules : nil
     }
@@ -582,15 +586,15 @@ public enum RemoteResources {
     static func parseChinaDomains(text: String) -> [Rule] {
         var rules: [Rule] = []
         var seen: Set<String> = []
-        for rawLine in text.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
             guard line.hasPrefix("server=/") else { continue }
             let rest = line.dropFirst("server=/".count)
             guard let slash = rest.firstIndex(of: "/") else { continue }
             guard let domain = normalizedDomain(String(rest[..<slash])),
                   seen.insert(domain).inserted else { continue }
             rules.append(Rule(type: "DOMAIN-SUFFIX", value: domain,
-                              policy: "", raw: "DOMAIN-SUFFIX,\(domain)"))
+                              policy: "", raw: ""))
         }
         return rules
     }

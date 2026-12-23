@@ -1042,22 +1042,48 @@ public enum SharedConfig {
             Task { _ = await scriptEngine.prefetchScripts() }
         }
         RemoteResources.applyCached(profile: result.profile, engine: engine)
-        // GEOIP/ASN 数据库：同步加载（用户库缓存或内置 DB-IP Lite，
-        // mmap），后台按间隔刷新用户库（未配置时用内置库不下载）。
-        GeoIPStore.shared.applyCached(profile: result.profile, engine: engine)
-        GeoIPStore.asnShared.applyCached(profile: result.profile, engine: engine)
-        Task {
-            let errors = await GeoIPStore.shared.refresh(
-                profile: result.profile, engine: engine)
-            for error in errors {
-                OrbitLog.warn(.system, "GeoIP 刷新：\(error)")
-            }
-            let asnErrors = await GeoIPStore.asnShared.refresh(
-                profile: result.profile, engine: engine)
-            for error in asnErrors {
-                OrbitLog.warn(.system, "ASN 刷新：\(error)")
+        // GEOIP/ASN 数据库按需加载：配置（含规则集子规则）
+        // 没有 GEOIP / IP-ASN 规则就不打开两份 mmap 库
+        // （8.4+9.7MB，查询触页计入 phys_footprint），
+        // 隧道启动只载必要数据，守 50MB 扩展上限。
+        func ruleTreeContains(_ rules: [Rule], _ type: String) -> Bool {
+            rules.contains {
+                $0.type == type
+                    || ruleTreeContains($0.subrules, type)
             }
         }
+        let allRules = result.profile.rules
+            + engine.ruleSets.values.flatMap { $0 }
+            + result.profile.rulesetSections.values.flatMap { $0 }
+        let needsGeoIP = ruleTreeContains(allRules, "GEOIP")
+        let needsASN = ruleTreeContains(allRules, "IP-ASN")
+        if needsGeoIP {
+            GeoIPStore.shared.applyCached(
+                profile: result.profile, engine: engine)
+        }
+        if needsASN {
+            GeoIPStore.asnShared.applyCached(
+                profile: result.profile, engine: engine)
+        }
+        if needsGeoIP || needsASN {
+            Task {
+                if needsGeoIP {
+                    let errors = await GeoIPStore.shared.refresh(
+                        profile: result.profile, engine: engine)
+                    for error in errors {
+                        OrbitLog.warn(.system, "GeoIP 刷新：\(error)")
+                    }
+                }
+                if needsASN {
+                    let asnErrors = await GeoIPStore.asnShared.refresh(
+                        profile: result.profile, engine: engine)
+                    for error in asnErrors {
+                        OrbitLog.warn(.system, "ASN 刷新：\(error)")
+                    }
+                }
+            }
+        }
+        MemoryGuard.logFootprint(context: "引擎加载后")
         if !MapLocalStore.remoteRules(profile: result.profile).isEmpty {
             let profile = result.profile
             Task {

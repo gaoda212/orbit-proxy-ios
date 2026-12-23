@@ -305,7 +305,7 @@ public struct CaptureFilterSettings: Equatable, Sendable {
 /// loadRecords/totals 先 flush 待写批再读文件，
 /// 保持读己之写与跨进程最新值。
 public enum TrafficStore {
-    private static let maxRecords = 500
+    private static let maxRecords = 200
     private static let flushBatchSize = 32
     private static let flushInterval: TimeInterval = 2
 
