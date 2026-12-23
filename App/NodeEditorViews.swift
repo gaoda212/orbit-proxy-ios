@@ -471,9 +471,12 @@ struct NodeEditorView: View {
         case "obfs-host": return "如 www.bing.com"
         case "up", "down": return "如 50"
         case "port-range": return "如 20000-30000"
-        case "test-url": return "http://www.gstatic.com/generate_204"
-        case "test-timeout": return "如 5"
-        case "ip-version": return "prefer-ipv4"
+        case "test-timeout": return "默认 5"
+        case "ip-version": return "默认 prefer-ipv4"
+        case "alter-id": return "默认 0"
+        case "gecko-min-packet-size": return "默认 512"
+        case "gecko-max-packet-size": return "默认 1200"
+        case "test-url": return "默认 http://bing.com/"
         case "underlying-proxy": return "前置节点或策略组名"
         case "interface": return "cellular / wifi"
         case "block-quic": return "all-proxy / always-allow"
@@ -572,17 +575,165 @@ struct NodeEditorView: View {
         .id(id)
     }
 
+    /// 枚举字段选项（值域与引擎校验口径一致）：
+    /// nil = 自由文本。首项空值表示未设置、用默认，
+    /// Picker 选中即显示默认状态；当前未知值（如导入
+    /// 的旧写法）由 specRow 补为「当前值」选项保留。
+    private func pickerOptions(
+        for key: String) -> [(value: String, label: String)]? {
+        func plain(_ values: [String])
+            -> [(value: String, label: String)] {
+            values.map { ($0, $0) }
+        }
+        switch key {
+        case "encrypt-method":
+            switch kind {
+            case .ss:
+                return plain(["aes-128-gcm", "aes-192-gcm",
+                              "aes-256-gcm",
+                              "chacha20-ietf-poly1305",
+                              "2022-blake3-aes-128-gcm",
+                              "2022-blake3-aes-256-gcm",
+                              "2022-blake3-chacha20-poly1305"])
+            case .vmess:
+                return plain(["auto", "aes-128-gcm",
+                              "chacha20-poly1305", "none"])
+            default:
+                return nil
+            }
+        case "obfs":
+            switch kind {
+            case .ss:
+                return [("", "不用混淆（默认）"),
+                        ("http", "http"), ("tls", "tls")]
+            case .snell:
+                return [("", "不用混淆（默认）"),
+                        ("http", "http")]
+            case .hysteria2:
+                return [("", "不用混淆（默认）"),
+                        ("salamander", "salamander"),
+                        ("gecko", "gecko")]
+            default:
+                return nil
+            }
+        case "transport":
+            if kind == .naive {
+                return [("", "默认（https）"),
+                        ("https", "https"), ("quic", "quic")]
+            }
+            return [("", "默认（tcp）"), ("tcp", "tcp"),
+                    ("ws", "ws"), ("grpc", "grpc")]
+        case "flow":
+            return [("", "不用（默认）"),
+                    ("xtls-rprx-vision", "xtls-rprx-vision")]
+        case "security":
+            return [("", "默认"), ("tls", "tls"),
+                    ("reality", "reality"), ("none", "none")]
+        case "congestion-control":
+            return [("", "默认（bbr）"), ("bbr", "bbr"),
+                    ("cubic", "cubic"), ("reno", "reno")]
+        case "udp-relay-mode":
+            return [("", "默认（native）"),
+                    ("native", "native"), ("quic", "quic")]
+        case "version":
+            return plain(["4", "5", "6"])
+        case "mode":
+            return [("", "默认（default）"),
+                    ("default", "default"),
+                    ("unshaped", "unshaped"),
+                    ("unsafe-raw", "unsafe-raw")]
+        case "protocol":
+            // trusttunnel 协议；ssr protocol 值域开放，
+            // 保持自由文本。
+            return kind == .trusttunnel
+                ? [("", "默认（http2）"), ("http2", "http2"),
+                   ("http3", "http3")] : nil
+        case "reject-variant":
+            return [("", "默认（reject）")]
+                + plain(["reject", "reject-drop",
+                          "reject-200", "reject-dict",
+                          "reject-tinygif", "reject-no-drop"])
+        case "client-fingerprint":
+            return [("", "默认"), ("auto", "auto"),
+                    ("apple-26", "apple-26"),
+                    ("chromium-155", "chromium-155"),
+                    ("none", "none")]
+        case "grpc-mode":
+            return [("", "默认（gun）"), ("gun", "gun"),
+                    ("multi", "multi")]
+        case "compression":
+            return [("", "默认（none）"), ("none", "none"),
+                    ("gzip", "gzip")]
+        case "shadow-tls-version":
+            return [("", "默认（2）"), ("2", "2"),
+                    ("3", "3")]
+        case "interface":
+            return [("", "默认"), ("cellular", "cellular"),
+                    ("wifi", "wifi"), ("wired", "wired")]
+        case "allow-other-interface",
+             "dns-follow-interface":
+            return [("", "默认"), ("true", "true（开）"),
+                    ("false", "false（关）")]
+        case "hybrid":
+            return [("", "默认"),
+                    ("wifi-assist", "wifi-assist"),
+                    ("hybrid", "hybrid"), ("off", "off")]
+        case "block-quic":
+            return [("", "默认（per-policy）"),
+                    ("all-proxy", "all-proxy"),
+                    ("all", "all"),
+                    ("always-allow", "always-allow")]
+        case "ip-version":
+            return [("", "默认"),
+                    ("prefer-ipv4", "prefer-ipv4"),
+                    ("prefer-ipv6", "prefer-ipv6"),
+                    ("v4-only", "v4-only"),
+                    ("v6-only", "v6-only")]
+        default:
+            return nil
+        }
+    }
+
     @ViewBuilder
     private func specRow(
         _ spec: (key: String, label: String, secure: Bool)
     ) -> some View {
-        editorRow(id: spec.key, label: spec.label,
-                  required: requiredFieldKeys(for: kind)
-                      .contains(spec.key),
-                  placeholder: placeholder(for: spec.key),
-                  hint: hint(for: spec.key),
-                  secure: spec.secure,
-                  text: fieldBinding(spec.key))
+        if let options = pickerOptions(for: spec.key) {
+            let required = requiredFieldKeys(for: kind)
+                .contains(spec.key)
+            let current = fields[spec.key] ?? ""
+            let shown = options.contains(
+                where: { $0.value == current })
+                ? options
+                : options + [(current, "当前值 \(current)")]
+            VStack(alignment: .leading, spacing: 4) {
+                Picker(required ? spec.label + " *"
+                                : spec.label,
+                       selection: fieldBinding(spec.key)) {
+                    ForEach(shown, id: \.0) { option in
+                        Text(option.label).tag(option.value)
+                    }
+                }
+                if missingKeys.contains(spec.key) {
+                    Text("必填，还没填")
+                        .font(.caption)
+                        .foregroundStyle(OrbitTheme.danger)
+                } else if let hint = hint(for: spec.key) {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .id(spec.key)
+        } else {
+            editorRow(id: spec.key, label: spec.label,
+                      required: requiredFieldKeys(for: kind)
+                          .contains(spec.key),
+                      placeholder: placeholder(for: spec.key),
+                      hint: hint(for: spec.key),
+                      secure: spec.secure,
+                      text: fieldBinding(spec.key))
+        }
     }
 
     /// 开关行：显示当前开/关状态 + 说明，默认值已预填。
@@ -1544,7 +1695,7 @@ struct GroupEditorView: View {
                         tint: .teal)
                 }
                 Section {
-                    TextField("策略组名称", text: $name)
+                    TextField("策略组名称 *", text: $name)
                         .autocorrectionDisabled()
                     Picker("类型", selection: $kind) {
                         ForEach(Self.kinds, id: \.kind) { item in
@@ -1606,20 +1757,20 @@ struct GroupEditorView: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     if kind != .subnet {
-                        TextField("测速 URL", text: $testURL)
+                        TextField("测速 URL（默认 http://bing.com/）", text: $testURL)
                             .keyboardType(.URL)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
-                        TextField("测速间隔（秒）", text: $interval)
+                        TextField("测速间隔（秒，默认 600）", text: $interval)
                             .keyboardType(.numberPad)
-                        TextField("测速超时（秒）", text: $timeout)
+                        TextField("测速超时（秒，默认 5）", text: $timeout)
                             .keyboardType(.numberPad)
                         if kind != .select {
-                            TextField("容差（毫秒）", text: $tolerance)
+                            TextField("容差（毫秒，默认 100）", text: $tolerance)
                                 .keyboardType(.numberPad)
                         }
                     }
-                    TextField("订阅更新间隔（秒）", text: $updateInterval)
+                    TextField("订阅更新间隔（秒，默认 86400）", text: $updateInterval)
                         .keyboardType(.numberPad)
                 } header: {
                     OrbitSectionHeader(title: "测速与订阅",
@@ -1652,8 +1803,19 @@ struct GroupEditorView: View {
                               text: $subRenameTemplate)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    Toggle("合并去重（同服务器只留一个）",
-                           isOn: $subDedupe)
+                    Toggle(isOn: $subDedupe) {
+                        HStack(spacing: 6) {
+                            Text("合并去重（同服务器只留一个）")
+                            Text(subDedupe ? "开" : "关")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(subDedupe
+                                                 ? OrbitTheme.success
+                                                 : .secondary)
+                            Text("默认开")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     NavigationLink {
                         SubscriptionScriptEditorView(
                             source: $subScriptSource,

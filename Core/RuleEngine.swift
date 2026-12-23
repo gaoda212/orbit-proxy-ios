@@ -171,11 +171,90 @@ public struct DecisionDetail: Equatable, Sendable {
     }
 }
 
+/// 可整层释放的递归锁：语义同 NSRecursiveLock，另提供
+/// unlockAll/relock，供 SCRIPT 求值、同步 DNS 解析等
+/// 可能阻塞数秒的外部回调在锁外执行（调用栈深度任意：
+/// decision -> matchedRule -> matches 已嵌套多层，
+/// 单层 unlock 并不能真正放行其他线程）。
+/// 此前 SCRIPT 求值在引擎锁内同步等 JS（上限约 6 秒），
+/// 期间全部并发决策阻塞；脚本若回调引擎 API
+/// （$surge.setOutboundMode 等，运行于另一线程）
+/// 还会与等待中的决策线程互等至超时。
+final class EngineRecursiveLock: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var owner: Thread?
+    private var depth = 0
+
+    func lock() {
+        condition.lock()
+        let me = Thread.current
+        while let current = owner, current !== me {
+            condition.wait()
+        }
+        owner = me
+        depth += 1
+        condition.unlock()
+    }
+
+    func unlock() {
+        condition.lock()
+        depth -= 1
+        if depth == 0 {
+            owner = nil
+            condition.broadcast()
+        }
+        condition.unlock()
+    }
+
+    /// 释放本线程全部层级，返回原深度（调用方须持锁）。
+    func unlockAll() -> Int {
+        condition.lock()
+        let saved = depth
+        depth = 0
+        owner = nil
+        condition.broadcast()
+        condition.unlock()
+        return saved
+    }
+
+    /// 重新取得锁并恢复 unlockAll 前的深度。
+    func relock(depth saved: Int) {
+        guard saved > 0 else { return }
+        lock()
+        condition.lock()
+        depth = saved
+        condition.unlock()
+    }
+}
+
 public final class RuleEngine: @unchecked Sendable {
     // 线程安全：代理转发（多队列）、UDP/DNS、测速任务、远程资源刷新会
     // 并发读写本类状态，全部经递归锁保护（resolve 递归展开策略组，
-    // 普通 NSLock 会自死锁，故用 NSRecursiveLock）。
-    private let lock = NSRecursiveLock()
+    // 普通 NSLock 会自死锁，故用递归锁）。
+    private let lock = EngineRecursiveLock()
+
+    /// 在锁外执行可能阻塞的外部回调（SCRIPT 求值、
+    /// 同步 DNS 解析、粘性表首次全表读盘）：快照调用方
+    /// 已取的数据后整层解锁，回调期间其他决策照常进行、
+    /// 回调也可重入引擎 API；回锁后恢复求值期共享标记
+    /// （dnsFailedInEvaluation / _resolveTrace 在解锁
+    /// 期间可能被其他求值改写，恢复本求值的值，
+    /// 其他求值各自在回锁时恢复自己的，互不串扰）。
+    /// 调用方须持锁；body 不得直接读写引擎内部状态，
+    /// 只能用快照入参，写回在返回后持锁完成。
+    func withEngineLockReleased<T>(_ body: () -> T) -> T {
+        let savedDNSFailed = dnsFailedInEvaluation
+        let savedTrace = _resolveTrace
+        dnsFailedInEvaluation = false
+        _resolveTrace = nil
+        let depth = lock.unlockAll()
+        defer {
+            lock.relock(depth: depth)
+            dnsFailedInEvaluation = savedDNSFailed
+            _resolveTrace = savedTrace
+        }
+        return body()
+    }
     private var _profile: Profile
     private var _selections: [String: String] = [:]
     private var _ruleSets: [String: [Rule]] = [:]
@@ -229,8 +308,13 @@ public final class RuleEngine: @unchecked Sendable {
            !cached.isEmpty { return cached }
         // 手册：IP 类规则对域名触发一次 DNS 解析后继续求值。
         // requires-resolve 的 SCRIPT 规则同理在 matches 内处理。
+        // 同步解析回调可能阻塞数秒，锁外执行（同 SCRIPT
+        // 求值），回锁后再回填缓存/置失败标记。
         if let resolver = _dnsResolver {
-            if let ip = resolver(host) {
+            let resolved = withEngineLockReleased {
+                resolver(host)
+            }
+            if let ip = resolved {
                 if _domainIPs.count > 4096 {
                     _domainIPs.removeAll()
                 }
@@ -268,6 +352,20 @@ public final class RuleEngine: @unchecked Sendable {
     /// 内存缓存 + App Group 持久化（跨进程/重启保持，24h 过期），
     /// 见 LoadBalanceStickyStore。
     private var loadBalanceSticky: [String: String] = [:]
+    /// 粘性表持久化是否已全表载入内存（只载一次，
+    /// 载入在锁外做；此前每次内存未命中都在引擎锁内
+    /// 全表读盘解码、每次新选都在锁内全表读-改-写）。
+    private var loadBalanceStickyLoaded = false
+    /// 粘性表异步节流落盘：待写条目合并，串行队列
+    /// 批量写（攒满 32 条立即写，否则 2 秒后写）；
+    /// flushLoadBalanceSticky 在停止/切配置时同步排空。
+    private let stickySaveQueue = DispatchQueue(
+        label: "com.example.orbit.lb-sticky", qos: .utility)
+    private let stickySaveLock = NSLock()
+    private var stickySavePending: [String: String] = [:]
+    private var stickySaveScheduled = false
+    static let stickySaveDelay: TimeInterval = 2
+    static let stickySaveBatchSize = 32
     /// smart 组平滑加权轮询当前权重（组名 -> 成员名 -> 当前值）。
     private var smartCurrentWeights: [String: [String: Double]] = [:]
     /// smart per-site 记忆（站点键 -> 记忆）：站点键为注册域
@@ -299,10 +397,56 @@ public final class RuleEngine: @unchecked Sendable {
     private var hitSavePending: [String: Int]?
     private var hitSaveScheduled = false
     private var hitSaveGeneration = 0
+    /// 命中计数落盘时间节流：两次写盘至少间隔 5 秒
+    /// （叠加每 16 次触发，突发流量不再高频全表写）；
+    /// flush/reset 不受节流。进程被杀最多丢约 5 秒
+    /// 内的计数增量（计数为统计用途，可接受）。
+    private var lastHitSaveAt = Date.distantPast
+    static let hitSaveMinInterval: TimeInterval = 5
+    static let hitSaveBatchSize = 16
+
+    /// 距下次允许写盘的等待秒数（纯函数，单测覆盖）。
+    static func hitSaveDelay(now: Date, lastSave: Date,
+                             minInterval: TimeInterval) -> TimeInterval {
+        max(0, minInterval - now.timeIntervalSince(lastSave))
+    }
     /// SCRIPT 规则同步求值器（SharedConfig 注入脚本引擎实现）；
     /// nil 时 SCRIPT 规则不命中并只提示一次。
     private var _scriptEvaluator: ((RuleScriptRequest) -> Bool)?
     private var didLogMissingScriptEvaluator = false
+    /// SCRIPT 求值结果短 TTL 缓存：同请求（脚本可见的
+    /// $request 全部字段为键）突发连接只跑一次 JS，
+    /// 其余直接命中缓存，不再逐连接等脚本串行队列。
+    /// TTL 5 秒封顶时效偏差（脚本依赖时间/网络状态时
+    /// 最多滞后 5 秒）；容量 512 有界，满时清过期与
+    /// 四分之一。求值器更换/配置切换即清空。
+    private struct ScriptCacheKey: Hashable {
+        let scriptName: String
+        let host: String
+        let port: Int
+        let url: String
+        let userAgent: String
+        let protocolName: String
+        let sourceIP: String
+        let sourcePort: Int
+        let inboundPort: Int
+        init(_ request: RuleScriptRequest) {
+            scriptName = request.scriptName
+            host = request.host
+            port = request.port ?? -1
+            url = request.context.url ?? ""
+            userAgent = request.context.userAgent ?? ""
+            protocolName = request.context.protocolName ?? ""
+            sourceIP = request.context.sourceIP ?? ""
+            sourcePort = request.context.sourcePort ?? -1
+            inboundPort = request.context.inboundPort ?? -1
+        }
+    }
+    private var scriptResultCache:
+        [ScriptCacheKey: (matched: Bool, at: Date)] = [:]
+    private var scriptEvaluatorGeneration = 0
+    static let scriptCacheTTL: TimeInterval = 5
+    static let scriptCacheCapacity = 512
     /// 出站模式：rule（按规则，默认）/ direct（全部直连）/
     /// global-proxy（全部走主策略组）。$surge.setOutboundMode 设置。
     private var _outboundMode = "rule"
@@ -454,17 +598,23 @@ public final class RuleEngine: @unchecked Sendable {
         matchCache.removeAll()
         regexCache.removeAll()
         _domainIPs.removeAll()
+        scriptResultCache.removeAll()
     }
 
     public private(set) var profile: Profile {
         get { lock.lock(); defer { lock.unlock() }; return _profile }
         set {
             lock.lock(); defer { lock.unlock() }
+            // 切配置前排空节流中的落盘（命中计数/粘性表），
+            // 无待写时 flush 为空操作。
+            flushRuleHitCounts()
+            flushLoadBalanceSticky()
             _profile = newValue
             _profileGeneration += 1
             preparedRules = nil
             preparedFinalRule = nil
             matchCache.removeAll()
+            scriptResultCache.removeAll()
         }
     }
     /// select 组的当前选择（App 修改后同步到共享配置；Tunnel 启动时读入）。
@@ -617,6 +767,8 @@ public final class RuleEngine: @unchecked Sendable {
             lock.lock(); defer { lock.unlock() }
             _scriptEvaluator = newValue
             didLogMissingScriptEvaluator = false
+            scriptEvaluatorGeneration += 1
+            scriptResultCache.removeAll()
         }
     }
 
@@ -1432,9 +1584,48 @@ public final class RuleEngine: @unchecked Sendable {
                 }
                 return false
             }
-            return evaluator(RuleScriptRequest(
+            let request = RuleScriptRequest(
                 scriptName: rule.value, host: host, port: port,
-                context: context))
+                context: context)
+            let cacheKey = ScriptCacheKey(request)
+            if let cached = scriptResultCache[cacheKey],
+               Date().timeIntervalSince(cached.at)
+                   < Self.scriptCacheTTL {
+                return cached.matched
+            }
+            // JS 求值在锁外同步等（上限由脚本引擎 timeout
+            // 封顶，约 6 秒）：此前在引擎锁内等，全部并发
+            // 决策被一条慢脚本阻塞，脚本回调引擎 API 还会
+            // 互等至超时。快照 evaluator/request 后整层
+            // 解锁，回锁写缓存；解锁期间配置/求值器若已
+            // 更换，旧结果不入缓存（仍按本次求值返回，
+            // 与求值开始时语义一致）。
+            let generation = _profileGeneration
+            let evaluatorGeneration = scriptEvaluatorGeneration
+            let matched = withEngineLockReleased {
+                evaluator(request)
+            }
+            if generation == _profileGeneration,
+               evaluatorGeneration == scriptEvaluatorGeneration {
+                if scriptResultCache.count
+                    >= Self.scriptCacheCapacity {
+                    let now = Date()
+                    scriptResultCache = scriptResultCache.filter {
+                        now.timeIntervalSince($0.value.at)
+                            < Self.scriptCacheTTL
+                    }
+                    if scriptResultCache.count
+                        >= Self.scriptCacheCapacity {
+                        for key in Array(
+                            scriptResultCache.keys.prefix(
+                                Self.scriptCacheCapacity / 4)) {
+                            scriptResultCache.removeValue(forKey: key)
+                        }
+                    }
+                }
+                scriptResultCache[cacheKey] = (matched, Date())
+            }
+            return matched
         case "USER-AGENT":
             // 手册：* / ? 通配、大小写敏感、全串匹配
             // （如 *MicroMessenger*）。无 UA 上下文不命中。
@@ -2066,12 +2257,20 @@ public final class RuleEngine: @unchecked Sendable {
             let pool = alive.isEmpty ? usable : alive
             if group.boolOption("persistent"), let targetHost {
                 let key = group.name + "|" + targetHost.lowercased()
-                // 内存未命中时读跨进程持久化表（App/Tunnel/
-                // 重启后同目标仍固定同一成员，24h 过期）。
-                if loadBalanceSticky[key] == nil,
-                   let persisted = LoadBalanceStickyStore
-                    .load()[key] {
-                    loadBalanceSticky[key] = persisted
+                // 跨进程持久化表只全表载入一次（App/Tunnel/
+                // 重启后同目标仍固定同一成员，24h 过期），
+                // 且在锁外读盘解码：此前每次内存未命中都在
+                // 引擎锁内全表 load()。并发首载可能重复读
+                // 一次，合并时不覆盖期间已选的成员。
+                if !loadBalanceStickyLoaded {
+                    let persisted = withEngineLockReleased {
+                        LoadBalanceStickyStore.load()
+                    }
+                    for (stickyKey, member) in persisted
+                    where loadBalanceSticky[stickyKey] == nil {
+                        loadBalanceSticky[stickyKey] = member
+                    }
+                    loadBalanceStickyLoaded = true
                 }
                 if let sticky = loadBalanceSticky[key],
                    let hit = pool.first(where: { $0.member == sticky }) {
@@ -2080,8 +2279,9 @@ public final class RuleEngine: @unchecked Sendable {
                 let picked = nextLoadBalanceMember(group: group.name, pool: pool)
                 if loadBalanceSticky.count > 4096 { loadBalanceSticky.removeAll() }
                 loadBalanceSticky[key] = picked.member
-                LoadBalanceStickyStore.save(key: key,
-                                            member: picked.member)
+                // 落盘异步节流批量写，不在锁内全表
+                // 读-改-写（此前每新目标阻塞全部决策）。
+                scheduleStickySave(key: key, member: picked.member)
                 return picked.node
             }
             return nextLoadBalanceMember(group: group.name, pool: pool).node
@@ -3765,7 +3965,11 @@ extension RuleEngine {
     public var ruleHitCounts: [String: Int] {
         lock.lock(); defer { lock.unlock() }
         if _hitCounts == nil {
-            _hitCounts = RuleHitCountStore.load()
+            // 首次全表读盘在锁外（只发生一次）。
+            let loaded = withEngineLockReleased {
+                RuleHitCountStore.load()
+            }
+            if _hitCounts == nil { _hitCounts = loaded }
         }
         return _hitCounts ?? [:]
     }
@@ -3783,17 +3987,29 @@ extension RuleEngine {
         hitSaveQueue.sync { RuleHitCountStore.save([:]) }
     }
 
-    /// 立即落盘命中计数（断开/进后台时调用，避免丢最近计数）。
+    /// 立即落盘命中计数（断开/切配置时调用，不受
+    /// 5 秒节流；无待写时为空操作）。
     public func flushRuleHitCounts() {
         lock.lock(); defer { lock.unlock() }
         guard let counts = _hitCounts else { return }
+        hitSaveLock.lock()
+        let hasPending = hitSavePending != nil
+        hitSavePending = nil
+        hitSaveLock.unlock()
+        guard hitsSinceSave > 0 || hasPending else { return }
         hitsSinceSave = 0
         hitSaveQueue.sync { RuleHitCountStore.save(counts) }
+        hitSaveLock.lock()
+        lastHitSaveAt = Date()
+        hitSaveLock.unlock()
     }
 
     func recordHitLocked(ruleRaw: String) {
         if _hitCounts == nil {
-            _hitCounts = RuleHitCountStore.load()
+            let loaded = withEngineLockReleased {
+                RuleHitCountStore.load()
+            }
+            if _hitCounts == nil { _hitCounts = loaded }
         }
         // raw 通常无首尾空白，免 trimming 分配。
         let key = (ruleRaw.first?.isWhitespace == true
@@ -3807,20 +4023,27 @@ extension RuleEngine {
         }
         _hitCounts?[key, default: 0] += 1
         hitsSinceSave += 1
-        // 每 16 次异步落盘：此前在引擎锁内同步
-        // UserDefaults 读-改-写全表，阻塞全部并发
-        // 决策；现只递交快照，突发合并为最新一份。
-        // 进程被杀最多丢约 15 次计数（同原语义）。
-        if hitsSinceSave >= 16, let counts = _hitCounts {
+        // 每 16 次递交快照异步落盘，且两次写盘至少
+        // 间隔 5 秒：此前虽已异步，突发流量下仍可
+        // 每 16 次命中触发一次全表读-改-写。节流期内
+        // 只更新待写快照（合并为最新一份），到期由
+        // 已排的 drain 写出；flush/reset 不受节流。
+        // 进程被杀最多丢约 5 秒内计数增量。
+        if hitsSinceSave >= Self.hitSaveBatchSize,
+           let counts = _hitCounts {
             hitsSinceSave = 0
             hitSaveLock.lock()
             hitSavePending = counts
             let generation = hitSaveGeneration
             let shouldSchedule = !hitSaveScheduled
             if shouldSchedule { hitSaveScheduled = true }
+            let delay = Self.hitSaveDelay(
+                now: Date(), lastSave: lastHitSaveAt,
+                minInterval: Self.hitSaveMinInterval)
             hitSaveLock.unlock()
             if shouldSchedule {
-                hitSaveQueue.async { [weak self] in
+                hitSaveQueue.asyncAfter(
+                    deadline: .now() + delay) { [weak self] in
                     self?.drainHitSaves(generation: generation)
                 }
             }
@@ -3837,9 +4060,68 @@ extension RuleEngine {
                 hitSaveLock.unlock()
                 return
             }
+            // 节流期内新快照到达：等满间隔再写最新一份。
+            let delay = Self.hitSaveDelay(
+                now: Date(), lastSave: lastHitSaveAt,
+                minInterval: Self.hitSaveMinInterval)
+            if delay > 0 {
+                hitSaveLock.unlock()
+                hitSaveQueue.asyncAfter(
+                    deadline: .now() + delay) { [weak self] in
+                    self?.drainHitSaves(generation: generation)
+                }
+                return
+            }
             hitSavePending = nil
+            lastHitSaveAt = Date()
             hitSaveLock.unlock()
             RuleHitCountStore.save(counts)
+        }
+    }
+
+    // MARK: load-balance 粘性表节流落盘
+
+    /// 递交一条粘性记录异步批量落盘（调用方持引擎锁，
+    /// 本方法只动待写表，不做 IO）：攒满 32 条立即写，
+    /// 否则 2 秒后合并写；期间新条目并入同一批。
+    func scheduleStickySave(key: String, member: String) {
+        stickySaveLock.lock()
+        stickySavePending[key] = member
+        let shouldSchedule = !stickySaveScheduled
+        if shouldSchedule { stickySaveScheduled = true }
+        let delay: TimeInterval =
+            stickySavePending.count >= Self.stickySaveBatchSize
+            ? 0 : Self.stickySaveDelay
+        stickySaveLock.unlock()
+        if shouldSchedule {
+            stickySaveQueue.asyncAfter(
+                deadline: .now() + delay) { [weak self] in
+                self?.drainStickySaves()
+            }
+        }
+    }
+
+    private func drainStickySaves() {
+        stickySaveLock.lock()
+        let batch = stickySavePending
+        stickySavePending = [:]
+        stickySaveScheduled = false
+        stickySaveLock.unlock()
+        guard !batch.isEmpty else { return }
+        LoadBalanceStickyStore.saveBatch(batch)
+    }
+
+    /// 立即落盘粘性表待写条目（断开/切配置时调用；
+    /// 无待写时为空操作）。已排的延迟 drain 之后
+    /// 触发时待写为空，不重复写。
+    public func flushLoadBalanceSticky() {
+        stickySaveLock.lock()
+        let batch = stickySavePending
+        stickySavePending = [:]
+        stickySaveLock.unlock()
+        guard !batch.isEmpty else { return }
+        stickySaveQueue.sync {
+            LoadBalanceStickyStore.saveBatch(batch)
         }
     }
 }
@@ -3900,10 +4182,19 @@ public enum LoadBalanceStickyStore {
     }
     public static func save(key stickyKey: String,
                             member: String) {
+        saveBatch([stickyKey: member])
+    }
+    /// 批量写：整批只做一次全表读-改-写（节流合并后
+    /// 由引擎异步队列调用，不在决策锁内）。
+    public static func saveBatch(_ batch: [String: String]) {
+        guard !batch.isEmpty else { return }
         SharedFileCoordinator.withLock {
             var entries = loadEntries()
-            entries[stickyKey] = Entry(member: member,
-                                       updatedAt: Date())
+            let now = Date()
+            for (stickyKey, member) in batch {
+                entries[stickyKey] = Entry(member: member,
+                                           updatedAt: now)
+            }
             if entries.count > 4096 {
                 // 淘汰最旧的四分之一，避免逐条淘汰反复写。
                 let sorted = entries.sorted {

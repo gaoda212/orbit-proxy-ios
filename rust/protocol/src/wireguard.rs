@@ -1458,6 +1458,15 @@ impl WgStack {
         self.tcp_conns.is_empty() && self.udp_conns.is_empty()
     }
 
+    /// 距栈内下一定时器（重传/延迟 ACK/TIME-WAIT 等）
+    /// 的时长；None 表示无定时器待触发。宿主据此自适应
+    /// poll 间隔，空闲时不必固定高频 tick 耗电。
+    pub fn poll_delay(&mut self) -> Option<Duration> {
+        self.iface
+            .poll_delay(self.now(), &self.sockets)
+            .map(|d| Duration::from_millis(d.total_millis()))
+    }
+
     /// 推进栈：返回 (待加密内层包, 事件)。
     pub fn poll(&mut self) -> (Vec<Vec<u8>>, Vec<StackEvent>) {
         let mut packets = Vec::new();

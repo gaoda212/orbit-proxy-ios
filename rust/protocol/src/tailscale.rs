@@ -3061,6 +3061,32 @@ fn idle_timed_out(timeout_secs: u64, idle: Duration, busy: bool) -> bool {
         && idle >= Duration::from_secs(timeout_secs)
 }
 
+/// 栈 poll tick 间隔下限（有活动时与原固定 50ms 一致）
+/// 与上限（空闲退避，与 1 秒 maintenance 同频，
+/// 唤醒次数降为原来的 1/20）。
+const TS_TICK_MIN: Duration = Duration::from_millis(50);
+const TS_TICK_MAX: Duration = Duration::from_secs(1);
+
+/// 下一次栈 poll 的等待时长：本轮有包/事件产出则
+/// 保持 50ms 高频；否则按栈内下一定时器（重传/
+/// 延迟 ACK 等 smoltcp poll_delay）等待，钳制在
+/// [50ms, 1s]，无定时器（栈空/全空闲）退避到 1s。
+/// 入站包/命令/事件到达时各 handler 已即时 poll，
+/// 且主循环把 tick 拉回 50ms，故退避不延迟新流量；
+/// DERP 保活/握手重试/打洞由 1 秒 maintenance 与
+/// 事件驱动，不受 tick 退避影响。
+fn next_ts_tick_delay(
+    had_activity: bool,
+    stack_poll_delay: Option<Duration>,
+) -> Duration {
+    if had_activity {
+        return TS_TICK_MIN;
+    }
+    stack_poll_delay
+        .unwrap_or(TS_TICK_MAX)
+        .clamp(TS_TICK_MIN, TS_TICK_MAX)
+}
+
 impl TsEngine {
     pub fn new(cfg: NodeConfig, sink: EventSink) -> Result<Self, String> {
         validate_config(&cfg)?;
@@ -3173,7 +3199,12 @@ impl TsEngine {
             }
         }
 
-        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        // 栈 poll tick 自适应：有活动 50ms，空闲按栈内
+        // 定时器退避至最长 1s（见 next_ts_tick_delay）；
+        // 命令/事件/入站包到达即拉回 50ms。此前固定
+        // 50ms interval，引擎常驻时每秒唤醒 20 次空转。
+        let tick_sleep = tokio::time::sleep(TS_TICK_MIN);
+        tokio::pin!(tick_sleep);
         let mut maintenance =
             tokio::time::interval(Duration::from_secs(1));
         let mut udp_buf = vec![0u8; 65535];
@@ -3208,6 +3239,9 @@ impl TsEngine {
                                     _ => {}
                                 }
                             }
+                            tick_sleep.as_mut().reset(
+                                tokio::time::Instant::now()
+                                    + TS_TICK_MIN);
                         }
                         None => break,
                     }
@@ -3227,6 +3261,9 @@ impl TsEngine {
                                 self.last_activity = Instant::now();
                             }
                             self.handle_event(event, &event_tx).await;
+                            tick_sleep.as_mut().reset(
+                                tokio::time::Instant::now()
+                                    + TS_TICK_MIN);
                         }
                         None => break,
                     }
@@ -3242,10 +3279,20 @@ impl TsEngine {
                         self.last_activity = Instant::now();
                         let packet = udp_buf[..n].to_vec();
                         self.handle_udp_packet(packet, addr).await;
+                        tick_sleep.as_mut().reset(
+                            tokio::time::Instant::now()
+                                + TS_TICK_MIN);
                     }
                 }
-                _ = tick.tick() => {
-                    self.poll_stack().await;
+                _ = &mut tick_sleep => {
+                    let had_activity = self.poll_stack().await;
+                    let delay = next_ts_tick_delay(
+                        had_activity,
+                        self.stack
+                            .as_mut()
+                            .and_then(|s| s.poll_delay()));
+                    tick_sleep.as_mut().reset(
+                        tokio::time::Instant::now() + delay);
                 }
                 _ = maintenance.tick() => {
                     if self.idle_timed_out() {
@@ -4216,15 +4263,18 @@ impl TsEngine {
         });
     }
 
-    async fn poll_stack(&mut self) {
+    /// 推进栈并分发事件/出站包；返回本轮是否有
+    /// 包或事件产出（tick 自适应间隔用）。
+    async fn poll_stack(&mut self) -> bool {
         if self.stack.is_none() {
-            return;
+            return false;
         }
         let mut packets = std::mem::take(&mut self.poll_packets);
         let mut events = std::mem::take(&mut self.poll_events);
         if let Some(stack) = &mut self.stack {
             stack.poll_into(&mut packets, &mut events);
         }
+        let had_activity = !packets.is_empty() || !events.is_empty();
         for event in events.drain(..) {
             match event {
                 StackEvent::TcpConnected { id } => {
@@ -4335,6 +4385,7 @@ impl TsEngine {
         }
         self.poll_packets = packets;
         self.poll_events = events;
+        had_activity
     }
 
     /// 内层 IP 包加密发往指定 peer：有会话直发（直连/DERP），
@@ -6485,6 +6536,35 @@ mod udp_forward_tests {
             netmap.resolve_magic("homemac.sgponte", false),
             Some("100.64.0.2".parse().unwrap()));
         assert!(netmap.is_magic_name("ghost.sgponte"));
+    }
+
+    #[test]
+    fn ts_tick_delay_adapts_to_activity() {
+        // 有活动保持原 50ms 高频，与栈定时器无关。
+        assert_eq!(
+            next_ts_tick_delay(true, None),
+            Duration::from_millis(50));
+        assert_eq!(
+            next_ts_tick_delay(
+                true, Some(Duration::from_secs(5))),
+            Duration::from_millis(50));
+        // 空闲无定时器退避到 1s。
+        assert_eq!(
+            next_ts_tick_delay(false, None),
+            Duration::from_secs(1));
+        // 空闲按栈定时器等待，钳制 [50ms, 1s]。
+        assert_eq!(
+            next_ts_tick_delay(
+                false, Some(Duration::from_millis(200))),
+            Duration::from_millis(200));
+        assert_eq!(
+            next_ts_tick_delay(
+                false, Some(Duration::from_millis(5))),
+            Duration::from_millis(50));
+        assert_eq!(
+            next_ts_tick_delay(
+                false, Some(Duration::from_secs(30))),
+            Duration::from_secs(1));
     }
 
     #[test]

@@ -159,13 +159,11 @@ struct SectionEntriesView: View {
             }
         }
         .fullScreenCover(item: $editingEntry) { entry in
-            SectionEntryEditorView(title: title, section: section,
-                                   example: example, editing: entry)
+            entryEditor(editing: entry)
                 .environmentObject(state)
         }
         .fullScreenCover(isPresented: $showNew) {
-            SectionEntryEditorView(title: title, section: section,
-                                   example: example, editing: nil)
+            entryEditor(editing: nil)
                 .environmentObject(state)
         }
         .alert("提示", isPresented: Binding(
@@ -174,6 +172,23 @@ struct SectionEntriesView: View {
             Button("好", role: .cancel) { editError = nil }
         } message: {
             Text(editError ?? "")
+        }
+    }
+
+    /// 新增/编辑入口：有结构化表单的段（脚本/域名映射/
+    /// 本地响应/信息面板/三类重写/MTProto）走字段表单，
+    /// 其余段保留原始行编辑。
+    @ViewBuilder
+    private func entryEditor(
+        editing: ProfileTextEditor.Entry?) -> some View {
+        if SectionEntryFormKind(section: section) != nil {
+            SectionEntryFormView(title: title, section: section,
+                                 example: example,
+                                 editing: editing)
+        } else {
+            SectionEntryEditorView(title: title, section: section,
+                                   example: example,
+                                   editing: editing)
         }
     }
 
@@ -494,11 +509,15 @@ struct HostEditorListView: View {
     }
 }
 
-/// 信息面板：上半预览（静态内容直接展示，动态脚本点刷新运行），
-/// 下半进入条目编辑。预览与编辑同一主入口，不再分只读/编辑两页。
+/// 信息面板：预览与编辑同页（静态内容直接展示，动态脚本
+/// 点刷新运行，点按行直接进字段表单编辑，左滑删除，
+/// 长按禁用/复制）。不再钻「信息面板条目」二级列表，
+/// 内容编辑 -> 信息面板 -> 条目表单两层到底。
 struct PanelEditorListView: View {
     @EnvironmentObject var state: AppState
     @State private var showNew = false
+    @State private var editingEntry: ProfileTextEditor.Entry?
+    @State private var editError: String?
 
     private static let example =
         "PanelA = title=\"标题\", content=\"内容\", style=info"
@@ -522,24 +541,7 @@ struct PanelEditorListView: View {
                                        count: state.profile.panels.count,
                                        tint: .pink)
                 } footer: {
-                    Text("动态面板点右侧刷新运行脚本；带 update-interval 的面板进入本页时自动刷新。")
-                }
-                Section {
-                    NavigationLink {
-                        SectionEntriesView(
-                            title: "信息面板条目", section: "Panel",
-                            systemImage: "rectangle.on.rectangle", tint: .pink,
-                            example: Self.example,
-                            footer: "静态面板写 title/content；动态面板用 script-name 指向 type=generic 脚本。")
-                    } label: {
-                        OrbitIconLabel(title: "信息面板条目",
-                                       systemImage: "square.and.pencil",
-                                       tint: .pink)
-                    }
-                } header: {
-                    OrbitSectionHeader(title: "编辑",
-                                       systemImage: "square.and.pencil",
-                                       tint: .pink)
+                    Text("点按面板直接编辑字段，左滑删除，长按禁用/复制。动态面板点右侧刷新运行脚本；带 update-interval 的面板进入本页时自动刷新。")
                 }
             }
         }
@@ -556,9 +558,22 @@ struct PanelEditorListView: View {
             }
         }
         .fullScreenCover(isPresented: $showNew) {
-            SectionEntryEditorView(title: "信息面板条目", section: "Panel",
-                                   example: Self.example, editing: nil)
+            SectionEntryFormView(title: "信息面板", section: "Panel",
+                                 example: Self.example, editing: nil)
                 .environmentObject(state)
+        }
+        .fullScreenCover(item: $editingEntry) { entry in
+            SectionEntryFormView(title: "信息面板", section: "Panel",
+                                 example: Self.example,
+                                 editing: entry)
+                .environmentObject(state)
+        }
+        .alert("提示", isPresented: Binding(
+            get: { editError != nil },
+            set: { if !$0 { editError = nil } })) {
+            Button("好", role: .cancel) { editError = nil }
+        } message: {
+            Text(editError ?? "")
         }
         .task {
             for panel in state.profile.panels
@@ -654,7 +669,80 @@ struct PanelEditorListView: View {
                     Label("刷新面板", systemImage: "arrow.clockwise")
                 }
             }
+            Button {
+                editPanel(panel)
+            } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+            Button {
+                togglePanel(panel)
+            } label: {
+                Label("禁用/启用", systemImage: "pause.circle")
+            }
+            Button(role: .destructive) {
+                deletePanel(panel)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
         }
+        .onTapGesture { editPanel(panel) }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                deletePanel(panel)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                editPanel(panel)
+            } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+            .tint(.blue)
+        }
+    }
+
+    /// 面板名 -> [Panel] 条目（模块合并来的面板不在
+    /// 当前配置文本里，明确提示去模块里改，不假装可编）。
+    private func panelEntry(
+        _ panel: PanelRule) -> ProfileTextEditor.Entry? {
+        ProfileTextEditor.entry(named: panel.name, in: "Panel",
+                                text: state.profileText)
+    }
+
+    private func editPanel(_ panel: PanelRule) {
+        if let entry = panelEntry(panel) {
+            editingEntry = entry
+        } else {
+            editError = "面板「\(panel.name)」不在当前配置的 "
+                + "[Panel] 段里（可能来自模块），请在模块里编辑。"
+        }
+    }
+
+    private func deletePanel(_ panel: PanelRule) {
+        guard let entry = panelEntry(panel),
+              let newText = ProfileTextEditor.delete(
+                  entry, text: state.profileText) else {
+            editError = "面板「\(panel.name)」不在当前配置的 "
+                + "[Panel] 段里（可能来自模块），无法在此删除。"
+            return
+        }
+        editError = state.applyEditedText(newText,
+                                          action: "删除信息面板")
+    }
+
+    private func togglePanel(_ panel: PanelRule) {
+        guard let entry = panelEntry(panel),
+              let newText = ProfileTextEditor.setEnabled(
+                  entry, enabled: !entry.enabled,
+                  text: state.profileText) else {
+            editError = "面板「\(panel.name)」不在当前配置的 "
+                + "[Panel] 段里（可能来自模块），无法在此禁用。"
+            return
+        }
+        editError = state.applyEditedText(
+            newText,
+            action: entry.enabled ? "禁用信息面板"
+                                  : "启用信息面板")
     }
 }
 
@@ -881,40 +969,132 @@ struct GeneralSettingsEditorView: View {
                    || blockQUIC != loadedBlockQUIC)
     }
 
-    private static let textFields: [(key: String, label: String, hint: String)] = [
-        ("dns-server", "DNS 服务器", "system, 223.5.5.5, 8.8.8.8"),
-        ("encrypted-dns-server", "加密 DNS", "https://dns.alidns.com/dns-query"),
-        ("dns-final", "DNS Final 服务器（Pipe）", "secure"),
-        ("dns-strategy", "DNS 策略（Pipe）", "prefer_ipv4"),
-        ("fake-ip-range", "Fake-IP 网段（Orbit 扩展）", "198.18.0.1/16"),
-        ("always-real-ip", "始终真实 IP 域名", "*.example.com"),
-        ("hijack-dns", "劫持 DNS", "8.8.8.8:53 或 *"),
-        ("skip-proxy", "系统代理例外", "192.168.0.0/16, *.local"),
-        ("tun-excluded-routes", "TUN 排除网段", "192.168.0.0/16"),
-        ("tun-included-routes", "TUN 纳入网段", "10.0.0.0/8"),
-        ("ipv6-vif", "IPv6 VIF", "disabled / auto / always"),
-        ("proxy-test-url", "代理测速 URL", "http://bing.com/"),
-        ("internet-test-url", "网络测速 URL", "http://bing.com/"),
-        ("test-timeout", "测速超时（秒）", "5"),
-        ("proxy-test-udp", "UDP 测速目标", "example.com@8.8.8.8"),
-        ("geoip-maxmind-url", "GeoIP 数据库 URL", "https://example.com/Country.mmdb"),
-        ("geoip-db-url", "GeoIP URL（Orbit 旧键）", "https://example.com/Country.mmdb"),
-        ("asn-db-url", "ASN 数据库 URL", "https://example.com/asn.mmdb"),
-        ("geoip-db-update-interval", "GeoIP 更新间隔（秒）", "86400"),
-        ("asn-db-update-interval", "ASN 更新间隔（秒）", "86400"),
-        ("loglevel", "日志级别", "verbose / notify / info / warning / error"),
-        ("http-api", "本地 HTTP API", "key@127.0.0.1:6171"),
-        ("external-controller-access", "外部控制器", "key@127.0.0.1:6171"),
-        ("wifi-access-http-port", "Wi-Fi HTTP 代理端口", "6152"),
-        ("wifi-access-socks5-port", "Wi-Fi SOCKS5 端口", "6153"),
-        ("wifi-access-http-auth", "Wi-Fi 访问认证", "user:pass"),
-        ("compatibility-mode", "兼容模式（0-5）", "0"),
-        ("udp-policy-not-supported-behaviour", "UDP 不支持策略行为", "REJECT / DIRECT"),
-        ("force-http-engine-hosts", "强制 HTTP 引擎域名", "*.example.com"),
-        ("always-raw-tcp-hosts", "始终原始 TCP 域名", "*.example.com"),
-        ("on-demand-ssid", "On Demand SSID", "HomeWiFi"),
-        ("on-demand-domain", "On Demand 域名", "example.com"),
-        ("direct-region", "Direct Region（Pipe）", "CN"),
+    /// 通用参数字段：options 非 nil 为枚举 Picker
+    /// （首项为空值 = 未设置、用官方/引擎默认，选中即
+    /// 显示默认；保存时空值删键，不写冗余默认）。
+    /// 数值/文本字段 hint 写「默认 xxx」作 placeholder
+    /// 显示默认值，留空删键恢复默认。
+    private struct GeneralField {
+        let key: String
+        let label: String
+        let hint: String
+        var options: [(value: String, label: String)]? = nil
+    }
+
+    private static let fields: [GeneralField] = [
+        GeneralField(key: "loglevel", label: "日志级别",
+                     hint: "默认 notify",
+                     options: [("", "默认（notify）"),
+                               ("verbose", "verbose"),
+                               ("notify", "notify"),
+                               ("info", "info"),
+                               ("warning", "warning"),
+                               ("error", "error")]),
+        GeneralField(key: "dns-server", label: "DNS 服务器",
+                     hint: "默认 system；如 223.5.5.5, 8.8.8.8"),
+        GeneralField(key: "encrypted-dns-server",
+                     label: "加密 DNS",
+                     hint: "如 https://dns.alidns.com/dns-query，off 关闭"),
+        GeneralField(key: "dns-final",
+                     label: "DNS Final 服务器（Pipe）",
+                     hint: "如 secure（[DNS Server] 名）"),
+        GeneralField(key: "dns-strategy",
+                     label: "DNS 策略（Pipe）",
+                     hint: "默认 as_is",
+                     options: [("", "默认（as_is）"),
+                               ("as_is", "as_is"),
+                               ("prefer_ipv4", "prefer_ipv4"),
+                               ("prefer_ipv6", "prefer_ipv6"),
+                               ("ipv4_only", "ipv4_only"),
+                               ("ipv6_only", "ipv6_only")]),
+        GeneralField(key: "fake-ip-range",
+                     label: "Fake-IP 网段（Orbit 扩展）",
+                     hint: "默认 198.18.0.1/16"),
+        GeneralField(key: "always-real-ip",
+                     label: "始终真实 IP 域名",
+                     hint: "*.example.com"),
+        GeneralField(key: "hijack-dns", label: "劫持 DNS",
+                     hint: "8.8.8.8:53 或 *"),
+        GeneralField(key: "skip-proxy", label: "系统代理例外",
+                     hint: "192.168.0.0/16, *.local"),
+        GeneralField(key: "tun-excluded-routes",
+                     label: "TUN 排除网段",
+                     hint: "192.168.0.0/16"),
+        GeneralField(key: "tun-included-routes",
+                     label: "TUN 纳入网段", hint: "10.0.0.0/8"),
+        GeneralField(key: "ipv6-vif", label: "IPv6 VIF",
+                     hint: "默认 disabled",
+                     options: [("", "默认（disabled）"),
+                               ("disabled", "disabled"),
+                               ("auto", "auto"),
+                               ("always", "always")]),
+        GeneralField(key: "proxy-test-url",
+                     label: "代理测速 URL",
+                     hint: "默认 http://bing.com/"),
+        GeneralField(key: "internet-test-url",
+                     label: "网络测速 URL",
+                     hint: "默认 http://bing.com/"),
+        GeneralField(key: "test-timeout",
+                     label: "测速超时（秒）", hint: "默认 5"),
+        GeneralField(key: "proxy-test-udp",
+                     label: "UDP 测速目标",
+                     hint: "example.com@8.8.8.8"),
+        GeneralField(key: "geoip-maxmind-url",
+                     label: "GeoIP 数据库 URL",
+                     hint: "https://example.com/Country.mmdb"),
+        GeneralField(key: "geoip-db-url",
+                     label: "GeoIP URL（Orbit 旧键）",
+                     hint: "https://example.com/Country.mmdb"),
+        GeneralField(key: "asn-db-url",
+                     label: "ASN 数据库 URL",
+                     hint: "https://example.com/asn.mmdb"),
+        GeneralField(key: "geoip-db-update-interval",
+                     label: "GeoIP 更新间隔（秒）",
+                     hint: "默认 86400"),
+        GeneralField(key: "asn-db-update-interval",
+                     label: "ASN 更新间隔（秒）",
+                     hint: "默认 86400"),
+        GeneralField(key: "http-api", label: "本地 HTTP API",
+                     hint: "key@127.0.0.1:6171"),
+        GeneralField(key: "external-controller-access",
+                     label: "外部控制器",
+                     hint: "key@127.0.0.1:6171"),
+        GeneralField(key: "wifi-access-http-port",
+                     label: "Wi-Fi HTTP 代理端口",
+                     hint: "默认 6152"),
+        GeneralField(key: "wifi-access-socks5-port",
+                     label: "Wi-Fi SOCKS5 端口",
+                     hint: "默认 6153"),
+        GeneralField(key: "wifi-access-http-auth",
+                     label: "Wi-Fi 访问认证", hint: "user:pass"),
+        GeneralField(key: "compatibility-mode",
+                     label: "兼容模式",
+                     hint: "默认 0",
+                     options: [("", "默认（0）"),
+                               ("0", "0"), ("1", "1"),
+                               ("2", "2（仅 VIF，不设系统代理）"),
+                               ("3", "3"), ("4", "4"),
+                               ("5", "5")]),
+        GeneralField(
+            key: "udp-policy-not-supported-behaviour",
+            label: "UDP 不支持策略行为", hint: "默认 REJECT",
+            options: [("", "默认（REJECT）"),
+                      ("REJECT", "REJECT"),
+                      ("DIRECT", "DIRECT")]),
+        GeneralField(key: "force-http-engine-hosts",
+                     label: "强制 HTTP 引擎域名",
+                     hint: "*.example.com"),
+        GeneralField(key: "always-raw-tcp-hosts",
+                     label: "始终原始 TCP 域名",
+                     hint: "*.example.com"),
+        GeneralField(key: "on-demand-ssid",
+                     label: "On Demand SSID", hint: "HomeWiFi"),
+        GeneralField(key: "on-demand-domain",
+                     label: "On Demand 域名",
+                     hint: "example.com"),
+        GeneralField(key: "direct-region",
+                     label: "Direct Region（Pipe）",
+                     hint: "CN"),
     ]
     private static let toggleFields: [(key: String, label: String)] = [
         ("ipv6", "IPv6 防泄漏"),
@@ -974,24 +1154,37 @@ struct GeneralSettingsEditorView: View {
                     tint: .gray)
             }
             Section {
-                ForEach(Self.textFields, id: \.key) { field in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(field.label)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        TextField(field.hint, text: binding(field.key))
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .font(.system(.body, design: .monospaced))
+                ForEach(Self.fields, id: \.key) { field in
+                    if let options = field.options {
+                        Picker(field.label,
+                               selection: binding(field.key)) {
+                            ForEach(generalOptions(field, options),
+                                    id: \.0) { option in
+                                Text(option.label)
+                                    .tag(option.value)
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(field.label)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            TextField(field.hint,
+                                      text: binding(field.key))
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .font(.system(.body,
+                                              design: .monospaced))
+                        }
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
                 }
             } header: {
                 OrbitSectionHeader(title: "通用与 DNS 参数",
                                    systemImage: "slider.horizontal.3",
                                    tint: .gray)
             } footer: {
-                Text("留空即删除该参数。DNS 类参数（dns-server/加密 DNS/Fake-IP）改动需重启连接生效，其余热重载。")
+                Text("枚举选「默认」或文本留空即删除该参数、恢复默认值（placeholder 即默认值）。DNS 类参数（dns-server/加密 DNS/Fake-IP）改动需重启连接生效，其余热重载。")
             }
             Section {
                 Picker("阻止 QUIC（block-quic）", selection: $blockQUIC) {
@@ -1001,9 +1194,25 @@ struct GeneralSettingsEditorView: View {
                     Text("始终允许").tag("always-allow")
                 }
                 ForEach(Self.toggleFields, id: \.key) { field in
-                    Toggle(field.label, isOn: toggleBinding(field.key))
-                        .disabled(Self.unsupportedToggleKeys
-                            .contains(field.key))
+                    Toggle(isOn: toggleBinding(field.key)) {
+                        HStack(spacing: 6) {
+                            Text(field.label)
+                            Text((toggles[field.key] ?? false)
+                                 ? "开" : "关")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(
+                                    (toggles[field.key] ?? false)
+                                    ? OrbitTheme.success
+                                    : .secondary)
+                            Text(Self.defaultOnToggleKeys
+                                 .contains(field.key)
+                                 ? "默认开" : "默认关")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(Self.unsupportedToggleKeys
+                        .contains(field.key))
                 }
             } header: {
                 OrbitSectionHeader(title: "开关", systemImage: "switch.2",
@@ -1061,6 +1270,22 @@ struct GeneralSettingsEditorView: View {
         .onAppear(perform: load)
     }
 
+
+    /// 枚举 Picker 选项补当前未知值（如 ipv6-vif=off
+    /// 旧写法），不改时原样保存，不被静默改义。
+    private func generalOptions(
+        _ field: GeneralField,
+        _ options: [(value: String, label: String)]
+    ) -> [(value: String, label: String)] {
+        let current = values[field.key] ?? ""
+        // 枚举值大小写归一显示：REJECT/DIRECT 以大写
+        // 为准，其余小写；与选项仅大小写不同时选中该项。
+        if options.contains(where: { $0.value == current }) {
+            return options
+        }
+        return options + [(current, "当前值 \(current)")]
+    }
+
     private func binding(_ key: String) -> Binding<String> {
         Binding(get: { values[key] ?? "" },
                 set: { values[key] = $0; saved = false })
@@ -1073,7 +1298,7 @@ struct GeneralSettingsEditorView: View {
     private func load() {
         guard !loaded else { return }
         loaded = true
-        for field in Self.textFields {
+        for field in Self.fields {
             values[field.key] = state.profile.general[field.key] ?? ""
         }
         for field in Self.toggleFields {
@@ -1100,7 +1325,7 @@ struct GeneralSettingsEditorView: View {
 
     private func save() {
         var newText = state.profileText
-        for field in Self.textFields {
+        for field in Self.fields {
             let value = (values[field.key] ?? "")
                 .trimmingCharacters(in: .whitespaces)
             newText = writeGeneral(key: field.key, value: value,

@@ -1408,13 +1408,9 @@ struct ContentEditView: View {
                 allowToggle: false, allowReorder: false,
                 maskValues: true)
         case "mtproto":
-            SectionEntriesView(
-                title: "MTProto", section: "MTProto",
-                systemImage: "paperplane.fill", tint: .indigo,
-                example: "port = 8443\nsecret = dd<32位hex>",
-                footer: "内置 MTProto 服务端（本机 Telegram 客户端连 127.0.0.1:port）：必填 port 与 secret（32 位 hex，可 dd 前缀，或 ee 前缀 + hex 伪装域名 FakeTLS）；可选 interface / ipv6 / dc-config-url / enabled。列表已遮罩 secret，点按条目编辑原文；保存后热重载监听（删除/禁用即停）。",
-                allowToggle: false, allowReorder: false,
-                maskValues: true)
+            // 整段字段表单直达（内容编辑 -> MTProto 两层），
+            // 不再先钻键值条目列表；secret 密文输入。
+            MTProtoSettingsView()
         case "named-new":
             NamedSectionCreateView()
         case "dnsserver":

@@ -508,6 +508,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 正常停止不丢（强杀至多丢最近一小批）。
         TrafficStore.flush()
         engine?.flushRuleHitCounts()
+        engine?.flushLoadBalanceSticky()
         OrbitLog.flush()
         engine = nil
         Upstream.registerInboundRuleHandler(nil)
@@ -557,6 +558,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "断开清除临时规则：存储 \(clearedStored) 条，"
                 + "引擎 \(clearedEngine) 条")
         }
+        // 节流中的命中计数/粘性表同步落盘（此前只有
+        // 启动失败清理路径 flush，正常停止会丢最近一批）。
+        engine?.flushRuleHitCounts()
+        engine?.flushLoadBalanceSticky()
         engine = nil
         NetworkInfoProvider.shared.stopMonitoring()
         CFNotificationCenterRemoveEveryObserver(
