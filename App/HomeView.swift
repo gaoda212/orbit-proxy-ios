@@ -173,13 +173,15 @@ struct HomeView: View {
                     }
                     .animation(.easeInOut(duration: 0.3),
                                value: vpn.isOn)
+                    // 连接失败原因紧跟 Hero 直接显示，
+                    // 不埋在页面底部；带「查看日志」直达。
+                    if let error = vpn.lastError {
+                        errorBanner(error)
+                    }
                     statGrid
                     rateChartCard
                     groupOverviewCard
                     shortcutRow
-                    if let error = vpn.lastError {
-                        errorBanner(error)
-                    }
                 }
                 .padding(.horizontal, OrbitTheme.pageMargin)
                 .padding(.top, 4)
@@ -332,6 +334,16 @@ struct HomeView: View {
                     .font(.subheadline.weight(.medium))
             }
             .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+            // 导入失败/用不了时反馈入口就在引导页，
+            // 不用先学会切 Tab 找工具页。
+            NavigationLink {
+                LogView(initialSegment: 1, embedded: true,
+                        title: "运行日志")
+            } label: {
+                Label("运行日志", systemImage: "book.fill")
+                    .font(.subheadline.weight(.medium))
+            }
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
         }
         .frame(maxWidth: .infinity)
         .padding(OrbitTheme.pageMargin)
@@ -451,11 +463,17 @@ struct HomeView: View {
                            tint: .orange) {
                 Task { await state.testAllNodes() }
             }
-            shortcutButton("日志本", systemImage: "book.fill",
-                           tint: .indigo) {
-                NotificationCenter.default.post(
-                    name: .orbitSelectToolsTab, object: nil)
+            // 日志本直达日志页（不再只切到工具 Tab
+            // 让用户自己再找一行）。
+            NavigationLink {
+                LogView(initialSegment: 1, embedded: true,
+                        title: "日志本")
+            } label: {
+                shortcutLabel("日志本", systemImage: "book.fill",
+                              tint: .indigo)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("日志本")
         }
     }
 
@@ -464,23 +482,30 @@ struct HomeView: View {
                                 action: @escaping () -> Void)
         -> some View {
         Button(action: action) {
-            VStack(spacing: OrbitTheme.tightSpacing) {
-                OrbitIconBadge(systemImage: systemImage,
-                               tint: tint, size: 40)
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .contentShape(RoundedRectangle(
-                cornerRadius: OrbitTheme.cardRadius,
-                style: .continuous))
-            .orbitCard()
+            shortcutLabel(title, systemImage: systemImage,
+                          tint: tint)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
+    }
+
+    private func shortcutLabel(_ title: String,
+                               systemImage: String,
+                               tint: Color) -> some View {
+        VStack(spacing: OrbitTheme.tightSpacing) {
+            OrbitIconBadge(systemImage: systemImage,
+                           tint: tint, size: 40)
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+        .contentShape(RoundedRectangle(
+            cornerRadius: OrbitTheme.cardRadius,
+            style: .continuous))
+        .orbitCard()
     }
 
     // MARK: - 统计卡与速率图卡（面板式）
@@ -716,19 +741,33 @@ struct HomeView: View {
     }
 
     private func errorBanner(_ error: String) -> some View {
-        HStack(alignment: .top, spacing: OrbitTheme.inlineSpacing) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(OrbitTheme.danger)
-            Text(error)
-                .font(.footnote)
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading,
+               spacing: OrbitTheme.inlineSpacing) {
+            HStack(alignment: .top,
+                   spacing: OrbitTheme.inlineSpacing) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(OrbitTheme.danger)
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+            }
+            NavigationLink {
+                LogView(initialSegment: 1, embedded: true,
+                        title: "运行日志")
+            } label: {
+                Label("查看日志", systemImage: "book.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight:
+                        OrbitButtonMetrics.iconHitSize)
+                    .contentShape(Rectangle())
+            }
         }
         .padding(OrbitTheme.cardPadding)
         .background(RoundedRectangle(
             cornerRadius: OrbitTheme.cardRadius, style: .continuous)
             .fill(OrbitTheme.danger.opacity(0.10)))
-        .accessibilityElement(children: .combine)
     }
 
     // MARK: - 流量波形辅助

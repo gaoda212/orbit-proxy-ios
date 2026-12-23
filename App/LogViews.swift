@@ -617,8 +617,43 @@ struct LogView: View {
         }
     }
 
+    /// 生成脱敏反馈报告并打开全屏预览（内含分享按钮）。
+    /// 后台生成：读文件+格式化最多 5000 条不在主线程做。
+    private func exportReport() {
+        let errors = state.issues.filter {
+            $0.level == .error }.count
+        let warnings = state.issues.count - errors
+        let context = "当前配置：节点 \(state.profile.proxies.count)"
+            + "，策略组 \(state.profile.groups.count)"
+            + "，规则 \(state.profile.rules.count)"
+            + "，校验错误 \(errors)，警告 \(warnings)"
+        Task {
+            let text = await Task.detached(
+                priority: .utility) {
+                OrbitLog.exportReportText(context: context)
+            }.value
+            exportItem = ExportTextItem(text: text)
+        }
+    }
+
     @ViewBuilder
     private func appLogSection(_ logs: [OrbitLog.Entry]) -> some View {
+        // 反馈入口放最顶部大按钮：用户出错时不用找
+        // 工具栏/胶囊小图标，点开预览后分享发给开发者。
+        Section {
+            Button { exportReport() } label: {
+                Label("导出日志发给开发者",
+                      systemImage: "square.and.arrow.up")
+            }
+            .orbitPrimaryButton()
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(
+                top: 6, leading: 16, bottom: 2, trailing: 16))
+            .listRowSeparator(.hidden)
+            Text("日志已脱敏，不含订阅链接和密码。启动、导入配置、切换配置、点连接和失败原因都会记录在这里，隧道没启动时也不为空。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
         Section {
             // 行内小操作统一胶囊高 32；五个胶囊一行放不下，
             // 分两行（过滤 / 动作）防挤压竖排。
@@ -655,21 +690,6 @@ struct LogView: View {
                         logPaused.toggle()
                         if !logPaused { refreshLogs() }
                     }
-                    // 导出文本点按时后台生成：旧实现 ShareLink
-                    // 参数在每次 body 求值时同步读文件+格式化
-                    // 最多 5000 条日志，是日志页卡顿重灾区。
-                    Button {
-                        Task {
-                            let text = await Task.detached(
-                                priority: .utility) {
-                                OrbitLog.exportText()
-                            }.value
-                            exportItem = ExportTextItem(text: text)
-                        }
-                    } label: {
-                        Label("导出运行日志", systemImage: "square.and.arrow.up")
-                            .orbitCapsuleLabel()
-                    }
                     OrbitCapsuleButton(title: "清空", systemImage: "trash",
                                        tint: OrbitTheme.danger) {
                         showLogClearConfirm = true
@@ -693,7 +713,7 @@ struct LogView: View {
             } else if logs.isEmpty {
                 EmptyStateView(systemImage: "text.alignleft",
                                title: "暂无运行日志",
-                               message: "App 与 Tunnel 的运行日志汇聚在这里（敏感信息已脱敏）。",
+                               message: "启动、导入、连接等操作都会记录在这里。若仍为空，点上方「导出日志发给开发者」把报告发出去。",
                                tint: .gray)
             } else {
                 ForEach(logs.prefix(OrbitListPaging.visibleCount(

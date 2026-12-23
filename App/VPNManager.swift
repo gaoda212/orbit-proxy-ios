@@ -22,6 +22,9 @@ final class VPNManager: ObservableObject {
     static var tunnelBundleID: String { "\(SharedConstants.mainBundleID).tunnel" }
 
     private var manager: NETunnelProviderManager?
+    /// 用户主动点断开标记：区分「自己断的」与
+    /// 「连接中途失败掉线」，后者要报失败原因。
+    private var userRequestedStop = false
     private var observer: NSObjectProtocol?
     /// Live Activity 速率采样：上次累计流量与采样时刻，
     /// 差分得字节/秒（与首页 LiveRate 同口径的累计源）。
@@ -40,6 +43,7 @@ final class VPNManager: ObservableObject {
     }
 
     private func updateStatus(_ newStatus: NEVPNStatus) {
+        let oldStatus = status
         let changed = newStatus != status
         if newStatus == .connected, status != .connected {
             connectedSince = Date()
@@ -47,6 +51,29 @@ final class VPNManager: ObservableObject {
             connectedSince = nil
         }
         status = newStatus
+        if changed {
+            OrbitLog.feedback(.connection,
+                              "连接状态：\(statusText)")
+            // 连接中途掉回未连接且不是用户主动断开：
+            // 明确报失败，首页横幅 + 日志都有原因，
+            // 不让用户只看到电源钮自己灭了。
+            if (oldStatus == .connecting
+                || oldStatus == .reasserting),
+               newStatus == .disconnected
+                || newStatus == .invalid,
+               !userRequestedStop {
+                lastError = "连接失败：隧道未能建立，"
+                    + "请点「查看日志」导出日志反馈。"
+                OrbitLog.error(.connection,
+                    "连接失败：隧道未能建立"
+                    + "（状态 \(oldStatus.rawValue)"
+                    + " → \(newStatus.rawValue)）")
+            }
+            if newStatus == .connected
+                || newStatus == .disconnected {
+                userRequestedStop = false
+            }
+        }
         syncLiveActivity()
         if changed {
             WidgetCenter.shared.reloadAllTimelines()
@@ -80,6 +107,7 @@ final class VPNManager: ObservableObject {
             }
         } catch {
             lastError = "加载 VPN 配置失败：\(error.localizedDescription)"
+            OrbitLog.error(.connection, lastError ?? "")
         }
     }
 
@@ -194,6 +222,7 @@ final class VPNManager: ObservableObject {
             logOnDemand(enabled)
         } catch {
             lastError = "按需连接设置失败：\(error.localizedDescription)"
+            OrbitLog.error(.connection, lastError ?? "")
         }
     }
 
@@ -202,17 +231,29 @@ final class VPNManager: ObservableObject {
     }
 
     func toggle() async {
+        // 点连接/断开恒记日志：反馈时能确认用户
+        // 确实点过、当时状态是什么。
+        OrbitLog.feedback(.connection,
+            isOn ? "用户点按断开连接（状态：\(statusText)）"
+                 : "用户点按开启连接（状态：\(statusText)）")
         do {
             if isOn {
+                userRequestedStop = true
                 manager?.connection.stopVPNTunnel()
+                OrbitLog.feedback(.connection,
+                                  "已请求系统断开隧道")
             } else {
+                userRequestedStop = false
                 try await installIfNeeded()
                 try manager?.connection.startVPNTunnel()
+                OrbitLog.feedback(.connection,
+                    "已请求系统启动隧道，等待连接…")
             }
             lastError = nil
         } catch {
             // 常见原因：无 NetworkExtension entitlement / 未付费开发者账号 / 用户拒绝授权。
             lastError = "启停失败：\(error.localizedDescription)"
+            OrbitLog.error(.connection, lastError ?? "")
         }
     }
 }

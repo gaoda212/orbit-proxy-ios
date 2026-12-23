@@ -147,7 +147,21 @@ public enum OrbitLog {
     /// debug。error 恒记录。
     public static func log(_ level: Level, _ category: Category,
                            _ message: @autoclosure () -> String) {
-        guard level == .error
+        log(level, category, message(), force: false)
+    }
+
+    /// 反馈关键事件（启动/导入/切换配置/点连接/连接失败/
+    /// 校验错误）：不受 [General] loglevel 影响恒落盘。
+    /// 用户反馈问题时日志本不能因为 loglevel=error 而
+    /// 一片空白；脱敏与限长口径与普通日志一致。
+    public static func feedback(_ category: Category,
+                                _ message: @autoclosure () -> String) {
+        log(.info, category, message(), force: true)
+    }
+
+    private static func log(_ level: Level, _ category: Category,
+                            _ message: String, force: Bool) {
+        guard force || level == .error
                 || level.severity >= minimumLevel.severity
         else { return }
         let entry = Entry(level: level, category: category,
@@ -162,7 +176,8 @@ public enum OrbitLog {
                 memoryRing.count - maxMemoryEntries + 200)
         }
         lock.unlock()
-        guard level.severity >= minimumFileLevel.severity else {
+        guard force
+                || level.severity >= minimumFileLevel.severity else {
             NSLog("[Orbit][%@][%@] %@",
                   level.rawValue, category.rawValue, entry.message)
             return
@@ -379,6 +394,36 @@ public enum OrbitLog {
                 }
             }
         }
+    }
+
+    /// 导出反馈报告：头部带版本/系统/导出时间与调用方
+    /// 上下文（配置规模等，不含订阅链接/密码），正文为
+    /// 脱敏日志。日志为空时也至少有头部，开发者能确认
+    /// 版本与「确实没记录」而不是用户导错了文件。
+    public static func exportReportText(
+        context: String? = nil
+    ) -> String {
+        let version = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString")
+            as? String ?? "?"
+        let build = Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleVersion")
+            as? String ?? "?"
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        var header = [
+            "Orbit 运行日志（已脱敏，不含订阅链接/密码）",
+            "版本：\(version) (\(build))",
+            "系统：\(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "导出时间：\(formatter.string(from: Date()))",
+        ]
+        if let context, !context.isEmpty {
+            header.append(context)
+        }
+        let body = exportText()
+        header.append(body.isEmpty
+            ? "（暂无日志记录）" : body)
+        return header.joined(separator: "\n")
     }
 
     /// 导出为纯文本（分享/存文件用，已脱敏）。

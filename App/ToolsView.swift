@@ -109,7 +109,7 @@ struct ToolsView: View {
                                 title: "日志本")
                     } label: {
                         toolLabel("日志本",
-                                  subtitle: "出错时看这里，可搜索导出",
+                                  subtitle: "出错时导出发给开发者",
                                   systemImage: "book.fill",
                                   tint: .blue)
                     }

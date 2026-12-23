@@ -5,7 +5,8 @@ import CryptoKit
 /// 数据 > 当前网络与维护 > 网络场景 > 关于。MITM CA 证书状态
 /// 与导出直接摊在「证书与自动化」页内（不再多一层 push）；
 /// 本地 API 与自动化、备份与恢复、关于 Orbit 为 push 二级页。
-/// 活动类不在此重复：请求记录/运行日志/累计流量与清空在「工具」，
+/// 请求记录/累计流量在「工具」；运行日志在顶部「常用」区直达
+/// （反馈入口一级化），工具页「日志本」同页保留。
 /// 诊断只有一个主入口（「工具 > 诊断」），远程资源刷新在
 /// 「配置 > 远程资源」。扫码导入在「配置 > 导入导出」，MITM
 /// 开关与域名编辑在「配置 > 内容编辑 > MITM」，此处不重复。
@@ -63,6 +64,14 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, OrbitTheme.tightSpacing)
+                    hubLink("运行日志",
+                            subtitle: "出错时导出发给我",
+                            systemImage: "book.fill",
+                            tint: .blue) {
+                        LogView(initialSegment: 1,
+                                embedded: true,
+                                title: "运行日志")
+                    }
                 } header: {
                     OrbitSectionHeader(title: "常用",
                                        systemImage: "bolt.fill",

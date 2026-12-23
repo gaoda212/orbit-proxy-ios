@@ -109,6 +109,9 @@ final class AppState: ObservableObject {
     private var storageTemporarilyUnavailable = false
     @Published private(set) var profile = Profile()
     @Published private(set) var issues: [ProfileIssue] = []
+    /// 上次已记日志的校验错误签名：reparse 高频调用，
+    /// 错误集不变不重复刷日志，变化/清除各记一条。
+    private var lastLoggedValidationSignature = "" 
     @Published var selections: [String: String] = [:] {
         didSet {
             selectionsVersion += 1
@@ -378,6 +381,16 @@ final class AppState: ObservableObject {
                 + "。订阅/节点/托管配置导入已受限，"
                 + "见「设置 > 证书与自动化 > 完整性与防破解」")
         }
+        // 启动日志恒落盘：隧道没跑、什么都没点，
+        // 日志本里也有版本/配置规模/校验结果可反馈。
+        let errorCount = issues.filter {
+            $0.level == .error }.count
+        log("Orbit 已启动：配置「\(library.active?.name ?? "默认配置")」"
+            + "，节点 \(profile.proxies.count)"
+            + "，策略组 \(profile.groups.count)"
+            + "，规则 \(profile.rules.count)"
+            + "，校验错误 \(errorCount)"
+            + "，警告 \(issues.count - errorCount)")
     }
 
     /// 从共享存储重载全部状态（备份恢复后调用）：
@@ -915,6 +928,7 @@ final class AppState: ObservableObject {
         let r = SurgeParser.parse(ModuleStore.effectiveProfileText(base: ProfileInclude.expand(profileText, library: library), modules: modules).text)
         profile = r.profile
         issues = r.issues
+        logValidationIssuesIfChanged()
         // 发布小组件非敏感策略组快照（生效配置，含模块
         // 合并结果）；变化时刷新小组件时间线。
         let widgetGroups = profile.groups.map {
@@ -980,7 +994,33 @@ final class AppState: ObservableObject {
             ? String(msg.prefix(1_000)) + "…" : msg
         logs.insert("[\(Self.logTimeFormatter.string(from: Date()))] \(capped)", at: 0)
         if logs.count > 200 { logs.removeLast(logs.count - 200) }
-        OrbitLog.info(.profile, capped)
+        // App 侧关键事件恒落盘（不受 loglevel 影响），
+        // 用户导出日志反馈时不至于一片空白。
+        OrbitLog.feedback(.profile, capped)
+    }
+
+    /// 配置校验错误记日志：错误集变化记一条（含首个
+    /// 错误行号），从有错变无错记清除。只记条数与
+    /// 首个错误，不把整份配置/凭据写进日志。
+    private func logValidationIssuesIfChanged() {
+        let errors = issues.filter { $0.level == .error }
+        let signature = errors.map {
+            "\($0.line):\($0.message)"
+        }.joined(separator: "|")
+        guard signature != lastLoggedValidationSignature
+        else { return }
+        let hadErrors = !lastLoggedValidationSignature.isEmpty
+        lastLoggedValidationSignature = signature
+        if let first = errors.first {
+            let whereText = first.line > 0
+                ? "第 \(first.line) 行：" : ""
+            OrbitLog.error(.profile,
+                "配置校验：\(errors.count) 个错误"
+                + "，警告 \(issues.count - errors.count)"
+                + "；首个错误 \(whereText)\(first.message)")
+        } else if hadErrors {
+            log("配置校验错误已清除")
+        }
     }
 
     // MARK: - 流量统计与请求日志
@@ -1211,10 +1251,18 @@ final class AppState: ObservableObject {
 
     func importSubscription(urlString: String, merge: Bool) async -> String {
         let trimmed = Self.normalizedImportURLString(urlString)
-        guard !trimmed.isEmpty else { return "请先粘贴订阅链接。" }
+        guard !trimmed.isEmpty else {
+            log("订阅导入失败：链接为空")
+            return "请先粘贴订阅链接。"
+        }
         if let block = IntegrityGuard.sensitiveBlockReason(
-            action: "订阅导入") { return block }
+            action: "订阅导入") {
+            log("订阅导入被拦截：\(block)")
+            return block
+        }
         guard !isImportingSubscription else { return "正在导入，请稍候。" }
+        // 只记动作不记链接本身（链接常带 token）。
+        log("开始订阅导入（\(merge ? "合并" : "新配置")）")
         isImportingSubscription = true
         defer { isImportingSubscription = false }
         do {
@@ -1222,6 +1270,7 @@ final class AppState: ObservableObject {
                 urlString: trimmed)
             let nodes = NodeURI.parseSubscription(text: text)
             guard !nodes.isEmpty else {
+                log("订阅导入失败：链接内容里没有解析出节点")
                 return "导入失败：链接内容里没有解析出节点"
                     + "（支持 ss/trojan/vless 等 URI、base64 订阅、"
                     + "Surge 节点行与 Clash YAML proxies）。"
@@ -1243,6 +1292,7 @@ final class AppState: ObservableObject {
                     + "策略组 Subscription / Auto，FINAL 走 Subscription。"
             }
         } catch {
+            log("订阅导入失败：\(error.localizedDescription)")
             return "导入失败：\(error.localizedDescription)"
         }
     }
@@ -1302,9 +1352,13 @@ final class AppState: ObservableObject {
     /// 返回结果说明。
     func importNodes(fromText text: String) -> String {
         if let block = IntegrityGuard.sensitiveBlockReason(
-            action: "节点导入") { return block }
+            action: "节点导入") {
+            log("节点导入被拦截：\(block)")
+            return block
+        }
         let nodes = NodeURI.parseSubscription(text: text)
         guard !nodes.isEmpty else {
+            log("节点导入失败：没有解析出节点")
             return "没有解析出节点。支持 ss:// trojan:// vless:// "
                 + "vmess:// hysteria2:// tuic:// snell:// 等分享链接，"
                 + "也可粘贴整段订阅内容。"
@@ -1431,9 +1485,22 @@ final class AppState: ObservableObject {
     /// 误导入可在「配置 > 配置库 > 版本快照」恢复，
     /// 不再无痕覆盖。内容相同则不留快照不重复解析。
     func replaceProfileText(_ text: String, snapshotLabel: String) {
-        guard text != profileText else { return }
+        guard text != profileText else {
+            log("配置导入：内容与当前配置相同，未替换"
+                + "（\(snapshotLabel)）")
+            return
+        }
         recordSnapshot(label: snapshotLabel)
         profileText = text
+        // 导入整份配置后记规模与校验结果（不记文本
+        // 本身，里面可能有节点密码）。
+        let errorCount = issues.filter {
+            $0.level == .error }.count
+        log("配置已导入/替换（\(snapshotLabel)）："
+            + "节点 \(profile.proxies.count)"
+            + "，策略组 \(profile.groups.count)"
+            + "，规则 \(profile.rules.count)"
+            + "，校验错误 \(errorCount)")
     }
 
     func restoreSnapshot(_ snapshot: ProfileSnapshot) {
