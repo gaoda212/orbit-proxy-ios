@@ -24,6 +24,11 @@ struct NodeEditorView: View {
     @State private var extraOptions = ""
     @State private var errorMessage: String?
     @State private var loaded = false
+    /// 保存校验未过的必填项 id（name/host/port/username/
+    /// password 或 options 键），行内红字定位，不静默失败。
+    @State private var missingKeys: Set<String> = []
+    @State private var showAdvanced = false
+    @FocusState private var focusedField: String?
 
     private static let kinds: [(kind: ProxyNode.Kind, title: String)] = [
         (.ss, "Shadowsocks"), (.trojan, "Trojan"),
@@ -51,6 +56,7 @@ struct NodeEditorView: View {
         case .trojan:
             [("sni", "SNI（off=不发送）", false),
                     ("ws-path", "WebSocket 路径", false),
+                    ("host", "WS Host（ws 域名）", false),
                     ("ws-headers", "WS 请求头", false),
                     ("transport", "传输（grpc）", false),
                     ("grpc-service-name", "gRPC 服务名", false),
@@ -67,6 +73,7 @@ struct NodeEditorView: View {
                     ("reality-mldsa65-verify",
                      "REALITY ML-DSA-65 公钥", true),
                     ("ws-path", "WebSocket 路径", false),
+                    ("host", "WS Host（ws 域名）", false),
                     ("ws-headers", "WS 请求头", false),
                     ("transport", "传输（grpc）", false),
                     ("grpc-service-name", "gRPC 服务名", false),
@@ -77,6 +84,7 @@ struct NodeEditorView: View {
                     ("alter-id", "Alter ID", false),
                     ("sni", "SNI（off=不发送）", false),
                     ("ws-path", "WebSocket 路径", false),
+                    ("host", "WS Host（ws 域名）", false),
                     ("ws-headers", "WS 请求头", false),
                     ("transport", "传输（grpc）", false),
                     ("grpc-service-name", "gRPC 服务名", false),
@@ -225,6 +233,12 @@ struct NodeEditorView: View {
         if ![.direct, .reject, .wireguard, .tailscale].contains(kind) {
             specs.append(("udp-relay", "UDP 转发"))
         }
+        // TFO（TCP Fast Open）：TCP 类协议通用，默认关
+        // （需服务端支持，乱开可能连不上）。
+        if ![.direct, .reject, .wireguard, .tailscale,
+             .hysteria2, .tuic, .masque, .shadowquic].contains(kind) {
+            specs.append(("tfo", "TCP Fast Open（TFO）"))
+        }
         return specs
     }
 
@@ -242,6 +256,176 @@ struct NodeEditorView: View {
         ("test-timeout", "测速超时 test-timeout（秒）", false),
         ("ip-version", "IP 版本（prefer-ipv4/prefer-ipv6/v4-only/v6-only）", false),
     ]
+
+
+    // MARK: - 默认值（选协议即预填，不留一排空白）
+
+    /// 各协议惯例端口：新建/切换协议时预填，可改。
+    private static func defaultPort(for kind: ProxyNode.Kind) -> String {
+        switch kind {
+        case .ss, .ssr: return "8388"
+        case .socks5: return "1080"
+        case .http: return "8080"
+        case .ssh: return "22"
+        case .wireguard: return "51820"
+        case .direct, .reject, .tailscale: return ""
+        default: return "443"
+        }
+    }
+
+    /// 字段默认值：与运行时缺省语义一致的才预填真值，
+    /// 保存写出也无副作用；SNI 等只给占位示例不填值。
+    private static func defaultFields(for kind: ProxyNode.Kind)
+        -> [String: String] {
+        switch kind {
+        case .ss: return ["encrypt-method": "aes-256-gcm"]
+        case .ssr: return ["encrypt-method": "aes-256-cfb",
+                           "protocol": "origin", "obfs": "plain"]
+        case .vmess: return ["encrypt-method": "auto",
+                             "alter-id": "0", "transport": "tcp"]
+        case .vless: return ["security": "tls", "transport": "tcp"]
+        case .trojan: return ["transport": "tcp"]
+        case .hysteria2: return ["alpn": "h3"]
+        case .tuic: return ["congestion-control": "bbr",
+                            "alpn": "h3"]
+        case .snell: return ["version": "5"]
+        case .trusttunnel: return ["protocol": "http2"]
+        case .shadowquic: return ["alpn": "h3",
+                                  "congestion-control": "bbr"]
+        default: return [:]
+        }
+    }
+
+    /// 开关默认值：该开的开、该关的关，不留未定状态。
+    /// TLS（vless/vmess）默认开；UDP 转发对原生支持 UDP
+    /// 的协议默认开；跳过证书校验默认关（安全）；TFO
+    /// 默认关（需服务端支持）；Snell 复用默认开；
+    /// ShadowQUIC UDP over stream 默认开（大包可用）。
+    private static func defaultToggles(for kind: ProxyNode.Kind)
+        -> [String: Bool] {
+        var result: [String: Bool] = [:]
+        let udpOn: [ProxyNode.Kind] = [
+            .ss, .ssr, .trojan, .vless, .vmess, .hysteria2,
+            .tuic, .snell, .socks5, .shadowquic]
+        result["udp-relay"] = udpOn.contains(kind)
+        result["tls"] = true
+        result["ws"] = false
+        result["skip-cert-verify"] = false
+        result["tfo"] = false
+        result["reuse"] = true
+        result["udp-over-stream"] = true
+        return result
+    }
+
+    /// 预填默认值：只填空位，不覆盖用户/导入已有值。
+    /// forNew=false（编辑已有节点）时不预填 TLS/安全类
+    /// 开关与 security，避免把明文/REALITY 节点改义；
+    /// 其余语义缺省值照填，表单不再一排空白。
+    private func applyDefaults(for kind: ProxyNode.Kind,
+                               forNew: Bool) {
+        if port.trimmingCharacters(in: .whitespaces).isEmpty {
+            port = Self.defaultPort(for: kind)
+        }
+        for (key, value) in Self.defaultFields(for: kind) {
+            if !forNew, key == "security" { continue }
+            if (fields[key] ?? "").isEmpty { fields[key] = value }
+        }
+        for spec in toggleSpecs(for: kind) {
+            if toggles[spec.key] != nil { continue }
+            if !forNew, spec.key == "tls" { continue }
+            toggles[spec.key] =
+                Self.defaultToggles(for: kind)[spec.key] ?? false
+        }
+    }
+
+    /// 必填 options 键（与 SurgeParser/RustProtocols
+    /// 校验口径一致），保存时逐项指出缺哪项。
+    private func requiredFieldKeys(for kind: ProxyNode.Kind)
+        -> [String] {
+        switch kind {
+        case .ss, .ssr: return ["encrypt-method"]
+        case .vless, .vmess, .tuic: return ["uuid"]
+        case .snell: return ["psk", "version"]
+        case .wireguard, .tailscale: return ["section-name"]
+        default: return []
+        }
+    }
+
+    private var passwordRequired: Bool {
+        [.ss, .trojan, .hysteria2, .tuic, .anytls, .ssr,
+         .trusttunnel, .shadowquic].contains(kind)
+    }
+    private var usernameRequired: Bool {
+        [.trusttunnel, .ssh, .shadowquic].contains(kind)
+    }
+
+    /// 高级字段（折叠区）：低频/证书类参数默认收起，
+    /// 常用参数一级可见；已有值时编辑页自动展开。
+    private static let advancedKeys: Set<String> = [
+        "client-cert", "ws-headers", "grpc-service-name",
+        "spx", "fp", "reality-mldsa65-verify", "pinsha256",
+        "gecko-min-packet-size", "gecko-max-packet-size",
+        "heartbeat-interval", "idle-session-check-interval",
+        "idle-session-timeout", "min-idle-session", "host-key",
+        "private-key-passphrase", "padding", "addresses",
+        "client-fingerprint", "server-cert-verify-name",
+        "server-cert-fingerprint-sha256", "alpn",
+        "port-hopping-interval",
+    ]
+
+    /// 占位示例（灰字提示填什么样，不当真值保存）。
+    private func placeholder(for key: String) -> String {
+        switch key {
+        case "sni": return "如 example.com，留空用服务器域名"
+        case "uuid": return "如 123e4567-e89b-12d3-a456-426614174000"
+        case "encrypt-method": return "如 aes-256-gcm"
+        case "psk": return "服务端设置的预共享密钥"
+        case "version": return "4 / 5 / 6"
+        case "section-name": return "如 office（对应配置段名）"
+        case "ws-path": return "如 /ws"
+        case "host": return "如 cdn.example.com"
+        case "flow": return "xtls-rprx-vision 或留空"
+        case "security": return "tls / reality / none"
+        case "transport": return "tcp / ws / grpc"
+        case "pbk": return "REALITY 公钥"
+        case "sid": return "REALITY Short ID"
+        case "obfs": return "留空表示不用混淆"
+        case "obfs-host": return "如 www.bing.com"
+        case "up", "down": return "如 50"
+        case "port-range": return "如 20000-30000"
+        case "test-url": return "http://www.gstatic.com/generate_204"
+        case "test-timeout": return "如 5"
+        case "ip-version": return "prefer-ipv4"
+        case "underlying-proxy": return "前置节点或策略组名"
+        case "interface": return "cellular / wifi"
+        case "block-quic": return "all-proxy / always-allow"
+        case "private-key": return "SSH 私钥（与密码二选一）"
+        default: return "可选，留空用默认"
+        }
+    }
+
+    /// 一句大白话说明（字段下方小字）。
+    private func hint(for key: String) -> String? {
+        switch key {
+        case "sni": return "TLS 握手时报的域名，一般与服务器证书一致；填 off 表示不发送。"
+        case "uuid": return "服务端分配的用户 ID，照抄订阅/服务端给的值。"
+        case "encrypt-method": return "必须与服务端一致，不一致连不上。"
+        case "psk": return "必须与服务端 psk 一致。"
+        case "version": return "必须与服务端 Snell 版本一致。"
+        case "section-name": return "指向配置里的同名段，段内填私钥与 peer。"
+        case "security": return "tls=普通 TLS，reality=REALITY（需填公钥），none=明文。"
+        case "transport": return "tcp 直连最常见；ws/grpc 需服务端对应开启。"
+        case "flow": return "仅 REALITY/Vision 服务端开启时填。"
+        case "skip-cert-verify": return "默认关；自签证书才开，开了不校验真伪。"
+        case "udp-relay": return "游戏/语音/QUIC 需要 UDP；服务端不支持时关掉。"
+        case "tfo": return "默认关；服务端支持 TCP Fast Open 时才开。"
+        case "tls": return "服务端开了 TLS 就开；明文节点关掉。"
+        case "ws": return "走 WebSocket 传输时开，并填路径。"
+        case "reuse": return "复用连接更快，服务端不支持时关掉。"
+        case "udp-over-stream": return "开=UDP 走流、大包可用；关=QUIC datagram。"
+        default: return nil
+        }
+    }
 
     private var needsHostPort: Bool {
         ![.direct, .reject, .wireguard, .tailscale].contains(kind)
@@ -264,6 +448,79 @@ struct NodeEditorView: View {
             .contains(kind)
     }
 
+
+    /// 表单行：标签（必填带 *）+ 输入框（占位示例）+
+    /// 大白话说明；校验未过时红字指出。
+    @ViewBuilder
+    private func editorRow(id: String, label: String,
+                           required: Bool, placeholder: String,
+                           hint: String?,
+                           secure: Bool = false,
+                           text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(required ? label + " *" : label)
+                .font(.subheadline.weight(.medium))
+            if secure {
+                SecureField(placeholder, text: text)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .focused($focusedField, equals: id)
+            } else {
+                TextField(placeholder, text: text)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .focused($focusedField, equals: id)
+            }
+            if missingKeys.contains(id) {
+                Text("必填，还没填")
+                    .font(.caption)
+                    .foregroundStyle(OrbitTheme.danger)
+            } else if let hint {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .id(id)
+    }
+
+    @ViewBuilder
+    private func specRow(
+        _ spec: (key: String, label: String, secure: Bool)
+    ) -> some View {
+        editorRow(id: spec.key, label: spec.label,
+                  required: requiredFieldKeys(for: kind)
+                      .contains(spec.key),
+                  placeholder: placeholder(for: spec.key),
+                  hint: hint(for: spec.key),
+                  secure: spec.secure,
+                  text: fieldBinding(spec.key))
+    }
+
+    /// 开关行：显示当前开/关状态 + 说明，默认值已预填。
+    @ViewBuilder
+    private func toggleRow(
+        _ spec: (key: String, label: String)
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(isOn: toggleBinding(spec.key)) {
+                HStack(spacing: 6) {
+                    Text(spec.label)
+                    Text(toggles[spec.key] == true ? "开" : "关")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(
+                            toggles[spec.key] == true
+                                ? OrbitTheme.success : .secondary)
+                }
+            }
+            if let hint = hint(for: spec.key) {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -275,8 +532,11 @@ struct NodeEditorView: View {
                         tint: .teal)
                 }
                 Section {
-                    TextField("节点名称", text: $name)
-                        .autocorrectionDisabled()
+                    editorRow(id: "name", label: "节点名称",
+                              required: true,
+                              placeholder: "如 香港 01",
+                              hint: "自己起的名字，策略组里按这个选。",
+                              text: $name)
                     Picker("协议", selection: $kind) {
                         ForEach(Self.kinds, id: \.kind) { item in
                             Text(item.title).tag(item.kind)
@@ -292,11 +552,17 @@ struct NodeEditorView: View {
                 }
                 if needsHostPort {
                     Section {
-                        TextField("服务器地址", text: $host)
+                        editorRow(id: "host", label: "服务器地址",
+                                  required: true,
+                                  placeholder: "域名或 IP，如 hk.example.com",
+                                  hint: "填服务端的域名或 IP，不要带 http:// 前缀。",
+                                  text: $host)
                             .keyboardType(.URL)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        TextField("端口", text: $port)
+                        editorRow(id: "port", label: "端口",
+                                  required: true,
+                                  placeholder: Self.defaultPort(for: kind),
+                                  hint: "已按协议预填惯例端口，与服务端不一致时改。",
+                                  text: $port)
                             .keyboardType(.numberPad)
                     } header: {
                         OrbitSectionHeader(title: "服务器",
@@ -306,64 +572,83 @@ struct NodeEditorView: View {
                 if needsUsername || needsPassword {
                     Section {
                         if needsUsername {
-                            TextField("用户名", text: $username)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
+                            editorRow(
+                                id: "username", label: "用户名",
+                                required: usernameRequired,
+                                placeholder: "服务端账号",
+                                hint: usernameRequired
+                                    ? "必填，照抄服务端给的账号。"
+                                    : "服务端没设账号就留空。",
+                                text: $username)
                         }
                         if needsPassword {
-                            SecureField("密码", text: $password)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
+                            editorRow(
+                                id: "password", label: "密码",
+                                required: passwordRequired,
+                                placeholder: "服务端密码",
+                                hint: passwordRequired
+                                    ? "必填，必须与服务端一致。"
+                                    : "服务端没设密码就留空。",
+                                secure: true, text: $password)
                         }
                     } header: {
                         OrbitSectionHeader(title: "认证",
                                            systemImage: "key", tint: .orange)
                     }
                 }
-                if !fieldSpecs(for: kind).isEmpty
-                    || !toggleSpecs(for: kind).isEmpty {
-                    Section {
-                        ForEach(fieldSpecs(for: kind), id: \.key) { spec in
-                            if spec.secure {
-                                SecureField(spec.label, text: fieldBinding(spec.key))
-                                    .autocorrectionDisabled()
-                                    .textInputAutocapitalization(.never)
-                            } else {
-                                TextField(spec.label, text: fieldBinding(spec.key))
-                                    .autocorrectionDisabled()
-                                    .textInputAutocapitalization(.never)
+                if !fieldSpecs(for: kind).filter({
+                    !Self.advancedKeys.contains($0.key)
+                }).isEmpty || !toggleSpecs(for: kind).isEmpty {
+                Section {
+                    ForEach(fieldSpecs(for: kind).filter {
+                        !Self.advancedKeys.contains($0.key)
+                    }, id: \.key) { spec in
+                        specRow(spec)
+                    }
+                    ForEach(toggleSpecs(for: kind), id: \.key) { spec in
+                        toggleRow(spec)
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "协议参数",
+                                       systemImage: "slider.horizontal.3",
+                                       tint: .indigo)
+                } footer: {
+                    Text("带 * 为必填；已预填的默认值与服务端不一致时改。高级参数在下方折叠区，一般不用动。")
+                }
+                }
+                Section {
+                    DisclosureGroup(isExpanded: $showAdvanced) {
+                        ForEach(fieldSpecs(for: kind).filter {
+                            Self.advancedKeys.contains($0.key)
+                        }, id: \.key) { spec in
+                            specRow(spec)
+                        }
+                        if kind != .reject {
+                            ForEach(Self.commonFieldSpecs,
+                                    id: \.key) { spec in
+                                specRow(spec)
                             }
                         }
-                        ForEach(toggleSpecs(for: kind), id: \.key) { spec in
-                            Toggle(spec.label, isOn: toggleBinding(spec.key))
-                        }
-                    } header: {
-                        OrbitSectionHeader(title: "协议参数",
-                                           systemImage: "slider.horizontal.3",
-                                           tint: .indigo)
-                    } footer: {
-                        if [.trojan, .vless, .vmess, .https,
-                            .socks5TLS, .h2Connect, .anytls,
-                            .naive, .trusttunnel].contains(kind) {
-                            Text(TLSFingerprint.ed25519Hint)
-                        }
-                    }
-                }
-                if kind != .reject {
-                    Section {
-                        ForEach(Self.commonFieldSpecs, id: \.key) { spec in
-                            TextField(spec.label,
-                                      text: fieldBinding(spec.key))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("其它参数（key=value）")
+                                .font(.subheadline.weight(.medium))
+                            TextEditor(text: $extraOptions)
+                                .font(.system(.footnote,
+                                              design: .monospaced))
+                                .frame(minHeight: 70)
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
+                            Text("每行一个 key=value，表单未覆盖的参数在此编辑；留空即删除。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                    } header: {
-                        OrbitSectionHeader(title: "通用参数",
-                                           systemImage: "link",
-                                           tint: .orange)
-                    } footer: {
-                        Text("留空即删除。underlying-proxy 为链式前置节点/策略组名，也可填 CELLULAR（优先蜂窝、必要时 Wi-Fi）或 CELLULAR-ONLY（仅蜂窝）作上一跳。interface 默认必需（不可用即失败），allow-other-interface=true 改为优先（失败回退其它接口）。hybrid=wifi-assist 为 Wi-Fi 不佳时蜂窝辅助、hybrid 为始终并用、off 关闭；仅影响新建 TCP 连接与 DNS，已建立连接与本地流量不受影响。block-quic 覆盖 [General] 设置。")
+                    } label: {
+                        OrbitIconLabel(
+                            title: "高级参数（一般不用改）",
+                            systemImage: "curlybraces", tint: .gray)
                     }
+                } footer: {
+                    Text("证书指纹、链式代理、测速等低频参数在此；已有值的节点会自动展开。underlying-proxy 也可填 CELLULAR/CELLULAR-ONLY 作上一跳，block-quic 覆盖 [General]。")
                 }
                 if kind == .wireguard || kind == .tailscale {
                     Section {
@@ -393,18 +678,6 @@ struct NodeEditorView: View {
                         Text("私钥/auth-key、peer、exit-node 等段内参数在此增删改（列表遮罩）；段不存在时新增第一条即建段。也可在「配置 > 内容编辑 > 具名段落」进入。")
                     }
                 }
-                Section {
-                    TextEditor(text: $extraOptions)
-                        .font(.system(.footnote, design: .monospaced))
-                        .frame(minHeight: 70)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                } header: {
-                    OrbitSectionHeader(title: "高级参数",
-                                       systemImage: "curlybraces", tint: .gray)
-                } footer: {
-                    Text("每行一个 key=value，表单未覆盖的参数在此编辑；留空即删除。WireGuard/Tailscale 段内容在上方「段内容」编辑。")
-                }
                 if let errorMessage {
                     Section {
                         Label(errorMessage, systemImage: "xmark.circle.fill")
@@ -425,6 +698,20 @@ struct NodeEditorView: View {
                 }
             }
             .onAppear(perform: load)
+            .onChange(of: kind) { newKind in
+                // 切换协议：端口若还是旧协议默认值则换新
+                // 默认，其余空位预填新协议默认值。
+                let defaults = Self.kinds.map {
+                    Self.defaultPort(for: $0.kind)
+                }
+                if defaults.contains(port) {
+                    port = Self.defaultPort(for: newKind)
+                }
+                applyDefaults(for: newKind,
+                              forNew: editing == nil)
+                missingKeys = []
+                errorMessage = nil
+            }
         }
     }
 
@@ -442,9 +729,9 @@ struct NodeEditorView: View {
         loaded = true
         guard let node = editing else {
             kind = presetKind
-            if presetKind == .ss {
-                fields["encrypt-method"] = "aes-256-gcm"
-            }
+            // 新建即预填：端口/加密/传输/TLS/UDP 等
+            // 全部有默认值，不留一排空白。
+            applyDefaults(for: presetKind, forNew: true)
             return
         }
         name = node.name
@@ -534,19 +821,54 @@ struct NodeEditorView: View {
 
     private func save() {
         let trimmedName = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmedName.isEmpty else {
-            errorMessage = "节点名称不能为空。"; return
+        // 必填逐项校验：缺哪项明确指出并定位聚焦，
+        // 不静默失败、不只报一句笼统错误。
+        var missing: [(id: String, label: String)] = []
+        if trimmedName.isEmpty { missing.append(("name", "节点名称")) }
+        if needsHostPort {
+            if host.trimmingCharacters(in: .whitespaces).isEmpty {
+                missing.append(("host", "服务器地址"))
+            }
+            if Int(port).map({ !(1...65535).contains($0) }) ?? true {
+                missing.append(("port", "端口（1-65535）"))
+            }
         }
+        if usernameRequired,
+           username.trimmingCharacters(in: .whitespaces).isEmpty {
+            missing.append(("username", "用户名"))
+        }
+        if passwordRequired,
+           password.trimmingCharacters(in: .whitespaces).isEmpty {
+            missing.append(("password", "密码"))
+        }
+        if kind == .ssh, password.isEmpty,
+           (fields["private-key"] ?? "").isEmpty {
+            missing.append(("password", "密码或私钥（二选一）"))
+        }
+        for key in requiredFieldKeys(for: kind) {
+            if (fields[key] ?? "")
+                .trimmingCharacters(in: .whitespaces).isEmpty {
+                let label = fieldSpecs(for: kind)
+                    .first { $0.key == key }?.label ?? key
+                missing.append((key, label))
+            }
+        }
+        guard missing.isEmpty else {
+            missingKeys = Set(missing.map(\.id))
+            errorMessage = "还缺："
+                + missing.map(\.label).joined(separator: "、")
+                + "。带 * 的是必填项。"
+            focusedField = missing.first?.id
+            if missing.contains(where: {
+                Self.advancedKeys.contains($0.id)
+            }) {
+                showAdvanced = true
+            }
+            return
+        }
+        missingKeys = []
         guard !trimmedName.contains(","), !trimmedName.contains("=") else {
             errorMessage = "节点名称不能包含逗号或等号。"; return
-        }
-        if needsHostPort {
-            guard !host.trimmingCharacters(in: .whitespaces).isEmpty,
-                  let portValue = Int(port), (1...65535).contains(portValue)
-            else {
-                errorMessage = "请填写有效的服务器地址与端口（1-65535）。"
-                return
-            }
         }
         var options: [String: String] = [:]
         // 保留 wg-*/ts-* 段合并参数不进文本行（段本身在配置里）。
@@ -561,8 +883,11 @@ struct NodeEditorView: View {
                 .trimmingCharacters(in: .whitespaces)
             if !value.isEmpty { options[spec.key] = value }
         }
+        // 开关写明确状态（true/false 都写），配置里
+        // 一眼可见，不靠缺省猜。
         for spec in toggleSpecs(for: kind) {
-            if toggles[spec.key] == true { options[spec.key] = "true" }
+            options[spec.key] =
+                toggles[spec.key] == true ? "true" : "false"
         }
         for line in extraOptions.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
