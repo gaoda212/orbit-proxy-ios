@@ -20,6 +20,9 @@ struct SettingsView: View {
     @State private var showRejectErrorPage = false
     @State private var rpcMessage: String?
     @State private var integritySummary = "未配置（只记录）"
+    /// 出站模式（设置页一级直接切换，与首页同口径持久化）。
+    @State private var outboundMode: OutboundMode =
+        .normalized(SharedConfig.outboundMode())
 
     /// 版本号进程内不变，只查一次 Bundle。
     private static let cachedVersion: String = {
@@ -49,18 +52,35 @@ struct SettingsView: View {
                 // 不再混排分区标题与内嵌行（旧版连接/网络
                 // 是目录行、证书/数据却直接摊开，分级不清）。
                 Section {
-                    hubLink("连接与测速", subtitle: "按需连接、测速模式",
+                    VStack(alignment: .leading,
+                           spacing: OrbitTheme.tightSpacing) {
+                        Text("流量怎么走")
+                            .font(.subheadline.weight(.semibold))
+                        OutboundModeSegmented(profile: state.profile,
+                                              mode: $outboundMode)
+                        Text("按规则分流、全部走代理，或全部直连。切换立即生效。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, OrbitTheme.tightSpacing)
+                } header: {
+                    OrbitSectionHeader(title: "常用",
+                                       systemImage: "bolt.fill",
+                                       tint: .orange)
+                }
+                Section {
+                    hubLink("连接与测速", subtitle: "自动连接开关、测速方式",
                             systemImage: "bolt.horizontal.fill", tint: .orange) {
                         subpage("连接与测速") { connectionSection }
                     }
                     hubLink("外观与个性化",
-                            subtitle: "主题色、玻璃表面",
+                            subtitle: "换主题色、开关玻璃效果",
                             systemImage: "paintpalette.fill",
                             tint: OrbitTheme.accent) {
                         AppearanceSettingsView()
                     }
                     hubLink("证书与自动化",
-                            subtitle: "MITM CA、本地 API、防破解",
+                            subtitle: "解密证书、自动化接口",
                             systemImage: "lock.shield",
                             tint: OrbitTheme.accent,
                             status: state.profile.mitm.enabled
@@ -69,23 +89,23 @@ struct SettingsView: View {
                             certificateAutomationSection
                         }
                     }
-                    hubLink("数据", subtitle: "备份与恢复、请求捕获过滤、延迟数据",
+                    hubLink("数据", subtitle: "备份、恢复和清理数据",
                             systemImage: "externaldrive.fill", tint: .blue) {
                         subpage("数据") { dataSection }
                     }
                     hubLink("当前网络与维护",
-                            subtitle: "SSID、日志级别、隧道维护",
+                            subtitle: "当前 Wi-Fi、日志和连接维护",
                             systemImage: "wifi", tint: .blue) {
                         subpage("当前网络与维护") { networkSection }
                     }
                     hubLink("网络场景",
-                            subtitle: "SSID 策略、subnet 组、按需连接细则",
+                            subtitle: "连不同 Wi-Fi 时自动换策略",
                             systemImage: "wifi.router", tint: .indigo,
                             status: networkSnapshot.ssid) {
                         NetworkScenarioView()
                     }
                     hubLink("关于 Orbit",
-                            subtitle: "版本、内置数据与已知限制",
+                            subtitle: "版本号和说明",
                             systemImage: "info.circle.fill", tint: .gray,
                             status: appVersion) {
                         AboutView(version: appVersion)
@@ -95,6 +115,7 @@ struct SettingsView: View {
             .orbitListStyle(accent: .gray)
             .navigationTitle("设置")
             .onAppear {
+                outboundMode = .normalized(SharedConfig.outboundMode())
                 latencyMode = SharedConfig.latencyMode()
                 geoIPStatus = SharedConfig.geoIPStatus()
                 networkSnapshot = NetworkInfoProvider.shared.current()
@@ -107,6 +128,11 @@ struct SettingsView: View {
                     == "true"
                 integritySummary = IntegrityGuard
                     .currentReport().verdict.summary
+            }
+            .onChange(of: outboundMode) { newMode in
+                guard SharedConfig.outboundMode() != newMode.rawValue
+                else { return }
+                SharedConfig.saveOutboundMode(newMode.rawValue)
             }
             .confirmationDialog("清空延迟数据？",
                                 isPresented: $showClearLatencyConfirm,
@@ -179,7 +205,7 @@ struct SettingsView: View {
                 state.log("测速模式切换为\(mode.displayName)")
             }
             if let geoIPStatus {
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: .top, spacing: OrbitTheme.inlineSpacing) {
                     Image(systemName: "globe")
                         .foregroundStyle(OrbitTheme.warning)
                     Text(geoIPStatus)
@@ -724,7 +750,7 @@ struct NetworkScenarioView: View {
     private var matchedSection: some View {
         Section {
             if suspended {
-                HStack(spacing: 8) {
+                HStack(spacing: OrbitTheme.inlineSpacing) {
                     Image(systemName: "pause.circle.fill")
                         .foregroundStyle(OrbitTheme.warning)
                     Text("当前网络命中 suspend=true：整体直连，"
@@ -960,7 +986,7 @@ struct MITMCertificateSection: View {
                         limit: hostnameRenderLimit,
                         total: state.profile.mitm.hostnames.count))),
                         id: \.self) { hostname in
-                    HStack(spacing: 8) {
+                    HStack(spacing: OrbitTheme.inlineSpacing) {
                         Circle().fill(Color.secondary.opacity(0.5))
                             .frame(width: 5, height: 5)
                         Text(hostname)
@@ -1252,7 +1278,7 @@ struct AutomationSettingsView: View {
 
     private var widgetSection: some View {
         Section {
-            HStack(spacing: 10) {
+            HStack(spacing: OrbitTheme.rowSpacing) {
                 OrbitIconBadge(systemImage: "rectangle.3.group.fill",
                                tint: .pink)
                 VStack(alignment: .leading, spacing: 2) {
@@ -1277,7 +1303,7 @@ struct AutomationSettingsView: View {
 
     private var shortcutsSection: some View {
         Section {
-            HStack(spacing: 10) {
+            HStack(spacing: OrbitTheme.rowSpacing) {
                 OrbitIconBadge(systemImage: "bolt.fill",
                                tint: .orange)
                 VStack(alignment: .leading, spacing: 2) {

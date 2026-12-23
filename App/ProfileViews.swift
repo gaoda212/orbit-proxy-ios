@@ -82,16 +82,16 @@ struct ProfileView: View {
                             dangerSection
                         }
                     }
-                    hubLink("内容编辑", subtitle: "策略、规则、脚本、重写与段落",
+                    hubLink("内容编辑", subtitle: "改节点、规则和脚本",
                             systemImage: "square.grid.3x3.fill", tint: .purple) {
                         ContentEditView(
                             activeProfileName: activeProfileName)
                     }
-                    hubLink("导入导出", subtitle: "订阅、扫码、URL、文件与模块",
+                    hubLink("导入导出", subtitle: "导入新配置或导出当前配置",
                             systemImage: "square.and.arrow.down.on.square", tint: .teal) {
                         subpage("导入导出") { importExportSection }
                     }
-                    hubLink("远程资源", subtitle: resources.isEmpty ? "暂无远程引用" : "\(resources.count) 项可刷新",
+                    hubLink("远程资源", subtitle: resources.isEmpty ? "没有需要更新的远程文件" : "\(resources.count) 项可更新",
                             systemImage: "arrow.triangle.2.circlepath", tint: .cyan) {
                         subpage("远程资源") { resourcesSection(resources: resources) }
                     }
@@ -255,7 +255,7 @@ struct ProfileView: View {
     private var addProfileSection: some View {
         Section {
             if state.profile.proxies.isEmpty {
-                VStack(spacing: 10) {
+                VStack(spacing: OrbitTheme.rowSpacing) {
                     OrbitIconBadge(
                         systemImage: "doc.badge.plus",
                         tint: .blue, size: 48)
@@ -301,7 +301,7 @@ struct ProfileView: View {
     /// 不占首屏，目录行紧随其后（一级页只做目录）。
     private func summarySection(errors: Int, warnings: Int) -> some View {
         Section {
-            HStack(spacing: 10) {
+            HStack(spacing: OrbitTheme.rowSpacing) {
                 OrbitIconBadge(systemImage: errors > 0
                                    ? "exclamationmark.triangle.fill"
                                    : "checkmark.seal.fill",
@@ -427,7 +427,7 @@ struct ProfileView: View {
         Button {
             state.switchProfile(id: profile.id)
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: OrbitTheme.rowSpacing) {
                 Image(systemName: profile.id == state.activeProfileID
                       ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
@@ -573,13 +573,13 @@ struct ProfileView: View {
     }
 
     private func moduleRow(_ module: InstalledModule) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: OrbitTheme.rowSpacing) {
             // 编辑区与开关分离：旧版整行 onTapGesture 与
             // Toggle 抢手势，点开关可能误开编辑页。
             Button {
                 editingModule = module
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: OrbitTheme.rowSpacing) {
                     OrbitIconBadge(systemImage: "puzzlepiece.extension",
                                    tint: module.enabled ? .purple : .gray)
                     VStack(alignment: .leading, spacing: 2) {
@@ -688,7 +688,7 @@ struct ProfileView: View {
     }
 
     private func snapshotRow(_ snapshot: ProfileSnapshot) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: OrbitTheme.rowSpacing) {
             OrbitIconBadge(systemImage: "clock.arrow.circlepath",
                            tint: .indigo)
             VStack(alignment: .leading, spacing: 2) {
@@ -832,7 +832,7 @@ struct ProfileView: View {
             Button {
                 Task { await state.refreshResources() }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: OrbitTheme.inlineSpacing) {
                     if state.isRefreshingResources {
                         ProgressView().controlSize(.small)
                     } else {
@@ -942,7 +942,7 @@ struct ProfileView: View {
 
     /// 区内子标题（配置库/内容编辑/导入导出的二级分组）。
     private func subheader(_ title: String, count: Int? = nil) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: OrbitTheme.tightSpacing) {
             Text(title)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -973,7 +973,7 @@ struct ProfileView: View {
                             systemImage: String, tint: Color,
                             count: Int? = nil,
                             showsChevron: Bool = false) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: OrbitTheme.inlineSpacing) {
             OrbitDirectoryRow(title: title, subtitle: subtitle,
                               systemImage: systemImage, tint: tint,
                               count: count)
@@ -987,7 +987,7 @@ struct ProfileView: View {
 
     private func emptyRow(systemImage: String, tint: Color,
                           title: String, message: String) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: OrbitTheme.rowSpacing) {
             OrbitIconBadge(systemImage: systemImage, tint: tint)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -1455,7 +1455,7 @@ struct SnapshotListView: View {
                                tint: .indigo)
             }
             ForEach(state.snapshots) { snapshot in
-                HStack(spacing: 10) {
+                HStack(spacing: OrbitTheme.rowSpacing) {
                     OrbitIconBadge(systemImage: "clock.arrow.circlepath",
                                    tint: .indigo)
                     VStack(alignment: .leading, spacing: 2) {
@@ -1535,7 +1535,7 @@ struct ProfileEditView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: OrbitTheme.sectionSpacing) {
                 Label("\(draftLineCount) 行",
                       systemImage: "text.alignleft")
                 if draftErrorCount > 0 {
@@ -1769,7 +1769,7 @@ struct SubscriptionImportView: View {
                                 urlString: urlText, merge: merge)
                         }
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: OrbitTheme.inlineSpacing) {
                             if state.isImportingSubscription {
                                 ProgressView().controlSize(.small)
                             } else {
@@ -1813,7 +1813,7 @@ struct ModuleRewritePreviewSection: View {
     var body: some View {
         Section {
             if !previewLoaded {
-                HStack(spacing: 8) {
+                HStack(spacing: OrbitTheme.inlineSpacing) {
                     ProgressView().controlSize(.small)
                     Text("解析模块预览…")
                         .font(.footnote)
@@ -1832,7 +1832,7 @@ struct ModuleRewritePreviewSection: View {
                 NavigationLink {
                     ModuleRewriteDetailView(preview: item)
                 } label: {
-                    HStack(spacing: 10) {
+                    HStack(spacing: OrbitTheme.rowSpacing) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.title)
                                 .font(.subheadline.weight(.medium))
@@ -2101,7 +2101,7 @@ struct ModuleImportView: View {
                             url: url.isEmpty ? nil : url,
                             arguments: argumentValues)
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: OrbitTheme.inlineSpacing) {
                             Image(systemName: "puzzlepiece.extension")
                             Text("安装模块")
                         }
@@ -2199,7 +2199,7 @@ struct ManagedProfileImportView: View {
                             isImporting = false
                         }
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: OrbitTheme.inlineSpacing) {
                             if isImporting {
                                 ProgressView().controlSize(.small)
                             } else {
@@ -2271,7 +2271,7 @@ struct ProfileURLImportView: View {
                     Button {
                         Task { await fetch() }
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: OrbitTheme.inlineSpacing) {
                             if isFetching {
                                 ProgressView().controlSize(.small)
                             }

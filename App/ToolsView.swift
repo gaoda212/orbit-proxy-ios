@@ -19,7 +19,7 @@ struct ToolsView: View {
                                 title: "最近请求")
                     } label: {
                         toolLabel("最近请求",
-                                  subtitle: "请求记录、命中规则与实际出站",
+                                  subtitle: "刚访问了什么、走了哪个节点",
                                   systemImage: "list.bullet.rectangle.fill",
                                   tint: .orange)
                     }
@@ -33,7 +33,7 @@ struct ToolsView: View {
                         PacketCaptureView()
                     } label: {
                         toolLabel("实时统计",
-                                  subtitle: "逐包速率、逐流统计与 pcap 抓包",
+                                  subtitle: "实时流量和抓包",
                                   systemImage: "waveform.path.ecg",
                                   tint: .red)
                     }
@@ -41,7 +41,7 @@ struct ToolsView: View {
                         DiagnosticsView()
                     } label: {
                         toolLabel("网络诊断",
-                                  subtitle: "一键诊断、解释路由与规则工具",
+                                  subtitle: "连不上时先来这里查原因",
                                   systemImage: "stethoscope",
                                   tint: .pink)
                     }
@@ -109,7 +109,7 @@ struct ToolsView: View {
                                 title: "日志本")
                     } label: {
                         toolLabel("日志本",
-                                  subtitle: "运行日志，过滤、搜索与导出",
+                                  subtitle: "出错时看这里，可搜索导出",
                                   systemImage: "book.fill",
                                   tint: .blue)
                     }

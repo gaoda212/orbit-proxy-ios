@@ -125,6 +125,16 @@ struct HomeView: View {
             // List 把一切塞进一张卡：信息层平涂分卡，玻璃只
             // 在电源钮与模式分段两个功能层控件上。
             ScrollView {
+                // 无节点 = 首次引导态：只给说明和两个动作，
+                // 不显示电源/统计/速率等空卡（找得到优先）。
+                if state.profile.proxies.isEmpty {
+                    onboardingSection
+                        .padding(.horizontal, OrbitTheme.pageMargin)
+                        .padding(.top, 24)
+                        .padding(.bottom, 24)
+                        .frame(maxWidth: 640)
+                        .frame(maxWidth: .infinity)
+                } else {
                 VStack(spacing: OrbitTheme.pageSpacing) {
                     // Hero 区（学 AsteriskBOX 首页 Hero 背景层 +
                     // 状态控制区，落地 Apple 语义色低对比渐变）：
@@ -135,10 +145,10 @@ struct HomeView: View {
                         statusHeader
                         powerButton
                         connectionInfo
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: OrbitTheme.tightSpacing) {
                             OutboundModeSegmented(profile: state.profile,
                                                   mode: $outboundMode)
-                            Text("切换出站模式立即生效（已建立的连接不受影响）。")
+                            Text("选流量怎么走：按规则分流、全部走代理，或全部直连。切换立即生效。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -163,9 +173,6 @@ struct HomeView: View {
                     }
                     .animation(.easeInOut(duration: 0.3),
                                value: vpn.isOn)
-                    if state.profile.proxies.isEmpty {
-                        emptyNodesSection
-                    }
                     statGrid
                     rateChartCard
                     groupOverviewCard
@@ -179,6 +186,7 @@ struct HomeView: View {
                 .padding(.bottom, 24)
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
+                }
             }
             .orbitScrollFreeze($isScrolling)
             .orbitPageBackground()
@@ -301,25 +309,32 @@ struct HomeView: View {
         }
     }
 
-    /// 无节点空状态（Hiddify/SFI 式）：首页只给两个动作，
-    /// 不让用户先去别的 Tab 找入口。
-    private var emptyNodesSection: some View {
-            VStack(spacing: 10) {
-                OrbitIconBadge(systemImage: "doc.badge.plus",
-                               tint: OrbitTheme.accent, size: 48)
-                Text("还没有节点").font(.headline)
-                Text("添加一份配置（订阅、扫码、URL、文件或新建）后即可连接。")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                OrbitAddProfileButton { showAddProfile = true }
-                Button { showNewNode = true } label: {
-                    Label("新增节点", systemImage: "plus")
-                }
-                .orbitSecondaryButton()
+    /// 首次打开/无节点引导：大标题 + 一句话 + 主次按钮，
+    /// 一眼知道先干什么。添加配置五选一，订阅导入直达。
+    private var onboardingSection: some View {
+        VStack(spacing: OrbitTheme.pageSpacing) {
+            OrbitIconBadge(systemImage: "paperplane.fill",
+                           tint: OrbitTheme.accent, size: 64)
+            Text("先添加一份配置")
+                .font(.largeTitle.weight(.bold))
+                .multilineTextAlignment(.center)
+            Text("有订阅链接就选「订阅导入」；有整份配置文件、二维码或文件，选「添加配置」。加好后回首页点电源即可连接。")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            OrbitAddProfileButton { showAddProfile = true }
+            Button { showSubscriptionImport = true } label: {
+                Label("订阅导入", systemImage: "arrow.down.circle")
             }
-            .frame(maxWidth: .infinity)
-            .padding(OrbitTheme.cardPadding)
-            .orbitCard(radius: OrbitTheme.heroRadius)
+            .orbitSecondaryButton()
+            Button { showNewNode = true } label: {
+                Text("手动新增一个节点")
+                    .font(.subheadline.weight(.medium))
+            }
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(OrbitTheme.pageMargin)
     }
 
     private func runPendingAddAction() {
@@ -382,7 +397,7 @@ struct HomeView: View {
                             NotificationCenter.default.post(
                                 name: .orbitSelectProxyTab, object: nil)
                         } label: {
-                            HStack(spacing: 10) {
+                            HStack(spacing: OrbitTheme.rowSpacing) {
                                 OrbitIconBadge(
                                     systemImage:
                                         "point.3.connected.trianglepath.dotted",
@@ -449,7 +464,7 @@ struct HomeView: View {
                                 action: @escaping () -> Void)
         -> some View {
         Button(action: action) {
-            VStack(spacing: 6) {
+            VStack(spacing: OrbitTheme.tightSpacing) {
                 OrbitIconBadge(systemImage: systemImage,
                                tint: tint, size: 40)
                 Text(title)
@@ -557,9 +572,9 @@ struct HomeView: View {
     /// 8 + 状态文案 13 语义色，下行 13 次级副标题
     /// （模式 + 连接时长/提示）；右上版本号次级小字。
     private var statusHeader: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: OrbitTheme.sectionSpacing) {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
+                HStack(spacing: OrbitTheme.inlineSpacing) {
                     Text("Orbit")
                         .font(.system(size: 28, weight: .bold))
                         .lineLimit(1)
@@ -616,7 +631,7 @@ struct HomeView: View {
             return "全局代理 · 走 "
                 + OutboundModeDecider.globalPolicy(profile: state.profile)
         case .direct:
-            return "全部直连 · 规则不参与判定"
+            return "全部直连 · 不走代理"
         }
     }
 
@@ -625,7 +640,7 @@ struct HomeView: View {
     @ViewBuilder
     private var waveform: some View {
         if liveRate.history.count > 1 {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: OrbitTheme.tightSpacing) {
                 HStack(spacing: 14) {
                     legendItem(title: "下载", color: OrbitTheme.download)
                     legendItem(title: "上传", color: OrbitTheme.upload)
@@ -635,7 +650,7 @@ struct HomeView: View {
                     .equatable()
             }
         } else {
-            VStack(spacing: 6) {
+            VStack(spacing: OrbitTheme.tightSpacing) {
                 RateSparkline(samples: [], height: 120).equatable()
                 Text("采样中，开启连接并产生流量后展示速率曲线…")
                     .font(.system(size: 13))
@@ -653,7 +668,7 @@ struct HomeView: View {
             NotificationCenter.default.post(
                 name: .orbitSelectProxyTab, object: nil)
         } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: OrbitTheme.sectionSpacing) {
                 NodeRegionBadge(
                     name: state.currentNodeName,
                     kind: state.nodeKind(named: state.currentNodeName),
@@ -701,7 +716,7 @@ struct HomeView: View {
     }
 
     private func errorBanner(_ error: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: OrbitTheme.inlineSpacing) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(OrbitTheme.danger)
             Text(error)
@@ -749,7 +764,7 @@ struct TrafficRecordRow: View, Equatable {
     }()
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: OrbitTheme.rowSpacing) {
             ZStack {
                 Circle()
                     .fill((record.failed ? OrbitTheme.danger
@@ -768,7 +783,7 @@ struct TrafficRecordRow: View, Equatable {
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                HStack(spacing: 6) {
+                HStack(spacing: OrbitTheme.tightSpacing) {
                     PolicyPill(policy: record.policy)
                     Text(record.rule)
                         .font(.caption)

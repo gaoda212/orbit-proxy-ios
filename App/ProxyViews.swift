@@ -42,6 +42,14 @@ struct ProxyListView: View {
     @State private var hideUnreachable = false
     @State private var showNodeManager = false
     @State private var showSubscriptionImport = false
+    @State private var showAddProfile = false
+    @State private var pendingAddAction: AddProfileAction?
+    @State private var showQRImport = false
+    @State private var showURLImport = false
+    @State private var showFileImporter = false
+    @State private var showNewProfile = false
+    @State private var newProfileName = ""
+    @State private var importMessage: String?
     /// 分页渲染上限：组内成员按组名、全部节点单独一份
     /// （订阅数百节点时整表 diff 是滑动卡顿来源，见
     /// OrbitListPaging）；搜索结果同样分页。
@@ -80,6 +88,39 @@ struct ProxyListView: View {
             // 不挂整表动画：展开/折叠直接落位，长列表逐行
             // 动画是滑动卡顿来源。
             expandedGroupsRaw = raw
+        }
+    }
+
+    private func runPendingAddAction() {
+        guard let action = pendingAddAction else { return }
+        pendingAddAction = nil
+        switch action {
+        case .subscription: showSubscriptionImport = true
+        case .qrScan: showQRImport = true
+        case .urlImport: showURLImport = true
+        case .fileImport: showFileImporter = true
+        case .newProfile: showNewProfile = true
+        }
+    }
+
+    private func handleFileImport(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            Task {
+                let text = await Task.detached(priority: .utility) { () -> String? in
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    return try? String(contentsOf: url, encoding: .utf8)
+                }.value
+                if let text {
+                    state.replaceProfileText(text, snapshotLabel: "文件导入前")
+                    importMessage = "已导入并保存：\(url.lastPathComponent)"
+                } else {
+                    importMessage = "导入失败：无法以 UTF-8 读取该文件。"
+                }
+            }
+        case .failure(let error):
+            importMessage = "导入失败：\(error.localizedDescription)"
         }
     }
 
@@ -257,7 +298,11 @@ struct ProxyListView: View {
                 // 不只藏在右上「+」菜单里。
                 Section {
                     ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: OrbitTheme.inlineSpacing) {
+                        OrbitCapsuleButton(
+                            title: "添加配置",
+                            systemImage: "doc.badge.plus",
+                            tint: .blue) { showAddProfile = true }
                         OrbitCapsuleButton(
                             title: "新增节点", systemImage: "plus",
                             tint: .teal) { showNewNode = true }
@@ -312,7 +357,7 @@ struct ProxyListView: View {
                         Button {
                             showAllNodes.toggle()
                         } label: {
-                            HStack(spacing: 10) {
+                            HStack(spacing: OrbitTheme.rowSpacing) {
                                 Image(systemName: "chevron.right")
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(.secondary)
@@ -370,7 +415,7 @@ struct ProxyListView: View {
                 }
                 if let at = state.lastLatencyTestAt {
                     Section {
-                        HStack(spacing: 8) {
+                        HStack(spacing: OrbitTheme.inlineSpacing) {
                             Image(systemName: "clock")
                                 .foregroundStyle(.secondary)
                             Text("上次测速：\(orbitTimeString(at))（模式：\(latencyModeName)）")
@@ -502,6 +547,41 @@ struct ProxyListView: View {
             .fullScreenCover(isPresented: $showSubscriptionImport) {
                 SubscriptionImportView().environmentObject(state)
             }
+            .fullScreenCover(isPresented: $showAddProfile,
+                             onDismiss: runPendingAddAction) {
+                AddProfileView { pendingAddAction = $0 }
+            }
+            .fullScreenCover(isPresented: $showQRImport) {
+                NavigationStack {
+                    QRImportView()
+                        .environmentObject(state)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                OrbitCloseButton { showQRImport = false }
+                            }
+                        }
+                }
+            }
+            .fullScreenCover(isPresented: $showURLImport) {
+                ProfileURLImportView().environmentObject(state)
+            }
+            .fileImporter(isPresented: $showFileImporter,
+                          allowedContentTypes: ProfileView.importTypes) { result in
+                handleFileImport(result)
+            }
+            .alert("新建配置", isPresented: $showNewProfile) {
+                TextField("配置名称", text: $newProfileName)
+                Button("创建") {
+                    state.createProfile(name: newProfileName.isEmpty ? "新配置" : newProfileName)
+                    newProfileName = ""
+                }
+                Button("取消", role: .cancel) { newProfileName = "" }
+            }
+            .alert("提示", isPresented: Binding(
+                get: { importMessage != nil },
+                set: { if !$0 { importMessage = nil } })) {
+                Button("好", role: .cancel) { importMessage = nil }
+            } message: { Text(importMessage ?? "") }
             .fullScreenCover(item: $editingGroup) { group in
                 GroupEditorView(editing: group).environmentObject(state)
             }
@@ -513,7 +593,7 @@ struct ProxyListView: View {
             }
             .overlay(alignment: .bottom) {
                 if state.undoText != nil {
-                    HStack(spacing: 8) {
+                    HStack(spacing: OrbitTheme.inlineSpacing) {
                         Text(state.undoLabel ?? "已删除")
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
@@ -572,7 +652,7 @@ struct ProxyListView: View {
                 // 展开动作行：用最快/编辑整行可见、胶囊
                 // fixedSize 不挤压竖排；测速在摘要行常驻，
                 // 删除在摘要行溢出菜单（破坏性操作不常驻）。
-                HStack(spacing: 8) {
+                HStack(spacing: OrbitTheme.inlineSpacing) {
                     if group.kind == .select {
                         OrbitCapsuleButton(
                             title: "用最快",
@@ -627,7 +707,7 @@ struct ProxyListView: View {
             }
         }
         if group.members.isEmpty {
-            HStack(spacing: 8) {
+            HStack(spacing: OrbitTheme.inlineSpacing) {
                 Image(systemName: "tray")
                     .foregroundStyle(.secondary)
                 Text(group.policyPath != nil
@@ -649,11 +729,11 @@ struct ProxyListView: View {
                                  data: Derived,
                                  expanded: Bool) -> some View {
         let summary = data.summaryByGroup[group.name]
-        return HStack(spacing: 6) {
+        return HStack(spacing: OrbitTheme.tightSpacing) {
             Button {
                 toggleGroup(group)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: OrbitTheme.inlineSpacing) {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
@@ -661,7 +741,7 @@ struct ProxyListView: View {
                             .degrees(expanded ? 90 : 0))
                         .frame(width: 16)
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: OrbitTheme.tightSpacing) {
                             Text(group.name)
                                 .font(.subheadline.weight(.bold))
                                 .foregroundStyle(.primary)
@@ -789,7 +869,7 @@ struct ProxyListView: View {
                 detailNode = node
             }
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: OrbitTheme.rowSpacing) {
                 // 地区标识：国旗 emoji / 地区码推导，无则协议图标；
                 // 选中/预计出口以徽标右下小对勾标示。
                 NodeRegionBadge(
@@ -916,7 +996,7 @@ struct ProxyListView: View {
         Button {
             detailNode = node
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: OrbitTheme.rowSpacing) {
                 NodeRegionBadge(name: node.name, kind: node.kind).equatable()
                 VStack(alignment: .leading, spacing: 2) {
                     Text(node.name)
@@ -1117,7 +1197,7 @@ struct NodeDetailView: View {
                             Text(node.name)
                                 .font(.headline)
                                 .lineLimit(2)
-                            HStack(spacing: 6) {
+                            HStack(spacing: OrbitTheme.tightSpacing) {
                                 KindBadge(text: node.kind.rawValue)
                                 LatencyPill(ms: state.latencies[node.name]).equatable()
                             }

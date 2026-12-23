@@ -74,6 +74,14 @@ enum OrbitTheme {
     static let cardSpacing: CGFloat = 10
     /// 双列统计卡之间的间距。
     static let statGridSpacing: CGFloat = 12
+    /// 间距分档（全 App 唯一口径）：紧贴 6 / 行内 8 /
+    /// 行间 10 / 区块 12；页面级用 pageSpacing 16。
+    static let tightSpacing: CGFloat = 6
+    static let inlineSpacing: CGFloat = 8
+    static let rowSpacing: CGFloat = 10
+    static let sectionSpacing: CGFloat = 12
+    /// 目录行最小高（整行命中，Apple HIG 44）。
+    static let rowHeight: CGFloat = 44
     /// 卡底：中性灰 14%（浅色浅灰、深色深灰，深浅色同口径）。
     static let cardBackground = Color.gray.opacity(0.14)
 
