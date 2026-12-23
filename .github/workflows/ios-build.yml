@@ -82,7 +82,6 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-            build/DerivedData
           key: mac-build-${{ hashFiles('rust/Cargo.lock', 'project.yml') }}-${{ github.sha }}
           restore-keys: |
             mac-build-${{ hashFiles('rust/Cargo.lock', 'project.yml') }}-
