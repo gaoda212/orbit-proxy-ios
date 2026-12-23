@@ -2269,8 +2269,10 @@ final class MITMSession: @unchecked Sendable {
     private let h2SendMutex = AsyncMutex()
 
     private static let headLimit = 64 * 1024
-    private static let requestBodyCap = 16 * 1024 * 1024
-    private static let responseBodyCap = 32 * 1024 * 1024
+    // 隧道扩展约 50MB 上限：单 stream 收集上限压到
+    // 4MB，超限走流式/报错而非整段吃内存。
+    private static let requestBodyCap = 4 * 1024 * 1024
+    private static let responseBodyCap = 4 * 1024 * 1024
     private static let crlf = Data("\r\n".utf8)
     private static let headSeparator = Data("\r\n\r\n".utf8)
 

@@ -19,6 +19,7 @@ final class Socks5Server: @unchecked Sendable {
         label: "orbit.socks5", qos: .userInitiated)
     private var listener: NWListener?
     private let lock = NSLock()
+    private var activeConnections = 0
     private var relays: [UUID: Relay] = [:]
     private var associations: [UUID: UDPAssociation] = [:]
 
@@ -47,11 +48,29 @@ final class Socks5Server: @unchecked Sendable {
         }
         listener.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
+            self.lock.lock()
+            let overLimit = self.activeConnections >= 128
+            if !overLimit { self.activeConnections += 1 }
+            self.lock.unlock()
+            if overLimit { conn.cancel(); return }
+            conn.stateUpdateHandler = { [weak self] state in
+                if case .cancelled = state {
+                    self?.connectionEnded()
+                } else if case .failed = state {
+                    self?.connectionEnded()
+                }
+            }
             self.handle(client: conn)
         }
         listener.start(queue: queue)
         self.listener = listener
         OrbitLog.info(.connection, "SOCKS5 入站已监听 0.0.0.0:\(port)")
+    }
+
+    private func connectionEnded() {
+        lock.lock()
+        activeConnections = max(0, activeConnections - 1)
+        lock.unlock()
     }
 
     func stop() {
@@ -149,7 +168,13 @@ final class Socks5Server: @unchecked Sendable {
             context: RuleMatchContext(protocolName: "SOCKS5")
                 .withCurrentNetwork())
         var node = decision.nodes.first ?? .direct
+        let startTime = Date()
         if node.kind == .reject {
+            TrafficStore.append(decision.detail.makeRecord(
+                time: startTime, host: host, port: port,
+                policy: node.name,
+                outboundKind: node.kind.rawValue, failed: true,
+                failureReason: "规则 REJECT 拦截"))
             try await stream.send(Self.reply(code: 0x02))
             client.cancel()
             return
@@ -166,7 +191,7 @@ final class Socks5Server: @unchecked Sendable {
             node = connected.node
             try await stream.send(Self.reply(code: 0x00))
             let key = UUID()
-            let connectStartedAt = Date()
+            let connectStartedAt = startTime
             // 粘包剩余字节（握手同包到达的载荷）经
             // BufferedByteStream 先交付 Relay，不丢弃。
             let relay = Relay(
@@ -196,7 +221,7 @@ final class Socks5Server: @unchecked Sendable {
                     self.lock.unlock()
                 }
                 TrafficStore.append(decision.detail.makeRecord(
-                    time: Date(), host: host, port: port,
+                    time: startTime, host: host, port: port,
                     policy: node.name,
                     outboundKind: node.kind.rawValue,
                     upload: upload, download: download,
@@ -205,6 +230,11 @@ final class Socks5Server: @unchecked Sendable {
             lock.lock(); relays[key] = relay; lock.unlock()
             relay.start()
         } catch {
+            TrafficStore.append(decision.detail.makeRecord(
+                time: startTime, host: host, port: port,
+                policy: node.name,
+                outboundKind: node.kind.rawValue, failed: true,
+                failureReason: "上游建连失败：\(error)"))
             try? await stream.send(Self.reply(code: 0x05))
             client.cancel()
         }

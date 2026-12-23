@@ -98,7 +98,6 @@ struct AddProfileView: View {
                         .accessibilityLabel(
                             "\(option.title)，\(option.subtitle)")
                     }
-                }
                     NavigationLink { TemplatePickerView() } label: {
                         HStack(spacing: 14) {
                             OrbitIconBadge(
@@ -143,6 +142,7 @@ struct AddProfileView: View {
                         .orbitCard(radius: OrbitTheme.heroRadius)
                     }
                     .buttonStyle(.plain)
+                }
                 .padding(.horizontal, OrbitTheme.pageMargin)
                 .padding(.top, 8)
                 .padding(.bottom, 24)

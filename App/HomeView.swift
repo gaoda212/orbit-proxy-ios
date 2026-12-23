@@ -178,10 +178,10 @@ struct HomeView: View {
                     if let error = vpn.lastError {
                         errorBanner(error)
                     }
+                    shortcutRow
                     statGrid
                     rateChartCard
                     groupOverviewCard
-                    shortcutRow
                 }
                 .padding(.horizontal, OrbitTheme.pageMargin)
                 .padding(.top, 4)

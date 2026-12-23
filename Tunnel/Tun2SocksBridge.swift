@@ -448,7 +448,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
             TrafficStore.append(decision.detail.makeRecord(
                 time: startTime, host: targetHost, port: dstPort,
                 policy: node.name,
-                outboundKind: node.kind.rawValue, failed: true))
+                outboundKind: node.kind.rawValue, failed: true,
+                failureReason: "规则 REJECT 拦截"))
             abortConnection(conn)
             return
         }
@@ -470,7 +471,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 TrafficStore.append(decision.detail.makeRecord(
                     time: startTime, host: targetHost, port: dstPort,
                     policy: node.name,
-                    outboundKind: node.kind.rawValue, failed: true))
+                    outboundKind: node.kind.rawValue, failed: true,
+                    failureReason: "建连期间客户端断开/隧道停止"))
                 return
             }
             OrbitLog.debug(.connection,
@@ -525,7 +527,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
             TrafficStore.append(decision.detail.makeRecord(
                 time: startTime, host: targetHost, port: dstPort,
                 policy: node.name,
-                outboundKind: node.kind.rawValue, failed: true))
+                outboundKind: node.kind.rawValue, failed: true,
+                failureReason: "上游建连失败：\(error)"))
             // 各候选失败已在 connect 的 onFailure 逐个回报
             // 降分，此处不重复记首选节点。
             abortConnection(conn)

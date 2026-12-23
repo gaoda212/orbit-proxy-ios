@@ -167,6 +167,20 @@ final class LocalProxyServer {
         }
         wifi.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
+            // Wi-Fi listener 与主 listener 共用并发上限。
+            self.lock.lock()
+            let overLimit = self.activeConnections
+                >= Self.maxConcurrentConnections
+            if !overLimit { self.activeConnections += 1 }
+            self.lock.unlock()
+            if overLimit { conn.cancel(); return }
+            conn.stateUpdateHandler = { [weak self] state in
+                if case .cancelled = state {
+                    self?.connectionEnded()
+                } else if case .failed = state {
+                    self?.connectionEnded()
+                }
+            }
             self.handle(client: conn, wifiAccess: true)
         }
         wifi.start(queue: queue)
@@ -318,7 +332,10 @@ final class LocalProxyServer {
                             policy: "REWRITE", download: Int64(payload.count),
                             failed: false, ruleType: "URL-REWRITE",
                             policyChain: ["REWRITE"],
-                            outboundKind: "local"))
+                            outboundKind: "local",
+                            durationMs: max(0, Int(Date()
+                                .timeIntervalSince(startTime)
+                                * 1000))))
                         client.cancel(); return
                     }
                 }
@@ -335,7 +352,10 @@ final class LocalProxyServer {
                         download: Int64(payload.count), failed: false,
                         ruleType: "MAP-LOCAL",
                         policyChain: ["MAP-LOCAL"],
-                        outboundKind: "local"))
+                        outboundKind: "local",
+                        durationMs: max(0, Int(Date()
+                            .timeIntervalSince(startTime)
+                            * 1000))))
                     client.cancel(); return
                 }
 
@@ -455,7 +475,10 @@ final class LocalProxyServer {
                                 download: Int64(payload.count), failed: false,
                                 ruleType: "SCRIPT",
                                 policyChain: ["SCRIPT"],
-                                outboundKind: "local"))
+                                outboundKind: "local",
+                                durationMs: max(0, Int(Date()
+                                    .timeIntervalSince(startTime)
+                                    * 1000))))
                             client.cancel(); return
                         case .abort(let reason):
                             OrbitLog.debug(.script,
@@ -597,7 +620,8 @@ final class LocalProxyServer {
                         time: startTime, host: request.host,
                         port: request.port,
                         policy: variant.policyName,
-                        outboundKind: "reject", failed: true))
+                        outboundKind: "reject", failed: true,
+                        failureReason: "规则 REJECT 拦截"))
                     client.cancel(); return
                 }
 
@@ -887,7 +911,11 @@ final class LocalProxyServer {
                                 upload: initialUpload,
                                 download: download, failed: false,
                                 requestBodyPreview:
-                                    requestBodyPreviewText
+                                    profile.mitm.options[
+                                        "capture-body"]?
+                                        .lowercased() == "false"
+                                    ? nil
+                                    : requestBodyPreviewText
                                     ?? collectedRequestBody
                                         .flatMap {
                                             String(data: $0,
@@ -906,7 +934,8 @@ final class LocalProxyServer {
                                 policy: node.name,
                                 outboundKind: node.kind.rawValue,
                                 upload: initialUpload,
-                                failed: true))
+                                failed: true,
+                                failureReason: "响应改写转发失败：\(error)"))
                         try? await clientStream.send(Data(
                             "HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8))
                     }
@@ -967,7 +996,8 @@ final class LocalProxyServer {
                         time: startTime, host: ctx.host,
                         port: ctx.port, policy: ctx.policy,
                         outboundKind: ctx.kind,
-                        upload: initialUpload, failed: true))
+                        upload: initialUpload, failed: true,
+                        failureReason: "\(error)"))
                 }
                 upstreamRef?.cancel()
                 if !sentConnectOK {

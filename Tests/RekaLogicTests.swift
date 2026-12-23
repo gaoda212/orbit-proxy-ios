@@ -66,4 +66,28 @@ final class RekaLogicTests: XCTestCase {
             ZeroConfigProbe.whoisServer(for: "example.cn"),
             "whois.cnnic.cn")
     }
+    func testRecordExplainFieldsWritten() {
+        let detail = DecisionDetail(
+            rule: "FINAL,DIRECT", ruleIndex: 1, ruleTotal: 1,
+            ruleType: "FINAL", ruleValue: nil,
+            rulePolicy: "DIRECT", policyChain: ["DIRECT"],
+            outboundKind: "direct", alwaysCapture: false,
+            dnsResult: "93.184.216.34")
+        let ok = detail.makeRecord(
+            time: Date().addingTimeInterval(-2),
+            host: "example.com", port: 443, policy: "DIRECT",
+            download: 100)
+        XCTAssertEqual(ok.dnsResult, "93.184.216.34")
+        XCTAssertNil(ok.failureReason)
+        XCTAssertGreaterThanOrEqual(ok.durationMs ?? 0, 2000)
+        let bad = detail.makeRecord(
+            host: "example.com", port: 443, policy: "DIRECT",
+            failed: true)
+        XCTAssertNotNil(bad.failureReason)
+        XCTAssertNotNil(bad.durationMs)
+        let explicit = detail.makeRecord(
+            host: "example.com", port: 443, policy: "REJECT",
+            failed: true, failureReason: "规则 REJECT 拦截")
+        XCTAssertEqual(explicit.failureReason, "规则 REJECT 拦截")
+    }
 }

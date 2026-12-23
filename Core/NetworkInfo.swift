@@ -110,6 +110,8 @@ public final class NetworkInfoProvider: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot = NetworkSnapshot.unknown
     private var lastRefreshAttempt = Date.distantPast
+    private var sharedLoadedAt = Date.distantPast
+    private var sharedCached: NetworkSnapshot?
     private var refreshing = false
     private var pathMonitor: Network.NWPathMonitor?
     private let monitorQueue = DispatchQueue(
@@ -128,7 +130,21 @@ public final class NetworkInfoProvider: @unchecked Sendable {
         lock.lock()
         var current = snapshot
         lock.unlock()
-        if let shared = SharedConfig.loadNetworkSnapshot() {
+        // 共享快照 2 秒节流：热路径每连接不再读
+        // UserDefaults + JSON 解码。
+        lock.lock()
+        let sharedFresh = Date().timeIntervalSince(
+            sharedLoadedAt) < 2
+        var shared = sharedFresh ? sharedCached : nil
+        lock.unlock()
+        if !sharedFresh {
+            shared = SharedConfig.loadNetworkSnapshot()
+            lock.lock()
+            sharedCached = shared
+            sharedLoadedAt = Date()
+            lock.unlock()
+        }
+        if let shared {
             // 逐字段合并而非整包替换：App/Tunnel 两进程
             // 各自刷新，任一侧的 primaryRouter 可能为
             // nil（NWPath.gateways 当时为空）或 SSID 为

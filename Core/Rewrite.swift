@@ -664,7 +664,15 @@ public enum MITMHostnameMatcher {
 
     public static func shouldIntercept(host: String, port: Int,
                                        config: MITMConfig) -> Bool {
-        config.enabled
+        // 安全默认运行时强制：银行/支付/账号类主机
+        // 默认不解密，即使被手动/模块加入白名单；
+        // 明确写 allow-sensitive = true 才放行。
+        if MITMSafety.isSensitive(host: host),
+           !ProxyNode.isTruthyOption(
+               config.options["allow-sensitive"]) {
+            return false
+        }
+        return config.enabled
             && matches(host: host, port: port,
                        patterns: config.hostnames)
     }

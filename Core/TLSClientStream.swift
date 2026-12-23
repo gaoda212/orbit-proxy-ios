@@ -100,7 +100,15 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
                     guard let self else { return }
                     self.lock.lock()
                     self.inbound += chunk
+                    let overCap = self.inbound.count
+                        > 512 * 1024
                     self.lock.unlock()
+                    if overCap {
+                        // 下游慢消费者：入站队列有界，
+                        // 超限断开该流防无界增长 jetsam。
+                        self.cancel()
+                        return
+                    }
                     self.inboundReady.signal()
                 }
                 self?.markEOF(error: nil)

@@ -106,13 +106,17 @@ public struct DecisionDetail: Equatable, Sendable {
     public let outboundKind: String
     public let alwaysCapture: Bool
     public let viaTemporaryRule: Bool
+    /// 决策时 DNS 结果摘要（缓存命中地址/IP 字面量/
+    /// 解析失败/未解析），记录落盘供详情页显示。
+    public let dnsResult: String?
 
     public init(rule: String, ruleIndex: Int?,
                 ruleTotal: Int, ruleType: String,
                 ruleValue: String?, rulePolicy: String?,
                 policyChain: [String], outboundKind: String,
                 alwaysCapture: Bool,
-                viaTemporaryRule: Bool = false) {
+                viaTemporaryRule: Bool = false,
+                dnsResult: String? = nil) {
         self.rule = rule
         self.ruleIndex = ruleIndex
         self.ruleTotal = ruleTotal
@@ -123,6 +127,7 @@ public struct DecisionDetail: Equatable, Sendable {
         self.outboundKind = outboundKind
         self.alwaysCapture = alwaysCapture
         self.viaTemporaryRule = viaTemporaryRule
+        self.dnsResult = dnsResult
     }
 
     /// 以本详情构造流量记录：policy 为实际出站名
@@ -134,7 +139,8 @@ public struct DecisionDetail: Equatable, Sendable {
         upload: Int64 = 0, download: Int64 = 0,
         failed: Bool = false,
         requestBodyPreview: String? = nil,
-        responseBodyPreview: String? = nil) -> TrafficRecord {
+        responseBodyPreview: String? = nil,
+        failureReason: String? = nil) -> TrafficRecord {
         var chain = policyChain
         if chain.last != policy {
             if chain.count > 1 {
@@ -153,7 +159,15 @@ public struct DecisionDetail: Equatable, Sendable {
             ruleType: ruleType, ruleValue: ruleValue,
             rulePolicy: rulePolicy, policyChain: chain,
             outboundKind: actualKind ?? outboundKind,
-            alwaysCapture: alwaysCapture)
+            alwaysCapture: alwaysCapture,
+            dnsResult: dnsResult,
+            failureReason: failureReason ?? (failed
+                ? (download == 0
+                    ? "建连/转发失败，无下载数据"
+                    : "转发中途异常中断")
+                : nil),
+            durationMs: max(0, Int(
+                Date().timeIntervalSince(time) * 1000)))
     }
 }
 
@@ -186,6 +200,22 @@ public final class RuleEngine: @unchecked Sendable {
             _domainIPs[key] = list
         }
         lock.unlock()
+    }
+    /// 决策时 DNS 结果摘要（调用方须持 lock）：
+    /// IP 字面量/缓存地址/解析失败/未解析如实标注，
+    /// 不为记录额外触发解析（耗电与延迟）。
+    func dnsResultSummaryLocked(host: String) -> String {
+        if GeoIPDatabase.isIPAddress(host) {
+            return "IP 目标 \(host)"
+        }
+        if let ips = _domainIPs[host.lowercased()],
+           !ips.isEmpty {
+            return ips.prefix(4).joined(separator: ", ")
+        }
+        if dnsFailedInEvaluation {
+            return "DNS 解析失败"
+        }
+        return "未解析（域名交给节点/系统解析）"
     }
     /// 本次求值是否发生 DNS 解析失败（dns-failed 语义）。
     private var dnsFailedInEvaluation = false
@@ -983,7 +1013,9 @@ public final class RuleEngine: @unchecked Sendable {
                     ProxyNode.isTruthyOption(
                         $0.options["always-capture"])
                 } ?? false,
-                viaTemporaryRule: viaTemporary))
+                viaTemporaryRule: viaTemporary,
+                dnsResult: dnsResultSummaryLocked(
+                    host: host)))
         }
         func resolveNodes(policy: String) -> [ProxyNode] {
             if candidates {

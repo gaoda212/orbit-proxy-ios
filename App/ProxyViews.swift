@@ -297,12 +297,7 @@ struct ProxyListView: View {
                 // 新增节点/导入节点/订阅导入/全部测速一级可见，
                 // 不只藏在右上「+」菜单里。
                 Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: OrbitTheme.inlineSpacing) {
-                        OrbitCapsuleButton(
-                            title: "添加配置",
-                            systemImage: "doc.badge.plus",
-                            tint: .blue) { showAddProfile = true }
                         OrbitCapsuleButton(
                             title: "新增节点", systemImage: "plus",
                             tint: .teal) { showNewNode = true }
@@ -311,20 +306,12 @@ struct ProxyListView: View {
                             systemImage: "link.badge.plus",
                             tint: .teal) { showImportNodes = true }
                         OrbitCapsuleButton(
-                            title: "订阅导入",
-                            systemImage: "arrow.down.circle",
-                            tint: .teal) {
-                            showSubscriptionImport = true
-                        }
-                        Spacer(minLength: 0)
-                        OrbitCapsuleButton(
                             title: state.isTestingLatencies
                                 ? "测速中" : "全部测速",
                             systemImage: "speedometer",
                             tint: .orange) {
                             Task { await state.testAllNodes() }
                         }
-                    }
                     }
                     .frame(minHeight: OrbitButtonMetrics.iconHitSize)
                     .listRowBackground(Color.clear)
@@ -482,19 +469,6 @@ struct ProxyListView: View {
                             tint: .teal)
                     }
                     .accessibilityLabel("排序、隐藏不可达与管理节点")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if state.isTestingLatencies {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        // 工具栏按钮走系统尺寸/玻璃，不自写字号与
-                        // controlSize（按钮尺寸规范只管行内/整行）。
-                        Button {
-                            Task { await state.testAllNodes() }
-                        } label: {
-                            Label("全部测速", systemImage: "speedometer")
-                        }
-                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {

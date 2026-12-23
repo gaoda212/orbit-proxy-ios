@@ -650,7 +650,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         memoryTask?.cancel()
         memoryTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000_000)
                 if Task.isCancelled { break }
                 MemoryGuard.logFootprint(context: "周期自检")
             }

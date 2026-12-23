@@ -1,12 +1,12 @@
 # Orbit 功能矩阵
 
-更新：2026-12-22（收尾清扫轮：全仓 Swift 自查（区间括号/整数陷阱/force unwrap 收紧、iOS17+ API 无误用）、TrustTunnel client-random auth-key 公式修正并与官方 endpoint 规则实测、XUDP/ss plugin v2ray/TT HTTP3 真实服务端复测、Swift ss plugin Mux.Cool 同步、WebView $httpAPI 桥接、h2 MITM 上游 h2 客户端；此前未完项攻坚轮：Snell userkey 多用户实测、ShadowQUIC 0-RTT/HRR、SSR 多用户、MITM br/zstd 纯 Rust 解码、Sub-Store JS 转换、VMess alterId bug 修复、SS2022 iPSK/shadow-tls 实测、WG prefer-ipv6、LocalAPI profiles、smart MITM retry、双栈 IP 规则缓存；此前收尾接线轮：Snell v6 官方 6.0.0 三 mode + v5 官方 5.0.1 实测、ShadowQUIC JLS 官方 0.4.16 实测并接 Swift 分派/编辑器/导入、SSR auth_chain/tls1.2_ticket_auth 参考服务端实测、MTProto ee FakeTLS、capture/always-capture、DNS 热重载、MITM 压缩 body、请求记录精确字段、订阅转换、脚本隔离、tun2socks 内核分片+批量 FFI；此前同日功能全面修复轮：Tailscale block-quic/ip-version 参数、UDP/overlay 测速误判、未知策略/空组 REJECT、url-test tolerance、远程 RULE-SET 全类型、UDP 流会话不拆流、DNS system/PROTOCOL,DNS/缓存 TTL、热重载订阅合并、SOCKS5 粘包/UDP 会话、chunk 溢出、Snell 池串话/UDP 首帧、Tailscale ip-version 全路径/源校验、Hy2/TUIC packet_id、VLESS udp443、SSR 非法组合、SS xchacha、tun2socks TIME-WAIT 名额；此前 2026-12-20（全面审计轮：Proxy Line 长按、首页卡片排序、Panel icon 修复、GATEWAY_ADDRESS 合并、脚本全局并行门、DNS EVALUATE 真查询、jq math/pick 等、WebView 宿主、SSR 插件、UDP underlying 中继、SSH ML-KEM 修正；此前功能差距轮：http-api-tls、h2 CONNECT-UDP、AnyTLS reuse、Host 多地址/server:system、Map Local 远程/update-interval、脚本 wake-system/debug/max-size、备份合并、GeoIP 禁自动更新、force-http-engine-hosts Host List、ech-config 映射 QUIC；此前收尾轮：STUN/泄漏主动探测、allow-peer-access 本机 UDP、Hy2/TUIC/WG 真实服务端端到端复测、菜单/UI 流畅与内核内存复查；此前全部写完轮：Explain Route/临时规则/命中计数/DNS 来源界面与 Tunnel 记录、Tailscale UDP exit、chain 拆半部、菜单/滑动流畅、jq 解构；此前 2026-12-19 Core 功能补齐轮：jq def/reduce/foreach/@format/日期、smart 评分、load-balance persistent 跨进程、Explain Route/临时规则/命中计数/DNS 溯源/诊断 Core 逻辑；此前 2026-12-18 功能补齐轮 + 真实服务端互通轮：REALITY/Vision/gRPC、TrustTunnel、Tailscale 已与真实服务端互通，详见 [interop-testing.md](interop-testing.md)；Snell v6 证据链见 [snell-v6.md](snell-v6.md)）。参照 Surge 公开手册（manual.nssurge.com）的功能描述与
+更新：2026-12-24（Reka 逻辑版 + 请求记录隧道写入 + UI/性能自查轮：零配置工具箱、请求可解释性三字段隧道写入、订阅叠加层入册、QX/Loon 模块部分转换、MITM 安全默认运行时强制、懒人模板、导入前校验、症状排查、悬浮药丸底栏；此前 2026-12-22（收尾清扫轮：全仓 Swift 自查（区间括号/整数陷阱/force unwrap 收紧、iOS17+ API 无误用）、TrustTunnel client-random auth-key 公式修正并与官方 endpoint 规则实测、XUDP/ss plugin v2ray/TT HTTP3 真实服务端复测、Swift ss plugin Mux.Cool 同步、WebView $httpAPI 桥接、h2 MITM 上游 h2 客户端；此前未完项攻坚轮：Snell userkey 多用户实测、ShadowQUIC 0-RTT/HRR、SSR 多用户、MITM br/zstd 纯 Rust 解码、Sub-Store JS 转换、VMess alterId bug 修复、SS2022 iPSK/shadow-tls 实测、WG prefer-ipv6、LocalAPI profiles、smart MITM retry、双栈 IP 规则缓存；此前收尾接线轮：Snell v6 官方 6.0.0 三 mode + v5 官方 5.0.1 实测、ShadowQUIC JLS 官方 0.4.16 实测并接 Swift 分派/编辑器/导入、SSR auth_chain/tls1.2_ticket_auth 参考服务端实测、MTProto ee FakeTLS、capture/always-capture、DNS 热重载、MITM 压缩 body、请求记录精确字段、订阅转换、脚本隔离、tun2socks 内核分片+批量 FFI；此前同日功能全面修复轮：Tailscale block-quic/ip-version 参数、UDP/overlay 测速误判、未知策略/空组 REJECT、url-test tolerance、远程 RULE-SET 全类型、UDP 流会话不拆流、DNS system/PROTOCOL,DNS/缓存 TTL、热重载订阅合并、SOCKS5 粘包/UDP 会话、chunk 溢出、Snell 池串话/UDP 首帧、Tailscale ip-version 全路径/源校验、Hy2/TUIC packet_id、VLESS udp443、SSR 非法组合、SS xchacha、tun2socks TIME-WAIT 名额；此前 2026-12-20（全面审计轮：Proxy Line 长按、首页卡片排序、Panel icon 修复、GATEWAY_ADDRESS 合并、脚本全局并行门、DNS EVALUATE 真查询、jq math/pick 等、WebView 宿主、SSR 插件、UDP underlying 中继、SSH ML-KEM 修正；此前功能差距轮：http-api-tls、h2 CONNECT-UDP、AnyTLS reuse、Host 多地址/server:system、Map Local 远程/update-interval、脚本 wake-system/debug/max-size、备份合并、GeoIP 禁自动更新、force-http-engine-hosts Host List、ech-config 映射 QUIC；此前收尾轮：STUN/泄漏主动探测、allow-peer-access 本机 UDP、Hy2/TUIC/WG 真实服务端端到端复测、菜单/UI 流畅与内核内存复查；此前全部写完轮：Explain Route/临时规则/命中计数/DNS 来源界面与 Tunnel 记录、Tailscale UDP exit、chain 拆半部、菜单/滑动流畅、jq 解构；此前 2026-12-19 Core 功能补齐轮：jq def/reduce/foreach/@format/日期、smart 评分、load-balance persistent 跨进程、Explain Route/临时规则/命中计数/DNS 溯源/诊断 Core 逻辑；此前 2026-12-18 功能补齐轮 + 真实服务端互通轮：REALITY/Vision/gRPC、TrustTunnel、Tailscale 已与真实服务端互通，详见 [interop-testing.md](interop-testing.md)；Snell v6 证据链见 [snell-v6.md](snell-v6.md)）。参照 Surge 公开手册（manual.nssurge.com）的功能描述与
 配置格式做互操作自研，未复制专有代码、图标或文案。
 
 状态说明：
 
 - **已实现**：此前已完成且有测试/CI 覆盖。
-- **本次补齐**：2026-12-17 阶段一 + 手册差距补齐中新增。
+- **本次补齐**：2026-12-17 以来各轮新增（轮次见更新说明）。
 - **平台限制**：iOS 无公开 API 或扩展模型不允许，注明原因，不假装。
 - **暂缓**：iOS 可做但本阶段未做，注明原因与后续方向。
 
@@ -226,7 +226,7 @@
 | 备份恢复合并 | 本次补齐 | Core apply(mode:.merge)：配置/模块同名同文跳过、异文改名保留两份、选择只补缺失、激活/出站保留当前；App 界面入口已接（设置>备份与恢复，合并语义说明+明细报告+恢复后即时刷新） |
 | HTTP API / CLI / 跨进程 RPC | 本次补齐 | [General] http-api 回环 API（X-Key）与 $httpAPI、App↔Tunnel RPC（App Group 邮箱文件 + Darwin 通知，单槽串行、UUID 匹配、去重、30s 过期丢弃）共用同一 dispatch 与实时上下文；设置页 DNS 刷新/配置重载走 RPC；隧道未运行时超时如实报错；iOS 无 CLI |
 | 诊断/测速工具 | 已实现 | 节点测速、远程资源刷新、校验报告 |
-| 工具页分组（学 Surge Utilities 组织） | 本次补齐 | 工具一级两组：当前会话（最近请求/DNS 缓存/实时统计/网络诊断/事件/实时速度/临时规则/终端）、已保存数据（HTTP 抓包会话/数据包抓包会话/流量统计/日志本/Wi-Fi 时间线），入口名=标题、彩色圆角徽标统一走 OrbitDirectoryRow；DNS 缓存计数/清空走隧道 LocalAPI、事件为隧道事件+日志警告错误、终端为本地命令式诊断（ping 为 TCP 计时非 ICMP）、HTTP/pcap 会话保存快照可查看/分享/删除、Wi-Fi 时间线只记网络身份变化（SSID 取不到只记类型）；Swift 未本地编译待 CI、真机未测 |
+| 工具页分组（学 Surge Utilities 组织） | 本次补齐 | 工具一级三组：先来这里（零配置工具箱/故障排查/规则评估统计/MITM 安全）、当前会话（最近请求/DNS 缓存/实时统计/网络诊断/事件/实时速度/临时规则/终端）、已保存数据（HTTP 抓包会话/数据包抓包会话/流量统计/日志本/Wi-Fi 时间线），入口名=标题、彩色圆角徽标统一走 OrbitDirectoryRow；DNS 缓存计数/清空走隧道 LocalAPI、事件为隧道事件+日志警告错误、终端为本地命令式诊断（ping 为 TCP 计时非 ICMP）、HTTP/pcap 会话保存快照可查看/分享/删除、Wi-Fi 时间线只记网络身份变化（SSID 取不到只记类型）；Swift 未本地编译待 CI、真机未测 |
 
 ## 诊断与规则工具（借鉴 Reka 功能形态，独立实现）
 
@@ -238,12 +238,25 @@
 | DNS 结果来源与耗时记录 | 本次补齐 | DNSResolutionRecord/Log：来源 cache/hosts/FakeIP/明文/DoH/DoT/DoQ/脚本/REJECT + 上游 + 耗时，环形 500 条跨进程存储与按来源汇总；Tunnel DNSService 逐应答记录已接入（内存环 256、后台批量落盘、上游只记 host[:port]）；App 来源汇总/最近记录已接入 |
 | 泄漏测试/NAT 类型/一键诊断 | 本次补齐（Core+界面） | NATClassifier（RFC 3489 观测分类）、DNSLeakChecker（观测解析器与预期/本地 ISP/国家比对判定）、NetworkDiagnostics 报告汇总（未测如实标 unknown）；一键诊断结论区已接入（只喂真实观测、无数据源如实标未测）；STUN 主动探测（RFC5389，4 台公共服务器、映射/过滤判定）与 DNS 泄漏主动探测（默认 bash.ws 唯一子域名、可配置自有服务、保守判定）已接入一键诊断，用户点按才跑、失败如实标 |
 
-## UI 与菜单（2026-12-18）
+## UI 与菜单（2026-12-24）
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | 原生液态玻璃 UI | 本次补齐 | 系统 glassEffect/材质，iOS 26 门控、低版本 ultraThinMaterial 回退；统一 OrbitTheme 设计系统、深浅色、动画、空状态 |
-| 一级菜单 | 本次补齐 | Tab：首页/策略/配置/工具/设置；iPad 分栏侧栏同构；请求记录/运行日志/诊断只在工具，诊断单页只留结论/引擎/DNS/泄漏探测/聚合（删连接/请求/DNS/日志实时分段与重复列表） |
+| 一级菜单 | 本次补齐 | Tab：首页/策略/配置/工具/设置，iPhone 自绘悬浮液态玻璃药丸底栏（隐藏系统 tab bar、拖动滑动、键盘弹出收起、按 iPhone 15 Pro Max 调尺寸）；iPad 分栏侧栏同构；请求记录/运行日志/诊断只在工具，诊断单页只留结论/引擎/DNS/泄漏探测/聚合（删连接/请求/DNS/日志实时分段与重复列表） |
 | 二级菜单 | 本次补齐 | 规则/模块/脚本/重写从配置页进入；策略详情、请求详情、设置分组层级统一，返回路径一致 |
 | 策略页/节点管理长列表分页 | 本次补齐 | 策略组默认折叠（摘要行：组名/类型/当前选中/成员数/当前与最快延迟，展开状态持久化、搜索自动展开、左上菜单展开/折叠全部），全部节点默认折叠；展开后组内成员/全部节点/管理节点先渲染 60 条、「显示更多」逐页展开（OrbitListPaging），选中/预计出口成员排在分页外时自动扩页不藏对勾行；折叠组不排序成员、不建成员行 |
 | [MTProto] 编辑入口 | 本次补齐 | 配置 > 内容编辑（单一可搜索目录，搜 MTProto/段落名直达）> 高级段落 > MTProto，port/secret/interface/ipv6/dc-config-url/enabled 逐条编辑；Keystore/MTProto 列表行遮罩敏感值，编辑/复制仍原文 |
+
+## Reka 逻辑版（借功能逻辑，独立实现，2026-12-24）
+
+| 功能 | 状态 | 说明 |
+| --- | --- | --- |
+| 零配置工具箱 | 本次补齐 | 不连 VPN 可用：网络诊断、Cloudflare 下载测速、TCP Ping/Traceroute（iOS 无 ICMP，路径为近似并已标注）、DNS 查询（任意记录/解析器）、端口扫描、局域网 /24 扫描、TLS 证书检查、泄漏检测、WHOIS；工具页「先来这里」一级入口 |
+| 请求可解释性 | 本次补齐 | TrafficRecord 新增 dnsResult/failureReason/durationMs（旧记录 nil 兼容），请求详情「为什么走这里」展示命中规则/策略链/最终节点/DNS 结果/耗时/失败原因；规则评估统计按命中规则聚合。隧道侧已写入：HTTP/CONNECT/SOCKS5/TUN TCP/MTProto 经 DecisionDetail.makeRecord，DNS 为决策时缓存摘要（IP 目标/缓存地址/解析失败/未解析如实标注，不为记录额外解析），耗时为连接全程，失败原因含 REJECT/建连错误原文；合成响应（Rewrite/Map Local/脚本）只写耗时；UDP/DNS 请求不写此三字段 |
+| 订阅叠加层（Override） | 本次补齐 | 自定义规则（插 [Rule] 顶部）/节点/策略组独立存储、AES-GCM 加密落盘，订阅更新不丢失；JS override script 接收 profileText 返回变换文本，失败保留原文；生效顺序 基础配置+模块+叠加层。App 内解析预览暂未应用叠加层，与隧道生效配置可能不一致 |
+| QX/Loon 模块转换 | 本次补齐（部分） | 导入模块时自动探测 Quantumult X/Loon 格式并转 .sgmodule：段名映射 + QX rewrite reject/302/307 行转换，未知段落注释保留不丢行；QX 脚本行与 Loon script-path 行未做语义转换，原样保留 |
+| MITM 安全默认 | 本次补齐 | 工具页生成白名单 [MITM] 段，银行/支付/账号类关键词主机生成时排除且运行时强制不解密（allow-sensitive = true 才放行）；capture-body = false 时不记录请求正文预览；写入为文末追加段，已有 [MITM] 段时成双段需手动合并 |
+| 懒人模板 | 本次补齐 | 全直连抓包/规则分流/回内网（Tailscale）三模板，添加配置页一键生成 |
+| 导入前校验 | 本次补齐 | 带行号定位：未知段落、节点缺类型、策略组引用不存在、FINAL 缺失、重名、规则字段不足；独立校验页，导入流程暂未自动执行 |
+| 症状排查目录 | 本次补齐 | 6 类症状（连不上/某 App 不通/DNS 异常/证书不信任/耗电发热/节点慢）检查清单 + 对应工具入口；静态目录，无自动检测 |
