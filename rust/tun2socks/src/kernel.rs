@@ -122,7 +122,7 @@ pub enum InputResult {
 }
 
 /// 内核配置。默认值按 iOS Packet Tunnel 扩展内存上限（约 50MB）取舍：
-/// 每连接 rx+tx 缓冲 16KB+32KB，256 连接全满时缓冲约 12MB。
+/// 每连接 rx+tx 缓冲 16KB+16KB，192 连接全满时缓冲约 6MB。
 /// TUN 是本地链路、RTT 近乎为零，16KB 接收窗口足够跑满。
 #[derive(Debug, Clone)]
 pub struct KernelConfig {
@@ -182,7 +182,7 @@ pub struct KernelStats {
 
 /// listen 备用 socket 上限：每个曾用过的目的端口至多留一个备用，
 /// 超限时回收最旧的备用（活跃连接不受影响）。每个备用预分配
-/// rx+tx 缓冲（默认 48KB），16 个上限即约 768KB 空闲占用；
+/// rx+tx 缓冲（默认 32KB），16 个上限即约 512KB 空闲占用；
 /// 常见目的端口远少于 16，超限回收不影响正确性。
 const MAX_LISTEN_SPARES: usize = 16;
 /// 单次 Data 事件最大字节数。
@@ -196,7 +196,7 @@ const MAX_POOLED_CAPACITY: usize = 9216;
 /// 分片数：256 连接上限时每分片约 16 个 socket，smoltcp
 /// ingress/egress 扫描从 O(256) 降到 O(16)。分片本身的
 /// 固定开销是 16 份 Interface（地址/路由小表）+ SocketSet
-/// 容量，合计远小于一条连接的 rx+tx 缓冲（48KB）；listen
+/// 容量，合计远小于一条连接的 rx+tx 缓冲（32KB）；listen
 /// 备用 socket 按 (分片, 端口) 建、总数仍受
 /// MAX_LISTEN_SPARES 上限约束，不随分片数放大。
 const SHARD_COUNT: usize = 16;
@@ -486,7 +486,7 @@ impl Kernel {
         on_packet: Box<dyn FnMut(&[u8], u8)>,
     ) -> Kernel {
         // 配置钳制：宿主误传极端值时守住内存上限
-        // （256 连接 × (16+32)KB ≈ 12MB 的设计预算；
+        // （192 连接 × (16+16)KB ≈ 6MB 的设计预算；
         // 钳制后最坏 512 × (64+128)KB 仍由 max_connections
         // 与缓冲乘积决定，默认值不变）。
         let mut config = config;
@@ -1299,7 +1299,7 @@ impl Kernel {
 
     /// 全扫全部 socket，生成事件并回收已结束连接。
     /// 同一趟顺带回收闲置 listen 备用（每备用预分配
-    /// rx+tx 缓冲、默认 48KB，闲置 >120s 释放，下条
+    /// rx+tx 缓冲、默认 32KB，闲置 >120s 释放，下条
     /// 同端口 SYN 重建）并收集 SYN-RECEIVED 回收截止。
     /// 返回是否需要再 poll 一轮。
     fn scan_all(&mut self, now_ms: i64) -> bool {

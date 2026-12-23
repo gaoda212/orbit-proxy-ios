@@ -850,7 +850,13 @@ fn server_first_close_timewait_expires() {
 
 #[test]
 fn egress_segments_within_mtu() {
-    let mut h = Harness::new();
+    // 默认 tx 缓冲 16KB（内存取舍）；本测试验 32KB 一次 send 的
+    // 分段，显式放大 tx 缓冲，不依赖默认值。
+    let mut h = Harness::with_config(KernelConfig {
+        tx_buffer_size: 32 * 1024,
+        random_seed: 0x1234_5678,
+        ..KernelConfig::default()
+    });
     let (id, _isn) = handshake4(&mut h, 59800, SERVER4, 443);
     let data = vec![0x5Au8; 32 * 1024];
     let accepted = h.kernel.send(id, &data, h.now).expect("send 应成功");
@@ -999,6 +1005,9 @@ fn packet_batch_callback_coalesces_egress() {
     let rec = recorded.clone();
     let mut kernel = Kernel::new(
         KernelConfig {
+            // 默认 tx 缓冲 16KB；本测试验 32KB 一次 send 的批量
+            // 回调合并，显式放大 tx 缓冲，不依赖默认值。
+            tx_buffer_size: 32 * 1024,
             random_seed: 0x1234_5678,
             ..KernelConfig::default()
         },
