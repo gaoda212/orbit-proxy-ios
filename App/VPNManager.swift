@@ -22,6 +22,15 @@ final class VPNManager: ObservableObject {
     static var tunnelBundleID: String { "\(SharedConstants.mainBundleID).tunnel" }
 
     private var manager: NETunnelProviderManager?
+    /// load() 是否已完成：toggle 前必须等它，否则与
+    /// init 的异步 load 竞态——toggle 先新建 manager
+    /// 保存，load 后完成又把 manager 换成旧配置，
+    /// start 打在未保存/已禁用的配置上静默失败。
+    private var loaded = false
+    /// 连接看门狗代次：每次点连接/断开递增，旧看门狗
+    /// 发现代次变化即退出，不误报新一轮连接。
+    private var connectGeneration = 0
+    private var watchdogTask: Task<Void, Never>?
     /// 用户主动点断开标记：区分「自己断的」与
     /// 「连接中途失败掉线」，后者要报失败原因。
     private var userRequestedStop = false
@@ -51,6 +60,14 @@ final class VPNManager: ObservableObject {
             connectedSince = nil
         }
         status = newStatus
+        if newStatus == .connected {
+            // 真正连上才清失败横幅：此前 toggle 在
+            // startVPNTunnel 同步返回后就清 lastError，
+            // 隧道随后死掉时界面一片空白、无原因。
+            lastError = nil
+            watchdogTask?.cancel()
+            watchdogTask = nil
+        }
         if changed {
             OrbitLog.feedback(.connection,
                               "连接状态：\(statusText)")
@@ -62,8 +79,9 @@ final class VPNManager: ObservableObject {
                newStatus == .disconnected
                 || newStatus == .invalid,
                !userRequestedStop {
-                lastError = "连接失败：隧道未能建立，"
-                    + "请点「查看日志」导出日志反馈。"
+                lastError = "连接失败：隧道未能建立（扩展可能"
+                    + "被系统杀掉或签名不匹配）。请点"
+                    + "「查看日志」导出日志反馈。"
                 OrbitLog.error(.connection,
                     "连接失败：隧道未能建立"
                     + "（状态 \(oldStatus.rawValue)"
@@ -95,6 +113,7 @@ final class VPNManager: ObservableObject {
 
     /// 加载已保存的 VPN 配置（没有则新建待保存的）。
     func load() async {
+        defer { loaded = true }
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             if let existing = managers.first(where: {
@@ -104,6 +123,25 @@ final class VPNManager: ObservableObject {
                 onDemandEnabled = existing.isOnDemandEnabled
                 SharedConfig.saveOnDemandEnabled(onDemandEnabled)
                 updateStatus(existing.connection.status)
+                OrbitLog.feedback(.connection,
+                    "已加载系统 VPN 配置：provider="
+                    + "\(Self.tunnelBundleID) "
+                    + "enabled=\(existing.isEnabled) "
+                    + "状态=\(statusText)")
+            } else {
+                // 系统里有 VPN 配置但 provider 对不上，
+                // 多半是自签时扩展 Bundle ID 被改了后缀：
+                // 记下来，导出日志能直接定位。
+                let providers = managers.compactMap {
+                    ($0.protocolConfiguration
+                        as? NETunnelProviderProtocol)?
+                        .providerBundleIdentifier
+                }
+                OrbitLog.feedback(.connection,
+                    "系统无匹配的 Orbit VPN 配置"
+                    + "（期望 provider=\(Self.tunnelBundleID)，"
+                    + "现有=\(providers.isEmpty ? "无" : providers.joined(separator: ","))），"
+                    + "点连接时新建")
             }
         } catch {
             lastError = "加载 VPN 配置失败：\(error.localizedDescription)"
@@ -111,18 +149,86 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    /// 安装（保存）VPN 配置到系统，首次会弹系统授权框。
-    func installIfNeeded() async throws {
-        if manager == nil {
-            let m = NETunnelProviderManager()
-            let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = Self.tunnelBundleID
-            proto.serverAddress = "Orbit"   // 展示用，非真实服务器
-            m.protocolConfiguration = proto
-            m.localizedDescription = "Orbit"
-            m.isEnabled = true
-            manager = m
+    /// 连接前自检：App Group 容器、配置非空、校验
+    /// 错误、内存水位，逐项写运行日志；硬伤（共享
+    /// 容器不可用/配置为空）直接抛错给首页横幅，
+    /// 不把注定失败的启动交给系统后静默死掉。
+    /// 校验 error 只记录不拦截：引擎对多数问题有
+    /// 降级处理，拦截会误伤能跑的配置。
+    private func preflight(checkProfile: Bool = true) throws {
+        let container = SharedConfig.containerURL
+        OrbitLog.feedback(.connection,
+            "连接自检：App Group=\(SharedConfig.appGroup) "
+            + "容器=\(container != nil ? "可用" : "不可用") "
+            + "provider=\(Self.tunnelBundleID) "
+            + String(format: "App 内存=%.1fMB",
+                     MemoryGuard.footprintMB()))
+        guard container != nil else {
+            throw NSError(domain: "OrbitVPN", code: 1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "App Group 共享容器不可用"
+                    + "（\(SharedConfig.appGroup)）：自签时"
+                    + "App 与 Tunnel 扩展的 App Group "
+                    + "entitlement 必须一致且为此值，"
+                    + "否则隧道读不到配置。"])
         }
+        guard checkProfile else { return }
+        let text = SharedConfig.effectiveProfileText()
+        guard !text.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty else {
+            throw NSError(domain: "OrbitVPN", code: 2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "还没有配置：先在「配置」页添加配置"
+                    + "或导入订阅，再开启连接。"])
+        }
+        let result = SurgeParser.parse(text)
+        let errors = result.issues.filter { $0.level == .error }
+        OrbitLog.feedback(.connection,
+            "连接自检：配置 \(result.profile.proxies.count) 节点 "
+            + "\(result.profile.groups.count) 组 "
+            + "\(result.profile.rules.count) 规则，"
+            + "校验错误 \(errors.count) 条")
+        for issue in errors.prefix(5) {
+            OrbitLog.error(.profile,
+                "配置校验错误 第\(issue.line)行：\(issue.message)")
+        }
+        // 内置数据存在性：缺失不拦截（回退无库），
+        // 但日志要能看出 GEOIP 类规则为何不生效。
+        let missing = BundledData.Resource.allCases.filter {
+            BundledData.url(for: $0) == nil
+        }
+        if !missing.isEmpty {
+            OrbitLog.warn(.system,
+                "内置数据缺失："
+                + missing.map(\.fileName)
+                    .joined(separator: ", "))
+        }
+    }
+
+    /// 安装（保存）VPN 配置到系统，首次会弹系统授权框。
+    func installIfNeeded(checkProfile: Bool = true) async throws {
+        try preflight(checkProfile: checkProfile)
+        if manager == nil {
+            manager = NETunnelProviderManager()
+        }
+        guard let manager else {
+            throw NSError(domain: "OrbitVPN", code: 3,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "VPN 配置对象创建失败"])
+        }
+        // 每次都刷新协议配置并强制启用：旧实现只在
+        // 新建时设 isEnabled/provider，用户在系统设置
+        // 里关掉该 VPN、或自签换了 Bundle ID 后，
+        // 已保存配置处于禁用/指向旧扩展，start 只会
+        // 静默失败、界面无活动连接。
+        let proto = (manager.protocolConfiguration
+            as? NETunnelProviderProtocol)
+            ?? NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = Self.tunnelBundleID
+        proto.serverAddress = "Orbit"   // 展示用，非真实服务器
+        manager.protocolConfiguration = proto
+        manager.localizedDescription = "Orbit"
+        manager.isEnabled = true
         // 生效配置只解析一次：effectiveProfileText 含读共享
         // 存储 + 模块合并，SurgeParser 全量解析大配置不便宜，
         // 且本类在主线程，旧实现下面两个 apply 各解析一遍。
@@ -130,8 +236,29 @@ final class VPNManager: ObservableObject {
             SharedConfig.effectiveProfileText()).profile.general
         applyOnDemandRules(to: manager, general: general)
         applyGeneralNetworkOptions(to: manager, general: general)
-        try await manager?.saveToPreferences()
-        try await manager?.loadFromPreferences()
+        try await manager.saveToPreferences()
+        try await manager.loadFromPreferences()
+        // 保存后回读核验：系统拒绝/配置被禁用时
+        // 在这里明确报错，不等 start 静默失败。
+        let savedProvider = (manager.protocolConfiguration
+            as? NETunnelProviderProtocol)?
+            .providerBundleIdentifier
+        OrbitLog.feedback(.connection,
+            "VPN 配置已保存：provider=\(savedProvider ?? "无") "
+            + "enabled=\(manager.isEnabled) "
+            + "状态=\(manager.connection.status.rawValue)")
+        guard manager.isEnabled,
+              savedProvider == Self.tunnelBundleID else {
+            throw NSError(domain: "OrbitVPN", code: 4,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "VPN 配置保存后未启用或 provider 不匹配"
+                    + "（enabled=\(manager.isEnabled)，"
+                    + "provider=\(savedProvider ?? "无")，"
+                    + "期望 \(Self.tunnelBundleID)）："
+                    + "请确认自签时 Tunnel 扩展 Bundle ID "
+                    + "为 App Bundle ID + .tunnel。"])
+        }
+        updateStatus(manager.connection.status)
     }
 
     /// 把当前期望的 On Demand 状态写入 manager（不保存）。
@@ -217,7 +344,7 @@ final class VPNManager: ObservableObject {
         onDemandEnabled = enabled
         SharedConfig.saveOnDemandEnabled(enabled)
         do {
-            try await installIfNeeded()
+            try await installIfNeeded(checkProfile: false)
             lastError = nil
             logOnDemand(enabled)
         } catch {
@@ -236,24 +363,103 @@ final class VPNManager: ObservableObject {
         OrbitLog.feedback(.connection,
             isOn ? "用户点按断开连接（状态：\(statusText)）"
                  : "用户点按开启连接（状态：\(statusText)）")
+        // 等 init 的异步 load 完成再操作 manager，
+        // 防竞态把 start 打在旧/未保存配置上。
+        if !loaded { await load() }
+        connectGeneration += 1
+        let generation = connectGeneration
+        watchdogTask?.cancel()
+        watchdogTask = nil
         do {
             if isOn {
                 userRequestedStop = true
                 manager?.connection.stopVPNTunnel()
                 OrbitLog.feedback(.connection,
                                   "已请求系统断开隧道")
+                lastError = nil
             } else {
                 userRequestedStop = false
+                lastError = nil
                 try await installIfNeeded()
-                try manager?.connection.startVPNTunnel()
+                guard let manager else {
+                    throw NSError(domain: "OrbitVPN", code: 5,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "VPN 配置不存在，无法启动隧道"])
+                }
+                try manager.connection.startVPNTunnel()
                 OrbitLog.feedback(.connection,
                     "已请求系统启动隧道，等待连接…")
+                OrbitLog.flush()
+                startConnectWatchdog(generation: generation)
             }
-            lastError = nil
         } catch {
-            // 常见原因：无 NetworkExtension entitlement / 未付费开发者账号 / 用户拒绝授权。
-            lastError = "启停失败：\(error.localizedDescription)"
+            // 常见原因：无 NetworkExtension entitlement /
+            // 用户拒绝授权 / App Group 不匹配（自检已拦截）。
+            // 不再无条件清 lastError：失败原因必须留在
+            // 首页横幅，直到真正连上（updateStatus 清）。
+            lastError = "连接失败：\(error.localizedDescription)"
             OrbitLog.error(.connection, lastError ?? "")
+            OrbitLog.flush()
+        }
+    }
+
+    /// 连接看门狗：startVPNTunnel 同步成功不等于隧道
+    /// 起来。扩展被 jetsam 杀、签名不匹配、startTunnel
+    /// 回 error 时，状态可能从未进入 connecting 就回到
+    /// disconnected/invalid，旧 updateStatus 只报
+    /// connecting→disconnected 一种路径，用户只看到
+    /// 「没有活动连接」且无原因。看门狗在 3/8/20 秒
+    /// 复查真实状态并明确报错；连上由 updateStatus
+    /// 清横幅并取消看门狗。
+    private func startConnectWatchdog(generation: Int) {
+        watchdogTask = Task { @MainActor [weak self] in
+            let checkpoints: [UInt64] = [
+                3_000_000_000, 5_000_000_000, 12_000_000_000]
+            var elapsed = 0
+            for delay in checkpoints {
+                try? await Task.sleep(nanoseconds: delay)
+                elapsed += Int(delay / 1_000_000_000)
+                guard let self, !Task.isCancelled,
+                      generation == self.connectGeneration,
+                      !self.userRequestedStop else { return }
+                // 以系统真实状态为准，不信本地缓存。
+                if let live = self.manager?.connection.status {
+                    self.updateStatus(live)
+                }
+                switch self.status {
+                case .connected:
+                    return
+                case .connecting, .reasserting:
+                    if elapsed >= 20 {
+                        self.lastError =
+                            "连接超时：隧道 20 秒未建立，"
+                            + "扩展可能启动即被系统杀掉"
+                            + "（内存超限）或卡在启动。"
+                            + "请点「查看日志」导出日志反馈。"
+                        OrbitLog.error(.connection,
+                            self.lastError ?? "")
+                        OrbitLog.flush()
+                        return
+                    }
+                case .disconnected, .invalid, .disconnecting:
+                    if self.lastError == nil {
+                        self.lastError =
+                            "连接失败：系统未建立活动连接"
+                            + "（状态=\(self.statusText)）。"
+                            + "常见原因：自签的 Tunnel 扩展"
+                            + "Bundle ID/App Group 不匹配、"
+                            + "扩展内存超限被杀、配置错误。"
+                            + "请点「查看日志」导出日志反馈。"
+                    }
+                    OrbitLog.error(.connection,
+                        "看门狗：启动后 \(elapsed) 秒仍无活动连接，"
+                        + "状态=\(self.statusText)")
+                    OrbitLog.flush()
+                    return
+                @unknown default:
+                    return
+                }
+            }
         }
     }
 }

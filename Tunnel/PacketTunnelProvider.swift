@@ -117,6 +117,77 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
+        // completion 只回一次：多路径（本地代理启动失败/
+        // 网络设置回调）重复调用会让系统状态机错乱。
+        var finished = false
+        let finish: (Error?) -> Void = { error in
+            guard !finished else { return }
+            finished = true
+            if let error {
+                OrbitLog.error(.system,
+                    "隧道启动失败回传系统："
+                    + error.localizedDescription)
+            }
+            OrbitLog.flush()
+            completionHandler(error)
+        }
+        // 第一行先落盘：扩展若在引擎加载期被 jetsam
+        // 杀/崩溃，日志里至少有「进程起来过」这条，
+        // 能区分「扩展根本没被拉起（签名/provider
+        // 问题）」与「起来后死掉（内存/配置问题）」。
+        // 旧实现第一条日志在 makeEngine 之后，死在
+        // 加载期时日志一片空白，用户无从反馈。
+        OrbitLog.feedback(.system,
+            "隧道扩展进程已启动，开始自检"
+            + String(format: "（内存 %.1fMB）",
+                     MemoryGuard.footprintMB()))
+        OrbitLog.flush()
+        // 启动自检：App Group 容器不可用 = 读不到
+        // 配置/写不了日志，直接回 error 给系统，
+        // App 侧看门狗会把原因显示到首页横幅。
+        guard SharedConfig.containerURL != nil else {
+            finish(NSError(domain: "OrbitTunnel", code: 1,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "App Group 共享容器不可用"
+                    + "（\(SharedConfig.appGroup)）："
+                    + "Tunnel 扩展 entitlement 与 App 不一致"]))
+            return
+        }
+        let profileText = SharedConfig.effectiveProfileText()
+        guard !profileText.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty else {
+            finish(NSError(domain: "OrbitTunnel", code: 2,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "配置为空，隧道无内容可运行"]))
+            return
+        }
+        do {
+            let check = SurgeParser.parse(profileText)
+            let errors = check.issues
+                .filter { $0.level == .error }
+            OrbitLog.feedback(.system,
+                "隧道自检：配置 \(profileText.utf8.count) 字节，"
+                + "\(check.profile.proxies.count) 节点 "
+                + "\(check.profile.groups.count) 组 "
+                + "\(check.profile.rules.count) 规则，"
+                + "校验错误 \(errors.count) 条，"
+                + "tun2socks 编译="
+                + "\(Tun2SocksBridge.isCompiledIn ? "是" : "否")")
+            for issue in errors.prefix(5) {
+                OrbitLog.error(.profile,
+                    "配置校验错误 第\(issue.line)行："
+                    + issue.message)
+            }
+            let missing = BundledData.Resource.allCases
+                .filter { BundledData.url(for: $0) == nil }
+            if !missing.isEmpty {
+                OrbitLog.warn(.system,
+                    "内置数据缺失："
+                    + missing.map(\.fileName)
+                        .joined(separator: ", "))
+            }
+        }
+        OrbitLog.flush()
         // 连接前完整性校验点（签名/白名单/调试器/注入/越狱）：
         // 只记录与提示，永不拦截连接，避免误伤自签导致断网；
         // 白名单不匹配时限制的是 App 内导入类敏感功能。
@@ -157,62 +228,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // 启动失败统一清理已启动组件/任务/监听，
             // 不留半启动状态（内存监控、通知观察等）。
             cleanupAfterStartFailure()
-            completionHandler(error); return
+            finish(error); return
         }
-        server.prepareMITMCAIfNeeded()
-        let socks5 = Socks5Server(engine: engine)
-        socks5.startIfEnabled()
-        socks5Server = socks5
-        // [MTProto] 内置服务端：本机 Telegram 客户端连入，
-        // 经规则决策转发到 DC（PROTOCOL,MTProto 可命中）。
-        let mtproto = MTProtoServer(engine: engine)
-        mtproto.startIfConfigured()
-        mtprotoServer = mtproto
-        // 本地 HTTP API（[General] http-api = key@127.0.0.1:port）。
-        // http-api-tls=true 时以 MITM CA 为 127.0.0.1 签发
-        // 的叶子证书做 TLS 监听；identity 签发失败则不
-        // 启动 API（不降级明文冒充 TLS）。
-        if let api = LocalAPIServer.parse(
-            engine.profile.general["http-api"]
-                ?? engine.profile.general[
-                    "external-controller-access"]) {
-            var tlsIdentity: sec_identity_t?
-            var tlsFailed = false
-            if engine.profile.generalBool("http-api-tls") {
-                let caStore = MITMCAStore()
-                caStore.configure(profile: engine.profile,
-                                  mitm: engine.profile.mitm)
-                do {
-                    tlsIdentity = try caStore.leafIdentity(
-                        forHost: "127.0.0.1")
-                } catch {
-                    tlsFailed = true
-                    OrbitLog.error(.system,
-                        "http-api-tls 证书签发失败，本地 API "
-                        + "未启动（不降级明文）：\(error)")
-                }
-            }
-            if !tlsFailed {
-                let apiServer = LocalAPIServer(
-                    profile: engine.profile, ruleEngine: engine,
-                    key: api.key, tlsIdentity: tlsIdentity)
-                do {
-                    try apiServer.start(port: api.port)
-                    localAPIServer = apiServer
-                    OrbitLog.info(.system,
-                        "本地 HTTP API 已启动 "
-                        + "\(apiServer.usesTLS ? "https" : "http")"
-                        + "://127.0.0.1:\(api.port)")
-                } catch {
-                    OrbitLog.error(.system,
-                        "本地 HTTP API 启动失败：\(error)")
-                }
-            }
-        } else if engine.profile.general["http-api"] != nil {
-            OrbitLog.warn(.profile,
-                "http-api 配置无效（需 key@127.0.0.1:port），未启动")
-        }
-
         // DNS 服务 + UDP 中继 + 包泵：先建好并持有，网络设置生效后
         // 再启动包泵读包（见下方回调），失败则一并清理。
         let dnsService = DNSService(engine: engine)
@@ -235,7 +252,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                   tcpBridge: bridge)
         self.dnsService = dnsService
         self.tcpBridge = bridge
-        startLocalAPIRPC(engine: engine)
         packetPump = pump
 
         let settings = NEPacketTunnelNetworkSettings(
@@ -381,19 +397,94 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "hide-vpn-icon：iOS 无公开 API 隐藏 VPN 图标，已忽略")
         }
 
+        OrbitLog.feedback(.system,
+            "提交隧道网络设置：includedRoutes="
+            + "\(ipv4.includedRoutes?.count ?? 0) "
+            + "excludedRoutes=\(ipv4.excludedRoutes?.count ?? 0) "
+            + "DNS=\(dnsServers) MTU=1500 "
+            + "系统代理=\(settings.proxySettings != nil ? "127.0.0.1:\(Self.localProxyPort)" : "关")")
+        OrbitLog.flush()
         setTunnelNetworkSettings(settings) { [weak self] error in
             if let error {
                 OrbitLog.error(.system, "设置隧道网络失败：\(error)")
                 self?.cleanupAfterStartFailure()
             } else {
-                OrbitLog.info(.system,
+                OrbitLog.feedback(.system,
                     "隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
                 MemoryGuard.logFootprint(context: "隧道连接后")
                 pump.start()
+                // 辅助服务（SOCKS5/MTProto/HTTP API/RPC/
+                // MITM CA）等网络设置成功后再起：它们不
+                // 决定隧道能否建立，放在 completion 前
+                // 只会抬高启动内存峰值与超时风险，失败
+                // 也曾被吞在启动路径里无从定位。
+                self?.startAuxiliaryServers(
+                    engine: engine, server: server)
                 self?.startLatencyLoop(engine: engine)
             }
-            completionHandler(error)
+            finish(error)
         }
+    }
+
+    /// 辅助服务启动（隧道已建立后调用）：任一失败
+    /// 只记日志，不影响已建立的隧道。
+    private func startAuxiliaryServers(
+        engine: RuleEngine, server: LocalProxyServer) {
+        server.prepareMITMCAIfNeeded()
+        let socks5 = Socks5Server(engine: engine)
+        socks5.startIfEnabled()
+        socks5Server = socks5
+        // [MTProto] 内置服务端：本机 Telegram 客户端连入，
+        // 经规则决策转发到 DC（PROTOCOL,MTProto 可命中）。
+        let mtproto = MTProtoServer(engine: engine)
+        mtproto.startIfConfigured()
+        mtprotoServer = mtproto
+        // 本地 HTTP API（[General] http-api = key@127.0.0.1:port）。
+        // http-api-tls=true 时以 MITM CA 为 127.0.0.1 签发
+        // 的叶子证书做 TLS 监听；identity 签发失败则不
+        // 启动 API（不降级明文冒充 TLS）。
+        if let api = LocalAPIServer.parse(
+            engine.profile.general["http-api"]
+                ?? engine.profile.general[
+                    "external-controller-access"]) {
+            var tlsIdentity: sec_identity_t?
+            var tlsFailed = false
+            if engine.profile.generalBool("http-api-tls") {
+                let caStore = MITMCAStore()
+                caStore.configure(profile: engine.profile,
+                                  mitm: engine.profile.mitm)
+                do {
+                    tlsIdentity = try caStore.leafIdentity(
+                        forHost: "127.0.0.1")
+                } catch {
+                    tlsFailed = true
+                    OrbitLog.error(.system,
+                        "http-api-tls 证书签发失败，本地 API "
+                        + "未启动（不降级明文）：\(error)")
+                }
+            }
+            if !tlsFailed {
+                let apiServer = LocalAPIServer(
+                    profile: engine.profile, ruleEngine: engine,
+                    key: api.key, tlsIdentity: tlsIdentity)
+                do {
+                    try apiServer.start(port: api.port)
+                    localAPIServer = apiServer
+                    OrbitLog.info(.system,
+                        "本地 HTTP API 已启动 "
+                        + "\(apiServer.usesTLS ? "https" : "http")"
+                        + "://127.0.0.1:\(api.port)")
+                } catch {
+                    OrbitLog.error(.system,
+                        "本地 HTTP API 启动失败：\(error)")
+                }
+            }
+        } else if engine.profile.general["http-api"] != nil {
+            OrbitLog.warn(.profile,
+                "http-api 配置无效（需 key@127.0.0.1:port），未启动")
+        }
+
+        startLocalAPIRPC(engine: engine)
     }
 
     /// 启动失败统一清理：停全部已启动组件与后台任务、

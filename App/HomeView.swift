@@ -324,6 +324,12 @@ struct HomeView: View {
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+            // 无节点时点连接的失败原因也必须可见：
+            // 此前横幅只在有节点分支，引导页点连接
+            // 失败后界面毫无变化。
+            if let error = vpn.lastError {
+                errorBanner(error)
+            }
             OrbitAddProfileButton { showAddProfile = true }
             Button { showSubscriptionImport = true } label: {
                 Label("订阅导入", systemImage: "arrow.down.circle")
