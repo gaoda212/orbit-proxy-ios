@@ -44,6 +44,22 @@ struct OverrideLayerView: View {
                                    tint: .purple)
             }
             Section {
+                LabeledContent("我的修改",
+                               value: "规则 \(layer.rules.count) · 节点 \(layer.proxies.count) · 组 \(layer.groups.count)")
+                Text("这一层单独存储，订阅更新不会覆盖；清除后恢复订阅原文。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("清除我的修改", role: .destructive) {
+                    layer = OverrideLayer()
+                    OverrideStore.save(layer)
+                    loadedLayer = layer
+                    saved = true
+                }
+            } header: {
+                OrbitSectionHeader(title: "订阅叠加修改层",
+                                   systemImage: "square.stack.3d.up.fill",
+                                   tint: .purple)
+            }
+            Section {
                 Button(saved && !isDirty ? "已保存" : "保存覆盖层") {
                     OverrideStore.save(layer)
                     loadedLayer = layer

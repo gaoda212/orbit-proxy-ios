@@ -1,0 +1,492 @@
+import SwiftUI
+
+/// Reka 逻辑补齐页面：零配置工具箱、故障排查、
+/// 懒人模板、导入校验、MITM 安全默认。
+/// UI 按 Orbit 自己思路（Apple 原生 + 液态玻璃），
+/// 入口一级显眼、层级 ≤2。
+
+// MARK: - 零配置工具箱
+
+struct ZeroConfigToolboxView: View {
+    var body: some View {
+        List {
+            Section {
+                Text("不用连 VPN、没配置也能用，全部走系统网络。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section {
+                link("网络诊断", "一键体检：DNS、出口、延迟",
+                     "stethoscope", .pink) { DiagnosticsView() }
+                link("测速", "下载带宽（Cloudflare）",
+                     "speedometer", .orange) { SpeedTestToolView() }
+                link("Ping / Traceroute", "TCP 延迟与路径近似",
+                     "point.3.connected.trianglepath.dotted",
+                     .indigo) { PingToolView() }
+                link("DNS 查询", "任意记录类型、任意解析器",
+                     "magnifyingglass", .teal) { DNSQueryToolView() }
+                link("端口扫描", "看目标主机开了哪些端口",
+                     "door.left.hand.open", .blue) { PortScanToolView() }
+                link("局域网扫描", "扫本机网段在线设备",
+                     "wifi.router", .green) { LANScanToolView() }
+                link("证书检查", "目标站 TLS 证书链与信任状态",
+                     "lock.shield", .purple) { CertToolView() }
+                link("泄漏检测", "DNS 出口与 NAT 类型",
+                     "drop", .cyan) { DiagnosticsView() }
+                link("WHOIS", "域名注册信息",
+                     "person.text.rectangle", .brown) { WhoisToolView() }
+            } header: {
+                OrbitSectionHeader(title: "零配置工具",
+                                   systemImage: "wrench.and.screwdriver.fill",
+                                   tint: .orange)
+            }
+            Section {
+                link("故障排查", "按症状查：连不上、某 App 不通、DNS 异常…",
+                     "cross.case.fill", .red) { TroubleshootView() }
+            }
+        }
+        .orbitListStyle(accent: .orange)
+        .navigationTitle("零配置工具箱")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+    private func link<V: View>(_ title: String, _ subtitle: String,
+                               _ icon: String, _ tint: Color,
+                               @ViewBuilder dest: () -> V) -> some View {
+        NavigationLink { dest() } label: {
+            OrbitDirectoryRow(title: title, subtitle: subtitle,
+                              systemImage: icon, tint: tint)
+        }
+    }
+}
+
+private struct ToolScaffold<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+    var body: some View {
+        Form { content }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct SpeedTestToolView: View {
+    @State private var result = ""
+    @State private var running = false
+    var body: some View {
+        ToolScaffold(title: "测速") {
+            Section {
+                Button(running ? "测速中…" : "开始测速") {
+                    running = true
+                    Task {
+                        if let r = await ZeroConfigProbe.downloadSpeed() {
+                            result = String(
+                                format: "%.1f Mbps（下载 %.1f MB，用时 %.1f 秒）",
+                                r.megabitsPerSecond,
+                                Double(r.bytes) / 1_000_000, r.seconds)
+                        } else { result = "测速失败，检查网络后重试" }
+                        running = false
+                    }
+                }.disabled(running)
+                if !result.isEmpty { Text(result) }
+            } footer: {
+                Text("经 Cloudflare 下载 10MB 测算；连着 VPN 时测的是隧道出口速度。")
+            }
+        }
+    }
+}
+
+struct PingToolView: View {
+    @State private var host = "www.google.com"
+    @State private var output = ""
+    @State private var running = false
+    var body: some View {
+        ToolScaffold(title: "Ping / Traceroute") {
+            Section {
+                TextField("主机名或 IP", text: $host)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("Ping（TCP 443，4 次）") { run(trace: false) }
+                    .disabled(running || host.isEmpty)
+                Button("Traceroute") { run(trace: true) }
+                    .disabled(running || host.isEmpty)
+                if !output.isEmpty {
+                    Text(output).font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+            } footer: {
+                Text("iOS 无 ICMP 权限，用 TCP 连接测延迟。")
+            }
+        }
+    }
+    private func run(trace: Bool) {
+        running = true; output = "运行中…"
+        Task {
+            if trace {
+                output = await ZeroConfigProbe.traceroute(host: host)
+                    .joined(separator: "\n")
+            } else {
+                var lines: [String] = []
+                for i in 1...4 {
+                    let r = await ZeroConfigProbe.tcpPing(host: host)
+                    lines.append(r.milliseconds.map {
+                        "#\(i) \($0) ms" } ?? "#\(i) 超时")
+                }
+                output = lines.joined(separator: "\n")
+            }
+            running = false
+        }
+    }
+}
+
+struct DNSQueryToolView: View {
+    @State private var domain = "www.google.com"
+    @State private var server = "223.5.5.5"
+    @State private var type = "A"
+    @State private var output = ""
+    @State private var running = false
+    private let types: [(String, UInt16)] = [
+        ("A", 1), ("AAAA", 28), ("CNAME", 5), ("MX", 15),
+        ("TXT", 16), ("NS", 2), ("SOA", 6), ("HTTPS", 65)]
+    var body: some View {
+        ToolScaffold(title: "DNS 查询") {
+            Section {
+                TextField("域名", text: $domain)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Picker("记录类型", selection: $type) {
+                    ForEach(types, id: \.0) { Text($0.0).tag($0.0) }
+                }
+                Picker("解析器", selection: $server) {
+                    Text("223.5.5.5 阿里").tag("223.5.5.5")
+                    Text("119.29.29.29 腾讯").tag("119.29.29.29")
+                    Text("8.8.8.8 Google").tag("8.8.8.8")
+                    Text("1.1.1.1 Cloudflare").tag("1.1.1.1")
+                }
+                Button("查询") {
+                    running = true
+                    Task {
+                        let t = types.first { $0.0 == type }?.1 ?? 1
+                        if let r = await ZeroConfigProbe.dnsQuery(
+                            domain: domain, type: t, server: server) {
+                            output = r.text + "\n（\(r.milliseconds) ms）"
+                        } else { output = "查询失败或超时" }
+                        running = false
+                    }
+                }.disabled(running || domain.isEmpty)
+                if !output.isEmpty {
+                    Text(output).font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+}
+
+struct PortScanToolView: View {
+    @State private var host = "192.168.1.1"
+    @State private var output = ""
+    @State private var running = false
+    var body: some View {
+        ToolScaffold(title: "端口扫描") {
+            Section {
+                TextField("主机名或 IP", text: $host)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("扫描常用端口") {
+                    running = true; output = "扫描中…"
+                    Task {
+                        let ports: [UInt16] = [21, 22, 23, 53, 80,
+                            443, 445, 3389, 5353, 8080, 8443, 9100]
+                        let open = await ZeroConfigProbe.scanPorts(
+                            host: host, ports: ports)
+                        output = open.isEmpty
+                            ? "常用端口均未开放（或被防火墙拦截）"
+                            : "开放端口：" + open.map(String.init)
+                                .joined(separator: ", ")
+                        running = false
+                    }
+                }.disabled(running || host.isEmpty)
+                if !output.isEmpty { Text(output) }
+            }
+        }
+    }
+}
+
+struct LANScanToolView: View {
+    @State private var prefix = "192.168.1"
+    @State private var output = ""
+    @State private var running = false
+    var body: some View {
+        ToolScaffold(title: "局域网扫描") {
+            Section {
+                TextField("网段前缀（如 192.168.5）", text: $prefix)
+                    .autocorrectionDisabled()
+                    .keyboardType(.numbersAndPunctuation)
+                Button("开始扫描") {
+                    running = true; output = "扫描中，约需半分钟…"
+                    Task {
+                        let found = await ZeroConfigProbe.scanLAN(
+                            basePrefix: prefix)
+                        output = found.isEmpty
+                            ? "没扫到设备，确认网段前缀和 Wi-Fi"
+                            : found.joined(separator: "\n")
+                        running = false
+                    }
+                }.disabled(running || prefix.isEmpty)
+                if !output.isEmpty {
+                    Text(output).font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+            } footer: {
+                Text("扫 /24 网段的 80/443/22/53 端口。")
+            }
+        }
+    }
+}
+
+struct CertToolView: View {
+    @State private var host = "www.google.com"
+    @State private var output = ""
+    @State private var running = false
+    var body: some View {
+        ToolScaffold(title: "证书检查") {
+            Section {
+                TextField("主机名", text: $host)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("检查证书") {
+                    running = true
+                    Task {
+                        if let info = await ZeroConfigProbe
+                            .checkCertificate(host: host) {
+                            output = info.summary + "\n信任状态："
+                                + (info.trusted ? "系统信任" : "不信任/异常")
+                        } else { output = "连接失败，拿不到证书" }
+                        running = false
+                    }
+                }.disabled(running || host.isEmpty)
+                if !output.isEmpty { Text(output) }
+            }
+        }
+    }
+}
+
+struct WhoisToolView: View {
+    @State private var domain = "example.com"
+    @State private var output = ""
+    @State private var running = false
+    var body: some View {
+        ToolScaffold(title: "WHOIS") {
+            Section {
+                TextField("域名", text: $domain)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("查询") {
+                    running = true; output = "查询中…"
+                    Task {
+                        output = await ZeroConfigProbe.whois(
+                            domain: domain) ?? "查询失败"
+                        running = false
+                    }
+                }.disabled(running || domain.isEmpty)
+                if !output.isEmpty {
+                    Text(output).font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 故障排查（按症状）
+
+struct TroubleshootView: View {
+    var body: some View {
+        List {
+            ForEach(TroubleshootCatalog.all) { entry in
+                NavigationLink {
+                    List {
+                        Section {
+                            ForEach(entry.checks, id: \.self) { check in
+                                Label(check, systemImage: "checkmark.circle")
+                            }
+                        } header: {
+                            OrbitSectionHeader(title: "检查清单",
+                                               systemImage: "list.bullet",
+                                               tint: .red)
+                        }
+                        Section {
+                            Text(entry.toolHint)
+                                .foregroundStyle(.secondary)
+                        } header: {
+                            OrbitSectionHeader(title: "去哪查",
+                                               systemImage: "wrench.and.screwdriver",
+                                               tint: .orange)
+                        }
+                    }
+                    .orbitListStyle(accent: .red)
+                    .navigationTitle(entry.symptom)
+                    .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    OrbitDirectoryRow(title: entry.symptom,
+                                      subtitle: entry.toolHint,
+                                      systemImage: "cross.case.fill",
+                                      tint: .red)
+                }
+            }
+        }
+        .orbitListStyle(accent: .red)
+        .navigationTitle("故障排查")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 懒人模板 + 导入校验
+
+struct TemplatePickerView: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        List {
+            ForEach(ProfileTemplates.all) { template in
+                Button {
+                    state.createProfile(name: template.name,
+                                        text: template.text)
+                    dismiss()
+                } label: {
+                    OrbitDirectoryRow(title: template.name,
+                                      subtitle: template.subtitle,
+                                      systemImage: "doc.badge.plus",
+                                      tint: .teal)
+                }
+            }
+            Section {
+                Text("模板生成后在配置页改节点即可；导入整份配置前可用下方校验先查行号错误。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .orbitListStyle(accent: .teal)
+        .navigationTitle("懒人模板")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct ImportValidateView: View {
+    @State private var text = ""
+    @State private var issues: [ImportIssue] = []
+    @State private var checked = false
+    var body: some View {
+        Form {
+            Section {
+                TextEditor(text: $text)
+                    .frame(minHeight: 180)
+                    .font(.footnote.monospaced())
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("校验") {
+                    issues = ImportValidator.validate(text: text)
+                    checked = true
+                }.disabled(text.isEmpty)
+            } header: {
+                OrbitSectionHeader(title: "粘贴配置文本",
+                                   systemImage: "doc.text.magnifyingglass",
+                                   tint: .indigo)
+            }
+            if checked {
+                Section {
+                    if issues.isEmpty {
+                        Label("没发现明显错误，可以导入",
+                              systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    } else {
+                        ForEach(issues) { issue in
+                            Label(
+                                (issue.line > 0
+                                 ? "第 \(issue.line) 行：" : "")
+                                    + issue.message,
+                                systemImage: issue.severity == "error"
+                                    ? "xmark.circle.fill"
+                                    : "exclamationmark.triangle.fill")
+                                .foregroundStyle(
+                                    issue.severity == "error"
+                                        ? .red : .orange)
+                                .font(.subheadline)
+                        }
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "校验结果",
+                                       systemImage: "list.bullet.clipboard",
+                                       tint: .indigo)
+                }
+            }
+        }
+        .navigationTitle("导入前校验")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - MITM 安全默认
+
+struct MITMSafetyView: View {
+    @EnvironmentObject var state: AppState
+    @State private var whitelist = ""
+    @State private var message = ""
+    var body: some View {
+        Form {
+            Section {
+                Text("默认只解密白名单主机，银行/支付/账号类自动排除，正文默认不录制。常驻捕获与一次性抓包在捕获设置里分开开关。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                TextField("白名单主机（逗号分隔，如 *.example.com）",
+                          text: $whitelist)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("写入安全默认到当前配置") {
+                    let hosts = whitelist.split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    let section = MITMSafety.safeSectionText(
+                        whitelist: hosts)
+                    state.replaceProfileText(
+                        state.profileText + "\n\n" + section,
+                        snapshotLabel: "MITM 安全默认")
+                    message = "已追加 [MITM] 安全默认段（敏感主机已排除、正文不录制）。重启隧道生效。"
+                }
+                if !message.isEmpty {
+                    Text(message).font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                OrbitSectionHeader(title: "MITM 安全默认",
+                                   systemImage: "lock.shield.fill",
+                                   tint: .purple)
+            }
+        }
+        .navigationTitle("MITM 安全")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 规则评估统计
+
+struct RuleEvalStatsView: View {
+    @EnvironmentObject var traffic: TrafficState
+    var body: some View {
+        let stats = RuleEvalStats.aggregate(records: traffic.records)
+        List {
+            if stats.isEmpty {
+                Text("暂无请求记录，连上 VPN 用一会儿再来。")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(stats) { stat in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(stat.rule).font(.footnote.monospaced())
+                        .lineLimit(2)
+                    Text("命中 \(stat.hits) 次 · 失败 \(stat.failures) 次")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .orbitListStyle(accent: .indigo)
+        .navigationTitle("规则评估统计")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}

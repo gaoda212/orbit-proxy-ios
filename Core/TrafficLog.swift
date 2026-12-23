@@ -134,6 +134,10 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
     /// 命中规则带 always-capture 参数（强制记录，
     /// 见 CaptureFilterSettings）。
     public var alwaysCapture: Bool?
+    /// 请求可解释性字段（旧记录为 nil，详情页标注未记录）。
+    public var dnsResult: String?
+    public var failureReason: String?
+    public var durationMs: Int?
 
     public init(time: Date = Date(), host: String, port: Int, rule: String,
                 policy: String, upload: Int64 = 0, download: Int64 = 0,
@@ -145,7 +149,10 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
                 rulePolicy: String? = nil,
                 policyChain: [String]? = nil,
                 outboundKind: String? = nil,
-                alwaysCapture: Bool? = nil) {
+                alwaysCapture: Bool? = nil,
+                dnsResult: String? = nil,
+                failureReason: String? = nil,
+                durationMs: Int? = nil) {
         self.time = time; self.host = host; self.port = port; self.rule = rule
         self.policy = policy; self.upload = upload; self.download = download
         self.failed = failed
@@ -167,6 +174,10 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
             String($0.prefix(64))
         }
         self.alwaysCapture = alwaysCapture
+        self.dnsResult = dnsResult.map { String($0.prefix(256)) }
+        self.failureReason = failureReason.map {
+            String($0.prefix(256)) }
+        self.durationMs = durationMs
     }
 
     /// 是否带记录时精确字段（详情页优先用、footer

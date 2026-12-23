@@ -541,9 +541,14 @@ final class AppState: ObservableObject {
     }
 
     func createProfile(name: String) {
+        createProfile(name: name, text: SampleProfile.text)
+    }
+
+    /// 懒人模板一键生成：以模板文本新建配置并切换。
+    func createProfile(name: String, text: String) {
         let created = library.add(
             name: Self.sanitizedProfileName(name),
-            text: SampleProfile.text)
+            text: text)
         activeProfileID = library.activeID
         profiles = library.profiles
         SharedConfig.saveProfileLibrary(library)
@@ -591,8 +596,11 @@ final class AppState: ObservableObject {
                       arguments: [String: String] = [:]) -> String {
         if let block = IntegrityGuard.sensitiveBlockReason(
             action: "模块导入") { return block }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "请先粘贴模块内容或拉取模块链接。" }
+        let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTrimmed.isEmpty else { return "请先粘贴模块内容或拉取模块链接。" }
+        // QX/Loon 模块先转换再安装（Surge 原样）。
+        let trimmed = ForeignModuleConverter.convertToSurgeModule(
+            text: rawTrimmed, fallbackName: "转换模块")
         let metadata = ModuleImporter.parseMetadata(trimmed)
         let name = Self.sanitizedProfileName(
             metadata.name ?? "", fallback: "未命名模块")

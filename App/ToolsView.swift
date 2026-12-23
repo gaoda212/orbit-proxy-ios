@@ -13,6 +13,36 @@ struct ToolsView: View {
         NavigationStack {
             List {
                 Section {
+                    NavigationLink { ZeroConfigToolboxView() } label: {
+                        toolLabel("零配置工具箱",
+                                  subtitle: "没连 VPN 也能诊断、测速、查 DNS",
+                                  systemImage: "wrench.and.screwdriver.fill",
+                                  tint: .orange)
+                    }
+                    NavigationLink { TroubleshootView() } label: {
+                        toolLabel("故障排查",
+                                  subtitle: "按症状查：连不上、某 App 不通…",
+                                  systemImage: "cross.case.fill",
+                                  tint: .red)
+                    }
+                    NavigationLink { RuleEvalStatsView() } label: {
+                        toolLabel("规则评估统计",
+                                  subtitle: "哪条规则命中最多、失败多少",
+                                  systemImage: "chart.bar.doc.horizontal",
+                                  tint: .indigo)
+                    }
+                    NavigationLink { MITMSafetyView() } label: {
+                        toolLabel("MITM 安全",
+                                  subtitle: "只解密白名单，敏感类默认排除",
+                                  systemImage: "lock.shield.fill",
+                                  tint: .purple)
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "先来这里",
+                                       systemImage: "sparkles",
+                                       tint: .orange)
+                }
+                Section {
                     NavigationLink {
                         LogView(initialSegment: 0,
                                 embedded: true,

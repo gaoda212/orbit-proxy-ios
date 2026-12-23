@@ -54,7 +54,7 @@ struct AddProfileView: View {
             ScrollView {
                 VStack(alignment: .leading,
                        spacing: OrbitTheme.pageSpacing) {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: OrbitTheme.tightSpacing) {
                         Text("添加配置")
                             .font(.system(size: 28, weight: .bold))
                         Text("选一种方式把节点和规则带进来，之后在「策略」页切换节点。")
@@ -99,6 +99,50 @@ struct AddProfileView: View {
                             "\(option.title)，\(option.subtitle)")
                     }
                 }
+                    NavigationLink { TemplatePickerView() } label: {
+                        HStack(spacing: 14) {
+                            OrbitIconBadge(
+                                systemImage: "doc.badge.plus",
+                                tint: .teal, size: 48)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("懒人模板").font(.headline)
+                                    .foregroundStyle(.primary)
+                                Text("一键生成可用配置：全直连抓包 / 规则分流 / 回内网")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(OrbitTheme.pageMargin)
+                        .frame(maxWidth: .infinity, minHeight: 76,
+                               alignment: .leading)
+                        .orbitCard(radius: OrbitTheme.heroRadius)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink { ImportValidateView() } label: {
+                        HStack(spacing: 14) {
+                            OrbitIconBadge(
+                                systemImage: "doc.text.magnifyingglass",
+                                tint: .indigo, size: 48)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("导入前校验").font(.headline)
+                                    .foregroundStyle(.primary)
+                                Text("先查哪一行错，再导入")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(OrbitTheme.pageMargin)
+                        .frame(maxWidth: .infinity, minHeight: 76,
+                               alignment: .leading)
+                        .orbitCard(radius: OrbitTheme.heroRadius)
+                    }
+                    .buttonStyle(.plain)
                 .padding(.horizontal, OrbitTheme.pageMargin)
                 .padding(.top, 8)
                 .padding(.bottom, 24)

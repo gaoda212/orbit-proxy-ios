@@ -1022,6 +1022,27 @@ struct TrafficRecordDetailView: View {
                                        systemImage: "chart.bar.fill",
                                        tint: OrbitTheme.download)
                 }
+                Section {
+                    LabeledContent("命中规则", value: record.rule)
+                    LabeledContent("策略链",
+                                   value: detail.policyChain
+                                       .joined(separator: " → "))
+                    LabeledContent("最终节点", value: record.policy)
+                    LabeledContent("DNS 结果",
+                                   value: record.dnsResult ?? "未记录")
+                    LabeledContent("耗时",
+                                   value: record.durationMs.map {
+                                       "\($0) ms" } ?? "未记录")
+                    if record.failed {
+                        LabeledContent("失败原因",
+                                       value: record.failureReason
+                                           ?? "未记录，去日志本看错误")
+                    }
+                } header: {
+                    OrbitSectionHeader(title: "为什么走这里",
+                                       systemImage: "questionmark.circle.fill",
+                                       tint: .indigo)
+                }
                 if let preview = record.requestBodyPreview,
                    !preview.isEmpty {
                     bodyPreviewSection(title: "请求 Body 预览",
