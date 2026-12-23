@@ -129,8 +129,10 @@ extension View {
     }
 
     /// 次按钮：整行、等高 44、普通液态玻璃 + 主题色字。
-    func orbitSecondaryButton() -> some View {
-        modifier(OrbitFullWidthButton(prominent: false))
+    /// 与主按钮并排时传 height: primaryHeight 对齐等高
+    /// （如配置页「添加配置 / 编辑配置」双按钮行）。
+    func orbitSecondaryButton(height: CGFloat? = nil) -> some View {
+        modifier(OrbitFullWidthButton(prominent: false, height: height))
     }
 
     /// 胶囊菜单标签：与 OrbitCapsuleButton 同尺寸（高 32、
@@ -159,6 +161,7 @@ extension View {
 /// （.plain 样式本身不处理禁用外观）。
 private struct OrbitFullWidthButton: ViewModifier {
     let prominent: Bool
+    var height: CGFloat? = nil
     @Environment(\.isEnabled) private var isEnabled
 
     func body(content: Content) -> some View {
@@ -166,9 +169,9 @@ private struct OrbitFullWidthButton: ViewModifier {
             .font(.body.weight(.semibold))
             .lineLimit(1)
             .frame(maxWidth: .infinity,
-                   minHeight: prominent
+                   minHeight: height ?? (prominent
                        ? OrbitButtonMetrics.primaryHeight
-                       : OrbitButtonMetrics.secondaryHeight)
+                       : OrbitButtonMetrics.secondaryHeight))
             .foregroundStyle(prominent ? Color.white
                                        : OrbitTheme.accent)
             .liquidGlassRounded(

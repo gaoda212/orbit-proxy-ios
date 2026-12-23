@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 import UIKit
 
 /// 配置页菜单（每功能一个主入口，入口名 = 目标页标题）：
+/// 顶部「添加配置 / 编辑配置」双大按钮（编辑直达文本
+/// 编辑器，配置库行长按/左滑亦可直达）>
 /// 当前配置摘要/校验报告 >
 /// 配置库（配置切换/模块开关/版本快照，子标题分段）>
 /// 内容编辑（目录行：策略/规则/脚本/重写/域名映射/
@@ -41,6 +43,9 @@ struct ProfileView: View {
     @State private var showAddProfile = false
     @State private var pendingAddAction: AddProfileAction?
     @State private var showQRImport = false
+    /// 配置库行内「编辑配置」直达文本编辑器：非当前配置
+    /// 先切换为当前（编辑器只编当前配置）再 push。
+    @State private var editingProfileID: String?
 
     private var activeProfileName: String {
         state.profiles.first { $0.id == state.activeProfileID }?.name ?? "当前配置"
@@ -248,10 +253,11 @@ struct ProfileView: View {
 
     // MARK: - 添加配置（一级大按钮）
 
-    /// 配置页第一眼就是「添加配置」大按钮（学 AsteriskBOX
-    /// 仪表盘主操作前置）：点开五选一卡片直达订阅/扫码/
-    /// URL/文件/新建，不再藏进「导入导出」二级页。
-    /// 无节点时先给空状态说明 + 同一个大按钮。
+    /// 配置页第一眼就是「添加配置 / 编辑配置」双大按钮：
+    /// 添加点开五选一卡片直达订阅/扫码/URL/文件/新建；
+    /// 编辑直达当前配置的文本编辑器（真机反馈入口藏在
+    /// 「内容编辑」二级目录里找不到，故提升到一级并排）。
+    /// 无节点时先给空状态说明 + 同一对按钮。
     private var addProfileSection: some View {
         Section {
             if state.profile.proxies.isEmpty {
@@ -261,25 +267,40 @@ struct ProfileView: View {
                         tint: .blue, size: 48)
                     Text("还没有节点").font(.headline)
                     Text("添加一份配置后即可在首页连接、"
-                         + "在「策略」页切换节点。")
+                         + "在「策略」页切换节点；"
+                         + "已有配置可直接编辑原文。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                    OrbitAddProfileButton {
-                        showAddProfile = true
-                    }
+                    topActionButtons
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             } else {
-                OrbitAddProfileButton { showAddProfile = true }
+                topActionButtons
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(
                         top: 4, leading: 0, bottom: 4, trailing: 0))
             }
+        }
+    }
+
+    /// 顶部双按钮：等宽等高（主按钮档 50），添加为主、
+    /// 编辑为次；入口名 = 目标页标题（「编辑配置」）。
+    private var topActionButtons: some View {
+        HStack(spacing: OrbitTheme.rowSpacing) {
+            OrbitAddProfileButton { showAddProfile = true }
+            NavigationLink {
+                ProfileEditView(backTitle: "配置")
+            } label: {
+                Label("编辑配置", systemImage: "square.and.pencil")
+            }
+            .orbitSecondaryButton(
+                height: OrbitButtonMetrics.primaryHeight)
+            .accessibilityHint("打开当前配置的文本编辑器")
         }
     }
 
@@ -419,7 +440,7 @@ struct ProfileView: View {
                 }
             }
         } footer: {
-            Text("点按配置切换，左滑或长按可重命名、复制、删除，托管配置还可更新；点按模块编辑内容，左滑或长按可预览模块重写。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照在此显示最近 3 个，全部在「版本快照」页。添加配置在配置页顶部大按钮（订阅/扫码/URL/文件/新建）。")
+            Text("点按配置切换，左滑或长按可编辑配置原文、重命名、复制、删除（编辑非当前配置会先切换为当前），托管配置还可更新；点按模块编辑内容，左滑或长按可预览模块重写。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照在此显示最近 3 个，全部在「版本快照」页。添加/编辑配置在配置页顶部双大按钮。")
         }
     }
 
@@ -465,6 +486,18 @@ struct ProfileView: View {
         .orbitRowBackground(selected: profile.id == state.activeProfileID)
         .accessibilityAddTraits(profile.id == state.activeProfileID
                                 ? .isSelected : [])
+        // 行内「编辑配置」的 push 目标：长按/左滑触发，
+        // 非当前配置先切换再打开编辑器（见 editProfile）。
+        .background {
+            NavigationLink(isActive: Binding(
+                get: { editingProfileID == profile.id },
+                set: { if !$0 { editingProfileID = nil } })) {
+                ProfileEditView(backTitle: "配置库")
+            } label: {
+                EmptyView()
+            }
+            .hidden()
+        }
         .contextMenu { profileActions(profile) }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
@@ -472,6 +505,12 @@ struct ProfileView: View {
             } label: {
                 Label("删除", systemImage: "trash")
             }
+            Button {
+                editProfile(profile)
+            } label: {
+                Label("编辑配置", systemImage: "square.and.pencil")
+            }
+            .tint(.blue)
             if profile.sourceURL != nil {
                 Button {
                     updateManaged(profile)
@@ -486,12 +525,19 @@ struct ProfileView: View {
             } label: {
                 Label("重命名", systemImage: "pencil")
             }
-            Button {
-                state.duplicateProfile(id: profile.id)
-            } label: {
-                Label("复制", systemImage: "doc.on.doc")
-            }
+            // 「复制」只留长按菜单：左滑四项已满，
+            // 编辑配置优先（真机反馈找不到编辑入口）。
         }
+    }
+
+    /// 直达某份配置的文本编辑器：编辑器只编当前配置，
+    /// 非当前配置先切换为当前再 push（切换即生效口径
+    /// 与点按行切换一致，隧道需重启连接才跟随）。
+    private func editProfile(_ profile: StoredProfile) {
+        if profile.id != state.activeProfileID {
+            state.switchProfile(id: profile.id)
+        }
+        editingProfileID = profile.id
     }
 
     /// 行日期格式化缓存：.formatted() 每次 body 新建
@@ -526,6 +572,11 @@ struct ProfileView: View {
 
     @ViewBuilder
     private func profileActions(_ profile: StoredProfile) -> some View {
+        Button {
+            editProfile(profile)
+        } label: {
+            Label("编辑配置", systemImage: "square.and.pencil")
+        }
         if profile.sourceURL != nil {
             Button {
                 updateManaged(profile)
