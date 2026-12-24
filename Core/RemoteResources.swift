@@ -476,6 +476,18 @@ public enum RemoteResources {
             .filter { $0.type == "RULE-SET" || $0.type == "DOMAIN-SET" }
             .map { ($0.value, $0.type == "DOMAIN-SET") }
         references += hostSetReferences(profile: profile)
+        // 内置集别名共享同一份展开数组（CoW 同缓冲）：
+        // CN-DOMAINS/CHINA-DOMAINS 与 GEOSITE- 大小写
+        // 变体此前各解析一份整表常驻（CN 表数万条，
+        // 重复一份即 MB 级）。LAN 与 SYSTEM 是不同
+        // 集，不合并（canonical 只归一大小写与 CN 别名）。
+        var builtinShared: [String: [Rule]] = [:]
+        var sharedDuplicateRules = 0
+        func canonicalBuiltinKey(_ value: String) -> String {
+            let name = value.uppercased()
+            return name == "CHINA-DOMAINS"
+                ? "CN-DOMAINS" : name
+        }
         for reference in references {
           // 每集解析在独立 autoreleasepool 内：整份
           // 文本/split 中间量集与集之间及时释放，
@@ -489,7 +501,16 @@ public enum RemoteResources {
             // （数据随 App 打包，见 Resources/Data/LICENSES.md）。
             // 数据未打包时返回空集，规则不命中且不误走远程下载。
             if isBuiltinRuleSetName(rule.value) {
-                sets[rule.value] = builtinRuleSet(named: rule.value) ?? []
+                let canonical = canonicalBuiltinKey(rule.value)
+                if let shared = builtinShared[canonical] {
+                    sets[rule.value] = shared
+                    sharedDuplicateRules += shared.count
+                } else {
+                    let rules = builtinRuleSet(
+                        named: rule.value) ?? []
+                    builtinShared[canonical] = rules
+                    sets[rule.value] = rules
+                }
                 return
             }
             // 本地文件集：file://<App Group 相对路径> 或裸文件名
@@ -509,7 +530,9 @@ public enum RemoteResources {
         // 展开总量诊断：子规则常驻与条数成正比
         // （约 150B/条），大集组合是常态水位大户，
         // 超 6 万条明确日志便于用户/排查定位。
+        // 别名共享的重复计数扣除，按实际常驻条数报。
         let totalRules = sets.values.reduce(0) { $0 + $1.count }
+            - sharedDuplicateRules
         if totalRules > 60_000 {
             OrbitLog.warn(.memory,
                 "规则集展开共 \(totalRules) 条子规则"

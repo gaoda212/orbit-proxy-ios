@@ -1161,11 +1161,29 @@ public enum SharedConfig {
                     || ruleTreeContains($0.subrules, type)
             }
         }
-        let allRules = result.profile.rules
-            + engine.ruleSets.values.flatMap { $0 }
-            + result.profile.rulesetSections.values.flatMap { $0 }
-        let needsGeoIP = ruleTreeContains(allRules, "GEOIP")
-        let needsASN = ruleTreeContains(allRules, "IP-ASN")
+        // 逐集扫描不拼大数组：此前 rules + 全部展开
+        // 子规则 + 内联集拼成一份数万条的临时数组
+        // （Rule 80B/条，启动瞬时数 MB 且抬高堆碎片），
+        // 现逐集查、两项都命中即提前结束。
+        var needsGeoIP = false
+        var needsASN = false
+        func scan(_ rules: [Rule]) {
+            if !needsGeoIP {
+                needsGeoIP = ruleTreeContains(rules, "GEOIP")
+            }
+            if !needsASN {
+                needsASN = ruleTreeContains(rules, "IP-ASN")
+            }
+        }
+        scan(result.profile.rules)
+        for rules in engine.ruleSets.values
+        where !(needsGeoIP && needsASN) {
+            scan(rules)
+        }
+        for rules in result.profile.rulesetSections.values
+        where !(needsGeoIP && needsASN) {
+            scan(rules)
+        }
         if needsGeoIP {
             GeoIPStore.shared.applyCached(
                 profile: result.profile, engine: engine)

@@ -124,17 +124,20 @@ final class NWConnectionStream: ByteStream, @unchecked Sendable {
 
     func receive() async throws -> Data? {
         // minimumIncompleteLength=1：有数据就返回一块，不等凑满。
-        // maximumLength 32KB（此前 8KB）：批量下载时每块
-        // 都要走 continuation + Relay 泵 + 下游 send
-        // （tun2socks 还要 queue 跳转 + FFI），8KB 块在
-        // 100Mbps 下约 1500 块/秒/方向，32KB 降为 1/4；
-        // 与 TunConnection 合并上限同口径。内存：Relay
-        // 串行泵每方向至多一块在途，块大小按实际到达
-        // 数据分配，空闲/小流量连接不受影响。
+        // maximumLength 16KB：批量下载时每块都要走
+        // continuation + Relay 泵 + 下游 send
+        // （tun2socks 还要 queue 跳转 + FFI），16KB 块
+        // 在 100Mbps 下约 750 块/秒/方向，开销可忽略；
+        // 此前 32KB 让常态 Relay 在途块与连接峰值
+        // 缓冲翻倍（估算见 scripts/memory_peak_estimate.py），
+        // 减半不伤吞吐。与 TunConnection/Rust 桥接
+        // 合并上限同口径。内存：Relay 串行泵每方向
+        // 至多一块在途，块大小按实际到达数据分配，
+        // 空闲/小流量连接不受影响。
         while true {
             let chunk: Data? = try await withCheckedThrowingContinuation { cont in
                 let once = OnceContinuation(cont)
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 32 * 1024) { data, _, isComplete, error in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { data, _, isComplete, error in
                     if let data, !data.isEmpty {
                         // 即使同时 isComplete，也先把这块数据交付，下一次 receive 再返回 nil。
                         once.resume(returning: data)
@@ -198,7 +201,14 @@ final class StreamReader: @unchecked Sendable {
 
     private func compactIfNeeded() {
         if head == storage.count {
-            storage.removeAll(keepingCapacity: true)
+            // 大缓冲用后即清容量：握手/组帧曾涨到
+            // 64KB+ 的 storage 若保留容量，每连接
+            // 常驻一份空缓冲；小缓冲保留复用免重分配。
+            if storage.count > 64 * 1024 {
+                storage = Data()
+            } else {
+                storage.removeAll(keepingCapacity: true)
+            }
             head = 0
         } else if head >= 64 * 1024 {
             storage = Data(storage[(storage.startIndex + head)...])

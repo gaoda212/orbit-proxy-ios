@@ -430,13 +430,29 @@ public final class RuleEngine: @unchecked Sendable {
     }
     /// 本次求值是否发生 DNS 解析失败（dns-failed 语义）。
     private var dnsFailedInEvaluation = false
+    /// isIPAddress 单条 memo（同 host 的多条 IP/
+    /// GEOIP 规则免重复 inet_pton 解析；键不符
+    /// 即重算，解锁窗口重入求值也不会串扰）。
+    private var ipLiteralMemo: (host: String, isIP: Bool)?
+    private func isIPLiteral(_ host: String) -> Bool {
+        if let memo = ipLiteralMemo, memo.host == host {
+            return memo.isIP
+        }
+        let result = GeoIPDatabase.isIPAddress(host)
+        ipLiteralMemo = (host, result)
+        return result
+    }
     /// 域名全部已知地址（IP 字面量为自身单元素；
     /// no-resolve 返回空；缓存未命中时按手册触发
-    /// 一次 DNS 解析并回填）。
-    func resolvedIPs(for host: String, rule: Rule) -> [String] {
-        if GeoIPDatabase.isIPAddress(host) { return [host] }
+    /// 一次 DNS 解析并回填）。hostLowercased：
+    /// matches 路径 host 已归一，免逐条 lowercased
+    /// 分配（_domainIPs 键为小写域名）。
+    func resolvedIPs(for host: String, rule: Rule,
+                     hostLowercased: Bool = false) -> [String] {
+        if isIPLiteral(host) { return [host] }
         if rule.options["no-resolve"] == "true" { return [] }
-        if let cached = _domainIPs[host.lowercased()],
+        let key = hostLowercased ? host : host.lowercased()
+        if let cached = _domainIPs[key],
            !cached.isEmpty { return cached }
         // 手册：IP 类规则对域名触发一次 DNS 解析后继续求值。
         // requires-resolve 的 SCRIPT 规则同理在 matches 内处理。
@@ -450,15 +466,17 @@ public final class RuleEngine: @unchecked Sendable {
                 if _domainIPs.count > 512 {
                     _domainIPs.removeAll()
                 }
-                _domainIPs[host.lowercased()] = [ip]
+                _domainIPs[key] = [ip]
                 return [ip]
             }
             dnsFailedInEvaluation = true
         }
         return []
     }
-    func resolvedIP(for host: String, rule: Rule) -> String? {
-        let ips = resolvedIPs(for: host, rule: rule)
+    func resolvedIP(for host: String, rule: Rule,
+                    hostLowercased: Bool = false) -> String? {
+        let ips = resolvedIPs(for: host, rule: rule,
+                              hostLowercased: hostLowercased)
         // 按规则家族优先：IP-CIDR 取 v4、IP-CIDR6 取
         // v6，其余取首个已知地址。
         switch rule.type {
@@ -627,20 +645,106 @@ public final class RuleEngine: @unchecked Sendable {
     // 语义与逐条求值完全一致。IP-CIDR 对域名会触发
     // DNS 解析（副作用+缓存依赖），故域名目标且含
     // IP 规则时也不走缓存。
-    private struct PreparedRule {
-        let rule: Rule
-        let normalizedValue: String
-        /// 在 [Rule] 中的序号（1 起，与
-        /// DecisionDetail.ruleIndex 同口径）。此前
-        /// 精确决策每连接 firstIndex 线性扫全部规则
-        /// （逐条比 raw/type/policy 三个字符串）找
-        /// 序号，规则上万时是每连接 O(n)；预备表
-        /// 构建时顺带记下，决策 O(1) 取。重复规则
-        /// 记实际命中那条的序号（旧实现记首条
-        /// 相同文本，精确详情以实际命中为准）。
-        let profileIndex: Int
+    /// 端口表达式预解析（与 portExpressionMatches
+    /// 同口径，解析期判定非法/范围/比较）。
+    enum PortExpression {
+        case invalid
+        case single(Int)
+        case range(Int, Int)
+        case greater(Int), greaterEqual(Int)
+        case less(Int), lessEqual(Int)
+
+        func matches(port: Int) -> Bool {
+            switch self {
+            case .invalid: return false
+            case .single(let value): return port == value
+            case .range(let lo, let hi):
+                return (lo...hi).contains(port)
+            case .greater(let value): return port > value
+            case .greaterEqual(let value): return port >= value
+            case .less(let value): return port < value
+            case .lessEqual(let value): return port <= value
+            }
+        }
     }
-    private var preparedRules: [PreparedRule]?
+
+    /// 规则值预解析载荷：匹配时免逐条 split/parse/
+    /// uppercased 分配。invalid 表示值非法永不命中
+    /// （与逐条解析返回 false 同口径；DNS 触发等
+    /// 副作用仍按原顺序先执行，见 matches）。
+    enum PreparedPayload {
+        case none
+        case invalid
+        case cidr4(base: UInt32, mask: UInt32)
+        case cidr6(base: [UInt8], bits: Int)
+        case port(PortExpression)
+        /// PROTOCOL/GEOIP 的大写值；DOMAIN-SUFFIX
+        /// 线性求值时的 "."+值（免拼接分配）。
+        case upper(String)
+        case asn(UInt64?)
+        case wildcard([WildcardToken])
+    }
+
+    /// 一份规则表（顶层 [Rule] 或单个 RULE-SET/
+    /// DOMAIN-SET 子规则）的预备形态：归一化值 +
+    /// 预解析载荷 + 保序域名索引。
+    ///
+    /// 索引语义（顺序优先铁律）：DOMAIN/DOMAIN-
+    /// SUFFIX（无 extended-matching）进字典，键为
+    /// 归一化值，值编码该键 exact/suffix 两类各自
+    /// 的最小下标；查询枚举 host 的标签后缀取
+    /// 全局最小命中下标 best。DOMAIN-KEYWORD 只扫
+    /// keyword 子集且止于 best。FINAL 记首条下标、
+    /// PROCESS-NAME 永不命中直接跳过。其余规则
+    /// （IP/GEOIP/SCRIPT/逻辑/嵌套集/extended 等，
+    /// 含副作用或上下文依赖）按原序逐条求值，但
+    /// 只求值下标 < best 者——下标 ≥ best 的规则
+    /// 在逐条语义下本就不会被求值（best 先命中），
+    /// 下标 < best 的索引类规则已知未命中（否则
+    /// best 更小）。故命中规则、副作用求值集合与
+    /// 顺序与逐条线性扫描完全一致，万级域名集
+    /// 命中/未命中均与表长无关（标签数级）。
+    /// 小表（≤64）不建索引走线性（省内存），仍
+    /// 享归一化/预解析。平行数组而非结构体数组，
+    /// 规则集场景 rules 与 _ruleSets COW 共享不
+    /// 复制；payloads 全 .none 时为空数组不占位。
+    private struct PreparedRuleList {
+        var rules: [Rule] = []
+        var normalizedValues: [String] = []
+        var payloads: [PreparedPayload] = []
+        /// 顶层规则在 [Rule] 中的序号（1 起，与
+        /// DecisionDetail.ruleIndex 同口径）；规则集
+        /// 为空（下标即序号）。重复规则记实际命中
+        /// 那条的序号（旧线性找序号记首条相同文本，
+        /// 精确详情以实际命中为准）。
+        var profileIndices: [Int] = []
+        /// 归一化域名 -> (exact 最小下标+1)<<32 |
+        /// (suffix 最小下标+1)，0 表示该类无此键。
+        var domainIndex: [String: Int64] = [:]
+        var keywordIndices: [Int] = []
+        var otherIndices: [Int] = []
+        var finalIndex: Int?
+        /// 表内任一规则带 extended-matching
+        /// （RULE-SET 整集传播判定预计算，免每
+        /// 连接全表扫描——大集首命中此前也付 O(n)）。
+        var anyExtended = false
+        var indexed = false
+
+        func payload(at index: Int) -> PreparedPayload {
+            payloads.isEmpty ? .none : payloads[index]
+        }
+    }
+    private var preparedList: PreparedRuleList?
+    /// RULE-SET/DOMAIN-SET 预备表缓存（集名 -> 表）；
+    /// Profile/ruleSets 变更时清空，内存压力时
+    /// clearTransientCaches 一并释放（可再生）。
+    /// 此前每连接对子规则逐条重算 lowercased 并
+    /// 全表扫 extended 标志，十万级 DOMAIN-SET
+    /// 首命中也要付全表成本。
+    private var ruleSetPreparedCache: [String: PreparedRuleList] = [:]
+    /// 建索引的表长阈值：以下线性扫描已足够快，
+    /// 不为小表付字典内存。
+    private static let ruleIndexThreshold = 64
     private var preparedFinalRule: Rule?
     private var preparedFinalIndex: Int?
     private var preparedCacheable = false
@@ -676,6 +780,179 @@ public final class RuleEngine: @unchecked Sendable {
             while v.hasSuffix(".") { v.removeLast() }
         }
         return v
+    }
+
+    /// 单条规则的预解析载荷。linearOnlySuffix：
+    /// DOMAIN-SUFFIX 只在线性求值（小表/extended）
+    /// 时需要 "."+值，索引类后缀不占 payload 位。
+    private static func preparedPayload(
+        for rule: Rule, normalizedValue: String,
+        linearSuffix: Bool) -> PreparedPayload {
+        switch rule.type {
+        case "IP-CIDR":
+            guard let parsed = parseCIDR4(normalizedValue)
+            else { return .invalid }
+            return .cidr4(base: parsed.base, mask: parsed.mask)
+        case "IP-CIDR6":
+            guard let parsed = parseCIDR6(normalizedValue)
+            else { return .invalid }
+            return .cidr6(base: parsed.base, bits: parsed.bits)
+        case "DEST-PORT", "SRC-PORT", "IN-PORT":
+            return .port(parsePortExpression(rule.value))
+        case "PROTOCOL", "GEOIP":
+            return .upper(rule.value.uppercased())
+        case "IP-ASN":
+            var wanted = rule.value.uppercased()
+            if wanted.hasPrefix("AS") {
+                wanted = String(wanted.dropFirst(2))
+            }
+            return .asn(UInt64(wanted))
+        case "DOMAIN-SUFFIX" where linearSuffix:
+            return .upper("." + normalizedValue)
+        case "DOMAIN-WILDCARD":
+            guard let tokens = compileWildcardTokens(
+                pattern: rule.value) else { return .invalid }
+            return .wildcard(tokens)
+        default:
+            return .none
+        }
+    }
+
+    /// 构建预备表（顶层与规则集共用）。
+    private static func buildPreparedList(
+        rules: [Rule], profileIndices: [Int])
+        -> PreparedRuleList {
+        var list = PreparedRuleList()
+        list.rules = rules
+        list.profileIndices = profileIndices
+        list.normalizedValues = rules.map(normalizedRuleValue)
+        list.anyExtended = rules.contains {
+            $0.options["extended-matching"] == "true"
+        }
+        list.indexed = rules.count > ruleIndexThreshold
+        var payloads: [PreparedPayload] = []
+        payloads.reserveCapacity(rules.count)
+        var hasPayload = false
+        for (index, rule) in rules.enumerated() {
+            let extended = rule.options[
+                "extended-matching"] == "true"
+            let payload = preparedPayload(
+                for: rule,
+                normalizedValue: list.normalizedValues[index],
+                linearSuffix: !list.indexed || extended)
+            if case .none = payload {} else { hasPayload = true }
+            payloads.append(payload)
+            guard list.indexed else { continue }
+            switch rule.type {
+            case "DOMAIN", "DOMAIN-SUFFIX" where !extended:
+                let key = list.normalizedValues[index]
+                let packed = list.domainIndex[key] ?? 0
+                let shift: Int64 = rule.type == "DOMAIN" ? 32 : 0
+                if (packed >> shift) & 0xFFFF_FFFF == 0 {
+                    list.domainIndex[key] = packed
+                        | (Int64(index + 1) << shift)
+                }
+            case "DOMAIN-KEYWORD" where !extended:
+                list.keywordIndices.append(index)
+            case "FINAL":
+                if list.finalIndex == nil {
+                    list.finalIndex = index
+                }
+            case "PROCESS-NAME":
+                break   // 永不命中、无副作用，跳过
+            default:
+                list.otherIndices.append(index)
+            }
+        }
+        if hasPayload { list.payloads = payloads }
+        return list
+    }
+
+    /// 在预备表中找首命中下标（语义见
+    /// PreparedRuleList 注释）。host/extraHosts 须
+    /// 已归一（小写、去尾点）；extraHosts 为
+    /// extended-matching 的 SNI/Host 候选（规则集
+    /// 整集传播时索引类域名规则同样匹配它们）。
+    /// evaluateOther 只对非索引类规则调用（线性
+    /// 模式下对全部规则调用），返回是否命中。
+    /// stopOnDNSFailure：顶层语义——任一未命中
+    /// 规则后若 DNS 已失败则中止（dnsAborted），
+    /// 不再求值后续规则；含求值开始前已置位的
+    /// 情形（临时规则触发），此时首条规则未命中
+    /// 即中止、首条命中则照常返回。
+    private func scanPreparedList(
+        _ list: PreparedRuleList, host: String,
+        extraHosts: [String], stopOnDNSFailure: Bool,
+        evaluateOther: (Int) -> Bool)
+        -> (index: Int?, dnsAborted: Bool) {
+        guard list.indexed else {
+            for index in list.rules.indices {
+                if evaluateOther(index) {
+                    return (index, false)
+                }
+                if stopOnDNSFailure, dnsFailedInEvaluation {
+                    return (nil, true)
+                }
+            }
+            return (nil, false)
+        }
+        var best = list.finalIndex
+        func consider(_ candidate: Int?) {
+            guard let candidate else { return }
+            if best == nil || candidate < best! {
+                best = candidate
+            }
+        }
+        func queryDomainIndex(_ candidate: String) {
+            if let packed = list.domainIndex[candidate] {
+                let exact = Int(packed >> 32)
+                if exact > 0 { consider(exact - 1) }
+            }
+            var suffix = candidate
+            while true {
+                if let packed = list.domainIndex[suffix] {
+                    let hit = Int(packed & 0xFFFF_FFFF)
+                    if hit > 0 { consider(hit - 1) }
+                }
+                guard let dot = suffix.firstIndex(of: ".")
+                else { break }
+                suffix = String(
+                    suffix[suffix.index(after: dot)...])
+                if suffix.isEmpty { break }
+            }
+        }
+        queryDomainIndex(host)
+        for extra in extraHosts { queryDomainIndex(extra) }
+        for index in list.keywordIndices {
+            if let best, index >= best { break }
+            let keyword = list.normalizedValues[index]
+            if host.contains(keyword)
+                || extraHosts.contains(where: {
+                    $0.contains(keyword)
+                }) {
+                best = index
+                break
+            }
+        }
+        if stopOnDNSFailure, dnsFailedInEvaluation {
+            if best == 0 { return (0, false) }
+            if list.rules.isEmpty { return (nil, false) }
+            if list.otherIndices.first == 0 {
+                return evaluateOther(0)
+                    ? (0, false) : (nil, true)
+            }
+            return (nil, true)
+        }
+        for index in list.otherIndices {
+            if let best, index >= best { break }
+            if evaluateOther(index) {
+                return (index, false)
+            }
+            if stopOnDNSFailure, dnsFailedInEvaluation {
+                return (nil, true)
+            }
+        }
+        return (best, false)
     }
 
     /// 该规则结果是否只取决于 host/port/protocolName。
@@ -725,26 +1002,27 @@ public final class RuleEngine: @unchecked Sendable {
                 isPreMatching($0.element)
             }
             + upToFinal.filter { !isPreMatching($0.element) }
-        var prepared: [PreparedRule] = []
-        prepared.reserveCapacity(ordered.count)
         let finalEntry = indexed.last {
             $0.element.type == "FINAL"
         }
         var cacheable = true
         var hasIP = false
+        var rules: [Rule] = []
+        var profileIndices: [Int] = []
+        rules.reserveCapacity(ordered.count)
+        profileIndices.reserveCapacity(ordered.count)
         for entry in ordered {
             let rule = entry.element
             if rule.type == "FINAL" { continue }
-            prepared.append(PreparedRule(
-                rule: rule,
-                normalizedValue: Self.normalizedRuleValue(rule),
-                profileIndex: entry.offset + 1))
+            rules.append(rule)
+            profileIndices.append(entry.offset + 1)
             if cacheable, !Self.isCacheableRule(rule) {
                 cacheable = false
             }
             if !hasIP, Self.containsIPRule(rule) { hasIP = true }
         }
-        preparedRules = prepared
+        preparedList = Self.buildPreparedList(
+            rules: rules, profileIndices: profileIndices)
         preparedFinalRule = finalEntry?.element
         preparedFinalIndex = finalEntry.map { $0.offset + 1 }
         preparedCacheable = cacheable
@@ -752,11 +1030,13 @@ public final class RuleEngine: @unchecked Sendable {
     }
 
     /// 内存压力时释放可再生缓存（匹配结果/正则/
-    /// 域名 IP），预备规则表保留（重建成本高且
-    /// 与规则数成正比、本身不大）。
+    /// 域名 IP/规则集预备表），顶层预备表保留
+    /// （重建成本高且与规则数成正比、本身不大；
+    /// 规则集预备表可达十万级，先释放它）。
     public func clearTransientCaches() {
         lock.lock(); defer { lock.unlock() }
         matchCache.removeAll()
+        ruleSetPreparedCache.removeAll()
         assembledMembersCache.removeAll()
         regexCache.removeAll()
         RegexSafety.clearCache()
@@ -779,9 +1059,10 @@ public final class RuleEngine: @unchecked Sendable {
                 compact.rules)
             _profile = compact
             _profileGeneration += 1
-            preparedRules = nil
+            preparedList = nil
             preparedFinalRule = nil
             preparedFinalIndex = nil
+            ruleSetPreparedCache.removeAll()
             matchCache.removeAll()
             assembledMembersCache.removeAll()
             scriptResultCache.removeAll()
@@ -803,6 +1084,7 @@ public final class RuleEngine: @unchecked Sendable {
         set {
             lock.lock(); defer { lock.unlock() }
             _ruleSets = newValue
+            ruleSetPreparedCache.removeAll()
             matchCache.removeAll()
         }
     }
@@ -1129,8 +1411,8 @@ public final class RuleEngine: @unchecked Sendable {
                       context: context, hostNormalized: true) {
             return (entry.rule, nil)
         }
-        if preparedRules == nil { prepareRulesLocked() }
-        let prepared = preparedRules ?? []
+        if preparedList == nil { prepareRulesLocked() }
+        let prepared = preparedList ?? PreparedRuleList()
         // 结果缓存（纯函数规则集 + 无临时规则时）：
         // key 只含结果真正依赖的 host/port/protocol。
         let cacheKey: MatchKey? = {
@@ -1148,33 +1430,36 @@ public final class RuleEngine: @unchecked Sendable {
         if let cacheKey, let cached = matchCache[cacheKey] {
             return (cached.rule, cached.profileIndex)
         }
-        var result: Rule?
-        var resultIndex: Int?
-        for entry in prepared {
-            if matches(entry.rule, host: h, port: port,
-                       context: context,
-                       normalizedValue: entry.normalizedValue,
-                       hostNormalized: true) {
-                result = entry.rule
-                resultIndex = entry.profileIndex
-                break
-            }
-            // 手册：DNS 解析失败时求值中止并报错，除非 FINAL
-            // 带 dns-failed，此时用 FINAL 策略。
-            if dnsFailedInEvaluation {
-                if let final = preparedFinalRule,
-                   final.options["dns-failed"] == "true" {
-                    return (final, preparedFinalIndex)
-                }
-                // 无 dns-failed：以 REJECT 表达 DNS 失败中止，
-                // 不静默落到 FINAL/DIRECT 泄漏。
-                return (Rule(type: "FINAL", value: "",
-                             policy: "REJECT",
-                             raw: "DNS-FAILED,REJECT"), nil)
-            }
+        // 保序索引扫描（见 PreparedRuleList）：
+        // 命中/副作用求值集合与逐条线性扫描一致。
+        let scan = scanPreparedList(
+            prepared, host: h, extraHosts: [],
+            stopOnDNSFailure: true) { index in
+            matches(prepared.rules[index], host: h,
+                    port: port, context: context,
+                    normalizedValue:
+                        prepared.normalizedValues[index],
+                    payload: prepared.payload(at: index),
+                    hostNormalized: true)
         }
-        let matched = result ?? preparedFinalRule
-        let matchedIndex = resultIndex ?? preparedFinalIndex
+        // 手册：DNS 解析失败时求值中止并报错，除非 FINAL
+        // 带 dns-failed，此时用 FINAL 策略。
+        if scan.dnsAborted {
+            if let final = preparedFinalRule,
+               final.options["dns-failed"] == "true" {
+                return (final, preparedFinalIndex)
+            }
+            // 无 dns-failed：以 REJECT 表达 DNS 失败中止，
+            // 不静默落到 FINAL/DIRECT 泄漏。
+            return (Rule(type: "FINAL", value: "",
+                         policy: "REJECT",
+                         raw: "DNS-FAILED,REJECT"), nil)
+        }
+        let matched = scan.index.map { prepared.rules[$0] }
+            ?? preparedFinalRule
+        let matchedIndex = scan.index.map {
+            prepared.profileIndices[$0]
+        } ?? preparedFinalIndex
         if let cacheKey {
             if matchCache.count >= Self.matchCacheCapacity {
                 // 满时清四分之一（任意键），摊销 O(1)。
@@ -1203,35 +1488,89 @@ public final class RuleEngine: @unchecked Sendable {
         return _ruleSets[name]
     }
 
-    func matchesRuleSet(_ rule: Rule, host: String, port: Int?,
+    /// 规则集预备表（缓存；来源优先级与
+    /// ruleSetSubrules 一致，深度/环检测先行）。
+    /// 调用方须持锁（matchedRuleDetailed 路径；
+    /// ruleSetContains 自行加锁）。
+    private func preparedRuleSet(
+        named name: String, depth: Int,
+        visiting: Set<String>) -> PreparedRuleList? {
+        guard depth <= 8, !visiting.contains(name)
+        else { return nil }
+        if let cached = ruleSetPreparedCache[name] {
+            return cached
+        }
+        guard let subs = ruleSetSubrules(
+            named: name, depth: depth, visiting: visiting)
+        else { return nil }
+        let list = Self.buildPreparedList(
+            rules: subs, profileIndices: [])
+        ruleSetPreparedCache[name] = list
+        return list
+    }
+
+    func matchesRuleSet(_ rule: Rule, host rawHost: String,
+                        port: Int?,
                         context: RuleMatchContext,
                         depth: Int = 0,
                         visiting: Set<String> = [],
                         hostNormalized: Bool = false) -> Bool {
-        guard let subs = ruleSetSubrules(
-            named: rule.value, depth: depth, visiting: visiting)
+        guard let list = preparedRuleSet(
+            named: rule.value, depth: depth,
+            visiting: visiting)
         else { return false }
         var nextVisiting = visiting
         nextVisiting.insert(rule.value)
-        // 整集参数传播：no-resolve / extended-matching。
+        // host 归一一次（此前逐条子规则在 matches
+        // 内重复 lowercased）。
+        let host: String
+        if hostNormalized {
+            host = rawHost
+        } else {
+            var normalized = rawHost.lowercased()
+            while normalized.hasSuffix(".") {
+                normalized.removeLast()
+            }
+            host = normalized
+        }
+        // 整集参数传播：no-resolve / extended-matching
+        // （anyExtended 预计算，免每连接全表扫描）。
         let propagateNoResolve = rule.options["no-resolve"] == "true"
         let propagateExtended =
             rule.options["extended-matching"] == "true"
-            || subs.contains {
-                $0.options["extended-matching"] == "true"
+            || list.anyExtended
+        // 索引类域名子规则在整集 extended 时同样
+        // 匹配 SNI/Host 候选（与逐条 effective
+        // 规则在 matches 内的 extended 分支一致）。
+        var extraHosts: [String] = []
+        if propagateExtended, list.indexed {
+            for raw in [context.sni, context.hostHeader] {
+                guard let raw else { continue }
+                var value = raw.lowercased()
+                while value.hasSuffix(".") {
+                    value.removeLast()
+                }
+                extraHosts.append(value)
             }
-        return subs.contains { sub in
+        }
+        let scan = scanPreparedList(
+            list, host: host, extraHosts: extraHosts,
+            stopOnDNSFailure: false) { index in
+            let sub = list.rules[index]
             var effective = sub
             if propagateNoResolve || propagateExtended {
                 var options = sub.options
-                if propagateNoResolve { options["no-resolve"] = "true" }
+                if propagateNoResolve {
+                    options["no-resolve"] = "true"
+                }
                 if propagateExtended {
                     options["extended-matching"] = "true"
                 }
-                effective = Rule(type: sub.type, value: sub.value,
-                                 policy: sub.policy, raw: sub.raw,
-                                 options: options,
-                                 subrules: sub.subrules)
+                effective = Rule(
+                    type: sub.type, value: sub.value,
+                    policy: sub.policy, raw: sub.raw,
+                    options: options,
+                    subrules: sub.subrules)
             }
             if effective.type == "RULE-SET"
                 || effective.type == "DOMAIN-SET" {
@@ -1239,12 +1578,16 @@ public final class RuleEngine: @unchecked Sendable {
                     effective, host: host, port: port,
                     context: context, depth: depth + 1,
                     visiting: nextVisiting,
-                    hostNormalized: hostNormalized)
+                    hostNormalized: true)
             }
-            return matches(effective, host: host, port: port,
-                           context: context,
-                           hostNormalized: hostNormalized)
+            return matches(
+                effective, host: host, port: port,
+                context: context,
+                normalizedValue: list.normalizedValues[index],
+                payload: list.payload(at: index),
+                hostNormalized: true)
         }
+        return scan.index != nil
     }
 
     /// 完整决策：节点 + 命中规则原文（供日志）。
@@ -1528,13 +1871,16 @@ public final class RuleEngine: @unchecked Sendable {
         return !h.isEmpty && !h.contains(".") && !h.contains(":")
     }
 
-    /// normalizedValue/hostNormalized 为预备表快路径：
-    /// 调用方已归一时免逐条 lowercased 分配；缺省
-    /// 保持原归一行为（子规则/规则集/程序化规则）。
+    /// normalizedValue/payload/hostNormalized 为
+    /// 预备表快路径：调用方已归一/预解析时免逐条
+    /// lowercased 与值解析分配；缺省保持原行为
+    /// （子规则/临时规则/程序化规则）。payload
+    /// 只替代纯解析，DNS 触发等副作用顺序不变。
     func matches(_ rule: Rule, host rawHost: String,
                  port: Int? = nil,
                  context: RuleMatchContext = .none,
                  normalizedValue: String? = nil,
+                 payload: PreparedPayload? = nil,
                  hostNormalized: Bool = false) -> Bool {
         // host 尾点归一；DOMAIN-SUFFIX 值前导点归一
         // （解析层已归一，此处兜底程序化构造的规则）。
@@ -1576,8 +1922,14 @@ public final class RuleEngine: @unchecked Sendable {
                 switch rule.type {
                 case "DOMAIN": return candidate == v
                 case "DOMAIN-SUFFIX":
-                    // 免 "." + v 拼接分配：后缀相等且
-                    // 前一字符为点（或整串相等）。
+                    // 预备表带 "."+v 载荷时免拼接与
+                    // count/index 的 O(n) 字素扫描；
+                    // 缺省后缀相等且前一字符为点
+                    // （或整串相等）。
+                    if case .upper(let dotted) = payload {
+                        return candidate == v
+                            || candidate.hasSuffix(dotted)
+                    }
                     guard candidate.hasSuffix(v) else {
                         return false
                     }
@@ -1588,6 +1940,13 @@ public final class RuleEngine: @unchecked Sendable {
                     return candidate[dotIndex] == "."
                 case "DOMAIN-KEYWORD": return candidate.contains(v)
                 case "DOMAIN-WILDCARD":
+                    // 预备表带预编译 token（pattern 已
+                    // 小写；candidate 已归一小写）。
+                    if case .wildcard(let tokens) = payload {
+                        return Self.wildcardTokensMatch(
+                            tokens, host: candidate)
+                    }
+                    if case .invalid = payload { return false }
                     return Self.domainWildcardMatch(
                         pattern: rule.value, host: candidate)
                 default:
@@ -1621,14 +1980,13 @@ public final class RuleEngine: @unchecked Sendable {
             // SIMPLE 指无点简单主机名，二者不重叠。
             switch rule.value {
             case "DOMAIN":
-                return host.contains(".")
-                    && !GeoIPDatabase.isIPAddress(host)
+                return host.contains(".") && !isIPLiteral(host)
             case "IPv4": return Self.ipv4(host) != nil
             case "IPv6": return host.contains(":")
-                && GeoIPDatabase.isIPAddress(host)
+                && isIPLiteral(host)
             case "SIMPLE":
                 return !host.contains(".") && !host.contains(":")
-                    && !GeoIPDatabase.isIPAddress(host)
+                    && !isIPLiteral(host)
             default: return false
             }
         case "CELLULAR-CARRIER":
@@ -1645,14 +2003,37 @@ public final class RuleEngine: @unchecked Sendable {
                   let radio = context.cellularRadio else { return false }
             return radio == rule.value
         case "IP-CIDR":
-            // 双栈域名任一 A 地址命中即命中。
-            return resolvedIPs(for: host, rule: rule).contains {
+            // 双栈域名任一 A 地址命中即命中。先取
+            // 地址（DNS 触发副作用顺序不变），再用
+            // 预解析网段整数比较（免逐条 split/parse）。
+            let ips = resolvedIPs(for: host, rule: rule,
+                                  hostLowercased: true)
+            if case .cidr4(let base, let mask) = payload {
+                return ips.contains {
+                    Self.ipv4($0).map {
+                        ($0 & mask) == (base & mask)
+                    } ?? false
+                }
+            }
+            if case .invalid = payload { return false }
+            return ips.contains {
                 Self.ipv4($0).map {
                     Self.cidrContains(network: v, ip: $0)
                 } ?? false
             }
         case "IP-CIDR6":
-            return resolvedIPs(for: host, rule: rule).contains {
+            let ips = resolvedIPs(for: host, rule: rule,
+                                  hostLowercased: true)
+            if case .cidr6(let base, let bits) = payload {
+                return ips.contains {
+                    Self.ipv6Bytes($0).map {
+                        Self.ipv6PrefixContains(
+                            base: base, bits: bits, ip: $0)
+                    } ?? false
+                }
+            }
+            if case .invalid = payload { return false }
+            return ips.contains {
                 Self.ipv6CIDRContains(network: v, host: $0)
             }
         case "SUBNET":
@@ -1670,10 +2051,18 @@ public final class RuleEngine: @unchecked Sendable {
             // 域名不命中。GEOIP,UNKNOWN：无库或查不到时命中。
             // 手册：未解析域名不是 UNKNOWN（no-resolve/
             // 解析失败时不命中），只有查库无结果才命中。
-            let ips = resolvedIPs(for: host, rule: rule)
+            let ips = resolvedIPs(for: host, rule: rule,
+                                  hostLowercased: true)
             guard !ips.isEmpty else { return false }
+            // 大写值预解析（预备表）；缺省逐条算。
+            let wantedUpper: String
+            if case .upper(let upper) = payload {
+                wantedUpper = upper
+            } else {
+                wantedUpper = rule.value.uppercased()
+            }
             guard let geoIP = _geoIP else {
-                if rule.value.uppercased() == "UNKNOWN" { return true }
+                if wantedUpper == "UNKNOWN" { return true }
                 if !didLogMissingGeoIP {
                     didLogMissingGeoIP = true
                     OrbitLog.warn(.rule, "GEOIP 规则无可用数据库"
@@ -1686,9 +2075,9 @@ public final class RuleEngine: @unchecked Sendable {
             let codes = ips.compactMap {
                 geoIP.countryCode(forIP: $0) }
             guard !codes.isEmpty else {
-                return rule.value.uppercased() == "UNKNOWN"
+                return wantedUpper == "UNKNOWN"
             }
-            if rule.value.uppercased() == "REGION" {
+            if wantedUpper == "REGION" {
                 // Pipe GEOIP,REGION：与当前网络所在国家相同。
                 guard let region = context.regionCode
                     ?? _profile.generalValue("direct-region")
@@ -1703,7 +2092,8 @@ public final class RuleEngine: @unchecked Sendable {
         case "IP-ASN":
             // 手册：未解析域名不是 UNKNOWN（no-resolve/
             // 解析失败时不命中），只有查库无结果才命中。
-            let ips = resolvedIPs(for: host, rule: rule)
+            let ips = resolvedIPs(for: host, rule: rule,
+                                  hostLowercased: true)
             guard !ips.isEmpty else { return false }
             guard let asnDatabase = _asnDatabase else {
                 if rule.value.uppercased() == "UNKNOWN" { return true }
@@ -1719,20 +2109,36 @@ public final class RuleEngine: @unchecked Sendable {
             guard !infos.isEmpty else {
                 return rule.value.uppercased() == "UNKNOWN"
             }
-            var wanted = rule.value.uppercased()
-            if wanted.hasPrefix("AS") {
-                wanted = String(wanted.dropFirst(2))
+            // ASN 号码预解析（预备表）；缺省逐条算。
+            let wantedNumber: UInt64?
+            if case .asn(let number) = payload {
+                wantedNumber = number
+            } else {
+                var wanted = rule.value.uppercased()
+                if wanted.hasPrefix("AS") {
+                    wanted = String(wanted.dropFirst(2))
+                }
+                wantedNumber = UInt64(wanted)
             }
             return infos.contains {
-                UInt64(wanted) == $0.number }
+                wantedNumber == $0.number }
         case "DEST-PORT":
             guard let port else { return false }
+            if case .port(let expression) = payload {
+                return expression.matches(port: port)
+            }
             return Self.portExpressionMatches(rule.value, port: port)
         case "SRC-PORT":
             guard let sourcePort = context.sourcePort else { return false }
+            if case .port(let expression) = payload {
+                return expression.matches(port: sourcePort)
+            }
             return Self.portExpressionMatches(rule.value, port: sourcePort)
         case "IN-PORT":
             guard let inboundPort = context.inboundPort else { return false }
+            if case .port(let expression) = payload {
+                return expression.matches(port: inboundPort)
+            }
             return Self.portExpressionMatches(rule.value, port: inboundPort)
         case "SRC-IP":
             guard let sourceIP = context.sourceIP else { return false }
@@ -1747,7 +2153,12 @@ public final class RuleEngine: @unchecked Sendable {
             // 查询失效）。其余值精确匹配（大小写不敏感，
             // 手册要求大写，宽容不改变命中集合）。
             let actual = protocolName.uppercased()
-            let wanted = rule.value.uppercased()
+            let wanted: String
+            if case .upper(let upper) = payload {
+                wanted = upper
+            } else {
+                wanted = rule.value.uppercased()
+            }
             if actual == wanted { return true }
             switch wanted {
             case "TCP":
@@ -1761,7 +2172,8 @@ public final class RuleEngine: @unchecked Sendable {
             }
         case "SCRIPT":
             if rule.options["requires-resolve"] == "true" {
-                _ = resolvedIP(for: host, rule: rule)
+                _ = resolvedIP(for: host, rule: rule,
+                               hostLowercased: true)
             }
             guard let evaluator = _scriptEvaluator else {
                 if !didLogMissingScriptEvaluator {
@@ -1862,28 +2274,41 @@ public final class RuleEngine: @unchecked Sendable {
         }
     }
 
-    /// 端口表达式：单端口、范围 8000-9000、> < >= <= 比较。
-    public static func portExpressionMatches(_ expression: String,
-                                             port: Int) -> Bool {
+    /// 端口表达式解析：单端口、范围 8000-9000、
+    /// > < >= <= 比较（与 portExpressionMatches
+    /// 原逐条解析同口径，预备表构建时算一次）。
+    static func parsePortExpression(
+        _ expression: String) -> PortExpression {
         let text = expression.trimmingCharacters(in: .whitespaces)
-        for (prefix, compare) in [(">=", { (a: Int, b: Int) in a >= b }),
-                                  ("<=", { (a: Int, b: Int) in a <= b }),
-                                  (">", { (a: Int, b: Int) in a > b }),
-                                  ("<", { (a: Int, b: Int) in a < b })] {
+        for prefix in [">=", "<=", ">", "<"] {
             if text.hasPrefix(prefix) {
                 guard let value = Int(text.dropFirst(prefix.count)),
-                      (0...65535).contains(value) else { return false }
-                return compare(port, value)
+                      (0...65535).contains(value)
+                else { return .invalid }
+                switch prefix {
+                case ">=": return .greaterEqual(value)
+                case "<=": return .lessEqual(value)
+                case ">": return .greater(value)
+                default: return .less(value)
+                }
             }
         }
         let seg = text.split(separator: "-")
         if seg.count == 1, let p = Int(seg[0]) {
-            return (0...65535).contains(p) && port == p
+            return (0...65535).contains(p)
+                ? .single(p) : .invalid
         }
-        if seg.count == 2, let lo = Int(seg[0]), let hi = Int(seg[1]) {
-            return (min(lo, hi)...max(lo, hi)).contains(port)
+        if seg.count == 2, let lo = Int(seg[0]),
+           let hi = Int(seg[1]) {
+            return .range(min(lo, hi), max(lo, hi))
         }
-        return false
+        return .invalid
+    }
+
+    /// 端口表达式：单端口、范围 8000-9000、> < >= <= 比较。
+    public static func portExpressionMatches(_ expression: String,
+                                             port: Int) -> Bool {
+        parsePortExpression(expression).matches(port: port)
     }
 
     /// BSSID 规范化：去分隔符（: - .）转大写，使
@@ -2041,18 +2466,23 @@ public final class RuleEngine: @unchecked Sendable {
         return Int(text)
     }
 
-    /// DOMAIN-WILDCARD：* 任意串（含点）、? 单字符、
-    /// [abc] / [!abc] / [a-z] 字符类，大小写不敏感、全串锚定。
-    /// 动态规划匹配，无回溯爆炸；长度上限防滥用。
-    public static func domainWildcardMatch(pattern: String,
-                                           host: String) -> Bool {
-        guard pattern.count <= 512, host.count <= 1024 else { return false }
+    /// DOMAIN-WILDCARD 预编译 token（pattern 已
+    /// 小写切分，预备表构建时算一次，免每连接
+    /// lowercased + 切分 + 字符类集合重建）。
+    enum WildcardToken {
+        case star
+        case any
+        case literal(Character)
+        case charClass(Set<Character>, negated: Bool)
+    }
+
+    /// pattern 切 token；超长返回 nil（永不命中，
+    /// 与 domainWildcardMatch 长度上限同口径）。
+    static func compileWildcardTokens(
+        pattern: String) -> [WildcardToken]? {
+        guard pattern.count <= 512 else { return nil }
         let p = Array(pattern.lowercased())
-        let h = Array(host.lowercased())
-        // 把 pattern 切成 token：星号 / 单字符匹配器。
-        enum Token { case star; case any; case literal(Character)
-                     case charClass(Set<Character>, negated: Bool) }
-        var tokens: [Token] = []
+        var tokens: [WildcardToken] = []
         var i = 0
         while i < p.count {
             switch p[i] {
@@ -2097,6 +2527,15 @@ public final class RuleEngine: @unchecked Sendable {
                 tokens.append(.literal(p[i])); i += 1
             }
         }
+        return tokens
+    }
+
+    /// token 序列匹配已小写 host（动态规划，无
+    /// 回溯爆炸；host 长度上限与原实现一致）。
+    static func wildcardTokensMatch(
+        _ tokens: [WildcardToken], host: String) -> Bool {
+        guard host.count <= 1024 else { return false }
+        let h = Array(host)
         // DP：dp[t][s] = 前 t 个 token 匹配前 s 个字符。
         var dp = [Bool](repeating: false, count: h.count + 1)
         dp[0] = true
@@ -2129,6 +2568,17 @@ public final class RuleEngine: @unchecked Sendable {
             dp = next
         }
         return dp[h.count]
+    }
+
+    /// DOMAIN-WILDCARD：* 任意串（含点）、? 单字符、
+    /// [abc] / [!abc] / [a-z] 字符类，大小写不敏感、全串锚定。
+    public static func domainWildcardMatch(pattern: String,
+                                           host: String) -> Bool {
+        guard host.count <= 1024,
+              let tokens = compileWildcardTokens(
+                pattern: pattern) else { return false }
+        return wildcardTokensMatch(
+            tokens, host: host.lowercased())
     }
 
     /// 把策略名解析成具体节点：策略组递归展开（防环，深度上限 8）。
@@ -2250,13 +2700,28 @@ public final class RuleEngine: @unchecked Sendable {
     /// 列表保留按序优先排序的兼容行为。
     /// DNS 规则 RULE-SET 条件：域名是否属于命名规则集。
     public func ruleSetContains(set: String, host: String) -> Bool {
-        guard let subrules = ruleSetSubrules(
+        // 持锁走预备表（此前无锁逐条 matches，
+        // 与决策线程并发读写引擎状态且大集线性扫）。
+        // 无整集参数传播、嵌套集走 matches 原路径，
+        // 与原逐条求值语义一致。
+        lock.lock(); defer { lock.unlock() }
+        guard let list = preparedRuleSet(
             named: set, depth: 0, visiting: []) else {
             return false
         }
-        return subrules.contains {
-            matches($0, host: host, port: nil, context: .none)
+        var h = host.lowercased()
+        while h.hasSuffix(".") { h.removeLast() }
+        let scan = scanPreparedList(
+            list, host: h, extraHosts: [],
+            stopOnDNSFailure: false) { index in
+            matches(list.rules[index], host: h, port: nil,
+                    context: .none,
+                    normalizedValue:
+                        list.normalizedValues[index],
+                    payload: list.payload(at: index),
+                    hostNormalized: true)
         }
+        return scan.index != nil
     }
 
     func assembledMembers(of group: ProxyGroup) -> [String] {
@@ -2643,36 +3108,66 @@ public final class RuleEngine: @unchecked Sendable {
         return v
     }
 
-    static func cidrContains(network: String, ip: UInt32) -> Bool {
+    /// IPv4 CIDR 预解析（基址+掩码）；非法返回 nil。
+    /// bits=0 时掩码为 0，任意地址命中（与原
+    /// cidrContains 特判一致）。
+    static func parseCIDR4(
+        _ network: String) -> (base: UInt32, mask: UInt32)? {
         let seg = network.trimmingCharacters(in: .whitespaces)
             .split(separator: "/", omittingEmptySubsequences: false)
         guard seg.count == 2, let base = ipv4(String(seg[0])),
               let bits = prefixBits(String(seg[1])),
-              (0...32).contains(bits) else { return false }
-        if bits == 0 { return true }
-        let mask: UInt32 = bits == 32 ? 0xFFFF_FFFF : (~UInt32(0) << (32 - bits))
-        return (base & mask) == (ip & mask)
+              (0...32).contains(bits) else { return nil }
+        let mask: UInt32 = bits == 0 ? 0
+            : bits == 32 ? 0xFFFF_FFFF
+            : (~UInt32(0) << (32 - bits))
+        return (base, mask)
     }
 
-    /// IPv6 CIDR：用 inet_pton 解析后逐字节比较前缀。
-    /// 基址与目标均经 ipv6Bytes 归一（压缩/展开/大小写、
-    /// [方括号]、%zone id 写法等价）；前缀长度严格校验，
-    /// ::1/128 只命中 ::1 本身、fe80::/10 覆盖 fe80–febf。
-    static func ipv6CIDRContains(network: String, host: String) -> Bool {
+    static func cidrContains(network: String, ip: UInt32) -> Bool {
+        guard let parsed = parseCIDR4(network) else {
+            return false
+        }
+        return (parsed.base & parsed.mask) == (ip & parsed.mask)
+    }
+
+    /// IPv6 CIDR 预解析（基址字节+前缀长）；非法
+    /// 返回 nil。基址经 ipv6Bytes 归一（压缩/展开/
+    /// 大小写、[方括号]、%zone id 写法等价）；
+    /// 前缀长度严格校验。
+    static func parseCIDR6(
+        _ network: String) -> (base: [UInt8], bits: Int)? {
         let seg = network.trimmingCharacters(in: .whitespaces)
             .split(separator: "/", omittingEmptySubsequences: false)
         guard seg.count == 2,
               let bits = prefixBits(String(seg[1])),
               (0...128).contains(bits),
-              let base = ipv6Bytes(String(seg[0])),
-              let ip = ipv6Bytes(host) else { return false }
+              let base = ipv6Bytes(String(seg[0]))
+        else { return nil }
+        return (base, bits)
+    }
+
+    /// IPv6 前缀比较（::1/128 只命中 ::1 本身、
+    /// fe80::/10 覆盖 fe80–febf）。
+    static func ipv6PrefixContains(
+        base: [UInt8], bits: Int, ip: [UInt8]) -> Bool {
         let full = bits / 8, rem = bits % 8
         for i in 0..<full where base[i] != ip[i] { return false }
         if rem > 0 {
             let mask: UInt8 = UInt8(0xFF) << (8 - rem)
-            if (base[full] & mask) != (ip[full] & mask) { return false }
+            if (base[full] & mask) != (ip[full] & mask) {
+                return false
+            }
         }
         return true
+    }
+
+    /// IPv6 CIDR：用 inet_pton 解析后逐字节比较前缀。
+    static func ipv6CIDRContains(network: String, host: String) -> Bool {
+        guard let parsed = parseCIDR6(network),
+              let ip = ipv6Bytes(host) else { return false }
+        return ipv6PrefixContains(
+            base: parsed.base, bits: parsed.bits, ip: ip)
     }
 
     /// IPv6 字面量 → 16 字节。容忍首尾空白、[::1] 方括号与

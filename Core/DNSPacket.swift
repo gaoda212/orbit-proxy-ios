@@ -1156,7 +1156,10 @@ public final class FakeIPPool: @unchecked Sendable {
     /// - Parameter cidr: 如 "198.18.0.1/16"。基址可为网段内任意地址
     ///   （Surge 习惯写 .1），分配从基址（或网络+1，取大者）开始。
     /// - Parameter capacity: 映射上限，超出网段可用数时按可用数封顶。
-    public init?(cidr: String, capacity: Int = 2048) {
+    public init?(cidr: String, capacity: Int = 1024) {
+        // 默认容量 1024（此前 2048）：双向映射表常驻
+        // 与容量成正比，1024 条已覆盖日常域名工作集；
+        // 超出按 LRU 淘汰最久未用，客户端重查恢复。
         let parts = cidr.split(separator: "/")
         guard parts.count == 2,
               let baseBytes = IPAddressFormat.bytes(String(parts[0])),

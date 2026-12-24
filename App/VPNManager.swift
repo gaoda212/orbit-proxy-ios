@@ -245,9 +245,9 @@ final class VPNManager: ObservableObject {
         }
         // 内置数据存在性：缺失不拦截（回退无库），
         // 但日志要能看出 GEOIP 类规则为何不生效。
-        let missing = BundledData.Resource.allCases.filter {
-            BundledData.url(for: $0) == nil
-        }
+        // 只报打包预期内资源的缺失：geoIPCity 未打包
+        // 是预期状态，不误报（见 BundledData）。
+        let missing = BundledData.missingExpectedResources()
         if !missing.isEmpty {
             OrbitLog.warn(.system,
                 "内置数据缺失："

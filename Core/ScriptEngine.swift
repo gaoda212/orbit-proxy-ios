@@ -323,7 +323,9 @@ public final class ScriptEngine: @unchecked Sendable {
     /// pattern 正则缓存上限（条）：超限整表清空
     /// 重建（pattern 总数受配置大小约束，清空
     /// 成本低），防异常配置/反复注入撑爆内存。
-    static let maxRegexCacheEntries = 256
+    // 正则编译缓存 128 条（此前 256）：脚本 pattern
+    // 集合有限，满时整表清后按需重编译，常驻减半。
+    static let maxRegexCacheEntries = 128
 
     private func compiledRegex(_ pattern: String) -> NSRegularExpression? {
         lock.lock(); defer { lock.unlock() }

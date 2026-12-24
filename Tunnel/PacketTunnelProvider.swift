@@ -184,8 +184,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     "配置校验错误 第\(issue.line)行："
                     + issue.message)
             }
-            let missing = BundledData.Resource.allCases
-                .filter { BundledData.url(for: $0) == nil }
+            // 只报打包预期内资源的缺失：geoIPCity
+            // 未打包是预期状态，不误报（见 BundledData）。
+            let missing = BundledData.missingExpectedResources()
             if !missing.isEmpty {
                 OrbitLog.warn(.system,
                     "内置数据缺失："
@@ -747,10 +748,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func releaseMemory(tier: MemoryBudget.Tier) {
         engine?.clearTransientCaches()
         RemoteResources.clearParsedCache()
+        // 日志读取缓存（loadEntries 结果表）用后即清：
+        // 诊断/LocalAPI 读过一次后整表常驻，空闲回收
+        // 与升档释放都清，下次读按文件戳重解码。
+        OrbitLog.releaseLoadCache()
+        // 引擎未引用 GeoIP/ASN 库（配置无 GEOIP/IP-ASN
+        // 规则，或热重载后已去掉）时卸载 store 里的
+        // 旧 mmap：此前只在 applyCached 时加载、从不
+        // 卸载，触页在进程余生常驻。脚本 $utils 与
+        // LocalAPI 诊断在库卸载后返回 nil（与从未
+        // 加载同语义），规则路径不受影响。
+        if engine?.geoIP == nil {
+            GeoIPStore.shared.unload()
+        }
+        if engine?.asnDatabase == nil {
+            GeoIPStore.asnShared.unload()
+        }
         if tier >= .high {
             dnsService?.flushCache()
             PacketTap.shared.releaseMemory()
             OrbitLog.trimMemory()
+            // City 库仅 UI/诊断显式查询才加载，压力下
+            // 先释放其 mmap 触页，下次查询按需重开。
+            BundledData.releaseCityDatabase()
         }
         if tier >= .critical {
             TrafficStore.releaseMemory()

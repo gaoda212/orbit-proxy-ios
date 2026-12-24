@@ -136,7 +136,7 @@ final class DNSService {
     /// 应答问题段已有，明细展示时从问题段还原），
     /// 每条少一份域名串常驻。条数上限按内存档位
     /// （MemoryBudget.Tier.dnsCacheMaxEntries，常态
-    /// 384 条）；query 只在 TTL≥20s（预取规划器
+    /// 192 条）；query 只在 TTL≥20s（预取规划器
     /// 最低门槛）时保存，短 TTL 条目不存用不上的
     /// 查询副本。
     private var dnsCache: [String: (response: Data, expiry: Date,
@@ -179,6 +179,10 @@ final class DNSService {
     /// 预取状态：进行中 key 集 + 每 key 上次预取时刻（限频）。
     private var prefetchInFlight: Set<String> = []
     private var prefetchLastAt: [String: Date] = [:]
+    /// 最近一条缓存的 upstream 串（cacheLock 保护）：
+    /// 同一上游的条目共享同一 String 存储（CoW），
+    /// 不再每条复制一份上游主机名常驻。
+    private var lastCachedUpstream: String?
     private(set) var prefetchCount = 0
     private let cacheLock = NSLock()
     /// 缓存世代（cacheLock 保护）：flush/热重载递增，
@@ -210,9 +214,10 @@ final class DNSService {
     // MARK: DNS 解析记录（诊断溯源，热路径限频）
 
     /// 待落盘记录环形缓冲上限：超限丢最旧并计数。
-    /// 每条记录仅域名/类型/来源/上游/至多 8 个答案/耗时，
-    /// 256 条常驻远小于 1MB，守扩展约 50MB 上限。
-    static let resolutionLogPendingCapacity = 256
+    /// 每条记录仅域名/类型/来源/上游/至多 8 个答案/耗时；
+    /// 落盘每 2 秒批量 64 条，128 条已容两个落盘周期
+    /// 的突发（此前 256 条纯属诊断数据常驻翻倍）。
+    static let resolutionLogPendingCapacity = 128
     /// 单次落盘批量与间隔：DNSResolutionLog.record 为
     /// 全量读-改-写（环形上限 500），逐条同步调用会把
     /// 查询热路径拖进 UserDefaults IO；故后台 utility 队列
@@ -1962,8 +1967,8 @@ final class DNSService {
         }
         guard ttl > 0 else { return }
         let now = Date()
-        // 条数上限按内存档位收紧（常态 384、升档
-        // 256/128/64）；档位查询在锁外做，storeCache
+        // 条数上限按内存档位收紧（常态 192、升档
+        // 128/64/32）；档位查询在锁外做，storeCache
         // 只在上游应答路径调用，非逐包热路径。
         let maxEntries = MemoryBudget.currentTier()
             .dnsCacheMaxEntries
@@ -1992,6 +1997,18 @@ final class DNSService {
                 }
             }
         }
+        // upstream 串驻留：与上一条相同则复用同一
+        // String 存储，192 条缓存只留一份上游名。
+        let upstreamText = upstream.map {
+            String($0.prefix(64))
+        }
+        let internedUpstream: String?
+        if let upstreamText, upstreamText == lastCachedUpstream {
+            internedUpstream = lastCachedUpstream
+        } else {
+            lastCachedUpstream = upstreamText
+            internedUpstream = upstreamText
+        }
         dnsCache[key] = (response,
                          now.addingTimeInterval(TimeInterval(ttl)),
                          // 预取规划器要求 originalTTL≥20
@@ -2002,7 +2019,7 @@ final class DNSService {
                          TimeInterval(ttl), now,
                          queryType,
                          source.rawValue,
-                         upstream.map { String($0.prefix(64)) })
+                         internedUpstream)
         cacheLock.unlock()
     }
 

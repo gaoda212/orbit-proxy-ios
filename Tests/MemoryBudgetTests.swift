@@ -65,6 +65,80 @@ final class MemoryBudgetTests: XCTestCase {
         }
     }
 
+    /// geoIPCity 未打包是预期状态：启动自检的
+    /// 缺失清单不得包含它（此前每次启动误报
+    /// 「内置数据缺失：dbip-city-lite.mmdb」）。
+    func testMissingBundledExcludesOptionalCity() {
+        XCTAssertFalse(
+            BundledData.Resource.geoIPCity.isExpectedBundled)
+        for resource in BundledData.Resource.allCases
+        where resource != .geoIPCity {
+            XCTAssertTrue(resource.isExpectedBundled)
+        }
+        XCTAssertFalse(
+            BundledData.missingExpectedResources()
+                .contains(.geoIPCity))
+    }
+
+    /// 常态再压 caps：DNS 缓存/Fake-IP 容量减半后
+    /// 的档位值（估算脚本同口径实读）。
+    func testSteadyCapsHalved() {
+        XCTAssertEqual(
+            MemoryBudget.Tier.normal.dnsCacheMaxEntries, 192)
+        XCTAssertEqual(
+            MemoryBudget.Tier.elevated.dnsCacheMaxEntries, 128)
+        XCTAssertEqual(
+            MemoryBudget.Tier.high.dnsCacheMaxEntries, 64)
+        XCTAssertEqual(
+            MemoryBudget.Tier.critical.dnsCacheMaxEntries, 32)
+        XCTAssertEqual(
+            FakeIPPool(cidr: "198.18.0.1/16")?.capacity, 1024)
+        XCTAssertEqual(LiveTrafficMeter.maxFlows, 256)
+    }
+
+    /// 内置集别名共享展开：CN-DOMAINS 与
+    /// CHINA-DOMAINS 同表；LAN 与 SYSTEM 是不同
+    /// 集不得合并。
+    func testBuiltinAliasSharing() {
+        var profile = Profile()
+        profile.rules = [
+            Rule(type: "RULE-SET", value: "CN-DOMAINS",
+                 policy: "DIRECT", raw: ""),
+            Rule(type: "RULE-SET", value: "CHINA-DOMAINS",
+                 policy: "DIRECT", raw: ""),
+            Rule(type: "RULE-SET", value: "LAN",
+                 policy: "DIRECT", raw: ""),
+            Rule(type: "RULE-SET", value: "SYSTEM",
+                 policy: "DIRECT", raw: ""),
+        ]
+        let sets = RemoteResources.cachedRuleSets(
+            profile: profile)
+        XCTAssertEqual(sets["CN-DOMAINS"],
+                       sets["CHINA-DOMAINS"])
+        XCTAssertNotEqual(sets["LAN"], sets["SYSTEM"])
+        XCTAssertFalse(sets["LAN"]?.isEmpty ?? true)
+        XCTAssertFalse(sets["SYSTEM"]?.isEmpty ?? true)
+    }
+
+    /// keystore 注册表只留 general/ssid/keystore
+    /// 三段，不再静态钉住整份 Profile 的节点/规则表。
+    func testKeystoreRegistrySlimmed() {
+        var profile = Profile()
+        profile.general = ["loglevel": "info"]
+        profile.keystore = ["cert": "type=p12,base64=AA=="]
+        profile.proxies = [
+            ProxyNode(name: "n1", kind: .direct)]
+        profile.rules = [
+            Rule(type: "FINAL", value: "",
+                 policy: "DIRECT", raw: "FINAL,DIRECT")]
+        Upstream.registerKeystore(profile: profile)
+        let snapshot = Upstream.keystoreProfileSnapshot()
+        XCTAssertEqual(snapshot.keystore, profile.keystore)
+        XCTAssertEqual(snapshot.general, profile.general)
+        XCTAssertTrue(snapshot.proxies.isEmpty)
+        XCTAssertTrue(snapshot.rules.isEmpty)
+    }
+
     /// mmap 逐行流式解析与整文本解析等价
     /// （geosite/CN 启动不整载的回归守卫）。
     func testMappedLinesParseEquivalence() throws {

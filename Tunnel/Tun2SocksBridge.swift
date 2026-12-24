@@ -72,10 +72,12 @@ final class Tun2SocksBridge: @unchecked Sendable {
     private var pendingPackets: [Data] = []
     private var pendingBytes = 0
     private var drainScheduled = false
-    private static let maxPendingPackets = 1024
-    // 2MiB：与 UDP 入/回队列、抓包积压叠加估算后收紧
-    // （scripts/memory_peak_estimate.py），仍容约 1300 包。
-    private static let maxPendingBytes = 512 * 1024
+    private static let maxPendingPackets = 512
+    // 256KiB（此前 512KiB）：入站队列串行排空极快，
+    // 256KiB 仍容约 170 个满 MTU 包/512 个小包，
+    // 超限丢包由 TCP 重传兜底；与 UDP 队列同口径
+    // （scripts/memory_peak_estimate.py）。
+    private static let maxPendingBytes = 256 * 1024
     /// 批量 FFI 分块上限（与内核 MAX_BATCH_* 一致）：
     /// 一次 tun2socks_input_packets 至多 64 包/256KB，
     /// 封顶串行队列占用；拼接缓冲复用容量不反复分配。
@@ -253,8 +255,10 @@ final class Tun2SocksBridge: @unchecked Sendable {
         pendingPackets = []
         if batch.count >= 32 {
             // 大批排空后预留容量，免下一批 append 逐级扩容。
+            // 预留容量封顶 256 槽：大批后不把整批
+            // 槽位容量常驻（Data 槽 16B/个）。
             pendingPackets.reserveCapacity(
-                min(batch.count, Self.maxPendingPackets))
+                min(batch.count, 256))
         }
         pendingBytes = 0
         drainScheduled = false
@@ -310,6 +314,13 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 logger.log(category: "tun2socks-input",
                            "tun2socks 丢弃非 TCP/非法包 \(counts[1] + counts[2]) 个")
             }
+        }
+        // 拼接缓冲用后即清大容量：批量喂包曾涨到
+        // 256KB 的 batchBuffer 若保留容量即常驻
+        // 一份空缓冲；小容量保留复用免重分配。
+        if batchBuffer.capacity > 64 * 1024 {
+            batchBuffer = []
+            batchLens = []
         }
         scheduleTimerRefreshLocked()
     }
@@ -951,7 +962,7 @@ final class TunConnection: ByteStream, @unchecked Sendable {
     private static let resumeThreshold = 8 * 1024
     /// receive 合并交付上限：多块小数据合并为一次上游 send，
     /// 减少 TLS 记录/队列块数量；单块时零拷贝原样交付。
-    private static let coalesceLimit = 32 * 1024
+    private static let coalesceLimit = 16 * 1024
 
     init(id: UInt64, bridge: Tun2SocksBridge) {
         self.id = id

@@ -329,8 +329,17 @@ enum Upstream {
     static func registerKeystore(profile: Profile) {
         let relevant = NetworkInterfacePolicy
             .hybridRelevant(profile: profile)
+        // 只留实际用到的三段（keystore 查证书/私钥、
+        // general+ssidSettings 算 effectiveGeneral）：
+        // 此前整份 Profile 静态常驻，节点/组/规则
+        // 数组被注册表钉住，引擎热重载后旧表也
+        // 无法释放（CoW 共享缓冲被静态引用续命）。
+        var slim = Profile()
+        slim.general = profile.general
+        slim.ssidSettings = profile.ssidSettings
+        slim.keystore = profile.keystore
         registryLock.lock()
-        keystoreProfile = profile
+        keystoreProfile = slim
         multipathRelevant = relevant
         registryLock.unlock()
     }

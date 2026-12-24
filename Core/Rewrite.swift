@@ -115,7 +115,9 @@ public enum RegexSafety {
     /// 可跨线程共享，缓存只护字典本身。
     private static let cacheLock = NSLock()
     private static var cache: [String: NSRegularExpression?] = [:]
-    private static let cacheLimit = 256
+    // 编译缓存 128 条（此前 256）：重写 pattern
+    // 集合通常远小于此，满时整表清后按需重编译。
+    private static let cacheLimit = 128
 
     /// 内存压力时释放编译缓存（可再生）。
     public static func clearCache() {

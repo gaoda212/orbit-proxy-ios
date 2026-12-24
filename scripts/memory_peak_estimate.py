@@ -10,25 +10,30 @@
   窗口+各队列），目标 ≤50MB。
 
 「后」caps 从源码正则读出（读不到用默认值并标注）；
-「前」为本轮开始时（5358587）caps 硬编码，同口径
-对比。本轮审计补计此前漏计三项（标【补计】）：
-QUIC send_window（此前未设、吃 quinn 默认
-10MiB/连接，未确认数据保留量无封顶）、TUIC 单向
-流读取（此前 64 流×read_to_end(1MiB) 无并发封顶）、
-TUN 回写批（256KiB）、TrustTunnel H3 datagram
-缓冲（此前未设、吃 quinn 默认收 1.25MB+发 1MiB
-/会话×8 会话，后与 MASQUE/WARP 同封 64KiB×2
-/会话）。故「前」补计后全开远高于
-此前报的 34.71MiB（旧口径）；对比表同时给出旧
-口径（不含补计项）与补计后同口径两组数字，
-不拿补计后的「后」去比旧口径的「前」。
+「前」为本轮开始时（d5961ad）caps 硬编码，同口径
+对比。本轮（常态再压）caps 改动：Relay 收发块
+32→16KiB（常态与连接峰值大头）、DNS 缓存常态
+384→192 条、Fake-IP 容量 2048→1024、日志内存环
+200→100 条、TUN 入站待处理队列 512→256KiB、
+正则编译缓存 256→128 条（Rewrite/脚本两处，
+聚合估算按每条约 256B 折算）。
+常态场景的缓存条数按 min(日常工作集, cap) 计：
+工作集假设不变（DNS/Fake-IP 各 256 条、日志
+100 条），cap 压到工作集以下时常驻按 cap 计，
+不靠改工作集假设凑数。另有不进估算的常驻
+削减（保守不计）：日志读取缓存/City 库/未引用
+GeoIP·ASN 库空闲与压力释放、内置规则集别名
+共享展开数组、keystore 注册表只留三段、流表
+512→256、DNS 解析记录待落盘 256→128、拼接/组帧大缓冲用后
+清容量、启动 GEOIP 扫描免拼大数组。
 
 基线拆分（占位估计，未真机校准）：合计默认
 13.4MiB = 系统框架/dyld 4.5 + Swift 运行时与代码页
 2.5 + Rust 静态库代码页 3.0 + 配置与规则常驻 1.65
-+ 堆碎片/杂项 1.75。本轮改动不声称压低基线
-（常态改善来自队列/缓存 caps 与条目瘦身），
-「前」「后」基线同为 13.4MiB。真机校准：看日志本
++ 堆碎片/杂项 1.75。本轮懒释放/共享类改动不
+声称压低基线数字（无真机校准不改占位值），
+常态改善只计 caps 变化，「前」「后」基线同为
+13.4MiB。真机校准：看日志本
 「内存」分类周期自检的空载 footprint，用
 --baseline-mb 传入（指收紧后基线）重跑；常态档
 对基线最敏感（基线每 +1MiB 常态同步 +1MiB），
@@ -202,9 +207,17 @@ def after_caps(notes):
             reka, r"maxConfigBytes = ([\d_ *]+)",
             4 * MIB, "import cap", notes),
         dns_entry_bytes=576, fakeip_entry_bytes=96,
-        queue_mean=96 * KIB,
-        rule_cache_steady=160 * KIB,
-        rule_cache_full=320 * KIB,
+        # 队列均值：TUN cap 本轮 512→256KiB、UDP
+        # 256KiB 不变，均值按两队列各占一半拆分
+        # （48+48 → 24+48KiB），非改工作集假设。
+        queue_mean=72 * KIB,
+        # 规则/正则/脚本缓存聚合：Rewrite 与脚本
+        # 正则缓存 cap 本轮各 256→128 条，按每条
+        # 编译结果约 256B、常态半满计，聚合常态
+        # -32KiB、打满 -64KiB（其余匹配/脚本结果
+        # 缓存 cap 未变，聚合其余部分不变）。
+        rule_cache_steady=128 * KIB,
+        rule_cache_full=256 * KIB,
         traffic_cache_records=0, rule_bytes=120,
         config_mb=1.65,
         parse_copies=1, geosite_transient=0,
@@ -234,31 +247,27 @@ def after_caps(notes):
     return caps
 
 
-# 本轮开始时（5358587）caps 硬编码。
+# 本轮开始时（d5961ad）caps 硬编码，与源码实读一致。
 BEFORE = dict(
     kernel_conns=128, rx=8 * KIB, tx=12 * KIB, spares=4,
     pool_n=32, pool_cap=2048, pause=8 * KIB,
-    tun_pending=512 * KIB, udp_pending=512 * KIB,
-    capture_backlog=512 * KIB, capture_store=1 * MIB,
+    tun_pending=512 * KIB, udp_pending=256 * KIB,
+    capture_backlog=256 * KIB, capture_store=1 * MIB,
     req_cap=1 * MIB, resp_cap=1 * MIB, collect_conc=2,
-    dns_entries=512, log_entries=200, global_conns=160,
-    quic_window=512 * KIB, quic_window_3=512 * KIB,
-    quic_window_4=512 * KIB,
-    quic_window_aggregate=4 * 512 * KIB, quic_shared=4,
+    dns_entries=384, log_entries=200, global_conns=128,
+    quic_window=512 * KIB, quic_window_3=384 * KIB,
+    quic_window_4=256 * KIB,
+    quic_window_aggregate=1664 * KIB, quic_shared=4,
     script_http=1 * MIB, script_inflight=2,
-    recv_chunk=8 * KIB, fakeip=2048, traffic_pending=64,
-    datagram=256 * KIB, dns_entry_bytes=640,
+    recv_chunk=32 * KIB, fakeip=2048, traffic_pending=64,
+    datagram=128 * KIB, dns_entry_bytes=576,
     fakeip_entry_bytes=96,
-    # 【补计】send_window 默认 10MiB/连接×4；
-    # TUIC uni 64 流×1MiB；TUN 回写批 256KiB。
-    send_window_aggregate=4 * 10 * MIB,
-    tuic_uni=64 * MIB, tun_write_batch=256 * KIB,
-    # 【补计】TrustTunnel H3 datagram 前为 quinn
-    # 默认（收 1_250_000 + 发 1MiB）×8 会话。
-    tt_sessions=8, tt_datagram=8 * (1_250_000 + MIB),
-    h2_window=4 * MIB, doh_cap=0, ts_map_cap=64 * MIB,
-    import_cap=0,
-    queue_mean=128 * KIB,
+    send_window_aggregate=1664 * KIB,
+    tuic_uni=8 * 128 * KIB, tun_write_batch=128 * KIB,
+    tt_sessions=8, tt_datagram=8 * 128 * KIB,
+    h2_window=1 * MIB, doh_cap=64 * KIB,
+    ts_map_cap=8 * MIB, import_cap=4 * MIB,
+    queue_mean=96 * KIB,
     rule_cache_steady=160 * KIB, rule_cache_full=320 * KIB,
     traffic_cache_records=0, rule_bytes=120,
     config_mb=1.65,
@@ -284,11 +293,16 @@ def scenarios(c, baseline, profile_kb, ruleset_rules):
         ("TUN/UDP 队列均值（caps 减半后均值下调）",
          c["queue_mean"]),
         (f"UDP 会话 {daily_udp} 个状态", daily_udp * 4 * KIB),
-        (f"DNS 缓存 256 条×~{c['dns_entry_bytes']}B",
-         256 * c["dns_entry_bytes"]),
-        (f"Fake-IP 映射 256 条×~{c['fakeip_entry_bytes']}B",
-         256 * c["fakeip_entry_bytes"]),
-        ("日志环 100 条×~256B", 100 * 256),
+        # 缓存常驻条数 = min(日常工作集, cap)：
+        # cap 压到工作集以下时按 cap 计（见 docstring）。
+        (f"DNS 缓存 {min(256, c['dns_entries'])} 条"
+         f"×~{c['dns_entry_bytes']}B",
+         min(256, c["dns_entries"]) * c["dns_entry_bytes"]),
+        (f"Fake-IP 映射 {min(256, c['fakeip'])} 条"
+         f"×~{c['fakeip_entry_bytes']}B",
+         min(256, c["fakeip"]) * c["fakeip_entry_bytes"]),
+        (f"日志环 {min(100, c['log_entries'])} 条×~256B",
+         min(100, c["log_entries"]) * 256),
         ("规则匹配/正则/脚本缓存", c["rule_cache_steady"]),
         ("请求记录待写批（均 16 条×~2KiB；记录表"
          "常驻份计入基线堆碎片）", 16 * 2048),
@@ -419,47 +433,32 @@ def main():
                 for item, size in items:
                     print(f"  {size / MIB:6.2f} MiB  {item}")
 
-    print("\n===== 前后对比（补计后同口径）=====")
+    print("\n===== 前后对比（本轮，d5961ad → 收紧后）=====")
     for name in totals["收紧后"]:
         before = totals["收紧前"][name] / MIB
         now = totals["收紧后"][name] / MIB
         print(f"  {name}：{before:.2f} → {now:.2f} MiB"
               f"（{now - before:+.2f}）")
-    # 旧口径：剔除【补计】项，与此前报的
-    # 14.84/34.71MiB 直接可比。
-    print("\n===== 前后对比（旧口径，不含补计项）=====")
-    for label, caps, baseline in [
-            ("收紧前", BEFORE,
-             args.baseline_mb + BASELINE_DELTA_MB),
-            ("收紧后", after, args.baseline_mb)]:
-        sc = scenarios(caps, baseline,
-                       args.profile_kb, args.ruleset_rules)
-        totals[label + "旧"] = {
-            name: sum(v for item, v in items
-                      if not item.startswith("【补计】"))
-            for name, items in sc.items()}
-    for name in totals["收紧后旧"]:
-        before = totals["收紧前旧"][name] / MIB
-        now = totals["收紧后旧"][name] / MIB
-        print(f"  {name}：{before:.2f} → {now:.2f} MiB"
-              f"（{now - before:+.2f}）")
-
     print("\n其它封顶（源码实读，瞬时/单路不叠加进全开）：")
-    print(f"  DoH 单响应 ≤{after['doh_cap'] // KIB}KiB"
-          "（此前整载无上限）")
+    print(f"  DoH 单响应 ≤{after['doh_cap'] // KIB}KiB")
     print(f"  Tailscale map 帧 ≤{after['ts_map_cap'] // MIB}MiB"
-          "（此前 64MiB）、peers ≤1024")
+          "、peers ≤1024")
     print(f"  配置导入文本 ≤{after['import_cap'] // MIB}MiB"
-          "（此前无上限，解析前拦截）")
-    print("  Map Local 下载流式封顶 15MiB（此前整份落盘"
-          "后才查）、WebDAV 响应封顶 20/1MiB、"
-          "活动请求表 ≤512 条")
+          "（解析前拦截）")
+    print("  Map Local 下载流式封顶 15MiB、WebDAV 响应"
+          "封顶 20/1MiB、活动请求表 ≤512 条")
+    print("  本轮未计入估算的常驻削减：流表 512→256、"
+          "DNS 解析记录待落盘"
+          "256→128、日志待写批 1000→512、TUN 入站"
+          "包数 1024→512、日志读取缓存/City/未引用"
+          "GeoIP·ASN 空闲释放、规则集别名共享、"
+          "keystore 注册表瘦身、大缓冲用后清容量")
     if notes:
         print("\n注（源码未匹配到 cap，用了默认值，请核对）：")
         for n in notes:
             print("  -", n)
     print("\n口径：全开为各 caps 同时打满的理论叠加"
-          "（含补计的 send_window/TUIC uni 理论上限，"
+          "（含 send_window/TUIC uni 理论上限，"
           "实际还受对端窗口/拥塞窗/服务端行为约束），"
           "实际由 MemoryBudget 分级降载在 20/30/40MB"
           "（常态目标 15MB 与刹车点分开，真机基线"

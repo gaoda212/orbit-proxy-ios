@@ -551,7 +551,7 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
     /// 已积压多块时合并为一次交付，Relay 泵与下游
     /// send（tun2socks queue 跳转 + FFI）次数随之
     /// 减少；单块时零拷贝原样交付，不等待凑满。
-    private static let coalesceLimit = 32 * 1024
+    private static let coalesceLimit = 16 * 1024
 
     /// 锁内：取出队首一块（更新字节数并摊销压实）。
     private func popHeadLocked() -> Data? {

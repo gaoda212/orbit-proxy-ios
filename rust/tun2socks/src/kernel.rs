@@ -41,8 +41,10 @@
 //! - id / 四元组 / listen 端口都走索引表 O(1) 定位，索引只在连接
 //!   建立/关闭时增量维护（删除为 swap_remove + 修正被搬者），
 //!   不在每包路径上维护、也无整表重建。
-//! - TUN 包缓冲走有界池复用（rx 喂入与 tx 生成共用），稳态每包
-//!   零分配（Data 事件的 Vec 除外，其所有权交给宿主）。
+//! - rx 包以借用切片零拷贝喂入（pump 同步消费、不保存
+//!   引用），tx 生成缓冲走有界池复用，稳态每包零分配
+//!   （Data 事件的 Vec 除外，其所有权交给宿主；Data
+//!   排空合并环形缓冲回绕分段，一轮至多一个事件/16KB）。
 //! - 事件/回包的临时 Vec 复用容量，不每轮 pump 新分配；
 //!   突发后闲置的容器/缓冲池容量在 poll 时回收，不常驻
 //!   峰值内存。上传排空后仅当接收队列曾过半才 repoll 发
@@ -50,7 +52,7 @@
 //!   腾出足够空间才通知，避免逐 ACK 乒乓小 send。
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
@@ -290,33 +292,36 @@ fn pool_put(pool: &BufPool, mut buf: Vec<u8>) {
     }
 }
 
-/// TUN 设备抽象：rx 队列由宿主喂包填充，tx 队列收集内核生成的包，
-/// pump 结束后统一回调宿主，避免在 smoltcp poll 内部触发回调。
-struct TunDevice {
-    rx: VecDeque<Vec<u8>>,
+/// TUN 设备抽象：rx 直接借用宿主本次喂入的包切片（pump
+/// 同步完成、切片在整个 pump 期间有效，内核不保存引用），
+/// tx 队列收集内核生成的包，pump 后统一回调宿主，避免在
+/// smoltcp poll 内部触发回调。此前每包先把整包拷进池缓冲
+/// 再喂 smoltcp（上传路径多一次整包 memcpy + 两次 Rc
+/// 克隆/包），借用后上传只剩 smoltcp 入环与 Data 交付
+/// 两次必要拷贝；panic 展开时设备随栈帧销毁，不留悬垂引用。
+struct TunDevice<'p> {
+    rx: &'p [&'p [u8]],
+    rx_pos: usize,
     tx: Vec<Vec<u8>>,
     pool: BufPool,
     mtu: usize,
 }
 
-struct TunRxToken {
-    buf: Vec<u8>,
-    pool: BufPool,
+struct TunRxToken<'p> {
+    buf: &'p [u8],
 }
-impl RxToken for TunRxToken {
+impl RxToken for TunRxToken<'_> {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        let result = f(&self.buf);
-        pool_put(&self.pool, self.buf);
-        result
+        f(self.buf)
     }
 }
 
 struct TunTxToken<'a> {
     tx: &'a mut Vec<Vec<u8>>,
-    pool: BufPool,
+    pool: &'a BufPool,
 }
 impl TxToken for TunTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
@@ -344,20 +349,22 @@ impl TxToken for TunTxToken<'_> {
     }
 }
 
-impl Device for TunDevice {
-    type RxToken<'a> = TunRxToken;
-    type TxToken<'a> = TunTxToken<'a>;
+impl<'p> Device for TunDevice<'p> {
+    type RxToken<'a> = TunRxToken<'p>
+    where
+        Self: 'a;
+    type TxToken<'a> = TunTxToken<'a>
+    where
+        Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let packet = self.rx.pop_front()?;
+        let packet = *self.rx.get(self.rx_pos)?;
+        self.rx_pos += 1;
         Some((
-            TunRxToken {
-                buf: packet,
-                pool: self.pool.clone(),
-            },
+            TunRxToken { buf: packet },
             TunTxToken {
                 tx: &mut self.tx,
-                pool: self.pool.clone(),
+                pool: &self.pool,
             },
         ))
     }
@@ -365,7 +372,7 @@ impl Device for TunDevice {
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         Some(TunTxToken {
             tx: &mut self.tx,
-            pool: self.pool.clone(),
+            pool: &self.pool,
         })
     }
 
@@ -446,10 +453,11 @@ struct BatchGroup {
 pub struct Kernel {
     config: KernelConfig,
     /// 每分片一份 Interface + SocketSet（配置完全一致）；
-    /// 设备（rx/tx 队列 + 包缓冲池）全分片共享，任一时刻
-    /// rx 队列只装当前正在 pump 的那个分片的包。
+    /// tx 队列与包缓冲池全分片共享，rx 不再存队列——
+    /// pump 时以借用切片临时组装 TunDevice（见 TunDevice）。
     ifaces: Vec<Interface>,
-    device: TunDevice,
+    tx_packets: Vec<Vec<u8>>,
+    pool: BufPool,
     socket_sets: Vec<SocketSet<'static>>,
     /// 每分片的 conns 数（含 listen 备用），新 SYN 按最少
     /// 负载选分片；只在建/删连接时增减。
@@ -514,11 +522,14 @@ impl Kernel {
         config.max_connections = config.max_connections.clamp(1, 128);
         config.syn_received_timeout_ms =
             config.syn_received_timeout_ms.clamp(1_000, 120_000);
+        let pool: BufPool = Rc::new(RefCell::new(Vec::new()));
+        // 仅供 Interface::new 读取 capabilities 的临时设备。
         let mut device = TunDevice {
-            rx: VecDeque::new(),
+            rx: &[],
+            rx_pos: 0,
             tx: Vec::new(),
-            pool: Rc::new(RefCell::new(Vec::new())),
-            mtu: config.mtu.clamp(576, 9000),
+            pool: pool.clone(),
+            mtu: config.mtu,
         };
         // 每分片一份同配置 Interface。random_seed 按分片
         // 派生，避免各分片 ISN 序列同源相关。
@@ -557,7 +568,8 @@ impl Kernel {
         Kernel {
             config,
             ifaces,
-            device,
+            tx_packets: Vec::new(),
+            pool,
             socket_sets: (0..SHARD_COUNT)
                 .map(|_| SocketSet::new(Vec::new()))
                 .collect(),
@@ -722,8 +734,7 @@ impl Kernel {
                 None => (0, None),
             },
         };
-        self.queue_rx(packet);
-        self.pump(now_ms, Some(shard), ScanScope::One(focus));
+        self.pump(now_ms, Some(shard), ScanScope::One(focus), &[packet]);
         InputResult::Accepted
     }
 
@@ -913,19 +924,20 @@ impl Kernel {
                         group.packets[slice_end];
                     let packet = packets[packet_index];
                     if let Some(id) = focus_id {
-                        let entries = &mut per_conn[..per_conn_len];
-                        let used = entries
-                            .iter()
-                            .find(|(cid, _)| *cid == id)
-                            .map_or(0, |(_, bytes)| *bytes);
-                        if used > 0 && used + packet.len() > per_conn_cap {
-                            break;
-                        }
-                        match entries
+                        // 单次线性查同时完成上限判断与记账
+                        // （此前同一张表每包查两遍）。
+                        match per_conn[..per_conn_len]
                             .iter_mut()
                             .find(|(cid, _)| *cid == id)
                         {
-                            Some(entry) => entry.1 += packet.len(),
+                            Some(entry) => {
+                                if entry.1 + packet.len()
+                                    > per_conn_cap
+                                {
+                                    break;
+                                }
+                                entry.1 += packet.len();
+                            }
                             None => {
                                 per_conn[per_conn_len] =
                                     (id, packet.len());
@@ -935,15 +947,21 @@ impl Kernel {
                     }
                     slice_end += 1;
                 }
-                for (packet_index, _) in
-                    &group.packets[slice_start..slice_end]
+                // 切片包切片表走栈数组，pump 内借用喂入，
+                // 不再逐包拷进池缓冲。
+                let slice = &group.packets[slice_start..slice_end];
+                let mut refs: [&[u8]; MAX_BATCH_PACKETS] =
+                    [&[]; MAX_BATCH_PACKETS];
+                for (slot, (packet_index, _)) in
+                    refs.iter_mut().zip(slice.iter())
                 {
-                    self.queue_rx(packets[*packet_index]);
+                    *slot = packets[*packet_index];
                 }
                 self.pump(
                     now_ms,
                     Some(group.shard),
                     ScanScope::Many(&group.touched),
+                    &refs[..slice.len()],
                 );
                 slice_start = slice_end;
             }
@@ -958,13 +976,6 @@ impl Kernel {
                     .push((packets, touched));
             }
         }
-    }
-
-    fn queue_rx(&mut self, packet: &[u8]) {
-        let mut buf = pool_take(&self.device.pool);
-        buf.clear();
-        buf.extend_from_slice(packet);
-        self.device.rx.push_back(buf);
     }
 
     /// 驱动定时器（重传、keep-alive、TIME-WAIT、半开回收），
@@ -986,7 +997,7 @@ impl Kernel {
         }
         // 全扫一趟同时完成：事件扫描、闲置备用回收、
         // SYN-RECEIVED/备用回收截止收集（见 scan_all）。
-        self.pump(now_ms, None, ScanScope::Full);
+        self.pump(now_ms, None, ScanScope::Full, &[]);
         self.trim_idle_capacities();
         let now = Instant::from_millis(now_ms);
         let mut delay: Option<i64> = None;
@@ -1033,7 +1044,7 @@ impl Kernel {
                     self.conns[idx].want_writable_bytes = data.len() - n;
                 }
                 let shard = self.conns[idx].shard;
-                self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)));
+                self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)), &[]);
                 Some(n)
             }
             Err(_) => {
@@ -1056,7 +1067,7 @@ impl Kernel {
         };
         self.sock_mut(idx).close();
         let shard = self.conns[idx].shard;
-        self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)));
+        self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)), &[]);
         true
     }
 
@@ -1068,7 +1079,7 @@ impl Kernel {
         self.conns[idx].aborted_by_us = true;
         self.sock_mut(idx).abort();
         let shard = self.conns[idx].shard;
-        self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)));
+        self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)), &[]);
         true
     }
 
@@ -1082,7 +1093,7 @@ impl Kernel {
             self.conns[idx].read_paused = paused;
             if !paused {
                 let shard = self.conns[idx].shard;
-                self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)));
+                self.pump(now_ms, Some(shard), ScanScope::One(Some(idx)), &[]);
             }
         }
         true
@@ -1217,7 +1228,13 @@ impl Kernel {
     /// shard 为 Some 时只 poll 该分片（定向路径），None 时
     /// poll 全部非空分片（poll 定时器全扫）。回调不在
     /// smoltcp poll 内部触发，且回调期间不持有 socket 借用。
-    fn pump(&mut self, now_ms: i64, shard: Option<usize>, scope: ScanScope<'_>) {
+    fn pump(
+        &mut self,
+        now_ms: i64,
+        shard: Option<usize>,
+        scope: ScanScope<'_>,
+        rx: &[&[u8]],
+    ) {
         if shard.is_some() {
             // 定向活动可能新建定时器（重传/探活等，下限
             // RTO 1s）：把全扫截止保守拉近，poll 缓存据此
@@ -1230,6 +1247,16 @@ impl Kernel {
         }
         let now = Instant::from_millis(now_ms);
         let scope = scope;
+        // 临时设备借用本次 rx 切片；tx 队列从 Kernel
+        // 借出、pump 结束归还（容量跨轮复用）。pool
+        // 每 pump 克隆一次 Rc，不再每包克隆。
+        let mut device = TunDevice {
+            rx,
+            rx_pos: 0,
+            tx: std::mem::take(&mut self.tx_packets),
+            pool: self.pool.clone(),
+            mtu: self.config.mtu,
+        };
         for _ in 0..MAX_PUMP_ITERS {
             // smoltcp poll 内部已循环处理全部 ingress/egress，
             // 一次调用即排空；无需外层重复 poll 到 None。
@@ -1239,7 +1266,7 @@ impl Kernel {
                 Some(shard) => {
                     self.ifaces[shard].poll(
                         now,
-                        &mut self.device,
+                        &mut device,
                         &mut self.socket_sets[shard],
                     );
                 }
@@ -1250,13 +1277,15 @@ impl Kernel {
                         }
                         self.ifaces[shard].poll(
                             now,
-                            &mut self.device,
+                            &mut device,
                             &mut self.socket_sets[shard],
                         );
                     }
                 }
             }
+            self.tx_packets = std::mem::take(&mut device.tx);
             self.flush_tx_packets();
+            device.tx = std::mem::take(&mut self.tx_packets);
             // 全扫（poll）永远执行，回收无包触发的定时器变化；
             // 定向扫描只扫被触及的连接。One(None)（未知四元组
             // 回 RST）无连接可扫。
@@ -1279,8 +1308,10 @@ impl Kernel {
                 break;
             }
             // 排空接收缓冲/回收半开后需要再 poll 把 ACK/RST 发出；
-            // 后续轮次仍只扫同一目标（全扫保持全扫）。
+            // 后续轮次仍只扫同一目标（全扫保持全扫，
+            // rx 已在首轮 ingress 消费完，后续轮次为空）。
         }
+        self.tx_packets = device.tx;
     }
 
     /// 把本轮生成的回包回调宿主：设置了批量回调时整轮一次
@@ -1288,14 +1319,13 @@ impl Kernel {
     /// 先交回包（如 SYN-ACK），再发事件（如 NewConnection）。
     /// 回包缓冲回调后回池复用，tx Vec 容量保留。
     fn flush_tx_packets(&mut self) {
-        if self.device.tx.is_empty() {
+        if self.tx_packets.is_empty() {
             return;
         }
-        let mut packets = std::mem::take(&mut self.device.tx);
-        for packet in &packets {
-            self.stats.packets_out += 1;
-            self.stats.bytes_out += packet.len() as u64;
-        }
+        let mut packets = std::mem::take(&mut self.tx_packets);
+        // 计数并入下方 refs 构建/逐包回调的同一遍，
+        // 不再单独扫一趟 packets。
+        self.stats.packets_out += packets.len() as u64;
         if let Some(callback) = &mut self.on_packet_batch {
             // refs 指针数组走栈：此前每轮 pump 一次 Vec
             // 分配（逐包模式即每包一次）。单轮回包超过
@@ -1314,20 +1344,25 @@ impl Kernel {
                 for (slot, packet) in
                     refs.iter_mut().zip(packets.iter())
                 {
+                    self.stats.bytes_out += packet.len() as u64;
                     *slot = (packet.as_slice(), version_of(packet));
                 }
                 callback(&refs[..packets.len()]);
             } else {
+                let mut bytes_out = 0u64;
                 let refs: Vec<(&[u8], u8)> = packets
                     .iter()
                     .map(|packet| {
+                        bytes_out += packet.len() as u64;
                         (packet.as_slice(), version_of(packet))
                     })
                     .collect();
+                self.stats.bytes_out += bytes_out;
                 callback(&refs);
             }
         } else {
             for packet in &packets {
+                self.stats.bytes_out += packet.len() as u64;
                 let version = if packet.first().map(|b| b >> 4) == Some(6) {
                     6
                 } else {
@@ -1337,9 +1372,9 @@ impl Kernel {
             }
         }
         for packet in packets.drain(..) {
-            pool_put(&self.device.pool, packet);
+            pool_put(&self.pool, packet);
         }
-        self.device.tx = packets;
+        self.tx_packets = packets;
     }
 
     /// 回收突发流量后闲置的容器容量：连接/事件/回包容器
@@ -1371,12 +1406,12 @@ impl Kernel {
         if self.events_scratch.capacity() > 128 {
             self.events_scratch.shrink_to_fit();
         }
-        if self.device.tx.capacity() > 128 {
-            self.device.tx.shrink_to_fit();
+        if self.tx_packets.capacity() > 128 {
+            self.tx_packets.shrink_to_fit();
         }
         // 包缓冲池：稳态保留 32 个足够复用，多余的释放
         // （池上限 96 个、最坏约 864KB，见 MAX_POOLED_*）。
-        let mut pool = self.device.pool.borrow_mut();
+        let mut pool = self.pool.borrow_mut();
         if pool.len() > 32 {
             pool.truncate(32);
         }
@@ -1528,12 +1563,18 @@ impl Kernel {
                     (sock.recv_queue(), sock.recv_capacity())
                 };
                 let mut drained = 0usize;
+                // 池句柄整轮克隆一次（sock_mut 借整个
+                // self，顺序反了借用冲突）。
+                let pool = self.pool.clone();
                 loop {
-                    // 先克隆池句柄再借 socket（sock_mut 借
-                    // 整个 self，顺序反了借用冲突）。
-                    let pool = self.device.pool.clone();
-                    let sock = self.sock_mut(idx);
-                    if !sock.can_recv() {
+                    let want = {
+                        let sock = self.sock(idx);
+                        if !sock.can_recv() {
+                            break;
+                        }
+                        sock.recv_queue().min(DATA_CHUNK)
+                    };
+                    if want == 0 {
                         break;
                     }
                     // Data Vec：池中缓冲容量够大才复用；
@@ -1541,31 +1582,45 @@ impl Kernel {
                     // 最大 16KB 的 Data 必然 realloc 且
                     // 白白耗掉一个包缓冲。容量不够时按
                     // 精确大小分配（所有权交宿主、不回池）。
-                    match sock.recv(|buf| {
-                        let n = buf.len().min(DATA_CHUNK);
-                        let pooled = {
-                            let mut guard = pool.borrow_mut();
-                            match guard.last() {
-                                Some(b) if b.capacity() >= n => guard.pop(),
-                                _ => None,
+                    let pooled = {
+                        let mut guard = pool.borrow_mut();
+                        match guard.last() {
+                            Some(b) if b.capacity() >= want => {
+                                guard.pop()
                             }
-                        };
-                        let mut data = pooled
-                            .unwrap_or_else(|| Vec::with_capacity(n));
-                        data.clear();
-                        data.extend_from_slice(&buf[..n]);
-                        (n, data)
-                    }) {
-                        Ok(data) if !data.is_empty() => {
-                            drained += data.len();
-                            self.stats.data_bytes_to_host += data.len() as u64;
-                            self.events_scratch.push(Event::Data {
-                                id: self.conns[idx].id,
-                                data,
-                            });
+                            _ => None,
                         }
-                        _ => break,
+                    };
+                    let mut data = pooled
+                        .unwrap_or_else(|| Vec::with_capacity(want));
+                    data.clear();
+                    // 合并环形缓冲的回绕分段进同一 Data
+                    // 事件：此前 recv 只给连续段，一包数据
+                    // 跨回绕点就拆成两个事件（两次分配+
+                    // 两次宿主回调/上游发送，egress_bench
+                    // 逐包路径 20000 包出 23555 个事件）。
+                    // 拷贝总量不变，事件数降到每排空一轮
+                    // 至多 ceil(队列/DATA_CHUNK) 个。
+                    while data.len() < DATA_CHUNK {
+                        let room = DATA_CHUNK - data.len();
+                        match self.sock_mut(idx).recv(|buf| {
+                            let n = buf.len().min(room);
+                            data.extend_from_slice(&buf[..n]);
+                            (n, n)
+                        }) {
+                            Ok(n) if n > 0 => {}
+                            _ => break,
+                        }
                     }
+                    if data.is_empty() {
+                        break;
+                    }
+                    drained += data.len();
+                    self.stats.data_bytes_to_host += data.len() as u64;
+                    self.events_scratch.push(Event::Data {
+                        id: self.conns[idx].id,
+                        data,
+                    });
                 }
                 if drained > 0 && queue_before * 2 >= capacity {
                     needs_repoll = true; // 窗口更新 ACK

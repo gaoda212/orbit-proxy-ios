@@ -387,6 +387,20 @@ public final class GeoIPDatabase: @unchecked Sendable {
     private let logLock = NSLock()
     private var didLogCorruptRecord = false
 
+    /// 国家码/ASN 结果缓存（IP 字符串 -> 结果，
+    /// 未命中记入 miss 集合）：库不可变，同 IP
+    /// 结果恒定；GEOIP/IP-ASN 规则每连接查同一
+    /// 出口 IP，此前每次走搜索树 + 解码记录
+    /// （map 分配）。有界 512 条，满时整体清空
+    /// （重查语义不变）；锁只护字典，查询在锁外。
+    private let resultCacheLock = NSLock()
+    private var countryCache: [String: String] = [:]
+    private var countryMisses: Set<String> = []
+    private var asnCache: [String: (number: UInt64,
+                                     organization: String?)] = [:]
+    private var asnMisses: Set<String> = []
+    private static let resultCacheLimit = 512
+
     /// metadata 前的标记：\xab\xcd\xef + "MaxMind.com"。
     static let metadataMarker: [UInt8] =
         [0xAB, 0xCD, 0xEF] + Array("MaxMind.com".utf8)
@@ -430,7 +444,7 @@ public final class GeoIPDatabase: @unchecked Sendable {
                 self.ipv4Prefix = metadata.ipVersion == 6
                     ? Self.traverse(bytes: bytes, metadata: metadata,
                                     markerOffset: markerOffset,
-                                    bits: [UInt8](repeating: 0, count: 96),
+                                    bitCount: 96, bitAt: { _ in 0 },
                                     startNode: 0)
                     : nil
                 return
@@ -504,12 +518,12 @@ public final class GeoIPDatabase: @unchecked Sendable {
         var result: Traversal
         switch (metadata.ipVersion, parsed) {
         case (4, .v4(let v4)):
-            result = traverse(bits: Self.bits(of: v4), startNode: 0)
+            result = traverse(ipBytes: v4, startNode: 0)
         case (4, .v6(let v6)):
             guard let v4 = Self.mappedIPv4(v6) else { return nil }
-            result = traverse(bits: Self.bits(of: v4), startNode: 0)
+            result = traverse(ipBytes: v4, startNode: 0)
         case (6, .v6(let v6)):
-            result = traverse(bits: Self.bits(of: v6), startNode: 0)
+            result = traverse(ipBytes: v6, startNode: 0)
             if case .data = result {
                 // 命中（含 ::ffff 别名子树），直接用。
             } else if let v4 = Self.mappedIPv4(v6) {
@@ -540,8 +554,32 @@ public final class GeoIPDatabase: @unchecked Sendable {
     ///   {"iso_code": "CN"}、{"country_code": "CN"}、{"country": "CN"}，
     ///   以及记录本身就是字符串 "CN"。
     public func countryCode(forIP ip: String) -> String? {
-        guard let record = lookup(ip: ip) else { return nil }
-        return Self.countryCode(from: record)
+        resultCacheLock.lock()
+        if let cached = countryCache[ip] {
+            resultCacheLock.unlock()
+            return cached
+        }
+        if countryMisses.contains(ip) {
+            resultCacheLock.unlock()
+            return nil
+        }
+        resultCacheLock.unlock()
+        let code = lookup(ip: ip).flatMap {
+            Self.countryCode(from: $0)
+        }
+        resultCacheLock.lock()
+        if countryCache.count + countryMisses.count
+            >= Self.resultCacheLimit {
+            countryCache.removeAll()
+            countryMisses.removeAll()
+        }
+        if let code {
+            countryCache[ip] = code
+        } else {
+            countryMisses.insert(ip)
+        }
+        resultCacheLock.unlock()
+        return code
     }
 
     static func countryCode(from record: GeoIPValue) -> String? {
@@ -573,8 +611,32 @@ public final class GeoIPDatabase: @unchecked Sendable {
     ///  "autonomous_system_organization": "..."}，兼容 asn/org 变体）。
     public func asnInfo(forIP ip: String)
         -> (number: UInt64, organization: String?)? {
-        guard let record = lookup(ip: ip) else { return nil }
-        return Self.asnInfo(from: record)
+        resultCacheLock.lock()
+        if let cached = asnCache[ip] {
+            resultCacheLock.unlock()
+            return cached
+        }
+        if asnMisses.contains(ip) {
+            resultCacheLock.unlock()
+            return nil
+        }
+        resultCacheLock.unlock()
+        let info = lookup(ip: ip).flatMap {
+            Self.asnInfo(from: $0)
+        }
+        resultCacheLock.lock()
+        if asnCache.count + asnMisses.count
+            >= Self.resultCacheLimit {
+            asnCache.removeAll()
+            asnMisses.removeAll()
+        }
+        if let info {
+            asnCache[ip] = info
+        } else {
+            asnMisses.insert(ip)
+        }
+        resultCacheLock.unlock()
+        return info
     }
 
     static func asnInfo(from record: GeoIPValue)
@@ -609,46 +671,59 @@ public final class GeoIPDatabase: @unchecked Sendable {
         case node(Int)      // bit 走完仍在内部节点（前缀遍历时出现）
     }
 
-    private func traverse(bits: [UInt8], startNode: Int) -> Traversal {
-        Self.traverse(bytes: data, metadata: metadata, markerOffset: markerOffset,
-                      bits: bits, startNode: startNode)
+    /// 沿 IP 字节逐 bit 遍历（免此前每查询展开
+    /// 32/128 元素 bits 数组的分配）。
+    private func traverse(ipBytes: [UInt8],
+                          startNode: Int) -> Traversal {
+        Self.traverse(bytes: data, metadata: metadata,
+                      markerOffset: markerOffset,
+                      bitCount: ipBytes.count * 8,
+                      bitAt: { index in
+                          (ipBytes[index / 8]
+                              >> (7 - index % 8)) & 1
+                      },
+                      startNode: startNode)
     }
 
     private func lookupIPv4InIPv6Tree(_ v4: [UInt8]) -> Traversal {
-        let v4Bits = Self.bits(of: v4)
         if let prefix = ipv4Prefix {
             switch prefix {
             case .data:
                 return prefix   // ::/96 之上已有整段记录，覆盖全部 IPv4
             case .node(let start):
-                let result = traverse(bits: v4Bits, startNode: start)
+                let result = traverse(ipBytes: v4, startNode: start)
                 if case .data = result { return result }
             case .empty:
                 break
             }
         }
-        // 退路：IPv4 只存放在 ::ffff:0:0/96 之下的库。
-        let mappedPrefix = [UInt8](repeating: 0, count: 80)
-            + [UInt8](repeating: 1, count: 16)
-        switch traverse(bits: mappedPrefix, startNode: 0) {
+        // 退路：IPv4 只存放在 ::ffff:0:0/96 之下的库
+        // （80 个 0 bit + 16 个 1 bit，免前缀数组分配）。
+        let mapped = Self.traverse(
+            bytes: data, metadata: metadata,
+            markerOffset: markerOffset, bitCount: 96,
+            bitAt: { $0 < 80 ? 0 : 1 }, startNode: 0)
+        switch mapped {
         case .data(let offset):
             return .data(offset)
         case .node(let start):
-            return traverse(bits: v4Bits, startNode: start)
+            return traverse(ipBytes: v4, startNode: start)
         case .empty:
             return .empty
         }
     }
 
     private static func traverse(bytes: Data, metadata: GeoIPMetadata,
-                                 markerOffset: Int, bits: [UInt8],
+                                 markerOffset: Int, bitCount: Int,
+                                 bitAt: (Int) -> UInt8,
                                  startNode: Int) -> Traversal {
         var node = startNode
-        for bit in bits {
+        for index in 0..<bitCount {
             switch interpret(record: node, metadata: metadata, markerOffset: markerOffset) {
             case .node(let current):
                 guard let record = readRecord(bytes: bytes, metadata: metadata,
-                                              node: current, right: bit == 1) else {
+                                              node: current,
+                                              right: bitAt(index) == 1) else {
                     return .empty
                 }
                 node = record
@@ -724,7 +799,16 @@ public final class GeoIPDatabase: @unchecked Sendable {
     static func isIPAddress(_ s: String) -> Bool { parseIP(s) != nil }
 
     private static func parseIP(_ s: String) -> ParsedIP? {
-        var text = s.trimmingCharacters(in: .whitespaces)
+        // 首尾为 ASCII 非空白时免 trimming 分配
+        // （热路径 host/IP 均无空白）；其余走原
+        // trimming 口径（含 Unicode 空白）。
+        var text = s
+        if let first = s.utf8.first, let last = s.utf8.last,
+           first > 0x20, last > 0x20, first < 0x80, last < 0x80 {
+            // 无首尾空白，text 即原文
+        } else {
+            text = s.trimmingCharacters(in: .whitespaces)
+        }
         if text.hasPrefix("["), text.hasSuffix("]"), text.count > 2 {
             text = String(text.dropFirst().dropLast())
         }
@@ -750,16 +834,6 @@ public final class GeoIPDatabase: @unchecked Sendable {
         return Array(v6[12..<16])
     }
 
-    private static func bits(of bytes: [UInt8]) -> [UInt8] {
-        var bits: [UInt8] = []
-        bits.reserveCapacity(bytes.count * 8)
-        for byte in bytes {
-            for shift in stride(from: 7, through: 0, by: -1) {
-                bits.append((byte >> shift) & 1)
-            }
-        }
-        return bits
-    }
 }
 
 // MARK: - 下载与缓存（模式同 RemoteResources）
@@ -861,6 +935,14 @@ public final class GeoIPStore {
         lock.lock(); defer { lock.unlock() }
         _current = database
         if database == nil { _currentSource = nil }
+    }
+
+    /// 卸载当前库（内存回收用）：解除 mmap 归还触页，
+    /// 来源标识一并清，下次 applyCached/refresh 按
+    /// 配置重新加载。引擎仍引用该库时不要调用
+    /// （调用方先确认 engine.geoIP/asnDatabase 为 nil）。
+    public func unload() {
+        setCurrent(nil)
     }
 
     /// 当前库来源（与配置 geoip-db-url 比对用）；未加载为 nil。

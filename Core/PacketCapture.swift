@@ -272,7 +272,9 @@ public struct LiveTrafficSnapshot: Codable, Equatable {
 /// 逐包流计量：整批入账、流表有界、速率以快照
 /// 间隔差分 + EWMA 平滑。线程安全（内部锁）。
 public final class LiveTrafficMeter {
-    public static let maxFlows = 512
+    // 流表 256 条（此前 512）：快照只展示速率前
+    // 64 条，256 条已留足排序余量，表常驻减半。
+    public static let maxFlows = 256
     public static let snapshotFlowLimit = 64
     /// 流空闲超过此秒数从流表移除（快照时清理）。
     public static let idleExpiry: TimeInterval = 180

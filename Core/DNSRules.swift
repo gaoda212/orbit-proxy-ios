@@ -130,6 +130,14 @@ public final class DNSRuleEngine: @unchecked Sendable {
 
     private let lock = NSLock()
     private var rejectCounts: [String: [Date]] = [:]
+    /// 规则行预解析（init 一次）：此前每条 DNS
+    /// 查询对每行重做 splitTopLevel + parseLine +
+    /// 条件重解析（uppercased/lowercased/options
+    /// 字典分配），200 行规则每查询付全表解析。
+    /// servers/ruleLines init 后不变，预解析与
+    /// 逐查询解析结果恒同；无效行记 nil 跳过。
+    private var parsedLines: [(line: String,
+                               parsed: ParsedLine?)] = []
 
     public init(profile: Profile) {
         finalServer = profile.generalValue("dns-final")
@@ -153,6 +161,13 @@ public final class DNSRuleEngine: @unchecked Sendable {
         }
         if let finalServer, servers[finalServer] == nil {
             issues.append("dns-final 引用的服务器未定义：\(finalServer)")
+        }
+        parsedLines = ruleLines.map { line in
+            let parts = SurgeParser.splitTopLevel(line)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            let parsed = parts.count >= 2
+                ? parseLine(parts) : nil
+            return (line: line, parsed: parsed)
         }
     }
 
@@ -337,14 +352,11 @@ public final class DNSRuleEngine: @unchecked Sendable {
         }
 
         func advance() -> Step {
-            while index < engine.ruleLines.count {
-                let line = engine.ruleLines[index]
+            while index < engine.parsedLines.count {
+                let entry = engine.parsedLines[index]
+                let line = entry.line
                 index += 1
-                let parts = SurgeParser.splitTopLevel(line)
-                    .map { $0.trimmingCharacters(
-                        in: .whitespaces) }
-                guard parts.count >= 2,
-                      let parsed = engine.parseLine(parts)
+                guard let parsed = entry.parsed
                 else { continue }
                 let binding = parsed.options["response-tag"]
                     ?? parsed.options["match-response"]
@@ -363,7 +375,7 @@ public final class DNSRuleEngine: @unchecked Sendable {
                     continue
                 }
                 guard engine.conditionMatches(
-                    parsed.condition, question: question,
+                    parsed.conditionTree, question: question,
                     response: boundResponse,
                     ruleSetContains: ruleSetContains)
                 else { continue }
@@ -476,11 +488,27 @@ public final class DNSRuleEngine: @unchecked Sendable {
 
     struct ParsedLine {
         var condition: String
+        var conditionTree: Condition
         var action: String
         var options: [String: String]
         var answers: [String]
         var exchange: DNSExchangeOptions
         var needsResponse: Bool
+    }
+
+    /// 条件预解析树（init 期构建）：叶子预计算
+    /// 大写类型/小写值/qtype/rcode/正则，查询期
+    /// 只求值。invalid 为段数不足（恒假）。
+    indirect enum Condition {
+        case final
+        case invalid
+        case and([Condition])
+        case or([Condition])
+        case not(Condition?)
+        case leaf(type: String, value: String,
+                  lowerValue: String, invert: Bool,
+                  qtype: UInt16?, rcode: Int?,
+                  regex: NSRegularExpression?)
     }
 
     private static let actionWords: Set<String> = [
@@ -541,9 +569,12 @@ public final class DNSRuleEngine: @unchecked Sendable {
             || condition.uppercased().contains("IP-CIDR")
             || condition.uppercased().contains("IP-IS-PRIVATE")
             || condition.uppercased().contains("IP-ACCEPT-ANY")
-        return ParsedLine(condition: condition, action: action,
-                          options: options, answers: answers,
-                          exchange: exchange, needsResponse: needs)
+        return ParsedLine(
+            condition: condition,
+            conditionTree: Self.parseCondition(condition),
+            action: action,
+            options: options, answers: answers,
+            exchange: exchange, needsResponse: needs)
     }
 
     static func parseDuration(_ raw: String) -> TimeInterval? {
@@ -557,88 +588,125 @@ public final class DNSRuleEngine: @unchecked Sendable {
 
     // MARK: - 条件匹配
 
-    func conditionMatches(
-        _ condition: String, question: DNSRuleQuestion,
-        response: DNSEvaluatedResponse?,
-        ruleSetContains: (String, String) -> Bool
-    ) -> Bool {
+    /// 条件字符串 -> 预解析树（与原 conditionMatches
+    /// 逐查询解析同口径：FINAL/AND/OR/NOT 前缀、
+    /// 段切分、invert 扫描均在此完成一次）。
+    static func parseCondition(_ condition: String) -> Condition {
         let trimmed = condition.trimmingCharacters(in: .whitespaces)
         let upper = trimmed.uppercased()
-        if upper == "FINAL" { return true }
+        if upper == "FINAL" { return .final }
         for op in ["AND", "OR", "NOT"] where upper.hasPrefix(op + ",") {
             let inner = String(trimmed.dropFirst(op.count + 1))
             let children = SurgeParser.logicalChildren(inner)
+                .map(parseCondition)
             switch op {
-            case "AND":
-                return children.allSatisfy {
-                    conditionMatches($0, question: question,
-                                     response: response,
-                                     ruleSetContains: ruleSetContains)
-                }
-            case "OR":
-                return children.contains {
-                    conditionMatches($0, question: question,
-                                     response: response,
-                                     ruleSetContains: ruleSetContains)
-                }
-            default:
-                guard let first = children.first else { return false }
-                return !conditionMatches(
-                    first, question: question, response: response,
-                    ruleSetContains: ruleSetContains)
+            case "AND": return .and(children)
+            case "OR": return .or(children)
+            default: return .not(children.first)
             }
         }
         let parts = SurgeParser.splitTopLevel(trimmed)
             .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard parts.count >= 2 else { return false }
+        guard parts.count >= 2 else { return .invalid }
         let type = parts[0].uppercased()
         let value = SurgeParser.unquote(parts[1])
         let invert = parts.dropFirst(2).contains {
             $0.lowercased() == "invert=true"
         }
-        let result: Bool
-        switch type {
-        case "DOMAIN":
-            result = question.name == value.lowercased()
-        case "DOMAIN-SUFFIX":
-            let v = value.lowercased()
-            if v.hasPrefix(".") {
-                result = question.name.hasSuffix(v)
-            } else {
-                result = question.name == v
-                    || question.name.hasSuffix("." + v)
+        return .leaf(
+            type: type, value: value,
+            lowerValue: value.lowercased(), invert: invert,
+            qtype: type == "QUERY-TYPE"
+                ? qtypeNumber(value) : nil,
+            rcode: type == "RESPONSE-RCODE"
+                ? rcodeNumber(value) : nil,
+            regex: type == "DOMAIN-REGEX"
+                ? RegexSafety.compile(value) : nil)
+    }
+
+    func conditionMatches(
+        _ condition: String, question: DNSRuleQuestion,
+        response: DNSEvaluatedResponse?,
+        ruleSetContains: (String, String) -> Bool
+    ) -> Bool {
+        conditionMatches(
+            Self.parseCondition(condition), question: question,
+            response: response, ruleSetContains: ruleSetContains)
+    }
+
+    func conditionMatches(
+        _ condition: Condition, question: DNSRuleQuestion,
+        response: DNSEvaluatedResponse?,
+        ruleSetContains: (String, String) -> Bool
+    ) -> Bool {
+        switch condition {
+        case .final:
+            return true
+        case .invalid:
+            return false
+        case .and(let children):
+            return children.allSatisfy {
+                conditionMatches($0, question: question,
+                                 response: response,
+                                 ruleSetContains: ruleSetContains)
             }
-        case "DOMAIN-KEYWORD":
-            result = question.name.contains(value.lowercased())
-        case "DOMAIN-REGEX":
-            if let regex = RegexSafety.compile(value) {
-                result = RegexSafety.matches(
-                    regex, in: question.name) != nil
-            } else { result = false }
-        case "QUERY-TYPE":
-            result = Self.qtypeNumber(value) == question.qtype
-        case "RULE-SET", "DOMAIN-SET", "GEOSITE":
-            result = ruleSetContains(value, question.name)
-        case "RESPONSE-RCODE":
-            guard let response else { return false }
-            result = Self.rcodeNumber(value) == response.rcode
-        case "IP-CIDR", "IP-CIDR6":
-            guard let response else { return false }
-            result = response.addresses.contains {
-                Self.cidrContains(network: value, ip: $0)
+        case .or(let children):
+            return children.contains {
+                conditionMatches($0, question: question,
+                                 response: response,
+                                 ruleSetContains: ruleSetContains)
             }
-        case "IP-IS-PRIVATE":
-            guard let response else { return false }
-            result = !response.addresses.isEmpty
-                && response.addresses.allSatisfy {
-                    RuleEngine.isLocalDestination($0)
+        case .not(let child):
+            guard let child else { return false }
+            return !conditionMatches(
+                child, question: question, response: response,
+                ruleSetContains: ruleSetContains)
+        case .leaf(let type, let value, let lowerValue,
+                   let invert, let qtype, let rcode, let regex):
+            let result: Bool
+            switch type {
+            case "DOMAIN":
+                result = question.name == lowerValue
+            case "DOMAIN-SUFFIX":
+                if lowerValue.hasPrefix(".") {
+                    result = question.name.hasSuffix(lowerValue)
+                } else {
+                    result = question.name == lowerValue
+                        || question.name.hasSuffix("." + lowerValue)
                 }
-        case "IP-ACCEPT-ANY":
-            result = response != nil
-        default:
-            result = false
+            case "DOMAIN-KEYWORD":
+                result = question.name.contains(lowerValue)
+            case "DOMAIN-REGEX":
+                if let regex {
+                    result = RegexSafety.matches(
+                        regex, in: question.name) != nil
+                } else { result = false }
+            case "QUERY-TYPE":
+                result = qtype == question.qtype
+            case "RULE-SET", "DOMAIN-SET", "GEOSITE":
+                result = ruleSetContains(value, question.name)
+            case "RESPONSE-RCODE":
+                // 无响应恒假（不经 invert，与原实现一致）。
+                guard let response else { return false }
+                result = rcode == response.rcode
+            case "IP-CIDR", "IP-CIDR6":
+                guard let response else { return false }
+                result = response.addresses.contains {
+                    Self.cidrContains(network: value, ip: $0)
+                }
+            case "IP-IS-PRIVATE":
+                guard let response else { return false }
+                result = !response.addresses.isEmpty
+                    && response.addresses.allSatisfy {
+                        RuleEngine.isLocalDestination($0)
+                    }
+            case "IP-ACCEPT-ANY":
+                result = response != nil
+            default:
+                result = false
+            }
+            return invert ? !result : result
         }
-        return invert ? !result : result
     }
 
     static func cidrContains(network: String, ip: String) -> Bool {

@@ -106,10 +106,11 @@ impl Bench {
         let kernel = Kernel::new(
             KernelConfig {
                 random_seed: 0x1234_5678,
-                // idle=255 + 1 活跃 = 256，须抬高上限
-                // （默认 192 时第 193 条 SYN 被 DroppedFull，
-                // 基准在 idle=255 直接 panic 跑不完）。
-                max_connections: 256,
+                // idle=127 + 1 活跃 = 128，正好顶到内核
+                // max_connections 钳制上限（128，内存预算
+                // 口径）；此前 bench 写 256/255 与钳制脱节，
+                // idle=128 起 SYN 被 DroppedFull 直接 panic。
+                max_connections: 128,
                 ..KernelConfig::default()
             },
             Box::new(move |event| match event {
@@ -184,7 +185,7 @@ fn mbps(bytes: u64, secs: f64) -> f64 {
 
 fn main() {
     let payload = vec![0xABu8; MSS];
-    for idle in [0usize, 32, 128, 255] {
+    for idle in [0usize, 32, 64, 127] {
         // ---- 上行：逐包 input_packet（现状路径）----
         let packets = 20_000usize;
         let mut bench = Bench::new(idle);
@@ -215,6 +216,7 @@ fn main() {
             bench.counters.batch_packets.get(),
             up_bytes,
         );
+        assert_eq!(up_bytes, (packets * MSS) as u64, "上行交付不完整，基准无效");
         drop(pkts);
 
         // ---- 上行：批量 input_packets（64 包/批）----
@@ -247,6 +249,7 @@ fn main() {
             bench.counters.batch_packets.get(),
             up_bytes,
         );
+        assert_eq!(up_bytes, (packets * MSS) as u64, "批量上行交付不完整，基准无效");
         drop(pkts);
 
         // ---- 上行：逐包 input + 每包 poll 刷新定时器 ----
@@ -277,11 +280,15 @@ fn main() {
             secs * 1e6 / packets as f64,
             up_bytes,
         );
+        assert_eq!(up_bytes, (packets * MSS) as u64, "pkt+poll 上行交付不完整，基准无效");
         drop(pkts);
 
-        // ---- 下行：send 16KB + 逐包 ACK 回收窗口 ----
+        // ---- 下行：send 8KB + 逐包 ACK 回收窗口 ----
+        // chunk 须小于 tx 缓冲（默认 12KB）：此前 16KB
+        // 只被接受 12KB、ACK 又确认了未发送字节，首轮后
+        // 再无进展，bench 实际只测了 1 轮还报 MB/s。
         let rounds = 4_000usize;
-        let chunk = vec![0xCDu8; 16 * 1024];
+        let chunk = vec![0xCDu8; 8 * 1024];
         let mut bench = Bench::new(idle);
         let mut ack_seq = bench.active_isn.wrapping_add(1);
         let mut acks = Vec::with_capacity(rounds);
@@ -300,8 +307,13 @@ fn main() {
             bench.kernel.input_packet(ack, bench.now);
         }
         let secs = start.elapsed().as_secs_f64();
+        assert_eq!(
+            sent,
+            (rounds * chunk.len()) as u64,
+            "下行发送不完整，基准无效"
+        );
         println!(
-            "idle={idle:3} download send+ack : {:7.1} MB/s  ({:.2} us/16KB, pkt_batch_callbacks={}, batch_packets={}, sent={}B)",
+            "idle={idle:3} download send+ack : {:7.1} MB/s  ({:.2} us/8KB, pkt_batch_callbacks={}, batch_packets={}, sent={}B)",
             mbps(sent, secs),
             secs * 1e6 / rounds as f64,
             bench.counters.packet_callbacks.get(),

@@ -113,7 +113,10 @@ public enum OrbitLog {
     }
 
     private static let maxFileBytes = 1024 * 1024
-    private static let maxMemoryEntries = 200
+    // 内存环 100 条（此前 200）：日志本读文件环，
+    // 内存环只作无文件时兜底与最近事件速览，
+    // 100 条足够，常驻减半。
+    private static let maxMemoryEntries = 100
     private static let lock = NSLock()
     private static var memoryRing: [Entry] = []
     /// 落盘串行队列：文件句柄/字节计数/编码器只在此队列
@@ -193,11 +196,13 @@ public enum OrbitLog {
         // （此前每条 open/seek/write/stat 各一次）。
         lock.lock()
         pendingFileEntries.append(entry)
-        if pendingFileEntries.count > 1000 {
+        if pendingFileEntries.count > 512 {
             // 落盘队列被跨进程锁长期阻塞时丢最旧，
             // 防待写批无界积压（内存环仍保留最近条目）。
+            // 512 条突发已远超正常批大小（每批即时
+            // 异步落盘），此前 1000 条只抬高突发峰值。
             pendingFileEntries.removeFirst(
-                pendingFileEntries.count - 1000)
+                pendingFileEntries.count - 512)
         }
         let shouldSchedule = pendingFileEntries.count == 1
         lock.unlock()
@@ -475,13 +480,24 @@ public enum OrbitLog {
         return result
     }
 
-    /// 内存压力修剪：内存环只留最近 100 条、待写批
-    /// 同步排空落盘后清空（日志不丢，驻留释放）。
+    /// 释放 loadEntries 读取缓存（整表结果常驻，
+    /// 至多 4 个 limit 各一份）：空闲回收/内存升档
+    /// 时调用，下次读按文件戳重解码，语义不变。
+    public static func releaseLoadCache() {
+        lock.lock()
+        loadCache.removeAll()
+        lock.unlock()
+    }
+
+    /// 内存压力修剪：内存环只留最近 50 条、读取缓存
+    /// 清空、待写批同步排空落盘后清空（日志不丢，
+    /// 驻留释放）。
     public static func trimMemory() {
         lock.lock()
-        if memoryRing.count > 100 {
-            memoryRing.removeFirst(memoryRing.count - 100)
+        if memoryRing.count > 50 {
+            memoryRing.removeFirst(memoryRing.count - 50)
         }
+        loadCache.removeAll()
         lock.unlock()
         flush()
     }

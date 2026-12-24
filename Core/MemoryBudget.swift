@@ -86,12 +86,16 @@ public enum MemoryBudget {
 
         /// 该档 DNS 响应缓存条数上限（超限淘汰最早
         /// 过期条目，不整表清空；缩小只降命中率）。
+        /// 常态 192 条覆盖日常热域名工作集；此前
+        /// 384 条时缓存常驻约 0.14MiB 且命中收益边际
+        /// 递减（长尾域名 TTL 内难复用），减半只降
+        /// 长尾命中、不伤热路径。升档同步减半。
         public var dnsCacheMaxEntries: Int {
             switch self {
-            case .normal: return 384
-            case .elevated: return 256
-            case .high: return 128
-            case .critical: return 64
+            case .normal: return 192
+            case .elevated: return 128
+            case .high: return 64
+            case .critical: return 32
             }
         }
 

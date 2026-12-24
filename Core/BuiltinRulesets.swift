@@ -127,10 +127,33 @@ public enum HostList {
         return false
     }
 
+    /// 原文 -> 解析结果缓存（有界 64 条，满则
+    /// 整体清空）：MITM hostname / force-http-
+    /// engine-hosts 每请求以同一原文调用，此前
+    /// 逐请求 split/trim/lowercased 重解析。
+    /// parse 为纯函数，缓存语义不变。
+    private static let parseCacheLock = NSLock()
+    private static var parseCache: [String: [Entry]] = [:]
+
     public static func matches(_ raw: String, host: String,
                                port: Int? = nil,
                                defaultPort: Int? = nil) -> Bool {
-        matches(parse(raw), host: host, port: port,
-                defaultPort: defaultPort)
+        parseCacheLock.lock()
+        let entries: [Entry]
+        if let cached = parseCache[raw] {
+            entries = cached
+            parseCacheLock.unlock()
+        } else {
+            parseCacheLock.unlock()
+            entries = parse(raw)
+            parseCacheLock.lock()
+            if parseCache.count >= 64 {
+                parseCache.removeAll()
+            }
+            parseCache[raw] = entries
+            parseCacheLock.unlock()
+        }
+        return matches(entries, host: host, port: port,
+                       defaultPort: defaultPort)
     }
 }

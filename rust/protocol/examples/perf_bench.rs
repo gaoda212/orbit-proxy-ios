@@ -2,7 +2,10 @@
 //! - config_key：前置/池/会话共享键，每次链式建连计算一次；
 //! - dns_cache 命中：节点主机名解析缓存命中路径；
 //! - WG 接收缓冲形态对照：64KiB 清零分配 vs 栈缓冲+精确拷贝
-//!   （PeerSocket::recv 的两种实现形态，载荷 1400B）。
+//!   （PeerSocket::recv 的两种实现形态，载荷 1400B）；
+//! - SSR obfs 读形态对照：32KiB 清零分配+truncate vs
+//!   BytesMut reserve+填充（Http/TlsObfsReadHalf 新旧形态，
+//!   载荷 4096B，不含 syscall）。
 //!
 //! 跑法：cargo run --release --offline -p orbit-protocol \
 //!         --example perf_bench
@@ -61,6 +64,20 @@ fn main() {
         let mut buf = [0u8; 2048];
         buf[..payload.len()].copy_from_slice(&payload);
         black_box(buf[..payload.len()].to_vec());
+    });
+
+    let payload4k = [0xCDu8; 4096];
+    bench("ssr obfs old vec![0;32KiB]+truncate", 20_000, || {
+        let mut chunk = vec![0u8; 32 * 1024];
+        chunk[..payload4k.len()].copy_from_slice(&payload4k);
+        chunk.truncate(payload4k.len());
+        black_box(bytes::Bytes::from(chunk));
+    });
+    bench("ssr obfs new BytesMut reserve+extend", 20_000, || {
+        let mut buf = bytes::BytesMut::new();
+        buf.reserve(32 * 1024);
+        buf.extend_from_slice(&payload4k);
+        black_box(buf.split().freeze());
     });
 
     // dns_cache 命中：localhost 预热后纯命中路径。

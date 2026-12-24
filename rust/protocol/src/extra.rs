@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -1890,7 +1890,7 @@ async fn ssr_connect(
             let read_half = HttpObfsReadHalf {
                 inner: Box::pin(read),
                 header_done: false,
-                buf: Vec::new(),
+                buf: BytesMut::new(),
             };
             let write_half = HttpObfsWriteHalf::new(
                 Box::pin(write),
@@ -1999,7 +1999,11 @@ fn ssr_random_below(limit: usize) -> usize {
 struct HttpObfsReadHalf {
     inner: Pin<Box<dyn tokio::io::AsyncRead + Send>>,
     header_done: bool,
-    buf: Vec<u8>,
+    /// BytesMut + read_buf 直读空余容量、split().freeze()
+    /// 零拷贝交付：此前每块 vec![0u8; 32KiB] 分配并清零
+    /// 32KiB 再 truncate（Bytes 还拖着 32KiB 容量），
+    /// 头阶段另有 8KiB 清零分配 + extend 拷贝。
+    buf: BytesMut,
 }
 
 impl ChunkReadHalf for HttpObfsReadHalf {
@@ -2012,21 +2016,23 @@ impl ChunkReadHalf for HttpObfsReadHalf {
             loop {
                 if self.header_done {
                     if !self.buf.is_empty() {
-                        return Ok(Some(Bytes::from(std::mem::take(
-                            &mut self.buf,
-                        ))));
+                        return Ok(Some(
+                            self.buf.split().freeze(),
+                        ));
                     }
-                    let mut chunk = vec![0u8; 32 * 1024];
+                    if self.buf.capacity() < 32 * 1024 {
+                        self.buf
+                            .reserve(32 * 1024 - self.buf.capacity());
+                    }
                     let n = self
                         .inner
-                        .read(&mut chunk)
+                        .read_buf(&mut self.buf)
                         .await
                         .map_err(|e| format!("SSR obfs 读取失败：{e}"))?;
                     if n == 0 {
                         return Ok(None);
                     }
-                    chunk.truncate(n);
-                    return Ok(Some(Bytes::from(chunk)));
+                    return Ok(Some(self.buf.split().freeze()));
                 }
                 if let Some(pos) = self
                     .buf
@@ -2034,17 +2040,18 @@ impl ChunkReadHalf for HttpObfsReadHalf {
                     .position(|w| w == b"\r\n\r\n")
                 {
                     self.header_done = true;
-                    let rest = self.buf.split_off(pos + 4);
-                    self.buf = rest;
+                    self.buf.advance(pos + 4);
                     continue;
                 }
                 if self.buf.len() > 64 * 1024 {
                     return Err("SSR http obfs 响应头过大".into());
                 }
-                let mut chunk = vec![0u8; 8192];
+                if self.buf.capacity() - self.buf.len() < 8192 {
+                    self.buf.reserve(8192);
+                }
                 let n = self
                     .inner
-                    .read(&mut chunk)
+                    .read_buf(&mut self.buf)
                     .await
                     .map_err(|e| format!("SSR obfs 读取失败：{e}"))?;
                 if n == 0 {
@@ -2055,7 +2062,6 @@ impl ChunkReadHalf for HttpObfsReadHalf {
                         "SSR http obfs 响应头未完整即关闭".into()
                     );
                 }
-                self.buf.extend_from_slice(&chunk[..n]);
             }
         })
     }
@@ -3575,8 +3581,12 @@ async fn read_tls_ticket_flight(
 
 struct TlsObfsReadHalf {
     inner: Pin<Box<dyn tokio::io::AsyncRead + Send>>,
-    buf: Vec<u8>,
-    plain: Vec<u8>,
+    /// BytesMut + read_buf 直读、split_to 零拷贝切记录：
+    /// 此前每读 vec![0u8; 32KiB] 清零分配 + extend 拷贝
+    /// 进 buf，交付再 to_vec 拷贝 + drain memmove，
+    /// 一条记录三拷贝一清零。
+    buf: BytesMut,
+    plain: BytesMut,
 }
 
 impl ChunkReadHalf for TlsObfsReadHalf {
@@ -3588,9 +3598,9 @@ impl ChunkReadHalf for TlsObfsReadHalf {
             use tokio::io::AsyncReadExt as _;
             loop {
                 if !self.plain.is_empty() {
-                    return Ok(Some(Bytes::from(std::mem::take(
-                        &mut self.plain,
-                    ))));
+                    return Ok(Some(
+                        self.plain.split().freeze(),
+                    ));
                 }
                 if self.buf.len() >= 5 {
                     if self.buf[0] != 0x17 {
@@ -3609,16 +3619,19 @@ impl ChunkReadHalf for TlsObfsReadHalf {
                         );
                     }
                     if self.buf.len() >= 5 + size {
-                        self.plain =
-                            self.buf[5..5 + size].to_vec();
-                        self.buf.drain(..5 + size);
+                        self.buf.advance(5);
+                        self.plain = self.buf.split_to(size);
                         continue;
                     }
                 }
-                let mut chunk = vec![0u8; 32 * 1024];
+                if self.buf.capacity() - self.buf.len()
+                    < 32 * 1024
+                {
+                    self.buf.reserve(32 * 1024);
+                }
                 let n = self
                     .inner
-                    .read(&mut chunk)
+                    .read_buf(&mut self.buf)
                     .await
                     .map_err(|e| {
                         format!("SSR tls obfs 读取失败：{e}")
@@ -3631,7 +3644,6 @@ impl ChunkReadHalf for TlsObfsReadHalf {
                         "SSR tls obfs 记录未完整即关闭".into(),
                     );
                 }
-                self.buf.extend_from_slice(&chunk[..n]);
             }
         })
     }
@@ -3738,8 +3750,8 @@ async fn tls_ticket_wrap(
     Ok(Box::pin(StreamAdapter::new(
         TlsObfsReadHalf {
             inner: Box::pin(read),
-            buf: rest,
-            plain: Vec::new(),
+            buf: BytesMut::from(&rest[..]),
+            plain: BytesMut::new(),
         },
         TlsObfsWriteHalf {
             inner: Box::pin(write),
@@ -3759,6 +3771,65 @@ mod tests {
             md5_hex(b"The quick brown fox jumps over the lazy dog"),
             "9e107d9d372bb6826bd81d3542a419d6"
         );
+    }
+
+    #[tokio::test]
+    async fn ssr_http_obfs_read_half_header_then_payload() {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut peer, client) = tokio::io::duplex(4096);
+        let mut half = HttpObfsReadHalf {
+            inner: Box::pin(client),
+            header_done: false,
+            buf: BytesMut::new(),
+        };
+        // 响应头与首段载荷同批、且头跨两次写到达。
+        peer.write_all(b"HTTP/1.1 200 OK\r\n\r").await.unwrap();
+        peer.write_all(b"\nhello").await.unwrap();
+        assert_eq!(
+            half.read_chunk().await.unwrap().unwrap().as_ref(),
+            b"hello"
+        );
+        peer.write_all(b"world").await.unwrap();
+        assert_eq!(
+            half.read_chunk().await.unwrap().unwrap().as_ref(),
+            b"world"
+        );
+        drop(peer);
+        assert!(half.read_chunk().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ssr_tls_obfs_read_half_records_and_partial() {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut peer, client) = tokio::io::duplex(4096);
+        let mut half = TlsObfsReadHalf {
+            inner: Box::pin(client),
+            buf: BytesMut::new(),
+            plain: BytesMut::new(),
+        };
+        // 两条记录同批到达，逐条交付不串话。
+        peer.write_all(b"\x17\x03\x03\x00\x03abc\x17\x03\x03\x00\x02de")
+            .await
+            .unwrap();
+        assert_eq!(
+            half.read_chunk().await.unwrap().unwrap().as_ref(),
+            b"abc"
+        );
+        assert_eq!(
+            half.read_chunk().await.unwrap().unwrap().as_ref(),
+            b"de"
+        );
+        // 记录跨两次写到达。
+        peer.write_all(b"\x17\x03\x03\x00\x04fg").await.unwrap();
+        peer.write_all(b"hi").await.unwrap();
+        assert_eq!(
+            half.read_chunk().await.unwrap().unwrap().as_ref(),
+            b"fghi"
+        );
+        // 记录未完整即 EOF：报错而非静默截断。
+        peer.write_all(b"\x17\x03\x03\x00\x04xy").await.unwrap();
+        drop(peer);
+        assert!(half.read_chunk().await.is_err());
     }
 
     #[test]

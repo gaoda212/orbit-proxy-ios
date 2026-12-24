@@ -45,6 +45,14 @@ public enum BundledData {
 
         public var fileName: String { rawValue }
 
+        /// 是否为打包预期内资源（manifest enabled 项）。
+        /// geoIPCity 约 125MB 未打包（enabled=false），
+        /// 缺失是预期状态，启动自检不得报「内置数据
+        /// 缺失」误导排查；其余四份缺失才真影响功能。
+        public var isExpectedBundled: Bool {
+            self != .geoIPCity
+        }
+
         /// 文本类资源在 .app 内以 raw DEFLATE 存储的
         /// 文件名（构建脚本压缩，见 project.yml）；
         /// mmdb 需 mmap 随机访问，不压缩，返回 nil。
@@ -128,6 +136,15 @@ public enum BundledData {
     /// 内置数据是否已打包（任一资源存在即视为 CI 已下载）。
     public static var isBundled: Bool {
         Resource.allCases.contains { url(for: $0) != nil }
+    }
+
+    /// 打包预期内但实际缺失的资源（启动自检用）：
+    /// 不含未打包的 geoIPCity（见 isExpectedBundled），
+    /// 避免每次启动误报缺失、淹没真缺失信号。
+    public static func missingExpectedResources() -> [Resource] {
+        Resource.allCases.filter {
+            $0.isExpectedBundled && url(for: $0) == nil
+        }
     }
 
     /// manifest.json 的打包副本（与数据同目录），供设置页展示
@@ -312,11 +329,19 @@ public enum BundledData {
         return hasAnyField ? info : nil
     }
 
-    /// 测试注入 ORBIT_DATA_DIR 后重置懒加载状态（仅测试用）。
-    static func resetCityDatabaseForTesting() {
+    /// 释放 City 库 mmap（内存压力/空闲回收时调用）：
+    /// 触页随映射解除归还系统，下次显式查询按需
+    /// 重开（cityLoadAttempted 一并复位）。未加载
+    /// 时零开销。测试注入 ORBIT_DATA_DIR 后亦用
+    /// 此重置懒加载状态。
+    public static func releaseCityDatabase() {
         cityLock.lock()
         defer { cityLock.unlock() }
         cityDatabaseCache = nil
         cityLoadAttempted = false
+    }
+
+    static func resetCityDatabaseForTesting() {
+        releaseCityDatabase()
     }
 }
