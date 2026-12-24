@@ -638,3 +638,60 @@ final class ImportGateOverlayTests: XCTestCase {
     }
 
 }
+
+// MARK: - 配置库健壮性（真机前审计）
+
+extension RekaLogicTests {
+    /// 重复/空 id 在 normalize 时修复，activeID 失效回退。
+    func testProfileLibraryNormalizeFixesDuplicateIDs() {
+        var library = ProfileLibrary(
+            profiles: [
+                StoredProfile(id: "same", name: "甲", text: "[Proxy]"),
+                StoredProfile(id: "same", name: "乙", text: "[Proxy]"),
+                StoredProfile(id: "", name: "丙", text: "[Proxy]"),
+            ],
+            activeID: "missing")
+        library.normalize()
+        XCTAssertEqual(Set(library.profiles.map(\.id)).count, 3)
+        XCTAssertFalse(library.profiles.contains { $0.id.isEmpty })
+        XCTAssertEqual(library.activeID, library.profiles[0].id)
+    }
+
+    /// activeID 失效时 updateActiveText 不静默丢编辑。
+    func testProfileLibraryUpdateActiveTextRecovers() {
+        var library = ProfileLibrary(
+            profiles: [
+                StoredProfile(id: "a", name: "甲", text: "old"),
+            ],
+            activeID: "gone")
+        library.updateActiveText("new")
+        XCTAssertEqual(library.active?.text, "new")
+    }
+
+    /// 旧 JSON 缺 id/updatedAt 仍可解码，不整份丢失。
+    func testStoredProfileTolerantDecoding() throws {
+        let json = #"{"name":"旧配置","text":"[Proxy]\n"}"#
+        let profile = try JSONDecoder().decode(
+            StoredProfile.self, from: Data(json.utf8))
+        XCTAssertEqual(profile.name, "旧配置")
+        XCTAssertFalse(profile.id.isEmpty)
+    }
+
+    /// 配置库 JSON 缺 activeID 时解码即归一可用。
+    func testProfileLibraryTolerantDecoding() throws {
+        let json = #"{"profiles":[{"id":"x","name":"甲","text":"[Proxy]"}]}"#
+        let library = try JSONDecoder().decode(
+            ProfileLibrary.self, from: Data(json.utf8))
+        XCTAssertEqual(library.active?.name, "甲")
+        XCTAssertEqual(library.activeID, "x")
+    }
+
+    /// 快照缺 label/createdAt 仍可解码。
+    func testProfileSnapshotTolerantDecoding() throws {
+        let json = #"{"profileID":"p","text":"[Rule]"}"#
+        let snapshot = try JSONDecoder().decode(
+            ProfileSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.profileID, "p")
+        XCTAssertFalse(snapshot.label.isEmpty)
+    }
+}

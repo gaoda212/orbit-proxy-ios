@@ -56,12 +56,23 @@ public struct ProfileLibrary: Codable, Equatable, Sendable {
     }
 
     /// 保证至少一份配置且 activeID 有效；重名自动加后缀。
+    /// 重复/空 id 一并修复：整库 JSON 解码成功时不走
+    /// 逐份抢救路径，重复 id 会让列表渲染错乱、
+    /// 切换/删除打到错误的一份。
     public mutating func normalize() {
         if profiles.isEmpty {
             let profile = StoredProfile(name: "默认配置",
                                         text: SampleProfile.starterText)
             profiles = [profile]
             activeID = profile.id
+        }
+        var seenIDs = Set<String>()
+        for index in profiles.indices {
+            if profiles[index].id.isEmpty
+                || !seenIDs.insert(profiles[index].id).inserted {
+                profiles[index].id = UUID().uuidString
+                seenIDs.insert(profiles[index].id)
+            }
         }
         if !profiles.contains(where: { $0.id == activeID }) {
             activeID = profiles[0].id
@@ -125,6 +136,9 @@ public struct ProfileLibrary: Codable, Equatable, Sendable {
     }
 
     public mutating func updateActiveText(_ text: String) {
+        // activeID 失效时先归一再写：旧实现直接 return，
+        // 编辑静默丢失、界面却显示已保存。
+        normalize()
         guard let index = profiles.firstIndex(where: { $0.id == activeID })
         else { return }
         profiles[index].text = text
@@ -160,5 +174,84 @@ public struct ProfileSnapshot: Codable, Identifiable, Equatable, Sendable {
             result.removeLast(result.count - limit)
         }
         return result
+    }
+}
+
+// MARK: - 宽容解码（升级/回滚不丢配置）
+//
+// 旧版本或手工修复过的 JSON 可能缺 id/updatedAt 等
+// 非核心字段：合成解码会整份失败、抢救路径再逐份
+// 丢弃，用户配置无声消失。核心字段 name/text 缺失
+// 仍报错（无从恢复）；其余字段给默认值，id 缺失
+// 现场生成（normalize 再兜底去重）。
+
+extension StoredProfile {
+    private enum CodingKeys: String, CodingKey {
+        case id, name, text, updatedAt, sourceURL
+        case managedInterval, managedStrict
+        case lastFingerprint, pinnedFingerprint
+        case managedLastAttemptAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(
+            keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(
+            String.self, forKey: .id) ?? UUID().uuidString
+        name = try container.decode(String.self, forKey: .name)
+        text = try container.decode(String.self, forKey: .text)
+        updatedAt = try container.decodeIfPresent(
+            Date.self, forKey: .updatedAt) ?? Date()
+        sourceURL = try container.decodeIfPresent(
+            String.self, forKey: .sourceURL)
+        managedInterval = try container.decodeIfPresent(
+            TimeInterval.self, forKey: .managedInterval)
+        managedStrict = try container.decodeIfPresent(
+            Bool.self, forKey: .managedStrict)
+        lastFingerprint = try container.decodeIfPresent(
+            String.self, forKey: .lastFingerprint)
+        pinnedFingerprint = try container.decodeIfPresent(
+            String.self, forKey: .pinnedFingerprint)
+        managedLastAttemptAt = try container.decodeIfPresent(
+            Date.self, forKey: .managedLastAttemptAt)
+    }
+}
+
+extension ProfileLibrary {
+    private enum CodingKeys: String, CodingKey {
+        case profiles, activeID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(
+            keyedBy: CodingKeys.self)
+        profiles = try container.decodeIfPresent(
+            [StoredProfile].self, forKey: .profiles) ?? []
+        activeID = try container.decodeIfPresent(
+            String.self, forKey: .activeID) ?? ""
+        // 解码不走 init(profiles:activeID:) 的归一：
+        // 空库/activeID 失效/重名在此一并修复，
+        // 调用方拿到的库恒可用。
+        normalize()
+    }
+}
+
+extension ProfileSnapshot {
+    private enum CodingKeys: String, CodingKey {
+        case id, profileID, createdAt, label, text
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(
+            keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(
+            String.self, forKey: .id) ?? UUID().uuidString
+        profileID = try container.decode(
+            String.self, forKey: .profileID)
+        createdAt = try container.decodeIfPresent(
+            Date.self, forKey: .createdAt) ?? Date()
+        label = try container.decodeIfPresent(
+            String.self, forKey: .label) ?? "快照"
+        text = try container.decode(String.self, forKey: .text)
     }
 }

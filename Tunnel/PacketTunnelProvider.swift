@@ -89,6 +89,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// stop/启动失败时统一取消，不留悬挂任务引用旧引擎。
     private var trackedTasks: [UUID: Task<Void, Never>] = [:]
     private let trackedTasksLock = NSLock()
+    /// 热重载合并状态（见 requestReload）：上次实际
+    /// 重载时刻 + 待执行的尾随重载。
+    private let reloadLock = NSLock()
+    private var lastReloadAt = Date.distantPast
+    private var pendingReload: DispatchWorkItem?
 
     @discardableResult
     private func track(_ task: Task<Void, Never>)
@@ -494,6 +499,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 注销通知观察、清 LocalAPI 上下文。stopTunnel
     /// 有自己的完整收尾（含临时规则清理），不共用此路。
     private func cleanupAfterStartFailure() {
+        cancelPendingReload()
         cancelTrackedTasks()
         memoryTask?.cancel(); memoryTask = nil
         latencyTask?.cancel(); latencyTask = nil
@@ -523,6 +529,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
+        cancelPendingReload()
         OrbitLog.info(.system, "隧道停止：reason=\(reason.rawValue)")
         MemoryGuard.logFootprint(context: "隧道停止")
         cancelTrackedTasks()
@@ -622,13 +629,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             for group in groups where (nextDue[group.name] ?? .distantPast) <= Date() {
                 if Task.isCancelled { return }
                 let nodes = LatencyTester.expandedNodes(of: group, profile: engine.profile)
-                let results = await LatencyTester.testGroup(group, profile: engine.profile)
+                // 节点只展开一次、testedNames 只建一次
+                // （此前 testGroup 内再展开，Set 亦建两遍）。
+                let testedNames = Set(nodes.map(\.name))
+                let results = await LatencyTester.testGroup(
+                    group, profile: engine.profile, nodes: nodes)
                 if Task.isCancelled { return }
                 // 合并：成功更新、失败删除旧值（fallback 据此判定存活）。
                 // RuleEngine 内部加锁，此处原子合并，不与转发线程互相覆盖。
                 engine.mergeLatencies(results: results,
-                                      testedNames: Set(nodes.map(\.name)))
-                LatencyTester.updateLatencies(results, testedNames: Set(nodes.map(\.name)))
+                                      testedNames: testedNames)
+                LatencyTester.updateLatencies(results, testedNames: testedNames)
                 OrbitLog.info(.node,
                     "测速 \(group.name)：\(results.count)/\(nodes.count) 可达")
                 nextDue[group.name] = Date().addingTimeInterval(interval(of: group))
@@ -640,6 +651,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                    completionHandler: ((Data?) -> Void)? = nil) {
         // App 可发 "reload" 立即热重载配置（Darwin 通知的兜底通道）。
         if String(decoding: messageData, as: UTF8.self) == "reload" {
+            // App 显式要求立即重载：取消待合并的尾随
+            // 重载并同步执行（语义与此前一致）。
+            cancelPendingReload()
             reloadProfile()
             completionHandler?(Data("ok".utf8))
         } else {
@@ -650,7 +664,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - 内存自检与压力响应
 
     /// 内存预算监控（硬指标常态 ≤20MB / 峰值 ≤50MB）：
-    /// 每 15 秒采样 phys_footprint 分级（MemoryBudget），
+    /// 活跃/升档每 15 秒、空闲常态每 60 秒采样
+    /// phys_footprint 分级（MemoryBudget），
     /// 升档即释放可再生占用；每分钟空闲回收过期缓存；
     /// 每 5 分钟或档位变化记一行自检日志（校准基线用）。
     /// 系统内存压力事件走同一释放路径（不等下个周期）。
@@ -665,11 +680,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         memoryTask?.cancel()
         memoryTask = Task { [weak self] in
-            var tick = 0
+            // 自适应采样：活跃/升档 15 秒，空闲常态
+            // 60 秒（隧道空闲时少 3/4 定时器唤醒）。
+            // prune/自检日志按实际流逝节流，节奏与
+            // 此前固定 15 秒时一致（60 秒/300 秒）。
+            var interval: TimeInterval = 15
+            var sincePrune: TimeInterval = 0
+            var sinceLog: TimeInterval = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(
+                    nanoseconds: UInt64(interval * 1_000_000_000))
                 if Task.isCancelled { break }
-                tick += 1
+                sincePrune += interval
+                sinceLog += interval
                 let sample = MemoryBudget.sample()
                 if sample.escalated {
                     OrbitLog.warn(.memory,
@@ -684,7 +707,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 // 空闲回收：过期 DNS/预取表每分钟清，
                 // 常态档也跑，防过期条目抬高水位。
-                if tick % 4 == 0 {
+                if sincePrune >= 60 {
+                    sincePrune = 0
                     self?.dnsService?.pruneExpired()
                     // 无活跃连接时顺带释放可再生缓存
                     // （匹配/正则/脚本结果/订阅备忘/
@@ -696,7 +720,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         TrafficStore.releaseMemory()
                     }
                 }
-                if sample.escalated || tick % 20 == 0 {
+                if sample.escalated || sinceLog >= 300 {
+                    sinceLog = 0
                     MemoryGuard.logFootprint(
                         context: "周期自检 档位"
                             + sample.tier.label
@@ -705,6 +730,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             + " 累计拒新"
                             + "\(MemoryBudget.totalRejectedCount)")
                 }
+                interval = MemoryGuard.monitorIntervalSeconds(
+                    activeConnections:
+                        MemoryBudget.activeConnectionCount,
+                    tierIsSteady: sample.tier == .normal)
             }
         }
     }
@@ -740,7 +769,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard let observer else { return }
                 let provider = Unmanaged<PacketTunnelProvider>
                     .fromOpaque(observer).takeUnretainedValue()
-                provider.reloadProfile()
+                provider.requestReload()
             },
             SharedConfig.profileChangedNotification as CFString,
             nil, .deliverImmediately)
@@ -924,6 +953,46 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 targetHost: host, targetPort: port)
             return result.stream
         }
+    }
+
+    /// 配置变更通知的合并入口（前沿+尾随节流）：
+    /// 编辑/切换选择常在 1 秒内连发多次通知，此前
+    /// 每次都整份重读+重解析+合并缓存+重启测速
+    /// 循环。现首个立即重载（单次变更零延迟，
+    /// 语义不变），1 秒窗口内的后续变更合并为
+    /// 窗口末尾的一次尾随重载，最终状态不丢。
+    private func requestReload() {
+        reloadLock.lock()
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastReloadAt)
+        if elapsed >= 1 {
+            lastReloadAt = now
+            reloadLock.unlock()
+            reloadProfile()
+            return
+        }
+        if pendingReload == nil {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.reloadLock.lock()
+                self.pendingReload = nil
+                self.lastReloadAt = Date()
+                self.reloadLock.unlock()
+                self.reloadProfile()
+            }
+            pendingReload = item
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + (1 - elapsed),
+                execute: item)
+        }
+        reloadLock.unlock()
+    }
+
+    private func cancelPendingReload() {
+        reloadLock.lock()
+        pendingReload?.cancel()
+        pendingReload = nil
+        reloadLock.unlock()
     }
 
     private func reloadProfile() {

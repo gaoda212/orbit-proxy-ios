@@ -9,13 +9,23 @@ import Foundation
 /// TUN 内核 192）各自封顶，叠加理论连接数远超扩展上限，
 /// 且内存压力只清缓存、不拒新连接。本预算把全部 TCP
 /// 入口收进同一计数，并按 phys_footprint 分级降载：
-/// - normal   (<20MB)：总连接 ≤160，抓包/body 收集正常；
-/// - elevated (20–30MB)：总连接 ≤96，触发缓存修剪；
-/// - high     (30–40MB)：总连接 ≤48，关抓包、body 收集 ≤1；
+/// - normal   (<20MB)：总连接 ≤128（与 TUN 内核连接
+///   上限对齐，本地代理入口不再叠加出内核之外的余量），
+///   抓包/body 收集正常；
+/// - elevated (20–30MB)：总连接 ≤80，触发缓存修剪；
+/// - high     (30–40MB)：总连接 ≤40，关抓包、body 收集 ≤1；
 /// - critical (≥40MB)：拒新连接（带原因日志），关抓包、
 ///   body 收集 0、清全部可再生缓存。40MB 起拒新连接是
 ///   给 50MB 硬上限留的刹车距离：存量连接缓冲排空与
 ///   系统回收都需要余量，等到 49MB 再动作来不及。
+///
+/// UDP 待处理队列、抓包积压、DNS 缓存条数同样按档位
+/// 收紧（见 Tier 各 cap）：这些队列在压力下继续按常态
+/// 上限灌入只会把峰值顶高，UDP 超限丢弃由客户端重试/
+/// QUIC 重传兜底，DNS 缓存缩小只降命中率，抓包积压
+/// 只影响观察完整性，均不伤转发正确性。QUIC 窗口的
+/// 压力自适应在 Rust 侧自采样同一 footprint 阈值
+/// （quic_client::quic_windows_for），不经 FFI 传档位。
 ///
 /// 分级只影响新连接与可再生功能，存量连接不主动断开
 /// （断存量会让用户感知为断网，且缓冲随排空自然回落）。
@@ -43,10 +53,45 @@ public enum MemoryBudget {
         /// 该档允许的全局 TCP 连接总数（全部入口合计）。
         public var maxConnections: Int {
             switch self {
-            case .normal: return 160
-            case .elevated: return 96
-            case .high: return 48
+            case .normal: return 128
+            case .elevated: return 80
+            case .high: return 40
             case .critical: return 0
+            }
+        }
+
+        /// 该档 UDP 入包/回包待处理队列的单向字节上限
+        /// （UDPRelay 背压；常态 256KiB 约 170 个满 MTU
+        /// 数据报，串行队列正常排空远快于灌入，超限丢弃
+        /// 新数据报）。热路径只在积压越过 high 档上限时
+        /// 才查档位，常态小积压零查表成本。
+        public var udpPendingBytesPerDirection: Int {
+            switch self {
+            case .normal: return 256 * 1024
+            case .elevated: return 128 * 1024
+            case .high: return 64 * 1024
+            case .critical: return 32 * 1024
+            }
+        }
+
+        /// 该档抓包观察积压字节上限（只丢观察包，
+        /// 不影响转发；high 起抓包本已关闭，0 为兜底）。
+        public var captureBacklogBytes: Int {
+            switch self {
+            case .normal: return 256 * 1024
+            case .elevated: return 128 * 1024
+            case .high, .critical: return 0
+            }
+        }
+
+        /// 该档 DNS 响应缓存条数上限（超限淘汰最早
+        /// 过期条目，不整表清空；缩小只降命中率）。
+        public var dnsCacheMaxEntries: Int {
+            switch self {
+            case .normal: return 384
+            case .elevated: return 256
+            case .high: return 128
+            case .critical: return 64
             }
         }
 

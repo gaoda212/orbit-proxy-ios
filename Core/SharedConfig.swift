@@ -1222,7 +1222,12 @@ public enum SharedConfig {
     /// 运行中 Tunnel 重新应用（AppState.refreshResources），
     /// 隧道未运行时下次启动应用。
     public static func refreshRemoteResources() async -> [String] {
-        guard let text = loadProfileText() else {
+        // 用生效配置（基础 + 模块 + 叠加层）而非基础
+        // 文本：模块/叠加层引用的 RULE-SET、远程脚本
+        // 此前手动刷新永远刷不到，只能等隧道自动刷新。
+        let text = effectiveProfileText()
+        guard !text.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty else {
             return ["没有已保存的配置，无法刷新远程资源"]
         }
         let profile = SurgeParser.parse(text).profile

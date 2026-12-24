@@ -1753,8 +1753,46 @@ struct NodeEditorView: View {
         return nil
     }
 
+    /// 服务器地址归一：用户常整段粘贴
+    /// https://hk.example.com:8443/ 或 hk.example.com:8443，
+    /// 原样写进配置连接必失败且原因难查。剥 scheme/
+    /// 路径，host:port 拆出端口（IPv6 带括号保留）。
+    private func normalizeHostPort() {
+        port = port.trimmingCharacters(in: .whitespaces)
+        var value = host.trimmingCharacters(in: .whitespaces)
+        if let schemeRange = value.range(of: "://") {
+            value = String(value[schemeRange.upperBound...])
+        }
+        if let slash = value.firstIndex(of: "/") {
+            value = String(value[..<slash])
+        }
+        if value.hasPrefix("["),
+           let close = value.firstIndex(of: "]") {
+            let inside = String(
+                value[value.index(after: value.startIndex)..<close])
+            let rest = String(value[value.index(after: close)...])
+            if rest.hasPrefix(":"),
+               let parsed = Int(rest.dropFirst()),
+               (1...65535).contains(parsed) {
+                port = String(parsed)
+            }
+            host = inside
+            return
+        }
+        let parts = value.split(separator: ":",
+                                omittingEmptySubsequences: false)
+        if parts.count == 2, let parsed = Int(parts[1]),
+           (1...65535).contains(parsed) {
+            host = String(parts[0])
+            port = String(parsed)
+            return
+        }
+        host = value
+    }
+
     private func save() {
         let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        if needsHostPort { normalizeHostPort() }
         // Tailscale/WireGuard 段名未填时按节点名自动生成，
         // 不让用户先想段名才能保存。
         if [.tailscale, .wireguard].contains(kind),
@@ -1816,6 +1854,36 @@ struct NodeEditorView: View {
         }
         guard !trimmedName.contains(","), !trimmedName.contains("=") else {
             errorMessage = "节点名称不能包含逗号或等号。"; return
+        }
+        // 与策略组/内置策略/其它节点重名会让规则引用
+        // 歧义（保存闸口未必拦）：保存前明确指出。
+        let reserved: Set<String> = ["DIRECT", "REJECT"]
+        if reserved.contains(trimmedName.uppercased()) {
+            errorMessage = "节点名称不能用内置策略名 DIRECT / REJECT。"
+            return
+        }
+        if editing?.name != trimmedName,
+           state.profile.groups.contains(
+               where: { $0.name == trimmedName }) {
+            errorMessage = "已有同名策略组「\(trimmedName)」，请换个节点名称。"
+            return
+        }
+        if editing?.name != trimmedName,
+           state.profile.proxies.contains(
+               where: { $0.name == trimmedName }) {
+            errorMessage = "已有同名节点「\(trimmedName)」，请换个名称或编辑已有节点。"
+            return
+        }
+        // 高级参数坏行（无 =）不静默丢弃：用户以为
+        // 参数已保存，实际被吞是真机难查的断点。
+        for line in extraOptions.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty, !trimmed.contains("=") {
+                errorMessage = "高级参数有一行格式不对：「\(trimmed)」"
+                    + "，应为 key=value 一行一个。"
+                showAdvanced = true
+                return
+            }
         }
         var options: [String: String] = [:]
         // 保留 wg-*/ts-* 段合并参数不进文本行（段本身在配置里）。
@@ -2111,6 +2179,9 @@ struct ImportNodesView: View {
     @State private var text = ""
     @State private var resultMessage: String?
     @State private var reviewed = false
+    /// 审查时解析出的节点数：为 0 时确认按钮禁用，
+    /// 不让用户点「确认导入」只换来一句失败。
+    @State private var reviewedCount = 0
 
     var body: some View {
         NavigationStack {
@@ -2160,6 +2231,8 @@ struct ImportNodesView: View {
                             resultMessage = state.importNodes(fromText: text)
                             reviewed = false
                         } else {
+                            reviewedCount = state.previewImport(
+                                fromText: text).nodes.count
                             reviewed = true
                         }
                     } label: {
@@ -2169,7 +2242,8 @@ struct ImportNodesView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .disabled(text.trimmingCharacters(
-                        in: .whitespacesAndNewlines).isEmpty)
+                        in: .whitespacesAndNewlines).isEmpty
+                        || (reviewed && reviewedCount == 0))
                 }
             }
             .orbitListStyle(accent: .teal)
@@ -2514,7 +2588,15 @@ struct GroupEditorView: View {
     private func load() {
         guard !loaded else { return }
         loaded = true
-        guard let group = editing else { return }
+        guard let group = editing else {
+            // 新建预填官方惯例默认值（与占位说明一致），
+            // 不留一排空白让用户猜该填什么。
+            testURL = "http://bing.com/"
+            interval = "600"
+            timeout = "5"
+            tolerance = "100"
+            return
+        }
         name = group.name
         kind = group.kind
         members = group.members
@@ -2569,6 +2651,38 @@ struct GroupEditorView: View {
         guard !trimmedName.contains(","), !trimmedName.contains("=")
         else {
             errorMessage = "名称不能包含逗号或等号。"; return
+        }
+        // 数字字段填错不静默丢弃（旧实现 Int(...) 为
+        // nil 直接不写，用户以为间隔已改其实没生效）。
+        // 先 trim：带空格的 " 600 " 校验能过但
+        // Int(" 600 ") 为 nil，仍会被静默丢弃。
+        interval = interval.trimmingCharacters(in: .whitespaces)
+        timeout = timeout.trimmingCharacters(in: .whitespaces)
+        tolerance = tolerance.trimmingCharacters(in: .whitespaces)
+        updateInterval = updateInterval.trimmingCharacters(
+            in: .whitespaces)
+        testURL = testURL.trimmingCharacters(in: .whitespaces)
+        policyPath = policyPath.trimmingCharacters(in: .whitespaces)
+        for (label, raw) in [
+            ("测速间隔", interval), ("测速超时", timeout),
+            ("容差", tolerance),
+            ("订阅更新间隔", updateInterval),
+        ] {
+            let value = raw.trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty,
+               Int(value).map({ $0 < 0 }) ?? true {
+                errorMessage = "\(label)应为非负整数（秒/毫秒），"
+                    + "或留空用默认。"
+                return
+            }
+        }
+        for line in extraOptions.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty, !trimmed.contains("=") {
+                errorMessage = "高级参数有一行格式不对：「\(trimmed)」"
+                    + "，应为 key=value 一行一个。"
+                return
+            }
         }
         var options: [String: String] = [:]
         for line in extraOptions.components(separatedBy: .newlines) {
@@ -2656,7 +2770,9 @@ struct GroupEditorView: View {
             name: trimmedName, kind: kind, members: members,
             testURL: testURL.isEmpty ? nil : testURL,
             interval: Int(interval), timeout: Int(timeout),
-            tolerance: Int(tolerance),
+            // select 组不写容差（表单也不展示该项，
+            // 新建预填值不能漏写进 select 行）。
+            tolerance: kind == .select ? nil : Int(tolerance),
             policyPath: policyPath.isEmpty ? nil : policyPath,
             updateInterval: Int(updateInterval),
             options: options, conditions: conditions)

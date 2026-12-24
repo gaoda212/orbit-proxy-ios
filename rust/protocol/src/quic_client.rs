@@ -42,6 +42,15 @@ const MAX_UDP_SESSIONS: usize = 256;
 /// 引擎不无界累积（每引擎含完整协议栈状态）。
 const MAX_SHARED_CONNS: usize = 4;
 const MAX_ENGINES: usize = 4;
+/// 服务端单向流（TUIC Packet / ShadowQUIC stream
+/// 回程）并发读取上限与单流字节上限：广告的 uni
+/// 流上限为 64，此前每流 read_to_end(1MiB) 无并发
+/// 封顶，异常/恶意服务端 64 流同灌理论积压
+/// 64MiB。TUIC 单 Packet 载荷为一个 UDP 数据报
+/// （≤65535B + 头），128KiB 留足余量；并发 8 流
+/// 最坏积压 1MiB，超限丢弃新流（UDP 语义）。
+const MAX_UNI_READERS: usize = 8;
+const TUIC_UNI_MAX_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -1530,6 +1539,25 @@ async fn get_or_dial(
             tokio::time::sleep(Duration::from_secs(30)).await;
             let idle = shared2.last_used.lock().unwrap().elapsed();
             let state = shared2.state.lock().await.clone();
+            // 发送窗压力自适应（存量连接唯一可动态
+            // 收缩的窗；接收窗已广告不可改）：按当前
+            // 并发数与 footprint 重算，升压即收紧
+            // 未确认数据保留量，降压自动恢复。
+            if let Some(state) = state.as_ref() {
+                if state.conn.close_reason().is_none() {
+                    let peers = inner2
+                        .conns
+                        .lock()
+                        .unwrap()
+                        .len()
+                        .max(1);
+                    let w = quic_windows_for(
+                        peers,
+                        process_footprint_mb(),
+                    );
+                    state.conn.set_send_window(w.send);
+                }
+            }
             let has_udp = state
                 .as_ref()
                 .map(|s| !s.udp_routes.lock().unwrap().is_empty())
@@ -1578,7 +1606,11 @@ async fn dial_addr(
     cfg: &NodeConfig,
     addr: SocketAddr,
 ) -> Result<Arc<ConnState>, String> {
-    let client_config = build_client_config(cfg)?;
+    // 并发共享连接数（含本连接）决定窗口聚合预算；
+    // 表中含未建连/已断条目时计数偏大、窗口偏小，
+    // 方向保守（内存优先），空闲回收后新连接恢复。
+    let peers = inner.conns.lock().unwrap().len().max(1);
+    let client_config = build_client_config(cfg, peers)?;
     // 出口接口绑定（CELLULAR 上一跳/interface=）：
     // bind_ip 同族时以其为 UDP 源地址；必需语义且
     // 无可用接口地址时报错不直连。
@@ -1781,14 +1813,32 @@ async fn dial_addr(
         let state2 = state.clone();
         let inner2 = inner.clone();
         tokio::spawn(async move {
+            let readers = Arc::new(
+                std::sync::atomic::AtomicUsize::new(0),
+            );
             loop {
                 match state2.conn.accept_uni().await {
                     Ok(recv) => {
-                        tokio::spawn(sq_handle_uni_stream(
-                            inner2.clone(),
-                            state2.clone(),
-                            recv,
-                        ));
+                        use std::sync::atomic::Ordering;
+                        if readers.fetch_add(1, Ordering::Relaxed)
+                            >= MAX_UNI_READERS
+                        {
+                            readers
+                                .fetch_sub(1, Ordering::Relaxed);
+                            drop(recv);
+                            continue;
+                        }
+                        let readers2 = readers.clone();
+                        let inner3 = inner2.clone();
+                        let state3 = state2.clone();
+                        tokio::spawn(async move {
+                            sq_handle_uni_stream(
+                                inner3, state3, recv,
+                            )
+                            .await;
+                            readers2
+                                .fetch_sub(1, Ordering::Relaxed);
+                        });
                     }
                     Err(_) => break,
                 }
@@ -1801,13 +1851,29 @@ async fn dial_addr(
         let state2 = state.clone();
         let inner2 = inner.clone();
         tokio::spawn(async move {
+            let readers = Arc::new(
+                std::sync::atomic::AtomicUsize::new(0),
+            );
             loop {
                 match state2.conn.accept_uni().await {
                     Ok(mut recv) => {
+                        use std::sync::atomic::Ordering;
+                        if readers.fetch_add(1, Ordering::Relaxed)
+                            >= MAX_UNI_READERS
+                        {
+                            readers
+                                .fetch_sub(1, Ordering::Relaxed);
+                            drop(recv);
+                            continue;
+                        }
                         let state3 = state2.clone();
                         let inner3 = inner2.clone();
+                        let readers2 = readers.clone();
                         tokio::spawn(async move {
-                            if let Ok(data) = recv.read_to_end(1 << 20).await {
+                            if let Ok(data) = recv
+                                .read_to_end(TUIC_UNI_MAX_BYTES)
+                                .await
+                            {
                                 dispatch_udp(
                                     &inner3,
                                     &state3,
@@ -1815,6 +1881,10 @@ async fn dial_addr(
                                     Bytes::from(data),
                                 );
                             }
+                            readers2.fetch_sub(
+                                1,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                         });
                     }
                     Err(_) => break,
@@ -1826,34 +1896,151 @@ async fn dial_addr(
 }
 
 /// 进程级共享的 TLS 会话恢复票据缓存（0-RTT 用）。
+/// 64 张票据足够覆盖节点轮换（共享连接上限 4），
+/// 此前 256 张的常驻无实际收益。
 fn shared_resumption() -> rustls::client::Resumption {
     static RESUMPTION: std::sync::OnceLock<
         rustls::client::Resumption,
     > = std::sync::OnceLock::new();
     RESUMPTION
         .get_or_init(|| {
-            rustls::client::Resumption::in_memory_sessions(256)
+            rustls::client::Resumption::in_memory_sessions(64)
         })
         .clone()
 }
 
-/// QUIC 接收窗口（Hy2/TUIC/TT-H3/MASQUE 共用）。
+/// QUIC datagram 收/发缓冲（Hy2/TUIC/MASQUE/WARP 共用）。
+/// 64KiB 约 42 个满 MTU 数据报；消费端为串行 UDP 中继，
+/// 正常排空远快于灌入，超限由 quinn 丢弃最旧 datagram
+/// （UDP 语义，QUIC/游戏流量自带重传或容忍丢包）。
+/// 此前 128KiB；MASQUE 发送侧此前未设、吃 quinn 默认
+/// 1MiB，一并收进此常数。
+pub(crate) const QUIC_DATAGRAM_BUFFER: usize = 64 * 1024;
+
+/// 一条 QUIC 连接的窗口三元组（字节）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QuicWindows {
+    pub stream: u32,
+    pub conn: u32,
+    pub send: u64,
+}
+
+/// QUIC 窗口自适应（纯函数，单测覆盖）：按并发共享
+/// 连接数与进程 footprint 双因子定窗，建连时写入
+/// TransportConfig（接收窗是已广告信用，存量连接
+/// 无法事后收缩；发送窗可在空闲回收周期对存量
+/// 连接动态调整，见 get_or_dial 回收任务）。
 ///
-/// quinn 默认流窗口 1.25MiB、连接窗口无上限（VarInt::MAX）：
-/// 多流时连接级缓冲无总封顶，扩展内存下必须封顶。流窗口
-/// 256KiB、连接窗口 512KiB（约 2 条满速流并发；200ms RTT
-/// 下连接级回程上限约 20Mbps，换常态/峰值内存——窗口为
-/// 信用额度非预分配，实际占用随消费速度差增长，慢消费
-/// 时对端最多灌满 512KiB/连接）。
+/// - 并发因子：1–2 条连接 512KiB/连接（单连接吞吐
+///   不打折，200ms RTT 下回程上限约 20Mbps、100ms
+///   约 40Mbps）；3 条 384KiB、4 条及以上 256KiB，
+///   顺序建连的聚合接收窗上限由 4×512KiB 降到
+///   512+512+384+256=1664KiB。窗口为信用额度非
+///   预分配，实际占用随消费速度差增长。
+/// - 压力因子：footprint 阈值与 Swift MemoryBudget
+///   分级一致（20/30/40MB），依次 ×3/4、×1/2、×1/4，
+///   连接窗下限 64KiB（保活/小包流量不断流，大流量
+///   在临界档本就该让路给保隧道）。footprint 未知
+///   （非 Darwin/采样失败）按常态，不误伤吞吐。
+/// - 发送窗与连接窗同值：quinn 默认 send_window
+///   10MiB/连接（8×1.25MiB），应用写入的未确认数据
+///   可在 quinn 内保留到该上限，慢上行+大对端窗口
+///   时是未封顶的峰值项；同值封顶后上行吞吐上限
+///   与回程同口径。
+pub(crate) fn quic_windows_for(
+    peers: usize,
+    footprint_mb: Option<f64>,
+) -> QuicWindows {
+    let base: u32 = match peers {
+        0 | 1 | 2 => 512 * 1024,
+        3 => 384 * 1024,
+        _ => 256 * 1024,
+    };
+    let (num, den): (u32, u32) = match footprint_mb {
+        Some(mb) if mb >= 40.0 => (1, 4),
+        Some(mb) if mb >= 30.0 => (1, 2),
+        Some(mb) if mb >= 20.0 => (3, 4),
+        _ => (1, 1),
+    };
+    let conn = (base * num / den).max(64 * 1024);
+    QuicWindows {
+        stream: (conn / 2).max(32 * 1024),
+        conn,
+        send: conn as u64,
+    }
+}
+
+/// 进程 phys_footprint（MB），与 Swift MemoryGuard
+/// 同口径（task_info TASK_VM_INFO）。Rust 侧自采样
+/// 使 QUIC 窗口压力自适应不依赖 FFI 传档位；只在
+/// 建连与 30 秒回收周期调用，非热路径。非 Darwin
+/// 平台（本地单测）返回 None 按常态定窗。
+pub(crate) fn process_footprint_mb() -> Option<f64> {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        // task_vm_info 中 phys_footprint 偏移 0x90
+        // （mach/task_info.h，REV1 布局 38 个 32 位
+        // 字）；缓冲给足 512B，count 以 32 位字计。
+        const TASK_VM_INFO: i32 = 22;
+        extern "C" {
+            fn task_info(
+                task: u32,
+                flavor: i32,
+                info: *mut i32,
+                count: *mut u32,
+            ) -> i32;
+            static mach_task_self_: u32;
+        }
+        let mut buf = [0u64; 64];
+        let mut count: u32 = 128;
+        let kr = unsafe {
+            task_info(
+                mach_task_self_,
+                TASK_VM_INFO,
+                buf.as_mut_ptr() as *mut i32,
+                &mut count,
+            )
+        };
+        if kr != 0 || count < 38 {
+            return None;
+        }
+        let bytes = buf[18];
+        // 合理性钳制：布局若与预期不符宁可按常态，
+        // 不拿垃圾值把窗口压到下限或放无上限。
+        if !(1024 * 1024..=512 * 1024 * 1024)
+            .contains(&bytes)
+        {
+            return None;
+        }
+        Some(bytes as f64 / 1_048_576.0)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// 把自适应窗口写入 TransportConfig。peers 为含
+/// 本连接在内的并发共享连接数（MASQUE/WARP 单
+/// 引擎连接传 1，压力因子仍生效）。
+pub(crate) fn apply_quic_windows_with_peers(
+    transport: &mut quinn::TransportConfig,
+    peers: usize,
+) {
+    let w = quic_windows_for(peers, process_footprint_mb());
+    transport.stream_receive_window(
+        quinn::VarInt::from_u32(w.stream),
+    );
+    transport
+        .receive_window(quinn::VarInt::from_u32(w.conn));
+    transport.send_window(w.send);
+}
+
+/// 单引擎连接（MASQUE/WARP）入口：peers=1。
 pub(crate) fn apply_quic_windows(
     transport: &mut quinn::TransportConfig,
 ) {
-    transport.stream_receive_window(
-        quinn::VarInt::from_u32(256 * 1024),
-    );
-    transport.receive_window(quinn::VarInt::from_u32(
-        512 * 1024,
-    ));
+    apply_quic_windows_with_peers(transport, 1);
 }
 
 /// 节点 ECH 模式：ech_config_list 非空真 ECH，否则
@@ -1886,7 +2073,10 @@ pub(crate) fn ech_mode(
     }
 }
 
-fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> {
+fn build_client_config(
+    cfg: &NodeConfig,
+    peers: usize,
+) -> Result<quinn::ClientConfig, String> {
     if cfg.protocol == ProtocolKind::Shadowquic {
         // JLS 自研 crypto session（shadowquic.rs）：ALPN
         // 缺省 h3（官方配置口径），拥塞控制 cubic 缺省
@@ -1911,9 +2101,12 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
                 .unwrap(),
         ));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.datagram_receive_buffer_size(Some(128 * 1024));
-        transport.datagram_send_buffer_size(128 * 1024);
-        apply_quic_windows(&mut transport);
+        transport.datagram_receive_buffer_size(
+            Some(QUIC_DATAGRAM_BUFFER),
+        );
+        transport
+            .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER);
+        apply_quic_windows_with_peers(&mut transport, peers);
         transport.max_concurrent_bidi_streams(64u32.into());
         transport.max_concurrent_uni_streams(64u32.into());
         match cfg.cc.trim().to_ascii_lowercase().as_str() {
@@ -1955,9 +2148,12 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
         quinn::IdleTimeout::try_from(Duration::from_secs(30)).unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    transport.datagram_receive_buffer_size(Some(128 * 1024));
-    transport.datagram_send_buffer_size(128 * 1024);
-    apply_quic_windows(&mut transport);
+    transport.datagram_receive_buffer_size(
+            Some(QUIC_DATAGRAM_BUFFER),
+        );
+    transport
+            .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER);
+    apply_quic_windows_with_peers(&mut transport, peers);
     transport.max_concurrent_bidi_streams(64u32.into());
     transport.max_concurrent_uni_streams(64u32.into());
     // 拥塞控制：cc=brutal 或设置 upload 带宽 -> Brutal 固定速率
@@ -3008,7 +3204,9 @@ async fn sq_handle_uni_stream(
         match recv.read(&mut chunk).await {
             Ok(Some(n)) => {
                 buffer.extend_from_slice(&chunk[..n]);
-                if buffer.len() > 256 * 1024 {
+                // 帧长 u16 上限 65535 + 一块 16KiB，
+                // 缓冲超 128KiB 必为异常流，断开该流。
+                if buffer.len() > 128 * 1024 {
                     return;
                 }
             }
@@ -4356,6 +4554,44 @@ mod gecko_hpke_tests {
         cfg.port_range = Some([20000, 20100]);
         assert_eq!(port_hopping_range(&cfg), None);
         assert_eq!(hop_interval(&cfg), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn quic_windows_adapt_to_peers_and_pressure() {
+        // 单/双连接常态不打折。
+        let w = quic_windows_for(1, Some(14.0));
+        assert_eq!(w.conn, 512 * 1024);
+        assert_eq!(w.stream, 256 * 1024);
+        assert_eq!(w.send, 512 * 1024);
+        assert_eq!(quic_windows_for(2, None).conn, 512 * 1024);
+        // 并发聚合封顶：顺序建连 512+512+384+256。
+        assert_eq!(quic_windows_for(3, None).conn, 384 * 1024);
+        assert_eq!(quic_windows_for(4, None).conn, 256 * 1024);
+        assert_eq!(quic_windows_for(9, None).conn, 256 * 1024);
+        let aggregate: u32 = (1..=4)
+            .map(|peers| quic_windows_for(peers, None).conn)
+            .sum();
+        assert_eq!(aggregate, 1664 * 1024);
+        // 压力分级与 MemoryBudget 阈值一致。
+        assert_eq!(
+            quic_windows_for(1, Some(20.0)).conn,
+            384 * 1024
+        );
+        assert_eq!(
+            quic_windows_for(1, Some(30.0)).conn,
+            256 * 1024
+        );
+        assert_eq!(
+            quic_windows_for(1, Some(40.0)).conn,
+            128 * 1024
+        );
+        // 临界 + 多并发触下限，不断流。
+        let w = quic_windows_for(4, Some(45.0));
+        assert_eq!(w.conn, 64 * 1024);
+        assert_eq!(w.stream, 32 * 1024);
+        assert_eq!(w.send, 64 * 1024);
+        // footprint 未知按常态。
+        assert_eq!(quic_windows_for(1, None).conn, 512 * 1024);
     }
 
     #[test]

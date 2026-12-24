@@ -54,7 +54,7 @@ import CryptoKit
 // load-balance/smart 每包换节点拆流、规则命中计数虚增）。
 // 只有新流才决策（含 block-quic 首包判定）；会话 key 另含
 // 节点配置指纹，同名节点改配置后新流不误用旧会话参数。
-// 空闲 120 秒清理，会话数上限 512，满时淘汰最久未活跃。
+// 空闲 120 秒清理，会话数上限 128，满时淘汰最久未活跃。
 // 响应包的源地址恒为客户端原本的目的地址（NAT 式伪装）：即使上游
 // 实际从别的地址回包（域名解析结果、SOCKS5 中继报告的源），客户端
 // 的 UDP socket 也能匹配上。
@@ -197,9 +197,13 @@ final class UDPRelay {
 
     // 入包/回包投递队列背压（包数+字节双上限，锁保护，
     // 任意线程占槽、queue 上执行时释放）。
-    private static let maxPendingPackets = 1024
-    // 入/回各 2MiB（叠加估算收紧，见 memory_peak_estimate.py）。
-    private static let maxPendingBytes = 512 * 1024
+    private static let maxPendingPackets = 512
+    // 入/回单向常态上限 256KiB（约 170 个满 MTU 数据报；
+    // 串行队列正常排空远快于灌入，超限丢弃新数据报由
+    // 客户端重试/QUIC 重传兜底）。内存升档后按
+    // MemoryBudget.Tier.udpPendingBytesPerDirection
+    // 再收紧（128/64/32KiB），见 pendingByteCap。
+    private static let maxPendingBytes = 256 * 1024
     private let pendingLock = NSLock()
     private var pendingInboundPackets = 0
     private var pendingInboundBytes = 0
@@ -255,12 +259,13 @@ final class UDPRelay {
     private var retries: [FlowKey: FlowRetry] = [:]
     /// unsupported/建会话失败的流负缓存（到期时刻）：
     /// socks5-tls 等不支持类型不为每包重试决策+建会话。
+    /// 上限 512 条（见 markUnsupported）。
     private var unsupportedFlows: [FlowKey: Date] = [:]
     private let unsupportedFlowTTL: TimeInterval = 30
     /// REJECT/block-quic/假 IP 无映射等即时失败
     /// 记录的去重表（流 -> 上次记录时刻）：这类
     /// 流不建会话、客户端会逐包重试，不去重会
-    /// 逐包落盘刷掉流量记录。有界：上限 1024，
+    /// 逐包落盘刷掉流量记录。有界：上限 512，
     /// 超限清过期、仍满则整表清空（与
     /// unsupportedFlows 同口径）；30 秒内同流
     /// 只记一条，之后重试再记。
@@ -340,11 +345,32 @@ final class UDPRelay {
         return IPRewritePacket.decision(rules: rules, packet: packet)
     }
 
+    /// 当前积压下适用的单向字节上限：积压未越过
+    /// high 档上限（64KiB）时直接用常态上限，免逐包
+    /// 查档位（currentTier 含锁与可能的重采样）；
+    /// 越过后才按内存档位收紧。压力下已积压部分
+    /// 不追溯丢弃，只拦新数据报继续灌入。
+    private func pendingByteCap(current: Int,
+                                adding: Int) -> Int {
+        if current + adding
+            <= MemoryBudget.Tier.high
+                .udpPendingBytesPerDirection {
+            return Self.maxPendingBytes
+        }
+        return MemoryBudget.currentTier()
+            .udpPendingBytesPerDirection
+    }
+
     /// 占入包槽；满返回 false（调用方丢弃并计数）。
     private func acquireInboundSlot(bytes: Int) -> Bool {
+        pendingLock.lock()
+        let current = pendingInboundBytes
+        pendingLock.unlock()
+        let cap = pendingByteCap(current: current,
+                                 adding: bytes)
         pendingLock.lock(); defer { pendingLock.unlock() }
         guard pendingInboundPackets < Self.maxPendingPackets,
-              pendingInboundBytes + bytes <= Self.maxPendingBytes
+              pendingInboundBytes + bytes <= cap
         else { return false }
         pendingInboundPackets += 1
         pendingInboundBytes += bytes
@@ -361,11 +387,15 @@ final class UDPRelay {
     /// 失败时调用方退回逐包占槽接受前缀部分。
     private func acquireInboundSlots(count: Int,
                                      bytes: Int) -> Bool {
+        pendingLock.lock()
+        let current = pendingInboundBytes
+        pendingLock.unlock()
+        let cap = pendingByteCap(current: current,
+                                 adding: bytes)
         pendingLock.lock(); defer { pendingLock.unlock() }
         guard pendingInboundPackets + count
                 <= Self.maxPendingPackets,
-              pendingInboundBytes + bytes
-                <= Self.maxPendingBytes
+              pendingInboundBytes + bytes <= cap
         else { return false }
         pendingInboundPackets += count
         pendingInboundBytes += bytes
@@ -382,9 +412,14 @@ final class UDPRelay {
 
     /// 占回包槽；满返回 false（调用方丢弃该响应数据报）。
     private func acquireResponseSlot(bytes: Int) -> Bool {
+        pendingLock.lock()
+        let current = pendingResponseBytes
+        pendingLock.unlock()
+        let cap = pendingByteCap(current: current,
+                                 adding: bytes)
         pendingLock.lock(); defer { pendingLock.unlock() }
         guard pendingResponsePackets < Self.maxPendingPackets,
-              pendingResponseBytes + bytes <= Self.maxPendingBytes
+              pendingResponseBytes + bytes <= cap
         else { return false }
         pendingResponsePackets += 1
         pendingResponseBytes += bytes
@@ -1212,7 +1247,7 @@ final class UDPRelay {
     }
 
     /// 即时失败记录去重判定（须在 queue 上）：
-    /// 同流 30 秒内只记一条；表有界（1024），
+    /// 同流 30 秒内只记一条；表有界（512），
     /// 满时先清过期、仍满整表清空。
     private func shouldRecordImmediate(
         _ flow: FlowKey) -> Bool {
@@ -1221,10 +1256,10 @@ final class UDPRelay {
            now.timeIntervalSince(last) < 30 {
             return false
         }
-        if immediateRecordFlows.count > 1024 {
+        if immediateRecordFlows.count > 512 {
             immediateRecordFlows = immediateRecordFlows
                 .filter { now.timeIntervalSince($0.value) < 30 }
-            if immediateRecordFlows.count > 1024 {
+            if immediateRecordFlows.count > 512 {
                 immediateRecordFlows.removeAll()
             }
         }
@@ -1234,7 +1269,7 @@ final class UDPRelay {
 
     /// 记录 unsupported 流（有界：超限清空，防洪泛撑爆）。
     private func markUnsupported(_ flow: FlowKey) {
-        if unsupportedFlows.count > 1024 {
+        if unsupportedFlows.count > 512 {
             unsupportedFlows.removeAll()
         }
         unsupportedFlows[flow] = Date().addingTimeInterval(
@@ -2191,8 +2226,10 @@ final class PacketCaptureSequencer {
         defer { lock.unlock() }
         return droppedPackets
     }
-    // 抓包积压 2MiB（与抓包存储同量级，叠加估算收紧）。
-    private static let maxBacklogBytes = 512 * 1024
+    // 抓包积压常态上限 256KiB（只丢观察包不影响
+    // 转发）；内存升档按 MemoryBudget 档位再收紧
+    // （elevated 128KiB、high 起抓包关闭为 0 兜底）。
+    private static let maxBacklogBytes = 256 * 1024
 
     init(observe: @escaping Observe = { packets, direction in
         PacketTap.shared.observe(packets: packets,
@@ -2211,11 +2248,11 @@ final class PacketCaptureSequencer {
         lock.lock()
         pendingDown.append(contentsOf: packets)
         pendingDownBytes += packets.reduce(0) { $0 + $1.count }
-        // 待写批本身有界（64 包/256KB），但 flush 前
+        // 待写批本身有界（64 包/128KB），但 flush 前
         // 若持续入队（flush 被 flushLock 串行化等待）
         // 登记表仍须封顶：超限先提交已登记部分。
         let shouldSubmit =
-            pendingDownBytes >= 256 * 1024
+            pendingDownBytes >= 128 * 1024
         lock.unlock()
         if shouldSubmit { submitPendingDown() }
     }
@@ -2266,7 +2303,15 @@ final class PacketCaptureSequencer {
     private func submitLocked(_ packets: [Data],
                               direction: PacketDirection) {
         let bytes = packets.reduce(0) { $0 + $1.count }
-        if backlogBytes + bytes > Self.maxBacklogBytes {
+        // 积压未越过 elevated 上限时免查档位（抓包
+        // 热路径）；越过后按档位收紧，high 起为 0。
+        let cap = backlogBytes + bytes
+                <= MemoryBudget.Tier.elevated
+                    .captureBacklogBytes
+            ? Self.maxBacklogBytes
+            : MemoryBudget.currentTier()
+                .captureBacklogBytes
+        if backlogBytes + bytes > cap {
             droppedPackets += packets.count
             return
         }
@@ -2304,7 +2349,7 @@ final class PacketFlowPump {
     // IPC + NSNumber 分配；下载突发/tun2socks 整批排空时
     // 一批生成几十个包，逐包写是吞吐瓶颈。现入待写批，
     // 首包投递异步 flush（突发后续包在 flush 运行前
-    // 汇入同批），满 64 包/256KB 立即同步 flush 封顶
+    // 汇入同批），满 64 包/128KB 立即同步 flush 封顶
     // 内存与延迟。flushLock 串行化「交换批次+写」，
     // 保证批间不乱序（TCP 包序敏感）。
     private let writeLock = NSLock()
@@ -2317,7 +2362,7 @@ final class PacketFlowPump {
         label: "com.example.orbit.packet-write",
         qos: .userInteractive)
     private static let maxPendingWritePackets = 64
-    private static let maxPendingWriteBytes = 256 * 1024
+    private static let maxPendingWriteBytes = 128 * 1024
     private static let ipv4Protocol = NSNumber(value: AF_INET)
     private static let ipv6Protocol = NSNumber(value: AF_INET6)
 

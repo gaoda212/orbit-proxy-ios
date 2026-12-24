@@ -431,11 +431,15 @@ enum ScanScope<'a> {
 }
 
 /// 批量喂包按分片分组攒的包与被触及连接 id。
-struct BatchGroup<'a> {
+/// 包以在当前 chunk 内的下标记（而非借用切片），
+/// 使分组表可作 Kernel scratch 跨批复用容量，
+/// 免每批新建 groups/pending 与每组两个 Vec 分配。
+struct BatchGroup {
     shard: usize,
-    /// (包, 目标连接 id)：flush 时按连接字节数切片，
-    /// 避免整批 ingress 超过单连接接收窗口被丢弃。
-    packets: Vec<(&'a [u8], Option<u64>)>,
+    /// (包下标, 目标连接 id)：flush 时按连接字节数
+    /// 切片，避免整批 ingress 超过单连接接收窗口
+    /// 被丢弃。
+    packets: Vec<(usize, Option<u64>)>,
     touched: Vec<u64>,
 }
 
@@ -474,6 +478,14 @@ pub struct Kernel {
     next_full_poll_ms: Option<i64>,
     stats: KernelStats,
     events_scratch: Vec<Event>,
+    /// 批量喂包分组 scratch（容量跨批复用；使用时
+    /// take 出、批末放回，见 input_packets_chunk）。
+    batch_groups_scratch: Vec<BatchGroup>,
+    batch_pending_syns_scratch: Vec<(TupleKey, usize, u64)>,
+    /// 已 flush 分组的内层 Vec 池（上限分片数）：
+    /// 新组从池取容量，免每批每组两次分配。
+    batch_group_vec_pool:
+        Vec<(Vec<(usize, Option<u64>)>, Vec<u64>)>,
     next_id: u64,
     on_event: Box<dyn FnMut(Event)>,
     /// (完整 IP 包, IP 版本 4/6)
@@ -561,6 +573,9 @@ impl Kernel {
             next_full_poll_ms: None,
             stats: KernelStats::default(),
             events_scratch: Vec::new(),
+            batch_groups_scratch: Vec::new(),
+            batch_pending_syns_scratch: Vec::new(),
+            batch_group_vec_pool: Vec::new(),
             next_id: 1,
             on_event,
             on_packet,
@@ -752,9 +767,15 @@ impl Kernel {
     ) {
         // 按分片分组攒包；pending_syns 记本组内已 prepare
         // 但尚未 announce（四元组未入索引）的新连接路由。
-        let mut groups: Vec<BatchGroup<'_>> = Vec::new();
-        let mut pending_syns: Vec<(TupleKey, usize, u64)> = Vec::new();
-        for packet in packets {
+        // 分组表取自 scratch 复用容量（批末放回）。
+        let mut groups = std::mem::take(
+            &mut self.batch_groups_scratch);
+        let mut pending_syns = std::mem::take(
+            &mut self.batch_pending_syns_scratch);
+        groups.clear();
+        pending_syns.clear();
+        for (packet_index, packet) in packets.iter().enumerate() {
+            let packet = *packet;
             let peek = match peek_tcp(packet) {
                 Peek::NotTcp => {
                     counts.not_tcp += 1;
@@ -779,7 +800,7 @@ impl Kernel {
                 } else {
                     // 结构判断前先 flush：让此前包造成的
                     // 关闭/TIME-WAIT 等状态变化生效。
-                    self.flush_groups(&mut groups, now_ms);
+                    self.flush_groups(&mut groups, packets, now_ms);
                     pending_syns.clear();
                     match self.prepare_for_syn(&peek, now_ms) {
                         Ok(shard) => {
@@ -827,15 +848,19 @@ impl Kernel {
             let group = match groups.iter_mut().find(|g| g.shard == shard) {
                 Some(group) => group,
                 None => {
+                    let (packets, touched) = self
+                        .batch_group_vec_pool
+                        .pop()
+                        .unwrap_or_default();
                     groups.push(BatchGroup {
                         shard,
-                        packets: Vec::new(),
-                        touched: Vec::new(),
+                        packets,
+                        touched,
                     });
                     groups.last_mut().unwrap()
                 }
             };
-            group.packets.push((packet, focus_id));
+            group.packets.push((packet_index, focus_id));
             if let Some(id) = focus_id {
                 // 同连接包通常连续到达：先查表尾，命中免
                 // 全表 contains 线性扫（每包路径）。
@@ -848,11 +873,16 @@ impl Kernel {
             if peek.fin || peek.rst {
                 // 关闭类包入组后立即 flush，后续同四元组
                 // 包的判断要看到关闭结果。
-                self.flush_groups(&mut groups, now_ms);
+                self.flush_groups(&mut groups, packets, now_ms);
                 pending_syns.clear();
             }
         }
-        self.flush_groups(&mut groups, now_ms);
+        self.flush_groups(&mut groups, packets, now_ms);
+        // scratch 放回供下一批复用（内层 Vec 已由
+        // flush_groups 入池，外层与 pending 容量保留）。
+        pending_syns.clear();
+        self.batch_groups_scratch = groups;
+        self.batch_pending_syns_scratch = pending_syns;
     }
 
     /// 把攒好的分片组逐组喂给协议栈（每组一次或多次 poll）。
@@ -860,7 +890,12 @@ impl Kernel {
     /// 3/4——整批先 ingress 后排空会让超过窗口的数据被
     /// smoltcp 丢弃等重传（逐包路径每包排空、无此问题）；
     /// 切片后每片 pump+扫描排空一次，窗口及时重开。
-    fn flush_groups(&mut self, groups: &mut Vec<BatchGroup<'_>>, now_ms: i64) {
+    fn flush_groups(
+        &mut self,
+        groups: &mut Vec<BatchGroup>,
+        packets: &[&[u8]],
+        now_ms: i64,
+    ) {
         let per_conn_cap = (self.config.rx_buffer_size * 3 / 4).max(4096);
         for group in groups.drain(..) {
             let mut slice_start = 0;
@@ -874,7 +909,9 @@ impl Kernel {
                 while slice_end < group.packets.len()
                     && slice_end - slice_start < MAX_BATCH_PACKETS
                 {
-                    let (packet, focus_id) = group.packets[slice_end];
+                    let (packet_index, focus_id) =
+                        group.packets[slice_end];
+                    let packet = packets[packet_index];
                     if let Some(id) = focus_id {
                         let entries = &mut per_conn[..per_conn_len];
                         let used = entries
@@ -898,8 +935,10 @@ impl Kernel {
                     }
                     slice_end += 1;
                 }
-                for (packet, _) in &group.packets[slice_start..slice_end] {
-                    self.queue_rx(packet);
+                for (packet_index, _) in
+                    &group.packets[slice_start..slice_end]
+                {
+                    self.queue_rx(packets[*packet_index]);
                 }
                 self.pump(
                     now_ms,
@@ -907,6 +946,16 @@ impl Kernel {
                     ScanScope::Many(&group.touched),
                 );
                 slice_start = slice_end;
+            }
+            // 内层 Vec 清空入池复用（上限分片数，
+            // 超限直接释放防常驻膨胀）。
+            if self.batch_group_vec_pool.len() < SHARD_COUNT {
+                let mut packets = group.packets;
+                let mut touched = group.touched;
+                packets.clear();
+                touched.clear();
+                self.batch_group_vec_pool
+                    .push((packets, touched));
             }
         }
     }
@@ -924,12 +973,16 @@ impl Kernel {
     /// 包后刷新定时器都调 poll，旧实现每次都付 O(连接数)
     /// 的全扫 + poll_delay（128 空闲连接实测约 5.7us/次）。
     pub fn poll(&mut self, now_ms: i64) -> Option<i64> {
+        if self.conns.is_empty() {
+            // 无连接无定时器：清掉残留截止，免宿主
+            // 为已消失的连接再空唤醒一次全扫。
+            self.next_full_poll_ms = None;
+            return None;
+        }
         if let Some(deadline) = self.next_full_poll_ms {
             if now_ms < deadline {
                 return Some(deadline - now_ms);
             }
-        } else if self.conns.is_empty() {
-            return None;
         }
         // 全扫一趟同时完成：事件扫描、闲置备用回收、
         // SYN-RECEIVED/备用回收截止收集（见 scan_all）。

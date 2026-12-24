@@ -134,7 +134,11 @@ final class DNSService {
     /// queryType/source/upstream 供 LocalAPI
     /// /v1/dns/cache 明细展示；域名不另存（key 与
     /// 应答问题段已有，明细展示时从问题段还原），
-    /// 每条少一份域名串常驻。上限 512 条。
+    /// 每条少一份域名串常驻。条数上限按内存档位
+    /// （MemoryBudget.Tier.dnsCacheMaxEntries，常态
+    /// 384 条）；query 只在 TTL≥20s（预取规划器
+    /// 最低门槛）时保存，短 TTL 条目不存用不上的
+    /// 查询副本。
     private var dnsCache: [String: (response: Data, expiry: Date,
                                     query: Data, ttl: TimeInterval,
                                     storedAt: Date,
@@ -1956,24 +1960,47 @@ final class DNSService {
         }
         guard ttl > 0 else { return }
         let now = Date()
+        // 条数上限按内存档位收紧（常态 384、升档
+        // 256/128/64）；档位查询在锁外做，storeCache
+        // 只在上游应答路径调用，非逐包热路径。
+        let maxEntries = MemoryBudget.currentTier()
+            .dnsCacheMaxEntries
         cacheLock.lock()
         if let generation, generation != cacheGeneration {
             // 热重载/flush 前开始的查询：旧答案不回写。
             cacheLock.unlock()
             return
         }
-        if dnsCache.count > 512 {
-            // 先清过期条目；仍超限才整表清（旧实现
-            // 一到 2049 条无条件全清，缓存命中率悬崖）。
+        if dnsCache.count >= maxEntries,
+           dnsCache[key] == nil {
+            // 先清过期条目；仍满则淘汰最早过期的一批
+            // （超限量 + 上限 1/8，摊薄排序成本），
+            // 不再整表清空造成命中率悬崖；被淘汰的
+            // 只是缓存，下次查询走上游，语义不变。
             dnsCache = dnsCache.filter { $0.value.expiry > now }
-            if dnsCache.count > 512 { dnsCache.removeAll() }
+            if dnsCache.count >= maxEntries {
+                let evictCount = dnsCache.count
+                    - maxEntries + max(1, maxEntries / 8) + 1
+                let victims = dnsCache
+                    .sorted { $0.value.expiry < $1.value.expiry }
+                    .prefix(evictCount)
+                    .map(\.key)
+                for victim in victims {
+                    dnsCache.removeValue(forKey: victim)
+                }
+            }
         }
         dnsCache[key] = (response,
                          now.addingTimeInterval(TimeInterval(ttl)),
-                         query ?? Data(), TimeInterval(ttl), now,
+                         // 预取规划器要求 originalTTL≥20
+                         // 才刷新（DNSPrefetchPlanner），
+                         // 短 TTL 存 query 永不使用，省
+                         // 一份查询副本常驻。
+                         ttl >= 20 ? (query ?? Data()) : Data(),
+                         TimeInterval(ttl), now,
                          queryType,
                          source.rawValue,
-                         upstream.map { String($0.prefix(128)) })
+                         upstream.map { String($0.prefix(64)) })
         cacheLock.unlock()
     }
 
@@ -2081,7 +2108,7 @@ final class DNSService {
         }
         prefetchInFlight.insert(key)
         prefetchLastAt[key] = now
-        if prefetchLastAt.count > 4096 { prefetchLastAt.removeAll() }
+        if prefetchLastAt.count > 1024 { prefetchLastAt.removeAll() }
         let refreshQuery = entry.query
         let refreshQueryType = entry.queryType
         let generation = cacheGeneration

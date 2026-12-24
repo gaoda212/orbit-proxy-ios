@@ -25,6 +25,34 @@ final class TrafficState: ObservableObject {
     /// 记录版本号：records 每次真正变化 +1。请求页据此
     /// 备忘过滤结果，无关发布不再重过滤 500 条。
     private(set) var recordsVersion = 0
+    /// 上次发布记录的廉价指纹（条数/首尾 id/上下行和/
+    /// 失败数）：轮询每 2 秒比对，此前 capped != records
+    /// 对未变化的 500 条做全字段深比较（含头/body 字符串）。
+    /// 记录在 Tunnel 侧只追加/整表清空、已落盘条目不原地
+    /// 修改，故指纹相同即可判定无变化；指纹不同才发布。
+    private var recordsFingerprint: [Int64] = [0, 0, 0, 0, 0, 0]
+
+    /// 记录指纹：单趟整数累加（饱和防溢出），不碰字符串
+    /// 内容（id 只取哈希值）。供 apply 判变化与单测。
+    nonisolated static func fingerprint(
+        of records: [TrafficRecord]) -> [Int64] {
+        var upload: Int64 = 0
+        var download: Int64 = 0
+        var failed: Int64 = 0
+        for record in records {
+            upload = upload.addingReportingOverflow(
+                record.upload).partialValue
+            download = download.addingReportingOverflow(
+                record.download).partialValue
+            if record.failed { failed += 1 }
+        }
+        return [Int64(records.count),
+                Int64(bitPattern: UInt64(
+                    records.first?.id.hashValue ?? 0)),
+                Int64(bitPattern: UInt64(
+                    records.last?.id.hashValue ?? 0)),
+                upload, download, failed]
+    }
 
     /// 角标专用：只在失败数变化时发值。
     var failedCountPublisher: AnyPublisher<Int, Never> {
@@ -37,10 +65,12 @@ final class TrafficState: ObservableObject {
         // 无限膨胀（正常 Tunnel 侧已限 500 条）。
         let capped = newRecords.count > 500
             ? Array(newRecords.prefix(500)) : newRecords
-        if capped != records {
+        let fingerprint = Self.fingerprint(of: capped)
+        if fingerprint != recordsFingerprint {
+            recordsFingerprint = fingerprint
             records = capped
             recordsVersion += 1
-            failedCount = capped.lazy.filter(\.failed).count
+            failedCount = Int(fingerprint[5])
         }
         if newTotals.upload != totals.upload
             || newTotals.download != totals.download {
@@ -114,6 +144,9 @@ final class AppState: ObservableObject {
     private var lastLoggedValidationSignature = "" 
     @Published var selections: [String: String] = [:] {
         didSet {
+            // 同值回写（重载/同步路径）不落盘、不刷小组件
+            // 时间线（reloadAllTimelines 会唤醒小组件进程）。
+            guard selections != oldValue else { return }
             selectionsVersion += 1
             guard !storageTemporarilyUnavailable else { return }
             SharedConfig.saveSelections(selections)
@@ -197,6 +230,13 @@ final class AppState: ObservableObject {
     @Published private(set) var tailnetNames = ""
     /// 当前主策略组名缓存（第一个 select 组，reparse 时算好）。
     @Published private(set) var currentGroupName: String?
+    /// profileText 是否占位配置（reparse 时算好）：首页
+    /// body 此前每轮对整份配置文本 trimmingCharacters
+    /// 拷贝+全串比较，大配置下每 2 秒白付一遍。
+    private(set) var isPlaceholderProfile = true
+    /// 上次发布的小组件组快照：reparse 高频（每次编辑/
+    /// 模块开关）时未变化不重复编码+读 defaults 比对。
+    private var lastWidgetGroups: [WidgetGroupSnapshot]?
     /// 最近一次删除前的配置文本（Undo 用，Pipe 式多选删除撤销）。
     @Published private(set) var undoText: String?
     @Published private(set) var undoLabel: String?
@@ -1016,7 +1056,17 @@ final class AppState: ObservableObject {
             + "；运行中的隧道需重启连接生效）")
     }
 
+    /// 占位判定带长度守卫：占位文本是百字节级起始/
+    /// 示例配置，超长文本直接判否，免整串 trim 拷贝。
+    nonisolated static func isPlaceholderProfileText(
+        _ text: String) -> Bool {
+        text.utf8.count <= 8_192
+            && SampleProfile.isPlaceholder(text)
+    }
+
     private func reparse() {
+        isPlaceholderProfile =
+            Self.isPlaceholderProfileText(profileText)
         resolvedCache.removeAll()
         nodeKindCache.removeAll()
         profileVersion += 1
@@ -1035,8 +1085,11 @@ final class AppState: ObservableObject {
                 members: $0.members,
                 defaultPolicy: $0.conditions["default"])
         }
-        if WidgetSnapshotStore.saveGroups(widgetGroups) {
-            WidgetCenter.shared.reloadAllTimelines()
+        if widgetGroups != lastWidgetGroups {
+            lastWidgetGroups = widgetGroups
+            if WidgetSnapshotStore.saveGroups(widgetGroups) {
+                WidgetCenter.shared.reloadAllTimelines()
+            }
         }
         OrbitLog.applyLoglevel(general: profile.general)
         scriptScheduler.configure(profile: profile)
@@ -1085,11 +1138,18 @@ final class AppState: ObservableObject {
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
     }()
 
+    /// 日志限长：utf8 字节数 ≤1000 时字素数必然 ≤1000，
+    /// 免对每条日志做 grapheme 全串扫描（msg.count）。
+    nonisolated static func cappedLogMessage(_ msg: String) -> String {
+        if msg.utf8.count <= 1_000 { return msg }
+        return msg.count > 1_000
+            ? String(msg.prefix(1_000)) + "…" : msg
+    }
+
     func log(_ msg: String) {
         // 单条日志限长：超长节点名/错误串不撑爆
         // 内存环与日志文件。
-        let capped = msg.count > 1_000
-            ? String(msg.prefix(1_000)) + "…" : msg
+        let capped = Self.cappedLogMessage(msg)
         logs.insert("[\(Self.logTimeFormatter.string(from: Date()))] \(capped)", at: 0)
         if logs.count > 200 { logs.removeLast(logs.count - 200) }
         // App 侧关键事件恒落盘（不受 loglevel 影响），

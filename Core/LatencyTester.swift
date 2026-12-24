@@ -253,11 +253,16 @@ public enum LatencyTester {
     /// 读响应头并解析状态码（上限 64KiB，超限/畸形抛错）。
     static func readHTTPStatus(stream: any ByteStream) async throws -> Int {
         var buffer = Data()
-        let separator = Data("\r\n\r\n".utf8)
-        while buffer.range(of: separator) == nil {
+        // 分隔符只查新增段（回退 3 字节防跨块切割）：
+        // 此前每块 range(of:) 从头重扫整个缓冲，
+        // 64KiB 头小块到达时 O(n^2)。
+        var searched = 0
+        while !Self.containsHeaderEnd(
+            buffer, from: searched) {
             if buffer.count > 64 * 1024 {
                 throw Upstream.UpstreamError.handshakeFailed("测速响应头过大")
             }
+            searched = max(0, buffer.count - 3)
             guard let chunk = try await stream.receive() else { break }
             buffer += chunk
         }
@@ -267,14 +272,57 @@ public enum LatencyTester {
         return status
     }
 
+    /// buffer[from...] 是否含 CRLFCRLF（供单测）。
+    static func containsHeaderEnd(
+        _ buffer: Data, from: Int) -> Bool {
+        guard buffer.count >= 4 else { return false }
+        let start = max(0, min(from, buffer.count - 4))
+        return buffer.withUnsafeBytes { raw -> Bool in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var i = start
+            while i + 3 < bytes.count {
+                if bytes[i] == 0x0D, bytes[i + 1] == 0x0A,
+                   bytes[i + 2] == 0x0D,
+                   bytes[i + 3] == 0x0A {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+    }
+
     /// 从响应头字节解析状态码（纯逻辑，供测试）。
+    /// 只扫第一行字节：此前整头转 String +
+    /// components 切全部行，只为取状态码三位数字。
     public static func parseHTTPStatus(head: Data) -> Int? {
-        guard let text = String(data: head, encoding: .utf8),
-              let firstLine = text.components(separatedBy: "\r\n").first
+        // 首行须以 HTTP/ 开头（与旧口径一致）。
+        let prefix: [UInt8] = [72, 84, 84, 80, 47]  // HTTP/
+        guard head.count > prefix.count,
+              head.prefix(prefix.count).elementsEqual(prefix)
         else { return nil }
-        let parts = firstLine.split(separator: " ")
-        guard parts.count >= 2, parts[0].hasPrefix("HTTP/") else { return nil }
-        return Int(parts[1])
+        // 跳过版本段到第一个空格，再读连续数字。
+        var index = head.startIndex + prefix.count
+        while index < head.endIndex, head[index] != 0x20 {
+            // 版本段出现 CR/LF 即无状态码（畸形）。
+            if head[index] == 0x0D || head[index] == 0x0A {
+                return nil
+            }
+            index += 1
+        }
+        while index < head.endIndex, head[index] == 0x20 {
+            index += 1
+        }
+        var status = 0
+        var digits = 0
+        while index < head.endIndex,
+              head[index] >= 0x30, head[index] <= 0x39 {
+            status = status * 10 + Int(head[index] - 0x30)
+            digits += 1
+            if digits > 9 { return nil }
+            index += 1
+        }
+        return digits > 0 ? status : nil
     }
 
     /// 异步超时竞速：到期抛错（调用方负责取消底层流；
@@ -316,28 +364,53 @@ public enum LatencyTester {
         var seen = Set<String>()
         let unique = nodes.filter { seen.insert($0.name).inserted }
         var results: [String: Int] = [:]
-        let batchSize = batchSize(mode: mode)
-        var index = 0
-        while index < unique.count {
-            if Task.isCancelled { break }
-            let batch = Array(unique[index..<min(index + batchSize, unique.count)])
-            index += batch.count
-            await withTaskGroup(of: (String, Int?).self) { group in
-                for node in batch {
-                    group.addTask {
-                        (node.name, await test(
-                            node: node,
-                            timeout: timeoutForNode?(node) ?? timeout,
-                            mode: mode,
-                            testURL: urlForNode?(node) ?? testURL))
-                    }
-                }
-                for await (name, latency) in group {
-                    if let latency { results[name] = latency }
-                }
-            }
+        // 滑动窗口并发（上限不变）：此前分批屏障，
+        // 一批里一个慢节点（等满超时）拖住整批槽位，
+        // 总时长与射频唤醒时间都被拉长；现完成一个
+        // 立即补一个。
+        let pairs = await slidingWindow(
+            items: unique, limit: batchSize(mode: mode)
+        ) { node in
+            (node.name, await test(
+                node: node,
+                timeout: timeoutForNode?(node) ?? timeout,
+                mode: mode,
+                testURL: urlForNode?(node) ?? testURL))
+        }
+        for (name, latency) in pairs {
+            if let latency { results[name] = latency }
         }
         return results
+    }
+
+    /// 滑动窗口并发执行：至多 limit 个在途，完成
+    /// 一个补一个（非分批屏障）；任务取消后不再补新
+    /// 项，在途项等其自然结束。结果顺序为完成序。
+    /// 供单测。
+    static func slidingWindow<Item: Sendable, Output: Sendable>(
+        items: [Item], limit: Int,
+        work: @escaping @Sendable (Item) async -> Output
+    ) async -> [Output] {
+        guard !items.isEmpty, limit > 0 else { return [] }
+        return await withTaskGroup(of: Output.self) { group in
+            var next = 0
+            var outputs: [Output] = []
+            outputs.reserveCapacity(items.count)
+            while next < min(limit, items.count) {
+                let item = items[next]
+                next += 1
+                group.addTask { await work(item) }
+            }
+            for await output in group {
+                outputs.append(output)
+                if next < items.count, !Task.isCancelled {
+                    let item = items[next]
+                    next += 1
+                    group.addTask { await work(item) }
+                }
+            }
+            return outputs
+        }
     }
 
     // MARK: - 策略组测速
@@ -376,11 +449,22 @@ public enum LatencyTester {
     /// [General] test-timeout > 5 秒（直连类 10 秒）；
     /// 组 timeout 只是候选延迟过滤，不是测速超时。
     public static func testGroup(_ group: ProxyGroup, profile: Profile) async -> [String: Int] {
+        await testGroup(
+            group, profile: profile,
+            nodes: expandedNodes(of: group, profile: profile))
+    }
+
+    /// 同 testGroup，但节点已由调用方展开（周期测速
+    /// 循环先展开算 testedNames，此前 testGroup 内
+    /// 再展开一遍，成员装配/去重付两次）。
+    static func testGroup(
+        _ group: ProxyGroup, profile: Profile,
+        nodes: [ProxyNode]) async -> [String: Int] {
         let general = profile.general
         let generalTimeout = general["test-timeout"]
             .flatMap { TimeInterval($0) }
         return await testNodes(
-            expandedNodes(of: group, profile: profile),
+            nodes,
             timeout: generalTimeout ?? 5,
             urlForNode: { node in
                 node.kind == .direct
@@ -398,9 +482,11 @@ public enum LatencyTester {
     private static let latenciesKey = "nodeLatencies"
     private static let updatedAtKey = "nodeLatenciesUpdatedAt"
 
-    private static var defaults: UserDefaults? {
+    /// suite 实例进程内缓存：此前每次访问现构造
+    /// （loadLatencies 一轮两次、首页 2 秒轮询），
+    /// UserDefaults 本身线程安全可共享。
+    private static let defaults: UserDefaults? =
         UserDefaults(suiteName: SharedConfig.appGroup)
-    }
 
     /// 全量保存延迟表（覆盖旧值）并更新时间戳。
     public static func saveLatencies(_ latencies: [String: Int]) {

@@ -149,7 +149,14 @@ pub async fn dial_quic(
             .unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
-    transport.datagram_receive_buffer_size(Some(128 * 1024));
+    // datagram 收/发同封顶（发送此前未设、吃 quinn
+    // 默认 1MiB）；窗口含压力自适应（单引擎 peers=1）。
+    transport.datagram_receive_buffer_size(Some(
+        crate::quic_client::QUIC_DATAGRAM_BUFFER,
+    ));
+    transport.datagram_send_buffer_size(
+        crate::quic_client::QUIC_DATAGRAM_BUFFER,
+    );
     crate::quic_client::apply_quic_windows(&mut transport);
     client.transport_config(Arc::new(transport));
     let bind: std::net::SocketAddr = if addr.is_ipv6() {
@@ -337,6 +344,12 @@ impl RawH3Recv {
                     Bytes::copy_from_slice(&self.buffer[..take]);
                 self.buffer.drain(..take);
                 self.data_left -= take;
+                // 大帧排空后容量不常驻（见响应头处）。
+                if self.buffer.is_empty()
+                    && self.buffer.capacity() > 32 * 1024
+                {
+                    self.buffer.shrink_to_fit();
+                }
                 return Ok(Some(data));
             }
             if self.finished {
@@ -395,6 +408,14 @@ impl RawH3Recv {
             }
             let payload: Vec<u8> =
                 self.buffer.drain(..length).collect();
+            // 响应头可达 64KiB，缓冲容量随之扩容后
+            // 在整条流生命周期内常驻；排空后收缩，
+            // 后续 DATA 帧按 16KiB 块重新生长。
+            if self.buffer.is_empty()
+                && self.buffer.capacity() > 32 * 1024
+            {
+                self.buffer.shrink_to_fit();
+            }
             if frame_type == 0x01 {
                 return qpack_decode(&payload);
             }

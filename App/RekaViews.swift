@@ -121,12 +121,14 @@ struct PingToolView: View {
         running = true; output = "运行中…"
         Task {
             if trace {
-                output = await ZeroConfigProbe.traceroute(host: host)
+                output = await ZeroConfigProbe.traceroute(
+                    host: normalizedToolHost(host))
                     .joined(separator: "\n")
             } else {
                 var lines: [String] = []
                 for i in 1...4 {
-                    let r = await ZeroConfigProbe.tcpPing(host: host)
+                    let r = await ZeroConfigProbe.tcpPing(
+                        host: normalizedToolHost(host))
                     lines.append(r.milliseconds.map {
                         "#\(i) \($0) ms" } ?? "#\(i) 超时")
                 }
@@ -166,7 +168,8 @@ struct DNSQueryToolView: View {
                     Task {
                         let t = types.first { $0.0 == type }?.1 ?? 1
                         if let r = await ZeroConfigProbe.dnsQuery(
-                            domain: domain, type: t, server: server) {
+                            domain: normalizedToolHost(domain), type: t,
+                            server: server) {
                             output = r.text + "\n（\(r.milliseconds) ms）"
                         } else { output = "查询失败或超时" }
                         running = false
@@ -197,7 +200,7 @@ struct PortScanToolView: View {
                         let ports: [UInt16] = [21, 22, 23, 53, 80,
                             443, 445, 3389, 5353, 8080, 8443, 9100]
                         let open = await ZeroConfigProbe.scanPorts(
-                            host: host, ports: ports)
+                            host: normalizedToolHost(host), ports: ports)
                         output = open.isEmpty
                             ? "常用端口均未开放（或被防火墙拦截）"
                             : "开放端口：" + open.map(String.init)
@@ -222,10 +225,24 @@ struct LANScanToolView: View {
                     .autocorrectionDisabled()
                     .keyboardType(.numbersAndPunctuation)
                 Button("开始扫描") {
+                    // 网段前缀格式先校验：填成完整 IP 或
+                    // 带 /24 时直接说明，不扫半分钟无结果。
+                    let cleaned = prefix.trimmingCharacters(
+                        in: .whitespaces)
+                    let octets = cleaned.split(separator: ".")
+                    guard octets.count == 3,
+                          octets.allSatisfy({
+                              Int($0).map { (0...255).contains($0) }
+                                  ?? false
+                          }) else {
+                        output = "网段前缀格式不对：填前三段，"
+                            + "如 192.168.5（不要带最后一段和 /24）。"
+                        return
+                    }
                     running = true; output = "扫描中，约需半分钟…"
                     Task {
                         let found = await ZeroConfigProbe.scanLAN(
-                            basePrefix: prefix)
+                            basePrefix: cleaned)
                         output = found.isEmpty
                             ? "没扫到设备，确认网段前缀和 Wi-Fi"
                             : found.joined(separator: "\n")
@@ -257,7 +274,7 @@ struct CertToolView: View {
                     running = true
                     Task {
                         if let info = await ZeroConfigProbe
-                            .checkCertificate(host: host) {
+                            .checkCertificate(host: normalizedToolHost(host)) {
                             output = info.summary + "\n信任状态："
                                 + (info.trusted ? "系统信任" : "不信任/异常")
                         } else { output = "连接失败，拿不到证书" }
@@ -284,7 +301,7 @@ struct WhoisToolView: View {
                     running = true; output = "查询中…"
                     Task {
                         output = await ZeroConfigProbe.whois(
-                            domain: domain) ?? "查询失败"
+                            domain: normalizedToolHost(domain)) ?? "查询失败"
                         running = false
                     }
                 }.disabled(running || domain.isEmpty)
@@ -350,6 +367,12 @@ struct TroubleshootView: View {
                 } label: {
                     Label("导出运行日志",
                           systemImage: "book.fill")
+                }
+                NavigationLink {
+                    ActiveConnectionsView()
+                } label: {
+                    Label("活动连接",
+                          systemImage: "arrow.up.arrow.down.circle")
                 }
             } header: {
                 OrbitSectionHeader(
@@ -547,7 +570,7 @@ struct TemplatePickerView: View {
                 }
             }
             Section {
-                Text("模板生成后在配置页改节点即可；导入整份配置前可用下方校验先查行号错误。")
+                Text("点选模板会生成一份新配置并切换为当前配置，之后在配置页改节点即可；原配置保留在配置库。导入整份配置前可用下方校验先查行号错误。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
@@ -581,7 +604,8 @@ struct ImportValidateView: View {
                 Button("校验") {
                     issues = ImportValidator.validate(text: text)
                     checked = true
-                }.disabled(text.isEmpty)
+                }.disabled(text.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty)
             } header: {
                 OrbitSectionHeader(title: "粘贴配置文本",
                                    systemImage: "doc.text.magnifyingglass",
@@ -614,6 +638,11 @@ struct ImportValidateView: View {
                                        tint: .indigo)
                 }
             }
+        }
+        .onChange(of: text) { _ in
+            // 改过文本后旧结论失效，不留「可以导入」
+            // 误导用户导入已改坏的版本。
+            checked = false
         }
         .navigationTitle("导入前校验")
         .navigationBarTitleDisplayMode(.inline)
@@ -700,4 +729,198 @@ struct RuleEvalStatsView: View {
         .navigationTitle("规则评估统计")
         .navigationBarTitleDisplayMode(.inline)
     }
+}
+
+// MARK: - 活动连接
+
+/// 活动连接列表：此前只有故障排查结论里一个计数，
+/// 连上后看不到正在走的连接、也断不开卡住的连接。
+/// 经 LocalAPI RPC 问隧道（/v1/requests/active），
+/// 每 3 秒刷新；隧道未运行如实说明，不假装空列表。
+/// 入口：工具 > 故障排查 > 活动连接（层级 2）。
+struct ActiveConnectionsView: View {
+    @EnvironmentObject var vpn: VPNManager
+    @State private var rows: [Row] = []
+    @State private var loaded = false
+    @State private var loadFailed = false
+    @State private var killingID: String?
+
+    private struct Row: Identifiable {
+        let id: String
+        let host: String
+        let port: Int
+        let policy: String
+        let startedAt: Date
+    }
+
+    var body: some View {
+        List {
+            if !vpn.isOn {
+                Section {
+                    Label("VPN 未连接，没有活动连接。回首页点电源连接后再来查看。",
+                          systemImage: "power")
+                        .foregroundStyle(.secondary)
+                }
+            } else if !loaded {
+                Section {
+                    HStack(spacing: OrbitTheme.inlineSpacing) {
+                        ProgressView().controlSize(.small)
+                        Text("正在读取活动连接…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if loadFailed {
+                Section {
+                    Label("读不到活动连接（隧道未响应）。连接可能刚建立或已断开，稍后再试；仍不行请导出运行日志反馈。",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(OrbitTheme.warning)
+                }
+            } else if rows.isEmpty {
+                Section {
+                    Label("当前没有活动连接。打开任意 App 产生流量后，这里会列出正在走的连接。",
+                          systemImage: "tray")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Section {
+                    ForEach(rows) { row in
+                        HStack(spacing: OrbitTheme.rowSpacing) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(row.host):\(String(row.port))")
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("策略 \(row.policy) · 已持续 "
+                                     + formatDuration(
+                                        Date().timeIntervalSince(
+                                            row.startedAt)))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            Button(role: .destructive) {
+                                kill(row)
+                            } label: {
+                                if killingID == row.id {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Text("断开")
+                                        .font(.caption.weight(.semibold))
+                                }
+                            }
+                            .disabled(killingID != nil)
+                            .accessibilityLabel(
+                                "断开到 \(row.host) 的连接")
+                        }
+                        .frame(minHeight:
+                            OrbitButtonMetrics.iconHitSize)
+                    }
+                } header: {
+                    OrbitSectionHeader(
+                        title: "活动连接",
+                        systemImage: "arrow.up.arrow.down.circle",
+                        count: rows.count, tint: .teal)
+                } footer: {
+                    Text("每 3 秒自动刷新。「断开」只结束这一条连接，不影响 VPN 本身；App 通常会自动重连。")
+                }
+            }
+        }
+        .orbitListStyle(accent: .teal)
+        .navigationTitle("活动连接")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await refresh() }
+                } label: {
+                    OrbitToolbarIconLabel(
+                        systemImage: "arrow.clockwise",
+                        tint: .teal)
+                }
+                .accessibilityLabel("刷新活动连接")
+            }
+        }
+        .task {
+            await refresh()
+            while !Task.isCancelled {
+                try? await Task.sleep(
+                    nanoseconds: 3_000_000_000)
+                if Task.isCancelled { break }
+                await refresh()
+            }
+        }
+    }
+
+    @MainActor
+    private func refresh() async {
+        guard vpn.isOn else {
+            rows = []
+            loaded = true
+            loadFailed = false
+            return
+        }
+        guard let response = try? await LocalAPIRPC.call(
+            method: "GET", path: "/v1/requests/active",
+            timeout: 2),
+            response.status == 200,
+            let requests = response.json["requests"]
+                as? [[String: Any]] else {
+            // 首次读不到才报失败；已有列表时保留旧数据，
+            // 不因一次 RPC 超时整页闪成错误。
+            if !loaded { loadFailed = true }
+            loaded = true
+            return
+        }
+        rows = requests.compactMap { item in
+            guard let id = item["id"] as? String,
+                  let host = item["host"] as? String
+            else { return nil }
+            return Row(
+                id: id, host: host,
+                port: (item["port"] as? NSNumber)?.intValue ?? 0,
+                policy: item["policy"] as? String ?? "—",
+                startedAt: Date(timeIntervalSince1970:
+                    (item["startedAt"] as? NSNumber)?
+                        .doubleValue
+                    ?? Date().timeIntervalSince1970))
+        }.sorted { $0.startedAt > $1.startedAt }
+        loaded = true
+        loadFailed = false
+    }
+
+    private func kill(_ row: Row) {
+        killingID = row.id
+        Task {
+            _ = try? await LocalAPIRPC.call(
+                method: "POST", path: "/v1/requests/kill",
+                body: ["id": row.id], timeout: 2)
+            killingID = nil
+            await refresh()
+        }
+    }
+}
+
+/// 工具输入归一：粘贴 https://host/path 或带空格时
+/// 剥成纯主机名，避免工具直接报失败。
+private func normalizedToolHost(_ raw: String) -> String {
+    var value = raw.trimmingCharacters(
+        in: .whitespacesAndNewlines)
+    if let range = value.range(of: "://") {
+        value = String(value[range.upperBound...])
+    }
+    if let slash = value.firstIndex(of: "/") {
+        value = String(value[..<slash])
+    }
+    if let at = value.lastIndex(of: "@") {
+        value = String(value[value.index(after: at)...])
+    }
+    // host:port 只取 host（IPv6 字面量含多个冒号不拆）。
+    let parts = value.split(separator: ":",
+                            omittingEmptySubsequences: false)
+    if parts.count == 2, Int(parts[1]) != nil {
+        value = String(parts[0])
+    }
+    return value
 }

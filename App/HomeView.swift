@@ -78,9 +78,12 @@ enum OrbitHomeCardLayout {
 }
 
 struct HomeView: View {
+    // 不直接观察 traffic/liveRate：二者每 2 秒发布，
+    // 观察它们会让整页 body（Hero/快捷行/出站组）
+    // 跟着重算。统计卡与速率图卡拆为子视图各自观察
+    // （HomeStatGridView / HomeRateChartCardView），
+    // 本页只随 state/vpn 的低频变化重绘。
     @EnvironmentObject var state: AppState
-    @EnvironmentObject var traffic: TrafficState
-    @EnvironmentObject var liveRate: LiveRateState
     @EnvironmentObject var vpn: VPNManager
     @State private var showNewNode = false
     @State private var showSubscriptionImport = false
@@ -131,8 +134,7 @@ struct HomeView: View {
                 // example.com 占位节点）同样进引导态，
                 // 不让假节点冒充可用节点可点连接。
                 if state.profile.proxies.isEmpty
-                    || SampleProfile.isPlaceholder(
-                        state.profileText) {
+                    || state.isPlaceholderProfile {
                     onboardingSection
                         .padding(.horizontal, OrbitTheme.pageMargin)
                         .padding(.top, 24)
@@ -184,8 +186,8 @@ struct HomeView: View {
                         errorBanner(error)
                     }
                     shortcutRow
-                    statGrid
-                    rateChartCard
+                    HomeStatGridView()
+                    HomeRateChartCardView()
                     groupOverviewCard
                 }
                 .padding(.horizontal, OrbitTheme.pageMargin)
@@ -236,13 +238,22 @@ struct HomeView: View {
                 state.refreshTraffic()
                 state.refreshLatencies()
                 guard vpn.isOn else { return }
+                var tick = 0
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     if Task.isCancelled { break }
                     // 滚动中冻结实时刷新，停稳由 onChange 补刷。
                     guard !isScrolling else { continue }
+                    tick += 1
                     state.refreshTraffic()
-                    state.refreshLatencies()
+                    // 延迟表分钟级才变（周期测速 interval
+                    // ≥60 秒）：10 秒同步一次足够，免每
+                    // 2 秒读 defaults + 字典比对唤醒。
+                    // 手动测速结果由 performTest 直接写入
+                    // state，不依赖此轮询。
+                    if tick % 5 == 0 {
+                        state.refreshLatencies()
+                    }
                 }
             }
             .onChange(of: isScrolling) { scrolling in
@@ -432,6 +443,10 @@ struct HomeView: View {
                             NotificationCenter.default.post(
                                 name: .orbitSelectProxyTab, object: nil)
                         } label: {
+                            // 出口名只解析一次（此前行文案与
+                            // 延迟徽标各解析一遍）。
+                            let exitName = state.resolvedNodeName(
+                                policy: group.name)
                             HStack(spacing: OrbitTheme.rowSpacing) {
                                 OrbitIconBadge(
                                     systemImage:
@@ -442,8 +457,7 @@ struct HomeView: View {
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
-                                    Text(state.resolvedNodeName(
-                                        policy: group.name))
+                                    Text(exitName)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -451,8 +465,7 @@ struct HomeView: View {
                                 }
                                 Spacer(minLength: 8)
                                 LatencyPill(ms: state.latencies[
-                                    state.resolvedNodeName(
-                                        policy: group.name)])
+                                    exitName])
                                     .equatable()
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 12,
@@ -529,62 +542,6 @@ struct HomeView: View {
             cornerRadius: OrbitTheme.cardRadius,
             style: .continuous))
         .orbitCard()
-    }
-
-    // MARK: - 统计卡与速率图卡（面板式）
-
-    /// 双列统计卡：实时下载/上传（数值+单位拆分大字，
-    /// 累计进副标题，峰值在图卡标题行），与面板总览同排布。
-    private var statGrid: some View {
-        VStack(spacing: OrbitTheme.statGridSpacing) {
-            HStack(spacing: OrbitTheme.statGridSpacing) {
-                OrbitStatCard(
-                    systemImage: "arrow.down.circle.fill",
-                    tint: OrbitTheme.download, title: "实时下载",
-                    value: formatRateParts(liveRate.downloadRate).value,
-                    unit: formatRateParts(liveRate.downloadRate).unit,
-                    subtitle: "累计 \(formatBytes(traffic.totals.download))")
-                OrbitStatCard(
-                    systemImage: "arrow.up.circle.fill",
-                    tint: OrbitTheme.upload, title: "实时上传",
-                    value: formatRateParts(liveRate.uploadRate).value,
-                    unit: formatRateParts(liveRate.uploadRate).unit,
-                    subtitle: "累计 \(formatBytes(traffic.totals.upload))")
-            }
-            HStack(spacing: OrbitTheme.statGridSpacing) {
-                OrbitStatCard(
-                    systemImage: "clock.fill",
-                    tint: .green, title: "运行时长",
-                    value: connectedDurationText,
-                    subtitle: vpn.isOn ? "隧道已开启" : "未连接")
-                OrbitStatCard(
-                    systemImage: "bolt.horizontal.circle.fill",
-                    tint: .orange, title: "当前延迟",
-                    value: state.currentLatency.map { "\($0)" } ?? "—",
-                    unit: state.currentLatency == nil ? nil : "ms",
-                    subtitle: state.currentNodeName,
-                    badge: traffic.failedCount > 0
-                        ? "失败 \(traffic.failedCount)" : nil)
-            }
-        }
-    }
-
-    private var connectedDurationText: String {
-        guard let since = vpn.connectedSince,
-              vpn.status == .connected else { return "—" }
-        return formatDuration(Date().timeIntervalSince(since))
-    }
-
-    /// 实时速率图卡：标题 15 semibold + 右侧采样说明，
-    /// 下行蓝/上行绿双线（RateSparkline），无数据保留
-    /// 同高占位，卡高不跳变。
-    private var rateChartCard: some View {
-        OrbitPanelCard(title: "实时速率",
-                       caption: peakRate > 0
-                           ? "峰值 \(formatRate(peakRate))"
-                           : "2 秒采样") {
-            waveform
-        }
     }
 
     /// 大电源钮：唯一主操作。iOS 26 交互液态玻璃圆，
@@ -683,31 +640,6 @@ struct HomeView: View {
         }
     }
 
-    /// 图卡内波形：图例（下行蓝/上行绿）+ 双线曲线；
-    /// 无数据时平直基线 + 说明占位，卡高不跳变。
-    @ViewBuilder
-    private var waveform: some View {
-        if liveRate.history.count > 1 {
-            VStack(alignment: .leading, spacing: OrbitTheme.tightSpacing) {
-                HStack(spacing: 14) {
-                    legendItem(title: "下载", color: OrbitTheme.download)
-                    legendItem(title: "上传", color: OrbitTheme.upload)
-                    Spacer()
-                }
-                RateSparkline(samples: liveRate.history, height: 120)
-                    .equatable()
-            }
-        } else {
-            VStack(spacing: OrbitTheme.tightSpacing) {
-                RateSparkline(samples: [], height: 120).equatable()
-                Text("采样中，开启连接并产生流量后展示速率曲线…")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity)
-        }
-    }
-
     /// 当前节点卡（Hiddify 式）：一整行点按切 Tab 到策略页
     /// 切换（策略页只有 Tab 一份，不 push 复用），不在首页
     /// 再放编辑铅笔/组编辑等第二套入口。
@@ -793,11 +725,111 @@ struct HomeView: View {
             .fill(OrbitTheme.danger.opacity(0.10)))
     }
 
-    // MARK: - 流量波形辅助
+}
 
+/// 首页双列统计卡（独立观察 traffic/liveRate）：
+/// 2 秒速率/流量发布只重绘本卡，不拖整页 body。
+private struct HomeStatGridView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var traffic: TrafficState
+    @EnvironmentObject var liveRate: LiveRateState
+    @EnvironmentObject var vpn: VPNManager
+
+    /// 双列统计卡：实时下载/上传（数值+单位拆分大字，
+    /// 累计进副标题，峰值在图卡标题行），与面板总览同排布。
+    var body: some View {
+        // 数值/单位拆分与当前延迟每轮只算一次
+        // （此前 value/unit 各调一次 formatRateParts）。
+        let download = formatRateParts(liveRate.downloadRate)
+        let upload = formatRateParts(liveRate.uploadRate)
+        let latency = state.currentLatency
+        VStack(spacing: OrbitTheme.statGridSpacing) {
+            HStack(spacing: OrbitTheme.statGridSpacing) {
+                OrbitStatCard(
+                    systemImage: "arrow.down.circle.fill",
+                    tint: OrbitTheme.download, title: "实时下载",
+                    value: download.value,
+                    unit: download.unit,
+                    subtitle: "累计 \(formatBytes(traffic.totals.download))")
+                OrbitStatCard(
+                    systemImage: "arrow.up.circle.fill",
+                    tint: OrbitTheme.upload, title: "实时上传",
+                    value: upload.value,
+                    unit: upload.unit,
+                    subtitle: "累计 \(formatBytes(traffic.totals.upload))")
+            }
+            HStack(spacing: OrbitTheme.statGridSpacing) {
+                OrbitStatCard(
+                    systemImage: "clock.fill",
+                    tint: .green, title: "运行时长",
+                    value: connectedDurationText,
+                    subtitle: vpn.isOn ? "隧道已开启" : "未连接")
+                OrbitStatCard(
+                    systemImage: "bolt.horizontal.circle.fill",
+                    tint: .orange, title: "当前延迟",
+                    value: latency.map { "\($0)" } ?? "—",
+                    unit: latency == nil ? nil : "ms",
+                    subtitle: state.currentNodeName,
+                    badge: traffic.failedCount > 0
+                        ? "失败 \(traffic.failedCount)" : nil)
+            }
+        }
+    }
+
+    private var connectedDurationText: String {
+        guard let since = vpn.connectedSince,
+              vpn.status == .connected else { return "—" }
+        return formatDuration(Date().timeIntervalSince(since))
+    }
+
+}
+
+/// 首页实时速率图卡（独立观察 liveRate，理由同上）。
+private struct HomeRateChartCardView: View {
+    @EnvironmentObject var liveRate: LiveRateState
+
+    /// 实时速率图卡：标题 15 semibold + 右侧采样说明，
+    /// 下行蓝/上行绿双线（RateSparkline），无数据保留
+    /// 同高占位，卡高不跳变。
+    var body: some View {
+        OrbitPanelCard(title: "实时速率",
+                       caption: peakRate > 0
+                           ? "峰值 \(formatRate(peakRate))"
+                           : "2 秒采样") {
+            waveform
+        }
+    }
+
+    /// 图卡内波形：图例（下行蓝/上行绿）+ 双线曲线；
+    /// 无数据时平直基线 + 说明占位，卡高不跳变。
+    @ViewBuilder
+    private var waveform: some View {
+        if liveRate.history.count > 1 {
+            VStack(alignment: .leading, spacing: OrbitTheme.tightSpacing) {
+                HStack(spacing: 14) {
+                    legendItem(title: "下载", color: OrbitTheme.download)
+                    legendItem(title: "上传", color: OrbitTheme.upload)
+                    Spacer()
+                }
+                RateSparkline(samples: liveRate.history, height: 120)
+                    .equatable()
+            }
+        } else {
+            VStack(spacing: OrbitTheme.tightSpacing) {
+                RateSparkline(samples: [], height: 120).equatable()
+                Text("采样中，开启连接并产生流量后展示速率曲线…")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    /// 峰值单趟归约，不建中间数组（每轮 body 调用）。
     private var peakRate: Double {
-        liveRate.history
-            .map { max($0.uploadRate, $0.downloadRate) }.max() ?? 0
+        liveRate.history.reduce(0) {
+            max($0, $1.uploadRate, $1.downloadRate)
+        }
     }
 
     private func legendItem(title: String, color: Color) -> some View {
@@ -809,7 +841,6 @@ struct HomeView: View {
         }
         .accessibilityElement(children: .combine)
     }
-
 }
 
 /// 一条请求记录行（请求页使用）：

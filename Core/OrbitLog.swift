@@ -224,12 +224,27 @@ public enum OrbitLog {
         pendingFileEntries.removeAll()
         lock.unlock()
         guard !batch.isEmpty else { return }
-        for entry in batch where entry.level != .error {
-            NSLog("[Orbit][%@][%@] %@",
-                  entry.level.rawValue, entry.category.rawValue,
-                  entry.message)
+        // 整批一次 NSLog：逐条 NSLog 每条都走系统日志
+        // IPC，突发批次（连接风暴）时是落盘路径大头。
+        // 行格式与逐条一致，只是多行合并一次提交。
+        if let text = Self.nsLogText(for: batch) {
+            NSLog("%@", text)
         }
         appendToFileLocked(batch)
+    }
+
+    /// 批次 NSLog 文本（error 已在调用线程单独打过，
+    /// 此处跳过）；无可打条目返回 nil。供单测。
+    static func nsLogText(for batch: [Entry]) -> String? {
+        var lines: [String] = []
+        lines.reserveCapacity(batch.count)
+        for entry in batch where entry.level != .error {
+            lines.append("[Orbit][\(entry.level.rawValue)]"
+                + "[\(entry.category.rawValue)] "
+                + entry.message)
+        }
+        return lines.isEmpty ? nil
+            : lines.joined(separator: "\n")
     }
 
     public static func debug(_ category: Category,
@@ -368,15 +383,51 @@ public enum OrbitLog {
     /// 间追加的条目下一轮轮询可见（与读后追加同级
     /// 的既有竞态）。clear 时显式失效。
     private static var loadCache:
-        [Int: (stamp: String, entries: [Entry])] = [:]
+        [Int: (stamp: FileStamp, entries: [Entry])] = [:]
 
-    private static func fileStamp(_ url: URL) -> String {
+    /// 文件戳（大小+修改时间）：元组比较，免每轮轮询
+    /// 拼字符串。size=-1 表示文件不存在/不可读。
+    struct FileStamp: Equatable {
+        var size: Int
+        var modified: Double
+    }
+
+    private static func fileStamp(_ url: URL) -> FileStamp {
         guard let attrs = try? FileManager.default
                 .attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? Int,
               let modified = attrs[.modificationDate] as? Date
-        else { return "-1" }
-        return "\(size)@\(modified.timeIntervalSince1970)"
+        else { return FileStamp(size: -1, modified: 0) }
+        return FileStamp(
+            size: size,
+            modified: modified.timeIntervalSince1970)
+    }
+
+    /// 取数据尾部至多 maxLines 行的字节范围：从尾部
+    /// 反向数换行，只解码需要的尾部。此前整文件转
+    /// String + split 全部行（可达数千）再 suffix，
+    /// limit=500 时大半是白工。供单测。
+    static func tailRange(
+        of data: Data, maxLines: Int) -> Range<Int> {
+        let base = data.startIndex
+        guard maxLines > 0, !data.isEmpty else {
+            return data.endIndex..<data.endIndex
+        }
+        var newlines = 0
+        var index = data.endIndex
+        // 末尾换行不算新行起点：先跳过它再计数，
+        // 保证恰好取最后 maxLines 个非空行段。
+        if data[index - 1] == 0x0A { index -= 1 }
+        while index > base {
+            index -= 1
+            if data[index] == 0x0A {
+                newlines += 1
+                if newlines == maxLines {
+                    return (index + 1)..<data.endIndex
+                }
+            }
+        }
+        return base..<data.endIndex
     }
 
     /// 读取共享日志（最新在前），最多 limit 条。
@@ -384,7 +435,7 @@ public enum OrbitLog {
         flush()   // 读己之写：待写批先落盘
         guard let url = logURL else { return memoryEntries() }
         let stamp = fileStamp(url)
-        if stamp != "-1" {
+        if stamp.size >= 0 {
             lock.lock()
             let cached = loadCache[limit]
             lock.unlock()
@@ -394,19 +445,23 @@ public enum OrbitLog {
         }
         guard let data = SharedFileCoordinator.withLock({
                   SharedFileCoordinator.read(url)
-              }),
-              let text = String(data: data, encoding: .utf8)
-        else { return memoryEntries() }
+              }) else { return memoryEntries() }
         let decoder = JSONDecoder()
         var entries: [Entry] = []
-        for line in text.split(separator: "\n").suffix(limit) {
+        entries.reserveCapacity(min(limit, 1024))
+        // 只切尾部 limit 行逐行解码（见 tailRange）；
+        // 单行损坏只跳过该行（与此前逐行 try? 一致，
+        // 只是不再因头部非 UTF-8 整表回退内存环）。
+        let tail = data.subdata(
+            in: tailRange(of: data, maxLines: limit))
+        for line in tail.split(separator: 0x0A) {
             if let entry = try? decoder.decode(
-                Entry.self, from: Data(line.utf8)) {
+                Entry.self, from: Data(line)) {
                 entries.append(entry)
             }
         }
         let result = Array(entries.reversed())
-        if stamp != "-1" {
+        if stamp.size >= 0 {
             lock.lock()
             // limit 种类很少（500/2000/5000），封顶防
             // 异常调用方以多 limit 撑大缓存。
@@ -553,43 +608,97 @@ public enum OrbitLog {
     private static let shareLinkRegex = try? NSRegularExpression(
         pattern: "([a-z][a-z0-9+.-]*://)[^@\\s/]+@")
 
+    /// 脱敏触发标记（单趟字节扫描收集）：此前每条日志
+    /// 做 6+ 次 contains/range 全串扫描判守卫。供单测。
+    struct RedactTriggers: Equatable {
+        var hasEquals = false
+        var hasColon = false
+        var hasQuestion = false
+        var hasSpace = false
+        var hasBearerOrBasic = false
+        var hasSchemeSeparator = false
+        var any: Bool {
+            hasEquals || hasColon || hasQuestion || hasSpace
+        }
+    }
+
+    static func redactTriggers(
+        of message: String) -> RedactTriggers {
+        var triggers = RedactTriggers()
+        // 最近 6 个小写 ASCII 字节环形窗，识别
+        // bearer/basic（大小写不敏感）不另扫一遍。
+        var window: [UInt8] = []
+        window.reserveCapacity(6)
+        let bearerBytes: [UInt8] = [98, 101, 97, 114, 101, 114]
+        let basicBytes: [UInt8] = [98, 97, 115, 105, 99]
+        var previous: UInt8 = 0
+        var previous2: UInt8 = 0
+        for byte in message.utf8 {
+            switch byte {
+            case 0x3D: triggers.hasEquals = true      // =
+            case 0x3A: triggers.hasColon = true       // :
+            case 0x3F: triggers.hasQuestion = true    // ?
+            case 0x20: triggers.hasSpace = true       // 空格
+            case 0x2F:                                // /
+                if previous == 0x2F, previous2 == 0x3A {
+                    triggers.hasSchemeSeparator = true
+                }
+            default: break
+            }
+            previous2 = previous
+            previous = byte
+            if !triggers.hasBearerOrBasic {
+                let lowered = (byte >= 0x41 && byte <= 0x5A)
+                    ? byte + 32 : byte
+                window.append(lowered)
+                if window.count > 6 { window.removeFirst() }
+                if window == bearerBytes
+                    || (window.count >= 5
+                        && window.suffix(5)
+                            .elementsEqual(basicBytes)) {
+                    triggers.hasBearerOrBasic = true
+                }
+            }
+        }
+        return triggers
+    }
+
     public static func redact(_ message: String) -> String {
         // 快速路径：各模式分别要求 =/:、?、:// 或空格
         // （Bearer/Basic），都不含时不可能命中，免正则扫描。
-        guard message.contains("=") || message.contains(":")
-                || message.contains("?")
-                || message.contains(" ") else { return message }
+        // 守卫标记单趟扫描收集（见 redactTriggers）。
+        let triggers = redactTriggers(of: message)
+        guard triggers.any else { return message }
         var result = message
         // 逐模式守卫：stringByReplacingMatches 无命中
         // 也整串拷贝一遍，此前每条日志固定跑 3 条正则
         // + 3 次拷贝。各模式的必要条件不满足时不可能
-        // 命中，直接跳过（语义不变）。
-        if result.contains(":") {
+        // 命中，直接跳过（语义不变）。注：前一模式替换
+        // 只删值不删触发字符，后续守卫用原标记仍成立
+        // （多跑一次无命中正则至多，不会漏打码）。
+        if triggers.hasColon {
             result = replacePattern(
                 in: result, regex: headerRegex,
                 template: "$1•••")
         }
-        if result.contains("=") || result.contains(":") {
+        if triggers.hasEquals || triggers.hasColon {
             result = replacePattern(
                 in: result, regex: sensitiveKeyRegex,
                 template: "$1•••")
         }
-        if result.range(of: "bearer",
-                        options: .caseInsensitive) != nil
-            || result.range(of: "basic",
-                            options: .caseInsensitive) != nil {
+        if triggers.hasBearerOrBasic {
             result = replacePattern(
                 in: result, regex: bearerRegex,
                 template: "$1•••")
         }
-        // URL query 打码：https://host/path?token=xxx -> ?•••
-        if result.contains("?") {
+        // URL query 打码：https://host/path?token=... -> ?•••
+        if triggers.hasQuestion {
             result = replacePattern(
                 in: result, regex: urlQueryRegex,
                 template: "$1?•••")
         }
         // 分享链接凭据：ss://base64@host -> ss://•••@host
-        if result.contains("://") {
+        if triggers.hasSchemeSeparator {
             result = replacePattern(
                 in: result, regex: shareLinkRegex,
                 template: "$1•••@")
@@ -641,6 +750,16 @@ public enum MemoryGuard {
         OrbitLog.log(level, .memory,
                      String(format: "内存 %.1fMB（%@，扩展上限约 50MB）",
                             mb, context))
+    }
+
+    /// 内存监控采样间隔（秒）：有活跃连接或已升档时
+    /// 15 秒紧盯；空闲且常态档放宽到 60 秒，减少
+    /// 隧道空闲时的定时器唤醒（prune/自检日志由
+    /// 调用方按实际流逝时间节流，节奏不变）。供单测。
+    public static func monitorIntervalSeconds(
+        activeConnections: Int,
+        tierIsSteady: Bool) -> TimeInterval {
+        (activeConnections > 0 || !tierIsSteady) ? 15 : 60
     }
 
     private static var pressureSource: DispatchSourceMemoryPressure?

@@ -27,6 +27,9 @@ final class VPNManager: ObservableObject {
     /// 保存，load 后完成又把 manager 换成旧配置，
     /// start 打在未保存/已禁用的配置上静默失败。
     private var loaded = false
+    /// 进行中的 load：init 与 toggle 可能同时触发，
+    /// 合并为一次，避免两次 load 互相覆盖 manager。
+    private var loadTask: Task<Void, Never>?
     /// 连接看门狗代次：每次点连接/断开递增，旧看门狗
     /// 发现代次变化即退出，不误报新一轮连接。
     private var connectGeneration = 0
@@ -34,6 +37,10 @@ final class VPNManager: ObservableObject {
     /// 用户主动点断开标记：区分「自己断的」与
     /// 「连接中途失败掉线」，后者要报失败原因。
     private var userRequestedStop = false
+    /// 启动流程进行中（安装/保存系统配置等待期）：
+    /// 此间状态仍是未连接，用户再点电源应理解为
+    /// 取消启动，而不是再发起一次启动。
+    private var startInFlight = false
     private var observer: NSObjectProtocol?
     /// Live Activity 速率采样：上次累计流量与采样时刻，
     /// 差分得字节/秒（与首页 LiveRate 同口径的累计源）。
@@ -46,7 +53,16 @@ final class VPNManager: ObservableObject {
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
         ) { [weak self] note in
             guard let conn = note.object as? NEVPNConnection else { return }
-            Task { @MainActor in self?.updateStatus(conn.status) }
+            Task { @MainActor in
+                guard let self else { return }
+                // 只认自家隧道的连接：系统里其它 VPN App
+                // 的状态变化也会发此通知，不滤会把别人的
+                // 已连接/断开误报到 Orbit 首页。manager
+                // 尚未加载时先接受（load 完成会校准）。
+                if let manager = self.manager,
+                   conn !== manager.connection { return }
+                self.updateStatus(conn.status)
+            }
         }
         Task { await load() }
     }
@@ -112,7 +128,19 @@ final class VPNManager: ObservableObject {
     }
 
     /// 加载已保存的 VPN 配置（没有则新建待保存的）。
+    /// 并发调用合并为一次实际加载。
     func load() async {
+        if let loadTask {
+            await loadTask.value
+            return
+        }
+        let task = Task { @MainActor in await self.loadOnce() }
+        loadTask = task
+        await task.value
+        loadTask = nil
+    }
+
+    private func loadOnce() async {
         defer { loaded = true }
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -203,6 +231,17 @@ final class VPNManager: ObservableObject {
         for issue in errors.prefix(5) {
             OrbitLog.error(.profile,
                 "配置校验错误 第\(issue.line)行：\(issue.message)")
+        }
+        // 校验错误提前上首页横幅（不拦截启动）：
+        // 此前只记日志，隧道随后起不来时看门狗只报
+        // 笼统原因，用户不知道先去改配置哪一行。
+        // 真正连上后 updateStatus 会清掉横幅。
+        if let first = errors.first {
+            lastError = "配置有 \(errors.count) 个校验错误"
+                + (first.line > 0
+                    ? "（第 \(first.line) 行：\(first.message)）"
+                    : "（\(first.message)）")
+                + "，隧道可能无法建立；可在「配置 > 校验报告」定位修改。"
         }
         // 内置数据存在性：缺失不拦截（回退无库），
         // 但日志要能看出 GEOIP 类规则为何不生效。
@@ -353,6 +392,7 @@ final class VPNManager: ObservableObject {
 
     /// 设置按需连接开关：安装/更新系统 VPN 配置并保存。
     func setOnDemandEnabled(_ enabled: Bool) async {
+        let previous = onDemandEnabled
         onDemandEnabled = enabled
         SharedConfig.saveOnDemandEnabled(enabled)
         do {
@@ -360,6 +400,11 @@ final class VPNManager: ObservableObject {
             lastError = nil
             logOnDemand(enabled)
         } catch {
+            // 保存失败回滚开关与持久化：旧实现失败后
+            // 界面仍显示已启用、系统里却没生效，
+            // 用户以为按需连接在工作。
+            onDemandEnabled = previous
+            SharedConfig.saveOnDemandEnabled(previous)
             lastError = "按需连接设置失败：\(error.localizedDescription)"
             OrbitLog.error(.connection, lastError ?? "")
         }
@@ -382,6 +427,17 @@ final class VPNManager: ObservableObject {
         let generation = connectGeneration
         watchdogTask?.cancel()
         watchdogTask = nil
+        // 启动等待期再点 = 取消启动：代次已递增，
+        // 在途启动在 install 返回后会自行作废；
+        // 这里只登记意图并确保系统侧也停下。
+        if startInFlight, !isOn {
+            userRequestedStop = true
+            manager?.connection.stopVPNTunnel()
+            OrbitLog.feedback(.connection,
+                              "用户在启动等待期取消连接")
+            lastError = nil
+            return
+        }
         do {
             if isOn {
                 userRequestedStop = true
@@ -392,7 +448,18 @@ final class VPNManager: ObservableObject {
             } else {
                 userRequestedStop = false
                 lastError = nil
+                startInFlight = true
+                defer { startInFlight = false }
                 try await installIfNeeded()
+                // 安装等待期间用户又点了断开（或连点
+                // 电源）：代次已变，本次启动作废，
+                // 不出现「点了断开却连上了」。
+                guard generation == connectGeneration,
+                      !userRequestedStop else {
+                    OrbitLog.feedback(.connection,
+                        "启动已被新的点按取代，取消本次启动")
+                    return
+                }
                 guard let manager else {
                     throw NSError(domain: "OrbitVPN", code: 5,
                         userInfo: [NSLocalizedDescriptionKey:
@@ -409,10 +476,38 @@ final class VPNManager: ObservableObject {
             // 用户拒绝授权 / App Group 不匹配（自检已拦截）。
             // 不再无条件清 lastError：失败原因必须留在
             // 首页横幅，直到真正连上（updateStatus 清）。
-            lastError = "连接失败：\(error.localizedDescription)"
+            lastError = "连接失败：\(Self.friendlyMessage(error))"
             OrbitLog.error(.connection, lastError ?? "")
             OrbitLog.flush()
         }
+    }
+
+    /// 系统 NEVPNError 转大白话：原始描述常为英文
+    /// 通用句，新用户看不懂该做什么。只补引导，
+    /// 原始信息保留在括号里便于反馈定位。
+    private static func friendlyMessage(_ error: Error) -> String {
+        let nsError = error as NSError
+        guard nsError.domain == NEVPNErrorDomain else {
+            return error.localizedDescription
+        }
+        let hint: String
+        switch NEVPNError.Code(rawValue: nsError.code) {
+        case .configurationInvalid:
+            hint = "VPN 配置无效，多半是自签时 Tunnel 扩展"
+                + " Bundle ID/App Group 与 App 不一致"
+        case .configurationDisabled:
+            hint = "VPN 配置被系统禁用，请到系统设置 > 通用"
+                + " > VPN 与设备管理里启用 Orbit"
+        case .configurationStale:
+            hint = "VPN 配置已过期，请再点一次连接重新保存"
+        case .configurationReadWriteFailed:
+            hint = "VPN 配置保存失败，可能未允许添加 VPN"
+                + " 配置，请再点一次连接并在系统弹窗里允许"
+        default:
+            hint = "系统拒绝启动隧道"
+        }
+        return "\(hint)（\(error.localizedDescription)）。"
+            + "请点「查看日志」导出日志反馈。"
     }
 
     /// 连接看门狗：startVPNTunnel 同步成功不等于隧道
@@ -441,7 +536,10 @@ final class VPNManager: ObservableObject {
                 switch self.status {
                 case .connected:
                     return
-                case .connecting, .reasserting:
+                case .connecting, .reasserting, .disconnecting:
+                    // disconnecting 多为旧会话收尾，
+                    // 可能随即转 connecting，不立即判失败，
+                    // 与连接中同等到 20 秒超时再报。
                     if elapsed >= 20 {
                         self.lastError =
                             "连接超时：隧道 20 秒未建立，"
@@ -453,7 +551,7 @@ final class VPNManager: ObservableObject {
                         OrbitLog.flush()
                         return
                     }
-                case .disconnected, .invalid, .disconnecting:
+                case .disconnected, .invalid:
                     if self.lastError == nil {
                         self.lastError =
                             "连接失败：系统未建立活动连接"

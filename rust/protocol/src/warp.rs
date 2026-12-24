@@ -62,16 +62,20 @@ const AUTHORITY: &str = "cloudflareaccess.com";
 const PROTOCOL: &str = "cf-connect-ip";
 /// 空闲无连接多久关闭 QUIC 连接省电（下次需求重连）。
 const IDLE_CLOSE: Duration = Duration::from_secs(120);
-/// 隧道未建立时排队的内层 IP 包上限（包数/字节）。
+/// 隧道未建立时排队的内层 IP 包上限（包数/字节）：
+/// 128KiB 约 100 个 MTU 包，建连窗口内足够，超限
+/// 丢弃由内层 TCP 重传/UDP 语义兜底。
 const MAX_QUEUED_PACKETS: usize = 128;
-const MAX_QUEUED_BYTES: usize = 256 * 1024;
+const MAX_QUEUED_BYTES: usize = 128 * 1024;
 /// capsule 增量解析缓冲上限（控制 capsule 很小，
-/// DATAGRAM capsule 至多一个 IP 包）。
-const MAX_CAPSULE_BUFFER: usize = 256 * 1024;
-const MAX_CAPSULE_LEN: u64 = 128 * 1024;
+/// DATAGRAM capsule 至多一个 IP 包；64KiB 对
+/// ADDRESS_ASSIGN/ROUTE_ADVERTISEMENT 亦留足余量）。
+const MAX_CAPSULE_BUFFER: usize = 128 * 1024;
+const MAX_CAPSULE_LEN: u64 = 64 * 1024;
 /// 引擎内部事件通道容量（datagram/capsule/拨号结果）：
 /// 满时读任务阻塞、QUIC 接收缓冲封顶后丢弃，内存有界。
-const INTERNAL_QUEUE: usize = 256;
+/// 128 个事件约 170KiB 在途数据报。
+const INTERNAL_QUEUE: usize = 128;
 
 pub fn effective_port(cfg: &NodeConfig) -> u16 {
     if cfg.port == 0 {
@@ -1261,6 +1265,10 @@ impl CapsuleParser {
 
     fn reset(&mut self) {
         self.buffer.clear();
+        // 突发大 capsule 扩出的容量不跨连接常驻。
+        if self.buffer.capacity() > 32 * 1024 {
+            self.buffer.shrink_to_fit();
+        }
     }
 
     /// 喂入一段 DATA 载荷，返回完整 capsule 列表
@@ -1302,6 +1310,11 @@ impl CapsuleParser {
             if capsules.len() > 64 {
                 return Err("WARP capsule 单批过多，断开".into());
             }
+        }
+        if self.buffer.is_empty()
+            && self.buffer.capacity() > 32 * 1024
+        {
+            self.buffer.shrink_to_fit();
         }
         Ok(capsules)
     }
@@ -1426,8 +1439,12 @@ fn build_quic_client_config(
         quinn::IdleTimeout::try_from(Duration::from_secs(90)).unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(20)));
-    transport.datagram_receive_buffer_size(Some(128 * 1024));
-    transport.datagram_send_buffer_size(128 * 1024);
+    transport.datagram_receive_buffer_size(Some(
+        crate::quic_client::QUIC_DATAGRAM_BUFFER,
+    ));
+    transport.datagram_send_buffer_size(
+        crate::quic_client::QUIC_DATAGRAM_BUFFER,
+    );
     // 隧道 MTU 1280 的 IP 包 + datagram/QUIC 开销需路径
     // MTU 约 1380；initial_mtu 按 MTU+100 估计，避免
     // MTU 发现完成前大包全丢（黑洞检测会下调估计）。

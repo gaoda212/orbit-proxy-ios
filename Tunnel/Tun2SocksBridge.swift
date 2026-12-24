@@ -55,6 +55,11 @@ final class Tun2SocksBridge: @unchecked Sendable {
     private var budgetTokens: [UInt64: UUID] = [:]
     private var pollTimer: DispatchSourceTimer?
     private var timerRefreshScheduled = false
+    /// 已武装 poll 定时器的截止时刻（uptime 毫秒，
+    /// nil=未武装/无定时器）：刷新请求若已有定时器
+    /// 在内核全扫拉近窗口（250ms）内到期，跳过
+    /// 本次 queue 投递+poll（见 scheduleTimerRefreshLocked）。
+    private var pollDeadlineMs: Int64?
     /// 同步可读的「是否接受 TCP 包」标志（handleTCPPacket 在任意
     /// 线程调用，不能 queue.sync 读 running 以免阻塞包泵）。
     /// 与入站队列共用 inboundLock：每包只加一次锁。
@@ -140,6 +145,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
             setAccepting(false)
             pollTimer?.cancel()
             pollTimer = nil
+            pollDeadlineMs = nil
             statsTimer?.cancel()
             statsTimer = nil
             inboundLock.lock()
@@ -218,7 +224,9 @@ final class Tun2SocksBridge: @unchecked Sendable {
                 let end = min(40 + payloadLength, b.count)
                 var nextHeader = b[6]
                 var offset = 40
-                while [0, 43, 60].contains(nextHeader) {
+                // switch 判定免每包建数组（此函数每包调用）。
+                while nextHeader == 0 || nextHeader == 43
+                    || nextHeader == 60 {
                     guard offset + 2 <= end else { return false }
                     let extLength = (Int(b[offset + 1]) + 1) * 8
                     guard offset + extLength <= end else { return false }
@@ -309,33 +317,45 @@ final class Tun2SocksBridge: @unchecked Sendable {
     /// 每分钟采样内核计数 + 扩展 resident memory 并打一行日志：
     /// 定位内存增长与连接数/流量的相关性（借鉴 Usage Timeline）。
     /// 无流量且无连接时不打，避免空闲刷日志。
-    private func startStatsTimerLocked() {
+    /// stats 采样间隔：活跃 60 秒，空闲（无连接且
+    /// 包计数未动）放宽 300 秒，少空闲唤醒+FFI 查询；
+    /// 有流量后下一轮恢复 60 秒。
+    private func startStatsTimerLocked(
+        intervalSeconds: Int = 60) {
+        statsTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         // 统计采样不要求准点：leeway 合并唤醒省电。
-        timer.schedule(deadline: .now() + .seconds(60),
-                       repeating: .seconds(60),
-                       leeway: .seconds(10))
+        timer.schedule(
+            deadline: .now() + .seconds(intervalSeconds),
+            leeway: .seconds(10))
         timer.setEventHandler { [weak self] in
             guard let self, self.running, let kernel = self.kernel
             else { return }
             var stats = Tun2SocksStats()
-            guard tun2socks_stats(kernel, &stats) == 0 else { return }
+            guard tun2socks_stats(kernel, &stats) == 0 else {
+                self.startStatsTimerLocked(
+                    intervalSeconds: 300)
+                return
+            }
             let active = stats.currentConnections > 0
             let moved = stats.packetsIn != self.lastSampledPacketsIn
             self.lastSampledPacketsIn = stats.packetsIn
-            guard active || moved else { return }
-            OrbitLog.info(.memory, String(
-                format: "tun2socks stats resident=%.1fMB conns=%llu "
-                    + "peak=%llu in=%llu/%lluB out=%llu/%lluB "
-                    + "data=%lluB send=%lluB droppedFull=%llu "
-                    + "malformed=%llu batchIn=%llu batchOut=%llu",
-                Self.residentMemoryMB(),
-                stats.currentConnections, stats.peakConnections,
-                stats.packetsIn, stats.bytesIn,
-                stats.packetsOut, stats.bytesOut,
-                stats.dataBytesToHost, stats.sendBytesAccepted,
-                stats.droppedFull, stats.droppedMalformed,
-                stats.inputBatchCalls, stats.packetBatchCallbacks))
+            if active || moved {
+                OrbitLog.info(.memory, String(
+                    format: "tun2socks stats resident=%.1fMB conns=%llu "
+                        + "peak=%llu in=%llu/%lluB out=%llu/%lluB "
+                        + "data=%lluB send=%lluB droppedFull=%llu "
+                        + "malformed=%llu batchIn=%llu batchOut=%llu",
+                    Self.residentMemoryMB(),
+                    stats.currentConnections, stats.peakConnections,
+                    stats.packetsIn, stats.bytesIn,
+                    stats.packetsOut, stats.bytesOut,
+                    stats.dataBytesToHost, stats.sendBytesAccepted,
+                    stats.droppedFull, stats.droppedMalformed,
+                    stats.inputBatchCalls, stats.packetBatchCallbacks))
+            }
+            self.startStatsTimerLocked(
+                intervalSeconds: (active || moved) ? 60 : 300)
         }
         timer.resume()
         statsTimer = timer
@@ -632,6 +652,17 @@ final class Tun2SocksBridge: @unchecked Sendable {
     /// 一批包只 poll 一次拿下一次截止时间。
     private func scheduleTimerRefreshLocked() {
         guard running, !timerRefreshScheduled else { return }
+        // 已有定时器在 250ms 内到期则跳过：内核定向
+        // 活动（喂包/send/abort 等）保证下一次全扫
+        // 截止不晚于活动后 250ms（FULL_POLL_PULL_IN_MS），
+        // 已武装定时器到期时的 poll 全扫会覆盖本次
+        // 活动新建的定时器并重算精确截止。此前每批包/
+        // 每段 send 都投递一个刷新块再 poll 一次，
+        // 批量传输时是串行队列上的固定税。
+        if let deadline = pollDeadlineMs,
+           deadline <= Self.nowMs() + 250 {
+            return
+        }
         timerRefreshScheduled = true
         queue.async { [weak self] in
             guard let self else { return }
@@ -651,6 +682,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
             setAccepting(false)
             pollTimer?.cancel()
             pollTimer = nil
+            pollDeadlineMs = nil
             return
         }
         let timer: DispatchSourceTimer
@@ -665,11 +697,20 @@ final class Tun2SocksBridge: @unchecked Sendable {
             pollTimer = timer
         }
         if delayMs < 0 {
+            pollDeadlineMs = nil
             timer.schedule(deadline: .distantFuture)
         } else {
             // 最小 5ms，避免 delay=0 时忙循环占住队列。
             let delay = max(delayMs, 5)
-            timer.schedule(deadline: .now() + .milliseconds(Int(delay)))
+            pollDeadlineMs = Self.nowMs() + delay
+            // 长延迟（TIME-WAIT/半开回收/keep-alive，
+            // 秒级以上）给 10% 上限 1 秒 leeway 合并
+            // 系统唤醒；亚秒级（重传/窗口）保持精确。
+            let leewayMs = delay >= 5_000
+                ? min(delay / 10, 1_000) : 0
+            timer.schedule(
+                deadline: .now() + .milliseconds(Int(delay)),
+                leeway: .milliseconds(Int(leewayMs)))
         }
     }
 

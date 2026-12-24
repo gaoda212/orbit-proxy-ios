@@ -52,6 +52,15 @@ public struct WidgetGroupSnapshot: Codable, Equatable {
     }
 }
 
+/// 限长截断：utf8 字节数已在限内时字素数必然在限内，
+/// 原样返回免拷贝（String(prefix) 每字段都复制一遍，
+/// 记录初始化十余字段、每连接一次）。供单测。
+func orbitBoundedString(_ value: String, limit: Int) -> String {
+    if value.utf8.count <= limit { return value }
+    return value.count <= limit
+        ? value : String(value.prefix(limit))
+}
+
 public enum WidgetSnapshotStore {
     public static let groupsKey = "orbit.widget.groups"
 
@@ -64,13 +73,13 @@ public enum WidgetSnapshotStore {
         // 大配置不把小组件内存与 defaults 撑爆。
         let bounded = groups.prefix(64).map { group in
             WidgetGroupSnapshot(
-                name: String(group.name.prefix(128)),
-                kind: String(group.kind.prefix(32)),
+                name: orbitBoundedString(group.name, limit: 128),
+                kind: orbitBoundedString(group.kind, limit: 32),
                 members: group.members.prefix(256).map {
-                    String($0.prefix(128))
+                    orbitBoundedString($0, limit: 128)
                 },
                 defaultPolicy: group.defaultPolicy.map {
-                    String($0.prefix(128))
+                    orbitBoundedString($0, limit: 128)
                 })
         }
         guard let defaults = UserDefaults(
@@ -113,21 +122,30 @@ public struct TrafficHTTPHeader: Codable, Equatable,
     /// 敏感头判定（大小写不敏感）：凭据类头名或
     /// 含 token/secret/password/cookie 等标记的
     /// 自定义头。宁可多脱敏，不漏凭据。
+    // 静态表：此前每头每次调用现建 Set+数组（每连接
+    // 数十头时纯分配浪费）。
+    private static let sensitiveExactNames: Set<String> = [
+        "authorization", "proxy-authorization",
+        "cookie", "set-cookie", "x-api-key",
+        "api-key", "apikey", "x-auth-token",
+        "x-access-token", "x-session-id",
+        "x-csrf-token", "x-xsrf-token",
+    ]
+    private static let sensitiveMarkers = [
+        "token", "secret", "password", "passwd",
+        "credential", "private-key", "sessionid",
+        "session-id", "csrf", "xsrf",
+    ]
+
     public static func isSensitiveName(_ name: String)
         -> Bool {
         let lowered = name.lowercased()
-        let exact: Set<String> = [
-            "authorization", "proxy-authorization",
-            "cookie", "set-cookie", "x-api-key",
-            "api-key", "apikey", "x-auth-token",
-            "x-access-token", "x-session-id",
-            "x-csrf-token", "x-xsrf-token",
-        ]
-        if exact.contains(lowered) { return true }
-        return ["token", "secret", "password", "passwd",
-                "credential", "private-key", "sessionid",
-                "session-id", "csrf", "xsrf"]
-            .contains { lowered.contains($0) }
+        if sensitiveExactNames.contains(lowered) {
+            return true
+        }
+        return sensitiveMarkers.contains {
+            lowered.contains($0)
+        }
     }
 
     public static let redactedPlaceholder = "[已脱敏]"
@@ -223,35 +241,40 @@ public struct TrafficRecord: Codable, Identifiable,
         self.policy = policy; self.upload = upload; self.download = download
         self.failed = failed
         self.requestBodyPreview = requestBodyPreview.map {
-            String($0.prefix(4096))
+            orbitBoundedString($0, limit: 4096)
         }
         self.responseBodyPreview = responseBodyPreview.map {
-            String($0.prefix(4096))
+            orbitBoundedString($0, limit: 4096)
         }
         self.ruleIndex = ruleIndex
         self.ruleTotal = ruleTotal
-        self.ruleType = ruleType.map { String($0.prefix(64)) }
-        self.ruleValue = ruleValue.map { String($0.prefix(512)) }
-        self.rulePolicy = rulePolicy.map { String($0.prefix(256)) }
+        self.ruleType = ruleType.map {
+            orbitBoundedString($0, limit: 64) }
+        self.ruleValue = ruleValue.map {
+            orbitBoundedString($0, limit: 512) }
+        self.rulePolicy = rulePolicy.map {
+            orbitBoundedString($0, limit: 256) }
         self.policyChain = policyChain.map {
-            Array($0.prefix(16).map { String($0.prefix(256)) })
+            Array($0.prefix(16).map {
+                orbitBoundedString($0, limit: 256) })
         }
         self.outboundKind = outboundKind.map {
-            String($0.prefix(64))
+            orbitBoundedString($0, limit: 64)
         }
         self.alwaysCapture = alwaysCapture
-        self.dnsResult = dnsResult.map { String($0.prefix(256)) }
+        self.dnsResult = dnsResult.map {
+            orbitBoundedString($0, limit: 256) }
         self.failureReason = failureReason.map {
-            String($0.prefix(256)) }
+            orbitBoundedString($0, limit: 256) }
         self.durationMs = durationMs
         // HTTP 字段有界：方法/URL/头数/头名/头值
         // 全部封顶，敏感头值脱敏后才落盘（记录文件
         // 在 App Group 共享容器，不存明文凭据）。
         self.httpMethod = httpMethod.map {
-            String($0.prefix(16))
+            orbitBoundedString($0, limit: 16)
         }
         self.httpURL = httpURL.map {
-            String($0.prefix(2048))
+            orbitBoundedString($0, limit: 2048)
         }
         self.httpStatusCode = httpStatusCode.flatMap {
             (100...599).contains($0) ? $0 : nil
@@ -272,9 +295,10 @@ public struct TrafficRecord: Codable, Identifiable,
         }
         let bounded = headers.prefix(64).map { header in
             TrafficHTTPHeader(
-                name: String(header.name.prefix(128)),
-                value: String(
-                    header.redactedValue.prefix(1024)))
+                name: orbitBoundedString(
+                    header.name, limit: 128),
+                value: orbitBoundedString(
+                    header.redactedValue, limit: 1024))
         }.filter { !$0.name.isEmpty }
         return bounded.isEmpty ? nil : bounded
     }
@@ -343,6 +367,55 @@ public struct CaptureFilterSettings: Equatable, Sendable {
                 forKey: "orbit.capture.pattern") ?? "")
     }
 
+    // 归一化关键词与编译后正则的进程内缓存：设置每
+    // 2 秒重读一份新值，但内容不变时判定每连接都
+    // 重做 trim+lowercase、pattern 模式更每连接现编译
+    // 正则。缓存以原值相等为键（小数组/短串比较廉价），
+    // 内容变化自动失效；上限防异常多组设置撑大。
+    private static let cacheLock = NSLock()
+    private static var keywordCache:
+        [[String]: [String]] = [:]
+    private static var regexCache:
+        [String: NSRegularExpression] = [:]
+
+    static func normalizedKeywords(
+        _ list: [String]) -> [String] {
+        cacheLock.lock()
+        if let cached = keywordCache[list] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        let normalized = list.compactMap { keyword -> String? in
+            let needle = keyword.trimmingCharacters(
+                in: .whitespaces).lowercased()
+            return needle.isEmpty ? nil : needle
+        }
+        cacheLock.lock()
+        if keywordCache.count >= 8 { keywordCache.removeAll() }
+        keywordCache[list] = normalized
+        cacheLock.unlock()
+        return normalized
+    }
+
+    static func compiledPattern(
+        _ text: String) -> NSRegularExpression? {
+        cacheLock.lock()
+        if let cached = regexCache[text] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        guard let regex = try? NSRegularExpression(
+            pattern: text, options: [.caseInsensitive])
+        else { return nil }
+        cacheLock.lock()
+        if regexCache.count >= 8 { regexCache.removeAll() }
+        regexCache[text] = regex
+        cacheLock.unlock()
+        return regex
+    }
+
     /// 记录判定：(是否记录, 是否保留 body 预览)。
     /// featureEnabled 为 /v1/features/capture 开关。
     public func decision(host: String, rule: String,
@@ -356,18 +429,34 @@ public struct CaptureFilterSettings: Equatable, Sendable {
         if scopeValue == "off" || scopeValue == "none" {
             return (false, false)
         }
+        let typeValue = type.lowercased()
+        // 快速路径（默认配置）：无禁用词且 type 为
+        // 全部记录时不拼 haystack、不 lowercase 三串
+        // （此前每连接都拼+转小写再判）。
+        if disabledKeywords.isEmpty {
+            switch typeValue {
+            case "", "off", "all":
+                return (true, true)
+            case "metadata", "headers":
+                return (true, false)
+            case "none":
+                return (false, false)
+            case "keywords", "pattern", "regex":
+                break
+            default:
+                // 未知 type 按全部记录（同下方 default）。
+                return (true, true)
+            }
+        }
         let haystack = (host + " " + rule + " " + policy)
             .lowercased()
         func hits(_ list: [String]) -> Bool {
-            list.contains { keyword in
-                let needle = keyword.trimmingCharacters(
-                    in: .whitespaces).lowercased()
-                return !needle.isEmpty
-                    && haystack.contains(needle)
+            Self.normalizedKeywords(list).contains {
+                haystack.contains($0)
             }
         }
         if hits(disabledKeywords) { return (false, false) }
-        switch type.lowercased() {
+        switch typeValue {
         case "", "off", "all":
             return (true, true)
         case "metadata", "headers":
@@ -379,9 +468,7 @@ public struct CaptureFilterSettings: Equatable, Sendable {
             let text = pattern.trimmingCharacters(
                 in: .whitespaces)
             guard !text.isEmpty, text.count <= 1024,
-                  let regex = try? NSRegularExpression(
-                      pattern: text,
-                      options: [.caseInsensitive])
+                  let regex = Self.compiledPattern(text)
             else { return (false, false) }
             let matched = regex.firstMatch(
                 in: haystack,
@@ -438,7 +525,7 @@ public enum TrafficStore {
     // 以下只在 queue 上访问。
     private static var cachedRecords: [TrafficRecord]?
     private static var cachedTotals: Totals?
-    private static var cachedStamp: String?
+    private static var cachedStamp: Stamp?
     /// capture 开关缓存（2 秒节流读 UserDefaults，
     /// 此前每条记录构造 suite 并查一次）。
     private static var captureEnabled = true
@@ -463,15 +550,18 @@ public enum TrafficStore {
             captureFilters = CaptureFilterSettings.load(
                 defaults: defaults)
         }
-        let verdict = captureFilters.decision(
+        let filters = captureFilters
+        let enabled = captureEnabled
+        pendingLock.unlock()
+        // 判定移出 pendingLock：pattern 正则匹配可能
+        // 较慢，持锁会串行阻塞所有连接的记录入批。
+        // 设置快照与判定间被刷新不影响本条口径。
+        let verdict = filters.decision(
             host: record.host, rule: record.rule,
             policy: record.policy,
             alwaysCapture: record.alwaysCapture == true,
-            featureEnabled: captureEnabled)
-        guard verdict.record else {
-            pendingLock.unlock()
-            return
-        }
+            featureEnabled: enabled)
+        guard verdict.record else { return }
         var record = record
         if !verdict.includeBody {
             record.requestBodyPreview = nil
@@ -483,6 +573,7 @@ public enum TrafficStore {
             record.httpRequestHeaders = nil
             record.httpResponseHeaders = nil
         }
+        pendingLock.lock()
         pending.append(record)
         if pending.count > 64 {
             // 落盘异常阻塞时丢最旧诊断记录，
@@ -554,19 +645,32 @@ public enum TrafficStore {
     }
 
     /// 两文件大小+修改时间指纹（外部变更检测；
-    /// 缺失记 "-1"）。
-    private static func fileStamp() -> String {
-        func stamp(_ url: URL?) -> String {
+    /// 缺失 size=-1）。元组式结构体比较，免每次
+    /// flush/轮询拼字符串。
+    struct Stamp: Equatable {
+        var recordsSize: Int
+        var recordsModified: Double
+        var totalsSize: Int
+        var totalsModified: Double
+    }
+
+    private static func fileStamp() -> Stamp {
+        func stamp(_ url: URL?) -> (Int, Double) {
             guard let url,
                   let attrs = try? FileManager.default
                       .attributesOfItem(atPath: url.path),
                   let size = attrs[.size] as? Int,
                   let modified = attrs[.modificationDate]
                       as? Date
-            else { return "-1" }
-            return "\(size)@\(modified.timeIntervalSince1970)"
+            else { return (-1, 0) }
+            return (size, modified.timeIntervalSince1970)
         }
-        return stamp(recordsURL) + "|" + stamp(totalsURL)
+        let records = stamp(recordsURL)
+        let totals = stamp(totalsURL)
+        return Stamp(recordsSize: records.0,
+                     recordsModified: records.1,
+                     totalsSize: totals.0,
+                     totalsModified: totals.1)
     }
 
     static func saturatingAdd(_ a: Int64, _ b: Int64) -> Int64 {
@@ -643,18 +747,24 @@ public enum TrafficStore {
         }
     }
 
+    // 编解码器复用：以下三函数只在 queue 上调用
+    // （flush/loadCached/clear 同序），串行 confinement
+    // 保证不并发使用同一实例。
+    private static let jsonEncoder = JSONEncoder()
+    private static let jsonDecoder = JSONDecoder()
+
     private static func loadRecordsLocked() -> [TrafficRecord] {
         guard let u = recordsURL, let data = SharedFileCoordinator.read(u),
-              let v = try? JSONDecoder().decode([TrafficRecord].self, from: data) else { return [] }
+              let v = try? jsonDecoder.decode([TrafficRecord].self, from: data) else { return [] }
         return v
     }
     private static func loadTotalsLocked() -> Totals {
         guard let u = totalsURL, let data = SharedFileCoordinator.read(u),
-              let v = try? JSONDecoder().decode(Totals.self, from: data) else { return Totals() }
+              let v = try? jsonDecoder.decode(Totals.self, from: data) else { return Totals() }
         return v
     }
     private static func saveLocked<T: Encodable>(_ v: T, to url: URL?) {
-        guard let url, let data = try? JSONEncoder().encode(v) else { return }
+        guard let url, let data = try? jsonEncoder.encode(v) else { return }
         SharedFileCoordinator.write(data, to: url)
     }
 }

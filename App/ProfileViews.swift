@@ -47,6 +47,12 @@ struct ProfileView: View {
     /// 配置库行内「编辑配置」直达文本编辑器：非当前配置
     /// 先切换为当前（编辑器只编当前配置）再 push。
     @State private var editingProfileID: String?
+    /// 破坏性操作二次确认（与版本快照页口径一致）：
+    /// 配置库行内恢复/删除此前一触即执行，误触覆盖
+    /// 或删掉配置且无任何提示。
+    @State private var restoringSnapshot: ProfileSnapshot?
+    @State private var deletingProfile: StoredProfile?
+    @State private var deletingModule: InstalledModule?
 
     private var activeProfileName: String {
         state.profiles.first { $0.id == state.activeProfileID }?.name ?? "当前配置"
@@ -186,6 +192,19 @@ struct ProfileView: View {
                 Button("保存") {
                     if let profile = renamingProfile {
                         state.renameProfile(id: profile.id, to: renameText)
+                        // 重名会自动加后缀、空名回退默认：
+                        // 结果与输入不一致时明示，不让用户
+                        // 以为改名没生效或改错了对象。
+                        let result = state.profiles.first {
+                            $0.id == profile.id
+                        }?.name
+                        if let result,
+                           result != renameText.trimmingCharacters(
+                               in: .whitespaces) {
+                            importMessage = "已重命名为「\(result)」"
+                                + "（与已有配置重名或名称为空时"
+                                + "自动调整）。"
+                        }
                     }
                     renamingProfile = nil
                 }
@@ -198,6 +217,69 @@ struct ProfileView: View {
             } message: {
                 Text(importMessage ?? "")
             }
+            .confirmationDialog("恢复到该快照？",
+                                isPresented: Binding(
+                                    get: { restoringSnapshot != nil },
+                                    set: { if !$0 { restoringSnapshot = nil } }),
+                                titleVisibility: .visible) {
+                Button("恢复快照", role: .destructive) {
+                    if let restoringSnapshot,
+                       let note = state.restoreSnapshot(
+                           restoringSnapshot) {
+                        importMessage = note
+                    }
+                    restoringSnapshot = nil
+                }
+                Button("取消", role: .cancel) {
+                    restoringSnapshot = nil
+                }
+            } message: {
+                Text("当前配置将被快照内容覆盖；恢复前会自动留一份新快照，可再恢复回来。运行中的隧道需重启连接生效。")
+            }
+            .confirmationDialog("删除配置「\(deletingProfile?.name ?? "")」？",
+                                isPresented: Binding(
+                                    get: { deletingProfile != nil },
+                                    set: { if !$0 { deletingProfile = nil } }),
+                                titleVisibility: .visible) {
+                Button("删除配置", role: .destructive) {
+                    if let deletingProfile {
+                        state.deleteProfile(id: deletingProfile.id)
+                    }
+                    deletingProfile = nil
+                }
+                Button("取消", role: .cancel) {
+                    deletingProfile = nil
+                }
+            } message: {
+                Text("该配置及其版本快照将被删除，无法恢复。")
+            }
+            .confirmationDialog("删除模块「\(deletingModule?.name ?? "")」？",
+                                isPresented: Binding(
+                                    get: { deletingModule != nil },
+                                    set: { if !$0 { deletingModule = nil } }),
+                                titleVisibility: .visible) {
+                Button("删除模块", role: .destructive) {
+                    if let deletingModule {
+                        state.deleteModule(id: deletingModule.id)
+                    }
+                    deletingModule = nil
+                }
+                Button("取消", role: .cancel) {
+                    deletingModule = nil
+                }
+            } message: {
+                Text("模块将从生效配置中移除；基础配置文本不受影响。")
+            }
+        }
+    }
+
+    /// 删除配置入口统一走确认；最后一份直接说明
+    /// 不能删（旧实现只记日志，界面毫无反应）。
+    private func requestDeleteProfile(_ profile: StoredProfile) {
+        if state.profiles.count <= 1 {
+            importMessage = "至少保留一份配置，不能删除最后一份。"
+        } else {
+            deletingProfile = profile
         }
     }
 
@@ -269,12 +351,17 @@ struct ProfileView: View {
     /// 无节点时先给空状态说明 + 同一对按钮。
     private var addProfileSection: some View {
         Section {
-            if state.profile.proxies.isEmpty {
+            // 未改动的示例配置（example.com 占位节点）
+            // 与无节点同等对待：旧实现只看节点数，
+            // 示例配置在配置页看起来一切正常，
+            // 首页却进引导态，两处口径不一致。
+            if state.profile.proxies.isEmpty
+                || SampleProfile.isPlaceholder(state.profileText) {
                 VStack(spacing: OrbitTheme.rowSpacing) {
                     OrbitIconBadge(
                         systemImage: "doc.badge.plus",
                         tint: .blue, size: 48)
-                    Text("还没有节点").font(.headline)
+                    Text("还没有真实节点").font(.headline)
                     Text("添加一份配置后即可在首页连接、"
                          + "在「策略」页切换节点；"
                          + "已有配置可直接编辑原文。")
@@ -510,7 +597,7 @@ struct ProfileView: View {
         .contextMenu { profileActions(profile) }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                state.deleteProfile(id: profile.id)
+                requestDeleteProfile(profile)
             } label: {
                 Label("删除", systemImage: "trash")
             }
@@ -617,7 +704,7 @@ struct ProfileView: View {
             Label("复制", systemImage: "doc.on.doc")
         }
         Button(role: .destructive) {
-            state.deleteProfile(id: profile.id)
+            requestDeleteProfile(profile)
         } label: {
             Label("删除", systemImage: "trash")
         }
@@ -674,7 +761,7 @@ struct ProfileView: View {
         .contextMenu { moduleActions(module) }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                state.deleteModule(id: module.id)
+                deletingModule = module
             } label: {
                 Label("删除", systemImage: "trash")
             }
@@ -732,7 +819,7 @@ struct ProfileView: View {
             .disabled(updatingModuleIDs.contains(module.id))
         }
         Button(role: .destructive) {
-            state.deleteModule(id: module.id)
+            deletingModule = module
         } label: {
             Label("删除模块", systemImage: "trash")
         }
@@ -762,9 +849,7 @@ struct ProfileView: View {
             }
             Spacer()
             OrbitCapsuleButton(title: "恢复") {
-                if let note = state.restoreSnapshot(snapshot) {
-                    importMessage = note
-                }
+                restoringSnapshot = snapshot
             }
         }
         .frame(minHeight: OrbitButtonMetrics.iconHitSize)
@@ -829,6 +914,18 @@ struct ProfileView: View {
             .buttonStyle(.plain)
             Button {
                 if let text = UIPasteboard.general.string, !text.isEmpty {
+                    // 剪贴板是节点分享链接/订阅链接而非整份
+                    // 配置时，整份导入只会报一串行号错误；
+                    // 直接指出该走哪个入口。
+                    let trimmed = text.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                    if !trimmed.contains("["),
+                       trimmed.contains("://") {
+                        importMessage = "剪贴板里是链接，不是整份配置："
+                            + "订阅链接请用上方「订阅导入」，"
+                            + "节点分享链接请用首页「+ > 导入节点」。"
+                        return
+                    }
                     let result = state.replaceProfileText(
                         text, snapshotLabel: "剪贴板导入前")
                     if result.applied {
@@ -1624,6 +1721,10 @@ struct ProfileEditView: View {
     @State private var showExitConfirm = false
     @State private var scrollToLine: Int?
     @State private var saveBlockedMessage: String?
+    /// 草稿是否已载入：不能用 draft.isEmpty 判断——
+    /// 用户清空编辑器后文件选择器等 sheet 关闭触发
+    /// onAppear，会把草稿重置回保存文本。
+    @State private var draftLoaded = false
 
     private var isDirty: Bool { draft != state.profileText }
     /// 校验结果缓存：打字时防抖 250ms 后解析一次。
@@ -1775,7 +1876,10 @@ struct ProfileEditView: View {
             }
         }
         .onAppear {
-            if draft.isEmpty { draft = state.profileText }
+            if !draftLoaded {
+                draftLoaded = true
+                draft = state.profileText
+            }
             revalidate()
             if let initialLine { scrollToLine = initialLine }
         }
@@ -1786,7 +1890,8 @@ struct ProfileEditView: View {
         }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: ProfileView.importTypes) { result in
-            if case .success(let url) = result {
+            switch result {
+            case .success(let url):
                 Task {
                     let text = await Task.detached(priority: .utility) {
                         () -> String? in
@@ -1800,8 +1905,17 @@ struct ProfileEditView: View {
                         return try? String(contentsOf: url,
                                            encoding: .utf8)
                     }.value
-                    if let text { draft = text }
+                    if let text {
+                        draft = text
+                    } else {
+                        saveBlockedMessage = "文件载入失败："
+                            + "无法以 UTF-8 读取该文件，"
+                            + "编辑器内容未改动。"
+                    }
                 }
+            case .failure(let error):
+                saveBlockedMessage = "文件载入失败："
+                    + error.localizedDescription
             }
         }
         .confirmationDialog("配置仍有 \(draftErrorCount) 个错误，仍要保存？",
@@ -1824,7 +1938,7 @@ struct ProfileEditView: View {
             Button("放弃修改", role: .destructive) { dismiss() }
             Button("继续编辑", role: .cancel) {}
         }
-        .alert("保存被拦下", isPresented: Binding(
+        .alert("提示", isPresented: Binding(
             get: { saveBlockedMessage != nil },
             set: { if !$0 { saveBlockedMessage = nil } })) {
             Button("好", role: .cancel) {
@@ -1891,7 +2005,7 @@ struct SubscriptionImportView: View {
                 } footer: {
                     Text(merge
                          ? "节点与新策略组插入当前配置，现有规则不改动。"
-                         : "生成一份新配置并覆盖当前配置（节点组 Subscription / Auto）。")
+                         : "用订阅节点生成配置并覆盖当前配置（节点组 Subscription / Auto，FINAL 走 Subscription）；覆盖前自动留版本快照，可在「配置 > 配置库」恢复。")
                 }
                 if let resultMessage {
                     Section {
@@ -1902,6 +2016,15 @@ struct SubscriptionImportView: View {
                 }
                 Section {
                     Button {
+                        // 导入会覆盖/合并改写当前配置：
+                        // 先留快照再拉取（导入失败时快照
+                        // 与当前文本相同会被去重，不留垃圾）。
+                        // 占位起始配置无恢复价值，不留。
+                        if !SampleProfile.isPlaceholder(
+                            state.profileText) {
+                            state.recordSnapshot(
+                                label: "订阅导入前")
+                        }
                         Task {
                             resultMessage = await state.importSubscription(
                                 urlString: urlText, merge: merge)
@@ -2165,7 +2288,8 @@ struct ModuleImportView: View {
                             if isFetching { ProgressView().controlSize(.small) }
                         }
                     }
-                    .disabled(isFetching || urlText.isEmpty)
+                    .disabled(isFetching || urlText.trimmingCharacters(
+                                    in: .whitespacesAndNewlines).isEmpty)
                 } header: {
                     OrbitSectionHeader(title: "模块链接", systemImage: "link",
                                        tint: .purple)
