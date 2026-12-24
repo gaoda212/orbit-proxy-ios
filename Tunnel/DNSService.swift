@@ -905,8 +905,8 @@ final class DNSService {
                         query: query),
                     source: .hosts,
                     upstream: "dns-strategy")
-                    .explained(ruleLabel: "DNS-STRATEGY",
-                               policy: "local")
+                    .explained(policy: "local",
+                               ruleLabel: "DNS-STRATEGY")
             case "prefer_ipv4", "prefer_ipv6":
                 OrbitLog.warnOnce(
                     "dns-strategy-prefer", .dns,
