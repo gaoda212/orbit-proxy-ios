@@ -168,24 +168,26 @@ struct ContentView: View {
     /// 为基准：页边距 16 → 药丸宽 398、高 64，五项每项
     /// 约 75.6×52，图标 20pt + 小字 10pt，不挤不空；
     /// 底部落在安全区上方 6pt，避开 Home 指示条）。
-    /// 交互学 iOS 自带分段控件/底栏：手指按住横向滑动，
-    /// 选中胶囊实时跟随手指（连续位置驱动 offset），
-    /// 图标/文字按胶囊距离渐变高亮放大，跨过 Tab 时轻
-    /// 触感反馈，松手弹簧吸附到最近 Tab 并切换（甩动
-    /// 按预测落点吸附）；轻点同样吸附切换。非滑动时
-    /// 选中胶囊仍走 matchedGeometry 弹簧滑动（含首页
-    /// 快捷入口外部切 Tab）。液态玻璃材质不变。
+    /// 交互按 Twitter/Threads 的 Liquid Glass 药丸标准：
+    /// 可拖拽液态透镜指示器，拖动时横向拉长跨约
+    /// 1.5–2 个标签位、前缘探后缘拖尾、高度胀大略超
+    /// 栏体、图标被放大折射，松手弹性吸附，两端边缘
+    /// 挤压，栏体半透明磨砂透内容色 + 高光描边。
     private struct PillTabBar: View {
         @Binding var selection: Section
         let failedCount: Int
-        @Namespace private var namespace
         @Environment(\.accessibilityReduceMotion)
         private var reduceMotion
-        /// 滑动中的胶囊连续位置（Tab 下标为单位，
-        /// 如 1.5 = 一、二项正中间）；nil = 未滑动。
+        /// 透镜连续位置（Tab 下标为单位）；nil = 未拖动。
         @State private var dragPosition: CGFloat?
+        /// 拖动速度归一化 0–1，驱动透镜拉长/拖尾。
+        @State private var stretch: CGFloat = 0
+        /// 移动方向 -1 / 0 / 1，驱动前缘探出。
+        @State private var dragDirection: CGFloat = 0
+        @State private var isPressing = false
         @State private var lastHapticIndex: Int?
         @State private var dragSession = 0
+        @State private var lastSample: (position: CGFloat, time: Date)?
 
         private let spacing: CGFloat = 2
         private let itemHeight: CGFloat = 52
@@ -196,10 +198,11 @@ struct ContentView: View {
         private var effectivePosition: CGFloat {
             dragPosition ?? CGFloat(selectedIndex)
         }
+        /// 弹性吸附：低阻尼带过冲，像液体回弹。
         private var snapAnimation: Animation {
             reduceMotion
                 ? .easeOut(duration: 0.15)
-                : .spring(response: 0.38, dampingFraction: 0.78)
+                : .spring(response: 0.42, dampingFraction: 0.72)
         }
 
         var body: some View {
@@ -209,7 +212,7 @@ struct ContentView: View {
                     (geo.size.width - spacing * (count - 1)) / count
                 let step = itemWidth + spacing
                 ZStack(alignment: .leading) {
-                    dragCapsule(itemWidth: itemWidth, step: step)
+                    lens(itemWidth: itemWidth, step: step)
                     HStack(spacing: spacing) {
                         ForEach(Array(sections.enumerated()),
                                 id: \.offset) { index, section in
@@ -224,52 +227,87 @@ struct ContentView: View {
             }
             .frame(height: itemHeight)
             .padding(6)
-            .liquidGlassCapsule(interactive: true)
-            .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
+            // 栏体：半透明磨砂透内容色 + 高光描边
+            // （iOS 26 真玻璃带主题 tint，低版本材质回退）。
+            .liquidGlassCapsule(tint: OrbitTheme.accent,
+                                interactive: true, tintOpacity: 0.16)
+            .overlay {
+                Capsule().stroke(LinearGradient(
+                    colors: [Color.white.opacity(0.45),
+                             OrbitTheme.accent.opacity(0.35),
+                             Color.white.opacity(0.10)],
+                    startPoint: .top, endPoint: .bottom),
+                                 lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.18), radius: 16, y: 5)
             .animation(snapAnimation, value: selection)
         }
 
-        /// 滑动胶囊：与静止选中胶囊同尺寸同配色，
-        /// 滑动时显形跟随手指，吸附完成后淡出、
-        /// 静止胶囊在同一位置接棒，无跳变。
-        private func dragCapsule(itemWidth: CGFloat,
-                                 step: CGFloat) -> some View {
-            Capsule()
-                .fill(OrbitTheme.accent.opacity(0.16))
+        /// 液态透镜：静止 = 一项宽；按下胀高；拖动按速度
+        /// 横向拉长（最高约 1.65 项宽）且中心向前缘探出、
+        /// 后缘拖尾；两端橡皮筋区压扁变高（边缘挤压）。
+        /// 高度最高约 64，略超栏内高 52、探出栏体上下缘。
+        /// iOS 26 真玻璃（LiquidGlass 封装），低版本材质 +
+        /// 主题着色 + 顶部高光描边，形变逻辑同一套。
+        private func lens(itemWidth: CGFloat,
+                          step: CGFloat) -> some View {
+            let pos = effectivePosition
+            let maxPosition = CGFloat(sections.count - 1)
+            let overshoot = max(0, -pos) + max(0, pos - maxPosition)
+            let squeeze = min(overshoot * 1.6, 0.22)
+            let widthFactor = reduceMotion
+                ? 1
+                : (1 + 0.10 * (isPressing ? 1 : 0) + 0.55 * stretch)
+                    * (1 - squeeze)
+            let heightFactor = reduceMotion
+                ? 1
+                : 1 + 0.14 * (isPressing ? 1 : 0) + 0.10 * stretch
+                    + squeeze * 0.7
+            let width = itemWidth * widthFactor
+            let height = itemHeight * heightFactor
+            let centerX = pos * step + itemWidth / 2
+                + dragDirection * stretch * step * 0.16
+            return Capsule()
+                .fill(Color.clear)
+                .frame(width: width, height: height)
+                .liquidGlassCapsule(tint: OrbitTheme.accent,
+                                    interactive: true,
+                                    tintOpacity: isPressing ? 0.34 : 0.22)
                 .overlay {
-                    Capsule().stroke(
-                        OrbitTheme.accent.opacity(0.35),
-                        lineWidth: 0.5)
+                    Capsule().stroke(LinearGradient(
+                        colors: [Color.white.opacity(0.65),
+                                 OrbitTheme.accent.opacity(0.45),
+                                 Color.white.opacity(0.12)],
+                        startPoint: .top, endPoint: .bottom),
+                                     lineWidth: 1)
                 }
-                .frame(width: itemWidth, height: itemHeight)
-                .scaleEffect(dragPosition == nil || reduceMotion
-                             ? 1 : 1.02)
-                .offset(x: effectivePosition * step)
-                .opacity(dragPosition == nil ? 0 : 1)
-                .animation(.easeOut(duration: 0.15),
-                           value: dragPosition == nil)
+                .offset(x: centerX - width / 2,
+                        y: (itemHeight - height) / 2)
+                .allowsHitTesting(false)
         }
 
         private func item(_ section: Section, index: Int,
                           width: CGFloat) -> some View {
-            // 高亮强度：胶囊正对该项为 1，偏离一项为 0，
-            // 滑动中连续渐变（变色 + 放大）。
-            let intensity = max(
-                0, 1 - abs(effectivePosition - CGFloat(index)))
+            // 折射强度：透镜中心正对为 1，半径放宽到
+            // 1.25 项，邻项也被透镜边缘扫到轻微放大。
+            let distance = abs(effectivePosition - CGFloat(index))
+            let intensity = max(0, 1 - distance / 1.25)
+            let focus = intensity * intensity
             let selected = selection == section
             return VStack(spacing: 2) {
                 ZStack {
                     Image(systemName: section.inactiveSystemImage)
                         .foregroundStyle(Color.secondary)
-                        .opacity(1 - intensity)
+                        .opacity(1 - min(intensity * 1.4, 1))
                     Image(systemName: section.systemImage)
                         .foregroundStyle(OrbitTheme.accent)
-                        .opacity(intensity)
+                        .opacity(min(intensity * 1.4, 1))
                 }
                 .font(.system(size: 20, weight: .semibold))
                 .frame(height: 24)
-                .scaleEffect(reduceMotion
-                             ? 1 : 1 + 0.10 * intensity)
+                // 非均匀放大 = 折射扭曲感。
+                .scaleEffect(x: reduceMotion ? 1 : 1 + 0.20 * focus,
+                             y: reduceMotion ? 1 : 1 + 0.30 * focus)
                 .overlay(alignment: .topTrailing) {
                     if section == .logs, failedCount > 0 {
                         Text("\(failedCount)")
@@ -286,31 +324,16 @@ struct ContentView: View {
                     Text(section.title)
                         .font(.system(size: 10, weight: .regular))
                         .foregroundStyle(Color.secondary)
-                        .opacity(1 - intensity)
+                        .opacity(1 - min(intensity * 1.4, 1))
                     Text(section.title)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(OrbitTheme.accent)
-                        .opacity(intensity)
+                        .opacity(min(intensity * 1.4, 1))
                 }
                 .lineLimit(1)
-                .scaleEffect(reduceMotion
-                             ? 1 : 1 + 0.05 * intensity)
+                .scaleEffect(reduceMotion ? 1 : 1 + 0.08 * focus)
             }
             .frame(width: width, height: itemHeight)
-            .background {
-                if selected {
-                    Capsule()
-                        .fill(OrbitTheme.accent.opacity(0.16))
-                        .overlay {
-                            Capsule().stroke(
-                                OrbitTheme.accent.opacity(0.35),
-                                lineWidth: 0.5)
-                        }
-                        .matchedGeometryEffect(
-                            id: "pillSelection", in: namespace)
-                        .opacity(dragPosition == nil ? 1 : 0)
-                }
-            }
             .contentShape(Capsule())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(section.title)
@@ -323,16 +346,15 @@ struct ContentView: View {
             }
         }
 
-        /// 手指 x → 胶囊连续位置；两端橡皮筋阻尼，
-        /// 胶囊最多探出内边距，不冲出药丸。
+        /// 手指 x → 透镜连续位置；两端橡皮筋阻尼。
         private func position(forX x: CGFloat, step: CGFloat,
                               itemWidth: CGFloat) -> CGFloat {
             let raw = (x - itemWidth / 2) / step
             let maxPosition = CGFloat(sections.count - 1)
-            if raw < 0 { return max(raw * 0.35, -0.08) }
+            if raw < 0 { return max(raw * 0.35, -0.14) }
             if raw > maxPosition {
                 return min(maxPosition + (raw - maxPosition) * 0.35,
-                           maxPosition + 0.08)
+                           maxPosition + 0.14)
             }
             return raw
         }
@@ -345,16 +367,30 @@ struct ContentView: View {
                     let pos = position(forX: value.location.x,
                                        step: step,
                                        itemWidth: itemWidth)
+                    let now = Date()
                     if dragPosition == nil {
-                        // 按下：胶囊弹簧滑到手指下
-                        // （同系统分段控件按下即选中反馈），
-                        // 之后实时跟随。
                         dragSession += 1
+                        isPressing = true
                         lastHapticIndex = nearestIndex(pos)
+                        lastSample = (pos, now)
+                        UIImpactFeedbackGenerator(style: .light)
+                            .impactOccurred(intensity: 0.55)
                         withAnimation(snapAnimation) {
                             dragPosition = pos
                         }
                     } else {
+                        if let last = lastSample {
+                            let dt = max(now.timeIntervalSince(last.time),
+                                         0.001)
+                            let velocity = (pos - last.position)
+                                / CGFloat(dt)
+                            let target = min(abs(velocity) / 7, 1)
+                            stretch = stretch * 0.55 + target * 0.45
+                            if abs(velocity) > 0.4 {
+                                dragDirection = velocity > 0 ? 1 : -1
+                            }
+                        }
+                        lastSample = (pos, now)
                         dragPosition = pos
                         let nearest = nearestIndex(pos)
                         if nearest != lastHapticIndex {
@@ -367,8 +403,6 @@ struct ContentView: View {
                 .onEnded { value in
                     let current = dragPosition
                         ?? CGFloat(selectedIndex)
-                    // 甩动按预测落点吸附，但最多越过
-                    // 当前位置一项多，避免轻甩跳两页。
                     let predicted = position(
                         forX: value.predictedEndLocation.x,
                         step: step, itemWidth: itemWidth)
@@ -381,19 +415,20 @@ struct ContentView: View {
                     withAnimation(snapAnimation) {
                         dragPosition = CGFloat(target)
                         selection = sections[target]
+                        stretch = 0
+                        dragDirection = 0
+                        isPressing = false
                     }
                     if changed {
                         UISelectionFeedbackGenerator()
                             .selectionChanged()
                     }
-                    // 吸附动画落定后撤下滑动胶囊，
-                    // 静止胶囊同位接棒；期间若开始
-                    // 新一轮滑动则不撤。
                     DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.42) {
+                        deadline: .now() + 0.5) {
                         if dragSession == session {
                             dragPosition = nil
                             lastHapticIndex = nil
+                            lastSample = nil
                         }
                     }
                 }
