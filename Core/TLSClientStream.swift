@@ -51,6 +51,11 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
     // 内层字节泵：后台 Task 把 inner 数据灌入缓冲，SSL 读回调阻塞取用。
     private let lock = NSLock()
     private var inbound = Data()
+    /// 已消费偏移：sslRead 逐块 removeFirst 是
+    /// O(积压) memmove，积压 512KB/块 16KB 时
+    /// 拷贝放大 32 倍。偏移推进、攒够 64KB 或
+    /// 消费完才压实一次，摊销 O(1)。
+    private var inboundOffset = 0
     private var inboundEOF = false
     private var inboundError: Error?
     private let inboundReady = DispatchSemaphore(value: 0)
@@ -101,7 +106,7 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
                     self.lock.lock()
                     self.inbound += chunk
                     let overCap = self.inbound.count
-                        > 512 * 1024
+                        - self.inboundOffset > 512 * 1024
                     self.lock.unlock()
                     if overCap {
                         // 下游慢消费者：入站队列有界，
@@ -138,11 +143,22 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
         let deadline = Date().addingTimeInterval(0.1)
         while true {
             lock.lock()
-            if !inbound.isEmpty {
-                let take = min(wanted, inbound.count)
-                inbound.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self),
-                                  count: take)
-                inbound.removeFirst(take)
+            let available = inbound.count - inboundOffset
+            if available > 0 {
+                let take = min(wanted, available)
+                inbound.copyBytes(
+                    to: buffer.assumingMemoryBound(
+                        to: UInt8.self),
+                    from: inboundOffset..<(inboundOffset + take))
+                inboundOffset += take
+                if inboundOffset == inbound.count {
+                    inbound = Data()
+                    inboundOffset = 0
+                } else if inboundOffset >= 64 * 1024 {
+                    inbound = Data(
+                        inbound[inboundOffset...])
+                    inboundOffset = 0
+                }
                 lock.unlock()
                 length.pointee = take
                 return noErr
@@ -323,7 +339,8 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
         // 释放队列等待，避免阻塞并发 send/closeWrite。
         while true {
             if isCancelled { return nil }
-            let outcome: (data: Data?, retry: Bool) =
+            let outcome: (data: Data?, retry: Bool,
+                              throttle: Bool) =
                 try await withCheckedThrowingContinuation { cont in
                     sslQueue.async {
                         guard let ctx = self.context else {
@@ -340,19 +357,22 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
                         }
                         if processed > 0 {
                             cont.resume(returning: (
-                                Data(buffer.prefix(processed)), false))
+                                Data(buffer.prefix(processed)),
+                                false, false))
                             return
                         }
                         switch status {
                         case OSStatus(-9803):  // WouldBlock：等数据重试
-                            cont.resume(returning: (nil, true))
+                            cont.resume(returning: (nil, true, false))
                         case noErr:
                             // 0 字节 noErr 非正常 EOF 信号（正常关闭
                             // 为 -9805）；按 WouldBlock 重试，取消/
                             // EOF 由 sslRead 的 -9805 收尾。
-                            cont.resume(returning: (nil, true))
+                            // 此路未必在 sslRead 等过，
+                            // 短节流防忙转。
+                            cont.resume(returning: (nil, true, true))
                         case OSStatus(-9805), OSStatus(-9806):
-                            cont.resume(returning: (nil, false))
+                            cont.resume(returning: (nil, false, false))
                         default:
                             cont.resume(throwing: TLSError.io(status))
                         }
@@ -360,7 +380,15 @@ final class TLSClientStream: ByteStream, @unchecked Sendable {
                 }
             if let data = outcome.data { return data }
             if !outcome.retry { return nil }
-            try? await Task.sleep(nanoseconds: 20_000_000)
+            // 不再额外 sleep 20ms：sslRead 在无数据时
+            // 已在 inboundReady 信号量上等满 0.1 秒才
+            // 回 WouldBlock，立即重试不会忙转；旧
+            // sleep 只给数据到达平添至多 20ms 延迟
+            // 与每空闲流约 8 次/秒的无谓唤醒。
+            if outcome.throttle {
+                try? await Task.sleep(
+                    nanoseconds: 5_000_000)
+            }
         }
     }
 

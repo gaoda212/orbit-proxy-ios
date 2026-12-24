@@ -686,6 +686,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // 常态档也跑，防过期条目抬高水位。
                 if tick % 4 == 0 {
                     self?.dnsService?.pruneExpired()
+                    // 无活跃连接时顺带释放可再生缓存
+                    // （匹配/正则/脚本结果/订阅备忘/
+                    // 流量记录缓存），空闲水位回落到
+                    // 基线附近；下个连接按需重建，
+                    // 语义不变。
+                    if MemoryBudget.activeConnectionCount == 0 {
+                        self?.releaseMemory(tier: .elevated)
+                        TrafficStore.releaseMemory()
+                    }
                 }
                 if sample.escalated || tick % 20 == 0 {
                     MemoryGuard.logFootprint(

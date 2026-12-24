@@ -1426,8 +1426,8 @@ fn build_quic_client_config(
         quinn::IdleTimeout::try_from(Duration::from_secs(90)).unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(20)));
-    transport.datagram_receive_buffer_size(Some(256 * 1024));
-    transport.datagram_send_buffer_size(256 * 1024);
+    transport.datagram_receive_buffer_size(Some(128 * 1024));
+    transport.datagram_send_buffer_size(128 * 1024);
     // 隧道 MTU 1280 的 IP 包 + datagram/QUIC 开销需路径
     // MTU 约 1380；initial_mtu 按 MTU+100 估计，避免
     // MTU 发现完成前大包全丢（黑洞检测会下调估计）。
@@ -4076,8 +4076,8 @@ mod tests {
         let mut server_config =
             quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
         let mut transport = quinn::TransportConfig::default();
-        transport.datagram_receive_buffer_size(Some(256 * 1024));
-        transport.datagram_send_buffer_size(256 * 1024);
+        transport.datagram_receive_buffer_size(Some(128 * 1024));
+        transport.datagram_send_buffer_size(128 * 1024);
         transport.max_concurrent_bidi_streams(16u32.into());
         transport.max_concurrent_uni_streams(16u32.into());
         server_config.transport_config(Arc::new(transport));
@@ -4276,8 +4276,8 @@ mod tests {
         let mut server_config =
             quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
         let mut transport = quinn::TransportConfig::default();
-        transport.datagram_receive_buffer_size(Some(256 * 1024));
-        transport.datagram_send_buffer_size(256 * 1024);
+        transport.datagram_receive_buffer_size(Some(128 * 1024));
+        transport.datagram_send_buffer_size(128 * 1024);
         transport.max_concurrent_bidi_streams(16u32.into());
         transport.max_concurrent_uni_streams(16u32.into());
         server_config.transport_config(Arc::new(transport));

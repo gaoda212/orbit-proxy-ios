@@ -186,4 +186,135 @@ final class PerformanceP0Tests: XCTestCase {
         }
         engine.flushLoadBalanceSticky()
     }
+
+    // MARK: 性能/耗电轮（日志懒求值/轮询缓存/逐连接分配）
+
+    /// 低于 loglevel 的日志不构造消息字符串：
+    /// autoclosure 副作用计数为 0（此前先拼串
+    /// 再过滤，每条 debug 都白拼）。
+    func testOrbitLogFilteredMessageNotBuilt() {
+        let savedLevel = OrbitLog.minimumLevel
+        let savedFileLevel = OrbitLog.minimumFileLevel
+        defer {
+            OrbitLog.minimumLevel = savedLevel
+            OrbitLog.minimumFileLevel = savedFileLevel
+        }
+        OrbitLog.minimumLevel = .warn
+        OrbitLog.minimumFileLevel = .warn
+        var built = 0
+        func probe() -> String {
+            built += 1
+            return "probe"
+        }
+        OrbitLog.debug(.connection, probe())
+        OrbitLog.info(.connection, probe())
+        XCTAssertEqual(built, 0)
+        OrbitLog.warn(.connection, probe())
+        XCTAssertEqual(built, 1)
+        // error 恒记录：loglevel=error 时也构造。
+        OrbitLog.minimumLevel = .error
+        OrbitLog.warn(.connection, probe())
+        XCTAssertEqual(built, 1)
+        OrbitLog.error(.connection, probe())
+        XCTAssertEqual(built, 2)
+    }
+
+    /// 脱敏逐模式守卫不改变语义：无冒号/等号的
+    /// Bearer 仍打码，普通行原样返回。
+    func testOrbitLogRedactGuardsKeepSemantics() {
+        XCTAssertEqual(
+            OrbitLog.redact("Authorization Bearer abc.def-123"),
+            "Authorization Bearer •••")
+        XCTAssertEqual(
+            OrbitLog.redact("cookie: session=xyz; theme=dark"),
+            "cookie: •••")
+        XCTAssertEqual(
+            OrbitLog.redact("TCP 新连接 example.com 经 HK"),
+            "TCP 新连接 example.com 经 HK")
+    }
+
+    /// loadEntries 文件戳缓存：新日志落盘后
+    /// 下一轮可见（戳变化失效），无变化两轮一致。
+    func testOrbitLogLoadEntriesCacheInvalidates() {
+        let savedLevel = OrbitLog.minimumLevel
+        let savedFileLevel = OrbitLog.minimumFileLevel
+        defer {
+            OrbitLog.minimumLevel = savedLevel
+            OrbitLog.minimumFileLevel = savedFileLevel
+        }
+        OrbitLog.minimumLevel = .info
+        OrbitLog.minimumFileLevel = .info
+        let marker = "perf-cache-\(UUID().uuidString)"
+        _ = OrbitLog.loadEntries(limit: 500)
+        OrbitLog.info(.system, marker)
+        OrbitLog.flush()
+        let first = OrbitLog.loadEntries(limit: 500)
+        XCTAssertTrue(first.contains { $0.message == marker })
+        let second = OrbitLog.loadEntries(limit: 500)
+        XCTAssertEqual(first, second)
+    }
+
+    /// PacketTap tick：活跃 1 秒、空闲 3 秒。
+    func testPacketTapTickInterval() {
+        XCTAssertEqual(
+            PacketTap.tickInterval(active: true), 1)
+        XCTAssertEqual(
+            PacketTap.tickInterval(active: false), 3)
+        XCTAssertFalse(PacketTap.shared.isActive)
+    }
+
+    /// 精确决策序号来自预备表：靠后规则与 FINAL
+    /// 序号正确（不再逐连接线性扫描找序号）。
+    func testDecisionRuleIndexFromPreparedTable() {
+        var lines = ["[Proxy]",
+                     "HK = socks5, hk.example.com, 1080",
+                     "[Rule]"]
+        for i in 0..<200 {
+            lines.append(
+                "DOMAIN-SUFFIX,site\(i).example,DIRECT")
+        }
+        lines.append("DOMAIN-SUFFIX,target.example,HK")
+        lines.append("FINAL,DIRECT")
+        let engine = RuleEngine(profile: SurgeParser.parse(
+            lines.joined(separator: "\n")).profile)
+        let hit = engine.decisionCandidatesDetailed(
+            host: "www.target.example", port: 443,
+            countHit: false)
+        XCTAssertEqual(hit.detail.ruleIndex, 201)
+        XCTAssertEqual(hit.detail.ruleTotal, 202)
+        let final = engine.decisionCandidatesDetailed(
+            host: "unmatched.invalid", port: 443,
+            countHit: false)
+        XCTAssertEqual(final.detail.ruleIndex, 202)
+        // 结果缓存命中路径序号一致。
+        let again = engine.decisionCandidatesDetailed(
+            host: "www.target.example", port: 443,
+            countHit: false)
+        XCTAssertEqual(again.detail.ruleIndex, 201)
+    }
+
+    /// 成员装配缓存随 Profile 变更失效：
+    /// include-all-proxies 组新增节点后可见。
+    func testAssembledMembersCacheInvalidation() {
+        func profile(extra: Bool) -> Profile {
+            SurgeParser.parse("""
+            [Proxy]
+            A = socks5, a.example.com, 1080
+            \(extra ? "B = socks5, b.example.com, 1080" : "")
+            [Proxy Group]
+            All = select, include-all-proxies=true
+            [Rule]
+            FINAL,All
+            """).profile
+        }
+        let engine = RuleEngine(profile: profile(extra: false))
+        let group = engine.profile.groups[0]
+        XCTAssertEqual(
+            engine.assembledMembers(of: group), ["A"])
+        engine.update(profile: profile(extra: true))
+        let newGroup = engine.profile.groups[0]
+        XCTAssertEqual(
+            Set(engine.assembledMembers(of: newGroup)),
+            ["A", "B"])
+    }
 }

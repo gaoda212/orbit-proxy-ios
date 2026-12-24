@@ -1,33 +1,38 @@
 #!/usr/bin/env python3
-"""Orbit 隧道扩展内存估算（硬指标：常态 ≤20MB、峰值 ≤50MB）。
+"""Orbit 隧道扩展内存估算（硬指标：常态 ≤15MB、峰值 ≤50MB）。
 
 四档场景，收紧前/后同口径对比：
 - 常态：空闲 + 日常连接（24 TCP / 16 UDP / 1 条 QUIC
-  共享连接 / 缓存半满），目标 ≤20MB；
+  共享连接 / 缓存半满），目标 ≤15MB；
 - 启动峰值：配置解析 + 规则集展开瞬时量；
 - 连接峰值：连接数打满全局预算时的连接相关缓冲；
 - 全开峰值：全部 caps 同时打满（抓包+MITM+脚本+QUIC
   窗口+各队列），目标 ≤50MB。
 
 「后」caps 从源码正则读出（读不到用默认值并标注）；
-「前」为上一轮（39f5f9a）caps 硬编码。旧版脚本只计
-了子集（常规 36.2 / 全开 48.2MiB），漏计 Relay 每连接
-收发块、四入口连接数叠加、QUIC 连接窗口×共享连接数、
-脚本 $httpClient 并发、请求记录待写批等，本版同口径
-重算后「前」全开远超 50MB——这正是本轮收紧对象。
+「前」为本轮开始时（858df0b）caps 硬编码，同口径
+对比。本轮审计补计此前漏计的 QUIC datagram 收发
+缓冲（256KiB×2/共享连接），故「前」全开为 45.5MiB
+而非此前报的 43.5MiB。
 
-基线拆分（占位估计，未真机校准，合计默认 14MiB）：
-系统框架/dyld 4.5 + Swift 运行时与代码页 2.5 + Rust
-静态库代码页 3.0 + 配置与规则常驻（典型规模）2.0 +
-堆碎片/杂项 2.0。真机校准：看日志本「内存」分类
-周期自检的空载 footprint，用 --baseline-mb 传入重跑；
-常态档对基线最敏感（基线每 +1MiB 常态同步 +1MiB）。
+基线拆分（占位估计，未真机校准）：收紧后合计默认
+13.4MiB = 系统框架/dyld 4.5 + Swift 运行时与代码页
+2.5 + Rust 静态库代码页 3.0 + 配置与规则常驻 1.65
+（规则数组容量压实 + 隧道侧订阅解析备忘不常驻，
+前 2.0）+ 堆碎片/杂项 1.75（流量记录表不常驻、
+批次容量释放、空闲清可再生缓存，前 2.0）。
+「前」基线 =「后」+0.6MiB。真机校准：看日志本
+「内存」分类周期自检的空载 footprint，用
+--baseline-mb 传入（指收紧后基线）重跑；常态档
+对基线最敏感（基线每 +1MiB 常态同步 +1MiB），
+基线若实测 ≥14.6MiB，常态 15MB 目标即不成立，
+须再压基线或放宽目标，不能靠改估算口径。
 
 用法：
   python3 scripts/memory_peak_estimate.py
   python3 scripts/memory_peak_estimate.py --baseline-mb 16 --strict
 
-退出码：--strict 时常态 >20MB 或全开 >50MB 返回 1。
+退出码：--strict 时常态 >15MB 或全开 >50MB 返回 1。
 """
 import argparse
 import pathlib
@@ -42,9 +47,11 @@ BASELINE_PARTS = [
     ("系统框架/dyld/Network 页", 4.5),
     ("Swift 运行时与代码页", 2.5),
     ("Rust 静态库代码页", 3.0),
-    ("配置与规则常驻（典型规模）", 2.0),
-    ("堆碎片/杂项", 2.0),
+    ("配置与规则常驻（典型规模，压实后）", 1.65),
+    ("堆碎片/杂项（记录表不常驻后）", 1.75),
 ]
+BASELINE_AFTER_MB = 13.4
+BASELINE_DELTA_MB = 0.6  # 前 = 后 + 0.6（见 docstring）
 
 
 def read(rel):
@@ -78,6 +85,8 @@ def after_caps(notes):
     budget = read("Core/MemoryBudget.swift")
     script = read("Core/ScriptEngine.swift")
     proxy_stream = read("Core/ProxyStream.swift")
+    dns_packet = read("Core/DNSPacket.swift")
+    traffic = read("Core/TrafficLog.swift")
     return dict(
         kernel_conns=grab(kernel, r"max_connections: ([\d_]+)",
                           128, "kernel conns", notes),
@@ -132,24 +141,42 @@ def after_caps(notes):
         recv_chunk=grab(proxy_stream,
                         r"maximumLength: ([\d_ *]+)",
                         16 * KIB, "recv chunk", notes),
-        fakeip=4096, traffic_pending=128,
+        fakeip=grab(dns_packet,
+                    r"capacity: Int = ([\d_]+)\)",
+                    2048, "fakeip capacity", notes),
+        traffic_pending=grab(
+            traffic, r"pending\.count > ([\d_]+)",
+            64, "traffic pending", notes),
+        datagram=2 * grab(
+            quic,
+            r"datagram_receive_buffer_size\(Some\(([\d_ *]+)\)",
+            128 * KIB, "quic datagram", notes),
+        dns_entry_bytes=640, fakeip_entry_bytes=96,
+        rule_cache_steady=160 * KIB,
+        rule_cache_full=320 * KIB,
+        traffic_cache_records=0, rule_bytes=120,
+        config_mb=1.65,
         parse_copies=1, geosite_transient=0,
     )
 
 
-# 上一轮（39f5f9a）caps：四入口无全局预算，总连接为
-# 内核192+本地代理256+SOCKS5 128+MTProto128=704。
+# 本轮开始时（858df0b）caps 硬编码。
 BEFORE = dict(
-    kernel_conns=192, rx=16 * KIB, tx=16 * KIB, spares=16,
-    pool_n=96, pool_cap=9216, pause=32 * KIB,
-    tun_pending=2 * MIB, udp_pending=2 * MIB,
-    capture_backlog=2 * MIB, capture_store=2 * MIB,
-    req_cap=2 * MIB, resp_cap=1 * MIB, collect_conc=4,
-    dns_entries=2048, log_entries=500, global_conns=704,
-    quic_window=2 * MIB, quic_shared=16,
-    script_http=8 * MIB, script_inflight=4,
-    recv_chunk=64 * KIB, fakeip=8192, traffic_pending=1024,
-    parse_copies=2, geosite_transient=int(7.6 * MIB),
+    kernel_conns=128, rx=16 * KIB, tx=16 * KIB, spares=8,
+    pool_n=48, pool_cap=2048, pause=16 * KIB,
+    tun_pending=512 * KIB, udp_pending=512 * KIB,
+    capture_backlog=512 * KIB, capture_store=1 * MIB,
+    req_cap=1 * MIB, resp_cap=1 * MIB, collect_conc=2,
+    dns_entries=1024, log_entries=300, global_conns=160,
+    quic_window=1 * MIB, quic_shared=4,
+    script_http=1 * MIB, script_inflight=2,
+    recv_chunk=16 * KIB, fakeip=4096, traffic_pending=128,
+    datagram=512 * KIB, dns_entry_bytes=768,
+    fakeip_entry_bytes=128,
+    rule_cache_steady=256 * KIB, rule_cache_full=512 * KIB,
+    traffic_cache_records=200, rule_bytes=150,
+    config_mb=2.0,
+    parse_copies=1, geosite_transient=0,
 )
 
 
@@ -170,17 +197,21 @@ def scenarios(c, baseline, profile_kb, ruleset_rules):
          8 * 2 * c["recv_chunk"]),
         ("TUN/UDP 队列均值", 128 * KIB),
         (f"UDP 会话 {daily_udp} 个状态", daily_udp * 4 * KIB),
-        ("DNS 缓存 256 条×~768B", 256 * 768),
-        ("Fake-IP 映射 256 条×~128B", 256 * 128),
+        (f"DNS 缓存 256 条×~{c['dns_entry_bytes']}B",
+         256 * c["dns_entry_bytes"]),
+        (f"Fake-IP 映射 256 条×~{c['fakeip_entry_bytes']}B",
+         256 * c["fakeip_entry_bytes"]),
         ("日志环 100 条×~256B", 100 * 256),
-        ("规则匹配/正则/脚本缓存", 256 * KIB),
-        ("请求记录缓存 50 条×~2KiB", 50 * 2048),
+        ("规则匹配/正则/脚本缓存", c["rule_cache_steady"]),
+        ("请求记录待写批（均 16 条×~2KiB；记录表"
+         "常驻份计入基线堆碎片）", 16 * 2048),
         ("QUIC 1 共享连接窗口在用（1/4 窗）",
          c["quic_window"] // 4),
     ]
     startup = [
         ("进程基线（不含配置常驻份）",
-         b - int(2.0 * MIB * baseline / 14.0)),
+         b - int(c["config_mb"] * MIB
+                 * baseline / BASELINE_AFTER_MB)),
         (f"配置文本×{c['parse_copies']} 份"
          "（前：自检+建引擎各一份；后：复用）",
          profile_kb * KIB * c["parse_copies"]),
@@ -190,8 +221,9 @@ def scenarios(c, baseline, profile_kb, ruleset_rules):
          "（后：mmap 逐行流式，约 0）",
          c["geosite_transient"]),
         ("规则集文本中间量（逐集释放，计 1MiB）", 1 * MIB),
-        (f"展开子规则 {ruleset_rules} 条×~150B 常驻",
-         ruleset_rules * 150),
+        (f"展开子规则 {ruleset_rules} 条"
+         f"×~{c['rule_bytes']}B 常驻",
+         ruleset_rules * c["rule_bytes"]),
         ("GeoIP/ASN mmap 触页（查询路径）", 512 * KIB),
         ("订阅节点合并中间量", 512 * KIB),
     ]
@@ -209,6 +241,8 @@ def scenarios(c, baseline, profile_kb, ruleset_rules):
         ("UDP 入+回队列", 2 * c["udp_pending"]),
         (f"QUIC 窗口 {c['quic_shared']} 共享连接×连接窗",
          c["quic_shared"] * c["quic_window"]),
+        (f"QUIC datagram 缓冲 {c['quic_shared']} 连接×收发",
+         c["quic_shared"] * c["datagram"]),
     ]
     full = conn_peak + [
         ("抓包积压+存储",
@@ -218,14 +252,20 @@ def scenarios(c, baseline, profile_kb, ruleset_rules):
         (f"脚本 2 会话×(body+{c['script_inflight']}×$httpClient)",
          2 * (c["script_http"]
               + c["script_inflight"] * c["script_http"])),
-        (f"DNS 缓存 {c['dns_entries']} 条×~768B",
-         c["dns_entries"] * 768),
-        (f"Fake-IP {c['fakeip']} 条×~128B", c["fakeip"] * 128),
+        (f"DNS 缓存 {c['dns_entries']} 条"
+         f"×~{c['dns_entry_bytes']}B",
+         c["dns_entries"] * c["dns_entry_bytes"]),
+        (f"Fake-IP {c['fakeip']} 条"
+         f"×~{c['fakeip_entry_bytes']}B",
+         c["fakeip"] * c["fakeip_entry_bytes"]),
         (f"日志环 {c['log_entries']} 条+待写批",
          c["log_entries"] * 256 + 256 * 256),
-        (f"请求记录待写 {c['traffic_pending']} 条×~4KiB+缓存",
-         c["traffic_pending"] * 4096 + 200 * 4096),
-        ("规则匹配/正则/脚本缓存打满", 512 * KIB),
+        (f"请求记录待写 {c['traffic_pending']} 条×~4KiB"
+         f"+常驻缓存 {c['traffic_cache_records']} 条",
+         c["traffic_pending"] * 4096
+         + c["traffic_cache_records"] * 4096),
+        ("规则匹配/正则/脚本缓存打满",
+         c["rule_cache_full"]),
     ]
     return {"常态（空闲+日常）": steady,
             "启动峰值": startup,
@@ -235,9 +275,10 @@ def scenarios(c, baseline, profile_kb, ruleset_rules):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--baseline-mb", type=float, default=14.0,
-                    help="进程基线 MiB（真机空载 footprint 校准）")
-    ap.add_argument("--steady-limit-mb", type=float, default=20.0)
+    ap.add_argument("--baseline-mb", type=float,
+                    default=BASELINE_AFTER_MB,
+                    help="收紧后进程基线 MiB（真机空载校准）")
+    ap.add_argument("--steady-limit-mb", type=float, default=15.0)
     ap.add_argument("--peak-limit-mb", type=float, default=50.0)
     ap.add_argument("--profile-kb", type=int, default=256)
     ap.add_argument("--ruleset-rules", type=int, default=20000)
@@ -247,16 +288,19 @@ def main():
 
     notes = []
     after = after_caps(notes)
-    print("基线拆分（占位估计，未真机校准）：")
-    scale = args.baseline_mb / 14.0
+    print("基线拆分（收紧后，占位估计，未真机校准）：")
+    scale = args.baseline_mb / BASELINE_AFTER_MB
     for name, mb in BASELINE_PARTS:
         print(f"  {mb * scale:5.2f} MiB  {name}")
     print(f"  {args.baseline_mb:5.2f} MiB  合计"
           "（--baseline-mb 可换真机空载实测）")
 
     totals = {}
-    for label, caps in [("收紧前", BEFORE), ("收紧后", after)]:
-        sc = scenarios(caps, args.baseline_mb,
+    for label, caps, baseline in [
+            ("收紧前", BEFORE,
+             args.baseline_mb + BASELINE_DELTA_MB),
+            ("收紧后", after, args.baseline_mb)]:
+        sc = scenarios(caps, baseline,
                        args.profile_kb, args.ruleset_rules)
         totals[label] = {}
         print(f"\n===== {label} =====")
@@ -286,6 +330,8 @@ def main():
             print("  -", n)
     print("\n口径：全开为各 caps 同时打满的理论叠加，"
           "实际由 MemoryBudget 分级降载在 20/30/40MB"
+          "（常态目标 15MB 与刹车点分开，真机基线"
+          "校准后再议是否下压刹车）"
           " 提前刹车（清缓存/关抓包/拒新连接）；"
           "NWConnection 内核缓冲、TLS 每连接状态、"
           "JSC 堆不在 caps 内，未计。真机以日志本"

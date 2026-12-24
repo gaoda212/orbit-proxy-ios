@@ -1840,10 +1840,11 @@ fn shared_resumption() -> rustls::client::Resumption {
 /// QUIC 接收窗口（Hy2/TUIC/TT-H3/MASQUE 共用）。
 ///
 /// quinn 默认流窗口 1.25MiB、连接窗口无上限（VarInt::MAX）：
-/// 高 RTT 下单流回程被 1.25MiB/RTT 封顶（200ms 约
-/// 50Mbps），多流时连接级缓冲又无总封顶。流窗口 4MiB
-/// （200ms 约 160Mbps）、连接窗口 16MiB 封顶合计缓冲，
-/// 窗口为信用额度非预分配，实际占用随消费速度差增长。
+/// 多流时连接级缓冲无总封顶，扩展内存下必须封顶。流窗口
+/// 256KiB、连接窗口 512KiB（约 2 条满速流并发；200ms RTT
+/// 下连接级回程上限约 20Mbps，换常态/峰值内存——窗口为
+/// 信用额度非预分配，实际占用随消费速度差增长，慢消费
+/// 时对端最多灌满 512KiB/连接）。
 pub(crate) fn apply_quic_windows(
     transport: &mut quinn::TransportConfig,
 ) {
@@ -1851,7 +1852,7 @@ pub(crate) fn apply_quic_windows(
         quinn::VarInt::from_u32(256 * 1024),
     );
     transport.receive_window(quinn::VarInt::from_u32(
-        1 * 1024 * 1024,
+        512 * 1024,
     ));
 }
 
@@ -1910,8 +1911,8 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
                 .unwrap(),
         ));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.datagram_receive_buffer_size(Some(256 * 1024));
-        transport.datagram_send_buffer_size(256 * 1024);
+        transport.datagram_receive_buffer_size(Some(128 * 1024));
+        transport.datagram_send_buffer_size(128 * 1024);
         apply_quic_windows(&mut transport);
         transport.max_concurrent_bidi_streams(64u32.into());
         transport.max_concurrent_uni_streams(64u32.into());
@@ -1954,8 +1955,8 @@ fn build_client_config(cfg: &NodeConfig) -> Result<quinn::ClientConfig, String> 
         quinn::IdleTimeout::try_from(Duration::from_secs(30)).unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    transport.datagram_receive_buffer_size(Some(256 * 1024));
-    transport.datagram_send_buffer_size(256 * 1024);
+    transport.datagram_receive_buffer_size(Some(128 * 1024));
+    transport.datagram_send_buffer_size(128 * 1024);
     apply_quic_windows(&mut transport);
     transport.max_concurrent_bidi_streams(64u32.into());
     transport.max_concurrent_uni_streams(64u32.into());

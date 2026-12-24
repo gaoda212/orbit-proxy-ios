@@ -1,6 +1,9 @@
 import Foundation
 
-/// 全局内存预算（硬指标：常态 ≤20MB、峰值 ≤50MB）。
+/// 全局内存预算（硬指标：常态目标 ≤15MB、峰值 ≤50MB；
+/// 分级刹车点仍为 20/30/40MB——真机基线未校准前
+/// 不把 elevated 刹车压到 15MB，避免基线偏高时
+/// 常态误触发降载拒连）。
 ///
 /// 此前各入口（本地代理 256 / SOCKS5 128 / MTProto 128 /
 /// TUN 内核 192）各自封顶，叠加理论连接数远超扩展上限，
@@ -63,16 +66,21 @@ public enum MemoryBudget {
         }
     }
 
-    /// 常态目标上限（MB）：日常使用应控制在此内。
-    public static let steadyTargetMB = 20.0
+    /// 常态目标上限（MB）：日常使用应控制在此内
+    /// （估算口径，见 scripts/memory_peak_estimate.py）。
+    public static let steadyTargetMB = 15.0
     /// 峰值硬上限（MB）：Packet Tunnel 约 50MB jetsam 线。
     public static let hardLimitMB = 50.0
+
+    /// elevated 刹车点（MB）：与常态目标分开，真机
+    /// 基线校准前保持 20MB 不误触发降载（见类注释）。
+    public static let elevatedBrakeMB = 20.0
 
     /// 纯函数分级（单测覆盖边界）。
     public static func tier(forFootprintMB mb: Double) -> Tier {
         if mb >= 40 { return .critical }
         if mb >= 30 { return .high }
-        if mb >= steadyTargetMB { return .elevated }
+        if mb >= elevatedBrakeMB { return .elevated }
         return .normal
     }
 

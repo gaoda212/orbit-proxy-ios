@@ -427,11 +427,36 @@ public enum LatencyTester {
         write(current)
     }
 
+    /// 解码缓存（updatedAt 时间戳 -> 表）：首页
+    /// 2 秒轮询 + Live Activity 30 秒刷新此前每轮
+    /// 整表 JSON 解码（节点多时上千条），测速结果
+    /// 分钟级才变一次。write 先写数据后写时间戳，
+    /// 见到新时间戳即数据已就绪；时间戳未变回
+    /// 缓存，只剩一次 defaults double 读取。
+    private static let loadCacheLock = NSLock()
+    private static var loadCache:
+        (updatedAt: Double, value: [String: Int])?
+
     /// 读取共享延迟表；无数据或解码失败返回空表。
     public static func loadLatencies() -> [String: Int] {
+        let updatedAt = defaults?.object(forKey: updatedAtKey)
+            as? Double
+        if let updatedAt {
+            loadCacheLock.lock()
+            let cached = loadCache
+            loadCacheLock.unlock()
+            if let cached, cached.updatedAt == updatedAt {
+                return cached.value
+            }
+        }
         guard let data = defaults?.data(forKey: latenciesKey),
               let value = try? JSONDecoder().decode([String: Int].self, from: data) else {
             return [:]
+        }
+        if let updatedAt {
+            loadCacheLock.lock()
+            loadCache = (updatedAt, value)
+            loadCacheLock.unlock()
         }
         return value
     }
@@ -454,12 +479,20 @@ public enum LatencyTester {
             defaults?.removeObject(forKey: latenciesKey)
             defaults?.removeObject(forKey: updatedAtKey)
         }
+        loadCacheLock.lock()
+        loadCache = nil
+        loadCacheLock.unlock()
     }
 
     private static func write(_ latencies: [String: Int]) {
         guard let defaults, let data = try? JSONEncoder().encode(latencies) else { return }
         defaults.set(data, forKey: latenciesKey)
-        defaults.set(Date().timeIntervalSince1970, forKey: updatedAtKey)
+        let now = Date().timeIntervalSince1970
+        defaults.set(now, forKey: updatedAtKey)
+        // 本进程刚写的表直接入缓存，免下轮自解码。
+        loadCacheLock.lock()
+        loadCache = (now, latencies)
+        loadCacheLock.unlock()
     }
 }
 

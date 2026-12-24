@@ -180,6 +180,18 @@ public enum RemoteResources {
     /// - 域名,策略 形式（无类型列）：按 DOMAIN-SUFFIX，策略忽略；
     /// - Clash payload 的 "- 'DOMAIN-SUFFIX,example.com'" 形式亦可。
     /// FINAL 与未知类型行跳过；重复子规则去重。
+    /// 压实数组容量：append 增长的容量可达条数近 2 倍，
+    /// Rule 结构体 80B 量级，大规则集常驻浪费可达 MB 级。
+    /// 容量超出条数 1/4 时按条数重建精确容量副本。
+    static func compacted(_ rules: [Rule]) -> [Rule] {
+        guard rules.capacity > rules.count + rules.count / 4
+        else { return rules }
+        var out: [Rule] = []
+        out.reserveCapacity(rules.count)
+        out.append(contentsOf: rules)
+        return out
+    }
+
     public static func parseRuleSet(text: String, isDomainSet: Bool) -> [Rule] {
         // DOMAIN-SET 纯域名行精确匹配、前导点后缀匹配
         // （手册）；RULE-SET 纯域名行兼容后缀语义。
@@ -335,7 +347,7 @@ public enum RemoteResources {
             }
             // 其余垃圾行跳过。
         }
-        return rules
+        return compacted(rules)
     }
 
     /// 规则类型归一（含别名）；不支持的类型返回 nil。
@@ -526,7 +538,7 @@ public enum RemoteResources {
     /// geosite 全文约 3.8MB 文本、11.5 万条，单名单通常数千条。
     public static func builtinRuleSet(named value: String) -> [Rule]? {
         if let rules = BuiltinRulesets.rules(named: value) {
-            return rules
+            return compacted(rules)
         }
         let name = value.uppercased()
         if name == "LAN" { return lanRules }
@@ -606,7 +618,7 @@ public enum RemoteResources {
             rules.append(Rule(type: type, value: normalized, policy: "",
                               raw: ""))
         }
-        return found ? rules : nil
+        return found ? compacted(rules) : nil
     }
 
     /// 解析 dnsmasq-china-list 的 server=/<域名>/<DNS> 行，
@@ -633,7 +645,7 @@ public enum RemoteResources {
             rules.append(Rule(type: "DOMAIN-SUFFIX", value: domain,
                               policy: "", raw: ""))
         }
-        return rules
+        return compacted(rules)
     }
 
     /// mmap 逐行序列：文件以 .mappedIfSafe 映射，
@@ -692,10 +704,11 @@ public enum RemoteResources {
     }
 
     /// 订阅原文解析备忘：App 预览每次编辑重算合并、
-    /// Tunnel 每次重载都走这里，原文未变不重复读盘
-    /// 解析（大订阅数千节点）。以缓存文件大小+修改
-    /// 时间为戳（store 原子写会更新 mtime）；最多
-    /// 8 份、单份超 20000 节点不缓存，内存有界。
+    /// 原文未变不重复读盘解析（大订阅数千节点）；
+    /// Tunnel 侧 applyCached 后即清（见 applyCached）。
+    /// 以缓存文件大小+修改时间为戳（store 原子写会
+    /// 更新 mtime）；最多 2 份、单份超 20000 节点
+    /// 不缓存，内存有界。
     private static var parsedSubscriptionCache:
         [String: (stamp: String, nodes: [ProxyNode])] = [:]
     private static let parsedSubscriptionCacheLimit = 2
@@ -746,6 +759,7 @@ public enum RemoteResources {
         lock.lock()
         parsedSubscriptionCache.removeAll()
         lock.unlock()
+        SubscriptionScriptTransform.clearCache()
     }
 
     /// 从缓存读出各 policy-path 的订阅节点，key 为 policy-path URL。
@@ -956,6 +970,13 @@ public enum RemoteResources {
         let merged = mergedProfileWithCachedSubscriptions(
             profile: profile, directory: directory)
         engine.update(profile: merged)
+        // 隧道扩展内不保留订阅解析备忘：节点已合并进
+        // 引擎 profile，备忘是整份重复驻留（大订阅
+        // 数千节点）；下次重载按需重解析。App 预览
+        // 频繁重算，保留备忘换响应速度。
+        if ScriptEngine.isExtensionProcess {
+            clearParsedCache()
+        }
         return merged
     }
 

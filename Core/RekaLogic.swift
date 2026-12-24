@@ -388,6 +388,102 @@ public enum MITMSafety {
         lines.append("skip-server-cert-verify = false")
         return lines.joined(separator: "\n")
     }
+
+    /// 把安全默认合并进现有配置文本：已有 [MITM] 段
+    /// 时就地更新 enable/hostname/capture-body/
+    /// skip-server-cert-verify 四键，保留 ca-p12、
+    /// hostname-disabled 等其它键与注释，不再文末
+    /// 追加第二个 [MITM] 段让用户手动合并（双段时
+    /// 后段 hostname 覆盖前段、证书键散落两处，
+    /// 极易改错）。重复 [MITM] 段中的四键一并清掉
+    /// 防后段覆盖，其余键原样保留。无 [MITM] 段
+    /// 时文末追加整段。纯函数，单测覆盖。
+    public static func applySafeDefaults(
+        to text: String, whitelist: [String]) -> String {
+        let hosts = whitelist.filter { !isSensitive(host: $0) }
+        let safeEntries: [(key: String, line: String)] = [
+            ("enable", "enable = true"),
+            ("hostname",
+             "hostname = " + hosts.joined(separator: ", ")),
+            ("capture-body", "capture-body = false"),
+            ("skip-server-cert-verify",
+             "skip-server-cert-verify = false"),
+        ]
+        let safeKeys = Set(safeEntries.map(\.key))
+        var lines = text.components(separatedBy: "\n")
+        func sectionName(of line: String) -> String? {
+            let trimmed = line.trimmingCharacters(
+                in: .whitespaces)
+            guard trimmed.hasPrefix("["),
+                  let close = trimmed.firstIndex(of: "]")
+            else { return nil }
+            return trimmed[trimmed.index(after: trimmed.startIndex)
+                           ..<close]
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+        }
+        func activeKey(of line: String) -> String? {
+            let trimmed = line.trimmingCharacters(
+                in: .whitespaces)
+            guard !trimmed.hasPrefix("#"),
+                  !trimmed.hasPrefix(";"),
+                  let eq = trimmed.firstIndex(of: "=")
+            else { return nil }
+            return trimmed[..<eq]
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+        }
+        // 找全部 [MITM] 段头下标。
+        let mitmHeaders = lines.indices.filter {
+            sectionName(of: lines[$0]) == "mitm"
+        }
+        guard !mitmHeaders.isEmpty else {
+            let base = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            let section = safeSectionText(whitelist: whitelist)
+            return base.isEmpty ? section + "\n"
+                : base + "\n\n" + section + "\n"
+        }
+        // 逐行重建：首个 MITM 段内四键首现替换、余者
+        // 删除；后续 MITM 段四键全删；其它行原样。
+        var result: [String] = []
+        var currentSection: String?
+        var mitmSeen = 0
+        var replaced: Set<String> = []
+        for line in lines {
+            if let name = sectionName(of: line) {
+                currentSection = name
+                if name == "mitm" { mitmSeen += 1 }
+                result.append(line)
+                continue
+            }
+            if currentSection == "mitm",
+               let key = activeKey(of: line),
+               safeKeys.contains(key) {
+                if mitmSeen == 1, !replaced.contains(key),
+                   let entry = safeEntries.first(
+                       where: { $0.key == key }) {
+                    result.append(entry.line)
+                    replaced.insert(key)
+                }
+                continue
+            }
+            result.append(line)
+        }
+        lines = result
+        // 首个 MITM 段缺失的键紧跟段头插入（保序）。
+        let missing = safeEntries.filter {
+            !replaced.contains($0.key)
+        }
+        if !missing.isEmpty,
+           let headerIndex = lines.indices.first(where: {
+               sectionName(of: lines[$0]) == "mitm"
+           }) {
+            lines.insert(contentsOf: missing.map(\.line),
+                         at: headerIndex + 1)
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 // MARK: - QX / Loon 模块转换

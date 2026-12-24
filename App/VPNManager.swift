@@ -181,6 +181,18 @@ final class VPNManager: ObservableObject {
                     "还没有配置：先在「配置」页添加配置"
                     + "或导入订阅，再开启连接。"])
         }
+        // 占位配置（无节点起始文本/未改动的示例配置）
+        // 不启动隧道：示例节点全是 example.com 假地址，
+        // 启动后只会静默走不通。首页引导态已藏电源钮，
+        // 这里拦快捷指令/小组件等其它入口，原因如实
+        // 回到首页横幅与日志。模块/叠加层合并后文本
+        // 不再与占位原文相等，不误伤。
+        guard !SampleProfile.isPlaceholder(text) else {
+            throw NSError(domain: "OrbitVPN", code: 5,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "还没有真实节点：先在首页点「添加配置」"
+                    + "或「订阅导入」加一份配置，再开启连接。"])
+        }
         let result = SurgeParser.parse(text)
         let errors = result.issues.filter { $0.level == .error }
         OrbitLog.feedback(.connection,
@@ -497,6 +509,9 @@ extension VPNManager {
                 }
             }
         }
+        // 速率刷新不要求准点：tolerance 让系统
+        // 合并唤醒省电（30 秒周期容忍 ±5 秒）。
+        timer.tolerance = 5
         RunLoop.main.add(timer, forMode: .common)
         liveActivityTimer = timer
     }

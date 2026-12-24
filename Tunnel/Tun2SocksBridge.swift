@@ -311,8 +311,10 @@ final class Tun2SocksBridge: @unchecked Sendable {
     /// 无流量且无连接时不打，避免空闲刷日志。
     private func startStatsTimerLocked() {
         let timer = DispatchSource.makeTimerSource(queue: queue)
+        // 统计采样不要求准点：leeway 合并唤醒省电。
         timer.schedule(deadline: .now() + .seconds(60),
-                       repeating: .seconds(60))
+                       repeating: .seconds(60),
+                       leeway: .seconds(10))
         timer.setEventHandler { [weak self] in
             guard let self, self.running, let kernel = self.kernel
             else { return }
@@ -904,7 +906,7 @@ final class TunConnection: ByteStream, @unchecked Sendable {
     /// 入站积压超此值暂停内核读事件（窗口关闭背压），排空到低水位恢复。
     /// 32KB/连接：256 连接全积压上限约 8MB，与内核缓冲叠加后
     /// 仍在 Tunnel 约 50MB 限额内留有余量（此前 128KB 全积压约 32MB）。
-    private static let pauseThreshold = 16 * 1024
+    private static let pauseThreshold = 8 * 1024
     private static let resumeThreshold = 8 * 1024
     /// receive 合并交付上限：多块小数据合并为一次上游 send，
     /// 减少 TLS 记录/队列块数量；单块时零拷贝原样交付。

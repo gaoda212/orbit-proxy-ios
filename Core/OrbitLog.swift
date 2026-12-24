@@ -113,7 +113,7 @@ public enum OrbitLog {
     }
 
     private static let maxFileBytes = 1024 * 1024
-    private static let maxMemoryEntries = 300
+    private static let maxMemoryEntries = 200
     private static let lock = NSLock()
     private static var memoryRing: [Entry] = []
     /// 落盘串行队列：文件句柄/字节计数/编码器只在此队列
@@ -147,6 +147,13 @@ public enum OrbitLog {
     /// debug。error 恒记录。
     public static func log(_ level: Level, _ category: Category,
                            _ message: @autoclosure () -> String) {
+        // 级别过滤必须在求值 autoclosure 之前：此前先
+        // message() 构造插值字符串再进私有 log 过滤，
+        // 默认 loglevel=notify 下每条 debug（每 DNS
+        // 查询/每 MITM 请求/每连接）都白拼一遍字符串。
+        guard level == .error
+                || level.severity >= minimumLevel.severity
+        else { return }
         log(level, category, message(), force: false)
     }
 
@@ -170,10 +177,10 @@ public enum OrbitLog {
         lock.lock()
         memoryRing.append(entry)
         if memoryRing.count > maxMemoryEntries {
-            // 摊销修剪：一次多删 200 条，避免满环后每条
-            // removeFirst(1) 的 O(n) 搬移（1000 条结构体）。
+            // 摊销修剪：一次删到上限一半，避免满环后
+            // 每条 removeFirst(1) 的 O(n) 搬移。
             memoryRing.removeFirst(
-                memoryRing.count - maxMemoryEntries + 200)
+                memoryRing.count - maxMemoryEntries / 2)
         }
         lock.unlock()
         guard force
@@ -213,7 +220,8 @@ public enum OrbitLog {
     private static func flushPendingLocked() {
         lock.lock()
         let batch = pendingFileEntries
-        pendingFileEntries.removeAll(keepingCapacity: true)
+        // 突发批次的容量不常驻（曾达 1000 条量级）。
+        pendingFileEntries.removeAll()
         lock.unlock()
         guard !batch.isEmpty else { return }
         for entry in batch where entry.level != .error {
@@ -351,11 +359,40 @@ public enum OrbitLog {
 
     // MARK: - 读取 / 清空 / 导出
 
+    /// loadEntries 文件戳缓存（limit -> (戳, 结果)）：
+    /// 日志页 3 秒/工具页 5 秒/诊断页 10 秒轮询此前
+    /// 每轮整文件读（≤1MB）+ 逐行 JSON 解码 500~2000
+    /// 条，无新日志时纯浪费。文件大小+修改时间未变
+    /// 直接回缓存，只剩一次 stat。flush 先落盘保证
+    /// 本进程新日志反映在戳里；他进程在 stat 与返回
+    /// 间追加的条目下一轮轮询可见（与读后追加同级
+    /// 的既有竞态）。clear 时显式失效。
+    private static var loadCache:
+        [Int: (stamp: String, entries: [Entry])] = [:]
+
+    private static func fileStamp(_ url: URL) -> String {
+        guard let attrs = try? FileManager.default
+                .attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int,
+              let modified = attrs[.modificationDate] as? Date
+        else { return "-1" }
+        return "\(size)@\(modified.timeIntervalSince1970)"
+    }
+
     /// 读取共享日志（最新在前），最多 limit 条。
     public static func loadEntries(limit: Int = 2000) -> [Entry] {
         flush()   // 读己之写：待写批先落盘
-        guard let url = logURL,
-              let data = SharedFileCoordinator.withLock({
+        guard let url = logURL else { return memoryEntries() }
+        let stamp = fileStamp(url)
+        if stamp != "-1" {
+            lock.lock()
+            let cached = loadCache[limit]
+            lock.unlock()
+            if let cached, cached.stamp == stamp {
+                return cached.entries
+            }
+        }
+        guard let data = SharedFileCoordinator.withLock({
                   SharedFileCoordinator.read(url)
               }),
               let text = String(data: data, encoding: .utf8)
@@ -368,7 +405,19 @@ public enum OrbitLog {
                 entries.append(entry)
             }
         }
-        return entries.reversed()
+        let result = Array(entries.reversed())
+        if stamp != "-1" {
+            lock.lock()
+            // limit 种类很少（500/2000/5000），封顶防
+            // 异常调用方以多 limit 撑大缓存。
+            if loadCache.count >= 4,
+               loadCache[limit] == nil {
+                loadCache.removeAll()
+            }
+            loadCache[limit] = (stamp, result)
+            lock.unlock()
+        }
+        return result
     }
 
     /// 内存压力修剪：内存环只留最近 100 条、待写批
@@ -392,6 +441,7 @@ public enum OrbitLog {
         lock.lock()
         memoryRing.removeAll()
         pendingFileEntries.removeAll()
+        loadCache.removeAll()
         lock.unlock()
         // 关常驻句柄再删文件，否则后续 append 写进
         // 已 unlink 的旧 inode 静默丢失。
@@ -510,15 +560,28 @@ public enum OrbitLog {
                 || message.contains("?")
                 || message.contains(" ") else { return message }
         var result = message
-        result = replacePattern(
-            in: result, regex: headerRegex,
-            template: "$1•••")
-        result = replacePattern(
-            in: result, regex: sensitiveKeyRegex,
-            template: "$1•••")
-        result = replacePattern(
-            in: result, regex: bearerRegex,
-            template: "$1•••")
+        // 逐模式守卫：stringByReplacingMatches 无命中
+        // 也整串拷贝一遍，此前每条日志固定跑 3 条正则
+        // + 3 次拷贝。各模式的必要条件不满足时不可能
+        // 命中，直接跳过（语义不变）。
+        if result.contains(":") {
+            result = replacePattern(
+                in: result, regex: headerRegex,
+                template: "$1•••")
+        }
+        if result.contains("=") || result.contains(":") {
+            result = replacePattern(
+                in: result, regex: sensitiveKeyRegex,
+                template: "$1•••")
+        }
+        if result.range(of: "bearer",
+                        options: .caseInsensitive) != nil
+            || result.range(of: "basic",
+                            options: .caseInsensitive) != nil {
+            result = replacePattern(
+                in: result, regex: bearerRegex,
+                template: "$1•••")
+        }
         // URL query 打码：https://host/path?token=xxx -> ?•••
         if result.contains("?") {
             result = replacePattern(

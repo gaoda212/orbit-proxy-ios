@@ -1272,6 +1272,45 @@ public struct PendingImport: Codable, Identifiable, Equatable {
 
 /// 内置示例配置（与 example.conf 一致；节点均为占位地址，不含真实凭据）。
 public enum SampleProfile {
+    /// 首次启动/新建配置的起始文本：故意不含任何节点。
+    /// 此前默认塞示例占位节点（hk.example.com 等），
+    /// 首页/配置/策略三处空状态引导永远不触发，新用户
+    /// 第一眼看到的是可点连接的假节点、连上也走不通。
+    /// 无节点时三处空状态一级给出添加/导入入口；示例
+    /// 配置只在用户明确「恢复示例配置」时才写入。
+    public static let starterText = """
+    [General]
+    loglevel = notify
+    dns-server = 223.5.5.5, 8.8.8.8
+
+    [Proxy]
+    # 还没有节点：在首页或「配置」页点「添加配置」
+    # 导入订阅/配置文件，或在「策略」页手动新增节点。
+
+    [Proxy Group]
+    Proxy = select, DIRECT
+
+    [Rule]
+    DOMAIN-SUFFIX,local,DIRECT
+    IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+    IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+    FINAL,Proxy
+    """
+
+    /// 是否为占位配置（起始文本或未改动的示例配置）：
+    /// 旧版本首次启动写入的示例配置也算占位——其中
+    /// 节点全是 example.com 假地址，连接前应拦下并
+    /// 引导添加真实配置，而不是启动隧道后静默走不通。
+    /// 用户只要改过任一行即不再判定为占位。
+    public static func isPlaceholder(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return trimmed == starterText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            || trimmed == Self.text
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public static let text = """
     [General]
     loglevel = notify

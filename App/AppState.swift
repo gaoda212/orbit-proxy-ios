@@ -204,7 +204,7 @@ final class AppState: ObservableObject {
     let scriptScheduler = ScriptScheduler()
 
     /// 损坏配置恢复来源：优先同配置最新可用快照，
-    /// 其次任意配置快照，最后内置示例。
+    /// 其次任意配置快照，最后空白起始配置。
     private static func recoveredProfileText(
         corruptText: String, snapshots: [ProfileSnapshot],
         profileID: String
@@ -224,7 +224,7 @@ final class AppState: ObservableObject {
             return (snapshot.text,
                     "快照「\(snapshot.label)」")
         }
-        return (SampleProfile.text, "内置示例配置")
+        return (SampleProfile.starterText, "空白起始配置")
     }
 
     init() {
@@ -232,6 +232,8 @@ final class AppState: ObservableObject {
         // 占位启动绝不覆盖）/损坏（隔离备份后用
         // 快照或示例恢复）/为空（首次启动用示例）/
         // 正常。任何路径都不因损坏 JSON/文本闪退。
+        // 首次/恢复默认均为无节点起始配置，空状态引导
+        // 才能触发（示例占位节点会冒充可用节点）。
         let libraryResult =
             SharedConfig.loadProfileLibraryWithOutcome()
         let snapshotsResult =
@@ -241,10 +243,10 @@ final class AppState: ObservableObject {
         if libraryResult.outcome == .temporarilyUnavailable {
             storageTemporarilyUnavailable = true
             library = ProfileLibrary(
-                singleName: "默认配置", text: SampleProfile.text)
-            profileText = SampleProfile.text
+                singleName: "默认配置", text: SampleProfile.starterText)
+            profileText = SampleProfile.starterText
             recoveryNote = "数据密钥暂不可用"
-                + "（设备未首次解锁？），已用示例配置占位"
+                + "（设备未首次解锁？），已用空白起始配置占位"
                 + "启动且未覆盖原配置；解锁后重启 App 恢复。"
         } else if let existing = libraryResult.library,
                   let active = existing.active {
@@ -285,10 +287,10 @@ final class AppState: ObservableObject {
                 storageTemporarilyUnavailable = true
                 library = ProfileLibrary(
                     singleName: "默认配置",
-                    text: SampleProfile.text)
-                profileText = SampleProfile.text
+                    text: SampleProfile.starterText)
+                profileText = SampleProfile.starterText
                 recoveryNote = "数据密钥暂不可用"
-                    + "（设备未首次解锁？），已用示例配置"
+                    + "（设备未首次解锁？），已用空白起始配置"
                     + "占位启动且未覆盖原配置；"
                     + "解锁后重启 App 恢复。"
             } else if let saved = textResult.text,
@@ -541,7 +543,7 @@ final class AppState: ObservableObject {
     }
 
     func createProfile(name: String) {
-        createProfile(name: name, text: SampleProfile.text)
+        createProfile(name: name, text: SampleProfile.starterText)
     }
 
     /// 懒人模板一键生成：以模板文本新建配置并切换。
@@ -1383,7 +1385,12 @@ final class AppState: ObservableObject {
             // （订阅原文是 URI/base64，行号以生成后
             // 配置为准）；合并只拦新引入的错误，
             // 新配置全文校验。错误不写入。
-            if merge {
+            // 当前是占位配置（起始/示例）时即使选了
+            // 合并也按新配置生成：合并只加节点与新组、
+            // 不改规则，FINAL 仍指向只含 DIRECT 的
+            // 起始组，导入完连上还是直连，新用户无从
+            // 知道还要手动改 FINAL。
+            if merge, !SampleProfile.isPlaceholder(profileText) {
                 let result = SubscriptionImport.mergeProfileText(
                     existing: profileText, nodes: nodes,
                     subscriptionURL: trimmed)
@@ -1415,7 +1422,8 @@ final class AppState: ObservableObject {
                 log("订阅导入（新配置）：\(nodes.count) 个节点")
                 return gate.appendingWarnings(
                     to: "已生成新配置：\(nodes.count) 个节点，"
-                    + "策略组 Subscription / Auto，FINAL 走 Subscription。")
+                    + "策略组 Subscription / Auto，FINAL 走 Subscription。"
+                    + "回首页点电源即可连接。")
             }
         } catch {
             log("订阅导入失败：\(error.localizedDescription)")
@@ -1499,6 +1507,8 @@ final class AppState: ObservableObject {
                 + "vmess:// hysteria2:// tuic:// snell:// 等分享链接，"
                 + "也可粘贴整段订阅内容。"
         }
+        let wasPlaceholderOrEmpty = profile.proxies.isEmpty
+            || SampleProfile.isPlaceholder(profileText)
         var used = Set(profile.proxies.map(\.name)
                        + profile.groups.map(\.name)
                        + ["DIRECT", "REJECT"])
@@ -1564,6 +1574,15 @@ final class AppState: ObservableObject {
         }
         if let error = applyEditedText(newText, action: "导入节点") {
             return error
+        }
+        // 此前无真实节点（起始/占位配置）时自动选中
+        // 首个导入节点：起始组默认选择是 DIRECT，
+        // 不选的话导入完连上仍是直连。已有节点时
+        // 不动用户当前选择。
+        if wasPlaceholderOrEmpty, let first = renamed.first {
+            let groupName = profile.groups.first(
+                where: { $0.kind == .select })?.name ?? "Proxy"
+            select(group: groupName, member: first.name)
         }
         // 结果文案限长：上千节点时不拼超长字符串。
         let preview = renamed.prefix(20).map(\.name)

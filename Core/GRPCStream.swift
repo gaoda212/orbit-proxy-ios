@@ -481,6 +481,27 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
     // 发送状态
     private let sendMutex = AsyncMutex()
     private var pendingSend = Data()       // 已帧化、待窗口的 DATA 载荷
+    /// pendingSend 已消费偏移：逐帧 dropFirst 整表
+    /// 拷贝（64KB 载荷按 16KB 帧发要多拷约 1.5 倍），
+    /// 改偏移推进、消费完或攒够 64KB 才压实。
+    /// 以下 pendingSend* 均须在 lock 内访问。
+    private var pendingSendOffset = 0
+    private var pendingSendCount: Int {
+        pendingSend.count - pendingSendOffset
+    }
+    private func takePendingSendLocked(_ count: Int) -> Data {
+        let out = Data(pendingSend[
+            pendingSendOffset..<(pendingSendOffset + count)])
+        pendingSendOffset += count
+        if pendingSendOffset == pendingSend.count {
+            pendingSend = Data()
+            pendingSendOffset = 0
+        } else if pendingSendOffset >= 64 * 1024 {
+            pendingSend = Data(pendingSend[pendingSendOffset...])
+            pendingSendOffset = 0
+        }
+        return out
+    }
     private var sendWindowConnection = 65535
     private var sendWindowStream = 65535
     private var peerMaxFrameSize = 16384
@@ -796,10 +817,9 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
         while true {
             let chunk = withStateLock { () -> Data? in
                 let allowed = min(sendWindowConnection, sendWindowStream,
-                                  peerMaxFrameSize, pendingSend.count)
+                                  peerMaxFrameSize, pendingSendCount)
                 guard allowed > 0 else { return nil }
-                let out = Data(pendingSend.prefix(allowed))
-                pendingSend = Data(pendingSend.dropFirst(allowed))
+                let out = takePendingSendLocked(allowed)
                 sendWindowConnection -= allowed
                 sendWindowStream -= allowed
                 return out
@@ -810,7 +830,7 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
                     payload: chunk))
                 continue
             }
-            let done: Bool = withStateLock { pendingSend.isEmpty }
+            let done: Bool = withStateLock { pendingSendCount == 0 }
             if done { return }
             // 等窗口更新或终止
             try await withCheckedThrowingContinuation {
@@ -821,7 +841,7 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
                         return .failure(Upstream.UpstreamError
                             .handshakeFailed("gRPC 流已取消"))
                     }
-                    if pendingSend.isEmpty { return .success(()) }
+                    if pendingSendCount == 0 { return .success(()) }
                     if min(sendWindowConnection, sendWindowStream) > 0 {
                         return .success(())
                     }
@@ -846,16 +866,15 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
             // pendingSend 清空或终止——closeWrite 调用方不在热路径）。
             while true {
                 let state: (pending: Int, terminal: Bool) = withStateLock {
-                    (pendingSend.count, terminalError != nil || cancelled)
+                    (pendingSendCount, terminalError != nil || cancelled)
                 }
                 if state.pending == 0 || state.terminal { break }
                 // 主动推进一次 flush（不等待）
                 let chunk = withStateLock { () -> Data? in
                     let allowed = min(sendWindowConnection, sendWindowStream,
-                                      peerMaxFrameSize, pendingSend.count)
+                                      peerMaxFrameSize, pendingSendCount)
                     guard allowed > 0 else { return nil }
-                    let out = Data(pendingSend.prefix(allowed))
-                    pendingSend = Data(pendingSend.dropFirst(allowed))
+                    let out = takePendingSendLocked(allowed)
                     sendWindowConnection -= allowed
                     sendWindowStream -= allowed
                     return out
@@ -961,7 +980,7 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
                             .handshakeFailed("gRPC 流已取消")))
                     }
                     sendWaiters = []
-                } else if pendingSend.isEmpty
+                } else if pendingSendCount == 0
                     || min(sendWindowConnection, sendWindowStream) > 0 {
                     sendActions = sendWaiters.map { ($0, .success(())) }
                     sendWaiters = []

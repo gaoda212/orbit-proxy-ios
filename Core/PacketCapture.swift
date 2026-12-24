@@ -743,6 +743,28 @@ public enum PacketCaptureStore {
 public final class PacketTap {
     public static let shared = PacketTap()
 
+    /// 当前是否在观察（统计页打开或抓包开启）。
+    /// 包泵据此在关闭时整批跳过抓包定序登记，
+    /// 不再每批加锁拷贝数组 + 投递队列只为在
+    /// observe 里发现关闭（此前注释称零成本，
+    /// 实为每批两次 dispatch + 数组拷贝）。
+    public var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return active
+    }
+
+    /// tick 间隔：观察/抓包中 1 秒（快照速率与
+    /// 导出请求时效）；空闲（隧道常开但无人看、
+    /// 未抓包，这是绝大部分时间）3 秒，唤醒
+    /// 3600 次/小时 -> 1200 次/小时。打开统计页
+    /// 后至多 3 秒开始发布快照（心跳窗口 5 秒、
+    /// 页面每秒刷新，仍在新鲜阈值内）；开启抓包
+    /// 至多 3 秒开始记录。
+    static func tickInterval(active: Bool) -> TimeInterval {
+        active ? 1 : 3
+    }
+
     private let lock = NSLock()
     private let meter = LiveTrafficMeter()
     private let ring = PacketCaptureRing(
@@ -765,6 +787,8 @@ public final class PacketTap {
     private var cachedRegex: NSRegularExpression?
 
     private var timer: DispatchSourceTimer?
+    /// 当前 tick 间隔（lock 保护；变化时才重排定时器）。
+    private var currentTickInterval: TimeInterval = 1
     private let timerQueue = DispatchQueue(
         label: "com.example.orbit.packet-tap",
         qos: .utility)
@@ -908,15 +932,35 @@ public final class PacketTap {
         let source = DispatchSource.makeTimerSource(
             queue: timerQueue)
         source.schedule(deadline: .now() + 1,
-                        repeating: 1)
+                        repeating: 1,
+                        leeway: .milliseconds(100))
         source.setEventHandler { [weak self] in
             self?.tick()
         }
         lock.lock()
         timer?.cancel()
         timer = source
+        currentTickInterval = 1
         lock.unlock()
         source.resume()
+    }
+
+    /// 按活跃状态调整 tick 间隔（仅变化时重排；
+    /// leeway 让系统合并唤醒，空闲档更宽松）。
+    private func adjustTickInterval(active: Bool) {
+        let interval = Self.tickInterval(active: active)
+        lock.lock()
+        guard interval != currentTickInterval,
+              let timer else {
+            lock.unlock()
+            return
+        }
+        currentTickInterval = interval
+        lock.unlock()
+        timer.schedule(
+            deadline: .now() + interval,
+            repeating: interval,
+            leeway: active ? .milliseconds(100) : .seconds(1))
     }
 
     private func stopTimer() {
@@ -947,8 +991,14 @@ public final class PacketTap {
         let featureEnabled = defaults?.object(
             forKey: PacketCaptureKeys.featureCapture)
             as? Bool ?? true
-        let newFilters = CaptureFilterSettings.load(
-            defaults: defaults)
+        // 空闲（无人看、未抓包）不读过滤设置（5 个
+        // defaults 键含两个数组）：filters 只在
+        // recording 时用，而 recording 蕴含 enabled，
+        // 激活那一 tick 会先加载再置 active。
+        let newFilters: CaptureFilterSettings? =
+            (watching || newEnabled)
+            ? CaptureFilterSettings.load(defaults: defaults)
+            : nil
         let exportRequest = defaults?.double(
             forKey: PacketCaptureKeys.exportRequestedAt)
             ?? 0
@@ -958,7 +1008,7 @@ public final class PacketTap {
         let wasRecording = recording
         enabled = newEnabled
         featureCaptureEnabled = featureEnabled
-        filters = newFilters
+        if let newFilters { filters = newFilters }
         if newMaxMiB != maxMiB {
             maxMiB = newMaxMiB
             ring.setMaxBytes(newMaxMiB * 1024 * 1024)
@@ -997,7 +1047,15 @@ public final class PacketTap {
             PacketCaptureStore.saveSnapshot(
                 meter.snapshot(now: now))
         }
-        publishStatus()
+        // 空闲且状态无转换时不发布（publishStatus
+        // 虽去重写文件，每 tick 仍取环统计 + 拼
+        // 比较键字符串）；激活/停抓/导出后照常发，
+        // 页面打开（watching）即 active 不受影响。
+        if isActive || wasActive
+            || shouldExportOnStop || shouldExportOnRequest {
+            publishStatus()
+        }
+        adjustTickInterval(active: isActive)
     }
 
     private func exportPcap() {

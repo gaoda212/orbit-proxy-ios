@@ -30,6 +30,77 @@ final class RekaLogicTests: XCTestCase {
         XCTAssertFalse(text.contains("pay.bank.com"))
         XCTAssertTrue(text.contains("capture-body = false"))
     }
+    func testStarterProfileHasNoPlaceholderNodes() {
+        // 首次启动/新建配置默认无节点，空状态引导
+        // 才能触发；示例占位节点不得冒充可用节点。
+        let parsed = SurgeParser.parse(
+            SampleProfile.starterText)
+        XCTAssertTrue(parsed.profile.proxies.isEmpty)
+        XCTAssertFalse(parsed.issues.contains {
+            $0.level == .error
+        })
+        XCTAssertTrue(SampleProfile.isPlaceholder(
+            SampleProfile.starterText))
+        // 旧版本写入的未改动示例配置同样算占位；
+        // 用户改过一行即不再判定。
+        XCTAssertTrue(SampleProfile.isPlaceholder(
+            SampleProfile.text))
+        XCTAssertFalse(SampleProfile.isPlaceholder(
+            SampleProfile.text + "\n# 我的改动"))
+        XCTAssertTrue(SharedConfig.isUsableProfileText(
+            SampleProfile.starterText))
+    }
+    func testMITMSafetyMergesIntoExistingSection() {
+        let existing = """
+        [General]
+        loglevel = notify
+
+        [MITM]
+        hostname = *.old.example.com
+        ca-p12 = QUJD
+        skip-server-cert-verify = true
+
+        [Rule]
+        FINAL,DIRECT
+
+        [MITM]
+        hostname = *.second.example.com
+        ca-passphrase = secret
+        """
+        let merged = MITMSafety.applySafeDefaults(
+            to: existing,
+            whitelist: ["*.example.com", "pay.bank.com"])
+        // 只保留首段四键新值，证书等其它键不丢，
+        // 后段 hostname 不再覆盖，敏感主机被排除。
+        XCTAssertTrue(merged.contains(
+            "hostname = *.example.com"))
+        XCTAssertFalse(merged.contains("old.example.com"))
+        XCTAssertFalse(merged.contains("second.example.com"))
+        XCTAssertFalse(merged.contains("pay.bank.com"))
+        XCTAssertTrue(merged.contains("ca-p12 = QUJD"))
+        XCTAssertTrue(merged.contains(
+            "ca-passphrase = secret"))
+        XCTAssertTrue(merged.contains("enable = true"))
+        XCTAssertTrue(merged.contains("capture-body = false"))
+        XCTAssertTrue(merged.contains(
+            "skip-server-cert-verify = false"))
+        XCTAssertEqual(
+            merged.components(
+                separatedBy: "hostname =").count - 1, 1)
+        let parsed = SurgeParser.parse(merged)
+        XCTAssertEqual(parsed.profile.mitm.hostnames,
+                       ["*.example.com"])
+        XCTAssertTrue(parsed.profile.mitm.enabled)
+    }
+    func testMITMSafetyAppendsWhenNoSection() {
+        let merged = MITMSafety.applySafeDefaults(
+            to: "[Rule]\nFINAL,DIRECT\n",
+            whitelist: ["*.example.com"])
+        XCTAssertTrue(merged.contains("[MITM]"))
+        XCTAssertTrue(merged.contains(
+            "hostname = *.example.com"))
+        XCTAssertTrue(merged.hasPrefix("[Rule]"))
+    }
     func testQXConversion() {
         let qx = """
         [rewrite_local]

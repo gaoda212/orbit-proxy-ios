@@ -59,7 +59,7 @@ public struct ProfileLibrary: Codable, Equatable, Sendable {
     public mutating func normalize() {
         if profiles.isEmpty {
             let profile = StoredProfile(name: "默认配置",
-                                        text: SampleProfile.text)
+                                        text: SampleProfile.starterText)
             profiles = [profile]
             activeID = profile.id
         }

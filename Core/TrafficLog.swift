@@ -484,10 +484,10 @@ public enum TrafficStore {
             record.httpResponseHeaders = nil
         }
         pending.append(record)
-        if pending.count > 128 {
+        if pending.count > 64 {
             // 落盘异常阻塞时丢最旧诊断记录，
             // 防待写批无界积压占扩展内存。
-            pending.removeFirst(pending.count - 128)
+            pending.removeFirst(pending.count - 64)
         }
         let shouldFlushNow = pending.count >= flushBatchSize
         let shouldSchedule = !flushScheduled && !shouldFlushNow
@@ -515,7 +515,9 @@ public enum TrafficStore {
     private static func flushPendingLocked() {
         pendingLock.lock()
         let batch = pending
-        pending.removeAll(keepingCapacity: true)
+        // 批结构体较大，容量不常驻（突发后释放，
+        // 稳态每批重新增长到 flushBatchSize 量级）。
+        pending.removeAll()
         pendingLock.unlock()
         guard !batch.isEmpty else { return }
         SharedFileCoordinator.withLock {
@@ -540,7 +542,12 @@ public enum TrafficStore {
             }
             saveLocked(all, to: recordsURL)
             saveLocked(t, to: totalsURL)
-            cachedRecords = all
+            // 记录表不常驻进程内：200 条多字段记录是
+            // 常态大户，落盘后即释放，下批 flush 按
+            // 文件重读合并（批间隔 ≥32 条/2 秒，重读
+            // 解析 ≤200 条的开销远小于常驻占用）。
+            // totals 极小保留，stamp 供外部变更检测。
+            cachedRecords = nil
             cachedTotals = t
             cachedStamp = fileStamp()
         }
@@ -579,19 +586,42 @@ public enum TrafficStore {
         }
     }
 
+    /// 读路径文件戳缓存：首页/日志页 2~3 秒轮询
+    /// 此前每轮 flush + flock + 整文件读 + JSON
+    /// 解码至多 200 条记录（带头/body 预览），
+    /// totals 再来一遍；无新记录时纯浪费。两文件
+    /// 大小+修改时间戳未变直接回进程内缓存（与
+    /// flush 路径同一戳口径），只剩两次 stat。
+    /// 他进程恰在 stat 后写入的记录下一轮可见。
+    /// 在 queue 上调用（与 flush/clear 同序：
+    /// queue -> flock，不新增锁序）。
+    private static func loadCachedLocked()
+        -> (records: [TrafficRecord], totals: Totals) {
+        let stamp = fileStamp()
+        if stamp == cachedStamp,
+           let records = cachedRecords,
+           let totals = cachedTotals {
+            return (records, totals)
+        }
+        let loaded = SharedFileCoordinator.withLock {
+            (records: loadRecordsLocked(),
+             totals: loadTotalsLocked())
+        }
+        cachedRecords = loaded.records
+        cachedTotals = loaded.totals
+        cachedStamp = stamp
+        return loaded
+    }
+
     public static func loadRecords() -> [TrafficRecord] {
         flush()
-        return SharedFileCoordinator.withLock {
-            loadRecordsLocked()
-        }
+        return queue.sync { loadCachedLocked().records }
     }
 
     public static func totals() -> (upload: Int64, download: Int64) {
         flush()
-        return SharedFileCoordinator.withLock {
-            let t = loadTotalsLocked()
-            return (t.upload, t.download)
-        }
+        let t = queue.sync { loadCachedLocked().totals }
+        return (t.upload, t.download)
     }
 
     public static func clear() {

@@ -418,7 +418,9 @@ final class UDPRelay {
             guard let self, !self.running else { return }
             self.running = true
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + 30, repeating: 30)
+            // 清理不要求准点：leeway 合并唤醒省电。
+            timer.schedule(deadline: .now() + 30, repeating: 30,
+                           leeway: .seconds(5))
             timer.setEventHandler { [weak self] in self?.cleanupIdleSessions() }
             timer.resume()
             self.cleanupTimer = timer
@@ -2162,6 +2164,15 @@ final class ShadowsocksUDPSession: UDPSessionBase {
 final class PacketCaptureSequencer {
     typealias Observe = ([Data], PacketDirection) -> Void
     private let observe: Observe
+    /// 观察是否开启（默认查 PacketTap）。关闭时
+    /// noteUp/noteDown 整批跳过：此前每批仍加锁、
+    /// 拷贝包数组、投递串行队列，observe 再加锁
+    /// 发现关闭返回——下载突发时每批两次 dispatch
+    /// + 数组拷贝纯浪费，还短暂 retain 全部包。
+    /// 已登记的下行包不受影响（flushDown/drain
+    /// 不门控），开关切换瞬间至多漏登记切换前
+    /// 一批，与 observe 内检查的既有语义一致。
+    private let isEnabled: () -> Bool
     private let queue = DispatchQueue(
         label: "com.example.orbit.packet-capture",
         qos: .utility)
@@ -2186,14 +2197,17 @@ final class PacketCaptureSequencer {
     init(observe: @escaping Observe = { packets, direction in
         PacketTap.shared.observe(packets: packets,
                                  direction: direction)
+    }, isEnabled: @escaping () -> Bool = {
+        PacketTap.shared.isActive
     }) {
         self.observe = observe
+        self.isEnabled = isEnabled
     }
 
     /// 下行包登记：回写包入待写队列时调用（调用方
     /// 持有 writeLock，保证登记序与回写序一致）。
     func noteDown(_ packets: [Data]) {
-        guard !packets.isEmpty else { return }
+        guard !packets.isEmpty, isEnabled() else { return }
         lock.lock()
         pendingDown.append(contentsOf: packets)
         pendingDownBytes += packets.reduce(0) { $0 + $1.count }
@@ -2211,7 +2225,7 @@ final class PacketCaptureSequencer {
     /// 取下行批与提交两批在同一把锁内完成，防并发
     /// 提交者插队使已取走的批次后入队。
     func noteUp(_ packets: [Data]) {
-        guard !packets.isEmpty else { return }
+        guard !packets.isEmpty, isEnabled() else { return }
         lock.lock()
         submitPendingDownLocked()
         submitLocked(packets, direction: .up)
@@ -2380,7 +2394,11 @@ final class PacketFlowPump {
         pendingWriteBytes += packet.count
         // 抓包登记与回写序同锁：登记序=回写序，且
         // 按生成时刻而非 flush 时刻与上行定序。
-        captureSequencer.noteDown([packet])
+        // 关闭时不登记（免逐包 [packet] 数组分配；
+        // 定序器内另有同门控兜底）。
+        if PacketTap.shared.isActive {
+            captureSequencer.noteDown([packet])
+        }
         let full = pendingWritePackets.count
                 >= Self.maxPendingWritePackets
             || pendingWriteBytes >= Self.maxPendingWriteBytes
@@ -2408,7 +2426,9 @@ final class PacketFlowPump {
                     ? Self.ipv6Protocol : Self.ipv4Protocol)
             pendingWriteBytes += packet.count
         }
-        captureSequencer.noteDown(packets.map(\.0))
+        if PacketTap.shared.isActive {
+            captureSequencer.noteDown(packets.map(\.0))
+        }
         let full = pendingWritePackets.count
                 >= Self.maxPendingWritePackets
             || pendingWriteBytes >= Self.maxPendingWriteBytes

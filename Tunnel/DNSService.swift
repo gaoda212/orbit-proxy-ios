@@ -131,11 +131,13 @@ final class DNSService {
     /// DNS 响应缓存（key 含上游指纹|域名|类型，见
     /// cacheKeyPrefix；TTL 取响应最小 TTL 上限 3600s，
     /// 命中时按已存时长递减各记录 TTL）+ 统计。
-    /// domain/queryType/source/upstream 供 LocalAPI
-    /// /v1/dns/cache 明细展示（不从 key 反解）。
+    /// queryType/source/upstream 供 LocalAPI
+    /// /v1/dns/cache 明细展示；域名不另存（key 与
+    /// 应答问题段已有，明细展示时从问题段还原），
+    /// 每条少一份域名串常驻。上限 512 条。
     private var dnsCache: [String: (response: Data, expiry: Date,
                                     query: Data, ttl: TimeInterval,
-                                    storedAt: Date, domain: String,
+                                    storedAt: Date,
                                     queryType: UInt16,
                                     source: String,
                                     upstream: String?)] = [:]
@@ -834,7 +836,6 @@ final class DNSService {
                                 response: result.data,
                                 query: query,
                                 generation: cacheGen,
-                                domain: domain,
                                 queryType: question.type,
                                 source: result.source,
                                 upstream: result.upstream)
@@ -1086,7 +1087,6 @@ final class DNSService {
                 storeCache(key: cacheKey, response: result.data,
                            query: query,
                            generation: cacheGen,
-                           domain: domain,
                            queryType: question.type,
                            source: result.source,
                            upstream: result.upstream)
@@ -1932,7 +1932,6 @@ final class DNSService {
     private func storeCache(key: String, response: Data,
                             query: Data? = nil,
                             generation: Int? = nil,
-                            domain: String = "",
                             queryType: UInt16 = 0,
                             source: DNSResolutionSource
                                 = .upstreamPlain,
@@ -1963,16 +1962,16 @@ final class DNSService {
             cacheLock.unlock()
             return
         }
-        if dnsCache.count > 1024 {
+        if dnsCache.count > 512 {
             // 先清过期条目；仍超限才整表清（旧实现
             // 一到 2049 条无条件全清，缓存命中率悬崖）。
             dnsCache = dnsCache.filter { $0.value.expiry > now }
-            if dnsCache.count > 1024 { dnsCache.removeAll() }
+            if dnsCache.count > 512 { dnsCache.removeAll() }
         }
         dnsCache[key] = (response,
                          now.addingTimeInterval(TimeInterval(ttl)),
                          query ?? Data(), TimeInterval(ttl), now,
-                         String(domain.prefix(253)), queryType,
+                         queryType,
                          source.rawValue,
                          upstream.map { String($0.prefix(128)) })
         cacheLock.unlock()
@@ -2003,12 +2002,10 @@ final class DNSService {
                         "\(typeName) \($0)"
                     } ?? typeName
                 } ?? []
-            // 域名优先用存入时字段；旧路径未传时
-            // 从应答问题段还原，不编造。
-            let domain = entry.domain.isEmpty
-                ? ((try? DNSPacket.parse(entry.response))?
-                    .questions.first?.name ?? "")
-                : entry.domain
+            // 域名从应答问题段还原（缓存不另存域名串），
+            // 解析不出时留空，不编造。
+            let domain = (try? DNSPacket.parse(entry.response))?
+                .questions.first?.name ?? ""
             return DNSCacheEntryInfo(
                 domain: domain,
                 queryType: Self.queryTypeName(
@@ -2108,7 +2105,6 @@ final class DNSService {
                 self.storeCache(key: key, response: result.data,
                                 query: refreshQuery,
                                 generation: generation,
-                                domain: domain,
                                 queryType: refreshQueryType,
                                 source: result.source,
                                 upstream: result.upstream)

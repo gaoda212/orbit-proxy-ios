@@ -12,9 +12,31 @@ import NetworkExtension
 
 @available(iOS 16.0, *)
 enum OrbitIntentSupport {
+    /// 解析缓存（生效文本 -> Profile）：Live
+    /// Activity 每 30 秒刷新只为取当前节点名，
+    /// 此前每轮整份配置重新解析（订阅配置节点/
+    /// 规则上千时是周期性主线程尖峰）。文本未变
+    /// 回缓存（字符串等值比较是 memcmp 量级，
+    /// 远便宜于解析）；配置变更文本即变，自动
+    /// 失效。快捷指令调用同样受益。
+    private static let profileCacheLock = NSLock()
+    private static var profileCache:
+        (text: String, profile: Profile)?
+
     /// 当前生效配置（基础配置 + 启用模块，与 Tunnel 同口径）。
     static func currentProfile() -> Profile {
-        SurgeParser.parse(SharedConfig.effectiveProfileText()).profile
+        let text = SharedConfig.effectiveProfileText()
+        profileCacheLock.lock()
+        let cached = profileCache
+        profileCacheLock.unlock()
+        if let cached, cached.text == text {
+            return cached.profile
+        }
+        let profile = SurgeParser.parse(text).profile
+        profileCacheLock.lock()
+        profileCache = (text, profile)
+        profileCacheLock.unlock()
+        return profile
     }
 
     static func modeTitle(_ mode: String) -> String {

@@ -122,8 +122,9 @@ pub enum InputResult {
 }
 
 /// 内核配置。默认值按 iOS Packet Tunnel 扩展内存上限（约 50MB）取舍：
-/// 每连接 rx+tx 缓冲 16KB+16KB，192 连接全满时缓冲约 6MB。
-/// TUN 是本地链路、RTT 近乎为零，16KB 接收窗口足够跑满。
+/// 每连接 rx 8KB + tx 12KB，128 连接全满时缓冲约 2.5MB。
+/// TUN 是本地链路、RTT 近乎为零，8KB 接收窗口足够跑满
+/// 上传；tx 略大保下载突发不被宿主 send 背压频繁打断。
 #[derive(Debug, Clone)]
 pub struct KernelConfig {
     /// TUN MTU，须与 NEPacketTunnelNetworkSettings.mtu 一致（默认 1500）。
@@ -144,8 +145,8 @@ impl Default for KernelConfig {
     fn default() -> Self {
         KernelConfig {
             mtu: 1500,
-            rx_buffer_size: 16 * 1024,
-            tx_buffer_size: 16 * 1024,
+            rx_buffer_size: 8 * 1024,
+            tx_buffer_size: 12 * 1024,
             max_connections: 128,
             syn_received_timeout_ms: 30_000,
             random_seed: 0,
@@ -182,16 +183,17 @@ pub struct KernelStats {
 
 /// listen 备用 socket 上限：每个曾用过的目的端口至多留一个备用，
 /// 超限时回收最旧的备用（活跃连接不受影响）。每个备用预分配
-/// rx+tx 缓冲（默认 32KB），16 个上限即约 512KB 空闲占用；
-/// 常见目的端口远少于 16，超限回收不影响正确性。
-const MAX_LISTEN_SPARES: usize = 8;
+/// rx+tx 缓冲（默认 20KB），4 个上限即约 80KB 空闲占用；
+/// 常见目的端口（443/80/53 等）远少于 4 个常驻备用，
+/// 超限回收最旧备用、新 SYN 时按需重建，不影响正确性。
+const MAX_LISTEN_SPARES: usize = 4;
 /// 单次 Data 事件最大字节数。
 const DATA_CHUNK: usize = 16 * 1024;
 /// pump 内部迭代上限，防病态情况下无限循环占住串行队列。
 const MAX_PUMP_ITERS: usize = 32;
 /// 包缓冲池上限：96 个 ≤9KB 缓冲最坏约 864KB，MTU 1500 时约
 /// 144KB。池满时多余缓冲直接释放，不无界囤积。
-const MAX_POOLED_BUFFERS: usize = 48;
+const MAX_POOLED_BUFFERS: usize = 32;
 const MAX_POOLED_CAPACITY: usize = 2048;
 /// 分片数：256 连接上限时每分片约 16 个 socket，smoltcp
 /// ingress/egress 扫描从 O(256) 降到 O(16)。分片本身的

@@ -106,6 +106,15 @@ public enum SubscriptionScriptTransform {
     private static var cacheOrder: [String] = []
     private static let maxCachedResults = 8
 
+    /// 释放转换结果备忘（结果含整份节点表，隧道侧
+    /// 合并完成后不常驻；下次重载按需重跑脚本）。
+    public static func clearCache() {
+        stateLock.lock()
+        cache.removeAll()
+        cacheOrder.removeAll()
+        stateLock.unlock()
+    }
+
     /// 同步运行脚本转换。任何失败（源码超限、JS
     /// 异常、超时、输出非法、名额占满）都返回
     /// 传入节点原样 + error，不丢订阅。

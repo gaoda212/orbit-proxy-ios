@@ -1882,8 +1882,9 @@ struct SubscriptionImportView: View {
                     OrbitSectionHeader(title: "订阅链接", systemImage: "link",
                                        tint: .teal)
                 } footer: {
-                    Text("支持 ss/trojan/vless URI 列表、base64 订阅与 Surge 节点行；"
-                         + "Clash YAML 暂不支持。链接只保存在你自己的配置中。")
+                    Text("支持 ss/trojan/vless 等 URI 列表、base64 订阅、"
+                         + "Surge 节点行与 Clash YAML proxies。"
+                         + "链接只保存在你自己的配置中。")
                 }
                 Section {
                     Toggle("合并到当前配置", isOn: $merge)

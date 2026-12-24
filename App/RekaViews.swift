@@ -639,14 +639,25 @@ struct MITMSafetyView: View {
                     let hosts = whitelist.split(separator: ",")
                         .map { $0.trimmingCharacters(in: .whitespaces) }
                         .filter { !$0.isEmpty }
-                    let section = MITMSafety.safeSectionText(
-                        whitelist: hosts)
+                    // 空白名单（含全被敏感过滤）不写入：
+                    // 否则会把已有 [MITM] hostname 抹成空。
+                    let kept = hosts.filter {
+                        !MITMSafety.isSensitive(host: $0)
+                    }
+                    guard !kept.isEmpty else {
+                        message = hosts.isEmpty
+                            ? "先填白名单主机再写入，未改动当前配置。"
+                            : "填的主机全属敏感类已被排除，未改动当前配置。"
+                        return
+                    }
+                    let merged = MITMSafety.applySafeDefaults(
+                        to: state.profileText, whitelist: hosts)
                     let result = state.replaceProfileText(
-                        state.profileText + "\n\n" + section,
+                        merged,
                         snapshotLabel: "MITM 安全默认",
                         onlyNewErrors: true)
                     message = result.applied
-                        ? "已追加 [MITM] 安全默认段（敏感主机已排除、正文不录制）。重启隧道生效。"
+                        ? "已写入安全默认（合并进现有 [MITM] 段、保留证书等其它键；敏感主机已排除、正文不录制）。重启隧道生效。"
                             + (result.message.map { "\n" + $0 } ?? "")
                         : (result.message ?? "写入被校验拦下。")
                 }

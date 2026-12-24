@@ -400,7 +400,7 @@ public final class RuleEngine: @unchecked Sendable {
     private var _domainIPs: [String: [String]] = [:]
     public func recordResolvedIP(domain: String, ip: String) {
         lock.lock()
-        if _domainIPs.count > 1024 { _domainIPs.removeAll() }
+        if _domainIPs.count > 512 { _domainIPs.removeAll() }
         let key = domain.lowercased()
         var list = _domainIPs[key] ?? []
         if !list.contains(ip) {
@@ -447,7 +447,7 @@ public final class RuleEngine: @unchecked Sendable {
                 resolver(host)
             }
             if let ip = resolved {
-                if _domainIPs.count > 1024 {
+                if _domainIPs.count > 512 {
                     _domainIPs.removeAll()
                 }
                 _domainIPs[host.lowercased()] = [ip]
@@ -578,7 +578,7 @@ public final class RuleEngine: @unchecked Sendable {
         [ScriptCacheKey: (matched: Bool, at: Date)] = [:]
     private var scriptEvaluatorGeneration = 0
     static let scriptCacheTTL: TimeInterval = 5
-    static let scriptCacheCapacity = 256
+    static let scriptCacheCapacity = 128
     /// 出站模式：rule（按规则，默认）/ direct（全部直连）/
     /// global-proxy（全部走主策略组）。$surge.setOutboundMode 设置。
     private var _outboundMode = "rule"
@@ -598,7 +598,7 @@ public final class RuleEngine: @unchecked Sendable {
     /// 上限 256，满时整体清空（pattern 来自规则集，
     /// 重编译语义不变；防远程规则集轮换无界累积）。
     private var regexCache: [String: NSRegularExpression?] = [:]
-    static let regexCacheLimit = 128
+    static let regexCacheLimit = 64
     /// Profile 世代号：每次 update 递增，供调用方以
     /// 世代号判缓存失效（免整份 Profile 等值比较）。
     private var _profileGeneration = 0
@@ -630,9 +630,19 @@ public final class RuleEngine: @unchecked Sendable {
     private struct PreparedRule {
         let rule: Rule
         let normalizedValue: String
+        /// 在 [Rule] 中的序号（1 起，与
+        /// DecisionDetail.ruleIndex 同口径）。此前
+        /// 精确决策每连接 firstIndex 线性扫全部规则
+        /// （逐条比 raw/type/policy 三个字符串）找
+        /// 序号，规则上万时是每连接 O(n)；预备表
+        /// 构建时顺带记下，决策 O(1) 取。重复规则
+        /// 记实际命中那条的序号（旧实现记首条
+        /// 相同文本，精确详情以实际命中为准）。
+        let profileIndex: Int
     }
     private var preparedRules: [PreparedRule]?
     private var preparedFinalRule: Rule?
+    private var preparedFinalIndex: Int?
     private var preparedCacheable = false
     private var preparedHasIPRules = false
     private struct MatchKey: Hashable {
@@ -640,9 +650,19 @@ public final class RuleEngine: @unchecked Sendable {
         let port: Int   // -1 = nil
         let protocolName: String
     }
-    private struct CachedMatch { let rule: Rule? }
+    private struct CachedMatch {
+        let rule: Rule?
+        let profileIndex: Int?
+    }
     private var matchCache: [MatchKey: CachedMatch] = [:]
-    private static let matchCacheCapacity = 512
+    private static let matchCacheCapacity = 256
+    /// 组名 -> 装配后成员表缓存（Profile 世代内
+    /// 不变；选择变化不影响装配结果）。此前每次
+    /// resolve/策略链 DFS 都重装配：include-all-
+    /// proxies 组每连接 map 全部节点名（上千字符串
+    /// 数组分配），include-other-group 还递归。
+    /// Profile 变更时清空；内存压力时一并释放。
+    private var assembledMembersCache: [String: [String]] = [:]
 
     /// 规则值归一化（与 matches 内原逻辑一致）：
     /// 小写；DOMAIN-SUFFIX 去前导 +./*./. 与尾点。
@@ -693,34 +713,40 @@ public final class RuleEngine: @unchecked Sendable {
         // 与原逐次 filter+filter 排序完全一致）。
         // 手册：FINAL 终止匹配，其后的规则永不求值；
         // 多条 FINAL 时最后一条为生效的默认策略。
-        let upToFinal: [Rule]
-        if let firstFinal = _profile.rules.firstIndex(
-            where: { $0.type == "FINAL" }) {
-            upToFinal = Array(_profile.rules[..<firstFinal])
+        let indexed = Array(_profile.rules.enumerated())
+        let upToFinal: [(offset: Int, element: Rule)]
+        if let firstFinal = indexed.firstIndex(
+            where: { $0.element.type == "FINAL" }) {
+            upToFinal = Array(indexed[..<firstFinal])
         } else {
-            upToFinal = _profile.rules
+            upToFinal = indexed
         }
-        let ordered = upToFinal.filter(isPreMatching)
-            + upToFinal.filter { !isPreMatching($0) }
+        let ordered = upToFinal.filter {
+                isPreMatching($0.element)
+            }
+            + upToFinal.filter { !isPreMatching($0.element) }
         var prepared: [PreparedRule] = []
         prepared.reserveCapacity(ordered.count)
-        let finalRule: Rule? = _profile.rules.last {
-            $0.type == "FINAL"
+        let finalEntry = indexed.last {
+            $0.element.type == "FINAL"
         }
         var cacheable = true
         var hasIP = false
-        for rule in ordered {
+        for entry in ordered {
+            let rule = entry.element
             if rule.type == "FINAL" { continue }
             prepared.append(PreparedRule(
                 rule: rule,
-                normalizedValue: Self.normalizedRuleValue(rule)))
+                normalizedValue: Self.normalizedRuleValue(rule),
+                profileIndex: entry.offset + 1))
             if cacheable, !Self.isCacheableRule(rule) {
                 cacheable = false
             }
             if !hasIP, Self.containsIPRule(rule) { hasIP = true }
         }
         preparedRules = prepared
-        preparedFinalRule = finalRule
+        preparedFinalRule = finalEntry?.element
+        preparedFinalIndex = finalEntry.map { $0.offset + 1 }
         preparedCacheable = cacheable
         preparedHasIPRules = hasIP
     }
@@ -731,6 +757,7 @@ public final class RuleEngine: @unchecked Sendable {
     public func clearTransientCaches() {
         lock.lock(); defer { lock.unlock() }
         matchCache.removeAll()
+        assembledMembersCache.removeAll()
         regexCache.removeAll()
         RegexSafety.clearCache()
         _domainIPs.removeAll()
@@ -745,11 +772,18 @@ public final class RuleEngine: @unchecked Sendable {
             // 无待写时 flush 为空操作。
             flushRuleHitCounts()
             flushLoadBalanceSticky()
-            _profile = newValue
+            // 大数组容量压实：解析 append 增长的容量
+            // 可达条数近 2 倍，隧道常驻不留空槽。
+            var compact = newValue
+            compact.rules = RemoteResources.compacted(
+                compact.rules)
+            _profile = compact
             _profileGeneration += 1
             preparedRules = nil
             preparedFinalRule = nil
+            preparedFinalIndex = nil
             matchCache.removeAll()
+            assembledMembersCache.removeAll()
             scriptResultCache.removeAll()
         }
     }
@@ -1046,15 +1080,18 @@ public final class RuleEngine: @unchecked Sendable {
     /// - Parameter host: 目标主机名或 IP 字符串（不含端口）。
     public func decide(host: String, port: Int? = nil,
                        context: RuleMatchContext = .none) -> ProxyNode {
+        // lowercased 只算一次（此前每连接 2~3 次
+        // 分配同一小写串）。
+        let lowered = host.lowercased()
         if let device = Ponte.sgponteDevice(host: host) {
             return resolve(policy: "DEVICE:\(device)", depth: 0,
-                           targetHost: host.lowercased(),
+                           targetHost: lowered,
                            context: context)
         }
-        let policy = matchPolicy(host: host.lowercased(), port: port,
+        let policy = matchPolicy(host: lowered, port: port,
                                  context: context)
         return resolve(policy: policy, depth: 0,
-                       targetHost: host.lowercased(), context: context)
+                       targetHost: lowered, context: context)
     }
 
     /// 返回命中的策略名（未命中且无 FINAL 时返回 DIRECT）。
@@ -1068,6 +1105,17 @@ public final class RuleEngine: @unchecked Sendable {
     /// context 供 USER-AGENT / URL-REGEX 匹配，缺失时该类规则不命中。
     public func matchedRule(host: String, port: Int? = nil,
                             context: RuleMatchContext = .none) -> Rule? {
+        matchedRuleDetailed(host: host, port: port,
+                            context: context).rule
+    }
+
+    /// matchedRule + [Rule] 序号（1 起；临时规则/
+    /// 合成 REJECT 为 nil）。精确决策用，免每连接
+    /// 线性扫全部规则找序号。
+    private func matchedRuleDetailed(
+        host: String, port: Int? = nil,
+        context: RuleMatchContext = .none)
+        -> (rule: Rule?, profileIndex: Int?) {
         lock.lock(); defer { lock.unlock() }
         // host 尾点归一（example.com. 与 example.com 同义）。
         var h = host.lowercased()
@@ -1079,7 +1127,7 @@ public final class RuleEngine: @unchecked Sendable {
         for entry in _temporaryRules
         where matches(entry.rule, host: h, port: port,
                       context: context, hostNormalized: true) {
-            return entry.rule
+            return (entry.rule, nil)
         }
         if preparedRules == nil { prepareRulesLocked() }
         let prepared = preparedRules ?? []
@@ -1098,15 +1146,17 @@ public final class RuleEngine: @unchecked Sendable {
                     .lowercased() ?? "")
         }()
         if let cacheKey, let cached = matchCache[cacheKey] {
-            return cached.rule
+            return (cached.rule, cached.profileIndex)
         }
         var result: Rule?
+        var resultIndex: Int?
         for entry in prepared {
             if matches(entry.rule, host: h, port: port,
                        context: context,
                        normalizedValue: entry.normalizedValue,
                        hostNormalized: true) {
                 result = entry.rule
+                resultIndex = entry.profileIndex
                 break
             }
             // 手册：DNS 解析失败时求值中止并报错，除非 FINAL
@@ -1114,16 +1164,17 @@ public final class RuleEngine: @unchecked Sendable {
             if dnsFailedInEvaluation {
                 if let final = preparedFinalRule,
                    final.options["dns-failed"] == "true" {
-                    return final
+                    return (final, preparedFinalIndex)
                 }
                 // 无 dns-failed：以 REJECT 表达 DNS 失败中止，
                 // 不静默落到 FINAL/DIRECT 泄漏。
-                return Rule(type: "FINAL", value: "",
-                            policy: "REJECT",
-                            raw: "DNS-FAILED,REJECT")
+                return (Rule(type: "FINAL", value: "",
+                             policy: "REJECT",
+                             raw: "DNS-FAILED,REJECT"), nil)
             }
         }
         let matched = result ?? preparedFinalRule
+        let matchedIndex = resultIndex ?? preparedFinalIndex
         if let cacheKey {
             if matchCache.count >= Self.matchCacheCapacity {
                 // 满时清四分之一（任意键），摊销 O(1)。
@@ -1132,9 +1183,10 @@ public final class RuleEngine: @unchecked Sendable {
                     matchCache.removeValue(forKey: key)
                 }
             }
-            matchCache[cacheKey] = CachedMatch(rule: matched)
+            matchCache[cacheKey] = CachedMatch(
+                rule: matched, profileIndex: matchedIndex)
         }
-        return matched
+        return (matched, matchedIndex)
     }
 
     /// 规则集子规则解析：内置 SYSTEM/LAN、[Ruleset <name>]
@@ -1275,18 +1327,15 @@ public final class RuleEngine: @unchecked Sendable {
         func finish(nodes: [ProxyNode], raw: String,
                     type: String, value: String?,
                     policy: String?, rule: Rule?,
+                    ruleIndex: Int? = nil,
                     viaTemporary: Bool = false)
             -> (nodes: [ProxyNode], detail: DecisionDetail) {
             let node = nodes.first ?? .direct
-            let index: Int? = {
-                guard precise, let rule,
-                      !viaTemporary else { return nil }
-                return _profile.rules.firstIndex {
-                    $0.raw == rule.raw
-                        && $0.type == rule.type
-                        && $0.policy == rule.policy
-                }.map { $0 + 1 }
-            }()
+            // 序号由 matchedRuleDetailed 随命中一并
+            // 给出（预备表构建时记下），不再每连接
+            // 线性扫全部规则比对 raw/type/policy。
+            let index: Int? = (precise && !viaTemporary)
+                ? ruleIndex : nil
             let chain = precise
                 ? policyChainLocked(from: policy,
                                     to: node.name)
@@ -1366,8 +1415,9 @@ public final class RuleEngine: @unchecked Sendable {
                 type: "OUTBOUND", value: nil,
                 policy: policy, rule: nil)
         }
-        let rule = matchedRule(host: host, port: port,
-                               context: context)
+        let matched = matchedRuleDetailed(
+            host: host, port: port, context: context)
+        let rule = matched.rule
         if countHit, let rule {
             recordHitLocked(ruleRaw: rule.raw)
         }
@@ -1398,7 +1448,8 @@ public final class RuleEngine: @unchecked Sendable {
             value: (rule?.value.isEmpty == false)
                 ? rule?.value : nil,
             policy: rule?.policy ?? "DIRECT",
-            rule: rule, viaTemporary: viaTemporary)
+            rule: rule, ruleIndex: matched.profileIndex,
+            viaTemporary: viaTemporary)
     }
 
     /// 记录时策略链：沿当时组嵌套 DFS 找
@@ -2209,9 +2260,18 @@ public final class RuleEngine: @unchecked Sendable {
     }
 
     func assembledMembers(of group: ProxyGroup) -> [String] {
-        Self.assembledMembers(of: group, profile: _profile) {
+        // 调用方多已持锁（递归锁可重入）；缓存以
+        // 组名为键，Profile 世代内装配结果不变。
+        lock.lock(); defer { lock.unlock() }
+        if let cached = assembledMembersCache[group.name] {
+            return cached
+        }
+        let members = Self.assembledMembers(
+            of: group, profile: _profile) {
             self.compiledRegex($0)
         }
+        assembledMembersCache[group.name] = members
+        return members
     }
 
     /// 成员装配静态版（LatencyTester 测速展开复用同一口径：

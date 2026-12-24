@@ -149,7 +149,7 @@ pub async fn dial_quic(
             .unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
-    transport.datagram_receive_buffer_size(Some(256 * 1024));
+    transport.datagram_receive_buffer_size(Some(128 * 1024));
     crate::quic_client::apply_quic_windows(&mut transport);
     client.transport_config(Arc::new(transport));
     let bind: std::net::SocketAddr = if addr.is_ipv6() {

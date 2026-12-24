@@ -127,7 +127,12 @@ struct HomeView: View {
             ScrollView {
                 // 无节点 = 首次引导态：只给说明和两个动作，
                 // 不显示电源/统计/速率等空卡（找得到优先）。
-                if state.profile.proxies.isEmpty {
+                // 旧版本写入的未改动示例配置（全是
+                // example.com 占位节点）同样进引导态，
+                // 不让假节点冒充可用节点可点连接。
+                if state.profile.proxies.isEmpty
+                    || SampleProfile.isPlaceholder(
+                        state.profileText) {
                     onboardingSection
                         .padding(.horizontal, OrbitTheme.pageMargin)
                         .padding(.top, 24)
@@ -337,6 +342,15 @@ struct HomeView: View {
             .orbitSecondaryButton()
             Button { showNewNode = true } label: {
                 Text("手动新增一个节点")
+                    .font(.subheadline.weight(.medium))
+            }
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+            // 已有配置原文想改（或示例配置想照着改）：
+            // 编辑入口就在引导页一级，不必先切配置 Tab。
+            NavigationLink {
+                ProfileEditView(backTitle: "首页")
+            } label: {
+                Label("编辑配置", systemImage: "square.and.pencil")
                     .font(.subheadline.weight(.medium))
             }
             .frame(minHeight: OrbitButtonMetrics.iconHitSize)

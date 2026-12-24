@@ -1910,10 +1910,58 @@ struct NodeEditorView: View {
                 section: "WireGuard \(sectionName)",
                 line: wgEdit.peerLine(), text: newText)
         }
+        // 新增节点自动加入第一个手动策略组（与导入
+        // 节点同口径）：此前只写 [Proxy] 行不进任何
+        // 组，起始配置 FINAL 走只含 DIRECT 的组，
+        // 手动加完节点连上仍是直连、节点选不到。
+        // 编辑已有节点不动组员关系（改名已同步引用）。
+        var joinedGroupName: String?
+        let wasPlaceholderOrEmpty = state.profile.proxies.isEmpty
+            || SampleProfile.isPlaceholder(state.profileText)
+        if editing == nil {
+            if let group = state.profile.groups.first(
+                where: { $0.kind == .select }),
+               let entry = ProfileTextEditor.entry(
+                   named: group.name, in: "Proxy Group",
+                   text: newText) {
+                if !group.members.contains(trimmedName) {
+                    let line = ProfileTextEditor.groupLine(
+                        name: group.name, kind: group.kind,
+                        members: group.members + [trimmedName],
+                        testURL: group.testURL,
+                        interval: group.interval,
+                        timeout: group.timeout,
+                        tolerance: group.tolerance,
+                        policyPath: group.policyPath,
+                        updateInterval: group.updateInterval,
+                        options: group.options,
+                        conditions: group.conditions)
+                    newText = ProfileTextEditor.replace(
+                        entry, with: line, text: newText)
+                        ?? newText
+                }
+                joinedGroupName = group.name
+            } else {
+                newText = ProfileTextEditor.insert(
+                    line: ProfileTextEditor.groupLine(
+                        name: "Proxy", kind: .select,
+                        members: [trimmedName, "DIRECT"]),
+                    into: "Proxy Group", text: newText)
+                joinedGroupName = "Proxy"
+            }
+        }
         if let error = state.applyEditedText(
             newText, action: editing == nil ? "新增节点" : "编辑节点") {
             errorMessage = error
         } else {
+            // 此前无真实节点时自动选中新节点（起始组
+            // 默认选择 DIRECT，不选连上仍直连）；已有
+            // 节点时不动用户当前选择。
+            if editing == nil, wasPlaceholderOrEmpty,
+               let joinedGroupName {
+                state.select(group: joinedGroupName,
+                             member: trimmedName)
+            }
             dismiss()
         }
     }
