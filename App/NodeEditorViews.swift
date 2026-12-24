@@ -1123,7 +1123,7 @@ struct NodeEditorView: View {
                 missingKeys = []
                 errorMessage = nil
             }
-            .sheet(isPresented: $showWarpImport) {
+            .fullScreenCover(isPresented: $showWarpImport) {
                 WarpImportView { imported in
                     applyWarpImport(imported)
                 }
@@ -1742,7 +1742,7 @@ struct NodeEditorView: View {
 /// 导入 usque config.json 一键填充 WARP 节点：
 /// 粘贴文本 / 剪贴板 / 文件选择三种入口与既有导入
 /// UI 一致。解析在 Core/WarpMasque，id/access_token
-/// 不保存；粘贴内容含私钥，绝不进日志，sheet 关闭
+/// 不保存；粘贴内容含私钥，绝不进日志，全屏页关闭
 /// 即随 @State 释放。
 private struct WarpImportView: View {
     @Environment(\.dismiss) private var dismiss

@@ -464,6 +464,16 @@ public enum SurgeParser {
                         let key = "JQ Library " + name
                         if profile.unknownSections[key] == nil {
                             profile.unknownSections[key] = []
+                        } else {
+                            // 同名库段按出现顺序拼接为一个
+                            // 库（等价单文件，后定义胜出）：
+                            // 明确警告，避免模块合并时同名
+                            // 函数被静默覆盖。
+                            issues.append(.init(
+                                level: .warning, line: lineNo,
+                                message: "[JQ Library \(name)] "
+                                    + "段重复，已按出现顺序合并"
+                                    + "（同名同元数后定义胜出）"))
                         }
                         section = "jq library:" + key
                     }
@@ -3256,8 +3266,13 @@ public enum SurgeParser {
                                     message: "Map Local base64 data 无效，该行将被跳过：\(rule.raw)"))
             }
         }
-        let jqModules = JQEngine.libraryModules(
+        let jqReport = JQEngine.libraryModulesWithReport(
             fromSections: p.unknownSections)
+        let jqModules = jqReport.modules
+        for message in jqReport.issues {
+            issues.append(.init(level: .warning, line: 0,
+                                message: message))
+        }
         for rule in p.bodyRewrites {
             if let reason = RegexSafety.rejectionReason(pattern: rule.pattern) {
                 issues.append(.init(level: .error, line: 0,

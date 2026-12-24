@@ -1589,9 +1589,9 @@ enum RustProtocols {
         // Tailscale 前置经 Rust front 引擎内层栈）；
         // QUIC/WireGuard/ShadowQUIC 主节点的数据报经前置
         // UDP 中继（socks5/ss/ssr/masque 通用与 WARP/
-        // hy2/tuic/WireGuard/Tailscale，Rust chain
+        // hy2/tuic/WireGuard/Tailscale/shadowquic，Rust chain
         // open_udp_relay_socket）。Tailscale 主节点（及 TS
-        // 前置自身 underlying）无中继面、shadowquic 前置、
+        // 前置自身 underlying）无中继面、
         // WG listen-port 前置明确报错（见
         // rejectUnknownOptions 与 underlyingDict）。
         if let underlyingName = node.option("underlying-proxy")?
@@ -1634,7 +1634,7 @@ enum RustProtocols {
             // ShadowQUIC/naive+quic/trusttunnel http3）
             // 数据报经前置 UDP 中继面，前置支持
             // socks5/ss/ssr/masque（通用与 WARP）/hy2/
-            // tuic/WireGuard/Tailscale，其余明确报错，
+            // tuic/WireGuard/Tailscale/shadowquic，其余明确报错，
             // 不静默直连。
             let tcpChainMains: [ProxyNode.Kind] = [
                 .snell, .trusttunnel, .vless, .ss, .trojan,
@@ -1657,7 +1657,8 @@ enum RustProtocols {
             if udpRelayMain {
                 guard [.socks5, .ss, .ssr, .masque,
                        .hysteria2, .tuic, .wireguard,
-                       .tailscale].contains(underlying.kind)
+                       .tailscale, .shadowquic]
+                    .contains(underlying.kind)
                 else {
                     throw Upstream.UpstreamError.badNode(
                         "\(node.kind.rawValue) 节点 \(node.name) "
@@ -1665,7 +1666,7 @@ enum RustProtocols {
                         + "\(underlying.name)（\(underlying.kind.rawValue)）"
                         + "的 UDP 中继未实现（已实现 "
                         + "socks5/ss/ssr/masque 通用与 WARP/"
-                        + "hy2/tuic/WireGuard/Tailscale 前置），"
+                        + "hy2/tuic/WireGuard/Tailscale/shadowquic 前置），"
                         + "不静默直连")
                 }
             } else if node.kind == .naive && !naiveQUIC {
@@ -1730,9 +1731,9 @@ enum RustProtocols {
 
     /// 前置节点序列化：socks5/http/snell/trusttunnel/
     /// REALITY/masque（通用 CONNECT 与 WARP）/hy2/tuic/
-    /// WireGuard/Tailscale 可作 Rust chain 前置（TCP
+    /// WireGuard/Tailscale/shadowquic 可作 Rust chain 前置（TCP
     /// 链式与 UDP 中继，见 Rust chain/front）；
-    /// shadowquic 前置与 WG listen-port 前置明确报错，
+    /// WG listen-port 前置明确报错，
     /// TS 前置自身 underlying 由 configDict 明确拒绝，
     /// 失败均带「前置」。前置自身再带
     /// underlying-proxy 时递归嵌套（深度由 configDict
@@ -1816,7 +1817,7 @@ enum RustProtocols {
             return dict
         case .snell, .trusttunnel, .ss, .trojan, .vmess,
              .anytls, .h2Connect, .naive, .ssh, .ssr, .masque,
-             .hysteria2, .tuic, .tailscale:
+             .hysteria2, .tuic, .tailscale, .shadowquic:
             // masque 前置：通用 CONNECT / WARP CONNECT-IP
             // 均经 configDict 序列化（含其自身 underlying
             // 嵌套与 WARP 字段校验，私钥只进 dict）。
@@ -1841,15 +1842,14 @@ enum RustProtocols {
         case .vless where isReality(node: node):
             return try configDict(node: node, depth: depth)
         default:
-            // shadowquic 前置（JLS 会话无前置面）等明确
-            // 拒绝，不静默直连。
+            // 未支持的前置类型明确拒绝，不静默直连。
             throw Upstream.UpstreamError.badNode(
                 "underlying-proxy 前置节点 \(node.name)"
                 + "（\(node.kind.rawValue)）链式未实现"
                 + "（节点 \(mainNode.name)；支持 socks5/http/"
                 + "snell/trusttunnel/ss/trojan/vmess/REALITY/"
                 + "masque 通用/WARP/hy2/tuic/WireGuard/"
-                + "Tailscale 前置）")
+                + "Tailscale/shadowquic 前置）")
         }
     }
 

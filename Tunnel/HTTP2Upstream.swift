@@ -95,11 +95,31 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
         fields: [(name: String, value: String)],
         endStream: Bool) async throws {
         if endStream { requestEnded = true }
-        try await sendFrame(HTTP2Frame(
-            type: HTTP2FrameType.headers,
-            flags: 0x4 | (endStream ? 0x1 : 0),
-            streamID: Self.streamID,
-            payload: HTTP2HPACKEncoder.encode(fields)))
+        try await sendHeaderBlock(
+            fields: fields, endStream: endStream)
+    }
+
+    /// 头块按对端 MAX_FRAME_SIZE 分片为 HEADERS +
+    /// CONTINUATION 并在发送互斥内整组发出：大 metadata
+    /// （gRPC 常见）单帧超限会被服务端按帧长错误断连，
+    /// 此前 sendHead/sendTrailers 未分片（客户端侧
+    /// h2SendHeaders 已分片，两侧不一致）。
+    private func sendHeaderBlock(
+        fields: [(name: String, value: String)],
+        endStream: Bool
+    ) async throws {
+        let block = HTTP2HPACKEncoder.encode(fields)
+        let chunks = HTTP2MITMCore.headerBlockFrames(
+            block: block, endStream: endStream,
+            maxFrameSize: flow.maxFrameSize)
+        try await sendMutex.withLock { [self] in
+            for chunk in chunks {
+                try await stream.send(HTTP2Frame(
+                    type: chunk.type, flags: chunk.flags,
+                    streamID: Self.streamID,
+                    payload: chunk.payload).serialized())
+            }
+        }
     }
 
     /// 请求体 DATA（流控分片；窗口不足挂起等待
@@ -125,11 +145,8 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
     ) async throws {
         guard !requestEnded else { return }
         requestEnded = true
-        try await sendFrame(HTTP2Frame(
-            type: HTTP2FrameType.headers,
-            flags: 0x4 | 0x1,
-            streamID: Self.streamID,
-            payload: HTTP2HPACKEncoder.encode(fields)))
+        try await sendHeaderBlock(
+            fields: fields, endStream: true)
     }
 
     /// 无 trailers 时以空 DATA END_STREAM 收尾。
@@ -274,7 +291,9 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
         let decoder = HPACKDecoder()
         var headerBlock = Data()
         var headerEndStream = false
+        var expectingContinuation = false
         var sawFinalHeaders = false
+        var sawTrailers = false
         var responseEnded = false
         do {
             while !responseEnded {
@@ -300,6 +319,11 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
                     flags: header.flags,
                     streamID: header.streamID,
                     payload: payload)
+                if expectingContinuation,
+                   frame.type != HTTP2FrameType.continuation {
+                    throw MITMError.http(
+                        "上游 h2 头块未结束时插入其它帧")
+                }
                 switch frame.type {
                 case HTTP2FrameType.settings:
                     guard frame.streamID == 0 else {
@@ -361,7 +385,7 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
                     }
                     if frame.type
                         == HTTP2FrameType.headers {
-                        guard headerBlock.isEmpty else {
+                        guard !expectingContinuation else {
                             throw MITMError.http(
                                 "上游 h2 头块未结束")
                         }
@@ -378,13 +402,14 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
                         headerBlock = block
                         headerEndStream = frame.endStream
                     } else {
-                        guard !headerBlock.isEmpty else {
+                        guard expectingContinuation else {
                             throw MITMError.http(
                                 "上游 h2 CONTINUATION "
                                 + "无对应 HEADERS")
                         }
                         headerBlock += frame.payload
                     }
+                    expectingContinuation = !frame.endHeaders
                     guard headerBlock.count
                             <= Self.maxHeaderBlockBytes
                     else {
@@ -405,6 +430,10 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
                             throw MITMError.http(
                                 "上游 h2 响应缺 :status")
                         }
+                        if status < 200, headerEndStream {
+                            throw MITMError.http(
+                                "上游 h2 1xx 响应带 END_STREAM")
+                        }
                         if status >= 200 {
                             sawFinalHeaders = true
                         }
@@ -415,12 +444,20 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
                             },
                             endStream: headerEndStream))
                     } else {
-                        // trailers（伪头不合法，剥离
-                        // 防御；合法性由消费端过滤）。
+                        // trailers 必须带 END_STREAM 且只许
+                        // 一次：否则其后 DATA 转发到客户端
+                        // 会变成 END_STREAM 后 DATA 的协议
+                        // 错误，整条客户端连接被断。
+                        guard headerEndStream, !sawTrailers
+                        else {
+                            throw MITMError.http(
+                                "上游 h2 trailers 未带 "
+                                + "END_STREAM 或重复")
+                        }
+                        sawTrailers = true
                         await enqueue(.trailers(
-                            fields.filter {
-                                !$0.name.hasPrefix(":")
-                            }))
+                            HTTP2MITMCore.sanitizedTrailers(
+                                fields)))
                     }
                     if headerEndStream {
                         responseEnded = true
@@ -432,12 +469,22 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
                             "上游 h2 DATA stream "
                             + "\(frame.streamID) 非预期")
                     }
-                    guard sawFinalHeaders else {
+                    guard sawFinalHeaders, !sawTrailers else {
                         throw MITMError.http(
-                            "上游 h2 DATA 先于响应头")
+                            "上游 h2 DATA 先于响应头"
+                            + "或在 trailers 之后")
                     }
                     let payload = try frame
                         .unpaddedPayload()
+                    // padding 字节计入流控但不进事件队列：
+                    // 立即补回窗口，否则 padding 密集的
+                    // 服务端会把接收窗口耗尽后停滞（此前
+                    // 只按 DATA 载荷补窗，padding 泄漏）。
+                    let padding = frame.payload.count
+                        - payload.count
+                    if padding > 0 {
+                        await replenishWindow(count: padding)
+                    }
                     if !payload.isEmpty {
                         await enqueue(.data(payload))
                     }

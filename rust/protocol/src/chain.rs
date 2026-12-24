@@ -5,14 +5,15 @@
 //! 建连时先经前置节点连到目标 host:port，再在该字节流上
 //! 做自身握手。前置支持 socks5 / http CONNECT / snell /
 //! vless-reality / trusttunnel / masque（通用 CONNECT 与
-//! WARP CONNECT-IP 内层 TCP）/ hy2 / tuic（QUIC 流）/
+//! WARP CONNECT-IP 内层 TCP）/ hy2 / tuic / shadowquic
+//! （QUIC 流，quic_client 前置面）/
 //! WireGuard / Tailscale（引擎内层栈，front.rs），
 //! 嵌套深度上限 4 防环。
 //! QUIC/WG 主节点带 underlying 时 UDP 数据报经前置中继
 //! （open_udp_relay_socket：socks5/ss/ssr/WARP/通用
-//! masque CONNECT-UDP/hy2/tuic/WireGuard/Tailscale）；
-//! 其余前置（http/snell/trusttunnel/vless/trojan/vmess/
-//! anytls/h2/naive/ssh/shadowquic）配置校验/建连明确
+//! masque CONNECT-UDP/hy2/tuic/shadowquic/WireGuard/
+//! Tailscale）；其余前置（http/snell/trusttunnel/vless/
+//! trojan/vmess/anytls/h2/naive/ssh）配置校验/建连明确
 //! 报错，不静默直连。
 
 use std::future::Future;
@@ -224,7 +225,9 @@ pub(crate) async fn connect_via(
                 .await
             }
         }
-        ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {
+        ProtocolKind::Hysteria2
+        | ProtocolKind::Tuic
+        | ProtocolKind::Shadowquic => {
             crate::front::check_front_depth(via, depth)?;
             crate::quic_client::connect_tcp_stream_front(
                 via,
@@ -242,10 +245,6 @@ pub(crate) async fn connect_via(
             )
             .await
         }
-        ProtocolKind::Shadowquic => Err(
-            "underlying-proxy 前置为 shadowquic 时链式 TCP 未实现（JLS 会话未接前置面；hy2/tuic/WireGuard/Tailscale/masque 前置可用）"
-                .into(),
-        ),
     }
 }
 
@@ -735,13 +734,16 @@ impl<R: ChunkReadHalf, W: ChunkWriteHalf> AsyncWrite
 // - ss / ssr：复用 SS UDP 会话（ssr 含 auth_aes128 形态）；
 // - masque WARP：CONNECT-IP 内层 UDP 会话（warp.rs）；
 // - masque 通用：CONNECT-UDP 会话（masque.rs）；
-// - hy2 / tuic：QUIC UDP 会话（quic_client.rs）；
+// - hy2 / tuic / shadowquic：QUIC UDP 会话
+//   （quic_client.rs，shadowquic 经 UDP association
+//   context 注册中继，datagram/stream 两模式同主节点）；
 // - WireGuard / Tailscale：引擎内层 UDP 会话（front.rs）。
 // 其余前置（http/ssh/snell/trusttunnel/vless/trojan/vmess/
-// anytls/h2/naive/shadowquic）明确报错。socks5 前置可再
+// anytls/h2/naive）明确报错。socks5 前置可再
 // 带 underlying（TCP 控制连接经 dial_tcp 链式）；ss/ssr
 // 前置自身带 underlying 时 SS UDP 层明确报错（不嵌套
-// 静默直连）；hy2/tuic/masque/WG 前置自身 underlying
+// 静默直连）；hy2/tuic/shadowquic/masque/WG 前置自身
+// underlying
 // 递归走本中继面，深度上限防环（front::check_front_depth）。
 
 /// channel 型 AsyncUdpSocket：quinn 侧 try_send/poll_recv，
@@ -967,7 +969,9 @@ async fn open_udp_relay_socket_inner(
     }
     if matches!(
         via.protocol,
-        ProtocolKind::Hysteria2 | ProtocolKind::Tuic
+        ProtocolKind::Hysteria2
+            | ProtocolKind::Tuic
+            | ProtocolKind::Shadowquic
     ) {
         return crate::quic_client::open_udp_relay_socket_front(
             via, target,
@@ -1145,7 +1149,7 @@ async fn open_udp_relay_socket_inner(
         }
         other => {
             return Err(format!(
-                "underlying-proxy 前置 {other:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/WireGuard/Tailscale 前置；不静默直连）"
+                "underlying-proxy 前置 {other:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/shadowquic/WireGuard/Tailscale 前置；不静默直连）"
             ));
         }
     }
@@ -1484,9 +1488,9 @@ mod tests {
         assert_eq!(src, target);
         assert_eq!(payload, b"hello-quic");
     }
-    /// 前置矩阵配置校验：hy2/tuic/WG/TS/通用 masque
-    /// 作前置放行（TCP 主节点 + QUIC/WG 主节点 UDP
-    /// 中继）；无 UDP 中继面前置/shadowquic 前置/WG
+    /// 前置矩阵配置校验：hy2/tuic/shadowquic/WG/TS/
+    /// 通用 masque 作前置放行（TCP 主节点 + QUIC/WG
+    /// 主节点 UDP 中继）；无 UDP 中继面前置/WG
     /// listen-port 前置/TS 自身 underlying/超深链拒绝。
     #[test]
     fn front_matrix_config_validation() {
@@ -1496,8 +1500,9 @@ mod tests {
         let tuic = r#"{"protocol":"tuic","host":"example.com","port":443,"uuid":"00000000-0000-4000-8000-000000000001","password":"x"}"#;
         let masque =
             r#"{"protocol":"masque","host":"example.com","port":443}"#;
+        let sq = r#"{"protocol":"shadowquic","host":"example.com","port":443,"username":"u","password":"x","sni":"example.com"}"#;
         // TCP 主节点 + 各新前置。
-        for front in [wg, ts, hy2, tuic, masque] {
+        for front in [wg, ts, hy2, tuic, masque, sq] {
             NodeConfig::parse(&format!(
                 r#"{{"protocol":"ss","host":"example.com","port":8388,"password":"x","ss_method":"aes-128-gcm","underlying":{front}}}"#
             ))
@@ -1508,6 +1513,17 @@ mod tests {
             ))
             .unwrap();
         }
+        // shadowquic 主节点 + shadowquic 前置（自身
+        // underlying 经前置 UDP 中继拨号）与嵌套链
+        // ss -> shadowquic -> hy2 放行。
+        NodeConfig::parse(&format!(
+            r#"{{"protocol":"shadowquic","host":"example.com","port":443,"username":"u","password":"x","sni":"example.com","underlying":{sq}}}"#
+        ))
+        .unwrap();
+        NodeConfig::parse(&format!(
+            r#"{{"protocol":"ss","host":"example.com","port":8388,"password":"x","ss_method":"aes-128-gcm","underlying":{{"protocol":"shadowquic","host":"example.com","port":443,"username":"u","password":"x","sni":"example.com","underlying":{hy2}}}}}"#
+        ))
+        .unwrap();
         // WG 主节点 + hy2 前置（UDP 中继面）。
         NodeConfig::parse(&format!(
             r#"{{"protocol":"wireguard","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","self_ip":"10.0.0.2","peers":[{{"public_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","allowed_ips":["0.0.0.0/0"],"endpoint":"example.com:51820"}}],"underlying":{hy2}}}"#
@@ -1521,7 +1537,7 @@ mod tests {
         // QUIC 主节点 + 无 UDP 中继面前置：拒绝。
         for front in [
             r#"{"protocol":"http","host":"example.com","port":8080}"#,
-            r#"{"protocol":"shadowquic","host":"example.com","port":443,"username":"u","password":"x","sni":"example.com"}"#,
+            r#"{"protocol":"ssh","host":"example.com","port":22,"username":"u","password":"x"}"#,
         ] {
             let err = NodeConfig::parse(&format!(
                 r#"{{"protocol":"hysteria2","host":"example.com","port":443,"password":"x","underlying":{front}}}"#

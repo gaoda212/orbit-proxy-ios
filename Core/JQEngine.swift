@@ -142,21 +142,66 @@ public enum JQEngine {
         try evaluator.resolveImports(in: expr)
     }
 
+    /// [JQ Library] 多模块合并报告：模块表 + 合并期
+    /// 问题（冲突/超限被跳过的库），供配置校验如实
+    /// 上报，而不是静默丢库等请求命中才报错。
+    public struct LibraryMergeReport: Equatable, Sendable {
+        public var modules: [String: String]
+        public var issues: [String]
+    }
+
     /// 从配置未知段提取内嵌 jq 库：段名形如
     /// [JQ Library <path>]（关键字大小写不敏感，
-    /// path 原样保留），段内行原文拼接为库源码
-    /// （SurgeParser 对该段不剥注释，jq 的 // 与 ;
-    /// 不被截断）。例：
+    /// path 原样保留、大小写敏感），段内行原文拼接为
+    /// 库源码（SurgeParser 对该段不剥注释，jq 的 //
+    /// 与 ; 不被截断）。例：
     ///   [JQ Library ads]
     ///   def strip: del(.ads);
     /// 程序以 import "ads" as $ads; / include "ads";
-    /// 引用。超限库（个数/单库长度）跳过，引用它时
-    /// 按缺库明确报错。
-    public static func libraryModules(
-        fromSections sections: [String: [String]])
-        -> [String: String] {
+    /// 引用。
+    ///
+    /// 多模块合并语义（与 jq 1.7 对照实测，差异注明）：
+    /// - 不同 path 的库互不影响；import 以 $别名:: 隔离，
+    ///   同一库多别名/同别名重复 import 后者覆盖前者
+    ///   （作用域退出恢复）。
+    /// - 程序多次 include 不同库：同名同元数后 include
+    ///   的胜出（直接调用）；但各库内部调用按词法环境
+    ///   绑定自己库的定义，不被后 include 的同名函数
+    ///   改写（jq 实测 include a; include b; 中 a 的
+    ///   g 调 f 仍是 a 的 f）。
+    /// - 库内 include 的函数只供本库 def 使用，不再
+    ///   导出给导入方（jq 实测；此前本引擎会再导出，
+    ///   已修正）——要复用请在本库 def 转发或由程序
+    ///   直接 include 两个库。
+    /// - 同名不同元数并存（f/0 与 f/1 不冲突）。
+    /// - 同一 path 的多个 [JQ Library] 段在解析期按
+    ///   出现顺序拼接为一个库：同名同元数后定义胜出，
+    ///   库内调用也绑定最终定义。此点与 jq 单文件
+    ///   不同（jq 实测 def f:1; def g:f+10; def f:2;
+    ///   得 [2,11]，g 绑定义点 f；本引擎因前向引用
+    ///   超集——库内 def 互相可见含互递归——得
+    ///   [2,12]）；解析期对此发警告（见 SurgeParser），
+    ///   合并模块时勿靠同名覆盖改写库内行为。
+    /// - 段名关键字大小写变体指向同一 path（如
+    ///   [jq library ads] 与 [JQ Library ads]）视为
+    ///   冲突：规范写法 [JQ Library ...] 胜出，其余
+    ///   跳过并在报告中说明，不按字典序静默取舍。
+    /// - 超限库（个数/单库长度）跳过并报告，引用它
+    ///   时按缺库明确报错。
+    public static func libraryModulesWithReport(
+        fromSections sections: [String: [String]]
+    ) -> LibraryMergeReport {
         var modules: [String: String] = [:]
-        for title in sections.keys.sorted() {
+        var issues: [String] = []
+        // 规范段名优先：先处理 "JQ Library " 精确前缀，
+        // 再处理大小写变体，冲突时规范者已占位。
+        let titles = sections.keys.sorted { a, b in
+            let aCanonical = a.hasPrefix("JQ Library ")
+            let bCanonical = b.hasPrefix("JQ Library ")
+            if aCanonical != bCanonical { return aCanonical }
+            return a < b
+        }
+        for title in titles {
             let lower = title.lowercased()
             guard lower.hasPrefix("jq library ") else {
                 continue
@@ -164,18 +209,40 @@ public enum JQEngine {
             let path = String(title.dropFirst(
                 "jq library ".count))
                 .trimmingCharacters(in: .whitespaces)
-            guard !path.isEmpty,
-                  modules[path] == nil,
-                  modules.count < maxModuleCount
-            else { continue }
+            guard !path.isEmpty else {
+                issues.append("[JQ Library] 段缺少路径名，已跳过")
+                continue
+            }
+            if modules[path] != nil {
+                issues.append(
+                    "[JQ Library \(path)] 与已有同名库冲突"
+                    + "（段名大小写变体），已跳过后者")
+                continue
+            }
+            guard modules.count < maxModuleCount else {
+                issues.append(
+                    "[JQ Library \(path)] 超过库个数上限 "
+                    + "\(maxModuleCount)，已跳过")
+                continue
+            }
             let source = (sections[title] ?? [])
                 .joined(separator: "\n")
             guard source.count <= maxModuleLength else {
+                issues.append(
+                    "[JQ Library \(path)] 源码 \(source.count) "
+                    + "字符超过上限 \(maxModuleLength)，已跳过")
                 continue
             }
             modules[path] = source
         }
-        return modules
+        return LibraryMergeReport(modules: modules,
+                                  issues: issues)
+    }
+
+    public static func libraryModules(
+        fromSections sections: [String: [String]]
+    ) -> [String: String] {
+        libraryModulesWithReport(fromSections: sections).modules
     }
 
     static func evaluateValues(
@@ -1632,8 +1699,9 @@ final class JQEvaluator {
         defer { resolving.removeLast() }
         var parser = JQParser(program: found.source)
         let file = try parser.parseModuleFile()
-        // exported 为对外可见表（include 并入的 +
-        // 自身 def）；visible 另含库内 import 的
+        // exported 为对外可见表（仅自身 def，库内
+        // include 不再导出，与 jq 一致）；visible
+        // 另含库内 include 与 import 的
         // $别名:: 前缀键，只供库内 def 词法环境，
         // 不随 include/import 泄漏到导入方（与 jq
         // 命名空间隔离一致）。
@@ -1654,10 +1722,15 @@ final class JQEvaluator {
                     }
                 }
             } else {
+                // 库内 include：只进本库词法环境 visible，
+                // 不进 exported——jq 实测被 include 的
+                // 函数不向导入方再导出（冲突面最小化：
+                // 两个库各 include 不同版本同名函数时
+                // 互不污染）。程序层 include 仍并入
+                // 程序命名空间（eval 的 includeModule）。
                 let sub = try resolveModule(
                     path: directive.path)
                 for (key, definition) in sub {
-                    exported[key] = definition
                     visible[key] = definition
                 }
             }

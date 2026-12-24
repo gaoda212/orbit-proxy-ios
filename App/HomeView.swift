@@ -766,7 +766,7 @@ struct HomeView: View {
                 LogView(initialSegment: 1, embedded: true,
                         title: "运行日志")
             } label: {
-                Label("查看日志", systemImage: "book.fill")
+                Label("运行日志", systemImage: "book.fill")
                     .font(.subheadline.weight(.semibold))
                     .frame(minHeight:
                         OrbitButtonMetrics.iconHitSize)

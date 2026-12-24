@@ -1322,7 +1322,15 @@ final class AppState: ObservableObject {
     func refreshResources() async {
         guard !isRefreshingResources else { return }
         isRefreshingResources = true
-        resourceRefreshErrors = await SharedConfig.refreshRemoteResources()
+        var errors = await SharedConfig.refreshRemoteResources()
+        // 远程脚本同属远程资源：此前清单列了脚本、
+        // 「刷新远程资源」却不拉脚本（SharedConfig
+        // 只刷规则集/GeoIP/MapLocal），脚本只能等
+        // 隧道启动预取或到期。强制刷新与其它资源
+        // 同口径，错误合并进同一清单展示。
+        errors += await ScriptStore.refresh(
+            profile: profile, force: true)
+        resourceRefreshErrors = errors
         lastResourceRefreshAt = Date()
         isRefreshingResources = false
         var reloaded = false

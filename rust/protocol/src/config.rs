@@ -1018,7 +1018,8 @@ impl NodeConfig {
         // trusttunnel http3）带 underlying：UDP 数据报
         // 经前置 UDP 中继面（chain::open_udp_relay_socket：
         // socks5/ss/ssr/masque 通用 CONNECT-UDP 与 WARP
-        // 内层会话/hy2/tuic/WireGuard/Tailscale）；其他
+        // 内层会话/hy2/tuic/shadowquic/WireGuard/
+        // Tailscale）；其他
         // 前置无 UDP 中继面，明确报错，不静默直连/忽略
         // 前置。Direct 为接口绑定直连（CELLULAR 等，
         // Swift 通常已映射 bind_* 不嵌套，此处同样放行）。
@@ -1049,11 +1050,12 @@ impl NodeConfig {
                         | ProtocolKind::Masque
                         | ProtocolKind::Hysteria2
                         | ProtocolKind::Tuic
+                        | ProtocolKind::Shadowquic
                         | ProtocolKind::Wireguard
                         | ProtocolKind::Tailscale
                 ) {
                     return Err(format!(
-                        "QUIC 主节点 underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/WireGuard/Tailscale 前置），不静默直连",
+                        "QUIC 主节点 underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/shadowquic/WireGuard/Tailscale 前置），不静默直连",
                         underlying.protocol
                     ));
                 }
@@ -1073,16 +1075,10 @@ impl NodeConfig {
         }
         if let Some(underlying) = &self.underlying {
             underlying.validate_depth(depth + 1)?;
-            // hy2/tuic/WireGuard/Tailscale/通用 masque
-            // 作前置已接（TCP 链式 + UDP 中继，见
-            // chain.rs/front.rs）；shadowquic 前置未接
-            // （JLS 会话无前置面），明确拒绝不静默直连。
-            if underlying.protocol == ProtocolKind::Shadowquic {
-                return Err(
-                    "underlying-proxy 前置为 shadowquic 时链式未实现；请改用 socks5/http/snell/vless-reality/trusttunnel/masque/hy2/tuic/WireGuard/Tailscale 前置"
-                        .into(),
-                );
-            }
+            // hy2/tuic/shadowquic/WireGuard/Tailscale/
+            // 通用 masque 作前置已接（TCP 链式 + UDP
+            // 中继，见 chain.rs/front.rs/quic_client.rs
+            // 前置面），此处不拦截。
             // WireGuard 前置 listen-port 服务端模式无
             // 主动握手面，配置面明确拒绝（主节点服务端
             // 模式不受影响，见 front::engine_front）。

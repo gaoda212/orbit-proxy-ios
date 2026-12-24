@@ -438,10 +438,10 @@ final class WarpMasqueTests: XCTestCase {
     }
 
     func testNewFrontsWhitelistAndRejections() throws {
-        // hy2/tuic/WireGuard/Tailscale 作前置（TCP 主节点
-        // 与 UDP 主节点）与 Rust 已支持口径一致放行；
-        // shadowquic 前置、WG listen-port 前置、TS 前置
-        // 自身 underlying 明确拒绝且带「前置」。
+        // hy2/tuic/WireGuard/Tailscale/shadowquic 作前置
+        // （TCP 主节点与 UDP 主节点）与 Rust 口径一致放行；
+        // WG listen-port 前置、TS 前置自身 underlying
+        // 明确拒绝且带「前置」。
         let peers = SurgeParser.encodePeersJSON([[
             "public-key":
                 "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=",
@@ -466,6 +466,10 @@ final class WarpMasqueTests: XCTestCase {
             ProxyNode(name: "FS", kind: .tailscale,
                       options: ["ts-auth-key":
                                   "tskey-auth-example"]),
+            ProxyNode(name: "FQ", kind: .shadowquic,
+                      host: "sq.example.com", port: 443,
+                      username: "user", password: "pass",
+                      options: ["sni": "www.example.com"]),
         ]
         let sq = ProxyNode(
             name: "SQ", kind: .shadowquic,
@@ -514,7 +518,7 @@ final class WarpMasqueTests: XCTestCase {
                 try configObject(udpMain)["underlying"],
                 front.name)
         }
-        for bad in ["SQ", "WL", "TN"] {
+        for bad in ["WL", "TN"] {
             let main = ProxyNode(
                 name: "B-\(bad)", kind: .ss,
                 host: "us.example.com", port: 8388,

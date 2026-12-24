@@ -323,9 +323,7 @@ struct EventsView: View {
                                     .font(.subheadline)
                                     .lineLimit(2)
                                 Spacer()
-                                Text(event.time.formatted(
-                                    date: .omitted,
-                                    time: .standard))
+                                Text(orbitTimeString(event.time))
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -362,9 +360,7 @@ struct EventsView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Text(entry.time.formatted(
-                                    date: .omitted,
-                                    time: .standard))
+                                Text(orbitTimeString(entry.time))
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -1354,9 +1350,7 @@ struct WifiTimelineView: View {
                                     .lineLimit(1)
                             }
                             Spacer()
-                            Text(entry.time.formatted(
-                                date: .abbreviated,
-                                time: .shortened))
+                            Text(orbitDateTimeString(entry.time))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }

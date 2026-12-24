@@ -688,16 +688,6 @@ enum Upstream {
             candidates: candidates
         ) { underlying, _ -> any ByteStream in
             switch underlying.kind {
-            case .shadowquic:
-                // shadowquic 前置未接（JLS 会话无前置面，
-                // 与 Rust validate_config 同口径），明确
-                // 拒绝不静默直连；失败带「前置」供组内
-                // 换下一成员重试。
-                throw UpstreamError.badNode(
-                    "underlying-proxy 前置节点 \(underlying.name) 为 "
-                    + "shadowquic，链式未实现（JLS 会话未接前置面；"
-                    + "hy2/tuic/WireGuard/Tailscale/masque 前置可用，"
-                    + "节点 \(node.name)）")
             case .wireguard where (Int(
                 underlying.option("wg-listen-port") ?? "") ?? 0) != 0:
                 // WireGuard listen-port 服务端模式无主动
@@ -712,7 +702,7 @@ enum Upstream {
                     "underlying-proxy 前置不能为 REJECT"
                     + "（节点 \(node.name)）")
             default:
-                // hy2/tuic/WireGuard/Tailscale/masque（通用与
+                // hy2/tuic/WireGuard/Tailscale/shadowquic/masque（通用与
                 // WARP）/snell/trusttunnel/REALITY 等前置经
                 // Rust 协议库 connectTCP 建连（TCP 链式，
                 // 其自身 underlying 在 Rust config 嵌套

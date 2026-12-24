@@ -2133,6 +2133,137 @@ final class ShadowsocksUDPSession: UDPSessionBase {
     }
 }
 
+// MARK: - pcap/逐流统计包序定序
+
+/// 抓包观察定序器：保证 PacketTap 看到的包序与包在
+/// 隧道入口/出口实际发生的顺序一致，方向不串。
+///
+/// 修正前的问题：上行在 readPackets 回调线程同步
+/// observe，下行在 flushWrites 时才 observe（回写批
+/// 异步 flush、满批时又在入队线程同步 flush）。两
+/// 方向并发入环（环锁只保单包）使批次逐包交错，
+/// 且下行包按 flush 时刻而非生成/入队时刻入账：
+/// 先生成的响应包可排到后读到的请求包之后，pcap
+/// 里请求/响应次序倒置、时间戳非单调（observe 内
+/// 部取 Date()，后入环的批次可带更早时间戳）。
+///
+/// 现在：下行包入待写队列时即登记（与回写序同一
+/// 把 writeLock 内登记，登记序=回写序）；上行整批
+/// 登记前先把已登记未提交的下行包提交。全部
+/// observe 在一条串行队列按登记序执行，环内顺序=
+/// 登记顺序、时间戳非递减。方向由登记入口决定
+/// （读包=.up、回写=.down），不靠事后推断。
+///
+/// 内存有界：待观察积压按字节封顶（与抓包环默认
+/// 上限同量级），超限丢弃观察（只丢抓包/统计，
+/// 不阻塞数据路径）并计数，stop 时汇总日志。
+/// 抓包关闭时 observe 本身快速返回，积压不形成。
+final class PacketCaptureSequencer {
+    typealias Observe = ([Data], PacketDirection) -> Void
+    private let observe: Observe
+    private let queue = DispatchQueue(
+        label: "com.example.orbit.packet-capture",
+        qos: .utility)
+    private let lock = NSLock()
+    /// 已登记未提交的下行包（等下一次提交点整批
+    /// 提交，避免逐包投递队列）。
+    private var pendingDown: [Data] = []
+    private var pendingDownBytes = 0
+    /// 已提交未观察的积压字节（有界封顶依据）。
+    private var backlogBytes = 0
+    private var droppedPackets = 0
+
+    /// 积压超限丢弃的观察包数（stop 汇总日志用）。
+    func droppedCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return droppedPackets
+    }
+    private static let maxBacklogBytes = 4 * 1024 * 1024
+
+    init(observe: @escaping Observe = { packets, direction in
+        PacketTap.shared.observe(packets: packets,
+                                 direction: direction)
+    }) {
+        self.observe = observe
+    }
+
+    /// 下行包登记：回写包入待写队列时调用（调用方
+    /// 持有 writeLock，保证登记序与回写序一致）。
+    func noteDown(_ packets: [Data]) {
+        guard !packets.isEmpty else { return }
+        lock.lock()
+        pendingDown.append(contentsOf: packets)
+        pendingDownBytes += packets.reduce(0) { $0 + $1.count }
+        // 待写批本身有界（64 包/256KB），但 flush 前
+        // 若持续入队（flush 被 flushLock 串行化等待）
+        // 登记表仍须封顶：超限先提交已登记部分。
+        let shouldSubmit =
+            pendingDownBytes >= 256 * 1024
+        lock.unlock()
+        if shouldSubmit { submitPendingDown() }
+    }
+
+    /// 上行整批登记：先提交已登记下行（它们在本批
+    /// 读到之前已生成），再提交本批，次序不倒置。
+    /// 取下行批与提交两批在同一把锁内完成，防并发
+    /// 提交者插队使已取走的批次后入队。
+    func noteUp(_ packets: [Data]) {
+        guard !packets.isEmpty else { return }
+        lock.lock()
+        submitPendingDownLocked()
+        submitLocked(packets, direction: .up)
+        lock.unlock()
+    }
+
+    /// 回写 flush 时提交已登记下行（与 writePackets
+    /// 同批；其后登记的下行排在本批之后）。
+    func flushDown() {
+        submitPendingDown()
+    }
+
+    /// 等待全部已提交观察执行完（stop 时在
+    /// PacketTap.setRunning(false) 前调用，防尾批
+    /// 观察落在停抓之后被丢）。
+    func drain() {
+        submitPendingDown()
+        queue.sync {}
+    }
+
+    private func submitPendingDown() {
+        lock.lock()
+        submitPendingDownLocked()
+        lock.unlock()
+    }
+
+    /// 调用方须持有 lock：取批与入队原子完成，入队
+    /// 序即登记序（queue.async 不阻塞，持锁安全）。
+    private func submitPendingDownLocked() {
+        let packets = pendingDown
+        pendingDown = []
+        pendingDownBytes = 0
+        guard !packets.isEmpty else { return }
+        submitLocked(packets, direction: .down)
+    }
+
+    /// 调用方须持有 lock。
+    private func submitLocked(_ packets: [Data],
+                              direction: PacketDirection) {
+        let bytes = packets.reduce(0) { $0 + $1.count }
+        if backlogBytes + bytes > Self.maxBacklogBytes {
+            droppedPackets += packets.count
+            return
+        }
+        backlogBytes += bytes
+        queue.async { [self] in
+            observe(packets, direction)
+            lock.lock()
+            backlogBytes -= bytes
+            lock.unlock()
+        }
+    }
+}
+
 // MARK: - TUN 包泵
 
 /// NEPacketTunnelFlow ↔ UDPRelay / Tun2SocksBridge 的桥：循环
@@ -2147,6 +2278,9 @@ final class PacketFlowPump {
     private let tcpBridge: Tun2SocksBridge?
     private let lock = NSLock()
     private var running = false
+    /// pcap/逐流统计定序（见 PacketCaptureSequencer）：
+    /// 上行读包与下行回写按实际发生序入账。
+    private let captureSequencer = PacketCaptureSequencer()
 
     // MARK: 回写合并
     //
@@ -2215,6 +2349,14 @@ final class PacketFlowPump {
         // 已接受的待写包先落 TUN 再拆组件（与逐包写
         // 时「已生成即已写」语义一致）。
         flushWrites()
+        captureSequencer.drain()
+        let captureDropped = captureSequencer.droppedCount()
+        if captureDropped > 0 {
+            OrbitLog.info(
+                .system,
+                "抓包观察积压超限丢弃 \(captureDropped) 包"
+                    + "（仅影响 pcap/统计，不影响转发）")
+        }
         PacketTap.shared.setRunning(false)
         tcpBridge?.stop()
         relay.stop()
@@ -2234,6 +2376,9 @@ final class PacketFlowPump {
             family == AF_INET6
                 ? Self.ipv6Protocol : Self.ipv4Protocol)
         pendingWriteBytes += packet.count
+        // 抓包登记与回写序同锁：登记序=回写序，且
+        // 按生成时刻而非 flush 时刻与上行定序。
+        captureSequencer.noteDown([packet])
         let full = pendingWritePackets.count
                 >= Self.maxPendingWritePackets
             || pendingWriteBytes >= Self.maxPendingWriteBytes
@@ -2261,6 +2406,7 @@ final class PacketFlowPump {
                     ? Self.ipv6Protocol : Self.ipv4Protocol)
             pendingWriteBytes += packet.count
         }
+        captureSequencer.noteDown(packets.map(\.0))
         let full = pendingWritePackets.count
                 >= Self.maxPendingWritePackets
             || pendingWriteBytes >= Self.maxPendingWriteBytes
@@ -2287,8 +2433,9 @@ final class PacketFlowPump {
         writeFlushScheduled = false
         writeLock.unlock()
         if !packets.isEmpty {
-            PacketTap.shared.observe(packets: packets,
-                                     direction: .down)
+            // 下行包已在入队时登记，此处只提交定序
+            // （不再按 flush 时刻入账，防与上行倒置）。
+            captureSequencer.flushDown()
             flow.writePackets(packets, withProtocols: protocols)
         }
         flushLock.unlock()
@@ -2319,9 +2466,9 @@ final class PacketFlowPump {
             guard let self, self.isRunning else { return }
             // L3 抓包/逐流统计：按原始到达序整批入账
             // （含随后被 IP Rewrite 丢弃的包，与真实
-            // TUN 入口一致）。
-            PacketTap.shared.observe(packets: packets,
-                                     direction: .up)
+            // TUN 入口一致）；定序器先提交此前已登记
+            // 的下行响应包，请求/响应次序不倒置。
+            captureSequencer.noteUp(packets)
             // udp-priority（默认开，游戏模式）：同批 UDP 先于
             // TCP 处理，避免大批 TCP 包进 tun2socks 的同步
             // 处理把游戏/语音 UDP 压在批尾；批内稳定序，

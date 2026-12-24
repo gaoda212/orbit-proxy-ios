@@ -1676,8 +1676,18 @@ final class MITMTerminator: @unchecked Sendable {
 // - 无 server push（SETTINGS ENABLE_PUSH=0，收到
 //   PUSH_PROMISE 按协议错误处理）；PRIORITY 忽略。
 // - 每 stream 一条上游连接，不做上游连接复用。
+// - gRPC（content-type application/grpc*）上游未协商
+//   出 h2 时明确失败回 502，不转译 HTTP/1.1；
+//   Trailers-Only 响应原样 HEADERS END_STREAM 回送，
+//   不注入 content-length。请求/响应 trailers 双向
+//   透传（含 Body Rewrite/脚本收集路径）；头块按对端
+//   MAX_FRAME_SIZE 分片 CONTINUATION（两侧一致，
+//   纯逻辑见 Core/HTTP2MITMCore.swift 并有单测）。
 // - 未真机验证：ALPN 协商结果读取、流控与多路复用行为
-//   需真机/真实 h2 客户端实测。
+//   需真机/真实 h2 客户端实测；本地已用自搭原始帧
+//   h2/gRPC 服务端验证帧序列语义（分片/填充窗/
+//   trailers/Trailers-Only/流式回显），但未跑 Swift
+//   MITM 本体（无 iOS 工具链环境）。
 
 enum HTTP2FrameType {
     static let data: UInt8 = 0x0
@@ -3223,25 +3233,16 @@ final class MITMSession: @unchecked Sendable {
         endStream: Bool, markFinal: Bool = true
     ) async throws {
         let block = HTTP2HPACKEncoder.encode(fields)
-        let maxFrame = h2Flow.maxFrameSize
+        let chunks = HTTP2MITMCore.headerBlockFrames(
+            block: block, endStream: endStream,
+            maxFrameSize: h2Flow.maxFrameSize)
         try await h2SendMutex.withLock { [self] in
-            var offset = 0
-            var first = true
-            repeat {
-                let chunk = Data(block[offset..<min(
-                    offset + maxFrame, block.count)])
-                offset += chunk.count
-                let isLast = offset >= block.count
-                var flags: UInt8 = 0
-                if isLast { flags |= 0x4 }              // END_HEADERS
-                if first, endStream { flags |= 0x1 }    // END_STREAM
-                let type = first ? HTTP2FrameType.headers
-                    : HTTP2FrameType.continuation
+            for chunk in chunks {
                 try await client.send(HTTP2Frame(
-                    type: type, flags: flags, streamID: streamID,
-                    payload: chunk).serialized())
-                first = false
-            } while offset < block.count
+                    type: chunk.type, flags: chunk.flags,
+                    streamID: streamID,
+                    payload: chunk.payload).serialized())
+            }
         }
         if markFinal { h2MarkResponseStarted(streamID) }
     }
@@ -4141,6 +4142,16 @@ final class MITMSession: @unchecked Sendable {
                         ? ["h2", "http/1.1"]
                         : ["http/1.1"])
             defer { upstream.cancel() }
+            if negotiatedALPN != "h2",
+               HTTP2MITMCore.isGRPC(headers: headers) {
+                // gRPC 必须原生 h2（trailers 语义 1.1
+                // chunked 承载不了，服务端也会拒）：明确
+                // 失败回 502，不把 gRPC 帧字节塞给 1.1
+                // 上游冒充转发成功。
+                throw MITMError.http(
+                    "gRPC 请求需上游 HTTP/2，上游仅协商出 "
+                    + (negotiatedALPN ?? "http/1.1"))
+            }
             if negotiatedALPN == "h2" {
                 try await h2RelayUpstreamH2(
                     stream: stream, upstream: upstream,
@@ -4153,10 +4164,20 @@ final class MITMSession: @unchecked Sendable {
                     receivedBytes: receivedBytes)
                 return
             }
-            let useChunked = streaming
+            h2Lock.lock()
+            let requestTrailers = HTTP2MITMCore
+                .sanitizedTrailers(stream.trailers)
+            h2Lock.unlock()
+            // 收集路径（Body Rewrite/脚本）此前丢请求
+            // trailers：有 trailers 时改 chunked 组帧
+            // 把尾部元数据带上（收集已完成，trailers
+            // 已随 END_STREAM 到达）。
+            let useChunked = (streaming
                 && (!remoteEnded || receivedBytes > 0
                     || ["POST", "PUT", "PATCH"]
-                        .contains(method.uppercased()))
+                        .contains(method.uppercased())))
+                || (collectedBody != nil
+                    && !requestTrailers.isEmpty)
             var upstreamHead = HTTPHead(
                 startLine: "\(method) \(Self.h2OriginForm(url: url, path: head.path)) HTTP/1.1",
                 headers: headers)
@@ -4166,9 +4187,15 @@ final class MITMSession: @unchecked Sendable {
             upstreamHead.remove("Transfer-Encoding")
             if useChunked {
                 upstreamHead.set("Transfer-Encoding", "chunked")
-                // 声明 trailers 透传（gRPC 尾部元数据）。
-                upstreamHead.set("Trailer",
-                                 "grpc-status, grpc-message")
+                // 声明 trailers 透传：收集路径已知实际
+                // 名字就如实声明；流式路径名字未到，
+                // 先声明常见 gRPC 尾部名。
+                upstreamHead.set(
+                    "Trailer",
+                    requestTrailers.isEmpty
+                        ? "grpc-status, grpc-message"
+                        : requestTrailers.map { $0.name }
+                            .joined(separator: ", "))
             } else if let collectedBody,
                       !collectedBody.isEmpty
                         || ["POST", "PUT", "PATCH"]
@@ -4190,7 +4217,15 @@ final class MITMSession: @unchecked Sendable {
             try await upstream.send(upstreamHead.serialized())
             var pumpTask: Task<Void, Never>?
             if let collectedBody {
-                if !collectedBody.isEmpty {
+                if useChunked {
+                    if !collectedBody.isEmpty {
+                        try await upstream.send(
+                            HTTPChunkedFraming.chunk(collectedBody))
+                    }
+                    try await upstream.send(
+                        HTTPChunkedFraming.finalChunk(
+                            trailers: requestTrailers))
+                } else if !collectedBody.isEmpty {
                     try await upstream.send(collectedBody)
                 }
             } else if useChunked {
@@ -4372,13 +4407,8 @@ final class MITMSession: @unchecked Sendable {
                 streamID: stream.id, reader: reader, stream: upstream,
                 framing: framing)
             if let trailers, !trailers.isEmpty {
-                let trailerFields = trailers.map {
-                    (name: $0.name.lowercased(), value: $0.value)
-                }.filter {
-                    !["connection", "keep-alive", "proxy-connection",
-                      "transfer-encoding", "upgrade", "te", "trailer",
-                      "content-length"].contains($0.name)
-                }
+                let trailerFields = HTTP2MITMCore
+                    .sanitizedTrailers(trailers)
                 if trailerFields.isEmpty {
                     try await h2SendData(streamID: stream.id,
                                          data: Data(), endStream: true)
@@ -4443,7 +4473,15 @@ final class MITMSession: @unchecked Sendable {
         try await client.start()
 
         let streaming = collectedBody == nil
-        let hasBody = collectedBody.map { !$0.isEmpty }
+        h2Lock.lock()
+        let collectedTrailers = HTTP2MITMCore
+            .sanitizedTrailers(stream.trailers)
+        h2Lock.unlock()
+        // 收集路径有 trailers 时即使 body 为空也不能在
+        // HEADERS 就 END_STREAM，否则 trailers 无处发。
+        let hasBody = collectedBody.map {
+                !$0.isEmpty || !collectedTrailers.isEmpty
+            }
             ?? (!remoteEnded || receivedBytes > 0
                 || ["POST", "PUT", "PATCH"]
                     .contains(method.uppercased()))
@@ -4488,7 +4526,14 @@ final class MITMSession: @unchecked Sendable {
         if let collectedBody {
             if !collectedBody.isEmpty {
                 try await client.sendData(collectedBody)
-                try await client.finishRequest()
+            }
+            if collectedTrailers.isEmpty {
+                if !collectedBody.isEmpty {
+                    try await client.finishRequest()
+                }
+            } else {
+                try await client.sendTrailers(
+                    fields: collectedTrailers)
             }
         } else if hasBody {
             // 请求泵与下方响应读取并发（双向流）；
@@ -4506,17 +4551,8 @@ final class MITMSession: @unchecked Sendable {
                     self.h2Lock.lock()
                     let trailers = stream.trailers
                     self.h2Lock.unlock()
-                    let trailerFields = trailers.map {
-                        (name: $0.name.lowercased(),
-                         value: $0.value)
-                    }.filter {
-                        !["connection", "keep-alive",
-                          "proxy-connection",
-                          "transfer-encoding", "upgrade",
-                          "te", "trailer",
-                          "content-length"]
-                            .contains($0.name)
-                    }
+                    let trailerFields = HTTP2MITMCore
+                    .sanitizedTrailers(trailers)
                     if trailerFields.isEmpty {
                         try await client.finishRequest()
                     } else {
@@ -4690,17 +4726,27 @@ final class MITMSession: @unchecked Sendable {
                 : nil
             // trailers 透传：合成响应不带 trailers
             // 时 gRPC 状态会丢，收集路径同样回送。
-            let trailerFields = trailers.map {
-                (name: $0.name.lowercased(),
-                 value: $0.value)
-            }.filter {
-                !["connection", "keep-alive",
-                  "proxy-connection",
-                  "transfer-encoding", "upgrade",
-                  "te", "trailer", "content-length"]
-                    .contains($0.name)
-            }
-            if trailerFields.isEmpty {
+            let trailerFields = HTTP2MITMCore
+                    .sanitizedTrailers(trailers)
+            if trailerFields.isEmpty,
+               HTTP2MITMCore.isGRPCTrailersOnly(
+                   headers: responseHeaders,
+                   endStream: responseEndStream) {
+                // Trailers-Only（gRPC 错误响应）：原样
+                // HEADERS END_STREAM 回送，不注入
+                // content-length、不补 DATA。
+                let fields = HTTP2HeaderValidation
+                    .responseFields(
+                        statusCode: statusCode,
+                        headers: responseHeaders.filter {
+                            $0.name.lowercased()
+                                != "content-length"
+                        },
+                        contentLength: nil)
+                try await h2SendHeaders(
+                    streamID: stream.id, fields: fields,
+                    endStream: true)
+            } else if trailerFields.isEmpty {
                 try await h2SendSynthetic(
                     streamID: stream.id, method: method,
                     statusCode: statusCode,
@@ -4743,14 +4789,24 @@ final class MITMSession: @unchecked Sendable {
         let declaredLength = responseHeaders.first {
             $0.name.lowercased() == "content-length"
         }.flatMap { Int($0.value) }
+        let trailersOnly = HTTP2MITMCore
+            .isGRPCTrailersOnly(
+                headers: responseHeaders,
+                endStream: responseEndStream)
         let streamFields = HTTP2HeaderValidation
             .responseFields(
                 statusCode: statusCode,
-                headers: responseHeaders,
+                headers: trailersOnly
+                    ? responseHeaders.filter {
+                        $0.name.lowercased()
+                            != "content-length"
+                    }
+                    : responseHeaders,
                 contentLength:
-                    noBody
-                    && method.uppercased() != "HEAD"
-                    && statusCode != 304
+                    trailersOnly
+                    || (noBody
+                        && method.uppercased() != "HEAD"
+                        && statusCode != 304)
                     ? nil : declaredLength)
         try await h2SendHeaders(
             streamID: stream.id, fields: streamFields,
@@ -4767,16 +4823,8 @@ final class MITMSession: @unchecked Sendable {
                         endStream: false)
                 }
             case .trailers(let trailers):
-                let trailerFields = trailers.map {
-                    (name: $0.name.lowercased(),
-                     value: $0.value)
-                }.filter {
-                    !["connection", "keep-alive",
-                      "proxy-connection",
-                      "transfer-encoding", "upgrade",
-                      "te", "trailer", "content-length"]
-                        .contains($0.name)
-                }
+                let trailerFields = HTTP2MITMCore
+                    .sanitizedTrailers(trailers)
                 if !trailerFields.isEmpty {
                     try await h2SendHeaders(
                         streamID: stream.id,

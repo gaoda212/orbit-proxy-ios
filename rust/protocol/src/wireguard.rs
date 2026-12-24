@@ -40,8 +40,9 @@
 //! endpoint（域名每次握手前重解析、地址变化重建关联；
 //! 中继回包源地址作 endpoint 漫游更新）。无 UDP 中继面
 //! 的前置（http/snell/trusttunnel/vless/trojan/vmess/
-//! anytls/h2/naive/hy2/tuic/wireguard/tailscale/
-//! shadowquic/ssh）配置校验明确报错，不静默直连。
+//! anytls/h2/naive/ssh）配置校验明确报错，不静默
+//! 直连（hy2/tuic/shadowquic/wireguard/tailscale/
+//! masque 前置经 UDP 中继面放行）。
 //! listen-port 服务端模式与 underlying 互斥（中继关联
 //! 无入站监听面），组合出现明确报错。
 
@@ -400,7 +401,8 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
     }
     // underlying-proxy：WG 数据报经前置 UDP 中继面
     // （socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/
-    // WireGuard/Tailscale，direct 为接口绑定直连）；
+    // shadowquic/WireGuard/Tailscale，direct 为接口
+    // 绑定直连）；
     // 其余前置无 UDP 中继面，明确报错，不静默直连。
     if let Some(underlying) = &cfg.underlying {
         use crate::config::ProtocolKind;
@@ -413,11 +415,12 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
                 | ProtocolKind::Masque
                 | ProtocolKind::Hysteria2
                 | ProtocolKind::Tuic
+                | ProtocolKind::Shadowquic
                 | ProtocolKind::Wireguard
                 | ProtocolKind::Tailscale
         ) {
             return Err(format!(
-                "wireguard underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/WireGuard/Tailscale 前置），不静默直连",
+                "wireguard underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/shadowquic/WireGuard/Tailscale 前置），不静默直连",
                 underlying.protocol
             ));
         }
@@ -4509,6 +4512,7 @@ mod underlying_tests {
             ProtocolKind::Masque,
             ProtocolKind::Hysteria2,
             ProtocolKind::Tuic,
+            ProtocolKind::Shadowquic,
             ProtocolKind::Wireguard,
             ProtocolKind::Tailscale,
         ] {
@@ -4530,7 +4534,7 @@ mod underlying_tests {
             ProtocolKind::Vless,
             ProtocolKind::Trojan,
             ProtocolKind::Vmess,
-            ProtocolKind::Shadowquic,
+            ProtocolKind::Ssh,
         ] {
             let mut cfg =
                 base_cfg(&client_private, &server_public, endpoint);

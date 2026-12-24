@@ -472,7 +472,7 @@ struct LogView: View {
                                    alignment: .leading)
                             .padding()
                     }
-                    .navigationTitle("导出运行日志")
+                    .navigationTitle("导出日志发给开发者")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {

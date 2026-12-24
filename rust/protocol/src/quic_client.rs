@@ -2722,6 +2722,11 @@ async fn send_tuic_packet(
 // 协议无注销命令：会话结束只摘本地路由，context
 // 注册随连接关闭释放（官方实现同口径）。
 
+/// association context 映射上限（client/server 两表
+/// 各自）：单条约数十字节，1024 条远低于隧道内存
+/// 预算，防目的轮换/服务端洪泛无界增长。
+const SQ_MAX_CONTEXTS: usize = 1024;
+
 struct SqAssoc {
     control_send: tokio::sync::Mutex<quinn::SendStream>,
     /// 目标 SOCKSADDR 线格式 -> 客户端 context id。
@@ -2794,11 +2799,23 @@ async fn sq_ensure_assoc(
                                         buffer[addr_len],
                                         buffer[addr_len + 1],
                                     ]);
-                                    assoc2
+                                    // 映射表有界：服务端
+                                    // context 洪泛不无界
+                                    // 增长，超限新映射丢弃
+                                    // （其回程包按未知
+                                    // context 丢弃）。
+                                    let mut server_ctx = assoc2
                                         .server_ctx
                                         .lock()
-                                        .unwrap()
-                                        .insert(ctx, addr);
+                                        .unwrap();
+                                    if server_ctx.len()
+                                        < SQ_MAX_CONTEXTS
+                                        || server_ctx
+                                            .contains_key(&ctx)
+                                    {
+                                        server_ctx
+                                            .insert(ctx, addr);
+                                    }
                                     buffer.drain(..addr_len + 2);
                                 }
                                 Ok(_) => break,
@@ -2828,6 +2845,16 @@ async fn sq_register(
         let map = assoc.client_ctx.lock().unwrap();
         if map.get(dest_addr) == Some(&session_id) {
             return Ok(());
+        }
+        // context 表有界（隧道内存上限）：新目标超限
+        // 明确报错，不无界增长；前置面目的会话另有
+        // 更小上限并淘汰时 sq_forget 同步摘除。
+        if !map.contains_key(dest_addr)
+            && map.len() >= SQ_MAX_CONTEXTS
+        {
+            return Err(
+                "shadowquic UDP context 数达上限（1024）".into(),
+            );
         }
     }
     let mut message = dest_addr.to_vec();
@@ -2873,6 +2900,50 @@ fn sq_local_session(
         .get(&dest)
         .map(|id| *id as u32);
     session
+}
+
+/// 摘除一个目的的 association 本地映射（前置面目的
+/// 会话淘汰/socket 关闭时调用；协议无注销命令，
+/// 服务端注册随连接关闭释放）。仅当 client_ctx 仍
+/// 指向本 session 时摘除，避免误删同目标新会话的
+/// 注册；server_ctx 中指向该目标的条目一并摘除，
+/// stream 模式的单向流关闭释放。
+async fn sq_forget(
+    state: &ConnState,
+    dest: &SocketAddr,
+    session_id: u16,
+) {
+    let assoc = {
+        let guard = state.sq_assoc.lock().await;
+        guard.as_ref().cloned()
+    };
+    let Some(assoc) = assoc else { return };
+    let Ok(dest_addr) = crate::shadowquic::socks_addr_encode(
+        &dest.ip().to_string(),
+        dest.port(),
+    ) else {
+        return;
+    };
+    {
+        let mut map = assoc.client_ctx.lock().unwrap();
+        if map.get(&dest_addr) != Some(&session_id) {
+            return;
+        }
+        map.remove(&dest_addr);
+    }
+    assoc
+        .server_ctx
+        .lock()
+        .unwrap()
+        .retain(|_, addr| addr != &dest_addr);
+    let removed = assoc
+        .uni_streams
+        .lock()
+        .await
+        .remove(&session_id);
+    if let Some(mut send) = removed {
+        let _ = send.finish();
+    }
 }
 
 /// stream 模式回程单向流处理：首 2 字节服务端
@@ -4419,19 +4490,23 @@ mod wg_engine_key_tests {
     }
 }
 
-// MARK: - hy2/tuic 作 underlying-proxy 前置
+// MARK: - hy2/tuic/shadowquic 作 underlying-proxy 前置
 //
 // 与 WARP/引擎前置同模型：同配置共享一条 QUIC 连接
 // （认证只做一次，get_or_dial 空闲 120 秒回收、断线
 // 下次需求重拨），TCP 经 open_tcp_stream 开流、UDP 经
 // datagram/uni 流会话中继（dispatch_udp 回程按
-// session/assoc id 路由）。与 Manager 主节点连接相互
-// 独立（独立 ManagerInner，事件不进 Swift conn_id
-// 空间）。内存有界：注册表上限、UDP 目的会话上限、
-// relay 队列有界（chain::relay_socket_pair）；失败
-// 原因带「前置 hy2/tuic」供 Swift 换组内成员重试。
-// 前置自身 underlying 由 dial_addr 的 UDP 中继面承接
-// （深度上限在 chain 入口校验）。
+// session/assoc/context id 路由；shadowquic 走 UDP
+// association context 注册，datagram/stream 两模式与
+// 主节点同线格式）。与 Manager 主节点连接相互独立
+// （独立 ManagerInner，事件不进 Swift conn_id 空间）。
+// 内存有界：注册表上限、UDP 目的会话上限、relay 队列
+// 有界（chain::relay_socket_pair），shadowquic
+// association 的 context 映射随目的会话淘汰同步摘除
+// （sq_forget）；失败原因带「前置 hy2/tuic/shadowquic」
+// 供 Swift 换组内成员重试。前置自身 underlying 由
+// dial_addr 的 UDP 中继面承接（深度上限在 chain
+// 入口校验，配置面链长上限 4）。
 
 const MAX_QUIC_FRONTS: usize = 4;
 const QUIC_FRONT_IDLE: Duration = Duration::from_secs(180);
@@ -4485,9 +4560,10 @@ fn quic_front(cfg: &NodeConfig) -> Result<Arc<QuicFront>, String> {
     let label = match cfg.protocol {
         ProtocolKind::Hysteria2 => "hy2",
         ProtocolKind::Tuic => "tuic",
+        ProtocolKind::Shadowquic => "shadowquic",
         other => {
             return Err(format!(
-                "underlying-proxy 前置 {other:?} 不是 hy2/tuic 前置"
+                "underlying-proxy 前置 {other:?} 不是 hy2/tuic/shadowquic 前置"
             ));
         }
     };
@@ -4523,8 +4599,8 @@ fn quic_front(cfg: &NodeConfig) -> Result<Arc<QuicFront>, String> {
                 .map(|route| (route.dest, route.tx.clone()));
             if let Some((dest, tx)) = route {
                 // UDP 语义：回程队列满丢弃单包。回包源
-                // 地址以会话目的为准（hy2/tuic 回程地址
-                // 段不解码，同 WARP 中继口径）。
+                // 地址以会话目的为准（hy2/tuic/shadowquic
+                // 回程地址段不解码，同 WARP 中继口径）。
                 let _ = tx.try_send((dest, data));
             }
         }
@@ -4569,10 +4645,11 @@ fn quic_front(cfg: &NodeConfig) -> Result<Arc<QuicFront>, String> {
     Ok(front)
 }
 
-/// 经 hy2/tuic 前置建 TCP 连接到 target。hy2 等
-/// TCPResponse 确认（服务端拒绝同步上报）；tuic 无
-/// 响应头，流打开即返回（认证/目标失败表现为流
-/// 重置，读半部报错带「前置 tuic」）。
+/// 经 hy2/tuic/shadowquic 前置建 TCP 连接到 target。
+/// hy2 等 TCPResponse 确认（服务端拒绝同步上报）；
+/// tuic/shadowquic 无响应头，流打开即返回（认证/
+/// 目标失败表现为流重置，读半部报错带「前置
+/// tuic/shadowquic」）。
 pub(crate) async fn connect_tcp_stream_front(
     cfg: &NodeConfig,
     target_host: &str,
@@ -4691,9 +4768,10 @@ pub(crate) async fn connect_tcp_stream_front(
     )))
 }
 
-/// 经 hy2/tuic 前置打开 UDP 中继 socket。建立阶段
-/// 同步完成 QUIC 握手+认证（hy2 另校验服务端 UDP
-/// 支持），失败带「前置」上报；后续目的会话异步
+/// 经 hy2/tuic/shadowquic 前置打开 UDP 中继 socket。
+/// 建立阶段同步完成 QUIC 握手+认证（hy2 另校验
+/// 服务端 UDP 支持；shadowquic 的 JLS 认证在握手
+/// 内），失败带「前置」上报；后续目的会话异步
 /// 建立，单包失败只丢该包并触发下包重拨。
 pub(crate) async fn open_udp_relay_socket_front(
     cfg: &NodeConfig,
@@ -4769,6 +4847,20 @@ pub(crate) async fn open_udp_relay_socket_front(
                             .lock()
                             .unwrap()
                             .remove(&old_conn);
+                        // shadowquic association 映射同步
+                        // 摘除，防目的轮换时 context 表
+                        // 无界增长（协议无注销命令，本地
+                        // 摘除后回程包按未知 context 丢弃）。
+                        if pump_cfg.protocol
+                            == ProtocolKind::Shadowquic
+                        {
+                            sq_forget(
+                                &state,
+                                &old_dest,
+                                old_session as u16,
+                            )
+                            .await;
+                        }
                     }
                 }
                 let conn_id = pump_front.alloc_conn_id();
@@ -4780,7 +4872,11 @@ pub(crate) async fn open_udp_relay_socket_front(
                     match alloc_udp_session_id(
                         &mut next,
                         &routes,
-                        pump_cfg.protocol == ProtocolKind::Tuic,
+                        matches!(
+                            pump_cfg.protocol,
+                            ProtocolKind::Tuic
+                                | ProtocolKind::Shadowquic
+                        ),
                     ) {
                         Some(id) => {
                             routes.insert(id, conn_id);
@@ -4809,9 +4905,23 @@ pub(crate) async fn open_udp_relay_socket_front(
             *last_used = Instant::now();
             let hy2_addr =
                 format_host_port(&dest.ip().to_string(), dest.port());
-            let tuic_addr =
-                tuic_encode_address(&dest.ip().to_string(), dest.port())
-                    .ok();
+            // 地址预编码槽位：tuic 用 TUIC 地址段，
+            // shadowquic 用 SOCKSADDR（association
+            // context 注册键），hy2 不用（走 hy2_addr）。
+            let tuic_addr = match pump_cfg.protocol {
+                ProtocolKind::Shadowquic => {
+                    crate::shadowquic::socks_addr_encode(
+                        &dest.ip().to_string(),
+                        dest.port(),
+                    )
+                    .ok()
+                }
+                _ => tuic_encode_address(
+                    &dest.ip().to_string(),
+                    dest.port(),
+                )
+                .ok(),
+            };
             if send_udp_datagram(
                 &state,
                 &pump_cfg,
@@ -4834,9 +4944,12 @@ pub(crate) async fn open_udp_relay_socket_front(
         }
         // socket drop：摘全部会话路由（state.udp_routes
         // 摘除后 get_or_dial 空闲回收才可关闭连接）。
-        for (_, (session_id, conn_id, _, _)) in sessions.drain() {
+        for (dest, (session_id, conn_id, _, _)) in sessions.drain() {
             if let Some(state) = &cached {
                 state.udp_routes.lock().unwrap().remove(&session_id);
+                if pump_cfg.protocol == ProtocolKind::Shadowquic {
+                    sq_forget(state, &dest, session_id as u16).await;
+                }
             }
             pump_front.udp_routes.lock().unwrap().remove(&conn_id);
         }
@@ -4844,4 +4957,67 @@ pub(crate) async fn open_udp_relay_socket_front(
     });
     front.touch();
     Ok(socket)
+}
+
+#[cfg(test)]
+mod shadowquic_front_tests {
+    use super::*;
+
+    fn sq_cfg(port: u16) -> NodeConfig {
+        NodeConfig::parse(&format!(
+            r#"{{"protocol":"shadowquic","host":"127.0.0.1",
+            "port":{port},"username":"u","password":"x",
+            "sni":"example.com"}}"#
+        ))
+        .unwrap()
+    }
+
+    /// shadowquic 前置注册表：同配置共享同一会话面
+    /// （Arc 同一）、不同配置分开、非 QUIC 前置明确
+    /// 报错。真实 JLS 服务端 loopback 尚无假服务端
+    /// （服务端面未实现，见 shadowquic.rs 边界），
+    /// 此处覆盖共享/分开与失败语义，线格式由主节点
+    /// open_tcp_stream/send_udp_datagram 同代码路径
+    /// 承接。
+    #[test]
+    fn shadowquic_front_registry_shares_session() {
+        clear_front_registry();
+        let a = quic_front(&sq_cfg(44321)).unwrap();
+        assert_eq!(a.label, "shadowquic");
+        let b = quic_front(&sq_cfg(44321)).unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "同配置应共享前置会话");
+        let c = quic_front(&sq_cfg(44322)).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c), "不同配置应分开");
+        let mut http = NodeConfig::default();
+        http.protocol = ProtocolKind::Http;
+        let err = quic_front(&http).err().expect("http 不是 QUIC 前置");
+        assert!(err.contains("前置"), "{err}");
+        clear_front_registry();
+    }
+
+    /// shadowquic 前置建连失败带「前置 shadowquic」；
+    /// 超深链在拨号前拒绝（深度防环）。
+    #[tokio::test]
+    async fn shadowquic_front_failure_and_depth() {
+        clear_front_registry();
+        let mut cfg = sq_cfg(44323);
+        // 必需接口绑定无地址：拨号立即失败（不直连）。
+        cfg.bind_required = true;
+        let err = connect_tcp_stream_front(&cfg, "example.com", 443)
+            .await
+            .err()
+            .expect("bind 必需失败应报错");
+        assert!(err.contains("前置 shadowquic"), "{err}");
+        let err = crate::chain::connect_via(
+            &sq_cfg(44323),
+            "example.com",
+            443,
+            5,
+        )
+        .await
+        .err()
+        .expect("深度 5 应拒绝");
+        assert!(err.contains("链过深"), "{err}");
+        clear_front_registry();
+    }
 }

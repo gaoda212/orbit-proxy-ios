@@ -4417,7 +4417,7 @@ mod tests {
     }
 
     /// 配置校验：各主节点 underlying=WARP 放行、通用
-    /// masque/hy2 作前置放行、shadowquic 作前置拒绝、
+    /// masque/hy2/shadowquic 作前置放行、
     /// 深嵌套超上限拒绝。
     #[test]
     fn warp_underlying_config_validation() {
@@ -4481,16 +4481,16 @@ mod tests {
             "port":443,"password":"x"}}}}"#
         ))
         .unwrap();
-        // shadowquic 作前置：仍拒绝（JLS 无前置面）。
-        let err = NodeConfig::parse(&format!(
+        // shadowquic 作前置：放行（TCP 链式 + UDP
+        // 中继，quic_client 前置面）。
+        NodeConfig::parse(&format!(
             r#"{{"protocol":"ss","host":"example.com","port":8388,
             "password":"x","ss_method":"aes-128-gcm",
             "underlying":{{"protocol":"shadowquic","host":"example.com",
             "port":443,"username":"u","password":"x",
             "sni":"example.com"}}}}"#
         ))
-        .unwrap_err();
-        assert!(err.contains("shadowquic"), "{err}");
+        .unwrap();
         // 深嵌套超上限：direct 套 6 层。
         let mut nested = warp.clone();
         for _ in 0..6 {

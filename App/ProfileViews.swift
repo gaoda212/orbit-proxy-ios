@@ -32,6 +32,7 @@ struct ProfileView: View {
     @State private var issueRenderLimit = 10
     @State private var moduleRenderLimit = OrbitListPaging.nodePageSize
     @State private var resourceRenderLimit = OrbitListPaging.nodePageSize
+    @State private var scriptRenderLimit = OrbitListPaging.nodePageSize
     @State private var renamingProfile: StoredProfile?
     @State private var editingModule: InstalledModule?
     @State private var previewingModule: InstalledModule?
@@ -96,9 +97,12 @@ struct ProfileView: View {
                             systemImage: "square.and.arrow.down.on.square", tint: .teal) {
                         subpage("导入导出") { importExportSection }
                     }
-                    hubLink("远程资源", subtitle: resources.isEmpty ? "没有需要更新的远程文件" : "\(resources.count) 项可更新",
+                    hubLink("远程资源", subtitle: resources.isEmpty && remoteScripts.isEmpty ? "没有需要更新的远程文件" : "\(resources.count + remoteScripts.count) 项可更新",
                             systemImage: "arrow.triangle.2.circlepath", tint: .cyan) {
-                        subpage("远程资源") { resourcesSection(resources: resources) }
+                        subpage("远程资源") {
+                            resourcesSection(resources: resources,
+                                             scripts: remoteScripts)
+                        }
                     }
                 }
             }
@@ -864,9 +868,10 @@ struct ProfileView: View {
 
     // MARK: - 远程资源
 
-    private func resourcesSection(resources: [String]) -> some View {
+    private func resourcesSection(resources: [String],
+                                  scripts: [ScriptRule]) -> some View {
         Section {
-            if resources.isEmpty {
+            if resources.isEmpty && scripts.isEmpty {
                 emptyRow(systemImage: "tray", tint: .teal,
                          title: "暂无远程资源",
                          message: "配置里引用 RULE-SET / DOMAIN-SET、policy-path 或远程脚本后显示在这里。")
@@ -891,6 +896,40 @@ struct ProfileView: View {
                         total: resources.count)
                 }
             }
+            if !scripts.isEmpty {
+                subheader("远程脚本", count: scripts.count)
+                // 脚本名理论上可重名，id 用下标不用 name。
+                ForEach(Array(scripts.prefix(
+                    OrbitListPaging.visibleCount(
+                        limit: scriptRenderLimit,
+                        total: scripts.count)).enumerated()),
+                        id: \.offset) { _, script in
+                    NavigationLink {
+                        RemoteScriptDetailView(rule: script)
+                    } label: {
+                        entryLabel(
+                            script.name,
+                            subtitle: RemoteScripts.sourceLabel(
+                                script.scriptPath ?? "")
+                                + " · "
+                                + RemoteScripts.intervalLabel(
+                                    ScriptStore.updateInterval(
+                                        for: script)),
+                            systemImage: "curlybraces",
+                            tint: .purple)
+                    }
+                }
+                if scriptRenderLimit < scripts.count {
+                    OrbitShowMoreButton(
+                        shown: min(scriptRenderLimit, scripts.count),
+                        total: scripts.count) {
+                        scriptRenderLimit =
+                            OrbitListPaging.expandedLimit(
+                                current: scriptRenderLimit,
+                                total: scripts.count)
+                    }
+                }
+            }
             // 整行次操作：次按钮规范（高 44）。
             Button {
                 Task { await state.refreshResources() }
@@ -909,7 +948,7 @@ struct ProfileView: View {
             .orbitSecondaryButton()
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
-            .disabled(state.isRefreshingResources || resources.isEmpty)
+            .disabled(state.isRefreshingResources || (resources.isEmpty && scripts.isEmpty))
             if let at = state.lastResourceRefreshAt {
                 LabeledContent("上次刷新", value: orbitTimeString(at))
                 if state.resourceRefreshErrors.isEmpty {
@@ -931,7 +970,7 @@ struct ProfileView: View {
                 }
             }
         } footer: {
-            Text("刷新 RULE-SET / DOMAIN-SET 与 policy-path 订阅缓存；运行中的隧道需重启连接后才应用新缓存。清单只显示主机与文件名，不展示完整链接。")
+            Text("刷新 RULE-SET / DOMAIN-SET、policy-path 订阅与远程脚本缓存；点远程脚本行可单独更新或清除其缓存。清单只显示主机与文件名，不展示完整链接。")
         }
     }
 
@@ -955,17 +994,18 @@ struct ProfileView: View {
         return value
     }
 
-    /// 外部资源清单（只显示主机与文件名，不展示完整链接防泄漏）。
+    /// 远程脚本（结构化行，点按进详情单独更新/清缓存；
+    /// 不再混在纯文本清单里只列名）。
+    private var remoteScripts: [ScriptRule] {
+        RemoteScripts.entries(profile: state.profile)
+    }
+
+    /// 外部资源清单（只显示主机与文件名，不展示完整链接防泄漏；
+    /// 远程脚本走 remoteScripts 结构化行，不在此重复）。
     private var externalResources: [String] {
         var items: [String] = []
         for url in RemoteResources.remoteResourceURLs(profile: state.profile) {
             items.append(Self.resourceLabel(url))
-        }
-        for script in state.profile.scripts {
-            if let path = script.scriptPath,
-               path.hasPrefix("http://") || path.hasPrefix("https://") {
-                items.append("脚本 \(script.name)：\(Self.resourceLabel(path))")
-            }
         }
         if let geo = state.profile.general["geoip-db-url"] {
             items.append("GeoIP 库：\(Self.resourceLabel(geo))")

@@ -422,6 +422,19 @@ func orbitTimeString(_ date: Date) -> String {
     orbitRowTimeFormatter.string(from: date)
 }
 
+/// 行日期+时间格式化（缓存 DateFormatter，同上：
+/// 列表行不要用 .formatted() 逐行新建 FormatStyle）。
+private let orbitRowDateTimeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateStyle = .medium
+    f.timeStyle = .short
+    return f
+}()
+
+func orbitDateTimeString(_ date: Date) -> String {
+    orbitRowDateTimeFormatter.string(from: date)
+}
+
 /// 连接时长格式化：HH:MM:SS。
 func formatDuration(_ seconds: TimeInterval) -> String {
     let total = max(0, Int(seconds))
