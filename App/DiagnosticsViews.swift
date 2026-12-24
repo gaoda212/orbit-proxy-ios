@@ -109,6 +109,9 @@ struct DiagnosticsView: View {
     /// 按策略聚合（连接结论，非请求列表）：记录变化时
     /// 在 refresh 里算一次，body 只读。
     @State private var policyStats: [ConnectionStats.PolicyStat] = []
+    /// policyStats 对应的记录版本：2 秒轮询时记录没变
+    /// 不再对 500 条重复分组排序。
+    @State private var policyStatsVersion = -1
     /// 订阅用量（policy-path 缓存元数据，后台读）。
     @State private var subscriptionUsages:
         [(group: String, usage: SubscriptionUsage)] = []
@@ -201,9 +204,12 @@ struct DiagnosticsView: View {
 
     private func refresh(forceHeavy: Bool = false) {
         state.refreshTraffic()
-        let stats = ConnectionStats.make(
-            records: traffic.records)
-        if stats != policyStats { policyStats = stats }
+        if policyStatsVersion != traffic.recordsVersion {
+            policyStatsVersion = traffic.recordsVersion
+            let stats = ConnectionStats.make(
+                records: traffic.records)
+            if stats != policyStats { policyStats = stats }
+        }
         heavyRefreshTick += 1
         // 文件类重数据 10 秒一刷（2 秒 × 5），手动刷新
         // 强制；结论/图表仍 2 秒更新。

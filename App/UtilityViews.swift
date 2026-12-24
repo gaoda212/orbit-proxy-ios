@@ -1174,8 +1174,27 @@ struct TrafficStatisticsView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var traffic: TrafficState
 
-    private var policyStats: [ConnectionStats.PolicyStat] {
-        ConnectionStats.make(records: traffic.records)
+    /// 聚合备忘：旧实现 policyStats/hostStats 是计算
+    /// 属性，body 内各被求值两遍（isEmpty + ForEach），
+    /// 每次 AppState/流量发布都对 500 条记录重复分组
+    /// + 排序。按 recordsVersion 备忘，记录没变不重算。
+    private final class StatsCache {
+        var version = -1
+        var policy: [ConnectionStats.PolicyStat] = []
+        var host: [(host: String, count: Int,
+                    bytes: Int64, failed: Int)] = []
+    }
+
+    @State private var statsCache = StatsCache()
+
+    private var memoizedStats: StatsCache {
+        if statsCache.version != traffic.recordsVersion {
+            statsCache.version = traffic.recordsVersion
+            statsCache.policy =
+                ConnectionStats.make(records: traffic.records)
+            statsCache.host = hostStats
+        }
+        return statsCache
     }
 
     private var hostStats: [(host: String, count: Int,
@@ -1201,7 +1220,8 @@ struct TrafficStatisticsView: View {
     }
 
     var body: some View {
-        List {
+        let stats = memoizedStats
+        return List {
             Section {
                 LabeledContent("累计下行",
                                value: formatBytes(
@@ -1222,11 +1242,11 @@ struct TrafficStatisticsView: View {
                      + "（上限 500 条），口径不同。")
             }
             Section {
-                if policyStats.isEmpty {
+                if stats.policy.isEmpty {
                     Text("暂无数据")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(policyStats) { stat in
+                    ForEach(stats.policy) { stat in
                         HStack(spacing: 8) {
                             VStack(alignment: .leading,
                                    spacing: 2) {
@@ -1255,11 +1275,11 @@ struct TrafficStatisticsView: View {
                                    tint: .blue)
             }
             Section {
-                if hostStats.isEmpty {
+                if stats.host.isEmpty {
                     Text("暂无数据")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(hostStats.prefix(30)),
+                    ForEach(Array(stats.host.prefix(30)),
                             id: \.host) { stat in
                         HStack(spacing: 8) {
                             VStack(alignment: .leading,

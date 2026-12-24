@@ -546,23 +546,60 @@ final class RustTCPStream: ByteStream, @unchecked Sendable {
         }
     }
 
+    /// receive 合并交付上限（与 TunConnection 同口径）：
+    /// Rust 侧按 QUIC/TLS 记录粒度投递小块，队列里
+    /// 已积压多块时合并为一次交付，Relay 泵与下游
+    /// send（tun2socks queue 跳转 + FFI）次数随之
+    /// 减少；单块时零拷贝原样交付，不等待凑满。
+    private static let coalesceLimit = 32 * 1024
+
+    /// 锁内：取出队首一块（更新字节数并摊销压实）。
+    private func popHeadLocked() -> Data? {
+        guard receiveHead < receiveQueue.count else { return nil }
+        let data = receiveQueue[receiveHead]
+        receiveHead += 1
+        receiveBytes -= data.count
+        if receiveHead >= receiveQueue.count {
+            receiveQueue.removeAll(keepingCapacity: true)
+            receiveHead = 0
+        } else if receiveHead >= 64,
+                  receiveHead * 2 >= receiveQueue.count {
+            receiveQueue.removeFirst(receiveHead)
+            receiveHead = 0
+        }
+        return data
+    }
+
+    /// 锁内：合并取出至多 coalesceLimit 字节
+    /// （多块才拷贝合并，单块零拷贝）。
+    private func popCoalescedLocked() -> Data? {
+        guard let first = popHeadLocked() else { return nil }
+        if receiveHead >= receiveQueue.count
+            || first.count >= Self.coalesceLimit {
+            return first
+        }
+        var merged = Data(capacity: min(
+            Self.coalesceLimit, first.count + receiveBytes))
+        merged.append(first)
+        while merged.count < Self.coalesceLimit,
+              let next = popHeadLocked() {
+            merged.append(next)
+        }
+        return merged
+    }
+
     func receive() async throws -> Data? {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
+        // 快路径：队列已有数据直接返回，不分配
+        // continuation（批量下载时每块一次）。
+        lock.lock()
+        if let data = popCoalescedLocked() {
+            lock.unlock()
+            return data
+        }
+        lock.unlock()
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
             lock.lock()
-            if receiveHead < receiveQueue.count {
-                // 头索引出队 + 摊销压实，避免 removeFirst 的
-                // O(n) 搬移在高频小块下放大 CPU。
-                let data = receiveQueue[receiveHead]
-                receiveHead += 1
-                receiveBytes -= data.count
-                if receiveHead >= receiveQueue.count {
-                    receiveQueue.removeAll(keepingCapacity: true)
-                    receiveHead = 0
-                } else if receiveHead >= 64,
-                          receiveHead * 2 >= receiveQueue.count {
-                    receiveQueue.removeFirst(receiveHead)
-                    receiveHead = 0
-                }
+            if let data = popCoalescedLocked() {
                 lock.unlock()
                 cont.resume(returning: data)
             } else if let failure {

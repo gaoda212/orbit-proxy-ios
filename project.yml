@@ -14,6 +14,29 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
+  configs:
+    # Release 体积/性能设置显式化（此前全靠 XcodeGen/Xcode
+    # 默认值）：CI 是 xcodebuild build 后直接 zip .app 成
+    # IPA（非 archive），不显式开 deployment
+    # postprocessing 时 STRIP_INSTALLED_PRODUCT 不生效，
+    # 二进制符号表（Swift 全仓 + Rust 静态库）会原样进
+    # IPA。dSYM 仍单独生成（不进 IPA），崩溃符号化走
+    # dSYM；用户反馈走 App 内运行日志，不依赖二进制
+    # 符号表。LTO 不开：链接时间/内存大涨、与 Rust
+    # 静态库混链收益不确定，wholemodule + dead strip
+    # 已覆盖主要收益。-O 而非 -Osize：隧道吞吐优先。
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+      SWIFT_COMPILATION_MODE: wholemodule
+      DEAD_CODE_STRIPPING: YES
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      COPY_PHASE_STRIP: YES
+      STRIP_STYLE: all
+      ENABLE_TESTABILITY: NO
+      # Assets.car 以体积优先（只有 AppIcon，time 优化
+      # 对启动无感知收益）。
+      ASSETCATALOG_COMPILER_OPTIMIZATION: space
 targets:
   Orbit:
     type: application
@@ -51,18 +74,31 @@ targets:
       # IPA 无 mmdb），这里显式复制兜底；CI 设
       # ORBIT_REQUIRE_BUNDLED_DATA=1 时缺数据直接构建失败，不再
       # 悄悄打出无内置数据的包。
+      # 两份文本数据（geosite 3.8MB + CN 域名表 3.9MB）以
+      # raw DEFLATE（.deflate）入包：IPA zip 本就会压缩，
+      # 主要省安装体积（约 7.7MB -> 约 1.4MB）；运行时
+      # Core/RemoteResources 流式解压逐行解析，不整载。
+      # mmdb 保持原样（mmap 随机访问，压缩会毁掉它）。
+      # 明文副本（folder reference 带入的）必须删掉，
+      # 否则两份都在、体积不降反升。
       - name: Copy bundled data
         script: |
           set -eu
           SRC="$SRCROOT/Resources/Data"
           DST="$TARGET_BUILD_DIR/$WRAPPER_NAME/Data"
           mkdir -p "$DST"
-          for f in dbip-country-lite.mmdb dbip-asn-lite.mmdb dlc.dat_plain.yml accelerated-domains.china.conf manifest.json LICENSES.md; do
+          for f in dbip-country-lite.mmdb dbip-asn-lite.mmdb manifest.json LICENSES.md; do
             if [ -f "$SRC/$f" ]; then cp -f "$SRC/$f" "$DST/$f"; fi
+          done
+          for f in dlc.dat_plain.yml accelerated-domains.china.conf; do
+            rm -f "$DST/$f"
+            if [ -f "$SRC/$f" ]; then
+              python3 -c 'import sys,zlib; d=open(sys.argv[1],"rb").read(); c=zlib.compressobj(9,zlib.DEFLATED,-15); open(sys.argv[2],"wb").write(c.compress(d)+c.flush())' "$SRC/$f" "$DST/$f.deflate"
+            fi
           done
           ls -lh "$DST"
           if [ "${ORBIT_REQUIRE_BUNDLED_DATA:-0}" = "1" ]; then
-            for f in dbip-country-lite.mmdb dbip-asn-lite.mmdb dlc.dat_plain.yml accelerated-domains.china.conf; do
+            for f in dbip-country-lite.mmdb dbip-asn-lite.mmdb dlc.dat_plain.yml.deflate accelerated-domains.china.conf.deflate; do
               test -s "$DST/$f" || { echo "error: bundled data missing: $f"; exit 1; }
             done
           fi

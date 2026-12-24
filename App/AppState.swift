@@ -223,6 +223,13 @@ final class AppState: ObservableObject {
     /// 全部配置的快照（内存缓存）：编辑留快照时不再每次
     /// 从 UserDefaults 解码全部快照（30 份完整配置文本）。
     private var allSnapshots: [ProfileSnapshot] = []
+    /// 快照是否已载入内存：正常启动不急着解码（快照库
+    /// 可达数百份完整配置文本、MB 级解密+JSON 解码，
+    /// 首帧用不上），init 后后台载入；任何读写快照的
+    /// 入口先 ensureSnapshotsLoaded() 同步补齐，避免
+    /// 后台结果覆盖先发生的编辑/删除。暂不可用（未
+    /// 首次解锁）时保持 false，persist 不落盘覆盖密文。
+    private var snapshotsLoaded = false
     /// 快照落盘串行队列：JSON 编码（可达 MB 级）移出主线程，
     /// 串行保证多次编辑的写入顺序不乱。
     private let snapshotPersistQueue =
@@ -279,8 +286,19 @@ final class AppState: ObservableObject {
         // 才能触发（示例占位节点会冒充可用节点）。
         let libraryResult =
             SharedConfig.loadProfileLibraryWithOutcome()
-        let snapshotsResult =
-            SharedConfig.loadSnapshotsWithOutcome()
+        // 快照懒载：只有损坏恢复路径才需要在 init 内
+        // 同步读快照；正常启动跳过这份 MB 级解密+解码，
+        // init 末尾后台载入（见 scheduleSnapshotLoadIfNeeded）。
+        var snapshotsCache: (snapshots: [ProfileSnapshot],
+                             outcome: SharedConfigLoadOutcome)?
+        func loadSnapshotsOnce()
+            -> (snapshots: [ProfileSnapshot],
+                outcome: SharedConfigLoadOutcome) {
+            if let snapshotsCache { return snapshotsCache }
+            let result = SharedConfig.loadSnapshotsWithOutcome()
+            snapshotsCache = result
+            return result
+        }
         var recoveryNote: String?
         var corruptTextForSnapshot: String?
         if libraryResult.outcome == .temporarilyUnavailable {
@@ -309,7 +327,7 @@ final class AppState: ObservableObject {
                 corruptTextForSnapshot = active.text
                 let recovered = Self.recoveredProfileText(
                     corruptText: active.text,
-                    snapshots: snapshotsResult.snapshots,
+                    snapshots: loadSnapshotsOnce().snapshots,
                     profileID: existing.activeID)
                 // profileText 尚未赋值，先改本地副本，
                 // 不在 init 中途对 self 属性调 mutating 方法。
@@ -357,7 +375,7 @@ final class AppState: ObservableObject {
                 }
                 let recovered = Self.recoveredProfileText(
                     corruptText: corrupt,
-                    snapshots: snapshotsResult.snapshots,
+                    snapshots: loadSnapshotsOnce().snapshots,
                     profileID: "")
                 library = ProfileLibrary(
                     singleName: "默认配置", text: recovered.text)
@@ -382,9 +400,14 @@ final class AppState: ObservableObject {
             recoveryNote = (recoveryNote ?? "")
                 + "模块数据损坏，已隔离备份并抢救可用模块。"
         }
-        allSnapshots = snapshotsResult.snapshots
-        snapshots = allSnapshots.filter {
-            $0.profileID == activeProfileID
+        if let snapshotsCache,
+           snapshotsCache.outcome != .temporarilyUnavailable {
+            // 损坏恢复路径已在 init 内同步载入。
+            allSnapshots = snapshotsCache.snapshots
+            snapshotsLoaded = true
+            snapshots = allSnapshots.filter {
+                $0.profileID == activeProfileID
+            }
         }
         // 损坏原文留一份快照，用户可在版本快照里
         // 查看/恢复（超大文本只留隔离备份键，不入快照）。
@@ -436,6 +459,45 @@ final class AppState: ObservableObject {
             + "，规则 \(profile.rules.count)"
             + "，校验错误 \(errorCount)"
             + "，警告 \(issues.count - errorCount)")
+        scheduleSnapshotLoadIfNeeded()
+    }
+
+    /// 正常启动的快照后台载入：解密+解码放后台线程，
+    /// 回主线程只赋值发布。期间若用户已触发
+    /// ensureSnapshotsLoaded() 同步载入（或备份恢复
+    /// 重载），后台结果直接丢弃，不覆盖更新的状态。
+    private func scheduleSnapshotLoadIfNeeded() {
+        guard !snapshotsLoaded,
+              !storageTemporarilyUnavailable else { return }
+        Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                let result =
+                    SharedConfig.loadSnapshotsWithOutcome()
+                return (snapshots: result.snapshots,
+                        unavailable: result.outcome
+                            == .temporarilyUnavailable)
+            }.value
+            guard let self, !self.snapshotsLoaded,
+                  !loaded.unavailable else { return }
+            self.allSnapshots = loaded.snapshots
+            self.snapshotsLoaded = true
+            self.reloadSnapshotsForActiveProfile()
+        }
+    }
+
+    /// 快照读写入口的同步补齐：后台载入未完成时先
+    /// 同步读完再操作，保证编辑留快照/删除/切换后
+    /// 看到的都是完整快照库，后台结果不会回滚它们。
+    /// 暂不可用时不标记已载入（persist 据此不落盘，
+    /// 不覆盖未解锁的完好密文）。
+    func ensureSnapshotsLoaded() {
+        guard !snapshotsLoaded else { return }
+        let result = SharedConfig.loadSnapshotsWithOutcome()
+        guard result.outcome != .temporarilyUnavailable
+        else { return }
+        allSnapshots = result.snapshots
+        snapshotsLoaded = true
+        reloadSnapshotsForActiveProfile()
     }
 
     /// 从共享存储重载全部状态（备份恢复后调用）：
@@ -462,6 +524,7 @@ final class AppState: ObservableObject {
             SharedConfig.loadSnapshotsWithOutcome()
         if snapshotsResult.outcome != .temporarilyUnavailable {
             allSnapshots = snapshotsResult.snapshots
+            snapshotsLoaded = true
         }
         if let existing = libraryResult.library,
            let active = existing.active {
@@ -641,6 +704,7 @@ final class AppState: ObservableObject {
         profiles = library.profiles
         SharedConfig.saveProfileLibrary(library)
         // 被删配置的快照一并清理，避免快照库无限累积孤儿。
+        ensureSnapshotsLoaded()
         allSnapshots.removeAll { $0.profileID == id }
         persistSnapshots()
         reloadSnapshotsForActiveProfile()
@@ -1950,6 +2014,7 @@ final class AppState: ObservableObject {
     /// 多配置下快照不无限占内存与共享存储。
     func recordSnapshot(profileID: String, text: String,
                         label: String) {
+        ensureSnapshotsLoaded()
         allSnapshots = ProfileSnapshot.recording(
             ProfileSnapshot(profileID: profileID,
                             label: label, text: text),
@@ -1975,6 +2040,9 @@ final class AppState: ObservableObject {
     }
 
     private func persistSnapshots() {
+        // 未载入（暂不可用）时内存里不是完整快照库，
+        // 落盘会覆盖完好密文，直接跳过。
+        guard snapshotsLoaded else { return }
         let all = allSnapshots
         snapshotPersistQueue.async {
             SharedConfig.saveSnapshots(all)
@@ -2055,6 +2123,7 @@ final class AppState: ObservableObject {
     }
 
     func deleteSnapshot(_ snapshot: ProfileSnapshot) {
+        ensureSnapshotsLoaded()
         snapshots.removeAll { $0.id == snapshot.id }
         allSnapshots.removeAll { $0.id == snapshot.id }
         persistSnapshots()

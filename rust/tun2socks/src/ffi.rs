@@ -241,15 +241,17 @@ pub extern "C" fn tun2socks_input_packets(
             }
         }
         let buffer = unsafe { std::slice::from_raw_parts(buffer, total) };
-        let mut packets: Vec<&[u8]> = Vec::with_capacity(count);
+        // count 已钳在 256 内：栈数组装切片表，免每批
+        // 一次 Vec 分配（批量喂包是 TUN 热路径入口）。
+        let mut packets: [&[u8]; 256] = [&[]; 256];
         let mut offset = 0usize;
-        for &len in lens {
+        for (slot, &len) in packets.iter_mut().zip(lens.iter()) {
             let len = len as usize;
-            packets.push(&buffer[offset..offset + len]);
+            *slot = &buffer[offset..offset + len];
             offset += len;
         }
         let kernel = unsafe { &mut *kernel };
-        let counts = kernel.input_packets(&packets, now_ms);
+        let counts = kernel.input_packets(&packets[..count], now_ms);
         if !out_counts.is_null() {
             let out = unsafe { std::slice::from_raw_parts_mut(out_counts, 4) };
             out[0] = counts.accepted;
@@ -281,18 +283,27 @@ pub extern "C" fn tun2socks_set_packet_batch_callback(
         match on_packet_batch {
             Some(callback) => {
                 let ctx = CallbackCtx(ctx);
+                // refs 容量随闭包跨轮 pump 复用：此前每轮
+                // 回包 collect 一次新分配（下载稳态每批一次）。
+                let mut refs: Vec<Tun2SocksPacketRef> = Vec::new();
                 kernel.set_packet_batch_callback(Some(Box::new(
                     move |packets: &[(&[u8], u8)]| {
-                        let refs: Vec<Tun2SocksPacketRef> = packets
-                            .iter()
-                            .map(|(packet, version)| Tun2SocksPacketRef {
+                        refs.clear();
+                        refs.reserve(packets.len());
+                        refs.extend(packets.iter().map(
+                            |(packet, version)| Tun2SocksPacketRef {
                                 ptr: packet.as_ptr(),
                                 len: packet.len(),
                                 ip_version: *version as i32,
                                 reserved: 0,
-                            })
-                            .collect();
+                            },
+                        ));
                         callback(ctx.0, refs.as_ptr(), refs.len());
+                        // 突发大批后不常驻峰值容量
+                        // （2048 项约 48KB，远超稳态批大小）。
+                        if refs.capacity() > 2048 {
+                            refs = Vec::new();
+                        }
                     },
                 )));
             }

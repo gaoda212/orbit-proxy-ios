@@ -68,7 +68,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 
@@ -1762,80 +1762,99 @@ fn vmess_chunk_nonce(count: u16, body_iv: &[u8; 16]) -> [u8; 12] {
     nonce
 }
 
-fn vmess_seal_chunk(
-    security: VmessSecurity,
-    key: &[u8],
-    nonce: &[u8; 12],
-    plaintext: &[u8],
-) -> Result<Vec<u8>, String> {
-    match security {
-        VmessSecurity::None => Ok(plaintext.to_vec()),
-        VmessSecurity::Aes128Gcm => {
-            aes128_gcm_seal(key, nonce, &[], plaintext)
-        }
-        VmessSecurity::Chacha20Poly1305 => {
-            use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-            let cipher =
-                chacha20poly1305::ChaCha20Poly1305::new_from_slice(
-                    key,
-                )
-                .map_err(|_| {
-                    "ChaCha20-Poly1305 key 长度非法".to_string()
-                })?;
-            cipher
-                .encrypt(
-                    chacha20poly1305::Nonce::from_slice(nonce),
-                    Payload {
-                        msg: plaintext,
-                        aad: &[],
-                    },
-                )
-                .map_err(|_| {
-                    "ChaCha20-Poly1305 加密失败".to_string()
-                })
-        }
-    }
+/// 已展开密钥调度的 VMess 数据段 cipher：此前每块
+/// new_from_slice 重做 AES 密钥扩展 + GHASH 预计算，
+/// 且 seal/open 各分配 sealed/plain Vec 再拷贝一遍。
+/// 收发状态构造时建一次，原地加解密。
+enum VmessCipher {
+    None,
+    Aes128(aes_gcm::Aes128Gcm),
+    ChaCha(chacha20poly1305::ChaCha20Poly1305),
 }
 
-fn vmess_open_chunk(
-    security: VmessSecurity,
-    key: &[u8],
-    nonce: &[u8; 12],
-    sealed: &[u8],
-) -> Result<Vec<u8>, String> {
-    match security {
-        VmessSecurity::None => Ok(sealed.to_vec()),
-        VmessSecurity::Aes128Gcm => {
-            aes128_gcm_open(key, nonce, &[], sealed)
-        }
-        VmessSecurity::Chacha20Poly1305 => {
-            use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-            let cipher =
-                chacha20poly1305::ChaCha20Poly1305::new_from_slice(
-                    key,
+impl VmessCipher {
+    fn new(security: VmessSecurity, body_key: &[u8; 16]) -> Self {
+        let key = vmess_body_aead_key(security, body_key);
+        match security {
+            VmessSecurity::None => Self::None,
+            VmessSecurity::Aes128Gcm => {
+                use aes_gcm::aead::KeyInit as _;
+                Self::Aes128(
+                    aes_gcm::Aes128Gcm::new_from_slice(&key)
+                        .expect("vmess aes-128 key"),
                 )
-                .map_err(|_| {
-                    "ChaCha20-Poly1305 key 长度非法".to_string()
-                })?;
-            cipher
-                .decrypt(
-                    chacha20poly1305::Nonce::from_slice(nonce),
-                    Payload {
-                        msg: sealed,
-                        aad: &[],
-                    },
+            }
+            VmessSecurity::Chacha20Poly1305 => {
+                use chacha20poly1305::aead::KeyInit as _;
+                Self::ChaCha(
+                    chacha20poly1305::ChaCha20Poly1305::new_from_slice(
+                        &key,
+                    )
+                    .expect("vmess chacha key"),
                 )
-                .map_err(|_| {
-                    "vmess 数据块解密校验失败".to_string()
-                })
+            }
         }
+    }
+
+    /// 原地 seal，返回 tag（none 时 None、无 tag）。
+    fn seal_in_place(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+    ) -> Result<Option<[u8; 16]>, String> {
+        use aes_gcm::aead::AeadInPlace as _;
+        let tag = match self {
+            Self::None => return Ok(None),
+            Self::Aes128(c) => {
+                c.encrypt_in_place_detached(nonce.into(), &[], buf)
+            }
+            Self::ChaCha(c) => c.encrypt_in_place_detached(
+                chacha20poly1305::Nonce::from_slice(nonce),
+                &[],
+                buf,
+            ),
+        }
+        .map_err(|_| "vmess 数据块加密失败".to_string())?;
+        Ok(Some(
+            tag.as_slice().try_into().expect("AEAD tag 16 字节"),
+        ))
+    }
+
+    /// 原地 open：buf 为密文（不含 tag）。
+    fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), String> {
+        use aes_gcm::aead::AeadInPlace as _;
+        let result = match self {
+            Self::None => return Ok(()),
+            Self::Aes128(c) => c.decrypt_in_place_detached(
+                nonce.into(),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<aes_gcm::Aes128Gcm>::from_slice(tag),
+            ),
+            Self::ChaCha(c) => c.decrypt_in_place_detached(
+                chacha20poly1305::Nonce::from_slice(nonce),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<
+                    chacha20poly1305::ChaCha20Poly1305,
+                >::from_slice(tag),
+            ),
+        };
+        result.map_err(|_| {
+            "vmess 数据块解密校验失败".to_string()
+        })
     }
 }
 
 /// VMess 发送侧状态：分块计数与结束块标记。
 struct VmessSendState {
     security: VmessSecurity,
-    key: Vec<u8>,
+    cipher: VmessCipher,
     iv: [u8; 16],
     count: u16,
     terminated: bool,
@@ -1849,7 +1868,7 @@ impl VmessSendState {
     ) -> Self {
         Self {
             security,
-            key: vmess_body_aead_key(security, body_key),
+            cipher: VmessCipher::new(security, body_key),
             iv: body_iv,
             count: 0,
             terminated: false,
@@ -1866,18 +1885,20 @@ impl VmessSendState {
             // count 16 位回绕为协议固有行为（与 Swift 一致）。
             self.count = self.count.wrapping_add(1);
         }
-        let sealed = vmess_seal_chunk(
-            self.security,
-            &self.key,
-            &nonce,
-            payload,
-        )?;
-        let mut out =
-            Vec::with_capacity(2 + sealed.len());
-        out.extend_from_slice(
-            &(sealed.len() as u16).to_be_bytes(),
+        // 明文直接进 out 尾部原地 seal：此前 sealed Vec
+        // 分配 + 整块拷贝进 out。
+        let mut out = Vec::with_capacity(
+            2 + payload.len() + self.security.tag_len(),
         );
-        out.extend_from_slice(&sealed);
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(payload);
+        if let Some(tag) =
+            self.cipher.seal_in_place(&nonce, &mut out[2..])?
+        {
+            out.extend_from_slice(&tag);
+        }
+        let sealed_len = (out.len() - 2) as u16;
+        out[..2].copy_from_slice(&sealed_len.to_be_bytes());
         Ok(out)
     }
 
@@ -1937,7 +1958,7 @@ impl VmessSendState {
 /// 解密；queue 中每项恰为一个数据块明文（UDP 即数据报边界）。
 struct VmessRecvState {
     security: VmessSecurity,
-    key: Vec<u8>,
+    cipher: VmessCipher,
     response_key: [u8; 16],
     response_iv: [u8; 16],
     request_body_key: [u8; 16],
@@ -1945,8 +1966,11 @@ struct VmessRecvState {
     response_auth: u8,
     legacy: bool,
     header_stripped: bool,
-    buf: Vec<u8>,
-    queue: VecDeque<Vec<u8>>,
+    /// BytesMut：advance/split_to O(1) 推进，此前 Vec
+    /// drain 每块把剩余密文整体 memmove + collect 出
+    /// sealed 再分配明文。
+    buf: BytesMut,
+    queue: VecDeque<Bytes>,
     count: u16,
     terminated: bool,
 }
@@ -1964,7 +1988,7 @@ impl VmessRecvState {
     ) -> Self {
         Self {
             security,
-            key: vmess_body_aead_key(security, &response_key),
+            cipher: VmessCipher::new(security, &response_key),
             response_key,
             response_iv,
             request_body_key,
@@ -1972,7 +1996,7 @@ impl VmessRecvState {
             response_auth,
             legacy,
             header_stripped: false,
-            buf: Vec::new(),
+            buf: BytesMut::new(),
             queue: VecDeque::new(),
             count: 0,
             terminated: false,
@@ -2025,7 +2049,7 @@ impl VmessRecvState {
                     return Ok(());
                 };
                 self.validate_response_content(&content)?;
-                self.buf.drain(..consumed);
+                self.buf.advance(consumed);
                 self.header_stripped = true;
                 continue;
             }
@@ -2044,40 +2068,55 @@ impl VmessRecvState {
             if self.buf.len() < 2 + length {
                 return Ok(());
             }
-            let sealed: Vec<u8> =
-                self.buf.drain(..2 + length).skip(2).collect();
             let tag_len = self.security.tag_len();
-            if length == tag_len {
-                // 空块 = 结束标记（AEAD 时仍校验 tag）。
-                if self.security != VmessSecurity::None {
-                    self.decode_chunk(&sealed)?;
-                }
-                self.terminated = true;
-                self.buf.clear();
-                return Ok(());
-            }
             if length < tag_len {
                 return Err(format!(
                     "vmess 数据块长度非法：{length}"
                 ));
             }
-            let plain = self.decode_chunk(&sealed)?;
-            if !plain.is_empty() {
-                self.queue.push_back(plain);
+            self.buf.advance(2);
+            let mut sealed = self.buf.split_to(length);
+            let plain_len = length - tag_len;
+            if length == tag_len {
+                // 空块 = 结束标记（AEAD 时仍校验 tag）。
+                if self.security != VmessSecurity::None {
+                    self.decode_chunk(&mut sealed)?;
+                }
+                self.terminated = true;
+                self.buf.clear();
+                return Ok(());
+            }
+            self.decode_chunk(&mut sealed)?;
+            sealed.truncate(plain_len);
+            if !sealed.is_empty() {
+                self.queue.push_back(sealed.freeze());
             }
         }
     }
 
+    /// 原地解密 sealed（密文||tag）：明文留在
+    /// sealed[..len-tag_len]，调用方截断后交付。
     fn decode_chunk(
         &mut self,
-        sealed: &[u8],
-    ) -> Result<Vec<u8>, String> {
+        sealed: &mut BytesMut,
+    ) -> Result<(), String> {
         let nonce =
             vmess_chunk_nonce(self.count, &self.response_iv);
         if self.security != VmessSecurity::None {
             self.count = self.count.wrapping_add(1);
         }
-        vmess_open_chunk(self.security, &self.key, &nonce, sealed)
+        let tag_len = self.security.tag_len();
+        if tag_len == 0 {
+            return Ok(());
+        }
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&sealed[sealed.len() - tag_len..]);
+        let plain_len = sealed.len() - tag_len;
+        self.cipher.open_in_place(
+            &nonce,
+            &mut sealed[..plain_len],
+            &tag,
+        )
     }
 }
 
@@ -2093,7 +2132,7 @@ impl VmessReadHalf {
     ) -> Result<Option<Bytes>, String> {
         loop {
             if let Some(plain) = self.state.queue.pop_front() {
-                return Ok(Some(Bytes::from(plain)));
+                return Ok(Some(plain));
             }
             if self.state.terminated {
                 return Ok(None);
@@ -2423,7 +2462,11 @@ impl VmessUdp {
             if let Some(plain) =
                 read.recv_state.queue.pop_front()
             {
-                return Ok((target_host, target_port, plain));
+                return Ok((
+                    target_host,
+                    target_port,
+                    plain.to_vec(),
+                ));
             }
             if read.recv_state.terminated {
                 return Err(

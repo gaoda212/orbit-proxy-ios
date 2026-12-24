@@ -124,10 +124,17 @@ final class NWConnectionStream: ByteStream, @unchecked Sendable {
 
     func receive() async throws -> Data? {
         // minimumIncompleteLength=1：有数据就返回一块，不等凑满。
+        // maximumLength 32KB（此前 8KB）：批量下载时每块
+        // 都要走 continuation + Relay 泵 + 下游 send
+        // （tun2socks 还要 queue 跳转 + FFI），8KB 块在
+        // 100Mbps 下约 1500 块/秒/方向，32KB 降为 1/4；
+        // 与 TunConnection 合并上限同口径。内存：Relay
+        // 串行泵每方向至多一块在途，块大小按实际到达
+        // 数据分配，空闲/小流量连接不受影响。
         while true {
             let chunk: Data? = try await withCheckedThrowingContinuation { cont in
                 let once = OnceContinuation(cont)
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 8 * 1024) { data, _, isComplete, error in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 32 * 1024) { data, _, isComplete, error in
                     if let data, !data.isEmpty {
                         // 即使同时 isComplete，也先把这块数据交付，下一次 receive 再返回 nil。
                         once.resume(returning: data)

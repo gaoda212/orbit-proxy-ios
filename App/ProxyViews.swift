@@ -142,7 +142,12 @@ struct ProxyListView: View {
     /// 节点多时滑动必卡。
     private struct Derived {
         var groups: [ProxyGroup]
+        /// 全部节点行数据：仅展开「全部节点」或搜索时
+        /// 才排序构建；折叠时为空、只保留 nodesCount
+        /// 给摘要行（数百/上千节点时每次派生重算都
+        /// 全量排序+拷贝是进页/测速后卡顿来源）。
         var nodes: [ProxyNode]
+        var nodesCount: Int
         var nodeByName: [String: ProxyNode]
         var groupByName: [String: ProxyGroup]
         var membersByGroup: [String: [String]]
@@ -187,6 +192,8 @@ struct ProxyListView: View {
         var hideUnreachable: Bool
         /// 展开集合变化要重算成员（折叠组不排序成员）。
         var expandedGroupsRaw: String
+        /// 「全部节点」展开才构建 nodes 行数据。
+        var showAllNodes: Bool
     }
 
     @State private var derivedCache = DerivedCache()
@@ -199,7 +206,8 @@ struct ProxyListView: View {
             searchText: searchText,
             sortByLatency: sortByLatency,
             hideUnreachable: hideUnreachable,
-            expandedGroupsRaw: expandedGroupsRaw)
+            expandedGroupsRaw: expandedGroupsRaw,
+            showAllNodes: showAllNodes)
         if derivedCache.key == key, let cached = derivedCache.value {
             return cached
         }
@@ -212,14 +220,24 @@ struct ProxyListView: View {
     private func computeDerived() -> Derived {
         let groups = filteredGroups
         let expanded = expandedGroups
-        var nodeByName = Dictionary(
-            state.profile.proxies.map { ($0.name, $0) },
-            uniquingKeysWith: { first, _ in first })
-        // 内置策略与 proxy(named:) 同口径（大小写不敏感的
-        // direct/reject/cellular 在行内以大写成员名出现）。
-        if nodeByName["DIRECT"] == nil { nodeByName["DIRECT"] = .direct }
-        if nodeByName["REJECT"] == nil { nodeByName["REJECT"] = .reject }
-        if nodeByName["CELLULAR"] == nil { nodeByName["CELLULAR"] = .cellular }
+        let searching = !searchText.isEmpty
+        // 成员行只在展开组/搜索时渲染：全折叠时不建
+        // 节点名字典、不拼全部副标题、不排序全部节点，
+        // 派生只剩组摘要（进页与延迟/选择变化时最明显）。
+        let needsMemberRows = searching || groups.contains {
+            expanded.contains($0.name)
+        }
+        var nodeByName: [String: ProxyNode] = [:]
+        if needsMemberRows {
+            nodeByName = Dictionary(
+                state.profile.proxies.map { ($0.name, $0) },
+                uniquingKeysWith: { first, _ in first })
+            // 内置策略与 proxy(named:) 同口径（大小写不敏感的
+            // direct/reject/cellular 在行内以大写成员名出现）。
+            if nodeByName["DIRECT"] == nil { nodeByName["DIRECT"] = .direct }
+            if nodeByName["REJECT"] == nil { nodeByName["REJECT"] = .reject }
+            if nodeByName["CELLULAR"] == nil { nodeByName["CELLULAR"] = .cellular }
+        }
         let groupByName = Dictionary(
             state.profile.groups.map { ($0.name, $0) },
             uniquingKeysWith: { first, _ in first })
@@ -268,15 +286,34 @@ struct ProxyListView: View {
             }
         }
         var subtitleByNodeName: [String: String] = [:]
-        subtitleByNodeName.reserveCapacity(nodeByName.count)
-        for (name, node) in nodeByName {
-            if let host = node.host {
-                subtitleByNodeName[name] =
-                    "\(node.kind.rawValue) · \(host):\(node.port.map(String.init) ?? "")"
+        if needsMemberRows || showAllNodes {
+            subtitleByNodeName.reserveCapacity(
+                state.profile.proxies.count)
+            var seenNames = Set<String>()
+            for node in state.profile.proxies
+            where seenNames.insert(node.name).inserted {
+                if let host = node.host {
+                    subtitleByNodeName[node.name] =
+                        "\(node.kind.rawValue) · \(host):\(node.port.map(String.init) ?? "")"
+                }
             }
         }
+        // 全部节点行数据同理门控；折叠时只算计数
+        // （含隐藏不可达口径，与 sortedNodes 一致）。
+        let nodes = (searching || showAllNodes)
+            ? sortedNodes(filteredNodes) : []
+        let nodesCount: Int
+        if searching || showAllNodes {
+            nodesCount = nodes.count
+        } else if hideUnreachable, !state.latencies.isEmpty {
+            nodesCount = state.profile.proxies.lazy
+                .filter { state.latencies[$0.name] != nil }.count
+        } else {
+            nodesCount = state.profile.proxies.count
+        }
         return Derived(groups: groups,
-                       nodes: sortedNodes(filteredNodes),
+                       nodes: nodes,
+                       nodesCount: nodesCount,
                        nodeByName: nodeByName,
                        groupByName: groupByName,
                        membersByGroup: membersByGroup,
@@ -348,7 +385,7 @@ struct ProxyListView: View {
                     .listRowInsets(EdgeInsets(
                         top: 4, leading: 0, bottom: 4, trailing: 0))
                 } else if !searchText.isEmpty, data.groups.isEmpty,
-                          data.nodes.isEmpty {
+                          data.nodesCount == 0 {
                     EmptyStateView(systemImage: "magnifyingglass",
                                    title: "没有匹配的策略组或节点",
                                    message: "换个关键词试试，或清除搜索查看全部策略组与节点。",
@@ -358,7 +395,7 @@ struct ProxyListView: View {
                 ForEach(data.groups) { group in
                     groupSection(group, data: data)
                 }
-                if !data.nodes.isEmpty {
+                if data.nodesCount != 0 {
                     // 全部节点与组内成员重复，默认折叠只显
                     // 摘要行；展开/搜索才渲染（分页 60/页）。
                     Section {
@@ -383,7 +420,7 @@ struct ProxyListView: View {
                                         .font(.subheadline
                                             .weight(.bold))
                                         .foregroundStyle(.primary)
-                                    Text("\(data.nodes.count) 个节点")
+                                    Text("\(data.nodesCount) 个节点")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -395,27 +432,27 @@ struct ProxyListView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(
-                            "全部节点，\(data.nodes.count) 个，"
+                            "全部节点，\(data.nodesCount) 个，"
                             + (showAllNodes ? "已展开" : "已折叠"))
                         if showAllNodes || !searchText.isEmpty {
                             let shown = OrbitListPaging
                                 .visibleCount(
                                     limit: nodeRenderLimit,
-                                    total: data.nodes.count)
+                                    total: data.nodesCount)
                             ForEach(data.nodes.prefix(shown)) { node in
                                 nodeRow(node, data: data)
                             }
-                            if shown < data.nodes.count {
+                            if shown < data.nodesCount {
                                 OrbitShowMoreButton(
                                     shown: shown,
-                                    total: data.nodes.count) {
+                                    total: data.nodesCount) {
                                     nodeRenderLimit =
                                         OrbitListPaging
                                             .expandedLimit(
                                                 current:
                                                     nodeRenderLimit,
                                                 total:
-                                                    data.nodes.count)
+                                                    data.nodesCount)
                                 }
                             }
                         }

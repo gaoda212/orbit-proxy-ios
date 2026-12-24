@@ -32,7 +32,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use bytes::{Buf, BytesMut};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use chacha20poly1305::ChaCha20Poly1305;
@@ -155,54 +155,6 @@ impl Cipher {
     ) -> Vec<u8> {
         self.expand_label(secret, label, transcript_hash, self.hash_len())
     }
-    /// 原地 AEAD 加密（detached tag），record 热路径用。
-    pub(crate) fn aead_encrypt_in_place(
-        &self,
-        key: &[u8],
-        nonce: &[u8; 12],
-        buf: &mut [u8],
-        aad: &[u8],
-    ) -> Result<[u8; 16], String> {
-        let tag = match self {
-            Self::Aes128Sha256 => Aes128Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .encrypt_in_place_detached(nonce.into(), aad, buf),
-            Self::Aes256Sha384 => Aes256Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .encrypt_in_place_detached(nonce.into(), aad, buf),
-            Self::ChaChaSha256 => ChaCha20Poly1305::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .encrypt_in_place_detached(nonce.into(), aad, buf),
-        }
-        .map_err(|_| "AEAD 加密失败".to_string())?;
-        Ok(tag.as_slice().try_into().expect("AEAD tag 16 字节"))
-    }
-    pub(crate) fn aead_decrypt(
-        &self,
-        key: &[u8],
-        nonce: &[u8; 12],
-        ciphertext: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        let payload = Payload {
-            msg: ciphertext,
-            aad,
-        };
-        match self {
-            Self::Aes128Sha256 => Aes128Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .decrypt(nonce.into(), payload)
-                .map_err(|_| "AEAD 解密失败（record 认证不通过）".into()),
-            Self::Aes256Sha384 => Aes256Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .decrypt(nonce.into(), payload)
-                .map_err(|_| "AEAD 解密失败（record 认证不通过）".into()),
-            Self::ChaChaSha256 => ChaCha20Poly1305::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .decrypt(nonce.into(), payload)
-                .map_err(|_| "AEAD 解密失败（record 认证不通过）".into()),
-        }
-    }
     pub(crate) fn finished_verify_data(
         &self,
         base_secret: &[u8],
@@ -229,12 +181,99 @@ impl Cipher {
     }
 }
 
+/// 已展开密钥调度的 AEAD cipher：record/packet 热路径
+/// 每条都 new_from_slice 重做 AES 密钥扩展 + GHASH
+/// 子密钥预计算（host 实测 aes-256 约 330ns/次，小
+/// record 时占加密 CPU 显著份额）。RecordState 与
+/// ShadowQUIC packet key 构造时建一次、全程复用。
+#[derive(Clone)]
+pub(crate) enum CachedAead {
+    Aes128(Aes128Gcm),
+    Aes256(Aes256Gcm),
+    ChaCha(ChaCha20Poly1305),
+}
+
+impl CachedAead {
+    pub(crate) fn new(cipher: Cipher, key: &[u8]) -> Result<Self, String> {
+        Ok(match cipher {
+            Cipher::Aes128Sha256 => Self::Aes128(
+                Aes128Gcm::new_from_slice(key)
+                    .map_err(|e| e.to_string())?,
+            ),
+            Cipher::Aes256Sha384 => Self::Aes256(
+                Aes256Gcm::new_from_slice(key)
+                    .map_err(|e| e.to_string())?,
+            ),
+            Cipher::ChaChaSha256 => Self::ChaCha(
+                ChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|e| e.to_string())?,
+            ),
+        })
+    }
+
+    pub(crate) fn seal_in_place(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+        aad: &[u8],
+    ) -> Result<[u8; 16], String> {
+        let tag = match self {
+            Self::Aes128(c) => {
+                c.encrypt_in_place_detached(nonce.into(), aad, buf)
+            }
+            Self::Aes256(c) => {
+                c.encrypt_in_place_detached(nonce.into(), aad, buf)
+            }
+            Self::ChaCha(c) => {
+                c.encrypt_in_place_detached(nonce.into(), aad, buf)
+            }
+        }
+        .map_err(|_| "AEAD 加密失败".to_string())?;
+        Ok(tag.as_slice().try_into().expect("AEAD tag 16 字节"))
+    }
+
+    /// 原地 open：buf 密文（不含 tag）就地变明文，
+    /// 免 aead_decrypt 的整块 Vec 分配 + 拷贝回填。
+    pub(crate) fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+        tag: &[u8],
+        aad: &[u8],
+    ) -> Result<(), String> {
+        if tag.len() != 16 {
+            return Err("AEAD tag 长度异常".into());
+        }
+        let result = match self {
+            Self::Aes128(c) => c.decrypt_in_place_detached(
+                nonce.into(),
+                aad,
+                buf,
+                aes_gcm::aead::Tag::<Aes128Gcm>::from_slice(tag),
+            ),
+            Self::Aes256(c) => c.decrypt_in_place_detached(
+                nonce.into(),
+                aad,
+                buf,
+                aes_gcm::aead::Tag::<Aes256Gcm>::from_slice(tag),
+            ),
+            Self::ChaCha(c) => c.decrypt_in_place_detached(
+                nonce.into(),
+                aad,
+                buf,
+                aes_gcm::aead::Tag::<ChaCha20Poly1305>::from_slice(tag),
+            ),
+        };
+        result.map_err(|_| "AEAD 解密失败（record 认证不通过）".into())
+    }
+}
+
 /// 一方向的 record 保护状态（secret 派生 key/iv + 序号）。
 #[derive(Clone)]
 pub(crate) struct RecordState {
     pub(crate) cipher: Cipher,
     pub(crate) secret: Vec<u8>,
-    key: Vec<u8>,
+    aead: CachedAead,
     iv: [u8; 12],
     seq: u64,
 }
@@ -248,7 +287,8 @@ impl RecordState {
         Self {
             cipher,
             secret,
-            key,
+            // key 长度由 expand_label 按套件派生，构造必成功。
+            aead: CachedAead::new(cipher, &key).expect("record key"),
             iv,
             seq: 0,
         }
@@ -293,8 +333,7 @@ impl RecordState {
         out.extend_from_slice(content);
         out.push(content_type);
         let nonce = self.nonce();
-        let tag = self.cipher.aead_encrypt_in_place(
-            &self.key,
+        let tag = self.aead.seal_in_place(
             &nonce,
             &mut out[start..],
             &header,
@@ -309,10 +348,13 @@ impl RecordState {
         header: &[u8; 5],
         ciphertext: &[u8],
     ) -> Result<(u8, Vec<u8>), String> {
+        if ciphertext.len() < 16 {
+            return Err("AEAD 解密失败（record 认证不通过）".into());
+        }
         let nonce = self.nonce();
-        let mut plain =
-            self.cipher
-                .aead_decrypt(&self.key, &nonce, ciphertext, header)?;
+        let (body, tag) = ciphertext.split_at(ciphertext.len() - 16);
+        let mut plain = body.to_vec();
+        self.aead.open_in_place(&nonce, &mut plain, tag, header)?;
         self.seq += 1;
         // 去掉尾部零填充，末字节为真实 content type。
         let mut end = plain.len();

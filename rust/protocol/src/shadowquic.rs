@@ -70,7 +70,7 @@ fn protocol_violation(reason: String) -> TransportError {
 }
 use sha2::{Digest, Sha256};
 
-use crate::reality_tls::Cipher;
+use crate::reality_tls::{CachedAead, Cipher};
 
 // MARK: - JLS fake random
 
@@ -311,9 +311,10 @@ pub fn socks_addr_len(data: &[u8]) -> Result<Option<usize>, String> {
 // MARK: - QUIC packet / header protection（RFC 9001）
 
 /// AES-GCM packet key：nonce = iv XOR packet number。
+/// cipher 构造时展开密钥调度并缓存（此前每 QUIC 包
+/// new_from_slice 重做，约 1200B 包时占加密 CPU 一成+）。
 struct AesPacketKey {
-    cipher: Cipher,
-    key: Vec<u8>,
+    aead: CachedAead,
     iv: [u8; 12],
 }
 
@@ -335,13 +336,8 @@ impl PacketKey for AesPacketKey {
         let (payload, tag_storage) = payload_tag
             .split_at_mut(payload_tag.len() - self.tag_len());
         let tag = self
-            .cipher
-            .aead_encrypt_in_place(
-                &self.key,
-                &self.nonce(packet),
-                payload,
-                header,
-            )
+            .aead
+            .seal_in_place(&self.nonce(packet), payload, header)
             .expect("QUIC packet AEAD 加密不会失败");
         tag_storage.copy_from_slice(&tag);
     }
@@ -352,18 +348,18 @@ impl PacketKey for AesPacketKey {
         header: &[u8],
         payload: &mut BytesMut,
     ) -> Result<(), CryptoError> {
-        let plain = self
-            .cipher
-            .aead_decrypt(
-                &self.key,
-                &self.nonce(packet),
-                payload,
-                header,
-            )
-            .map_err(|_| CryptoError)?;
-        payload.clear();
-        payload.extend_from_slice(&plain);
-        Ok(())
+        // 原地解密：此前 decrypt 出新 Vec 再 clear+extend
+        // 回填，每包一次分配 + 两次整包拷贝。
+        if payload.len() < self.tag_len() {
+            return Err(CryptoError);
+        }
+        let tag_at = payload.len() - self.tag_len();
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&payload[tag_at..]);
+        payload.truncate(tag_at);
+        self.aead
+            .open_in_place(&self.nonce(packet), payload, &tag, header)
+            .map_err(|_| CryptoError)
     }
 
     fn tag_len(&self) -> usize {
@@ -381,8 +377,9 @@ impl PacketKey for AesPacketKey {
 }
 
 /// AES header protection：mask = AES-ECB(hp_key, sample)。
+/// 密钥调度缓存（此前每包软件 AES 全套扩展）。
 struct AesHeaderKey {
-    key: Vec<u8>,
+    cipher: crate::shadowsocks::AesBlockCipher,
 }
 
 impl AesHeaderKey {
@@ -390,8 +387,7 @@ impl AesHeaderKey {
         let block: [u8; 16] = sample[..16]
             .try_into()
             .expect("sample 16 字节");
-        let encrypted =
-            crate::shadowsocks::aes_block_encrypt(&self.key, &block);
+        let encrypted = self.cipher.encrypt_block(&block);
         encrypted[..5].try_into().expect("mask 5 字节")
     }
 
@@ -447,8 +443,13 @@ fn directional_keys(
     let mut iv = [0u8; 12];
     iv.copy_from_slice(&iv_vec);
     (
-        Box::new(AesHeaderKey { key: hp }),
-        Box::new(AesPacketKey { cipher, key, iv }),
+        Box::new(AesHeaderKey {
+            cipher: crate::shadowsocks::AesBlockCipher::new(&hp),
+        }),
+        Box::new(AesPacketKey {
+            aead: CachedAead::new(cipher, &key).expect("quic key"),
+            iv,
+        }),
     )
 }
 
@@ -1451,9 +1452,11 @@ impl Session for JlsSession {
         pseudo.extend_from_slice(header);
         pseudo.extend_from_slice(payload);
         let (aad, tag) = pseudo.split_at(pseudo.len() - 16);
-        Cipher::Aes128Sha256
-            .aead_decrypt(&KEY, &NONCE, tag, aad)
-            .is_ok()
+        CachedAead::new(Cipher::Aes128Sha256, &KEY)
+            .map(|aead| {
+                aead.open_in_place(&NONCE, &mut [], tag, aad).is_ok()
+            })
+            .unwrap_or(false)
     }
 
     fn export_keying_material(

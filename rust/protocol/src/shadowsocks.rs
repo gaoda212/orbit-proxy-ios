@@ -33,11 +33,13 @@
 //!   直连节点端口（shadowsocks-rust 服务端同此行为）。
 //!
 //! 依赖取向：不新增 crate。Cargo.lock 无 blake3 / sha1 / md5，
-//! 故 MD5、SHA1(+HMAC/HKDF)、BLAKE3（hash/derive_key）、AES
-//! 单块、base64 解码均在本文件内按公开规范自研（线格式与
+//! 故 MD5、SHA1(+HMAC/HKDF)、BLAKE3（hash/derive_key）、
+//! base64 解码均在本文件内按公开规范自研（线格式与
 //! Core/Shadowsocks.swift、Shadowsocks2022.swift 一致），正确性
-//! 由文件内单元测试的公开向量锁定。AEAD 本体用既有 aes-gcm /
-//! chacha20poly1305 依赖。
+//! 由文件内单元测试的公开向量锁定。AEAD 与 AES 单块用既有
+//! aes-gcm（重导出 aes）/ chacha20poly1305 依赖，密钥调度
+//! 在连接状态构造时展开一次并缓存（见 AeadCipher /
+//! AesBlockCipher）。
 //!
 //! 已与真实 shadowsocks-rust ssserver（含 obfs-server /
 //! v2ray-plugin 服务端）互通实测，见 docs/interop-testing.md；
@@ -53,6 +55,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
+/// aes-192-gcm：aes-gcm crate 只导出 128/256 别名，192 以
+/// 其泛型 AesGcm + aes crate 的 Aes192 组装（同一 GHASH/
+/// CTR 实现，不再自研软件 AES-GCM）。
+type Aes192Gcm = aes_gcm::AesGcm<
+    aes_gcm::aes::Aes192,
+    aes_gcm::aes::cipher::consts::U12,
+>;
 use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305, XNonce};
 use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -1229,197 +1238,63 @@ fn ss2022_session_subkey(
 // MARK: AES 单块（FIPS 197，ECB 语义）
 //
 // 仅供协议规定的单块场景（SS2022 UDP separate header、
-// SIP023 identity header、旧流加密 CFB/CTR keystream）。
-// S-box 由 GF(2^8) 求逆 + 仿射变换在编译期生成。
+// SIP023 identity header、旧流加密 CFB/CTR keystream、
+// ShadowQUIC header protection）。走 aes-gcm 重导出的
+// aes crate：iOS arm64 用 ARMv8 加密指令（运行时探测）、
+// 其余平台用其软件实现；此前自研字节级软件 AES 每块都
+// Vec 分配做密钥扩展 + gf_mul 逐字节 MixColumns，
+// CFB/CTR 稳态每 16 字节付一遍，是旧流加密的吞吐上限。
+// 密钥调度在 AesBlockCipher 构造时做一次并缓存复用。
 
-const fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-    let mut result: u8 = 0;
-    while b != 0 {
-        if b & 1 != 0 {
-            result ^= a;
-        }
-        a = if a & 0x80 != 0 { (a << 1) ^ 0x1B } else { a << 1 };
-        b >>= 1;
-    }
-    result
+/// 已展开密钥调度的 AES 单块 cipher（128/192/256）。
+pub(crate) enum AesBlockCipher {
+    Aes128(aes_gcm::aes::Aes128),
+    Aes192(aes_gcm::aes::Aes192),
+    Aes256(aes_gcm::aes::Aes256),
 }
 
-const fn gf_inverse(a: u8) -> u8 {
-    if a == 0 {
-        return 0;
-    }
-    let mut result: u8 = 1;
-    let mut base = a;
-    let mut exponent: u32 = 254;
-    while exponent != 0 {
-        if exponent & 1 != 0 {
-            result = gf_mul(result, base);
+impl AesBlockCipher {
+    pub(crate) fn new(key: &[u8]) -> Self {
+        use aes_gcm::aes::cipher::KeyInit as _;
+        match key.len() {
+            16 => Self::Aes128(aes_gcm::aes::Aes128::new_from_slice(key).expect("AES-128 key")),
+            24 => Self::Aes192(aes_gcm::aes::Aes192::new_from_slice(key).expect("AES-192 key")),
+            _ => Self::Aes256(aes_gcm::aes::Aes256::new_from_slice(key).expect("AES-256 key")),
         }
-        base = gf_mul(base, base);
-        exponent >>= 1;
     }
-    result
-}
 
-const AES_SBOX: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let inv = gf_inverse(i as u8);
-        let mut s = inv;
-        let mut rot = 1u32;
-        while rot <= 4 {
-            s ^= (inv << rot) | (inv >> (8 - rot));
-            rot += 1;
+    pub(crate) fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+        use aes_gcm::aes::cipher::{BlockEncrypt as _, generic_array::GenericArray};
+        let mut b = GenericArray::clone_from_slice(block);
+        match self {
+            Self::Aes128(c) => c.encrypt_block(&mut b),
+            Self::Aes192(c) => c.encrypt_block(&mut b),
+            Self::Aes256(c) => c.encrypt_block(&mut b),
         }
-        table[i] = s ^ 0x63;
-        i += 1;
+        b.into()
     }
-    table
-};
 
-const AES_INV_SBOX: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        table[AES_SBOX[i] as usize] = i as u8;
-        i += 1;
-    }
-    table
-};
-
-fn aes_expand_key(key: &[u8]) -> (Vec<[u8; 4]>, usize) {
-    debug_assert!(matches!(key.len(), 16 | 24 | 32));
-    let nk = key.len() / 4;
-    let rounds = nk + 6;
-    let mut words: Vec<[u8; 4]> = (0..nk)
-        .map(|i| [key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]])
-        .collect();
-    let mut rcon: u8 = 1;
-    for i in nk..(4 * (rounds + 1)) {
-        let mut temp = words[i - 1];
-        if i % nk == 0 {
-            temp = [
-                AES_SBOX[temp[1] as usize] ^ rcon,
-                AES_SBOX[temp[2] as usize],
-                AES_SBOX[temp[3] as usize],
-                AES_SBOX[temp[0] as usize],
-            ];
-            rcon = gf_mul(rcon, 2);
-        } else if nk > 6 && i % nk == 4 {
-            temp = temp.map(|b| AES_SBOX[b as usize]);
+    pub(crate) fn decrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+        use aes_gcm::aes::cipher::{BlockDecrypt as _, generic_array::GenericArray};
+        let mut b = GenericArray::clone_from_slice(block);
+        match self {
+            Self::Aes128(c) => c.decrypt_block(&mut b),
+            Self::Aes192(c) => c.decrypt_block(&mut b),
+            Self::Aes256(c) => c.decrypt_block(&mut b),
         }
-        let prev = words[i - nk];
-        words.push([
-            prev[0] ^ temp[0],
-            prev[1] ^ temp[1],
-            prev[2] ^ temp[2],
-            prev[3] ^ temp[3],
-        ]);
-    }
-    (words, rounds)
-}
-
-fn aes_add_round_key(
-    state: &mut [u8; 16],
-    round_keys: &[[u8; 4]],
-    round: usize,
-) {
-    for column in 0..4 {
-        for row in 0..4 {
-            state[row + 4 * column] ^=
-                round_keys[round * 4 + column][row];
-        }
+        b.into()
     }
 }
 
-fn aes_shift_rows(state: &mut [u8; 16], inverse: bool) {
-    let old = *state;
-    for row in 0..4 {
-        for column in 0..4 {
-            let source = if inverse {
-                (column + 4 - row) % 4
-            } else {
-                (column + row) % 4
-            };
-            state[row + 4 * column] = old[row + 4 * source];
-        }
-    }
-}
-
-fn aes_mix_columns(state: &mut [u8; 16], inverse: bool) {
-    for column in 0..4 {
-        let a = [
-            state[4 * column],
-            state[1 + 4 * column],
-            state[2 + 4 * column],
-            state[3 + 4 * column],
-        ];
-        let mixed = if inverse {
-            [
-                gf_mul(a[0], 14) ^ gf_mul(a[1], 11)
-                    ^ gf_mul(a[2], 13) ^ gf_mul(a[3], 9),
-                gf_mul(a[0], 9) ^ gf_mul(a[1], 14)
-                    ^ gf_mul(a[2], 11) ^ gf_mul(a[3], 13),
-                gf_mul(a[0], 13) ^ gf_mul(a[1], 9)
-                    ^ gf_mul(a[2], 14) ^ gf_mul(a[3], 11),
-                gf_mul(a[0], 11) ^ gf_mul(a[1], 13)
-                    ^ gf_mul(a[2], 9) ^ gf_mul(a[3], 14),
-            ]
-        } else {
-            [
-                gf_mul(a[0], 2) ^ gf_mul(a[1], 3) ^ a[2] ^ a[3],
-                a[0] ^ gf_mul(a[1], 2) ^ gf_mul(a[2], 3) ^ a[3],
-                a[0] ^ a[1] ^ gf_mul(a[2], 2) ^ gf_mul(a[3], 3),
-                gf_mul(a[0], 3) ^ a[1] ^ a[2] ^ gf_mul(a[3], 2),
-            ]
-        };
-        for row in 0..4 {
-            state[row + 4 * column] = mixed[row];
-        }
-    }
-}
-
-/// AES-128/192/256 加密一个 16 字节块（state 列主序）。
+/// AES-128/192/256 加密一个 16 字节块（一次性调用：
+//  密钥调度现做；逐块热路径应缓存 AesBlockCipher）。
 pub(crate) fn aes_block_encrypt(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
-    let (round_keys, rounds) = aes_expand_key(key);
-    let mut state = *block;
-    aes_add_round_key(&mut state, &round_keys, 0);
-    for round in 1..rounds {
-        for byte in state.iter_mut() {
-            *byte = AES_SBOX[*byte as usize];
-        }
-        aes_shift_rows(&mut state, false);
-        aes_mix_columns(&mut state, false);
-        aes_add_round_key(&mut state, &round_keys, round);
-    }
-    for byte in state.iter_mut() {
-        *byte = AES_SBOX[*byte as usize];
-    }
-    aes_shift_rows(&mut state, false);
-    aes_add_round_key(&mut state, &round_keys, rounds);
-    state
+    AesBlockCipher::new(key).encrypt_block(block)
 }
 
-/// AES-128/192/256 解密一个 16 字节块。
+/// AES-128/192/256 解密一个 16 字节块（一次性调用）。
 fn aes_block_decrypt(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
-    let (round_keys, rounds) = aes_expand_key(key);
-    let mut state = *block;
-    aes_add_round_key(&mut state, &round_keys, rounds);
-    for round in (1..rounds).rev() {
-        aes_shift_rows(&mut state, true);
-        for byte in state.iter_mut() {
-            *byte = AES_INV_SBOX[*byte as usize];
-        }
-        aes_add_round_key(&mut state, &round_keys, round);
-        aes_mix_columns(&mut state, true);
-    }
-    aes_shift_rows(&mut state, true);
-    for byte in state.iter_mut() {
-        *byte = AES_INV_SBOX[*byte as usize];
-    }
-    aes_add_round_key(&mut state, &round_keys, 0);
-    state
+    AesBlockCipher::new(key).decrypt_block(block)
 }
 
 /// base64 解码：标准与 URL-safe 字母表均可，padding 可省略；
@@ -1467,41 +1342,172 @@ fn nonce_bytes(counter: u64) -> [u8; 12] {
     nonce
 }
 
+/// 已展开密钥调度的 AEAD cipher：TCP 分块每块 seal/open
+/// 两次（长度块 + payload 块），此前每次都 new_from_slice
+/// 重做 AES 密钥扩展 + GHASH 子密钥预计算（host 实测
+/// aes-256 约 330ns/次；512B 小块时占加密 CPU 约三成，
+/// 16KiB 大块约 1.6%）。Encoder/Decoder 构造时建一次、
+/// 全连接复用；UDP 单包密钥随 salt 现派生，无可缓存。
+enum AeadCipher {
+    Aes128(Aes128Gcm),
+    Aes192(Aes192Gcm),
+    Aes256(Aes256Gcm),
+    ChaCha(ChaCha20Poly1305),
+    XChaCha(XChaCha20Poly1305),
+}
+
+impl AeadCipher {
+    fn new(kind: CipherKind, key: &[u8]) -> Result<Self, String> {
+        Ok(match kind {
+            CipherKind::Aes128 => Self::Aes128(
+                Aes128Gcm::new_from_slice(key).map_err(|e| e.to_string())?,
+            ),
+            CipherKind::Aes192 => Self::Aes192(
+                Aes192Gcm::new_from_slice(key).map_err(|e| e.to_string())?,
+            ),
+            CipherKind::Aes256 => Self::Aes256(
+                Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?,
+            ),
+            CipherKind::ChaCha => Self::ChaCha(
+                ChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|e| e.to_string())?,
+            ),
+            CipherKind::XChaCha => Self::XChaCha(
+                XChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|e| e.to_string())?,
+            ),
+        })
+    }
+
+    /// 24B XChaCha nonce：12B 计数器 nonce 占低位、其余
+    /// 补零（计数器在低 8 字节小端，见 nonce_bytes）。
+    fn xnonce(nonce: &[u8; 12]) -> [u8; 24] {
+        let mut xnonce = [0u8; 24];
+        xnonce[..12].copy_from_slice(nonce);
+        xnonce
+    }
+
+    /// 原地 seal：buf 明文就地变密文，返回 tag（无 AAD）。
+    fn seal_in_place(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], String> {
+        let tag = match self {
+            Self::Aes128(c) => {
+                c.encrypt_in_place_detached(nonce.into(), &[], buf)
+            }
+            Self::Aes192(c) => {
+                c.encrypt_in_place_detached(nonce.into(), &[], buf)
+            }
+            Self::Aes256(c) => {
+                c.encrypt_in_place_detached(nonce.into(), &[], buf)
+            }
+            Self::ChaCha(c) => {
+                c.encrypt_in_place_detached(nonce.into(), &[], buf)
+            }
+            Self::XChaCha(c) => c.encrypt_in_place_detached(
+                XNonce::from_slice(&Self::xnonce(nonce)),
+                &[],
+                buf,
+            ),
+        }
+        .map_err(|_| "ss AEAD 加密失败".to_string())?;
+        Ok(tag.as_slice().try_into().expect("AEAD tag 16 字节"))
+    }
+
+    /// 原地 open：buf 密文（不含 tag）就地变明文。tag
+    /// 校验失败报错；失败时 buf 内容未定义（会话随即
+    /// 以错误终止，不再使用）。
+    fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        buf: &mut [u8],
+        tag: &[u8],
+        what: &str,
+    ) -> Result<(), String> {
+        if tag.len() != TAG_LEN {
+            return Err(format!("ss {what}过短"));
+        }
+        let result = match self {
+            Self::Aes128(c) => c.decrypt_in_place_detached(
+                nonce.into(),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<Aes128Gcm>::from_slice(tag),
+            ),
+            Self::Aes192(c) => c.decrypt_in_place_detached(
+                nonce.into(),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<Aes192Gcm>::from_slice(tag),
+            ),
+            Self::Aes256(c) => c.decrypt_in_place_detached(
+                nonce.into(),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<Aes256Gcm>::from_slice(tag),
+            ),
+            Self::ChaCha(c) => c.decrypt_in_place_detached(
+                nonce.into(),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<ChaCha20Poly1305>::from_slice(tag),
+            ),
+            Self::XChaCha(c) => c.decrypt_in_place_detached(
+                XNonce::from_slice(&Self::xnonce(nonce)),
+                &[],
+                buf,
+                aes_gcm::aead::Tag::<XChaCha20Poly1305>::from_slice(tag),
+            ),
+        };
+        result.map_err(|_| {
+            format!(
+                "ss {what}解密校验失败（密码或 encrypt-method 可能不正确）"
+            )
+        })
+    }
+
+    /// seal 返回 ciphertext || tag（UDP/首包等一次性路径）。
+    fn seal(
+        &self,
+        nonce: &[u8; 12],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
+        out.extend_from_slice(plaintext);
+        let tag = self.seal_in_place(nonce, &mut out)?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    /// open（ciphertext || tag），tag 校验失败报错。
+    fn open(
+        &self,
+        nonce: &[u8; 12],
+        sealed: &[u8],
+        what: &str,
+    ) -> Result<Vec<u8>, String> {
+        if sealed.len() < TAG_LEN {
+            return Err(format!("ss {what}过短"));
+        }
+        let (ciphertext, tag) = sealed.split_at(sealed.len() - TAG_LEN);
+        let mut out = ciphertext.to_vec();
+        self.open_in_place(nonce, &mut out, tag, what)?;
+        Ok(out)
+    }
+}
+
 /// AEAD seal，返回 ciphertext || tag（16 字节），无 AAD。
+/// 一次性路径（UDP 单包/首包头）：密钥随 salt 现派生，
+/// cipher 无从缓存；TCP 分块走 Encoder/Decoder 的缓存。
 fn aead_seal(
     cipher: CipherKind,
     key: &[u8],
     nonce: &[u8; 12],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let payload = Payload {
-        msg: plaintext,
-        aad: &[],
-    };
-    let result = match cipher {
-        CipherKind::Aes128 => Aes128Gcm::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .encrypt(nonce.into(), payload),
-        // aes-gcm crate 只导出 128/256 别名，192 走自研
-        // AES-GCM（GHASH + CTR，见 aes_gcm_manual）。
-        CipherKind::Aes192 => {
-            return Ok(aes_gcm_seal_manual(key, nonce, plaintext))
-        }
-        CipherKind::Aes256 => Aes256Gcm::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .encrypt(nonce.into(), payload),
-        CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .encrypt(nonce.into(), payload),
-        CipherKind::XChaCha => {
-            // 24B nonce：12B 计数器 nonce 占低位、其余
-            // 补零（计数器在低 8 字节小端，见 nonce_bytes）。
-            let mut xnonce = [0u8; 24];
-            xnonce[..12].copy_from_slice(nonce);
-            return xchacha_seal(key, &xnonce, plaintext);
-        }
-    };
-    result.map_err(|_| "ss AEAD 加密失败".to_string())
+    AeadCipher::new(cipher, key)?.seal(nonce, plaintext)
 }
 
 /// AEAD open（ciphertext || tag），tag 校验失败报错。
@@ -1512,261 +1518,7 @@ fn aead_open(
     sealed: &[u8],
     what: &str,
 ) -> Result<Vec<u8>, String> {
-    if sealed.len() < TAG_LEN {
-        return Err(format!("ss {what}过短"));
-    }
-    let payload = Payload {
-        msg: sealed,
-        aad: &[],
-    };
-    let result = match cipher {
-        CipherKind::Aes128 => Aes128Gcm::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .decrypt(nonce.into(), payload),
-        CipherKind::Aes192 => {
-            return aes_gcm_open_manual(key, nonce, sealed, what)
-        }
-        CipherKind::Aes256 => Aes256Gcm::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .decrypt(nonce.into(), payload),
-        CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .decrypt(nonce.into(), payload),
-        CipherKind::XChaCha => {
-            let mut xnonce = [0u8; 24];
-            xnonce[..12].copy_from_slice(nonce);
-            return xchacha_open(key, &xnonce, sealed).map_err(|_| {
-                format!(
-                    "ss {what}解密校验失败（密码或 encrypt-method 可能不正确）"
-                )
-            });
-        }
-    };
-    result.map_err(|_| {
-        format!("ss {what}解密校验失败（密码或 encrypt-method 可能不正确）")
-    })
-}
-
-/// AEAD 原地 seal：buf 明文就地变密文，返回 tag。
-/// TCP 分块热路径用，免 aead_seal 的整块分配+拷贝。
-fn aead_seal_in_place(
-    cipher: CipherKind,
-    key: &[u8],
-    nonce: &[u8; 12],
-    buf: &mut [u8],
-) -> Result<[u8; TAG_LEN], String> {
-    let tag = match cipher {
-        CipherKind::Aes128 => Aes128Gcm::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .encrypt_in_place_detached(nonce.into(), &[], buf),
-        CipherKind::Aes256 => Aes256Gcm::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .encrypt_in_place_detached(nonce.into(), &[], buf),
-        CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .encrypt_in_place_detached(nonce.into(), &[], buf),
-        CipherKind::Aes192 => {
-            aes_gcm_ctr_in_place(key, nonce, buf);
-            return Ok(aes_gcm_tag(key, nonce, buf));
-        }
-        CipherKind::XChaCha => {
-            let mut xnonce = [0u8; 24];
-            xnonce[..12].copy_from_slice(nonce);
-            XChaCha20Poly1305::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .encrypt_in_place_detached(
-                    XNonce::from_slice(&xnonce),
-                    &[],
-                    buf,
-                )
-        }
-    }
-    .map_err(|_| "ss AEAD 加密失败".to_string())?;
-    Ok(tag.as_slice().try_into().expect("AEAD tag 16 字节"))
-}
-
-/// AEAD 原地 open：buf 密文（不含 tag）就地变明文。
-/// tag 校验失败报错；失败时 buf 内容未定义（会话随即
-/// 以错误终止，不再使用）。
-fn aead_open_in_place(
-    cipher: CipherKind,
-    key: &[u8],
-    nonce: &[u8; 12],
-    buf: &mut [u8],
-    tag: &[u8],
-    what: &str,
-) -> Result<(), String> {
-    if tag.len() != TAG_LEN {
-        return Err(format!("ss {what}过短"));
-    }
-    let result = match cipher {
-        CipherKind::Aes128 => Aes128Gcm::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .decrypt_in_place_detached(
-                nonce.into(),
-                &[],
-                buf,
-                aes_gcm::aead::Tag::<Aes128Gcm>::from_slice(tag),
-            ),
-        CipherKind::Aes256 => Aes256Gcm::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .decrypt_in_place_detached(
-                nonce.into(),
-                &[],
-                buf,
-                aes_gcm::aead::Tag::<Aes256Gcm>::from_slice(tag),
-            ),
-        CipherKind::ChaCha => ChaCha20Poly1305::new_from_slice(key)
-            .map_err(|e| e.to_string())?
-            .decrypt_in_place_detached(
-                nonce.into(),
-                &[],
-                buf,
-                aes_gcm::aead::Tag::<ChaCha20Poly1305>::from_slice(tag),
-            ),
-        CipherKind::Aes192 => {
-            let expected = aes_gcm_tag(key, nonce, buf);
-            let mut diff = 0u8;
-            for i in 0..TAG_LEN {
-                diff |= expected[i] ^ tag[i];
-            }
-            if diff != 0 {
-                return Err(format!(
-                    "ss {what}解密校验失败（密码或 encrypt-method 可能不正确）"
-                ));
-            }
-            aes_gcm_ctr_in_place(key, nonce, buf);
-            return Ok(());
-        }
-        CipherKind::XChaCha => {
-            let mut xnonce = [0u8; 24];
-            xnonce[..12].copy_from_slice(nonce);
-            XChaCha20Poly1305::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .decrypt_in_place_detached(
-                    XNonce::from_slice(&xnonce),
-                    &[],
-                    buf,
-                    aes_gcm::aead::Tag::<XChaCha20Poly1305>::from_slice(tag),
-                )
-        }
-    };
-    result.map_err(|_| {
-        format!("ss {what}解密校验失败（密码或 encrypt-method 可能不正确）")
-    })
-}
-
-/// 自研 AES-GCM（NIST SP 800-38D，无 AAD）：aes-gcm crate
-/// 只导出 Aes128Gcm/Aes256Gcm 别名，aes-192-gcm 走此路径
-/// （基于本文件 AES 单块）。与 crate 实现的等价性由单元
-/// 测试以 128/256 密钥交叉验证。
-fn aes_gcm_seal_manual(
-    key: &[u8],
-    nonce: &[u8; 12],
-    plaintext: &[u8],
-) -> Vec<u8> {
-    let ciphertext = aes_gcm_ctr(key, nonce, plaintext);
-    let tag = aes_gcm_tag(key, nonce, &ciphertext);
-    let mut out = ciphertext;
-    out.extend_from_slice(&tag);
-    out
-}
-
-fn aes_gcm_open_manual(
-    key: &[u8],
-    nonce: &[u8; 12],
-    sealed: &[u8],
-    what: &str,
-) -> Result<Vec<u8>, String> {
-    if sealed.len() < TAG_LEN {
-        return Err(format!("ss {what}过短"));
-    }
-    let (ciphertext, tag) = sealed.split_at(sealed.len() - TAG_LEN);
-    let expected = aes_gcm_tag(key, nonce, ciphertext);
-    let mut diff = 0u8;
-    for i in 0..TAG_LEN {
-        diff |= expected[i] ^ tag[i];
-    }
-    if diff != 0 {
-        return Err(format!(
-            "ss {what}解密校验失败（密码或 encrypt-method 可能不正确）"
-        ));
-    }
-    Ok(aes_gcm_ctr(key, nonce, ciphertext))
-}
-
-/// GCM CTR：计数器块 nonce || counter32（大端），明文块从
-/// counter=2 起。
-fn aes_gcm_ctr(key: &[u8], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
-    let mut out = data.to_vec();
-    aes_gcm_ctr_in_place(key, nonce, &mut out);
-    out
-}
-
-fn aes_gcm_ctr_in_place(
-    key: &[u8],
-    nonce: &[u8; 12],
-    data: &mut [u8],
-) {
-    let mut counter: u32 = 2;
-    for chunk in data.chunks_mut(16) {
-        let mut block = [0u8; 16];
-        block[..12].copy_from_slice(nonce);
-        block[12..].copy_from_slice(&counter.to_be_bytes());
-        counter = counter.wrapping_add(1);
-        let keystream = aes_block_encrypt(key, &block);
-        for (byte, ks) in chunk.iter_mut().zip(keystream.iter()) {
-            *byte ^= ks;
-        }
-    }
-}
-
-fn aes_gcm_tag(
-    key: &[u8],
-    nonce: &[u8; 12],
-    ciphertext: &[u8],
-) -> [u8; 16] {
-    let h = aes_block_encrypt(key, &[0u8; 16]);
-    // GHASH：AAD 为空，输入为密文块（尾块补零）+ 长度块
-    // [aad_bits=0 || ct_bits]。
-    let mut y: u128 = 0;
-    let h128 = u128::from_be_bytes(h);
-    for chunk in ciphertext.chunks(16) {
-        let mut block = [0u8; 16];
-        block[..chunk.len()].copy_from_slice(chunk);
-        y = gf128_mul(y ^ u128::from_be_bytes(block), h128);
-    }
-    let len_block = (ciphertext.len() as u128 * 8) as u128;
-    y = gf128_mul(y ^ len_block, h128);
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(nonce);
-    j0[15] = 1;
-    let mask = aes_block_encrypt(key, &j0);
-    let s = y.to_be_bytes();
-    let mut tag = [0u8; 16];
-    for i in 0..16 {
-        tag[i] = s[i] ^ mask[i];
-    }
-    tag
-}
-
-/// GF(2^128) 乘法（GCM 约定：位反射表示，约简多项式
-/// x^128 + x^7 + x^2 + x + 1）。
-fn gf128_mul(x: u128, y: u128) -> u128 {
-    const R: u128 = 0xE100_0000_0000_0000_0000_0000_0000_0000;
-    let mut z: u128 = 0;
-    let mut v = y;
-    for i in 0..128 {
-        if (x >> (127 - i)) & 1 == 1 {
-            z ^= v;
-        }
-        if v & 1 == 1 {
-            v = (v >> 1) ^ R;
-        } else {
-            v >>= 1;
-        }
-    }
-    z
+    AeadCipher::new(cipher, key)?.open(nonce, sealed, what)
 }
 
 /// XChaCha20-Poly1305 seal（SIP004 xchacha 方法与
@@ -1844,12 +1596,18 @@ struct LegacyCipher {
     spec: LegacySpec,
     key: Vec<u8>,
     iv: Vec<u8>,
+    /// AES-CFB/CTR 的缓存密钥调度（构造时展开一次）。
+    aes: Option<AesBlockCipher>,
+    /// keystream 缓冲容量跨块复用（此前每块新分配：
+    /// AES 每 16B、ChaCha/Salsa 每 64B、RC4 每 1024B
+    /// 一次 malloc + 拷贝）。
     keystream: Vec<u8>,
     offset: usize,
     counter: u64,
     /// CFB 当前块已产生的密文字节（跨 process 累积，满 16
     /// 字节即下一块反馈寄存器）。
-    cfb_feedback: Vec<u8>,
+    cfb_feedback: [u8; 16],
+    cfb_feedback_len: usize,
     rc4_state: [u8; 256],
     rc4_i: usize,
     rc4_j: usize,
@@ -1873,14 +1631,21 @@ impl LegacyCipher {
                 rc4_state.swap(i, j);
             }
         }
+        let aes = matches!(
+            spec.kind,
+            LegacyKind::AesCfb | LegacyKind::AesCtr
+        )
+        .then(|| AesBlockCipher::new(&key));
         Self {
             spec,
             key,
             iv,
+            aes,
             keystream: Vec::new(),
             offset: 0,
             counter: 0,
-            cfb_feedback: Vec::new(),
+            cfb_feedback: [0u8; 16],
+            cfb_feedback_len: 0,
             rc4_state,
             rc4_i: 0,
             rc4_j: 0,
@@ -1902,13 +1667,20 @@ impl LegacyCipher {
             self.process_cfb_in_place(data, encrypting);
             return;
         }
-        for byte in data.iter_mut() {
+        let mut index = 0;
+        while index < data.len() {
             if self.offset >= self.keystream.len() {
-                self.keystream = self.next_keystream_block();
+                self.refill_keystream();
                 self.offset = 0;
             }
-            *byte ^= self.keystream[self.offset];
-            self.offset += 1;
+            let take = (self.keystream.len() - self.offset)
+                .min(data.len() - index);
+            xor_slice(
+                &mut data[index..index + take],
+                &self.keystream[self.offset..self.offset + take],
+            );
+            self.offset += take;
+            index += take;
         }
     }
 
@@ -1926,30 +1698,38 @@ impl LegacyCipher {
             if self.offset >= self.keystream.len() {
                 let mut block = [0u8; 16];
                 block.copy_from_slice(&self.iv[..16]);
-                self.keystream =
-                    aes_block_encrypt(&self.key, &block).to_vec();
+                let ks = self
+                    .aes
+                    .as_ref()
+                    .expect("aes-cfb cipher")
+                    .encrypt_block(&block);
+                self.keystream.clear();
+                self.keystream.extend_from_slice(&ks);
                 self.offset = 0;
             }
             let take = (16 - self.offset).min(data.len() - index);
-            let mut feedback = [0u8; 16];
             for i in 0..take {
                 let input = data[index + i];
                 let output =
                     input ^ self.keystream[self.offset + i];
-                feedback[i] = if encrypting { output } else { input };
+                self.cfb_feedback[self.cfb_feedback_len] =
+                    if encrypting { output } else { input };
+                self.cfb_feedback_len += 1;
                 data[index + i] = output;
             }
-            self.cfb_feedback
-                .extend_from_slice(&feedback[..take]);
-            if self.cfb_feedback.len() == 16 {
-                self.iv = std::mem::take(&mut self.cfb_feedback);
+            if self.cfb_feedback_len == 16 {
+                self.iv[..16].copy_from_slice(&self.cfb_feedback);
+                self.cfb_feedback_len = 0;
             }
             self.offset += take;
             index += take;
         }
     }
 
-    fn next_keystream_block(&mut self) -> Vec<u8> {
+    /// 生成下一 keystream 块写入复用缓冲（长度随 kind：
+    /// AES-CTR 16、ChaCha/Salsa 64、RC4 1024）。
+    fn refill_keystream(&mut self) {
+        self.keystream.clear();
         match self.spec.kind {
             LegacyKind::AesCtr => {
                 // CTR：IV 作 128 位大端计数器 + counter。
@@ -1965,26 +1745,36 @@ impl LegacyCipher {
                     position -= 1;
                 }
                 self.counter += 1;
-                aes_block_encrypt(&self.key, &block).to_vec()
+                let ks = self
+                    .aes
+                    .as_ref()
+                    .expect("aes-ctr cipher")
+                    .encrypt_block(&block);
+                self.keystream.extend_from_slice(&ks);
             }
             LegacyKind::ChaCha20 => {
                 let counter = self.counter;
                 self.counter += 1;
-                chacha_block(&self.key, &self.iv, counter, false)
+                let ks =
+                    chacha_block(&self.key, &self.iv, counter, false);
+                self.keystream.extend_from_slice(&ks);
             }
             LegacyKind::ChaCha20Ietf => {
                 let counter = self.counter;
                 self.counter += 1;
-                chacha_block(&self.key, &self.iv, counter, true)
+                let ks =
+                    chacha_block(&self.key, &self.iv, counter, true);
+                self.keystream.extend_from_slice(&ks);
             }
             LegacyKind::Salsa20 => {
                 let counter = self.counter;
                 self.counter += 1;
-                salsa_block(&self.key, &self.iv, counter)
+                let ks = salsa_block(&self.key, &self.iv, counter);
+                self.keystream.extend_from_slice(&ks);
             }
             LegacyKind::Rc4Md5 => {
-                let mut out = vec![0u8; 1024];
-                for slot in out.iter_mut() {
+                self.keystream.resize(1024, 0);
+                for slot in self.keystream.iter_mut() {
                     self.rc4_i = (self.rc4_i + 1) & 0xFF;
                     self.rc4_j = (self.rc4_j
                         + self.rc4_state[self.rc4_i] as usize)
@@ -1995,23 +1785,45 @@ impl LegacyCipher {
                         & 0xFF;
                     *slot = self.rc4_state[sum];
                 }
-                out
             }
-            LegacyKind::AesCfb | LegacyKind::None => vec![0u8; 16],
+            LegacyKind::AesCfb | LegacyKind::None => {
+                self.keystream.resize(16, 0);
+            }
         }
     }
 }
 
-fn le_words(data: &[u8]) -> Vec<u32> {
-    data.chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+/// 等长切片 XOR（u64 步进；此前逐字节循环）。
+fn xor_slice(data: &mut [u8], keystream: &[u8]) {
+    debug_assert_eq!(data.len(), keystream.len());
+    let mut d = data.chunks_exact_mut(8);
+    let mut k = keystream.chunks_exact(8);
+    for (dc, kc) in d.by_ref().zip(k.by_ref()) {
+        let v = u64::from_le_bytes(dc.try_into().unwrap())
+            ^ u64::from_le_bytes(kc.try_into().unwrap());
+        dc.copy_from_slice(&v.to_le_bytes());
+    }
+    for (db, kb) in d
+        .into_remainder()
+        .iter_mut()
+        .zip(k.remainder().iter())
+    {
+        *db ^= kb;
+    }
 }
 
-fn words_to_bytes(words: &[u32; 16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    for word in words {
-        out.extend_from_slice(&word.to_le_bytes());
+/// 小端 u32 字（栈数组版：此前 collect 分配 Vec，
+/// ChaCha/Salsa 每 64B 块付 2-3 次）。
+fn le_word(data: &[u8], index: usize) -> u32 {
+    u32::from_le_bytes(
+        data[index * 4..index * 4 + 4].try_into().unwrap(),
+    )
+}
+
+fn words_to_bytes(words: &[u32; 16]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (i, word) in words.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
     }
     out
 }
@@ -2034,19 +1846,25 @@ fn chacha_block(
     nonce: &[u8],
     counter: u64,
     ietf: bool,
-) -> Vec<u8> {
+) -> [u8; 64] {
     let mut state: [u32; 16] = [
         0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    state[4..12].copy_from_slice(&le_words(key));
+    for i in 0..8 {
+        state[4 + i] = le_word(key, i);
+    }
     if ietf {
         state[12] = counter as u32;
-        state[13..16].copy_from_slice(&le_words(nonce));
+        for i in 0..3 {
+            state[13 + i] = le_word(nonce, i);
+        }
     } else {
         state[12] = counter as u32;
         state[13] = (counter >> 32) as u32;
-        state[14..16].copy_from_slice(&le_words(nonce));
+        for i in 0..2 {
+            state[14 + i] = le_word(nonce, i);
+        }
     }
     let initial = state;
     for _ in 0..10 {
@@ -2066,9 +1884,9 @@ fn chacha_block(
 }
 
 /// Salsa20 块（8B nonce + 64 位计数器）。
-fn salsa_block(key: &[u8], nonce: &[u8], counter: u64) -> Vec<u8> {
-    let k = le_words(key);
-    let n = le_words(nonce);
+fn salsa_block(key: &[u8], nonce: &[u8], counter: u64) -> [u8; 64] {
+    let k: [u32; 8] = std::array::from_fn(|i| le_word(key, i));
+    let n: [u32; 2] = std::array::from_fn(|i| le_word(nonce, i));
     let mut s: [u32; 16] = [
         0x61707865, k[0], k[1], k[2],
         k[3], 0x3320646e, n[0], n[1],
@@ -2104,8 +1922,7 @@ fn salsa_block(key: &[u8], nonce: &[u8], counter: u64) -> Vec<u8> {
 /// 发送侧编码器（首包已由 build_initial 发出）。
 enum Encoder {
     Aead {
-        method: Method,
-        key: Vec<u8>,
+        cipher: AeadCipher,
         nonce: u64,
         max_chunk: usize,
     },
@@ -2137,19 +1954,12 @@ impl Encoder {
     ) -> Result<(), String> {
         out.clear();
         match self {
-            Encoder::Aead {
-                method,
-                key,
-                nonce,
-                ..
-            } => {
+            Encoder::Aead { cipher, nonce, .. } => {
                 out.reserve(2 + TAG_LEN + data.len() + TAG_LEN);
                 out.extend_from_slice(
                     &(data.len() as u16).to_be_bytes(),
                 );
-                let tag = aead_seal_in_place(
-                    method.cipher,
-                    key,
+                let tag = cipher.seal_in_place(
                     &nonce_bytes(*nonce),
                     &mut out[..2],
                 )?;
@@ -2157,9 +1967,7 @@ impl Encoder {
                 out.extend_from_slice(&tag);
                 let start = out.len();
                 out.extend_from_slice(data);
-                let tag = aead_seal_in_place(
-                    method.cipher,
-                    key,
+                let tag = cipher.seal_in_place(
                     &nonce_bytes(*nonce),
                     &mut out[start..],
                 )?;
@@ -2195,7 +2003,8 @@ enum Decoder {
         /// SS2022 请求 salt（响应固定头回显校验用）。
         request_salt: Vec<u8>,
         stage: Stage,
-        key: Option<Vec<u8>>,
+        /// salt 到达后由子密钥构造并全连接复用。
+        cipher: Option<AeadCipher>,
         nonce: u64,
     },
     Legacy {
@@ -2264,7 +2073,7 @@ impl Decoder {
                 base_key,
                 request_salt,
                 stage,
-                key,
+                cipher,
                 nonce,
             } => match *stage {
                 Stage::Salt => {
@@ -2272,7 +2081,7 @@ impl Decoder {
                         return Ok(false);
                     }
                     let salt = wire.split_to(method.key_len);
-                    *key = Some(if method.is2022 {
+                    let subkey = if method.is2022 {
                         ss2022_session_subkey(
                             base_key,
                             &salt,
@@ -2284,7 +2093,9 @@ impl Decoder {
                             &salt,
                             method.key_len,
                         )
-                    });
+                    };
+                    *cipher =
+                        Some(AeadCipher::new(method.cipher, &subkey)?);
                     *stage = if method.is2022 {
                         Stage::FixedHeader
                     } else {
@@ -2302,9 +2113,10 @@ impl Decoder {
                     }
                     let mut tag = [0u8; TAG_LEN];
                     tag.copy_from_slice(&wire[plain_len..need]);
-                    aead_open_in_place(
-                        method.cipher,
-                        key.as_deref().expect("recv key"),
+                    cipher
+                        .as_ref()
+                        .expect("recv cipher")
+                        .open_in_place(
                         &nonce_bytes(*nonce),
                         &mut wire[..plain_len],
                         &tag,
@@ -2336,9 +2148,10 @@ impl Decoder {
                     }
                     let mut tag = [0u8; TAG_LEN];
                     tag.copy_from_slice(&wire[2..need]);
-                    aead_open_in_place(
-                        method.cipher,
-                        key.as_deref().expect("recv key"),
+                    cipher
+                        .as_ref()
+                        .expect("recv cipher")
+                        .open_in_place(
                         &nonce_bytes(*nonce),
                         &mut wire[..2],
                         &tag,
@@ -2364,9 +2177,10 @@ impl Decoder {
                     }
                     let mut tag = [0u8; TAG_LEN];
                     tag.copy_from_slice(&wire[len..need]);
-                    aead_open_in_place(
-                        method.cipher,
-                        key.as_deref().expect("recv key"),
+                    cipher
+                        .as_ref()
+                        .expect("recv cipher")
+                        .open_in_place(
                         &nonce_bytes(*nonce),
                         &mut wire[..len],
                         &tag,
@@ -2446,8 +2260,7 @@ fn build_initial(
                 method.key_len,
             );
             let mut encoder = Encoder::Aead {
-                method: *method,
-                key: send_key,
+                cipher: AeadCipher::new(method.cipher, &send_key)?,
                 nonce: 0,
                 max_chunk: AEAD_MAX_CHUNK,
             };
@@ -2466,7 +2279,7 @@ fn build_initial(
                 base_key: master_key.clone(),
                 request_salt: Vec::new(),
                 stage: Stage::Salt,
-                key: None,
+                cipher: None,
                 nonce: 0,
             };
             Ok((wire, encoder, decoder))
@@ -2490,8 +2303,7 @@ fn build_initial(
                 method.key_len,
             );
             let encoder = Encoder::Aead {
-                method: *method,
-                key: send_key,
+                cipher: AeadCipher::new(method.cipher, &send_key)?,
                 // 固定头 nonce=0、变量头 nonce=1，后续 chunk 从 2 起。
                 nonce: 2,
                 max_chunk: SS2022_MAX_CHUNK,
@@ -2501,7 +2313,7 @@ fn build_initial(
                 base_key: upsk.clone(),
                 request_salt: salt,
                 stage: Stage::Salt,
-                key: None,
+                cipher: None,
                 nonce: 0,
             };
             Ok((wire, encoder, decoder))
@@ -4659,47 +4471,51 @@ mod tests {
 
 
     #[test]
-    fn aes_gcm_manual_matches_crate() {
-        // 自研 AES-GCM（aes-192-gcm 路径）以 128/256 密钥与
-        // aes-gcm crate 交叉验证，含空明文与非整块明文。
-        for (cipher, key_len) in
-            [(CipherKind::Aes128, 16), (CipherKind::Aes256, 32)]
-        {
-            let key: Vec<u8> = (0..key_len as u8).collect();
-            let nonce = nonce_bytes(7);
-            for plaintext in [&b""[..], b"hello", &[0xABu8; 100][..]] {
-                let via_crate =
-                    aead_seal(cipher, &key, &nonce, plaintext).unwrap();
-                let manual =
-                    aes_gcm_seal_manual(&key, &nonce, plaintext);
-                assert_eq!(via_crate, manual);
-                assert_eq!(
-                    aes_gcm_open_manual(&key, &nonce, &via_crate, "t")
-                        .unwrap(),
-                    plaintext
-                );
-            }
-        }
-        // 192 密钥自洽 + 篡改检测。
+    fn aes192_gcm_roundtrip_and_tamper() {
+        // aes-192-gcm 走 aes-gcm 泛型 AesGcm<Aes192>：
+        // 往返（含空明文与非整块）+ 篡改检测；与其它
+        // 方法共用 AeadCipher 分派，长度块/payload 块
+        // 原地 seal/open 同样覆盖。
         let key192: Vec<u8> = (0..24).collect();
-        let sealed =
-            aead_seal(CipherKind::Aes192, &key192, &nonce_bytes(0), b"ping")
-                .unwrap();
-        assert_eq!(
-            aead_open(CipherKind::Aes192, &key192, &nonce_bytes(0), &sealed, "t")
+        for plaintext in [&b""[..], b"ping", &[0xABu8; 100][..]] {
+            let sealed = aead_seal(
+                CipherKind::Aes192,
+                &key192,
+                &nonce_bytes(7),
+                plaintext,
+            )
+            .unwrap();
+            assert_eq!(sealed.len(), plaintext.len() + TAG_LEN);
+            assert_eq!(
+                aead_open(
+                    CipherKind::Aes192,
+                    &key192,
+                    &nonce_bytes(7),
+                    &sealed,
+                    "t",
+                )
                 .unwrap(),
-            b"ping"
-        );
-        let mut tampered = sealed.clone();
-        tampered[0] ^= 1;
-        assert!(aead_open(
-            CipherKind::Aes192,
-            &key192,
-            &nonce_bytes(0),
-            &tampered,
-            "t"
-        )
-        .is_err());
+                plaintext
+            );
+            let mut tampered = sealed.clone();
+            tampered[0] ^= 1;
+            assert!(aead_open(
+                CipherKind::Aes192,
+                &key192,
+                &nonce_bytes(7),
+                &tampered,
+                "t",
+            )
+            .is_err());
+        }
+        // 缓存 cipher 原地路径（TCP 分块形态）往返。
+        let cipher = AeadCipher::new(CipherKind::Aes192, &key192).unwrap();
+        let mut buf = b"hello-aes192".to_vec();
+        let tag = cipher.seal_in_place(&nonce_bytes(0), &mut buf).unwrap();
+        cipher
+            .open_in_place(&nonce_bytes(0), &mut buf, &tag, "t")
+            .unwrap();
+        assert_eq!(buf, b"hello-aes192");
     }
 
     #[test]
@@ -5818,7 +5634,7 @@ mod tests {
             base_key: master,
             request_salt: Vec::new(),
             stage: Stage::Salt,
-            key: None,
+            cipher: None,
             nonce: 0,
         };
         let mut buf = BytesMut::from(&wire[..]);

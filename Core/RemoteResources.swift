@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Compression
 
 /// 远程资源：RULE-SET / DOMAIN-SET 规则集与策略组 policy-path 订阅的
 /// 下载、App Group 容器缓存与合并。App 与 Tunnel 扩展共用同一份缓存。
@@ -543,21 +544,46 @@ public enum RemoteResources {
         let name = value.uppercased()
         if name == "LAN" { return lanRules }
         if name == "CN-DOMAINS" || name == "CHINA-DOMAINS" {
-            guard let url = BundledData.url(for: .chinaDomains),
-                  let lines = MappedLines(url: url)
-            else { return nil }
-            return parseChinaDomains(lines: lines)
+            return withBundledLines(.chinaDomains) {
+                parseChinaDomains(lines: $0)
+            }
         }
         if name.hasPrefix("GEOSITE-") {
             let listName = String(name.dropFirst("GEOSITE-".count))
                 .lowercased()
-            guard !listName.isEmpty,
-                  let url = BundledData.url(for: .geosite),
-                  let lines = MappedLines(url: url)
-            else { return nil }
-            return parseGeosite(lines: lines, listName: listName)
+            guard !listName.isEmpty else { return nil }
+            return withBundledLines(.geosite) {
+                parseGeosite(lines: $0, listName: listName)
+            } ?? nil
         }
         return nil
+    }
+
+    /// 内置文本数据逐行入口：.app 内为 .deflate
+    /// （流式解压），测试注入/本地为明文（mmap）。
+    /// 解压中途失败整集作废返回 nil 并记日志，
+    /// 不拿半份名单冒充完整规则集。
+    private static func withBundledLines<T>(
+        _ resource: BundledData.Resource,
+        _ body: (AnySequence<String>) -> T
+    ) -> T? {
+        guard let url = BundledData.url(for: resource)
+        else { return nil }
+        if url.pathExtension == "deflate" {
+            guard let lines = DeflateLines(url: url)
+            else { return nil }
+            let result = body(AnySequence(lines))
+            if lines.failed {
+                OrbitLog.warn(.system,
+                    "内置数据解压失败：\(url.lastPathComponent)，"
+                    + "该内置规则集不可用")
+                return nil
+            }
+            return result
+        }
+        guard let lines = MappedLines(url: url)
+        else { return nil }
+        return body(AnySequence(lines))
     }
 
     /// 解析 dlc.dat_plain.yml 中指定名单：
@@ -681,6 +707,150 @@ public enum RemoteResources {
             offset = data.endIndex
             return String(decoding: data[start...],
                           as: UTF8.self)
+        }
+    }
+
+    /// raw DEFLATE 流式解压逐行序列（.app 内置文本
+    /// 数据形态，构建脚本以 zlib wbits=-15 压缩，
+    /// Apple Compression 的 COMPRESSION_ZLIB 即 raw
+    /// DEFLATE）。压缩数据 mmap、解压 64KB 一块喂
+    /// 行缓冲，整份明文（3.8/3.9MB）不驻留堆内存，
+    /// 与 MappedLines 同口径守扩展内存上限。
+    /// 失败（格式损坏/行超限）置 failed 并终止迭代，
+    /// 调用方整集作废，不用半份数据。
+    final class DeflateLines: Sequence, IteratorProtocol {
+        private let compressed: Data
+        private var stream: UnsafeMutablePointer<compression_stream>?
+        private var srcOffset = 0
+        private var pending: [UInt8] = []
+        private var pendingHead = 0
+        private var finished = false
+        private(set) var failed = false
+        private var dstBuffer = [UInt8](
+            repeating: 0, count: 64 * 1024)
+        /// 单行上限：域名表行远短于此，超限即数据损坏。
+        private static let maxLineBytes = 1024 * 1024
+
+        init?(url: URL) {
+            if let mapped = try? Data(
+                contentsOf: url, options: .mappedIfSafe) {
+                compressed = mapped
+            } else if let loaded = try? Data(contentsOf: url) {
+                compressed = loaded
+            } else {
+                return nil
+            }
+            let ptr = UnsafeMutablePointer<compression_stream>
+                .allocate(capacity: 1)
+            let status = compression_stream_init(
+                ptr, COMPRESSION_STREAM_DECODE,
+                COMPRESSION_ZLIB)
+            guard status.rawValue
+                    == COMPRESSION_STATUS_OK.rawValue else {
+                ptr.deallocate()
+                return nil
+            }
+            stream = ptr
+        }
+
+        deinit {
+            if let stream {
+                compression_stream_destroy(stream)
+                stream.deallocate()
+            }
+        }
+
+        func next() -> String? {
+            while true {
+                if let newline = pending[pendingHead...]
+                    .firstIndex(of: 0x0A) {
+                    let line = String(
+                        decoding: pending[pendingHead..<newline],
+                        as: UTF8.self)
+                    pendingHead = newline + 1
+                    if pendingHead >= pending.count {
+                        pending.removeAll(keepingCapacity: true)
+                        pendingHead = 0
+                    }
+                    return line
+                }
+                if failed { return nil }
+                if finished {
+                    guard pendingHead < pending.count
+                    else { return nil }
+                    let line = String(
+                        decoding: pending[pendingHead...],
+                        as: UTF8.self)
+                    pending.removeAll()
+                    pendingHead = 0
+                    return line
+                }
+                if pending.count - pendingHead
+                    > Self.maxLineBytes {
+                    failed = true
+                    return nil
+                }
+                decodeMore()
+            }
+        }
+
+        /// 解压一块（至多 64KB）追加到行缓冲。
+        private func decodeMore() {
+            guard let stream else {
+                failed = true
+                finished = true
+                return
+            }
+            // 压实已消费前缀，pending 不随全文增长。
+            if pendingHead > 0 {
+                pending.removeFirst(pendingHead)
+                pendingHead = 0
+            }
+            let remaining = compressed.count - srcOffset
+            guard !compressed.isEmpty else {
+                failed = true
+                finished = true
+                return
+            }
+            let status: compression_status = compressed
+                .withUnsafeBytes { raw in
+                    dstBuffer.withUnsafeMutableBufferPointer { dst in
+                        stream.pointee.src_ptr = raw.baseAddress!
+                            .advanced(by: srcOffset)
+                            .assumingMemoryBound(to: UInt8.self)
+                        stream.pointee.src_size = remaining
+                        stream.pointee.dst_ptr = dst.baseAddress!
+                        stream.pointee.dst_size = dst.count
+                        let flags: Int32 = remaining == 0
+                            ? Int32(COMPRESSION_STREAM_FINALIZE
+                                .rawValue)
+                            : 0
+                        return compression_stream_process(
+                            stream, flags)
+                    }
+                }
+            let consumed = remaining - stream.pointee.src_size
+            let produced = dstBuffer.count
+                - stream.pointee.dst_size
+            srcOffset += consumed
+            if produced > 0 {
+                pending.append(
+                    contentsOf: dstBuffer[..<produced])
+            }
+            switch status.rawValue {
+            case COMPRESSION_STATUS_END.rawValue:
+                finished = true
+            case COMPRESSION_STATUS_OK.rawValue:
+                if consumed == 0 && produced == 0 {
+                    // 无进展（输入耗尽却未到流尾）：
+                    // 数据截断，整集作废。
+                    failed = true
+                    finished = true
+                }
+            default:
+                failed = true
+                finished = true
+            }
         }
     }
 

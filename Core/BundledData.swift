@@ -14,13 +14,15 @@ import Foundation
 // 与安装体积翻倍。来源与许可证见 Resources/Data/LICENSES.md，
 // 该文件随数据一同打包，App 内可查。
 //
-// DB-IP City Lite（解压后约 125 MB）与 Country/ASN/GeoSite/CN
-// 域名表一同启用：IPA 内合计约 70 MB 数据（见 LICENSES.md
-// 体积账），使 IPA 明显超过 45 MB。GEOIP 规则仍走 Country
-// 库（小、常驻查询路径）；City 库只供 UI/诊断展示城市信息，
-// 首次显式查询时才以严格 mmap 懒加载（见 cityInfo(forIP:)），
-// 绝不整载内存，Tunnel 不查城市时完全不触碰它，守约 50 MB
-// 扩展内存上限。
+// 实际打包（manifest enabled 项）：Country 8.4MB +
+// ASN 9.7MB（mmdb 原样 mmap）+ GeoSite/CN 域名表
+// 文本 7.7MB 以 raw DEFLATE 入包约 1.4MB（构建脚本
+// 压缩、运行时流式解压逐行解析，见 project.yml 与
+// RemoteResources.DeflateLines），安装体积合计约
+// 19.5MB。DB-IP City Lite（约 125MB）manifest 中
+// enabled=false 未打包；cityInfo 入口保留，数据不在
+// 时返回 nil。GEOIP 规则走 Country 库；City 若将来
+// 启用只供 UI/诊断、mmap 懒加载，绝不整载。
 
 /// 内置数据文件定位与署名信息。
 public enum BundledData {
@@ -42,6 +44,21 @@ public enum BundledData {
         case chinaDomains = "accelerated-domains.china.conf"
 
         public var fileName: String { rawValue }
+
+        /// 文本类资源在 .app 内以 raw DEFLATE 存储的
+        /// 文件名（构建脚本压缩，见 project.yml）；
+        /// mmdb 需 mmap 随机访问，不压缩，返回 nil。
+        /// 明文只存在于仓库/CI 下载目录与测试注入
+        /// 目录（ORBIT_DATA_DIR），url(for:) 明文优先、
+        /// .deflate 兜底，两种形态调用方按后缀区分。
+        public var compressedFileName: String? {
+            switch self {
+            case .geosite, .chinaDomains:
+                return rawValue + ".deflate"
+            case .geoIPCountry, .geoIPCity, .asn:
+                return nil
+            }
+        }
 
         /// 署名文本（设置页/关于页展示用，与 LICENSES.md 一致）。
         public var attribution: String {
@@ -76,23 +93,35 @@ public enum BundledData {
     /// 4. 当前 bundle 根目录（folder reference 退化为散文件时）。
     public static func url(for resource: Resource) -> URL? {
         let fm = FileManager.default
+        // 明文优先（测试注入/本地未压缩），.deflate
+        // 兜底（.app 内文本数据的实际形态）。
+        let names = [resource.fileName,
+                     resource.compressedFileName].compactMap { $0 }
         var candidates: [URL] = []
         if let dir = ProcessInfo.processInfo.environment["ORBIT_DATA_DIR"],
            !dir.isEmpty {
-            candidates.append(URL(fileURLWithPath: dir)
-                .appendingPathComponent(resource.fileName))
+            for name in names {
+                candidates.append(URL(fileURLWithPath: dir)
+                    .appendingPathComponent(name))
+            }
         }
         let bundleURL = Bundle.main.bundleURL
-        candidates.append(bundleURL.appendingPathComponent("Data")
-            .appendingPathComponent(resource.fileName))
+        for name in names {
+            candidates.append(bundleURL.appendingPathComponent("Data")
+                .appendingPathComponent(name))
+        }
         if bundleURL.pathExtension == "appex" {
             let appURL = bundleURL
                 .deletingLastPathComponent()   // PlugIns/
                 .deletingLastPathComponent()   // <App>.app/
-            candidates.append(appURL.appendingPathComponent("Data")
-                .appendingPathComponent(resource.fileName))
+            for name in names {
+                candidates.append(appURL.appendingPathComponent("Data")
+                    .appendingPathComponent(name))
+            }
         }
-        candidates.append(bundleURL.appendingPathComponent(resource.fileName))
+        for name in names {
+            candidates.append(bundleURL.appendingPathComponent(name))
+        }
         return candidates.first { fm.fileExists(atPath: $0.path) }
     }
 

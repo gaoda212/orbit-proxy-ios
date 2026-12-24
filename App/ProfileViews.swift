@@ -1733,6 +1733,9 @@ struct SnapshotListView: View {
         }
         .orbitListStyle(accent: .indigo)
         .navigationTitle("版本快照")
+        // 启动后快照后台载入；极快进到此页时同步补齐，
+        // 不把「还没载入」误报成「暂无快照」。
+        .onAppear { state.ensureSnapshotsLoaded() }
         .confirmationDialog("恢复到该快照？",
                             isPresented: Binding(
                                 get: { restoring != nil },
@@ -1788,19 +1791,48 @@ struct ProfileEditView: View {
     @State private var draftErrorCount = 0
     @State private var draftLineCount = 1
 
-    private func revalidate() {
-        let result = SurgeParser.parse(draft)
-        draftIssues = result.issues
-        // 错误计数含导入闸口（ImportValidator）：
-        // 保存确认与拦截判定同一口径，不出现界面说
-        // 校验通过、保存却被拦。
-        let gateErrors = ImportGate.check(text: draft)
+    /// 全文校验（解析 + 导入闸口各扫一遍整份文本）：
+    /// 纯函数，可后台跑。错误计数含导入闸口
+    /// （ImportValidator）：保存确认与拦截判定同一
+    /// 口径，不出现界面说校验通过、保存却被拦。
+    private static func validate(
+        text: String
+    ) -> (issues: [ProfileIssue], errorCount: Int,
+          lineCount: Int) {
+        let result = SurgeParser.parse(text)
+        let gateErrors = ImportGate.check(text: text)
             .errors.count
-        draftErrorCount = max(
-            result.issues.lazy
-                .filter { $0.level == .error }.count,
-            gateErrors)
-        draftLineCount = 1 + draft.utf8.lazy.filter { $0 == 10 }.count
+        return (result.issues,
+                max(result.issues.lazy
+                    .filter { $0.level == .error }.count,
+                    gateErrors),
+                1 + text.utf8.lazy.filter { $0 == 10 }.count)
+    }
+
+    private func applyValidation(
+        _ result: (issues: [ProfileIssue], errorCount: Int,
+                   lineCount: Int)) {
+        draftIssues = result.issues
+        draftErrorCount = result.errorCount
+        draftLineCount = result.lineCount
+    }
+
+    /// 同步校验：只给保存判定用（防抖/后台结果可能
+    /// 滞后最后几次按键，不拿旧结果放行/拦截）。
+    private func revalidate() {
+        applyValidation(Self.validate(text: draft))
+    }
+
+    /// 后台校验：进页与打字防抖走这条，大配置的双遍
+    /// 全文扫描不再卡主线程（进页动画/停手瞬间）。
+    /// 回来时草稿已变则丢弃，等新一轮防抖结果。
+    private func revalidateInBackground() async {
+        let text = draft
+        let result = await Task.detached(priority: .utility) {
+            Self.validate(text: text)
+        }.value
+        guard !Task.isCancelled, draft == text else { return }
+        applyValidation(result)
     }
 
     var body: some View {
@@ -1934,13 +1966,15 @@ struct ProfileEditView: View {
                 draftLoaded = true
                 draft = state.profileText
             }
-            revalidate()
+            Task { await revalidateInBackground() }
             if let initialLine { scrollToLine = initialLine }
         }
         .task(id: draft) {
-            // 打字防抖校验：停手 250ms 后解析一次。
+            // 打字防抖校验：停手 250ms 后后台解析一次。
             try? await Task.sleep(nanoseconds: 250_000_000)
-            if !Task.isCancelled { revalidate() }
+            if !Task.isCancelled {
+                await revalidateInBackground()
+            }
         }
         .fileImporter(isPresented: $showImporter,
                       allowedContentTypes: ProfileView.importTypes) { result in

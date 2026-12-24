@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use bytes::Bytes;
 use ml_kem::{EncodedSizeUser, KemCore};
 use sha2::Digest;
@@ -75,13 +75,16 @@ impl<'a> Cursor<'a> {
 
 // MARK: 包层
 
+/// 密钥调度构造时展开并缓存：此前每包 new_from_slice
+/// 重做 AES 密钥扩展 + GHASH 预计算，且 seal/open
+/// 各分配整包 Vec 再拷贝。
 struct SendCipher {
-    key: [u8; 16],
+    cipher: aes_gcm::Aes128Gcm,
     iv: [u8; 12],
 }
 
 struct RecvCipher {
-    key: [u8; 16],
+    cipher: aes_gcm::Aes128Gcm,
     iv: [u8; 12],
 }
 
@@ -122,20 +125,19 @@ impl SshWriter {
         packet.extend_from_slice(payload);
         packet.extend_from_slice(&crate::random_bytes(padding));
         let out = if let Some(cipher) = &self.cipher {
-            let key = aes_gcm::Aes128Gcm::new_from_slice(&cipher.key)
-                .map_err(|_| "SSH AES 密钥无效".to_string())?;
-            let sealed = key
-                .encrypt(
-                    aes_gcm::Nonce::from_slice(&nonce(&cipher.iv, self.seq)),
-                    Payload {
-                        msg: &packet[4..],
-                        aad: &packet[..4],
-                    },
+            let (aad, body) = packet.split_at_mut(4);
+            let tag = cipher
+                .cipher
+                .encrypt_in_place_detached(
+                    aes_gcm::Nonce::from_slice(
+                        &nonce(&cipher.iv, self.seq),
+                    ),
+                    aad,
+                    body,
                 )
                 .map_err(|_| "SSH 加密失败".to_string())?;
-            let mut out = packet[..4].to_vec();
-            out.extend_from_slice(&sealed);
-            out
+            packet.extend_from_slice(&tag);
+            packet
         } else {
             packet
         };
@@ -204,18 +206,20 @@ impl SshReader {
             return Err(format!("SSH 包长度异常 {length}"));
         }
         let mut body = self.read_exact(length).await?;
-        if let Some((key_bytes, iv)) = self.cipher.as_ref().map(|c| (c.key, c.iv)) {
+        if self.cipher.is_some() {
             let tag = self.read_exact(16).await?;
-            body.extend_from_slice(&tag);
-            let key = aes_gcm::Aes128Gcm::new_from_slice(&key_bytes)
-                .map_err(|_| "SSH AES 密钥无效".to_string())?;
-            body = key
-                .decrypt(
-                    aes_gcm::Nonce::from_slice(&nonce(&iv, self.seq)),
-                    Payload {
-                        msg: &body,
-                        aad: &length_data,
-                    },
+            let cipher = self.cipher.as_ref().expect("cipher");
+            cipher
+                .cipher
+                .decrypt_in_place_detached(
+                    aes_gcm::Nonce::from_slice(
+                        &nonce(&cipher.iv, self.seq),
+                    ),
+                    &length_data,
+                    &mut body,
+                    aes_gcm::aead::Tag::<aes_gcm::Aes128Gcm>::from_slice(
+                        &tag,
+                    ),
                 )
                 .map_err(|_| "SSH 解密校验失败".to_string())?;
         }
@@ -527,13 +531,19 @@ async fn kex(conn: &mut SshConn, cfg: &NodeConfig) -> Result<Vec<u8>, String> {
         writer.seq = 0;
         writer.cipher = Some(SendCipher {
             iv: derive(0x41, 12).try_into().unwrap(),
-            key: derive(0x43, 16).try_into().unwrap(),
+            cipher: aes_gcm::Aes128Gcm::new_from_slice(
+                &derive(0x43, 16),
+            )
+            .expect("SSH AES-128 key"),
         });
     }
     conn.reader.seq = 0;
     conn.reader.cipher = Some(RecvCipher {
         iv: derive(0x42, 12).try_into().unwrap(),
-        key: derive(0x44, 16).try_into().unwrap(),
+        cipher: aes_gcm::Aes128Gcm::new_from_slice(
+            &derive(0x44, 16),
+        )
+        .expect("SSH AES-128 key"),
     });
     Ok(exchange_hash)
 }
