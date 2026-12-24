@@ -146,7 +146,7 @@ impl Default for KernelConfig {
             mtu: 1500,
             rx_buffer_size: 16 * 1024,
             tx_buffer_size: 16 * 1024,
-            max_connections: 192,
+            max_connections: 128,
             syn_received_timeout_ms: 30_000,
             random_seed: 0,
         }
@@ -184,15 +184,15 @@ pub struct KernelStats {
 /// 超限时回收最旧的备用（活跃连接不受影响）。每个备用预分配
 /// rx+tx 缓冲（默认 32KB），16 个上限即约 512KB 空闲占用；
 /// 常见目的端口远少于 16，超限回收不影响正确性。
-const MAX_LISTEN_SPARES: usize = 16;
+const MAX_LISTEN_SPARES: usize = 8;
 /// 单次 Data 事件最大字节数。
-const DATA_CHUNK: usize = 32 * 1024;
+const DATA_CHUNK: usize = 16 * 1024;
 /// pump 内部迭代上限，防病态情况下无限循环占住串行队列。
 const MAX_PUMP_ITERS: usize = 32;
 /// 包缓冲池上限：96 个 ≤9KB 缓冲最坏约 864KB，MTU 1500 时约
 /// 144KB。池满时多余缓冲直接释放，不无界囤积。
-const MAX_POOLED_BUFFERS: usize = 96;
-const MAX_POOLED_CAPACITY: usize = 9216;
+const MAX_POOLED_BUFFERS: usize = 48;
+const MAX_POOLED_CAPACITY: usize = 2048;
 /// 分片数：256 连接上限时每分片约 16 个 socket，smoltcp
 /// ingress/egress 扫描从 O(256) 降到 O(16)。分片本身的
 /// 固定开销是 16 份 Interface（地址/路由小表）+ SocketSet
@@ -494,10 +494,10 @@ impl Kernel {
         let mut config = config;
         config.mtu = config.mtu.clamp(576, 9000);
         config.rx_buffer_size =
-            config.rx_buffer_size.clamp(4096, 64 * 1024);
+            config.rx_buffer_size.clamp(4096, 32 * 1024);
         config.tx_buffer_size =
-            config.tx_buffer_size.clamp(4096, 128 * 1024);
-        config.max_connections = config.max_connections.clamp(1, 256);
+            config.tx_buffer_size.clamp(4096, 32 * 1024);
+        config.max_connections = config.max_connections.clamp(1, 128);
         config.syn_received_timeout_ms =
             config.syn_received_timeout_ms.clamp(1_000, 120_000);
         let mut device = TunDevice {

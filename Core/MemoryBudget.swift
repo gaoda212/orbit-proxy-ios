@@ -1,0 +1,176 @@
+import Foundation
+
+/// 全局内存预算（硬指标：常态 ≤20MB、峰值 ≤50MB）。
+///
+/// 此前各入口（本地代理 256 / SOCKS5 128 / MTProto 128 /
+/// TUN 内核 192）各自封顶，叠加理论连接数远超扩展上限，
+/// 且内存压力只清缓存、不拒新连接。本预算把全部 TCP
+/// 入口收进同一计数，并按 phys_footprint 分级降载：
+/// - normal   (<20MB)：总连接 ≤160，抓包/body 收集正常；
+/// - elevated (20–30MB)：总连接 ≤96，触发缓存修剪；
+/// - high     (30–40MB)：总连接 ≤48，关抓包、body 收集 ≤1；
+/// - critical (≥40MB)：拒新连接（带原因日志），关抓包、
+///   body 收集 0、清全部可再生缓存。40MB 起拒新连接是
+///   给 50MB 硬上限留的刹车距离：存量连接缓冲排空与
+///   系统回收都需要余量，等到 49MB 再动作来不及。
+///
+/// 分级只影响新连接与可再生功能，存量连接不主动断开
+/// （断存量会让用户感知为断网，且缓冲随排空自然回落）。
+public enum MemoryBudget {
+
+    public enum Tier: Int, Comparable, Sendable {
+        case normal = 0
+        case elevated = 1
+        case high = 2
+        case critical = 3
+
+        public static func < (lhs: Tier, rhs: Tier) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+
+        public var label: String {
+            switch self {
+            case .normal: return "常态"
+            case .elevated: return "偏高"
+            case .high: return "高"
+            case .critical: return "临界"
+            }
+        }
+
+        /// 该档允许的全局 TCP 连接总数（全部入口合计）。
+        public var maxConnections: Int {
+            switch self {
+            case .normal: return 160
+            case .elevated: return 96
+            case .high: return 48
+            case .critical: return 0
+            }
+        }
+
+        /// 该档允许的 MITM body 并发收集数。
+        public var maxBodyCollects: Int {
+            switch self {
+            case .normal: return 2
+            case .elevated: return 1
+            case .high: return 1
+            case .critical: return 0
+            }
+        }
+
+        /// 抓包（pcap 环 + 积压队列）是否允许继续记录。
+        public var captureAllowed: Bool {
+            self <= .elevated
+        }
+    }
+
+    /// 常态目标上限（MB）：日常使用应控制在此内。
+    public static let steadyTargetMB = 20.0
+    /// 峰值硬上限（MB）：Packet Tunnel 约 50MB jetsam 线。
+    public static let hardLimitMB = 50.0
+
+    /// 纯函数分级（单测覆盖边界）。
+    public static func tier(forFootprintMB mb: Double) -> Tier {
+        if mb >= 40 { return .critical }
+        if mb >= 30 { return .high }
+        if mb >= steadyTargetMB { return .elevated }
+        return .normal
+    }
+
+    private static let lock = NSLock()
+    private static var activeTokens: Set<UUID> = []
+    private static var sampledTier: Tier = .normal
+    private static var sampledMB = 0.0
+    private static var sampledAt = Date.distantPast
+    /// 拒新连接计数（诊断/日志汇总用）。
+    private static var rejectedCount = 0
+
+    /// 采样并更新当前档位（内存监控周期调用）。
+    /// 返回 (MB, 档位, 是否升档)。降档不触发动作，
+    /// 升档由调用方执行对应释放（清缓存/关抓包）。
+    @discardableResult
+    public static func sample() -> (mb: Double, tier: Tier,
+                                    escalated: Bool) {
+        let mb = MemoryGuard.footprintMB()
+        let tier = tier(forFootprintMB: mb)
+        lock.lock()
+        let escalated = tier > sampledTier
+        sampledTier = tier
+        sampledMB = mb
+        sampledAt = Date()
+        lock.unlock()
+        return (mb, tier, escalated)
+    }
+
+    /// 当前档位：采样过期（>5 秒）时即时重采，
+    /// 保证突发连接洪泛时准入判定不看旧数据。
+    public static func currentTier() -> Tier {
+        lock.lock()
+        let stale = Date().timeIntervalSince(sampledAt) > 5
+        let tier = sampledTier
+        lock.unlock()
+        return stale ? sample().tier : tier
+    }
+
+    public static func currentFootprintMB() -> Double {
+        lock.lock()
+        let stale = Date().timeIntervalSince(sampledAt) > 5
+        let mb = sampledMB
+        lock.unlock()
+        return stale ? sample().mb : mb
+    }
+
+    public static var activeConnectionCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return activeTokens.count
+    }
+
+    public static var totalRejectedCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return rejectedCount
+    }
+
+    /// 申请一条全局连接名额。成功返回 token，连接结束
+    /// 必须 release（幂等，重复 release 无副作用）；
+    /// 失败返回 nil 与可直接进日志/流量记录的原因。
+    public static func acquireConnection(
+        ingress: String
+    ) -> (token: UUID?, reason: String?) {
+        let tier = currentTier()
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeTokens.count < tier.maxConnections else {
+            rejectedCount += 1
+            let mb = sampledMB
+            let reason = tier == .critical
+                ? "内存临界（\(String(format: "%.1f", mb))MB/"
+                    + "\(Int(hardLimitMB))MB），拒绝新连接保护隧道"
+                    + "（入口 \(ingress)）"
+                : "全局连接预算已满（\(activeTokens.count)/"
+                    + "\(tier.maxConnections)，内存档位"
+                    + "\(tier.label) \(String(format: "%.1f", mb))MB），"
+                    + "拒绝新连接（入口 \(ingress)）"
+            return (nil, reason)
+        }
+        let token = UUID()
+        activeTokens.insert(token)
+        return (token, nil)
+    }
+
+    public static func releaseConnection(_ token: UUID?) {
+        guard let token else { return }
+        lock.lock()
+        activeTokens.remove(token)
+        lock.unlock()
+    }
+
+    /// 测试隔离：清空计数与采样（生产路径不调用）。
+    static func resetForTesting() {
+        lock.lock()
+        activeTokens.removeAll()
+        sampledTier = .normal
+        sampledMB = 0
+        sampledAt = Date.distantPast
+        rejectedCount = 0
+        lock.unlock()
+    }
+}

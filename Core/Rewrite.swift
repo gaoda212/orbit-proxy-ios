@@ -890,7 +890,7 @@ public struct BodyRewriteEngine {
     /// jq 规则的 import/include 从中解析。
     private let jqModules: [String: String]
     public let invalidRules: [String]
-    public static let maxBodyBytes = 4 * 1024 * 1024
+    public static let maxBodyBytes = 2 * 1024 * 1024
     /// 手册 iOS 响应体改写上限 1 MB（请求 32 MB，本实现
     /// 受隧道内存约束请求上限取 maxBodyBytes 4 MiB，
     /// 超限不改写原样透传/由接线方决定终止）。

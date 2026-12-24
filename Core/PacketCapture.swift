@@ -746,14 +746,14 @@ public final class PacketTap {
     private let lock = NSLock()
     private let meter = LiveTrafficMeter()
     private let ring = PacketCaptureRing(
-        maxBytes: 2 * 1024 * 1024)
+        maxBytes: 1 * 1024 * 1024)
     private var running = false
     private var active = false
     private var recording = false
     private var enabled = false
     private var featureCaptureEnabled = true
     private var filters = CaptureFilterSettings()
-    private var maxMiB = 2
+    private var maxMiB = 1
     private var capturingSince: Date?
     private var exportedAt: Date?
     private var exportPackets = 0
@@ -939,7 +939,7 @@ public final class PacketTap {
         // 隧道 50MB 上限：抓包环钳到 2MiB（设置里的
         // 4/8MiB 在扩展内不生效，避免挤爆常驻内存）。
         let newMaxMiB = [1, 2].contains(storedMiB)
-            ? storedMiB : 2
+            ? storedMiB : 1
         let watchUntil = defaults?.double(
             forKey: PacketCaptureKeys.watchUntil) ?? 0
         let watching = watchUntil
@@ -964,8 +964,12 @@ public final class PacketTap {
             ring.setMaxBytes(newMaxMiB * 1024 * 1024)
         }
         active = running && (watching || newEnabled)
+        // 内存高/临界档自动停抓包记录（环+积压是纯
+        // 可再生占用，先于拒新连接被牺牲）；档位回落
+        // 后 tick 自动恢复。流统计（active）不受影响。
         recording = running && newEnabled
             && featureEnabled
+            && MemoryBudget.currentTier().captureAllowed
         if active && !wasActive {
             meter.reset(now: now)
         }

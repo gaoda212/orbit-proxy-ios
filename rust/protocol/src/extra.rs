@@ -844,10 +844,10 @@ async fn h2_open_udp(
 // MARK: - AnyTLS v2
 
 const ANYTLS_DEFAULT_SCHEME: &str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
-const ANYTLS_MAX_STREAMS: usize = 64;
+const ANYTLS_MAX_STREAMS: usize = 32;
 /// 每流事件队列上限（块）：慢消费者时读泵 await 背压
 /// 整个 session，不无界积压（隧道 ~50MB 预算）。
-const ANYTLS_STREAM_QUEUE: usize = 64;
+const ANYTLS_STREAM_QUEUE: usize = 16;
 /// 全局 pooled session 总量上限（跨节点 key）；超限
 /// 新建非 pooled session，连接语义不变、流结束即关。
 const ANYTLS_MAX_POOLED: usize = 16;

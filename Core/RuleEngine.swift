@@ -400,7 +400,7 @@ public final class RuleEngine: @unchecked Sendable {
     private var _domainIPs: [String: [String]] = [:]
     public func recordResolvedIP(domain: String, ip: String) {
         lock.lock()
-        if _domainIPs.count > 4096 { _domainIPs.removeAll() }
+        if _domainIPs.count > 1024 { _domainIPs.removeAll() }
         let key = domain.lowercased()
         var list = _domainIPs[key] ?? []
         if !list.contains(ip) {
@@ -447,7 +447,7 @@ public final class RuleEngine: @unchecked Sendable {
                 resolver(host)
             }
             if let ip = resolved {
-                if _domainIPs.count > 4096 {
+                if _domainIPs.count > 1024 {
                     _domainIPs.removeAll()
                 }
                 _domainIPs[host.lowercased()] = [ip]
@@ -578,7 +578,7 @@ public final class RuleEngine: @unchecked Sendable {
         [ScriptCacheKey: (matched: Bool, at: Date)] = [:]
     private var scriptEvaluatorGeneration = 0
     static let scriptCacheTTL: TimeInterval = 5
-    static let scriptCacheCapacity = 512
+    static let scriptCacheCapacity = 256
     /// 出站模式：rule（按规则，默认）/ direct（全部直连）/
     /// global-proxy（全部走主策略组）。$surge.setOutboundMode 设置。
     private var _outboundMode = "rule"
@@ -598,7 +598,7 @@ public final class RuleEngine: @unchecked Sendable {
     /// 上限 256，满时整体清空（pattern 来自规则集，
     /// 重编译语义不变；防远程规则集轮换无界累积）。
     private var regexCache: [String: NSRegularExpression?] = [:]
-    static let regexCacheLimit = 256
+    static let regexCacheLimit = 128
     /// Profile 世代号：每次 update 递增，供调用方以
     /// 世代号判缓存失效（免整份 Profile 等值比较）。
     private var _profileGeneration = 0
@@ -642,7 +642,7 @@ public final class RuleEngine: @unchecked Sendable {
     }
     private struct CachedMatch { let rule: Rule? }
     private var matchCache: [MatchKey: CachedMatch] = [:]
-    private static let matchCacheCapacity = 1024
+    private static let matchCacheCapacity = 512
 
     /// 规则值归一化（与 matches 内原逻辑一致）：
     /// 小写；DOMAIN-SUFFIX 去前导 +./*./. 与尾点。
@@ -2685,7 +2685,7 @@ public enum SmartGroupPolicy {
     /// 平均延迟超过此值标记 failed，成功样本恢复后解除。
     public static let failedDelayThresholdMs: Double = 3000
     /// per-site 记忆表上限（条），超限淘汰过期/最旧。
-    public static let siteMemoryLimit = 2048
+    public static let siteMemoryLimit = 1024
     /// 新站同刻连接复用同一策略的时间窗（秒）。
     public static let sameMomentWindow: TimeInterval = 2
 }

@@ -2579,7 +2579,7 @@ const CHAIN_ENGINE_IDLE: Duration = Duration::from_secs(180);
 /// 每条链式 TCP 连接的事件队列（块数）：单块至多
 /// 32KiB（WgStack poll 上限），最坏驻留约 2MiB/连接，
 /// 正常泵持续消费远低于此；超限判慢消费者失败。
-const CHAIN_EVENT_QUEUE: usize = 64;
+const CHAIN_EVENT_QUEUE: usize = 16;
 /// UDP 中继回程队列（数据报数）：满时丢弃（UDP 语义）。
 const CHAIN_UDP_QUEUE: usize = 256;
 /// 单个 UDP 中继 socket 的目的地址会话上限（QUIC

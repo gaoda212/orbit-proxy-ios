@@ -32,8 +32,8 @@ final class HTTP2UpstreamClient: @unchecked Sendable {
     private static let maxFrameSize = 65536
     private static let initialWindow = 128 * 1024
     private static let connectionWindow = 512 * 1024
-    private static let maxQueuedDataBytes = 512 * 1024
-    private static let maxHeaderBlockBytes = 256 * 1024
+    private static let maxQueuedDataBytes = 256 * 1024
+    private static let maxHeaderBlockBytes = 128 * 1024
 
     private let stream: any ByteStream
     private let reader: StreamReader

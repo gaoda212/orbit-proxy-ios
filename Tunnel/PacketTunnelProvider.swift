@@ -161,8 +161,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     "配置为空，隧道无内容可运行"]))
             return
         }
+        let check: SurgeParser.Result
         do {
-            let check = SurgeParser.parse(profileText)
+            check = SurgeParser.parse(profileText)
             let errors = check.issues
                 .filter { $0.level == .error }
             OrbitLog.feedback(.system,
@@ -192,7 +193,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 只记录与提示，永不拦截连接，避免误伤自签导致断网；
         // 白名单不匹配时限制的是 App 内导入类敏感功能。
         _ = IntegrityGuard.checkpoint(.tunnelStart)
-        let engine = SharedConfig.makeEngine()
+        // 复用自检的解析结果，不再整份重读+重解析
+        // （启动瞬时峰值减半，见 SharedConfig.makeEngine）。
+        let engine = SharedConfig.makeEngine(parsed: check)
         self.engine = engine
         registerInboundRuleHandler(engine: engine)
         // SSID/网络类型监测：subnet 组、[SSID Setting]、
@@ -646,24 +649,73 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - 内存自检与压力响应
 
-    /// 每 60 秒记录 phys_footprint；系统内存压力时主动释放
-    /// DNS 缓存等可再生缓存，目标常驻远低于 50MB 上限。
+    /// 内存预算监控（硬指标常态 ≤20MB / 峰值 ≤50MB）：
+    /// 每 15 秒采样 phys_footprint 分级（MemoryBudget），
+    /// 升档即释放可再生占用；每分钟空闲回收过期缓存；
+    /// 每 5 分钟或档位变化记一行自检日志（校准基线用）。
+    /// 系统内存压力事件走同一释放路径（不等下个周期）。
     private func startMemoryMonitor() {
         MemoryGuard.observePressure { [weak self] event in
             OrbitLog.warn(.memory,
                 "系统内存压力 \(event.contains(.critical) ? "critical" : "warning")，释放缓存")
-            self?.dnsService?.flushCache()
-            self?.engine?.clearTransientCaches()
-            PacketTap.shared.releaseMemory()
+            self?.releaseMemory(
+                tier: event.contains(.critical)
+                    ? .critical : .high)
             MemoryGuard.logFootprint(context: "内存压力释放后")
         }
         memoryTask?.cancel()
-        memoryTask = Task {
+        memoryTask = Task { [weak self] in
+            var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 300_000_000_000)
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
                 if Task.isCancelled { break }
-                MemoryGuard.logFootprint(context: "周期自检")
+                tick += 1
+                let sample = MemoryBudget.sample()
+                if sample.escalated {
+                    OrbitLog.warn(.memory,
+                        "内存升至\(sample.tier.label)档 "
+                        + String(format: "%.1fMB", sample.mb)
+                        + "（常态目标 "
+                        + "\(Int(MemoryBudget.steadyTargetMB))MB"
+                        + "/硬上限 "
+                        + "\(Int(MemoryBudget.hardLimitMB))MB），"
+                        + "执行降载释放")
+                    self?.releaseMemory(tier: sample.tier)
+                }
+                // 空闲回收：过期 DNS/预取表每分钟清，
+                // 常态档也跑，防过期条目抬高水位。
+                if tick % 4 == 0 {
+                    self?.dnsService?.pruneExpired()
+                }
+                if sample.escalated || tick % 20 == 0 {
+                    MemoryGuard.logFootprint(
+                        context: "周期自检 档位"
+                            + sample.tier.label
+                            + " 连接"
+                            + "\(MemoryBudget.activeConnectionCount)"
+                            + " 累计拒新"
+                            + "\(MemoryBudget.totalRejectedCount)")
+                }
             }
+        }
+    }
+
+    /// 按档位释放可再生占用（不碰存量连接与规则表）：
+    /// elevated 清匹配/正则/域名缓存与订阅备忘；
+    /// high 另停抓包环、清 DNS 全缓存、修剪日志环；
+    /// critical 同 high 并清流量记录进程内缓存。
+    /// 新连接准入与抓包开关由 MemoryBudget 档位
+    /// 在各自入口即时判定，这里只做存量释放。
+    private func releaseMemory(tier: MemoryBudget.Tier) {
+        engine?.clearTransientCaches()
+        RemoteResources.clearParsedCache()
+        if tier >= .high {
+            dnsService?.flushCache()
+            PacketTap.shared.releaseMemory()
+            OrbitLog.trimMemory()
+        }
+        if tier >= .critical {
+            TrafficStore.releaseMemory()
         }
     }
 

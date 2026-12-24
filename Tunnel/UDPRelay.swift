@@ -199,7 +199,7 @@ final class UDPRelay {
     // 任意线程占槽、queue 上执行时释放）。
     private static let maxPendingPackets = 1024
     // 入/回各 2MiB（叠加估算收紧，见 memory_peak_estimate.py）。
-    private static let maxPendingBytes = 2 * 1024 * 1024
+    private static let maxPendingBytes = 512 * 1024
     private let pendingLock = NSLock()
     private var pendingInboundPackets = 0
     private var pendingInboundBytes = 0
@@ -273,10 +273,10 @@ final class UDPRelay {
     private var counters = UDPRelayCounters()
 
     private let sessionIdleTimeout: TimeInterval = 120
-    private let maxSessions = 256
+    private let maxSessions = 128
     /// DNS 在途查询上限（Task  spawn 前拦截，与 DNSService 内部
     /// 并发上限双层背压）：超限丢弃，客户端自行重试。
-    private let maxInFlightDNS = 128
+    private let maxInFlightDNS = 64
     private var inFlightDNS = 0   // 只在 queue 上访问
 
     init(engine: RuleEngine, dnsService: DNSService) {
@@ -1545,7 +1545,7 @@ class UDPSessionBase {
     /// 单会话在途发送上限（背压）：NWConnection send 队列无界，
     /// 上游黑洞时数据报会无限堆积占内存；超限丢弃新数据报
     /// （UDP 本身允许丢包，应用层会重传/降速）。
-    static let maxPendingSends = 128
+    static let maxPendingSends = 32
     private let sendGateLock = NSLock()
     private var pendingSends = 0
 
@@ -2181,7 +2181,7 @@ final class PacketCaptureSequencer {
         return droppedPackets
     }
     // 抓包积压 2MiB（与抓包存储同量级，叠加估算收紧）。
-    private static let maxBacklogBytes = 2 * 1024 * 1024
+    private static let maxBacklogBytes = 512 * 1024
 
     init(observe: @escaping Observe = { packets, direction in
         PacketTap.shared.observe(packets: packets,

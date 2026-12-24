@@ -20,6 +20,8 @@ final class Socks5Server: @unchecked Sendable {
     private var listener: NWListener?
     private let lock = NSLock()
     private var activeConnections = 0
+    private var budgetTokens: [ObjectIdentifier: UUID] = [:]
+    static let maxConcurrentConnections = 64
     private var relays: [UUID: Relay] = [:]
     private var associations: [UUID: UDPAssociation] = [:]
 
@@ -49,15 +51,26 @@ final class Socks5Server: @unchecked Sendable {
         listener.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
             self.lock.lock()
-            let overLimit = self.activeConnections >= 128
-            if !overLimit { self.activeConnections += 1 }
+            let overLimit = self.activeConnections
+                >= Self.maxConcurrentConnections
             self.lock.unlock()
             if overLimit { conn.cancel(); return }
+            let (token, reason) = MemoryBudget
+                .acquireConnection(ingress: "SOCKS5")
+            guard let token else {
+                OrbitLog.warn(.memory,
+                    reason ?? "内存预算拒绝新连接")
+                conn.cancel(); return
+            }
+            self.lock.lock()
+            self.activeConnections += 1
+            self.budgetTokens[ObjectIdentifier(conn)] = token
+            self.lock.unlock()
             conn.stateUpdateHandler = { [weak self] state in
                 if case .cancelled = state {
-                    self?.connectionEnded()
+                    self?.connectionEnded(conn)
                 } else if case .failed = state {
-                    self?.connectionEnded()
+                    self?.connectionEnded(conn)
                 }
             }
             self.handle(client: conn)
@@ -67,10 +80,15 @@ final class Socks5Server: @unchecked Sendable {
         OrbitLog.info(.connection, "SOCKS5 入站已监听 0.0.0.0:\(port)")
     }
 
-    private func connectionEnded() {
+    private func connectionEnded(_ conn: NWConnection) {
         lock.lock()
-        activeConnections = max(0, activeConnections - 1)
+        let token = budgetTokens
+            .removeValue(forKey: ObjectIdentifier(conn))
+        if token != nil {
+            activeConnections = max(0, activeConnections - 1)
+        }
         lock.unlock()
+        MemoryBudget.releaseConnection(token)
     }
 
     func stop() {
@@ -357,8 +375,8 @@ final class UDPAssociation: @unchecked Sendable {
     private let lock = NSLock()
 
     private static let idleTimeout: TimeInterval = 120
-    private static let maxSessions = 256
-    private static let maxPendingDatagrams = 64
+    private static let maxSessions = 128
+    private static let maxPendingDatagrams = 32
 
     /// 一条复用会话：direct 与 proxy 二选一；proxy 建连
     /// 完成前载荷排队 pending，完成后按序发出并启动

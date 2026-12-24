@@ -34,8 +34,11 @@ final class LocalProxyServer {
     private let lock = NSLock()
     /// 并发连接上限（扩展内存约 50MB）：超限直接拒绝新连接，
     /// 防止连接洪泛把扩展撑爆被系统杀。
-    static let maxConcurrentConnections = 256
+    static let maxConcurrentConnections = 128
     private var activeConnections = 0
+    /// 全局内存预算 token（按连接对象登记，结束幂等释放；
+    /// cancelled+failed 双回调不重复扣减）。
+    private var budgetTokens: [ObjectIdentifier: UUID] = [:]
     /// 高频失败限流日志（连接/脚本失败随请求出现，
     /// 防 OrbitLog 落盘 IO 放大；静态供 static 转发路径共用）。
     private static let rateLogger = RateLimitedLogger()
@@ -107,25 +110,8 @@ final class LocalProxyServer {
             port: nwPort)
         let listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] conn in
-            guard let self else { conn.cancel(); return }
-            self.lock.lock()
-            let overLimit = self.activeConnections
-                >= Self.maxConcurrentConnections
-            if !overLimit { self.activeConnections += 1 }
-            self.lock.unlock()
-            if overLimit {
-                OrbitLog.warn(.connection,
-                    "并发连接达上限 \(Self.maxConcurrentConnections)，拒绝新连接")
-                conn.cancel()
-                return
-            }
-            conn.stateUpdateHandler = { [weak self] state in
-                if case .cancelled = state {
-                    self?.connectionEnded()
-                } else if case .failed = state {
-                    self?.connectionEnded()
-                }
-            }
+            guard let self, self.admit(conn, ingress: "本地代理")
+            else { conn.cancel(); return }
             self.handle(client: conn)
         }
         listener.stateUpdateHandler = { state in
@@ -167,20 +153,10 @@ final class LocalProxyServer {
         }
         wifi.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
-            // Wi-Fi listener 与主 listener 共用并发上限。
-            self.lock.lock()
-            let overLimit = self.activeConnections
-                >= Self.maxConcurrentConnections
-            if !overLimit { self.activeConnections += 1 }
-            self.lock.unlock()
-            if overLimit { conn.cancel(); return }
-            conn.stateUpdateHandler = { [weak self] state in
-                if case .cancelled = state {
-                    self?.connectionEnded()
-                } else if case .failed = state {
-                    self?.connectionEnded()
-                }
-            }
+            // Wi-Fi listener 与主 listener 共用并发上限
+            // 与全局内存预算。
+            guard self.admit(conn, ingress: "Wi-Fi代理")
+            else { conn.cancel(); return }
             self.handle(client: conn, wifiAccess: true)
         }
         wifi.start(queue: queue)
@@ -188,10 +164,50 @@ final class LocalProxyServer {
         OrbitLog.info(.connection, "Wi-Fi 访问代理已监听 0.0.0.0:\(port)")
     }
 
-    private func connectionEnded() {
+    /// 准入：本地上限 + 全局内存预算（分级降载，
+    /// 临界档拒新连接并记原因）。成功登记 token 与
+    /// 状态回调，结束时幂等释放。
+    private func admit(_ conn: NWConnection,
+                       ingress: String) -> Bool {
         lock.lock()
-        activeConnections = max(0, activeConnections - 1)
+        let overLocal = activeConnections
+            >= Self.maxConcurrentConnections
         lock.unlock()
+        if overLocal {
+            OrbitLog.warn(.memory,
+                "本地代理并发达上限 "
+                + "\(Self.maxConcurrentConnections)，拒绝新连接")
+            return false
+        }
+        let (token, reason) = MemoryBudget
+            .acquireConnection(ingress: ingress)
+        guard let token else {
+            OrbitLog.warn(.memory, reason ?? "内存预算拒绝新连接")
+            return false
+        }
+        lock.lock()
+        activeConnections += 1
+        budgetTokens[ObjectIdentifier(conn)] = token
+        lock.unlock()
+        conn.stateUpdateHandler = { [weak self] state in
+            if case .cancelled = state {
+                self?.connectionEnded(conn)
+            } else if case .failed = state {
+                self?.connectionEnded(conn)
+            }
+        }
+        return true
+    }
+
+    private func connectionEnded(_ conn: NWConnection) {
+        lock.lock()
+        let token = budgetTokens
+            .removeValue(forKey: ObjectIdentifier(conn))
+        if token != nil {
+            activeConnections = max(0, activeConnections - 1)
+        }
+        lock.unlock()
+        MemoryBudget.releaseConnection(token)
     }
 
     func stop() {

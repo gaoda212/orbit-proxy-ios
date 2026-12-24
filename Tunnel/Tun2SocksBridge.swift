@@ -52,6 +52,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
     private var running = false
     private var connections: [UInt64: TunConnection] = [:]
     private var relays: [UInt64: Relay] = [:]
+    private var budgetTokens: [UInt64: UUID] = [:]
     private var pollTimer: DispatchSourceTimer?
     private var timerRefreshScheduled = false
     /// 同步可读的「是否接受 TCP 包」标志（handleTCPPacket 在任意
@@ -69,7 +70,7 @@ final class Tun2SocksBridge: @unchecked Sendable {
     private static let maxPendingPackets = 1024
     // 2MiB：与 UDP 入/回队列、抓包积压叠加估算后收紧
     // （scripts/memory_peak_estimate.py），仍容约 1300 包。
-    private static let maxPendingBytes = 2 * 1024 * 1024
+    private static let maxPendingBytes = 512 * 1024
     /// 批量 FFI 分块上限（与内核 MAX_BATCH_* 一致）：
     /// 一次 tun2socks_input_packets 至多 64 包/256KB，
     /// 封顶串行队列占用；拼接缓冲复用容量不反复分配。
@@ -154,6 +155,10 @@ final class Tun2SocksBridge: @unchecked Sendable {
             }
             for conn in connections.values { conn.markClosed() }
             connections.removeAll()
+            budgetTokens.values.forEach {
+                MemoryBudget.releaseConnection($0)
+            }
+            budgetTokens.removeAll()
             relaysToClose = Array(relays.values)
             relays.removeAll()
         }
@@ -370,6 +375,19 @@ final class Tun2SocksBridge: @unchecked Sendable {
                                          srcBytes: [UInt8], srcPort: UInt16) {
         let conn = TunConnection(id: id, bridge: self)
         connections[id] = conn
+        // 全局内存预算：与本地代理/SOCKS5/MTProto 合计
+        // 封顶，分级降载时拒新 TUN 连接（RST，客户端
+        // 自行重试）并记原因，不让四入口叠加撑爆扩展。
+        let (token, reason) = MemoryBudget
+            .acquireConnection(ingress: "TUN")
+        guard let token else {
+            logger.log(category: "tun-budget-reject",
+                       level: .warn, orbitCategory: .memory,
+                       reason ?? "内存预算拒绝新连接")
+            abortConnection(conn)
+            return
+        }
+        budgetTokens[id] = token
         // 建连是异步的（规则决策 + Upstream 握手），不阻塞内核队列；
         // 期间客户端数据先在 conn 入站队列缓冲，背压由 TunConnection 管。
         Task { [weak self] in
@@ -392,6 +410,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
     }
 
     fileprivate func kernelClosed(id: UInt64, reason: Int32) {
+        MemoryBudget.releaseConnection(
+            budgetTokens.removeValue(forKey: id))
         let conn = connections.removeValue(forKey: id)
         conn?.markClosed()
         // 非正常结束（RST/abort）时立即拆 Relay，避免上游泵空等
@@ -884,11 +904,11 @@ final class TunConnection: ByteStream, @unchecked Sendable {
     /// 入站积压超此值暂停内核读事件（窗口关闭背压），排空到低水位恢复。
     /// 32KB/连接：256 连接全积压上限约 8MB，与内核缓冲叠加后
     /// 仍在 Tunnel 约 50MB 限额内留有余量（此前 128KB 全积压约 32MB）。
-    private static let pauseThreshold = 32 * 1024
+    private static let pauseThreshold = 16 * 1024
     private static let resumeThreshold = 8 * 1024
     /// receive 合并交付上限：多块小数据合并为一次上游 send，
     /// 减少 TLS 记录/队列块数量；单块时零拷贝原样交付。
-    private static let coalesceLimit = 64 * 1024
+    private static let coalesceLimit = 32 * 1024
 
     init(id: UInt64, bridge: Tun2SocksBridge) {
         self.id = id

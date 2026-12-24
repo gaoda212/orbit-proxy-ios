@@ -1,20 +1,33 @@
 #!/usr/bin/env python3
-"""Orbit 隧道扩展内存峰值估算（真机前自检，本地可跑）。
+"""Orbit 隧道扩展内存估算（硬指标：常态 ≤20MB、峰值 ≤50MB）。
 
-做法：从源码里正则读出各 caps 的当前值（读不到就用脚本内
-默认值并标注），按「各队列/缓冲同时打满」叠加，量化 vs
-Packet Tunnel 约 50MB 上限。不是实测：基线（进程/运行时/
-Rust 静态库/配置与规则表常驻）无法本地量，用 --baseline-mb
-传入真机「周期自检」日志里的空载 footprint 校准，默认 14
-只是占位估计。
+四档场景，收紧前/后同口径对比：
+- 常态：空闲 + 日常连接（24 TCP / 16 UDP / 1 条 QUIC
+  共享连接 / 缓存半满），目标 ≤20MB；
+- 启动峰值：配置解析 + 规则集展开瞬时量；
+- 连接峰值：连接数打满全局预算时的连接相关缓冲；
+- 全开峰值：全部 caps 同时打满（抓包+MITM+脚本+QUIC
+  窗口+各队列），目标 ≤50MB。
+
+「后」caps 从源码正则读出（读不到用默认值并标注）；
+「前」为上一轮（39f5f9a）caps 硬编码。旧版脚本只计
+了子集（常规 36.2 / 全开 48.2MiB），漏计 Relay 每连接
+收发块、四入口连接数叠加、QUIC 连接窗口×共享连接数、
+脚本 $httpClient 并发、请求记录待写批等，本版同口径
+重算后「前」全开远超 50MB——这正是本轮收紧对象。
+
+基线拆分（占位估计，未真机校准，合计默认 14MiB）：
+系统框架/dyld 4.5 + Swift 运行时与代码页 2.5 + Rust
+静态库代码页 3.0 + 配置与规则常驻（典型规模）2.0 +
+堆碎片/杂项 2.0。真机校准：看日志本「内存」分类
+周期自检的空载 footprint，用 --baseline-mb 传入重跑；
+常态档对基线最敏感（基线每 +1MiB 常态同步 +1MiB）。
 
 用法：
   python3 scripts/memory_peak_estimate.py
   python3 scripts/memory_peak_estimate.py --baseline-mb 16 --strict
 
-退出码：常规满载场景超 50MB 时 --strict 返回 1，否则 0。
-全开理论峰值（含抓包+MITM body 收集并发打满）只报告不判失败：
-它靠内存压力释放与各队列丢弃兜底，真机以周期自检日志为准。
+退出码：--strict 时常态 >20MB 或全开 >50MB 返回 1。
 """
 import argparse
 import pathlib
@@ -23,11 +36,21 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MIB = 1024 * 1024
+KIB = 1024
+
+BASELINE_PARTS = [
+    ("系统框架/dyld/Network 页", 4.5),
+    ("Swift 运行时与代码页", 2.5),
+    ("Rust 静态库代码页", 3.0),
+    ("配置与规则常驻（典型规模）", 2.0),
+    ("堆碎片/杂项", 2.0),
+]
 
 
 def read(rel):
     p = ROOT / rel
-    return p.read_text(encoding="utf-8", errors="ignore") if p.exists() else ""
+    return p.read_text(encoding="utf-8", errors="ignore") \
+        if p.exists() else ""
 
 
 def grab(text, pattern, default, label, notes):
@@ -37,22 +60,13 @@ def grab(text, pattern, default, label, notes):
         return default
     expr = m.group(1).replace("_", "").replace(" ", "")
     try:
-        return int(eval(expr, {"__builtins__": {}}, {}))  # 仅数字与 * 表达式
+        return int(eval(expr, {"__builtins__": {}}, {}))
     except Exception:
-        notes.append(f"{label}: 表达式 {expr!r} 无法求值，用默认值 {default}")
+        notes.append(f"{label}: 表达式 {expr!r} 无法求值，用默认值")
         return default
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--baseline-mb", type=float, default=14.0,
-                    help="进程基线估计 MiB（真机空载 footprint 校准）")
-    ap.add_argument("--limit-mb", type=float, default=50.0)
-    ap.add_argument("--strict", action="store_true",
-                    help="常规满载超上限时退出码 1")
-    args = ap.parse_args()
-
-    notes = []
+def after_caps(notes):
     kernel = read("rust/tun2socks/src/kernel.rs")
     bridge = read("Tunnel/Tun2SocksBridge.swift")
     udp = read("Tunnel/UDPRelay.swift")
@@ -60,90 +74,227 @@ def main():
     dns = read("Tunnel/DNSService.swift")
     log = read("Core/OrbitLog.swift")
     capture = read("Core/PacketCapture.swift")
+    quic = read("rust/protocol/src/quic_client.rs")
+    budget = read("Core/MemoryBudget.swift")
+    script = read("Core/ScriptEngine.swift")
+    proxy_stream = read("Core/ProxyStream.swift")
+    return dict(
+        kernel_conns=grab(kernel, r"max_connections: ([\d_]+)",
+                          128, "kernel conns", notes),
+        rx=grab(kernel, r"rx_buffer_size: ([\d_ *]+),",
+                16 * KIB, "kernel rx", notes),
+        tx=grab(kernel, r"tx_buffer_size: ([\d_ *]+),",
+                16 * KIB, "kernel tx", notes),
+        spares=grab(kernel, r"MAX_LISTEN_SPARES: usize = ([\d_]+)",
+                    8, "spares", notes),
+        pool_n=grab(kernel, r"MAX_POOLED_BUFFERS: usize = ([\d_]+)",
+                    48, "pool n", notes),
+        pool_cap=grab(kernel,
+                      r"MAX_POOLED_CAPACITY: usize = ([\d_]+)",
+                      2048, "pool cap", notes),
+        pause=grab(bridge, r"pauseThreshold = ([\d_ *]+)",
+                   16 * KIB, "pause", notes),
+        tun_pending=grab(bridge, r"maxPendingBytes = ([\d_ *]+)",
+                         512 * KIB, "tun pending", notes),
+        udp_pending=grab(udp, r"maxPendingBytes = ([\d_ *]+)",
+                         512 * KIB, "udp pending", notes),
+        capture_backlog=grab(udp, r"maxBacklogBytes = ([\d_ *]+)",
+                             512 * KIB, "capture backlog", notes),
+        capture_store=grab(capture, r"maxBytes: ([\d_ *]+)\)",
+                           1 * MIB, "capture store", notes),
+        req_cap=grab(mitm, r"requestBodyCap = ([\d_ *]+)",
+                     1 * MIB, "mitm req", notes),
+        resp_cap=grab(mitm, r"responseBodyCap = ([\d_ *]+)",
+                      1 * MIB, "mitm resp", notes),
+        collect_conc=grab(mitm,
+                          r"maxConcurrentBodyCollects = ([\d_]+)",
+                          2, "collect conc", notes),
+        dns_entries=grab(dns, r"dnsCache\.count > ([\d_]+)",
+                         1024, "dns entries", notes),
+        log_entries=grab(log, r"maxMemoryEntries = ([\d_]+)",
+                         300, "log entries", notes),
+        # 全局预算常态档总连接（四入口合计）。
+        global_conns=grab(budget, r"case \.normal: return ([\d_]+)",
+                          160, "global conns", notes),
+        quic_window=grab(
+            quic,
+            r"receive_window\(quinn::VarInt::from_u32\(\s*([\d_ *]+)",
+            1 * MIB, "quic conn window", notes),
+        quic_shared=grab(quic, r"MAX_SHARED_CONNS: usize = ([\d_]+)",
+                         4, "quic shared", notes),
+        script_http=grab(
+            script,
+            r"isExtensionProcess \? ([\d_ *]+)\n\s*: 32",
+            1 * MIB, "script http cap", notes),
+        script_inflight=grab(
+            script, r"maxInFlightHTTPPerScript = ([\d_]+)",
+            2, "script inflight", notes),
+        recv_chunk=grab(proxy_stream,
+                        r"maximumLength: ([\d_ *]+)",
+                        16 * KIB, "recv chunk", notes),
+        fakeip=4096, traffic_pending=128,
+        parse_copies=1, geosite_transient=0,
+    )
 
-    max_conns = grab(kernel, r"max_connections: ([\d_]+)", 192,
-                     "kernel max_connections", notes)
-    rx = grab(kernel, r"rx_buffer_size: ([\d_ *]+),", 16 * 1024, "kernel rx", notes)
-    tx = grab(kernel, r"tx_buffer_size: ([\d_ *]+),", 16 * 1024, "kernel tx", notes)
-    spares = grab(kernel, r"MAX_LISTEN_SPARES: usize = ([\d_]+)", 16,
-                  "listen spares", notes)
-    pool_n = grab(kernel, r"MAX_POOLED_BUFFERS: usize = ([\d_]+)", 96,
-                  "buffer pool count", notes)
-    pool_cap = grab(kernel, r"MAX_POOLED_CAPACITY: usize = ([\d_]+)", 9216,
-                    "buffer pool cap", notes)
-    pause = grab(bridge, r"pauseThreshold = ([\d_ *]+)", 32 * 1024,
-                 "TunConnection pause", notes)
-    tun_pending = grab(bridge, r"maxPendingBytes = ([\d_ *]+)", 2 * MIB,
-                       "TUN pending", notes)
-    # UDPRelay 入/回各一份同名 cap：取第一处，场景里计两份。
-    udp_pending = grab(udp, r"maxPendingBytes = ([\d_ *]+)", 2 * MIB,
-                       "UDP pending", notes)
-    capture_backlog = grab(udp, r"maxBacklogBytes = ([\d_ *]+)", 2 * MIB,
-                           "capture backlog", notes)
-    capture_store = grab(capture, r"maxBytes: ([\d_ *]+)\)", 2 * MIB,
-                         "capture store", notes)
-    req_cap = grab(mitm, r"requestBodyCap = ([\d_ *]+)", 2 * MIB,
-                   "MITM request body cap", notes)
-    resp_cap = grab(mitm, r"responseBodyCap = ([\d_ *]+)", 1 * MIB,
-                    "MITM response body cap", notes)
-    collect_conc = grab(mitm, r"maxConcurrentBodyCollects = ([\d_]+)", 4,
-                        "MITM collect concurrency", notes)
-    dns_entries = grab(dns, r"dnsCache\.count > ([\d_]+)", 2048,
-                       "DNS cache entries", notes)
-    log_entries = grab(log, r"maxMemoryEntries = ([\d_]+)", 500,
-                       "log ring entries", notes)
 
-    # 每项: (名称, 字节, 场景集合) 场景: normal=常规满载, full=全开理论
-    items = [
-        ("进程基线（估计，--baseline-mb 校准）",
-         int(args.baseline_mb * MIB), {"normal", "full"}),
-        (f"内核连接缓冲 {max_conns}×(rx{rx//1024}K+tx{tx//1024}K)",
-         max_conns * (rx + tx), {"normal", "full"}),
-        (f"listen 备用 socket {spares}×(rx+tx)", spares * (rx + tx),
-         {"normal", "full"}),
-        (f"包缓冲池 {pool_n}×{pool_cap}B", pool_n * pool_cap,
-         {"normal", "full"}),
-        (f"TunConnection 入站积压 {max_conns}×{pause//1024}K（软上限，"
-         f"另有单块 32K 超冲未计）", max_conns * pause, {"normal", "full"}),
-        ("TUN 待处理包队列", tun_pending, {"normal", "full"}),
-        ("UDP 入包队列", udp_pending, {"normal", "full"}),
-        ("UDP 回包队列", udp_pending, {"normal", "full"}),
-        # DNS 条目按响应+query+键约 768B/条估；日志按 256B/条估。
-        (f"DNS 缓存 {dns_entries} 条×~768B", dns_entries * 768,
-         {"normal", "full"}),
-        (f"日志内存环 {log_entries} 条×~256B + 待写批",
-         log_entries * 256 + 256 * 1024, {"normal", "full"}),
-        ("请求记录/规则缓存/流量统计（估计）", 1 * MIB, {"normal", "full"}),
-        ("抓包积压队列（抓包开启时）", capture_backlog, {"full"}),
-        ("抓包存储（抓包开启时）", capture_store, {"full"}),
-        (f"MITM body 收集 {collect_conc} 并发×max(请求{req_cap//MIB}MiB,"
-         f"响应{resp_cap//MIB}MiB)（另有解码副本未计）",
-         collect_conc * max(req_cap, resp_cap), {"full"}),
+# 上一轮（39f5f9a）caps：四入口无全局预算，总连接为
+# 内核192+本地代理256+SOCKS5 128+MTProto128=704。
+BEFORE = dict(
+    kernel_conns=192, rx=16 * KIB, tx=16 * KIB, spares=16,
+    pool_n=96, pool_cap=9216, pause=32 * KIB,
+    tun_pending=2 * MIB, udp_pending=2 * MIB,
+    capture_backlog=2 * MIB, capture_store=2 * MIB,
+    req_cap=2 * MIB, resp_cap=1 * MIB, collect_conc=4,
+    dns_entries=2048, log_entries=500, global_conns=704,
+    quic_window=2 * MIB, quic_shared=16,
+    script_http=8 * MIB, script_inflight=4,
+    recv_chunk=64 * KIB, fakeip=8192, traffic_pending=1024,
+    parse_copies=2, geosite_transient=int(7.6 * MIB),
+)
+
+
+def scenarios(c, baseline, profile_kb, ruleset_rules):
+    """返回 {场景: [(名称, 字节), ...]}。"""
+    b = int(baseline * MIB)
+    daily_tcp, daily_udp = 24, 16
+    steady = [
+        ("进程基线", b),
+        (f"内核连接缓冲 {daily_tcp}×(rx+tx)",
+         daily_tcp * (c["rx"] + c["tx"])),
+        ("listen 备用（约半数）",
+         c["spares"] // 2 * (c["rx"] + c["tx"])),
+        ("包缓冲池（约 1/3）", c["pool_n"] // 3 * 1500),
+        ("TunConnection 入站积压（均 4KiB/连接）",
+         daily_tcp * 4 * KIB),
+        ("Relay 收发块（8 连接在泵×2 向）",
+         8 * 2 * c["recv_chunk"]),
+        ("TUN/UDP 队列均值", 128 * KIB),
+        (f"UDP 会话 {daily_udp} 个状态", daily_udp * 4 * KIB),
+        ("DNS 缓存 256 条×~768B", 256 * 768),
+        ("Fake-IP 映射 256 条×~128B", 256 * 128),
+        ("日志环 100 条×~256B", 100 * 256),
+        ("规则匹配/正则/脚本缓存", 256 * KIB),
+        ("请求记录缓存 50 条×~2KiB", 50 * 2048),
+        ("QUIC 1 共享连接窗口在用（1/4 窗）",
+         c["quic_window"] // 4),
     ]
+    startup = [
+        ("进程基线（不含配置常驻份）",
+         b - int(2.0 * MIB * baseline / 14.0)),
+        (f"配置文本×{c['parse_copies']} 份"
+         "（前：自检+建引擎各一份；后：复用）",
+         profile_kb * KIB * c["parse_copies"]),
+        ("解析树中间量（约文本 3 倍×份数）",
+         profile_kb * KIB * 3 * c["parse_copies"]),
+        ("geosite 全文整载+split 中间量"
+         "（后：mmap 逐行流式，约 0）",
+         c["geosite_transient"]),
+        ("规则集文本中间量（逐集释放，计 1MiB）", 1 * MIB),
+        (f"展开子规则 {ruleset_rules} 条×~150B 常驻",
+         ruleset_rules * 150),
+        ("GeoIP/ASN mmap 触页（查询路径）", 512 * KIB),
+        ("订阅节点合并中间量", 512 * KIB),
+    ]
+    conn_peak = [
+        ("进程基线", b),
+        (f"内核连接缓冲 {c['kernel_conns']}×(rx+tx)",
+         c["kernel_conns"] * (c["rx"] + c["tx"])),
+        ("listen 备用", c["spares"] * (c["rx"] + c["tx"])),
+        ("包缓冲池打满", c["pool_n"] * c["pool_cap"]),
+        (f"TunConnection 入站 {c['kernel_conns']}×pause",
+         c["kernel_conns"] * c["pause"]),
+        (f"Relay 收发块 {c['global_conns']} 连接×2 向×chunk",
+         c["global_conns"] * 2 * c["recv_chunk"]),
+        ("TUN 待处理队列", c["tun_pending"]),
+        ("UDP 入+回队列", 2 * c["udp_pending"]),
+        (f"QUIC 窗口 {c['quic_shared']} 共享连接×连接窗",
+         c["quic_shared"] * c["quic_window"]),
+    ]
+    full = conn_peak + [
+        ("抓包积压+存储",
+         c["capture_backlog"] + c["capture_store"]),
+        (f"MITM body 收集 {c['collect_conc']} 路×max(请求,响应)",
+         c["collect_conc"] * max(c["req_cap"], c["resp_cap"])),
+        (f"脚本 2 会话×(body+{c['script_inflight']}×$httpClient)",
+         2 * (c["script_http"]
+              + c["script_inflight"] * c["script_http"])),
+        (f"DNS 缓存 {c['dns_entries']} 条×~768B",
+         c["dns_entries"] * 768),
+        (f"Fake-IP {c['fakeip']} 条×~128B", c["fakeip"] * 128),
+        (f"日志环 {c['log_entries']} 条+待写批",
+         c["log_entries"] * 256 + 256 * 256),
+        (f"请求记录待写 {c['traffic_pending']} 条×~4KiB+缓存",
+         c["traffic_pending"] * 4096 + 200 * 4096),
+        ("规则匹配/正则/脚本缓存打满", 512 * KIB),
+    ]
+    return {"常态（空闲+日常）": steady,
+            "启动峰值": startup,
+            "连接峰值": conn_peak,
+            "全开峰值": full}
 
-    for scenario, title in [("normal", "常规满载（无抓包、无 MITM body 收集）"),
-                            ("full", "全开理论峰值（抓包+MITM 同时打满）")]:
-        total = 0
-        print(f"\n== {title} ==")
-        for name, size, scenes in items:
-            if scenario not in scenes:
-                continue
-            total += size
-            print(f"  {size / MIB:6.2f} MiB  {name}")
-        verdict = "超限" if total > args.limit_mb * MIB else "在限内"
-        print(f"  合计 {total / MIB:.2f} MiB / 上限 {args.limit_mb:.0f} MiB"
-              f" → {verdict}（余量 {args.limit_mb - total / MIB:.2f} MiB）")
-        if scenario == "normal":
-            normal_total = total
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--baseline-mb", type=float, default=14.0,
+                    help="进程基线 MiB（真机空载 footprint 校准）")
+    ap.add_argument("--steady-limit-mb", type=float, default=20.0)
+    ap.add_argument("--peak-limit-mb", type=float, default=50.0)
+    ap.add_argument("--profile-kb", type=int, default=256)
+    ap.add_argument("--ruleset-rules", type=int, default=20000)
+    ap.add_argument("--strict", action="store_true",
+                    help="常态/全开超限时退出码 1")
+    args = ap.parse_args()
+
+    notes = []
+    after = after_caps(notes)
+    print("基线拆分（占位估计，未真机校准）：")
+    scale = args.baseline_mb / 14.0
+    for name, mb in BASELINE_PARTS:
+        print(f"  {mb * scale:5.2f} MiB  {name}")
+    print(f"  {args.baseline_mb:5.2f} MiB  合计"
+          "（--baseline-mb 可换真机空载实测）")
+
+    totals = {}
+    for label, caps in [("收紧前", BEFORE), ("收紧后", after)]:
+        sc = scenarios(caps, args.baseline_mb,
+                       args.profile_kb, args.ruleset_rules)
+        totals[label] = {}
+        print(f"\n===== {label} =====")
+        for name, items in sc.items():
+            total = sum(v for _, v in items)
+            totals[label][name] = total
+            limit = args.steady_limit_mb \
+                if name.startswith("常态") else args.peak_limit_mb
+            verdict = "超限" if total > limit * MIB else "在限内"
+            print(f"\n-- {name}：{total / MIB:.2f} MiB"
+                  f" / 上限 {limit:.0f} MiB → {verdict}"
+                  f"（余量 {limit - total / MIB:.2f} MiB）")
+            if label == "收紧后":
+                for item, size in items:
+                    print(f"  {size / MIB:6.2f} MiB  {item}")
+
+    print("\n===== 前后对比（同口径）=====")
+    for name in totals["收紧后"]:
+        before = totals["收紧前"][name] / MIB
+        now = totals["收紧后"][name] / MIB
+        print(f"  {name}：{before:.2f} → {now:.2f} MiB"
+              f"（{now - before:+.2f}）")
 
     if notes:
-        print("\n注（源码未匹配到 cap，用了默认值，请核对）:")
+        print("\n注（源码未匹配到 cap，用了默认值，请核对）：")
         for n in notes:
             print("  -", n)
-    print("\n边界：基线与每条估算为估计值；NWConnection 接收块、"
-          "TLS/QUIC 每连接状态、配置/规则表大小未逐项计入。"
-          "真机以日志本「内存」分类的周期自检 footprint 校准基线后重跑。")
-    if args.strict and normal_total > args.limit_mb * MIB:
+    print("\n口径：全开为各 caps 同时打满的理论叠加，"
+          "实际由 MemoryBudget 分级降载在 20/30/40MB"
+          " 提前刹车（清缓存/关抓包/拒新连接）；"
+          "NWConnection 内核缓冲、TLS 每连接状态、"
+          "JSC 堆不在 caps 内，未计。真机以日志本"
+          "「内存」周期自检 footprint 校准基线后重跑。")
+    if args.strict and (
+            totals["收紧后"]["常态（空闲+日常）"]
+            > args.steady_limit_mb * MIB
+            or totals["收紧后"]["全开峰值"]
+            > args.peak_limit_mb * MIB):
         return 1
     return 0
 

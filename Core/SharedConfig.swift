@@ -1122,9 +1122,15 @@ public enum SharedConfig {
     /// 远程资源（RULE-SET / DOMAIN-SET / policy-path）：先同步应用缓存让引擎
     /// 立即可用，再后台异步刷新过期/缺失项，刷新后重新应用到同一引擎
     /// （selections / latencies 保留）。下载失败保留旧缓存，仅记日志。
-    public static func makeEngine() -> RuleEngine {
-        let text = effectiveProfileText()
-        let result = SurgeParser.parse(text)
+    /// parsed：调用方（隧道启动自检）已解析过的生效
+    /// 配置直接复用，避免启动期整份文本+解析树双份
+    /// 驻留的瞬时峰值（此前自检 parse 一遍、这里
+    /// 再 effectiveProfileText+parse 一遍）。
+    public static func makeEngine(
+        parsed: SurgeParser.Result? = nil
+    ) -> RuleEngine {
+        let result = parsed
+            ?? SurgeParser.parse(effectiveProfileText())
         OrbitLog.applyLoglevel(general: result.profile.general)
         let engine = RuleEngine(profile: result.profile)
         engine.selections.merge(loadSelections()) { _, new in new }

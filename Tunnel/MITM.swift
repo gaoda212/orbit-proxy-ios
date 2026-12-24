@@ -2224,7 +2224,7 @@ final class HTTP2StreamContext: @unchecked Sendable {
     var head: HTTP2RequestHead?
     /// 请求体有界队列：帧循环生产、处理任务消费
     /// （流式泵/收集/丢弃三选一），128 KiB 背压上限。
-    let bodyQueue = BoundedByteQueue(capacityBytes: 128 * 1024)
+    let bodyQueue = BoundedByteQueue(capacityBytes: 64 * 1024)
     var receivedBodyBytes = 0
     var trailers: [(name: String, value: String)] = []
     var processingStarted = false
@@ -2287,9 +2287,9 @@ final class MITMSession: @unchecked Sendable {
     // 并发收集另封顶 4 路（见 collectBody 的全局计数）：
     // 单路上限 × 连接数（192）此前无全局约束，理论峰值
     // 远超扩展上限，是全开场景最大单项。
-    private static let requestBodyCap = 2 * 1024 * 1024
+    private static let requestBodyCap = 1 * 1024 * 1024
     private static let responseBodyCap = 1 * 1024 * 1024
-    private static let maxConcurrentBodyCollects = 4
+    private static let maxConcurrentBodyCollects = 2
     private static let bodyCollectLock = NSLock()
     private static var activeBodyCollects = 0
 
@@ -2300,7 +2300,12 @@ final class MITMSession: @unchecked Sendable {
     private static func tryAcquireBodyCollect() -> Bool {
         bodyCollectLock.lock()
         defer { bodyCollectLock.unlock() }
-        guard activeBodyCollects < maxConcurrentBodyCollects
+        // 静态上限 2 路再按内存档位收紧（临界档 0 路：
+        // 拒绝收集保隧道，调用方按超限报错）。
+        let limit = min(maxConcurrentBodyCollects,
+                        MemoryBudget.currentTier()
+                            .maxBodyCollects)
+        guard activeBodyCollects < limit
         else { return false }
         activeBodyCollects += 1
         return true
@@ -3251,7 +3256,7 @@ final class MITMSession: @unchecked Sendable {
     // 内存预算（Tunnel 约 50MB）：16 stream ×（队列
     // 128KiB + 帧 64KiB）≈ 3MB，连接窗 512KiB 约束
     // 在途 DATA 总量，响应分片 64KiB/块。
-    private static let h2MaxConcurrentStreams = 16
+    private static let h2MaxConcurrentStreams = 8
     private static let h2InitialWindow = 128 * 1024
     private static let h2ConnectionWindow = 512 * 1024
     private static let h2MaxFrameSize = 65536

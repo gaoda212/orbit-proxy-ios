@@ -113,7 +113,7 @@ public enum OrbitLog {
     }
 
     private static let maxFileBytes = 1024 * 1024
-    private static let maxMemoryEntries = 500
+    private static let maxMemoryEntries = 300
     private static let lock = NSLock()
     private static var memoryRing: [Entry] = []
     /// 落盘串行队列：文件句柄/字节计数/编码器只在此队列
@@ -369,6 +369,17 @@ public enum OrbitLog {
             }
         }
         return entries.reversed()
+    }
+
+    /// 内存压力修剪：内存环只留最近 100 条、待写批
+    /// 同步排空落盘后清空（日志不丢，驻留释放）。
+    public static func trimMemory() {
+        lock.lock()
+        if memoryRing.count > 100 {
+            memoryRing.removeFirst(memoryRing.count - 100)
+        }
+        lock.unlock()
+        flush()
     }
 
     public static func memoryEntries() -> [Entry] {

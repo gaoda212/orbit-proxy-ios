@@ -464,29 +464,44 @@ public enum RemoteResources {
             .map { ($0.value, $0.type == "DOMAIN-SET") }
         references += hostSetReferences(profile: profile)
         for reference in references {
+          // 每集解析在独立 autoreleasepool 内：整份
+          // 文本/split 中间量集与集之间及时释放，
+          // 不叠加成启动峰值。
+          autoreleasepool {
             let rule = (value: reference.key,
                         type: reference.isDomainSet
                             ? "DOMAIN-SET" : "RULE-SET")
-            guard sets[rule.value] == nil else { continue }
+            guard sets[rule.value] == nil else { return }
             // 内置集：RULE-SET,LAN / GEOSITE-<名单> / CN-DOMAINS
             // （数据随 App 打包，见 Resources/Data/LICENSES.md）。
             // 数据未打包时返回空集，规则不命中且不误走远程下载。
             if isBuiltinRuleSetName(rule.value) {
                 sets[rule.value] = builtinRuleSet(named: rule.value) ?? []
-                continue
+                return
             }
             // 本地文件集：file://<App Group 相对路径> 或裸文件名
             // （App Group 容器内 RuleSets/ 目录）。
             if let text = localRuleSetText(rule.value) {
                 sets[rule.value] = parseRuleSet(
                     text: text, isDomainSet: rule.type == "DOMAIN-SET")
-                continue
+                return
             }
             guard let text = cachedText(for: rule.value,
                                         directory: directory)
-            else { continue }
+            else { return }
             sets[rule.value] = parseRuleSet(text: text,
                                             isDomainSet: rule.type == "DOMAIN-SET")
+          }
+        }
+        // 展开总量诊断：子规则常驻与条数成正比
+        // （约 150B/条），大集组合是常态水位大户，
+        // 超 6 万条明确日志便于用户/排查定位。
+        let totalRules = sets.values.reduce(0) { $0 + $1.count }
+        if totalRules > 60_000 {
+            OrbitLog.warn(.memory,
+                "规则集展开共 \(totalRules) 条子规则"
+                + "（常驻约 \(totalRules * 150 / 1_048_576)MB），"
+                + "可能抬高隧道常态内存")
         }
         return sets
     }
@@ -517,18 +532,18 @@ public enum RemoteResources {
         if name == "LAN" { return lanRules }
         if name == "CN-DOMAINS" || name == "CHINA-DOMAINS" {
             guard let url = BundledData.url(for: .chinaDomains),
-                  let text = try? String(contentsOf: url, encoding: .utf8)
+                  let lines = MappedLines(url: url)
             else { return nil }
-            return parseChinaDomains(text: text)
+            return parseChinaDomains(lines: lines)
         }
         if name.hasPrefix("GEOSITE-") {
             let listName = String(name.dropFirst("GEOSITE-".count))
                 .lowercased()
             guard !listName.isEmpty,
                   let url = BundledData.url(for: .geosite),
-                  let text = try? String(contentsOf: url, encoding: .utf8)
+                  let lines = MappedLines(url: url)
             else { return nil }
-            return parseGeosite(text: text, listName: listName)
+            return parseGeosite(lines: lines, listName: listName)
         }
         return nil
     }
@@ -539,12 +554,25 @@ public enum RemoteResources {
     /// 跳过（全文约 373 条）。属性后缀（:@cn 等）剥离。
     /// 名单不存在返回 nil，存在但为空返回空数组。
     static func parseGeosite(text: String, listName: String) -> [Rule]? {
+        parseGeosite(
+            lines: text.split(separator: "\n",
+                              omittingEmptySubsequences: false)
+                .map(String.init),
+            listName: listName)
+    }
+
+    /// 逐行版：内置数据走 MappedLines 流式扫描，
+    /// 不把 3.8MB 全文整载成 String 再 split 复制
+    /// （启动瞬时峰值大户）；只物化目标名单条目。
+    static func parseGeosite<S: Sequence>(
+        lines: S, listName: String
+    ) -> [Rule]? where S.Element == String {
         var rules: [Rule] = []
         var seen: Set<String> = []
         var inTargetList = false
         var found = false
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("- name:") {
                 let name = line.dropFirst("- name:".count)
                     .trimmingCharacters(in: .whitespaces)
@@ -584,10 +612,19 @@ public enum RemoteResources {
     /// 解析 dnsmasq-china-list 的 server=/<域名>/<DNS> 行，
     /// 全部按 DOMAIN-SUFFIX 语义（中国域名直连集）。
     static func parseChinaDomains(text: String) -> [Rule] {
+        parseChinaDomains(
+            lines: text.split(separator: "\n",
+                              omittingEmptySubsequences: false)
+                .map(String.init))
+    }
+
+    static func parseChinaDomains<S: Sequence>(
+        lines: S
+    ) -> [Rule] where S.Element == String {
         var rules: [Rule] = []
         var seen: Set<String> = []
-        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard line.hasPrefix("server=/") else { continue }
             let rest = line.dropFirst("server=/".count)
             guard let slash = rest.firstIndex(of: "/") else { continue }
@@ -597,6 +634,42 @@ public enum RemoteResources {
                               policy: "", raw: ""))
         }
         return rules
+    }
+
+    /// mmap 逐行序列：文件以 .mappedIfSafe 映射，
+    /// 逐行切 String 交付，整份文本不驻留堆内存
+    /// （触页由系统按需回收，计入 footprint 的只是
+    /// 扫描过的页且可被回收）。映射失败回退整读。
+    struct MappedLines: Sequence, IteratorProtocol {
+        private let data: Data
+        private var offset: Int
+
+        init?(url: URL) {
+            if let mapped = try? Data(
+                contentsOf: url, options: .mappedIfSafe) {
+                data = mapped
+            } else if let loaded = try? Data(contentsOf: url) {
+                data = loaded
+            } else {
+                return nil
+            }
+            offset = data.startIndex
+        }
+
+        mutating func next() -> String? {
+            guard offset < data.endIndex else { return nil }
+            let start = offset
+            if let newline = data[offset...]
+                .firstIndex(of: 0x0A) {
+                offset = data.index(after: newline)
+                return String(
+                    decoding: data[start..<newline],
+                    as: UTF8.self)
+            }
+            offset = data.endIndex
+            return String(decoding: data[start...],
+                          as: UTF8.self)
+        }
     }
 
     /// 本地规则集文本：file:// 相对 App Group，或裸文件名查 RuleSets/。
@@ -625,7 +698,7 @@ public enum RemoteResources {
     /// 8 份、单份超 20000 节点不缓存，内存有界。
     private static var parsedSubscriptionCache:
         [String: (stamp: String, nodes: [ProxyNode])] = [:]
-    private static let parsedSubscriptionCacheLimit = 8
+    private static let parsedSubscriptionCacheLimit = 2
 
     private static func cachedSubscriptionNodes(
         for path: String, directory: URL?
@@ -665,6 +738,14 @@ public enum RemoteResources {
             lock.unlock()
         }
         return nodes
+    }
+
+    /// 内存压力释放订阅解析备忘（节点已合并进引擎
+    /// profile，备忘是重复驻留；下次重载按需重解析）。
+    public static func clearParsedCache() {
+        lock.lock()
+        parsedSubscriptionCache.removeAll()
+        lock.unlock()
     }
 
     /// 从缓存读出各 policy-path 的订阅节点，key 为 policy-path URL。

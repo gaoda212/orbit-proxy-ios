@@ -1963,11 +1963,11 @@ final class DNSService {
             cacheLock.unlock()
             return
         }
-        if dnsCache.count > 2048 {
+        if dnsCache.count > 1024 {
             // 先清过期条目；仍超限才整表清（旧实现
             // 一到 2049 条无条件全清，缓存命中率悬崖）。
             dnsCache = dnsCache.filter { $0.value.expiry > now }
-            if dnsCache.count > 2048 { dnsCache.removeAll() }
+            if dnsCache.count > 1024 { dnsCache.removeAll() }
         }
         dnsCache[key] = (response,
                          now.addingTimeInterval(TimeInterval(ttl)),
@@ -2022,6 +2022,19 @@ final class DNSService {
                 upstream: entry.upstream,
                 storedAt: entry.storedAt)
         }
+    }
+
+    /// 空闲回收：只清过期条目与过期预取限频表，
+    /// 不动未过期缓存（内存监控周期调用，常态档
+    /// 也跑，避免过期条目长期驻留抬高常态水位）。
+    func pruneExpired() {
+        let now = Date()
+        cacheLock.lock()
+        dnsCache = dnsCache.filter { $0.value.expiry > now }
+        prefetchLastAt = prefetchLastAt.filter {
+            now.timeIntervalSince($0.value) < 600
+        }
+        cacheLock.unlock()
     }
 
     /// 清空 DNS 缓存（LocalAPI /v1/dns/flush 经隧道进程内调用）。

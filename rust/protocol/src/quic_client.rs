@@ -32,16 +32,16 @@ const IDLE_CONN_TTL: Duration = Duration::from_secs(120);
 /// 16 块即单流最坏约 1MB 排队；此前 64 块最坏约 4MB/流，
 /// 多流并发时是 50MB 扩展内存的主要风险。队列满经
 /// Event::Writable 恢复（各协议泵均已实现 Writable 通知）。
-pub(crate) const SEND_QUEUE_CHUNKS: usize = 16;
+pub(crate) const SEND_QUEUE_CHUNKS: usize = 8;
 /// Manager 同时承载的 TCP 流 / UDP 会话上限（jetsam 防护：
 /// 超限明确报错而非继续分配）。TUN 内核自身上限 256 连接，
 /// 本地代理另有连接，1024 留足余量。
-const MAX_STREAMS: usize = 1024;
-const MAX_UDP_SESSIONS: usize = 1024;
+const MAX_STREAMS: usize = 256;
+const MAX_UDP_SESSIONS: usize = 256;
 /// 节点级缓存上限：配置频繁变更/多节点轮换时旧连接与
 /// 引擎不无界累积（每引擎含完整协议栈状态）。
-const MAX_SHARED_CONNS: usize = 16;
-const MAX_ENGINES: usize = 8;
+const MAX_SHARED_CONNS: usize = 4;
+const MAX_ENGINES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -875,7 +875,7 @@ impl Manager {
         }
         match cfg.protocol {
             ProtocolKind::Snell => {
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
                 self.inner.generic_udp.lock().unwrap().insert(
                     conn_id,
                     GenericUdpSender::Channel(tx),
@@ -954,7 +954,7 @@ impl Manager {
                 return Ok(());
             }
             ProtocolKind::Trusttunnel => {
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
                 self.inner.generic_udp.lock().unwrap().insert(
                     conn_id,
                     GenericUdpSender::Channel(tx),
@@ -1006,7 +1006,7 @@ impl Manager {
                 return Ok(());
             }
             ProtocolKind::Masque => {
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
                 self.inner.generic_udp.lock().unwrap().insert(
                     conn_id,
                     GenericUdpSender::Channel(tx),
@@ -1034,7 +1034,7 @@ impl Manager {
             {
                 // plain VLESS UDP（Chromium/none 指纹路由）：
                 // legacy_pump cmd=2 长度前缀。
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
                 self.inner.generic_udp.lock().unwrap().insert(
                     conn_id,
                     GenericUdpSender::Channel(tx),
@@ -1057,7 +1057,7 @@ impl Manager {
             ProtocolKind::Vless => {
                 // REALITY UDP：cmd=2 长度前缀数据报（Vision
                 // 不走 padding），会话任务同 Snell UDP 模型。
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
                 self.inner.generic_udp.lock().unwrap().insert(
                     conn_id,
                     GenericUdpSender::Channel(tx),
@@ -1085,7 +1085,7 @@ impl Manager {
             | ProtocolKind::Naive
             | ProtocolKind::Ssh
             | ProtocolKind::Ssr => {
-                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
                 self.inner.generic_udp.lock().unwrap().insert(
                     conn_id,
                     GenericUdpSender::Channel(tx),
@@ -1172,7 +1172,7 @@ impl Manager {
                     // 连接真死由接收侧/连接任务的 Error/Closed
                     // 上报拆除会话。
                     let (send_tx, mut send_rx) =
-                        mpsc::channel::<(u16, Vec<u8>)>(64);
+                        mpsc::channel::<(u16, Vec<u8>)>(32);
                     let worker_shared = shared.clone();
                     // 目标地址线格式会话内不变：预编码一次，
                     // 不再每包 format/解析 IP。连接状态本地
@@ -1848,10 +1848,10 @@ pub(crate) fn apply_quic_windows(
     transport: &mut quinn::TransportConfig,
 ) {
     transport.stream_receive_window(
-        quinn::VarInt::from_u32(512 * 1024),
+        quinn::VarInt::from_u32(256 * 1024),
     );
     transport.receive_window(quinn::VarInt::from_u32(
-        2 * 1024 * 1024,
+        1 * 1024 * 1024,
     ));
 }
 
@@ -2727,7 +2727,7 @@ async fn send_tuic_packet(
 /// association context 映射上限（client/server 两表
 /// 各自）：单条约数十字节，1024 条远低于隧道内存
 /// 预算，防目的轮换/服务端洪泛无界增长。
-const SQ_MAX_CONTEXTS: usize = 1024;
+const SQ_MAX_CONTEXTS: usize = 256;
 
 struct SqAssoc {
     control_send: tokio::sync::Mutex<quinn::SendStream>,

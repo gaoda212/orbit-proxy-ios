@@ -105,7 +105,7 @@ final class NWConnectionStream: ByteStream, @unchecked Sendable {
         while true {
             let chunk: Data? = try await withCheckedThrowingContinuation { cont in
                 let once = OnceContinuation(cont)
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, isComplete, error in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { data, _, isComplete, error in
                     if let data, !data.isEmpty {
                         // 即使同时 isComplete，也先把这块数据交付，下一次 receive 再返回 nil。
                         once.resume(returning: data)

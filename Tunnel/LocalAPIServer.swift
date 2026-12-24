@@ -16,6 +16,13 @@ final class LocalAPIServer {
     /// http-api-tls 的服务端 identity（MITM CA 为
     /// 127.0.0.1 签发的叶子）；nil 为明文 HTTP。
     private let tlsIdentity: sec_identity_t?
+    /// 并发连接上限（此前无界：本机进程洪泛即可
+    /// 在扩展内堆积 Task/缓冲）。API 是低频管理面，
+    /// 16 路足够，超限直接拒绝。
+    static let maxConcurrentConnections = 16
+    private let connLock = NSLock()
+    private var activeConnections = 0
+    private var countedConns: Set<ObjectIdentifier> = []
 
     init(profile: Profile, ruleEngine: RuleEngine?, key: String?,
          tlsIdentity: sec_identity_t? = nil) {
@@ -95,7 +102,24 @@ final class LocalAPIServer {
             host: "127.0.0.1", port: nwPort)
         let listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] conn in
-            self?.handle(conn)
+            guard let self else { conn.cancel(); return }
+            self.connLock.lock()
+            let over = self.activeConnections
+                >= Self.maxConcurrentConnections
+            if !over {
+                self.activeConnections += 1
+                self.countedConns.insert(ObjectIdentifier(conn))
+            }
+            self.connLock.unlock()
+            if over { conn.cancel(); return }
+            conn.stateUpdateHandler = { [weak self] state in
+                if case .cancelled = state {
+                    self?.connectionEnded(conn)
+                } else if case .failed = state {
+                    self?.connectionEnded(conn)
+                }
+            }
+            self.handle(conn)
         }
         listener.start(queue: queue)
         self.listener = listener
@@ -104,6 +128,14 @@ final class LocalAPIServer {
     func stop() {
         listener?.cancel()
         listener = nil
+    }
+
+    private func connectionEnded(_ conn: NWConnection) {
+        connLock.lock()
+        if countedConns.remove(ObjectIdentifier(conn)) != nil {
+            activeConnections = max(0, activeConnections - 1)
+        }
+        connLock.unlock()
     }
 
     private func handle(_ conn: NWConnection) {

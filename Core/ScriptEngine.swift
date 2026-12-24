@@ -178,18 +178,19 @@ public final class ScriptEngine: @unchecked Sendable {
         Bundle.main.bundleURL.pathExtension == "appex"
     }
     /// $httpClient 响应体上限：手册 iOS 32 MB；
-    /// 隧道扩展内收紧到 8 MB（2 会话并行时峰值
-    /// 16 MB，守约 50 MB 上限），超限回调 error。
+    /// 隧道扩展内收紧到 1 MB（2 会话×(body+2 在途)
+    /// 峰值约 6MB；此前 8MB×4 在途×2 会话理论
+    /// 64MB+ 是全开峰值最大单项），超限回调 error。
     public static var maxHTTPClientBytes: Int {
-        isExtensionProcess ? 8 * 1024 * 1024
+        isExtensionProcess ? 1 * 1024 * 1024
             : 32 * 1024 * 1024
     }
     /// max-size 未写时的默认 body 上限（手册 iOS 1 MB）。
     public static let defaultMaxBodyBytes = 1024 * 1024
     /// max-size=-1（不限）时的硬上限：App 16 MB，
-    /// 隧道扩展 8 MB（同上峰值口径）。
+    /// 隧道扩展 1 MB（同上峰值口径）。
     public static var hardMaxBodyBytes: Int {
-        isExtensionProcess ? 8 * 1024 * 1024
+        isExtensionProcess ? 1 * 1024 * 1024
             : 16 * 1024 * 1024
     }
     /// 单脚本源码上限（与 ScriptStore 下载上限
@@ -198,7 +199,7 @@ public final class ScriptEngine: @unchecked Sendable {
         ScriptStore.maxScriptBytes
     /// 单会话 $httpClient 在途上限：防一个脚本
     /// 并发拉满响应体上限 × N 撑爆扩展内存。
-    public static let maxInFlightHTTPPerScript = 4
+    public static let maxInFlightHTTPPerScript = 2
     /// $done 结果头上限（个数/总字节）：超限整份
     /// 结果作废放行，不把异常头写进转发路径。
     public static let maxResultHeaders = 256

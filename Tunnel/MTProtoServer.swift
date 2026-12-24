@@ -58,12 +58,13 @@ final class MTProtoServer: @unchecked Sendable {
     private var activeIDs: Set<UUID> = []
     private var pendingClients: [UUID: NWConnection] = [:]
     private var relays: [UUID: Relay] = [:]
+    private var budgetTokens: [UUID: UUID] = [:]
     /// FakeTLS 重放缓存：session ID（为空时用 client
     /// random）-> 过期时间。lock 保护，容量有界。
     private var fakeTLSSeenSessions: [Data: Date] = [:]
-    static let fakeTLSReplayCacheLimit = 4096
+    static let fakeTLSReplayCacheLimit = 1024
 
-    static let maxConcurrentConnections = 128
+    static let maxConcurrentConnections = 64
     static let handshakeTimeout: TimeInterval = 10
     /// 单连接最多尝试的 DC endpoint 数（失败轮换上限）。
     static let maxEndpointAttempts = 6
@@ -228,7 +229,10 @@ final class MTProtoServer: @unchecked Sendable {
         let activeRelays = Array(relays.values)
         relays.removeAll()
         activeIDs.removeAll()
+        let tokens = Array(budgetTokens.values)
+        budgetTokens.removeAll()
         lock.unlock()
+        tokens.forEach { MemoryBudget.releaseConnection($0) }
         oldListener?.cancel()
         pending.forEach { $0.cancel() }
         activeRelays.forEach { $0.close() }
@@ -248,10 +252,6 @@ final class MTProtoServer: @unchecked Sendable {
         lock.lock()
         let overLimit = activeIDs.count
             >= Self.maxConcurrentConnections
-        if !overLimit {
-            activeIDs.insert(id)
-            pendingClients[id] = client
-        }
         lock.unlock()
         if overLimit {
             rateLogger.log(
@@ -262,6 +262,21 @@ final class MTProtoServer: @unchecked Sendable {
             client.cancel()
             return
         }
+        let (token, reason) = MemoryBudget
+            .acquireConnection(ingress: "MTProto")
+        guard let token else {
+            rateLogger.log(
+                category: "mtproto-over-limit",
+                level: .warn, orbitCategory: .memory,
+                reason ?? "内存预算拒绝新连接")
+            client.cancel()
+            return
+        }
+        lock.lock()
+        activeIDs.insert(id)
+        pendingClients[id] = client
+        budgetTokens[id] = token
+        lock.unlock()
         client.start(queue: queue)
         Task { [weak self] in
             await self?.handle(client: client, id: id,
@@ -275,7 +290,9 @@ final class MTProtoServer: @unchecked Sendable {
         activeIDs.remove(id)
         pendingClients.removeValue(forKey: id)
         relays.removeValue(forKey: id)
+        let token = budgetTokens.removeValue(forKey: id)
         lock.unlock()
+        MemoryBudget.releaseConnection(token)
     }
 
     private func handle(client: NWConnection, id: UUID,

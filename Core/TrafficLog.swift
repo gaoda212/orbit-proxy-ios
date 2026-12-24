@@ -484,10 +484,10 @@ public enum TrafficStore {
             record.httpResponseHeaders = nil
         }
         pending.append(record)
-        if pending.count > 1024 {
+        if pending.count > 128 {
             // 落盘异常阻塞时丢最旧诊断记录，
             // 防待写批无界积压占扩展内存。
-            pending.removeFirst(pending.count - 1024)
+            pending.removeFirst(pending.count - 128)
         }
         let shouldFlushNow = pending.count >= flushBatchSize
         let shouldSchedule = !flushScheduled && !shouldFlushNow
@@ -566,6 +566,17 @@ public enum TrafficStore {
         let (value, overflow) = a.addingReportingOverflow(b)
         if overflow { return b >= 0 ? Int64.max : Int64.min }
         return value
+    }
+
+    /// 内存压力释放：待写批先落盘，再清进程内缓存
+    /// （下次落盘按文件戳重读，记录不丢）。
+    public static func releaseMemory() {
+        flush()
+        queue.sync {
+            cachedRecords = nil
+            cachedTotals = nil
+            cachedStamp = nil
+        }
     }
 
     public static func loadRecords() -> [TrafficRecord] {
