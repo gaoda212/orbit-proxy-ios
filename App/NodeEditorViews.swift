@@ -581,13 +581,8 @@ struct NodeEditorView: View {
         case "up", "down": return "如 50"
         case "port-range": return "如 20000-30000"
         case "test-timeout": return "默认 5"
-        case "tls-profile":
-            return [("", "默认"), ("boringssl", "boringssl"),
-                    ("none", "none")]
-        case "has-ipv6":
-            return [("", "默认（true）"),
-                    ("true", "true（保留 IPv6 地址）"),
-                    ("false", "false（过滤 IPv6 地址）")]
+        case "tls-profile": return "默认 / boringssl / none"
+        case "has-ipv6": return "默认 true"
         case "ip-version": return "默认 prefer-ipv4"
         case "alter-id": return "默认 0"
         case "gecko-min-packet-size": return "默认 512"
@@ -856,6 +851,13 @@ struct NodeEditorView: View {
                     ("prefer-ipv6", "prefer-ipv6"),
                     ("v4-only", "v4-only"),
                     ("v6-only", "v6-only")]
+        case "tls-profile":
+            return [("", "默认"), ("boringssl", "boringssl"),
+                    ("none", "none")]
+        case "has-ipv6":
+            return [("", "默认（true）"),
+                    ("true", "true（保留 IPv6 地址）"),
+                    ("false", "false（过滤 IPv6 地址）")]
         default:
             return nil
         }
