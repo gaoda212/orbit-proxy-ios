@@ -15,15 +15,17 @@ import Compression
 /// zstd、identity（不处理）。
 /// br/zstd：iOS Compression/Foundation 无公开
 /// API，经 Rust content-coding crate 纯 Rust
-/// 解码（brotli-decompressor + ruzstd，解码
-/// only，见 rust/content-coding）。Rust 静态库
-/// 只链接进 Tunnel（任一 Rust 开关开启即编入）；
-/// 主 App/两开关都关的构建无解码器，br/zstd
-/// 保持透传。回写：body 未改时原样回写原始
-/// 压缩字节；改了无 br/zstd 编码器，回写 gzip
-/// 并修正 Content-Encoding（gzip 失败回退
-/// identity 剥头）；Content-Length 始终按最终
-/// 发送 body 修正。
+/// 编解码（brotli 7 + ruzstd，见
+/// rust/content-coding）。Rust 静态库只链接进
+/// Tunnel（任一 Rust 开关开启即编入）；主 App/
+/// 两开关都关的构建无编解码器，br/zstd 保持
+/// 透传。回写：body 未改时原样回写原始压缩
+/// 字节（不重压缩、不耗 CPU）；改了按原编码
+/// 重新压缩（br q4/lgwin21、zstd Fastest，输入
+/// 上限 4MiB、输出上限明文+1/16+4KiB，膨胀超界
+/// 不如 identity 省流量）；编码失败/超上限回退
+/// identity 并剥 Content-Encoding；
+/// Content-Length 始终按最终发送 body 修正。
 /// 不支持（如实标注，不假装）：多重编码
 /// （如 "gzip, br"）、未知编码、zstd 窗口
 /// >8MiB（RFC 9659 上限）或带 dictionary ID、
@@ -45,7 +47,7 @@ public enum HTTPContentCoding {
         case zstd
     }
 
-    /// 本进程是否链接了 Rust br/zstd 解码器：
+    /// 本进程是否链接了 Rust br/zstd 编解码器：
     /// Tunnel 任一 Rust 开关开启时静态库编入
     /// content-coding 且 Swift 标记开启；主 App
     /// 不链接静态库，为 false（br/zstd 透传）。
@@ -59,8 +61,8 @@ public enum HTTPContentCoding {
     /// body 保留解码原文供回写时判是否被改
     /// （ETag 失效判定）；originalEncoded 仅
     /// br/zstd 且压缩后不大于明文时保留原始
-    /// 压缩字节，body 未改时原样回写（无编码器
-    /// 也不必转 gzip），否则为 nil。
+    /// 压缩字节，body 未改时原样回写（免重压缩），
+    /// 否则为 nil。
     public struct Decoded: Equatable, Sendable {
         public let body: Data
         public let coding: Coding
@@ -149,10 +151,10 @@ public enum HTTPContentCoding {
                 maxDecodedBytes: maxDecodedBytes)
         }
         guard let decoded else { return nil }
-        // br/zstd 无编码器：压缩后不大于明文时保留
-        // 原始字节供未改回写原样发送；不可压缩的
-        // body 不保留（多占一份内存），未改也走
-        // gzip 回写。
+        // br/zstd：压缩后不大于明文时保留原始字节
+        // 供未改回写原样发送（免重压缩 CPU）；
+        // 不可压缩的 body 不保留（多占一份内存），
+        // 未改也走重新压缩。
         let originalEncoded: Data? =
             (coding == .br || coding == .zstd)
                 && body.count <= decoded.count ? body : nil
@@ -161,10 +163,9 @@ public enum HTTPContentCoding {
     }
 
     /// 改写/脚本后的回写：headers 仍声明原编码时
-    /// 按原编码压缩（gzip/deflate）；br/zstd 无
-    /// 编码器，body 未改且保留了原始压缩字节时
-    /// 原样回写，改了（或未保留）回写 gzip 并把
-    /// Content-Encoding 改为 gzip。编码失败回退
+    /// 按原编码重新压缩（gzip/deflate/br/zstd）；
+    /// br/zstd body 未改且保留了原始压缩字节时
+    /// 原样回写免重压缩。编码失败/超上限回退
     /// identity 并剥 Content-Encoding。脚本已改/
     /// 删该头则原样返回 body（脚本对编码负责）。
     /// body 与解码原文不同时移除 ETag/Content-MD5
@@ -199,7 +200,7 @@ public enum HTTPContentCoding {
             return finalize(body, headers: &headers)
         }
         // br/zstd 未改且保留了原始字节：原样回写，
-        // 不转码、不耗 CPU，ETag 等校验头继续有效。
+        // 不重压缩、不耗 CPU，ETag 等校验头继续有效。
         if body == decoded.body,
            let original = decoded.originalEncoded {
             return finalize(original, headers: &headers)
@@ -216,21 +217,17 @@ public enum HTTPContentCoding {
             }
             return finalize(encoded, headers: &headers)
         case .br, .zstd:
-            // 改写后回写 gzip：能解 br/zstd 的客户端/
-            // 服务端普遍也能解 gzip（基线编码）；脚本
-            // 若需 identity 可自行删 Content-Encoding
-            // 头（上面 stillDeclared 分支尊重脚本）。
-            guard let encoded = gzip(body) else {
+            // 按原 Content-Encoding 重新压缩，头不变；
+            // 编码失败/输入超 4MiB/输出膨胀超界回退
+            // identity 并剥头（脚本若需 identity 也可
+            // 自行删头，上面 stillDeclared 分支尊重）。
+            guard let encoded = rustEncode(
+                coding: decoded.coding, body: body) else {
                 headers.removeAll {
                     $0.name.lowercased() == "content-encoding"
                 }
                 return finalize(body, headers: &headers)
             }
-            headers.removeAll {
-                $0.name.lowercased() == "content-encoding"
-            }
-            headers.append((name: "Content-Encoding",
-                            value: "gzip"))
             return finalize(encoded, headers: &headers)
         }
     }
@@ -288,6 +285,41 @@ public enum HTTPContentCoding {
         #endif
     }
 
+    /// 经 Rust FFI 按原编码重新压缩 br/zstd；
+    /// 本进程未编入编码器（主 App/两 Rust 开关都
+    /// 关）、输入超 4MiB 或输出超上限（明文+1/16
+    /// +4KiB，膨胀超界不如 identity）返回 nil，
+    /// 调用方回退 identity 并剥头。
+    private static func rustEncode(
+        coding: Coding, body: Data) -> Data? {
+        #if TUN2SOCKS_ENABLED || RUST_PROTOCOLS_ENABLED
+        guard body.count <= 4 * 1024 * 1024 else {
+            return nil
+        }
+        let maxEncoded = body.count + body.count / 16 + 4096
+        let codingID: Int32 = coding == .br ? 1 : 2
+        var ok: Int32 = 0
+        let buffer = withUnsafeMutablePointer(to: &ok) { okPtr in
+            body.withUnsafeBytes { raw in
+                orbit_coding_encode(
+                    codingID,
+                    raw.baseAddress?.assumingMemoryBound(
+                        to: UInt8.self),
+                    body.count, maxEncoded, okPtr)
+            }
+        }
+        defer { orbit_coding_buffer_free(buffer) }
+        guard ok == 1, buffer.len >= 0,
+              buffer.len <= maxEncoded,
+              let ptr = buffer.ptr, buffer.len > 0 else {
+            return nil
+        }
+        return Data(bytes: ptr, count: buffer.len)
+        #else
+        return nil
+        #endif
+    }
+
     // MARK: - gzip / deflate 原语
 
     public static func gzip(_ data: Data) -> Data? {
@@ -296,7 +328,7 @@ public enum HTTPContentCoding {
         }
         var out = Data([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF])
         out += deflated
-        appendLittleEndian(crc32([UInt8](data)), to: &out)
+        appendLittleEndian(crc32(data), to: &out)
         appendLittleEndian(
             UInt32(truncatingIfNeeded: data.count), to: &out)
         return out
@@ -352,7 +384,7 @@ public enum HTTPContentCoding {
         }
         var out = Data([0x78, 0x9C])
         out += deflated
-        let adler = adler32([UInt8](data))
+        let adler = adler32(data)
         for shift in [24, 16, 8, 0] {
             out.append(UInt8((adler >> UInt32(shift)) & 0xFF))
         }
@@ -464,24 +496,50 @@ public enum HTTPContentCoding {
         }
     }
 
-    static func crc32(_ bytes: [UInt8]) -> UInt32 {
+    /// CRC-32 查表（256 项启动时生成一次）：此前
+    /// 逐位 8 轮/字节，4MiB body 回写 gzip 时是
+    /// 纯 Swift 热循环；查表后每字节一次异或+查表。
+    /// 直接读 Data 字节，不再 [UInt8](data) 整份拷贝。
+    private static let crc32Table: [UInt32] = (0..<256).map {
+        var crc = UInt32($0)
+        for _ in 0..<8 {
+            crc = (crc & 1) != 0
+                ? (crc >> 1) ^ 0xEDB8_8320 : crc >> 1
+        }
+        return crc
+    }
+
+    static func crc32(_ data: Data) -> UInt32 {
         var crc: UInt32 = 0xFFFF_FFFF
-        for byte in bytes {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                crc = (crc >> 1)
-                    ^ (0xEDB8_8320 & (0 &- (crc & 1)))
+        data.withUnsafeBytes { raw in
+            for byte in raw.bindMemory(to: UInt8.self) {
+                crc = Self.crc32Table[
+                    Int((crc ^ UInt32(byte)) & 0xFF)]
+                    ^ (crc >> 8)
             }
         }
         return crc ^ 0xFFFF_FFFF
     }
 
-    static func adler32(_ bytes: [UInt8]) -> UInt32 {
+    /// Adler-32 分块取模：每 5552 字节（NMAX，32 位
+    /// 累加不溢出的最大块长）取模一次，替代逐字节
+    /// 两次 % 运算；同样直读 Data 不拷贝。
+    static func adler32(_ data: Data) -> UInt32 {
         var a: UInt32 = 1
         var b: UInt32 = 0
-        for byte in bytes {
-            a = (a + UInt32(byte)) % 65521
-            b = (b + a) % 65521
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var index = 0
+            while index < bytes.count {
+                let end = min(index + 5552, bytes.count)
+                while index < end {
+                    a &+= UInt32(bytes[index])
+                    b &+= a
+                    index += 1
+                }
+                a %= 65521
+                b %= 65521
+            }
         }
         return (b << 16) | a
     }
@@ -504,6 +562,12 @@ private struct OrbitCodingBuffer {
 private func orbit_coding_decode(
     _ coding: Int32, _ data: UnsafePointer<UInt8>?,
     _ len: Int, _ maxDecoded: Int,
+    _ ok: UnsafeMutablePointer<Int32>) -> OrbitCodingBuffer
+
+@_silgen_name("orbit_coding_encode")
+private func orbit_coding_encode(
+    _ coding: Int32, _ data: UnsafePointer<UInt8>?,
+    _ len: Int, _ maxEncoded: Int,
     _ ok: UnsafeMutablePointer<Int32>) -> OrbitCodingBuffer
 
 @_silgen_name("orbit_coding_buffer_free")

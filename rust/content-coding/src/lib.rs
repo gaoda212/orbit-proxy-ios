@@ -1,19 +1,22 @@
-//! HTTP Content-Encoding 解码：br（Brotli）与 zstd。
+//! HTTP Content-Encoding 编解码：br（Brotli）与 zstd。
 //!
 //! 背景：iOS Compression / Foundation 无 Brotli、zstd
 //! 公开 API，Swift 侧 Core/HTTPContentCoding.swift 此前
 //! 对 br/zstd 只能透传+日志，Body Rewrite 与脚本看不到
-//! 明文。本 crate 用纯 Rust 解码库补齐：
-//! - br：`brotli-decompressor`（dropbox/rust-brotli 的
-//!   解码半边，BSD-3-Clause/MIT，纯 Rust、无 C 依赖、
-//!   默认不开 ffi-api 避免符号冲突）；
-//! - zstd：`ruzstd`（MIT，纯 Rust RFC 8878 解码）。
+//! 明文。本 crate 用纯 Rust 库补齐：
+//! - br：解码 `brotli-decompressor`、编码同代
+//!   `brotli` 7（dropbox/rust-brotli，BSD-3-Clause/
+//!   MIT，纯 Rust、无 C 依赖、默认不开 ffi-api 避免
+//!   符号冲突；编码器依赖的 brotli-decompressor ~4.0
+//!   与解码侧同一版本，不引入第二份）；
+//! - zstd：`ruzstd`（MIT，纯 Rust RFC 8878 编解码）。
 //!   不用 `zstd` crate：它经 zstd-sys 绑 C 库，iOS 静态
 //!   链接要 cc 交叉编译 C 源码（SDK/架构配置易碎、
 //!   体积与符号面都更大），纯 Rust 直接进现有静态库。
-//! 两者都只解码不编码：改写后回写由 Swift 侧负责
-//! （未改 body 原样回写原始压缩字节；改了回写 gzip
-//! 并修正 Content-Encoding/Content-Length）。
+//! 改写后按原 Content-Encoding 重新压缩（未改 body
+//! 由 Swift 侧原样回写原始压缩字节、不耗 CPU；编码
+//! 失败/超上限回退 identity 并剥 Content-Encoding、
+//! 修正 Content-Length，均在 Swift 侧）。
 //!
 //! 内存/解压炸弹防护（隧道扩展约 50MB 上限）：
 //! - 输出硬上限：调用方给 max_decoded（与收集 cap 同
@@ -35,8 +38,24 @@
 //! - zstd 多帧拼接与 skippable frame 按 RFC 8878
 //!   流语义逐帧解码；带 dictionary ID 的帧无字典
 //!   可用，拒绝（透传）。
+//!
+//! 编码内存/CPU（同为隧道约 50MB 预算）：
+//! - 输入硬上限 MAX_ENCODE_INPUT（4MiB，与 MITM/
+//!   明文 HTTP 收集 cap 同口径；脚本把 body 膨胀到
+//!   超限时回退 identity，不为编码再堆一份大缓冲）。
+//! - 输出上限由调用方给（Swift 侧为明文 +1/16 +
+//!   4KiB：压缩后膨胀超过此界不如 identity 省流量，
+//!   直接判失败回退），本 crate 再钳到输入 + 输入/8
+//!   + 64KiB 硬顶；br 经有界 writer 边写边拦（编码器
+//!   内部缓冲不随输出无界增长），zstd 输出由块结构
+//!   保证 ≤ 输入 + 帧/块头（不可压缩块存 raw），
+//!   产出后按上限校验。
+//! - 参数取向省电优先于压缩率：br quality 4 /
+//!   lgwin 21（2MiB 窗口，解码方环形缓冲亦小）；
+//!   zstd ruzstd Fastest（约官方 level 1，窗口
+//!   128KiB，远低于 RFC 9659 的 8MiB 上限）。
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 /// 解码输出硬上限：调用方 cap 再大也不超过此值
 /// （隧道内存约 50MB，64MiB 已是宽松兜底，实际
@@ -45,6 +64,15 @@ pub const MAX_DECODED_HARD_CAP: usize = 64 * 1024 * 1024;
 
 /// zstd 窗口上限（RFC 9659 HTTP zstd 上限 8MiB）。
 pub const MAX_ZSTD_WINDOW: u64 = 8 * 1024 * 1024;
+
+/// 编码输入硬上限：与 MITM/明文 HTTP body 收集 cap
+/// （4MiB）同口径，超限不编码（调用方回退 identity）。
+pub const MAX_ENCODE_INPUT: usize = 4 * 1024 * 1024;
+
+/// br 编码参数：quality 4（省 CPU/电量，压缩率已
+/// 接近中档）、lgwin 21（2MiB 窗口）。
+const BROTLI_QUALITY: u32 = 4;
+const BROTLI_LGWIN: u32 = 21;
 
 fn effective_max(max_decoded: usize) -> Option<usize> {
     if max_decoded == 0 {
@@ -277,6 +305,90 @@ fn zstd_frame_header(input: &[u8]) -> Option<ZstdFrameHeader> {
     })
 }
 
+/// 编码输出有效上限：调用方上限再钳到输入 + 输入/8
+/// + 64KiB 硬顶（压缩膨胀超过此界不如 identity）。
+/// max_encoded 为 0 或输入超 MAX_ENCODE_INPUT 返回 None。
+fn effective_encode_max(input_len: usize, max_encoded: usize) -> Option<usize> {
+    if max_encoded == 0 || input_len > MAX_ENCODE_INPUT {
+        return None;
+    }
+    let hard = input_len + input_len / 8 + 64 * 1024;
+    Some(max_encoded.min(hard))
+}
+
+/// 有界输出 writer：写入将超 cap 时置 overflow 并报错，
+/// 编码器据此停下（br 的 into_inner 吞错误，靠
+/// overflow 标记判定失败）。
+struct CappedWriter {
+    buf: Vec<u8>,
+    cap: usize,
+    overflow: bool,
+}
+
+impl Write for CappedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.cap.saturating_sub(self.buf.len()) {
+            self.overflow = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "encoded output exceeds cap",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Brotli 编码：成功返回压缩字节（空输入返回空流
+/// 标记），输入/输出超限或编码失败返回 None
+/// （调用方回退 identity 并剥 Content-Encoding）。
+pub fn encode_brotli(input: &[u8], max_encoded: usize) -> Option<Vec<u8>> {
+    let cap = effective_encode_max(input.len(), max_encoded)?;
+    let reserve = cap.min(input.len() / 2 + 1024);
+    let writer = CappedWriter {
+        buf: Vec::with_capacity(reserve),
+        cap,
+        overflow: false,
+    };
+    // buffer_size 为编码器输出缓冲（32KiB）；窗口
+    // lgwin 21 的环形缓冲与哈希表由编码器内部分配，
+    // 量级数 MiB 内，输入 cap 已封顶总占用。
+    let mut encoder = brotli::CompressorWriter::new(
+        writer,
+        32 * 1024,
+        BROTLI_QUALITY,
+        BROTLI_LGWIN,
+    );
+    encoder.write_all(input).ok()?;
+    let writer = encoder.into_inner();
+    if writer.overflow || writer.buf.len() > cap {
+        return None;
+    }
+    Some(writer.buf)
+}
+
+/// zstd 编码（ruzstd Fastest，窗口 128KiB）：成功
+/// 返回单帧压缩字节，输入/输出超限返回 None。
+/// ruzstd 的 compress 对写错误 unwrap，故不用有界
+/// writer 拦（会 panic，虽被 FFI catch_unwind 兜住
+/// 也不优雅）；其输出由块结构封顶（每 128KiB 块
+/// 压缩后不小于 raw 时存 raw），总长 ≤ 输入 +
+/// 帧/块头，产出后按 cap 校验即可，内存有界。
+pub fn encode_zstd(input: &[u8], max_encoded: usize) -> Option<Vec<u8>> {
+    let cap = effective_encode_max(input.len(), max_encoded)?;
+    let out = ruzstd::encoding::compress_to_vec(
+        input,
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    if out.len() > cap {
+        return None;
+    }
+    Some(out)
+}
+
 /// C FFI：Swift 侧 Core/HTTPContentCoding.swift 以
 /// @_silgen_name 直接声明（与 sc_proto_* 同模式，
 /// 不依赖 bridging header）。符号随静态库无条件
@@ -366,7 +478,59 @@ pub mod ffi {
         }
     }
 
-    /// 释放 orbit_coding_decode 返回的 buffer。
+    /// 按原编码重新压缩改写后的 body。*ok=1 成功
+    /// （返回压缩字节）；*ok=0 失败/输入超 4MiB/
+    /// 输出超 max_encoded（返回空 buffer，调用方
+    /// 回退 identity 并剥 Content-Encoding）。成功
+    /// buffer 须用 orbit_coding_buffer_free 释放。
+    /// 空输入（len=0，data 可为空）编码为空流。
+    #[no_mangle]
+    pub extern "C" fn orbit_coding_encode(
+        coding: i32,
+        data: *const u8,
+        len: usize,
+        max_encoded: usize,
+        ok: *mut i32,
+    ) -> OrbitCodingBuffer {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if ok.is_null() || (data.is_null() && len > 0) {
+                return None;
+            }
+            // SAFETY: 调用方（Swift）保证 data/len
+            // 指向有效字节且调用期间不释放；len=0
+            // 时不解引用 data。
+            let input: &[u8] = if len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(data, len) }
+            };
+            match coding {
+                ORBIT_CODING_BROTLI => {
+                    super::encode_brotli(input, max_encoded)
+                }
+                ORBIT_CODING_ZSTD => {
+                    super::encode_zstd(input, max_encoded)
+                }
+                _ => None,
+            }
+        }));
+        let encoded = match result {
+            Ok(v) => v,
+            Err(_) => None,
+        };
+        if !ok.is_null() {
+            // SAFETY: 调用方保证 ok 指向可写 i32。
+            unsafe {
+                *ok = if encoded.is_some() { 1 } else { 0 };
+            }
+        }
+        match encoded {
+            Some(v) => OrbitCodingBuffer::from_vec(v),
+            None => OrbitCodingBuffer::empty(),
+        }
+    }
+
+    /// 释放 orbit_coding_decode/encode 返回的 buffer。
     #[no_mangle]
     pub extern "C" fn orbit_coding_buffer_free(buf: OrbitCodingBuffer) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -612,4 +776,151 @@ mod tests {
         assert_eq!(buf.len, 0);
         orbit_coding_buffer_free(buf);
     }
+    fn pseudo_random(len: usize) -> Vec<u8> {
+        // xorshift64：确定性不可压缩样本（无外部依赖）。
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect()
+    }
+
+    fn encode_cap(input: &[u8]) -> usize {
+        // 与 Swift 侧同口径：明文 +1/16 +4KiB。
+        input.len() + input.len() / 16 + 4096
+    }
+
+    #[test]
+    fn encode_round_trip_both_codings() {
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0xAB],
+            b"hello orbit".to_vec(),
+            plain(),
+            // 跨 zstd 128KiB 块 / br metablock 的多块样本。
+            "orbit mitm rewrite ".repeat(20_000).into_bytes(),
+            vec![0u8; 300_000],
+            pseudo_random(100_000),
+        ];
+        for input in &cases {
+            let cap = encode_cap(input);
+            let br = encode_brotli(input, cap)
+                .expect("br 编码应成功");
+            assert!(br.len() <= cap);
+            assert_eq!(
+                decode_brotli(&br, MAX_ENCODE_INPUT),
+                Some(input.clone()),
+                "br 往返不一致 len={}",
+                input.len()
+            );
+            // lgwin 21：窗口位不超过 21（小输入编码器
+            // 可能自动收缩窗口，只断言上限）。
+            assert!(brotli_window_bits(&br).unwrap() <= 21);
+            let zst = encode_zstd(input, cap)
+                .expect("zstd 编码应成功");
+            assert!(zst.len() <= cap);
+            assert_eq!(
+                decode_zstd(&zst, MAX_ENCODE_INPUT),
+                Some(input.clone()),
+                "zstd 往返不一致 len={}",
+                input.len()
+            );
+            // 帧头窗口 ≤128KiB（Fastest 匹配器窗口），
+            // 远低于 RFC 9659 上限。
+            let header = zstd_frame_header(&zst).unwrap();
+            assert!(header.window_size <= 128 * 1024);
+        }
+        // 可压缩样本确实压小（非 stored 冒充）。
+        let text = plain();
+        assert!(encode_brotli(&text, encode_cap(&text)).unwrap().len()
+            < text.len() / 4);
+        assert!(encode_zstd(&text, encode_cap(&text)).unwrap().len()
+            < text.len() / 4);
+    }
+
+    #[test]
+    fn encode_caps_and_fallback() {
+        let input = pseudo_random(64 * 1024);
+        // 输出 cap 过小（不可压缩数据压不进一半）：
+        // 两编码都判失败，调用方回退 identity。
+        assert_eq!(encode_brotli(&input, input.len() / 2), None);
+        assert_eq!(encode_zstd(&input, input.len() / 2), None);
+        // max_encoded=0 失败；调用方给 usize::MAX 也被
+        // 硬顶钳住不溢出且能编码。
+        assert_eq!(encode_brotli(&input, 0), None);
+        assert_eq!(encode_zstd(&input, 0), None);
+        assert!(encode_brotli(&input, usize::MAX).is_some());
+        assert!(encode_zstd(&input, usize::MAX).is_some());
+        // 输入超 4MiB 硬上限：不编码（回退 identity）。
+        let big = vec![b'x'; MAX_ENCODE_INPUT + 1];
+        assert_eq!(encode_brotli(&big, usize::MAX), None);
+        assert_eq!(encode_zstd(&big, usize::MAX), None);
+        // 恰好 4MiB 可压缩输入可编码并往返。
+        let at_cap = vec![b'x'; MAX_ENCODE_INPUT];
+        let cap = encode_cap(&at_cap);
+        for encoded in [
+            encode_brotli(&at_cap, cap),
+            encode_zstd(&at_cap, cap),
+        ] {
+            let encoded = encoded.expect("4MiB 应可编码");
+            assert!(encoded.len() < 64 * 1024);
+        }
+    }
+
+    #[test]
+    fn ffi_encode_and_free() {
+        let input = plain();
+        for coding in [ORBIT_CODING_BROTLI, ORBIT_CODING_ZSTD] {
+            let mut ok: i32 = -1;
+            let buf = orbit_coding_encode(
+                coding,
+                input.as_ptr(),
+                input.len(),
+                encode_cap(&input),
+                &mut ok,
+            );
+            assert_eq!(ok, 1);
+            let encoded =
+                unsafe { std::slice::from_raw_parts(buf.ptr, buf.len) }
+                    .to_vec();
+            orbit_coding_buffer_free(buf);
+            let decoded = if coding == ORBIT_CODING_BROTLI {
+                decode_brotli(&encoded, 1 << 20)
+            } else {
+                decode_zstd(&encoded, 1 << 20)
+            };
+            assert_eq!(decoded, Some(input.clone()));
+        }
+        // 未知 coding / cap 过小：ok=0、空 buffer。
+        for (coding, cap) in [(99, 1 << 20), (ORBIT_CODING_BROTLI, 8)] {
+            let mut ok: i32 = -1;
+            let buf = orbit_coding_encode(
+                coding,
+                input.as_ptr(),
+                input.len(),
+                cap,
+                &mut ok,
+            );
+            assert_eq!(ok, 0);
+            assert!(buf.ptr.is_null() && buf.len == 0);
+            orbit_coding_buffer_free(buf);
+        }
+        // 空输入（data 为空指针）：编码为空流，解回空。
+        let mut ok: i32 = -1;
+        let buf = orbit_coding_encode(
+            ORBIT_CODING_ZSTD,
+            std::ptr::null(),
+            0,
+            4096,
+            &mut ok,
+        );
+        assert_eq!(ok, 1);
+        assert!(buf.len > 0);
+        orbit_coding_buffer_free(buf);
+    }
+
 }

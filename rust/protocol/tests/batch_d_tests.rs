@@ -1020,6 +1020,267 @@ async fn tailscale_engine_loopback_derp_only() {
     );
 }
 
+
+/// Tailscale 作 underlying-proxy 前置：TCP 链式经
+/// 共享引擎（假控制面+DERP+假 peer，MagicDNS 寻址）
+/// 回显两次 + UDP 中继回显 + 配置无效失败带「前置」。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tailscale_as_underlying_proxy_loopback() {
+    let derp_port = spawn_fake_derp().await;
+    let engine_node_private = key(62);
+    let peer_node_private = key(64);
+    let peer_disco_private = key(65);
+    let (control_port, _registers) = spawn_fake_control(
+        derp_port,
+        public_from_private(&engine_node_private),
+        public_from_private(&peer_node_private),
+        public_from_private(&peer_disco_private),
+    )
+    .await;
+    let peer_identity = Identity {
+        machine_private: key(66),
+        node_private: peer_node_private,
+        disco_private: peer_disco_private,
+    };
+    let derp_node = DerpNodeInfo {
+        name: "1a".into(),
+        host_name: "127.0.0.1".into(),
+        cert_name: String::new(),
+        ipv4: String::new(),
+        ipv6: String::new(),
+        stun_port: 0,
+        stun_only: false,
+        derp_port,
+        insecure_for_tests: true,
+        force_http: true,
+    };
+    let (peer_derp_tx, mut peer_derp_rx) =
+        connect_derp(&derp_node, &peer_identity, true, false)
+            .await
+            .unwrap();
+    let engine_node_public =
+        public_from_private(&engine_node_private);
+    tokio::spawn(async move {
+        let mut crypto = PeerCrypto::new(
+            peer_node_private,
+            engine_node_public,
+            [0u8; 32],
+            None,
+        );
+        let mut stack = WgStack::new(
+            Some("100.64.0.2".parse().unwrap()),
+            None,
+            1280,
+        );
+        stack.listen_tcp(80).unwrap();
+        loop {
+            let event = tokio::time::timeout(
+                Duration::from_millis(50),
+                peer_derp_rx.recv(),
+            )
+            .await;
+            if let Ok(Some(DerpEvent::Packet { src_key: src, packet })) =
+                event
+            {
+                if is_disco_packet(&packet) {
+                    if let Ok((sender, DiscoMessage::Ping { txid, .. })) =
+                        disco_decode(&peer_disco_private, &packet)
+                    {
+                        let pong = disco_encode(
+                            &peer_disco_private,
+                            &sender,
+                            &DiscoMessage::Pong {
+                                txid,
+                                addr: "127.3.3.40:1".parse().unwrap(),
+                            },
+                        );
+                        let _ = peer_derp_tx
+                            .send(DerpSend { dst_key: src, packet: pong })
+                            .await;
+                    }
+                } else if packet.first() == Some(&1) {
+                    if let Ok(response) =
+                        crypto.handle_initiation(&packet)
+                    {
+                        let _ = peer_derp_tx
+                            .send(DerpSend { dst_key: src, packet: response })
+                            .await;
+                    }
+                } else if packet.first() == Some(&4) {
+                    if let Ok(mut inner) =
+                        crypto.decrypt_transport(&packet)
+                    {
+                        // 内层 UDP：src/dst 地址与端口互换
+                        // 原样回显（校验和因交换不变）。
+                        let is_udp = inner.len() >= 28
+                            && inner[0] >> 4 == 4
+                            && inner[9] == 17;
+                        if is_udp {
+                            let ihl = (inner[0] & 0x0f) as usize * 4;
+                            if inner.len() >= ihl + 8 {
+                                inner.swap(12, 16);
+                                inner.swap(13, 17);
+                                inner.swap(14, 18);
+                                inner.swap(15, 19);
+                                inner.swap(ihl, ihl + 2);
+                                inner.swap(ihl + 1, ihl + 3);
+                                if let Ok(sealed) =
+                                    crypto.encrypt_transport(&inner)
+                                {
+                                    let _ = peer_derp_tx
+                                        .send(DerpSend {
+                                            dst_key: engine_node_public,
+                                            packet: sealed,
+                                        })
+                                        .await;
+                                }
+                                continue;
+                            }
+                        }
+                        if !inner.is_empty() {
+                            stack.input_packet(inner);
+                        }
+                    }
+                }
+            }
+            let (packets, events) = stack.poll();
+            for event in events {
+                if let StackEvent::TcpData { id, data } = event {
+                    stack.send_tcp(id, &data);
+                }
+            }
+            let (packets2, _) = stack.poll();
+            for inner in packets.into_iter().chain(packets2) {
+                if let Ok(sealed) =
+                    crypto.encrypt_transport(&inner)
+                {
+                    let _ = peer_derp_tx
+                        .send(DerpSend { dst_key: engine_node_public, packet: sealed })
+                        .await;
+                }
+            }
+        }
+    });
+
+    let ts_json = json!({
+        "protocol": "tailscale",
+        "auth_key": "tskey-auth-test-placeholder",
+        "control_url": format!("http://127.0.0.1:{control_port}"),
+        "hostname": "front-node",
+        "derp_only": true,
+        "machine_key": hex_key(61),
+        "node_key": hex_key(62),
+        "disco_key": hex_key(63),
+    })
+    .to_string();
+    // TCP 链式回显两次（共享引擎：第二次不重新注册）。
+    for payload in [b"via ts 1".as_slice(), b"via ts 2".as_slice()] {
+        let main_cfg = NodeConfig::parse(&format!(
+            r#"{{"protocol":"ss","host":"peer.example.ts.net","port":80,
+            "password":"x","ss_method":"aes-128-gcm",
+            "underlying":{ts_json}}}"#
+        ))
+        .unwrap();
+        let mut stream = orbit_protocol::chain::dial_tcp(
+            &main_cfg,
+            "peer.example.ts.net",
+            80,
+        )
+        .await
+        .unwrap();
+        stream.write_all(payload).await.unwrap();
+        let mut buf = vec![0u8; payload.len()];
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            stream.read_exact(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf, payload);
+        drop(stream);
+    }
+    // UDP 中继回显（重发保活防首包排队过期）。
+    let ts_cfg = NodeConfig::parse(&ts_json).unwrap();
+    let target: SocketAddr = "100.64.0.2:5353".parse().unwrap();
+    let socket =
+        orbit_protocol::chain::open_udp_relay_socket(&ts_cfg, target)
+            .await
+            .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut buf = [0u8; 2048];
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "TS 前置 UDP 回显超时"
+        );
+        socket
+            .try_send(&quinn::udp::Transmit {
+                destination: target,
+                ecn: None,
+                contents: b"udp via ts",
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+        let mut meta = [quinn::udp::RecvMeta::default()];
+        let received = tokio::time::timeout(
+            Duration::from_millis(500),
+            async {
+                loop {
+                    let mut bufs =
+                        [std::io::IoSliceMut::new(&mut buf)];
+                    match socket.poll_recv(
+                        &mut std::task::Context::from_waker(
+                            futures::task::noop_waker_ref(),
+                        ),
+                        &mut bufs,
+                        &mut meta,
+                    ) {
+                        std::task::Poll::Ready(Ok(n)) => {
+                            return (n, meta[0]);
+                        }
+                        std::task::Poll::Ready(Err(e)) => panic!("{e}"),
+                        std::task::Poll::Pending => {
+                            tokio::time::sleep(
+                                Duration::from_millis(10),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        if let Ok((n, meta)) = received {
+            assert_eq!(n, 1);
+            assert_eq!(meta.addr, target);
+            assert_eq!(&buf[..meta.len], b"udp via ts");
+            break;
+        }
+    }
+    drop(socket);
+
+    // 配置无效（control_url 非法）：失败带「前置 Tailscale」。
+    let mut bad_ts = ts_cfg.clone();
+    bad_ts.control_url = "ftp://x".into();
+    let mut main_cfg = NodeConfig::parse(
+        r#"{"protocol":"ss","host":"peer.example.ts.net","port":80,
+        "password":"x","ss_method":"aes-128-gcm"}"#,
+    )
+    .unwrap();
+    main_cfg.underlying = Some(Box::new(bad_ts));
+    let err = orbit_protocol::chain::dial_tcp(
+        &main_cfg,
+        "peer.example.ts.net",
+        80,
+    )
+    .await
+    .err()
+    .expect("control_url 非法应失败");
+    assert!(err.contains("前置 Tailscale"), "{err}");
+}
+
 // MARK: - TrustTunnel 假 endpoint
 
 fn test_cert() -> (

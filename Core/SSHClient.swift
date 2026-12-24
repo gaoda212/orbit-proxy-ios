@@ -492,16 +492,33 @@ final class SSHStream: ByteStream, @unchecked Sendable {
 
     func send(_ data: Data) async throws {
         var offset = 0
+        // 窗口等待退避 5ms→50ms、总等待超 30s 判
+        // 失败（此前固定 10ms 轮询且无超时，对端永不
+        // 补窗时 100 次/秒空转唤醒且任务悬挂）。
+        var backoffMs: UInt64 = 5
+        var waitedMs: UInt64 = 0
         while offset < data.count {
             lock.lock()
             let window = Int(remoteWindow)
             lock.unlock()
+            // 不以 finished 判发送关闭：那是通道
+            // EOF 半关闭，本地仍可继续发送。
             if window <= 0 {
                 // 远端窗口为 0 时等待 window adjust，
                 // 不越窗发送（旧实现 max(1,window) 违规）。
-                try await Task.sleep(nanoseconds: 10_000_000)
+                if waitedMs >= 30_000 {
+                    throw Upstream.UpstreamError
+                        .handshakeFailed(
+                            "SSH 等待远端窗口超时")
+                }
+                try await Task.sleep(
+                    nanoseconds: backoffMs * 1_000_000)
+                waitedMs += backoffMs
+                backoffMs = min(backoffMs * 2, 50)
                 continue
             }
+            backoffMs = 5
+            waitedMs = 0
             let size = min(data.count - offset,
                            Int(remoteMaxPacket), window)
             var packet = Data([94]) // channel data

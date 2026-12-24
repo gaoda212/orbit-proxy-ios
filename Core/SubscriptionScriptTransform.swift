@@ -22,7 +22,7 @@ public struct SubscriptionScriptResult: Sendable {
 /// 订阅 JS 脚本转换（Sub-Store operator 式），与
 /// SubscriptionTransform 的声明式过滤/重命名并存：
 /// 声明式先行，JS 拿到过滤后的节点列表做最后一道
-/// 转换。脚本契约（同步，不支持 Promise/异步）：
+/// 转换。脚本契约（同步与异步/Promise 均可）：
 /// - 输入：全局 $nodes 为节点对象数组，字段
 ///   name/type/server/port/username/password/options
 ///   （type 为 ProxyNode.Kind rawValue，如 ss/trojan；
@@ -34,12 +34,22 @@ public struct SubscriptionScriptResult: Sendable {
 ///   或给 $result 赋节点数组；或直接原地改 $nodes。
 ///   输出字段同输入，type 也认 kind、server 也认
 ///   host，hy2 等协议别名与声明式子集同口径。
+/// - 异步：transform/operator 可为 async 函数或
+///   返回 Promise，$result 也可赋 Promise；执行器在
+///   JSC 内等待 Promise 落定（微任务泵 + 定时器回调
+///   串行进 JS），落定值按同步输出同样校验。
+///   Promise reject/抛错/超时未落定都按失败保留
+///   转换前节点。setTimeout/clearTimeout 可用
+///   （await new Promise(r => setTimeout(r, ms))
+///   式等待），延迟钳到剩余时限、待触发数封顶。
 /// - console.log/warn/error 可用，输出进运行日志。
 ///
 /// 沙箱与上限（参考 ScriptEngine 的 JSC 口径）：
 /// - 每次运行新建裸 JSContext，只注入 $nodes/$group/
-///   console：无网络、无文件、无定时器、无
-///   $httpClient/$persistentStore 等 Surge API。
+///   console/setTimeout/clearTimeout：无网络、无
+///   文件、无 $httpClient/$persistentStore 等
+///   Surge API（Sub-Store 的网络类 operator 仍
+///   不可用，异步只解决本地计算/等待）。
 /// - 源码上限 maxSourceBytes；输入/输出 JSON 上限
 ///   maxJSONBytes（隧道扩展收紧，守约 50MB 内存）；
 ///   节点数上限 maxNodes；console 行数/行长封顶；
@@ -47,9 +57,11 @@ public struct SubscriptionScriptResult: Sendable {
 ///   options 键值封顶），无效项跳过并记日志，
 ///   全部无效视为失败。返回空数组是合法的
 ///   「全部过滤」，不算失败。
-/// - 超时：evaluateScript 在专用队列跑，调用方等
-///   timeout（默认 2 秒、最高 5 秒）后按失败返回
-///   转换前节点。JSC 公开 API 无硬中断/堆内存上限
+/// - 超时：evaluateScript 在专用队列跑，异步等待
+///   与同步执行共用同一时限（默认 2 秒、最高 5 秒）；
+///   Promise 未在时限内落定按失败返回转换前节点，
+///   待触发定时器一并取消。JSC 公开 API 无硬中断/
+///   堆内存上限
 ///   （与 ScriptEngine 同限制）：死循环脚本的队列
 ///   会继续占 CPU/内存，故并行上限与 ScriptEngine
 ///   一致为 2 个会话，名额占满时新转换直接失败
@@ -155,7 +167,8 @@ public enum SubscriptionScriptTransform {
         queue.async {
             let result = SubscriptionScriptTransform.execute(
                 source: source, inputJSON: inputJSON,
-                groupName: groupName, fallback: nodes)
+                groupName: groupName, fallback: nodes,
+                timeout: limit)
             box.store(result)
             SubscriptionScriptTransform.stateLock.lock()
             SubscriptionScriptTransform.activeSessions -= 1
@@ -287,10 +300,115 @@ public enum SubscriptionScriptTransform {
 
     // MARK: - JSC 执行（专用队列上）
 
+    /// 待触发 setTimeout 上限（防脚本刷定时器
+    /// 占内存；超限的新定时器直接丢弃并记日志）。
+    static let maxPendingTimers = 64
+
+    /// JS 串行门：evaluateScript、微任务泵、定时器
+    /// 回调、读结果全部经此锁进 JSContext——JSC
+    /// 上下文非线程安全，定时器在别的队列触发时
+    /// 也必须串行。console/LogBox 自带锁，不经此门
+    /// （否则 JS 内 console 与持锁求值自死锁）。
+    private final class JSExecutionGate:
+        @unchecked Sendable {
+        let lock = NSLock()
+        private let stateLock = NSLock()
+        private var exception: String?
+        private var finished = false
+
+        func recordException(_ message: String) {
+            stateLock.lock()
+            if exception == nil { exception = message }
+            stateLock.unlock()
+        }
+        var exceptionMessage: String? {
+            stateLock.lock(); defer { stateLock.unlock() }
+            return exception
+        }
+        /// 标记执行结束：之后触发的定时器回调直接
+        /// 返回，不再触碰已释放的 JSContext。
+        func markFinished() {
+            stateLock.lock(); finished = true
+            stateLock.unlock()
+        }
+        var isFinished: Bool {
+            stateLock.lock(); defer { stateLock.unlock() }
+            return finished
+        }
+    }
+
+    /// setTimeout/clearTimeout 宿主：回调经 gate
+    /// 串行进 JS；延迟钳到 [0, 剩余时限]，待触发
+    /// 数封顶。execute 结束时 cancelAll。
+    private final class TimerHost: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextID = 1
+        private var workItems: [Int: DispatchWorkItem] = [:]
+        private let queue = DispatchQueue(
+            label: "orbit.subscription-script.timer",
+            qos: .userInitiated)
+
+        func schedule(delayMs: Double, deadline: Date,
+                      gate: JSExecutionGate,
+                      context: JSContext,
+                      callback: JSValue,
+                      arguments: [JSValue],
+                      logs: LogBox) -> Int {
+            lock.lock()
+            guard workItems.count
+                    < SubscriptionScriptTransform
+                        .maxPendingTimers else {
+                lock.unlock()
+                logs.append("setTimeout 待触发数超过上限，"
+                            + "已丢弃")
+                return 0
+            }
+            let id = nextID
+            nextID += 1
+            let remaining = max(
+                0, deadline.timeIntervalSinceNow)
+            let delay = min(max(delayMs, 0) / 1000,
+                            remaining)
+            let item = DispatchWorkItem { [weak self] in
+                self?.lock.lock()
+                self?.workItems.removeValue(forKey: id)
+                self?.lock.unlock()
+                guard !gate.isFinished else { return }
+                gate.lock.lock()
+                if !gate.isFinished {
+                    callback.call(withArguments: arguments)
+                }
+                gate.lock.unlock()
+                _ = context  // 回调执行期间保活上下文
+            }
+            workItems[id] = item
+            lock.unlock()
+            queue.asyncAfter(
+                deadline: .now() + delay, execute: item)
+            return id
+        }
+
+        func cancel(id: Int) {
+            lock.lock()
+            let item = workItems.removeValue(forKey: id)
+            lock.unlock()
+            item?.cancel()
+        }
+
+        func cancelAll() {
+            lock.lock()
+            let items = Array(workItems.values)
+            workItems.removeAll()
+            lock.unlock()
+            items.forEach { $0.cancel() }
+        }
+    }
+
     private static func execute(source: String,
                                 inputJSON: String,
                                 groupName: String,
-                                fallback: [ProxyNode])
+                                fallback: [ProxyNode],
+                                timeout: TimeInterval)
         -> SubscriptionScriptResult {
         let logs = LogBox()
         func failure(_ message: String)
@@ -302,41 +420,107 @@ public enum SubscriptionScriptTransform {
         guard let context = JSContext() else {
             return failure("JSContext 创建失败，已保留转换前节点")
         }
+        // 内部截止略早于调用方等待时限，超时结论
+        // 由本函数给出（带原因），而非调用方笼统超时。
+        let deadline = Date().addingTimeInterval(
+            max(0.05, timeout - 0.05))
+        let gate = JSExecutionGate()
+        let timers = TimerHost()
+        defer {
+            gate.markFinished()
+            timers.cancelAll()
+        }
         context.name = "Orbit-SubscriptionTransform"
-        var exceptionMessage: String?
         context.exceptionHandler = { _, exception in
-            exceptionMessage = exception?.toString()
-                ?? "未知 JS 异常"
+            gate.recordException(
+                exception?.toString() ?? "未知 JS 异常")
         }
         context.setObject(inputJSON,
                           forKeyedSubscript: "__orbitInputJSON" as NSString)
         context.setObject(groupName,
                           forKeyedSubscript: "__orbitGroup" as NSString)
         injectConsole(into: context, logs: logs)
+        injectTimers(into: context, timers: timers,
+                     gate: gate, deadline: deadline,
+                     logs: logs)
+        gate.lock.lock()
         context.evaluateScript("""
             var $nodes = JSON.parse(__orbitInputJSON);
             var $result;
             var $group = __orbitGroup;
             var __orbitFinishJSON;
+            var __orbitError;
+            var __orbitSettled = false;
+            var __orbitPump = function () { return 0; };
             """)
-        if let exceptionMessage {
+        gate.lock.unlock()
+        if let exceptionMessage = gate.exceptionMessage {
             return failure("JS 沙箱初始化失败：\(exceptionMessage)")
         }
         // 用户源码与收尾同脚本求值：const/let 声明的
         // transform/operator 在收尾段 typeof 可见。
-        // __orbitFinishJSON 已在引导段 var 声明，
-        // 用户脚本 "use strict" 时赋值也不报错。
+        // __orbit* 已在引导段 var 声明，用户脚本
+        // "use strict" 时赋值也不报错。收尾段把输出
+        // 包进 Promise.resolve().then：同步值、async
+        // 函数、$result Promise 统一在落定时写
+        // __orbitFinishJSON/__orbitError 并置 settled。
+        gate.lock.lock()
         context.evaluateScript(
             source + finishSuffix,
             withSourceURL: URL(
                 string: "subscription-transform://\(groupName)"))
-        if let exceptionMessage {
+        gate.lock.unlock()
+        if let exceptionMessage = gate.exceptionMessage {
             return failure(
                 "JS 异常：\(String(exceptionMessage.prefix(512)))")
         }
-        guard let outputJSON = context
+        // 等待落定：每轮经 gate 调一次空函数泵微任务
+        // （宿主→JS 调用返回时 JSC 排空 Promise 微
+        // 任务队列）；setTimeout 回调在定时器队列经
+        // 同一 gate 进 JS。同步脚本首轮即 settled，
+        // 不额外等待。轮询间隔 2ms，截止有界。
+        var settled = false
+        while true {
+            gate.lock.lock()
+            settled = context
+                .objectForKeyedSubscript("__orbitSettled")?
+                .toBool() ?? false
+            if !settled {
+                context.objectForKeyedSubscript(
+                    "__orbitPump")?.call(withArguments: [])
+                settled = context
+                    .objectForKeyedSubscript(
+                        "__orbitSettled")?.toBool() ?? false
+            }
+            gate.lock.unlock()
+            if settled { break }
+            if Date() >= deadline { break }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        if let exceptionMessage = gate.exceptionMessage {
+            return failure(
+                "JS 异常：\(String(exceptionMessage.prefix(512)))")
+        }
+        guard settled else {
+            return failure(
+                "JS 异步脚本超时（\(trimmedSeconds(timeout)) 秒）"
+                + "未落定，已保留转换前节点")
+        }
+        gate.lock.lock()
+        let scriptError = context
+            .objectForKeyedSubscript("__orbitError")
+        let errorText = (scriptError?.isUndefined == false
+            && scriptError?.isNull == false)
+            ? scriptError?.toString() : nil
+        let outputJSON = context
             .objectForKeyedSubscript("__orbitFinishJSON")?
-            .toString(), !outputJSON.isEmpty else {
+            .toString()
+        gate.lock.unlock()
+        if let errorText, !errorText.isEmpty {
+            return failure(
+                "JS 异常：\(String(errorText.prefix(512)))")
+        }
+        guard let outputJSON, !outputJSON.isEmpty else {
             return failure("JS 脚本无输出，已保留转换前节点")
         }
         guard outputJSON.utf8.count <= maxJSONBytes else {
@@ -346,37 +530,83 @@ public enum SubscriptionScriptTransform {
                            logs: logs)
     }
 
+    /// 收尾段：取输出（函数返回值/$result/$nodes），
+    /// Promise.resolve 包裹后等落定再校验序列化。
+    /// 同步抛错与 Promise reject 统一写 __orbitError。
     private static let finishSuffix = """
 
-        ;__orbitFinishJSON = (function () {
-          var fn = (typeof transform !== "undefined") ? transform
-            : ((typeof operator !== "undefined") ? operator
-               : undefined);
+        ;(function () {
+          function fail(e) {
+            __orbitError = String(
+              (e && e.message) ? e.message : e);
+            __orbitSettled = true;
+          }
           var out;
-          if (fn !== undefined) {
-            if (typeof fn !== "function") {
-              throw new Error("transform/operator 不是函数");
+          try {
+            var fn = (typeof transform !== "undefined")
+              ? transform
+              : ((typeof operator !== "undefined")
+                 ? operator : undefined);
+            if (fn !== undefined) {
+              if (typeof fn !== "function") {
+                throw new Error(
+                  "transform/operator 不是函数");
+              }
+              out = fn($nodes);
+            } else if ($result !== undefined) {
+              out = $result;
+            } else {
+              out = $nodes;
             }
-            out = fn($nodes);
-            if (out === undefined) { out = $nodes; }
-          } else if ($result !== undefined) {
-            out = $result;
-          } else {
-            out = $nodes;
-          }
-          if (out && typeof out.then === "function") {
-            throw new Error(
-              "不支持异步脚本（Promise），请同步返回节点数组");
-          }
-          if (!Array.isArray(out)) {
-            throw new Error("脚本输出不是节点数组");
-          }
-          if (out.length > \(maxNodes)) {
-            throw new Error("脚本输出节点数超过 \(maxNodes)");
-          }
-          return JSON.stringify(out);
+          } catch (e) { fail(e); return; }
+          Promise.resolve(out).then(function (value) {
+            try {
+              if (value === undefined) { value = $nodes; }
+              if (!Array.isArray(value)) {
+                throw new Error("脚本输出不是节点数组");
+              }
+              if (value.length > \(maxNodes)) {
+                throw new Error(
+                  "脚本输出节点数超过 \(maxNodes)");
+              }
+              __orbitFinishJSON = JSON.stringify(value);
+            } catch (e) { fail(e); return; }
+            __orbitSettled = true;
+          }, fail);
         })();
         """
+
+    private static func injectTimers(
+        into context: JSContext, timers: TimerHost,
+        gate: JSExecutionGate, deadline: Date,
+        logs: LogBox) {
+        // 与 ScriptEngine 同口径：无参块 + currentArguments
+        // 取变参（回调/延迟/额外参数），不靠形参绑定。
+        let setTimeoutBlock: @convention(block) () -> Int = {
+            let args = (JSContext.currentArguments()
+                as? [JSValue]) ?? []
+            guard let callback = args.first,
+                  callback.isObject else { return 0 }
+            let rawDelay = args.indices.contains(1)
+                && args[1].isNumber
+                ? args[1].toDouble() : 0
+            let extra = args.count > 2
+                ? Array(args.dropFirst(2)) : []
+            return timers.schedule(
+                delayMs: rawDelay.isFinite ? rawDelay : 0,
+                deadline: deadline, gate: gate,
+                context: context, callback: callback,
+                arguments: extra, logs: logs)
+        }
+        context.setObject(setTimeoutBlock,
+                          forKeyedSubscript: "setTimeout" as NSString)
+        let clearTimeoutBlock:
+            @convention(block) (Int) -> Void = { id in
+            timers.cancel(id: id)
+        }
+        context.setObject(clearTimeoutBlock,
+                          forKeyedSubscript: "clearTimeout" as NSString)
+    }
 
     private static func injectConsole(into context: JSContext,
                                       logs: LogBox) {

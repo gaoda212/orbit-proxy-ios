@@ -37,6 +37,10 @@ public enum LocalAPI {
     public struct Context: @unchecked Sendable {
         public var dnsFlush: (() -> Void)?
         public var dnsStats: (() -> [String: Any])?
+        /// DNS 缓存条目明细（limit -> 条目列表），
+        /// /v1/dns/cache 用；无隧道上下文时 503。
+        public var dnsCacheEntries:
+            ((_ limit: Int) -> [DNSCacheEntryInfo])?
         public var reloadProfile: (() -> Void)?
         public var testPolicyGroup: ((String) -> Bool)?
         public var testPolicy: ((String) -> Bool)?
@@ -679,6 +683,19 @@ public enum LocalAPI {
                 json["cache"] = stats
             }
             return .init(status: 200, json: json)
+        case ("GET", "/v1/dns/cache"):
+            guard let entriesProvider = effectiveContext?
+                .dnsCacheEntries else {
+                return tunnelUnavailable("DNS 缓存明细")
+            }
+            let limit = min(max(
+                Int(query["limit"] ?? "") ?? 200, 1), 500)
+            let entries = entriesProvider(limit)
+            return .init(status: 200, json: [
+                "entries": entries.map(\.jsonObject),
+                "count": entries.count,
+                "limit": limit,
+            ])
         case ("POST", "/v1/dns/flush"):
             guard let flush = effectiveContext?.dnsFlush else {
                 return tunnelUnavailable("DNS 缓存刷新")

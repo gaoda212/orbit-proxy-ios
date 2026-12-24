@@ -75,16 +75,21 @@ ring = "0.17"
 # 实现，Apache-2.0/MIT）；只用验证面，关默认 getrandom/pkcs8
 # 减体积。许可证见 README。
 ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
-# MITM br/zstd 解码（content-coding crate，解码-only，
-# 改写回写 gzip/identity 在 Swift 侧）：纯 Rust、无 C
-# 依赖，直接进同一静态库。br 用 brotli-decompressor
-# （BSD-3-Clause/MIT，只取 std 面、不开 ffi-api 避免
-# 与系统/其它 brotli 的 C 符号冲突）；zstd 用 ruzstd
-# （MIT，纯 Rust RFC 8878 解码，关默认 hash 特性省
-# twox-hash 依赖）。不用 zstd crate：经 zstd-sys 绑
-# C 库，iOS 静态链接需 cc 交叉编译 C 源码、体积与
-# 符号面更大。窗口/输出上限防护见 content-coding。
+# MITM br/zstd 编解码（content-coding crate）：纯
+# Rust、无 C 依赖，直接进同一静态库。br 解码用
+# brotli-decompressor、编码用同代 brotli 7（其
+# brotli-decompressor 依赖 ~4.0，与解码侧同一版本，
+# 不引入第二份；BSD-3-Clause/MIT，只取 std 面、
+# 不开 ffi-api 避免与系统/其它 brotli 的 C 符号
+# 冲突；alloc-stdlib/alloc-no-stdlib 为其纯 Rust
+# 分配器依赖）。zstd 用 ruzstd（MIT，纯 Rust
+# RFC 8878 编解码，关默认 hash 特性省 twox-hash
+# 依赖；编码走其 Fastest 级、窗口 128KiB）。不用
+# zstd crate：经 zstd-sys 绑 C 库，iOS 静态链接需
+# cc 交叉编译 C 源码、体积与符号面更大。窗口/
+# 输入输出上限防护见 content-coding。
 brotli-decompressor = { version = "4", default-features = false, features = ["std"] }
+brotli = { version = "7", default-features = false, features = ["std"] }
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 
 # iOS 扩展内存/体积取向：opt-level=s + fat LTO + 单 codegen-unit +

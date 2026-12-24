@@ -399,7 +399,8 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
         }
     }
     // underlying-proxy：WG 数据报经前置 UDP 中继面
-    // （socks5/ss/ssr/WARP，direct 为接口绑定直连）；
+    // （socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/
+    // WireGuard/Tailscale，direct 为接口绑定直连）；
     // 其余前置无 UDP 中继面，明确报错，不静默直连。
     if let Some(underlying) = &cfg.underlying {
         use crate::config::ProtocolKind;
@@ -409,10 +410,14 @@ pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
                 | ProtocolKind::Ss
                 | ProtocolKind::Ssr
                 | ProtocolKind::Direct
-        ) && !underlying.is_warp()
-        {
+                | ProtocolKind::Masque
+                | ProtocolKind::Hysteria2
+                | ProtocolKind::Tuic
+                | ProtocolKind::Wireguard
+                | ProtocolKind::Tailscale
+        ) {
             return Err(format!(
-                "wireguard underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/WARP 前置），不静默直连",
+                "wireguard underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/WireGuard/Tailscale 前置），不静默直连",
                 underlying.protocol
             ));
         }
@@ -2017,8 +2022,8 @@ impl WgEngine {
         let addr =
             resolve_host(&host, port, self.cfg.prefer_ipv6).await?;
         // underlying-proxy：经前置 UDP 中继面发往 peer
-        // endpoint（socks5/ss/ssr/direct，校验已拦截其余
-        // 前置）；中继建立失败明确返回错误，不回退直连。
+        // endpoint（校验已拦截无中继面前置）；中继建立
+        // 失败明确返回错误，不回退直连。
         // bind_ip 接口绑定语义在中继路径不适用（出口由
         // 前置决定；direct 前置的 bind_* 在 chain 内处理）。
         if let Some(underlying) = self.cfg.underlying.clone() {
@@ -4501,6 +4506,11 @@ mod underlying_tests {
             ProtocolKind::Ss,
             ProtocolKind::Ssr,
             ProtocolKind::Direct,
+            ProtocolKind::Masque,
+            ProtocolKind::Hysteria2,
+            ProtocolKind::Tuic,
+            ProtocolKind::Wireguard,
+            ProtocolKind::Tailscale,
         ] {
             let mut cfg =
                 base_cfg(&client_private, &server_public, endpoint);
@@ -4520,10 +4530,6 @@ mod underlying_tests {
             ProtocolKind::Vless,
             ProtocolKind::Trojan,
             ProtocolKind::Vmess,
-            ProtocolKind::Hysteria2,
-            ProtocolKind::Tuic,
-            ProtocolKind::Wireguard,
-            ProtocolKind::Tailscale,
             ProtocolKind::Shadowquic,
         ] {
             let mut cfg =
@@ -4954,4 +4960,260 @@ mod underlying_tests {
             }
         }
     }
+    /// 假 WG 对端（栈回显版）：握手应答 + 内层 TCP
+    /// echo（WgStack listen 80）+ 内层 UDP 原样回显
+    /// （src/dst 互换合成回复包）。
+    async fn spawn_fake_peer_stack(
+        server_private: [u8; 32],
+        client_public: [u8; 32],
+    ) -> SocketAddr {
+        let socket =
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut crypto = PeerCrypto::new(
+                server_private,
+                client_public,
+                [0u8; 32],
+                None,
+            );
+            let mut stack = WgStack::new(
+                Some("10.0.0.1".parse().unwrap()),
+                None,
+                1280,
+            );
+            stack.listen_tcp(80).unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut connected = false;
+            loop {
+                let received = tokio::time::timeout(
+                    Duration::from_millis(20),
+                    socket.recv_from(&mut buf),
+                )
+                .await;
+                if let Ok(Ok((n, src))) = received {
+                    if !connected {
+                        if socket.connect(src).await.is_err() {
+                            return;
+                        }
+                        connected = true;
+                    }
+                    match buf[0] {
+                        MSG_INITIATION => {
+                            if let Ok(resp) =
+                                crypto.handle_initiation(&buf[..n])
+                            {
+                                let _ = socket.send(&resp).await;
+                            }
+                        }
+                        MSG_TRANSPORT => {
+                            if let Ok(packet) =
+                                crypto.decrypt_transport(&buf[..n])
+                            {
+                                if let UdpParse::Parsed(parsed) =
+                                    parse_udp_packet(&packet)
+                                {
+                                    let reply = build_udp_ip_packet(
+                                        parsed.dst,
+                                        parsed.dst_port,
+                                        parsed.src,
+                                        parsed.src_port,
+                                        parsed.payload,
+                                    );
+                                    if let Ok(msg) =
+                                        crypto.encrypt_transport(&reply)
+                                    {
+                                        let _ =
+                                            socket.send(&msg).await;
+                                    }
+                                } else if !packet.is_empty() {
+                                    stack.input_packet(packet);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let (packets, events) = stack.poll();
+                for event in events {
+                    match event {
+                        StackEvent::TcpData { id, data } => {
+                            stack.send_tcp(id, &data);
+                        }
+                        StackEvent::TcpClosed { id } => {
+                            stack.close_write_tcp(id);
+                        }
+                        _ => {}
+                    }
+                }
+                let (packets2, _) = stack.poll();
+                if connected {
+                    for inner in packets.into_iter().chain(packets2) {
+                        if let Ok(sealed) =
+                            crypto.encrypt_transport(&inner)
+                        {
+                            let _ = socket.send(&sealed).await;
+                        }
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    /// WireGuard 作 underlying-proxy 前置：TCP 链式
+    /// 建连回显（第二次复用共享引擎）+ UDP 中继回显
+    /// + 配置无效失败原因带「前置 WireGuard」。
+    #[tokio::test]
+    async fn wireguard_as_underlying_proxy_tcp_and_udp_loopback() {
+        let client_private = random_key();
+        let client_public = public_from_private(&client_private);
+        let server_private = random_key();
+        let server_public = public_from_private(&server_private);
+        let server_addr =
+            spawn_fake_peer_stack(server_private, client_public).await;
+        let wg_cfg =
+            base_cfg(&client_private, &server_public, server_addr);
+
+        // TCP 链式：主节点 underlying=WG，dial 到内层
+        // 10.0.0.1:80 回显两次（共享引擎/会话）。
+        for payload in [b"via wg 1".as_slice(), b"via wg 2".as_slice()] {
+            let mut main_cfg = NodeConfig::default();
+            main_cfg.protocol = ProtocolKind::Ss;
+            main_cfg.host = "10.0.0.1".into();
+            main_cfg.port = 80;
+            main_cfg.underlying = Some(Box::new(wg_cfg.clone()));
+            let mut stream =
+                crate::chain::dial_tcp(&main_cfg, "10.0.0.1", 80)
+                    .await
+                    .unwrap();
+            stream.write_all(payload).await.unwrap();
+            let mut buf = vec![0u8; payload.len()];
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                stream.read_exact(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf, payload);
+            drop(stream);
+        }
+
+        // UDP 中继 socket 回显（握手已建立，首包即达；
+        // 仍重发保活防 UDP 丢包抖动）。
+        let target: SocketAddr = "10.0.0.1:5353".parse().unwrap();
+        let socket =
+            crate::chain::open_udp_relay_socket(&wg_cfg, target)
+                .await
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut buf = [0u8; 2048];
+        loop {
+            assert!(Instant::now() < deadline, "WG 前置 UDP 回显超时");
+            socket
+                .try_send(&quinn::udp::Transmit {
+                    destination: target,
+                    ecn: None,
+                    contents: b"udp via wg",
+                    segment_size: None,
+                    src_ip: None,
+                })
+                .unwrap();
+            let mut meta = [quinn::udp::RecvMeta::default()];
+            let received = tokio::time::timeout(
+                Duration::from_millis(500),
+                async {
+                    loop {
+                        let mut bufs =
+                            [std::io::IoSliceMut::new(&mut buf)];
+                        match socket.poll_recv(
+                            &mut std::task::Context::from_waker(
+                                futures::task::noop_waker_ref(),
+                            ),
+                            &mut bufs,
+                            &mut meta,
+                        ) {
+                            std::task::Poll::Ready(Ok(n)) => {
+                                return (n, meta[0]);
+                            }
+                            std::task::Poll::Ready(Err(e)) => {
+                                panic!("{e}")
+                            }
+                            std::task::Poll::Pending => {
+                                tokio::time::sleep(
+                                    Duration::from_millis(10),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+            if let Ok((n, meta)) = received {
+                assert_eq!(n, 1);
+                assert_eq!(meta.addr, target);
+                assert_eq!(&buf[..meta.len], b"udp via wg");
+                break;
+            }
+        }
+        drop(socket);
+
+        // 配置无效（私钥非法）：失败原因带「前置」。
+        let mut bad_wg = wg_cfg.clone();
+        bad_wg.private_key = "not-a-key".into();
+        let mut main_cfg = NodeConfig::default();
+        main_cfg.protocol = ProtocolKind::Ss;
+        main_cfg.host = "10.0.0.1".into();
+        main_cfg.port = 80;
+        main_cfg.underlying = Some(Box::new(bad_wg));
+        let err = crate::chain::dial_tcp(&main_cfg, "10.0.0.1", 80)
+            .await
+            .err()
+            .expect("私钥非法应失败");
+        assert!(err.contains("前置 WireGuard"), "{err}");
+    }
+
+    /// 嵌套链：ss 主节点 -> WG 前置 -> socks5 前置 ->
+    /// 假 WG 对端。WG 引擎数据报经 socks5 UDP 中继，
+    /// 内层 TCP 回显全程走两级前置。
+    #[tokio::test]
+    async fn nested_wg_front_over_socks5_loopback() {
+        let client_private = random_key();
+        let client_public = public_from_private(&client_private);
+        let server_private = random_key();
+        let server_public = public_from_private(&server_private);
+        let server_addr =
+            spawn_fake_peer_stack(server_private, client_public).await;
+        let (proxy_port, seen_dest) = spawn_fake_socks5().await;
+        let mut wg_cfg =
+            base_cfg(&client_private, &server_public, server_addr);
+        let mut via = NodeConfig::default();
+        via.protocol = ProtocolKind::Socks5;
+        via.host = "127.0.0.1".into();
+        via.port = proxy_port;
+        wg_cfg.underlying = Some(Box::new(via));
+        let mut main_cfg = NodeConfig::default();
+        main_cfg.protocol = ProtocolKind::Ss;
+        main_cfg.host = "10.0.0.1".into();
+        main_cfg.port = 80;
+        main_cfg.underlying = Some(Box::new(wg_cfg));
+        let mut stream =
+            crate::chain::dial_tcp(&main_cfg, "10.0.0.1", 80)
+                .await
+                .unwrap();
+        stream.write_all(b"nested wg").await.unwrap();
+        let mut buf = [0u8; 9];
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            stream.read_exact(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf, b"nested wg");
+        assert_eq!(*seen_dest.lock().unwrap(), Some(server_addr));
+    }
+
 }

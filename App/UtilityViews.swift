@@ -13,12 +13,13 @@ import Network
 // MARK: - DNS 缓存
 
 /// DNS 缓存页：隧道实时计数（LocalAPI /v1/dns 的
-/// cache 字段）+ 清空（/v1/dns/flush 真清隧道缓存）+
-/// 最近解析记录（来源含 cache 命中）。缓存条目本身
-/// 隧道未逐条暴露，页内如实标注，不编造条目列表。
+/// cache 字段）+ 条目明细（/v1/dns/cache：域名/
+/// 记录/剩余 TTL/来源）+ 清空（/v1/dns/flush 真清
+/// 隧道缓存）+ 最近解析记录（来源含 cache 命中）。
 struct DNSCacheView: View {
     @EnvironmentObject var vpn: VPNManager
     @State private var stats: [String: Int]?
+    @State private var entries: [DNSCacheEntryInfo] = []
     @State private var records: [DNSResolutionRecord] = []
     @State private var message: String?
     @State private var flushing = false
@@ -64,9 +65,65 @@ struct DNSCacheView: View {
                                    systemImage: "tray.full.fill",
                                    tint: .teal)
             } footer: {
-                Text("计数来自运行中隧道；清空会同时清响应缓存"
-                     + "与域名解析缓存，Fake-IP 映射保留。"
-                     + "缓存条目不逐条暴露，下方为最近解析记录。")
+                Text("计数与条目来自运行中隧道；清空会同时清"
+                     + "响应缓存与域名解析缓存，Fake-IP "
+                     + "映射保留。条目按剩余 TTL 升序，"
+                     + "最多显示 200 条。")
+            }
+            Section {
+                if entries.isEmpty {
+                    Text(vpn.isOn
+                         ? "暂无缓存条目（解析后出现）"
+                         : "隧道未连接，无条目")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(entries) { entry in
+                        VStack(alignment: .leading,
+                               spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(entry.domain)
+                                    .font(.subheadline
+                                        .weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(entry.queryType)
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.teal)
+                                Spacer()
+                                Text("TTL \(entry.remainingTTL)s")
+                                    .font(.caption
+                                        .monospacedDigit())
+                                    .foregroundStyle(
+                                        entry.remainingTTL < 30
+                                            ? .orange
+                                            : .secondary)
+                            }
+                            Text(entry.records.isEmpty
+                                 ? "无答案记录（NODATA）"
+                                 : entry.records
+                                     .joined(separator: ", "))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Text("来源 \(entrySourceName(entry))"
+                                 + (entry.upstream.map {
+                                     " · \($0)" } ?? "")
+                                 + " · 原 TTL "
+                                 + "\(entry.originalTTL)s")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            } header: {
+                OrbitSectionHeader(
+                    title: "缓存条目",
+                    systemImage: "list.bullet.rectangle",
+                    count: entries.isEmpty
+                        ? nil : entries.count,
+                    tint: .teal)
             }
             Section {
                 if records.isEmpty {
@@ -147,6 +204,15 @@ struct DNSCacheView: View {
         }
     }
 
+    private func entrySourceName(
+        _ entry: DNSCacheEntryInfo) -> String {
+        guard let source = DNSResolutionSource(
+            rawValue: entry.source) else {
+            return entry.source
+        }
+        return sourceName(source)
+    }
+
     @MainActor
     private func refresh() async {
         let loaded = await Task.detached(priority: .utility) {
@@ -155,28 +221,50 @@ struct DNSCacheView: View {
         if loaded != records { records = loaded }
         guard vpn.isOn else {
             stats = nil
+            entries = []
             return
         }
         do {
             let response = try await LocalAPIRPC.call(
                 method: "GET", path: "/v1/dns", timeout: 2)
-            guard response.status == 200,
-                  let cache = response.json["cache"]
-                      as? [String: Any] else {
-                stats = nil
-                return
-            }
-            var parsed: [String: Int] = [:]
-            for (key, value) in cache {
-                if let number = value as? NSNumber {
-                    parsed[key] = number.intValue
+            if response.status == 200,
+               let cache = response.json["cache"]
+                   as? [String: Any] {
+                var parsed: [String: Int] = [:]
+                for (key, value) in cache {
+                    if let number = value as? NSNumber {
+                        parsed[key] = number.intValue
+                    }
                 }
+                stats = parsed.isEmpty ? nil : parsed
+            } else {
+                stats = nil
             }
-            stats = parsed.isEmpty ? nil : parsed
         } catch LocalAPIRPC.RPCError.busy {
             return
         } catch {
             stats = nil
+        }
+        // 条目明细（独立拉取，计数失败不挡条目）。
+        do {
+            let response = try await LocalAPIRPC.call(
+                method: "GET",
+                path: "/v1/dns/cache?limit=200",
+                timeout: 2)
+            if response.status == 200,
+               let raw = response.json["entries"]
+                   as? [[String: Any]] {
+                let parsed = raw.compactMap {
+                    DNSCacheEntryInfo(json: $0)
+                }
+                if parsed != entries { entries = parsed }
+            } else {
+                entries = []
+            }
+        } catch LocalAPIRPC.RPCError.busy {
+            return
+        } catch {
+            entries = []
         }
     }
 
@@ -771,7 +859,7 @@ struct TerminalView: View {
 
 /// 已保存的 HTTP 抓包会话列表：保存当前请求记录
 /// 快照、查看、删除。会话含 body 预览（与请求记录
-/// 同口径），分享/导出不在此页（详情页可逐条看）。
+/// 同口径），详情页可逐条看并导出 HAR（脱敏）。
 struct HTTPCaptureSessionsView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var traffic: TrafficState
@@ -869,6 +957,8 @@ struct HTTPCaptureSessionsView: View {
 struct HTTPCaptureSessionDetailView: View {
     let session: HTTPCaptureSession
     @State private var detailRecord: TrafficRecord?
+    @State private var harURL: URL?
+    @State private var harMessage: String?
 
     var body: some View {
         List {
@@ -883,6 +973,44 @@ struct HTTPCaptureSessionDetailView: View {
                 LabeledContent("流量",
                                value: formatBytes(
                                    session.totalBytes))
+            }
+            Section {
+                Button {
+                    exportHAR()
+                } label: {
+                    Label("导出 HAR 文件",
+                          systemImage:
+                            "square.and.arrow.up.on.square")
+                }
+                .disabled(session.records.isEmpty)
+                if let harURL {
+                    ShareLink(item: harURL) {
+                        Label("分享 HAR 文件",
+                              systemImage:
+                                "doc.badge.arrow.up")
+                    }
+                    LabeledContent("文件",
+                                   value: harURL
+                                       .lastPathComponent)
+                        .font(.footnote)
+                }
+                if let harMessage {
+                    Text(harMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                OrbitSectionHeader(title: "HAR 导出",
+                                   systemImage:
+                                     "doc.text.magnifyingglass",
+                                   tint: .teal)
+            } footer: {
+                Text("HAR 1.2，Chrome DevTools / Charles "
+                     + "可打开。Authorization、Cookie、"
+                     + "API Key 等敏感头与 URL 凭据参数"
+                     + "已脱敏；body 为 4KB 预览；"
+                     + "CONNECT/隧道 TCP 连接无 HTTP "
+                     + "请求行，条目为合成占位并已标注。")
             }
             Section {
                 ForEach(session.records) { record in
@@ -904,6 +1032,22 @@ struct HTTPCaptureSessionDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(item: $detailRecord) { record in
             TrafficRecordDetailView(record: record)
+        }
+    }
+
+    private func exportHAR() {
+        if let url = HARExporter.writeHARFile(
+            session: session) {
+            harURL = url
+            harMessage = "已生成 \(session.records.count) 条"
+                + "（敏感头已脱敏），点上方分享"
+            OrbitLog.info(.system,
+                          "HAR 导出：\(session.name) "
+                          + "\(session.records.count) 条")
+        } else {
+            harURL = nil
+            harMessage = "导出失败：文件写入失败，"
+                + "见日志本"
         }
     }
 }

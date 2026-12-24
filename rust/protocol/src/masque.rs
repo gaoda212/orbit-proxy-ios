@@ -1,6 +1,8 @@
 //! MASQUE 客户端（Surge 手册 masque 策略）：
 //! - TCP：HTTP/3 CONNECT（RFC 9114）。
 //! - UDP：CONNECT-UDP（RFC 9298）扩展 CONNECT，
+//!   亦作 underlying-proxy UDP 前置（共享 H3 会话
+//!   多路 CONNECT-UDP，见文件末前置节）；
 //!   :protocol=connect-udp，路径
 //!   /.well-known/masque/udp/{host}/{port}/，
 //!   HTTP Datagram（RFC 9297）context ID 0 承载载荷。
@@ -875,7 +877,7 @@ pub async fn connect_stream(
     }
     let stream = classic_connect(
         cfg,
-        None,
+        crate::front::test_factory(),
         &authority(target_host, target_port),
         &headers,
     )
@@ -1260,6 +1262,478 @@ pub async fn run_udp(
         sink(conn_id, Event::Error(error));
     }
     sink(conn_id, Event::Closed);
+}
+
+
+// MARK: - 通用 MASQUE 作 underlying-proxy UDP 前置
+//
+// 与 WARP 前置同模型：同配置共享一条 H3 会话（懒
+// 连接、断线下次需求重拨、空闲回收），每目的地址
+// 一条 CONNECT-UDP 流（RFC 9298），HTTP Datagram
+// 按 quarter stream id 分派回程，datagram 不可用
+// 回退 capsule（RFC 9297，同 run_udp）。TCP 前置
+// 仍走 connect_stream 的 classic CONNECT（逐连接
+// 拨号，既有实现）。内存有界：会话注册表上限、
+// 目的会话上限、relay/capsule 队列有界；失败原因
+// 带「前置 masque」供 Swift 换组内成员重试。前置
+// 自身 underlying 由 dial_quic 的 UDP 中继面承接
+// （深度上限在 chain 入口校验）。
+
+const MAX_MASQUE_FRONTS: usize = 4;
+const MASQUE_FRONT_IDLE: std::time::Duration =
+    std::time::Duration::from_secs(180);
+
+type MasqueSendHalf =
+    h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+type MasqueRecvHalf =
+    h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
+
+struct MasqueFrontSession {
+    send_request: tokio::sync::Mutex<
+        h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    >,
+    conn: quinn::Connection,
+    _keepalive: H3Keepalive,
+    /// quarter stream id -> (目的, 回程发送端)。
+    routes: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                u64,
+                (
+                    std::net::SocketAddr,
+                    mpsc::Sender<(std::net::SocketAddr, Bytes)>,
+                ),
+            >,
+        >,
+    >,
+    last_used: std::sync::Mutex<std::time::Instant>,
+}
+
+impl MasqueFrontSession {
+    fn touch(&self) {
+        *self.last_used.lock().unwrap() = std::time::Instant::now();
+    }
+    fn alive(&self) -> bool {
+        self.conn.close_reason().is_none()
+    }
+}
+
+type MasqueFrontSlot =
+    Arc<tokio::sync::Mutex<Option<Arc<MasqueFrontSession>>>>;
+
+fn masque_fronts() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, MasqueFrontSlot>,
+> {
+    static FRONTS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, MasqueFrontSlot>,
+        >,
+    > = std::sync::OnceLock::new();
+    FRONTS.get_or_init(|| std::sync::Mutex::new(Default::default()))
+}
+
+pub(crate) fn clear_front_registry() {
+    masque_fronts().lock().unwrap().clear();
+}
+
+/// 取或建共享 H3 会话（同配置一条，拨号串行化在
+/// slot 锁内，多等待者共享结果）。
+async fn masque_front_session(
+    cfg: &NodeConfig,
+) -> Result<Arc<MasqueFrontSession>, String> {
+    let key = crate::front::config_key(cfg);
+    let slot = {
+        let mut fronts = masque_fronts().lock().unwrap();
+        // 顺带回收：空槽/已断开/空闲且无路由的条目。
+        fronts.retain(|_, slot| match slot.try_lock() {
+            Ok(guard) => guard.as_ref().is_some_and(|session| {
+                session.alive()
+                    && !(session.routes.lock().unwrap().is_empty()
+                        && session
+                            .last_used
+                            .lock()
+                            .unwrap()
+                            .elapsed()
+                            > MASQUE_FRONT_IDLE)
+            }),
+            Err(_) => true,
+        });
+        if !fronts.contains_key(&key)
+            && fronts.len() >= MAX_MASQUE_FRONTS
+        {
+            return Err(format!(
+                "underlying-proxy 前置 masque 会话数达上限 {MAX_MASQUE_FRONTS}（不同前置配置过多）"
+            ));
+        }
+        fronts
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::Mutex::new(None))
+            })
+            .clone()
+    };
+    let mut guard = slot.lock().await;
+    if let Some(session) = guard.as_ref() {
+        if session.alive() {
+            session.touch();
+            return Ok(session.clone());
+        }
+        *guard = None;
+    }
+    let h3 = dial_h3(cfg, crate::front::test_factory())
+        .await
+        .map_err(|e| {
+            format!("underlying-proxy 前置 masque 建连失败：{e}")
+        })?;
+    let routes: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                u64,
+                (
+                    std::net::SocketAddr,
+                    mpsc::Sender<(std::net::SocketAddr, Bytes)>,
+                ),
+            >,
+        >,
+    > = Arc::new(std::sync::Mutex::new(Default::default()));
+    // Datagram 回程分派：quarter stream id 路由，
+    // context ID 只认 0（同 run_udp）。
+    {
+        let conn = h3.conn.clone();
+        let routes = routes.clone();
+        tokio::spawn(async move {
+            while let Ok(data) = conn.read_datagram().await {
+                let Some((quarter, used)) = decode_varint(&data)
+                else {
+                    continue;
+                };
+                let Some((context, used2)) =
+                    decode_varint(&data[used..])
+                else {
+                    continue;
+                };
+                if context != 0 {
+                    continue;
+                }
+                let route = routes
+                    .lock()
+                    .unwrap()
+                    .get(&quarter)
+                    .map(|(dest, tx)| (*dest, tx.clone()));
+                if let Some((dest, tx)) = route {
+                    // UDP 语义：回程队列满丢弃单包。
+                    let _ =
+                        tx.try_send((dest, data.slice(used + used2..)));
+                }
+            }
+        });
+    }
+    let keepalive = h3.keepalive();
+    let session = Arc::new(MasqueFrontSession {
+        send_request: tokio::sync::Mutex::new(h3.send_request),
+        conn: h3.conn.clone(),
+        _keepalive: keepalive,
+        routes,
+        last_used: std::sync::Mutex::new(std::time::Instant::now()),
+    });
+    *guard = Some(session.clone());
+    Ok(session)
+}
+
+/// 在共享会话上开一条 CONNECT-UDP 流到 dest。
+/// send_request 锁只持到响应头（新目的建立串行化，
+/// 超时有界）；数据面不持锁。
+async fn masque_connect_udp(
+    session: &Arc<MasqueFrontSession>,
+    cfg: &NodeConfig,
+    dest: std::net::SocketAddr,
+) -> Result<(u64, MasqueSendHalf, MasqueRecvHalf), String> {
+    let path =
+        crate::extra::connect_udp_path(&dest.ip().to_string(), dest.port());
+    let mut builder = http::Request::builder()
+        .method("CONNECT")
+        .uri(format!(
+            "https://{}{}",
+            authority(&cfg.host, current_port(cfg)),
+            path
+        ))
+        .header("capsule-protocol", "?1");
+    if let Some(auth) = auth_header(cfg) {
+        builder = builder.header("proxy-authorization", auth);
+    }
+    let mut request = builder.body(()).map_err(|e| {
+        format!("underlying-proxy 前置 masque 构造 CONNECT-UDP 失败：{e}")
+    })?;
+    request
+        .extensions_mut()
+        .insert(h3::ext::Protocol::CONNECT_UDP);
+    let mut send_request = session.send_request.lock().await;
+    let mut stream = tokio::time::timeout(
+        IO_TIMEOUT,
+        send_request.send_request(request),
+    )
+    .await
+    .map_err(|_| {
+        "underlying-proxy 前置 masque 发送 CONNECT-UDP 超时".to_string()
+    })?
+    .map_err(|e| {
+        format!("underlying-proxy 前置 masque 发送 CONNECT-UDP 失败：{e}")
+    })?;
+    let response =
+        tokio::time::timeout(IO_TIMEOUT, stream.recv_response())
+            .await
+            .map_err(|_| {
+                "underlying-proxy 前置 masque CONNECT-UDP 响应超时"
+                    .to_string()
+            })?
+            .map_err(|e| {
+                format!(
+                    "underlying-proxy 前置 masque CONNECT-UDP 响应失败：{e}"
+                )
+            })?;
+    if response.status().as_u16() != 200 {
+        return Err(format!(
+            "underlying-proxy 前置 masque CONNECT-UDP 被拒（HTTP {}）",
+            response.status().as_u16()
+        ));
+    }
+    let quarter_stream_id = stream.id().into_inner() / 4;
+    let (send, recv) = stream.split();
+    Ok((quarter_stream_id, send, recv))
+}
+
+/// capsule 回程任务（服务端用 capsule 而非 datagram
+/// 时）：解析有界缓冲，context 0 载荷交回程队列；
+/// cancelled 置位（会话淘汰/socket drop）后退出，
+/// 不留无界滞留任务。结束时摘路由。
+fn spawn_masque_capsule_recv(
+    session: Arc<MasqueFrontSession>,
+    quarter: u64,
+    dest: std::net::SocketAddr,
+    mut recv: MasqueRecvHalf,
+    inbound_tx: mpsc::Sender<(std::net::SocketAddr, Bytes)>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let mut capsule_buf: Vec<u8> = Vec::new();
+        loop {
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let data = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                recv.recv_data(),
+            )
+            .await;
+            let mut bytes = match data {
+                Err(_) => continue,
+                Ok(Ok(Some(bytes))) => bytes,
+                _ => break,
+            };
+            capsule_buf.extend_from_slice(
+                &bytes.copy_to_bytes(bytes.remaining()),
+            );
+            if capsule_buf.len() > 1024 * 1024 {
+                break;
+            }
+            loop {
+                let Some((kind, used)) = decode_varint(&capsule_buf)
+                else {
+                    break;
+                };
+                let Some((length, used2)) =
+                    decode_varint(&capsule_buf[used..])
+                else {
+                    break;
+                };
+                // length 为不可信 varint，先界内校验。
+                if length > (1024 * 1024) as u64 {
+                    capsule_buf.clear();
+                    break;
+                }
+                let total = used + used2 + length as usize;
+                if capsule_buf.len() < total {
+                    break;
+                }
+                let body: Vec<u8> = capsule_buf
+                    .drain(..total)
+                    .skip(used + used2)
+                    .collect();
+                if kind == 0 {
+                    if let Some((context, used3)) =
+                        decode_varint(&body)
+                    {
+                        if context == 0 {
+                            let _ = inbound_tx.try_send((
+                                dest,
+                                Bytes::copy_from_slice(&body[used3..]),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        session.routes.lock().unwrap().remove(&quarter);
+    });
+}
+
+/// 经通用 masque 前置打开 UDP 中继 socket。首个
+/// 目的 CONNECT-UDP 同步建立并上报失败，后续新
+/// 目的（port-hopping）由发送泵异步建立。
+pub(crate) async fn open_udp_relay_socket_front(
+    cfg: &NodeConfig,
+    target: std::net::SocketAddr,
+) -> Result<Arc<dyn quinn::AsyncUdpSocket>, String> {
+    if cfg.is_warp() {
+        return Err(
+            "underlying-proxy 前置 masque WARP 模式不走通用 CONNECT-UDP 中继"
+                .into(),
+        );
+    }
+    let session = masque_front_session(cfg).await?;
+    let (socket, mut out_rx, inbound_tx) =
+        crate::chain::relay_socket_pair(target);
+    // 首个目的同步建立（失败带「前置 masque」上报）。
+    let (quarter, send, recv) =
+        masque_connect_udp(&session, cfg, target).await?;
+    session.routes.lock().unwrap().insert(
+        quarter,
+        (target, inbound_tx.clone()),
+    );
+    let cancelled =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
+    spawn_masque_capsule_recv(
+        session.clone(),
+        quarter,
+        target,
+        recv,
+        inbound_tx.clone(),
+        cancelled.clone(),
+    );
+    // 发送泵：会话表泵内独占（目的 -> (quarter,
+    // send 半部, cancelled, 最近使用)）。
+    let pump_session = session.clone();
+    let pump_cfg = cfg.clone();
+    tokio::spawn(async move {
+        let mut sessions: std::collections::HashMap<
+            std::net::SocketAddr,
+            (
+                u64,
+                MasqueSendHalf,
+                Arc<std::sync::atomic::AtomicBool>,
+                std::time::Instant,
+            ),
+        > = Default::default();
+        sessions.insert(
+            target,
+            (quarter, send, cancelled, std::time::Instant::now()),
+        );
+        while let Some((dest, data)) = out_rx.recv().await {
+            if data.len() > crate::front::MAX_RELAY_DATAGRAM {
+                continue;
+            }
+            if !sessions.contains_key(&dest) {
+                if sessions.len()
+                    >= crate::front::MAX_FRONT_UDP_DESTS
+                {
+                    if let Some(old_dest) = sessions
+                        .iter()
+                        .min_by_key(|(_, (_, _, _, at))| *at)
+                        .map(|(dest, _)| *dest)
+                    {
+                        if let Some((old_quarter, _, old_cancel, _)) =
+                            sessions.remove(&old_dest)
+                        {
+                            old_cancel.store(
+                                true,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            pump_session
+                                .routes
+                                .lock()
+                                .unwrap()
+                                .remove(&old_quarter);
+                        }
+                    }
+                }
+                match masque_connect_udp(&pump_session, &pump_cfg, dest)
+                    .await
+                {
+                    Ok((quarter, send, recv)) => {
+                        pump_session.routes.lock().unwrap().insert(
+                            quarter,
+                            (dest, inbound_tx.clone()),
+                        );
+                        let cancelled = Arc::new(
+                            std::sync::atomic::AtomicBool::new(false),
+                        );
+                        spawn_masque_capsule_recv(
+                            pump_session.clone(),
+                            quarter,
+                            dest,
+                            recv,
+                            inbound_tx.clone(),
+                            cancelled.clone(),
+                        );
+                        sessions.insert(
+                            dest,
+                            (
+                                quarter,
+                                send,
+                                cancelled,
+                                std::time::Instant::now(),
+                            ),
+                        );
+                    }
+                    Err(_) => continue,
+                }
+            }
+            let (quarter, send, _, last_used) =
+                sessions.get_mut(&dest).unwrap();
+            *last_used = std::time::Instant::now();
+            let quarter = *quarter;
+            let mut datagram = Vec::with_capacity(data.len() + 16);
+            encode_varint(quarter, &mut datagram);
+            encode_varint(0, &mut datagram); // context ID 0
+            datagram.extend_from_slice(&data);
+            if pump_session
+                .conn
+                .send_datagram(Bytes::from(datagram))
+                .is_err()
+            {
+                // datagram 不可用回退 capsule（同 run_udp）。
+                let mut capsule = Vec::with_capacity(data.len() + 8);
+                encode_varint(0, &mut capsule);
+                encode_varint((data.len() + 1) as u64, &mut capsule);
+                encode_varint(0, &mut capsule);
+                capsule.extend_from_slice(&data);
+                if send.send_data(Bytes::from(capsule)).await.is_err() {
+                    // 流已死：摘会话，下包重建。
+                    if let Some((quarter, _, cancel, _)) =
+                        sessions.remove(&dest)
+                    {
+                        cancel.store(
+                            true,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                        pump_session
+                            .routes
+                            .lock()
+                            .unwrap()
+                            .remove(&quarter);
+                    }
+                }
+            }
+            pump_session.touch();
+        }
+        for (_, (quarter, _, cancel, _)) in sessions.drain() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            pump_session.routes.lock().unwrap().remove(&quarter);
+        }
+        pump_session.touch();
+    });
+    session.touch();
+    Ok(socket)
 }
 
 #[cfg(test)]

@@ -4417,8 +4417,8 @@ mod tests {
     }
 
     /// 配置校验：各主节点 underlying=WARP 放行、通用
-    /// masque 作 UDP 前置拒绝、hy2/tailscale 作前置/
-    /// 主节点拒绝、深嵌套超上限拒绝。
+    /// masque/hy2 作前置放行、shadowquic 作前置拒绝、
+    /// 深嵌套超上限拒绝。
     #[test]
     fn warp_underlying_config_validation() {
         let (_, private_b64) = generate_test_key();
@@ -4465,23 +4465,32 @@ mod tests {
         ] {
             NodeConfig::parse(&main).unwrap();
         }
-        // 通用 masque 作 QUIC 主节点 UDP 前置：拒绝。
+        // 通用 masque 作 QUIC 主节点 UDP 前置：放行
+        // （CONNECT-UDP 中继，masque.rs 前置节）。
         let generic = r#"{"protocol":"masque","host":"example.com","port":443}"#;
-        let err = NodeConfig::parse(&format!(
+        NodeConfig::parse(&format!(
             r#"{{"protocol":"hysteria2","host":"example.com","port":443,
             "password":"x","underlying":{generic}}}"#
         ))
-        .unwrap_err();
-        assert!(err.contains("underlying-proxy"), "{err}");
-        // hy2 作前置：拒绝。
-        let err = NodeConfig::parse(&format!(
+        .unwrap();
+        // hy2 作前置：放行（TCP 链式 + UDP 中继）。
+        NodeConfig::parse(&format!(
             r#"{{"protocol":"ss","host":"example.com","port":8388,
             "password":"x","ss_method":"aes-128-gcm",
             "underlying":{{"protocol":"hysteria2","host":"example.com",
             "port":443,"password":"x"}}}}"#
         ))
+        .unwrap();
+        // shadowquic 作前置：仍拒绝（JLS 无前置面）。
+        let err = NodeConfig::parse(&format!(
+            r#"{{"protocol":"ss","host":"example.com","port":8388,
+            "password":"x","ss_method":"aes-128-gcm",
+            "underlying":{{"protocol":"shadowquic","host":"example.com",
+            "port":443,"username":"u","password":"x",
+            "sni":"example.com"}}}}"#
+        ))
         .unwrap_err();
-        assert!(err.contains("underlying-proxy"), "{err}");
+        assert!(err.contains("shadowquic"), "{err}");
         // 深嵌套超上限：direct 套 6 层。
         let mut nested = warp.clone();
         for _ in 0..6 {

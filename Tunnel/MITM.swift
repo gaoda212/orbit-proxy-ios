@@ -2390,7 +2390,8 @@ final class MITMSession: @unchecked Sendable {
             var bodyConsumed = false
             // Content-Encoding 解码状态：Body Rewrite/
             // 脚本看明文，发送前回写（gzip/deflate 按
-            // 原编码，br/zstd 未改原样、改了转 gzip；
+            // 原编码，br/zstd 未改原样、改了按原编码重压
+            // （失败回退 identity 剥头）；
             // 解不了透传并提示一次）。
             var requestDecoded: HTTPContentCoding.Decoded?
             let bodyRewriteRequest = bodyEngine.matches(

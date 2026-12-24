@@ -1447,6 +1447,329 @@ public enum TroubleshootCatalog {
     }
 }
 
+// MARK: - 症状排查动态诊断
+//
+// 在静态目录之上结合当前状态给针对性结论：VPN 开关/
+// 状态/最近错误、活动连接数、最近请求失败（按策略/
+// DNS/REJECT 聚合）、运行日志错误、App 内存、配置
+// 节点与问题数。纯函数（快照入、结论出），UI 只负责
+// 采集快照；取不到的数据用 nil 表示「未知」，诊断
+// 不把未知当异常、也不编造。
+
+/// 当前状态快照（UI 采集；records/logErrors 已由
+/// 调用方封顶，诊断内部再钳一层防大输入）。
+public struct TroubleshootSnapshot: Equatable, Sendable {
+    public var vpnOn: Bool
+    public var vpnStatusText: String
+    public var vpnLastError: String?
+    /// 活动连接数；nil = 隧道无响应/未查询（未知）。
+    public var activeConnections: Int?
+    /// 最近请求记录（任意顺序，内部按时间取近窗）。
+    public var recentRecords: [TrafficRecord]
+    /// 最近运行日志错误/警告消息（最新在前）。
+    public var recentLogErrors: [String]
+    /// App 进程 phys_footprint（MB）；隧道占用未知
+    /// 时只标注 App 口径，不冒充隧道内存。
+    public var appMemoryMB: Double
+    public var profileNodeCount: Int
+    public var profileIssueCount: Int
+
+    public init(vpnOn: Bool, vpnStatusText: String,
+                vpnLastError: String? = nil,
+                activeConnections: Int? = nil,
+                recentRecords: [TrafficRecord] = [],
+                recentLogErrors: [String] = [],
+                appMemoryMB: Double = 0,
+                profileNodeCount: Int = 0,
+                profileIssueCount: Int = 0) {
+        self.vpnOn = vpnOn
+        self.vpnStatusText = vpnStatusText
+        self.vpnLastError = vpnLastError
+        self.activeConnections = activeConnections
+        self.recentRecords = Array(
+            recentRecords.prefix(200))
+        self.recentLogErrors = Array(
+            recentLogErrors.prefix(20).map {
+                String($0.prefix(256))
+            })
+        self.appMemoryMB = appMemoryMB
+        self.profileNodeCount = profileNodeCount
+        self.profileIssueCount = profileIssueCount
+    }
+}
+
+public struct TroubleshootFinding: Identifiable,
+    Equatable, Sendable {
+    public enum Severity: String, Sendable {
+        case ok, info, warning, critical
+    }
+    public let id: String
+    public let severity: Severity
+    public let title: String
+    public let detail: String
+    /// 下一步去哪查（工具页内路径）。
+    public let actionHint: String
+    /// 关联的静态目录条目 id（排序/徽标用）。
+    public let entryID: String?
+
+    public init(id: String, severity: Severity,
+                title: String, detail: String,
+                actionHint: String,
+                entryID: String? = nil) {
+        self.id = id
+        self.severity = severity
+        self.title = title
+        self.detail = detail
+        self.actionHint = actionHint
+        self.entryID = entryID
+    }
+}
+
+public enum TroubleshootDiagnoser {
+    /// 近窗：只看最近 15 分钟的请求记录判失败率，
+    /// 旧失败不污染当前结论。
+    public static let recentWindow: TimeInterval = 15 * 60
+
+    public static func diagnose(
+        _ snapshot: TroubleshootSnapshot,
+        now: Date = Date()) -> [TroubleshootFinding] {
+        var findings: [TroubleshootFinding] = []
+        let recent = snapshot.recentRecords.filter {
+            now.timeIntervalSince($0.time) <= recentWindow
+                && $0.time <= now.addingTimeInterval(60)
+        }
+        let failures = recent.filter(\.failed)
+
+        // 配置面：没节点开什么都连不上，先说清。
+        if snapshot.profileNodeCount == 0 {
+            findings.append(.init(
+                id: "no-nodes", severity: .critical,
+                title: "当前配置没有可用节点",
+                detail: "配置里节点数为 0，开启 VPN 也"
+                    + "没有出站可用。先导入订阅或添加节点。",
+                actionHint: "配置页添加/导入节点",
+                entryID: "no-connect"))
+        } else if snapshot.profileIssueCount > 0 {
+            findings.append(.init(
+                id: "profile-issues", severity: .warning,
+                title: "配置有 \(snapshot.profileIssueCount) 个问题",
+                detail: "配置校验未通过的问题可能让部分"
+                    + "规则/节点不生效，先修配置再排查网络。",
+                actionHint: "配置页查看问题列表",
+                entryID: "no-connect"))
+        }
+
+        // VPN 开关与连接状态。
+        if !snapshot.vpnOn {
+            if let error = snapshot.vpnLastError,
+               !error.isEmpty {
+                findings.append(.init(
+                    id: "vpn-failed", severity: .critical,
+                    title: "VPN 未连接，最近一次启动失败",
+                    detail: error,
+                    actionHint: "工具 → 日志本导出运行日志；"
+                        + "工具 → 网络诊断",
+                    entryID: "no-connect"))
+            } else {
+                findings.append(.init(
+                    id: "vpn-off", severity: .info,
+                    title: "VPN 当前未开启（\(snapshot.vpnStatusText)）",
+                    detail: "先打开首页开关再排查；若开了"
+                        + "立刻断开，回来这里看失败原因。",
+                    actionHint: "首页打开连接开关",
+                    entryID: "no-connect"))
+            }
+        } else if let active = snapshot.activeConnections {
+            if active > 0 {
+                findings.append(.init(
+                    id: "vpn-active", severity: .ok,
+                    title: "隧道在工作：\(active) 条活动连接",
+                    detail: "VPN 已连接且有真实连接在跑，"
+                        + "问题更可能在单个 App/节点/DNS。",
+                    actionHint: "工具 → 最近请求看单条走向",
+                    entryID: "one-app"))
+            } else if recent.isEmpty {
+                findings.append(.init(
+                    id: "vpn-idle", severity: .warning,
+                    title: "已连接但没有活动连接、最近也无请求",
+                    detail: "打开一个网页/App 产生流量后"
+                        + "再看；仍无请求说明流量没进隧道"
+                        + "（系统代理/按需连接/配置未生效）。",
+                    actionHint: "工具 → 实时统计看逐包速率；"
+                        + "工具 → 网络诊断",
+                    entryID: "no-connect"))
+            } else {
+                findings.append(.init(
+                    id: "vpn-no-active", severity: .info,
+                    title: "已连接，当前无活动连接",
+                    detail: "最近 \(recent.count) 条请求已"
+                        + "结束，空闲时无活动连接正常。",
+                    actionHint: "工具 → 最近请求",
+                    entryID: nil))
+            }
+        } else {
+            findings.append(.init(
+                id: "vpn-unknown-active", severity: .warning,
+                title: "VPN 显示已开启，但隧道无响应",
+                detail: "活动连接查询未得到隧道回复，"
+                    + "扩展可能已停止或被系统回收。"
+                    + "关开一次开关，仍无响应导出日志。",
+                actionHint: "工具 → 日志本；关开连接开关",
+                entryID: "no-connect"))
+        }
+
+        // 最近失败聚合：整体失败率 + 单策略集中。
+        if failures.count >= 3, !recent.isEmpty {
+            let rate = Double(failures.count)
+                / Double(recent.count)
+            if rate >= 0.5 {
+                let topPolicy = mostCommon(
+                    failures.map(\.policy))
+                findings.append(.init(
+                    id: "failure-rate",
+                    severity: rate >= 0.8
+                        ? .critical : .warning,
+                    title: "最近请求失败率 "
+                        + "\(Int(rate * 100))%"
+                        + "（\(failures.count)/\(recent.count)）",
+                    detail: topPolicy.map { policy in
+                        "失败最集中在策略「\(policy)」"
+                            + "（\(failures.filter { $0.policy == policy }.count) 条）"
+                            + "，先换该组节点测速验证。"
+                    } ?? "失败分散在多条策略，"
+                        + "先查本地网络与 DNS。",
+                    actionHint: "策略页测速换节点；"
+                        + "工具 → 最近请求看失败原因",
+                    entryID: "node-slow"))
+            }
+        } else if let latest = failures.max(by: {
+            $0.time < $1.time
+        }), snapshot.vpnOn {
+            findings.append(.init(
+                id: "latest-failure", severity: .info,
+                title: "最近一次失败：\(latest.host)",
+                detail: latest.failureReason
+                    ?? "走 \(latest.policy) 失败"
+                        + "（\(latest.rule)）",
+                actionHint: "工具 → 最近请求点开该条",
+                entryID: "one-app"))
+        }
+
+        // DNS 失败单独成条（端口 53 记录）。
+        let dnsRecords = recent.filter { $0.port == 53 }
+        let dnsFailures = dnsRecords.filter(\.failed)
+        if dnsFailures.count >= 3 {
+            findings.append(.init(
+                id: "dns-failures", severity: .warning,
+                title: "DNS 解析失败 \(dnsFailures.count) 次",
+                detail: "最近 \(dnsRecords.count) 次解析"
+                    + "里 \(dnsFailures.count) 次失败，"
+                    + "网页打开慢/打不开多半在此。"
+                    + "清缓存后仍失败换 DNS 服务器。",
+                actionHint: "工具 → DNS 缓存清空；"
+                    + "工具 → 零配置工具箱测 DNS",
+                entryID: "dns"))
+        }
+
+        // REJECT 命中：某 App 不通常见原因。
+        let rejects = recent.filter {
+            $0.policy.uppercased().contains("REJECT")
+                || ($0.outboundKind ?? "") == "reject"
+        }
+        if rejects.count >= 3 {
+            findings.append(.init(
+                id: "reject-hits", severity: .info,
+                title: "最近 \(rejects.count) 条请求被规则拦截",
+                detail: "如某个 App 不通而其他正常，"
+                    + "多半命中广告/拦截规则；"
+                    + "在最近请求里确认后加临时规则放行。",
+                actionHint: "工具 → 最近请求；工具 → 临时规则",
+                entryID: "one-app"))
+        }
+
+        // 日志错误：只报条数与最新一条，不堆全文。
+        if let first = snapshot.recentLogErrors.first {
+            findings.append(.init(
+                id: "log-errors",
+                severity: snapshot.recentLogErrors.count >= 5
+                    ? .warning : .info,
+                title: "运行日志最近有 "
+                    + "\(snapshot.recentLogErrors.count) 条"
+                    + "警告/错误",
+                detail: "最新：\(first)",
+                actionHint: "工具 → 日志本导出发给开发者",
+                entryID: "no-connect"))
+        }
+
+        // 内存（App 口径，如实标注）。
+        if snapshot.appMemoryMB > 40 {
+            findings.append(.init(
+                id: "memory-high", severity: .warning,
+                title: String(
+                    format: "App 内存 %.0fMB 偏高",
+                    snapshot.appMemoryMB),
+                detail: "这是 App 进程占用（非隧道）；"
+                    + "隧道扩展上限约 50MB，"
+                    + "若连接频繁被杀，关抓包/脚本后观察。",
+                actionHint: "工具 → 实时统计关抓包；"
+                    + "工具 → 日志本看内存日志",
+                entryID: "battery"))
+        }
+
+        if findings.allSatisfy({ $0.severity == .ok
+            || $0.severity == .info }) {
+            findings.append(.init(
+                id: "all-clear", severity: .ok,
+                title: "未发现明显异常",
+                detail: "当前状态面（开关/活动连接/最近"
+                    + "失败/日志/内存）无针对性问题；"
+                    + "按下方症状目录逐项查。",
+                actionHint: "下方按症状查",
+                entryID: nil))
+        }
+
+        // 严重在前；同级保持产生顺序（稳定排序）。
+        let rank: [TroubleshootFinding.Severity: Int] = [
+            .critical: 0, .warning: 1, .info: 2, .ok: 3,
+        ]
+        return findings.enumerated().sorted {
+            let left = rank[$0.element.severity] ?? 9
+            let right = rank[$1.element.severity] ?? 9
+            return left != right
+                ? left < right
+                : $0.offset < $1.offset
+        }.map(\.element)
+    }
+
+    /// 与当前状态最相关的目录条目 id（结论引用顺序，
+    /// 去重），UI 据此把相关症状排前面并加徽标。
+    public static func relevantEntryIDs(
+        _ findings: [TroubleshootFinding]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for finding in findings {
+            guard let id = finding.entryID,
+                  !seen.contains(id) else { continue }
+            seen.insert(id)
+            result.append(id)
+        }
+        return result
+    }
+
+    private static func mostCommon(
+        _ values: [String]) -> String? {
+        var counts: [String: Int] = [:]
+        for value in values where !value.isEmpty {
+            counts[value, default: 0] += 1
+        }
+        return counts.max {
+            $0.value != $1.value
+                ? $0.value < $1.value
+                : $0.key > $1.key
+        }?.key
+    }
+}
+
 // MARK: - 规则评估统计
 
 public struct RuleEvalStat: Identifiable, Equatable, Sendable {

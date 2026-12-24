@@ -191,6 +191,91 @@ public enum DNSExplain {
     }
 }
 
+/// DNS 响应缓存的一条明细（LocalAPI /v1/dns/cache
+/// 暴露，工具页 DNS 缓存列表展示）。隧道进程内
+/// 缓存的快照：remainingTTL 为快照时刻剩余秒数，
+/// 展示端按刷新节奏递减理解，不逐秒跳动。
+/// records 为答案摘要（"A 1.2.3.4" 形，至多 8 条；
+/// 非地址记录只给类型名，不解 rdata）。
+public struct DNSCacheEntryInfo: Codable, Equatable,
+    Sendable, Identifiable {
+    public var domain: String
+    public var queryType: String
+    public var records: [String]
+    public var remainingTTL: Int
+    public var originalTTL: Int
+    /// 来源 rawValue（DNSResolutionSource，如
+    /// upstreamDoH）；旧条目未知时为 "upstreamPlain"。
+    public var source: String
+    /// 上游描述（host[:port]，不含凭据/query）。
+    public var upstream: String?
+    public var storedAt: Date
+
+    public var id: String {
+        "\(domain)|\(queryType)|\(source)|\(upstream ?? "")"
+    }
+
+    public init(domain: String, queryType: String,
+                records: [String], remainingTTL: Int,
+                originalTTL: Int, source: String,
+                upstream: String? = nil,
+                storedAt: Date) {
+        self.domain = String(domain.prefix(253))
+        self.queryType = String(queryType.prefix(16))
+        self.records = Array(records.prefix(8).map {
+            String($0.prefix(128))
+        })
+        self.remainingTTL = max(0, remainingTTL)
+        self.originalTTL = max(0, originalTTL)
+        self.source = String(source.prefix(32))
+        self.upstream = upstream.map {
+            String($0.prefix(128))
+        }
+        self.storedAt = storedAt
+    }
+
+    /// LocalAPI JSON 字典形（与 /v1/dns 同口径）。
+    public var jsonObject: [String: Any] {
+        var json: [String: Any] = [
+            "domain": domain,
+            "queryType": queryType,
+            "records": records,
+            "remainingTTL": remainingTTL,
+            "originalTTL": originalTTL,
+            "source": source,
+            "storedAt": storedAt.timeIntervalSince1970,
+        ]
+        if let upstream { json["upstream"] = upstream }
+        return json
+    }
+
+    /// 从 LocalAPI JSON 字典还原（App 侧解析；
+    /// 字段缺失/类型不符返回 nil，不编造）。
+    public init?(json: [String: Any]) {
+        guard let domain = json["domain"] as? String,
+              let queryType = json["queryType"] as? String
+        else { return nil }
+        let records = (json["records"] as? [Any])?
+            .compactMap { $0 as? String } ?? []
+        func intValue(_ key: String) -> Int {
+            (json[key] as? NSNumber)?.intValue ?? 0
+        }
+        let stored = (json["storedAt"] as? NSNumber)?
+            .doubleValue
+        self.init(
+            domain: domain, queryType: queryType,
+            records: records,
+            remainingTTL: intValue("remainingTTL"),
+            originalTTL: intValue("originalTTL"),
+            source: json["source"] as? String
+                ?? DNSResolutionSource.upstreamPlain.rawValue,
+            upstream: json["upstream"] as? String,
+            storedAt: stored.map {
+                Date(timeIntervalSince1970: $0)
+            } ?? Date())
+    }
+}
+
 /// DNS 解析记录环形存储（App Group，跨进程可读，
 /// 上限 500 条；Tunnel 记录、App 展示）。
 public enum DNSResolutionLog {

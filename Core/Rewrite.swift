@@ -98,16 +98,54 @@ public enum RegexSafety {
         if hasNestedQuantifier(pattern) {
             return "正则含嵌套量词（如 (a+)+），有灾难回溯风险"
         }
-        if (try? NSRegularExpression(pattern: pattern)) == nil {
+        if compile(pattern) == nil {
             return "正则语法无效"
         }
         return nil
     }
 
+    /// 编译缓存（有界 256 条、满则整体清空，与
+    /// RuleEngine/ScriptEngine 自有缓存同口径）：
+    /// URL/Header/Body Rewrite 每请求逐规则调用
+    /// compile，此前每次现编译（且 isSafe 内先编译
+    /// 一次校验、compile 再编译一次，共两遍 ICU
+    /// 编译），是 MITM 热路径的重复解析热点。
+    /// 无效 pattern 的 nil 结果同样缓存，避免坏规则
+    /// 每请求重复失败编译。NSRegularExpression 匹配
+    /// 可跨线程共享，缓存只护字典本身。
+    private static let cacheLock = NSLock()
+    private static var cache: [String: NSRegularExpression?] = [:]
+    private static let cacheLimit = 256
+
+    /// 内存压力时释放编译缓存（可再生）。
+    public static func clearCache() {
+        cacheLock.lock()
+        cache.removeAll()
+        cacheLock.unlock()
+    }
+
     /// 编译安全 pattern；不安全/无效返回 nil。
     public static func compile(_ pattern: String) -> NSRegularExpression? {
-        guard isSafe(pattern: pattern) else { return nil }
-        return try? NSRegularExpression(pattern: pattern)
+        cacheLock.lock()
+        if let cached = cache[pattern] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        let compiled: NSRegularExpression?
+        if pattern.count > maxPatternLength
+            || hasNestedQuantifier(pattern) {
+            compiled = nil
+        } else {
+            compiled = try? NSRegularExpression(pattern: pattern)
+        }
+        cacheLock.lock()
+        if cache.count >= cacheLimit {
+            cache.removeAll()
+        }
+        cache[pattern] = compiled
+        cacheLock.unlock()
+        return compiled
     }
 
     /// 在文本中搜索；文本超长直接不匹配（防长 URL 放大回溯）。

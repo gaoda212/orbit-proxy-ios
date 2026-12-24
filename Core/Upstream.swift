@@ -688,19 +688,36 @@ enum Upstream {
             candidates: candidates
         ) { underlying, _ -> any ByteStream in
             switch underlying.kind {
-            case .hysteria2, .tuic, .wireguard, .tailscale:
-                // UDP 型 Rust 协议作前置需 UDP 中继面，未实现。
+            case .shadowquic:
+                // shadowquic 前置未接（JLS 会话无前置面，
+                // 与 Rust validate_config 同口径），明确
+                // 拒绝不静默直连；失败带「前置」供组内
+                // 换下一成员重试。
                 throw UpstreamError.badNode(
                     "underlying-proxy 前置节点 \(underlying.name) 为 "
-                    + "\(underlying.kind.rawValue)，链式未实现"
-                    + "（节点 \(node.name)）")
+                    + "shadowquic，链式未实现（JLS 会话未接前置面；"
+                    + "hy2/tuic/WireGuard/Tailscale/masque 前置可用，"
+                    + "节点 \(node.name)）")
+            case .wireguard where (Int(
+                underlying.option("wg-listen-port") ?? "") ?? 0) != 0:
+                // WireGuard listen-port 服务端模式无主动
+                // 握手面，不能作前置（与 Rust 同口径）。
+                throw UpstreamError.badNode(
+                    "underlying-proxy 前置 WireGuard 节点 "
+                    + "\(underlying.name) 为 listen-port 服务端模式，"
+                    + "不能作前置（请去掉 listen-port 或改用"
+                    + "客户端节点，节点 \(node.name)）")
             case .reject:
                 throw UpstreamError.badNode(
-                    "underlying-proxy 不能为 REJECT（节点 \(node.name)）")
+                    "underlying-proxy 前置不能为 REJECT"
+                    + "（节点 \(node.name)）")
             default:
-                // snell/trusttunnel/REALITY 前置经 Rust 协议库
-                // connectTCP 建连（其自身 underlying 在 Rust
-                // config 嵌套处理）。
+                // hy2/tuic/WireGuard/Tailscale/masque（通用与
+                // WARP）/snell/trusttunnel/REALITY 等前置经
+                // Rust 协议库 connectTCP 建连（TCP 链式，
+                // 其自身 underlying 在 Rust config 嵌套
+                // 处理；TS 前置自身 underlying 由
+                // RustProtocols 明确拒绝）。
                 break
             }
             let base = try await connect(

@@ -618,38 +618,12 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
         return out
     }
 
-    /// gzip 压缩（Compression 框架 raw DEFLATE + gzip 头尾）。
+    /// gzip 压缩：复用 HTTPContentCoding.gzip
+    /// （查表 CRC-32、直读 Data）。此前本地一份
+    /// 逐位 CRC + [UInt8] 整份拷贝，gRPC 每消息
+    /// 都付一遍；语义一致（空输入返回 nil）。
     static func gzip(_ data: Data) -> Data? {
-        #if canImport(Compression)
-        let capacity = data.count + 1024
-        var deflated = Data(count: capacity)
-        let written = deflated.withUnsafeMutableBytes { dst -> Int in
-            guard let dstBase = dst.baseAddress else { return 0 }
-            return data.withUnsafeBytes { src -> Int in
-                guard let srcBase = src.baseAddress else { return 0 }
-                return compression_encode_buffer(
-                    dstBase.assumingMemoryBound(to: UInt8.self),
-                    capacity,
-                    srcBase.assumingMemoryBound(to: UInt8.self),
-                    data.count, nil, COMPRESSION_ZLIB)
-            }
-        }
-        guard written > 0 else { return nil }
-        deflated.count = written
-        var out = Data([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF])
-        out += deflated
-        let crc = crc32([UInt8](data))
-        for i in 0..<4 {
-            out.append(UInt8((crc >> UInt32(i * 8)) & 0xFF))
-        }
-        let size = UInt32(truncatingIfNeeded: data.count)
-        for i in 0..<4 {
-            out.append(UInt8((size >> UInt32(i * 8)) & 0xFF))
-        }
-        return out
-        #else
-        return nil
-        #endif
+        HTTPContentCoding.gzip(data)
     }
 
     /// gzip 解压（剥头尾 + raw DEFLATE 解码，校验 ISIZE）。
@@ -701,18 +675,6 @@ final class GRPCStream: ByteStream, @unchecked Sendable {
         #else
         return nil
         #endif
-    }
-
-    static func crc32(_ bytes: [UInt8]) -> UInt32 {
-        var crc: UInt32 = 0xFFFF_FFFF
-        for byte in bytes {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                crc = (crc >> 1)
-                    ^ (0xEDB8_8320 & (0 &- (crc & 1)))
-            }
-        }
-        return crc ^ 0xFFFF_FFFF
     }
 
     private static func varint(_ value: UInt64) -> Data {

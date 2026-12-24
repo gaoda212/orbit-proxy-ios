@@ -245,10 +245,12 @@ final class SwiftGapCompletionTests: XCTestCase {
     }
 
     func testBrZstdReencodeAndContentLength() throws {
-        // br/zstd 解码在 Rust（Tunnel 链接静态库）；
+        // br/zstd 编解码在 Rust（Tunnel 链接静态库）；
         // 回写逻辑在 Swift，App 进程亦可直测：
-        // 未改原样回写原始字节，改了转 gzip 并修正
-        // Content-Encoding/Content-Length。
+        // 未改原样回写原始字节；改了按原编码重压
+        // （编入 Rust 时 CE 不变且可解回），未编入
+        // 编码器时回退 identity 剥 CE；两种情形
+        // Content-Length 都按最终 body 修正。
         let plain = Data(
             String(repeating: "hello orbit ", count: 100)
                 .utf8)
@@ -278,19 +280,32 @@ final class SwiftGapCompletionTests: XCTestCase {
             })
             XCTAssertTrue(headers.contains { $0.name == "ETag" })
 
-            // 改了：转 gzip，CE 改 gzip，CL 修正，ETag 移除。
-            let changed = Data("changed body".utf8)
+            // 改了：按原编码重压或回退 identity，
+            // CL 修正，ETag 移除。
+            let changed = Data(
+                String(repeating: "changed body ", count: 50)
+                    .utf8)
             var changedHeaders = headers
             let reencoded = HTTPContentCoding.reencode(
                 body: changed, decoded: decoded,
                 headers: &changedHeaders)
-            XCTAssertEqual(
-                HTTPContentCoding.gunzip(
-                    reencoded, maxBytes: 1 << 20), changed)
-            XCTAssertTrue(changedHeaders.contains {
-                $0.name == "Content-Encoding"
-                    && $0.value == "gzip"
-            })
+            if HTTPContentCoding.isRustDecoderCompiledIn {
+                XCTAssertTrue(changedHeaders.contains {
+                    $0.name == "Content-Encoding"
+                        && $0.value == coding.rawValue
+                })
+                XCTAssertEqual(
+                    HTTPContentCoding.decode(
+                        body: reencoded,
+                        headers: changedHeaders,
+                        maxDecodedBytes: 1 << 20)?.body,
+                    changed)
+            } else {
+                XCTAssertEqual(reencoded, changed)
+                XCTAssertFalse(changedHeaders.contains {
+                    $0.name == "Content-Encoding"
+                })
+            }
             XCTAssertTrue(changedHeaders.contains {
                 $0.name == "Content-Length"
                     && $0.value == String(reencoded.count)
@@ -487,7 +502,10 @@ final class SwiftGapCompletionTests: XCTestCase {
             "function transform() { throw new Error('boom'); }",
             "function transform( {",
             "function transform() { return 42; }",
-            "async function transform(n) { return n; }",
+            // async/Promise 已支持（见异步专项测试），
+            // reject 仍按失败保留节点。
+            "async function transform() {"
+                + " throw new Error('async boom'); }",
             "function transform() {"
                 + " return [{ name: 'x', type: 'nope' }]; }",
         ] {

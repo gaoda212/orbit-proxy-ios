@@ -1014,13 +1014,14 @@ impl NodeConfig {
             // 直连类内置策略前置：仅 bind_ip 语义，无协议参数。
             ProtocolKind::Direct => {}
         }
-        // QUIC 主节点（hy2/tuic/masque/naive+quic）带
-        // underlying：UDP 数据报经 socks5/ss/ssr/WARP
-        // （masque mode=warp，内层 UDP 会话）前置中继
-        // （chain::open_udp_relay_socket）；其他前置无 UDP
-        // 中继面，明确报错，不静默直连/忽略前置。
-        // Direct 为接口绑定直连（CELLULAR 等，Swift 通常
-        // 已映射 bind_* 不嵌套，此处同样放行）。
+        // QUIC 主节点（hy2/tuic/masque/naive+quic/
+        // trusttunnel http3）带 underlying：UDP 数据报
+        // 经前置 UDP 中继面（chain::open_udp_relay_socket：
+        // socks5/ss/ssr/masque 通用 CONNECT-UDP 与 WARP
+        // 内层会话/hy2/tuic/WireGuard/Tailscale）；其他
+        // 前置无 UDP 中继面，明确报错，不静默直连/忽略
+        // 前置。Direct 为接口绑定直连（CELLULAR 等，
+        // Swift 通常已映射 bind_* 不嵌套，此处同样放行）。
         let quic_main = matches!(
             self.protocol,
             ProtocolKind::Hysteria2
@@ -1028,7 +1029,15 @@ impl NodeConfig {
                 | ProtocolKind::Masque
                 | ProtocolKind::Shadowquic
         ) || (self.protocol == ProtocolKind::Naive
-            && self.transport.eq_ignore_ascii_case("quic"));
+            && self.transport.eq_ignore_ascii_case("quic"))
+            || (self.protocol == ProtocolKind::Trusttunnel
+                && matches!(
+                    self.tt_protocol
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "http3" | "h3"
+                ));
         if quic_main {
             if let Some(underlying) = &self.underlying {
                 if !matches!(
@@ -1037,10 +1046,14 @@ impl NodeConfig {
                         | ProtocolKind::Ss
                         | ProtocolKind::Ssr
                         | ProtocolKind::Direct
-                ) && !underlying.is_warp()
-                {
+                        | ProtocolKind::Masque
+                        | ProtocolKind::Hysteria2
+                        | ProtocolKind::Tuic
+                        | ProtocolKind::Wireguard
+                        | ProtocolKind::Tailscale
+                ) {
                     return Err(format!(
-                        "QUIC 主节点 underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/WARP 前置），不静默直连",
+                        "QUIC 主节点 underlying-proxy 前置 {:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/WireGuard/Tailscale 前置），不静默直连",
                         underlying.protocol
                     ));
                 }
@@ -1060,18 +1073,26 @@ impl NodeConfig {
         }
         if let Some(underlying) = &self.underlying {
             underlying.validate_depth(depth + 1)?;
-            match underlying.protocol {
-                ProtocolKind::Hysteria2
-                | ProtocolKind::Tuic
-                | ProtocolKind::Shadowquic
-                | ProtocolKind::Wireguard
-                | ProtocolKind::Tailscale => {
-                    return Err(
-                        "underlying-proxy 前置为 hy2/tuic/shadowquic/WireGuard/Tailscale 时链式未实现；请改用 socks5/http/snell/vless-reality/trusttunnel/masque（通用 CONNECT 或 WARP）前置（QUIC 主节点可用 socks5/ss/ssr/WARP 前置走 UDP 中继）"
-                            .into(),
-                    );
-                }
-                _ => {}
+            // hy2/tuic/WireGuard/Tailscale/通用 masque
+            // 作前置已接（TCP 链式 + UDP 中继，见
+            // chain.rs/front.rs）；shadowquic 前置未接
+            // （JLS 会话无前置面），明确拒绝不静默直连。
+            if underlying.protocol == ProtocolKind::Shadowquic {
+                return Err(
+                    "underlying-proxy 前置为 shadowquic 时链式未实现；请改用 socks5/http/snell/vless-reality/trusttunnel/masque/hy2/tuic/WireGuard/Tailscale 前置"
+                        .into(),
+                );
+            }
+            // WireGuard 前置 listen-port 服务端模式无
+            // 主动握手面，配置面明确拒绝（主节点服务端
+            // 模式不受影响，见 front::engine_front）。
+            if underlying.protocol == ProtocolKind::Wireguard
+                && underlying.wg_listen_port != 0
+            {
+                return Err(
+                    "underlying-proxy 前置 WireGuard 为 listen-port 服务端模式，不能作前置（请去掉 listen-port 或改用客户端节点）"
+                        .into(),
+                );
             }
         }
         Ok(())

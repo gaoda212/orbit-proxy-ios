@@ -2511,8 +2511,9 @@ struct SubscriptionScriptEditorView: View {
                      + "节点字段：name/type/server/port/"
                      + "username/password/options；$group "
                      + "为组名；console.log 进运行日志。"
-                     + "同步执行、不支持 Promise，无网络/"
-                     + "文件/定时器。脚本能看到节点密码，"
+                     + "支持 async/Promise 与 setTimeout"
+                     + "（在超时内等待落定），无网络/文件。"
+                     + "脚本能看到节点密码，"
                      + "只粘贴可信脚本。失败时保留转换前"
                      + "节点并记日志，不丢订阅。")
             }

@@ -131,6 +131,9 @@ enum MCPHandler {
             ["name": "dns_status",
              "description": "DNS servers, Fake-IP and cache stats",
              "inputSchema": ["type": "object"]],
+            ["name": "dns_cache_entries",
+             "description": "DNS cache entries: domain, records, remaining TTL, source",
+             "inputSchema": ["type": "object"]],
             ["name": "test_policy_group",
              "description": "Start latency test for a policy group",
              "inputSchema": ["type": "object",
@@ -181,6 +184,8 @@ enum MCPHandler {
             return dispatch("POST", "/v1/modules", arguments)
         case "dns_status":
             return dispatch("GET", "/v1/dns")
+        case "dns_cache_entries":
+            return dispatch("GET", "/v1/dns/cache")
         case "test_policy_group":
             return dispatch("POST", "/v1/policy_groups/test",
                             arguments)

@@ -50,7 +50,7 @@ struct ToolsView: View {
                     }
                     NavigationLink { TroubleshootView() } label: {
                         toolLabel("故障排查",
-                                  subtitle: "按症状查：连不上、某 App 不通…",
+                                  subtitle: "结合当前状态给结论，再按症状查",
                                   systemImage: "cross.case.fill",
                                   tint: .red)
                     }
@@ -78,7 +78,7 @@ struct ToolsView: View {
                     }
                     NavigationLink { DNSCacheView() } label: {
                         toolLabel("DNS 缓存",
-                                  subtitle: "缓存计数、清空与最近解析",
+                                  subtitle: "条目明细、清空与最近解析",
                                   systemImage: "tray.full.fill",
                                   tint: .teal)
                     }
@@ -124,7 +124,7 @@ struct ToolsView: View {
                         HTTPCaptureSessionsView()
                     } label: {
                         toolLabel("HTTP 抓包会话",
-                                  subtitle: "保存的请求记录快照",
+                                  subtitle: "保存的请求记录快照，可导出 HAR",
                                   systemImage: "tray.and.arrow.down.fill",
                                   tint: .teal)
                     }

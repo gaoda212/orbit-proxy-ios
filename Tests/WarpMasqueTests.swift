@@ -394,7 +394,7 @@ final class WarpMasqueTests: XCTestCase {
         XCTAssertNil(genericUnderlying["masque_mode"])
     }
 
-    func testWarpAsUDPUnderlyingAndGenericRejected() throws {
+    func testWarpAndGenericAsUDPUnderlying() throws {
         let warp = warpNode()
         let generic = ProxyNode(
             name: "M", kind: .masque, host: "m.example.com",
@@ -416,18 +416,18 @@ final class WarpMasqueTests: XCTestCase {
                 as? [String: Any])
         XCTAssertEqual(underlying["masque_mode"] as? String,
                        "warp")
-        // 通用 masque 作 QUIC 主节点 UDP 前置：明确报错。
+        // 通用 masque 作 QUIC 主节点 UDP 前置：CONNECT-UDP
+        // 中继已接通，放行且不带 masque_mode。
         let hy2Generic = ProxyNode(
             name: "H2", kind: .hysteria2, host: "h.example.com",
             port: 443, password: "secret",
             options: ["underlying-proxy": "M"])
-        XCTAssertThrowsError(
-            try RustProtocols.configJSON(node: hy2Generic)) {
-            error in
-            XCTAssertTrue("\(error)".contains("UDP 中继"),
-                          "\(error)")
-            XCTAssertFalse("\(error)".contains(fakePrivateKey))
-        }
+        let genericUnderlying = try XCTUnwrap(
+            try configObject(hy2Generic)["underlying"]
+                as? [String: Any])
+        XCTAssertEqual(genericUnderlying["protocol"] as? String,
+                       "masque")
+        XCTAssertNil(genericUnderlying["masque_mode"])
         // Tailscale 主节点 underlying 仍明确拒绝。
         let ts = ProxyNode(
             name: "TS", kind: .tailscale, host: nil, port: nil,
@@ -435,6 +435,99 @@ final class WarpMasqueTests: XCTestCase {
                       "underlying-proxy": "WARP"])
         XCTAssertThrowsError(
             try RustProtocols.configJSON(node: ts))
+    }
+
+    func testNewFrontsWhitelistAndRejections() throws {
+        // hy2/tuic/WireGuard/Tailscale 作前置（TCP 主节点
+        // 与 UDP 主节点）与 Rust 已支持口径一致放行；
+        // shadowquic 前置、WG listen-port 前置、TS 前置
+        // 自身 underlying 明确拒绝且带「前置」。
+        let peers = SurgeParser.encodePeersJSON([[
+            "public-key":
+                "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=",
+            "allowed-ips": "0.0.0.0/0",
+            "endpoint": "vpn.example.com:51820",
+        ]])
+        let fronts: [ProxyNode] = [
+            ProxyNode(name: "FH", kind: .hysteria2,
+                      host: "h.example.com", port: 443,
+                      password: "secret", options: [:]),
+            ProxyNode(name: "FT", kind: .tuic,
+                      host: "203.0.113.9", port: 443,
+                      username: "uuid", password: "pw",
+                      options: ["uuid":
+                        "11111111-2222-3333-4444-555555555555"]),
+            ProxyNode(name: "FW", kind: .wireguard,
+                      options: [
+                        "wg-private-key":
+                          "ERERERERERERERERERERERERERERERERERERERERERE=",
+                        "wg-self-ip": "10.0.0.2",
+                        "wg-peers": peers]),
+            ProxyNode(name: "FS", kind: .tailscale,
+                      options: ["ts-auth-key":
+                                  "tskey-auth-example"]),
+        ]
+        let sq = ProxyNode(
+            name: "SQ", kind: .shadowquic,
+            host: "sq.example.com", port: 443,
+            username: "user", password: "pass",
+            options: ["sni": "www.example.com"])
+        let wgListen = ProxyNode(
+            name: "WL", kind: .wireguard,
+            options: [
+                "wg-private-key":
+                  "ERERERERERERERERERERERERERERERERERERERERERE=",
+                "wg-self-ip": "10.0.0.2",
+                "wg-peers": peers,
+                "wg-listen-port": "51820"])
+        let tsNested = ProxyNode(
+            name: "TN", kind: .tailscale,
+            options: ["ts-auth-key": "tskey-auth-example",
+                      "underlying-proxy": "FH"])
+        Upstream.registerNodes(fronts + [sq, wgListen, tsNested])
+        Upstream.registerGroups([])
+        defer {
+            Upstream.registerNodes([])
+            Upstream.registerGroups([])
+        }
+        for front in fronts {
+            // TCP 主节点（ss）经新前置。
+            let tcpMain = ProxyNode(
+                name: "M-\(front.name)", kind: .ss,
+                host: "us.example.com", port: 8388,
+                password: "secret",
+                options: ["encrypt-method": "aes-128-gcm",
+                          "underlying-proxy": front.name])
+            let tcpUnderlying = try XCTUnwrap(
+                try configObject(tcpMain)["underlying"]
+                    as? [String: Any], front.name)
+            XCTAssertEqual(
+                tcpUnderlying["protocol"] as? String,
+                front.kind.rawValue, front.name)
+            // UDP 主节点（hy2）经新前置 UDP 中继。
+            let udpMain = ProxyNode(
+                name: "U-\(front.name)", kind: .hysteria2,
+                host: "h.example.com", port: 443,
+                password: "secret",
+                options: ["underlying-proxy": front.name])
+            XCTAssertNotNil(
+                try configObject(udpMain)["underlying"],
+                front.name)
+        }
+        for bad in ["SQ", "WL", "TN"] {
+            let main = ProxyNode(
+                name: "B-\(bad)", kind: .ss,
+                host: "us.example.com", port: 8388,
+                password: "secret",
+                options: ["encrypt-method": "aes-128-gcm",
+                          "underlying-proxy": bad])
+            XCTAssertThrowsError(
+                try RustProtocols.configJSON(node: main),
+                bad) { error in
+                XCTAssertTrue("\(error)".contains("前置"),
+                              "\(bad): \(error)")
+            }
+        }
     }
 
     func testUnderlyingHopFailureClassification() {

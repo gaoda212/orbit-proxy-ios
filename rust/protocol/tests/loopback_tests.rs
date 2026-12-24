@@ -1080,3 +1080,365 @@ async fn tuic_loopback_tcp_udp() {
     server.abort();
     server2.abort();
 }
+
+// MARK: - 通用 MASQUE 假服务器（classic CONNECT + CONNECT-UDP）
+
+async fn masque_fake_server(endpoint: quinn::Endpoint) {
+    // classic CONNECT TCP 前置逐连接拨号、CONNECT-UDP
+    // 前置共享会话：accept 多条连接逐条处理。
+    while let Some(incoming) = endpoint.accept().await {
+        tokio::spawn(async move {
+            if let Ok(conn) = incoming.await {
+                masque_fake_conn(conn).await;
+            }
+        });
+    }
+}
+
+async fn masque_fake_conn(conn: quinn::Connection) {
+    // 服务端控制流：SETTINGS（QPACK 容量 0、
+    // enable-connect-protocol、h3-datagram）。
+    if let Ok(mut control) = conn.open_uni().await {
+        let mut settings = Vec::new();
+        encode_varint(0x00, &mut settings);
+        let mut payload = Vec::new();
+        for (id, value) in [(0x01u64, 0u64), (0x07, 0), (0x08, 1), (0x33, 1)] {
+            encode_varint(id, &mut payload);
+            encode_varint(value, &mut payload);
+        }
+        encode_varint(0x04, &mut settings);
+        encode_varint(payload.len() as u64, &mut settings);
+        settings.extend_from_slice(&payload);
+        let _ = control.write_all(&settings).await;
+        let conn_wait = conn.clone();
+        tokio::spawn(async move {
+            conn_wait.closed().await;
+            drop(control);
+        });
+    }
+    for stream_type in [0x02u64, 0x03] {
+        if let Ok(mut send) = conn.open_uni().await {
+            let mut head = Vec::new();
+            encode_varint(stream_type, &mut head);
+            let _ = send.write_all(&head).await;
+            let conn_wait = conn.clone();
+            tokio::spawn(async move {
+                conn_wait.closed().await;
+                drop(send);
+            });
+        }
+    }
+    // 客户端单向流：QPACK encoder 指令喂解码器，其余排空。
+    let qpack = Arc::new(Mutex::new(QpackDecoder::default()));
+    {
+        let conn2 = conn.clone();
+        let qpack2 = qpack.clone();
+        tokio::spawn(async move {
+            while let Ok(mut recv) = conn2.accept_uni().await {
+                let qpack3 = qpack2.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut stream_type: Option<u64> = None;
+                    loop {
+                        match recv.read(&mut chunk).await {
+                            Ok(Some(n)) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if stream_type.is_none() {
+                                    if let Some((t, consumed)) =
+                                        decode_varint(&buf)
+                                    {
+                                        stream_type = Some(t);
+                                        buf.drain(..consumed);
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                if stream_type == Some(0x02) {
+                                    let consumed = qpack3
+                                        .lock()
+                                        .unwrap()
+                                        .feed_encoder(&buf);
+                                    buf.drain(..consumed);
+                                } else {
+                                    buf.clear();
+                                }
+                            }
+                            _ => return,
+                        }
+                    }
+                });
+            }
+        });
+    }
+    // HTTP Datagram 原样回显（quarter+context+载荷）。
+    {
+        let conn2 = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(data) = conn2.read_datagram().await {
+                let _ = conn2.send_datagram(data);
+            }
+        });
+    }
+    // 双向流：HEADERS（classic CONNECT / CONNECT-UDP）
+    // 回 200（9.9.9.9 目标回 407 验拒绝路径），之后
+    // DATA 帧原样回显（classic 数据 / capsule 均然）。
+    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+        let qpack = qpack.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // 读 HEADERS 帧。
+            let headers = loop {
+                if let Some(headers) = parse_h3_headers(&buf, &qpack) {
+                    if headers.contains_key(":method") {
+                        break headers;
+                    }
+                }
+                match recv.read(&mut chunk).await {
+                    Ok(Some(n)) => buf.extend_from_slice(&chunk[..n]),
+                    _ => return,
+                }
+                if buf.len() > 64 * 1024 {
+                    return;
+                }
+            };
+            // 消费 HEADERS 帧，余量为 DATA 帧流。
+            if let Some((_, n1)) = decode_varint(&buf) {
+                if let Some((len, n2)) = decode_varint(&buf[n1..]) {
+                    buf.drain(..n1 + n2 + len as usize);
+                }
+            }
+            let reject = headers
+                .get(":path")
+                .is_some_and(|path| path.contains("9.9.9.9"));
+            let status = if reject { "407" } else { "200" };
+            if send
+                .write_all(&h3_headers_frame(&[(":status", status)]))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if reject {
+                let _ = send.finish();
+                return;
+            }
+            loop {
+                // 逐帧回显 DATA 帧，其余帧跳过。
+                while let Some((frame_type, n1)) = decode_varint(&buf) {
+                    let Some((len, n2)) = decode_varint(&buf[n1..])
+                    else {
+                        break;
+                    };
+                    let total = n1 + n2 + len as usize;
+                    if buf.len() < total {
+                        break;
+                    }
+                    let frame: Vec<u8> = buf.drain(..total).collect();
+                    if frame_type == 0x00
+                        && send.write_all(&frame).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                match recv.read(&mut chunk).await {
+                    Ok(Some(n)) => buf.extend_from_slice(&chunk[..n]),
+                    _ => {
+                        let _ = send.finish();
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn relay_recv(
+    socket: &Arc<dyn quinn::AsyncUdpSocket>,
+) -> (Vec<u8>, SocketAddr) {
+    let mut buf = [0u8; 2048];
+    let mut meta = [quinn::udp::RecvMeta::default()];
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let mut bufs = [std::io::IoSliceMut::new(&mut buf)];
+            match socket.poll_recv(
+                &mut std::task::Context::from_waker(
+                    futures::task::noop_waker_ref(),
+                ),
+                &mut bufs,
+                &mut meta,
+            ) {
+                std::task::Poll::Ready(Ok(n)) => {
+                    assert_eq!(n, 1);
+                    return (buf[..meta[0].len].to_vec(), meta[0].addr);
+                }
+                std::task::Poll::Ready(Err(e)) => panic!("{e}"),
+                std::task::Poll::Pending => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("UDP 中继回显超时")
+}
+
+fn relay_send(
+    socket: &Arc<dyn quinn::AsyncUdpSocket>,
+    dest: SocketAddr,
+    payload: &[u8],
+) {
+    socket
+        .try_send(&quinn::udp::Transmit {
+            destination: dest,
+            ecn: None,
+            contents: payload,
+            segment_size: None,
+            src_ip: None,
+        })
+        .unwrap();
+}
+
+/// hy2/tuic/通用 masque 作 underlying-proxy 前置：
+/// TCP 链式回显（第二次复用共享连接）+ UDP 中继
+/// 回显 + 失败原因带「前置」。单测试串行跑，避免
+/// 全局 test factory 与并行测试串话。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_and_masque_as_underlying_proxy_loopback() {
+    use orbit_protocol::config::NodeConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hub = Arc::new(Hub::default());
+    let (hy2_endpoint, hy2_addr) = server_endpoint(&hub, 44311, None);
+    let hy2_server =
+        tokio::spawn(hy2_fake_server(hy2_endpoint, "test-password"));
+    let uuid = [
+        0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    ];
+    let (tuic_endpoint, tuic_addr) =
+        server_endpoint(&hub, 44312, None);
+    let tuic_server = tokio::spawn(tuic_fake_server(
+        tuic_endpoint,
+        uuid,
+        "tuic-password",
+    ));
+    let (masque_endpoint, masque_addr) =
+        server_endpoint(&hub, 44313, None);
+    let masque_server = tokio::spawn(masque_fake_server(masque_endpoint));
+    let (bad_endpoint, bad_addr) = server_endpoint(&hub, 44314, None);
+    let bad_server =
+        tokio::spawn(hy2_fake_server(bad_endpoint, "test-password"));
+
+    orbit_protocol::front::set_test_factory(Some(hub.client_factory()));
+
+    let fronts: Vec<(&str, String)> = vec![
+        (
+            "hy2",
+            format!(
+                r#"{{"protocol":"hysteria2","host":"127.0.0.1","port":{},
+                "password":"test-password","sni":"localhost",
+                "skip_cert_verify":true,"down_bps":1000000}}"#,
+                hy2_addr.port()
+            ),
+        ),
+        (
+            "tuic",
+            format!(
+                r#"{{"protocol":"tuic","host":"127.0.0.1","port":{},
+                "password":"tuic-password",
+                "uuid":"11111111-2222-3333-4444-555555555555",
+                "sni":"localhost","skip_cert_verify":true}}"#,
+                tuic_addr.port()
+            ),
+        ),
+        (
+            "masque",
+            format!(
+                r#"{{"protocol":"masque","host":"127.0.0.1","port":{},
+                "username":"u","password":"p","sni":"localhost",
+                "skip_cert_verify":true}}"#,
+                masque_addr.port()
+            ),
+        ),
+    ];
+    for (label, front_json) in &fronts {
+        // TCP 链式回显两次（hy2/tuic 共享一条 QUIC
+        // 连接：假服务器只 accept 一条，第二次重拨会
+        // 超时；masque classic CONNECT 逐连接拨号）。
+        for payload in [b"via front 1".as_slice(), b"via front 2".as_slice()] {
+            let main_cfg = NodeConfig::parse(&format!(
+                r#"{{"protocol":"ss","host":"example.com","port":443,
+                "password":"x","ss_method":"aes-128-gcm",
+                "underlying":{front_json}}}"#
+            ))
+            .unwrap();
+            let mut stream = orbit_protocol::chain::dial_tcp(
+                &main_cfg,
+                "example.com",
+                443,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label} 前置 TCP 建连失败：{e}"));
+            stream.write_all(payload).await.unwrap();
+            let mut buf = vec![0u8; payload.len()];
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                stream.read_exact(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf, payload, "{label} 前置 TCP 回显");
+            drop(stream);
+        }
+        // UDP 中继回显。
+        let front_cfg = NodeConfig::parse(front_json).unwrap();
+        let target: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let socket =
+            orbit_protocol::chain::open_udp_relay_socket(&front_cfg, target)
+                .await
+                .unwrap_or_else(|e| panic!("{label} 前置 UDP 中继失败：{e}"));
+        relay_send(&socket, target, b"udp via front");
+        let (payload, src) = relay_recv(&socket).await;
+        assert_eq!(payload, b"udp via front", "{label} 前置 UDP 回显");
+        assert_eq!(src, target, "{label} 前置 UDP 回包源");
+        drop(socket);
+    }
+
+    // masque CONNECT-UDP 被拒（407）：失败带「前置 masque」。
+    let masque_cfg = NodeConfig::parse(&fronts[2].1).unwrap();
+    let err = orbit_protocol::chain::open_udp_relay_socket(
+        &masque_cfg,
+        "9.9.9.9:53".parse().unwrap(),
+    )
+    .await
+    .err()
+    .expect("CONNECT-UDP 407 应失败");
+    assert!(err.contains("前置 masque"), "{err}");
+    assert!(err.contains("407"), "{err}");
+
+    // hy2 前置认证失败：失败带「前置 hy2」。
+    let bad_main = NodeConfig::parse(&format!(
+        r#"{{"protocol":"ss","host":"example.com","port":443,
+        "password":"x","ss_method":"aes-128-gcm",
+        "underlying":{{"protocol":"hysteria2","host":"127.0.0.1",
+        "port":{},"password":"wrong-password","sni":"localhost",
+        "skip_cert_verify":true}}}}"#,
+        bad_addr.port()
+    ))
+    .unwrap();
+    let err = orbit_protocol::chain::dial_tcp(&bad_main, "example.com", 443)
+        .await
+        .err()
+        .expect("hy2 前置错密码应失败");
+    assert!(err.contains("前置 hy2"), "{err}");
+
+    orbit_protocol::front::set_test_factory(None);
+    hy2_server.abort();
+    tuic_server.abort();
+    masque_server.abort();
+    bad_server.abort();
+}
+

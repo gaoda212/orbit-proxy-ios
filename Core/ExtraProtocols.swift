@@ -509,6 +509,12 @@ final class AnyTLSStream: ByteStream, @unchecked Sendable {
     private let streamID: UInt32
     private let lock = NSLock()
     private var queue: [Data] = []
+    private var queuedBytes = 0
+    /// 接收队列字节上限（与 RustQUICBridge 同口径）：
+    /// 此前无界，本地消费慢于对端发送时会话读泵持续
+    /// 入队可撑爆隧道约 50MB；超限断开该流（已排队
+    /// 数据仍可排空）而非拖垮整个扩展。
+    private static let maxQueuedBytes = 512 * 1024
     private var finished = false
     private var failure: Error?
     private var opened = false
@@ -561,14 +567,28 @@ final class AnyTLSStream: ByteStream, @unchecked Sendable {
 
     func deliver(_ data: Data) {
         lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
         if let waiter = receiveWaiter {
             receiveWaiter = nil
             lock.unlock()
             waiter.resume(returning: data)
-        } else {
-            queue.append(data)
-            lock.unlock()
+            return
         }
+        if queuedBytes + data.count > Self.maxQueuedBytes {
+            lock.unlock()
+            OrbitLog.warn(.memory,
+                "anytls 流接收队列超 \(Self.maxQueuedBytes) 字节，断开该流防扩展内存溢出")
+            finish(error: Upstream.UpstreamError
+                .handshakeFailed(
+                    "anytls 接收缓冲溢出（本地消费过慢），流已断开"))
+            return
+        }
+        queue.append(data)
+        queuedBytes += data.count
+        lock.unlock()
     }
 
     func finish(error: Error?) {
@@ -596,6 +616,9 @@ final class AnyTLSStream: ByteStream, @unchecked Sendable {
                 receive.resume(returning: queued[0])
                 lock.lock()
                 queue = Array(queued.dropFirst())
+                queuedBytes = queue.reduce(0) {
+                    $0 + $1.count
+                }
                 lock.unlock()
             } else if let error {
                 receive.resume(throwing: error)
@@ -625,6 +648,7 @@ final class AnyTLSStream: ByteStream, @unchecked Sendable {
             lock.lock()
             if !queue.isEmpty {
                 let out = queue.removeFirst()
+                queuedBytes -= out.count
                 lock.unlock()
                 cont.resume(returning: out)
             } else if finished {
@@ -769,23 +793,41 @@ final class H2ConnectStream: ByteStream, @unchecked Sendable {
 
     func send(_ data: Data) async throws {
         var offset = 0
+        // 窗口耗尽时等待 WINDOW_UPDATE（receive 路径
+        // 处理时更新），绝不越窗发送：此前 max(1,window)
+        // 以 1 字节/10ms 越窗滴漏（流控违规，对端可
+        // GOAWAY，且吞吐被钉在 100B/s）。等待退避
+        // 5ms→50ms 封顶省电，总等待超 30s 判失败，
+        // 避免对端永不补窗时任务悬挂。
+        var backoffMs: UInt64 = 5
+        var waitedMs: UInt64 = 0
         while offset < data.count {
             lock.lock()
             let window = sendWindow
             lock.unlock()
-            let size = min(16384, data.count - offset,
-                           max(1, window))
+            // 不以 finished 判发送关闭：那是对端
+            // END_STREAM 半关闭，本地仍可继续发送。
+            if window <= 0 {
+                if waitedMs >= 30_000 {
+                    throw Upstream.UpstreamError
+                        .handshakeFailed(
+                            "h2-connect 等待发送窗口超时")
+                }
+                try await Task.sleep(
+                    nanoseconds: backoffMs * 1_000_000)
+                waitedMs += backoffMs
+                backoffMs = min(backoffMs * 2, 50)
+                continue
+            }
+            backoffMs = 5
+            waitedMs = 0
+            let size = min(16384, data.count - offset, window)
             let chunk = Data(data[offset..<(offset + size)])
             try await base.send(frame(
                 type: 0x00, flags: 0, streamID: streamID,
                 payload: chunk))
             lock.lock(); sendWindow -= size; lock.unlock()
             offset += size
-            if window <= 0 {
-                // 等 WINDOW_UPDATE（在 receive 路径处理时
-                // 顺带更新）；此处短暂让出避免忙等。
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
         }
     }
 
@@ -966,6 +1008,12 @@ final class H2ConnectUDPSession: ProxyUDPSession, @unchecked Sendable {
     private let lock = NSLock()
     private var capsuleBuffer = Data()
     private var queue: [Data] = []
+    private var queuedBytes = 0
+    /// 待收数据报队列字节上限：此前无界（capsule
+    /// 缓冲有 1MiB 上限但解析后的队列没有），消费
+    /// 慢时读泵持续入队撑内存。超限丢最旧数据报
+    /// （UDP 语义本就允许丢包，保最新）。
+    private static let maxQueuedBytes = 1024 * 1024
     private var finished = false
     private var failure: Error?
     private var waiter: CheckedContinuation<Data?, Error>?
@@ -1211,10 +1259,19 @@ final class H2ConnectUDPSession: ProxyUDPSession, @unchecked Sendable {
                                 "CONNECT-UDP capsule 缓冲溢出")
                     }
                     queue.append(contentsOf: parsed.datagrams)
+                    queuedBytes += parsed.datagrams
+                        .reduce(0) { $0 + $1.count }
+                    while queuedBytes > Self.maxQueuedBytes,
+                          queue.count > 1 {
+                        queuedBytes -= queue.removeFirst().count
+                    }
                     let pending = waiter
                     waiter = nil
                     let first = queue.isEmpty
                         ? nil : queue.removeFirst()
+                    if let first {
+                        queuedBytes -= first.count
+                    }
                     lock.unlock()
                     if let pending, let first {
                         pending.resume(returning: first)
@@ -1268,6 +1325,7 @@ final class H2ConnectUDPSession: ProxyUDPSession, @unchecked Sendable {
         let pending = waiter
         waiter = nil
         let first = queue.isEmpty ? nil : queue.removeFirst()
+        if let first { queuedBytes -= first.count }
         lock.unlock()
         if let pending {
             if let first {
@@ -1283,6 +1341,11 @@ final class H2ConnectUDPSession: ProxyUDPSession, @unchecked Sendable {
     func sendDatagram(_ payload: Data) async throws {
         let capsule = Self.encodeDatagramCapsule(payload)
         var offset = 0
+        // 窗口耗尽等待退避同 H2ConnectStream.send：
+        // 不越窗滴漏（此前 1 字节/10ms），5ms→50ms
+        // 退避、总等待超 30s 判失败。
+        var backoffMs: UInt64 = 5
+        var waitedMs: UInt64 = 0
         while offset < capsule.count {
             lock.lock()
             let window = sendWindow
@@ -1292,16 +1355,27 @@ final class H2ConnectUDPSession: ProxyUDPSession, @unchecked Sendable {
                 throw Upstream.UpstreamError.handshakeFailed(
                     "CONNECT-UDP 会话已关闭")
             }
+            if window <= 0 {
+                if waitedMs >= 30_000 {
+                    throw Upstream.UpstreamError
+                        .handshakeFailed(
+                            "CONNECT-UDP 等待发送窗口超时")
+                }
+                try await Task.sleep(
+                    nanoseconds: backoffMs * 1_000_000)
+                waitedMs += backoffMs
+                backoffMs = min(backoffMs * 2, 50)
+                continue
+            }
+            backoffMs = 5
+            waitedMs = 0
             let size = min(16384, capsule.count - offset,
-                           max(1, window))
+                           window)
             try await base.send(frame(
                 type: 0x00, flags: 0, streamID: streamID,
                 payload: Data(capsule[offset..<(offset + size)])))
             lock.lock(); sendWindow -= size; lock.unlock()
             offset += size
-            if window <= 0 {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
         }
     }
 
@@ -1310,6 +1384,7 @@ final class H2ConnectUDPSession: ProxyUDPSession, @unchecked Sendable {
             lock.lock()
             if !queue.isEmpty {
                 let out = queue.removeFirst()
+                queuedBytes -= out.count
                 lock.unlock()
                 cont.resume(returning: out)
             } else if finished {

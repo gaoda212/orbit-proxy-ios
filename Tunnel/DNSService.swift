@@ -131,9 +131,14 @@ final class DNSService {
     /// DNS 响应缓存（key 含上游指纹|域名|类型，见
     /// cacheKeyPrefix；TTL 取响应最小 TTL 上限 3600s，
     /// 命中时按已存时长递减各记录 TTL）+ 统计。
+    /// domain/queryType/source/upstream 供 LocalAPI
+    /// /v1/dns/cache 明细展示（不从 key 反解）。
     private var dnsCache: [String: (response: Data, expiry: Date,
                                     query: Data, ttl: TimeInterval,
-                                    storedAt: Date)] = [:]
+                                    storedAt: Date, domain: String,
+                                    queryType: UInt16,
+                                    source: String,
+                                    upstream: String?)] = [:]
 
     /// 普通路径缓存 key 前缀：上游配置指纹（快照内
     /// 预计算，热重载随 config 一起换）。换上游
@@ -828,7 +833,11 @@ final class DNSService {
                                 key: routeKey,
                                 response: result.data,
                                 query: query,
-                                generation: cacheGen)
+                                generation: cacheGen,
+                                domain: domain,
+                                queryType: question.type,
+                                source: result.source,
+                                upstream: result.upstream)
                         }
                         return ResolutionOutcome(
                             result.data, source: result.source,
@@ -1076,7 +1085,11 @@ final class DNSService {
             if !ruleOptions.disableCache {
                 storeCache(key: cacheKey, response: result.data,
                            query: query,
-                           generation: cacheGen)
+                           generation: cacheGen,
+                           domain: domain,
+                           queryType: question.type,
+                           source: result.source,
+                           upstream: result.upstream)
             }
             // A/AAAA 答案全部回填规则引擎域名地址缓存
             // （双栈并存，IP-CIDR/IP-CIDR6/GEOIP 任一
@@ -1918,7 +1931,12 @@ final class DNSService {
 
     private func storeCache(key: String, response: Data,
                             query: Data? = nil,
-                            generation: Int? = nil) {
+                            generation: Int? = nil,
+                            domain: String = "",
+                            queryType: UInt16 = 0,
+                            source: DNSResolutionSource
+                                = .upstreamPlain,
+                            upstream: String? = nil) {
         // 只缓存 NOERROR 且未截断的响应：NXDOMAIN/SERVFAIL/TC
         // 不入缓存，瞬时失败不被放大到整个 TTL 窗口。
         guard let parsed = try? DNSPacket.parse(response),
@@ -1953,8 +1971,57 @@ final class DNSService {
         }
         dnsCache[key] = (response,
                          now.addingTimeInterval(TimeInterval(ttl)),
-                         query ?? Data(), TimeInterval(ttl), now)
+                         query ?? Data(), TimeInterval(ttl), now,
+                         String(domain.prefix(253)), queryType,
+                         source.rawValue,
+                         upstream.map { String($0.prefix(128)) })
         cacheLock.unlock()
+    }
+
+    /// 缓存条目明细（LocalAPI /v1/dns/cache）：
+    /// 未过期条目按剩余 TTL 升序（快过期的排前面），
+    /// 上限 limit 条（钳 1...500）。锁内只快照元组，
+    /// 答案解析在锁外做，不堵查询热路径。
+    func cacheEntries(limit: Int = 200)
+        -> [DNSCacheEntryInfo] {
+        let capped = min(max(limit, 1), 500)
+        let now = Date()
+        cacheLock.lock()
+        dnsCache = dnsCache.filter { $0.value.expiry > now }
+        let snapshot = dnsCache.values
+            .sorted { $0.expiry < $1.expiry }
+            .prefix(capped)
+            .map { $0 }
+        cacheLock.unlock()
+        return snapshot.map { entry in
+            let answers = (try? DNSPacket.parse(
+                entry.response))?.answers.prefix(8).map {
+                    answer -> String in
+                    let typeName = Self.queryTypeName(
+                        answer.type)
+                    return answer.ipString.map {
+                        "\(typeName) \($0)"
+                    } ?? typeName
+                } ?? []
+            // 域名优先用存入时字段；旧路径未传时
+            // 从应答问题段还原，不编造。
+            let domain = entry.domain.isEmpty
+                ? ((try? DNSPacket.parse(entry.response))?
+                    .questions.first?.name ?? "")
+                : entry.domain
+            return DNSCacheEntryInfo(
+                domain: domain,
+                queryType: Self.queryTypeName(
+                    entry.queryType),
+                records: answers,
+                remainingTTL: Int(
+                    entry.expiry.timeIntervalSince(now)
+                        .rounded()),
+                originalTTL: Int(entry.ttl),
+                source: entry.source,
+                upstream: entry.upstream,
+                storedAt: entry.storedAt)
+        }
     }
 
     /// 清空 DNS 缓存（LocalAPI /v1/dns/flush 经隧道进程内调用）。
@@ -2006,6 +2073,7 @@ final class DNSService {
         prefetchLastAt[key] = now
         if prefetchLastAt.count > 4096 { prefetchLastAt.removeAll() }
         let refreshQuery = entry.query
+        let refreshQueryType = entry.queryType
         let generation = cacheGeneration
         cacheLock.unlock()
         Task { [weak self] in
@@ -2026,7 +2094,11 @@ final class DNSService {
                     query: refreshQuery, expectedID: expectedID)
                 self.storeCache(key: key, response: result.data,
                                 query: refreshQuery,
-                                generation: generation)
+                                generation: generation,
+                                domain: domain,
+                                queryType: refreshQueryType,
+                                source: result.source,
+                                upstream: result.upstream)
                 self.cacheLock.lock()
                 self.prefetchCount += 1
                 self.cacheLock.unlock()

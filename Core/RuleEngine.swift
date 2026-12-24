@@ -142,7 +142,13 @@ public struct DecisionDetail: Equatable, Sendable {
         responseBodyPreview: String? = nil,
         failureReason: String? = nil,
         dnsResultOverride: String? = nil,
-        durationMsOverride: Int? = nil) -> TrafficRecord {
+        durationMsOverride: Int? = nil,
+        httpMethod: String? = nil,
+        httpURL: String? = nil,
+        httpStatusCode: Int? = nil,
+        httpRequestHeaders: [TrafficHTTPHeader]? = nil,
+        httpResponseHeaders: [TrafficHTTPHeader]? = nil)
+        -> TrafficRecord {
         var chain = policyChain
         if chain.last != policy {
             if chain.count > 1 {
@@ -177,7 +183,12 @@ public struct DecisionDetail: Equatable, Sendable {
             durationMs: durationMsOverride.map {
                 min(max(0, $0), 86_400_000)
             } ?? max(0, Int(
-                Date().timeIntervalSince(time) * 1000)))
+                Date().timeIntervalSince(time) * 1000)),
+            httpMethod: httpMethod,
+            httpURL: httpURL,
+            httpStatusCode: httpStatusCode,
+            httpRequestHeaders: httpRequestHeaders,
+            httpResponseHeaders: httpResponseHeaders)
     }
 }
 
@@ -721,6 +732,7 @@ public final class RuleEngine: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         matchCache.removeAll()
         regexCache.removeAll()
+        RegexSafety.clearCache()
         _domainIPs.removeAll()
         scriptResultCache.removeAll()
     }

@@ -819,8 +819,8 @@ async fn fetch_subscription(cfg: &NodeConfig) -> Result<Vec<String>, String> {
 
 async fn dial_h2(cfg: NodeConfig) -> Result<Session, String> {
     let opts = tls_options(&cfg);
-    // underlying-proxy：经前置节点建 TCP 再 TLS（H3/QUIC
-    // 不走此路，QUIC underlying 需 UDP 中继面）。
+    // underlying-proxy：经前置节点建 TCP 再 TLS（H3
+    // 走 dial_h3 的 UDP 中继面）。
     let tcp = crate::chain::dial_tcp(&cfg, &cfg.host, cfg.port).await?;
     let stream =
         crate::tls_client::tls_wrap(tcp, cfg.tls_connect_name(), &opts).await?;
@@ -883,8 +883,31 @@ async fn dial_h3(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let endpoint = match &factory {
-        Some(factory) => {
+    // underlying-proxy：QUIC 数据报经前置 UDP 中继面
+    // （chain::open_udp_relay_socket），不静默直连；
+    // 前置优先于测试 factory（同 quic_client dial）。
+    let relay_socket = match &cfg.underlying {
+        Some(underlying) => Some(
+            crate::chain::open_udp_relay_socket(underlying, addr)
+                .await?,
+        ),
+        None => None,
+    };
+    let endpoint = match (&relay_socket, &factory) {
+        (Some(socket), _) => {
+            let runtime = quinn::default_runtime()
+                .ok_or_else(|| "quinn runtime 不可用".to_string())?;
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                socket.clone(),
+                runtime,
+            )
+            .map_err(|e| {
+                format!("trusttunnel QUIC endpoint 失败：{e}")
+            })?
+        }
+        (None, Some(factory)) => {
             let runtime = quinn::default_runtime()
                 .ok_or_else(|| "quinn runtime 不可用".to_string())?;
             quinn::Endpoint::new_with_abstract_socket(
@@ -897,7 +920,7 @@ async fn dial_h3(
                 format!("trusttunnel QUIC endpoint 失败：{e}")
             })?
         }
-        None => quinn::Endpoint::client(bind).map_err(|e| {
+        (None, None) => quinn::Endpoint::client(bind).map_err(|e| {
             format!("trusttunnel QUIC endpoint 失败：{e}")
         })?,
     };

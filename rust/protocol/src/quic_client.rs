@@ -4418,3 +4418,430 @@ mod wg_engine_key_tests {
         assert_ne!(k1, k3);
     }
 }
+
+// MARK: - hy2/tuic 作 underlying-proxy 前置
+//
+// 与 WARP/引擎前置同模型：同配置共享一条 QUIC 连接
+// （认证只做一次，get_or_dial 空闲 120 秒回收、断线
+// 下次需求重拨），TCP 经 open_tcp_stream 开流、UDP 经
+// datagram/uni 流会话中继（dispatch_udp 回程按
+// session/assoc id 路由）。与 Manager 主节点连接相互
+// 独立（独立 ManagerInner，事件不进 Swift conn_id
+// 空间）。内存有界：注册表上限、UDP 目的会话上限、
+// relay 队列有界（chain::relay_socket_pair）；失败
+// 原因带「前置 hy2/tuic」供 Swift 换组内成员重试。
+// 前置自身 underlying 由 dial_addr 的 UDP 中继面承接
+// （深度上限在 chain 入口校验）。
+
+const MAX_QUIC_FRONTS: usize = 4;
+const QUIC_FRONT_IDLE: Duration = Duration::from_secs(180);
+
+struct QuicFrontUdpRoute {
+    dest: SocketAddr,
+    tx: mpsc::Sender<(SocketAddr, Bytes)>,
+}
+
+struct QuicFront {
+    label: &'static str,
+    inner: Arc<ManagerInner>,
+    shared: Arc<SharedConn>,
+    udp_routes: Arc<Mutex<HashMap<u64, QuicFrontUdpRoute>>>,
+    next_conn: std::sync::atomic::AtomicU64,
+    last_used: Mutex<Instant>,
+}
+
+impl QuicFront {
+    fn alloc_conn_id(&self) -> u64 {
+        0x5155_4943_0000_0000
+            | self
+                .next_conn
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+    fn touch(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+    }
+    async fn state(&self) -> Result<Arc<ConnState>, String> {
+        get_or_dial(&self.inner, &self.shared).await.map_err(|e| {
+            format!(
+                "underlying-proxy 前置 {} 建连失败：{e}",
+                self.label
+            )
+        })
+    }
+}
+
+fn quic_fronts() -> &'static Mutex<HashMap<String, Arc<QuicFront>>> {
+    static FRONTS: std::sync::OnceLock<
+        Mutex<HashMap<String, Arc<QuicFront>>>,
+    > = std::sync::OnceLock::new();
+    FRONTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn clear_front_registry() {
+    quic_fronts().lock().unwrap().clear();
+}
+
+fn quic_front(cfg: &NodeConfig) -> Result<Arc<QuicFront>, String> {
+    let label = match cfg.protocol {
+        ProtocolKind::Hysteria2 => "hy2",
+        ProtocolKind::Tuic => "tuic",
+        other => {
+            return Err(format!(
+                "underlying-proxy 前置 {other:?} 不是 hy2/tuic 前置"
+            ));
+        }
+    };
+    let key = format!("{label}:{}", crate::front::config_key(cfg));
+    let mut fronts = quic_fronts().lock().unwrap();
+    // 顺带回收空闲且无 UDP 路由的条目（TCP 流持有
+    // ConnState Arc，移出注册表不中断在用流）。
+    fronts.retain(|_, front| {
+        !(front.udp_routes.lock().unwrap().is_empty()
+            && front.last_used.lock().unwrap().elapsed()
+                > QUIC_FRONT_IDLE)
+    });
+    if let Some(front) = fronts.get(&key) {
+        front.touch();
+        return Ok(front.clone());
+    }
+    if fronts.len() >= MAX_QUIC_FRONTS {
+        return Err(format!(
+            "underlying-proxy 前置 {label} 连接数达上限 {MAX_QUIC_FRONTS}（不同前置配置过多）"
+        ));
+    }
+    let udp_routes: Arc<Mutex<HashMap<u64, QuicFrontUdpRoute>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    // ManagerInner 的 sink 只承接 dispatch_udp 的
+    // UdpData（TCP 流不经事件面）。
+    let sink_routes = udp_routes.clone();
+    let sink: EventSink = Arc::new(move |conn_id, event| {
+        if let Event::UdpData(data) = event {
+            let route = sink_routes
+                .lock()
+                .unwrap()
+                .get(&conn_id)
+                .map(|route| (route.dest, route.tx.clone()));
+            if let Some((dest, tx)) = route {
+                // UDP 语义：回程队列满丢弃单包。回包源
+                // 地址以会话目的为准（hy2/tuic 回程地址
+                // 段不解码，同 WARP 中继口径）。
+                let _ = tx.try_send((dest, data));
+            }
+        }
+    });
+    let inner = Arc::new(ManagerInner {
+        sink,
+        socket_factory: Mutex::new(crate::front::test_factory()),
+        conns: Mutex::new(HashMap::new()),
+        streams: Mutex::new(HashMap::new()),
+        udp_sessions: Mutex::new(HashMap::new()),
+        generic_udp: Mutex::new(HashMap::new()),
+        wg_engines: Mutex::new(HashMap::new()),
+        ts_engines: Mutex::new(HashMap::new()),
+        warp_engines: Mutex::new(HashMap::new()),
+        tt_sessions: Arc::new(
+            crate::trusttunnel::SessionCache::new(),
+        ),
+        inbound_routes: Mutex::new(HashMap::new()),
+    });
+    let shared = Arc::new(SharedConn {
+        cfg: cfg.clone(),
+        key: key.clone(),
+        state: tokio::sync::Mutex::new(None),
+        last_used: Mutex::new(Instant::now()),
+    });
+    // get_or_dial 空闲回收按 inner.conns 摘除；登记
+    // 使回收路径与主节点一致（front 注册表另行回收）。
+    inner
+        .conns
+        .lock()
+        .unwrap()
+        .insert(key.clone(), shared.clone());
+    let front = Arc::new(QuicFront {
+        label,
+        inner,
+        shared,
+        udp_routes,
+        next_conn: std::sync::atomic::AtomicU64::new(1),
+        last_used: Mutex::new(Instant::now()),
+    });
+    fronts.insert(key, front.clone());
+    Ok(front)
+}
+
+/// 经 hy2/tuic 前置建 TCP 连接到 target。hy2 等
+/// TCPResponse 确认（服务端拒绝同步上报）；tuic 无
+/// 响应头，流打开即返回（认证/目标失败表现为流
+/// 重置，读半部报错带「前置 tuic」）。
+pub(crate) async fn connect_tcp_stream_front(
+    cfg: &NodeConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<crate::chain::BoxStream, String> {
+    let front = quic_front(cfg)?;
+    let label = front.label;
+    let state = front.state().await?;
+    let (send, recv, initial) =
+        open_tcp_stream(&state, cfg, target_host, target_port)
+            .await
+            .map_err(|e| {
+                format!(
+                    "underlying-proxy 前置 {label} 建连失败：{e}"
+                )
+            })?;
+    front.touch();
+    struct ReadHalf {
+        label: &'static str,
+        recv: quinn::RecvStream,
+        initial: std::collections::VecDeque<Bytes>,
+        _state: Arc<ConnState>,
+    }
+    impl crate::chain::ChunkReadHalf for ReadHalf {
+        fn read_chunk(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Option<Bytes>, String>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                if let Some(data) = self.initial.pop_front() {
+                    return Ok(Some(data));
+                }
+                match self.recv.read_chunk(32 * 1024, true).await {
+                    Ok(Some(chunk)) => Ok(Some(chunk.bytes)),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(format!(
+                        "underlying-proxy 前置 {} 读取失败：{e}",
+                        self.label
+                    )),
+                }
+            })
+        }
+    }
+    struct WriteHalf {
+        label: &'static str,
+        send: quinn::SendStream,
+        closed: bool,
+        _state: Arc<ConnState>,
+    }
+    impl crate::chain::ChunkWriteHalf for WriteHalf {
+        fn write_all<'a>(
+            &'a mut self,
+            data: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if self.closed {
+                    return Err(format!(
+                        "underlying-proxy 前置 {} 写方向已关闭",
+                        self.label
+                    ));
+                }
+                for chunk in data.chunks(16 * 1024) {
+                    self.send.write_all(chunk).await.map_err(|e| {
+                        format!(
+                            "underlying-proxy 前置 {} 发送失败：{e}",
+                            self.label
+                        )
+                    })?;
+                }
+                Ok(())
+            })
+        }
+        fn close_write(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = ()> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if !self.closed {
+                    self.closed = true;
+                    let _ = self.send.finish();
+                }
+            })
+        }
+    }
+    let initial = if initial.is_empty() {
+        std::collections::VecDeque::new()
+    } else {
+        std::collections::VecDeque::from([Bytes::from(initial)])
+    };
+    Ok(Box::pin(crate::chain::StreamAdapter::new(
+        ReadHalf {
+            label,
+            recv,
+            initial,
+            _state: state.clone(),
+        },
+        WriteHalf {
+            label,
+            send,
+            closed: false,
+            _state: state,
+        },
+    )))
+}
+
+/// 经 hy2/tuic 前置打开 UDP 中继 socket。建立阶段
+/// 同步完成 QUIC 握手+认证（hy2 另校验服务端 UDP
+/// 支持），失败带「前置」上报；后续目的会话异步
+/// 建立，单包失败只丢该包并触发下包重拨。
+pub(crate) async fn open_udp_relay_socket_front(
+    cfg: &NodeConfig,
+    target: SocketAddr,
+) -> Result<Arc<dyn quinn::AsyncUdpSocket>, String> {
+    let front = quic_front(cfg)?;
+    let label = front.label;
+    let state = front.state().await?;
+    if cfg.protocol == ProtocolKind::Hysteria2
+        && !state.hy2_udp_supported
+    {
+        return Err(format!(
+            "underlying-proxy 前置 {label} 服务端未启用 UDP relay（Hysteria-UDP=false）"
+        ));
+    }
+    let (socket, mut out_rx, inbound_tx) =
+        crate::chain::relay_socket_pair(target);
+    // 发送泵：会话表（目的 -> (session_id, conn_id,
+    // next_packet_id, 最近使用)）泵内独占；连接状态
+    // 缓存，发送失败/断线后下包经 get_or_dial 重拨
+    // 并重建会话（旧路由摘除防串话）。
+    let pump_front = front.clone();
+    let pump_cfg = cfg.clone();
+    tokio::spawn(async move {
+        let mut cached: Option<Arc<ConnState>> = Some(state);
+        let mut sessions: HashMap<
+            SocketAddr,
+            (u32, u64, u16, Instant),
+        > = HashMap::new();
+        while let Some((dest, data)) = out_rx.recv().await {
+            if data.len() > crate::front::MAX_RELAY_DATAGRAM {
+                continue;
+            }
+            if cached
+                .as_ref()
+                .is_some_and(|s| s.conn.close_reason().is_some())
+            {
+                cached = None;
+            }
+            if cached.is_none() {
+                // 重拨：旧会话路由全部摘除。
+                for (_, (_, conn_id, _, _)) in sessions.drain() {
+                    pump_front
+                        .udp_routes
+                        .lock()
+                        .unwrap()
+                        .remove(&conn_id);
+                }
+                match pump_front.state().await {
+                    Ok(state) => cached = Some(state),
+                    Err(_) => continue,
+                }
+            }
+            let state = cached.clone().unwrap();
+            if !sessions.contains_key(&dest) {
+                if sessions.len()
+                    >= crate::front::MAX_FRONT_UDP_DESTS
+                {
+                    if let Some((old_dest, (old_session, old_conn, _, _))) =
+                        sessions
+                            .iter()
+                            .min_by_key(|(_, (_, _, _, at))| *at)
+                            .map(|(d, v)| (*d, *v))
+                    {
+                        sessions.remove(&old_dest);
+                        state
+                            .udp_routes
+                            .lock()
+                            .unwrap()
+                            .remove(&old_session);
+                        pump_front
+                            .udp_routes
+                            .lock()
+                            .unwrap()
+                            .remove(&old_conn);
+                    }
+                }
+                let conn_id = pump_front.alloc_conn_id();
+                let session_id = {
+                    let mut next =
+                        state.next_session.lock().unwrap();
+                    let mut routes =
+                        state.udp_routes.lock().unwrap();
+                    match alloc_udp_session_id(
+                        &mut next,
+                        &routes,
+                        pump_cfg.protocol == ProtocolKind::Tuic,
+                    ) {
+                        Some(id) => {
+                            routes.insert(id, conn_id);
+                            id
+                        }
+                        None => continue,
+                    }
+                };
+                pump_front.udp_routes.lock().unwrap().insert(
+                    conn_id,
+                    QuicFrontUdpRoute {
+                        dest,
+                        tx: inbound_tx.clone(),
+                    },
+                );
+                sessions.insert(
+                    dest,
+                    (session_id, conn_id, 0, Instant::now()),
+                );
+            }
+            let (session_id, _, packet_id, last_used) =
+                sessions.get_mut(&dest).unwrap();
+            *packet_id = packet_id.wrapping_add(1);
+            let packet_id = *packet_id;
+            let session_id = *session_id;
+            *last_used = Instant::now();
+            let hy2_addr =
+                format_host_port(&dest.ip().to_string(), dest.port());
+            let tuic_addr =
+                tuic_encode_address(&dest.ip().to_string(), dest.port())
+                    .ok();
+            if send_udp_datagram(
+                &state,
+                &pump_cfg,
+                session_id,
+                packet_id,
+                &hy2_addr,
+                tuic_addr.as_deref(),
+                &data,
+            )
+            .await
+            .is_err()
+            {
+                // 单包失败丢弃；连接可能已断，下包重拨
+                // 判定（close_reason 检查在循环头）。
+                if state.conn.close_reason().is_some() {
+                    cached = None;
+                }
+            }
+            pump_front.touch();
+        }
+        // socket drop：摘全部会话路由（state.udp_routes
+        // 摘除后 get_or_dial 空闲回收才可关闭连接）。
+        for (_, (session_id, conn_id, _, _)) in sessions.drain() {
+            if let Some(state) = &cached {
+                state.udp_routes.lock().unwrap().remove(&session_id);
+            }
+            pump_front.udp_routes.lock().unwrap().remove(&conn_id);
+        }
+        pump_front.touch();
+    });
+    front.touch();
+    Ok(socket)
+}

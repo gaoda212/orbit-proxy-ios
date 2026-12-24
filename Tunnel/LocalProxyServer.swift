@@ -335,7 +335,19 @@ final class LocalProxyServer {
                             outboundKind: "local",
                             durationMs: max(0, Int(Date()
                                 .timeIntervalSince(startTime)
-                                * 1000))))
+                                * 1000)),
+                            httpMethod: request.method,
+                            httpURL: request.target,
+                            httpStatusCode: synthetic.statusCode,
+                            httpRequestHeaders: Self
+                                .captureFields(request: request)
+                                .headers,
+                            httpResponseHeaders: synthetic
+                                .headers.map {
+                                    TrafficHTTPHeader(
+                                        name: $0.name,
+                                        value: $0.value)
+                                }))
                         client.cancel(); return
                     }
                 }
@@ -355,7 +367,20 @@ final class LocalProxyServer {
                         outboundKind: "local",
                         durationMs: max(0, Int(Date()
                             .timeIntervalSince(startTime)
-                            * 1000))))
+                            * 1000)),
+                        httpMethod: request.method,
+                        httpURL: request.target,
+                        httpStatusCode: mapped.response
+                            .statusCode,
+                        httpRequestHeaders: Self
+                            .captureFields(request: request)
+                            .headers,
+                        httpResponseHeaders: mapped.response
+                            .headers.map {
+                                TrafficHTTPHeader(
+                                    name: $0.name,
+                                    value: $0.value)
+                            }))
                     client.cancel(); return
                 }
 
@@ -478,7 +503,16 @@ final class LocalProxyServer {
                                 outboundKind: "local",
                                 durationMs: max(0, Int(Date()
                                     .timeIntervalSince(startTime)
-                                    * 1000))))
+                                    * 1000)),
+                                httpMethod: request.method,
+                                httpURL: request.target,
+                                httpStatusCode: resp.statusCode,
+                                httpRequestHeaders: Self
+                                    .captureFields(
+                                        request: request)
+                                    .headers,
+                                httpResponseHeaders: Self
+                                    .captureHeaders(resp.headers)))
                             client.cancel(); return
                         case .abort(let reason):
                             OrbitLog.debug(.script,
@@ -616,12 +650,18 @@ final class LocalProxyServer {
                         showErrorPage: showErrorPage) {
                         try? await clientStream.send(payload)
                     }
+                    let rejectCapture = Self.captureFields(
+                        request: request)
                     TrafficStore.append(decision.detail.makeRecord(
                         time: startTime, host: request.host,
                         port: request.port,
                         policy: variant.policyName,
                         outboundKind: "reject", failed: true,
-                        failureReason: "规则 REJECT 拦截"))
+                        failureReason: "规则 REJECT 拦截",
+                        httpMethod: rejectCapture.method,
+                        httpURL: rejectCapture.url,
+                        httpRequestHeaders:
+                            rejectCapture.headers))
                     client.cancel(); return
                 }
 
@@ -691,7 +731,11 @@ final class LocalProxyServer {
                                         node.kind.rawValue,
                                     upload: result.upload,
                                     download: result.download,
-                                    failed: result.failed))
+                                    failed: result.failed,
+                                    // MITM 会话内逐请求未单独
+                                    // 记录：只标 CONNECT 方法，
+                                    // HAR 中为合成占位条目。
+                                    httpMethod: "CONNECT"))
                         }
                     } catch {
                         Self.rateLogger.log(
@@ -894,8 +938,13 @@ final class LocalProxyServer {
                     .contains("\r\nupgrade:")
                 if !request.isConnect, responseWorkNeeded,
                    !isUpgradeRequest {
+                    let captureBody = profile.mitm.options[
+                        "capture-body"]?.lowercased() != "false"
+                    let capture = Self.captureFields(
+                        request: request)
                     do {
-                        let download = try await Self.forwardBufferedResponse(
+                        let forwarded = try await Self
+                            .forwardBufferedResponse(
                             upstream: upstream, client: clientStream,
                             method: request.method, url: request.target,
                             bodyEngine: engines.body,
@@ -909,18 +958,30 @@ final class LocalProxyServer {
                                 policy: node.name,
                                 outboundKind: node.kind.rawValue,
                                 upload: initialUpload,
-                                download: download, failed: false,
+                                download: forwarded.download,
+                                failed: false,
                                 requestBodyPreview:
-                                    profile.mitm.options[
-                                        "capture-body"]?
-                                        .lowercased() == "false"
-                                    ? nil
-                                    : requestBodyPreviewText
-                                    ?? collectedRequestBody
-                                        .flatMap {
-                                            String(data: $0,
-                                                   encoding: .utf8)
-                                        }))
+                                    captureBody
+                                    ? requestBodyPreviewText
+                                        ?? collectedRequestBody
+                                            .flatMap {
+                                                String(
+                                                    data: $0,
+                                                    encoding: .utf8)
+                                            }
+                                    : nil,
+                                responseBodyPreview:
+                                    captureBody
+                                    ? forwarded.bodyPreview
+                                    : nil,
+                                httpMethod: capture.method,
+                                httpURL: capture.url,
+                                httpStatusCode:
+                                    forwarded.statusCode,
+                                httpRequestHeaders:
+                                    capture.headers,
+                                httpResponseHeaders:
+                                    forwarded.headers))
                     } catch {
                         Self.rateLogger.log(
                             category: "buffered-response-fail",
@@ -935,7 +996,11 @@ final class LocalProxyServer {
                                 outboundKind: node.kind.rawValue,
                                 upload: initialUpload,
                                 failed: true,
-                                failureReason: "响应改写转发失败：\(error)"))
+                                failureReason: "响应改写转发失败：\(error)",
+                                httpMethod: capture.method,
+                                httpURL: capture.url,
+                                httpRequestHeaders:
+                                    capture.headers))
                         try? await clientStream.send(Data(
                             "HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8))
                     }
@@ -945,6 +1010,10 @@ final class LocalProxyServer {
                 }
 
                 let relayKey = UUID()
+                // 流式 Relay 不解析响应头：记录带真实
+                // 方法/URL/请求头，状态码保持 nil。
+                let relayCapture = Self.captureFields(
+                    request: request)
                 let relay = Relay(
                     client: clientStream, upstream: upstream,
                     initialUpload: initialUpload,
@@ -977,7 +1046,11 @@ final class LocalProxyServer {
                         port: request.port, policy: node.name,
                         outboundKind: node.kind.rawValue,
                         upload: upload, download: download,
-                        failed: failed))
+                        failed: failed,
+                        httpMethod: relayCapture.method,
+                        httpURL: relayCapture.url,
+                        httpRequestHeaders:
+                            relayCapture.headers))
                 }
                 lock.lock(); relays[relayKey] = relay; lock.unlock()
                 ActiveRequestRegistry.shared.register(
@@ -1034,6 +1107,31 @@ final class LocalProxyServer {
             return Int(port.rawValue)
         }
         return nil
+    }
+
+    /// HAR 抓包字段：明文 HTTP 给真实方法/URL/请求头；
+    /// CONNECT 只有方法（URL 在 TLS 内不可见，nil）。
+    /// 头的封顶与敏感脱敏在 TrafficRecord 初始化做。
+    private static func captureFields(
+        request: HTTPProxyRequest)
+        -> (method: String, url: String?,
+            headers: [TrafficHTTPHeader]?) {
+        let headers = HTTPHead.parse(Data(request.head.utf8))?
+            .headers.map {
+                TrafficHTTPHeader(name: $0.name,
+                                  value: $0.value)
+            }
+        return (request.method,
+                request.isConnect ? nil : request.target,
+                headers)
+    }
+
+    private static func captureHeaders(
+        _ headers: [(name: String, value: String)])
+        -> [TrafficHTTPHeader] {
+        headers.map {
+            TrafficHTTPHeader(name: $0.name, value: $0.value)
+        }
     }
 
     /// 普通 HTTP 强制 Connection: close：本代理只对首个
@@ -1145,7 +1243,12 @@ final class LocalProxyServer {
         method: String, url: String,
         bodyEngine: BodyRewriteEngine,
         headerEngine: HeaderRewriteEngine,
-        scriptHook: (any MITMScriptHook)? = nil) async throws -> Int64 {
+        scriptHook: (any MITMScriptHook)? = nil)
+        async throws -> (download: Int64, statusCode: Int,
+                         headers: [TrafficHTTPHeader],
+                         bodyPreview: String?) {
+        // 返回值带状态码/响应头/body 预览供流量记录
+        // 与 HAR 导出（流式转发段无预览，为 nil）。
         let reader = StreamReader(upstream)
         while true {
             let headData = try await reader.readUntil(
@@ -1169,6 +1272,7 @@ final class LocalProxyServer {
                 url: url, statusCode: status) ?? false
             if !bodyEngine.matches(phase: "http-response", url: url),
                !scriptWantsBody {
+                var effectiveStatus = status
                 if let scriptHook,
                    scriptHook.mitmHasResponseScripts(url: url) {
                     let message = MITMHTTPMessage(
@@ -1183,6 +1287,7 @@ final class LocalProxyServer {
                                newStatus != status {
                                 head.startLine =
                                     "HTTP/1.1 \(newStatus)"
+                                effectiveStatus = newStatus
                             }
                             if let body = modified.body {
                                 // 脚本给了 body：按合成响应发送，
@@ -1190,13 +1295,31 @@ final class LocalProxyServer {
                                 let payload = serializeScriptResponse(
                                     modified)
                                 try await client.send(payload)
-                                return Int64(payload.count)
+                                return (
+                                    download: Int64(payload.count),
+                                    statusCode: modified.statusCode
+                                        ?? status,
+                                    headers: captureHeaders(
+                                        modified.headers),
+                                    bodyPreview: String(
+                                        data: body,
+                                        encoding: .utf8))
                             }
                         case .respond(let modified):
                             let payload = serializeScriptResponse(
                                 modified)
                             try await client.send(payload)
-                            return Int64(payload.count)
+                            return (
+                                download: Int64(payload.count),
+                                statusCode: modified.statusCode
+                                    ?? status,
+                                headers: captureHeaders(
+                                    modified.headers),
+                                bodyPreview: modified.body
+                                    .flatMap {
+                                        String(data: $0,
+                                               encoding: .utf8)
+                                    })
                         case .abort(let reason):
                             throw Upstream.UpstreamError
                                 .handshakeFailed(
@@ -1222,7 +1345,10 @@ final class LocalProxyServer {
                 total += try await forwardFramedBody(
                     reader: reader, stream: upstream, client: client,
                     framing: framing)
-                return total
+                return (download: total,
+                        statusCode: effectiveStatus,
+                        headers: captureHeaders(head.headers),
+                        bodyPreview: nil)
             }
             let framing = try HTTPFraming.responseFraming(
                 head, requestMethod: method, statusCode: status)
@@ -1269,6 +1395,9 @@ final class LocalProxyServer {
                         "http-response 脚本失败，放行：\(error)")
                 }
             }
+            // 预览取回写编码前的明文（记录层截断 4KB）。
+            let bodyPreview = String(data: body,
+                                     encoding: .utf8)
             if let decoded = responseDecoded {
                 var headers = head.headers
                 body = HTTPContentCoding.reencode(
@@ -1282,7 +1411,11 @@ final class LocalProxyServer {
             let headBytes = head.serialized()
             try await client.send(headBytes)
             if !body.isEmpty { try await client.send(body) }
-            return Int64(headBytes.count + body.count)
+            return (download: Int64(headBytes.count
+                                    + body.count),
+                    statusCode: status,
+                    headers: captureHeaders(head.headers),
+                    bodyPreview: bodyPreview)
         }
     }
 

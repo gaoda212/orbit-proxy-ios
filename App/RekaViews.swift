@@ -297,12 +297,73 @@ struct WhoisToolView: View {
     }
 }
 
-// MARK: - 故障排查（按症状）
+// MARK: - 故障排查（动态结论 + 按症状）
 
+/// 故障排查页：顶部先给结合当前状态的针对性结论
+/// （VPN 开关/活动连接/最近失败/日志错误/内存，
+/// TroubleshootDiagnoser 纯函数），下方症状目录
+/// 按相关性排序（相关条目带徽标）。入口在工具页
+/// 一级；结论采集失败如实标注未知，不编造。
 struct TroubleshootView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var vpn: VPNManager
+    @State private var findings: [TroubleshootFinding] = []
+    @State private var snapshot: TroubleshootSnapshot?
+    @State private var loading = true
+
+    private var relevantIDs: [String] {
+        TroubleshootDiagnoser.relevantEntryIDs(findings)
+    }
+
+    private var orderedEntries: [TroubleshootEntry] {
+        let relevant = relevantIDs.compactMap {
+            TroubleshootCatalog.entry(id: $0)
+        }
+        let rest = TroubleshootCatalog.all.filter {
+            !relevantIDs.contains($0.id)
+        }
+        return relevant + rest
+    }
+
     var body: some View {
         List {
-            ForEach(TroubleshootCatalog.all) { entry in
+            Section {
+                if loading {
+                    Label("正在结合当前状态诊断…",
+                          systemImage: "hourglass")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(findings) { finding in
+                        findingRow(finding)
+                    }
+                }
+                if let snapshot {
+                    LabeledContent("当前状态") {
+                        Text(statusSummary(snapshot))
+                            .font(.footnote)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                NavigationLink {
+                    LogView(initialSegment: 1,
+                            embedded: true, title: "日志本")
+                } label: {
+                    Label("导出运行日志",
+                          systemImage: "book.fill")
+                }
+            } header: {
+                OrbitSectionHeader(
+                    title: "当前状态结论",
+                    systemImage: "stethoscope",
+                    tint: .red)
+            } footer: {
+                Text("结论结合 VPN 开关、活动连接、"
+                     + "最近 15 分钟请求失败、运行日志"
+                     + "错误与内存实时生成；内存为 App "
+                     + "进程口径（非隧道）。")
+            }
+            Section {
+            ForEach(orderedEntries) { entry in
                 NavigationLink {
                     List {
                         Section {
@@ -327,16 +388,137 @@ struct TroubleshootView: View {
                     .navigationTitle(entry.symptom)
                     .navigationBarTitleDisplayMode(.inline)
                 } label: {
-                    OrbitDirectoryRow(title: entry.symptom,
-                                      subtitle: entry.toolHint,
-                                      systemImage: "cross.case.fill",
-                                      tint: .red)
+                    OrbitDirectoryRow(
+                        title: entry.symptom,
+                        subtitle: relevantIDs
+                            .contains(entry.id)
+                            ? "与当前状态相关 · "
+                                + entry.toolHint
+                            : entry.toolHint,
+                        systemImage: "cross.case.fill",
+                        tint: .red)
                 }
+            }
+            } header: {
+                OrbitSectionHeader(
+                    title: "按症状查",
+                    systemImage: "list.bullet",
+                    tint: .orange)
             }
         }
         .orbitListStyle(accent: .red)
         .navigationTitle("故障排查")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await refresh() }
+                } label: {
+                    OrbitToolbarIconLabel(
+                        systemImage: "arrow.clockwise",
+                        tint: .red)
+                }
+                .accessibilityLabel("重新诊断")
+            }
+        }
+        .task { await refresh() }
+    }
+
+    private func findingRow(
+        _ finding: TroubleshootFinding) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(finding.title,
+                  systemImage: severityIcon(
+                    finding.severity))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(
+                    severityColor(finding.severity))
+            Text(finding.detail)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text(finding.actionHint)
+                .font(.footnote.weight(.medium))
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func severityIcon(
+        _ severity: TroubleshootFinding.Severity)
+        -> String {
+        switch severity {
+        case .ok: return "checkmark.circle.fill"
+        case .info: return "info.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .critical: return "xmark.octagon.fill"
+        }
+    }
+
+    private func severityColor(
+        _ severity: TroubleshootFinding.Severity)
+        -> Color {
+        switch severity {
+        case .ok: return OrbitTheme.success
+        case .info: return .blue
+        case .warning: return .orange
+        case .critical: return .red
+        }
+    }
+
+    private func statusSummary(
+        _ snapshot: TroubleshootSnapshot) -> String {
+        let active = snapshot.activeConnections
+            .map { "\($0) 条活动连接" } ?? "活动连接未知"
+        return "VPN \(snapshot.vpnStatusText) · \(active)"
+            + String(format: " · App 内存 %.0fMB",
+                     snapshot.appMemoryMB)
+    }
+
+    /// 采集快照：记录/日志走后台读文件，活动连接
+    /// 经 LocalAPI RPC 问隧道（失败 = 未知 nil）。
+    @MainActor
+    private func refresh() async {
+        loading = findings.isEmpty
+        let vpnOn = vpn.isOn
+        let loaded = await Task.detached(
+            priority: .utility) {
+            let records = TrafficStore.loadRecords()
+            let errors = OrbitLog.loadEntries(limit: 500)
+                .filter {
+                    $0.level == .error || $0.level == .warn
+                }
+                .prefix(10)
+                .map(\.message)
+            return (records, Array(errors))
+        }.value
+        var active: Int?
+        if vpnOn {
+            if let response = try? await LocalAPIRPC.call(
+                method: "GET", path: "/v1/requests/active",
+                timeout: 2),
+               response.status == 200,
+               let requests = response.json["requests"]
+                   as? [Any] {
+                active = requests.count
+            }
+        } else {
+            active = 0
+        }
+        let snap = TroubleshootSnapshot(
+            vpnOn: vpnOn,
+            vpnStatusText: vpn.statusText,
+            vpnLastError: vpn.lastError,
+            activeConnections: active,
+            recentRecords: loaded.0,
+            recentLogErrors: loaded.1,
+            appMemoryMB: MemoryGuard.footprintMB(),
+            profileNodeCount: state.profile.proxies
+                .filter {
+                    $0.kind != .direct && $0.kind != .reject
+                }.count,
+            profileIssueCount: state.issues.count)
+        snapshot = snap
+        findings = TroubleshootDiagnoser.diagnose(snap)
+        loading = false
     }
 }
 

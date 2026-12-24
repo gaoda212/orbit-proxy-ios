@@ -5,10 +5,15 @@
 //! 建连时先经前置节点连到目标 host:port，再在该字节流上
 //! 做自身握手。前置支持 socks5 / http CONNECT / snell /
 //! vless-reality / trusttunnel / masque（通用 CONNECT 与
-//! WARP CONNECT-IP 内层 TCP），嵌套深度上限 4 防环。
-//! QUIC 主节点带 underlying 时 UDP 数据报经 socks5/ss/ssr/
-//! WARP 前置中继（open_udp_relay_socket）；其余前置配置
-//! 校验/建连明确报错，不静默直连。
+//! WARP CONNECT-IP 内层 TCP）/ hy2 / tuic（QUIC 流）/
+//! WireGuard / Tailscale（引擎内层栈，front.rs），
+//! 嵌套深度上限 4 防环。
+//! QUIC/WG 主节点带 underlying 时 UDP 数据报经前置中继
+//! （open_udp_relay_socket：socks5/ss/ssr/WARP/通用
+//! masque CONNECT-UDP/hy2/tuic/WireGuard/Tailscale）；
+//! 其余前置（http/snell/trusttunnel/vless/trojan/vmess/
+//! anytls/h2/naive/ssh/shadowquic）配置校验/建连明确
+//! 报错，不静默直连。
 
 use std::future::Future;
 use std::sync::Arc;
@@ -85,6 +90,11 @@ pub(crate) async fn connect_via(
     target_port: u16,
     depth: usize,
 ) -> Result<BoxStream, String> {
+    if depth > MAX_DEPTH {
+        return Err(
+            "underlying-proxy 链过深/成环（深度上限 4）".into(),
+        );
+    }
     match via.protocol {
         ProtocolKind::Direct => {
             // CELLULAR/CELLULAR-ONLY/HYBRID/NO-HYBRID/
@@ -194,6 +204,7 @@ pub(crate) async fn connect_via(
                 .await
         }
         ProtocolKind::Masque => {
+            crate::front::check_front_depth(via, depth)?;
             // WARP：CONNECT-IP 内层 TCP 会话（共享引擎）；
             // 通用：classic CONNECT 隧道。两者失败原因
             // 均带「前置」供 Swift 换组内下一成员重试。
@@ -213,12 +224,26 @@ pub(crate) async fn connect_via(
                 .await
             }
         }
-        ProtocolKind::Hysteria2
-        | ProtocolKind::Tuic
-        | ProtocolKind::Shadowquic
-        | ProtocolKind::Wireguard
-        | ProtocolKind::Tailscale => Err(
-            "underlying-proxy 前置为 hy2/tuic/shadowquic/WireGuard/Tailscale 时链式 TCP 未实现（masque 通用/WARP 前置可用）"
+        ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {
+            crate::front::check_front_depth(via, depth)?;
+            crate::quic_client::connect_tcp_stream_front(
+                via,
+                target_host,
+                target_port,
+            )
+            .await
+        }
+        ProtocolKind::Wireguard | ProtocolKind::Tailscale => {
+            crate::front::check_front_depth(via, depth)?;
+            crate::front::connect_tcp_stream(
+                via,
+                target_host,
+                target_port,
+            )
+            .await
+        }
+        ProtocolKind::Shadowquic => Err(
+            "underlying-proxy 前置为 shadowquic 时链式 TCP 未实现（JLS 会话未接前置面；hy2/tuic/WireGuard/Tailscale/masque 前置可用）"
                 .into(),
         ),
     }
@@ -704,17 +729,20 @@ impl<R: ChunkReadHalf, W: ChunkWriteHalf> AsyncWrite
 
 // MARK: - UDP underlying 中继面
 //
-// QUIC 主节点（hy2/tuic/masque/naive+quic）带
-// underlying-proxy 时，QUIC 的 UDP 数据报经前置节点中继，
-// 而不是静默直连。已实现前置：
+// QUIC/WG 主节点带 underlying-proxy 时，UDP 数据报经
+// 前置节点中继，而不是静默直连。已实现前置：
 // - socks5：UDP ASSOCIATE（RFC 1928），控制连接保活；
 // - ss / ssr：复用 SS UDP 会话（ssr 含 auth_aes128 形态）；
-// - masque WARP：CONNECT-IP 内层 UDP 会话（warp.rs）。
+// - masque WARP：CONNECT-IP 内层 UDP 会话（warp.rs）；
+// - masque 通用：CONNECT-UDP 会话（masque.rs）；
+// - hy2 / tuic：QUIC UDP 会话（quic_client.rs）；
+// - WireGuard / Tailscale：引擎内层 UDP 会话（front.rs）。
 // 其余前置（http/ssh/snell/trusttunnel/vless/trojan/vmess/
-// anytls/h2/naive/hy2/tuic/wireguard/tailscale/shadowquic）
-// 明确报错。socks5 前置可再带 underlying（TCP 控制连接经
-// dial_tcp 链式）；ss/ssr 前置自身带 underlying 时 SS UDP
-// 层明确报错（不嵌套静默直连）。
+// anytls/h2/naive/shadowquic）明确报错。socks5 前置可再
+// 带 underlying（TCP 控制连接经 dial_tcp 链式）；ss/ssr
+// 前置自身带 underlying 时 SS UDP 层明确报错（不嵌套
+// 静默直连）；hy2/tuic/masque/WG 前置自身 underlying
+// 递归走本中继面，深度上限防环（front::check_front_depth）。
 
 /// channel 型 AsyncUdpSocket：quinn 侧 try_send/poll_recv，
 /// 后台泵任务与真实中继（socks5 UDP / SS UDP）对接。
@@ -722,7 +750,7 @@ struct RelayUdpSocket {
     local: std::net::SocketAddr,
     outbound: tokio::sync::mpsc::Sender<(std::net::SocketAddr, Vec<u8>)>,
     inbound: std::sync::Mutex<
-        tokio::sync::mpsc::Receiver<(std::net::SocketAddr, Vec<u8>)>,
+        tokio::sync::mpsc::Receiver<(std::net::SocketAddr, Bytes)>,
     >,
 }
 
@@ -757,6 +785,12 @@ impl quinn::AsyncUdpSocket for RelayUdpSocket {
     ) -> std::io::Result<()> {
         let segment = transmit.segment_size.unwrap_or(transmit.contents.len());
         for chunk in transmit.contents.chunks(segment.max(1)) {
+            if chunk.len() > crate::front::MAX_RELAY_DATAGRAM {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "UDP 中继单数据报超上限",
+                ));
+            }
             self.outbound
                 .try_send((transmit.destination, chunk.to_vec()))
                 .map_err(|_| {
@@ -798,6 +832,35 @@ impl quinn::AsyncUdpSocket for RelayUdpSocket {
     fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         Ok(self.local)
     }
+}
+
+/// channel 型中继 socket 三件套：socket 本体（quinn
+/// 侧 try_send/poll_recv）、出站泵接收端、回程发送端。
+/// hy2/tuic/通用 masque/WG/TS 前置共用（front.rs）。
+pub(crate) fn relay_socket_pair(
+    target: std::net::SocketAddr,
+) -> (
+    Arc<dyn quinn::AsyncUdpSocket>,
+    tokio::sync::mpsc::Receiver<(std::net::SocketAddr, Vec<u8>)>,
+    tokio::sync::mpsc::Sender<(std::net::SocketAddr, Bytes)>,
+) {
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<(
+        std::net::SocketAddr,
+        Vec<u8>,
+    )>(crate::front::FRONT_UDP_QUEUE);
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel::<(
+        std::net::SocketAddr,
+        Bytes,
+    )>(crate::front::FRONT_UDP_QUEUE);
+    (
+        Arc::new(RelayUdpSocket {
+            local: relay_local_addr(target),
+            outbound: out_tx,
+            inbound: std::sync::Mutex::new(in_rx),
+        }),
+        out_rx,
+        in_tx,
+    )
 }
 
 fn relay_local_addr(target: std::net::SocketAddr) -> std::net::SocketAddr {
@@ -867,27 +930,61 @@ fn socks5_udp_decode(
 
 /// 经前置节点打开 UDP 中继 socket（目标为 QUIC 服务器地址，
 /// 仅用于占位 local_addr 与 ss/ssr 泵的默认源地址）。
-pub async fn open_udp_relay_socket(
+/// Box::pin 断递归：前置自身 underlying 递归走本函数
+/// （masque/hy2/tuic/WG 前置拨号 -> 本中继面 -> 下一
+/// 前置），不装箱 async future 无限大。
+pub fn open_udp_relay_socket<'a>(
+    via: &'a NodeConfig,
+    target: std::net::SocketAddr,
+) -> Pin<
+    Box<
+        dyn Future<
+                Output = Result<Arc<dyn quinn::AsyncUdpSocket>, String>,
+            > + Send
+            + 'a,
+    >,
+> {
+    Box::pin(open_udp_relay_socket_inner(via, target))
+}
+
+async fn open_udp_relay_socket_inner(
     via: &NodeConfig,
     target: std::net::SocketAddr,
 ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, String> {
-    // WARP 前置：内层 UDP 会话中继（共享引擎）；通用
-    // masque 无 UDP 中继面（CONNECT-UDP 是主节点会话
-    // 模型，未接中继），明确报错不静默直连。
+    crate::front::check_front_depth(via, 1)?;
+    // WARP 前置：CONNECT-IP 内层 UDP 会话中继（共享
+    // 引擎）；通用 masque：CONNECT-UDP 会话中继
+    // （共享 H3 会话，masque.rs）。
     if via.protocol == ProtocolKind::Masque {
         if via.is_warp() {
             return crate::warp::open_udp_relay_socket(via, target)
                 .await;
         }
-        return Err(
-            "underlying-proxy 前置 masque 通用模式的 UDP 中继未实现（WARP 模式 mode=warp 可用；不静默直连）"
-                .into(),
-        );
+        return crate::masque::open_udp_relay_socket_front(
+            via, target,
+        )
+        .await;
+    }
+    if matches!(
+        via.protocol,
+        ProtocolKind::Hysteria2 | ProtocolKind::Tuic
+    ) {
+        return crate::quic_client::open_udp_relay_socket_front(
+            via, target,
+        )
+        .await;
+    }
+    if matches!(
+        via.protocol,
+        ProtocolKind::Wireguard | ProtocolKind::Tailscale
+    ) {
+        return crate::front::open_udp_relay_socket(via, target)
+            .await;
     }
     let (out_tx, mut out_rx) =
         tokio::sync::mpsc::channel::<(std::net::SocketAddr, Vec<u8>)>(256);
     let (in_tx, in_rx) =
-        tokio::sync::mpsc::channel::<(std::net::SocketAddr, Vec<u8>)>(256);
+        tokio::sync::mpsc::channel::<(std::net::SocketAddr, Bytes)>(256);
     match via.protocol {
         ProtocolKind::Direct => {
             // CELLULAR/CELLULAR-ONLY 作 QUIC 上一跳：
@@ -982,7 +1079,10 @@ pub async fn open_udp_relay_socket(
                                 socks5_udp_decode(&buf[..n])
                             {
                                 if in_tx
-                                    .send((src, payload.to_vec()))
+                                    .send((
+                                        src,
+                                        Bytes::copy_from_slice(payload),
+                                    ))
                                     .await
                                     .is_err()
                                 {
@@ -1030,7 +1130,11 @@ pub async fn open_udp_relay_socket(
                                     std::net::SocketAddr::new(ip, port)
                                 })
                                 .unwrap_or(target);
-                            if in_tx.send((src, data)).await.is_err() {
+                            if in_tx
+                                .send((src, Bytes::from(data)))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1041,7 +1145,7 @@ pub async fn open_udp_relay_socket(
         }
         other => {
             return Err(format!(
-                "underlying-proxy 前置 {other:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/WARP 前置；不静默直连）"
+                "underlying-proxy 前置 {other:?} 的 UDP 中继未实现（已实现 socks5/ss/ssr/masque 通用与 WARP/hy2/tuic/WireGuard/Tailscale 前置；不静默直连）"
             ));
         }
     }
@@ -1380,4 +1484,72 @@ mod tests {
         assert_eq!(src, target);
         assert_eq!(payload, b"hello-quic");
     }
+    /// 前置矩阵配置校验：hy2/tuic/WG/TS/通用 masque
+    /// 作前置放行（TCP 主节点 + QUIC/WG 主节点 UDP
+    /// 中继）；无 UDP 中继面前置/shadowquic 前置/WG
+    /// listen-port 前置/TS 自身 underlying/超深链拒绝。
+    #[test]
+    fn front_matrix_config_validation() {
+        let wg = r#"{"protocol":"wireguard","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","self_ip":"10.0.0.2","peers":[{"public_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","allowed_ips":["0.0.0.0/0"],"endpoint":"example.com:51820"}]}"#;
+        let ts = r#"{"protocol":"tailscale","auth_key":"tskey-auth-test"}"#;
+        let hy2 = r#"{"protocol":"hysteria2","host":"example.com","port":443,"password":"x"}"#;
+        let tuic = r#"{"protocol":"tuic","host":"example.com","port":443,"uuid":"00000000-0000-4000-8000-000000000001","password":"x"}"#;
+        let masque =
+            r#"{"protocol":"masque","host":"example.com","port":443}"#;
+        // TCP 主节点 + 各新前置。
+        for front in [wg, ts, hy2, tuic, masque] {
+            NodeConfig::parse(&format!(
+                r#"{{"protocol":"ss","host":"example.com","port":8388,"password":"x","ss_method":"aes-128-gcm","underlying":{front}}}"#
+            ))
+            .unwrap();
+            // QUIC 主节点 + 各新前置（UDP 中继面）。
+            NodeConfig::parse(&format!(
+                r#"{{"protocol":"hysteria2","host":"example.com","port":443,"password":"x","underlying":{front}}}"#
+            ))
+            .unwrap();
+        }
+        // WG 主节点 + hy2 前置（UDP 中继面）。
+        NodeConfig::parse(&format!(
+            r#"{{"protocol":"wireguard","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","self_ip":"10.0.0.2","peers":[{{"public_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","allowed_ips":["0.0.0.0/0"],"endpoint":"example.com:51820"}}],"underlying":{hy2}}}"#
+        ))
+        .unwrap();
+        // 嵌套链：ss -> hy2 -> wg（深度 2）放行。
+        NodeConfig::parse(&format!(
+            r#"{{"protocol":"ss","host":"example.com","port":8388,"password":"x","ss_method":"aes-128-gcm","underlying":{{"protocol":"hysteria2","host":"example.com","port":443,"password":"x","underlying":{wg}}}}}"#
+        ))
+        .unwrap();
+        // QUIC 主节点 + 无 UDP 中继面前置：拒绝。
+        for front in [
+            r#"{"protocol":"http","host":"example.com","port":8080}"#,
+            r#"{"protocol":"shadowquic","host":"example.com","port":443,"username":"u","password":"x","sni":"example.com"}"#,
+        ] {
+            let err = NodeConfig::parse(&format!(
+                r#"{{"protocol":"hysteria2","host":"example.com","port":443,"password":"x","underlying":{front}}}"#
+            ))
+            .unwrap_err();
+            assert!(err.contains("UDP 中继未实现"), "{err}");
+        }
+        // WG listen-port 作前置：拒绝。
+        let err = NodeConfig::parse(
+            r#"{"protocol":"ss","host":"example.com","port":8388,"password":"x","ss_method":"aes-128-gcm","underlying":{"protocol":"wireguard","private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","self_ip":"10.0.0.2","wg_listen_port":51821,"peers":[{"public_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","allowed_ips":["0.0.0.0/0"]}]}}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("listen-port"), "{err}");
+        // TS 前置自身带 underlying：拒绝（控制面直连）。
+        let err = NodeConfig::parse(&format!(
+            r#"{{"protocol":"ss","host":"example.com","port":8388,"password":"x","ss_method":"aes-128-gcm","underlying":{{"protocol":"tailscale","auth_key":"k","underlying":{hy2}}}}}"#
+        ))
+        .unwrap_err();
+        assert!(err.contains("tailscale"), "{err}");
+        // 超深链（5 层前置）：拒绝。
+        let mut nested = hy2.to_string();
+        for _ in 0..5 {
+            nested = format!(
+                r#"{{"protocol":"hysteria2","host":"example.com","port":443,"password":"x","underlying":{nested}}}"#
+            );
+        }
+        let err = NodeConfig::parse(&nested).unwrap_err();
+        assert!(err.contains("链过深"), "{err}");
+    }
+
 }

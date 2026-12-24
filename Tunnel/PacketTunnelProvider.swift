@@ -721,6 +721,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     "fakeIPAllocated": stats.fakeIPAllocated,
                     "fakeIPCapacity": stats.fakeIPCapacity]
         }
+        context.dnsCacheEntries = { [weak self] limit in
+            self?.dnsService?.cacheEntries(limit: limit)
+                ?? []
+        }
         context.reloadProfile = { [weak self] in
             self?.reloadProfile()
         }

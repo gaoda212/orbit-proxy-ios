@@ -1955,6 +1955,14 @@ async fn random_head_wrap(
 pub(crate) async fn ssr_open_udp(
     cfg: &NodeConfig,
 ) -> Result<crate::shadowsocks::SsUdp, String> {
+    if cfg.underlying.is_some() {
+        // 同 ss UDP：自身带 underlying 时 UDP 层无嵌套
+        // 中继面，明确报错不静默直连（作前置时亦然）。
+        return Err(
+            "ssr UDP 经 underlying-proxy 前置未实现（需 UDP 中继面）；请去掉 underlying-proxy 或改用 TCP"
+                .into(),
+        );
+    }
     ssr_validate_combo(cfg)?;
     // obfs 只包装 TCP；UDP 只走 protocol 插件形态。
     crate::shadowsocks::open_udp_transform(

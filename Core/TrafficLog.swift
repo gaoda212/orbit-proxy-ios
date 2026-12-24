@@ -95,8 +95,57 @@ public enum WidgetSnapshotStore {
     }
 }
 
+/// 流量记录里的一个 HTTP 头（HAR 导出/详情用）。
+/// 定义在本文件而非 Rewrite.swift：Widget target 只
+/// 编入 TrafficLog.swift，TrafficRecord 的字段类型
+/// 必须自包含。敏感头值在 TrafficRecord 初始化时
+/// 即脱敏落盘（见 redactedValue），不把凭据写进
+/// 共享记录文件；HAR 导出再脱敏一次兜底旧记录。
+public struct TrafficHTTPHeader: Codable, Equatable,
+    Sendable {
+    public var name: String
+    public var value: String
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+
+    /// 敏感头判定（大小写不敏感）：凭据类头名或
+    /// 含 token/secret/password/cookie 等标记的
+    /// 自定义头。宁可多脱敏，不漏凭据。
+    public static func isSensitiveName(_ name: String)
+        -> Bool {
+        let lowered = name.lowercased()
+        let exact: Set<String> = [
+            "authorization", "proxy-authorization",
+            "cookie", "set-cookie", "x-api-key",
+            "api-key", "apikey", "x-auth-token",
+            "x-access-token", "x-session-id",
+            "x-csrf-token", "x-xsrf-token",
+        ]
+        if exact.contains(lowered) { return true }
+        return ["token", "secret", "password", "passwd",
+                "credential", "private-key", "sessionid",
+                "session-id", "csrf", "xsrf"]
+            .contains { lowered.contains($0) }
+    }
+
+    public static let redactedPlaceholder = "[已脱敏]"
+
+    /// 脱敏后的值：敏感头整值替换，其余原样。
+    public var redactedValue: String {
+        Self.isSensitiveName(name)
+            ? Self.redactedPlaceholder : value
+    }
+
+    public var redacted: TrafficHTTPHeader {
+        TrafficHTTPHeader(name: name, value: redactedValue)
+    }
+}
+
 /// 一条连接的流量记录（Tunnel 写入，App 读取）。
-public struct TrafficRecord: Codable, Identifiable, Equatable {
+public struct TrafficRecord: Codable, Identifiable,
+    Equatable, Sendable {
     /// 唯一 ID（旧记录无此字段时回退 time-host-port，Codable 兼容）。
     public var recordID: String? = UUID().uuidString
     public var id: String {
@@ -138,6 +187,18 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
     public var dnsResult: String?
     public var failureReason: String?
     public var durationMs: Int?
+    // MARK: HTTP 抓包字段（HAR 导出用；旧记录为 nil）
+    /// 明文 HTTP / 缓冲响应路径记录的方法与完整 URL；
+    /// CONNECT/TUN TCP 连接不可见，保持 nil，HAR
+    /// 导出时合成占位并标注，不冒充真实请求行。
+    public var httpMethod: String?
+    public var httpURL: String?
+    /// 响应状态码（缓冲路径可见时）；流式 Relay
+    /// 不解析响应头，为 nil。
+    public var httpStatusCode: Int?
+    /// 请求/响应头（有界截断，敏感值初始化即脱敏）。
+    public var httpRequestHeaders: [TrafficHTTPHeader]?
+    public var httpResponseHeaders: [TrafficHTTPHeader]?
 
     public init(time: Date = Date(), host: String, port: Int, rule: String,
                 policy: String, upload: Int64 = 0, download: Int64 = 0,
@@ -152,7 +213,12 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
                 alwaysCapture: Bool? = nil,
                 dnsResult: String? = nil,
                 failureReason: String? = nil,
-                durationMs: Int? = nil) {
+                durationMs: Int? = nil,
+                httpMethod: String? = nil,
+                httpURL: String? = nil,
+                httpStatusCode: Int? = nil,
+                httpRequestHeaders: [TrafficHTTPHeader]? = nil,
+                httpResponseHeaders: [TrafficHTTPHeader]? = nil) {
         self.time = time; self.host = host; self.port = port; self.rule = rule
         self.policy = policy; self.upload = upload; self.download = download
         self.failed = failed
@@ -178,6 +244,39 @@ public struct TrafficRecord: Codable, Identifiable, Equatable {
         self.failureReason = failureReason.map {
             String($0.prefix(256)) }
         self.durationMs = durationMs
+        // HTTP 字段有界：方法/URL/头数/头名/头值
+        // 全部封顶，敏感头值脱敏后才落盘（记录文件
+        // 在 App Group 共享容器，不存明文凭据）。
+        self.httpMethod = httpMethod.map {
+            String($0.prefix(16))
+        }
+        self.httpURL = httpURL.map {
+            String($0.prefix(2048))
+        }
+        self.httpStatusCode = httpStatusCode.flatMap {
+            (100...599).contains($0) ? $0 : nil
+        }
+        self.httpRequestHeaders = Self.boundedHeaders(
+            httpRequestHeaders)
+        self.httpResponseHeaders = Self.boundedHeaders(
+            httpResponseHeaders)
+    }
+
+    /// 头列表有界化：至多 64 个，名 ≤128、值 ≤1024
+    /// 字符，敏感值脱敏；空列表归一为 nil。
+    static func boundedHeaders(
+        _ headers: [TrafficHTTPHeader]?)
+        -> [TrafficHTTPHeader]? {
+        guard let headers, !headers.isEmpty else {
+            return nil
+        }
+        let bounded = headers.prefix(64).map { header in
+            TrafficHTTPHeader(
+                name: String(header.name.prefix(128)),
+                value: String(
+                    header.redactedValue.prefix(1024)))
+        }.filter { !$0.name.isEmpty }
+        return bounded.isEmpty ? nil : bounded
     }
 
     /// 是否带记录时精确字段（详情页优先用、footer
@@ -377,6 +476,12 @@ public enum TrafficStore {
         if !verdict.includeBody {
             record.requestBodyPreview = nil
             record.responseBodyPreview = nil
+            // metadata/headers 模式只记元数据：完整
+            // URL（可能带 query 凭据）与头一并剥掉，
+            // 方法/状态码保留。
+            record.httpURL = nil
+            record.httpRequestHeaders = nil
+            record.httpResponseHeaders = nil
         }
         pending.append(record)
         if pending.count > 1024 {
