@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Orbit 隧道扩展内存估算（硬指标：常态 ≤15MB、峰值 ≤50MB）。
+"""Orbit 隧道扩展内存估算（用户硬指标：常态 ≤20MB、峰值 ≤50MB；脚本常态默认按更严的内部目标 15MB 判）。
 
 四档场景，收紧前/后同口径对比：
 - 常态：空闲 + 日常连接（24 TCP / 16 UDP / 1 条 QUIC
-  共享连接 / 缓存半满），目标 ≤15MB；
+  共享连接 / 缓存半满），内部目标 ≤15MB（硬指标 20MB）；
 - 启动峰值：配置解析 + 规则集展开瞬时量；
 - 连接峰值：连接数打满全局预算时的连接相关缓冲；
 - 全开峰值：全部 caps 同时打满（抓包+MITM+脚本+QUIC
@@ -15,7 +15,10 @@
 QUIC send_window（此前未设、吃 quinn 默认
 10MiB/连接，未确认数据保留量无封顶）、TUIC 单向
 流读取（此前 64 流×read_to_end(1MiB) 无并发封顶）、
-TUN 回写批（256KiB）。故「前」补计后全开远高于
+TUN 回写批（256KiB）、TrustTunnel H3 datagram
+缓冲（此前未设、吃 quinn 默认收 1.25MB+发 1MiB
+/会话×8 会话，后与 MASQUE/WARP 同封 64KiB×2
+/会话）。故「前」补计后全开远高于
 此前报的 34.71MiB（旧口径）；对比表同时给出旧
 口径（不含补计项）与补计后同口径两组数字，
 不拿补计后的「后」去比旧口径的「前」。
@@ -86,11 +89,15 @@ def after_caps(notes):
     log = read("Core/OrbitLog.swift")
     capture = read("Core/PacketCapture.swift")
     quic = read("rust/protocol/src/quic_client.rs")
+    tt = read("rust/protocol/src/trusttunnel.rs")
     budget = read("Core/MemoryBudget.swift")
     script = read("Core/ScriptEngine.swift")
     proxy_stream = read("Core/ProxyStream.swift")
     dns_packet = read("Core/DNSPacket.swift")
     traffic = read("Core/TrafficLog.swift")
+    tls_client = read("rust/protocol/src/tls_client.rs")
+    tailscale = read("rust/protocol/src/tailscale.rs")
+    reka = read("Core/RekaLogic.swift")
     caps = dict(
         kernel_conns=grab(kernel, r"max_connections: ([\d_]+)",
                           128, "kernel conns", notes),
@@ -176,6 +183,24 @@ def after_caps(notes):
         tun_write_batch=grab(
             udp, r"maxPendingWriteBytes = ([\d_ *]+)",
             128 * KIB, "tun write batch", notes),
+        # 【补计】h2 连接窗：naive/anytls/h2-connect/
+        # gRPC 各自建连，按 4 条聚合（前 4MiB/条、
+        # 后 1MiB/条）；此前未计。
+        h2_window=grab(
+            tls_client,
+            r"initial_connection_window_size\(([\d_ *]+)\)",
+            1024 * KIB, "h2 conn window", notes),
+        # 以下瞬时/单路封顶不叠加进全开（与连接峰值
+        # 非同时打满），仅打印核对源码值。
+        doh_cap=grab(dns, r"maxDoHResponseBytes = ([\d_ *]+)",
+                     64 * KIB, "doh cap", notes),
+        ts_map_cap=grab(
+            tailscale,
+            r"MAX_MAP_FRAME_BYTES: usize = ([\d_ *]+);",
+            8 * MIB, "ts map cap", notes),
+        import_cap=grab(
+            reka, r"maxConfigBytes = ([\d_ *]+)",
+            4 * MIB, "import cap", notes),
         dns_entry_bytes=576, fakeip_entry_bytes=96,
         queue_mean=96 * KIB,
         rule_cache_steady=160 * KIB,
@@ -189,6 +214,23 @@ def after_caps(notes):
         + caps["quic_window_4"])
     caps["send_window_aggregate"] = \
         caps["quic_window_aggregate"]
+    # 【补计】TrustTunnel H3 datagram：会话缓存上限
+    # ×收发缓冲。源码未设缓冲时按 quinn 默认
+    # （收 1_250_000 + 发 1MiB/会话）计并标注，
+    # 不假装已封顶。
+    caps["tt_sessions"] = grab(
+        tt, r"MAX_TT_SESSIONS: usize = ([\d_]+)",
+        8, "tt sessions", notes)
+    if ("datagram_receive_buffer_size" in tt
+            and "datagram_send_buffer_size" in tt):
+        caps["tt_datagram"] = \
+            caps["tt_sessions"] * caps["datagram"]
+    else:
+        notes.append(
+            "trusttunnel H3 未设 datagram 缓冲，"
+            "按 quinn 默认计")
+        caps["tt_datagram"] = caps["tt_sessions"] * (
+            1_250_000 + MIB)
     return caps
 
 
@@ -211,6 +253,11 @@ BEFORE = dict(
     # TUIC uni 64 流×1MiB；TUN 回写批 256KiB。
     send_window_aggregate=4 * 10 * MIB,
     tuic_uni=64 * MIB, tun_write_batch=256 * KIB,
+    # 【补计】TrustTunnel H3 datagram 前为 quinn
+    # 默认（收 1_250_000 + 发 1MiB）×8 会话。
+    tt_sessions=8, tt_datagram=8 * (1_250_000 + MIB),
+    h2_window=4 * MIB, doh_cap=0, ts_map_cap=64 * MIB,
+    import_cap=0,
     queue_mean=128 * KIB,
     rule_cache_steady=160 * KIB, rule_cache_full=320 * KIB,
     traffic_cache_records=0, rule_bytes=120,
@@ -291,6 +338,13 @@ def scenarios(c, baseline, profile_kb, ruleset_rules):
          "（后 8 流×128KiB；前 64 流×1MiB）",
          c["tuic_uni"]),
         ("【补计】TUN 回写批", c["tun_write_batch"]),
+        (f"【补计】TrustTunnel H3 datagram 缓冲 "
+         f"{c['tt_sessions']} 会话×收发（后 64KiB×2"
+         f"/会话；前 quinn 默认收 1.25MB+发 1MiB"
+         f"/会话）", c["tt_datagram"]),
+        ("【补计】h2 连接窗聚合 4 连接×窗"
+         "（后 1MiB/条；前 4MiB/条）",
+         4 * c["h2_window"]),
     ]
     full = conn_peak + [
         ("抓包积压+存储",
@@ -390,6 +444,16 @@ def main():
         print(f"  {name}：{before:.2f} → {now:.2f} MiB"
               f"（{now - before:+.2f}）")
 
+    print("\n其它封顶（源码实读，瞬时/单路不叠加进全开）：")
+    print(f"  DoH 单响应 ≤{after['doh_cap'] // KIB}KiB"
+          "（此前整载无上限）")
+    print(f"  Tailscale map 帧 ≤{after['ts_map_cap'] // MIB}MiB"
+          "（此前 64MiB）、peers ≤1024")
+    print(f"  配置导入文本 ≤{after['import_cap'] // MIB}MiB"
+          "（此前无上限，解析前拦截）")
+    print("  Map Local 下载流式封顶 15MiB（此前整份落盘"
+          "后才查）、WebDAV 响应封顶 20/1MiB、"
+          "活动请求表 ≤512 条")
     if notes:
         print("\n注（源码未匹配到 cap，用了默认值，请核对）：")
         for n in notes:

@@ -890,7 +890,8 @@ public struct WebDAVClient: Sendable {
         let name = fileName ?? config.sanitizedFileName
         let url = try Self.resolveURL(config: config, fileName: name)
         let (data, response) = try await perform(
-            makeRequest(url: url, method: "GET"))
+            makeRequest(url: url, method: "GET"),
+            limit: OrbitBackupPackage.maxBytes)
         if response.statusCode == 404 {
             throw BackupError.notFound("WebDAV 上没有 \(name)")
         }
@@ -941,11 +942,115 @@ public struct WebDAVClient: Sendable {
         return try Self.parsePROPFINDChecked(data)
     }
 
-    private func perform(_ request: URLRequest) async throws
+    /// 流式接收并封顶的任务 delegate：此前
+    /// session.data 整载后才查大小，坏 WebDAV
+    /// 服务端持续吐数据可把 App 内存打爆；现累计
+    /// 超限立即取消（下载 20MB、其余响应 1MB）。
+    private final class CappedDelegate: NSObject,
+        URLSessionDataDelegate {
+        private let limit: Int
+        private var buffer = Data()
+        private(set) var response: HTTPURLResponse?
+        private var tooLarge = false
+        private var continuation:
+            CheckedContinuation<Data, Error>?
+        private var task: URLSessionDataTask?
+        private var cancelRequested = false
+        private let stateLock = NSLock()
+
+        init(limit: Int) { self.limit = limit }
+
+        func start(session: URLSession,
+                   request: URLRequest,
+                   continuation:
+                       CheckedContinuation<Data, Error>) {
+            stateLock.lock()
+            self.continuation = continuation
+            let task = session.dataTask(with: request)
+            task.delegate = self
+            self.task = task
+            let cancelled = cancelRequested
+            stateLock.unlock()
+            if cancelled { task.cancel() } else { task.resume() }
+        }
+
+        func cancel() {
+            stateLock.lock()
+            cancelRequested = true
+            let task = self.task
+            stateLock.unlock()
+            task?.cancel()
+        }
+
+        private func finish(
+            with result: Result<Data, Error>) {
+            stateLock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            stateLock.unlock()
+            continuation?.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping
+                (URLSession.ResponseDisposition) -> Void) {
+            self.response = response as? HTTPURLResponse
+            if response.expectedContentLength
+                > Int64(limit) {
+                tooLarge = true
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession,
+                        dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            buffer.append(data)
+            if buffer.count > limit {
+                tooLarge = true
+                buffer = Data()
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession,
+                        task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            if tooLarge {
+                finish(with: .failure(BackupError.http(
+                    status: -1,
+                    message: "服务器响应超过 "
+                        + "\(limit / 1024 / 1024) MB 上限，"
+                        + "已停止下载")))
+            } else if let error {
+                finish(with: .failure(error))
+            } else {
+                finish(with: .success(buffer))
+            }
+        }
+    }
+
+    private func perform(_ request: URLRequest,
+                         limit: Int = 1024 * 1024) async throws
         -> (Data, HTTPURLResponse) {
         do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
+            let delegate = CappedDelegate(limit: limit)
+            let data = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation {
+                    continuation in
+                    delegate.start(session: session,
+                                   request: request,
+                                   continuation: continuation)
+                }
+            } onCancel: {
+                delegate.cancel()
+            }
+            guard let http = delegate.response else {
                 throw BackupError.http(status: -1, message: "非 HTTP 响应")
             }
             if http.statusCode == 401 || http.statusCode == 403 {

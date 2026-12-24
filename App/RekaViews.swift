@@ -737,7 +737,8 @@ struct RuleEvalStatsView: View {
 /// 连上后看不到正在走的连接、也断不开卡住的连接。
 /// 经 LocalAPI RPC 问隧道（/v1/requests/active），
 /// 每 3 秒刷新；隧道未运行如实说明，不假装空列表。
-/// 入口：工具 > 故障排查 > 活动连接（层级 2）。
+/// 入口：首页「活动连接」整行（一级）与
+/// 工具 > 故障排查 > 活动连接，两处同名直达本页。
 struct ActiveConnectionsView: View {
     @EnvironmentObject var vpn: VPNManager
     @State private var rows: [Row] = []

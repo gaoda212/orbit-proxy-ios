@@ -51,6 +51,18 @@ const UDP_USER_AGENT: &str = "ios _udp2";
 const ICMP_USER_AGENT: &str = "ios _icmp";
 /// 规范 §3.1：HTTP/2 初始流窗口 131072（Chrome 默认）。
 const H2_INITIAL_WINDOW: u32 = 131_072;
+/// 会话缓存上限：同节点复用一条会话，超限 LRU 淘汰
+/// （见 SessionCache::get）。H3 会话的 datagram/窗口
+/// 内存估算按此数计（scripts/memory_peak_estimate.py）。
+const MAX_TT_SESSIONS: usize = 8;
+/// UDP 单包上限（出/入同口径）：与链式中继
+/// front::MAX_RELAY_DATAGRAM 同为 16KiB。TUN MTU 与
+/// QUIC 数据报都在 1.5KiB 量级，16KiB 留足余量；
+/// 超限丢单包（UDP 语义），不杀会话。此前出站
+/// payload 无上限（发送队列 32 包×任意大小）、入站
+/// 只受帧长 65571 约束，队列驻留内存无封顶。
+pub(crate) const MAX_TT_UDP_PAYLOAD: usize =
+    crate::front::MAX_RELAY_DATAGRAM;
 
 pub fn validate_config(cfg: &NodeConfig) -> Result<(), String> {
     if cfg.username.is_empty() {
@@ -258,6 +270,12 @@ impl UdpFrameDecoder {
                 break;
             }
             let frame: Vec<u8> = self.buf.drain(..4 + body_len).collect();
+            // payload 超上限丢单帧、不杀整条 _udp2 复用
+            // 流（其余路由不受影响）；等待该帧凑齐期间
+            // buf 驻留 ≤ 4 + 65571（帧长校验封顶）。
+            if body_len - 36 > MAX_TT_UDP_PAYLOAD {
+                continue;
+            }
             let body = &frame[4..];
             let src_v6 = body[..12].iter().any(|b| *b != 0);
             let dst_v6 = body[18..30].iter().any(|b| *b != 0);
@@ -272,6 +290,11 @@ impl UdpFrameDecoder {
                 ),
                 payload: body[36..].to_vec(),
             });
+        }
+        // 大块排空后容量不常驻（与 masque/warp 缓冲
+        // 同口径）：空闲时 buf 只留不完整帧尾巴。
+        if self.buf.is_empty() && self.buf.capacity() > 32 * 1024 {
+            self.buf.shrink_to_fit();
         }
         Ok(out)
     }
@@ -512,11 +535,9 @@ impl SessionCache {
     ) -> Result<Arc<Session>, String> {
         let slot = {
             let mut slots = self.slots.lock().unwrap();
-            // 会话缓存上限：节点配置频繁变更时旧会话不无界累积。
-            // 超限先清已关闭/空闲槽（在用会话 Arc 由使用者持有，
-            // 移出缓存不影响其存活）。
-            const MAX_TT_SESSIONS: usize = 8;
-            // 硬上限：先清已关闭/空槽，仍满则按 LRU 淘汰
+            // 会话缓存上限（MAX_TT_SESSIONS）：节点配置
+            // 频繁变更时旧会话不无界累积。硬上限：先清
+            // 已关闭/空槽，仍满则按 LRU 淘汰
             // 最旧槽（在用会话 Arc 由使用者持有，移出缓存
             // 不中断其流；下次该节点建连重拨）。此前只清
             // 死槽，8 个活会话后再加新节点会无界累积。
@@ -876,6 +897,18 @@ async fn dial_h3(
         quinn::IdleTimeout::try_from(Duration::from_secs(60)).unwrap(),
     ));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    // datagram 收/发同封顶（与 MASQUE/WARP 同常数）：
+    // 此前未设、吃 quinn 默认（收 1.25MB + 发 1MiB
+    // /会话），会话缓存上限 8 条时理论驻留约
+    // 17.5MiB 且未计入内存估算。TrustTunnel 的 UDP
+    // 走 _udp2 流、不用 QUIC datagram，封顶不影响
+    // 协议流量，只堵对端灌 datagram 的驻留量。
+    transport.datagram_receive_buffer_size(Some(
+        crate::quic_client::QUIC_DATAGRAM_BUFFER,
+    ));
+    transport.datagram_send_buffer_size(
+        crate::quic_client::QUIC_DATAGRAM_BUFFER,
+    );
     crate::quic_client::apply_quic_windows(&mut transport);
     client.transport_config(Arc::new(transport));
     let bind: std::net::SocketAddr = if addr.is_ipv6() {
@@ -1545,6 +1578,11 @@ pub async fn run_udp(
     };
     sink(conn_id, Event::Connected);
     while let Some(payload) = rx.recv().await {
+        // 单包超上限丢弃（UDP 语义），不杀会话；
+        // 发送队列（32 包）驻留由此封顶 32×16KiB。
+        if payload.len() > MAX_TT_UDP_PAYLOAD {
+            continue;
+        }
         let frame = encode_udp_outgoing(
             src,
             src_port,
@@ -1616,7 +1654,9 @@ async fn run_icmp(
         }
     });
     while let Some(payload) = rx.recv().await {
-        if payload.len() < 8 {
+        // 同 UDP 单包上限（data_size 为 u16，超限
+        // 还会截断帧长字段）；超限丢单包。
+        if payload.len() < 8 || payload.len() > MAX_TT_UDP_PAYLOAD {
             continue;
         }
         let id = u16::from_be_bytes([payload[4], payload[5]]);
@@ -1685,5 +1725,72 @@ mod client_random_tests {
         assert!(validate_config(&cfg).is_err());
         cfg.sni = "example.com".into();
         assert!(validate_config(&cfg).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod udp_cap_tests {
+    use super::*;
+
+    /// 入站帧构造（无 app name，见 UdpFrameDecoder）。
+    fn incoming_frame(payload: &[u8]) -> Vec<u8> {
+        let body_len = 36 + payload.len();
+        let mut out = Vec::with_capacity(4 + body_len);
+        out.extend_from_slice(&(body_len as u32).to_be_bytes());
+        let mut src = [0u8; 16];
+        src[12..].copy_from_slice(&[8, 8, 8, 8]);
+        out.extend_from_slice(&src);
+        out.extend_from_slice(&53u16.to_be_bytes());
+        let mut dst = [0u8; 16];
+        dst[12..].copy_from_slice(&[10, 255, 0, 1]);
+        out.extend_from_slice(&dst);
+        out.extend_from_slice(&49152u16.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn udp_payload_cap_matches_relay_cap() {
+        // 与链式中继同口径，改一处须同步估算脚本。
+        assert_eq!(
+            MAX_TT_UDP_PAYLOAD,
+            crate::front::MAX_RELAY_DATAGRAM
+        );
+        assert_eq!(MAX_TT_UDP_PAYLOAD, 16 * 1024);
+        assert_eq!(MAX_TT_SESSIONS, 8);
+    }
+
+    #[test]
+    fn decoder_drops_oversized_frame_keeps_mux() {
+        let mut decoder = UdpFrameDecoder::new();
+        // 超上限一字节：丢单帧、不报错（不杀复用流）。
+        let oversized =
+            incoming_frame(&vec![7u8; MAX_TT_UDP_PAYLOAD + 1]);
+        assert!(decoder.push(&oversized).unwrap().is_empty());
+        // 紧随其后的正常帧照常解出。
+        let frames = decoder.push(&incoming_frame(b"dns")).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"dns");
+        // 恰好上限放行。
+        let exact =
+            incoming_frame(&vec![9u8; MAX_TT_UDP_PAYLOAD]);
+        let frames = decoder.push(&exact).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload.len(), MAX_TT_UDP_PAYLOAD);
+    }
+
+    #[test]
+    fn decoder_oversized_frame_split_across_pushes() {
+        // 超限帧分片到达：凑齐前不产出、凑齐后丢弃，
+        // buf 不残留（驻留封顶帧长校验上限）。
+        let mut decoder = UdpFrameDecoder::new();
+        let oversized =
+            incoming_frame(&vec![7u8; MAX_TT_UDP_PAYLOAD + 100]);
+        let half = oversized.len() / 2;
+        assert!(decoder.push(&oversized[..half]).unwrap().is_empty());
+        assert!(decoder.push(&oversized[half..]).unwrap().is_empty());
+        let frames = decoder.push(&incoming_frame(b"ok")).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"ok");
     }
 }

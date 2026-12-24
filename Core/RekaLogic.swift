@@ -293,6 +293,23 @@ public enum ImportValidator {
 /// 剪贴板 / URL / 订阅 / 扫码 / 分享 / 模块 / 托管
 /// 配置等入口都经此判定，不再各写一套。
 public enum ImportGate {
+    /// 配置文本上限（字节）：隧道扩展峰值 ≤50MB，
+    /// 解析中间量约为文本数倍；4MiB 已远超常规
+    /// 配置（上千节点约 0.5MiB），超限在解析前
+    /// 拦下，避免误导入大文件把扩展内存打爆。
+    public static let maxConfigBytes = 4 * 1024 * 1024
+
+    private static func oversizeOutcome(
+        byteCount: Int) -> Outcome? {
+        guard byteCount > maxConfigBytes else { return nil }
+        return Outcome(errors: [ImportIssue(
+            line: 0, severity: "error",
+            message: "配置太大了（约 \(byteCount / 1024 / 1024) MB，"
+                + "上限 \(maxConfigBytes / 1024 / 1024) MB），"
+                + "请确认选的是配置文件；规则集请用远程规则集引用，"
+                + "不要整份贴进配置")], warnings: [])
+    }
+
     public struct Outcome: Equatable, Sendable {
         public let errors: [ImportIssue]
         public let warnings: [ImportIssue]
@@ -330,6 +347,8 @@ public enum ImportGate {
     /// 整份文本导入（文件/剪贴板/URL/托管/模块等）：
     /// 全文校验，任一错误即拦截。
     public static func check(text: String) -> Outcome {
+        if let oversize = oversizeOutcome(
+            byteCount: text.utf8.count) { return oversize }
         let issues = ImportValidator.validate(text: text)
         return Outcome(
             errors: issues.filter(\.isError),
@@ -343,6 +362,8 @@ public enum ImportGate {
     /// 差分：合并后行号会漂移，不能按行号比。
     public static func checkMerged(before: String,
                                    after: String) -> Outcome {
+        if let oversize = oversizeOutcome(
+            byteCount: after.utf8.count) { return oversize }
         let beforeIssues = ImportValidator.validate(text: before)
         let afterIssues = ImportValidator.validate(text: after)
         func newIssues(severity: String) -> [ImportIssue] {

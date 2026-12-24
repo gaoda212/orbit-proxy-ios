@@ -5,7 +5,8 @@ import UniformTypeIdentifiers
 
 /// 首页只做连接，版式学 Surge Panel Pro 总览：品牌头
 /// （名称 + 状态点/文案 + 次级副标题，右上版本号）→
-/// 电源钮 → 当前节点行卡 → 出站模式 → 双列统计卡
+/// 电源钮 → 当前节点行卡 → 出站模式 → 快捷行 →
+/// 活动连接一级行 → 双列统计卡
 /// （实时下/上行，峰值作副标题）→ 实时速率图卡。
 /// 右上「+」是新增/导入/订阅的快捷入口（订阅导入主入口在
 /// 配置 > 导入导出），空状态时不必先切 Tab。
@@ -186,6 +187,7 @@ struct HomeView: View {
                         errorBanner(error)
                     }
                     shortcutRow
+                    activeConnectionsRow
                     HomeStatGridView()
                     HomeRateChartCardView()
                     groupOverviewCard
@@ -511,6 +513,52 @@ struct HomeView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("日志本")
         }
+    }
+
+    /// 活动连接一级入口（整行）：此前只有工具 >
+    /// 故障排查里一条（层级 2），连上后想看正在走
+    /// 的连接、断开卡住的连接要先学会切 Tab 再找。
+    /// 入口名与目标页标题同为「活动连接」，图标/色
+    /// 与目标页表头一致；不做实时计数轮询（省电，
+    /// 进页后每 3 秒刷新），副标题只随开关状态变。
+    private var activeConnectionsRow: some View {
+        NavigationLink {
+            ActiveConnectionsView()
+        } label: {
+            HStack(spacing: OrbitTheme.rowSpacing) {
+                OrbitIconBadge(
+                    systemImage: "arrow.up.arrow.down.circle",
+                    tint: .teal)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("活动连接")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(vpn.isOn
+                         ? "查看正在走的连接，可单独断开"
+                         : "连接后查看正在走的连接")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(
+                        uiColor: .tertiaryLabel))
+            }
+            .padding(OrbitTheme.cardPadding)
+            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+            .contentShape(RoundedRectangle(
+                cornerRadius: OrbitTheme.cardRadius,
+                style: .continuous))
+            .orbitCard()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("活动连接")
+        .accessibilityHint(vpn.isOn
+                           ? "查看正在走的连接"
+                           : "连接后查看正在走的连接")
     }
 
     private func shortcutButton(_ title: String, systemImage: String,

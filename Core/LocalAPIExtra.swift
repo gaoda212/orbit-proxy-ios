@@ -337,6 +337,10 @@ public final class ActiveRequestRegistry: @unchecked Sendable {
     private var entries: [String: (host: String, port: Int,
                                    policy: String, startedAt: Date,
                                    kill: () -> Void)] = [:]
+    /// 条目上限：正常受全局连接预算（≤160）约束，
+    /// 封顶防注册方漏注销时表无界增长常驻隧道；
+    /// 超限的新连接只是不能被单独断开，不影响转发。
+    public static let maxEntries = 512
     public init() {}
     public var count: Int {
         lock.lock(); defer { lock.unlock() }
@@ -346,7 +350,10 @@ public final class ActiveRequestRegistry: @unchecked Sendable {
                          policy: String,
                          kill: @escaping () -> Void) {
         lock.lock()
-        entries[id] = (host, port, policy, Date(), kill)
+        if entries[id] != nil
+            || entries.count < Self.maxEntries {
+            entries[id] = (host, port, policy, Date(), kill)
+        }
         lock.unlock()
     }
     public func unregister(id: String) {

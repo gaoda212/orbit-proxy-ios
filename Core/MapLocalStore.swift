@@ -218,36 +218,124 @@ public enum MapLocalStore {
         return errors
     }
 
-    /// 下载落盘再读回（download task 不整载内存峰值；
-    /// 文件本身上限 15 MB，读回后 decide 路径同样整载，
-    /// 与本地 file 语义一致）。
+    /// 流式下载并封顶：此前 download task 先整份
+    /// 落盘、完成后才查 15MB，坏服务端可无限写盘
+    /// 填满存储；现累计超限立即取消。数据最终仍
+    /// 整份进内存返回（与本地 file 语义一致，上限
+    /// 15MB），但不再有无界落盘阶段。
+    private final class DownloadDelegate: NSObject,
+        URLSessionDataDelegate {
+        private var buffer = Data()
+        private var failure: Error?
+        private var continuation:
+            CheckedContinuation<Data, Error>?
+        private var task: URLSessionDataTask?
+        private var cancelRequested = false
+        private let stateLock = NSLock()
+
+        func start(session: URLSession, request: URLRequest,
+                   continuation: CheckedContinuation<Data, Error>) {
+            stateLock.lock()
+            self.continuation = continuation
+            let task = session.dataTask(with: request)
+            self.task = task
+            let cancelled = cancelRequested
+            stateLock.unlock()
+            if cancelled { task.cancel() } else { task.resume() }
+        }
+
+        func cancel() {
+            stateLock.lock()
+            cancelRequested = true
+            let task = self.task
+            stateLock.unlock()
+            task?.cancel()
+        }
+
+        private func finish(
+            with result: Result<Data, Error>) {
+            stateLock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            stateLock.unlock()
+            continuation?.resume(with: result)
+        }
+
+        private func tooLargeError() -> NSError {
+            NSError(domain: "Orbit.MapLocal", code: -2,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "响应超过 15 MB 上限"])
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping
+                (URLSession.ResponseDisposition) -> Void) {
+            if let http = response as? HTTPURLResponse,
+               !(200...299).contains(http.statusCode) {
+                failure = NSError(
+                    domain: "Orbit.MapLocal",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "HTTP \(http.statusCode)"])
+                completionHandler(.cancel)
+                return
+            }
+            if response.expectedContentLength
+                > Int64(MapLocalStore.maxFileBytes) {
+                failure = tooLargeError()
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession,
+                        dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            buffer.append(data)
+            if buffer.count > MapLocalStore.maxFileBytes {
+                failure = tooLargeError()
+                buffer = Data()
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession,
+                        task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            if let failure {
+                finish(with: .failure(failure))
+            } else if let error {
+                finish(with: .failure(error))
+            } else {
+                finish(with: .success(buffer))
+            }
+        }
+    }
+
     private static func download(url: URL) async throws -> Data {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = downloadTimeout
         config.timeoutIntervalForResource = downloadTimeout
-        let session = URLSession(configuration: config)
+        let delegate = DownloadDelegate()
+        let session = URLSession(configuration: config,
+                                 delegate: delegate,
+                                 delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (fileURL, response) = try await session.download(from: url)
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-        if let http = response as? HTTPURLResponse,
-           !(200...299).contains(http.statusCode) {
-            throw NSError(
-                domain: "Orbit.MapLocal", code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "HTTP \(http.statusCode)"])
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                continuation in
+                delegate.start(
+                    session: session,
+                    request: URLRequest(url: url),
+                    continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancel()
         }
-        let size = (try? FileManager.default
-            .attributesOfItem(atPath: fileURL.path)[.size]
-            as? NSNumber)?.intValue ?? 0
-        guard size <= maxFileBytes else {
-            // 超限以空数据标记，调用方按超限文案报错需区分：
-            // 直接抛错带明确文案。
-            throw NSError(
-                domain: "Orbit.MapLocal", code: -2,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "响应超过 15 MB 上限"])
-        }
-        return try Data(contentsOf: fileURL)
     }
 
     /// 文件扩展名 -> MIME（手册：file 按扩展名推断，

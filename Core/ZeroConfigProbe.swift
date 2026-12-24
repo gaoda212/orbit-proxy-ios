@@ -301,6 +301,76 @@ public enum ZeroConfigProbe {
         public let seconds: Double
     }
 
+    /// 测速计数 delegate：分块计数后即丢弃，
+    /// 不整份留内存、也不逐字节迭代耗 CPU。
+    private final class SpeedDelegate: NSObject,
+        URLSessionDataDelegate {
+        private let deadline: Date
+        private(set) var count = 0
+        private var continuation:
+            CheckedContinuation<Int, Error>?
+        private var task: URLSessionDataTask?
+        private var cancelRequested = false
+        private let stateLock = NSLock()
+
+        init(deadline: Date) { self.deadline = deadline }
+
+        func start(request: URLRequest,
+                   continuation:
+                       CheckedContinuation<Int, Error>) {
+            stateLock.lock()
+            self.continuation = continuation
+            let task = URLSession.shared.dataTask(
+                with: request)
+            task.delegate = self
+            self.task = task
+            let cancelled = cancelRequested
+            stateLock.unlock()
+            if cancelled { task.cancel() } else { task.resume() }
+        }
+
+        func cancel() {
+            stateLock.lock()
+            cancelRequested = true
+            let task = self.task
+            stateLock.unlock()
+            task?.cancel()
+        }
+
+        private func finish(
+            with result: Result<Int, Error>) {
+            stateLock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            stateLock.unlock()
+            continuation?.resume(with: result)
+        }
+
+        func urlSession(_ session: URLSession,
+                        dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            count += data.count
+            // 封顶 32MB 且到时即停：慢速链路不拖满
+            // 下载，异常大响应不无限跑流量。
+            if count >= 32 * 1024 * 1024
+                || Date() >= deadline {
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession,
+                        task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            // 主动取消（封顶/到时）时已有计数可用，
+            // 按已收字节出结果；零字节失败才报错。
+            if let error, count == 0 {
+                finish(with: .failure(error))
+            } else {
+                finish(with: .success(count))
+            }
+        }
+    }
+
     public static func downloadSpeed(
         url: URL = URL(string:
             "https://speed.cloudflare.com/__down?bytes=10000000")!,
@@ -308,13 +378,23 @@ public enum ZeroConfigProbe {
         var req = URLRequest(url: url)
         req.timeoutInterval = maxSeconds
         let start = Date()
+        let delegate = SpeedDelegate(
+            deadline: start.addingTimeInterval(maxSeconds))
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let count = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation {
+                    continuation in
+                    delegate.start(request: req,
+                                   continuation: continuation)
+                }
+            } onCancel: {
+                delegate.cancel()
+            }
             let secs = max(Date().timeIntervalSince(start), 0.01)
             return SpeedResult(
                 megabitsPerSecond:
-                    Double(data.count) * 8 / secs / 1_000_000,
-                bytes: data.count, seconds: secs)
+                    Double(count) * 8 / secs / 1_000_000,
+                bytes: count, seconds: secs)
         } catch { return nil }
     }
 }

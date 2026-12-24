@@ -889,6 +889,19 @@ final class AppState: ObservableObject {
                     return message
                 }
                 let header = ManagedProfile.parseHeader(text: text)
+                // 覆盖前留快照记在被更新配置名下：
+                // 自动更新也走这里，远程新版有问题时
+                // 用户能从版本快照退回旧版，不无痕
+                // 覆盖。内容没变不留。
+                let oldText = library.profiles[index].text
+                let snapshotTaken = Self
+                    .shouldRecordImportSnapshot(
+                        current: oldText, newText: text)
+                if snapshotTaken {
+                    recordSnapshot(
+                        profileID: id, text: oldText,
+                        label: "托管配置更新前")
+                }
                 library.profiles[index].text = text
                 library.profiles[index].updatedAt = Date()
                 library.profiles[index].managedInterval = header?.interval
@@ -901,6 +914,10 @@ final class AppState: ObservableObject {
                 log("托管配置已更新：\(library.profiles[index].name)")
                 return gate.appendingWarnings(to: changed
                     ? "托管配置已更新（内容指纹已变化，隧道需重启生效）。"
+                        + (snapshotTaken
+                            ? "更新前已留快照，可在该配置的"
+                                + "版本快照里恢复旧版。"
+                            : "")
                     : "托管配置无变化（指纹相同）。")
             }
         } catch {
@@ -1462,12 +1479,29 @@ final class AppState: ObservableObject {
                     log(message)
                     return message
                 }
+                // 覆盖前留快照收在导入函数本身：配置页
+                // 按钮、分享扩展、扫码、深链所有入口
+                // 都覆盖得到，不能只靠某个按钮先留
+                // （此前只有配置页按钮留，分享/扫码/
+                // 深链导入直接覆盖无快照）。校验通过、
+                // 确定要写时才留，失败不留垃圾快照。
+                let snapshotTaken = Self
+                    .shouldRecordImportSnapshot(
+                        current: profileText,
+                        newText: result.text)
+                if snapshotTaken {
+                    recordSnapshot(label: "订阅导入前")
+                }
                 profileText = result.text
                 log("订阅导入（合并）：\(nodes.count) 个节点，组 \(result.groupName)")
                 return gate.appendingWarnings(
                     to: "已合并 \(nodes.count) 个节点到当前配置，"
                     + "新策略组「\(result.groupName)」；规则未改动，"
-                    + "需要时把 FINAL 指向该组。")
+                    + "需要时把 FINAL 指向该组。"
+                    + (snapshotTaken
+                        ? "导入前已留快照，可在「配置 > "
+                            + "配置库 > 版本快照」恢复。"
+                        : ""))
             } else {
                 let newText = SubscriptionImport.makeProfileText(
                     nodes: nodes, subscriptionURL: trimmed)
@@ -1478,12 +1512,25 @@ final class AppState: ObservableObject {
                     log(message)
                     return message
                 }
+                // 同合并分支：整份覆盖当前配置前留
+                // 快照（占位起始配置不留）；所有入口
+                // 共用，不靠调用方先留。
+                let snapshotTaken = Self
+                    .shouldRecordImportSnapshot(
+                        current: profileText, newText: newText)
+                if snapshotTaken {
+                    recordSnapshot(label: "订阅导入前")
+                }
                 profileText = newText
                 log("订阅导入（新配置）：\(nodes.count) 个节点")
                 return gate.appendingWarnings(
                     to: "已生成新配置：\(nodes.count) 个节点，"
                     + "策略组 Subscription / Auto，FINAL 走 Subscription。"
-                    + "回首页点电源即可连接。")
+                    + "回首页点电源即可连接。"
+                    + (snapshotTaken
+                        ? "覆盖前的配置已留快照，可在"
+                            + "「配置 > 配置库 > 版本快照」恢复。"
+                        : ""))
             }
         } catch {
             log("订阅导入失败：\(error.localizedDescription)")
@@ -1691,16 +1738,36 @@ final class AppState: ObservableObject {
     /// 编辑前留快照（同文本不重复，每配置最多 30 个）。
     /// 只动内存缓存，落盘编码走串行后台队列。
     func recordSnapshot(label: String) {
-        let snapshot = ProfileSnapshot(
-            profileID: activeProfileID, label: label, text: profileText)
-        snapshots = ProfileSnapshot.inserting(snapshot, into: snapshots)
-        allSnapshots.removeAll { $0.profileID == activeProfileID }
-        allSnapshots += snapshots
-        // 全局上限（每配置 30/总 300/约 32MB）：
-        // 多配置下快照不无限占内存与共享存储。
-        allSnapshots = SharedConfig.cappedSnapshots(allSnapshots)
+        recordSnapshot(profileID: activeProfileID,
+                       text: profileText, label: label)
+    }
+
+    /// 给指定配置留快照：覆盖的不是当前激活配置时
+    /// （如托管配置后台更新了另一份配置）也记在被
+    /// 覆盖配置名下，切过去能在版本快照里恢复，
+    /// 不借当前配置的快照表。全局上限（每配置
+    /// 30/总 300/约 32MB）在 recording 内裁剪，
+    /// 多配置下快照不无限占内存与共享存储。
+    func recordSnapshot(profileID: String, text: String,
+                        label: String) {
+        allSnapshots = ProfileSnapshot.recording(
+            ProfileSnapshot(profileID: profileID,
+                            label: label, text: text),
+            into: allSnapshots)
         reloadSnapshotsForActiveProfile()
         persistSnapshots()
+    }
+
+    /// 导入覆盖前要不要留快照（纯判定，可单测）：
+    /// 内容没变不留（留了也是重复）；占位起始/示例
+    /// 配置无恢复价值不留（与此前订阅按钮处口径
+    /// 一致）；其余一律留，用户误导入可恢复。
+    nonisolated static func shouldRecordImportSnapshot(
+        current: String, newText: String
+    ) -> Bool {
+        // 带长度守卫的占位判定：大配置不整串 trim。
+        current != newText
+            && !isPlaceholderProfileText(current)
     }
 
     private func reloadSnapshotsForActiveProfile() {

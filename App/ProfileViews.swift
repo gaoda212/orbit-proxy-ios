@@ -2004,8 +2004,8 @@ struct SubscriptionImportView: View {
                     Toggle("合并到当前配置", isOn: $merge)
                 } footer: {
                     Text(merge
-                         ? "节点与新策略组插入当前配置，现有规则不改动。"
-                         : "用订阅节点生成配置并覆盖当前配置（节点组 Subscription / Auto，FINAL 走 Subscription）；覆盖前自动留版本快照，可在「配置 > 配置库」恢复。")
+                         ? "节点与新策略组插入当前配置，现有规则不改动；导入前自动留版本快照，可在「配置 > 配置库 > 版本快照」恢复。"
+                         : "用订阅节点生成配置并覆盖当前配置（节点组 Subscription / Auto，FINAL 走 Subscription）；覆盖前自动留版本快照，可在「配置 > 配置库 > 版本快照」恢复。")
                 }
                 if let resultMessage {
                     Section {
@@ -2016,15 +2016,10 @@ struct SubscriptionImportView: View {
                 }
                 Section {
                     Button {
-                        // 导入会覆盖/合并改写当前配置：
-                        // 先留快照再拉取（导入失败时快照
-                        // 与当前文本相同会被去重，不留垃圾）。
-                        // 占位起始配置无恢复价值，不留。
-                        if !SampleProfile.isPlaceholder(
-                            state.profileText) {
-                            state.recordSnapshot(
-                                label: "订阅导入前")
-                        }
+                        // 覆盖前留快照在 importSubscription
+                        // 内统一做（分享/扫码/深链入口同
+                        // 样覆盖），此处不再先留：拉取或
+                        // 校验失败时不会留垃圾快照。
                         Task {
                             resultMessage = await state.importSubscription(
                                 urlString: urlText, merge: merge)

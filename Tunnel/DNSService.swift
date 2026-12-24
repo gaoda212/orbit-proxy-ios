@@ -192,6 +192,8 @@ final class DNSService {
     static let maxConcurrentQueries = 64
     /// 单个查询报文上限（EDNS 查询通常 < 1232 字节）。
     static let maxQueryBytes = 4096
+    /// DoH 响应上限（DNS 报文 16 位长度上限）。
+    static let maxDoHResponseBytes = 64 * 1024
     private let gateLock = NSLock()
     private var inFlight = 0
     private var droppedOverLimit = 0
@@ -2463,7 +2465,26 @@ final class DNSService {
         let session = dohSessionForQuery(
             host: url.host ?? "",
             skipCertVerification: skipCertVerification)
-        let (data, response) = try await session.data(for: request)
+        // 流式收并封顶 64KiB（DNS 报文上限）：此前
+        // session.data 整载无上限，坏/恶意 DoH 服务端
+        // 持续吐数据可把隧道扩展内存打爆（并发查询
+        // 上限 64 路叠加更甚）。超限即抛错换上游。
+        let (bytes, response) = try await session.bytes(
+            for: request)
+        if response.expectedContentLength
+            > Int64(Self.maxDoHResponseBytes) {
+            throw DNSError.badResponse(
+                "DoH 响应超过 64KiB 上限")
+        }
+        var data = Data()
+        data.reserveCapacity(512)
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > Self.maxDoHResponseBytes {
+                throw DNSError.badResponse(
+                    "DoH 响应超过 64KiB 上限")
+            }
+        }
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw DNSError.httpStatus(http.statusCode)
         }

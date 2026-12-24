@@ -175,6 +175,28 @@ public struct ProfileSnapshot: Codable, Identifiable, Equatable, Sendable {
         }
         return result
     }
+
+    /// 把一份快照记入全部配置的快照表（纯函数）：
+    /// 只动该 profileID 的一份列表，其它配置的快照
+    /// 原样保留；同配置最新快照文本相同则整表不变
+    /// （不重复留）；最后按全局上限裁剪（每配置
+    /// 30/总 300/约 32MB，见 SharedConfig）。
+    /// 托管配置更新等「覆盖的不是当前激活配置」的
+    /// 路径也走这里，快照记在被覆盖配置名下，
+    /// 切到那份配置时可在版本快照里恢复。
+    public static func recording(
+        _ snapshot: ProfileSnapshot,
+        into all: [ProfileSnapshot]
+    ) -> [ProfileSnapshot] {
+        let existing = all
+            .filter { $0.profileID == snapshot.profileID }
+            .sorted { $0.createdAt > $1.createdAt }
+        let updated = inserting(snapshot, into: existing)
+        if updated == existing { return all }
+        return SharedConfig.cappedSnapshots(
+            all.filter { $0.profileID != snapshot.profileID }
+                + updated)
+    }
 }
 
 // MARK: - 宽容解码（升级/回滚不丢配置）

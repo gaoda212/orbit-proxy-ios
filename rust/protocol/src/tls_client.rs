@@ -810,17 +810,20 @@ fn build_rustls_config_uncached(
 ///
 /// h2 crate 默认流窗口与连接窗口均为 65535：回程吞吐被
 /// 窗口/RTT 封顶（200ms RTT 时约 2.6Mbps），与链路带宽
-/// 无关。流窗口 1MiB、连接窗口 4MiB 后，200ms RTT 下
-/// 单流上限约 40Mbps、连接合计约 160Mbps；窗口是信用额
+/// 无关。流窗口 256KiB、连接窗口 1MiB 后，200ms RTT 下
+/// 单流上限约 10Mbps、连接合计约 40Mbps；窗口是信用额
 /// 度而非预分配，实际缓冲只随对端发送与本地消费速度差
-/// 增长，且各接收点均逐块 release_capacity，连接级
-/// 4MiB 封顶防多流叠加吃满扩展内存。
+/// 增长，且各接收点均逐块 release_capacity。此前
+/// 1MiB/4MiB 在多条 h2 连接（naive/anytls/
+/// h2-connect/gRPC 各自建连）叠加时理论缓冲可达
+/// 数十 MiB，与隧道峰值 ≤50MB 硬指标冲突，故下调
+/// 与 QUIC 窗口同量级。
 /// TrustTunnel 不用此 builder：其规范 §3.1 固定流窗口
 /// 131072（Chrome 指纹），保持原样。
 pub fn h2_client_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
-    builder.initial_window_size(1024 * 1024);
-    builder.initial_connection_window_size(4 * 1024 * 1024);
+    builder.initial_window_size(256 * 1024);
+    builder.initial_connection_window_size(1024 * 1024);
     builder
 }
 

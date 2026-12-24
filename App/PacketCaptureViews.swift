@@ -46,10 +46,14 @@ struct PacketCaptureView: View {
         .task {
             loadSettings()
             while !Task.isCancelled {
-                heartbeat()
+                // 隧道未连接时无快照可刷：不写心跳、
+                // 5 秒一查连接状态即可，省电省 IO；
+                // 连上后恢复 1 秒实时刷新。
+                if vpn.isOn { heartbeat() }
                 await refresh()
                 try? await Task.sleep(
-                    nanoseconds: 1_000_000_000)
+                    nanoseconds: vpn.isOn
+                        ? 1_000_000_000 : 5_000_000_000)
             }
         }
     }

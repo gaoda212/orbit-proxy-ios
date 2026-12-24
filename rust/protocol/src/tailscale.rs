@@ -878,7 +878,7 @@ pub struct Netmap {
 fn parse_ip_nets(value: Option<&Value>) -> Vec<IpNet> {
     let mut out = Vec::new();
     if let Some(items) = value.and_then(|v| v.as_array()) {
-        for item in items {
+        for item in items.iter().take(MAX_PEER_FIELD_ITEMS) {
             if let Some(s) = item.as_str() {
                 if let Some(net) = IpNet::parse(s) {
                     out.push(net);
@@ -897,7 +897,10 @@ fn parse_peer_node(value: &Value) -> Option<PeerNode> {
         .map(|items| {
             items
                 .iter()
-                .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                .take(MAX_PEER_FIELD_ITEMS)
+                .filter_map(|i| {
+                    i.as_str().map(|s| s.to_string())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -933,7 +936,10 @@ fn parse_peer_node(value: &Value) -> Option<PeerNode> {
             .map(|items| {
                 items
                     .iter()
-                    .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                    .take(MAX_PEER_FIELD_ITEMS)
+                    .filter_map(|i| {
+                        i.as_str().map(|s| s.to_string())
+                    })
                     .collect()
             })
             .unwrap_or_default(),
@@ -946,7 +952,9 @@ fn parse_derp_map(value: &Value) -> HashMap<i64, DerpRegion> {
     else {
         return regions;
     };
-    for (key, region) in map {
+    for (key, region) in
+        map.iter().take(MAX_DERP_MAP_REGIONS)
+    {
         let region_id = region
             .get("RegionID")
             .and_then(|v| v.as_i64())
@@ -956,7 +964,9 @@ fn parse_derp_map(value: &Value) -> HashMap<i64, DerpRegion> {
         if let Some(items) =
             region.get("Nodes").and_then(|v| v.as_array())
         {
-            for node in items {
+            for node in
+                items.iter().take(MAX_DERP_NODES_PER_REGION)
+            {
                 nodes.push(DerpNodeInfo {
                     name: node
                         .get("Name")
@@ -1036,8 +1046,11 @@ impl Netmap {
         }
         if let Some(peers) = value.get("Peers") {
             if let Some(items) = peers.as_array() {
-                self.peers =
-                    items.iter().filter_map(parse_peer_node).collect();
+                self.peers = items
+                    .iter()
+                    .take(MAX_NETMAP_PEERS)
+                    .filter_map(parse_peer_node)
+                    .collect();
             }
         }
         if let Some(removed) =
@@ -1058,7 +1071,9 @@ impl Netmap {
                         .find(|p| p.id == parsed.id)
                     {
                         *existing = parsed;
-                    } else {
+                    } else if self.peers.len()
+                        < MAX_NETMAP_PEERS
+                    {
                         self.peers.push(parsed);
                     }
                 }
@@ -2522,7 +2537,7 @@ impl ControlConn {
             let len = chunk.len();
             data.extend_from_slice(&chunk);
             let _ = recv.flow_control().release_capacity(len);
-            if data.len() > 16 * 1024 * 1024 {
+            if data.len() > MAX_CONTROL_RESPONSE_BYTES {
                 return Err("tailscale 控制面响应过大".into());
             }
         }
@@ -2648,7 +2663,7 @@ impl MapFrameDecoder {
             let len = u32::from_le_bytes(
                 self.buf[..4].try_into().unwrap(),
             ) as usize;
-            if len > 64 * 1024 * 1024 {
+            if len > MAX_MAP_FRAME_BYTES {
                 return Err(format!("tailscale map 帧过大：{len}"));
             }
             if self.buf.len() < 4 + len {
@@ -3003,6 +3018,17 @@ struct PendingDns {
 
 const DNS_ID_BASE: u64 = u64::MAX - 4096;
 const MAX_DERP_REGIONS: usize = 4;
+/// netmap 规模封顶（隧道峰值 ≤50MB）：控制面帧
+/// 上限 8MiB、peers 1024、单 peer 字段条数封顶，
+/// 防异常/超大 tailnet 把扩展内存打爆。个人
+/// tailnet 远低于此；超限截断并保留先到 peers。
+const MAX_MAP_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NETMAP_PEERS: usize = 1024;
+const MAX_PEER_FIELD_ITEMS: usize = 64;
+const MAX_DERP_MAP_REGIONS: usize = 128;
+const MAX_DERP_NODES_PER_REGION: usize = 64;
+const MAX_CANDIDATE_ENDPOINTS: usize = 32;
 
 pub struct TsEngine {
     cfg: NodeConfig,
@@ -4852,7 +4878,17 @@ impl TsEngine {
                                 .candidate_endpoints
                                 .contains(&addr)
                             {
-                                peer.candidate_endpoints.push(addr);
+                                // 封顶防对端反复
+                                // CallMeMaybe 灌入无界
+                                // 候选地址常驻；满淘汰最旧。
+                                if peer.candidate_endpoints.len()
+                                    >= MAX_CANDIDATE_ENDPOINTS
+                                {
+                                    peer.candidate_endpoints
+                                        .remove(0);
+                                }
+                                peer.candidate_endpoints
+                                    .push(addr);
                             }
                         }
                     }
@@ -6576,5 +6612,28 @@ mod udp_forward_tests {
         assert!(idle_timed_out(60, Duration::from_secs(60), false));
         // 有在途连接/命令不回收。
         assert!(!idle_timed_out(60, Duration::from_secs(3600), true));
+    }
+
+    #[test]
+    fn map_frame_and_netmap_caps() {
+        // 超上限帧头即拒绝，不等整帧到齐占内存。
+        let mut decoder = MapFrameDecoder::new();
+        let header = ((MAX_MAP_FRAME_BYTES + 1) as u32)
+            .to_le_bytes();
+        assert!(decoder.push(&header).is_err());
+        // peers 超限截断到上限。
+        let key = "a".repeat(64);
+        let peers: Vec<Value> = (0..MAX_NETMAP_PEERS + 5)
+            .map(|i| {
+                json!({"ID": i, "Key": key,
+                       "Endpoints": vec!["1.2.3.4:1"; 100]})
+            })
+            .collect();
+        let mut netmap = Netmap::default();
+        netmap.apply_map_response(&json!({"Peers": peers}));
+        assert_eq!(netmap.peers.len(), MAX_NETMAP_PEERS);
+        assert_eq!(
+            netmap.peers[0].endpoints.len(),
+            MAX_PEER_FIELD_ITEMS);
     }
 }

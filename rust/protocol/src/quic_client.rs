@@ -1909,12 +1909,14 @@ fn shared_resumption() -> rustls::client::Resumption {
         .clone()
 }
 
-/// QUIC datagram 收/发缓冲（Hy2/TUIC/MASQUE/WARP 共用）。
+/// QUIC datagram 收/发缓冲（Hy2/TUIC/MASQUE/WARP/
+/// TrustTunnel H3 共用）。
 /// 64KiB 约 42 个满 MTU 数据报；消费端为串行 UDP 中继，
 /// 正常排空远快于灌入，超限由 quinn 丢弃最旧 datagram
 /// （UDP 语义，QUIC/游戏流量自带重传或容忍丢包）。
-/// 此前 128KiB；MASQUE 发送侧此前未设、吃 quinn 默认
-/// 1MiB，一并收进此常数。
+/// 此前 128KiB；MASQUE 发送侧与 TrustTunnel H3 此前
+/// 未设、吃 quinn 默认（收 1.25MB + 发 1MiB/连接），
+/// 一并收进此常数。
 pub(crate) const QUIC_DATAGRAM_BUFFER: usize = 64 * 1024;
 
 /// 一条 QUIC 连接的窗口三元组（字节）。
