@@ -415,10 +415,15 @@ public enum OrbitLog {
             "Orbit 运行日志（已脱敏，不含订阅链接/密码）",
             "版本：\(version) (\(build))",
             "系统：\(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "机型：\(deviceModel())",
+            String(format: "导出进程内存：%.1fMB（App 进程；"
+                   + "隧道占用见正文「内存」分类周期自检）",
+                   MemoryGuard.footprintMB()),
             "导出时间：\(formatter.string(from: Date()))",
         ]
         if let context, !context.isEmpty {
-            header.append(context)
+            // 上下文同样过脱敏：调用方拼了什么都兜底。
+            header.append(redact(context))
         }
         let body = exportText()
         header.append(body.isEmpty
@@ -426,14 +431,29 @@ public enum OrbitLog {
         return header.joined(separator: "\n")
     }
 
-    /// 导出为纯文本（分享/存文件用，已脱敏）。
+    /// 机型标识（如 iPhone16,2；模拟器为宿主架构）。
+    /// Core 不引 UIKit（Tunnel 也链接），走 uname。
+    private static func deviceModel() -> String {
+        var info = utsname()
+        guard uname(&info) == 0 else { return "未知" }
+        let machine = withUnsafePointer(to: &info.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) {
+                String(cString: $0)
+            }
+        }
+        return machine.isEmpty ? "未知" : machine
+    }
+
+    /// 导出为纯文本（分享/存文件用，已脱敏）。导出时
+    /// 再脱敏一遍：脱敏规则补强前落盘的旧日志也覆盖，
+    /// 不靠写入时那一次。
     public static func exportText() -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         return loadEntries(limit: 5000).reversed().map { entry in
             "[\(formatter.string(from: entry.time))] "
                 + "[\(entry.process)] [\(entry.level.rawValue)] "
-                + "[\(entry.category.rawValue)] \(entry.message)"
+                + "[\(entry.category.rawValue)] \(redact(entry.message))"
         }.joined(separator: "\n")
     }
 
@@ -448,25 +468,45 @@ public enum OrbitLog {
     /// 是日志热路径最大单项开销）。敏感键合并为一条
     /// 交替式一次扫描（长键在前，避免 token 先于
     /// access-token 命中留下前缀）。
+    /// 敏感键：连字符/下划线/无分隔写法都覆盖（access_token、
+    /// apikey、client_secret 此前漏网）；键后可选引号与值前
+    /// 可选引号一并吃进捕获组，JSON 式 "password": "xxx"
+    /// 与 password="xxx" 也能打码（此前值字符集排除引号，
+    /// 带引号的值整体漏过）。长键在前，避免 token 先命中。
     private static let sensitiveKeyRegex = try? NSRegularExpression(
-        pattern: "(?i)((?:subscription-url|preshared-key"
-            + "|ca-passphrase|private-key|access-token"
-            + "|auth-key|api-key|password|passwd|secret"
-            + "|userkey|user-key|token|uuid|psk)"
-            + "\\s*[=:]\\s*)[^,\\s\"']+")
+        pattern: "(?i)((?:subscription[-_]?url|preshared[-_]?key"
+            + "|ca[-_]?passphrase|private[-_]?key|access[-_]?token"
+            + "|refresh[-_]?token|client[-_]?secret|auth[-_]?key"
+            + "|api[-_]?key|authorization|credentials?|passphrase"
+            + "|password|passwd|secret|cookie|user[-_]?key"
+            + "|token|uuid|psk|auth)"
+            + "\"?\\s*[=:]\\s*\"?)[^,\\s\"']+")
+    /// Cookie/Authorization 头整行打码：值含 ; 分隔多对，
+    /// 按单值打码会漏后面的对。
+    private static let headerRegex = try? NSRegularExpression(
+        pattern: "(?i)\\b((?:cookie|authorization)\\s*:\\s*)[^\\n]+")
+    private static let bearerRegex = try? NSRegularExpression(
+        pattern: "(?i)\\b((?:bearer|basic)\\s+)[A-Za-z0-9._\\-+/=]+")
     private static let urlQueryRegex = try? NSRegularExpression(
         pattern: "(https?://[^\\s?]+)\\?[^\\s\"']+")
     private static let shareLinkRegex = try? NSRegularExpression(
         pattern: "([a-z][a-z0-9+.-]*://)[^@\\s/]+@")
 
     public static func redact(_ message: String) -> String {
-        // 快速路径：三类模式分别要求 =/:、?、://，
-        // 都不含时不可能命中，免正则扫描。
+        // 快速路径：各模式分别要求 =/:、?、:// 或空格
+        // （Bearer/Basic），都不含时不可能命中，免正则扫描。
         guard message.contains("=") || message.contains(":")
-                || message.contains("?") else { return message }
+                || message.contains("?")
+                || message.contains(" ") else { return message }
         var result = message
         result = replacePattern(
+            in: result, regex: headerRegex,
+            template: "$1•••")
+        result = replacePattern(
             in: result, regex: sensitiveKeyRegex,
+            template: "$1•••")
+        result = replacePattern(
+            in: result, regex: bearerRegex,
             template: "$1•••")
         // URL query 打码：https://host/path?token=xxx -> ?•••
         if result.contains("?") {

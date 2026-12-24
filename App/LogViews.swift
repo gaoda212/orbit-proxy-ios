@@ -253,6 +253,9 @@ struct LogView: View {
     var title = "请求与日志"
     @EnvironmentObject var state: AppState
     @EnvironmentObject var traffic: TrafficState
+    /// 导出报告带连接状态/失败原因（根视图统一注入，
+    /// 各入口都在同一环境树内）。
+    @EnvironmentObject var vpn: VPNManager
     @State private var segment: Int
 
     init(initialSegment: Int = 0, embedded: Bool = false,
@@ -465,16 +468,33 @@ struct LogView: View {
             .fullScreenCover(item: $exportItem) { item in
                 NavigationStack {
                     ScrollView {
-                        Text(item.text)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity,
-                                   alignment: .leading)
-                            .padding()
+                        // 预览只渲染前段：整份可达 5000 行，
+                        // 全量进单个 Text 是打开即卡/吃内存；
+                        // 分享与复制仍是全文。
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(item.previewText)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                            if item.isTruncated {
+                                Text("预览已截断（共 \(item.text.count) 字），点「分享」或「复制全文」发出的都是完整日志。")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding()
                     }
                     .navigationTitle("导出日志发给开发者")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button {
+                                UIPasteboard.general.string = item.text
+                            } label: {
+                                Label("复制全文", systemImage: "doc.on.doc")
+                            }
+                        }
                         ToolbarItem(placement: .topBarTrailing) {
                             ShareLink(item: item.text) {
                                 Label("分享", systemImage: "square.and.arrow.up")
@@ -623,10 +643,24 @@ struct LogView: View {
         let errors = state.issues.filter {
             $0.level == .error }.count
         let warnings = state.issues.count - errors
-        let context = "当前配置：节点 \(state.profile.proxies.count)"
+        // 上下文带齐排查第一问：连没连上、失败原因、
+        // 出站模式、当前出口、请求成败与累计流量。
+        // 只报计数与名称，不含订阅链接/节点凭据；
+        // 出口名是用户自命名，导出前由 OrbitLog 再脱敏。
+        var context = "当前配置：节点 \(state.profile.proxies.count)"
             + "，策略组 \(state.profile.groups.count)"
             + "，规则 \(state.profile.rules.count)"
             + "，校验错误 \(errors)，警告 \(warnings)"
+            + "\n连接状态：\(vpn.statusText)"
+            + "，出站模式：\(SharedConfig.outboundMode())"
+            + "，预计出口：\(state.currentNodeName)"
+            + "\n请求记录：共 \(traffic.records.count)"
+            + "，失败 \(traffic.failedCount)"
+            + "，累计上行 \(formatBytes(traffic.totals.upload))"
+            + "，累计下行 \(formatBytes(traffic.totals.download))"
+        if let error = vpn.lastError {
+            context += "\n最近连接失败：\(error)"
+        }
         Task {
             let text = await Task.detached(
                 priority: .utility) {
@@ -853,6 +887,13 @@ private struct LogEntryRow: View, Equatable {
 private struct ExportTextItem: Identifiable {
     let id = UUID()
     let text: String
+    /// 预览上限（字）：头部+最近日志足够确认导对了，
+    /// 全文走分享/复制，不整份渲染。
+    static let previewLimit = 20_000
+    var isTruncated: Bool { text.count > Self.previewLimit }
+    var previewText: String {
+        isTruncated ? String(text.prefix(Self.previewLimit)) : text
+    }
 }
 
 /// 单条请求详情。分流区优先用记录时精确字段；

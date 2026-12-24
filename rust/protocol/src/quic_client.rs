@@ -252,23 +252,15 @@ fn wg_engine_key(cfg: &crate::config::NodeConfig) -> String {
 /// SHA-256（私钥/前置密码只进哈希，键本身不含明文、
 /// 不进日志）。任一实质字段变化即新引擎。
 fn warp_engine_key(cfg: &crate::config::NodeConfig) -> String {
-    use sha2::Digest;
-    let underlying = match &cfg.underlying {
-        Some(u) => format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}",
-            u.protocol,
-            u.host,
-            u.port,
-            u.username,
-            u.password,
-            u.ss_method,
-            u.psk,
-            u.uuid
-        ),
-        None => String::new(),
-    };
-    let material = format!(
-        "warp:{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    // 材料串流式喂哈希：含私钥/前置密码的整串不再
+    // 落堆驻留，摘要字节与旧 format! 实现一致。
+    let mut writer =
+        crate::front::DigestWriter(sha2::Sha256::new());
+    let _ = write!(
+        writer,
+        "warp:{}|{}|{}|{}|{}|{}|{}|{}|{}|",
         cfg.host,
         crate::warp::effective_port(cfg),
         cfg.sni,
@@ -278,15 +270,25 @@ fn warp_engine_key(cfg: &crate::config::NodeConfig) -> String {
         cfg.self_ip_v6,
         cfg.mtu,
         cfg.prefer_ipv6,
-        underlying
     );
-    let digest = sha2::Sha256::digest(material.as_bytes());
-    let mut key = String::with_capacity(5 + 64);
-    key.push_str("warp:");
-    for byte in digest {
-        key.push_str(&format!("{byte:02x}"));
+    if let Some(u) = &cfg.underlying {
+        let _ = write!(
+            writer,
+            "{:?}|{}|{}|{}|{}|{}|{}|{}",
+            u.protocol,
+            u.host,
+            u.port,
+            u.username,
+            u.password,
+            u.ss_method,
+            u.psk,
+            u.uuid
+        );
     }
-    key
+    format!(
+        "warp:{}",
+        crate::front::hex_encode(&writer.0.finalize())
+    )
 }
 
 impl Manager {

@@ -177,10 +177,7 @@ fn ticket_store_key(
     password: &str,
 ) -> String {
     let digest = Sha256::digest(password.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
+    let hex = crate::front::hex_encode(&digest);
     format!("{scope}\0{username}\0{server_name}\0{hex}")
 }
 

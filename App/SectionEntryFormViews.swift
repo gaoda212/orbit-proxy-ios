@@ -302,7 +302,8 @@ struct SectionEntryFormView: View {
         list.append(EntryFormField(
             key: "script-path", label: "脚本地址 script-path",
             required: true,
-            placeholder: "https://example.com/adblock.js"))
+            placeholder: "https://example.com/adblock.js",
+            hint: "https:// 开头为远程脚本：自动下载缓存、按更新间隔刷新，缓存状态在「远程资源 > 远程脚本」查看。"))
         list.append(EntryFormField(
             key: "argument", label: "参数 argument",
             placeholder: "可选，传给脚本的字符串"))
@@ -316,7 +317,14 @@ struct SectionEntryFormView: View {
         list.append(EntryFormField(
             key: "update-interval",
             label: "脚本更新间隔 update-interval（秒）",
-            placeholder: "默认 86400", numberPad: true))
+            placeholder: "默认 86400",
+            hint: "远程脚本专用：-1 不自动更新（仅手动），0 用默认 86400。",
+            numberPad: true))
+        list.append(EntryFormField(
+            key: "script-sha256",
+            label: "内容校验 script-sha256",
+            placeholder: "64 位 hex，可留空",
+            hint: "远程脚本专用：下载内容 SHA256 不符则拒绝更新、保留旧缓存，防源被篡改。"))
         list.append(EntryFormField(
             key: "max-size", label: "Body 上限 max-size（字节）",
             placeholder: "默认 1048576", numberPad: true))
@@ -794,7 +802,9 @@ struct SectionEntryFormView: View {
                 knownKeys: ["type", "pattern", "script-path",
                             "cronexp", "event-name",
                             "argument", "engine", "timeout",
-                            "update-interval", "max-size"],
+                            "update-interval", "max-size",
+                            "script-sha256", "sha256",
+                            "script-update-interval"],
                 toggleKeys: ["requires-body",
                              "binary-body-mode",
                              "full-header-mode", "wake-system",
@@ -892,6 +902,18 @@ struct SectionEntryFormView: View {
         if kind == .script {
             if values["type"] == nil { values["type"] = "generic" }
             if values["engine"] == nil { values["engine"] = "" }
+            // 别名归位：sha256 -> script-sha256、
+            // script-update-interval -> update-interval，
+            // 保存统一写规范键，不写双键。
+            if values["script-sha256"] == nil {
+                values["script-sha256"] = values["sha256"]
+            }
+            values["sha256"] = nil
+            if values["update-interval"] == nil {
+                values["update-interval"] =
+                    values["script-update-interval"]
+            }
+            values["script-update-interval"] = nil
             for spec in toggleSpecs
             where toggles[spec.key] == nil {
                 toggles[spec.key] = spec.defaultOn
@@ -1231,9 +1253,24 @@ struct SectionEntryFormView: View {
         var parts: [String] = []
         let type = trimmedValue("type") ?? "generic"
         parts.append("type=\(type)")
+        if let sha = trimmedValue("script-sha256"),
+           !sha.isEmpty {
+            let hex = sha.lowercased()
+                .hasPrefix("sha256:")
+                ? String(sha.dropFirst("sha256:".count))
+                : sha
+            if hex.count != 64
+                || !hex.allSatisfy({ $0.isHexDigit }) {
+                errorMessage = "script-sha256 应为 64 位 hex"
+                    + "（可带 sha256: 前缀），或留空不校验。"
+                missingKeys = ["script-sha256"]
+                return nil
+            }
+        }
         for key in ["pattern", "cronexp", "event-name",
                     "script-path", "argument", "engine",
-                    "timeout", "update-interval", "max-size"] {
+                    "timeout", "update-interval", "max-size",
+                    "script-sha256"] {
             // 与当前类型无关的字段不写出（如切到 cron
             // 后残留的 pattern），避免死参数。
             if key == "pattern",

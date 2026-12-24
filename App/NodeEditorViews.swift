@@ -68,6 +68,7 @@ struct NodeEditorView: View {
             [("encrypt-method", "加密方式", false),
                     ("obfs", "混淆 obfs（http/tls）", false),
                     ("obfs-host", "混淆域名", false),
+                    ("obfs-uri", "混淆 URI obfs-uri（simple-obfs）", false),
                     ("plugin", "插件 plugin", false),
                     ("plugin-opts", "插件参数 plugin-opts", false)]
         case .trojan:
@@ -152,7 +153,14 @@ struct NodeEditorView: View {
                     ("addresses", "地址列表 addresses", false),
                     ("dns-upstreams", "DNS 上游 dns-upstreams", false),
                     ("certificate", "服务端证书 certificate（DER base64）", true),
-                    ("subscription-url", "订阅地址 subscription-url", false)]
+                    ("subscription-url", "订阅地址 subscription-url", false),
+                    ("ech-config", "ECH 配置 ech-config（仅 http3）", false),
+                    ("client-random-prefix",
+                     "ClientRandom 前缀 client-random-prefix", false),
+                    ("client-random-auth-key",
+                     "ClientRandom 认证键 client-random-auth-key", true),
+                    ("tls-profile", "TLS 指纹 tls-profile", false),
+                    ("has-ipv6", "含 IPv6 地址 has-ipv6", false)]
         case .https:
             [("sni", "SNI（off=不发送）", false),
                     ("client-cert", "客户端证书 client-cert（Keystore 名）", false)]
@@ -189,14 +197,16 @@ struct NodeEditorView: View {
                     ("self-ip", "分配 IPv4 self-ip", false),
                     ("self-ip-v6",
                      "分配 IPv6 self-ip-v6", false),
-                    ("sni", "SNI", false)]
+                    ("sni", "SNI", false),
+                    ("mtu", "MTU（默认 1280）", false)]
             : [("mode", "模式", false),
                     ("sni", "SNI（off=不发送）", false),
                     ("port-hopping",
                      "端口跳跃（如 5000;5001-5003）", false),
                     ("port-hopping-interval",
                      "端口跳跃间隔（秒）", false),
-                    ("ech-config", "ECH 配置 ech-config（base64，可选）", false)]
+                    ("ech-config", "ECH 配置 ech-config（base64，可选）", false),
+                    ("mtu", "MTU mtu（576-9000，可选）", false)]
         case .ssr:
             [("encrypt-method", "加密方式", false),
                     ("protocol", "协议 protocol", false),
@@ -205,7 +215,8 @@ struct NodeEditorView: View {
                     ("obfs-param", "混淆参数", false)]
         case .naive:
             [("sni", "SNI（off=不发送）", false),
-                    ("transport", "传输（https/quic）", false)]
+                    ("transport", "传输（https/quic）", false),
+                    ("ech-config", "ECH 配置 ech-config（仅 quic 传输）", false)]
         case .shadowquic:
             // username/password 在上方「认证」区（JLS
             // user_iv/user_pwd，必填）；sni 为伪装域名
@@ -252,6 +263,7 @@ struct NodeEditorView: View {
                 "预期证书名 server-cert-verify-name", false))
             if !specs.contains(where: {
                 $0.key == "server-cert-fingerprint-sha256"
+                    || $0.key == "pinsha256"
             }) {
                 specs.append((
                     "server-cert-fingerprint-sha256",
@@ -344,7 +356,31 @@ struct NodeEditorView: View {
         ("test-url", "测速 URL test-url", false),
         ("test-timeout", "测速超时 test-timeout（秒）", false),
         ("ip-version", "IP 版本（prefer-ipv4/prefer-ipv6/v4-only/v6-only）", false),
+        ("no-error-alert", "连接失败不弹窗 no-error-alert（true/false）", false),
+        ("tos", "TOS/DSCP tos（0-255）", false),
+        ("ecn", "ECN ecn（true/false）", false),
+        ("test-udp", "测速含 UDP test-udp（true/false）", false),
     ]
+
+    /// 通用参数按协议过滤：Snell 运行时白名单不含
+    /// interface/hybrid/ip-version 等通用键，填了保存
+    /// 即成未知参数节点；REJECT 不接受任何通用参数。
+    /// 其余协议（含 WARP/ShadowQUIC 作主节点或前置）
+    /// 通用键均在运行时允许集内。
+    private func commonSpecs(for kind: ProxyNode.Kind)
+        -> [(key: String, label: String, secure: Bool)] {
+        switch kind {
+        case .reject:
+            return []
+        case .snell:
+            return Self.commonFieldSpecs.filter {
+                ["underlying-proxy", "block-quic",
+                 "test-url", "test-timeout"].contains($0.key)
+            }
+        default:
+            return Self.commonFieldSpecs
+        }
+    }
 
 
     // MARK: - 默认值（选协议即预填，不留一排空白）
@@ -515,7 +551,10 @@ struct NodeEditorView: View {
         "shadow-tls-password", "shadow-tls-sni",
         "shadow-tls-version", "plugin-opts", "ech-config",
         "certificate", "subscription-url", "dns-upstreams",
-        "server-fingerprint",
+        "server-fingerprint", "mtu", "obfs-uri",
+        "client-random-prefix", "client-random-auth-key",
+        "tls-profile", "has-ipv6", "tos", "ecn",
+        "no-error-alert", "test-udp",
     ]
 
     /// 占位示例（灰字提示填什么样，不当真值保存）。
@@ -542,12 +581,18 @@ struct NodeEditorView: View {
         case "up", "down": return "如 50"
         case "port-range": return "如 20000-30000"
         case "test-timeout": return "默认 5"
+        case "tls-profile":
+            return [("", "默认"), ("boringssl", "boringssl"),
+                    ("none", "none")]
+        case "has-ipv6":
+            return [("", "默认（true）"),
+                    ("true", "true（保留 IPv6 地址）"),
+                    ("false", "false（过滤 IPv6 地址）")]
         case "ip-version": return "默认 prefer-ipv4"
         case "alter-id": return "默认 0"
         case "gecko-min-packet-size": return "默认 512"
         case "gecko-max-packet-size": return "默认 1200"
         case "test-url": return "默认 http://bing.com/"
-        case "underlying-proxy": return "前置节点或策略组名"
         case "interface": return "cellular / wifi"
         case "block-quic": return "all-proxy / always-allow"
         case "private-key":
@@ -558,6 +603,11 @@ struct NodeEditorView: View {
             return "usque config.json 的 endpoint_pub_key（base64）"
         case "self-ip": return "如 172.16.0.2"
         case "self-ip-v6": return "如 2606:4700:110:xxxx::2，可留空"
+        case "mtu": return kind == .masque && masqueWarpMode
+            ? "默认 1280" : "留空用默认，如 1280"
+        case "tos": return "如 184（DSCP EF），留空不用"
+        case "underlying-proxy":
+            return "前置节点/组名，如 WARP、ShadowQUIC 节点"
         default: return "可选，留空用默认"
         }
     }
@@ -607,6 +657,19 @@ struct NodeEditorView: View {
             return "WARP 分配给这台设备的 IPv4，照抄 config.json 的 ipv4。"
         case "self-ip-v6":
             return "WARP 分配的 IPv6，照抄 config.json 的 ipv6；留空只用 IPv4。"
+        case "mtu":
+            return "隧道 MTU；WARP 默认 1280，大包丢/连不上时调小。"
+        case "underlying-proxy":
+            return "链式前置：先连前置再连本节点。前置可用 "
+                + "WARP/ShadowQUIC/Hysteria2/TUIC/WireGuard/"
+                + "Tailscale 等支持 UDP 中继的节点（UDP 类"
+                + "主节点），或 CELLULAR/CELLULAR-ONLY。"
+        case "no-error-alert":
+            return "默认关；开后本节点连接失败不弹错误提示。"
+        case "test-udp":
+            return "默认关；开后测速同时测 UDP 可用性。"
+        case "client-random-auth-key":
+            return "TrustTunnel ClientRandom 派生键，照抄服务端；与 sni=off 不能组合。"
         default: return nil
         }
     }
@@ -773,7 +836,8 @@ struct NodeEditorView: View {
             return [("", "默认"), ("cellular", "cellular"),
                     ("wifi", "wifi"), ("wired", "wired")]
         case "allow-other-interface",
-             "dns-follow-interface":
+             "dns-follow-interface", "no-error-alert",
+             "ecn", "test-udp":
             return [("", "默认"), ("true", "true（开）"),
                     ("false", "false（关）")]
         case "hybrid":
@@ -782,6 +846,7 @@ struct NodeEditorView: View {
                     ("hybrid", "hybrid"), ("off", "off")]
         case "block-quic":
             return [("", "默认（per-policy）"),
+                    ("per-policy", "per-policy"),
                     ("all-proxy", "all-proxy"),
                     ("all", "all"),
                     ("always-allow", "always-allow")]
@@ -1006,7 +1071,7 @@ struct NodeEditorView: View {
                             specRow(spec)
                         }
                         if kind != .reject {
-                            ForEach(Self.commonFieldSpecs,
+                            ForEach(commonSpecs(for: kind),
                                     id: \.key) { spec in
                                 specRow(spec)
                             }
@@ -1256,7 +1321,8 @@ struct NodeEditorView: View {
         }
         let knownKeys = Set(fieldSpecs(for: node.kind).map(\.key)
                             + toggleSpecs(for: node.kind).map(\.key)
-                            + Self.commonFieldSpecs.map(\.key))
+                            + commonSpecs(for: node.kind)
+                                .map(\.key))
         var extra: [String] = []
         for key in node.options.keys.sorted() {
             let value = node.options[key] ?? ""
@@ -1329,22 +1395,39 @@ struct NodeEditorView: View {
         }
         // 别名键归位到表单字段（cipher/cc/aid 等导入形态），
         // 避免默认值预填覆盖别名语义、保存写双键。
-        let aliases: [(String, [String])] = [
-            ("encrypt-method", ["cipher", "security-cipher", "method"]),
-            ("alter-id", ["aid", "alterid"]),
+        // 别名归位须按协议守卫：如 path 在 h2-connect
+        // 是本字段、在 trojan 才是 ws-path 别名；无守卫
+        // 会把值塞进本协议不写出的字段而丢失。
+        let aliases: [(String, [String],
+                       Set<ProxyNode.Kind>)] = [
+            ("encrypt-method",
+             ["cipher", "security-cipher", "method"],
+             [.ss, .ssr, .vmess]),
+            ("alter-id", ["aid", "alterid"], [.vmess]),
             ("congestion-control",
-             ["cc", "congestion-controller", "congestion_control"]),
-            ("transport", ["type"]),
-            ("ws-path", ["path"]),
-            ("grpc-service-name", ["service-name", "servicename"]),
-            ("pbk", ["reality-public-key"]),
-            ("sid", ["reality-short-id"]),
-            ("plugin-opts", ["plugin_opts"]),
-            ("heartbeat-interval", ["heartbeat"]),
-            ("ech-config", ["ech-config-list"]),
+             ["cc", "congestion-controller",
+              "congestion_control"],
+             [.hysteria2, .tuic, .shadowquic]),
+            ("transport", ["type"],
+             [.trojan, .vless, .vmess, .naive]),
+            ("ws-path", ["path"], [.trojan, .vless, .vmess]),
+            ("grpc-service-name",
+             ["service-name", "servicename"],
+             [.trojan, .vless, .vmess]),
+            ("pbk", ["reality-public-key"], [.vless]),
+            ("sid", ["reality-short-id"], [.vless]),
+            ("plugin-opts", ["plugin_opts"], [.ss]),
+            ("heartbeat-interval", ["heartbeat"], [.tuic]),
+            ("ech-config", ["ech-config-list"],
+             [.hysteria2, .tuic, .masque, .naive,
+              .trusttunnel]),
+            ("up", ["upload-bandwidth"], [.hysteria2]),
+            ("down", ["download-bandwidth"], [.hysteria2]),
+            ("port-range", ["port-hopping"], [.hysteria2]),
         ]
-        for (canonical, names) in aliases
-        where (fields[canonical] ?? "").isEmpty {
+        for (canonical, names, kinds) in aliases
+        where kinds.contains(node.kind)
+            && (fields[canonical] ?? "").isEmpty {
             for alias in names {
                 if let value = node.option(alias), !value.isEmpty {
                     fields[canonical] = value
@@ -1359,9 +1442,38 @@ struct NodeEditorView: View {
         // 编辑已有节点空位预填语义默认值（不改义项已在
         // applyDefaults 内排除），表单不留一排空白。
         applyDefaults(for: node.kind, forNew: false)
+        // 已有高级/通用参数值的节点自动展开折叠区，
+        // 与页脚说明一致，不让用户以为参数丢了。
+        let advancedFilled = fieldSpecs(for: node.kind)
+            .filter { Self.advancedKeys.contains($0.key) }
+            .contains {
+                !(fields[$0.key] ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                    .isEmpty
+            }
+        let commonFilled = commonSpecs(for: node.kind)
+            .contains {
+                !(fields[$0.key] ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                    .isEmpty
+            }
+        if advancedFilled || commonFilled
+            || !extraOptions.isEmpty {
+            showAdvanced = true
+        }
         // udp-over-stream 别名（导入形态）归位到开关，
         // 并从高级参数移除别名行，避免保存时别名冲突。
         if node.kind == .shadowquic {
+            for alias in ["zero_rtt", "reduce-rtt"] {
+                if let value = node.option(alias) {
+                    toggles["zero-rtt"] =
+                        ProxyNode.isTruthyOption(value)
+                    extraOptions = extraOptions
+                        .components(separatedBy: "\n")
+                        .filter { !$0.hasPrefix(alias + "=") }
+                        .joined(separator: "\n")
+                }
+            }
             for alias in ["udp_over_stream", "over-stream",
                           "over_stream"] {
                 if let value = node.option(alias) {
@@ -1386,6 +1498,13 @@ struct NodeEditorView: View {
         }
         func isUUID(_ text: String) -> Bool {
             UUID(uuidString: text) != nil
+        }
+        let tos = field("tos")
+        let tosValue = tos.lowercased().hasPrefix("0x")
+            ? Int(tos.dropFirst(2), radix: 16) : Int(tos)
+        if !tos.isEmpty,
+           tosValue.map({ !(0...255).contains($0) }) ?? true {
+            return "tos 应为 0-255 的整数（可 0x 十六进制），或留空不用。"
         }
         switch kind {
         case .tailscale:
@@ -1414,6 +1533,18 @@ struct NodeEditorView: View {
             }
             // SS2022（SIP022）PSK 必须是对应长度的 base64
             // 密钥（可冒号拼接 iPSK:uPSK 多用户）。
+            let ssObfs = field("obfs").lowercased()
+            if !ssObfs.isEmpty,
+               !["http", "tls"].contains(ssObfs) {
+                return "SS 混淆 obfs 应为 http 或 tls，或留空不用。"
+            }
+            if !ssObfs.isEmpty, field("obfs-host").isEmpty {
+                return "SS 混淆还缺混淆域名 obfs-host。"
+            }
+            if !ssObfs.isEmpty, !field("plugin").isEmpty {
+                return "SS 混淆 obfs 与 plugin 二选一："
+                    + "用 obfs 就清空 plugin，反之亦然。"
+            }
             if method.hasPrefix("2022-blake3-") {
                 let want = method.contains("aes-128") ? 16 : 32
                 for part in password.split(separator: ":") {
@@ -1540,6 +1671,12 @@ struct NodeEditorView: View {
             if sni.lowercased() == "off" {
                 return "ShadowQUIC 的 SNI 是伪装域名，不能填 off。"
             }
+            let sqCC = field("congestion-control").lowercased()
+            if !sqCC.isEmpty,
+               !["cubic", "bbr", "reno", "new_reno"]
+                   .contains(sqCC) {
+                return "拥塞控制应为 cubic / bbr / reno。"
+            }
             if sni.isEmpty,
                host.trimmingCharacters(in: .whitespaces)
                    .allSatisfy({ $0.isNumber || $0 == "." }) {
@@ -1551,11 +1688,25 @@ struct NodeEditorView: View {
             if !["", "https", "quic"].contains(transport) {
                 return "Naive 传输应为 https 或 quic。"
             }
+            if !field("ech-config").isEmpty,
+               transport != "quic" {
+                return "Naive 的 ECH 仅 quic 传输可用，"
+                    + "请把传输改 quic 或清空 ech-config。"
+            }
         case .trusttunnel:
             let proto = field("protocol").lowercased()
             if !["", "http2", "h2", "http3", "h3"]
                 .contains(proto) {
                 return "TrustTunnel 协议应为 http2 或 http3。"
+            }
+            if !field("ech-config").isEmpty,
+               !["http3", "h3"].contains(proto) {
+                return "TrustTunnel 的 ECH 仅 http3 可用，"
+                    + "请改协议 http3 或清空 ech-config。"
+            }
+            let tlsProfile = field("tls-profile").lowercased()
+            if !["", "boringssl", "none"].contains(tlsProfile) {
+                return "tls-profile 应为 boringssl 或 none，或留空。"
             }
         case .reject:
             let variant = field("reject-variant").lowercased()
@@ -1567,6 +1718,12 @@ struct NodeEditorView: View {
                     + "reject-200 / reject-dict / reject-tinygif。"
             }
         case .masque:
+            let mtu = field("mtu")
+            if !mtu.isEmpty,
+               Int(mtu).map({ !(576...9000).contains($0) })
+                   ?? true {
+                return "MTU 应为 576-9000 的整数，WARP 常用 1280，或留空用默认。"
+            }
             let mode = field("mode").lowercased()
             if !["", "generic", "warp"].contains(mode) {
                 return "模式应为「通用」或「Cloudflare WARP」，"
@@ -1666,7 +1823,8 @@ struct NodeEditorView: View {
                 options[key] = value
             }
         }
-        for spec in fieldSpecs(for: kind) + Self.commonFieldSpecs {
+        for spec in fieldSpecs(for: kind)
+            + commonSpecs(for: kind) {
             let value = (fields[spec.key] ?? "")
                 .trimmingCharacters(in: .whitespaces)
             if !value.isEmpty { options[spec.key] = value }
@@ -1686,6 +1844,26 @@ struct NodeEditorView: View {
             let value = trimmed[trimmed.index(after: eq)...]
                 .trimmingCharacters(in: .whitespaces)
             if !key.isEmpty, !value.isEmpty { options[key] = value }
+        }
+        // SS Surge 风格 obfs/obfs-host 运行时白名单不收，
+        // 保存时转 SIP003 plugin 形态（obfs-local），
+        // 否则表单填出的节点连接时报未知参数。
+        if kind == .ss, let ssObfs = options["obfs"],
+           !ssObfs.isEmpty {
+            var opts = ["obfs=\(ssObfs)"]
+            if let obfsHost = options["obfs-host"],
+               !obfsHost.isEmpty {
+                opts.append("obfs-host=\(obfsHost)")
+            }
+            if let obfsURI = options["obfs-uri"],
+               !obfsURI.isEmpty {
+                opts.append("obfs-uri=\(obfsURI)")
+            }
+            options["plugin"] = "obfs-local"
+            options["plugin-opts"] = opts.joined(separator: ";")
+            options["obfs"] = nil
+            options["obfs-host"] = nil
+            options["obfs-uri"] = nil
         }
         // ws 路径填了但没开 ws 开关时自动补齐，避免参数失效。
         if options["ws-path"] != nil, options["ws"] == nil,

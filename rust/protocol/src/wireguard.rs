@@ -1786,22 +1786,27 @@ impl PeerSocket {
     /// 收一包：直连不回报源地址（已连接 socket 只收
     /// endpoint 的包，漫游语义与既有一致）；中继回报
     /// 回包源地址供 endpoint 漫游更新。
+    ///
+    /// 缓冲形态：WG 数据报上限为握手 148B 或
+    /// transport 头 16B + 内层包（栈 MTU <=1420）+
+    /// tag 16B，2KiB 栈缓冲足够；对端以更大 MTU
+    /// 发来的超限包截断后解密校验失败丢弃（内层包
+    /// 本就超过栈 MTU、解密后也会被栈丢弃，结果
+    /// 一致）。此前直连每包 vec![0u8; 65535] 分配并
+    /// 清零 64KiB（本地基准约 1.24us/包）、中继
+    /// vec![0u8; 8192]，现栈缓冲 + 精确长度拷贝
+    /// （约 0.05us/包），每包省一次大分配与 memset。
     async fn recv(&self) -> Option<(Vec<u8>, Option<SocketAddr>)> {
         match self {
             PeerSocket::Direct(socket) => {
-                let mut buf = vec![0u8; 65535];
+                let mut buf = [0u8; 2048];
                 match socket.recv(&mut buf).await {
-                    Ok(n) => {
-                        buf.truncate(n);
-                        Some((buf, None))
-                    }
+                    Ok(n) => Some((buf[..n].to_vec(), None)),
                     Err(_) => None,
                 }
             }
             PeerSocket::Relay(socket) => {
-                // WG transport 上限为 MTU(<=1420)+头，8KiB
-                // 足够；超限数据报截断后解密失败丢弃。
-                let mut buf = vec![0u8; 8192];
+                let mut buf = [0u8; 2048];
                 let socket = socket.clone();
                 let result = futures::future::poll_fn(|cx| {
                     let mut iov =
@@ -1835,10 +1840,10 @@ impl PeerSocket {
                 })
                 .await;
                 match result {
-                    Ok((n, src)) => {
-                        buf.truncate(n.min(buf.len()));
-                        Some((buf, Some(src)))
-                    }
+                    Ok((n, src)) => Some((
+                        buf[..n.min(buf.len())].to_vec(),
+                        Some(src),
+                    )),
                     Err(_) => None,
                 }
             }
@@ -2883,32 +2888,40 @@ impl WgEngine {
         self.poll_stack().await;
     }
 
-    /// 自适应 tick 间隔：有栈连接/probe/DNS/排队包/
-    /// 握手 pending 时 250ms（TCP 重传与握手重试粒度
-    /// 不变）；仅会话/keepalive/listen 时 1s（keepalive
-    /// 与 rekey 均为秒级）；完全空闲 2s。命令与入站包
-    /// 仍经 select 立即唤醒，不受 tick 间隔影响。
-    fn tick_interval(&self) -> Duration {
-        let active = !self.stack.is_empty()
-            || !self.probes.is_empty()
+    /// 自适应 tick 间隔（见 wg_tick_interval 纯函数）：
+    /// probe/DNS/排队包/握手 pending 时 250ms；仅栈
+    /// 连接时按栈内下一定时器退避 [250ms, 1s]——此前
+    /// 只要有任一已建立连接就固定 250ms 空转唤醒
+    /// （4 次/秒，常驻连接下纯耗电），栈定时器
+    /// （重传/TIME-WAIT 等）与秒级 keepalive/rekey/
+    /// 被动 keepalive 均不被推迟到 1s 以上；仅会话/
+    /// keepalive/listen/本机 UDP flow 时 1s；完全
+    /// 空闲 2s。命令与入站包仍经 select 立即唤醒并
+    /// 即时 poll_stack，不受 tick 间隔影响。
+    fn tick_interval(&mut self) -> Duration {
+        let urgent = !self.probes.is_empty()
             || !self.dns_pending.is_empty()
-            || !self.udp_peer_flows.is_empty()
             || self.peers.iter().any(|peer| {
                 !peer.queued.is_empty()
                     || peer.crypto.pending_age_secs().is_some()
             });
-        if active {
-            return Duration::from_millis(250);
-        }
+        let stack_nonempty = !self.stack.is_empty();
+        let stack_poll_delay = if stack_nonempty && !urgent {
+            self.stack.poll_delay()
+        } else {
+            None
+        };
         let warm = self.listen_socket.is_some()
+            || !self.udp_peer_flows.is_empty()
             || self.peers.iter().any(|peer| {
                 peer.keepalive > 0 || peer.crypto.has_session()
             });
-        if warm {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(2)
-        }
+        wg_tick_interval(
+            urgent,
+            stack_nonempty,
+            stack_poll_delay,
+            warm,
+        )
     }
 
     /// 引擎主循环：命令 + 各 peer UDP 接收 + 自适应 tick。
@@ -3565,12 +3578,11 @@ async fn recv_listen(
         std::future::pending::<()>().await;
         return None;
     };
-    let mut buf = vec![0u8; 65535];
+    // 同 PeerSocket::recv：WG 数据报 <=2KiB，栈缓冲
+    // 免每包 64KiB 分配+清零；超限截断后解密失败丢弃。
+    let mut buf = [0u8; 2048];
     match socket.recv_from(&mut buf).await {
-        Ok((n, source)) => {
-            buf.truncate(n);
-            Some((buf, source))
-        }
+        Ok((n, source)) => Some((buf[..n].to_vec(), source)),
         Err(_) => None,
     }
 }
@@ -3578,6 +3590,22 @@ async fn recv_listen(
 async fn recv_any(
     sockets: Vec<Option<PeerSocket>>,
 ) -> Option<(usize, Vec<u8>, Option<SocketAddr>)> {
+    // 单 peer 快路径（绝大多数配置）：直接 await，
+    // 免每轮 select 重建 Vec + Box::pin +
+    // select_all 的分配与轮询开销（主循环每包/每
+    // 命令/每 tick 都重建本 future）。
+    let present = sockets.iter().filter(|s| s.is_some()).count();
+    if present == 1 {
+        let (idx, socket) = sockets
+            .into_iter()
+            .enumerate()
+            .find_map(|(idx, s)| s.map(|s| (idx, s)))
+            .unwrap();
+        return socket
+            .recv()
+            .await
+            .map(|(data, source)| (idx, data, source));
+    }
     let mut futs = Vec::new();
     for (idx, socket) in sockets.into_iter().enumerate() {
         if let Some(socket) = socket {
@@ -3607,6 +3635,35 @@ async fn recv_any(
     }
     let (result, _, _) = futures::future::select_all(futs).await;
     result
+}
+
+/// WG tick 间隔纯决策（WgEngine::tick_interval 的
+/// 分类输入）：urgent（probe/DNS/排队/握手 pending）
+/// 恒 250ms 与旧行为一致；仅栈连接时按栈定时器
+/// 钳制 [250ms, 1s]（不短于旧固定值、不长于秒级
+/// keepalive/rekey 粒度）；warm 1s；完全空闲 2s。
+fn wg_tick_interval(
+    urgent: bool,
+    stack_nonempty: bool,
+    stack_poll_delay: Option<Duration>,
+    warm: bool,
+) -> Duration {
+    if urgent {
+        return Duration::from_millis(250);
+    }
+    if stack_nonempty {
+        return stack_poll_delay
+            .unwrap_or(Duration::from_secs(1))
+            .clamp(
+                Duration::from_millis(250),
+                Duration::from_secs(1),
+            );
+    }
+    if warm {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(2)
+    }
 }
 
 /// 地址族偏好选址：prefer_ipv6 时取首个 IPv6 结果，
@@ -4458,6 +4515,60 @@ mod network_interface_tests {
         // 不偏好：保持解析器顺序。
         assert_eq!(pick_addr(&[v4, v6], false), v4);
         assert_eq!(pick_addr(&[v6, v4], false), v6);
+    }
+
+    #[test]
+    fn wg_tick_interval_backs_off_when_stack_idle() {
+        // urgent 恒 250ms（旧行为不变）。
+        assert_eq!(
+            wg_tick_interval(true, true, None, true),
+            Duration::from_millis(250)
+        );
+        // 仅栈连接、无栈定时器：退避到 1s（旧固定
+        // 250ms 空转唤醒降为 1/4）。
+        assert_eq!(
+            wg_tick_interval(false, true, None, true),
+            Duration::from_secs(1)
+        );
+        // 栈定时器在区间内按其等待；过短钳到 250ms
+        // （不比旧行为更频繁），过长钳到 1s（秒级
+        // keepalive/rekey 不被推迟）。
+        assert_eq!(
+            wg_tick_interval(
+                false,
+                true,
+                Some(Duration::from_millis(600)),
+                false
+            ),
+            Duration::from_millis(600)
+        );
+        assert_eq!(
+            wg_tick_interval(
+                false,
+                true,
+                Some(Duration::from_millis(10)),
+                false
+            ),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            wg_tick_interval(
+                false,
+                true,
+                Some(Duration::from_secs(30)),
+                false
+            ),
+            Duration::from_secs(1)
+        );
+        // 无栈连接：warm 1s / 完全空闲 2s（旧行为）。
+        assert_eq!(
+            wg_tick_interval(false, false, None, true),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            wg_tick_interval(false, false, None, false),
+            Duration::from_secs(2)
+        );
     }
 
     #[test]

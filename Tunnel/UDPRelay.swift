@@ -198,7 +198,8 @@ final class UDPRelay {
     // 入包/回包投递队列背压（包数+字节双上限，锁保护，
     // 任意线程占槽、queue 上执行时释放）。
     private static let maxPendingPackets = 1024
-    private static let maxPendingBytes = 4 * 1024 * 1024
+    // 入/回各 2MiB（叠加估算收紧，见 memory_peak_estimate.py）。
+    private static let maxPendingBytes = 2 * 1024 * 1024
     private let pendingLock = NSLock()
     private var pendingInboundPackets = 0
     private var pendingInboundBytes = 0
@@ -2179,7 +2180,8 @@ final class PacketCaptureSequencer {
         defer { lock.unlock() }
         return droppedPackets
     }
-    private static let maxBacklogBytes = 4 * 1024 * 1024
+    // 抓包积压 2MiB（与抓包存储同量级，叠加估算收紧）。
+    private static let maxBacklogBytes = 2 * 1024 * 1024
 
     init(observe: @escaping Observe = { packets, direction in
         PacketTap.shared.observe(packets: packets,

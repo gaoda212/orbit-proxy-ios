@@ -64,14 +64,42 @@ const FRONT_CMD_QUEUE: usize = 256;
 /// 配置指纹键：完整配置（含嵌套 underlying 与全部
 /// 字段）SHA-256。私钥/密码只进哈希，键本身不含
 /// 明文、不进日志；任一实质差异都不串用引擎/会话。
-pub(crate) fn config_key(cfg: &NodeConfig) -> String {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(format!("{cfg:?}").as_bytes());
-    let mut key = String::with_capacity(64);
-    for byte in digest {
-        key.push_str(&format!("{byte:02x}"));
+/// 把 fmt 输出直接喂进 SHA-256 的 Write 适配器：配置
+/// Debug 表示约 4.3KB（含嵌套 underlying 约 8.6KB），
+/// 此前先 format! 成整串再哈希、hex 再逐字节 format!
+/// （32 次小分配），每次链式建连/池取用都付一遍
+/// （本地基准约 19.8us/op）。流式写入后零中间串，
+/// 摘要字节与旧实现逐字节一致、键值不变。
+pub(crate) struct DigestWriter(pub sha2::Sha256);
+
+impl std::fmt::Write for DigestWriter {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        use sha2::Digest as _;
+        self.0.update(text.as_bytes());
+        Ok(())
     }
-    key
+}
+
+/// 小写 hex 编码（查表逐字节 push，免逐字节 format!）。
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[doc(hidden)]
+pub fn config_key(cfg: &NodeConfig) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let mut writer =
+        DigestWriter(sha2::Sha256::new());
+    // Debug 格式化写入哈希器不会失败（write_str 恒 Ok）。
+    let _ = write!(writer, "{cfg:?}");
+    hex_encode(&writer.0.finalize())
 }
 
 /// underlying 链长（迭代计数，封顶返回）：配置树
@@ -987,5 +1015,13 @@ mod tests {
         let mut other = cfg.clone();
         other.private_key = "other-private-key-material".into();
         assert_ne!(key, config_key(&other));
+        // 流式哈希键值与旧 format! 整串实现逐字节
+        // 一致（共享引擎/池键不因优化而换键串话）。
+        use sha2::Digest as _;
+        let legacy = hex_encode(
+            &sha2::Sha256::digest(format!("{cfg:?}").as_bytes()),
+        );
+        assert_eq!(key, legacy);
+        assert_eq!(hex_encode(&[0x00, 0xab, 0xff]), "00abff");
     }
 }

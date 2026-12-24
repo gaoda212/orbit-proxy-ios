@@ -324,12 +324,32 @@ struct ProxyListView: View {
                         top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
                 if state.profile.groups.isEmpty && state.profile.proxies.isEmpty {
+                    // 空状态一级给全三条路：订阅导入/添加配置
+                    // 与首页、配置页同一入口同一分发（此前本页
+                    // 已有整套呈现 wiring 却没有任何按钮触发，
+                    // 文案还误称订阅导入在本页顶部）。
                     EmptyStateView(systemImage: "point.3.connected.trianglepath.dotted",
                                    title: "没有节点或策略组",
-                                   message: "新增一个节点后，策略组与节点会显示在这里；订阅导入、导入节点与新增节点都在本页顶部，添加整份配置在「配置」页顶部大按钮。",
+                                   message: "有订阅链接选「订阅导入」；有整份配置文件、二维码或文件选「添加配置」；也可以手动新增一个节点。加好后策略组与节点会显示在这里。",
                                    tint: .teal,
-                                   actionTitle: "新增节点",
-                                   action: { showNewNode = true })
+                                   actionTitle: "订阅导入",
+                                   action: { showSubscriptionImport = true })
+                    HStack(spacing: OrbitTheme.inlineSpacing) {
+                        OrbitCapsuleButton(
+                            title: "添加配置",
+                            systemImage: "doc.badge.plus",
+                            tint: .blue,
+                            height: OrbitButtonMetrics.secondaryHeight) { showAddProfile = true }
+                        OrbitCapsuleButton(
+                            title: "新增节点", systemImage: "plus",
+                            tint: .teal,
+                            height: OrbitButtonMetrics.secondaryHeight) { showNewNode = true }
+                    }
+                    .frame(minHeight: OrbitButtonMetrics.iconHitSize)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(
+                        top: 4, leading: 0, bottom: 4, trailing: 0))
                 } else if !searchText.isEmpty, data.groups.isEmpty,
                           data.nodes.isEmpty {
                     EmptyStateView(systemImage: "magnifyingglass",

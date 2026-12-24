@@ -38,6 +38,15 @@ struct TailscaleJoinState {
     var ephemeral = false
     var allowPeerAccess = false
     var acceptIncoming = false
+    var derpOnly = false
+    var preferIPv6 = false
+    var autoMagicDNSRule = false
+    var dnsServer = ""
+    var mtu = ""
+    var listenPort = ""
+    var idleTimeout = ""
+    var peerPassthroughPorts = ""
+    var magicDNSShortName = ""
 
     /// 从已解析节点（段合并后的 ts-* options）回填。
     static func load(from node: ProxyNode?) -> TailscaleJoinState {
@@ -83,6 +92,20 @@ struct TailscaleJoinState {
             "allow-peer-access", default: false)
         state.acceptIncoming = bool(
             "accept-incoming", default: false)
+        state.derpOnly = bool("derp-only", default: false)
+        state.preferIPv6 = bool("prefer-ipv6", default: false)
+        state.autoMagicDNSRule = bool(
+            "auto-add-magic-dns-rule", default: false)
+        state.dnsServer = opt("dns-server")
+        state.mtu = opt("mtu")
+        state.listenPort = opt("listen-port")
+        // 旧名 idle-keepalive 回填到 idle-timeout，
+        // 保存统一写新名。
+        state.idleTimeout = opt("idle-timeout").isEmpty
+            ? opt("idle-keepalive") : opt("idle-timeout")
+        state.peerPassthroughPorts = opt(
+            "peer-passthrough-ports")
+        state.magicDNSShortName = opt("magic-dns-short-name")
         return state
     }
 
@@ -149,6 +172,33 @@ struct TailscaleJoinState {
                 return "标签应以 tag: 开头，如 tag:server。"
             }
         }
+        if !mtu.trimmingCharacters(in: .whitespaces).isEmpty,
+           Int(mtu.trimmingCharacters(in: .whitespaces))
+               .map({ !(576...1420).contains($0) }) ?? true {
+            return "MTU 应为 576-1420，或留空用默认。"
+        }
+        if !listenPort.trimmingCharacters(
+                in: .whitespaces).isEmpty,
+           Int(listenPort.trimmingCharacters(
+                in: .whitespaces))
+               .map({ !(0...65535).contains($0) }) ?? true {
+            return "listen-port 应为 0-65535 的端口号，或留空。"
+        }
+        if !idleTimeout.trimmingCharacters(
+                in: .whitespaces).isEmpty,
+           Int(idleTimeout.trimmingCharacters(
+                in: .whitespaces))
+               .map({ $0 < -1 }) ?? true {
+            return "idle-timeout 应为秒数，0 或 -1 表示不回收，或留空。"
+        }
+        for part in peerPassthroughPorts.split(separator: ",") {
+            let text = part.trimmingCharacters(in: .whitespaces)
+            if !text.isEmpty,
+               Int(text).map({ !(1...65535).contains($0) })
+                   ?? true {
+                return "peer-passthrough-ports 应为逗号分隔的端口号，如 22,8080。"
+            }
+        }
         for route in advertiseRoutes.split(separator: ",") {
             let trimmed = route
                 .trimmingCharacters(in: .whitespaces)
@@ -197,6 +247,22 @@ struct TailscaleJoinState {
             ("ephemeral", boolText(ephemeral)),
             ("allow-peer-access", boolText(allowPeerAccess)),
             ("accept-incoming", boolText(acceptIncoming)),
+            ("derp-only", boolText(derpOnly)),
+            ("prefer-ipv6", boolText(preferIPv6)),
+            ("auto-add-magic-dns-rule",
+             boolText(autoMagicDNSRule)),
+            ("dns-server", dnsServer
+                .trimmingCharacters(in: .whitespaces)),
+            ("mtu", mtu.trimmingCharacters(in: .whitespaces)),
+            ("listen-port", listenPort
+                .trimmingCharacters(in: .whitespaces)),
+            ("idle-timeout", idleTimeout
+                .trimmingCharacters(in: .whitespaces)),
+            ("idle-keepalive", ""),
+            ("peer-passthrough-ports", peerPassthroughPorts
+                .trimmingCharacters(in: .whitespaces)),
+            ("magic-dns-short-name", magicDNSShortName
+                .trimmingCharacters(in: .whitespaces)),
         ]
     }
 }
@@ -509,10 +575,58 @@ struct TailscaleJoinSection: View {
             toggleRow("接受入站 accept-incoming",
                       hint: "默认关；开后对端入站流量按规则处理。",
                       isOn: $join.acceptIncoming)
+            toggleRow("仅 DERP 中继 derp-only",
+                      hint: "默认关；开后不直连打洞，只走 DERP 中继。",
+                      isOn: $join.derpOnly)
+            toggleRow("优先 IPv6 prefer-ipv6",
+                      hint: "默认关；开后对端地址优先选 IPv6。",
+                      isOn: $join.preferIPv6)
+            toggleRow("MagicDNS 自动规则 auto-add-magic-dns-rule",
+                      hint: "默认关；开后自动加 MagicDNS 域名规则走本节点。",
+                      isOn: $join.autoMagicDNSRule)
+            textRow("DNS 服务器 dns-server",
+                    placeholder: "如 100.100.100.100，可留空",
+                    hint: "隧道内 DNS，多个逗号分隔；留空用 MagicDNS。",
+                    text: $join.dnsServer)
+            textRow("MTU mtu",
+                    placeholder: "留空用默认（1280）",
+                    hint: "576-1420；大包丢时可调小。",
+                    text: $join.mtu)
+            textRow("直连监听端口 listen-port",
+                    placeholder: "留空随机，如 41641",
+                    hint: "固定 UDP 监听端口便于防火墙放行。",
+                    text: $join.listenPort)
+            textRow("空闲超时 idle-timeout（秒）",
+                    placeholder: "留空/0 不回收",
+                    hint: "空闲多久回收连接，0 或 -1 不回收。",
+                    text: $join.idleTimeout)
+            textRow("直通端口 peer-passthrough-ports",
+                    placeholder: "如 22,8080，可留空",
+                    hint: "允许对端直达本机这些端口（需开 allow-peer-access）。",
+                    text: $join.peerPassthroughPorts)
+            textRow("MagicDNS 短名 magic-dns-short-name",
+                    placeholder: "可留空",
+                    hint: "MagicDNS 短名后缀，一般不用填。",
+                    text: $join.magicDNSShortName)
         } header: {
             OrbitSectionHeader(title: "Tailscale 选项",
                                systemImage: "slider.horizontal.3",
                                tint: .indigo)
+        }
+    }
+
+    private func textRow(_ label: String,
+                         placeholder: String, hint: String,
+                         text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.subheadline.weight(.medium))
+            TextField(placeholder, text: text)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            Text(hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -571,6 +685,10 @@ struct WireGuardEditState {
     var allowPeerAccess = false
     var acceptIncoming = false
     var listenPort = ""
+    var preferIPv6 = false
+    var peerPassthroughPorts = ""
+    var privateKeyKeystoreName = ""
+    var peerClientID = ""
 
     static func load(from node: ProxyNode?) -> WireGuardEditState {
         var state = WireGuardEditState()
@@ -589,6 +707,12 @@ struct WireGuardEditState {
             .contains(opt("allow-peer-access").lowercased())
         state.acceptIncoming = ["true", "1", "yes", "on"]
             .contains(opt("accept-incoming").lowercased())
+        state.preferIPv6 = ["true", "1", "yes", "on"]
+            .contains(opt("prefer-ipv6").lowercased())
+        state.peerPassthroughPorts = opt(
+            "peer-passthrough-ports")
+        state.privateKeyKeystoreName = opt(
+            "private-key-keystore-name")
         if let json = node.option("wg-peers"),
            let data = json.data(using: .utf8),
            let peers = try? JSONSerialization.jsonObject(
@@ -600,10 +724,12 @@ struct WireGuardEditState {
                 state.peerAllowedIPs = allowed
             }
             state.peerEndpoint = peer["endpoint"] ?? ""
-            if let keepalive = peer["keepalive"],
+            if let keepalive = peer["keepalive"]
+                ?? peer["persistent-keepalive"],
                !keepalive.isEmpty {
                 state.peerKeepalive = keepalive
             }
+            state.peerClientID = peer["client-id"] ?? ""
         }
         return state
     }
@@ -629,10 +755,12 @@ struct WireGuardEditState {
         func isKey(_ text: String) -> Bool {
             Data(base64Encoded: text)?.count == 32
         }
-        if privateKey.isEmpty {
-            return "还没填本机私钥：点「生成密钥对」或粘贴已有私钥。"
+        if privateKey.isEmpty,
+           privateKeyKeystoreName
+               .trimmingCharacters(in: .whitespaces).isEmpty {
+            return "还没填本机私钥：点「生成密钥对」、粘贴已有私钥，或填 Keystore 私钥条目名。"
         }
-        if !isKey(privateKey) {
+        if !privateKey.isEmpty, !isKey(privateKey) {
             return "本机私钥应为 32 字节的 base64（wg genkey 格式）。"
         }
         if peerPublicKey.isEmpty {
@@ -657,6 +785,21 @@ struct WireGuardEditState {
            Int(mtu).map({ !(576...1420).contains($0) }) ?? true {
             return "MTU 应为 576-1420，或留空用默认。"
         }
+        if !listenPort.trimmingCharacters(
+                in: .whitespaces).isEmpty,
+           Int(listenPort.trimmingCharacters(
+                in: .whitespaces))
+               .map({ !(0...65535).contains($0) }) ?? true {
+            return "listen-port 应为 0-65535 的端口号，或留空。"
+        }
+        for part in peerPassthroughPorts.split(separator: ",") {
+            let text = part.trimmingCharacters(in: .whitespaces)
+            if !text.isEmpty,
+               Int(text).map({ !(1...65535).contains($0) })
+                   ?? true {
+                return "peer-passthrough-ports 应为逗号分隔的端口号，如 22,8080。"
+            }
+        }
         return nil
     }
 
@@ -679,6 +822,12 @@ struct WireGuardEditState {
                 .trimmingCharacters(in: .whitespaces)),
             ("allow-peer-access", boolText(allowPeerAccess)),
             ("accept-incoming", boolText(acceptIncoming)),
+            ("prefer-ipv6", boolText(preferIPv6)),
+            ("peer-passthrough-ports", peerPassthroughPorts
+                .trimmingCharacters(in: .whitespaces)),
+            ("private-key-keystore-name",
+             privateKeyKeystoreName
+                 .trimmingCharacters(in: .whitespaces)),
         ]
     }
 
@@ -698,6 +847,11 @@ struct WireGuardEditState {
             .trimmingCharacters(in: .whitespaces)
         if !keepalive.isEmpty, keepalive != "0" {
             fields.append("keepalive = \(keepalive)")
+        }
+        let clientID = peerClientID
+            .trimmingCharacters(in: .whitespaces)
+        if !clientID.isEmpty {
+            fields.append("client-id = \(clientID)")
         }
         return "peer = (\(fields.joined(separator: ", ")))"
     }
@@ -759,6 +913,10 @@ struct WireGuardEditSection: View {
                 field("MTU", "留空用默认（1420）",
                       "连不上或大包丢时可调小，如 1280。",
                       text: $wg.mtu)
+                field("Keystore 私钥条目名 private-key-keystore-name",
+                      "可留空，与私钥二选一",
+                      "填了优先用 [Keystore] 里的私钥，本机私钥可留空。",
+                      text: $wg.privateKeyKeystoreName)
             } header: {
                 OrbitSectionHeader(title: "WireGuard 本机",
                                    systemImage: "lock.shield",
@@ -781,6 +939,10 @@ struct WireGuardEditSection: View {
                 field("PersistentKeepalive（秒）", "25",
                       "NAT 后保持连接，默认 25；不需要填 0。",
                       text: $wg.peerKeepalive)
+                field("Client ID client-id（WARP 等）",
+                      "如 83/12/235，可留空",
+                      "Cloudflare WARP WireGuard 的 reserved/client-id，普通服务端不用填。",
+                      text: $wg.peerClientID)
             } header: {
                 OrbitSectionHeader(title: "WireGuard 对端 Peer",
                                    systemImage: "server.rack",
@@ -789,6 +951,47 @@ struct WireGuardEditSection: View {
                 Text("多 peer 在下方「编辑段内容」里增删，"
                      + "此处编辑第一个 peer，其余保留不动。")
             }
+            Section {
+                toggleRow("允许对端访问本机 allow-peer-access",
+                          hint: "默认关；开后对端可访问本机直通端口服务。",
+                          isOn: $wg.allowPeerAccess)
+                toggleRow("接受入站 accept-incoming",
+                          hint: "默认关；开后对端入站流量按规则处理。",
+                          isOn: $wg.acceptIncoming)
+                toggleRow("优先 IPv6 prefer-ipv6",
+                          hint: "默认关；开后 endpoint 优先选 IPv6。",
+                          isOn: $wg.preferIPv6)
+                field("监听端口 listen-port", "留空随机",
+                      "服务端模式监听端口；作前置时填了 listen-port 的 WG 不能作前置。",
+                      text: $wg.listenPort)
+                field("直通端口 peer-passthrough-ports",
+                      "如 22,8080，可留空",
+                      "允许对端直达本机这些端口（需开 allow-peer-access）。",
+                      text: $wg.peerPassthroughPorts)
+            } header: {
+                OrbitSectionHeader(title: "WireGuard 选项",
+                                   systemImage: "slider.horizontal.3",
+                                   tint: .indigo)
+            }
+        }
+    }
+
+    private func toggleRow(_ label: String, hint: String,
+                           isOn: Binding<Bool>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(isOn: isOn) {
+                HStack(spacing: 6) {
+                    Text(label)
+                    Text(isOn.wrappedValue ? "开" : "关")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isOn.wrappedValue
+                                         ? OrbitTheme.success
+                                         : .secondary)
+                }
+            }
+            Text(hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 

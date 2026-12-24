@@ -67,7 +67,9 @@ final class Tun2SocksBridge: @unchecked Sendable {
     private var pendingBytes = 0
     private var drainScheduled = false
     private static let maxPendingPackets = 1024
-    private static let maxPendingBytes = 4 * 1024 * 1024
+    // 2MiB：与 UDP 入/回队列、抓包积压叠加估算后收紧
+    // （scripts/memory_peak_estimate.py），仍容约 1300 包。
+    private static let maxPendingBytes = 2 * 1024 * 1024
     /// 批量 FFI 分块上限（与内核 MAX_BATCH_* 一致）：
     /// 一次 tun2socks_input_packets 至多 64 包/256KB，
     /// 封顶串行队列占用；拼接缓冲复用容量不反复分配。

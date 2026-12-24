@@ -106,6 +106,10 @@ impl Bench {
         let kernel = Kernel::new(
             KernelConfig {
                 random_seed: 0x1234_5678,
+                // idle=255 + 1 活跃 = 256，须抬高上限
+                // （默认 192 时第 193 条 SYN 被 DroppedFull，
+                // 基准在 idle=255 直接 panic 跑不完）。
+                max_connections: 256,
                 ..KernelConfig::default()
             },
             Box::new(move |event| match event {

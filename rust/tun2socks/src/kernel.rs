@@ -414,8 +414,10 @@ struct Conn {
     dst: Option<(IpAddress, u16)>,
 }
 
-/// pump 的扫描范围。
-enum ScanScope {
+/// pump 的扫描范围。Many 借用调用方的 touched 表：
+/// 此前每切片 clone 一份 Vec（batch64 按接收窗口切片
+/// 约 5 片/组，即每批 5 次分配+拷贝），借用后零分配。
+enum ScanScope<'a> {
     /// 全扫（poll 定时器路径：回收超时/TIME-WAIT 等无包触发的变化）。
     Full,
     /// 只扫一个连接（喂包/send 路径：只有该连接可能因本次操作变化；
@@ -423,7 +425,7 @@ enum ScanScope {
     One(Option<usize>),
     /// 只扫批量喂包触及的连接（以 id 记：扫描中删除连接会
     /// swap_remove 搬动下标，id 定位不受影响）。
-    Many(Vec<u64>),
+    Many(&'a [u64]),
 }
 
 /// 批量喂包按分片分组攒的包与被触及连接 id。
@@ -833,7 +835,11 @@ impl Kernel {
             };
             group.packets.push((packet, focus_id));
             if let Some(id) = focus_id {
-                if !group.touched.contains(&id) {
+                // 同连接包通常连续到达：先查表尾，命中免
+                // 全表 contains 线性扫（每包路径）。
+                if group.touched.last() != Some(&id)
+                    && !group.touched.contains(&id)
+                {
                     group.touched.push(id);
                 }
             }
@@ -858,22 +864,34 @@ impl Kernel {
             let mut slice_start = 0;
             while slice_start < group.packets.len() {
                 let mut slice_end = slice_start;
-                let mut per_conn: Vec<(u64, usize)> = Vec::new();
+                // 单切片至多 MAX_BATCH_PACKETS 包、不同
+                // 连接数不超过包数：栈数组记账，免每切片
+                // 一次 Vec 分配（此前切片数×分配/批）。
+                let mut per_conn = [(0u64, 0usize); MAX_BATCH_PACKETS];
+                let mut per_conn_len = 0usize;
                 while slice_end < group.packets.len()
                     && slice_end - slice_start < MAX_BATCH_PACKETS
                 {
                     let (packet, focus_id) = group.packets[slice_end];
                     if let Some(id) = focus_id {
-                        let used = per_conn
+                        let entries = &mut per_conn[..per_conn_len];
+                        let used = entries
                             .iter()
                             .find(|(cid, _)| *cid == id)
                             .map_or(0, |(_, bytes)| *bytes);
                         if used > 0 && used + packet.len() > per_conn_cap {
                             break;
                         }
-                        match per_conn.iter_mut().find(|(cid, _)| *cid == id) {
+                        match entries
+                            .iter_mut()
+                            .find(|(cid, _)| *cid == id)
+                        {
                             Some(entry) => entry.1 += packet.len(),
-                            None => per_conn.push((id, packet.len())),
+                            None => {
+                                per_conn[per_conn_len] =
+                                    (id, packet.len());
+                                per_conn_len += 1;
+                            }
                         }
                     }
                     slice_end += 1;
@@ -884,7 +902,7 @@ impl Kernel {
                 self.pump(
                     now_ms,
                     Some(group.shard),
-                    ScanScope::Many(group.touched.clone()),
+                    ScanScope::Many(&group.touched),
                 );
                 slice_start = slice_end;
             }
@@ -1144,7 +1162,7 @@ impl Kernel {
     /// shard 为 Some 时只 poll 该分片（定向路径），None 时
     /// poll 全部非空分片（poll 定时器全扫）。回调不在
     /// smoltcp poll 内部触发，且回调期间不持有 socket 借用。
-    fn pump(&mut self, now_ms: i64, shard: Option<usize>, scope: ScanScope) {
+    fn pump(&mut self, now_ms: i64, shard: Option<usize>, scope: ScanScope<'_>) {
         if shard.is_some() {
             // 定向活动可能新建定时器（重传/探活等，下限
             // RTO 1s）：把全扫截止保守拉近，poll 缓存据此
@@ -1224,20 +1242,35 @@ impl Kernel {
             self.stats.bytes_out += packet.len() as u64;
         }
         if let Some(callback) = &mut self.on_packet_batch {
-            let refs: Vec<(&[u8], u8)> = packets
-                .iter()
-                .map(|packet| {
-                    let version =
-                        if packet.first().map(|b| b >> 4) == Some(6) {
-                            6
-                        } else {
-                            4
-                        };
-                    (packet.as_slice(), version)
-                })
-                .collect();
+            // refs 指针数组走栈：此前每轮 pump 一次 Vec
+            // 分配（逐包模式即每包一次）。单轮回包超过
+            // 栈容量（全扫多连接突发）才落堆，语义不变。
+            let version_of = |packet: &Vec<u8>| {
+                if packet.first().map(|b| b >> 4) == Some(6) {
+                    6
+                } else {
+                    4
+                }
+            };
             self.stats.packet_batch_callbacks += 1;
-            callback(&refs);
+            if packets.len() <= 64 {
+                let mut refs: [(&[u8], u8); 64] =
+                    [(&[], 4); 64];
+                for (slot, packet) in
+                    refs.iter_mut().zip(packets.iter())
+                {
+                    *slot = (packet.as_slice(), version_of(packet));
+                }
+                callback(&refs[..packets.len()]);
+            } else {
+                let refs: Vec<(&[u8], u8)> = packets
+                    .iter()
+                    .map(|packet| {
+                        (packet.as_slice(), version_of(packet))
+                    })
+                    .collect();
+                callback(&refs);
+            }
         } else {
             for packet in &packets {
                 let version = if packet.first().map(|b| b >> 4) == Some(6) {

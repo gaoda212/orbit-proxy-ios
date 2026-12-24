@@ -2627,13 +2627,8 @@ fn pool_key(cfg: &NodeConfig) -> String {
     // NodeConfig 的 Debug 表示（递归含 underlying 与全部
     // 字段）做 SHA-256，key 只存哈希、不含任何明文凭据；
     // 无关字段不同至多少命中一次池，不会串话。
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(format!("{cfg:?}").as_bytes());
-    let mut key = String::with_capacity(64);
-    for byte in digest {
-        key.push_str(&format!("{byte:02x}"));
-    }
-    key
+    // 与前置共享键同一实现（流式哈希，键值不变）。
+    crate::front::config_key(cfg)
 }
 
 fn pool_take(cfg: &NodeConfig) -> Option<SnellStream> {

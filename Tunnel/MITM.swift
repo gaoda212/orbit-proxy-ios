@@ -2279,10 +2279,38 @@ final class MITMSession: @unchecked Sendable {
     private let h2SendMutex = AsyncMutex()
 
     private static let headLimit = 64 * 1024
-    // 隧道扩展约 50MB 上限：单 stream 收集上限压到
-    // 4MB，超限走流式/报错而非整段吃内存。
-    private static let requestBodyCap = 4 * 1024 * 1024
-    private static let responseBodyCap = 4 * 1024 * 1024
+    // 隧道扩展约 50MB 上限（叠加估算见
+    // scripts/memory_peak_estimate.py）：请求收集 2MiB、
+    // 响应 1MiB（与 Core BodyRewriteEngine 的
+    // maxResponseBodyBytes 同口径，此前 MITM 侧 4MiB
+    // 不一致）；超限走流式/报错而非整段吃内存。
+    // 并发收集另封顶 4 路（见 collectBody 的全局计数）：
+    // 单路上限 × 连接数（192）此前无全局约束，理论峰值
+    // 远超扩展上限，是全开场景最大单项。
+    private static let requestBodyCap = 2 * 1024 * 1024
+    private static let responseBodyCap = 1 * 1024 * 1024
+    private static let maxConcurrentBodyCollects = 4
+    private static let bodyCollectLock = NSLock()
+    private static var activeBodyCollects = 0
+
+    /// 非阻塞占收集名额：满则返回 false，调用方按
+    /// 超限报错（413）而非排队等待——排队会堵住 h2
+    /// 同连接帧泵、可能与名额持有者互等死锁；拒绝
+    /// 单请求好过扩展被 jetsam 整杀。
+    private static func tryAcquireBodyCollect() -> Bool {
+        bodyCollectLock.lock()
+        defer { bodyCollectLock.unlock() }
+        guard activeBodyCollects < maxConcurrentBodyCollects
+        else { return false }
+        activeBodyCollects += 1
+        return true
+    }
+
+    private static func releaseBodyCollect() {
+        bodyCollectLock.lock()
+        activeBodyCollects = max(0, activeBodyCollects - 1)
+        bodyCollectLock.unlock()
+    }
     private static let crlf = Data("\r\n".utf8)
     private static let headSeparator = Data("\r\n\r\n".utf8)
 
@@ -3082,6 +3110,16 @@ final class MITMSession: @unchecked Sendable {
 
     private func collectBody(reader: StreamReader, stream: any ByteStream,
                              framing: HTTPBodyFraming, cap: Int) async throws -> Data {
+        if case .none = framing { return Data() }
+        guard Self.tryAcquireBodyCollect() else {
+            OrbitLog.warnOnce(
+                "mitm-body-collect-full", .mitm,
+                "MITM body 并发收集已达上限"
+                + "（\(Self.maxConcurrentBodyCollects) 路），"
+                + "本请求按超限拒绝，保护隧道内存")
+            throw MITMError.http("body 并发收集已达上限")
+        }
+        defer { Self.releaseBodyCollect() }
         switch framing {
         case .none:
             return Data()
