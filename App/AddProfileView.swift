@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// 添加配置的五种方式（配置页顶部大按钮 / 首页空状态
-/// 共用同一入口）：订阅导入、扫码导入、URL 导入配置、
-/// 从文件导入、新建配置。名称与目标页标题一致
-/// （文件导入/新建配置为系统选择器/弹窗，无目标页）。
+/// 添加配置的方式（配置页顶部大按钮 / 首页空状态
+/// 共用同一入口）：链接拉取、本地导入为前两项
+/// （配置文件获取的两种外来方式），其后订阅/扫码/
+/// 新建在线编辑。名称与目标页标题一致。
 enum AddProfileAction {
     case subscription
     case qrScan
@@ -31,20 +31,20 @@ struct AddProfileView: View {
 
     private var options: [Option] {
         [
+            Option(action: .urlImport, title: "链接拉取配置",
+                   subtitle: "粘贴 .conf / 订阅链接，自动识别托管与转换",
+                   systemImage: "link.circle.fill", tint: .indigo),
+            Option(action: .fileImport, title: "本地导入配置",
+                   subtitle: "选择 .conf 文件覆盖当前；YAML/JSON 自动转换",
+                   systemImage: "folder.fill", tint: .blue),
             Option(action: .subscription, title: "订阅导入",
                    subtitle: "粘贴订阅链接，拉取节点生成配置",
                    systemImage: "arrow.down.circle.fill", tint: .teal),
             Option(action: .qrScan, title: "扫码导入",
                    subtitle: "扫描二维码导入节点或订阅",
                    systemImage: "qrcode.viewfinder", tint: .purple),
-            Option(action: .urlImport, title: "URL 导入配置",
-                   subtitle: "拉取整份配置文本，覆盖当前配置",
-                   systemImage: "link.circle.fill", tint: .indigo),
-            Option(action: .fileImport, title: "从文件导入",
-                   subtitle: "选择本地配置文件，覆盖当前配置",
-                   systemImage: "folder.fill", tint: .blue),
             Option(action: .newProfile, title: "新建配置",
-                   subtitle: "从空白开始，手动添加节点与规则",
+                   subtitle: "新建 xxx.conf，在线编辑节点与规则",
                    systemImage: "doc.badge.plus", tint: OrbitTheme.accent),
         ]
     }

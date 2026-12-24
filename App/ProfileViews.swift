@@ -10,8 +10,9 @@ import UIKit
 /// 内容编辑（目录行：策略/规则/脚本/重写/域名映射/
 /// 本地响应/信息面板/通用参数/MITM/编辑配置，每行一个
 /// 入口、行内不用玻璃；段落与工具为同区列表行）>
-/// 导入导出（订阅导入/扫码导入/URL 导入配置/导入托管配置/
-/// 导入模块/文件/剪贴板；导出配置文本/复制）> 远程资源。
+/// 配置文件四入口一级直达（链接拉取/本地导入/
+/// 在线编辑/导出 xxx.conf）；导入导出二级只留
+/// 订阅/扫码/模块/剪贴板等补充方式 > 远程资源。
 /// 危险操作（恢复示例）在配置库底部。校验报告行点按直达
 /// 编辑配置出错行。右上大玻璃「+」只做新建配置。
 /// MITM CA 证书规范入口为「设置 > 证书与自动化 > MITM CA 证书」，此处不重复。
@@ -22,7 +23,6 @@ struct ProfileView: View {
     @State private var importMessage: String?
     @State private var showSubscriptionImport = false
     @State private var showModuleImport = false
-    @State private var showManagedImport = false
     @State private var updatingModuleIDs: Set<String> = []
     @State private var updatingProfileIDs: Set<String> = []
     @State private var newProfileName = ""
@@ -69,6 +69,7 @@ struct ProfileView: View {
             List {
                 addProfileSection
                 summarySection(errors: errors, warnings: warnings)
+                configFileSection
                 if !state.issues.isEmpty {
                     // 校验报告收成一行目录：一级页只做目录，
                     // 问题清单进二级页，不把目录顶出首屏。
@@ -140,10 +141,6 @@ struct ProfileView: View {
                 SubscriptionImportView()
                     .environmentObject(state)
             }
-            .fullScreenCover(isPresented: $showManagedImport) {
-                ManagedProfileImportView()
-                    .environmentObject(state)
-            }
             .fullScreenCover(item: $editingModule) { module in
                 ModuleTextEditorView(module: module)
                     .environmentObject(state)
@@ -177,7 +174,7 @@ struct ProfileView: View {
                 }
             }
             .alert("新建配置", isPresented: $showNewProfile) {
-                TextField("配置名称", text: $newProfileName)
+                TextField("配置名称，留空为新配置.conf", text: $newProfileName)
                 Button("创建") {
                     state.createProfile(
                         name: newProfileName.isEmpty ? "新配置" : newProfileName)
@@ -283,10 +280,64 @@ struct ProfileView: View {
         }
     }
 
+    /// 本地导入可选类型：原生 .conf、模块 .sgmodule、
+    /// 转换导入 .yaml/.yml/.json（Clash/sing-box），
+    /// 外加纯文本与无扩展名文件（.data 兜底）。
     static var importTypes: [UTType] {
-        var types: [UTType] = [.plainText, .text, .data]
-        if let conf = UTType(filenameExtension: "conf") { types.append(conf) }
+        var types: [UTType] = [.plainText, .text, .json, .data]
+        for ext in ["conf", "sgmodule", "yaml", "yml", "txt"] {
+            if let type = UTType(filenameExtension: ext) {
+                types.append(type)
+            }
+        }
         return types
+    }
+
+    /// 配置文件四入口（一级直达，不进二级目录找）：
+    /// 链接拉取 / 本地导入 / 在线编辑 / 导出 .conf。
+    private var configFileSection: some View {
+        Section {
+            Button {
+                showURLImport = true
+            } label: {
+                entryLabel("链接拉取配置",
+                           subtitle: "粘贴 .conf / 订阅链接，自动识别",
+                           systemImage: "link.circle.fill", tint: .indigo,
+                           showsChevron: true)
+            }
+            .buttonStyle(.plain)
+            Button {
+                showImporter = true
+            } label: {
+                entryLabel("本地导入配置",
+                           subtitle: ".conf 文件覆盖当前；YAML/JSON 自动转换",
+                           systemImage: "folder.fill", tint: .blue)
+            }
+            .buttonStyle(.plain)
+            NavigationLink {
+                ProfileEditView(backTitle: "配置")
+            } label: {
+                entryLabel("在线编辑配置",
+                           subtitle: "编辑 \(activeProfileFileName) 段落文本",
+                           systemImage: "square.and.pencil", tint: .purple)
+            }
+            if let exportURL = state.activeProfileExportURL {
+                ShareLink(item: exportURL,
+                          preview: SharePreview(activeProfileFileName)) {
+                    entryLabel("导出配置文件",
+                               subtitle: "分享 \(activeProfileFileName)",
+                               systemImage: "square.and.arrow.up",
+                               tint: OrbitTheme.success)
+                }
+            }
+        } header: {
+            Text("配置文件")
+        }
+    }
+
+    private var activeProfileFileName: String {
+        state.profiles.first { $0.id == state.activeProfileID }?.fileName
+            ?? ProfileFileFormat.fileName(forProfileName: activeProfileName)
     }
 
     private func handleImport(_ result: Result<URL, Error>) {
@@ -304,15 +355,9 @@ struct ProfileView: View {
                     return try? String(contentsOf: url, encoding: .utf8)
                 }.value
                 if let text {
-                    let result = state.replaceProfileText(
-                        text, snapshotLabel: "文件导入前")
-                    if result.applied {
-                        state.log("已导入配置文件 \(url.lastPathComponent)")
-                    }
-                    importMessage = result.applied
-                        ? "已导入并保存：\(url.lastPathComponent)"
-                            + (result.message.map { "\n" + $0 } ?? "")
-                        : (result.message ?? "导入失败。")
+                    importMessage = state.importProfileFile(
+                        text: text, fileName: url.lastPathComponent,
+                        mode: .replaceCurrent)
                 } else {
                     importMessage = "导入失败：无法以 UTF-8 读取该文件。"
                 }
@@ -655,8 +700,10 @@ struct ProfileView: View {
     private func profileSubtitle(_ profile: StoredProfile) -> String {
         let date = Self.rowDateFormatter.string(from: profile.updatedAt)
         guard let source = profile.sourceURL,
-              let host = URL(string: source)?.host else { return date }
-        var subtitle = "托管 · \(host) · \(date)"
+              let host = URL(string: source)?.host else {
+            return "\(profile.fileName) · \(date)"
+        }
+        var subtitle = "\(profile.fileName) · 托管 · \(host) · \(date)"
         if let interval = profile.managedInterval {
             subtitle += " · 间隔 \(Int(interval))s"
         }
@@ -702,6 +749,13 @@ struct ProfileView: View {
             state.duplicateProfile(id: profile.id)
         } label: {
             Label("复制", systemImage: "doc.on.doc")
+        }
+        if let exportURL = state.profileExportURL(for: profile) {
+            ShareLink(item: exportURL,
+                      preview: SharePreview(profile.fileName)) {
+                Label("导出 \(profile.fileName)",
+                      systemImage: "square.and.arrow.up")
+            }
         }
         Button(role: .destructive) {
             requestDeleteProfile(profile)
@@ -793,7 +847,7 @@ struct ProfileView: View {
         if let url = module.url, let host = URL(string: url)?.host {
             return "\(host) · \(date)"
         }
-        return "本地导入 · \(date)"
+        return "\(module.fileName) · 本地导入 · \(date)"
     }
 
     @ViewBuilder
@@ -817,6 +871,13 @@ struct ProfileView: View {
                       systemImage: "arrow.clockwise")
             }
             .disabled(updatingModuleIDs.contains(module.id))
+        }
+        if let exportURL = state.moduleExportURL(for: module) {
+            ShareLink(item: exportURL,
+                      preview: SharePreview(module.fileName)) {
+                Label("导出 \(module.fileName)",
+                      systemImage: "square.and.arrow.up")
+            }
         }
         Button(role: .destructive) {
             deletingModule = module
@@ -884,16 +945,9 @@ struct ProfileView: View {
             Button {
                 showURLImport = true
             } label: {
-                entryLabel("URL 导入配置", subtitle: "拉取整份配置，覆盖当前配置",
+                entryLabel("链接拉取配置",
+                           subtitle: ".conf / 订阅链接自动识别，托管保留来源",
                            systemImage: "link", tint: .indigo,
-                           showsChevron: true)
-            }
-            .buttonStyle(.plain)
-            Button {
-                showManagedImport = true
-            } label: {
-                entryLabel("导入托管配置", subtitle: "保留来源链接，可在配置库更新",
-                           systemImage: "cloud.and.arrow.down", tint: .teal,
                            showsChevron: true)
             }
             .buttonStyle(.plain)
@@ -908,7 +962,7 @@ struct ProfileView: View {
             Button {
                 showImporter = true
             } label: {
-                entryLabel("从文件导入", subtitle: "覆盖当前配置",
+                entryLabel("本地导入配置", subtitle: ".conf 覆盖当前；.sgmodule 装模块；YAML/JSON 转换",
                            systemImage: "square.and.arrow.down", tint: .blue)
             }
             .buttonStyle(.plain)
@@ -926,15 +980,9 @@ struct ProfileView: View {
                             + "节点分享链接请用首页「+ > 导入节点」。"
                         return
                     }
-                    let result = state.replaceProfileText(
-                        text, snapshotLabel: "剪贴板导入前")
-                    if result.applied {
-                        state.log("已从剪贴板导入配置")
-                    }
-                    importMessage = result.applied
-                        ? "已从剪贴板导入并保存。"
-                            + (result.message.map { "\n" + $0 } ?? "")
-                        : (result.message ?? "导入失败。")
+                    importMessage = state.importProfileFile(
+                        text: text, fileName: "剪贴板.conf",
+                        mode: .replaceCurrent)
                 } else {
                     importMessage = "剪贴板里没有文本。"
                 }
@@ -945,10 +993,14 @@ struct ProfileView: View {
             .buttonStyle(.plain)
 
             subheader("导出")
-            ShareLink(item: state.profileText) {
-                entryLabel("导出配置文本", subtitle: "分享当前配置的段落文本",
-                           systemImage: "square.and.arrow.up",
-                           tint: OrbitTheme.success)
+            if let exportURL = state.activeProfileExportURL {
+                ShareLink(item: exportURL,
+                          preview: SharePreview(activeProfileFileName)) {
+                    entryLabel("导出配置文件",
+                               subtitle: "分享 \(activeProfileFileName)（段落文本）",
+                               systemImage: "square.and.arrow.up",
+                               tint: OrbitTheme.success)
+                }
             }
             Button {
                 UIPasteboard.general.string = state.profileText
@@ -1831,7 +1883,9 @@ struct ProfileEditView: View {
                 .frame(maxHeight: 150)
             }
         }
-        .navigationTitle("编辑配置")
+        .navigationTitle(state.profiles.first {
+            $0.id == state.activeProfileID
+        }?.fileName ?? "编辑配置")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
         .toolbar {
@@ -1906,7 +1960,22 @@ struct ProfileEditView: View {
                                            encoding: .utf8)
                     }.value
                     if let text {
-                        draft = text
+                        if ProfileFileFormat.isModuleFile(
+                            url.lastPathComponent) {
+                            saveBlockedMessage = "这是 .sgmodule 模块文件，"
+                                + "请用「配置 > 导入导出 > 导入模块」安装，"
+                                + "不要载入配置编辑器。"
+                        } else if let native = AppState.nativeProfileText(
+                            fromImportedText: text,
+                            fileName: url.lastPathComponent) {
+                            draft = native.text
+                            if let note = native.note {
+                                saveBlockedMessage = note
+                            }
+                        } else {
+                            saveBlockedMessage = "这个文件不是可转换的 "
+                                + "Clash YAML / sing-box JSON，编辑器内容未改动。"
+                        }
                     } else {
                         saveBlockedMessage = "文件载入失败："
                             + "无法以 UTF-8 读取该文件，"
@@ -2242,7 +2311,7 @@ struct ModuleRewriteDetailView: View {
     }
 }
 
-/// .sgmodule 模块导入：粘贴内容或拉取链接，参数可填。
+/// .sgmodule 模块导入：粘贴内容、拉取链接或选本地文件，参数可填。
 /// 安装后单独保存（不写入基础配置），在「配置 > 配置库」独立开关/更新/删除；
 /// 经链接拉取时保留来源 URL 以便订阅更新。
 struct ModuleImportView: View {
@@ -2253,6 +2322,7 @@ struct ModuleImportView: View {
     @State private var argumentValues: [String: String] = [:]
     @State private var resultMessage: String?
     @State private var isFetching = false
+    @State private var showFileImporter = false
 
     private var metadata: ModuleMetadata {
         ModuleImporter.parseMetadata(moduleText)
@@ -2303,6 +2373,13 @@ struct ModuleImportView: View {
                         OrbitIconLabel(title: "从剪贴板粘贴",
                                        systemImage: "doc.on.clipboard",
                                        tint: .orange)
+                    }
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        OrbitIconLabel(title: "从文件选择 .sgmodule",
+                                       systemImage: "folder",
+                                       tint: .blue)
                     }
                 } header: {
                     OrbitSectionHeader(title: "模块内容",
@@ -2376,6 +2453,31 @@ struct ModuleImportView: View {
                 }
             }
             .orbitListStyle(accent: .purple)
+            .fileImporter(isPresented: $showFileImporter,
+                          allowedContentTypes: ProfileView.importTypes) {
+                result in
+                if case .success(let url) = result {
+                    Task {
+                        let text = await Task.detached(
+                            priority: .utility) { () -> String? in
+                            let scoped = url
+                                .startAccessingSecurityScopedResource()
+                            defer {
+                                if scoped {
+                                    url.stopAccessingSecurityScopedResource()
+                                }
+                            }
+                            return try? String(contentsOf: url,
+                                               encoding: .utf8)
+                        }.value
+                        if let text {
+                            moduleText = text
+                        } else {
+                            resultMessage = "文件载入失败：无法以 UTF-8 读取该文件。"
+                        }
+                    }
+                }
+            }
             .navigationTitle("导入模块")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2400,104 +2502,26 @@ struct ModuleImportView: View {
     }
 }
 
-/// 托管配置（Managed Profile）导入：从 URL 拉取并保存为新配置，
-/// 保留来源 URL，后续在「配置 > 配置库」左滑/长按更新。
-struct ManagedProfileImportView: View {
-    @EnvironmentObject var state: AppState
-    @Environment(\.dismiss) private var dismiss
-    @State private var urlText = ""
-    @State private var resultMessage: String?
-    @State private var isImporting = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("https://…/profile.conf（托管配置链接）",
-                              text: $urlText)
-                        .keyboardType(.URL)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    Button {
-                        if let text = UIPasteboard.general.string {
-                            urlText = text.trimmingCharacters(
-                                in: .whitespacesAndNewlines)
-                        }
-                    } label: {
-                        OrbitIconLabel(title: "从剪贴板粘贴",
-                                       systemImage: "doc.on.clipboard",
-                                       tint: .orange)
-                    }
-                } header: {
-                    OrbitSectionHeader(title: "托管配置链接",
-                                       systemImage: "cloud.and.arrow.down",
-                                       tint: .teal)
-                } footer: {
-                    Text("拉取后保存为一份新配置并切换为当前配置，来源链接会保留，"
-                         + "之后可在「配置 > 配置库」左滑或长按该配置选择「更新托管配置」。"
-                         + "Surge 公开手册未定义托管配置签名规范，无法做服务端"
-                         + "签名校验；Orbit 改以 #!MANAGED-CONFIG 头 URL 一致性"
-                         + "与 SHA-256 指纹（可锁定）做完整性校验，请使用 HTTPS"
-                         + "并确认来源可信。")
-                }
-                if let resultMessage {
-                    Section {
-                        Label(resultMessage, systemImage: "info.circle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Section {
-                    Button {
-                        isImporting = true
-                        Task {
-                            resultMessage = await state.importManagedProfile(
-                                urlString: urlText)
-                            isImporting = false
-                        }
-                    } label: {
-                        HStack(spacing: OrbitTheme.inlineSpacing) {
-                            if isImporting {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "cloud.and.arrow.down")
-                            }
-                            Text(isImporting ? "导入中…" : "拉取并导入")
-                        }
-                    }
-                    .orbitPrimaryButton()
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                    .disabled(isImporting
-                              || urlText.trimmingCharacters(
-                                    in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .orbitListStyle(accent: .teal)
-            .navigationTitle("导入托管配置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-        }
-    }
-}
-
-/// 从 URL 导入整份配置（覆盖当前配置，保存前校验提示）。
+/// 链接拉取配置（统一入口）：粘贴链接自动识别——
+/// .conf 托管（带 #!MANAGED-CONFIG 头，保留来源可更新）/
+/// .conf 整份 / 订阅节点 / Clash YAML / sing-box JSON
+/// 转换 / .sgmodule 模块，用户不必先分辨类型。
 struct ProfileURLImportView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var urlText = ""
     @State private var resultMessage: String?
     @State private var isFetching = false
+    /// 保存方式：新建一份（命名取链接文件名 xxx.conf）
+    /// 或覆盖当前配置；托管配置始终新建保留来源。
+    @State private var asNewProfile = true
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("https://…（配置链接）", text: $urlText)
+                    TextField("https://…/xxx.conf（配置链接）",
+                              text: $urlText)
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -2515,7 +2539,20 @@ struct ProfileURLImportView: View {
                     OrbitSectionHeader(title: "配置链接", systemImage: "link",
                                        tint: .indigo)
                 } footer: {
-                    Text("拉取后覆盖当前配置文本（多配置库中其它配置不受影响）；带托管更新的配置请用「导入托管配置」。")
+                    Text("自动识别：.conf 托管配置保留来源链接、可在配置库更新；"
+                         + "整份 .conf 与订阅/Clash YAML/sing-box JSON 链接"
+                         + "转换生成 .conf 配置；.sgmodule 链接安装为模块。")
+                }
+                Section {
+                    Picker("保存方式", selection: $asNewProfile) {
+                        Text("新建配置").tag(true)
+                        Text("覆盖当前配置").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                } footer: {
+                    Text(asNewProfile
+                         ? "新建一份并切换为当前配置，命名取链接文件名（如 xxx.conf）；当前配置保留在配置库。"
+                         : "覆盖当前配置文本（覆盖前留版本快照）；托管配置不受此项影响，始终新建。")
                 }
                 if let resultMessage {
                     Section {
@@ -2543,7 +2580,7 @@ struct ProfileURLImportView: View {
                 }
             }
             .orbitListStyle(accent: .indigo)
-            .navigationTitle("URL 导入配置")
+            .navigationTitle("链接拉取配置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -2555,25 +2592,10 @@ struct ProfileURLImportView: View {
 
     private func fetch() async {
         isFetching = true
-        defer { isFetching = false }
-        do {
-            let text = try await RemoteResources.downloadText(
-                urlString: urlText.trimmingCharacters(
-                    in: .whitespacesAndNewlines))
-            // 导入闸口在 replaceProfileText 内：
-            // 错误带行号拦截不覆盖，警告随文案提醒。
-            let result = state.replaceProfileText(
-                text, snapshotLabel: "URL 导入前")
-            if result.applied {
-                state.log("已从 URL 导入配置")
-                resultMessage = "导入成功，校验通过。"
-                    + (result.message.map { "\n" + $0 } ?? "")
-            } else {
-                resultMessage = result.message ?? "导入失败。"
-            }
-        } catch {
-            resultMessage = "拉取失败：\(error.localizedDescription)"
-        }
+        resultMessage = await state.importProfileURL(
+            urlString: urlText,
+            mode: asNewProfile ? .newProfile : .replaceCurrent)
+        isFetching = false
     }
 }
 

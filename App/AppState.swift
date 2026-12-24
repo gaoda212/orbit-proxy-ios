@@ -134,6 +134,9 @@ final class AppState: ObservableObject {
     /// 托管配置到期自动更新进行中标记（启动/回前台
     /// 双触发去重，同一轮只跑一次）。
     private var managedAutoUpdateRunning = false
+    /// 单配置/模块导出文件缓存：ShareLink 在 body 里
+    /// 取 URL，内容或文件名没变时不重复写临时文件。
+    private var exportFileCache: [String: (hash: Int, count: Int, url: URL)] = [:]
     /// 共享存储因未首次解锁暂不可读：占位启动期间
     /// 禁止把占位内容写回覆盖原数据。
     private var storageTemporarilyUnavailable = false
@@ -544,8 +547,12 @@ final class AppState: ObservableObject {
         }.map(Character.init))
             .trimmingCharacters(
                 in: SurgeParser.importWhitespace)
-        if cleaned.isEmpty { return fallback }
-        return String(cleaned.prefix(80))
+        // 显示名不带扩展名：用户输入/导入 "家里.conf"
+        // 存为「家里」，文件名展示时再派生 家里.conf，
+        // 避免导出成 家里.conf.conf；.sgmodule 同理。
+        let base = ProfileFileFormat.baseName(from: cleaned)
+        if base.isEmpty { return fallback }
+        return String(base.prefix(80))
     }
 
     /// 导入链接归一：全角 scheme/分隔符转半角，
@@ -641,6 +648,156 @@ final class AppState: ObservableObject {
             profileText = active.text
         }
         log("已删除配置")
+    }
+
+    // MARK: - 配置文件导入/导出（.conf 口径）
+
+    enum ProfileFileImportMode {
+        /// 文件选择器/分享：覆盖当前配置（导入前留快照）。
+        case replaceCurrent
+        /// 系统「用 Orbit 打开」：新建一份并切换，
+        /// 不覆盖用户当前配置，命名取原文件名。
+        case newProfile
+    }
+
+    /// 外来文本转原生段落文本：Clash YAML / sing-box JSON
+    /// 只转节点生成 .conf 文本（规则/策略组不转换，
+    /// 生成 Subscription/Auto 组 + FINAL）；整库备份
+    /// JSON 明确拒绝并指路备份恢复，不误当 sing-box。
+    /// 返回 (文本, 转换说明)；说明为 nil 表示原文即段落文本。
+    nonisolated static func nativeProfileText(
+        fromImportedText text: String, fileName: String?
+    ) -> (text: String, note: String?)? {
+        let ext = fileName.map(ProfileFileFormat.fileExtension(of:)) ?? ""
+        let lower = text.lowercased()
+        let isSectionProfile = lower.contains("[proxy]")
+            || lower.contains("[general]") || lower.contains("[rule]")
+        let looksForeign = ProfileFileFormat.convertibleExtensions
+            .contains(ext)
+            || ClashYAML.looksLikeClash(text)
+            || text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .hasPrefix("{")
+            // .txt 订阅/节点链接文本同样转换生成 .conf；
+            // 段落配置不走此路，原样导入不丢规则。
+            || (!isSectionProfile && text.contains("://"))
+        guard looksForeign else { return (text, nil) }
+        if ext == "json" || text.trimmingCharacters(
+            in: .whitespacesAndNewlines).hasPrefix("{"),
+           (try? OrbitBackupPackage.decode(Data(text.utf8))) != nil {
+            return nil
+        }
+        let nodes = NodeURI.parseSubscription(text: text)
+        guard !nodes.isEmpty else {
+            // 扩展名是 yaml/json 但解析不出节点：不把
+            // 外来格式原样塞进 .conf 校验里报一串行号。
+            return ProfileFileFormat.convertibleExtensions.contains(ext)
+                ? nil : (text, nil)
+        }
+        // 原文已是段落配置时 parseSubscription 也能抽
+        // 节点，但整份配置应原样导入不丢规则。
+        if !ProfileFileFormat.convertibleExtensions.contains(ext),
+           isSectionProfile {
+            return (text, nil)
+        }
+        let converted = SubscriptionImport.makeProfileText(
+            nodes: nodes, subscriptionURL: "")
+        return (converted,
+                "已把外来格式转换 \(nodes.count) 个节点为 .conf "
+                + "段落配置（原规则/策略组未转换，FINAL 走 "
+                + "Subscription 组，请按需调整）。")
+    }
+
+    /// 文件导入统一入口（文件选择器/分享/open-in 共用）：
+    /// .sgmodule 安装为模块；.conf/.txt 段落文本原样；
+    /// .yaml/.yml/.json 转换节点后按 .conf 存。
+    /// 返回给用户看的结果文案。
+    func importProfileFile(text: String, fileName: String,
+                           mode: ProfileFileImportMode) -> String {
+        if ProfileFileFormat.isModuleFile(fileName) {
+            return importModule(text: text)
+        }
+        if let block = IntegrityGuard.sensitiveBlockReason(
+            action: "配置文件导入") { return block }
+        guard let native = Self.nativeProfileText(
+            fromImportedText: text, fileName: fileName) else {
+            let message = "导入失败：\(fileName) 不是可转换的 "
+                + "Clash YAML / sing-box JSON（整库备份 JSON "
+                + "请到「设置 > 数据 > 备份与恢复」恢复；"
+                + "单份配置请用 .conf）。"
+            log(message)
+            return message
+        }
+        let note = native.note.map { "\n" + $0 } ?? ""
+        switch mode {
+        case .replaceCurrent:
+            let result = replaceProfileText(
+                native.text, snapshotLabel: "文件导入前")
+            if result.applied {
+                log("已导入配置文件 \(fileName)")
+            }
+            return result.applied
+                ? "已导入并保存：\(fileName)" + note
+                    + (result.message.map { "\n" + $0 } ?? "")
+                : (result.message ?? "导入失败。")
+        case .newProfile:
+            let name = Self.sanitizedProfileName(
+                ProfileFileFormat.baseName(from: fileName),
+                fallback: "导入配置")
+            if let block = createProfile(name: name, text: native.text) {
+                return block
+            }
+            let created = profiles.first { $0.id == activeProfileID }
+            return "已导入配置「\(created?.fileName ?? name + ".conf")」"
+                + "并切换为当前配置。" + note
+        }
+    }
+
+    /// 单份配置导出文件：临时目录 `xxx.conf`（段落文本
+    /// 原文），供 ShareLink 以文件名分享/存入「文件」。
+    /// 内容或文件名变化才重写；写失败返回 nil。
+    func profileExportURL(for profile: StoredProfile) -> URL? {
+        // 当前配置以 profileText 为准（库中副本同步中）。
+        let text = profile.id == activeProfileID
+            ? profileText : profile.text
+        return exportFileURL(cacheKey: "profile-" + profile.id,
+                             fileName: profile.fileName, text: text)
+    }
+
+    /// 当前配置导出文件（导入导出页用）。
+    var activeProfileExportURL: URL? {
+        guard let active = profiles.first(
+            where: { $0.id == activeProfileID }) else { return nil }
+        return profileExportURL(for: active)
+    }
+
+    /// 模块导出文件：临时目录 `xxx.sgmodule`。
+    func moduleExportURL(for module: InstalledModule) -> URL? {
+        exportFileURL(cacheKey: "module-" + module.id,
+                      fileName: module.fileName, text: module.text)
+    }
+
+    private func exportFileURL(cacheKey: String, fileName: String,
+                               text: String) -> URL? {
+        let hash = text.hashValue
+        if let cached = exportFileCache[cacheKey],
+           cached.hash == hash, cached.count == text.count,
+           cached.url.lastPathComponent == fileName,
+           FileManager.default.fileExists(atPath: cached.url.path) {
+            return cached.url
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OrbitExports", isDirectory: true)
+        let url = dir.appendingPathComponent(fileName)
+        do {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url, options: .atomic)
+        } catch {
+            log("导出文件写入失败：\(fileName)")
+            return nil
+        }
+        exportFileCache[cacheKey] = (hash, text.count, url)
+        return url
     }
 
     /// .sgmodule 模块安装：单独保存、独立开关，不写入基础配置文本；
@@ -757,6 +914,55 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 链接拉取配置统一入口（用户只需粘链接，不必分辨
+    /// 托管/订阅/整份）：按链接后缀与内容自动分流——
+    /// .sgmodule 装模块；带 #!MANAGED-CONFIG 头的 .conf
+    /// 按托管配置新建并保留来源；Clash YAML / sing-box
+    /// JSON / 订阅节点文本转换生成 .conf；整份段落配置
+    /// 按 mode 新建（命名取链接文件名 xxx.conf）或覆盖当前。
+    func importProfileURL(urlString: String,
+                          mode: ProfileFileImportMode) async -> String {
+        let url = Self.normalizedImportURLString(urlString)
+        guard url.hasPrefix("http://") || url.hasPrefix("https://") else {
+            return "请粘贴 http(s) 配置链接（如 https://…/xxx.conf）。"
+        }
+        let fileName = URL(string: url)?.lastPathComponent
+            .removingPercentEncoding ?? "链接配置.conf"
+        if ProfileFileFormat.isModuleFile(fileName) {
+            return await importModule(urlString: url)
+        }
+        do {
+            let text = try await RemoteResources.downloadText(
+                urlString: url)
+            if ManagedProfile.parseHeader(text: text) != nil {
+                // 托管配置一律新建并保留来源可更新，
+                // 不覆盖当前配置（mode 不适用，文案明示）。
+                return await importManagedProfile(urlString: url)
+            }
+            let lower = text.lowercased()
+            let isSectionProfile = lower.contains("[proxy]")
+                || lower.contains("[general]") || lower.contains("[rule]")
+            if !isSectionProfile,
+               !NodeURI.parseSubscription(text: text).isEmpty {
+                // 订阅/外来格式：转换节点生成 .conf。
+                // 覆盖模式走订阅合并语义之外的整份生成，
+                // 与文件转换同口径，不静默改现有规则。
+                let name = ProfileFileFormat.baseName(from: fileName)
+                let asFile = ProfileFileFormat.convertibleExtensions
+                    .contains(ProfileFileFormat.fileExtension(of: fileName))
+                    ? fileName : (name.isEmpty ? "订阅配置" : name) + ".yaml"
+                return importProfileFile(text: text, fileName: asFile,
+                                         mode: mode)
+            }
+            return importProfileFile(
+                text: text,
+                fileName: fileName.isEmpty ? "链接配置.conf" : fileName,
+                mode: mode)
+        } catch {
+            return "链接拉取失败：\(error.localizedDescription)"
+        }
+    }
+
     /// Managed Profile：从 URL 拉取托管配置并保存为配置（带来源 URL，
     /// 可后续更新）。Surge 手册未定义签名规范，不冒充验签；
     /// 以头 URL 一致性 + SHA-256 指纹（可锁定）做完整性校验。
@@ -780,13 +986,7 @@ final class AppState: ObservableObject {
             var rawName = URL(string: url)?.lastPathComponent
                 ?? "托管配置"
             rawName = rawName.removingPercentEncoding ?? rawName
-            for ext in [".conf", ".txt", ".yaml", ".yml"] {
-                if rawName.lowercased().hasSuffix(ext) {
-                    rawName = String(
-                        rawName.dropLast(ext.count))
-                    break
-                }
-            }
+            rawName = ProfileFileFormat.baseName(from: rawName)
             let name = Self.sanitizedProfileName(
                 rawName, fallback: "托管配置")
             // 同一来源 URL 重复导入：更新已有托管配置

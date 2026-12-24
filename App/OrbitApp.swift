@@ -125,6 +125,13 @@ extension OrbitApp {
     /// 打开不自动抓取 profile 内容之外的资源；订阅经
     /// 既有导入审查路径处理。
     func handleDeepLink(_ url: URL) {
+        // 系统「用 Orbit 打开」的 .conf/.sgmodule 文件
+        // （project.yml CFBundleDocumentTypes 声明）：
+        // 读入后按扩展名分流，.conf 新建一份不覆盖当前。
+        if url.isFileURL {
+            handleOpenedFile(url)
+            return
+        }
         let components = URLComponents(
             url: url, resolvingAgainstBaseURL: false)
         let query = Dictionary(
@@ -141,14 +148,41 @@ extension OrbitApp {
         Task {
             // 深链无界面承接结果：成功/被导入闸口
             // 拦截都记运行日志（可导出），不静默。
-            let result = await state.importSubscription(
-                urlString: target, merge: false)
-            OrbitLog.info(.system, "深链订阅导入：\(result)")
+            // 统一链接拉取：.conf 托管/整份、订阅、
+            // .sgmodule 自动识别，新建不覆盖当前配置。
+            let result = await state.importProfileURL(
+                urlString: target, mode: .newProfile)
+            OrbitLog.info(.system, "深链链接导入：\(result)")
         }
     }
 }
 
 extension OrbitApp {
+    func handleOpenedFile(_ url: URL) {
+        Task {
+            let text = await Task.detached(priority: .utility) {
+                () -> String? in
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                }
+                guard let data = try? Data(contentsOf: url),
+                      data.count <= 16_000_000 else { return nil }
+                return String(data: data, encoding: .utf8)
+            }.value
+            let result: String
+            if let text {
+                result = state.importProfileFile(
+                    text: text, fileName: url.lastPathComponent,
+                    mode: .newProfile)
+            } else {
+                result = "打开文件失败：无法以 UTF-8 读取 "
+                    + "\(url.lastPathComponent)（或文件过大）。"
+            }
+            OrbitLog.info(.system, "文件打开导入：\(result)")
+        }
+    }
+
     /// 消费分享扩展写入 App Group 的待导入队列：
     /// 订阅链接合并导入（保留现有规则）、节点链接合并进
     /// 当前配置、完整配置文件替换当前配置。逐条顺序处理，
@@ -169,6 +203,12 @@ extension OrbitApp {
                     if let block = IntegrityGuard.sensitiveBlockReason(
                         action: "分享配置导入") {
                         result = block
+                    } else if let fileName = item.fileName {
+                        // 带原文件名：.conf 原样覆盖当前，
+                        // .yaml/.json 转换后按 .conf 存。
+                        result = state.importProfileFile(
+                            text: item.payload, fileName: fileName,
+                            mode: .replaceCurrent)
                     } else {
                         // 导入闸口：分享来的整份配置错误
                         // 带行号拦截，结果记日志可导出。
@@ -181,6 +221,14 @@ extension OrbitApp {
                                     "\n" + $0 } ?? "")
                             : (replaced.message ?? "分享配置导入失败。")
                     }
+                case .moduleText:
+                    result = state.importModule(text: item.payload)
+                case .moduleURL:
+                    result = await state.importModule(
+                        urlString: item.payload)
+                case .managedProfileURL:
+                    result = await state.importManagedProfile(
+                        urlString: item.payload)
                 }
                 OrbitLog.info(.system, "分享导入：\(result)")
             }

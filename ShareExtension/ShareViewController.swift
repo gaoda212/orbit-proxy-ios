@@ -24,8 +24,10 @@ import UniformTypeIdentifiers
 private struct PendingImportMirror: Codable {
     var id: String
     var kind: String // subscriptionURL / nodeLinks / profileText
+    // / moduleText / moduleURL / managedProfileURL
     var payload: String
     var createdAt: Double
+    var fileName: String?
 }
 
 private enum ShareImportQueue {
@@ -56,7 +58,8 @@ private enum ShareImportQueue {
         case unavailable
     }
 
-    static func enqueue(kind: String, payload: String) -> EnqueueResult {
+    static func enqueue(kind: String, payload: String,
+                        fileName: String? = nil) -> EnqueueResult {
         guard payload.utf8.count <= maxPayloadBytes else {
             return .tooLarge
         }
@@ -77,7 +80,8 @@ private enum ShareImportQueue {
         guard queue.count < maxItems else { return .queueFull }
         queue.append(PendingImportMirror(
             id: UUID().uuidString, kind: kind, payload: payload,
-            createdAt: Date().timeIntervalSince1970))
+            createdAt: Date().timeIntervalSince1970,
+            fileName: fileName))
         guard let data = try? JSONEncoder().encode(queue) else {
             return .unavailable
         }
@@ -96,24 +100,46 @@ private enum ShareContentClassifier {
         "socks", "socks5", "http-proxy", "https-proxy",
     ]
 
-    /// 返回 (kind, payload)；无法识别返回 nil。
+    /// 返回 (kind, payload, fileName)；无法识别返回 nil。
     /// URL 项优先于文本项（Safari 分享常同时带两者）。
+    /// 文件按扩展名分流：.sgmodule 装模块、.conf 整份
+    /// 配置、.yaml/.json 交主 App 转换后按 .conf 存。
     static func classify(url: URL?, text: String?)
-        -> (kind: String, payload: String)? {
+        -> (kind: String, payload: String, fileName: String?)? {
         if let url {
             if let scheme = url.scheme?.lowercased(),
                nodeSchemes.contains(scheme) {
-                return ("nodeLinks", url.absoluteString)
+                return ("nodeLinks", url.absoluteString, nil)
             }
             if url.isFileURL {
-                if let fileText = try? String(
-                    contentsOf: url, encoding: .utf8) {
-                    return classifyText(fileText)
+                guard let fileText = try? String(
+                    contentsOf: url, encoding: .utf8) else {
+                    return nil
+                }
+                let name = url.lastPathComponent
+                let ext = url.pathExtension.lowercased()
+                if ext == "sgmodule" {
+                    return ("moduleText", fileText, name)
+                }
+                if ["conf", "txt", "yaml", "yml", "json"]
+                    .contains(ext) {
+                    return ("profileText", fileText, name)
+                }
+                if let classified = classifyText(fileText) {
+                    return (classified.kind, classified.payload, name)
                 }
                 return nil
             }
             if url.scheme == "http" || url.scheme == "https" {
-                return ("subscriptionURL", url.absoluteString)
+                let path = url.path.lowercased()
+                if path.hasSuffix(".sgmodule") {
+                    return ("moduleURL", url.absoluteString, nil)
+                }
+                if path.hasSuffix(".conf") {
+                    return ("managedProfileURL",
+                            url.absoluteString, nil)
+                }
+                return ("subscriptionURL", url.absoluteString, nil)
             }
             // orbit:// clash:// 等深链里嵌的订阅地址也接受。
             if let components = URLComponents(
@@ -124,11 +150,11 @@ private enum ShareContentClassifier {
                })?.value,
                target.hasPrefix("http://")
                 || target.hasPrefix("https://") {
-                return ("subscriptionURL", target)
+                return ("subscriptionURL", target, nil)
             }
         }
-        if let text {
-            return classifyText(text)
+        if let text, let classified = classifyText(text) {
+            return (classified.kind, classified.payload, nil)
         }
         return nil
     }
@@ -412,13 +438,20 @@ final class ShareViewController: UIViewController {
         guard let classified = ShareContentClassifier.classify(
             url: sharedURL, text: sharedText) else {
             show("没有识别出可导入的内容。\n"
-                 + "支持订阅链接、节点分享链接与配置文件。")
+                 + "支持订阅链接、节点分享链接、.conf 配置文件"
+                 + "与 .sgmodule 模块。")
             return
         }
         // 整份配置分享当下先校验：有错误带行号拦下
         // 不入队，用户改好再分享；警告不拦（主 App
         // 导入时会再提醒）。
-        if classified.kind == "profileText" {
+        // YAML/JSON 转换文件不按段落文本校验（主 App
+        // 转换后过导入闸口）。
+        let convertibleFile = ["yaml", "yml", "json"].contains(
+            classified.fileName.map {
+                ($0 as NSString).pathExtension.lowercased()
+            } ?? "")
+        if classified.kind == "profileText", !convertibleFile {
             let errors = ShareProfileValidator.errors(
                 in: classified.payload)
             if !errors.isEmpty {
@@ -432,10 +465,13 @@ final class ShareViewController: UIViewController {
         switch classified.kind {
         case "subscriptionURL": kindTitle = "订阅链接"
         case "profileText": kindTitle = "配置文件"
+        case "moduleText", "moduleURL": kindTitle = "模块（.sgmodule）"
+        case "managedProfileURL": kindTitle = "托管配置（.conf）"
         default: kindTitle = "节点链接"
         }
         switch ShareImportQueue.enqueue(
-            kind: classified.kind, payload: classified.payload) {
+            kind: classified.kind, payload: classified.payload,
+            fileName: classified.fileName) {
         case .queued:
             show("\(kindTitle)已加入待导入队列。\n"
                  + "打开 Orbit 后会自动完成导入。")

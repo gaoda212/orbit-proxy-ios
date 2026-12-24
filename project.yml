@@ -107,6 +107,40 @@ targets:
           - $(ORBIT_BUNDLE_ID).script-refresh
         UIBackgroundModes:
           - fetch
+        # 文件关联：系统「文件」/其它 App 里点 .conf /
+        # .sgmodule 可选 Orbit 打开（Alternate，不抢
+        # 默认文本编辑器；不原地编辑，系统拷贝进 Inbox
+        # 后经 onOpenURL 导入，见 App/OrbitApp.swift）。
+        # 自定义导入 UTI 只声明扩展名、从属纯文本，
+        # 不涉及 entitlement，不影响签名/安装。
+        # .yaml/.json 不声明关联（避免抢占所有 YAML/JSON），
+        # 只在 App 内文件选择器里转换导入。
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Orbit 配置文件
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - $(ORBIT_BUNDLE_ID).profile-conf
+          - CFBundleTypeName: Orbit 模块
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - $(ORBIT_BUNDLE_ID).module-sgmodule
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: $(ORBIT_BUNDLE_ID).profile-conf
+            UTTypeDescription: Orbit 配置文件 (.conf)
+            UTTypeConformsTo:
+              - public.plain-text
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - conf
+          - UTTypeIdentifier: $(ORBIT_BUNDLE_ID).module-sgmodule
+            UTTypeDescription: Orbit 模块 (.sgmodule)
+            UTTypeConformsTo:
+              - public.plain-text
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - sgmodule
         CFBundleURLTypes:
           - CFBundleURLName: Orbit
             CFBundleURLSchemes:

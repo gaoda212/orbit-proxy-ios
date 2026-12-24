@@ -1558,14 +1558,19 @@ static func tailscaleSectionName(for node: ProxyNode) -> String {
                 lines += ["", section]
             }
         }
+        // 文件转换导入（Clash YAML / sing-box JSON）没有
+        // 订阅链接：不写空 policy-path，节点已内嵌可用。
+        let policyPath = subscriptionURL
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "" : ", policy-path=\(quotedValue(subscriptionURL))"
         lines += [
             "",
             "[Proxy Group]",
-            "\(groupName) = select, \(names.joined(separator: ", ")), DIRECT, "
-                + "policy-path=\(quotedValue(subscriptionURL))",
+            "\(groupName) = select, \(names.joined(separator: ", "))"
+                + ", DIRECT" + policyPath,
             "\(autoName) = url-test, \(names.joined(separator: ", ")), "
-                + "url=\(LatencyTester.defaultTestURL), interval=600, "
-                + "policy-path=\(quotedValue(subscriptionURL))",
+                + "url=\(LatencyTester.defaultTestURL), interval=600"
+                + policyPath,
             "",
             "[Rule]",
             "DOMAIN-SUFFIX,local,DIRECT",

@@ -1,5 +1,76 @@
 import Foundation
 
+/// 配置文件格式口径（与 Surge 一致）：
+/// - 原生配置 = 段落文本，文件名一律 `xxx.conf`；
+/// - 模块 = `xxx.sgmodule`；
+/// - Clash YAML（.yaml/.yml）与 sing-box JSON（.json）
+///   只作导入转换，转换后按 .conf 命名/导出；
+/// - 整库备份是多配置打包 JSON（orbit-backup*.json），
+///   不是单份配置，不套 .conf。
+/// 配置库内部存显示名（不带扩展名），凡展示/导出
+/// 文件名处一律经这里派生，避免 .txt/.yaml 混入。
+public enum ProfileFileFormat {
+    public static let nativeExtension = "conf"
+    public static let moduleExtension = "sgmodule"
+    /// 导入时可接受、命名时剥掉的已知扩展名。
+    public static let knownImportExtensions: Set<String> = [
+        "conf", "txt", "yaml", "yml", "json", "sgmodule",
+    ]
+    /// 只作转换导入的扩展名（内容转段落文本后存 .conf）。
+    public static let convertibleExtensions: Set<String> = [
+        "yaml", "yml", "json",
+    ]
+
+    public static func fileExtension(of fileName: String) -> String {
+        (fileName as NSString).pathExtension.lowercased()
+    }
+
+    public static func isModuleFile(_ fileName: String) -> Bool {
+        fileExtension(of: fileName) == moduleExtension
+    }
+
+    public static func isConvertibleFile(_ fileName: String) -> Bool {
+        convertibleExtensions.contains(fileExtension(of: fileName))
+    }
+
+    /// 文件名/显示名 -> 显示名：剥已知扩展名与路径，
+    /// 如 "家里.conf" / "a/b.yaml" -> "家里" / "b"。
+    public static func baseName(from raw: String) -> String {
+        var name = (raw as NSString).lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = fileExtension(of: name)
+        if knownImportExtensions.contains(ext), name.count > ext.count + 1 {
+            name = String(name.dropLast(ext.count + 1))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return name
+    }
+
+    /// 显示名 -> 原生配置文件名 `xxx.conf`。
+    public static func fileName(forProfileName name: String,
+                                fallback: String = "未命名配置") -> String {
+        sanitizedBase(name, fallback: fallback) + "." + nativeExtension
+    }
+
+    /// 显示名 -> 模块文件名 `xxx.sgmodule`。
+    public static func moduleFileName(forModuleName name: String,
+                                      fallback: String = "未命名模块") -> String {
+        sanitizedBase(name, fallback: fallback) + "." + moduleExtension
+    }
+
+    private static func sanitizedBase(_ name: String,
+                                      fallback: String) -> String {
+        var base = baseName(from: name)
+        // 文件系统不友好字符换连字符，首尾点/空白去掉
+        // （避免隐藏文件与 "..conf" 之类怪名）。
+        base = String(base.map { ch in
+            "/\\:".contains(ch) ? "-" : ch
+        }).trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n"))
+        if base.isEmpty { base = fallback }
+        return String(base.prefix(80))
+    }
+}
+
 /// 多配置库中的一份配置。
 public struct StoredProfile: Codable, Identifiable, Equatable, Sendable {
     public var id: String
@@ -20,6 +91,11 @@ public struct StoredProfile: Codable, Identifiable, Equatable, Sendable {
     /// 到期判定以它为基准，拒绝/失败后等下一个
     /// interval 再试，不在每次回前台时重复拉取。
     public var managedLastAttemptAt: Date?
+
+    /// 导出/展示用的原生文件名 `xxx.conf`。
+    public var fileName: String {
+        ProfileFileFormat.fileName(forProfileName: name)
+    }
 
     public init(id: String = UUID().uuidString, name: String,
                 text: String, updatedAt: Date = Date(),

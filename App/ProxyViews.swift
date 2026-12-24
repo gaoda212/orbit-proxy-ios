@@ -113,12 +113,9 @@ struct ProxyListView: View {
                     return try? String(contentsOf: url, encoding: .utf8)
                 }.value
                 if let text {
-                    let result = state.replaceProfileText(
-                        text, snapshotLabel: "文件导入前")
-                    importMessage = result.applied
-                        ? "已导入并保存：\(url.lastPathComponent)"
-                            + (result.message.map { "\n" + $0 } ?? "")
-                        : (result.message ?? "导入失败。")
+                    importMessage = state.importProfileFile(
+                        text: text, fileName: url.lastPathComponent,
+                        mode: .replaceCurrent)
                 } else {
                     importMessage = "导入失败：无法以 UTF-8 读取该文件。"
                 }
@@ -568,7 +565,7 @@ struct ProxyListView: View {
                 handleFileImport(result)
             }
             .alert("新建配置", isPresented: $showNewProfile) {
-                TextField("配置名称", text: $newProfileName)
+                TextField("配置名称，留空为新配置.conf", text: $newProfileName)
                 Button("创建") {
                     state.createProfile(name: newProfileName.isEmpty ? "新配置" : newProfileName)
                     newProfileName = ""

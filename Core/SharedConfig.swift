@@ -1257,21 +1257,33 @@ public struct PendingImport: Codable, Identifiable, Equatable {
         case nodeLinks
         /// 完整配置文件文本：替换当前配置。
         case profileText
+        /// .sgmodule 模块文本：安装为模块（独立开关）。
+        case moduleText
+        /// .sgmodule 模块链接：拉取后安装为模块。
+        case moduleURL
+        /// .conf 托管配置链接：按托管配置导入。
+        case managedProfileURL
     }
 
     public var id: String
     public var kind: Kind
     public var payload: String
     public var createdAt: Double
+    /// 分享来的原文件名（如 xxx.conf / xxx.sgmodule /
+    /// xxx.yaml）：主 App 据此分流与转换命名；
+    /// 旧队列无此字段，解码为 nil 走原路径。
+    public var fileName: String?
 
     public init(id: String = UUID().uuidString,
                 kind: Kind,
                 payload: String,
-                createdAt: Double = Date().timeIntervalSince1970) {
+                createdAt: Double = Date().timeIntervalSince1970,
+                fileName: String? = nil) {
         self.id = id
         self.kind = kind
         self.payload = payload
         self.createdAt = createdAt
+        self.fileName = fileName
     }
 }
 

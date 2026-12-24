@@ -25,6 +25,7 @@
 | INI 段落、# / ; / // 注释、引号值 | 本次补齐 | ; 整行注释与引号剥离补齐；行内注释仅空格+# |
 | `#!include` 分离段落 | 本次补齐 | `#!include <配置名> [段落]` 从配置库展开，递归深度 4 + 环检测；缺失留注释占位 |
 | Managed / Team Profile（远程托管配置） | 本次补齐 | URL 导入 + 更新；解析 `#!MANAGED-CONFIG <url> interval= strict=` 头并校验头 URL 与来源一致（不一致/缺头拒绝托管更新）；Surge 公开手册未定义签名方案（无签名头/公钥格式/验签算法），不存在可互操作的签名校验，不冒充验签；替代完整性：SHA-256 指纹记录/变化报告/可选锁定（锁定不符拒绝更新）、非 HTTPS 警告；UI 可锁定/解除指纹 |
+| 配置文件获取/导出（.conf 口径） | 本次补齐 | 配置页一级四入口：链接拉取配置（.conf 托管/整份/订阅/Clash YAML/sing-box JSON/.sgmodule 自动识别，托管保留来源）、本地导入配置（.conf 覆盖当前、.sgmodule 装模块、YAML/JSON 转换节点生成 .conf）、在线编辑配置（标题显示 xxx.conf）、导出配置文件（ShareLink 分享 xxx.conf 文件，配置库长按可导出任意一份、模块导出 xxx.sgmodule）；系统文件关联声明 .conf/.sgmodule（Alternate，open-in 新建不覆盖）；整库备份仍为 orbit-backup*.json（多配置打包，非单配置）；边界：YAML/JSON 转换只转节点不转规则/策略组，Swift 待 CI、真机未验 |
 | 多配置切换（新建/复制/重命名/删除/切换） | 本次补齐 | App Group JSON 库，激活文本同步 Tunnel |
 | 模块 .sgmodule 导入解析 | 本次补齐 | 独立存储 + 开关 + URL 更新 + 删除，启用模块按序合并到生效配置；参数 arguments 保留 |
 | 配置校验报告（重名/环引用/引用缺失） | 本次补齐 | 跨类重名、保留名、组环、脚本/Panel/Host 引用校验 |

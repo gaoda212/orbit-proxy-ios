@@ -109,6 +109,8 @@ public enum LocalAPI {
             return .init(status: 200, json: [
                 "name": SharedConfig.loadProfileLibrary()?.active?.name
                     ?? "默认配置",
+                "fileName": SharedConfig.loadProfileLibrary()?
+                    .active?.fileName ?? "默认配置.conf",
                 "profile": sensitive
                     ? text
                     : LocalAPIExtra.maskedProfileText(text),
@@ -1005,7 +1007,8 @@ public enum LocalAPI {
             "profiles": library.profiles.map(\.name),
             "active": library.active?.name ?? fallbackName,
             "items": library.profiles.map { stored in
-                ["name": stored.name, "id": stored.id,
+                ["name": stored.name, "fileName": stored.fileName,
+                 "id": stored.id,
                  "active": stored.id == library.activeID,
                  "managed": stored.sourceURL != nil]
                     as [String: Any]

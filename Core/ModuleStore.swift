@@ -13,6 +13,11 @@ public struct InstalledModule: Codable, Equatable, Sendable, Identifiable {
     public var arguments: [String: String]
     public var updatedAt: Date
 
+    /// 导出/展示用的模块文件名 `xxx.sgmodule`。
+    public var fileName: String {
+        ProfileFileFormat.moduleFileName(forModuleName: name)
+    }
+
     public init(id: String = UUID().uuidString, name: String,
                 url: String? = nil, text: String, enabled: Bool = true,
                 arguments: [String: String] = [:],
