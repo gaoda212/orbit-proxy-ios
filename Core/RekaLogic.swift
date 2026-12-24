@@ -417,8 +417,8 @@ public enum MITMSafety {
             guard trimmed.hasPrefix("["),
                   let close = trimmed.firstIndex(of: "]")
             else { return nil }
-            return trimmed[trimmed.index(after: trimmed.startIndex)
-                           ..<close]
+            let inner = trimmed[trimmed.index(after: trimmed.startIndex)..<close]
+            return inner
                 .trimmingCharacters(in: .whitespaces)
                 .lowercased()
         }
