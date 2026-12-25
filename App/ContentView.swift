@@ -298,10 +298,10 @@ struct ContentView: View {
                 ZStack {
                     Image(systemName: section.inactiveSystemImage)
                         .foregroundStyle(Color.secondary)
-                        .opacity(1 - min(intensity * 1.4, 1))
+                        .opacity(Double(1 - min(intensity * 1.4, 1)))
                     Image(systemName: section.systemImage)
                         .foregroundStyle(OrbitTheme.accent)
-                        .opacity(min(intensity * 1.4, 1))
+                        .opacity(Double(min(intensity * 1.4, 1)))
                 }
                 .font(.system(size: 20, weight: .semibold))
                 .frame(height: 24)
@@ -324,11 +324,11 @@ struct ContentView: View {
                     Text(section.title)
                         .font(.system(size: 10, weight: .regular))
                         .foregroundStyle(Color.secondary)
-                        .opacity(1 - min(intensity * 1.4, 1))
+                        .opacity(Double(1 - min(intensity * 1.4, 1)))
                     Text(section.title)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(OrbitTheme.accent)
-                        .opacity(min(intensity * 1.4, 1))
+                        .opacity(Double(min(intensity * 1.4, 1)))
                 }
                 .lineLimit(1)
                 .scaleEffect(reduceMotion ? 1 : 1 + 0.08 * focus)
