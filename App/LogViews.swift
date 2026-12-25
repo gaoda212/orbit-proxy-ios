@@ -662,6 +662,10 @@ struct LogView: View {
             context += "\n最近连接失败：\(error)"
         }
         Task {
+            // 无 App Group 时先回拉隧道内存日志再导出，
+            // 否则导出只有 App 侧记录（容器可用时此
+            // 调用直接跳过，隧道日志已在共享文件）。
+            await vpn.fetchTunnelLogs(force: true)
             let text = await Task.detached(
                 priority: .utility) {
                 OrbitLog.exportReportText(context: context)
@@ -816,6 +820,9 @@ struct LogView: View {
         guard !logRefreshInFlight else { return }
         logRefreshInFlight = true
         Task {
+            // 无 App Group 时节流回拉隧道日志合并进
+            // 内存环，列表才看得到隧道侧记录。
+            await vpn.fetchTunnelLogs()
             let loaded = await Task.detached(priority: .utility) {
                 OrbitLog.loadEntries()
             }.value

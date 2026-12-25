@@ -290,7 +290,7 @@ enum LocalAPIExtra {
         var lines: [String] = []
         lines.append("# HELP surge_build_info Build info")
         lines.append("# TYPE surge_build_info gauge")
-        lines.append("surge_build_info{version=\"Orbit 1.0.0\"} 1")
+        lines.append("surge_build_info{version=\"Orbit 1.0.1\"} 1")
         lines.append("# TYPE surge_uptime_seconds gauge")
         lines.append("surge_uptime_seconds "
             + "\(Int(ProcessInfo.processInfo.systemUptime))")

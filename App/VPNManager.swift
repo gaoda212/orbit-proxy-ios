@@ -16,6 +16,11 @@ final class VPNManager: ObservableObject {
     /// 写入 NEVPNManager 并保存到系统偏好。
     @Published private(set) var onDemandEnabled: Bool =
         SharedConfig.onDemandEnabled()
+    /// 是否处于无 App Group 兜底模式（共享容器不可用，
+    /// 配置经 providerConfiguration 下发）：自检时更新，
+    /// 供界面提示受限项（见 SharedConfig.fallbackLimitations）。
+    @Published private(set) var usingFallbackMode: Bool =
+        !SharedConfig.isContainerAvailable
 
     /// Tunnel 扩展 Bundle ID：主 Bundle ID + .tunnel，
     /// 随 Config/Signing.xcconfig 的 ORBIT_BUNDLE_ID 自动变化。
@@ -47,6 +52,8 @@ final class VPNManager: ObservableObject {
     private var lastTrafficSample: (upload: Int64, download: Int64,
                                     date: Date)?
     private var liveActivityTimer: Timer?
+    /// 上次回拉隧道日志时刻（兜底模式节流用）。
+    private var lastTunnelLogFetch: Date?
 
     init() {
         observer = NotificationCenter.default.addObserver(
@@ -178,27 +185,30 @@ final class VPNManager: ObservableObject {
     }
 
     /// 连接前自检：App Group 容器、配置非空、校验
-    /// 错误、内存水位，逐项写运行日志；硬伤（共享
-    /// 容器不可用/配置为空）直接抛错给首页横幅，
-    /// 不把注定失败的启动交给系统后静默死掉。
+    /// 错误、内存水位，逐项写运行日志；硬伤（配置
+    /// 为空/占位/兜底启动包超限）直接抛错给首页
+    /// 横幅，不把注定失败的启动交给系统后静默死掉。
+    /// 容器不可用不再拦截：改走无 App Group 兜底
+    /// （配置经 providerConfiguration 下发，见
+    /// SharedConfig 兜底段），日志明示受限项。
     /// 校验 error 只记录不拦截：引擎对多数问题有
     /// 降级处理，拦截会误伤能跑的配置。
     private func preflight(checkProfile: Bool = true) throws {
         let container = SharedConfig.containerURL
+        usingFallbackMode = container == nil
         OrbitLog.feedback(.connection,
             "连接自检：App Group=\(SharedConfig.appGroup) "
             + "容器=\(container != nil ? "可用" : "不可用") "
             + "provider=\(Self.tunnelBundleID) "
             + String(format: "App 内存=%.1fMB",
                      MemoryGuard.footprintMB()))
-        guard container != nil else {
-            throw NSError(domain: "OrbitVPN", code: 1,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "App Group 共享容器不可用"
-                    + "（\(SharedConfig.appGroup)）：自签时"
-                    + "App 与 Tunnel 扩展的 App Group "
-                    + "entitlement 必须一致且为此值，"
-                    + "否则隧道读不到配置。"])
+        if container == nil {
+            OrbitLog.feedback(.connection,
+                "无 App Group 兜底模式：共享容器不可用"
+                + "（\(SharedConfig.appGroup)，自签证书"
+                + "多半不含此 App Group），配置改经 "
+                + "providerConfiguration 下发隧道；"
+                + SharedConfig.fallbackLimitations)
         }
         guard checkProfile else { return }
         let text = SharedConfig.effectiveProfileText()
@@ -220,6 +230,29 @@ final class VPNManager: ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey:
                     "还没有真实节点：先在首页点「添加配置」"
                     + "或「订阅导入」加一份配置，再开启连接。"])
+        }
+        // 兜底模式下启动包是隧道唯一配置来源：超限
+        // 时系统可能拒绝保存 VPN 配置，连接前明确
+        // 报错，不等保存/启动静默失败。
+        if usingFallbackMode {
+            let payload = TunnelBootstrapPayload.current(
+                profileText: text)
+            let bytes = payload.encodedData().count
+            OrbitLog.feedback(.connection,
+                "兜底启动包：\(bytes) 字节"
+                + "（上限 \(TunnelBootstrapPayload.maxEncodedBytes)），"
+                + "策略组选择 \(payload.selections.count) 项")
+            guard bytes <= TunnelBootstrapPayload
+                    .maxEncodedBytes else {
+                throw NSError(domain: "OrbitVPN", code: 6,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "无 App Group 兜底模式下配置过大"
+                        + "（启动包 \(bytes) 字节，超过 "
+                        + "\(TunnelBootstrapPayload.maxEncodedBytes) "
+                        + "字节上限），无法经系统通道下发"
+                        + "隧道：请精简配置（删减节点/规则）"
+                        + "后重试。"])
+            }
         }
         let result = SurgeParser.parse(text)
         let errors = result.issues.filter { $0.level == .error }
@@ -283,8 +316,52 @@ final class VPNManager: ObservableObject {
         // 生效配置只解析一次：effectiveProfileText 含读共享
         // 存储 + 模块合并，SurgeParser 全量解析大配置不便宜，
         // 且本类在主线程，旧实现下面两个 apply 各解析一遍。
+        let effectiveText = SharedConfig.effectiveProfileText()
         let general = SurgeParser.parse(
-            SharedConfig.effectiveProfileText()).profile.general
+            effectiveText).profile.general
+        // 每次保存同步刷新兜底启动包（生效配置 + 选择
+        // 等启动必需项）：容器可用时作共享配置为空的
+        // 备份，容器不可用时是隧道唯一配置来源；
+        // 按需连接被系统拉起时用的也是这份快照，故
+        // 保存即刷新、不等点连接。超限时容器可用则
+        // 移除旧包防过期备份复活，容器不可用已在
+        // preflight 拦截（checkProfile=false 的按需
+        // 开关路径除外：此处明确报错不静默存坏配置）。
+        let payload = TunnelBootstrapPayload.current(
+            profileText: effectiveText)
+        var providerConfiguration =
+            proto.providerConfiguration ?? [:]
+        let payloadData = payload.encodedData()
+        if !payloadData.isEmpty,
+           payloadData.count <= TunnelBootstrapPayload
+                .maxEncodedBytes {
+            providerConfiguration[
+                TunnelBootstrapPayload
+                    .providerConfigurationKey] = payloadData
+            OrbitLog.feedback(.connection,
+                "兜底启动包已写入 VPN 配置："
+                + "\(payloadData.count) 字节")
+        } else if usingFallbackMode {
+            throw NSError(domain: "OrbitVPN", code: 6,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "无 App Group 兜底模式下配置过大"
+                    + "（启动包 \(payloadData.count) "
+                    + "字节，超过 "
+                    + "\(TunnelBootstrapPayload.maxEncodedBytes) "
+                    + "字节上限），无法经系统通道下发隧道："
+                    + "请精简配置后重试。"])
+        } else {
+            providerConfiguration.removeValue(
+                forKey: TunnelBootstrapPayload
+                    .providerConfigurationKey)
+            OrbitLog.warn(.connection,
+                "配置过大（启动包 "
+                + "\(payloadData.count) 字节），"
+                + "未写入兜底启动包；共享容器可用，"
+                + "隧道仍走共享存储")
+        }
+        proto.providerConfiguration = providerConfiguration
+        manager.protocolConfiguration = proto
         applyOnDemandRules(to: manager, general: general)
         applyGeneralNetworkOptions(to: manager, general: general)
         try await manager.saveToPreferences()
@@ -479,6 +556,59 @@ final class VPNManager: ObservableObject {
             lastError = "连接失败：\(Self.friendlyMessage(error))"
             OrbitLog.error(.connection, lastError ?? "")
             OrbitLog.flush()
+        }
+    }
+
+    /// 无 App Group 时经 provider message 回拉隧道
+    /// 内存日志并合并进本进程日志环，日志页/导出
+    /// 据此带上隧道侧记录（无共享日志文件时的唯一
+    /// 通道）。容器可用时隧道日志已在共享文件里，
+    /// 直接跳过。force=false 时 10 秒内不重复拉
+    /// （日志页 3 秒轮询不放大 provider message）；
+    /// 导出前 force=true 保证最新。隧道未连接/
+    /// 无响应时静默返回（导出仍含 App 侧日志，
+    /// 不因回拉失败挡住导出）。
+    func fetchTunnelLogs(force: Bool = false) async {
+        guard usingFallbackMode, isOn,
+              let session = manager?.connection
+                as? NETunnelProviderSession else { return }
+        if !force, let last = lastTunnelLogFetch,
+           Date().timeIntervalSince(last) < 10 { return }
+        lastTunnelLogFetch = Date()
+        let data: Data? = await withCheckedContinuation {
+            continuation in
+            // 回调与超时只 resume 一次。
+            let lock = NSLock()
+            var resumed = false
+            let resumeOnce: (Data?) -> Void = { value in
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                if shouldResume {
+                    continuation.resume(returning: value)
+                }
+            }
+            do {
+                try session.sendProviderMessage(
+                    Data("logs".utf8)) { response in
+                    resumeOnce(response)
+                }
+            } catch {
+                resumeOnce(nil)
+                return
+            }
+            DispatchQueue.global(qos: .utility)
+                .asyncAfter(deadline: .now() + 3) {
+                    resumeOnce(nil)
+                }
+        }
+        guard let data else { return }
+        let added = OrbitLog.ingestRemoteEntries(
+            OrbitLog.decodeEntries(data))
+        if added > 0 {
+            OrbitLog.feedback(.connection,
+                "已回拉隧道日志 \(added) 条（兜底模式）")
         }
     }
 

@@ -39,6 +39,75 @@ public enum SharedConfig {
             forSecurityApplicationGroupIdentifier: appGroup)
     }
 
+    /// 容器是否可用（进程内缓存：entitlement 运行期不变，
+    /// 兜底判定热路径不反复查 FileManager）。
+    public static let isContainerAvailable: Bool =
+        containerURL != nil
+
+    // MARK: - 无 App Group 兜底（providerConfiguration 通道）
+    //
+    // 自签证书的 provisioning profile 不含
+    // group.<主 Bundle ID> 时，App 与 Tunnel 各自的
+    // suite UserDefaults 互不可见、共享容器为 nil，
+    // 隧道读不到配置。此前两处自检直接拦截连接，
+    // 用户也无法靠手动导入 entitlements 解决。
+    // 兜底：主 App 保存 VPN 配置时把隧道启动必需项
+    // （生效配置文本 + 策略组选择等小项）写入
+    // NETunnelProviderProtocol.providerConfiguration
+    // （系统通道，不需 App Group），Tunnel 启动时
+    // 读出并装为进程内覆盖层。容器可用时仍走原
+    // 共享存储路径（更新鲜、支持热重载），覆盖层
+    // 只在容器不可用时生效，或共享配置为空时作备份。
+    // 受限项见 fallbackLimitations，日志须明示，
+    // 不假装与正常模式等价。
+
+    /// 兜底模式受限项（App/Tunnel 两侧日志共用同一份
+    /// 说法，避免各写一份互相矛盾）。
+    public static let fallbackLimitations =
+        "受限项：运行中改配置/切策略组/切出站模式需断开"
+        + "重连才生效（无共享存储热重载）；隧道日志仅"
+        + "内存缓冲、经 provider message 回拉导出，"
+        + "隧道进程被杀后未回拉的日志丢失；小组件/"
+        + "Live Activity 流量、分享扩展导入、MITM CA "
+        + "证书导出、Tailscale 身份与状态、测速结果、"
+        + "流量统计、抓包记录、远程资源/脚本缓存均"
+        + "无法跨进程共享（各自进程内或默认状态）；"
+        + "按需连接（On Demand）由系统拉起时用的是"
+        + "上次保存 VPN 配置时的配置快照"
+
+    private static let bootstrapLock = NSLock()
+    private static var bootstrapOverride:
+        TunnelBootstrapPayload?
+
+    /// Tunnel 启动时装入 providerConfiguration 里的
+    /// 启动包（App 进程一般不调用）。
+    public static func installBootstrapOverride(
+        _ payload: TunnelBootstrapPayload?) {
+        bootstrapLock.lock()
+        bootstrapOverride = payload
+        bootstrapLock.unlock()
+    }
+
+    /// 已装入的启动包（不论容器是否可用）。
+    public static var installedBootstrap:
+        TunnelBootstrapPayload? {
+        bootstrapLock.lock()
+        defer { bootstrapLock.unlock() }
+        return bootstrapOverride
+    }
+
+    /// 当前生效的兜底启动包：仅容器不可用时非 nil。
+    /// 容器可用时返回 nil，各读取路径保持原行为。
+    public static var fallbackPayload:
+        TunnelBootstrapPayload? {
+        isContainerAvailable ? nil : installedBootstrap
+    }
+
+    /// 是否正处于无 App Group 兜底模式。
+    public static var isFallbackModeActive: Bool {
+        fallbackPayload != nil
+    }
+
     private static let profileKey = "profileText"
     private static let selectionsKey = "groupSelections"
     private static let mitmCAKey = "mitmCACertificateDER"
@@ -558,6 +627,12 @@ public enum SharedConfig {
     /// 基础配置 + 启用模块 + 叠加层的生效文本
     /// （Tunnel/App 共用，数据源为共享存储现读）。
     public static func effectiveProfileText() -> String {
+        // 无 App Group 兜底：共享存储读不到主 App 的
+        // 数据，直接用启动包里的生效文本（已合并
+        // 模块/叠加层，不再二次合并）。
+        if let payload = fallbackPayload {
+            return payload.profileText
+        }
         // Tunnel 侧损坏恢复：profileText 损坏/不可用但
         // 配置库激活配置完好时用后者，不带着空引擎启动，
         // 也不在此覆盖任何存储（恢复写回由 App 做）。
@@ -572,10 +647,21 @@ public enum SharedConfig {
         } else {
             base = stored ?? ""
         }
-        return effectiveProfileText(
+        let merged = effectiveProfileText(
             base: base, library: library,
             modules: loadModules(),
             override: OverrideStore.load()).text
+        // 容器可用但共享配置为空（损坏/被清）且有
+        // 启动包备份时用备份，不带着空引擎启动；
+        // 共享配置非空时恒以共享存储为准（更新鲜）。
+        if merged.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty,
+           let backup = installedBootstrap,
+           !backup.profileText.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty {
+            return backup.profileText
+        }
+        return merged
     }
 
     /// Tailscale 身份持久化（多实例隔离）：身份按
@@ -857,6 +943,9 @@ public enum SharedConfig {
         postProfileChangedNotification()
     }
     public static func loadSelections() -> [String: String] {
+        if let payload = fallbackPayload {
+            return payload.selections
+        }
         guard let object = defaults?.object(
             forKey: selectionsKey) else { return [:] }
         if let selections = object as? [String: String] {
@@ -887,7 +976,11 @@ public enum SharedConfig {
 
     /// 测速模式：tcp（节点握手延迟，默认）/ http（经代理 generate_204）。
     public static func latencyMode() -> LatencyMode {
-        LatencyMode(rawValue: defaults?.string(forKey: latencyModeKey) ?? "")
+        if let payload = fallbackPayload {
+            return LatencyMode(
+                rawValue: payload.latencyModeRaw) ?? .tcp
+        }
+        return LatencyMode(rawValue: defaults?.string(forKey: latencyModeKey) ?? "")
             ?? .tcp
     }
     public static func saveLatencyMode(_ mode: LatencyMode) {
@@ -922,12 +1015,20 @@ public enum SharedConfig {
 
     /// 出站模式（rule/direct/global-proxy），脚本 $surge 设置。
     public static func outboundMode() -> String {
-        defaults?.string(forKey: outboundModeKey) ?? "rule"
+        if let payload = fallbackPayload {
+            return payload.outboundMode
+        }
+        return defaults?.string(forKey: outboundModeKey) ?? "rule"
     }
     /// 全局模式目标策略（HTTP API /v1/outbound/global
     /// 设置）：持久化到 App Group，隧道重启/热重载后
     /// 恢复（旧实现只写引擎内存，重启即丢且 GET 回 null）。
     public static func globalPolicy() -> String? {
+        if let payload = fallbackPayload {
+            let value = payload.globalPolicy?
+                .trimmingCharacters(in: .whitespaces)
+            return (value?.isEmpty == false) ? value : nil
+        }
         let value = defaults?.string(forKey: globalPolicyKey)?
             .trimmingCharacters(in: .whitespaces)
         return (value?.isEmpty == false) ? value : nil
@@ -979,7 +1080,11 @@ public enum SharedConfig {
     /// mitm/capture/rewrite/scripting 开关，默认开；
     /// 隧道热路径直接读共享存储，切换即时生效不需重启。
     public static func featureEnabled(_ feature: String) -> Bool {
-        defaults?.object(forKey: "orbit.feature.\(feature)")
+        if let payload = fallbackPayload,
+           let enabled = payload.featureFlags[feature] {
+            return enabled
+        }
+        return defaults?.object(forKey: "orbit.feature.\(feature)")
             as? Bool ?? true
     }
 
@@ -1136,7 +1241,12 @@ public enum SharedConfig {
         engine.selections.merge(loadSelections()) { _, new in new }
         engine.outboundMode = outboundMode()
         engine.globalPolicy = globalPolicy()
-        engine.applyTemporaryRules(TemporaryRuleStore.load())
+        // 临时规则：兜底模式读启动包快照（共享存储
+        // 里是隧道自己的隔离副本，读不到主 App 的）。
+        engine.applyTemporaryRules(
+            fallbackPayload?.temporaryRules.filter {
+                $0.isActive()
+            } ?? TemporaryRuleStore.load())
         // SCRIPT 规则求值器：脚本引擎随闭包被引擎持有；
         // $surge.setOutboundMode 等经弱引用即时作用到本引擎。
         if result.profile.scripts.contains(where: {
@@ -1255,6 +1365,89 @@ public enum SharedConfig {
         errors += await GeoIPStore.asnShared.refresh(profile: profile, force: true)
         errors += await MapLocalStore.refresh(profile: profile, force: true)
         return errors
+    }
+}
+
+/// 隧道启动包：经 NETunnelProviderProtocol
+/// .providerConfiguration 由主 App 下发给 Tunnel 的
+/// 启动必需项（无 App Group 兜底通道，见
+/// SharedConfig 兜底段注释）。只放文本与选择类
+/// 小项：不塞 GeoIP/远程资源/脚本缓存等大文件，
+/// 那些在兜底模式下由隧道进程内按需下载/回退。
+/// profileText 是已合并模块与叠加层的生效文本，
+/// Tunnel 侧直接用、不再二次合并。
+/// 注意：providerConfiguration 由系统保存在 VPN
+/// 偏好中（设备加密保护），配置文本含节点凭据，
+/// 与共享存储的加密落盘不同，此为兜底通道的
+/// 已知取舍；日志只记字节数、绝不记内容。
+public struct TunnelBootstrapPayload: Codable, Sendable {
+    public var version: Int = 1
+    public var profileText: String
+    public var selections: [String: String]
+    public var outboundMode: String
+    public var globalPolicy: String?
+    public var latencyModeRaw: String
+    public var featureFlags: [String: Bool]
+    public var temporaryRules: [TemporaryRule]
+    /// 保存时刻（Unix 秒）：日志核对快照新旧用。
+    public var savedAt: Double
+
+    /// providerConfiguration 字典键。
+    public static let providerConfigurationKey =
+        "orbit.bootstrap.v1"
+    /// 启动包字节上限：providerConfiguration 随 VPN
+    /// 偏好持久化，过大可能被系统拒绝保存。正常
+    /// 配置远小于此；超限时容器可用则跳过下发，
+    /// 容器不可用则连接前明确报错（见 VPNManager）。
+    public static let maxEncodedBytes = 4 * 1024 * 1024
+    /// 随启动包下发的功能开关（与 LocalAPI
+    /// /v1/features/* 同集合）。
+    public static let featureNames = [
+        "mitm", "capture", "rewrite", "scripting",
+    ]
+
+    /// 从当前共享存储组装启动包。profileText 由
+    /// 调用方传入已算好的生效文本，避免重复合并；
+    /// 传 nil 时现读 effectiveProfileText()。
+    public static func current(
+        profileText: String? = nil
+    ) -> TunnelBootstrapPayload {
+        var flags: [String: Bool] = [:]
+        for name in featureNames {
+            flags[name] = SharedConfig.featureEnabled(name)
+        }
+        return TunnelBootstrapPayload(
+            profileText: profileText
+                ?? SharedConfig.effectiveProfileText(),
+            selections: SharedConfig.loadSelections(),
+            outboundMode: SharedConfig.outboundMode(),
+            globalPolicy: SharedConfig.globalPolicy(),
+            latencyModeRaw: SharedConfig.latencyMode()
+                .rawValue,
+            featureFlags: flags,
+            temporaryRules: TemporaryRuleStore.load(),
+            savedAt: Date().timeIntervalSince1970)
+    }
+
+    /// 编码为 providerConfiguration 的 Data 值
+    /// （调用方按 maxEncodedBytes 判定超限后跳过
+    /// 还是报错；编码失败返回空 Data）。
+    public func encodedData() -> Data {
+        (try? JSONEncoder().encode(self)) ?? Data()
+    }
+
+    /// 从 providerConfiguration 字典读启动包；
+    /// 缺失/损坏/版本不识返回 nil。
+    public static func fromProviderConfiguration(
+        _ configuration: [String: Any]?
+    ) -> TunnelBootstrapPayload? {
+        guard let data = configuration?[
+                providerConfigurationKey] as? Data,
+              let payload = try? JSONDecoder().decode(
+                  TunnelBootstrapPayload.self, from: data),
+              payload.version == 1
+        else { return nil }
+        return payload
     }
 }
 

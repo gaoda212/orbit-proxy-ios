@@ -147,24 +147,63 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             + String(format: "（内存 %.1fMB）",
                      MemoryGuard.footprintMB()))
         OrbitLog.flush()
-        // 启动自检：App Group 容器不可用 = 读不到
-        // 配置/写不了日志，直接回 error 给系统，
-        // App 侧看门狗会把原因显示到首页横幅。
-        guard SharedConfig.containerURL != nil else {
-            finish(NSError(domain: "OrbitTunnel", code: 1,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "App Group 共享容器不可用"
-                    + "（\(SharedConfig.appGroup)）："
-                    + "Tunnel 扩展 entitlement 与 App 不一致"]))
-            return
+        // 启动自检与无 App Group 兜底：主 App 保存
+        // VPN 配置时把启动包写入 providerConfiguration
+        // （系统通道），先装为覆盖层。容器可用时仍
+        // 走共享存储原路径（启动包只作共享配置为空
+        // 时的备份）；容器不可用时靠启动包连接，
+        // 日志明示兜底模式与受限项；两者都无才回
+        // error 给系统，App 侧看门狗把原因显示到
+        // 首页横幅。
+        let bootstrap = TunnelBootstrapPayload
+            .fromProviderConfiguration(
+                (protocolConfiguration
+                    as? NETunnelProviderProtocol)?
+                    .providerConfiguration)
+        SharedConfig.installBootstrapOverride(bootstrap)
+        let containerAvailable =
+            SharedConfig.isContainerAvailable
+        if !containerAvailable {
+            if let bootstrap {
+                OrbitLog.feedback(.system,
+                    "无 App Group 兜底模式：共享容器不可用"
+                    + "（\(SharedConfig.appGroup)），使用 "
+                    + "providerConfiguration 启动包连接"
+                    + "（配置 \(bootstrap.profileText.utf8.count) "
+                    + "字节，策略组选择 "
+                    + "\(bootstrap.selections.count) 项，"
+                    + "快照保存于 "
+                    + "\(Int(bootstrap.savedAt))）；"
+                    + SharedConfig.fallbackLimitations)
+            } else {
+                finish(NSError(domain: "OrbitTunnel", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "App Group 共享容器不可用"
+                        + "（\(SharedConfig.appGroup)），且 "
+                        + "providerConfiguration 里没有兜底"
+                        + "启动包：请打开 Orbit 点一次连接，"
+                        + "由主 App 重新保存 VPN 配置后重试"]))
+                return
+            }
         }
         let profileText = SharedConfig.effectiveProfileText()
         guard !profileText.trimmingCharacters(
             in: .whitespacesAndNewlines).isEmpty else {
             finish(NSError(domain: "OrbitTunnel", code: 2,
                 userInfo: [NSLocalizedDescriptionKey:
-                    "配置为空，隧道无内容可运行"]))
+                    containerAvailable
+                        ? "配置为空，隧道无内容可运行"
+                        : "无 App Group 兜底启动包里的配置"
+                            + "为空：请打开 Orbit 添加配置后"
+                            + "重新点连接"]))
             return
+        }
+        if containerAvailable, bootstrap != nil,
+           SharedConfig.loadProfileText() == nil,
+           SharedConfig.loadProfileLibrary()?.active == nil {
+            OrbitLog.feedback(.system,
+                "共享配置为空，使用 providerConfiguration "
+                + "启动包备份连接")
         }
         let check: SurgeParser.Result
         do {
@@ -651,13 +690,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func handleAppMessage(_ messageData: Data,
                                    completionHandler: ((Data?) -> Void)? = nil) {
         // App 可发 "reload" 立即热重载配置（Darwin 通知的兜底通道）。
-        if String(decoding: messageData, as: UTF8.self) == "reload" {
+        // "logs" 回传内存日志环：无 App Group 时没有
+        // 共享日志文件，主 App 靠此通道拿到隧道日志
+        // 供日志页/导出（条目写入时已脱敏）。
+        switch String(decoding: messageData, as: UTF8.self) {
+        case "reload":
             // App 显式要求立即重载：取消待合并的尾随
             // 重载并同步执行（语义与此前一致）。
             cancelPendingReload()
             reloadProfile()
             completionHandler?(Data("ok".utf8))
-        } else {
+        case "logs":
+            completionHandler?(
+                OrbitLog.encodedMemoryEntries())
+        default:
             completionHandler?(nil)
         }
     }
@@ -802,6 +848,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard let observer else { return }
                 let provider = Unmanaged<PacketTunnelProvider>
                     .fromOpaque(observer).takeUnretainedValue()
+                // 兜底模式读不到主 App 的新模式（只有
+                // 启动包快照），明示需重连不假装切换。
+                if SharedConfig.isFallbackModeActive {
+                    OrbitLog.warnOnce(
+                        "fallback-outbound", .profile,
+                        "无 App Group 兜底模式：出站模式"
+                        + "切换需断开重连后生效")
+                    return
+                }
                 let mode = SharedConfig.outboundMode()
                 provider.engine?.outboundMode = mode
                 OrbitLog.info(.profile,
@@ -1017,6 +1072,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func reloadProfile() {
         guard let engine else { return }
+        // 无 App Group 兜底：Darwin 通知照常到达，
+        // 但读不到主 App 的新配置/选择，重载只会
+        // 把启动包快照再应用一遍。明示需重连，
+        // 不假装热重载成功（warnOnce 防连发刷屏）。
+        if SharedConfig.isFallbackModeActive {
+            OrbitLog.warnOnce(
+                "fallback-reload", .profile,
+                "无 App Group 兜底模式：运行中配置变更"
+                + "无法热重载，断开重连后生效")
+            return
+        }
         registerInboundRuleHandler(engine: engine)
         let result = SurgeParser.parse(SharedConfig.effectiveProfileText())
         let merged = RemoteResources.applyCached(

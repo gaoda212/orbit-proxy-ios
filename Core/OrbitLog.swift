@@ -115,8 +115,13 @@ public enum OrbitLog {
     private static let maxFileBytes = 1024 * 1024
     // 内存环 100 条（此前 200）：日志本读文件环，
     // 内存环只作无文件时兜底与最近事件速览，
-    // 100 条足够，常驻减半。
-    private static let maxMemoryEntries = 100
+    // 100 条足够，常驻减半。无 App Group 容器时
+    // 没有共享日志文件，内存环是唯一日志载体
+    // （隧道侧经 provider message 回拉、App 侧
+    // 直接导出），扩到 500 条保住启动期关键日志；
+    // 约百余 KB，隧道内存预算内。
+    private static let maxMemoryEntries =
+        logURL == nil ? 500 : 100
     private static let lock = NSLock()
     private static var memoryRing: [Entry] = []
     /// 落盘串行队列：文件句柄/字节计数/编码器只在此队列
@@ -506,6 +511,49 @@ public enum OrbitLog {
         lock.lock()
         defer { lock.unlock() }
         return Array(memoryRing.reversed())
+    }
+
+    /// 内存环编码（旧→新）：无 App Group 时隧道经
+    /// provider message 把日志回传主 App 用。
+    /// 条目写入时已脱敏，编码不引入新敏感内容。
+    public static func encodedMemoryEntries() -> Data? {
+        lock.lock()
+        let entries = memoryRing
+        lock.unlock()
+        return try? JSONEncoder().encode(entries)
+    }
+
+    /// 合并另一进程回传的日志条目进内存环（按 id
+    /// 去重、按时间排序、封顶环大小）：主 App 无
+    /// 共享日志文件时，导出/列表据此带上隧道日志。
+    /// 返回实际新增条数。
+    @discardableResult
+    public static func ingestRemoteEntries(
+        _ remote: [Entry]
+    ) -> Int {
+        guard !remote.isEmpty else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        var known = Set(memoryRing.map(\.id))
+        var added = 0
+        for entry in remote where known.insert(entry.id).inserted {
+            memoryRing.append(entry)
+            added += 1
+        }
+        guard added > 0 else { return 0 }
+        memoryRing.sort { $0.time < $1.time }
+        if memoryRing.count > maxMemoryEntries {
+            memoryRing.removeFirst(
+                memoryRing.count - maxMemoryEntries)
+        }
+        return added
+    }
+
+    /// 解码 encodedMemoryEntries 的回传数据；
+    /// 损坏返回空表不崩。
+    public static func decodeEntries(_ data: Data) -> [Entry] {
+        (try? JSONDecoder().decode([Entry].self, from: data))
+            ?? []
     }
 
     public static func clear() {
