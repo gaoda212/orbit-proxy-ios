@@ -124,6 +124,8 @@ public enum OrbitLog {
         logURL == nil ? 500 : 100
     private static let lock = NSLock()
     private static var memoryRing: [Entry] = []
+    private static var memoryRingBytes = 0
+    private static let maxMemoryRingBytes = 256 * 1024
     /// 落盘串行队列：文件句柄/字节计数/编码器只在此队列
     /// 访问（error 经 queue.sync 排空后同步写，保序）。
     private static let fileQueue = DispatchQueue(
@@ -179,16 +181,30 @@ public enum OrbitLog {
         guard force || level == .error
                 || level.severity >= minimumLevel.severity
         else { return }
+        // 单条截断 2KB：超长错误串/节点名不撑爆
+        // 内存环与待写批（脱敏后再截，不截出半个
+        // 敏感值；按字符截不切碎 UTF-8）。
+        var text = redact(message)
+        if text.utf8.count > 2_048 {
+            text = String(text.prefix(700)) + "…（截断）"
+        }
         let entry = Entry(level: level, category: category,
                           process: processName,
-                          message: redact(message))
+                          message: text)
         lock.lock()
         memoryRing.append(entry)
-        if memoryRing.count > maxMemoryEntries {
-            // 摊销修剪：一次删到上限一半，避免满环后
-            // 每条 removeFirst(1) 的 O(n) 搬移。
+        memoryRingBytes += entry.message.utf8.count + 64
+        // 条数 + 字节双上限（256KB）：2KB 截断后
+        // 500 条仍可达 1MB，字节上限先到先修剪。
+        while memoryRing.count > maxMemoryEntries
+            || memoryRingBytes > maxMemoryRingBytes {
+            let drop = max(1, memoryRing.count / 4)
+            for old in memoryRing.prefix(drop) {
+                memoryRingBytes -= old.message.utf8.count + 64
+            }
             memoryRing.removeFirst(
-                memoryRing.count - maxMemoryEntries / 2)
+                min(drop, memoryRing.count))
+            if memoryRing.isEmpty { break }
         }
         lock.unlock()
         guard force
@@ -201,22 +217,38 @@ public enum OrbitLog {
         // （此前每条 open/seek/write/stat 各一次）。
         lock.lock()
         pendingFileEntries.append(entry)
+        pendingFileBytes += entry.message.utf8.count + 64
+        // 待写批字节上限 256KB（落盘队列被锁阻塞
+        // 时丢最旧，内存环仍保留最近条目）。
+        while pendingFileBytes > 256 * 1024,
+              pendingFileEntries.count > 1 {
+            let old = pendingFileEntries.removeFirst()
+            pendingFileBytes -= old.message.utf8.count + 64
+        }
         if pendingFileEntries.count > 512 {
             // 落盘队列被跨进程锁长期阻塞时丢最旧，
             // 防待写批无界积压（内存环仍保留最近条目）。
             // 512 条突发已远超正常批大小（每批即时
             // 异步落盘），此前 1000 条只抬高突发峰值。
+            let dropped = pendingFileEntries.prefix(
+                pendingFileEntries.count - 512)
+            pendingFileBytes -= dropped.reduce(0) {
+                $0 + $1.message.utf8.count + 64
+            }
             pendingFileEntries.removeFirst(
                 pendingFileEntries.count - 512)
         }
         let shouldSchedule = pendingFileEntries.count == 1
         lock.unlock()
         if level == .error {
-            // error 同步落盘（排空在途批次后写+fsync）：
-            // 崩溃/被杀前最后日志不丢。
+            // error 异步落盘（批内含 error 时 append
+            // 路径立即 fsync）：此前 fileQueue.sync
+            // 排空 + flock 等待压在调用线程，主线程
+            // 打 error 可被跨进程锁拖到黑屏/看门狗。
+            // 停止/启动关键点仍有显式 flush() 同步排空。
             NSLog("[Orbit][%@][%@] %@",
                   level.rawValue, category.rawValue, entry.message)
-            fileQueue.sync { flushPendingLocked() }
+            fileQueue.async { flushPendingLocked() }
         } else if shouldSchedule {
             // 普通日志异步：NSLog + 文件 append 都移出
             // 调用线程（连接/包处理路径不再等 IO/flock）。
@@ -225,6 +257,7 @@ public enum OrbitLog {
     }
 
     private static var pendingFileEntries: [Entry] = []
+    private static var pendingFileBytes = 0
 
     /// 在 fileQueue 上排空待写批（NSLog 后整批 append）。
     private static func flushPendingLocked() {
@@ -232,6 +265,7 @@ public enum OrbitLog {
         let batch = pendingFileEntries
         // 突发批次的容量不常驻（曾达 1000 条量级）。
         pendingFileEntries.removeAll()
+        pendingFileBytes = 0
         lock.unlock()
         guard !batch.isEmpty else { return }
         // 整批一次 NSLog：逐条 NSLog 每条都走系统日志
@@ -502,6 +536,9 @@ public enum OrbitLog {
         if memoryRing.count > 50 {
             memoryRing.removeFirst(memoryRing.count - 50)
         }
+        memoryRingBytes = memoryRing.reduce(0) {
+            $0 + $1.message.utf8.count + 64
+        }
         loadCache.removeAll()
         lock.unlock()
         flush()
@@ -546,6 +583,9 @@ public enum OrbitLog {
             memoryRing.removeFirst(
                 memoryRing.count - maxMemoryEntries)
         }
+        memoryRingBytes = memoryRing.reduce(0) {
+            $0 + $1.message.utf8.count + 64
+        }
         return added
     }
 
@@ -559,7 +599,9 @@ public enum OrbitLog {
     public static func clear() {
         lock.lock()
         memoryRing.removeAll()
+        memoryRingBytes = 0
         pendingFileEntries.removeAll()
+        pendingFileBytes = 0
         loadCache.removeAll()
         lock.unlock()
         // 关常驻句柄再删文件，否则后续 append 写进

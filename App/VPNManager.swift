@@ -236,8 +236,10 @@ final class VPNManager: ObservableObject {
         // 报错，不等保存/启动静默失败。
         if usingFallbackMode {
             let payload = TunnelBootstrapPayload.current(
-                profileText: text)
-            let bytes = payload.encodedData().count
+                profileText: text,
+                parsedProfile: result.profile)
+            let bytes = payload.encodedDataWithinLimit()
+                .data.count
             OrbitLog.feedback(.connection,
                 "兜底启动包：\(bytes) 字节"
                 + "（上限 \(TunnelBootstrapPayload.maxEncodedBytes)），"
@@ -275,6 +277,39 @@ final class VPNManager: ObservableObject {
                     ? "（第 \(first.line) 行：\(first.message)）"
                     : "（\(first.message)）")
                 + "，隧道可能无法建立；可在「配置 > 校验报告」定位修改。"
+        }
+        // 全局模式出口自检：与隧道同一口径算预计
+        // 出口，仍是 DIRECT/REJECT 且有真实节点时
+        // 明确警告上横幅+日志（真机曾 global-proxy
+        // 预计出口 DIRECT、全网不通却无任何提示）。
+        // 不拦截启动：修复逻辑已跳过 DIRECT 组，
+        // 到这里说明配置本身无可用非 DIRECT 出口。
+        if SharedConfig.outboundMode() == "global-proxy" {
+            let selections = SharedConfig.loadSelections()
+            let explicit = SharedConfig
+                .loadExplicitSelectionGroups()
+            let target = OutboundModeDecider.globalPolicy(
+                profile: result.profile,
+                selections: selections,
+                explicitGroups: explicit,
+                explicitPolicy: SharedConfig.globalPolicy())
+            let leaf = OutboundModeDecider.resolvedLeafName(
+                policy: target, profile: result.profile,
+                selections: selections,
+                explicitGroups: explicit)
+            OrbitLog.feedback(.connection,
+                "全局模式预计出口：\(target) → \(leaf)")
+            if OutboundModeDecider.isDirectOrReject(leaf),
+               !result.profile.proxies.isEmpty {
+                lastError = "全局代理预计出口是 \(leaf)："
+                    + "配置里没有可用的非直连策略组/节点，"
+                    + "连接后流量将直连或被拒绝。"
+                    + "请在「策略」页给策略组选一个节点。"
+                OrbitLog.error(.connection,
+                    "全局代理预计出口 \(leaf)（目标 \(target)），"
+                    + "有 \(result.profile.proxies.count) 个节点"
+                    + "却无可用出口，连接后将不通")
+            }
         }
         // 内置数据存在性：缺失不拦截（回退无库），
         // 但日志要能看出 GEOIP 类规则为何不生效。
@@ -317,8 +352,9 @@ final class VPNManager: ObservableObject {
         // 存储 + 模块合并，SurgeParser 全量解析大配置不便宜，
         // 且本类在主线程，旧实现下面两个 apply 各解析一遍。
         let effectiveText = SharedConfig.effectiveProfileText()
-        let general = SurgeParser.parse(
-            effectiveText).profile.general
+        let parsedProfile = SurgeParser.parse(
+            effectiveText).profile
+        let general = parsedProfile.general
         // 每次保存同步刷新兜底启动包（生效配置 + 选择
         // 等启动必需项）：容器可用时作共享配置为空的
         // 备份，容器不可用时是隧道唯一配置来源；
@@ -328,10 +364,17 @@ final class VPNManager: ObservableObject {
         // preflight 拦截（checkProfile=false 的按需
         // 开关路径除外：此处明确报错不静默存坏配置）。
         let payload = TunnelBootstrapPayload.current(
-            profileText: effectiveText)
+            profileText: effectiveText,
+            parsedProfile: parsedProfile)
         var providerConfiguration =
             proto.providerConfiguration ?? [:]
-        let payloadData = payload.encodedData()
+        let encoded = payload.encodedDataWithinLimit()
+        let payloadData = encoded.data
+        if encoded.droppedSubscriptionNodes {
+            OrbitLog.warn(.connection,
+                "启动包超限，已去掉随包订阅缓存节点"
+                + "（隧道将靠共享缓存或重新拉取订阅）")
+        }
         if !payloadData.isEmpty,
            payloadData.count <= TunnelBootstrapPayload
                 .maxEncodedBytes {

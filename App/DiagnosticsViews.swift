@@ -677,7 +677,11 @@ struct OutboundModeCard: View {
             }
             // 醒目玻璃胶囊三模式切换（规则 / 全局 / 直连），
             // 首页大连接卡与本卡共用同一组件与持久化口径。
-            OutboundModeSegmented(profile: profile, mode: $mode)
+            OutboundModeSegmented(
+                profile: profile, mode: $mode,
+                selections: SharedConfig.loadSelections(),
+                explicitGroups: SharedConfig
+                    .loadExplicitSelectionGroups())
             Text("切换后立即生效（已建立的连接不受影响）。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -708,6 +712,10 @@ struct OutboundModeCard: View {
 struct OutboundModeSegmented: View {
     let profile: Profile
     @Binding var mode: OutboundMode
+    /// 与隧道同一口径算全局目标（跳过 DIRECT 组）：
+    /// 调用方传当前选择与显式点选集合。
+    var selections: [String: String] = [:]
+    var explicitGroups: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -728,7 +736,7 @@ struct OutboundModeSegmented: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if mode == .globalProxy {
-                Label("全局目标：\(OutboundModeDecider.globalPolicy(profile: profile))",
+                Label("全局目标：\(OutboundModeDecider.globalPolicy(profile: profile, selections: selections, explicitGroups: explicitGroups, explicitPolicy: SharedConfig.globalPolicy()))",
                       systemImage: "globe")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(OrbitTheme.accent)

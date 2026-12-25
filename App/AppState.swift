@@ -250,6 +250,14 @@ final class AppState: ObservableObject {
     /// 最近一次删除前的配置文本（Undo 用，Pipe 式多选删除撤销）。
     @Published private(set) var undoText: String?
     @Published private(set) var undoLabel: String?
+    /// 用户明确点选过的 select 组：默认 DIRECT
+    /// 修复不碰（见 OutboundModeDecider）。
+    private(set) var explicitSelectionGroups: Set<String> = []
+    /// 首帧前不 configure 脚本调度器（Timer/后台
+    /// 任务提交/通知排期都不挡首帧）：init 期间
+    /// reparse 只登记，首帧后任务统一 configure
+    /// 最新配置。首次黑屏闪退的启动重活之一。
+    private var deferSchedulerConfigure = true
     /// cron / generic 脚本调度器（配置变化时同步）。
     let scriptScheduler = ScriptScheduler()
 
@@ -288,7 +296,7 @@ final class AppState: ObservableObject {
             SharedConfig.loadProfileLibraryWithOutcome()
         // 快照懒载：只有损坏恢复路径才需要在 init 内
         // 同步读快照；正常启动跳过这份 MB 级解密+解码，
-        // init 末尾后台载入（见 scheduleSnapshotLoadIfNeeded）。
+        // 用到时 ensureSnapshotsLoaded() 懒载。
         var snapshotsCache: (snapshots: [ProfileSnapshot],
                              outcome: SharedConfigLoadOutcome)?
         func loadSnapshotsOnce()
@@ -393,6 +401,8 @@ final class AppState: ObservableObject {
         }
         profiles = library.profiles
         activeProfileID = library.activeID
+        explicitSelectionGroups = SharedConfig
+            .loadExplicitSelectionGroups()
         selections = SharedConfig.loadSelections()
         let modulesResult = SharedConfig.loadModulesWithOutcome()
         modules = modulesResult.modules
@@ -443,6 +453,12 @@ final class AppState: ObservableObject {
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard let self else { return }
+            // 脚本调度首帧后才 configure（见
+            // deferSchedulerConfigure）：cron Timer/
+            // 后台刷新提交不挡首帧。
+            self.deferSchedulerConfigure = false
+            self.scriptScheduler.configure(
+                profile: self.profile)
             self.refreshLatencies()
             NetworkInfoProvider.shared.startMonitoring()
             let integrity = await Task.detached(
@@ -467,33 +483,41 @@ final class AppState: ObservableObject {
             + "，规则 \(profile.rules.count)"
             + "，校验错误 \(errorCount)"
             + "，警告 \(issues.count - errorCount)")
-        scheduleSnapshotLoadIfNeeded()
+        // 快照不启动载入：数百份完整配置文本解密+
+        // 解码后整表常驻是主 App 内存大头（真机
+        // 113MB）。用到时 ensureSnapshotsLoaded()
+        // 懒载（配置页出现/编辑留快照/删除时），
+        // 内存警告时 releaseSnapshotCache() 释放。
     }
 
-    /// 正常启动的快照后台载入：解密+解码放后台线程，
-    /// 回主线程只赋值发布。期间若用户已触发
-    /// ensureSnapshotsLoaded() 同步载入（或备份恢复
-    /// 重载），后台结果直接丢弃，不覆盖更新的状态。
-    private func scheduleSnapshotLoadIfNeeded() {
-        guard !snapshotsLoaded,
-              !storageTemporarilyUnavailable else { return }
-        Task { [weak self] in
-            let loaded = await Task.detached(priority: .utility) {
-                let result =
-                    SharedConfig.loadSnapshotsWithOutcome()
-                return (snapshots: result.snapshots,
-                        unavailable: result.outcome
-                            == .temporarilyUnavailable)
-            }.value
-            guard let self, !self.snapshotsLoaded,
-                  !loaded.unavailable else { return }
-            self.allSnapshots = loaded.snapshots
-            self.snapshotsLoaded = true
-            self.reloadSnapshotsForActiveProfile()
-        }
+    /// 内存警告释放：快照整表、出口/节点备忘、
+    /// 导出文件缓存、Undo 文本、订阅解析备忘、
+    /// 日志读取缓存。全部可再生，下次用时重建。
+    func handleMemoryWarning() {
+        releaseSnapshotCache()
+        resolvedCache.removeAll()
+        nodeKindCache.removeAll()
+        exportFileCache.removeAll()
+        undoText = nil
+        undoLabel = nil
+        RemoteResources.clearParsedCache()
+        OrbitLog.trimMemory()
+        log("收到内存警告，已释放快照/缓存（内存 "
+            + String(format: "%.1fMB）",
+                     MemoryGuard.footprintMB()))
     }
 
-    /// 快照读写入口的同步补齐：后台载入未完成时先
+    /// 释放快照常驻表（懒载语义恢复未载入态）：
+    /// 落盘队列先排空保证不丢刚留的快照。
+    func releaseSnapshotCache() {
+        guard snapshotsLoaded else { return }
+        snapshotPersistQueue.sync {}
+        allSnapshots = []
+        snapshots = []
+        snapshotsLoaded = false
+    }
+
+    /// 快照读写入口的同步补齐：未载入时先
     /// 同步读完再操作，保证编辑留快照/删除/切换后
     /// 看到的都是完整快照库，后台结果不会回滚它们。
     /// 暂不可用时不标记已载入（persist 据此不落盘，
@@ -527,6 +551,8 @@ final class AppState: ObservableObject {
         if modulesResult.outcome != .temporarilyUnavailable {
             modules = modulesResult.modules
         }
+        explicitSelectionGroups = SharedConfig
+            .loadExplicitSelectionGroups()
         selections = SharedConfig.loadSelections()
         let snapshotsResult =
             SharedConfig.loadSnapshotsWithOutcome()
@@ -1381,7 +1407,9 @@ final class AppState: ObservableObject {
             }
         }
         OrbitLog.applyLoglevel(general: profile.general)
-        scriptScheduler.configure(profile: profile)
+        if !deferSchedulerConfigure {
+            scriptScheduler.configure(profile: profile)
+        }
         // 首页/侧边栏缓存：只在真正变化时赋值发布。
         let tailnetNodes = profile.proxies.filter { $0.kind == .tailscale }
         let newHasTailnet = !tailnetNodes.isEmpty
@@ -1394,29 +1422,43 @@ final class AppState: ObservableObject {
         if newTailnetNames != tailnetNames {
             tailnetNames = newTailnetNames
         }
-        let newGroupName = profile.groups
-            .first(where: { $0.kind == .select })?.name
+        // 主策略组与隧道 global 口径一致：跳过解析
+        // 为 DIRECT/REJECT 的 select 组（有备选时），
+        // 首页预计出口不再显示 DIRECT 而隧道走节点
+        // （或反之）。无 select 组时为 nil。
+        let globalTarget = OutboundModeDecider.globalPolicy(
+            profile: profile, selections: selections,
+            explicitGroups: explicitSelectionGroups,
+            explicitPolicy: SharedConfig.globalPolicy())
+        let newGroupName = profile.group(named: globalTarget)
+            .map(\.name)
+            ?? profile.groups
+                .first(where: { $0.kind == .select })?.name
         if newGroupName != currentGroupName {
             currentGroupName = newGroupName
         }
-        // 给没有记录的 select 组补默认选择：先收集再一次赋值，
-        // 避免逐组赋值触发多次 @Published 发布 + 落盘 + 通知。
-        var defaults: [String: String] = [:]
-        for g in profile.groups
-        where g.kind == .select && selections[g.name] == nil {
-            if let member = g.selected ?? g.members.first {
-                defaults[g.name] = member
-            }
-        }
-        if !defaults.isEmpty {
-            var updated = selections
-            for (group, member) in defaults { updated[group] = member }
-            selections = updated
+        // 默认选择补齐+修复一次赋值：无记录的组补
+        // 生效成员，默认 DIRECT 且有非 DIRECT 成员
+        // 的组自动改选首个非 DIRECT（显式点选不碰）。
+        // 修复结果落盘，隧道装载看到同一份选择。
+        let repaired = OutboundModeDecider
+            .repairedSelections(
+                profile: profile, selections: selections,
+                explicitGroups: explicitSelectionGroups)
+        if repaired != selections {
+            selections = repaired
         }
     }
 
     func select(group: String, member: String) {
-        // 点选已选中的成员不重复发布/落盘/记日志。
+        // 点选已选中的成员不重复发布/落盘/记日志；
+        // 但显式登记要补：当前值可能来自默认修复，
+        // 用户点它即明确选择（含选 DIRECT），之后
+        // 修复逻辑不再改动该组。
+        if explicitSelectionGroups.insert(group).inserted {
+            SharedConfig.saveExplicitSelectionGroups(
+                explicitSelectionGroups)
+        }
         guard selections[group] != member else { return }
         resolvedCache.removeAll()
         selections[group] = member
@@ -2253,7 +2295,11 @@ final class AppState: ObservableObject {
         var visited = visited; visited.insert(group.name)
         switch group.kind {
         case .select:
-            let member = selections[group.name] ?? group.selected ?? group.members.first ?? "DIRECT"
+            let member = OutboundModeDecider
+                .effectiveSelectMember(
+                    group: group, profile: profile,
+                    selections: selections,
+                    explicitGroups: explicitSelectionGroups)
             return resolvedNodeName(policy: member, visited: visited)
         case .urlTest:
             let nodes = LatencyTester.expandedNodes(of: group, profile: profile)
@@ -2296,8 +2342,12 @@ final class AppState: ObservableObject {
 
     /// 当前主策略组（第一个 select 组）选中的节点名，首页展示用。
     var currentPolicyName: String {
-        guard let name = currentGroupName else { return "DIRECT" }
-        return selections[name]
-            ?? profile.group(named: name)?.members.first ?? "DIRECT"
+        guard let name = currentGroupName,
+              let group = profile.group(named: name)
+        else { return "DIRECT" }
+        return OutboundModeDecider.effectiveSelectMember(
+            group: group, profile: profile,
+            selections: selections,
+            explicitGroups: explicitSelectionGroups)
     }
 }

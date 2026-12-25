@@ -154,8 +154,12 @@ struct HomeView: View {
                         powerButton
                         connectionInfo
                         VStack(alignment: .leading, spacing: OrbitTheme.tightSpacing) {
-                            OutboundModeSegmented(profile: state.profile,
-                                                  mode: $outboundMode)
+                            OutboundModeSegmented(
+                                profile: state.profile,
+                                mode: $outboundMode,
+                                selections: state.selections,
+                                explicitGroups:
+                                    state.explicitSelectionGroups)
                             Text("选流量怎么走：按规则分流、全部走代理，或全部直连。切换立即生效。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -493,6 +497,17 @@ struct HomeView: View {
                            tint: .blue) { showAddProfile = true }
             shortcutButton("新增节点", systemImage: "plus.circle.fill",
                            tint: .teal) { showNewNode = true }
+            // 编辑配置一级直达（此前只有引导态与配置
+            // Tab 有入口，有节点后首页找不到编辑）。
+            NavigationLink {
+                ProfileEditView(backTitle: "首页")
+            } label: {
+                shortcutLabel("编辑配置",
+                              systemImage: "square.and.pencil",
+                              tint: .purple)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("编辑配置")
             shortcutButton(state.isTestingLatencies ? "测速中" : "全部测速",
                            systemImage: "speedometer",
                            tint: .orange) {
@@ -679,7 +694,12 @@ struct HomeView: View {
             return "按规则 · \(state.profile.groups.count) 个策略组"
         case .globalProxy:
             return "全局代理 · 走 "
-                + OutboundModeDecider.globalPolicy(profile: state.profile)
+                + OutboundModeDecider.globalPolicy(
+                    profile: state.profile,
+                    selections: state.selections,
+                    explicitGroups:
+                        state.explicitSelectionGroups,
+                    explicitPolicy: SharedConfig.globalPolicy())
         case .direct:
             return "全部直连 · 不走代理"
         }

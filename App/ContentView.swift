@@ -24,6 +24,10 @@ struct ContentView: View {
     @EnvironmentObject var vpn: VPNManager
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selection: Section? = .home
+    /// 已访问过的 Tab：未访问的页不构建（五页全建
+    /// 是主 App 启动内存/首帧大头），访问后保留
+    /// 状态不重建。
+    @State private var visitedSections: Set<Section> = [.home]
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
     /// 键盘弹出时收起药丸底栏并释放底部预留，
     /// 不遮编辑器/输入框（见 tabView）。
@@ -101,6 +105,11 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.25), value: appearance.glassSurface)
         // 首页当前节点卡切 Tab 到策略页（见 HomeView）：
         // 策略页只有 Tab 一份，不再 push 复用。
+        .onChange(of: selection) { newValue in
+            if let newValue {
+                visitedSections.insert(newValue)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(
             for: .orbitSelectProxyTab)) { _ in
             selection = .proxy
@@ -140,9 +149,16 @@ struct ContentView: View {
                 get: { selection ?? .home },
                 set: { selection = $0 })) {
                 ForEach(Section.allCases) { section in
-                    page(for: section)
-                        .toolbar(.hidden, for: .tabBar)
-                        .tag(section)
+                    Group {
+                        if visitedSections.contains(section)
+                            || selection == section {
+                            page(for: section)
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(section)
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -156,6 +172,7 @@ struct ContentView: View {
                         get: { selection ?? .home },
                         set: { selection = $0 }),
                     failedCount: failedCount)
+                    .frame(maxWidth: 430)
                     .padding(.horizontal, OrbitTheme.pageMargin)
                     .padding(.bottom, 6)
                     .transition(.move(edge: .bottom)
@@ -208,11 +225,15 @@ struct ContentView: View {
         var body: some View {
             GeometryReader { geo in
                 let count = CGFloat(sections.count)
+                // 内宽扣掉栏体 padding：手势区含 padding
+                // 环（此前 6pt 环是死区，点边缘无反应）。
+                let innerWidth = max(0, geo.size.width - 12)
                 let itemWidth =
-                    (geo.size.width - spacing * (count - 1)) / count
+                    (innerWidth - spacing * (count - 1)) / count
                 let step = itemWidth + spacing
                 ZStack(alignment: .leading) {
-                    lens(itemWidth: itemWidth, step: step)
+                    lens(itemWidth: itemWidth, step: step,
+                         totalWidth: innerWidth)
                     HStack(spacing: spacing) {
                         ForEach(Array(sections.enumerated()),
                                 id: \.offset) { index, section in
@@ -221,12 +242,12 @@ struct ContentView: View {
                         }
                     }
                 }
+                .padding(6)
                 .contentShape(Capsule())
                 .gesture(dragGesture(step: step,
                                      itemWidth: itemWidth))
             }
-            .frame(height: itemHeight)
-            .padding(6)
+            .frame(height: itemHeight + 12)
             // 栏体：半透明磨砂透内容色 + 高光描边
             // （iOS 26 真玻璃带主题 tint，低版本材质回退）。
             .liquidGlassCapsule(tint: OrbitTheme.accent,
@@ -250,7 +271,8 @@ struct ContentView: View {
         /// iOS 26 真玻璃（LiquidGlass 封装），低版本材质 +
         /// 主题着色 + 顶部高光描边，形变逻辑同一套。
         private func lens(itemWidth: CGFloat,
-                          step: CGFloat) -> some View {
+                          step: CGFloat,
+                          totalWidth: CGFloat) -> some View {
             let pos = effectivePosition
             let maxPosition = CGFloat(sections.count - 1)
             let overshoot = max(0, -pos) + max(0, pos - maxPosition)
@@ -263,10 +285,14 @@ struct ContentView: View {
                 ? 1
                 : 1 + 0.14 * (isPressing ? 1 : 0) + 0.10 * stretch
                     + squeeze * 0.7
-            let width = itemWidth * widthFactor
+            let width = min(itemWidth * widthFactor, totalWidth)
             let height = itemHeight * heightFactor
-            let centerX = pos * step + itemWidth / 2
+            // 横向钳制：拉长后的透镜不溢出栏体两端
+            // （此前首/末项拖动透镜探出屏幕边缘）。
+            let rawCenterX = pos * step + itemWidth / 2
                 + dragDirection * stretch * step * 0.16
+            let centerX = min(max(rawCenterX, width / 2),
+                              max(width / 2, totalWidth - width / 2))
             return Capsule()
                 .fill(Color.clear)
                 .frame(width: width, height: height)

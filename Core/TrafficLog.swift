@@ -815,10 +815,22 @@ public enum SharedFileCoordinator {
             withIntermediateDirectories: true)
         let fd = open(url.path, O_CREAT | O_RDWR, 0o644)
         guard fd >= 0 else { return }
-        if flock(fd, LOCK_EX) == 0 {
-            lockFD = fd
-        } else {
-            close(fd)
+        // 非阻塞 + 250ms 超时：另一进程持锁做大
+        // 写入/轮转时，阻塞 flock 会把主线程（日志
+        // error/流量刷新）拖到黑屏看门狗。超时后
+        // 无 flock 继续（原子写仍保文件完整，读改
+        // 写竞态窗口极小），好过整 App 卡死。
+        let deadline = Date().addingTimeInterval(0.25)
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                lockFD = fd
+                return
+            }
+            if errno != EWOULDBLOCK || Date() >= deadline {
+                close(fd)
+                return
+            }
+            usleep(5_000)
         }
     }
 

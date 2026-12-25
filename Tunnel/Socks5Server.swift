@@ -97,7 +97,11 @@ final class Socks5Server: @unchecked Sendable {
         let allRelays = Array(relays.values); relays.removeAll()
         let allAssoc = Array(associations.values)
         associations.removeAll()
+        let tokens = Array(budgetTokens.values)
+        budgetTokens.removeAll()
+        activeConnections = 0
         lock.unlock()
+        tokens.forEach { MemoryBudget.releaseConnection($0) }
         allRelays.forEach { $0.close() }
         allAssoc.forEach { $0.cancel() }
     }

@@ -29,7 +29,7 @@ struct SettingsView: View {
     private static let cachedVersion: String = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        return "\(version ?? "1.0.2") (\(build ?? "1"))"
+        return "\(version ?? "1.0.3") (\(build ?? "4"))"
     }()
 
     private var appVersion: String { Self.cachedVersion }
@@ -57,8 +57,12 @@ struct SettingsView: View {
                            spacing: OrbitTheme.tightSpacing) {
                         Text("流量怎么走")
                             .font(.subheadline.weight(.semibold))
-                        OutboundModeSegmented(profile: state.profile,
-                                              mode: $outboundMode)
+                        OutboundModeSegmented(
+                            profile: state.profile,
+                            mode: $outboundMode,
+                            selections: state.selections,
+                            explicitGroups:
+                                state.explicitSelectionGroups)
                         Text("按规则分流、全部走代理，或全部直连。切换立即生效。")
                             .font(.caption)
                             .foregroundStyle(.secondary)

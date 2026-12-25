@@ -469,6 +469,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self?.startAuxiliaryServers(
                     engine: engine, server: server)
                 self?.startLatencyLoop(engine: engine)
+                // 真实 DNS 自检（异步不挡建立）：日志
+                // 区分 DNS 黑洞与节点不通。
+                if let dnsService = self?.dnsService {
+                    self?.track(Task {
+                        await dnsService.startupSelfCheck()
+                    })
+                }
+                // 引擎已建好，启动包配置文本释放
+                // （与解析后 Profile 双份驻留）。
+                SharedConfig.releaseBootstrapProfileText()
             }
             finish(error)
         }
@@ -560,6 +570,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         engine?.flushLoadBalanceSticky()
         OrbitLog.flush()
         engine = nil
+        // 预算名额兜底清零：个别入口连接回调未达
+        // 时 token 泄漏，重启后新连接被误拒。
+        MemoryBudget.releaseAllBudgetTokens()
         Upstream.registerInboundRuleHandler(nil)
         NetworkInfoProvider.shared.stopMonitoring()
         CFNotificationCenterRemoveEveryObserver(
@@ -618,6 +631,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         TrafficStore.flush()
         OrbitLog.flush()
         engine = nil
+        MemoryBudget.releaseAllBudgetTokens()
         NetworkInfoProvider.shared.stopMonitoring()
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -1083,15 +1097,40 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 + "无法热重载，断开重连后生效")
             return
         }
+        let text = SharedConfig.effectiveProfileText()
+        guard !text.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty else {
+            // 启动包文本已释放且共享配置为空：保留
+            // 当前引擎继续跑，不拿空配置覆盖。
+            OrbitLog.warnOnce(
+                "reload-empty-keep", .profile,
+                "热重载读到空配置，保留当前引擎不重载")
+            return
+        }
         registerInboundRuleHandler(engine: engine)
-        let result = SurgeParser.parse(SharedConfig.effectiveProfileText())
-        let merged = RemoteResources.applyCached(
+        let result = SurgeParser.parse(text)
+        var merged = RemoteResources.applyCached(
             profile: result.profile, engine: engine)
+        // 备份启动包模式：订阅缓存节点随包合并
+        // （与 makeEngine 同口径），热重载不丢节点。
+        if let nodesByPath = SharedConfig
+                .activeBootstrapPayload?
+                .subscriptionNodesByPath,
+           !nodesByPath.isEmpty {
+            merged = RemoteResources.merge(
+                profile: merged, withCachedNodes: nodesByPath)
+            engine.update(profile: merged)
+        }
         Upstream.registerNodes(merged.proxies)
         Upstream.registerGroups(merged.groups)
+        engine.explicitSelectionGroups = SharedConfig
+            .loadExplicitSelectionGroups()
         var selections = engine.selections
         selections.merge(SharedConfig.loadSelections()) { _, new in new }
-        engine.selections = selections
+        engine.selections = OutboundModeDecider
+            .repairedSelections(
+                profile: merged, selections: selections,
+                explicitGroups: engine.explicitSelectionGroups)
         engine.outboundMode = SharedConfig.outboundMode()
         engine.globalPolicy = SharedConfig.globalPolicy()
         engine.applyTemporaryRules(TemporaryRuleStore.load())

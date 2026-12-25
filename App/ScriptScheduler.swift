@@ -533,6 +533,26 @@ final class ScriptScheduler: ObservableObject {
     /// 注册后台任务处理。必须在 App 启动完成前调用（App.init 里即可），
     /// 且 Info.plist 已声明该标识，否则系统抛异常。
     static func registerBackgroundTask() {
+        // 注册前核对 Info.plist 清单：标识不在
+        // BGTaskSchedulerPermittedIdentifiers 里时
+        // register 直接抛 NSException（自签改
+        // Bundle ID/剥 Info.plist 时标识对不上，
+        // 首次启动黑屏闪退）。对不上就跳过注册，
+        // cron 只靠前台 Timer + 回前台补跑。
+        let permitted = Bundle.main.object(
+            forInfoDictionaryKey:
+                "BGTaskSchedulerPermittedIdentifiers")
+            as? [String] ?? []
+        guard permitted.contains(backgroundTaskIdentifier)
+        else {
+            OrbitLog.error(.script,
+                "后台任务标识 \(backgroundTaskIdentifier) "
+                + "不在 Info.plist 的 "
+                + "BGTaskSchedulerPermittedIdentifiers "
+                + "\(permitted) 中，跳过注册防启动崩溃；"
+                + "cron 改靠前台运行与回前台补跑")
+            return
+        }
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: backgroundTaskIdentifier, using: nil
         ) { task in
@@ -548,6 +568,14 @@ final class ScriptScheduler: ObservableObject {
     /// 实际唤醒由系统决定；无 cron 脚本时不提交。
     static func submitBackgroundRefresh(nextFire: Date?) {
         guard let nextFire else { return }
+        // 未注册成功（标识不在 Info.plist）时 submit
+        // 同样抛错，提前跳过不刷错误日志。
+        let permitted = Bundle.main.object(
+            forInfoDictionaryKey:
+                "BGTaskSchedulerPermittedIdentifiers")
+            as? [String] ?? []
+        guard permitted.contains(backgroundTaskIdentifier)
+        else { return }
         let request = BGAppRefreshTaskRequest(identifier: backgroundTaskIdentifier)
         request.earliestBeginDate = nextFire
         do {

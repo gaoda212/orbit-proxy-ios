@@ -3116,6 +3116,23 @@ final class MITMSession: @unchecked Sendable {
     private func collectBody(reader: StreamReader, stream: any ByteStream,
                              framing: HTTPBodyFraming, cap: Int) async throws -> Data {
         if case .none = framing { return Data() }
+        // 全局字节预算（合计 1MiB，见 MemoryBudget）：
+        // 定长按实际长度预留，未知长度按 cap 预留。
+        let reserveBytes: Int
+        if case .length(let count) = framing {
+            reserveBytes = min(count, cap)
+        } else {
+            reserveBytes = cap
+        }
+        guard MemoryBudget.tryReserveBodyBytes(reserveBytes)
+        else {
+            OrbitLog.warnOnce(
+                "body-budget-full", .mitm,
+                "body 收集全局预算已满（1MiB），"
+                + "本请求按超限拒绝，保护隧道内存")
+            throw MITMError.http("body 收集全局预算已满")
+        }
+        defer { MemoryBudget.releaseBodyBytes(reserveBytes) }
         guard Self.tryAcquireBodyCollect() else {
             OrbitLog.warnOnce(
                 "mitm-body-collect-full", .mitm,

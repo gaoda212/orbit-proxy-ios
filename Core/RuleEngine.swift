@@ -606,6 +606,9 @@ public final class RuleEngine: @unchecked Sendable {
     private var _avoidedPolicies: Set<String> = []
     private var _groupOverrides: [String: String] = [:]
     private var _globalPolicy: String?
+    /// 用户明确点选过的 select 组（App 落盘同步）：
+    /// 默认 DIRECT 修复不碰这些组，选 DIRECT 也尊重。
+    private var _explicitSelectionGroups: Set<String> = []
     /// IP 类规则触发的同步 DNS 解析回调（手册：求值暂停在首条
     /// IP 规则处做一次解析）；返回 nil 表示解析失败。
     private var _dnsResolver: ((String) -> String?)?
@@ -1078,6 +1081,14 @@ public final class RuleEngine: @unchecked Sendable {
             Upstream.registerGroupSelections(newValue)
         }
     }
+    /// 用户明确点选过的 select 组集合（见
+    /// OutboundModeDecider.effectiveSelectMember）。
+    public var explicitSelectionGroups: Set<String> {
+        get { lock.lock(); defer { lock.unlock() }
+              return _explicitSelectionGroups }
+        set { lock.lock(); defer { lock.unlock() }
+              _explicitSelectionGroups = newValue }
+    }
     /// RULE-SET / DOMAIN-SET 展开后的子规则，key 为规则集 URL（RemoteResources 填充）。
     public var ruleSets: [String: [Rule]] {
         get { lock.lock(); defer { lock.unlock() }; return _ruleSets }
@@ -1319,6 +1330,12 @@ public final class RuleEngine: @unchecked Sendable {
         for g in profile.groups where g.kind == .select {
             if let s = g.selected { _selections[g.name] = s }
         }
+        // 默认选择修复：首成员 DIRECT 的组不默认全网
+        // 直连（见 OutboundModeDecider），隧道与 App
+        // 同一口径。显式点选经 explicitSelectionGroups
+        // 后续注入时在 update/装载处再修一遍且不碰。
+        _selections = OutboundModeDecider.repairedSelections(
+            profile: profile, selections: _selections)
         Upstream.registerGroupSelections(_selections)
     }
 
@@ -1327,6 +1344,16 @@ public final class RuleEngine: @unchecked Sendable {
         Upstream.registerNodes(profile.proxies)
         Upstream.registerGroups(profile.groups)
         Upstream.registerKeystore(profile: profile)
+        // 新配置（订阅缓存合并/热重载）下默认 DIRECT
+        // 选择再修一遍：合并后组内才出现非 DIRECT
+        // 成员时同样生效；显式点选不碰。
+        lock.lock()
+        _selections = OutboundModeDecider.repairedSelections(
+            profile: profile, selections: _selections,
+            explicitGroups: _explicitSelectionGroups)
+        let repaired = _selections
+        lock.unlock()
+        Upstream.registerGroupSelections(repaired)
     }
 
     /// 原子合并一轮测速结果：成功更新、失败（tested 中无结果）删除旧值。
@@ -1748,10 +1775,13 @@ public final class RuleEngine: @unchecked Sendable {
                     type: "OUTBOUND", value: nil,
                     policy: "DIRECT", rule: nil)
             }
-            let policy = _globalPolicy
-                ?? _profile.groups.first { $0.kind == .select }?.name
-                ?? _profile.rules.last { $0.type == "FINAL" }?.policy
-                ?? "DIRECT"
+            // 与 App 预计出口同一口径：跳过解析为
+            // DIRECT/REJECT 的组（有备选时），不再
+            // 全局代理却全网直连（见 OutboundModeDecider）。
+            let policy = OutboundModeDecider.globalPolicy(
+                profile: _profile, selections: _selections,
+                explicitGroups: _explicitSelectionGroups,
+                explicitPolicy: _globalPolicy)
             return finish(
                 nodes: resolveNodes(policy: policy),
                 raw: "OUTBOUND-GLOBAL-PROXY",
@@ -1819,8 +1849,12 @@ public final class RuleEngine: @unchecked Sendable {
             expansions += 1
             var members = assembledMembers(of: group)
             if group.kind == .select {
-                let chosen = _selections[group.name]
-                    ?? group.selected
+                let chosen: String? = OutboundModeDecider
+                    .effectiveSelectMember(
+                        group: group, profile: _profile,
+                        selections: _selections,
+                        explicitGroups:
+                            _explicitSelectionGroups)
                 if let chosen,
                    let index = members.firstIndex(
                        of: chosen) {
@@ -2842,11 +2876,25 @@ public final class RuleEngine: @unchecked Sendable {
                               context: RuleMatchContext) -> ProxyNode {
         switch group.kind {
         case .select:
-            // 手册：未选择或所选已不在成员中时用第一个成员。
-            let stored = _selections[group.name] ?? group.selected
-            let chosen = stored.flatMap {
-                group.members.contains($0) ? $0 : nil
-            } ?? group.members.first ?? "REJECT"
+            // 生效成员与 App 展示同一口径（含默认
+            // DIRECT 修复）；所选已不在成员中时用
+            // 首个非 DIRECT/REJECT 成员，再无用首成员。
+            let effective = OutboundModeDecider
+                .effectiveSelectMember(
+                    group: group, profile: _profile,
+                    selections: _selections,
+                    explicitGroups: _explicitSelectionGroups)
+            let chosen = group.members.contains(effective)
+                ? effective
+                : (group.members.first(where: {
+                      !OutboundModeDecider.isDirectOrReject(
+                          OutboundModeDecider.resolvedLeafName(
+                              policy: $0, profile: _profile,
+                              selections: _selections,
+                              explicitGroups:
+                                  _explicitSelectionGroups,
+                              visited: [group.name]))
+                  }) ?? group.members.first ?? "REJECT")
             return resolve(policy: chosen, depth: depth + 1,
                            targetHost: targetHost, context: context)
         case .urlTest:
@@ -4404,8 +4452,14 @@ extension RuleEngine {
         if let group = _profile.group(named: policy),
            group.kind == .select {
             let members = assembledMembers(of: group)
-            let chosen = _selections[group.name]
-                ?? group.selected ?? members.first ?? "REJECT"
+            let effective = OutboundModeDecider
+                .effectiveSelectMember(
+                    group: group, profile: _profile,
+                    selections: _selections,
+                    explicitGroups: _explicitSelectionGroups)
+            let chosen = members.contains(effective)
+                ? effective
+                : (members.first ?? "REJECT")
             var nodes = resolveCandidatesLocked(
                 policy: chosen, depth: depth + 1,
                 targetHost: targetHost, context: context)
@@ -4627,10 +4681,13 @@ extension RuleEngine {
                                raw: "OUTBOUND-GLOBAL-LOCAL-DIRECT"),
                     viaTemporary: false, node: .direct, path: [])
             }
-            let policy = _globalPolicy
-                ?? _profile.groups.first { $0.kind == .select }?.name
-                ?? _profile.rules.last { $0.type == "FINAL" }?.policy
-                ?? "DIRECT"
+            // 与 App 预计出口同一口径：跳过解析为
+            // DIRECT/REJECT 的组（有备选时），不再
+            // 全局代理却全网直连（见 OutboundModeDecider）。
+            let policy = OutboundModeDecider.globalPolicy(
+                profile: _profile, selections: _selections,
+                explicitGroups: _explicitSelectionGroups,
+                explicitPolicy: _globalPolicy)
             let node = resolve(policy: policy, depth: 0,
                                targetHost: h, context: ctx)
             return finish(

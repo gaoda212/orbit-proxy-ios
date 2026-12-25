@@ -22,9 +22,12 @@ import Network
 //    若决策在查询后变化（切组等），UDPRelay 凭假 IP 还原域名后重新决策，
 //    DIRECT 时以域名直连（系统解析），不依赖假 IP 本身。
 // 4. 其余查询转发上游：
-//    - 配置了 encrypted-dns-server（DoH）→ 只走 DoH（RFC 8484
-//      application/dns-message POST）；失败返回 SERVFAIL，不静默降级到
-//      明文 DNS，避免用户以为加密却泄漏查询。
+//    - 配置了 encrypted-dns-server（DoH）→ 先走加密链
+//      （DoH/DoH3/DoT/DoQ，RFC 8484 等）；全部失败回退
+//      明文 dns-server，再失败兜底公共 DNS 并 warnOnce
+//      明示降级——真机曾加密上游不通即全网 DNS 黑洞
+//      （已连接但无任何请求/DNS 记录），可用性优先，
+//      降级不静默、日志可查。
 //    - 否则按 dns-server 列表顺序逐个 UDP 查询，首个有效响应胜出；
 //      未配置时用 8.8.8.8 兜底。
 //    - 上游查询由扩展进程直接发出，不进入自身隧道（Packet Tunnel
@@ -1499,6 +1502,59 @@ final class DNSService {
     /// DoH 列表 / 明文列表。显式上游全部无效时抛错不降级。
     /// 成功返回实际命中的上游溯源；全部失败抛 UpstreamFailure
     /// （携带最后尝试的上游，供 SERVFAIL 记录）。
+    /// 最后兜底公共 DNS：加密/明文/system 全部失败
+    /// 时用，防 DNS 黑洞拖死全网。system 解析在隧道
+    /// 内可能回环到虚拟 DNS 自问自答，故 system
+    /// 失败不重试 system、直接落公共明文（扩展进程
+    /// 流量绕过自身隧道，无回环）。
+    static let publicFallbackServers = [
+        DNSServerEndpoint(host: "223.5.5.5"),
+        DNSServerEndpoint(host: "8.8.8.8"),
+    ]
+
+    private func queryPublicFallback(
+        query: Data, expectedID: UInt16, reason: String
+    ) async throws -> UpstreamResult {
+        OrbitLog.warnOnce(
+            "dns-public-fallback", .dns,
+            "DNS 上游全部失败（\(reason)），兜底公共 DNS "
+            + "223.5.5.5/8.8.8 明文查询防黑洞；"
+            + "请检查 dns-server/encrypted-dns-server 配置")
+        return try await queryPlainWithTCFallback(
+            servers: Self.publicFallbackServers,
+            query: query, expectedID: expectedID)
+    }
+
+    /// 隧道启动真实 DNS 自检：走完整 handle 路径
+    /// （规则/Fake-IP/上游/回退）查一次 example.com，
+    /// 结果记日志。启动后异步跑，不挡隧道建立；
+    /// 全网不通时日志能区分 DNS 死还是节点死。
+    func startupSelfCheck() async {
+        guard let query = try? DNSPacket.makeQuery(
+            id: UInt16.random(in: 1...UInt16.max),
+            name: "example.com", type: DNSRecordType.a)
+        else { return }
+        let started = Date()
+        let response = await handle(query: query)
+        let ms = Int(Date().timeIntervalSince(started) * 1000)
+        if let response,
+           let message = try? DNSPacket.parse(response),
+           message.isResponse {
+            let answers = message.answers.count
+            OrbitLog.feedback(.dns,
+                "DNS 启动自检：example.com 应答 "
+                + "\(answers) 条记录，耗时 \(ms)ms，"
+                + "rcode=\(message.responseCode)")
+        } else {
+            OrbitLog.error(.dns,
+                "DNS 启动自检失败：example.com 无应答"
+                + "（耗时 \(ms)ms），检查上游 DNS 配置"
+                + "与网络；上游=\(config.servers.map { $0.host }) "
+                + "DoH=\(config.dohURLs.map { $0.host ?? "?" }) "
+                + "system=\(config.useSystemServers)")
+        }
+    }
+
     private func queryUpstream(query: Data, expectedID: UInt16,
                                serverOverrides: [String]? = nil,
                                skipCertVerification: Bool = false)
@@ -1746,10 +1802,35 @@ final class DNSService {
                         "DNS-TCP \(server.host) 失败：\(error)，尝试下一个")
                 }
             }
-            throw UpstreamFailure(
-                underlying: lastError ?? DNSError.noUpstream,
-                source: lastAttempt?.source,
-                upstream: lastAttempt?.upstream)
+            // 加密链全部失败：回退明文 dns-server，
+            // 再失败落公共兜底（见文件头取舍说明）。
+            if !config.servers.isEmpty {
+                OrbitLog.warnOnce(
+                    "dns-encrypted-fallback-plain", .dns,
+                    "加密 DNS 全部失败，回退明文 dns-server "
+                    + "\(config.servers.map { $0.host })")
+                do {
+                    return try await queryPlainWithTCFallback(
+                        servers: config.servers, query: query,
+                        expectedID: expectedID)
+                } catch {
+                    return try await queryPublicFallback(
+                        query: query, expectedID: expectedID,
+                        reason: "加密与明文上游均失败")
+                }
+            }
+            if config.useSystemServers {
+                do {
+                    return try await querySystem(query: query)
+                } catch {
+                    return try await queryPublicFallback(
+                        query: query, expectedID: expectedID,
+                        reason: "加密与 system 解析均失败")
+                }
+            }
+            return try await queryPublicFallback(
+                query: query, expectedID: expectedID,
+                reason: "加密 DNS 全部失败且无明文上游")
         }
         // dns-server=system：用 getaddrinfo 系统解析
         // （扩展进程绕过自身隧道），不因 servers 为空
@@ -1757,22 +1838,49 @@ final class DNSService {
         // 失败再落系统解析（配置顺序在 DNSConfig 中
         // 已丢失，此为确定性取舍）。
         if config.servers.isEmpty, config.useSystemServers {
-            return try await querySystem(query: query)
+            // system 失败兜底公共 DNS：隧道内系统
+            // 解析可能回环虚拟 DNS，不重试 system。
+            do {
+                return try await querySystem(query: query)
+            } catch {
+                return try await queryPublicFallback(
+                    query: query, expectedID: expectedID,
+                    reason: "system 解析失败")
+            }
         }
         if config.upstreamConfigured, config.servers.isEmpty {
-            throw DNSError.noUpstream
+            return try await queryPublicFallback(
+                query: query, expectedID: expectedID,
+                reason: "已配置上游但无可用服务器")
         }
         let servers = config.servers.isEmpty
-            ? [DNSServerEndpoint(host: "8.8.8.8")] : config.servers
+            ? Self.publicFallbackServers : config.servers
         do {
             return try await queryPlainWithTCFallback(
                 servers: servers, query: query,
                 expectedID: expectedID)
         } catch {
             if config.useSystemServers {
-                return try await querySystem(query: query)
+                do {
+                    return try await querySystem(query: query)
+                } catch {
+                    return try await queryPublicFallback(
+                        query: query, expectedID: expectedID,
+                        reason: "明文与 system 解析均失败")
+                }
             }
-            throw error
+            // 明文上游全失败同样兜底公共 DNS 防黑洞
+            // （配置的服务器已与公共列表重合时跳过
+            // 重复尝试，直接抛原错误）。
+            let alreadyPublic = servers.allSatisfy { server in
+                Self.publicFallbackServers.contains {
+                    $0.host == server.host
+                }
+            }
+            if alreadyPublic { throw error }
+            return try await queryPublicFallback(
+                query: query, expectedID: expectedID,
+                reason: "明文上游全部失败")
         }
     }
 

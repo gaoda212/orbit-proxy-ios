@@ -23,6 +23,23 @@ final class MemoryBudgetTests: XCTestCase {
                        .critical)
     }
 
+    func testBodyByteBudgetCapAndRelease() {
+        MemoryBudget.releaseAllBudgetTokens()
+        defer { MemoryBudget.releaseAllBudgetTokens() }
+        let cap = MemoryBudget.maxReservedBodyBytes
+        XCTAssertTrue(MemoryBudget.tryReserveBodyBytes(cap))
+        // 已满：再预留 1 字节也拒绝。
+        XCTAssertFalse(MemoryBudget.tryReserveBodyBytes(1))
+        MemoryBudget.releaseBodyBytes(cap / 2)
+        XCTAssertTrue(
+            MemoryBudget.tryReserveBodyBytes(cap / 2))
+        // stop 兜底清零后可重新预留满额。
+        MemoryBudget.releaseAllBudgetTokens()
+        XCTAssertEqual(
+            MemoryBudget.currentReservedBodyBytes, 0)
+        XCTAssertTrue(MemoryBudget.tryReserveBodyBytes(cap))
+    }
+
     func testTierLimitsTightenMonotonically() {
         let tiers: [MemoryBudget.Tier] =
             [.normal, .elevated, .high, .critical]

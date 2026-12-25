@@ -216,7 +216,14 @@ final class LocalProxyServer {
         lock.lock()
         let all = Array(relays.values); relays.removeAll()
         let terms = Array(terminators.values); terminators.removeAll()
+        // 预算名额随 stop 释放：客户端连接回调在
+        // stop 后未必到达，token 泄漏会误拒重启后
+        // 的新连接。
+        let tokens = Array(budgetTokens.values)
+        budgetTokens.removeAll()
+        activeConnections = 0
         lock.unlock()
+        tokens.forEach { MemoryBudget.releaseConnection($0) }
         all.forEach { $0.close() }
         terms.forEach { $0.cancel() }
     }
@@ -1181,6 +1188,22 @@ final class LocalProxyServer {
     /// 按组帧收集 body（initial 为同包已读字节）。
     static func collectBody(initial: Data, stream: any ByteStream,
                             framing: HTTPBodyFraming, cap: Int) async throws -> Data {
+        if case .none = framing { return Data() }
+        // 全局字节预算与 MITM 共用（合计 1MiB）：
+        // 此前本地代理收集无全局名额，与 MITM 叠加
+        // 峰值无界。满则按超限报错，调用方回 413。
+        let reserveBytes: Int
+        if case .length(let count) = framing {
+            reserveBytes = min(count, cap)
+        } else {
+            reserveBytes = cap
+        }
+        guard MemoryBudget.tryReserveBodyBytes(reserveBytes)
+        else {
+            throw Upstream.UpstreamError.handshakeFailed(
+                "body 收集全局预算已满（1MiB）")
+        }
+        defer { MemoryBudget.releaseBodyBytes(reserveBytes) }
         var buffer = initial
         func fill() async throws -> Bool {
             guard let chunk = try await stream.receive() else { return false }

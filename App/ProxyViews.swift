@@ -67,6 +67,11 @@ struct ProxyListView: View {
     /// 展开才渲染长列表；搜索时自动展开）。
     @AppStorage("orbit.proxy.showAllNodes")
     private var showAllNodes = false
+    /// 是否已种过默认展开：首次进策略页默认展开
+    /// 第一组（此前全折叠，用户找不到节点在哪），
+    /// 之后尊重用户自己的展开/折叠选择。
+    @AppStorage("orbit.proxy.didSeedExpandedGroup")
+    private var didSeedExpandedGroup = false
 
     private var expandedGroups: Set<String> {
         guard let data = expandedGroupsRaw.data(using: .utf8),
@@ -557,6 +562,17 @@ struct ProxyListView: View {
                 state.refreshLatencies()
                 latencyModeName =
                     SharedConfig.latencyMode().displayName
+                if !didSeedExpandedGroup {
+                    didSeedExpandedGroup = true
+                    if expandedGroups.isEmpty,
+                       let first = state.profile.groups.first,
+                       let data = try? JSONEncoder()
+                           .encode([first.name]),
+                       let raw = String(data: data,
+                                        encoding: .utf8) {
+                        expandedGroupsRaw = raw
+                    }
+                }
             }
             // 列表口径变化回第一页，避免旧分页上限套到
             // 新的过滤/排序结果上（同请求/规则页口径）。

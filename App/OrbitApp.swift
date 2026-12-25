@@ -86,6 +86,14 @@ struct OrbitApp: App {
                 .onOpenURL { url in
                     handleDeepLink(url)
                 }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIApplication
+                        .didReceiveMemoryWarningNotification)) { _ in
+                    // 主 App 内存警告：释放可再生常驻
+                    // （快照整表/备忘/订阅解析/日志缓存），
+                    // 真机主 App 曾达 113MB。
+                    state.handleMemoryWarning()
+                }
                 .onAppear {
                     drainPendingImports()
                     catchUpCron(reason: "launch")

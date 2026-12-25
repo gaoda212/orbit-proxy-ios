@@ -130,13 +130,197 @@ public struct OutboundDecision: Equatable, Sendable {
 /// 输出最终策略。纯函数、无状态、无副作用，可直接单测。
 public enum OutboundModeDecider {
 
-    /// 全局模式的目标策略：第一个 select 策略组；
-    /// 无 select 组时退到最后一条 FINAL 的策略；
-    /// 再无则 DIRECT。与 RuleEngine.decision 现有逻辑逐字一致。
-    public static func globalPolicy(profile: Profile) -> String {
-        profile.groups.first { $0.kind == .select }?.name
-            ?? profile.rules.last { $0.type == "FINAL" }?.policy
-            ?? "DIRECT"
+    /// 内置直连/拒绝策略名（大小写不敏感）。
+    public static func isDirectOrReject(_ name: String) -> Bool {
+        // CELLULAR/HYBRID 等内置策略本质也是直连，
+        // 全局代理口径下一并视为 DIRECT 类跳过。
+        ["DIRECT", "REJECT", "CELLULAR", "CELLULAR-ONLY",
+         "HYBRID", "NO-HYBRID"].contains(name.uppercased())
+    }
+
+    /// select 组当前生效成员：显式选择 > 配置默认
+    /// （selected/首成员）。默认选择解析为 DIRECT/REJECT
+    /// 且组内有非 DIRECT/REJECT 成员时，自动改选首个
+    /// 非 DIRECT/REJECT 成员——解析器把首成员写成
+    /// selected，首成员是 DIRECT 的组（订阅配置常见
+    /// `Proxy = select, DIRECT, 节点…`）此前默认全网
+    /// 直连，用户没选过却「已连接但全网不通/出口
+    /// DIRECT」。explicitGroups 里的组是用户明确点选
+    /// 过的，选 DIRECT 也尊重、不修复。
+    public static func effectiveSelectMember(
+        group: ProxyGroup, profile: Profile,
+        selections: [String: String],
+        explicitGroups: Set<String> = []
+    ) -> String {
+        effectiveSelectMember(
+            group: group, profile: profile,
+            selections: selections,
+            explicitGroups: explicitGroups,
+            proxyNames: Set(profile.proxies.map(\.name)))
+    }
+
+    static func effectiveSelectMember(
+        group: ProxyGroup, profile: Profile,
+        selections: [String: String],
+        explicitGroups: Set<String>,
+        proxyNames: Set<String>
+    ) -> String {
+        let stored = selections[group.name]
+        let choice = stored ?? group.selected
+            ?? group.members.first ?? "REJECT"
+        let fromDefault = !explicitGroups.contains(group.name)
+            && (stored == nil || choice == group.selected
+                || choice == group.members.first)
+        guard fromDefault,
+              isDirectOrReject(resolvedLeafName(
+                  policy: choice, profile: profile,
+                  selections: selections,
+                  explicitGroups: explicitGroups,
+                  visited: [group.name],
+                  proxyNames: proxyNames)),
+              let better = group.members.first(where: {
+                  !isDirectOrReject(resolvedLeafName(
+                      policy: $0, profile: profile,
+                      selections: selections,
+                      explicitGroups: explicitGroups,
+                      visited: [group.name],
+                      proxyNames: proxyNames))
+              }) else { return choice }
+        return better
+    }
+
+    /// 策略名递归解析到的叶子节点名（预计出口口径，
+    /// App 展示与隧道判定共用）：select 取生效成员
+    /// （含默认 DIRECT 修复），自动组取首个非 REJECT
+    /// 成员（无测速数据时与引擎一致），subnet 取
+    /// default 条件，未知策略按引擎语义记 REJECT。
+    public static func resolvedLeafName(
+        policy: String, profile: Profile,
+        selections: [String: String] = [:],
+        explicitGroups: Set<String> = [],
+        visited: Set<String> = []
+    ) -> String {
+        resolvedLeafName(
+            policy: policy, profile: profile,
+            selections: selections,
+            explicitGroups: explicitGroups,
+            visited: visited,
+            proxyNames: Set(profile.proxies.map(\.name)))
+    }
+
+    static func resolvedLeafName(
+        policy: String, profile: Profile,
+        selections: [String: String],
+        explicitGroups: Set<String>,
+        visited: Set<String>,
+        proxyNames: Set<String>
+    ) -> String {
+        let upper = policy.uppercased()
+        if ["DIRECT", "REJECT", "CELLULAR",
+            "CELLULAR-ONLY", "HYBRID", "NO-HYBRID"]
+            .contains(upper) { return upper }
+        if proxyNames.contains(policy) {
+            return policy
+        }
+        guard let group = profile.group(named: policy),
+              !visited.contains(group.name),
+              visited.count < 8 else { return "REJECT" }
+        var visited = visited
+        visited.insert(group.name)
+        func leaf(_ member: String) -> String {
+            resolvedLeafName(policy: member, profile: profile,
+                             selections: selections,
+                             explicitGroups: explicitGroups,
+                             visited: visited,
+                             proxyNames: proxyNames)
+        }
+        switch group.kind {
+        case .select:
+            return leaf(effectiveSelectMember(
+                group: group, profile: profile,
+                selections: selections,
+                explicitGroups: explicitGroups,
+                proxyNames: proxyNames))
+        case .subnet:
+            let member = group.conditions.first {
+                $0.key.lowercased() == "default"
+            }?.value ?? group.members.first ?? "REJECT"
+            return leaf(member)
+        case .urlTest, .fallback, .loadBalance, .smart:
+            for member in group.members {
+                let name = leaf(member)
+                if name != "REJECT" { return name }
+            }
+            return "REJECT"
+        }
+    }
+
+    /// 修复默认 DIRECT/REJECT 选择：返回修复后的
+    /// selections（只改默认来源且有更好成员的组，
+    /// 显式点选不碰）。App 落盘与隧道装载共用，
+    /// 保证两边看到的选择一致。
+    public static func repairedSelections(
+        profile: Profile, selections: [String: String],
+        explicitGroups: Set<String> = []
+    ) -> [String: String] {
+        var result = selections
+        let proxyNames = Set(profile.proxies.map(\.name))
+        for group in profile.groups where group.kind == .select {
+            let member = effectiveSelectMember(
+                group: group, profile: profile,
+                selections: selections,
+                explicitGroups: explicitGroups,
+                proxyNames: proxyNames)
+            if result[group.name] != member {
+                result[group.name] = member
+            }
+        }
+        return result
+    }
+
+    /// 全局模式的目标策略（App 预计出口与隧道判定
+    /// 唯一口径）：显式指定（/v1/outbound/global）>
+    /// select 组 > 其它组 > FINAL 策略 > 首个节点；
+    /// 解析为 DIRECT/REJECT 的候选在有非 DIRECT/REJECT
+    /// 备选时一律跳过——全局代理却走 DIRECT 是真机
+    /// 「global-proxy 预计出口 DIRECT、全网不通」的
+    /// 直接原因。全部候选都是 DIRECT/REJECT 时才
+    /// 回退第一个候选（无节点配置不编造出口）。
+    public static func globalPolicy(
+        profile: Profile,
+        selections: [String: String] = [:],
+        explicitGroups: Set<String> = [],
+        explicitPolicy: String? = nil
+    ) -> String {
+        var candidates: [String] = []
+        if let explicitPolicy,
+           !explicitPolicy.trimmingCharacters(
+               in: .whitespaces).isEmpty {
+            candidates.append(explicitPolicy)
+        }
+        candidates += profile.groups
+            .filter { $0.kind == .select }.map(\.name)
+        candidates += profile.groups
+            .filter { $0.kind != .select }.map(\.name)
+        if let final = profile.rules.last(
+            where: { $0.type == "FINAL" })?.policy {
+            candidates.append(final)
+        }
+        candidates += profile.proxies.map(\.name)
+        var seen: Set<String> = []
+        let unique = candidates.filter {
+            seen.insert($0).inserted
+        }
+        let proxyNames = Set(profile.proxies.map(\.name))
+        for candidate in unique
+        where !isDirectOrReject(resolvedLeafName(
+            policy: candidate, profile: profile,
+            selections: selections,
+            explicitGroups: explicitGroups,
+            visited: [], proxyNames: proxyNames)) {
+            return candidate
+        }
+        return unique.first ?? "DIRECT"
     }
 
     /// 主判定入口。
@@ -144,16 +328,24 @@ public enum OutboundModeDecider {
     ///   规则在 profile.rules 中的下标；无命中传 nil。
     ///   direct / globalProxy 模式忽略此参数（规则不参与）。
     public static func decide(mode: OutboundMode, profile: Profile,
-                              matchedRuleIndex: Int?) -> OutboundDecision {
+                              matchedRuleIndex: Int?,
+                              selections: [String: String] = [:],
+                              explicitGroups: Set<String> = [],
+                              explicitPolicy: String? = nil)
+        -> OutboundDecision {
         switch mode {
         case .direct:
             return OutboundDecision(mode: mode, policy: "DIRECT",
                                     ruleLabel: "OUTBOUND-DIRECT",
                                     ruleIndex: nil)
         case .globalProxy:
-            return OutboundDecision(mode: mode,
-                                    policy: globalPolicy(profile: profile),
-                                    ruleLabel: "OUTBOUND-GLOBAL-PROXY",
+            return OutboundDecision(
+                mode: mode,
+                policy: globalPolicy(
+                    profile: profile, selections: selections,
+                    explicitGroups: explicitGroups,
+                    explicitPolicy: explicitPolicy),
+                ruleLabel: "OUTBOUND-GLOBAL-PROXY",
                                     ruleIndex: nil)
         case .rule:
             guard let index = matchedRuleIndex,
@@ -184,13 +376,21 @@ public enum OutboundModeDecider {
 
     /// 仅策略名的简化判定：已知规则模式下的策略时，
     /// 按模式改道（设置页预览、脚本返回值等场景）。
-    public static func effectivePolicy(mode: OutboundMode,
-                                       rulePolicy: String,
-                                       profile: Profile) -> String {
+    public static func effectivePolicy(
+        mode: OutboundMode, rulePolicy: String,
+        profile: Profile,
+        selections: [String: String] = [:],
+        explicitGroups: Set<String> = [],
+        explicitPolicy: String? = nil
+    ) -> String {
         switch mode {
         case .rule: return rulePolicy
         case .direct: return "DIRECT"
-        case .globalProxy: return globalPolicy(profile: profile)
+        case .globalProxy:
+            return globalPolicy(
+                profile: profile, selections: selections,
+                explicitGroups: explicitGroups,
+                explicitPolicy: explicitPolicy)
         }
     }
 }

@@ -40,6 +40,40 @@ final class FallbackBootstrapTests: XCTestCase {
         XCTAssertEqual(decoded?.savedAt, 1_700_000_000)
     }
 
+    func testBootstrapNewFieldsRoundTripAndLegacyDecode() {
+        var payload = makePayload()
+        payload.explicitSelections = ["Proxy"]
+        payload.subscriptionNodesByPath = [
+            "https://example.com/sub": [
+                ProxyNode(name: "HK", kind: .socks5,
+                          host: "hk.example.com", port: 1080)
+            ]
+        ]
+        let decoded = TunnelBootstrapPayload
+            .fromProviderConfiguration([
+                TunnelBootstrapPayload
+                    .providerConfigurationKey:
+                    payload.encodedData()
+            ])
+        XCTAssertEqual(decoded?.explicitSelections, ["Proxy"])
+        XCTAssertEqual(
+            decoded?.subscriptionNodesByPath?.values.first?
+                .first?.name, "HK")
+        // 旧版启动包（无新字段）仍可解码。
+        let legacy = """
+        {"version":1,"profileText":"[Proxy]\\n",        "selections":{},"outboundMode":"rule",        "latencyModeRaw":"tcp","featureFlags":{},        "temporaryRules":[],"savedAt":1700000000}
+        """
+        let legacyDecoded = TunnelBootstrapPayload
+            .fromProviderConfiguration([
+                TunnelBootstrapPayload
+                    .providerConfigurationKey:
+                    Data(legacy.utf8)
+            ])
+        XCTAssertNotNil(legacyDecoded)
+        XCTAssertNil(legacyDecoded?.explicitSelections)
+        XCTAssertNil(legacyDecoded?.subscriptionNodesByPath)
+    }
+
     func testBootstrapMissingOrCorruptReturnsNil() {
         XCTAssertNil(TunnelBootstrapPayload
             .fromProviderConfiguration(nil))

@@ -129,6 +129,69 @@ final class OutboundModeDeciderTests: XCTestCase {
             "DIRECT")
     }
 
+    func testGlobalSkipsDirectSelectGroup() {
+        // 首组默认 DIRECT、次组有节点：全局目标跳过
+        // 首组，不再预计出口 DIRECT。
+        var profile = Profile()
+        profile.proxies = [ProxyNode(name: "HK", kind: .socks5,
+                                     host: "hk.example.com",
+                                     port: 1080)]
+        profile.groups = [
+            ProxyGroup(name: "DirectFirst", kind: .select,
+                       members: ["DIRECT", "HK"],
+                       selected: "DIRECT"),
+            ProxyGroup(name: "Proxy", kind: .select,
+                       members: ["HK", "DIRECT"],
+                       selected: "HK"),
+        ]
+        // DirectFirst 组内有 HK，默认 DIRECT 被修复
+        // 为 HK，故它本身即为可用全局目标。
+        XCTAssertEqual(
+            OutboundModeDecider.globalPolicy(profile: profile),
+            "DirectFirst")
+        XCTAssertEqual(
+            OutboundModeDecider.resolvedLeafName(
+                policy: "DirectFirst", profile: profile),
+            "HK")
+        // 显式点选 DIRECT 时该组叶子为 DIRECT，
+        // 全局目标跳到 Proxy 组。
+        XCTAssertEqual(
+            OutboundModeDecider.globalPolicy(
+                profile: profile,
+                selections: ["DirectFirst": "DIRECT"],
+                explicitGroups: ["DirectFirst"]),
+            "Proxy")
+    }
+
+    func testRepairedSelectionsFixesDefaultDirect() {
+        var profile = Profile()
+        profile.proxies = [ProxyNode(name: "HK", kind: .socks5,
+                                     host: "hk.example.com",
+                                     port: 1080)]
+        profile.groups = [
+            ProxyGroup(name: "Proxy", kind: .select,
+                       members: ["DIRECT", "HK"],
+                       selected: "DIRECT"),
+        ]
+        // 无记录（默认）与记录=默认都修复为 HK。
+        XCTAssertEqual(
+            OutboundModeDecider.repairedSelections(
+                profile: profile, selections: [:])["Proxy"],
+            "HK")
+        XCTAssertEqual(
+            OutboundModeDecider.repairedSelections(
+                profile: profile,
+                selections: ["Proxy": "DIRECT"])["Proxy"],
+            "HK")
+        // 显式点选 DIRECT 不修复。
+        XCTAssertEqual(
+            OutboundModeDecider.repairedSelections(
+                profile: profile,
+                selections: ["Proxy": "DIRECT"],
+                explicitGroups: ["Proxy"])["Proxy"],
+            "DIRECT")
+    }
+
     func testDecideByMatchedRule() {
         let profile = profile()
         let decision = OutboundModeDecider.decide(

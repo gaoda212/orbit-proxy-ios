@@ -54,11 +54,15 @@ enum OrbitIntentSupport {
     static func currentNodeName(profile: Profile,
                                 selections: [String: String],
                                 latencies: [String: Int]) -> String {
-        guard let group = profile.groups
-                .first(where: { $0.kind == .select }) else {
-            return "DIRECT"
-        }
-        return resolve(policy: group.name, profile: profile,
+        // 与隧道/App 首页同一口径：全局目标跳过
+        // DIRECT 组，默认 DIRECT 选择已修复。
+        let explicit = SharedConfig
+            .loadExplicitSelectionGroups()
+        let target = OutboundModeDecider.globalPolicy(
+            profile: profile, selections: selections,
+            explicitGroups: explicit,
+            explicitPolicy: SharedConfig.globalPolicy())
+        return resolve(policy: target, profile: profile,
                        selections: selections, latencies: latencies,
                        visited: [])
     }
@@ -81,8 +85,12 @@ enum OrbitIntentSupport {
         }
         switch group.kind {
         case .select:
-            let member = selections[group.name] ?? group.selected
-                ?? group.members.first ?? "DIRECT"
+            let member = OutboundModeDecider
+                .effectiveSelectMember(
+                    group: group, profile: profile,
+                    selections: selections,
+                    explicitGroups: SharedConfig
+                        .loadExplicitSelectionGroups())
             return resolve(policy: member, profile: profile,
                            selections: selections, latencies: latencies,
                            visited: visited)
@@ -306,6 +314,9 @@ struct SwitchPolicyGroupIntent: AppIntent {
         }
         var selections = SharedConfig.loadSelections()
         selections[current.name] = target
+        // 快捷指令点选同样是显式选择，默认 DIRECT
+        // 修复不回滚（含明确选 DIRECT）。
+        SharedConfig.markSelectionExplicit(group: current.name)
         // saveSelections 内部发热重载通知，运行中的隧道即时生效。
         SharedConfig.saveSelections(selections)
         return .result(dialog: orbitDialog("策略组「\(current.name)」已切换到"

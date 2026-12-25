@@ -220,10 +220,56 @@ public enum MemoryBudget {
         lock.unlock()
     }
 
+    /// 隧道停止兜底：全部连接名额 + body 预算清零
+    /// （个别入口连接结束回调未达时 token 泄漏，
+    /// 重启后新连接被误拒；stop 时存量连接已全停）。
+    public static func releaseAllBudgetTokens() {
+        lock.lock()
+        activeTokens.removeAll()
+        reservedBodyBytes = 0
+        lock.unlock()
+    }
+
+    // MARK: body 收集全局字节预算
+
+    /// 全部入口（MITM/本地代理）body 收集合计上限
+    /// 1MiB：此前 MITM 2 路 × 1MiB + 本地代理无
+    /// 全局名额，叠加可达数 MiB 峰值。按预计收集
+    /// 字节预留（定长取实际长度，未知取 cap），
+    /// 满则拒绝本次收集（调用方按超限报错/放行
+    /// 流式），不排队防互等死锁。
+    public static let maxReservedBodyBytes = 1024 * 1024
+    private static var reservedBodyBytes = 0
+
+    public static func tryReserveBodyBytes(
+        _ bytes: Int
+    ) -> Bool {
+        let want = max(0, min(bytes, maxReservedBodyBytes))
+        lock.lock()
+        defer { lock.unlock() }
+        guard reservedBodyBytes + want
+                <= maxReservedBodyBytes else { return false }
+        reservedBodyBytes += want
+        return true
+    }
+
+    public static func releaseBodyBytes(_ bytes: Int) {
+        let want = max(0, min(bytes, maxReservedBodyBytes))
+        lock.lock()
+        reservedBodyBytes = max(0, reservedBodyBytes - want)
+        lock.unlock()
+    }
+
+    public static var currentReservedBodyBytes: Int {
+        lock.lock(); defer { lock.unlock() }
+        return reservedBodyBytes
+    }
+
     /// 测试隔离：清空计数与采样（生产路径不调用）。
     static func resetForTesting() {
         lock.lock()
         activeTokens.removeAll()
+        reservedBodyBytes = 0
         sampledTier = .normal
         sampledMB = 0
         sampledAt = Date.distantPast

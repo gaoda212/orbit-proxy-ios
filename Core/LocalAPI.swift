@@ -376,8 +376,13 @@ public enum LocalAPI {
             }
             var selections = SharedConfig.loadSelections()
             selections[groupName] = policy
+            SharedConfig.markSelectionExplicit(group: groupName)
             SharedConfig.saveSelections(selections)
-            ruleEngine?.selections = selections
+            if let ruleEngine {
+                ruleEngine.explicitSelectionGroups
+                    .insert(groupName)
+                ruleEngine.selections = selections
+            }
             return .init(status: 200, json: ["ok": true])
         case ("GET", "/v1/policy_groups/test_results"):
             let latencies = LatencyTester.loadLatencies()
