@@ -434,20 +434,28 @@ final class AppState: ObservableObject {
         if let recoveryNote, !recoveryNote.isEmpty {
             log(recoveryNote)
         }
-        refreshLatencies(synchronous: true)
         refreshTraffic()
-        // SSID 监测：App 取得后经 App Group 共享给 Tunnel。
-        NetworkInfoProvider.shared.startMonitoring()
-        // 启动完整性校验点：白名单未配置只记录；不匹配时
-        // 限制导入类敏感功能（见 importSubscription 等），
-        // 不崩溃、不拦截连接，设置页可改/清空白名单恢复。
-        let integrity = IntegrityGuard.checkpoint(.launch)
-        if integrity.verdict.restrictsSensitiveFeatures {
-            log("完整性校验未通过："
-                + integrity.verdict.reasons
-                    .joined(separator: "；")
-                + "。订阅/节点/托管配置导入已受限，"
-                + "见「设置 > 证书与自动化 > 完整性与防破解」")
+        // 首帧优先：延迟表同步读、SSID 监测、完整性校验
+        // （描述文件/代码签名解析+注入库扫描）都不挡首帧，
+        // 延后到首帧后执行。首次启动黑屏卡死/看门狗闪退
+        // 即 init 同步重活叠加所致（v1.0.1 真机日志
+        // Keychain 警告后 11 秒才出启动日志）。
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self else { return }
+            self.refreshLatencies()
+            NetworkInfoProvider.shared.startMonitoring()
+            let integrity = await Task.detached(
+                priority: .utility) {
+                IntegrityGuard.checkpoint(.launch)
+            }.value
+            if integrity.verdict.restrictsSensitiveFeatures {
+                self.log("完整性校验未通过："
+                    + integrity.verdict.reasons
+                        .joined(separator: "；")
+                    + "。订阅/节点/托管配置导入已受限，"
+                    + "见「设置 > 证书与自动化 > 完整性与防破解」")
+            }
         }
         // 启动日志恒落盘：隧道没跑、什么都没点，
         // 日志本里也有版本/配置规模/校验结果可反馈。
