@@ -707,46 +707,53 @@ struct LogView: View {
         let errors = state.issues.filter {
             $0.level == .error }.count
         let warnings = state.issues.count - errors
-        // 上下文带齐排查第一问：连没连上、失败原因、
-        // 出站模式、当前出口、请求成败与累计流量。
-        // 只报计数与名称，不含订阅链接/节点凭据；
-        // 出口名是用户自命名，导出前由 OrbitLog 再脱敏。
-        var context = "当前配置：节点 \(state.profile.proxies.count)"
-            + "，策略组 \(state.profile.groups.count)"
-            + "，规则 \(state.profile.rules.count)"
-            + "，校验错误 \(errors)，警告 \(warnings)"
-            + "\n连接状态：\(vpn.statusText)"
-            + "，出站模式：\(SharedConfig.outboundMode())"
-            + "，预计出口：\(state.currentNodeName)"
-            + "\n请求记录：共 \(traffic.records.count)"
-            + "，失败 \(traffic.failedCount)"
-            + "，累计上行 \(formatBytes(traffic.totals.upload))"
-            + "，累计下行 \(formatBytes(traffic.totals.download))"
-        if let error = vpn.lastError {
-            context += "\n最近连接失败：\(error)"
-        }
+        let proxyCount = state.profile.proxies.count
+        let groupCount = state.profile.groups.count
+        let ruleCount = state.profile.rules.count
+        let statusText = vpn.statusText
+        let outboundMode = SharedConfig.outboundMode()
+        let nodeName = state.currentNodeName
+        let lastError = vpn.lastError
         Task {
             // 无 App Group 时先回拉隧道日志+流量再
-            // 导出（容器可用时直接跳过）。回拉后
-            // 刷新流量并重拼头部计数，旧版头部在
-            // 回拉前拼好，请求数恒为回拉前的 0。
+            // 导出（容器可用时直接跳过）；头部在
+            // 回拉后一次性拼（旧版回拉前拼好、再
+            // sleep 300ms 靠字符串替换改计数，
+            // refreshTraffic 异步未完成时替换恒
+            // 失效，头部请求数停在回拉前的旧值）。
+            // 计数直接读 TrafficStore，不等界面
+            // 状态刷新。
             await vpn.fetchTunnelLogs(force: true)
             state.refreshTraffic()
-            try? await Task.sleep(
-                nanoseconds: 300_000_000)
-            context = context.replacingOccurrences(
-                of: "请求记录：共 \(traffic.records.count)"
-                    + "，失败 \(traffic.failedCount)"
-                    + "，累计上行 "
-                    + "\(formatBytes(traffic.totals.upload))"
-                    + "，累计下行 "
-                    + "\(formatBytes(traffic.totals.download))",
-                with: "请求记录：共 "
-                    + "\(TrafficStore.loadRecords().count)"
-                    + "，累计上行 "
-                    + "\(formatBytes(TrafficStore.totals().upload))"
-                    + "，累计下行 "
-                    + "\(formatBytes(TrafficStore.totals().download))")
+            let snapshot = await Task.detached(
+                priority: .utility) {
+                (records: TrafficStore.loadRecords(),
+                 totals: TrafficStore.totals())
+            }.value
+            let failed = snapshot.records.filter {
+                $0.failed }.count
+            // 上下文带齐排查第一问：连没连上、
+            // 失败原因、出站模式、当前出口、
+            // 请求成败与累计流量。只报计数与
+            // 名称，不含订阅链接/节点凭据；出口
+            // 名是用户自命名，导出前由 OrbitLog
+            // 再脱敏。
+            var context = "当前配置：节点 \(proxyCount)"
+                + "，策略组 \(groupCount)"
+                + "，规则 \(ruleCount)"
+                + "，校验错误 \(errors)，警告 \(warnings)"
+                + "\n连接状态：\(statusText)"
+                + "，出站模式：\(outboundMode)"
+                + "，预计出口：\(nodeName)"
+                + "\n请求记录：共 \(snapshot.records.count)"
+                + "，失败 \(failed)"
+                + "，累计上行 "
+                + "\(formatBytes(snapshot.totals.upload))"
+                + "，累计下行 "
+                + "\(formatBytes(snapshot.totals.download))"
+            if let lastError {
+                context += "\n最近连接失败：\(lastError)"
+            }
             let text = await Task.detached(
                 priority: .utility) {
                 OrbitLog.exportReportText(context: context)

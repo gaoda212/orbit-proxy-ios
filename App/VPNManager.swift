@@ -32,6 +32,15 @@ final class VPNManager: ObservableObject {
     /// 保存，load 后完成又把 manager 换成旧配置，
     /// start 打在未保存/已禁用的配置上静默失败。
     private var loaded = false
+    /// 上次 load 是否失败：失败时 toggle 先重试
+    /// load，不直接新建 manager 保存（系统里可能
+    /// 已有配置，新建会重复/覆盖）。
+    private var loadFailed = false
+    /// 手动断开临时暂停 On Demand：期望值
+    /// onDemandEnabled 不变，只把系统配置里的
+    /// isOnDemandEnabled 关掉，防手动断开后被
+    /// 规则立刻拉起；下次手动连接恢复。
+    private var onDemandSuspendedByManualStop = false
     /// 进行中的 load：init 与 toggle 可能同时触发，
     /// 合并为一次，避免两次 load 互相覆盖 manager。
     private var loadTask: Task<Void, Never>?
@@ -221,6 +230,7 @@ final class VPNManager: ObservableObject {
     private func loadOnce() async {
         defer { loaded = true }
         do {
+            loadFailed = false
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             if let existing = managers.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
@@ -250,6 +260,7 @@ final class VPNManager: ObservableObject {
                     + "点连接时新建")
             }
         } catch {
+            loadFailed = true
             lastError = "加载 VPN 配置失败：\(error.localizedDescription)"
             OrbitLog.error(.connection, lastError ?? "")
         }
@@ -478,8 +489,28 @@ final class VPNManager: ObservableObject {
         manager.protocolConfiguration = proto
         applyOnDemandRules(to: manager, general: general)
         applyGeneralNetworkOptions(to: manager, general: general)
-        try await manager.saveToPreferences()
-        try await manager.loadFromPreferences()
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            // 保存失败自愈：先 loadFromPreferences
+            // 与系统重同步（配置可能已被系统改动/
+            // 处于 stale），重写关键字段后重试一次；
+            // 再失败才抛给调用方明示。
+            OrbitLog.warn(.connection,
+                "VPN 配置保存失败，重同步后重试一次："
+                + error.localizedDescription)
+            try? await manager.loadFromPreferences()
+            manager.protocolConfiguration = proto
+            manager.localizedDescription = "Orbit"
+            manager.isEnabled = true
+            applyOnDemandRules(to: manager,
+                               general: general)
+            applyGeneralNetworkOptions(to: manager,
+                                       general: general)
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        }
         // 保存后回读核验：系统拒绝/配置被禁用时
         // 在这里明确报错，不等 start 静默失败。
         let savedProvider = (manager.protocolConfiguration
@@ -507,8 +538,10 @@ final class VPNManager: ObservableObject {
     private func applyOnDemandRules(to manager: NETunnelProviderManager?,
                                     general: [String: String]) {
         guard let manager else { return }
-        manager.isOnDemandEnabled = onDemandEnabled
-        if onDemandEnabled {
+        let effective = onDemandEnabled
+            && !onDemandSuspendedByManualStop
+        manager.isOnDemandEnabled = effective
+        if effective {
             // 规则计划见 Core/OnDemandPlan（顺序：SSID
             // 连接 → 域名连接 → 其它 Wi-Fi 断开；键名
             // 大小写不敏感、无效域名过滤并记日志）。
@@ -584,6 +617,9 @@ final class VPNManager: ObservableObject {
     /// 设置按需连接开关：安装/更新系统 VPN 配置并保存。
     func setOnDemandEnabled(_ enabled: Bool) async {
         let previous = onDemandEnabled
+        // 用户显式改开关：手动断开的临时暂停作废，
+        // 以新期望值为准立即生效。
+        onDemandSuspendedByManualStop = false
         onDemandEnabled = enabled
         SharedConfig.saveOnDemandEnabled(enabled)
         do {
@@ -614,6 +650,20 @@ final class VPNManager: ObservableObject {
         // 等 init 的异步 load 完成再操作 manager，
         // 防竞态把 start 打在旧/未保存配置上。
         if !loaded { await load() }
+        if loadFailed {
+            // load 失败自愈：重试 load 一次，仍失败
+            // 不直接新建配置（防重复/覆盖系统里
+            // 已有配置），明示原因等用户再点。
+            await load()
+            if loadFailed {
+                lastError = "加载 VPN 配置失败，"
+                    + "已重试仍未成功，请再点一次连接；"
+                    + "仍失败请导出日志反馈。"
+                OrbitLog.error(.connection,
+                               lastError ?? "")
+                return
+            }
+        }
         // 启动进行中再点 = 忽略，不取消：1.0.7
         // 预拉最长等 10 秒、界面无反馈，用户连点
         // 被当成取消，连接永远打不开。启动本身只剩
@@ -634,15 +684,58 @@ final class VPNManager: ObservableObject {
                 userRequestedStop = true
                 // 断开前回拉（兜底模式）：隧道进程
                 // 停后内存日志/流量/DNS 记录即丢失，
-                // 先 force 回拉一轮再断；回拉失败
-                // 不挡断开（fetch 内部已留痕）。
-                await fetchTunnelSnapshot(force: true)
+                // 先 force 回拉一轮再断；三条并发、
+                // 总预算 2 秒封顶，不再串行最长
+                // 15 秒阻塞断开。回拉失败不挡断开。
+                await fetchTunnelSnapshot(
+                    force: true, budgetSeconds: 2)
+                // 代次校验：回拉等待期间用户又点了
+                // 连接（新代次），旧 stop 作废，
+                // 不杀新连接。
+                guard generation == connectGeneration
+                else {
+                    OrbitLog.feedback(.connection,
+                        "断开已被新的点按取代，取消本次断开")
+                    return
+                }
+                // 手动断开临时暂停 On Demand：期望
+                // 值不变，只关系统配置开关，防断开
+                // 后被规则立刻拉起（手动断开不粘）；
+                // 下次手动连接在 install 前恢复。
+                // 保存失败不挡断开，但日志明示可能
+                // 被按需规则重新拉起。
+                if onDemandEnabled, let manager {
+                    onDemandSuspendedByManualStop = true
+                    manager.isOnDemandEnabled = false
+                    do {
+                        try await manager
+                            .saveToPreferences()
+                        OrbitLog.feedback(.connection,
+                            "手动断开：按需连接已临时暂停，"
+                            + "下次手动连接时恢复")
+                    } catch {
+                        OrbitLog.warn(.connection,
+                            "临时暂停按需连接失败，断开后"
+                            + "可能被规则重新拉起："
+                            + error.localizedDescription)
+                    }
+                    guard generation
+                            == connectGeneration else {
+                        OrbitLog.feedback(.connection,
+                            "断开已被新的点按取代，"
+                            + "取消本次断开")
+                        return
+                    }
+                }
                 manager?.connection.stopVPNTunnel()
                 OrbitLog.feedback(.connection,
                                   "已请求系统断开隧道")
                 lastError = nil
             } else {
                 userRequestedStop = false
+                // 手动连接恢复被手动断开临时暂停的
+                // On Demand（install 时写回系统）。
+                onDemandSuspendedByManualStop = false
                 lastError = nil
                 startInFlight = true
                 defer { startInFlight = false }
@@ -709,7 +802,9 @@ final class VPNManager: ObservableObject {
     /// 日志+流量+DNS 记录快照。失败必须留痕（旧版全静默，
     /// 导出只有 App 日志、请求恒 0 无从定位）：
     /// 门控跳过/抛错/超时/空响应都记一行。
-    func fetchTunnelSnapshot(force: Bool = false) async {
+    func fetchTunnelSnapshot(
+        force: Bool = false,
+        budgetSeconds: Double = 5) async {
         guard usingFallbackMode else { return }
         guard isOn,
               let session = manager?.connection
@@ -726,8 +821,22 @@ final class VPNManager: ObservableObject {
         if !force, let last = lastTunnelLogFetch,
            Date().timeIntervalSince(last) < 10 { return }
         lastTunnelLogFetch = Date()
-        if let data = await providerMessage(
-            session, "logs", force: force) {
+        // 三条回拉并发（旧串行每条超时 5 秒，
+        // 断开路径最长阻塞 15 秒）；每条超时
+        // = 总预算，断开时传 2 秒封顶。
+        async let logsData = providerMessage(
+            session, "logs", force: force,
+            timeout: budgetSeconds)
+        async let trafficData = providerMessage(
+            session, "traffic", force: force,
+            timeout: budgetSeconds)
+        async let dnsData = providerMessage(
+            session, "dns", force: force,
+            timeout: budgetSeconds)
+        let fetchedLogs = await logsData
+        let fetchedTraffic = await trafficData
+        let fetchedDNS = await dnsData
+        if let data = fetchedLogs {
             let added = OrbitLog.ingestRemoteEntries(
                 OrbitLog.decodeEntries(data))
             if added > 0 {
@@ -738,8 +847,7 @@ final class VPNManager: ObservableObject {
                     "隧道日志回拉完成：无新增条目")
             }
         }
-        if let data = await providerMessage(
-            session, "traffic", force: force),
+        if let data = fetchedTraffic,
            let snap = TrafficStore.decodeSnapshot(data) {
             TrafficStore.ingestRemoteSnapshot(snap)
             if force {
@@ -750,8 +858,7 @@ final class VPNManager: ObservableObject {
                     + "\(snap.download) B")
             }
         }
-        if let data = await providerMessage(
-            session, "dns", force: force),
+        if let data = fetchedDNS,
            let records = DNSResolutionLog
             .decodeSnapshot(data) {
             let added = DNSResolutionLog
@@ -808,16 +915,18 @@ final class VPNManager: ObservableObject {
 
     private func providerMessage(
         _ session: NETunnelProviderSession,
-        _ message: String, force: Bool) async -> Data? {
+        _ message: String, force: Bool,
+        timeout: Double = 5) async -> Data? {
         await providerMessage(
             session, data: Data(message.utf8),
-            label: message, force: force)
+            label: message, force: force,
+            timeout: timeout)
     }
 
     private func providerMessage(
         _ session: NETunnelProviderSession,
         data messageData: Data, label message: String,
-        force: Bool) async -> Data? {
+        force: Bool, timeout: Double = 5) async -> Data? {
         await withCheckedContinuation { continuation in
             let lock = NSLock()
             var resumed = false
@@ -849,14 +958,15 @@ final class VPNManager: ObservableObject {
                 return
             }
             DispatchQueue.global(qos: .utility)
-                .asyncAfter(deadline: .now() + 5) {
+                .asyncAfter(deadline: .now() + timeout) {
                     lock.lock()
                     let alreadyResumed = resumed
                     lock.unlock()
                     guard !alreadyResumed else { return }
                     if force {
                         OrbitLog.error(.connection,
-                            "隧道 \(message) 回拉超时（5 秒），"
+                            "隧道 \(message) 回拉超时"
+                            + "（\(Int(timeout)) 秒），"
                             + "隧道进程可能卡死或内存过高")
                     }
                     resumeOnce(nil)

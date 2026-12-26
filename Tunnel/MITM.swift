@@ -4009,6 +4009,31 @@ final class MITMSession: @unchecked Sendable {
     /// 边收边补窗口，总量上限 requestBodyCap。
     private func h2CollectBody(_ stream: HTTP2StreamContext)
         async throws -> Data {
+        // 全局 body 预算 + 并发名额（同 h1
+        // collectBody）：h2 此前绕过预算，多路
+        // stream 各收集 1MiB 可叠加爆内存。
+        // 未知实际长度，按 cap 预留。
+        guard MemoryBudget.tryReserveBodyBytes(
+            Self.requestBodyCap) else {
+            OrbitLog.warnOnce(
+                "body-budget-full", .mitm,
+                "body 收集全局预算已满（1MiB），"
+                + "本请求按超限拒绝，保护隧道内存")
+            throw MITMError.http("body 收集全局预算已满")
+        }
+        defer {
+            MemoryBudget.releaseBodyBytes(
+                Self.requestBodyCap)
+        }
+        guard Self.tryAcquireBodyCollect() else {
+            OrbitLog.warnOnce(
+                "mitm-body-collect-full", .mitm,
+                "MITM body 并发收集已达上限"
+                + "（\(Self.maxConcurrentBodyCollects) 路），"
+                + "本请求按超限拒绝，保护隧道内存")
+            throw MITMError.http("body 并发收集已达上限")
+        }
+        defer { Self.releaseBodyCollect() }
         var collected = Data()
         while let chunk = try await stream.bodyQueue.dequeue() {
             await h2ReplenishWindow(streamID: stream.id,
@@ -4680,6 +4705,32 @@ final class MITMSession: @unchecked Sendable {
             .mitmHasResponseScripts(url: url) ?? false
 
         if bodyRewriteResponse || responseHookActive {
+            // 全局 body 预算 + 并发名额（同 h1/h2
+            // 请求侧）：上游 h2 响应收集此前绕过
+            // 预算，多路叠加可爆隧道内存。
+            guard MemoryBudget.tryReserveBodyBytes(
+                Self.responseBodyCap) else {
+                OrbitLog.warnOnce(
+                    "body-budget-full", .mitm,
+                    "body 收集全局预算已满（1MiB），"
+                    + "本请求按超限拒绝，保护隧道内存")
+                throw MITMError.http(
+                    "body 收集全局预算已满")
+            }
+            defer {
+                MemoryBudget.releaseBodyBytes(
+                    Self.responseBodyCap)
+            }
+            guard Self.tryAcquireBodyCollect() else {
+                OrbitLog.warnOnce(
+                    "mitm-body-collect-full", .mitm,
+                    "MITM body 并发收集已达上限"
+                    + "（\(Self.maxConcurrentBodyCollects) 路），"
+                    + "本请求按超限拒绝，保护隧道内存")
+                throw MITMError.http(
+                    "body 并发收集已达上限")
+            }
+            defer { Self.releaseBodyCollect() }
             var collected = Data()
             var trailers:
                 [(name: String, value: String)] = []

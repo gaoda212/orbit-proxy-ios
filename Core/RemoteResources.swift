@@ -1587,6 +1587,32 @@ public enum RemoteResources {
         url: URL,
         validateText: ((String) -> Bool)? = nil
     ) async throws -> (data: Data, usage: SubscriptionUsage?) {
+        do {
+            return try await downloadChain(
+                url: url, validateText: validateText,
+                viaSystemProxy: false)
+        } catch let error as DownloadError {
+            // 默认直连（清系统代理，防 VPN 开时订阅
+            // 下载绕回自己隧道自依赖死锁）；直连
+            // 传输失败（订阅域名须经代理才通）时
+            // 经系统代理重试一轮。HTTP 状态/超限/
+            // 取消不重试代理：那不是路径问题。
+            guard case .transport = error,
+                  !Task.isCancelled else { throw error }
+            OrbitLog.warn(.profile,
+                "订阅直连下载失败，改经系统代理重试："
+                + error.description)
+            return try await downloadChain(
+                url: url, validateText: validateText,
+                viaSystemProxy: true)
+        }
+    }
+
+    private static func downloadChain(
+        url: URL,
+        validateText: ((String) -> Bool)?,
+        viaSystemProxy: Bool
+    ) async throws -> (data: Data, usage: SubscriptionUsage?) {
         var lastError: Error?
         for (index, userAgent)
             in subscriptionUserAgents.enumerated() {
@@ -1594,7 +1620,8 @@ public enum RemoteResources {
                 index == subscriptionUserAgents.count - 1
             do {
                 let result = try await downloadOnce(
-                    url: url, userAgent: userAgent)
+                    url: url, userAgent: userAgent,
+                    viaSystemProxy: viaSystemProxy)
                 if !isLast, let validateText {
                     let text = String(
                         data: result.data, encoding: .utf8)
@@ -1618,7 +1645,8 @@ public enum RemoteResources {
     }
 
     private static func downloadOnce(
-        url: URL, userAgent: String
+        url: URL, userAgent: String,
+        viaSystemProxy: Bool = false
     ) async throws -> (data: Data, usage: SubscriptionUsage?) {
         var request = URLRequest(url: url, timeoutInterval: downloadTimeout)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -1627,6 +1655,13 @@ public enum RemoteResources {
         config.timeoutIntervalForRequest = downloadTimeout
         config.timeoutIntervalForResource = downloadTimeout
         config.waitsForConnectivity = false
+        // 默认清系统代理直连：VPN 开时系统代理指向
+        // 自己隧道本地代理，订阅下载绕回隧道，
+        // 节点组无节点/隧道未就绪时自依赖死锁。
+        // 仅直连传输失败后的重试轮走系统代理。
+        if !viaSystemProxy {
+            config.connectionProxyDictionary = [:]
+        }
         let delegate = DownloadDelegate(limit: maxResponseBytes)
         let session = URLSession(configuration: config, delegate: delegate,
                                  delegateQueue: nil)

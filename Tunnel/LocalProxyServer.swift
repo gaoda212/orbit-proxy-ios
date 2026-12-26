@@ -1326,8 +1326,15 @@ final class LocalProxyServer {
 
     /// 按组帧收集 body（initial 为同包已读字节）。
     static func collectBody(initial: Data, stream: any ByteStream,
-                            framing: HTTPBodyFraming, cap: Int) async throws -> Data {
+                            framing: HTTPBodyFraming,
+                            cap requestedCap: Int) async throws -> Data {
         if case .none = framing { return Data() }
+        // cap 对齐全局 body 预算 1MiB：调用方传的
+        // BodyRewriteEngine.maxBodyBytes 是 2MiB，
+        // 此前预留被钳到 1MiB、实际却收集 2MiB，
+        // 记账与持有不一致。超 1MiB 按超限报错。
+        let cap = min(requestedCap,
+                      MemoryBudget.maxReservedBodyBytes)
         // 全局字节预算与 MITM 共用（合计 1MiB）：
         // 此前本地代理收集无全局名额，与 MITM 叠加
         // 峰值无界。满则按超限报错，调用方回 413。

@@ -320,6 +320,10 @@ public enum MapLocalStore {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = downloadTimeout
         config.timeoutIntervalForResource = downloadTimeout
+        config.waitsForConnectivity = false
+        // 清系统代理直连：VPN 开时系统代理指向自己
+        // 隧道，远程文件下载绕回隧道自依赖（同订阅）。
+        config.connectionProxyDictionary = [:]
         let delegate = DownloadDelegate()
         let session = URLSession(configuration: config,
                                  delegate: delegate,

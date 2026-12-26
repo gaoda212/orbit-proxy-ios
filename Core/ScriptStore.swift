@@ -993,6 +993,9 @@ public enum ScriptStore {
         // 避免系统缓存与退避/哈希校验语义打架。
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
+        // 清系统代理直连：VPN 开时系统代理指向自己
+        // 隧道，脚本下载绕回隧道自依赖（同订阅）。
+        config.connectionProxyDictionary = [:]
         let delegate = DownloadDelegate(limit: maxScriptBytes)
         let session = URLSession(configuration: config, delegate: delegate,
                                  delegateQueue: nil)

@@ -212,6 +212,16 @@ struct ContentView: View {
         /// 移动方向 -1 / 0 / 1，驱动前缘探出。
         @State private var dragDirection: CGFloat = 0
         @State private var isPressing = false
+        /// 手势是否进行中：与 dragPosition 分开记。
+        /// 松手后 dragPosition 保留 0.5 秒播吸附
+        /// 动画，快速连点时新拖动若靠 dragPosition
+        /// 判开始会被误判为续拖、不递增 session，
+        /// 旧定时器随后把新拖动的透镜清掉。
+        @State private var isDragging = false
+        /// 本次手势是否已竖向取消（手指明显上/下
+        /// 滑出药丸）：取消后松手不切换、透镜回
+        /// 原选中项。
+        @State private var dragCancelled = false
         @State private var lastHapticIndex: Int?
         @State private var dragSession = 0
         @State private var lastSample: (position: CGFloat, time: Date)?
@@ -405,8 +415,10 @@ struct ContentView: View {
                                        step: step,
                                        itemWidth: itemWidth)
                     let now = Date()
-                    if dragPosition == nil {
+                    if !isDragging {
                         dragSession += 1
+                        isDragging = true
+                        dragCancelled = false
                         isPressing = true
                         lastHapticIndex = nearestIndex(pos)
                         lastSample = (pos, now)
@@ -416,6 +428,23 @@ struct ContentView: View {
                             dragPosition = pos
                         }
                     } else {
+                        // 竖向拖取消：纵向位移明显超过
+                        // 横向且越过阈值，视为滑出药丸
+                        // 取消本次选择，透镜回原选中项。
+                        if !dragCancelled,
+                           abs(value.translation.height) > 44,
+                           abs(value.translation.height)
+                               > abs(value.translation.width)
+                                   * 1.5 {
+                            dragCancelled = true
+                            withAnimation(snapAnimation) {
+                                dragPosition =
+                                    CGFloat(selectedIndex)
+                                stretch = 0
+                                dragDirection = 0
+                            }
+                        }
+                        if dragCancelled { return }
                         if let last = lastSample {
                             let dt = max(now.timeIntervalSince(last.time),
                                          0.001)
@@ -438,6 +467,28 @@ struct ContentView: View {
                     }
                 }
                 .onEnded { value in
+                    isDragging = false
+                    if dragCancelled {
+                        dragCancelled = false
+                        let session = dragSession
+                        withAnimation(snapAnimation) {
+                            dragPosition =
+                                CGFloat(selectedIndex)
+                            stretch = 0
+                            dragDirection = 0
+                            isPressing = false
+                        }
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.5) {
+                            if dragSession == session,
+                               !isDragging {
+                                dragPosition = nil
+                                lastHapticIndex = nil
+                                lastSample = nil
+                            }
+                        }
+                        return
+                    }
                     let current = dragPosition
                         ?? CGFloat(selectedIndex)
                     let predicted = position(
@@ -462,7 +513,10 @@ struct ContentView: View {
                     }
                     DispatchQueue.main.asyncAfter(
                         deadline: .now() + 0.5) {
-                        if dragSession == session {
+                        // 快速连点：新拖动已开始时
+                        // 旧定时器不许清新透镜位置。
+                        if dragSession == session,
+                           !isDragging {
                             dragPosition = nil
                             lastHapticIndex = nil
                             lastSample = nil

@@ -292,7 +292,14 @@ public enum MemoryBudget {
     public static func tryReserveBodyBytes(
         _ bytes: Int
     ) -> Bool {
-        let want = max(0, min(bytes, maxReservedBodyBytes))
+        // 单次预留超过全局预算直接拒绝，不钳制：
+        // 钳制会掩盖 cap>预算的调用方（如本地代理
+        // cap 2MiB），实际持有字节超过记账，
+        // 全局上限形同虚设。调用方须把 cap 对齐
+        // 到 maxReservedBodyBytes 以内。
+        guard bytes <= maxReservedBodyBytes
+        else { return false }
+        let want = max(0, bytes)
         lock.lock()
         defer { lock.unlock() }
         guard reservedBodyBytes + want
