@@ -1653,11 +1653,14 @@ public final class RuleEngine: @unchecked Sendable {
     }
 
     /// 与 decision 同一求值路径，但返回有序 retry 候选：
-    /// 命中策略是 smart 组（或 select 组选中 smart 组）时
-    /// 返回选中 + preferred 其余 + 健康 + failed 的有序
-    /// 节点，数据路径建连失败依次换下一个（见
+    /// smart 组返回选中 + preferred 其余 + 健康 +
+    /// failed；url-test 按延迟升序（tolerance 保持的
+    /// 上次选中在首）、fallback 存活成员按声明序、
+    /// load-balance 本次轮询/粘性选中在首、其余按
+    /// 轮询序；select 组穿透到选中成员的候选。
+    /// 数据路径建连失败依次换下一个（见
     /// Upstream.connect(candidates:)）；其它策略返回单
-    /// 元素，与 decision 的节点一致。调用消费一次 smart
+    /// 元素，与 decision 的节点一致。调用消费一次组
     /// 选择，不要与 decision 重复调用同一连接。
     /// 候选上限 8：组再大也不让单连接串行试遍全部成员。
     public func decisionCandidates(
@@ -2964,36 +2967,9 @@ public final class RuleEngine: @unchecked Sendable {
                 return group.timeout.map { l < $0 * 1000 } ?? true
             }
             let pool = alive.isEmpty ? usable : alive
-            if group.boolOption("persistent"), let targetHost {
-                let key = group.name + "|" + targetHost.lowercased()
-                // 跨进程持久化表只全表载入一次（App/Tunnel/
-                // 重启后同目标仍固定同一成员，24h 过期），
-                // 且在锁外读盘解码：此前每次内存未命中都在
-                // 引擎锁内全表 load()。并发首载可能重复读
-                // 一次，合并时不覆盖期间已选的成员。
-                if !loadBalanceStickyLoaded {
-                    let persisted = withEngineLockReleased {
-                        LoadBalanceStickyStore.load()
-                    }
-                    for (stickyKey, member) in persisted
-                    where loadBalanceSticky[stickyKey] == nil {
-                        loadBalanceSticky[stickyKey] = member
-                    }
-                    loadBalanceStickyLoaded = true
-                }
-                if let sticky = loadBalanceSticky[key],
-                   let hit = pool.first(where: { $0.member == sticky }) {
-                    return hit.node
-                }
-                let picked = nextLoadBalanceMember(group: group.name, pool: pool)
-                if loadBalanceSticky.count > 4096 { loadBalanceSticky.removeAll() }
-                loadBalanceSticky[key] = picked.member
-                // 落盘异步节流批量写，不在锁内全表
-                // 读-改-写（此前每新目标阻塞全部决策）。
-                scheduleStickySave(key: key, member: picked.member)
-                return picked.node
-            }
-            return nextLoadBalanceMember(group: group.name, pool: pool).node
+            return loadBalancePickLocked(
+                group: group, pool: pool,
+                targetHost: targetHost).node
         case .smart:
             // 手册 Smart：真实连接首字节/URL test 同评分
             // （时间加权均值 + 抖动 + 丢包惩罚 + 失败惩罚
@@ -3051,6 +3027,48 @@ public final class RuleEngine: @unchecked Sendable {
         let counter = loadBalanceCounters[group, default: 0]
         loadBalanceCounters[group] = counter + 1
         return pool[counter % pool.count]
+    }
+
+    /// load-balance 选一个成员：persistent 同目标
+    /// 粘性命中优先，否则轮询推进一格。resolve 与
+    /// resolveCandidates 共用，消费口径一致（候选
+    /// 路径只消费一次选择，retry 顺序由此展开）。
+    /// 调用方已持锁、pool 非空。
+    private func loadBalancePickLocked(
+        group: ProxyGroup,
+        pool: [(member: String, node: ProxyNode)],
+        targetHost: String?
+    ) -> (member: String, node: ProxyNode) {
+        if group.boolOption("persistent"), let targetHost {
+            let key = group.name + "|" + targetHost.lowercased()
+            // 跨进程持久化表只全表载入一次（App/Tunnel/
+            // 重启后同目标仍固定同一成员，24h 过期），
+            // 且在锁外读盘解码：此前每次内存未命中都在
+            // 引擎锁内全表 load()。并发首载可能重复读
+            // 一次，合并时不覆盖期间已选的成员。
+            if !loadBalanceStickyLoaded {
+                let persisted = withEngineLockReleased {
+                    LoadBalanceStickyStore.load()
+                }
+                for (stickyKey, member) in persisted
+                where loadBalanceSticky[stickyKey] == nil {
+                    loadBalanceSticky[stickyKey] = member
+                }
+                loadBalanceStickyLoaded = true
+            }
+            if let sticky = loadBalanceSticky[key],
+               let hit = pool.first(where: { $0.member == sticky }) {
+                return hit
+            }
+            let picked = nextLoadBalanceMember(group: group.name, pool: pool)
+            if loadBalanceSticky.count > 4096 { loadBalanceSticky.removeAll() }
+            loadBalanceSticky[key] = picked.member
+            // 落盘异步节流批量写，不在锁内全表
+            // 读-改-写（此前每新目标阻塞全部决策）。
+            scheduleStickySave(key: key, member: picked.member)
+            return picked
+        }
+        return nextLoadBalanceMember(group: group.name, pool: pool)
     }
 
     /// 平滑加权轮询（nginx SWRR）：权重 = 1/评分，
@@ -3956,10 +3974,26 @@ extension RuleEngine {
 
     /// 真实连接在收到任何数据前死亡：评分显著变差、
     /// 记本站失败并清除亲和，供 retry 换策略。
+    /// 同时失效该节点延迟：旧测速值不再证明它活着，
+    /// url-test/fallback/load-balance 下一连接不得
+    /// 凭陈旧低延迟继续首选已死节点（下轮测速或
+    /// URL test 成功后恢复，见 mergeLatencies）。
     public func recordConnectionFailure(
         node: String, host: String? = nil, at: Date = Date()) {
         guard !node.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
+        // 链式派生名 "X (via Relay)" 还原为节点本体：
+        // 延迟表与评分都以本体名为键，派生名记账
+        // 等于没记（自动组仍凭旧延迟首选它）。
+        var base = node
+        if node.hasSuffix(")"),
+           let viaRange = node.range(of: " (via ",
+                                     options: .backwards) {
+            let stripped = String(node[..<viaRange.lowerBound])
+            if _profile.proxy(named: stripped) != nil {
+                base = stripped
+            }
+        }
         // 直连单地址失败只影响该地址：不记节点级全局
         // 惩罚，否则同 ASN 其它 v4/v6 地址的出口选择
         // 也被拖累（降级只记单地址键，见下）。
@@ -3967,9 +4001,10 @@ extension RuleEngine {
             Self.addressFailureKey(forHost: $0) != nil
         } ?? false
         if !isAddress {
-            recordFailureLocked(name: node, at: at, penaltyMs: 600)
+            _latencies.removeValue(forKey: base)
+            recordFailureLocked(name: base, at: at, penaltyMs: 600)
         }
-        recordSiteFailureLocked(node: node, host: host, at: at,
+        recordSiteFailureLocked(node: base, host: host, at: at,
                                 clearAffinity: true)
     }
 
@@ -4420,8 +4455,9 @@ extension RuleEngine {
         }
     }
 
-    /// 策略的 retry 候选节点列表：smart 组返回选中 +
-    /// preferred 其余 + 其余健康 + failed 的有序列表，
+    /// 策略的 retry 候选节点列表：smart/url-test/
+    /// fallback/load-balance 组返回有序列表（首个
+    /// 为本次选中，顺序见 resolveCandidatesLocked），
     /// 数据路径建连失败/无数据死亡时依次换下一个并
     /// 回报 recordConnectionFailure；其它策略返回
     /// [resolve(...)] 单元素，保持既有 resolve 兼容。
@@ -4435,10 +4471,11 @@ extension RuleEngine {
             targetHost: targetHost, context: context)
     }
 
-    /// resolveCandidates 的持锁实现：smart 组给有序候选；
-    /// select 组穿透到当前选中成员（选中 smart 组时同样
-    /// 给候选，组级 underlying-proxy 逐候选派生）；其余
-    /// 策略单元素。去重保序、上限 8，防大组串行重试过久。
+    /// resolveCandidates 的持锁实现：smart/url-test/
+    /// fallback/load-balance 组给有序候选；select 组
+    /// 穿透到当前选中成员（选中自动组时同样给候选，
+    /// 组级 underlying-proxy 逐候选派生）；其余策略
+    /// 单元素。去重保序、上限 8，防大组串行重试过久。
     private func resolveCandidatesLocked(
         policy: String, depth: Int,
         targetHost: String?,
@@ -4470,8 +4507,116 @@ extension RuleEngine {
             }
             return Self.cappedCandidates(nodes)
         }
+        if let rawGroup = _profile.group(named: policy),
+           [.urlTest, .fallback, .loadBalance]
+               .contains(rawGroup.kind) {
+            return Self.cappedCandidates(
+                autoGroupCandidatesLocked(
+                    rawGroup, depth: depth,
+                    targetHost: targetHost, context: context))
+        }
         return [resolve(policy: policy, depth: depth,
                         targetHost: targetHost, context: context)]
+    }
+
+    /// url-test/fallback/load-balance 的有序 retry
+    /// 候选：首个与 resolve 同口径选中，其余为建连
+    /// 失败时的依次替补。成员先逐个 resolve 成代表
+    /// 节点（嵌套组取其本次选中，不再展开嵌套候选，
+    /// 避免每成员重复消费嵌套组选择）；REJECT 成员
+    /// 不进候选（全员 REJECT 时回单元素 REJECT，
+    /// 与 resolve 一致）。无延迟/超 timeout 的成员
+    /// 垫后作最后替补，不因探活数据缺失被丢弃。
+    /// 调用方已持锁。
+    private func autoGroupCandidatesLocked(
+        _ rawGroup: ProxyGroup, depth: Int,
+        targetHost: String?,
+        context: RuleMatchContext) -> [ProxyNode] {
+        // 临时覆盖（自动组）：与 resolve 同口径，
+        // 覆盖成员的候选直接生效，不展开本组。
+        if let override = _groupOverrides[rawGroup.name] {
+            return resolveCandidatesLocked(
+                policy: override, depth: depth + 1,
+                targetHost: targetHost, context: context)
+        }
+        let members = assembledMembers(of: rawGroup)
+        guard !members.isEmpty else { return [.reject] }
+        let group = preparedGroupLocked(rawGroup, members: members)
+        var entries: [(member: String, node: ProxyNode,
+                       latency: Int?)] = []
+        var firstMember: ProxyNode?
+        for member in group.members {
+            let node = resolve(policy: member, depth: depth + 1,
+                               targetHost: targetHost,
+                               context: context)
+            if firstMember == nil { firstMember = node }
+            guard node.kind != .reject else { continue }
+            // 存活延迟：有数据且不超 timeout（秒->毫秒），
+            // 与 resolveGroup 三种自动组的判定一致。
+            let latency = _latencies[node.name].flatMap { value in
+                (group.timeout.map { value < $0 * 1000 } ?? true)
+                    ? value : nil
+            }
+            entries.append((member, node, latency))
+        }
+        guard !entries.isEmpty else {
+            return [firstMember ?? .reject]
+        }
+        let alive = entries.filter { $0.latency != nil }
+        let rest = entries.filter { $0.latency == nil }
+        let ordered: [(member: String, node: ProxyNode,
+                       latency: Int?)]
+        switch group.kind {
+        case .urlTest:
+            // 延迟升序（同延迟声明序稳定）；tolerance
+            // 内保持上次选中在首，与 resolve 一致。
+            var sorted = alive.enumerated().sorted {
+                ($0.element.latency ?? .max, $0.offset)
+                    < ($1.element.latency ?? .max, $1.offset)
+            }.map(\.element)
+            if let best = sorted.first {
+                let tolerance = max(0, group.tolerance ?? 100)
+                if tolerance > 0,
+                   let last = urlTestLastPick[group.name],
+                   let keptIndex = sorted.firstIndex(
+                       where: { $0.member == last }),
+                   let keptLatency = sorted[keptIndex].latency,
+                   let bestLatency = best.latency,
+                   keptLatency <= bestLatency + tolerance {
+                    let kept = sorted.remove(at: keptIndex)
+                    sorted.insert(kept, at: 0)
+                }
+                urlTestLastPick[group.name] = sorted[0].member
+            }
+            ordered = sorted + rest
+        case .fallback:
+            // 存活成员按声明序（首个即 resolve 选中），
+            // 无存活时全部可用成员按声明序依次替补。
+            ordered = alive + rest
+        case .loadBalance:
+            // 本次选中（轮询推进一格/粘性命中）置首，
+            // 池内其余按轮询序跟随，池外垫后。
+            let pool = alive.isEmpty ? entries : alive
+            let picked = loadBalancePickLocked(
+                group: group,
+                pool: pool.map { ($0.member, $0.node) },
+                targetHost: targetHost)
+            let start = pool.firstIndex {
+                $0.member == picked.member
+            } ?? 0
+            let rotated = Array(pool[start...])
+                + Array(pool[..<start])
+            let poolMembers = Set(pool.map(\.member))
+            ordered = rotated + entries.filter {
+                !poolMembers.contains($0.member)
+            }
+        default:
+            ordered = entries
+        }
+        let via = rawGroup.options["underlying-proxy"]
+        return ordered.map {
+            applyingUnderlyingProxy($0.node, via: via)
+        }
     }
 
     private static func cappedCandidates(

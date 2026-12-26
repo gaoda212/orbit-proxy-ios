@@ -277,6 +277,9 @@ struct LogView: View {
     /// 跳动/重排；停稳自动恢复并立即补刷一次。
     @State private var liveFrozen = false
     @State private var exportItem: ExportTextItem?
+    /// 导出进行中：生成要回拉隧道日志+后台拼全文，
+    /// 期间禁用导出按钮防连点重复生成/重复弹预览。
+    @State private var isExporting = false
 
     private var failedCount: Int { traffic.failedCount }
 
@@ -508,7 +511,7 @@ struct LogView: View {
                                 .font(.system(.caption, design: .monospaced))
                                 .textSelection(.enabled)
                             if item.isTruncated {
-                                Text("预览已截断（共 \(item.text.count) 字），点「分享」或「复制全文」发出的都是完整日志。")
+                                Text("预览已截断（共 \(item.text.count) 字），点「分享」发出的 .log 文件与「复制全文」都是完整日志。")
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
                             }
@@ -534,12 +537,8 @@ struct LogView: View {
                             .orbitSecondaryButton(
                                 height: OrbitButtonMetrics
                                     .primaryHeight)
-                            ShareLink(item: item.text) {
-                                Label("分享日志",
-                                      systemImage:
-                                        "square.and.arrow.up")
-                            }
-                            .orbitPrimaryButton()
+                            shareLogLink(item, title: "分享日志")
+                                .orbitPrimaryButton()
                         }
                         .padding(.horizontal,
                                  OrbitTheme.pageMargin)
@@ -555,9 +554,7 @@ struct LogView: View {
                             }
                         }
                         ToolbarItem(placement: .topBarTrailing) {
-                            ShareLink(item: item.text) {
-                                Label("分享", systemImage: "square.and.arrow.up")
-                            }
+                            shareLogLink(item, title: "分享")
                         }
                         ToolbarItem(placement: .topBarTrailing) {
                             Button("完成") { exportItem = nil }
@@ -701,9 +698,30 @@ struct LogView: View {
         }
     }
 
+    /// 分享入口：优先分享 .log 文件（开发者收到的是
+    /// 附件文件而非一大段文本，文件名带导出时间）；
+    /// 写临时文件失败时回退分享纯文本，不堵反馈通道。
+    @ViewBuilder
+    private func shareLogLink(_ item: ExportTextItem,
+                              title: String) -> some View {
+        if let fileURL = item.fileURL {
+            ShareLink(item: fileURL) {
+                Label(title, systemImage: "square.and.arrow.up")
+            }
+        } else {
+            ShareLink(item: item.text) {
+                Label(title, systemImage: "square.and.arrow.up")
+            }
+        }
+    }
+
     /// 生成脱敏反馈报告并打开全屏预览（内含分享按钮）。
     /// 后台生成：读文件+格式化最多 5000 条不在主线程做。
+    /// isExporting 守卫+按钮禁用双保险防连点：连点旧版
+    /// 会并发跑多份回拉/拼全文并反复弹预览。
     private func exportReport() {
+        guard !isExporting else { return }
+        isExporting = true
         let errors = state.issues.filter {
             $0.level == .error }.count
         let warnings = state.issues.count - errors
@@ -715,6 +733,7 @@ struct LogView: View {
         let nodeName = state.currentNodeName
         let lastError = vpn.lastError
         Task {
+            defer { isExporting = false }
             // 无 App Group 时先回拉隧道日志+流量再
             // 导出（容器可用时直接跳过）；头部在
             // 回拉后一次性拼（旧版回拉前拼好、再
@@ -754,11 +773,29 @@ struct LogView: View {
             if let lastError {
                 context += "\n最近连接失败：\(lastError)"
             }
-            let text = await Task.detached(
-                priority: .utility) {
-                OrbitLog.exportReportText(context: context)
+            let item = await Task.detached(
+                priority: .utility) { () -> ExportTextItem in
+                let text = OrbitLog.exportReportText(
+                    context: context)
+                // 分享走 .log 文件：写临时目录，
+                // 文件名带时间戳便于开发者对版本/
+                // 时刻；写失败 fileURL=nil 回退文本。
+                let stamp = DateFormatter()
+                stamp.locale = Locale(identifier: "en_US_POSIX")
+                stamp.dateFormat = "yyyyMMdd-HHmmss"
+                let fileURL = FileManager.default
+                    .temporaryDirectory
+                    .appendingPathComponent(
+                        "Orbit-log-"
+                        + stamp.string(from: Date()) + ".log")
+                let written = (try? text.write(
+                    to: fileURL, atomically: true,
+                    encoding: .utf8)) != nil
+                return ExportTextItem(
+                    text: text,
+                    fileURL: written ? fileURL : nil)
             }.value
-            exportItem = ExportTextItem(text: text)
+            exportItem = item
         }
     }
 
@@ -768,10 +805,20 @@ struct LogView: View {
         // 工具栏/胶囊小图标，点开预览后分享发给开发者。
         Section {
             Button { exportReport() } label: {
-                Label("导出日志发给开发者",
-                      systemImage: "square.and.arrow.up")
+                if isExporting {
+                    HStack(spacing: OrbitTheme.inlineSpacing) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text("正在生成日志…")
+                    }
+                } else {
+                    Label("导出日志发给开发者",
+                          systemImage: "square.and.arrow.up")
+                }
             }
             .orbitPrimaryButton()
+            .disabled(isExporting)
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets(
                 top: 6, leading: 16, bottom: 2, trailing: 16))
@@ -982,6 +1029,9 @@ private struct LogEntryRow: View, Equatable {
 private struct ExportTextItem: Identifiable {
     let id = UUID()
     let text: String
+    /// 同一份全文落盘的 .log 临时文件（分享附件用）；
+    /// 写盘失败为 nil，分享回退纯文本。
+    var fileURL: URL?
     /// 预览上限（字）：头部+最近日志足够确认导对了，
     /// 全文走分享/复制，不整份渲染。
     static let previewLimit = 20_000

@@ -935,7 +935,7 @@ struct ProfileView: View {
             Button {
                 showSubscriptionImport = true
             } label: {
-                entryLabel("订阅导入", subtitle: "链接拉取节点，可合并或生成新配置",
+                entryLabel("订阅导入", subtitle: "链接拉取节点，可合并或覆盖当前配置",
                            systemImage: "arrow.down.circle", tint: .teal,
                            showsChevron: true)
             }
@@ -1015,7 +1015,7 @@ struct ProfileView: View {
             }
             .buttonStyle(.plain)
         } footer: {
-            Text("标「覆盖当前配置」的导入只替换当前配置文本，配置库中其它配置不受影响；订阅导入可选合并或生成新配置。")
+            Text("标「覆盖当前配置」的导入只替换当前配置文本，配置库中其它配置不受影响；订阅导入可选合并到当前配置，或覆盖当前配置。")
         }
     }
 
@@ -2074,7 +2074,8 @@ struct ProfileEditView: View {
 }
 
 /// 订阅链接一键导入：粘贴链接 -> 拉取 -> 解析节点 ->
-/// 生成新配置或合并进当前配置。链接不进日志。
+/// 覆盖当前配置或合并进当前配置（不往配置库新增
+/// 配置）。链接不进日志。
 struct SubscriptionImportView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
@@ -2129,8 +2130,11 @@ struct SubscriptionImportView: View {
                         // 样覆盖），此处不再先留：拉取或
                         // 校验失败时不会留垃圾快照。
                         Task {
-                            resultMessage = await state.importSubscription(
-                                urlString: urlText, merge: merge)
+                            let message = await state
+                                .importSubscription(
+                                    urlString: urlText, merge: merge)
+                            resultMessage = Self
+                                .subscriptionResultCopy(message)
                         }
                     } label: {
                         HStack(spacing: OrbitTheme.inlineSpacing) {
@@ -2160,6 +2164,22 @@ struct SubscriptionImportView: View {
                 }
             }
         }
+    }
+
+    /// 成功收尾文案校正：非合并导入实际是把生成的
+    /// 配置文本写回当前配置（覆盖），配置库不新增
+    /// 一份；AppState 返回的「已生成新配置」会让
+    /// 用户以为旧配置还在库里，收尾改明说覆盖
+    /// 当前配置。合并成功与失败文案原样保留。
+    private static func subscriptionResultCopy(
+        _ message: String) -> String {
+        let generatedPrefix = "已生成新配置"
+        guard message.hasPrefix(generatedPrefix) else {
+            return message
+        }
+        return "已覆盖当前配置"
+            + message.dropFirst(generatedPrefix.count)
+            + "配置库未新增配置。"
     }
 }
 
@@ -2644,6 +2664,23 @@ struct CodeEditorView: UIViewRepresentable {
     @Binding var text: String
     @Binding var scrollToLine: Int?
 
+    /// 正文与行号共用同一字号/行高：旧版行号 12pt、
+    /// 正文 13pt，每行差约 1pt，几十行后行号与正文
+    /// 明显错位。段落样式把行高钉死为字体 lineHeight，
+    /// 粗体段头行也不撑高，逐行严格对齐。
+    static let fontSize: CGFloat = 13
+    static var editorFont: UIFont {
+        .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+    }
+    static func paragraphStyle(
+        alignment: NSTextAlignment) -> NSMutableParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignment
+        style.minimumLineHeight = editorFont.lineHeight
+        style.maximumLineHeight = editorFont.lineHeight
+        return style
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UIView {
@@ -2654,7 +2691,7 @@ struct CodeEditorView: UIViewRepresentable {
         gutter.isScrollEnabled = false
         gutter.backgroundColor = .secondarySystemGroupedBackground
         gutter.textAlignment = .right
-        gutter.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        gutter.font = Self.editorFont
         gutter.textColor = .tertiaryLabel
         gutter.textContainerInset = UIEdgeInsets(
             top: 8, left: 2, bottom: 8, right: 6)
@@ -2662,7 +2699,13 @@ struct CodeEditorView: UIViewRepresentable {
 
         let editor = UITextView()
         editor.delegate = context.coordinator
-        editor.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        editor.font = Self.editorFont
+        // 新输入字符沿用同字号/行高，不回落默认段落。
+        editor.typingAttributes = [
+            .font: Self.editorFont,
+            .foregroundColor: UIColor.label,
+            .paragraphStyle: Self.paragraphStyle(alignment: .left),
+        ]
         editor.autocorrectionType = .no
         editor.autocapitalizationType = .none
         editor.smartQuotesType = .no
@@ -2680,7 +2723,7 @@ struct CodeEditorView: UIViewRepresentable {
             gutter.topAnchor.constraint(equalTo: container.topAnchor),
             gutter.bottomAnchor.constraint(
                 equalTo: container.bottomAnchor),
-            gutter.widthAnchor.constraint(equalToConstant: 44),
+            gutter.widthAnchor.constraint(equalToConstant: 48),
             editor.leadingAnchor.constraint(
                 equalTo: gutter.trailingAnchor),
             editor.trailingAnchor.constraint(
@@ -2712,9 +2755,10 @@ struct CodeEditorView: UIViewRepresentable {
     static func highlight(_ text: String) -> NSAttributedString {
         let result = NSMutableAttributedString(string: text)
         let full = NSRange(location: 0, length: result.length)
-        let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         result.addAttributes(
-            [.font: font, .foregroundColor: UIColor.label], range: full)
+            [.font: editorFont, .foregroundColor: UIColor.label,
+             .paragraphStyle: paragraphStyle(alignment: .left)],
+            range: full)
         var location = 0
         for line in text.components(separatedBy: "\n") {
             let length = (line as NSString).length
@@ -2724,7 +2768,7 @@ struct CodeEditorView: UIViewRepresentable {
                 result.addAttributes(
                     [.foregroundColor: UIColor.systemBlue,
                      .font: UIFont.monospacedSystemFont(
-                        ofSize: 13, weight: .bold)],
+                        ofSize: fontSize, weight: .bold)],
                     range: range)
             } else if trimmed.hasPrefix(
                 ProfileTextEditor.disabledMarker) {
@@ -2791,8 +2835,17 @@ struct CodeEditorView: UIViewRepresentable {
                 .filter { $0 == 10 }.count
             if count != lastGutterCount {
                 lastGutterCount = count
-                gutter.text = (1...max(count, 1))
-                    .map(String.init).joined(separator: "\n")
+                // 行号带与正文相同的字体+段落行高
+                // （右对齐），逐行与正文对齐不漂移。
+                gutter.attributedText = NSAttributedString(
+                    string: (1...max(count, 1))
+                        .map(String.init).joined(separator: "\n"),
+                    attributes: [
+                        .font: CodeEditorView.editorFont,
+                        .foregroundColor: UIColor.tertiaryLabel,
+                        .paragraphStyle: CodeEditorView
+                            .paragraphStyle(alignment: .right),
+                    ])
             }
             gutter.contentOffset = editor.contentOffset
         }

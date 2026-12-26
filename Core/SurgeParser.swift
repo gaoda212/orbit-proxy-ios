@@ -1477,7 +1477,14 @@ public enum SurgeParser {
     ///     Auto = url-test, HK, JP, url=http://www.gstatic.com/generate_204, interval=600
     ///     Balance = load-balance, HK, JP, persistent=true
     ///     Net = subnet, default=Proxy, TYPE:CELLULAR=DIRECT, SSID:Home=DIRECT
-    /// ssid 为 subnet 的旧别名。未知 k=v 参数原样存 options，不丢弃。
+    /// ssid 为 subnet 的旧别名。含 = 的片段先查已知
+    /// 参数键：命中才按参数解析，未命中按成员名
+    /// 原样保留（成员名可含 =，如「香港=01」，不
+    /// 再被当未知参数吞进 options）；subnet 组未
+    /// 命中参数键的 k=v 是条件表（见下）。
+    /// policy-path 空值归一为 nil（视为未配置）；
+    /// update-interval=-1 为禁用自动更新（语义见
+    /// RemoteResources.isStale）。
     static func parseGroup(_ line: String, lineNo: Int, issues: inout [ProfileIssue]) -> ProxyGroup? {
         guard let eq = line.firstIndex(of: "=") else {
             issues.append(.init(level: .error, line: lineNo, message: "Proxy Group 行缺少 = ：\(line)")); return nil
@@ -1523,6 +1530,7 @@ public enum SurgeParser {
             SubscriptionTransform.optionKeys)
         for part in parts.dropFirst() {
             let p = unquote(part)
+            if p.isEmpty { continue }
             if let e = p.firstIndex(of: "=") {
                 let rawKey = p[..<e]
                     .trimmingCharacters(in: importWhitespace)
@@ -1545,6 +1553,15 @@ public enum SurgeParser {
                     }
                     conditions[conditionKey] = value
                     if !members.contains(value) { members.append(value) }
+                    continue
+                }
+                if !parameterKeys.contains(lowerKey) {
+                    // 不是已知参数键：整段是含 = 的成员名
+                    // （如「香港=01」），原样作组员，
+                    // 不吞进 options。后续
+                    // repairStructuralNames 会把节点名与
+                    // 引用一并净化为全角形保持一致。
+                    members.append(p)
                     continue
                 }
                 switch lowerKey {
@@ -1577,7 +1594,15 @@ public enum SurgeParser {
                                 + "（应为 \(range.lowerBound)..."
                                 + "\(range.upperBound) 的整数秒/毫秒）"))
                     }
-                case "policy-path": policyPath = value
+                case "policy-path":
+                    // 空值归一 nil：policy-path=（或纯
+                    // 空白/空引号）视为未配置，不让空串
+                    // 冒充订阅地址进下载目标与缓存键，
+                    // 也不靠它绕过「没有成员」校验。
+                    let trimmed = value.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                    policyPath = trimmed.isEmpty
+                        ? nil : trimmed
                 default: options[lowerKey] = value
                 }
             } else if kind == .subnet {
@@ -2438,10 +2463,25 @@ public enum SurgeParser {
             }
             return out
         }
+        // 含 = 成员名现由 parseGroup 原样保留；定义
+        // 名多为全角＝、引用写半角 = 时对齐到已知
+        // 定义名（反之亦然），只在变体确为已知
+        // 名称时动，不猜。
+        func knownVariant(_ name: String) -> String {
+            if knownNames.contains(name) { return name }
+            for variant in [
+                name.replacingOccurrences(of: "=", with: "＝"),
+                name.replacingOccurrences(of: "＝", with: "="),
+            ] where knownNames.contains(variant) {
+                return variant
+            }
+            return name
+        }
         // 组员重组 + 被当参数吞掉的「名=值」成员找回。
         for index in profile.groups.indices {
             let group = profile.groups[index]
             var members = rejoined(group.members)
+                .map(knownVariant)
             var options = group.options
             for (key, value) in group.options {
                 // 成员名含等号时定义行多为全角＝，
@@ -2455,17 +2495,58 @@ public enum SurgeParser {
                     break
                 }
             }
-            if members != group.members || options != group.options {
+            // subnet 条件表同理：非条件形态的键
+            // （非 default/cellular/TYPE:/SSID:/
+            // BSSID:/ROUTER:/MCCMNC:）拼回已知名称
+            // 时，它是被当条件吞掉的含 = 成员名，
+            // 找回为 default 成员（无 default 时）。
+            var conditions = group.conditions
+            var conditionOrder = group.conditionOrder
+            if group.kind == .subnet {
+                let conditionPrefixes = [
+                    "type:", "ssid:", "bssid:",
+                    "router:", "mccmnc:",
+                ]
+                for (key, value) in group.conditions {
+                    let lowerKey = asciiFolded(key)
+                        .lowercased()
+                    guard lowerKey != "default",
+                          lowerKey != "cellular",
+                          !conditionPrefixes.contains(
+                              where: { lowerKey.hasPrefix($0) })
+                    else { continue }
+                    for candidate in ["\(key)=\(value)",
+                                      "\(key)＝\(value)"]
+                    where knownNames.contains(candidate) {
+                        conditions.removeValue(forKey: key)
+                        conditionOrder.removeAll { $0 == key }
+                        if !members.contains(candidate) {
+                            members.append(candidate)
+                        }
+                        if conditions["default"] == nil {
+                            conditions["default"] = candidate
+                            conditionOrder.append("default")
+                        }
+                        break
+                    }
+                }
+            }
+            conditions = conditions.mapValues(knownVariant)
+            let selected = group.selected.map(knownVariant)
+            if members != group.members
+                || options != group.options
+                || conditions != group.conditions
+                || selected != group.selected {
                 profile.groups[index] = ProxyGroup(
                     name: group.name, kind: group.kind,
-                    members: members, selected: group.selected,
+                    members: members, selected: selected,
                     testURL: group.testURL, interval: group.interval,
                     policyPath: group.policyPath,
                     timeout: group.timeout,
                     tolerance: group.tolerance,
                     updateInterval: group.updateInterval,
-                    options: options, conditions: group.conditions,
-                    conditionOrder: group.conditionOrder)
+                    options: options, conditions: conditions,
+                    conditionOrder: conditionOrder)
             }
         }
         // 规则策略重组：FINAL,香港,01 的后段被存成
@@ -2473,6 +2554,16 @@ public enum SurgeParser {
         for index in profile.rules.indices {
             let rule = profile.rules[index]
             guard !knownNames.contains(rule.policy) else { continue }
+            // 策略名含 = 且半/全角与定义名不一致时对齐。
+            let variant = knownVariant(rule.policy)
+            if variant != rule.policy {
+                profile.rules[index] = Rule(
+                    type: rule.type, value: rule.value,
+                    policy: variant, raw: rule.raw,
+                    options: rule.options,
+                    subrules: rule.subrules)
+                continue
+            }
             var matches: [(key: String, name: String)] = []
             for (key, value) in rule.options where value == "true" {
                 for separator in [",", "，", "=", "＝"] {
@@ -2647,10 +2738,22 @@ public enum SurgeParser {
                     }
                 }
             }
+            // policy-path 空值（程序化构造/旧存档）：
+            // 运行时归一为未配置，校验明示不静默。
+            if let path = g.policyPath,
+               path.trimmingCharacters(
+                   in: .whitespacesAndNewlines).isEmpty {
+                issues.append(.init(
+                    level: .warning, line: 0,
+                    message: "策略组 \(g.name) policy-path "
+                        + "为空，已按未配置忽略"))
+            }
             // subnet 组仅支持 hidden/icon-url/category 与
             // 条件表（手册），其余通用组参数不生效。
             if g.kind == .subnet {
-                if g.policyPath != nil {
+                if let path = g.policyPath,
+                   !path.trimmingCharacters(
+                       in: .whitespacesAndNewlines).isEmpty {
                     issues.append(.init(
                         level: .warning, line: 0,
                         message: "subnet 组 \(g.name) 不支持 "

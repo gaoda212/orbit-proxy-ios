@@ -173,9 +173,11 @@ final class LocalProxyServer {
         }
     }
 
-    /// 主监听 + Wi-Fi 监听都等到 ready 才返回；
-    /// 任一失败/超时抛错，Provider 据此
-    /// finish(error)，不把死端口报成已连接。
+    /// 主监听等到 ready 才返回；失败/超时抛错，
+    /// Provider 据此 finish(error)，不把死端口
+    /// 报成已连接（主代理门控保留）。Wi-Fi 为
+    /// 辅助监听，失败只降级记日志不抛错，
+    /// 不拖死已就绪的主监听与隧道。
     func start(port: UInt16) async throws {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
@@ -185,11 +187,14 @@ final class LocalProxyServer {
         let general = engine.profile.general
         let wifiEnabled = engine.profile.generalBool("allow-wifi-access")
             || engine.profile.generalBool("allow-hotspot-access")
-        // 端口 0/非法回退默认：NWEndpoint.Port(rawValue: 0)
-        // 为 nil，强制解包会让隧道进程直接崩溃。
-        let wifiPort = UInt16(
-            general["wifi-access-http-port"] ?? "")
-            .flatMap { $0 > 0 ? $0 : nil } ?? 6152
+        // wifi 端口：未填默认 6152；填了但非法/为 0
+        // 时为 nil（Wi-Fi 降级关闭），不回退默认冒充
+        // 同端口把主监听绑成全接口。NWEndpoint.Port
+        // (rawValue: 0) 为 nil，强制解包会崩隧道进程。
+        let rawWifiPort = general["wifi-access-http-port"] ?? ""
+        let wifiPort: UInt16? = rawWifiPort.isEmpty
+            ? 6152
+            : UInt16(rawWifiPort).flatMap { $0 > 0 ? $0 : nil }
         let bindAll = wifiEnabled && wifiPort == port
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw Upstream.UpstreamError.badNode(
@@ -208,7 +213,8 @@ final class LocalProxyServer {
         do {
             try await ListenerReadyGate.startAndWaitReady(
                 listener, queue: queue,
-                label: "本地代理 127.0.0.1:\(port) "
+                label: "本地代理 "
+                    + "\(bindAll ? "0.0.0.0" : "127.0.0.1"):\(port) "
             ) { state in
                 switch state {
                 case .waiting(let e):
@@ -227,15 +233,18 @@ final class LocalProxyServer {
             throw error
         }
         OrbitLog.feedback(.connection,
-            "本地代理监听就绪 127.0.0.1:\(port)")
-        try await startWiFiAccessIfEnabled()
+            "本地代理监听就绪 "
+            + "\(bindAll ? "0.0.0.0" : "127.0.0.1"):\(port)")
+        await startWiFiAccessIfEnabled()
     }
 
     /// allow-wifi-access / allow-hotspot-access：局域网设备经
     /// wifi-access-http-port（默认 6152）使用本机代理；
     /// wifi-access-http-auth=user:pass 时要求 Basic 认证；
     /// proxy-restricted-to-lan（默认 true）拒绝非局域网来源。
-    private func startWiFiAccessIfEnabled() async throws {
+    /// 辅助监听：端口无效/创建失败/未 ready 一律
+    /// 降级记日志并返回，不抛错拖死主监听与隧道。
+    private func startWiFiAccessIfEnabled() async {
         let general = engine.profile.general
         guard engine.profile.generalBool("allow-wifi-access")
             || engine.profile.generalBool("allow-hotspot-access")
@@ -244,10 +253,11 @@ final class LocalProxyServer {
         guard let port = UInt16(rawPort).flatMap({ $0 > 0 ? $0 : nil })
                 ?? (rawPort.isEmpty ? 6152 : nil),
               let nwPort = NWEndpoint.Port(rawValue: port) else {
-            throw Upstream.UpstreamError.badNode(
+            OrbitLog.error(.connection,
                 "wifi-access-http-port 无效：\(rawPort)，"
-                + "Wi-Fi 访问无法监听（已启用 allow-wifi-access，"
-                + "请修正端口或关闭该选项）")
+                + "Wi-Fi 访问已降级关闭（主代理与隧道"
+                + "不受影响，请修正端口或关闭该选项）")
+            return
         }
         // 与本地代理同端口时已在 start 全接口绑定，不重复监听。
         if port == PacketTunnelProvider.localProxyPort { return }
@@ -259,8 +269,10 @@ final class LocalProxyServer {
         do {
             wifi = try NWListener(using: params)
         } catch {
-            throw Upstream.UpstreamError.connectFailed(
-                "Wi-Fi 访问监听创建失败 :\(port)：\(error)")
+            OrbitLog.error(.connection,
+                "Wi-Fi 访问监听创建失败 :\(port)，"
+                + "已降级关闭（主代理与隧道不受影响）：\(error)")
+            return
         }
         wifi.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
@@ -290,7 +302,10 @@ final class LocalProxyServer {
         } catch {
             wifi.cancel()
             wifiListener = nil
-            throw error
+            OrbitLog.error(.connection,
+                "Wi-Fi 访问监听未就绪，已降级关闭"
+                + "（主代理与隧道不受影响）：\(error)")
+            return
         }
         OrbitLog.info(.connection, "Wi-Fi 访问代理已监听 0.0.0.0:\(port)")
     }

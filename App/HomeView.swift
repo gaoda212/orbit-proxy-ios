@@ -107,7 +107,14 @@ struct HomeView: View {
     @State private var isScrolling = false
 
     private var isBusy: Bool {
-        vpn.status == .connecting || vpn.status == .reasserting
+        // startInFlight 覆盖点连接后的 load/install
+        // 等待期（状态仍是未连接）；reconnectInFlight
+        // 覆盖一键重连的断开等待期。两者都由
+        // VPNManager 发布，电源钮据此显示忙碌，
+        // 不让用户以为没点上而连点。
+        vpn.startInFlight || vpn.reconnectInFlight
+            || vpn.status == .connecting
+            || vpn.status == .reasserting
             || vpn.status == .disconnecting
     }
 
@@ -161,11 +168,9 @@ struct HomeView: View {
                             style: .continuous)
                             .fill(OrbitTheme.cardBackground)
                     }
-                    // 连接失败原因紧跟 Hero 直接显示，
-                    // 不埋在页面底部；带「查看日志」直达。
-                    if let error = vpn.lastError {
-                        errorBanner(error)
-                    }
+                    // 连接失败/需重连/自检警告紧跟 Hero
+                    // 直接显示，不埋在页面底部。
+                    statusBanners
                     shortcutRow
                     activeConnectionsRow
                     HomeStatGridView()
@@ -227,8 +232,9 @@ struct HomeView: View {
                     // 滚动中冻结实时刷新，停稳由 onChange 补刷。
                     guard !isScrolling else { continue }
                     tick += 1
-                    // 兜底模式回拉隧道流量（10 秒节流
-                    // 在 VPNManager 内），否则首页累计恒 0。
+                    // 回拉隧道流量（无条件尝试，10 秒
+                    // 节流在 VPNManager 内；容器不对称
+                    // 时不拉首页累计恒 0）。
                     await vpn.fetchTunnelLogs()
                     state.refreshTraffic()
                     // 延迟表分钟级才变（周期测速 interval
@@ -250,6 +256,10 @@ struct HomeView: View {
             .onAppear {
                 // 同步设置页 / 脚本在别处改过的出站模式。
                 outboundMode = .normalized(SharedConfig.outboundMode())
+                // 兜底模式连接后在别页改了配置：回首页
+                // 时查指纹置需重连横幅（补 Darwin 通知
+                // 未送达本进程的情形）。
+                vpn.refreshPendingReconnect()
             }
             .onChange(of: outboundMode) { newMode in
                 // onAppear 同步别处改过的值时不回写一遍。
@@ -328,9 +338,7 @@ struct HomeView: View {
             // 无节点时点连接的失败原因也必须可见：
             // 此前横幅只在有节点分支，引导页点连接
             // 失败后界面毫无变化。
-            if let error = vpn.lastError {
-                errorBanner(error)
-            }
+            statusBanners
             // 添加/编辑双大按钮（与配置页顶部同一对，
             // 等宽等高一级直达）：引导态此前编辑只是
             // 文字链接，已有配置原文的用户找不到。
@@ -614,7 +622,8 @@ struct HomeView: View {
         }
         .buttonStyle(OrbitPressButtonStyle())
         .accessibilityLabel(vpn.isOn ? "断开连接" : "开启连接")
-        .accessibilityValue(vpn.statusText)
+        .accessibilityValue(vpn.startInFlight
+                            ? "正在启动" : vpn.statusText)
     }
 
     /// 品牌头（学面板总览）：左「Orbit」28 粗体 + 状态点
@@ -667,7 +676,9 @@ struct HomeView: View {
                 + formatDuration(Date().timeIntervalSince(since))
         }
         return "\(modeSubtitle) · "
-            + (vpn.isOn ? "正在建立隧道…" : "点按下方按钮开启代理")
+            + (vpn.startInFlight ? "正在启动…"
+               : vpn.isOn ? "正在建立隧道…"
+               : "点按下方按钮开启代理")
     }
 
     /// 副标题随出站模式变化：规则模式报策略组数，
@@ -744,14 +755,73 @@ struct HomeView: View {
         .accessibilityLabel("当前节点 \(state.currentNodeName)，点按切换")
     }
 
-    private func errorBanner(_ error: String) -> some View {
+    /// 首页状态横幅组（有节点/引导两分支共用）：
+    /// 连接失败（红）→ 需重连（橙，带一键重连）
+    /// → 自检警告（橙，连上后保留）。三者来源
+    /// 分离、互不清掉（见 VPNManager）。
+    @ViewBuilder
+    private var statusBanners: some View {
+        if let error = vpn.lastError {
+            messageBanner(error, tint: OrbitTheme.danger)
+        }
+        if vpn.pendingReconnect, vpn.isOn {
+            pendingReconnectBanner
+        }
+        if let warning = vpn.lastWarning {
+            messageBanner(warning, tint: OrbitTheme.warning)
+        }
+    }
+
+    /// 需重连横幅：兜底模式连接后改了配置，或
+    /// 切节点/模式下发失败，运行中的隧道仍是
+    /// 旧配置/旧选择。一键重连走 VPNManager
+    /// .reconnect（断开等真正未连接再启动）。
+    private var pendingReconnectBanner: some View {
+        VStack(alignment: .leading,
+               spacing: OrbitTheme.inlineSpacing) {
+            HStack(alignment: .top,
+                   spacing: OrbitTheme.inlineSpacing) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .foregroundStyle(OrbitTheme.warning)
+                Text(vpn.usingFallbackMode
+                     ? "无 App Group 兜底模式：配置或选择"
+                        + "已变更，运行中的隧道仍是旧的，"
+                        + "断开重连后生效。"
+                     : "刚才的配置或选择变更未能下发到"
+                        + "运行中的隧道，断开重连后生效。")
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+            }
+            OrbitCapsuleButton(
+                title: vpn.reconnectInFlight
+                    ? "重连中…" : "立即重连",
+                systemImage: "arrow.triangle.2.circlepath",
+                prominent: true,
+                tint: OrbitTheme.warning) {
+                Task { await vpn.reconnect() }
+            }
+            .disabled(vpn.reconnectInFlight
+                      || vpn.startInFlight)
+            .accessibilityLabel("立即断开并重新连接，"
+                                + "使新配置生效")
+        }
+        .padding(OrbitTheme.cardPadding)
+        .background(RoundedRectangle(
+            cornerRadius: OrbitTheme.cardRadius, style: .continuous)
+            .fill(OrbitTheme.warning.opacity(0.10)))
+    }
+
+    private func messageBanner(_ message: String,
+                               tint: Color) -> some View {
         VStack(alignment: .leading,
                spacing: OrbitTheme.inlineSpacing) {
             HStack(alignment: .top,
                    spacing: OrbitTheme.inlineSpacing) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(OrbitTheme.danger)
-                Text(error)
+                    .foregroundStyle(tint)
+                Text(message)
                     .font(.footnote)
                     .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity,
@@ -771,7 +841,7 @@ struct HomeView: View {
         .padding(OrbitTheme.cardPadding)
         .background(RoundedRectangle(
             cornerRadius: OrbitTheme.cardRadius, style: .continuous)
-            .fill(OrbitTheme.danger.opacity(0.10)))
+            .fill(tint.opacity(0.10)))
     }
 
 }

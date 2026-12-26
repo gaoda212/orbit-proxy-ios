@@ -8,8 +8,9 @@ import UIKit
 /// 节点详情。
 /// 菜单口径（对照 Surge/FlClash：新增与整理分离）：
 /// 右上大玻璃「+」只管新增/导入（新增节点/导入节点/
-/// 新增策略组，名称 = 目标页标题；订阅导入主入口在
-/// 配置 > 导入导出、快捷在首页「+」，本页不重复）；左上菜单管对已有
+/// 新增策略组，名称 = 目标页标题）；订阅导入在本页
+/// 顶部动作行一级可见（与配置 > 导入导出、首页「+」
+/// 同一入口同一呈现，不再只藏空状态）；左上菜单管对已有
 /// 节点的整理（排序/隐藏不可达/管理节点多选删除）；右上
 /// 「全部测速」测全部节点，组头「测速」只测本组，行内
 /// 「测速」只测单节点，三者同名不同范围已改名消歧。
@@ -329,6 +330,40 @@ struct ProxyListView: View {
                        expandedGroups: expanded)
     }
 
+    /// 顶部一级动作钮（ViewThatFits 一行/两行两处
+    /// 共用同一份定义，动作与文案不分叉）。
+    private var subscriptionImportButton: some View {
+        OrbitCapsuleButton(
+            title: "订阅导入",
+            systemImage: "arrow.down.circle",
+            prominent: true, tint: .teal) {
+            showSubscriptionImport = true
+        }
+    }
+
+    private var newNodeButton: some View {
+        OrbitCapsuleButton(
+            title: "新增节点", systemImage: "plus",
+            tint: .teal) { showNewNode = true }
+    }
+
+    private var importNodesButton: some View {
+        OrbitCapsuleButton(
+            title: "导入节点",
+            systemImage: "link.badge.plus",
+            tint: .teal) { showImportNodes = true }
+    }
+
+    private var testAllButton: some View {
+        OrbitCapsuleButton(
+            title: state.isTestingLatencies
+                ? "测速中" : "全部测速",
+            systemImage: "speedometer",
+            tint: .orange) {
+            Task { await state.testAllNodes() }
+        }
+    }
+
     private var content: some View {
         let data = derived
         return content(data)
@@ -340,20 +375,29 @@ struct ProxyListView: View {
                 // 新增节点/导入节点/订阅导入/全部测速一级可见，
                 // 不只藏在右上「+」菜单里。
                 Section {
-                    HStack(spacing: OrbitTheme.inlineSpacing) {
-                        OrbitCapsuleButton(
-                            title: "新增节点", systemImage: "plus",
-                            tint: .teal) { showNewNode = true }
-                        OrbitCapsuleButton(
-                            title: "导入节点",
-                            systemImage: "link.badge.plus",
-                            tint: .teal) { showImportNodes = true }
-                        OrbitCapsuleButton(
-                            title: state.isTestingLatencies
-                                ? "测速中" : "全部测速",
-                            systemImage: "speedometer",
-                            tint: .orange) {
-                            Task { await state.testAllNodes() }
+                    // 四个一级动作：订阅导入排首位（多数
+                    // 用户加节点的来路，此前本页只有空
+                    // 状态才有、已有节点后入口消失）。
+                    // 一行放不下（小屏/大字体）时
+                    // ViewThatFits 自动折两行，不挤压
+                    // 不溢出屏幕。
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: OrbitTheme.inlineSpacing) {
+                            subscriptionImportButton
+                            newNodeButton
+                            importNodesButton
+                            testAllButton
+                        }
+                        VStack(alignment: .leading,
+                               spacing: OrbitTheme.inlineSpacing) {
+                            HStack(spacing: OrbitTheme.inlineSpacing) {
+                                subscriptionImportButton
+                                newNodeButton
+                            }
+                            HStack(spacing: OrbitTheme.inlineSpacing) {
+                                importNodesButton
+                                testAllButton
+                            }
                         }
                     }
                     .frame(minHeight: OrbitButtonMetrics.iconHitSize)
@@ -364,9 +408,9 @@ struct ProxyListView: View {
                 }
                 if state.profile.groups.isEmpty && state.profile.proxies.isEmpty {
                     // 空状态一级给全三条路：订阅导入/添加配置
-                    // 与首页、配置页同一入口同一分发（此前本页
-                    // 已有整套呈现 wiring 却没有任何按钮触发，
-                    // 文案还误称订阅导入在本页顶部）。
+                    // 与首页、配置页同一入口同一分发（顶部
+                    // 动作行已有订阅导入，空状态再给大入口
+                    // 引导首配）。
                     EmptyStateView(systemImage: "point.3.connected.trianglepath.dotted",
                                    title: "没有节点或策略组",
                                    message: "有订阅链接选「订阅导入」；有整份配置文件、二维码或文件选「添加配置」；也可以手动新增一个节点。加好后策略组与节点会显示在这里。",

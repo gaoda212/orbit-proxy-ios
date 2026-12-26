@@ -279,9 +279,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         // 先登记再启动：启动抛错时统一清理能停到它。
         proxyServer = server
-        // 本地代理/Wi-Fi/SOCKS5 监听 ready 门控是
+        // 本地代理（主数据路径）监听 ready 门控是
         // 异步的：剩余启动在 Task 里继续，门控失败
         // finish(error) 回传系统，不假装已连接。
+        // SOCKS5/Wi-Fi 是辅助监听，失败只降级记日志，
+        // 不拖死隧道（见 continueStart）。
         Task { [weak self] in
             guard let self else {
                 finish(NSError(domain: "OrbitTunnel", code: 3,
@@ -294,11 +296,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// 启动后半程：监听门控（本地代理/Wi-Fi/
-    /// SOCKS5 任一未 ready 即清理 + finish(error)）
-    /// → 网络设置 → finish。SOCKS5 此前在隧道已
-    /// 报成功后才起、失败静默，用户开 Wi-Fi 访问
-    /// 却连不上无从定位，故与本地代理同门控。
+    /// 启动后半程：主监听门控（本地代理未 ready
+    /// 即清理 + finish(error)，系统代理指向它，
+    /// 死端口等于全网不通）→ 网络设置 → finish。
+    /// SOCKS5/Wi-Fi 为辅助监听：失败只降级记日志
+    /// 并停掉该监听，隧道照常建立——辅助端口被占
+    /// 不该让主流量陪葬，日志里能定位即可。
     private func continueStart(
         engine: RuleEngine, server: LocalProxyServer,
         finish: @escaping (Error?) -> Void) async {
@@ -315,8 +318,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         do {
             try await socks5.startIfEnabled()
         } catch {
-            cleanupAfterStartFailure()
-            finish(error); return
+            // 辅助监听降级：停掉 SOCKS5 并明示，
+            // 主代理/TUN/DNS 不受影响，继续启动。
+            OrbitLog.error(.system,
+                "SOCKS5 辅助监听启动失败，已降级关闭"
+                + "（隧道与主代理不受影响）：\(error)")
+            socks5.stop()
+            socks5Server = nil
         }
         // DNS 服务 + UDP 中继 + 包泵：先建好并持有，网络设置生效后
         // 再启动包泵读包（见下方回调），失败则一并清理。

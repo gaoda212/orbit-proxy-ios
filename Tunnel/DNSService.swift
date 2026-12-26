@@ -92,11 +92,6 @@ final class DNSService {
         var scriptEngine: ScriptEngine?
         var cacheKeyPrefix: String
         var generation: Int
-        /// 节点服务器域名集（小写）：永不发 Fake-IP。
-        /// 节点域名若拿到假 IP，建连连到假地址必然
-        /// 失败/回环；必须真实解析（预解析同理绕
-        /// Fake-IP，见 Upstream.preResolvedAddresses）。
-        var nodeHostnames: Set<String>
     }
     private let stateLock = NSLock()
     private var snapshot: Snapshot
@@ -104,6 +99,83 @@ final class DNSService {
     private func currentSnapshot() -> Snapshot {
         stateLock.lock(); defer { stateLock.unlock() }
         return snapshot
+    }
+
+    /// 引导主机豁免：节点 host、订阅（policy-path/
+    /// 远程规则集）主机、加密 DNS（DoH/DoH3/DoT/DoQ/
+    /// DNS-TCP）与明文上游主机本身必须真实解析——
+    /// 给它们发 Fake-IP 会让拨号目标变成假地址回环，
+    /// 被规则/[DNS Rule] REJECT 则节点/订阅/DoH
+    /// 永远连不上（广告规则误伤自家引导域名是
+    /// 常见配置事故）。仅精确匹配主机名本身，
+    /// 子域不豁免；节点 sni/host 伪装域名不豁免
+    /// （那不是拨号目标，豁免等于放行伪装站）。
+    /// [Host] 显式映射仍优先（在 resolve 更早处理），
+    /// 豁免只跳过 REJECT 与 Fake-IP、照常上游真实查。
+    private func isBootstrapExempt(
+        domain rawDomain: String, snap: Snapshot) -> Bool {
+        var domain = rawDomain.lowercased()
+        while domain.hasSuffix(".") { domain.removeLast() }
+        let key = "\(engine.profileGeneration)|\(snap.generation)"
+        breakerLock.lock()
+        if let cached = exemptCache, cached.key == key {
+            let hit = cached.hosts.contains(domain)
+            breakerLock.unlock()
+            return hit
+        }
+        breakerLock.unlock()
+        var hosts: Set<String> = []
+        func add(_ raw: String?) {
+            guard let raw else { return }
+            var host = raw.trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            while host.hasSuffix(".") { host.removeLast() }
+            if host.hasPrefix("["), host.hasSuffix("]") {
+                host = String(host.dropFirst().dropLast())
+            }
+            if !host.isEmpty { hosts.insert(host) }
+        }
+        let profile = engine.profile
+        for node in profile.proxies {
+            add(node.host)
+            // WireGuard 等 endpoint 选项形如 host:port
+            // 或 [v6]:port，取主机部分。
+            if let endpoint = node.options["endpoint"] {
+                let trimmed = endpoint.trimmingCharacters(
+                    in: .whitespaces)
+                if trimmed.hasPrefix("["),
+                   let close = trimmed.firstIndex(of: "]") {
+                    add(String(trimmed[...close]))
+                } else if let colon = trimmed.lastIndex(of: ":"),
+                          Int(trimmed[trimmed.index(
+                              after: colon)...]) != nil {
+                    add(String(trimmed[..<colon]))
+                } else {
+                    add(trimmed)
+                }
+            }
+        }
+        for group in profile.groups {
+            if let path = group.policyPath {
+                add(URL(string: path)?.host)
+            }
+        }
+        for rule in profile.rules
+        where rule.type == "RULE-SET"
+            || rule.type == "DOMAIN-SET" {
+            add(URL(string: rule.value)?.host)
+        }
+        let config = snap.config
+        for url in config.dohURLs { add(url.host) }
+        for endpoint in config.doh3Endpoints { add(endpoint.host) }
+        for endpoint in config.dotEndpoints { add(endpoint.host) }
+        for endpoint in config.doqEndpoints { add(endpoint.host) }
+        for server in config.tcpServers { add(server.host) }
+        for server in config.servers { add(server.host) }
+        breakerLock.lock()
+        exemptCache = (key, hosts)
+        breakerLock.unlock()
+        return hosts.contains(domain)
     }
 
     var config: DNSConfig { currentSnapshot().config }
@@ -164,6 +236,25 @@ final class DNSService {
     private var breakerProbeInFlight = false
     private var breakerBackoff: TimeInterval = 30
     private var breakerFingerprint: String?
+    /// 明文 DNS 熔断（按上游服务器列表指纹分开记）：
+    /// 整列明文上游全部失败后打开，窗口内同列查询
+    /// 立即抛错走既有降级（公共兜底/system/SERVFAIL），
+    /// 不再每查询串行烧满超时；到期放行单个半开
+    /// 探针，成功闭合、失败退避重开（10s 起、翻倍、
+    /// 上限 60s）。与加密链熔断同一套语义，见
+    /// queryPlainWithTCFallback 的门控。
+    private struct PlainBreaker {
+        var openUntil: Date?
+        var probeInFlight = false
+        var backoff: TimeInterval = 10
+    }
+    private var plainBreakers: [String: PlainBreaker] = [:]
+    /// 引导主机豁免集缓存（节点 host/订阅/加密 DNS
+    /// 主机，见 isBootstrapExempt）：以 profile 世代
+    /// + 快照世代为键，配置不变时不逐查询重建
+    /// （节点可达数千）。breakerLock 保护。
+    private var exemptCache: (key: String,
+                              hosts: Set<String>)?
     /// DNS 响应缓存（key 含上游指纹|域名|类型，见
     /// cacheKeyPrefix；TTL 取响应最小 TTL 上限 3600s，
     /// 命中时按已存时长递减各记录 TTL）+ 统计。
@@ -636,14 +727,7 @@ final class DNSService {
             scriptEngine: scriptEngine,
             cacheKeyPrefix: makeCacheKeyPrefix(
                 config: config),
-            generation: generation,
-            nodeHostnames: Set(profile.proxies
-                .compactMap(\.host)
-                .map { $0.lowercased() }
-                .filter {
-                    !$0.isEmpty
-                        && !ProxyAddress.isIPLiteral($0)
-                }))
+            generation: generation)
     }
 
     /// 配置热重载（不重启隧道）：整组替换快照 +
@@ -792,6 +876,11 @@ final class DNSService {
         let snap = currentSnapshot()
         let dnsRuleEngine = snap.dnsRuleEngine
         let cacheGen = currentCacheGeneration()
+        // 引导主机豁免（节点/订阅/加密 DNS 主机）：
+        // 不 REJECT、不 Fake-IP，真实上游解析，
+        // 防自家引导域名被规则误伤致全隧道死锁。
+        let bootstrapExempt = isBootstrapExempt(
+            domain: domain, snap: snap)
         // Pipe [DNS Rule]：REJECT/PREDEFINED 直接应答，
         // ROUTE 指定命名服务器上游，EVALUATE 真查询
         // 保存响应后继续（响应条件/RESPOND），优先于
@@ -840,6 +929,11 @@ final class DNSService {
                     }
                 })
             switch action {
+            case .reject(let drop, _) where bootstrapExempt:
+                // 豁免主机不吃 [DNS Rule] REJECT，
+                // 落回普通真实解析（其余动作如
+                // ROUTE/PREDEFINED 仍按显式配置）。
+                break
             case .reject(let drop, _):
                 if drop {
                     return ResolutionOutcome(nil, source: .rejected)
@@ -981,7 +1075,7 @@ final class DNSService {
         // 上方优先处理）；prefer_* 只影响双栈竞速
         // 排序，单查询无可排序对象，记一次日志
         // 不假装生效。
-        if let dnsRuleEngine {
+        if let dnsRuleEngine, !bootstrapExempt {
             switch dnsRuleEngine.strategy {
             case "ipv4_only"
                 where question.type == DNSRecordType.aaaa,
@@ -1035,7 +1129,8 @@ final class DNSService {
         let cacheKey = "\(snap.cacheKeyPrefix)|\(domain)"
             + "|\(question.type)|"
             + DNSPacket.cacheDiscriminator(query: query)
-        let fakeIPIntercepted = (snap.fakeIPPool != nil
+        let fakeIPIntercepted = !bootstrapExempt
+            && (snap.fakeIPPool != nil
             || Ponte.sgponteDevice(host: domain) != nil)
             && [DNSRecordType.a, DNSRecordType.aaaa,
                 DNSRecordType.https, DNSRecordType.svcb]
@@ -1062,7 +1157,7 @@ final class DNSService {
                 protocolName: "DNS", inboundPort: inboundPort,
                 sourceIP: sourceIP, sourcePort: sourcePort)
                 .withCurrentNetwork())
-        if decision.node.kind == .reject {
+        if decision.node.kind == .reject, !bootstrapExempt {
             let variant = RejectUpgradeTracker.shared
                 .effectiveVariant(decision.node.rejectVariant,
                                   host: domain)
@@ -1122,13 +1217,11 @@ final class DNSService {
         }
 
         // Fake-IP：仅对非 DIRECT 决策发假 IP（见文件头说明）；
-        // always-real-ip 命中的域名始终真实解析；
-        // 节点服务器域名永不发假 IP（建连需真实
-        // 地址，假 IP 会回环/连不上）。
+        // always-real-ip 命中的域名始终真实解析。
         // always-real-ip 通配匹配只在真要发假 IP 时算
         // （此前每查询都逐 pattern 匹配）。
-        if let pool = snap.fakeIPPool, decision.node.kind != ProxyNode.Kind.direct,
-           !snap.nodeHostnames.contains(domain.lowercased()),
+        if let pool = snap.fakeIPPool, !bootstrapExempt,
+           decision.node.kind != ProxyNode.Kind.direct,
            !snap.config.alwaysRealIPPatterns.contains(where: {
                RuleEngine.wildcardMatch(pattern: $0, value: domain)
            }) {
@@ -2184,12 +2277,107 @@ final class DNSService {
                               upstream: "system")
     }
 
+    /// 明文熔断门控：nil = 熔断中立即抛错（调用方
+    /// 走既有降级）；否则返回本查询是否为半开探针。
+    private func plainBreakerGate(
+        fingerprint: String) -> Bool? {
+        breakerLock.lock()
+        defer { breakerLock.unlock() }
+        var breaker = plainBreakers[fingerprint]
+            ?? PlainBreaker()
+        guard let openUntil = breaker.openUntil else {
+            return false
+        }
+        if Date() < openUntil || breaker.probeInFlight {
+            return nil
+        }
+        breaker.probeInFlight = true
+        plainBreakers[fingerprint] = breaker
+        return true
+    }
+
+    private func recordPlainSuccess(fingerprint: String) {
+        breakerLock.lock()
+        plainBreakers.removeValue(forKey: fingerprint)
+        breakerLock.unlock()
+    }
+
+    private func recordPlainFailure(
+        fingerprint: String, wasProbe: Bool,
+        servers: [DNSServerEndpoint]) {
+        breakerLock.lock()
+        var breaker = plainBreakers[fingerprint]
+            ?? PlainBreaker()
+        // 并发在途查询的迟到失败不重复延长熔断：
+        // 已被先失败者打开且本查询非探针时跳过。
+        if !wasProbe, let openUntil = breaker.openUntil,
+           Date() < openUntil {
+            breakerLock.unlock()
+            return
+        }
+        let backoff = breaker.backoff
+        breaker.openUntil = Date().addingTimeInterval(backoff)
+        breaker.probeInFlight = false
+        breaker.backoff = min(backoff * 2, 60)
+        if plainBreakers.count >= 32,
+           plainBreakers[fingerprint] == nil {
+            plainBreakers.removeAll()
+        }
+        plainBreakers[fingerprint] = breaker
+        breakerLock.unlock()
+        rateLogger.log(
+            category: "dns-plain-breaker-open", level: .warn,
+            orbitCategory: .dns,
+            "明文 DNS 上游 \(servers.map { $0.host }) "
+            + "整列失败，熔断 \(Int(backoff)) 秒：窗口内"
+            + "直接降级兜底，不再逐查询烧明文超时；"
+            + "到期自动探针恢复")
+    }
+
+    /// 明文上游查询（带熔断）：同列服务器整列失败
+    /// 后窗口内立即抛错，调用方按既有路径降级
+    /// 公共兜底/system/SERVFAIL；半开探针成功闭合。
+    private func queryPlainWithTCFallback(
+        servers: [DNSServerEndpoint],
+        query: Data, expectedID: UInt16,
+        totalDeadline: TimeInterval? = nil)
+        async throws -> UpstreamResult {
+        let fingerprint = servers
+            .map { "\($0.host):\($0.port)" }
+            .joined(separator: ",")
+        guard let isProbe = plainBreakerGate(
+            fingerprint: fingerprint) else {
+            throw UpstreamFailure(
+                underlying: DNSError.timeout(
+                    "明文 DNS 熔断中（上游 "
+                    + "\(servers.map { $0.host }) 近期整列失败）"),
+                source: .upstreamPlain,
+                upstream: servers.first.map {
+                    Self.upstreamDescription(
+                        host: $0.host, port: Int($0.port))
+                })
+        }
+        do {
+            let result = try await queryPlainWithTCFallbackInner(
+                servers: servers, query: query,
+                expectedID: expectedID,
+                totalDeadline: totalDeadline)
+            recordPlainSuccess(fingerprint: fingerprint)
+            return result
+        } catch {
+            recordPlainFailure(
+                fingerprint: fingerprint, wasProbe: isProbe,
+                servers: servers)
+            throw error
+        }
+    }
+
     /// 明文 UDP 逐个尝试，TC 截断时同服务器 TCP 重查；
     /// 全部 TCP 失败但有截断响应时把截断响应交回客户端。
     /// 明文上游串行尝试；totalDeadline 非 nil 时
     /// 全部服务器共享总预算（旧实现每台 UDP
     /// 重发策略各 6 秒，多台串行最坏几十秒）。
-    private func queryPlainWithTCFallback(
+    private func queryPlainWithTCFallbackInner(
         servers: [DNSServerEndpoint],
         query: Data, expectedID: UInt16,
         totalDeadline: TimeInterval? = nil)

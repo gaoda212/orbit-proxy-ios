@@ -1178,7 +1178,7 @@ public final class ScriptEngine: @unchecked Sendable {
         // surge-version/build（本实现如实标 Orbit）。
         [
             "system": "iOS",
-            "surge-version": "Orbit 1.0.9",
+            "surge-version": "Orbit 1.0.10",
             "surge-build": "1",
             "language": Locale.current.identifier,
             "device-model": deviceModel(),

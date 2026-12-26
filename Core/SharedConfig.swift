@@ -505,9 +505,19 @@ public enum SharedConfig {
         }
     }
 
+    /// 快照文本总字节上限（保存侧口径，解码门
+    /// maxSnapshotBytes 为其两倍留 JSON 开销余量）。
+    static let maxSnapshotTextBytes = 8_000_000
+
     /// 快照上限：每配置最新 30 个、总计 300 个、
-    /// 文本总计约 8MB。快照是历史记录，超限丢最旧，
+    /// 文本总计 ≤8MB。快照是历史记录，超限丢最旧，
     /// 防止多配置下内存与 UserDefaults 无限膨胀。
+    /// 单份文本本身超 8MB 的快照一律不保留——旧
+    /// 实现给首份开了例外（out 为空时不判超限），
+    /// 一份 >8MB（甚至 >16MB 解码门）的快照能
+    /// 整表写进去、下次加载整表被判损坏，自砖。
+    /// 跳过超大份后继续保留其后较小的旧快照，
+    /// 不因一份超大清空全部历史。
     public static func cappedSnapshots(
         _ snapshots: [ProfileSnapshot]) -> [ProfileSnapshot] {
         let sorted = snapshots.sorted {
@@ -520,7 +530,15 @@ public enum SharedConfig {
             let count = perProfile[snapshot.profileID] ?? 0
             guard count < 30, out.count < 300 else { continue }
             let bytes = snapshot.text.utf8.count
-            if !out.isEmpty, totalBytes + bytes > 8_000_000 {
+            if bytes > maxSnapshotTextBytes {
+                OrbitLog.warnOnce(
+                    "snapshot-oversized", .system,
+                    "一份配置快照文本 \(bytes) 字节超过 "
+                    + "\(maxSnapshotTextBytes) 上限，"
+                    + "未保留该快照（其余快照不受影响）")
+                continue
+            }
+            if totalBytes + bytes > maxSnapshotTextBytes {
                 continue
             }
             perProfile[snapshot.profileID] = count + 1
@@ -606,13 +624,65 @@ public enum SharedConfig {
     public static func loadProfileText() -> String? {
         loadProfileTextWithOutcome().text
     }
+    /// 数组编码字节封顶：按序保留能装进 maxBytes
+    /// 的最长前缀（逐项编码估算 + 整表编码复核），
+    /// 返回编码数据与保留条数。写入侧与读取侧
+    /// 解码门共用同一上限，防「写得进、读不出」
+    /// 自砖：旧实现写入不限字节，整表超过解码门
+    /// 后下次加载被判损坏隔离。
+    static func encodedPrefix<T: Encodable>(
+        _ items: [T], maxBytes: Int
+    ) -> (data: Data, kept: Int)? {
+        let encoder = JSONEncoder()
+        var kept = 0
+        var total = 2   // "[]"
+        for item in items {
+            guard let size = try? encoder.encode(item).count
+            else { break }
+            let addition = size + (kept > 0 ? 1 : 0)
+            if total + addition > maxBytes { break }
+            total += addition
+            kept += 1
+        }
+        var prefix = Array(items.prefix(kept))
+        while true {
+            guard let data = try? encoder.encode(prefix)
+            else { return nil }
+            if data.count <= maxBytes {
+                return (data, prefix.count)
+            }
+            // 估算与整表编码不一致时逐个丢尾复核，
+            // 保证落盘字节恒不超门。
+            guard !prefix.isEmpty else { return nil }
+            prefix.removeLast()
+        }
+    }
+
     /// 多配置库（JSON，含各配置文本与订阅来源 URL，加密落盘）；
     /// 激活配置文本同时经 saveProfileText 同步。
-    public static func saveProfileLibrary(_ library: ProfileLibrary) {
-        if let data = try? JSONEncoder().encode(library) {
-            writeSensitive(data, forKey: profileLibraryKey) {
-                defaults?.set(data, forKey: profileLibraryKey)
-            }
+    /// 编码超过解码门（maxProfileLibraryBytes）时
+    /// 拒绝本次写入、保留已存的完好库并记 error，
+    /// 不把读不回来的整表写进去自砖；配置是用户
+    /// 数据，不擅自删份凑字节。返回是否已落盘。
+    @discardableResult
+    public static func saveProfileLibrary(
+        _ library: ProfileLibrary) -> Bool {
+        guard let data = try? JSONEncoder().encode(library)
+        else {
+            OrbitLog.error(.system,
+                "配置库编码失败，本次未写入，保留已存配置库")
+            return false
+        }
+        guard data.count <= maxProfileLibraryBytes else {
+            OrbitLog.error(.system,
+                "配置库 \(data.count) 字节超过上限 "
+                + "\(maxProfileLibraryBytes)，本次未写入，"
+                + "保留已存配置库；请删减配置或精简"
+                + "大配置文本后重试")
+            return false
+        }
+        return writeSensitive(data, forKey: profileLibraryKey) {
+            defaults?.set(data, forKey: profileLibraryKey)
         }
     }
     public static func loadProfileLibraryWithOutcome()
@@ -643,13 +713,38 @@ public enum SharedConfig {
 
     /// 已安装模块（独立开关/订阅更新，含模块订阅 URL 与
     /// 脚本内容，加密落盘）；生效配置由 ModuleStore 合并。
-    public static func saveModules(_ modules: [InstalledModule]) {
+    /// 条数（200）与编码字节（maxModulesBytes，与
+    /// 读取解码门同上限）双封顶：超字节按序裁尾
+    /// 并记日志，不写读不回来的整表自砖；首个
+    /// 模块本身就超上限时拒绝写入、保留已存模块，
+    /// 不以空表覆盖。返回是否已落盘。
+    @discardableResult
+    public static func saveModules(
+        _ modules: [InstalledModule]) -> Bool {
         // 模块数上限防损坏/误操作膨胀（正常远小于此）。
-        if let data = try? JSONEncoder().encode(
-            Array(modules.prefix(200))) {
-            writeSensitive(data, forKey: modulesKey) {
-                defaults?.set(data, forKey: modulesKey)
-            }
+        let capped = Array(modules.prefix(200))
+        guard let encoded = encodedPrefix(
+            capped, maxBytes: maxModulesBytes) else {
+            OrbitLog.error(.system,
+                "模块表编码失败，本次未写入，保留已存模块")
+            return false
+        }
+        if encoded.kept == 0, !capped.isEmpty {
+            OrbitLog.error(.system,
+                "首个模块本身超过 \(maxModulesBytes) 字节"
+                + "上限，本次未写入，保留已存模块")
+            return false
+        }
+        if encoded.kept < capped.count {
+            OrbitLog.error(.system,
+                "模块表超过 \(maxModulesBytes) 字节上限，"
+                + "只保存前 \(encoded.kept) 个模块，"
+                + "其余 \(capped.count - encoded.kept) 个"
+                + "未保存；请删减大模块后重试")
+        }
+        return writeSensitive(
+            encoded.data, forKey: modulesKey) {
+            defaults?.set(encoded.data, forKey: modulesKey)
         }
     }
     public static func loadModulesWithOutcome()
@@ -724,12 +819,36 @@ public enum SharedConfig {
     public static func loadSnapshots() -> [ProfileSnapshot] {
         loadSnapshotsWithOutcome().snapshots
     }
-    public static func saveSnapshots(_ snapshots: [ProfileSnapshot]) {
-        if let data = try? JSONEncoder().encode(
-            cappedSnapshots(snapshots)) {
-            writeSensitive(data, forKey: snapshotsKey) {
-                defaults?.set(data, forKey: snapshotsKey)
-            }
+    /// 保存快照：cappedSnapshots 限文本总量后，
+    /// 编码字节再封顶 maxSnapshotBytes（与读取
+    /// 解码门同上限）：JSON 转义膨胀时按序保留
+    /// 最新、裁最旧；一份都装不下时拒绝写入、
+    /// 保留已存快照，不以空表覆盖。返回是否落盘。
+    @discardableResult
+    public static func saveSnapshots(
+        _ snapshots: [ProfileSnapshot]) -> Bool {
+        let capped = cappedSnapshots(snapshots)
+        guard let encoded = encodedPrefix(
+            capped, maxBytes: maxSnapshotBytes) else {
+            OrbitLog.error(.system,
+                "快照表编码失败，本次未写入，保留已存快照")
+            return false
+        }
+        if encoded.kept == 0, !capped.isEmpty {
+            OrbitLog.error(.system,
+                "最新快照编码后超过 \(maxSnapshotBytes) "
+                + "字节上限，本次未写入，保留已存快照")
+            return false
+        }
+        if encoded.kept < capped.count {
+            OrbitLog.warn(.system,
+                "快照表编码超过 \(maxSnapshotBytes) 字节"
+                + "上限，只保留最新 \(encoded.kept) 个，"
+                + "裁掉最旧 \(capped.count - encoded.kept) 个")
+        }
+        return writeSensitive(
+            encoded.data, forKey: snapshotsKey) {
+            defaults?.set(encoded.data, forKey: snapshotsKey)
         }
     }
 
@@ -1732,11 +1851,60 @@ public struct TunnelBootstrapPayload: Codable, Sendable {
     /// 配置远小于此；超限时容器可用则跳过下发，
     /// 容器不可用则连接前明确报错（见 VPNManager）。
     public static let maxEncodedBytes = 4 * 1024 * 1024
+    /// 随包订阅缓存节点总数上限（字节上限另见
+    /// encodedDataWithinLimit 的部分裁剪）。
+    public static let maxSubscriptionNodes = 5_000
     /// 随启动包下发的功能开关（与 LocalAPI
     /// /v1/features/* 同集合）。
     public static let featureNames = [
         "mitm", "capture", "rewrite", "scripting",
     ]
+
+    /// 订阅节点公平截断：多条 policy-path 轮询
+    /// 取节点（每轮每条取 1 个，条内保序），未
+    /// 取尽的各条保留数至多差 1。旧实现按 URL
+    /// 排序顺序吃预算，排前面的订阅占满 5000、
+    /// 后面的整条归零（组里无节点）。空条目不
+    /// 保留。limit<=0 返回空表。
+    static func fairlyCappedNodes(
+        _ nodesByPath: [String: [ProxyNode]], limit: Int
+    ) -> [String: [ProxyNode]] {
+        guard limit > 0 else { return [:] }
+        let keys = nodesByPath.keys.sorted().filter {
+            !(nodesByPath[$0]?.isEmpty ?? true)
+        }
+        let total = keys.reduce(0) {
+            $0 + (nodesByPath[$1]?.count ?? 0)
+        }
+        if total <= limit {
+            return Dictionary(uniqueKeysWithValues:
+                keys.map { ($0, nodesByPath[$0] ?? []) })
+        }
+        var keptCounts: [String: Int] = [:]
+        var remaining = limit
+        var round = 0
+        while remaining > 0 {
+            var progressed = false
+            for key in keys where remaining > 0 {
+                if round < (nodesByPath[key]?.count ?? 0) {
+                    keptCounts[key, default: 0] += 1
+                    remaining -= 1
+                    progressed = true
+                }
+            }
+            if !progressed { break }
+            round += 1
+        }
+        var result: [String: [ProxyNode]] = [:]
+        for key in keys {
+            let kept = keptCounts[key] ?? 0
+            if kept > 0 {
+                result[key] = Array(
+                    (nodesByPath[key] ?? []).prefix(kept))
+            }
+        }
+        return result
+    }
 
     /// 从当前共享存储组装启动包。profileText 由
     /// 调用方传入已算好的生效文本，避免重复合并；
@@ -1760,14 +1928,19 @@ public struct TunnelBootstrapPayload: Codable, Sendable {
             .cachedNodesByPolicyPath(profile: profile)
         let totalNodes = nodesByPath.values
             .reduce(0) { $0 + $1.count }
-        if totalNodes > 5_000 {
-            var budget = 5_000
-            for key in nodesByPath.keys.sorted() {
-                let nodes = nodesByPath[key] ?? []
-                nodesByPath[key] = Array(
-                    nodes.prefix(max(0, budget)))
-                budget -= min(budget, nodes.count)
-            }
+        // 公平截断（各订阅轮询保留），不让排序
+        // 靠前的订阅占满、后面的整条归零；
+        // 未超限时仅去掉空条目。
+        nodesByPath = fairlyCappedNodes(
+            nodesByPath, limit: maxSubscriptionNodes)
+        if totalNodes > maxSubscriptionNodes {
+            OrbitLog.warn(.profile,
+                "启动包订阅缓存节点共 \(totalNodes) 个"
+                + "（\(nodesByPath.count) 条订阅），超过 "
+                + "\(maxSubscriptionNodes) 上限，已按各"
+                + "订阅公平截断保留 "
+                + "\(nodesByPath.values.reduce(0) { $0 + $1.count }) 个，"
+                + "其余节点隧道启动后靠重新拉取补齐")
         }
         return TunnelBootstrapPayload(
             profileText: text,
@@ -1786,19 +1959,63 @@ public struct TunnelBootstrapPayload: Codable, Sendable {
             savedAt: Date().timeIntervalSince1970)
     }
 
-    /// 编码且不超上限：带订阅节点超限时先去掉
-    /// 订阅节点再编码（配置文本本身不裁，裁了
-    /// 隧道无从运行）；返回 (数据, 是否裁掉订阅)。
+    /// 编码且不超上限：带订阅节点超限时部分裁剪
+    /// 订阅节点（二分找能装进上限的最多节点数，
+    /// 各订阅公平保留），而不是整批去掉——旧
+    /// 实现一超限订阅节点全裁，兜底模式组里只
+    /// 剩 DIRECT。配置文本本身不裁（裁了隧道
+    /// 无从运行）；去掉全部节点仍超限时返回去
+    /// 节点版数据，由调用方按超限报错/跳过。
+    /// 返回 (数据, 是否裁掉了部分或全部订阅节点)。
     public func encodedDataWithinLimit()
         -> (data: Data, droppedSubscriptionNodes: Bool) {
         let data = encodedData()
-        if data.count <= Self.maxEncodedBytes
-            || subscriptionNodesByPath == nil {
-            return (data, false)
+        guard data.count > Self.maxEncodedBytes,
+              let nodesByPath = subscriptionNodesByPath
+        else { return (data, false) }
+        let totalNodes = nodesByPath.values
+            .reduce(0) { $0 + $1.count }
+        guard totalNodes > 0 else { return (data, false) }
+        var base = self
+        base.subscriptionNodesByPath = nil
+        let baseData = base.encodedData()
+        if baseData.count > Self.maxEncodedBytes {
+            OrbitLog.warn(.profile,
+                "启动包去掉全部 \(totalNodes) 个订阅"
+                + "缓存节点后仍 \(baseData.count) 字节，"
+                + "超过 \(Self.maxEncodedBytes) 上限"
+                + "（配置文本本身过大）")
+            return (baseData, true)
         }
-        var trimmed = self
-        trimmed.subscriptionNodesByPath = nil
-        return (trimmed.encodedData(), true)
+        // 二分最大可保留节点数：fairlyCappedNodes
+        // 对 limit 单调（保留集随 limit 嵌套增长），
+        // 编码字节随之单调不减。
+        var low = 0
+        var high = totalNodes
+        var bestData = baseData
+        while low < high {
+            let mid = (low + high + 1) / 2
+            var candidate = self
+            candidate.subscriptionNodesByPath =
+                Self.fairlyCappedNodes(
+                    nodesByPath, limit: mid)
+            let candidateData = candidate.encodedData()
+            if !candidateData.isEmpty,
+               candidateData.count <= Self.maxEncodedBytes {
+                low = mid
+                bestData = candidateData
+            } else {
+                high = mid - 1
+            }
+        }
+        OrbitLog.warn(.profile,
+            "启动包超限（\(data.count) 字节，上限 "
+            + "\(Self.maxEncodedBytes)），订阅缓存节点"
+            + "部分裁剪：保留 \(low)/\(totalNodes) 个"
+            + "（各订阅公平保留），编码后 "
+            + "\(bestData.count) 字节；被裁节点隧道"
+            + "启动后靠重新拉取补齐")
+        return (bestData, low < totalNodes)
     }
 
     /// 编码为 providerConfiguration 的 Data 值

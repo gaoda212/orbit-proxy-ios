@@ -9,6 +9,26 @@ import WidgetKit
 final class VPNManager: ObservableObject {
     @Published private(set) var status: NEVPNStatus = .invalid
     @Published var lastError: String?
+    /// 连接前自检的非拦截警告（配置校验错误、全局
+    /// 出口 DIRECT 等）：与 lastError 分离，隧道真
+    /// 正连上只清 lastError、不清警告——旧版警告写
+    /// 进 lastError，连上瞬间被清掉，用户看不到
+    /// 「连上了但配置有问题」。下次自检重算覆盖，
+    /// 手动断开时清掉。
+    @Published private(set) var lastWarning: String?
+    /// 运行中的隧道与当前配置不一致、需断开重连
+    /// 才生效：兜底模式下连接后改了配置（隧道读
+    /// 不到新配置），或切节点/模式下发失败。首页
+    /// 据此出横幅 + 一键重连（见 HomeView）。
+    @Published private(set) var pendingReconnect = false
+    /// 点连接后的启动流程进行中（等 load/安装保存
+    /// 系统配置）：此间状态仍是未连接，发布给首页
+    /// 驱动电源钮忙碌态，免得用户以为没点上连点。
+    @Published private(set) var startInFlight = false
+    /// 一键重连进行中（断开等待 + 重新启动）：
+    /// 发布给首页禁用重连按钮，防连点把刚启动的
+    /// 连接又断掉。
+    @Published private(set) var reconnectInFlight = false
     /// 本次连接建立时间（状态变为 connected 时记录，断开清空）；首页显示连接时长。
     @Published private(set) var connectedSince: Date?
     /// 按需连接（On Demand）是否启用：系统在网络变化/应用请求时
@@ -16,9 +36,14 @@ final class VPNManager: ObservableObject {
     /// 写入 NEVPNManager 并保存到系统偏好。
     @Published private(set) var onDemandEnabled: Bool =
         SharedConfig.onDemandEnabled()
-    /// 是否处于无 App Group 兜底模式（共享容器不可用，
-    /// 配置经 providerConfiguration 下发）：自检时更新，
-    /// 供界面提示受限项（见 SharedConfig.fallbackLimitations）。
+    /// 是否处于无 App Group 兜底模式（主 App 侧共享
+    /// 容器不可用，配置经 providerConfiguration
+    /// 下发）：自检时更新，发布给界面提示受限项与
+    /// 需重连横幅（见 SharedConfig.fallbackLimitations）。
+    /// 注意容器可能不对称（主 App 可用、隧道扩展
+    /// 不可用，或反之），本标志只代表主 App 侧；
+    /// 回拉/清空/下发因此无条件尝试 provider
+    /// message，不以本标志为门控。
     @Published private(set) var usingFallbackMode: Bool =
         !SharedConfig.isContainerAvailable
 
@@ -51,10 +76,14 @@ final class VPNManager: ObservableObject {
     /// 用户主动点断开标记：区分「自己断的」与
     /// 「连接中途失败掉线」，后者要报失败原因。
     private var userRequestedStop = false
-    /// 启动流程进行中（安装/保存系统配置等待期）：
-    /// 此间状态仍是未连接，用户再点电源应理解为
-    /// 取消启动，而不是再发起一次启动。
-    private var startInFlight = false
+    /// 本轮连接是否真正到达过 connected：区分
+    /// 「连上后被系统断开」与「连接中途失败」，
+    /// 两者报错文案不同（见 updateStatus）。
+    private var reachedConnected = false
+    /// 断开中途用户又点连接：旧会话随后到达的
+    /// disconnected 是预期收尾，不报掉线错误
+    /// （新一轮启动的成败另行判定）。
+    private var expectedDisconnect = false
     private var observer: NSObjectProtocol?
     /// 兜底运行中变更通知观察者（见
     /// SharedConfig.runtimeUpdateRequestedNotification）。
@@ -62,9 +91,20 @@ final class VPNManager: ObservableObject {
     /// 下发去抖代次：连点切节点/切模式合并为
     /// 一次 provider message（400ms 窗口）。
     private var runtimeUpdateGeneration = 0
-    /// 首页横幅当前是否为「下发失败需重连」提示
-    /// （下发成功时只清自己这条，不清别的错误）。
-    private var showingRuntimeUpdateError = false
+    /// pendingReconnect 的两个来源分开记，任一
+    /// 成立即置位：兜底模式连接后配置文本已变
+    /// （与启动时指纹不一致），或切节点/模式
+    /// provider message 下发失败。下发成功只清
+    /// 后者，不清配置变更那条（下发包不含配置
+    /// 文本，推成功也不代表新配置已生效）。
+    private var pendingForProfileChange = false
+    private var pendingForPushFailure = false
+    /// 启动隧道那一刻生效配置文本的指纹：兜底
+    /// 模式连接后改配置靠与它比对判定需重连；
+    /// 系统按需拉起、App 后打开时无基线，首次
+    /// 检查以当前文本为基线（见
+    /// refreshPendingReconnect）。
+    private var connectedProfileFingerprint: Int?
     /// Live Activity 速率采样：上次累计流量与采样时刻，
     /// 差分得字节/秒（与首页 LiveRate 同口径的累计源）。
     private var lastTrafficSample: (upload: Int64, download: Int64,
@@ -91,7 +131,10 @@ final class VPNManager: ObservableObject {
         }
         // 兜底模式运行中变更：selections/模式变更
         // 经 provider message 下发隧道热生效；
-        // 容器可用时 SharedConfig 不发此通知。
+        // 容器可用时 SharedConfig 不发此通知，
+        // 容器不对称（主 App 可用、隧道不可用）时
+        // 靠下面 Darwin 通知补触发，下发本身无
+        // 条件尝试（见 scheduleRuntimeUpdatePush）。
         runtimeUpdateObserver = NotificationCenter.default
             .addObserver(
                 forName: SharedConfig
@@ -102,14 +145,112 @@ final class VPNManager: ObservableObject {
                     self?.scheduleRuntimeUpdatePush()
                 }
             }
+        observeConfigChanges()
         Task { await load() }
     }
 
-    /// 去抖下发兜底运行中变更（切策略组/模式）。
-    /// 未连接时不下发：下次连接的启动包已含最新
-    /// 选择，无需提示。
-    private func scheduleRuntimeUpdatePush() {
+    deinit {
+        // Darwin 观察者持有的是 passUnretained 指针，
+        // 不注销会在本对象释放后悬空回调。
+        CFNotificationCenterRemoveEveryObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque())
+    }
+
+    /// 监听配置/模式变更的 Darwin 通知（与隧道
+    /// 同名通知）：SharedConfig 的进程内下发通知
+    /// 只在主 App 容器不可用时发，容器不对称时
+    /// 切节点不会触发下发、隧道读的又是隔离副本，
+    /// 故这里无条件监听补触发。回调是 C 函数指针
+    /// 不能捕获，靠 observer 指针找回 self，
+    /// 再切回 MainActor 处理。
+    private func observeConfigChanges() {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        let callback: CFNotificationCallback = {
+            _, observer, _, _, _ in
+            guard let observer else { return }
+            let manager = Unmanaged<VPNManager>
+                .fromOpaque(observer).takeUnretainedValue()
+            Task { @MainActor in
+                manager.handleConfigChangeNotification()
+            }
+        }
+        CFNotificationCenterAddObserver(
+            center, observer, callback,
+            SharedConfig.profileChangedNotification as CFString,
+            nil, .deliverImmediately)
+        CFNotificationCenterAddObserver(
+            center, observer, callback,
+            SharedConfig.outboundModeChangedNotification
+                as CFString,
+            nil, .deliverImmediately)
+    }
+
+    /// 配置/模式变更后：兜底模式只查配置指纹判
+    /// 定需重连（切节点下发已由进程内通知触发，
+    /// 且隧道内脚本改模式也会发此 Darwin 通知，
+    /// 此时下发会拿主 App 的旧值把脚本的改动
+    /// 顶回去）；非兜底模式无条件尝试下发，
+    /// 覆盖容器不对称时隧道读不到新选择的情形
+    /// （容器真共享时下发与热重载同值，无害）。
+    private func handleConfigChangeNotification() {
+        if usingFallbackMode {
+            refreshPendingReconnect()
+        } else {
+            scheduleRuntimeUpdatePush()
+        }
+    }
+
+    /// 兜底模式连接后配置是否已变：生效文本指纹
+    /// 与启动时基线比对，不同即置 pendingReconnect
+    /// （改回原样则清）。首页出现时也会调用，补
+    /// Darwin 通知未送达本进程的情形。非兜底或
+    /// 未连接直接返回（容器共享时隧道热重载，
+    /// 不需要重连提示）。
+    func refreshPendingReconnect() {
         guard usingFallbackMode, isOn else { return }
+        let fingerprint = Self.profileFingerprint()
+        guard let baseline = connectedProfileFingerprint
+        else {
+            // 无基线（按需连接被系统拉起、App 后
+            // 打开）：以当前文本为基线，之后再改
+            // 才提示，不误报启动前就有的差异。
+            connectedProfileFingerprint = fingerprint
+            return
+        }
+        let changed = fingerprint != baseline
+        if changed, !pendingForProfileChange {
+            OrbitLog.feedback(.connection,
+                "兜底模式：连接后配置已变更，运行中的"
+                + "隧道仍是旧配置，断开重连后生效")
+        }
+        pendingForProfileChange = changed
+        syncPendingReconnect()
+    }
+
+    private func syncPendingReconnect() {
+        pendingReconnect = pendingForProfileChange
+            || pendingForPushFailure
+    }
+
+    /// 生效配置文本指纹（进程内比对用，Hasher
+    /// 随机种子只影响跨进程，不影响同进程相等性）。
+    private static func profileFingerprint() -> Int {
+        var hasher = Hasher()
+        hasher.combine(SharedConfig.effectiveProfileText())
+        return hasher.finalize()
+    }
+
+    /// 去抖下发运行中变更（切策略组/模式）。
+    /// 不以 usingFallbackMode 为门控：容器可能
+    /// 不对称（主 App 可用、隧道不可用），此时
+    /// 隧道读不到共享存储的新选择，只有
+    /// provider message 送得到；容器真共享时
+    /// 下发与热重载同值，无害。未连接时不下发：
+    /// 下次连接的启动包已含最新选择，无需提示。
+    private func scheduleRuntimeUpdatePush() {
+        guard isOn else { return }
         runtimeUpdateGeneration += 1
         let generation = runtimeUpdateGeneration
         Task { [weak self] in
@@ -124,11 +265,13 @@ final class VPNManager: ObservableObject {
     }
 
     /// 经 provider message 把最新 selections/模式
-    /// 下发运行中的隧道；隧道回 ok 才算热生效，
-    /// 无响应/回错明确提示需断开重连（旧版切了
-    /// 不生效且界面无任何提示）。
+    /// 下发运行中的隧道（无条件尝试，理由见
+    /// scheduleRuntimeUpdatePush）；隧道回 ok 才算
+    /// 热生效，无响应/回错置 pendingReconnect，
+    /// 首页横幅提示断开重连（旧版切了不生效且
+    /// 界面无任何提示）。
     private func pushRuntimeUpdate() async {
-        guard usingFallbackMode, isOn,
+        guard isOn,
               let session = manager?.connection
                 as? NETunnelProviderSession,
               let data = SharedConfig
@@ -139,18 +282,20 @@ final class VPNManager: ObservableObject {
             force: false)
         if response == Data("ok".utf8) {
             OrbitLog.feedback(.connection,
-                "兜底模式：策略组选择/出站模式已下发"
-                + "隧道并热生效（无需重连）")
-            if showingRuntimeUpdateError {
-                showingRuntimeUpdateError = false
-                lastError = nil
-            }
+                "策略组选择/出站模式已下发隧道并热生效"
+                + "（无需重连）")
+            // 只清下发失败这一来源：配置文本变更的
+            // pending 不因下发成功而清（下发包不含
+            // 配置文本）。
+            pendingForPushFailure = false
+            syncPendingReconnect()
         } else {
-            showingRuntimeUpdateError = true
-            lastError = "无 App Group 兜底模式：刚才的"
-                + "切换未能下发到运行中的隧道，"
-                + "请断开后重新连接才生效。"
-            OrbitLog.error(.connection, lastError ?? "")
+            pendingForPushFailure = true
+            syncPendingReconnect()
+            OrbitLog.error(.connection,
+                "刚才的切换未能下发到运行中的隧道，"
+                + "请断开后重新连接才生效"
+                + "（首页已提示一键重连）")
         }
     }
 
@@ -164,9 +309,12 @@ final class VPNManager: ObservableObject {
         }
         status = newStatus
         if newStatus == .connected {
+            reachedConnected = true
             // 真正连上才清失败横幅：此前 toggle 在
             // startVPNTunnel 同步返回后就清 lastError，
             // 隧道随后死掉时界面一片空白、无原因。
+            // 只清 lastError：自检警告 lastWarning
+            // 保留，连上了也要让用户看到配置问题。
             lastError = nil
             watchdogTask?.cancel()
             watchdogTask = nil
@@ -174,21 +322,45 @@ final class VPNManager: ObservableObject {
         if changed {
             OrbitLog.feedback(.connection,
                               "连接状态：\(statusText)")
-            // 连接中途掉回未连接且不是用户主动断开：
-            // 明确报失败，首页横幅 + 日志都有原因，
-            // 不让用户只看到电源钮自己灭了。
+            // 非用户主动掉回未连接：连接中途失败、
+            // 已连接被系统断开（扩展被杀/内存超限/
+            // 系统设置里关掉等）都要明确报错，首页
+            // 横幅 + 日志都有原因，不让用户只看到
+            // 电源钮自己灭了。disconnecting 是断开
+            // 的中间态（已连接掉线常经它到
+            // disconnected），一并算入。
             if (oldStatus == .connecting
-                || oldStatus == .reasserting),
+                || oldStatus == .reasserting
+                || oldStatus == .connected
+                || oldStatus == .disconnecting),
                newStatus == .disconnected
                 || newStatus == .invalid,
-               !userRequestedStop {
-                lastError = "连接失败：隧道未能建立（扩展可能"
-                    + "被系统杀掉或签名不匹配）。请点"
-                    + "「查看日志」导出日志反馈。"
+               !userRequestedStop, !expectedDisconnect {
+                lastError = reachedConnected
+                    ? "连接已断开：隧道被系统终止或网络"
+                        + "中断（非手动断开）。请点"
+                        + "「查看日志」导出日志反馈，"
+                        + "或重新点按连接。"
+                    : "连接失败：隧道未能建立（扩展可能"
+                        + "被系统杀掉或签名不匹配）。请点"
+                        + "「查看日志」导出日志反馈。"
                 OrbitLog.error(.connection,
-                    "连接失败：隧道未能建立"
-                    + "（状态 \(oldStatus.rawValue)"
+                    "\(reachedConnected ? "连接已断开" : "连接失败")"
+                    + "（非用户主动，状态 "
+                    + "\(oldStatus.rawValue)"
                     + " → \(newStatus.rawValue)）")
+            }
+            if newStatus == .disconnected
+                || newStatus == .invalid {
+                // 已断开：下次连接的启动包含最新
+                // 配置/选择，需重连提示与指纹基线
+                // 一并作废。
+                reachedConnected = false
+                expectedDisconnect = false
+                pendingForProfileChange = false
+                pendingForPushFailure = false
+                syncPendingReconnect()
+                connectedProfileFingerprint = nil
             }
             if newStatus == .connected
                 || newStatus == .disconnected {
@@ -293,6 +465,10 @@ final class VPNManager: ObservableObject {
                 + SharedConfig.fallbackLimitations)
         }
         guard checkProfile else { return }
+        // 本轮自检重算警告：先清旧的，配置已修好
+        // 时不留过期横幅（checkProfile=false 的
+        // 按需开关路径不走到这里，不误清）。
+        lastWarning = nil
         let text = SharedConfig.effectiveProfileText()
         guard !text.trimmingCharacters(
             in: .whitespacesAndNewlines).isEmpty else {
@@ -349,12 +525,15 @@ final class VPNManager: ObservableObject {
             OrbitLog.error(.profile,
                 "配置校验错误 第\(issue.line)行：\(issue.message)")
         }
-        // 校验错误提前上首页横幅（不拦截启动）：
+        // 校验错误提前上首页警告横幅（不拦截启动）：
         // 此前只记日志，隧道随后起不来时看门狗只报
         // 笼统原因，用户不知道先去改配置哪一行。
-        // 真正连上后 updateStatus 会清掉横幅。
+        // 走 lastWarning 不走 lastError：连上后
+        // updateStatus 只清 lastError，警告保留；
+        // 连接失败时看门狗的 lastError 也不被
+        // 警告占位挡住。
         if let first = errors.first {
-            lastError = "配置有 \(errors.count) 个校验错误"
+            lastWarning = "配置有 \(errors.count) 个校验错误"
                 + (first.line > 0
                     ? "（第 \(first.line) 行：\(first.message)）"
                     : "（\(first.message)）")
@@ -383,7 +562,13 @@ final class VPNManager: ObservableObject {
                 "全局模式预计出口：\(target) → \(leaf)")
             if OutboundModeDecider.isDirectOrReject(leaf),
                !result.profile.proxies.isEmpty {
-                lastError = "全局代理预计出口是 \(leaf)："
+                // 同校验错误走 lastWarning：连上后
+                // 不被清掉（这正是连上后才暴露的
+                // 问题），且不挡连接失败的报错。
+                // 两条警告并存时后者覆盖前者：出口
+                // 不通比校验错误更直接，校验明细
+                // 仍在日志与校验报告里。
+                lastWarning = "全局代理预计出口是 \(leaf)："
                     + "配置里没有可用的非直连策略组/节点，"
                     + "连接后流量将直连或被拒绝。"
                     + "请在「策略」页给策略组选一个节点。"
@@ -642,11 +827,76 @@ final class VPNManager: ObservableObject {
     }
 
     func toggle() async {
+        // 一键重连进行中不接受电源点按：重连内部
+        // 顺序调 performToggle 断开+启动，外部点按
+        // 插进来会把刚启动的连接又断掉。
+        guard !reconnectInFlight else {
+            OrbitLog.feedback(.connection,
+                              "重连进行中，忽略电源点按")
+            return
+        }
+        await performToggle()
+    }
+
+    /// 一键重连（首页需重连横幅）：断开后等系统
+    /// 真正回到未连接再启动，新启动包带最新
+    /// 配置/选择。断开等待上限 10 秒，超时明示
+    /// 失败不硬启动（disconnecting 中 start 可能
+    /// 被系统吞掉）。
+    func reconnect() async {
+        guard isOn, !startInFlight, !reconnectInFlight
+        else { return }
+        reconnectInFlight = true
+        defer { reconnectInFlight = false }
+        OrbitLog.feedback(.connection,
+            "用户点按一键重连（状态：\(statusText)）")
+        await performToggle()
+        for _ in 0..<50 {
+            if status == .disconnected
+                || status == .invalid { break }
+            try? await Task.sleep(
+                nanoseconds: 200_000_000)
+            // 以系统真实状态为准，不只等通知。
+            if let live = manager?.connection.status {
+                updateStatus(live)
+            }
+        }
+        guard status == .disconnected
+                || status == .invalid else {
+            lastError = "重连失败：隧道未能断开"
+                + "（状态：\(statusText)），请稍后再试"
+                + "或到系统设置里断开 Orbit 后重连。"
+            OrbitLog.error(.connection, lastError ?? "")
+            return
+        }
+        await performToggle()
+    }
+
+    private func performToggle() async {
         // 点连接/断开恒记日志：反馈时能确认用户
         // 确实点过、当时状态是什么。
         OrbitLog.feedback(.connection,
             isOn ? "用户点按断开连接（状态：\(statusText)）"
                  : "用户点按开启连接（状态：\(statusText)）")
+        // 启动进行中再点 = 忽略，不取消：1.0.7
+        // 预拉最长等 10 秒、界面无反馈，用户连点
+        // 被当成取消，连接永远打不开。启动本身只剩
+        // load+install+start（秒级），连上/连接中后
+        // 点按走 isOn 断开路径，不需要启动期取消。
+        // 必须在代次递增前返回，否则会作废在途启动。
+        if startInFlight, !isOn {
+            OrbitLog.feedback(.connection,
+                              "启动进行中，忽略重复点按")
+            return
+        }
+        // 点连接即置忙碌态并发布：load/install 等待
+        // 期状态仍是未连接，首页电源钮靠
+        // startInFlight 显示忙碌，不让用户以为
+        // 没点上而连点。断开路径不置（状态本身
+        // 的 disconnecting 已是忙碌态）。
+        let starting = !isOn
+        if starting { startInFlight = true }
+        defer { if starting { startInFlight = false } }
         // 等 init 的异步 load 完成再操作 manager，
         // 防竞态把 start 打在旧/未保存配置上。
         if !loaded { await load() }
@@ -664,17 +914,6 @@ final class VPNManager: ObservableObject {
                 return
             }
         }
-        // 启动进行中再点 = 忽略，不取消：1.0.7
-        // 预拉最长等 10 秒、界面无反馈，用户连点
-        // 被当成取消，连接永远打不开。启动本身只剩
-        // install+start（秒级），连上/连接中后点按
-        // 走 isOn 断开路径，不需要启动期取消。
-        // 必须在代次递增前返回，否则会作废在途启动。
-        if startInFlight, !isOn {
-            OrbitLog.feedback(.connection,
-                              "启动进行中，忽略重复点按")
-            return
-        }
         connectGeneration += 1
         let generation = connectGeneration
         watchdogTask?.cancel()
@@ -682,9 +921,10 @@ final class VPNManager: ObservableObject {
         do {
             if isOn {
                 userRequestedStop = true
-                // 断开前回拉（兜底模式）：隧道进程
-                // 停后内存日志/流量/DNS 记录即丢失，
-                // 先 force 回拉一轮再断；三条并发、
+                // 断开前回拉（无条件尝试，容器不对称
+                // 时共享文件里没有隧道记录）：隧道
+                // 进程停后内存日志/流量/DNS 记录即
+                // 丢失，先 force 回拉一轮再断；三条并发、
                 // 总预算 2 秒封顶，不再串行最长
                 // 15 秒阻塞断开。回拉失败不挡断开。
                 await fetchTunnelSnapshot(
@@ -731,14 +971,20 @@ final class VPNManager: ObservableObject {
                 OrbitLog.feedback(.connection,
                                   "已请求系统断开隧道")
                 lastError = nil
+                // 手动断开清自检警告：警告是针对本轮
+                // 连接的，下次连接自检会重算。
+                lastWarning = nil
             } else {
                 userRequestedStop = false
+                // 断开收尾中点连接：旧会话的
+                // disconnected 是预期收尾，不报错。
+                if status == .disconnecting {
+                    expectedDisconnect = true
+                }
                 // 手动连接恢复被手动断开临时暂停的
                 // On Demand（install 时写回系统）。
                 onDemandSuspendedByManualStop = false
                 lastError = nil
-                startInFlight = true
-                defer { startInFlight = false }
                 // 预拉订阅/规则集放后台，不阻塞连接：
                 // 1.0.7 在这里 await 最长 10 秒，缓存
                 // 过期时点连接毫无反应、连点又被取消，
@@ -768,6 +1014,12 @@ final class VPNManager: ObservableObject {
                         userInfo: [NSLocalizedDescriptionKey:
                             "VPN 配置不存在，无法启动隧道"])
                 }
+                // 记启动时配置指纹基线：兜底模式连接
+                // 后改配置靠它判定需重连（install 已
+                // 把这份配置写进启动包，此刻文本与
+                // 隧道将运行的一致）。
+                connectedProfileFingerprint =
+                    Self.profileFingerprint()
                 try manager.connection.startVPNTunnel()
                 OrbitLog.feedback(.connection,
                     "已请求系统启动隧道，等待连接…")
@@ -785,27 +1037,30 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    /// 无 App Group 时经 provider message 回拉隧道
-    /// 内存日志并合并进本进程日志环，日志页/导出
-    /// 据此带上隧道侧记录（无共享日志文件时的唯一
-    /// 通道）。容器可用时隧道日志已在共享文件里，
-    /// 直接跳过。force=false 时 10 秒内不重复拉
-    /// （日志页 3 秒轮询不放大 provider message）；
-    /// 导出前 force=true 保证最新。隧道未连接/
-    /// 无响应时静默返回（导出仍含 App 侧日志，
-    /// 不因回拉失败挡住导出）。
+    /// 经 provider message 回拉隧道内存日志并合并
+    /// 进本进程日志环，日志页/导出据此带上隧道侧
+    /// 记录。无条件尝试、不以 usingFallbackMode
+    /// 门控：容器可能不对称（主 App 可用、隧道
+    /// 不可用），此时共享文件里没有隧道记录，
+    /// provider message 是唯一通道；容器真共享
+    /// 时回拉与共享文件同源，合并按 id 去重、
+    /// 流量快照整表替换，不会双计。force=false
+    /// 时 10 秒内不重复拉（日志页 3 秒轮询不放大
+    /// provider message）；导出前 force=true 保证
+    /// 最新。隧道未连接/无响应时静默返回（导出
+    /// 仍含 App 侧日志，不因回拉失败挡住导出）。
     func fetchTunnelLogs(force: Bool = false) async {
         await fetchTunnelSnapshot(force: force)
     }
 
-    /// 无 App Group 时经 provider message 回拉隧道
-    /// 日志+流量+DNS 记录快照。失败必须留痕（旧版全静默，
-    /// 导出只有 App 日志、请求恒 0 无从定位）：
-    /// 门控跳过/抛错/超时/空响应都记一行。
+    /// 经 provider message 回拉隧道日志+流量+DNS
+    /// 记录快照（无条件尝试，理由见 fetchTunnelLogs）。
+    /// 失败必须留痕（旧版全静默，导出只有 App
+    /// 日志、请求恒 0 无从定位）：未连接跳过/
+    /// 抛错/超时/空响应都记一行。
     func fetchTunnelSnapshot(
         force: Bool = false,
         budgetSeconds: Double = 5) async {
-        guard usingFallbackMode else { return }
         guard isOn,
               let session = manager?.connection
                 as? NETunnelProviderSession else {
@@ -841,7 +1096,7 @@ final class VPNManager: ObservableObject {
                 OrbitLog.decodeEntries(data))
             if added > 0 {
                 OrbitLog.feedback(.connection,
-                    "已回拉隧道日志 \(added) 条（兜底模式）")
+                    "已回拉隧道日志 \(added) 条")
             } else if force {
                 OrbitLog.feedback(.connection,
                     "隧道日志回拉完成：无新增条目")
@@ -866,7 +1121,7 @@ final class VPNManager: ObservableObject {
             if force {
                 OrbitLog.feedback(.connection,
                     "已回拉隧道 DNS 记录 \(records.count) 条"
-                    + "（新增 \(added) 条，兜底模式）")
+                    + "（新增 \(added) 条）")
             }
         } else if force {
             OrbitLog.feedback(.connection,
@@ -875,12 +1130,13 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    /// 清空同步到隧道（兜底模式）：只清主 App
-    /// 本地记录，隧道内存里还有一份，下次回拉
-    /// 全部复活。先经 provider message 让隧道
-    /// 清空，成功才算同步；容器可用时共享文件
-    /// 本就同一份，直接返回 true。未连接时隧道
-    /// 无记录可清，返回 true。
+    /// 清空同步到隧道：只清主 App 本地记录，隧道
+    /// 内存里还有一份，下次回拉全部复活。先经
+    /// provider message 让隧道清空，成功才算
+    /// 同步。无条件尝试、不以 usingFallbackMode
+    /// 门控（容器不对称时隧道那份不在共享文件
+    /// 里；容器真共享时清隧道内存与清共享文件
+    /// 同效）。未连接时隧道无记录可清，返回 true。
     func clearTunnelTraffic() async -> Bool {
         await clearTunnel(kind: "clear-traffic",
                           label: "请求记录")
@@ -893,7 +1149,6 @@ final class VPNManager: ObservableObject {
 
     private func clearTunnel(kind: String,
                              label: String) async -> Bool {
-        guard usingFallbackMode else { return true }
         guard isOn,
               let session = manager?.connection
                 as? NETunnelProviderSession else {
@@ -903,7 +1158,7 @@ final class VPNManager: ObservableObject {
             session, kind, force: true)
         if response == Data("ok".utf8) {
             OrbitLog.feedback(.connection,
-                "已同步清空隧道\(label)（兜底模式）")
+                "已同步清空隧道\(label)")
             return true
         }
         OrbitLog.error(.connection,

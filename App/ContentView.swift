@@ -225,6 +225,13 @@ struct ContentView: View {
         @State private var lastHapticIndex: Int?
         @State private var dragSession = 0
         @State private var lastSample: (position: CGFloat, time: Date)?
+        /// 手势是否被系统持有：GestureState 在手势
+        /// 结束或被系统取消（来电/滚动抢占等）时
+        /// 自动复位，DragGesture 却没有 onCancelled
+        /// 回调——靠它检测取消并复位透镜，免得
+        /// isDragging/isPressing 卡住、透镜停在
+        /// 半路且下一次点按被误判为续拖。
+        @GestureState private var gestureActive = false
 
         private let spacing: CGFloat = 2
         private let itemHeight: CGFloat = 52
@@ -266,6 +273,16 @@ struct ContentView: View {
                 .contentShape(Capsule())
                 .gesture(dragGesture(step: step,
                                      itemWidth: itemWidth))
+                // 手势被系统取消时 onEnded 不触发，
+                // GestureState 复位是唯一信号：此时
+                // isDragging 还为 true 即判定取消，
+                // 透镜回原选中项。正常松手 onEnded
+                // 先把 isDragging 置 false，这里不
+                // 误触发（吸附动画保留）。
+                .onChange(of: gestureActive) { active in
+                    guard !active, isDragging else { return }
+                    resetDragAfterCancel()
+                }
             }
             .frame(height: itemHeight + 12)
             // 栏体：液态玻璃 + 一道中性发丝描边 +
@@ -406,10 +423,38 @@ struct ContentView: View {
             return raw
         }
 
+        /// 取消复位（竖向滑出取消与系统取消共用）：
+        /// 不切换、透镜弹性回原选中项，0.5 秒后清
+        /// 拖动位置（快速连点时新拖动已开始则不
+        /// 清新透镜，靠 session + isDragging 双判）。
+        private func resetDragAfterCancel() {
+            isDragging = false
+            dragCancelled = false
+            let session = dragSession
+            withAnimation(snapAnimation) {
+                dragPosition = CGFloat(selectedIndex)
+                stretch = 0
+                dragDirection = 0
+                isPressing = false
+            }
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.5) {
+                if dragSession == session,
+                   !isDragging {
+                    dragPosition = nil
+                    lastHapticIndex = nil
+                    lastSample = nil
+                }
+            }
+        }
+
         private func dragGesture(step: CGFloat,
                                  itemWidth: CGFloat)
             -> some Gesture {
             DragGesture(minimumDistance: 0)
+                .updating($gestureActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { value in
                     let pos = position(forX: value.location.x,
                                        step: step,
@@ -467,28 +512,11 @@ struct ContentView: View {
                     }
                 }
                 .onEnded { value in
-                    isDragging = false
                     if dragCancelled {
-                        dragCancelled = false
-                        let session = dragSession
-                        withAnimation(snapAnimation) {
-                            dragPosition =
-                                CGFloat(selectedIndex)
-                            stretch = 0
-                            dragDirection = 0
-                            isPressing = false
-                        }
-                        DispatchQueue.main.asyncAfter(
-                            deadline: .now() + 0.5) {
-                            if dragSession == session,
-                               !isDragging {
-                                dragPosition = nil
-                                lastHapticIndex = nil
-                                lastSample = nil
-                            }
-                        }
+                        resetDragAfterCancel()
                         return
                     }
+                    isDragging = false
                     let current = dragPosition
                         ?? CGFloat(selectedIndex)
                     let predicted = position(

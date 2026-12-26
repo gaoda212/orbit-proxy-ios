@@ -210,14 +210,29 @@ public enum RemoteResources {
     }
 
     /// 是否需要刷新：无缓存，或距上次拉取已超过 interval 秒。
-    /// interval <= 0 视为未配置，用默认值，避免配置写错导致频繁下载。
+    /// interval < 0（如 update-interval=-1）为禁用自动
+    /// 更新：已有缓存时永不自动刷新（首次下载与手动
+    /// force 刷新仍可，与 Map Local 同语义）；interval
+    /// == 0 视为未配置，用默认值，避免频繁下载。
     public static func isStale(urlString: String, interval: Int,
                                now: Date = Date(), directory: URL? = nil) -> Bool {
         guard let cached = cachedResource(for: urlString, directory: directory) else {
             return true
         }
+        if interval < 0 { return false }
         let effective = interval > 0 ? interval : defaultUpdateInterval
         return now.timeIntervalSince(cached.fetchedAt) >= TimeInterval(effective)
+    }
+
+    /// policy-path 归一：空/纯空白视为未配置（nil），
+    /// 首尾空白剥掉。解析器已归一，程序化构造的组
+    /// （编辑器/旧存档）在此再兜一层，空串不进下载
+    /// 目标、不作缓存键。
+    static func normalizedPolicyPath(_ group: ProxyGroup) -> String? {
+        guard let path = group.policyPath?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else { return nil }
+        return path
     }
 
     private static func resolvedDirectory(_ override: URL?) -> URL? {
@@ -515,24 +530,105 @@ public enum RemoteResources {
         }
     }
 
+    /// 一处规则集引用：key 为 URL / 内置集名，
+    /// interval 为该处 update-interval 原值
+    /// （nil 未写、0 同未写、<0 禁用自动更新）。
+    struct RuleSetReference {
+        let key: String
+        let isDomainSet: Bool
+        let interval: Int?
+    }
+
+    /// 配置实际引用的全部规则集（远程 + 内置），
+    /// 供下载目标、缓存装载与 URL 清单共用同一
+    /// 口径——此前三处各扫一遍且口径不一：逻辑
+    /// 规则（AND/OR/NOT）子规则里的 RULE-SET、
+    /// [Host] 的 RULE-SET:/DOMAIN-SET: 集合在
+    /// targets 里漏掉（永不下载），本地
+    /// [Ruleset <name>] 段名又被当 URL 去下载。
+    /// 现统一：递归逻辑子规则；纳入 [Host] 集合；
+    /// 本地段名不作远程目标，而是展开其子规则
+    /// 继续收集内层引用（段内嵌套远程集同样要
+    /// 下载；每段只展开一次防环）。内置集保留
+    /// 在结果里（缓存装载要用），下载侧过滤。
+    /// 同一 key 多处引用保留多条（interval 合并
+    /// 在 targets 里做），保序：[Rule] 在前、
+    /// [Host] 在后，与旧 remoteResourceURLs 一致。
+    static func ruleSetReferences(profile: Profile)
+        -> [RuleSetReference] {
+        var references: [RuleSetReference] = []
+        var expandedSections: Set<String> = []
+        func collect(rules: [Rule]) {
+            for rule in rules {
+                if rule.type == "RULE-SET"
+                    || rule.type == "DOMAIN-SET" {
+                    let interval = rule.options[
+                        "update-interval"].flatMap(Int.init)
+                    if isBuiltinRuleSetName(rule.value) {
+                        references.append(RuleSetReference(
+                            key: rule.value,
+                            isDomainSet: rule.type == "DOMAIN-SET",
+                            interval: interval))
+                    } else if let section = profile
+                        .rulesetSections[rule.value] {
+                        // 本地段：展开内层，不下载段名。
+                        if expandedSections
+                            .insert(rule.value).inserted {
+                            collect(rules: section)
+                        }
+                    } else if !rule.value
+                        .trimmingCharacters(
+                            in: .whitespaces).isEmpty {
+                        references.append(RuleSetReference(
+                            key: rule.value,
+                            isDomainSet: rule.type == "DOMAIN-SET",
+                            interval: interval))
+                    }
+                }
+                // 逻辑子规则递归（普通规则 subrules 为空）。
+                if !rule.subrules.isEmpty {
+                    collect(rules: rule.subrules)
+                }
+            }
+        }
+        collect(rules: profile.rules)
+        for reference in hostSetReferences(profile: profile) {
+            if isBuiltinRuleSetName(reference.key) {
+                references.append(RuleSetReference(
+                    key: reference.key,
+                    isDomainSet: reference.isDomainSet,
+                    interval: nil))
+            } else if let section = profile
+                .rulesetSections[reference.key] {
+                if expandedSections
+                    .insert(reference.key).inserted {
+                    collect(rules: section)
+                }
+            } else {
+                references.append(RuleSetReference(
+                    key: reference.key,
+                    isDomainSet: reference.isDomainSet,
+                    interval: nil))
+            }
+        }
+        return references
+    }
+
     public static func remoteResourceURLs(profile: Profile) -> [String] {
         var seen: Set<String> = []
         var urls: [String] = []
-        for rule in profile.rules where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
-            // 内置集（LAN / GEOSITE-* / CN-DOMAINS）不走远程下载。
-            guard !isBuiltinRuleSetName(rule.value),
-                  profile.rulesetSections[rule.value] == nil
+        for reference in ruleSetReferences(profile: profile) {
+            // 内置集（LAN / GEOSITE-* / CN-DOMAINS）不走远程下载；
+            // 本地 [Ruleset] 段名已在收集时展开、不出现在此。
+            guard !isBuiltinRuleSetName(reference.key)
             else { continue }
-            if seen.insert(rule.value).inserted { urls.append(rule.value) }
-        }
-        for reference in hostSetReferences(profile: profile) {
-            guard !isBuiltinRuleSetName(reference.key) else { continue }
             if seen.insert(reference.key).inserted {
                 urls.append(reference.key)
             }
         }
         for group in profile.groups {
-            if let path = group.policyPath, seen.insert(path).inserted {
+            if let path = normalizedPolicyPath(group),
+               seen.insert(path).inserted {
                 urls.append(path)
             }
         }
@@ -544,12 +640,12 @@ public enum RemoteResources {
     public static func cachedRuleSets(profile: Profile,
                                       directory: URL? = nil) -> [String: [Rule]] {
         var sets: [String: [Rule]] = [:]
-        // [Rule] 与 [Host] 集合引用合并（同 key 只解析一次）。
-        var references: [(key: String, isDomainSet: Bool)] =
-            profile.rules
-            .filter { $0.type == "RULE-SET" || $0.type == "DOMAIN-SET" }
-            .map { ($0.value, $0.type == "DOMAIN-SET") }
-        references += hostSetReferences(profile: profile)
+        // 与下载目标同一收集口径：逻辑子规则内、
+        // [Host] 集合、本地段展开后的内层远程集
+        // 都装载（同 key 只解析一次，见下 guard）；
+        // 本地段本身由引擎直接读 rulesetSections，
+        // 不进 ruleSets 表。
+        let references = ruleSetReferences(profile: profile)
         // 内置集别名共享同一份展开数组（CoW 同缓冲）：
         // CN-DOMAINS/CHINA-DOMAINS 与 GEOSITE- 大小写
         // 变体此前各解析一份整表常驻（CN 表数万条，
@@ -1034,7 +1130,8 @@ public enum RemoteResources {
                                                directory: URL? = nil) -> [String: [ProxyNode]] {
         var out: [String: [ProxyNode]] = [:]
         for group in profile.groups {
-            guard let path = group.policyPath, out[path] == nil,
+            guard let path = normalizedPolicyPath(group),
+                  out[path] == nil,
                   let nodes = cachedSubscriptionNodes(
                     for: path, directory: directory)
             else { continue }
@@ -1052,7 +1149,7 @@ public enum RemoteResources {
         var seen: Set<String> = []
         var result: [(group: String, usage: SubscriptionUsage)] = []
         for group in profile.groups {
-            guard let path = group.policyPath,
+            guard let path = normalizedPolicyPath(group),
                   seen.insert(path).inserted,
                   let usage = cachedResource(
                     for: path, directory: directory)?.usage
@@ -1076,7 +1173,7 @@ public enum RemoteResources {
     public static func merge(profile: Profile,
                              withCachedNodes cachedNodes: [String: [ProxyNode]]) -> Profile {
         merge(profile: profile) { group in
-            group.policyPath.flatMap { cachedNodes[$0] }
+            normalizedPolicyPath(group).flatMap { cachedNodes[$0] }
         }
     }
 
@@ -1164,7 +1261,8 @@ public enum RemoteResources {
             mergedGroups.append(ProxyGroup(
                 name: group.name, kind: group.kind, members: members,
                 selected: selected, testURL: group.testURL,
-                interval: group.interval, policyPath: group.policyPath,
+                interval: group.interval,
+                policyPath: normalizedPolicyPath(group),
                 timeout: group.timeout, tolerance: group.tolerance,
                 updateInterval: group.updateInterval,
                 options: group.options, conditions: group.conditions,
@@ -1190,13 +1288,13 @@ public enum RemoteResources {
     ) -> Profile {
         // 无 policy-path 组时原样返回，不读缓存。
         guard profile.groups.contains(
-            where: { $0.policyPath != nil }) else {
+            where: { normalizedPolicyPath($0) != nil }) else {
             return profile
         }
         let byPath = cachedNodesByPolicyPath(
             profile: profile, directory: directory)
         let merged = merge(profile: profile) { group in
-            guard let path = group.policyPath,
+            guard let path = normalizedPolicyPath(group),
                   let nodes = byPath[path] else { return nil }
             // Sub-Store 式转换：按组 sub-* 参数
             // 声明式过滤/重命名 + 可选 JS 脚本
@@ -1249,45 +1347,84 @@ public enum RemoteResources {
 
     // MARK: - 异步刷新
 
-    /// 一个待刷新的远程资源（同一 URL 被多处引用时合并，间隔取最小）。
-    private struct Target {
+    /// 一个待刷新的远程资源（同一 URL 被多处引用时
+    /// 合并为一个目标）。interval：nil 未写（用
+    /// 默认间隔）、<0 禁用自动更新、>0 刷新间隔秒。
+    struct Target {
         let urlString: String
-        var interval: Int
+        var interval: Int?
         var isRuleSet = false
         var isPolicyPath = false
+        /// 判过期用的有效间隔（未写 -> 默认，
+        /// 禁用标记原样保留给 isStale）。
+        var effectiveInterval: Int {
+            interval ?? defaultUpdateInterval
+        }
     }
 
-    private static func targets(profile: Profile) -> [Target] {
+    /// 多处引用同一 URL 时的间隔合并：任一处写了
+    /// 正间隔就按最小正间隔刷新（那处需要新鲜度）；
+    /// 无正间隔时，任一处写了负值（显式禁用）就
+    /// 禁用——未写只是无意见，不压过显式禁用；
+    /// 全未写/写 0 则 nil（默认间隔）。
+    static func mergedInterval(_ a: Int?, _ b: Int?) -> Int? {
+        let positives = [a, b].compactMap {
+            ($0 ?? 0) > 0 ? $0 : nil
+        }
+        if let smallest = positives.min() { return smallest }
+        if (a ?? 0) < 0 || (b ?? 0) < 0 { return -1 }
+        return nil
+    }
+
+    /// 下载目标清单：规则集引用走统一收集
+    /// （逻辑子规则内 RULE-SET、[Host] 集合、
+    /// 本地 [Ruleset] 段展开内层、段名本身排除、
+    /// 内置集排除）+ 各组 policy-path（空值已
+    /// 归一 nil，不入目标）。
+    static func targets(profile: Profile) -> [Target] {
         var order: [String] = []
         var byURL: [String: Target] = [:]
-        func add(urlString: String, interval: Int?, ruleSet: Bool) {
-            let effective = (interval ?? 0) > 0 ? interval! : defaultUpdateInterval
+        func add(urlString: String, interval: Int?,
+                 ruleSet: Bool) {
             if var existing = byURL[urlString] {
-                existing.interval = min(existing.interval, effective)
-                if ruleSet { existing.isRuleSet = true } else { existing.isPolicyPath = true }
+                existing.interval = mergedInterval(
+                    existing.interval, interval)
+                if ruleSet {
+                    existing.isRuleSet = true
+                } else {
+                    existing.isPolicyPath = true
+                }
                 byURL[urlString] = existing
             } else {
                 order.append(urlString)
-                byURL[urlString] = Target(urlString: urlString, interval: effective,
-                                          isRuleSet: ruleSet, isPolicyPath: !ruleSet)
+                byURL[urlString] = Target(
+                    urlString: urlString,
+                    interval: mergedInterval(nil, interval),
+                    isRuleSet: ruleSet,
+                    isPolicyPath: !ruleSet)
             }
         }
-        for rule in profile.rules where rule.type == "RULE-SET" || rule.type == "DOMAIN-SET" {
-            guard !isBuiltinRuleSetName(rule.value) else { continue }
-            add(urlString: rule.value,
-                interval: rule.options["update-interval"].flatMap(Int.init),
-                ruleSet: true)
+        for reference in ruleSetReferences(profile: profile) {
+            guard !isBuiltinRuleSetName(reference.key)
+            else { continue }
+            add(urlString: reference.key,
+                interval: reference.interval, ruleSet: true)
         }
         for group in profile.groups {
-            if let path = group.policyPath {
-                add(urlString: path, interval: group.updateInterval, ruleSet: false)
+            if let path = normalizedPolicyPath(group) {
+                add(urlString: path,
+                    interval: group.updateInterval,
+                    ruleSet: false)
             }
         }
         return order.compactMap { byURL[$0] }
     }
 
     /// 下载过期（按 update-interval，默认 86400 秒）或无缓存的规则集与 policy-path，
-    /// 成功写缓存；失败保留旧缓存。force=true 时无视间隔全部重拉（手动刷新用）。
+    /// 成功写缓存；失败保留旧缓存。update-interval=-1
+    /// 禁用自动更新：有有效缓存时跳过，无/无效缓存
+    /// 仍首次拉取。force=true 时无视间隔（含禁用项）
+    /// 全部重拉（手动刷新用）。
     /// 逐个串行下载以控制 Tunnel 扩展内存；单响应上限 8MB、超时 15 秒。
     /// 返回错误列表（空数组表示全部成功/无需刷新），错误信息不含完整 URL。
     public static func refresh(profile: Profile, force: Bool = false,
@@ -1303,7 +1440,7 @@ public enum RemoteResources {
                 errors.append("\(label)地址无效（仅支持 http/https）")
                 continue
             }
-            if !force, !isStale(urlString: target.urlString, interval: target.interval,
+            if !force, !isStale(urlString: target.urlString, interval: target.effectiveInterval,
                                 directory: directory) {
                 // 缓存内容校验防污染：新鲜但内容无效
                 // （解析不出节点/规则）仍强制重拉，
@@ -1385,7 +1522,7 @@ public enum RemoteResources {
                   scheme == "http" || scheme == "https",
                   url.host != nil else { continue }
             if isStale(urlString: target.urlString,
-                       interval: target.interval,
+                       interval: target.effectiveInterval,
                        directory: directory) {
                 return true
             }

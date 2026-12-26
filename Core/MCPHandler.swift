@@ -47,7 +47,7 @@ enum MCPHandler {
                     supported.contains($0) ? $0 : nil
                 } ?? "2025-06-18",
                 "capabilities": ["tools": ["listChanged": false]],
-                "serverInfo": ["name": "Orbit", "version": "1.0.9"],
+                "serverInfo": ["name": "Orbit", "version": "1.0.10"],
             ])
         case "ping":
             return result([:])
