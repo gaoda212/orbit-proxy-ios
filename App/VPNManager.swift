@@ -614,21 +614,21 @@ final class VPNManager: ObservableObject {
         // 等 init 的异步 load 完成再操作 manager，
         // 防竞态把 start 打在旧/未保存配置上。
         if !loaded { await load() }
+        // 启动进行中再点 = 忽略，不取消：1.0.7
+        // 预拉最长等 10 秒、界面无反馈，用户连点
+        // 被当成取消，连接永远打不开。启动本身只剩
+        // install+start（秒级），连上/连接中后点按
+        // 走 isOn 断开路径，不需要启动期取消。
+        // 必须在代次递增前返回，否则会作废在途启动。
+        if startInFlight, !isOn {
+            OrbitLog.feedback(.connection,
+                              "启动进行中，忽略重复点按")
+            return
+        }
         connectGeneration += 1
         let generation = connectGeneration
         watchdogTask?.cancel()
         watchdogTask = nil
-        // 启动等待期再点 = 取消启动：代次已递增，
-        // 在途启动在 install 返回后会自行作废；
-        // 这里只登记意图并确保系统侧也停下。
-        if startInFlight, !isOn {
-            userRequestedStop = true
-            manager?.connection.stopVPNTunnel()
-            OrbitLog.feedback(.connection,
-                              "用户在启动等待期取消连接")
-            lastError = nil
-            return
-        }
         do {
             if isOn {
                 userRequestedStop = true
@@ -646,20 +646,19 @@ final class VPNManager: ObservableObject {
                 lastError = nil
                 startInFlight = true
                 defer { startInFlight = false }
-                // 连接前预拉订阅/规则集（隧道外先
-                // 拉好，防组里无节点连上不通）；失败
-                // 只记日志不挡连接。
-                let prefetchErrors = await SharedConfig
-                    .prefetchRemoteResourcesBeforeConnect()
-                for error in prefetchErrors {
-                    OrbitLog.warn(.profile,
-                        "连接前预拉：\(error)")
-                }
-                guard generation == connectGeneration,
-                      !userRequestedStop else {
-                    OrbitLog.feedback(.connection,
-                        "预拉期间启动已被取消，不再连接")
-                    return
+                // 预拉订阅/规则集放后台，不阻塞连接：
+                // 1.0.7 在这里 await 最长 10 秒，缓存
+                // 过期时点连接毫无反应、连点又被取消，
+                // 真机表现为「打都打不开」。先按现有
+                // 缓存把隧道拉起来，预拉在后台继续，
+                // 隧道内刷新兜底；失败只记日志。
+                Task {
+                    let prefetchErrors = await SharedConfig
+                        .prefetchRemoteResourcesBeforeConnect()
+                    for error in prefetchErrors {
+                        OrbitLog.warn(.profile,
+                            "后台预拉：\(error)")
+                    }
                 }
                 try await installIfNeeded()
                 // 安装等待期间用户又点了断开（或连点
