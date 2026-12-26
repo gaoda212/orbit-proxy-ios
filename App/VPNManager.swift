@@ -231,6 +231,7 @@ final class VPNManager: ObservableObject {
                     "还没有真实节点：先在首页点「添加配置」"
                     + "或「订阅导入」加一份配置，再开启连接。"])
         }
+        let result = SurgeParser.parse(text)
         // 兜底模式下启动包是隧道唯一配置来源：超限
         // 时系统可能拒绝保存 VPN 配置，连接前明确
         // 报错，不等保存/启动静默失败。
@@ -256,7 +257,6 @@ final class VPNManager: ObservableObject {
                         + "后重试。"])
             }
         }
-        let result = SurgeParser.parse(text)
         let errors = result.issues.filter { $0.level == .error }
         OrbitLog.feedback(.connection,
             "连接自检：配置 \(result.profile.proxies.count) 节点 "
