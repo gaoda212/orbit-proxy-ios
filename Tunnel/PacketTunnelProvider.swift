@@ -24,14 +24,17 @@ import CoreFoundation
 /// - NEDNSSettings 只能填明文 DNS 服务器 IP，无法表达 DoH、Fake-IP
 ///   或域名规则。因此配置出现任一 DNS 相关键（dns-server /
 ///   encrypted-dns-server / fake-ip / fake-ip-range）时，NEDNSSettings
-///   指向虚拟 DNS 地址 10.0.0.1：系统查询包进入 TUN 后由 DNSService
+///   指向虚拟 DNS 地址 198.20.0.1：系统查询包进入 TUN 后由 DNSService
 ///   按配置处理，目的地址确定、不泄漏到 ISP 解析器。
 /// - 完全未配置 DNS 时保留旧行为：NEDNSSettings 填 8.8.8.8。注意该
 ///   查询包同样经默认路由进入 TUN、被 UDPRelay 按 53 端口拦截转发
 ///   （上游默认 8.8.8.8），所以两条路径最终都由 DNSService 处理；
 ///   区别只在 NEDNSSettings 呈现的服务器地址与拦截的确定性。
-/// - 虚拟 DNS 10.0.0.1 落在 excludedRoutes 的 10.0.0.0/8 内，故额外
-///   加一条 /32 includedRoute 把它拉回 TUN（更长前缀优先）。
+/// - 虚拟 DNS 198.20.0.1 不在 excludedRoutes 私网段内、也不等于
+///   tunnelRemoteAddress（192.0.2.1 占位），系统不会把它排除
+///   出 TUN；仍额外加 /32 includedRoute 明示纳入。旧版虚拟
+///   DNS 与 tunnelRemoteAddress 同为 10.0.0.1 被系统自动
+///   排除，DNS 全黑洞（1.0.4 修）。
 /// - Fake-IP 网段同理加 includedRoute，防止与局域网排除段重叠时
 ///   假 IP 流量绕过隧道。
 /// - 扩展进程自身的上游连接（DNS 转发、DoH、UDP 中继）天然绕过
@@ -303,15 +306,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         packetPump = pump
 
         let settings = NEPacketTunnelNetworkSettings(
-            tunnelRemoteAddress: DNSService.virtualDNSAddress)
+            tunnelRemoteAddress: DNSService.tunnelRemoteAddress)
         settings.mtu = 1500
 
         // 虚拟 IPv4 + 默认路由（占位网段，避免与常见局域网冲突请按需改）。
-        let ipv4 = NEIPv4Settings(addresses: ["10.0.0.2"], subnetMasks: ["255.255.255.0"])
+        let ipv4 = NEIPv4Settings(
+            addresses: [DNSService.tunnelInterfaceAddress],
+            subnetMasks: ["255.255.255.0"])
         var includedRoutes = [NEIPv4Route.default()]
         if dnsService.shouldUseVirtualDNSAddress {
             // 虚拟 DNS 的 /32 主机路由：压过下方 10.0.0.0/8 排除段，
-            // 保证发往 10.0.0.1:53 的查询进入 TUN 被拦截。
+            // 保证发往虚拟 DNS:53 的查询进入 TUN 被拦截。
             includedRoutes.append(NEIPv4Route(
                 destinationAddress: DNSService.virtualDNSAddress,
                 subnetMask: "255.255.255.255"))
@@ -717,6 +722,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case "logs":
             completionHandler?(
                 OrbitLog.encodedMemoryEntries())
+        case "traffic":
+            // 无 App Group 时流量记录无共享文件，
+            // 经此通道回拉（旧版无此通道，请求数恒 0）。
+            completionHandler?(
+                TrafficStore.encodedSnapshot())
         default:
             completionHandler?(nil)
         }

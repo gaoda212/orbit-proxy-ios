@@ -65,12 +65,12 @@ public enum SharedConfig {
     /// 说法，避免各写一份互相矛盾）。
     public static let fallbackLimitations =
         "受限项：运行中改配置/切策略组/切出站模式需断开"
-        + "重连才生效（无共享存储热重载）；隧道日志仅"
-        + "内存缓冲、经 provider message 回拉导出，"
-        + "隧道进程被杀后未回拉的日志丢失；小组件/"
-        + "Live Activity 流量、分享扩展导入、MITM CA "
-        + "证书导出、Tailscale 身份与状态、测速结果、"
-        + "流量统计、抓包记录、远程资源/脚本缓存均"
+        + "重连才生效（无共享存储热重载）；隧道日志与"
+        + "流量记录仅内存缓冲、经 provider message "
+        + "回拉，隧道进程被杀后未回拉的部分丢失；"
+        + "小组件/Live Activity 流量、分享扩展导入、"
+        + "MITM CA 证书导出、Tailscale 身份与状态、"
+        + "测速结果、抓包记录、远程资源/脚本缓存均"
         + "无法跨进程共享（各自进程内或默认状态）；"
         + "按需连接（On Demand）由系统拉起时用的是"
         + "上次保存 VPN 配置时的配置快照"
@@ -424,7 +424,7 @@ public enum SharedConfig {
     }
 
     /// 快照上限：每配置最新 30 个、总计 300 个、
-    /// 文本总计约 32MB。快照是历史记录，超限丢最旧，
+    /// 文本总计约 8MB。快照是历史记录，超限丢最旧，
     /// 防止多配置下内存与 UserDefaults 无限膨胀。
     public static func cappedSnapshots(
         _ snapshots: [ProfileSnapshot]) -> [ProfileSnapshot] {
@@ -438,7 +438,7 @@ public enum SharedConfig {
             let count = perProfile[snapshot.profileID] ?? 0
             guard count < 30, out.count < 300 else { continue }
             let bytes = snapshot.text.utf8.count
-            if !out.isEmpty, totalBytes + bytes > 32_000_000 {
+            if !out.isEmpty, totalBytes + bytes > 8_000_000 {
                 continue
             }
             perProfile[snapshot.profileID] = count + 1

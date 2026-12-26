@@ -51,7 +51,18 @@ final class DNSService {
 
     /// 虚拟 DNS 地址：NEDNSSettings 指向它时，查询包的目的地址即此 IP，
     /// 进入 TUN 后由 UDPRelay 拦截处理；它本身不是真实主机。
-    static let virtualDNSAddress = "10.0.0.1"
+    /// 选址铁律（1.0.4 修黑洞）：不得等于 tunnelRemoteAddress
+    /// （系统自动把隧道服务器地址排除出 TUN，查询永不进隧道），
+    /// 不得落在 excludedRoutes 私网段内（excluded 压过 included，
+    /// 长前缀反压不成立）。198.20.0.1 在 benchmarking 段，
+    /// 与 Fake-IP 198.18/16、Ponte 198.19/16 均不重叠。
+    static let virtualDNSAddress = "198.20.0.1"
+    /// TUN 接口地址（与虚拟 DNS 同 /24）。
+    static let tunnelInterfaceAddress = "198.20.0.2"
+    /// 隧道服务器占位地址：只作展示/系统排除对象，
+    /// 不承载业务。TEST-NET-1 文档段，永不与真实主机冲突，
+    /// 且与虚拟 DNS/接口地址完全分离。
+    static let tunnelRemoteAddress = "192.0.2.1"
 
     /// 热重载快照：config/[DNS Rule]/[Host]/Fake-IP/
     /// Ponte 池/DNS 脚本引擎整组原子替换（stateLock

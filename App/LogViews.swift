@@ -662,10 +662,27 @@ struct LogView: View {
             context += "\n最近连接失败：\(error)"
         }
         Task {
-            // 无 App Group 时先回拉隧道内存日志再导出，
-            // 否则导出只有 App 侧记录（容器可用时此
-            // 调用直接跳过，隧道日志已在共享文件）。
+            // 无 App Group 时先回拉隧道日志+流量再
+            // 导出（容器可用时直接跳过）。回拉后
+            // 刷新流量并重拼头部计数，旧版头部在
+            // 回拉前拼好，请求数恒为回拉前的 0。
             await vpn.fetchTunnelLogs(force: true)
+            state.refreshTraffic()
+            try? await Task.sleep(
+                nanoseconds: 300_000_000)
+            context = context.replacingOccurrences(
+                of: "请求记录：共 \(traffic.records.count)"
+                    + "，失败 \(traffic.failedCount)"
+                    + "，累计上行 "
+                    + "\(formatBytes(traffic.totals.upload))"
+                    + "，累计下行 "
+                    + "\(formatBytes(traffic.totals.download))",
+                with: "请求记录：共 "
+                    + "\(TrafficStore.loadRecords().count)"
+                    + "，累计上行 "
+                    + "\(formatBytes(TrafficStore.totals().upload))"
+                    + "，累计下行 "
+                    + "\(formatBytes(TrafficStore.totals().download))")
             let text = await Task.detached(
                 priority: .utility) {
                 OrbitLog.exportReportText(context: context)

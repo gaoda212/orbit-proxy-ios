@@ -553,9 +553,12 @@ public enum OrbitLog {
     /// 内存环编码（旧→新）：无 App Group 时隧道经
     /// provider message 把日志回传主 App 用。
     /// 条目写入时已脱敏，编码不引入新敏感内容。
-    public static func encodedMemoryEntries() -> Data? {
+    public static func encodedMemoryEntries(
+        limit: Int = 300) -> Data? {
         lock.lock()
-        let entries = memoryRing
+        // 只回传最近 limit 条：整环可达数百 KB，
+        // provider message 响应过大可能静默失败。
+        let entries = Array(memoryRing.suffix(limit))
         lock.unlock()
         return try? JSONEncoder().encode(entries)
     }

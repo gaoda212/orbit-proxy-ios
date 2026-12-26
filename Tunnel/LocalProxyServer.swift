@@ -114,9 +114,21 @@ final class LocalProxyServer {
             else { conn.cancel(); return }
             self.handle(client: conn)
         }
-        listener.stateUpdateHandler = { state in
-            if case .failed(let e) = state {
-                OrbitLog.error(.connection, "本地代理监听失败：\(e)")
+        listener.stateUpdateHandler = { [port] state in
+            switch state {
+            case .ready:
+                OrbitLog.feedback(.connection,
+                    "本地代理监听就绪 127.0.0.1:\(port)")
+            case .waiting(let e):
+                // 端口被占等等待态此前完全静默，
+                // 系统代理指向死端口无从定位。
+                OrbitLog.error(.connection,
+                    "本地代理监听等待（端口可能被占用）：\(e)")
+            case .failed(let e):
+                OrbitLog.error(.connection,
+                    "本地代理监听失败：\(e)")
+            default:
+                break
             }
         }
         listener.start(queue: queue)

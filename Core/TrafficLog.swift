@@ -612,6 +612,33 @@ public enum TrafficStore {
         pendingLock.unlock()
         guard !batch.isEmpty else { return }
         SharedFileCoordinator.withLock {
+            // 无 App Group：记录只驻进程内存（主 App 经
+            // provider message 回拉，见 encodedSnapshot），
+            // 绝不按 nil 文件重读把已累计记录清零——
+            // 旧实现每批 flush 都丢弃，请求数恒为 0。
+            if containerURL == nil {
+                var all = cachedRecords ?? []
+                all.append(contentsOf: batch.map {
+                    var r = $0
+                    // 内存模式剥 body 预览封顶占用。
+                    r.requestBodyPreview = nil
+                    r.responseBodyPreview = nil
+                    return r
+                })
+                if all.count > maxRecords {
+                    all.removeFirst(all.count - maxRecords)
+                }
+                var t = cachedTotals ?? Totals()
+                for record in batch {
+                    t.upload = Self.saturatingAdd(
+                        t.upload, record.upload)
+                    t.download = Self.saturatingAdd(
+                        t.download, record.download)
+                }
+                cachedRecords = all
+                cachedTotals = t
+                return
+            }
             let stamp = fileStamp()
             if cachedRecords == nil || stamp != cachedStamp {
                 cachedRecords = loadRecordsLocked()
@@ -683,6 +710,9 @@ public enum TrafficStore {
     /// （下次落盘按文件戳重读，记录不丢）。
     public static func releaseMemory() {
         flush()
+        // 无容器时内存是唯一副本，释放即丢记录，
+        // 只清文件戳缓存；有容器才清整表重读。
+        guard containerURL != nil else { return }
         queue.sync {
             cachedRecords = nil
             cachedTotals = nil
@@ -701,6 +731,12 @@ public enum TrafficStore {
     /// queue -> flock，不新增锁序）。
     private static func loadCachedLocked()
         -> (records: [TrafficRecord], totals: Totals) {
+        // 无容器：读进程内存（隧道自有记录 / 主 App
+        // 回拉合并的快照），不按 nil 文件返回空表。
+        if containerURL == nil {
+            return (cachedRecords ?? [],
+                    cachedTotals ?? Totals())
+        }
         let stamp = fileStamp()
         if stamp == cachedStamp,
            let records = cachedRecords,
@@ -726,6 +762,41 @@ public enum TrafficStore {
         flush()
         let t = queue.sync { loadCachedLocked().totals }
         return (t.upload, t.download)
+    }
+
+    /// 跨进程快照（无 App Group 兜底通道）：隧道把
+    /// 内存记录+累计编码回传主 App，与日志回拉同款。
+    public struct Snapshot: Codable {
+        public var records: [TrafficRecord]
+        public var upload: Int64
+        public var download: Int64
+    }
+
+    public static func encodedSnapshot() -> Data? {
+        flush()
+        let snap = queue.sync { () -> Snapshot in
+            let loaded = loadCachedLocked()
+            return Snapshot(records: loaded.records,
+                            upload: loaded.totals.upload,
+                            download: loaded.totals.download)
+        }
+        return try? JSONEncoder().encode(snap)
+    }
+
+    public static func decodeSnapshot(
+        _ data: Data) -> Snapshot? {
+        try? JSONDecoder().decode(Snapshot.self, from: data)
+    }
+
+    /// 主 App 合并隧道回拉快照（隧道为权威源，整表
+    /// 替换；仅无容器时用，容器可用走共享文件）。
+    public static func ingestRemoteSnapshot(_ snap: Snapshot) {
+        queue.sync {
+            cachedRecords = Array(
+                snap.records.suffix(maxRecords))
+            cachedTotals = Totals(upload: snap.upload,
+                                  download: snap.download)
+        }
     }
 
     public static func clear() {

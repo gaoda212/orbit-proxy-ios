@@ -251,6 +251,9 @@ struct HomeView: View {
                     // 滚动中冻结实时刷新，停稳由 onChange 补刷。
                     guard !isScrolling else { continue }
                     tick += 1
+                    // 兜底模式回拉隧道流量（10 秒节流
+                    // 在 VPNManager 内），否则首页累计恒 0。
+                    await vpn.fetchTunnelLogs()
                     state.refreshTraffic()
                     // 延迟表分钟级才变（周期测速 interval
                     // ≥60 秒）：10 秒同步一次足够，免每

@@ -115,4 +115,33 @@ final class FallbackBootstrapTests: XCTestCase {
         XCTAssertTrue(OrbitLog.decodeEntries(
             Data([0xFF])).isEmpty)
     }
+
+    /// 1.0.4：流量快照跨进程往返（无 App Group 时
+    /// 主 App 靠此通道拿到请求记录与累计，不再恒 0）。
+    func testTrafficSnapshotRoundtrip() {
+        let record = TrafficRecord(
+            host: "example.com", port: 443,
+            rule: "FINAL", policy: "DIRECT",
+            upload: 100, download: 2000)
+        let snap = TrafficStore.Snapshot(
+            records: [record], upload: 100, download: 2000)
+        let data = try? JSONEncoder().encode(snap)
+        let decoded = TrafficStore.decodeSnapshot(
+            data ?? Data())
+        XCTAssertEqual(decoded?.records.count, 1)
+        XCTAssertEqual(decoded?.records.first?.host,
+                       "example.com")
+        XCTAssertEqual(decoded?.upload, 100)
+        XCTAssertEqual(decoded?.download, 2000)
+        XCTAssertNil(TrafficStore.decodeSnapshot(
+            Data([0xFF])))
+        // 合并后本进程可读（无容器时读内存快照）。
+        if let decoded {
+            TrafficStore.ingestRemoteSnapshot(decoded)
+            XCTAssertTrue(TrafficStore.loadRecords()
+                .contains { $0.host == "example.com" })
+            XCTAssertGreaterThanOrEqual(
+                TrafficStore.totals().download, 2000)
+        }
+    }
 }

@@ -612,15 +612,60 @@ final class VPNManager: ObservableObject {
     /// 无响应时静默返回（导出仍含 App 侧日志，
     /// 不因回拉失败挡住导出）。
     func fetchTunnelLogs(force: Bool = false) async {
-        guard usingFallbackMode, isOn,
+        await fetchTunnelSnapshot(force: force)
+    }
+
+    /// 无 App Group 时经 provider message 回拉隧道
+    /// 日志+流量快照。失败必须留痕（旧版全静默，
+    /// 导出只有 App 日志、请求恒 0 无从定位）：
+    /// 门控跳过/抛错/超时/空响应都记一行。
+    func fetchTunnelSnapshot(force: Bool = false) async {
+        guard usingFallbackMode else { return }
+        guard isOn,
               let session = manager?.connection
-                as? NETunnelProviderSession else { return }
+                as? NETunnelProviderSession else {
+            if force {
+                OrbitLog.feedback(.connection,
+                    "隧道日志/流量回拉跳过：隧道未连接"
+                    + "（状态 \(statusText)），导出仅含"
+                    + " App 侧记录；保持连接再导出可带"
+                    + "隧道记录")
+            }
+            return
+        }
         if !force, let last = lastTunnelLogFetch,
            Date().timeIntervalSince(last) < 10 { return }
         lastTunnelLogFetch = Date()
-        let data: Data? = await withCheckedContinuation {
-            continuation in
-            // 回调与超时只 resume 一次。
+        if let data = await providerMessage(
+            session, "logs", force: force) {
+            let added = OrbitLog.ingestRemoteEntries(
+                OrbitLog.decodeEntries(data))
+            if added > 0 {
+                OrbitLog.feedback(.connection,
+                    "已回拉隧道日志 \(added) 条（兜底模式）")
+            } else if force {
+                OrbitLog.feedback(.connection,
+                    "隧道日志回拉完成：无新增条目")
+            }
+        }
+        if let data = await providerMessage(
+            session, "traffic", force: force),
+           let snap = TrafficStore.decodeSnapshot(data) {
+            TrafficStore.ingestRemoteSnapshot(snap)
+            if force {
+                OrbitLog.feedback(.connection,
+                    "已回拉隧道流量：请求 "
+                    + "\(snap.records.count) 条，累计上行 "
+                    + "\(snap.upload) B，下行 "
+                    + "\(snap.download) B")
+            }
+        }
+    }
+
+    private func providerMessage(
+        _ session: NETunnelProviderSession,
+        _ message: String, force: Bool) async -> Data? {
+        await withCheckedContinuation { continuation in
             let lock = NSLock()
             var resumed = false
             let resumeOnce: (Data?) -> Void = { value in
@@ -634,24 +679,35 @@ final class VPNManager: ObservableObject {
             }
             do {
                 try session.sendProviderMessage(
-                    Data("logs".utf8)) { response in
+                    Data(message.utf8)) { response in
+                    if response == nil, force {
+                        OrbitLog.feedback(.connection,
+                            "隧道 \(message) 回拉无响应数据")
+                    }
                     resumeOnce(response)
                 }
             } catch {
+                if force {
+                    OrbitLog.error(.connection,
+                        "隧道 \(message) 回拉发送失败："
+                        + error.localizedDescription)
+                }
                 resumeOnce(nil)
                 return
             }
             DispatchQueue.global(qos: .utility)
-                .asyncAfter(deadline: .now() + 3) {
+                .asyncAfter(deadline: .now() + 5) {
+                    lock.lock()
+                    let alreadyResumed = resumed
+                    lock.unlock()
+                    guard !alreadyResumed else { return }
+                    if force {
+                        OrbitLog.error(.connection,
+                            "隧道 \(message) 回拉超时（5 秒），"
+                            + "隧道进程可能卡死或内存过高")
+                    }
                     resumeOnce(nil)
                 }
-        }
-        guard let data else { return }
-        let added = OrbitLog.ingestRemoteEntries(
-            OrbitLog.decodeEntries(data))
-        if added > 0 {
-            OrbitLog.feedback(.connection,
-                "已回拉隧道日志 \(added) 条（兜底模式）")
         }
     }
 

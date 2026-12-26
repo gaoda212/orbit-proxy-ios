@@ -464,7 +464,8 @@ final class Tun2SocksBridge: @unchecked Sendable {
         // 目的为隧道自身地址（虚拟 DNS / 虚拟网关）：TCP/53 等无对应
         // 服务，直接 RST 让客户端快速回退（如 DNS 回退 UDP 拦截路径）。
         if dstString == DNSService.virtualDNSAddress
-            || dstString == "10.0.0.2" || dstString == "fd00::2" {
+            || dstString == DNSService.tunnelInterfaceAddress
+            || dstString == "fd00::2" {
             logger.log(category: "tun2socks-self",
                        "TCP 目的为隧道自身地址 \(dstString):\(dstPort)，拒绝")
             abortConnection(conn)

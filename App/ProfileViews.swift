@@ -117,6 +117,7 @@ struct ProfileView: View {
             // 快照懒载：进配置页才载入（启动不载入
             // 整表常驻，见 AppState）。
             .onAppear { state.ensureSnapshotsLoaded() }
+            .onDisappear { state.releaseSnapshotCache() }
             // 不对整表挂切换动画（长列表逐行动画是卡顿来源）。
             .navigationTitle("配置")
             .toolbar {
@@ -1739,6 +1740,7 @@ struct SnapshotListView: View {
         // 启动后快照后台载入；极快进到此页时同步补齐，
         // 不把「还没载入」误报成「暂无快照」。
         .onAppear { state.ensureSnapshotsLoaded() }
+            .onDisappear { state.releaseSnapshotCache() }
         .confirmationDialog("恢复到该快照？",
                             isPresented: Binding(
                                 get: { restoring != nil },
