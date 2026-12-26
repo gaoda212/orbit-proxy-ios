@@ -76,8 +76,10 @@ enum OrbitIntentSupport {
               !visited.contains(group.name) else { return policy }
         var visited = visited
         visited.insert(group.name)
+        let members = RuleEngine.assembledMembers(
+            of: group, profile: profile)
         func firstMember() -> String {
-            group.members.first.map {
+            members.first.map {
                 resolve(policy: $0, profile: profile,
                         selections: selections, latencies: latencies,
                         visited: visited)
@@ -118,7 +120,7 @@ enum OrbitIntentSupport {
         case .subnet:
             let member = group.conditions.first {
                 $0.key.lowercased() == "default"
-            }?.value ?? group.members.first ?? "DIRECT"
+            }?.value ?? members.first ?? "DIRECT"
             return resolve(policy: member, profile: profile,
                            selections: selections, latencies: latencies,
                            visited: visited)

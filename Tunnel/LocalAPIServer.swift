@@ -72,7 +72,10 @@ final class LocalAPIServer {
         return (key, port)
     }
 
-    func start(port: UInt16) throws {
+    /// 等监听 ready 才返回（端口被占时 waiting/
+    /// failed 不再假报「已启动」）；失败抛错由
+    /// 调用方记日志，辅助服务不拖垮隧道。
+    func start(port: UInt16) async throws {
         let params: NWParameters
         if let tlsIdentity {
             // http-api-tls：TLS 监听回环，证书为本地 CA
@@ -121,8 +124,28 @@ final class LocalAPIServer {
             }
             self.handle(conn)
         }
-        listener.start(queue: queue)
         self.listener = listener
+        do {
+            try await ListenerReadyGate.startAndWaitReady(
+                listener, queue: queue,
+                label: "本地 HTTP API 127.0.0.1:\(port) "
+            ) { state in
+                switch state {
+                case .waiting(let e):
+                    OrbitLog.error(.system,
+                        "本地 HTTP API 监听等待（端口可能被占用）：\(e)")
+                case .failed(let e):
+                    OrbitLog.error(.system,
+                        "本地 HTTP API 监听失败：\(e)")
+                default:
+                    break
+                }
+            }
+        } catch {
+            listener.cancel()
+            self.listener = nil
+            throw error
+        }
     }
 
     func stop() {

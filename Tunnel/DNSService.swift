@@ -142,6 +142,23 @@ final class DNSService {
     /// 服务器数 × 截止，配置多个服务器时注意。
     private let upstreamTCPTimeout: TimeInterval = 5
     private let dohTimeout: TimeInterval = 5
+    /// 加密 DNS 链总截止：DoH/DoH3/DoT/DoQ/TCP
+    /// 全部端点串行尝试的总预算（旧实现每端点
+    /// 各 5 秒，配 4 个端点最坏 20 秒，客户端
+    /// 早已超时重试、查询堆积）。单次尝试上限
+    /// 取剩余预算。降级回退另有同等预算封顶。
+    static let encryptedTotalDeadline: TimeInterval = 4
+    static let fallbackTotalDeadline: TimeInterval = 4
+    /// 加密链熔断：整链失败后打开熔断，窗口内
+    /// 查询直接降级不逐个烧超时；到期放行单个
+    /// 半开探针，成功闭合、失败按退避重开
+    /// （30s 起、翻倍、上限 120s）。上游配置
+    /// 指纹变化（热重载换服务器）立即重置。
+    private let breakerLock = NSLock()
+    private var breakerOpenUntil: Date?
+    private var breakerProbeInFlight = false
+    private var breakerBackoff: TimeInterval = 30
+    private var breakerFingerprint: String?
     /// DNS 响应缓存（key 含上游指纹|域名|类型，见
     /// cacheKeyPrefix；TTL 取响应最小 TTL 上限 3600s，
     /// 命中时按已存时长递减各记录 TTL）+ 统计。
@@ -296,6 +313,16 @@ final class DNSService {
         var data: Data
         var source: DNSResolutionSource
         var upstream: String
+        /// 降级结果（加密失败回退明文/system/公共
+        /// 兜底）：可用但不入响应缓存——降级答案
+        /// 可能被污染/与加密上游不一致，缓存后
+        /// 加密恢复了还继续喂旧降级答案。
+        var degraded: Bool = false
+        func markedDegraded() -> UpstreamResult {
+            var copy = self
+            copy.degraded = true
+            return copy
+        }
     }
 
     /// 上游全部失败：携带最后尝试的上游溯源，
@@ -444,6 +471,17 @@ final class DNSService {
         case .upstreamDoQ: return "DNS-DOQ"
         case nil: return "DNS"
         }
+    }
+
+    /// 同步排空待落盘记录（provider message 回拉
+    /// 前调用：不排空则最近 2 秒的记录不在快照
+    /// 里，用户刚产生解析就导出仍看不到）。
+    func flushResolutionRecordsNow() {
+        resolutionLogLock.lock()
+        let batch = pendingResolutionRecords
+        pendingResolutionRecords.removeAll()
+        resolutionLogLock.unlock()
+        DNSResolutionLog.recordBatch(batch)
     }
 
     private func scheduleResolutionLogFlush() {
@@ -855,7 +893,8 @@ final class DNSService {
                             named, options: options,
                             query: query,
                             expectedID: message.id)
-                        if !options.disableCache {
+                        if !options.disableCache,
+                           !result.degraded {
                             storeCache(
                                 key: routeKey,
                                 response: result.data,
@@ -1108,7 +1147,7 @@ final class DNSService {
                 try await queryUpstream(query: effective,
                                         expectedID: message.id)
             }
-            if !ruleOptions.disableCache {
+            if !ruleOptions.disableCache, !result.degraded {
                 storeCache(key: cacheKey, response: result.data,
                            query: query,
                            generation: cacheGen,
@@ -1531,9 +1570,11 @@ final class DNSService {
             "DNS 上游全部失败（\(reason)），兜底公共 DNS "
             + "223.5.5.5/8.8.8 明文查询防黑洞；"
             + "请检查 dns-server/encrypted-dns-server 配置")
-        return try await queryPlainWithTCFallback(
+        let result = try await queryPlainWithTCFallback(
             servers: Self.publicFallbackServers,
-            query: query, expectedID: expectedID)
+            query: query, expectedID: expectedID,
+            totalDeadline: Self.fallbackTotalDeadline)
+        return result.markedDegraded()
     }
 
     /// 隧道启动真实 DNS 自检：走完整 handle 路径
@@ -1564,6 +1605,85 @@ final class DNSService {
                 + "DoH=\(config.dohURLs.map { $0.host ?? "?" }) "
                 + "system=\(config.useSystemServers)")
         }
+    }
+
+    /// 带截止的竞速执行：到期先返回超时错误，
+    /// 迟到结果丢弃（底层调用自带超时收尾，
+    /// 不靠 TaskGroup 等不可取消的阻塞调用）。
+    private func withDeadline<T: Sendable>(
+        _ seconds: TimeInterval, label: String,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        guard seconds > 0 else {
+            throw DNSError.timeout("\(label)总截止已耗尽")
+        }
+        return try await withCheckedThrowingContinuation {
+            (cont: CheckedContinuation<T, Error>) in
+            let once = OnceContinuation(cont)
+            Task {
+                do {
+                    once.resume(returning: try await operation())
+                } catch {
+                    once.resume(throwing: error)
+                }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds:
+                    UInt64(seconds * 1_000_000_000))
+                once.resume(throwing: DNSError.timeout(
+                    "\(label)超过总截止 "
+                    + "\(String(format: "%.1f", seconds)) 秒"))
+            }
+        }
+    }
+
+    /// 熔断门控：true = 本查询可走加密链
+    /// （闭合，或半开探针名额被本查询占用）。
+    private func encryptedBreakerAllowsAttempt() -> Bool {
+        breakerLock.lock()
+        defer { breakerLock.unlock() }
+        let fingerprint = cacheKeyPrefix
+        if breakerFingerprint != fingerprint {
+            breakerFingerprint = fingerprint
+            breakerOpenUntil = nil
+            breakerProbeInFlight = false
+            breakerBackoff = 30
+        }
+        guard let openUntil = breakerOpenUntil else {
+            return true
+        }
+        if Date() < openUntil { return false }
+        if breakerProbeInFlight { return false }
+        breakerProbeInFlight = true
+        return true
+    }
+
+    private func recordEncryptedSuccess() {
+        breakerLock.lock()
+        let wasOpen = breakerOpenUntil != nil
+        breakerOpenUntil = nil
+        breakerProbeInFlight = false
+        breakerBackoff = 30
+        breakerLock.unlock()
+        if wasOpen {
+            OrbitLog.feedback(.dns,
+                "加密 DNS 熔断探针成功，恢复加密上游")
+        }
+    }
+
+    private func recordEncryptedFailure() {
+        breakerLock.lock()
+        let backoff = breakerBackoff
+        breakerOpenUntil = Date()
+            .addingTimeInterval(backoff)
+        breakerProbeInFlight = false
+        breakerBackoff = min(backoff * 2, 120)
+        breakerLock.unlock()
+        OrbitLog.warnOnce(
+            "dns-encrypted-breaker-open", .dns,
+            "加密 DNS 整链失败，熔断 \(Int(backoff)) 秒："
+            + "窗口内直接降级明文/兜底，不再逐查询"
+            + "烧加密超时；到期自动探针恢复")
     }
 
     private func queryUpstream(query: Data, expectedID: UInt16,
@@ -1711,119 +1831,233 @@ final class DNSService {
             || !config.dotEndpoints.isEmpty
             || !config.doqEndpoints.isEmpty
             || !config.tcpServers.isEmpty {
-            // 加密上游链式尝试 DoH -> DoH3 -> DoT -> DoQ
-            // （tcp:// 为手册明文 TCP 形式，排最后），
-            // 全部失败才抛错；不降级到未配置的明文。
+            // 加密上游链式尝试 DoH -> DoH3 -> DoT
+            // -> DoQ（tcp:// 为手册明文 TCP 形式，
+            // 排最后），整链共享总截止；熔断打开时
+            // 跳过整链直接降级。全部失败/熔断才
+            // 回退明文 dns-server，再失败落公共兜底
+            // （降级结果标记 degraded 不入缓存）。
             var lastError: Error?
             var lastAttempt: (source: DNSResolutionSource,
                               upstream: String)?
-            for url in config.dohURLs {
-                let upstream = Self.upstreamDescription(
-                    host: url.host ?? "?", port: url.port)
-                lastAttempt = (.upstreamDoH, upstream)
-                do {
-                    return UpstreamResult(
-                        data: try await queryDoH(
-                            url: url, query: query,
-                            expectedID: expectedID,
-                            skipCertVerification: config
-                                .encryptedSkipCertVerification),
-                        source: .upstreamDoH, upstream: upstream)
-                } catch {
-                    lastError = error
-                    rateLogger.log(
-                        category: "dns-doh-fail", level: .warn,
-                        orbitCategory: .dns,
-                        "DoH \(url.host ?? "?") 失败：\(error)，尝试下一个")
+            let hasEncrypted = !config.dohURLs.isEmpty
+                || !config.doh3Endpoints.isEmpty
+                || !config.dotEndpoints.isEmpty
+                || !config.doqEndpoints.isEmpty
+            let attemptEncrypted = !hasEncrypted
+                || encryptedBreakerAllowsAttempt()
+            if attemptEncrypted {
+                let deadline = Date().addingTimeInterval(
+                    Self.encryptedTotalDeadline)
+                func remaining() -> TimeInterval {
+                    deadline.timeIntervalSinceNow
                 }
-            }
-            for endpoint in config.doh3Endpoints {
-                let upstream = Self.upstreamDescription(
-                    host: endpoint.host, port: endpoint.port)
-                lastAttempt = (.upstreamDoH, upstream)
-                do {
-                    return UpstreamResult(
-                        data: try await RustDNS.queryDoH3(
-                            host: endpoint.host, port: endpoint.port,
-                            path: endpoint.path, query: query,
-                            expectedID: expectedID),
-                        source: .upstreamDoH, upstream: upstream)
-                } catch {
-                    lastError = error
-                    rateLogger.log(
-                        category: "dns-doh3-fail", level: .warn,
-                        orbitCategory: .dns,
-                        "DoH3 \(endpoint.host) 失败：\(error)，尝试下一个")
+                // 每端点尝试封顶剩余总预算；预算耗尽
+                // 后续端点不再尝试（记截止错误）。
+                func attempt(
+                    _ label: String,
+                    _ operation: @escaping @Sendable ()
+                        async throws -> Data
+                ) async throws -> Data {
+                    try await withDeadline(
+                        remaining(), label: label,
+                        operation: operation)
                 }
-            }
-            for endpoint in config.dotEndpoints {
-                let upstream = Self.upstreamDescription(
-                    host: endpoint.host, port: endpoint.port)
-                lastAttempt = (.upstreamDoT, upstream)
-                do {
-                    return UpstreamResult(
-                        data: try await queryDoT(
-                            host: endpoint.host,
-                            port: endpoint.port, query: query,
-                            expectedID: expectedID,
-                            skipCertVerification: config
-                                .encryptedSkipCertVerification),
-                        source: .upstreamDoT, upstream: upstream)
-                } catch {
-                    lastError = error
-                    rateLogger.log(
-                        category: "dns-dot-fail", level: .warn,
-                        orbitCategory: .dns,
-                        "DoT \(endpoint.host) 失败：\(error)，尝试下一个")
+                for url in config.dohURLs {
+                    let upstream = Self.upstreamDescription(
+                        host: url.host ?? "?", port: url.port)
+                    lastAttempt = (.upstreamDoH, upstream)
+                    do {
+                        let data = try await attempt(
+                            "DoH \(url.host ?? "?")"
+                        ) { [self] in
+                            try await queryDoH(
+                                url: url, query: query,
+                                expectedID: expectedID,
+                                skipCertVerification: config
+                                    .encryptedSkipCertVerification)
+                        }
+                        if hasEncrypted {
+                            recordEncryptedSuccess()
+                        }
+                        return UpstreamResult(
+                            data: data,
+                            source: .upstreamDoH,
+                            upstream: upstream)
+                    } catch {
+                        lastError = error
+                        rateLogger.log(
+                            category: "dns-doh-fail",
+                            level: .warn, orbitCategory: .dns,
+                            "DoH \(url.host ?? "?") 失败：\(error)，尝试下一个")
+                    }
+                    if remaining() <= 0 { break }
                 }
-            }
-            for endpoint in config.doqEndpoints {
-                let upstream = Self.upstreamDescription(
-                    host: endpoint.host, port: endpoint.port)
-                lastAttempt = (.upstreamDoQ, upstream)
-                do {
-                    return UpstreamResult(
-                        data: try await RustDNS.queryDoQ(
-                            host: endpoint.host, port: endpoint.port,
-                            query: query, expectedID: expectedID),
-                        source: .upstreamDoQ, upstream: upstream)
-                } catch {
-                    lastError = error
-                    rateLogger.log(
-                        category: "dns-doq-fail", level: .warn,
-                        orbitCategory: .dns,
-                        "DoQ \(endpoint.host) 失败：\(error)，尝试下一个")
+                if remaining() > 0 {
+                    for endpoint in config.doh3Endpoints {
+                        let upstream = Self
+                            .upstreamDescription(
+                                host: endpoint.host,
+                                port: endpoint.port)
+                        lastAttempt = (.upstreamDoH, upstream)
+                        do {
+                            let data = try await attempt(
+                                "DoH3 \(endpoint.host)"
+                            ) {
+                                try await RustDNS.queryDoH3(
+                                    host: endpoint.host,
+                                    port: endpoint.port,
+                                    path: endpoint.path,
+                                    query: query,
+                                    expectedID: expectedID)
+                            }
+                            recordEncryptedSuccess()
+                            return UpstreamResult(
+                                data: data,
+                                source: .upstreamDoH,
+                                upstream: upstream)
+                        } catch {
+                            lastError = error
+                            rateLogger.log(
+                                category: "dns-doh3-fail",
+                                level: .warn,
+                                orbitCategory: .dns,
+                                "DoH3 \(endpoint.host) 失败：\(error)，尝试下一个")
+                        }
+                        if remaining() <= 0 { break }
+                    }
                 }
-            }
-            for server in config.tcpServers {
-                let upstream = Self.upstreamDescription(
-                    host: server.host, port: Int(server.port))
-                lastAttempt = (.upstreamPlain, upstream)
-                do {
-                    return UpstreamResult(
-                        data: try await queryTCP(
-                            server: server, query: query,
-                            expectedID: expectedID),
-                        source: .upstreamPlain, upstream: upstream)
-                } catch {
-                    lastError = error
-                    rateLogger.log(
-                        category: "dns-tcp-fail", level: .warn,
-                        orbitCategory: .dns,
-                        "DNS-TCP \(server.host) 失败：\(error)，尝试下一个")
+                if remaining() > 0 {
+                    for endpoint in config.dotEndpoints {
+                        let upstream = Self
+                            .upstreamDescription(
+                                host: endpoint.host,
+                                port: endpoint.port)
+                        lastAttempt = (.upstreamDoT, upstream)
+                        do {
+                            let data = try await attempt(
+                                "DoT \(endpoint.host)"
+                            ) { [self] in
+                                try await queryDoT(
+                                    host: endpoint.host,
+                                    port: endpoint.port,
+                                    query: query,
+                                    expectedID: expectedID,
+                                    skipCertVerification: config
+                                        .encryptedSkipCertVerification)
+                            }
+                            recordEncryptedSuccess()
+                            return UpstreamResult(
+                                data: data,
+                                source: .upstreamDoT,
+                                upstream: upstream)
+                        } catch {
+                            lastError = error
+                            rateLogger.log(
+                                category: "dns-dot-fail",
+                                level: .warn,
+                                orbitCategory: .dns,
+                                "DoT \(endpoint.host) 失败：\(error)，尝试下一个")
+                        }
+                        if remaining() <= 0 { break }
+                    }
                 }
+                if remaining() > 0 {
+                    for endpoint in config.doqEndpoints {
+                        let upstream = Self
+                            .upstreamDescription(
+                                host: endpoint.host,
+                                port: endpoint.port)
+                        lastAttempt = (.upstreamDoQ, upstream)
+                        do {
+                            let data = try await attempt(
+                                "DoQ \(endpoint.host)"
+                            ) {
+                                try await RustDNS.queryDoQ(
+                                    host: endpoint.host,
+                                    port: endpoint.port,
+                                    query: query,
+                                    expectedID: expectedID)
+                            }
+                            recordEncryptedSuccess()
+                            return UpstreamResult(
+                                data: data,
+                                source: .upstreamDoQ,
+                                upstream: upstream)
+                        } catch {
+                            lastError = error
+                            rateLogger.log(
+                                category: "dns-doq-fail",
+                                level: .warn,
+                                orbitCategory: .dns,
+                                "DoQ \(endpoint.host) 失败：\(error)，尝试下一个")
+                        }
+                        if remaining() <= 0 { break }
+                    }
+                }
+                if remaining() > 0 {
+                    for server in config.tcpServers {
+                        let upstream = Self
+                            .upstreamDescription(
+                                host: server.host,
+                                port: Int(server.port))
+                        lastAttempt = (.upstreamPlain, upstream)
+                        do {
+                            let data = try await attempt(
+                                "DNS-TCP \(server.host)"
+                            ) { [self] in
+                                try await queryTCP(
+                                    server: server,
+                                    query: query,
+                                    expectedID: expectedID)
+                            }
+                            if hasEncrypted {
+                                recordEncryptedSuccess()
+                            }
+                            return UpstreamResult(
+                                data: data,
+                                source: .upstreamPlain,
+                                upstream: upstream)
+                        } catch {
+                            lastError = error
+                            rateLogger.log(
+                                category: "dns-tcp-fail",
+                                level: .warn,
+                                orbitCategory: .dns,
+                                "DNS-TCP \(server.host) 失败：\(error)，尝试下一个")
+                        }
+                        if remaining() <= 0 { break }
+                    }
+                }
+                if hasEncrypted {
+                    recordEncryptedFailure()
+                }
+            } else {
+                rateLogger.log(
+                    category: "dns-encrypted-breaker-skip",
+                    level: .warn, orbitCategory: .dns,
+                    "加密 DNS 熔断中，本查询直接降级"
+                    + "（不烧加密超时）")
+                lastError = DNSError.timeout(
+                    "加密 DNS 熔断中")
             }
-            // 加密链全部失败：回退明文 dns-server，
-            // 再失败落公共兜底（见文件头取舍说明）。
+            _ = lastAttempt
+            // 加密链全部失败/熔断：回退明文
+            // dns-server（总截止封顶、标记降级
+            // 不入缓存），再失败落公共兜底。
             if !config.servers.isEmpty {
                 OrbitLog.warnOnce(
                     "dns-encrypted-fallback-plain", .dns,
                     "加密 DNS 全部失败，回退明文 dns-server "
                     + "\(config.servers.map { $0.host })")
                 do {
-                    return try await queryPlainWithTCFallback(
-                        servers: config.servers, query: query,
-                        expectedID: expectedID)
+                    let result = try await queryPlainWithTCFallback(
+                        servers: config.servers,
+                        query: query,
+                        expectedID: expectedID,
+                        totalDeadline:
+                            Self.fallbackTotalDeadline)
+                    return result.markedDegraded()
                 } catch {
                     return try await queryPublicFallback(
                         query: query, expectedID: expectedID,
@@ -1832,7 +2066,13 @@ final class DNSService {
             }
             if config.useSystemServers {
                 do {
-                    return try await querySystem(query: query)
+                    let result = try await withDeadline(
+                        Self.fallbackTotalDeadline,
+                        label: "system DNS 降级"
+                    ) { [self] in
+                        try await querySystem(query: query)
+                    }
+                    return result.markedDegraded()
                 } catch {
                     return try await queryPublicFallback(
                         query: query, expectedID: expectedID,
@@ -1841,7 +2081,8 @@ final class DNSService {
             }
             return try await queryPublicFallback(
                 query: query, expectedID: expectedID,
-                reason: "加密 DNS 全部失败且无明文上游")
+                reason: "加密 DNS 全部失败且无明文上游"
+                    + (lastError.map { "（\($0)）" } ?? ""))
         }
         // dns-server=system：用 getaddrinfo 系统解析
         // （扩展进程绕过自身隧道），不因 servers 为空
@@ -1869,11 +2110,12 @@ final class DNSService {
         do {
             return try await queryPlainWithTCFallback(
                 servers: servers, query: query,
-                expectedID: expectedID)
+                expectedID: expectedID, totalDeadline: 6)
         } catch {
             if config.useSystemServers {
                 do {
                     return try await querySystem(query: query)
+                        .markedDegraded()
                 } catch {
                     return try await queryPublicFallback(
                         query: query, expectedID: expectedID,
@@ -1928,20 +2170,41 @@ final class DNSService {
 
     /// 明文 UDP 逐个尝试，TC 截断时同服务器 TCP 重查；
     /// 全部 TCP 失败但有截断响应时把截断响应交回客户端。
-    private func queryPlainWithTCFallback(servers: [DNSServerEndpoint],
-                                          query: Data,
-                                          expectedID: UInt16)
+    /// 明文上游串行尝试；totalDeadline 非 nil 时
+    /// 全部服务器共享总预算（旧实现每台 UDP
+    /// 重发策略各 6 秒，多台串行最坏几十秒）。
+    private func queryPlainWithTCFallback(
+        servers: [DNSServerEndpoint],
+        query: Data, expectedID: UInt16,
+        totalDeadline: TimeInterval? = nil)
         async throws -> UpstreamResult {
+        let deadline = totalDeadline.map {
+            Date().addingTimeInterval($0)
+        }
+        func remaining() -> TimeInterval {
+            deadline?.timeIntervalSinceNow ?? .infinity
+        }
         var lastError: Error?
         var lastServer: DNSServerEndpoint?
         var truncatedFallback: UpstreamResult?
         for server in servers {
+            if remaining() <= 0 {
+                lastError = DNSError.timeout(
+                    "明文 DNS 总截止已耗尽")
+                break
+            }
             lastServer = server
             let upstream = Self.upstreamDescription(
                 host: server.host, port: Int(server.port))
             do {
-                let response = try await queryUDP(
-                    server: server, query: query, expectedID: expectedID)
+                let response = try await withDeadline(
+                    min(remaining(), 6),
+                    label: "明文 DNS \(server.host)"
+                ) { [self] in
+                    try await queryUDP(
+                        server: server, query: query,
+                        expectedID: expectedID)
+                }
                 guard DNSPacket.isTruncated(response) else {
                     return UpstreamResult(data: response,
                                           source: .upstreamPlain,
@@ -1954,10 +2217,16 @@ final class DNSService {
                     data: response, source: .upstreamPlain,
                     upstream: upstream)
                 do {
-                    return UpstreamResult(
-                        data: try await queryTCP(
+                    let data = try await withDeadline(
+                        min(remaining(), upstreamTCPTimeout),
+                        label: "DNS-TCP \(server.host)"
+                    ) { [self] in
+                        try await queryTCP(
                             server: server, query: query,
-                            expectedID: expectedID),
+                            expectedID: expectedID)
+                    }
+                    return UpstreamResult(
+                        data: data,
                         source: .upstreamPlain, upstream: upstream)
                 } catch {
                     lastError = error
@@ -2267,6 +2536,8 @@ final class DNSService {
                 // 预取不是客户端应答，不记解析记录。
                 let result = try await self.queryUpstream(
                     query: refreshQuery, expectedID: expectedID)
+                // 降级结果不刷新缓存（保留旧加密答案）。
+                guard !result.degraded else { return }
                 self.storeCache(key: key, response: result.data,
                                 query: refreshQuery,
                                 generation: generation,

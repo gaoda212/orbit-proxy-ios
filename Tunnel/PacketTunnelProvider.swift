@@ -50,25 +50,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     static let localProxyPort: UInt16 = 6152
 
-    /// CIDR 列表 -> NEIPv4Route（tun-included/excluded-routes）。
+    /// CIDR 列表 -> NEIPv4Route（tun-included/
+    /// excluded-routes；解析归一化见
+    /// Core/TunnelRoutes.swift，可单测）。
     static func parseRoutes(_ raw: String?) -> [NEIPv4Route] {
-        guard let raw else { return [] }
-        return raw.split(separator: ",").compactMap { item in
-            let token = item.trimmingCharacters(in: .whitespaces)
-            let parts = token.split(separator: "/")
-            guard parts.count == 2, let prefix = Int(parts[1]),
-                  (0...32).contains(prefix),
-                  RuleEngine.ipv4(String(parts[0])) != nil
-            else { return nil }
-            let maskValue: UInt32 = prefix == 0
-                ? 0 : UInt32.max << (32 - prefix)
-            let mask = [24, 16, 8, 0].map {
-                String((maskValue >> $0) & 0xFF)
-            }.joined(separator: ".")
-            return NEIPv4Route(
-                destinationAddress: String(parts[0]),
-                subnetMask: mask)
+        IPv4RouteSpec.parseList(raw).map {
+            NEIPv4Route(destinationAddress: $0.networkString,
+                        subnetMask: $0.maskString)
         }
+    }
+
+    /// 路由是否覆盖某地址（防用户 excluded 路由
+    /// 把虚拟 DNS 排除出 TUN 造成 DNS 黑洞）。
+    static func route(_ route: NEIPv4Route,
+                      covers address: String) -> Bool {
+        guard let network = RuleEngine.ipv4(
+                route.destinationAddress),
+              let mask = RuleEngine.ipv4(
+                route.destinationSubnetMask),
+              let target = RuleEngine.ipv4(address)
+        else { return false }
+        return target & mask == network & mask
     }
     private var proxyServer: LocalProxyServer?
     private var localAPIServer: LocalAPIServer?
@@ -273,11 +275,42 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         // 先登记再启动：启动抛错时统一清理能停到它。
         proxyServer = server
+        // 本地代理/Wi-Fi/SOCKS5 监听 ready 门控是
+        // 异步的：剩余启动在 Task 里继续，门控失败
+        // finish(error) 回传系统，不假装已连接。
+        Task { [weak self] in
+            guard let self else {
+                finish(NSError(domain: "OrbitTunnel", code: 3,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "隧道启动中扩展已被系统回收"]))
+                return
+            }
+            await self.continueStart(
+                engine: engine, server: server, finish: finish)
+        }
+    }
+
+    /// 启动后半程：监听门控（本地代理/Wi-Fi/
+    /// SOCKS5 任一未 ready 即清理 + finish(error)）
+    /// → 网络设置 → finish。SOCKS5 此前在隧道已
+    /// 报成功后才起、失败静默，用户开 Wi-Fi 访问
+    /// 却连不上无从定位，故与本地代理同门控。
+    private func continueStart(
+        engine: RuleEngine, server: LocalProxyServer,
+        finish: @escaping (Error?) -> Void) async {
         do {
-            try server.start(port: Self.localProxyPort)
+            try await server.start(port: Self.localProxyPort)
         } catch {
             // 启动失败统一清理已启动组件/任务/监听，
             // 不留半启动状态（内存监控、通知观察等）。
+            cleanupAfterStartFailure()
+            finish(error); return
+        }
+        let socks5 = Socks5Server(engine: engine)
+        socks5Server = socks5
+        do {
+            try await socks5.startIfEnabled()
+        } catch {
             cleanupAfterStartFailure()
             finish(error); return
         }
@@ -349,17 +382,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             includedRoutes.append(route)
         }
         ipv4.includedRoutes = includedRoutes
-        // 本地代理与局域网直连，避免回环。
+        // 本地代理与局域网直连，避免回环。链路本地
+        // 169.254/16、CGNAT 100.64/10（Tailscale 等
+        // 100.x 直连不进 TUN）、组播 224/4、广播
+        // 255.255.255.255 同样不进 TUN：这些流量进
+        // TUN 只会被丢弃/误分流，还弄坏局域网发现
+        // 与组播应用。
         var excludedRoutes = [
             NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
             NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
             NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
             NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+            NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
+            NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0"),
+            NEIPv4Route(destinationAddress: "224.0.0.0", subnetMask: "240.0.0.0"),
+            NEIPv4Route(destinationAddress: "255.255.255.255", subnetMask: "255.255.255.255"),
         ]
         // [General] tun-excluded-routes：绕过 TUN 的网段。
-        excludedRoutes += Self.parseRoutes(
-            engine.profile.general["tun-excluded-routes"])
-        ipv4.excludedRoutes = excludedRoutes
+        // 防排除虚拟 DNS/隧道接口地址：用户写
+        // 198.20.0.0/24、198.0.0.0/8 甚至 0.0.0.0/0
+        // 时虚拟 DNS 被排除出 TUN，DNS 全黑洞且
+        // 日志看不出原因；覆盖保护地址的用户路由
+        // 整条丢弃并明示（其余排除项不受影响）。
+        let protectedAddresses = [
+            DNSService.virtualDNSAddress,
+            DNSService.tunnelInterfaceAddress,
+        ]
+        for route in Self.parseRoutes(
+            engine.profile.general["tun-excluded-routes"]) {
+            if let hit = protectedAddresses.first(where: {
+                Self.route(route, covers: $0)
+            }) {
+                OrbitLog.warn(.system,
+                    "tun-excluded-routes 的 "
+                    + "\(route.destinationAddress)/"
+                    + "\(route.destinationSubnetMask) 覆盖"
+                    + "保护地址 \(hit)（虚拟 DNS/隧道接口），"
+                    + "已忽略该条以防 DNS 黑洞")
+                continue
+            }
+            excludedRoutes.append(route)
+        }
+        // 默认段与用户段归一后可能重复，去重保序。
+        var seenRoutes: Set<String> = []
+        ipv4.excludedRoutes = excludedRoutes.filter {
+            seenRoutes.insert(
+                "\($0.destinationAddress)/"
+                + "\($0.destinationSubnetMask)").inserted
+        }
         settings.ipv4Settings = ipv4
 
         // IPv6 防泄漏（可选，[General] ipv6 = true）：v6 默认路由进
@@ -466,7 +536,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     "隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
                 MemoryGuard.logFootprint(context: "隧道连接后")
                 pump.start()
-                // 辅助服务（SOCKS5/MTProto/HTTP API/RPC/
+                // 辅助服务（MTProto/HTTP API/RPC/
                 // MITM CA）等网络设置成功后再起：它们不
                 // 决定隧道能否建立，放在 completion 前
                 // 只会抬高启动内存峰值与超时风险，失败
@@ -494,9 +564,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startAuxiliaryServers(
         engine: RuleEngine, server: LocalProxyServer) {
         server.prepareMITMCAIfNeeded()
-        let socks5 = Socks5Server(engine: engine)
-        socks5.startIfEnabled()
-        socks5Server = socks5
         // [MTProto] 内置服务端：本机 Telegram 客户端连入，
         // 经规则决策转发到 DC（PROTOCOL,MTProto 可命中）。
         let mtproto = MTProtoServer(engine: engine)
@@ -530,16 +597,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let apiServer = LocalAPIServer(
                     profile: engine.profile, ruleEngine: engine,
                     key: api.key, tlsIdentity: tlsIdentity)
-                do {
-                    try apiServer.start(port: api.port)
-                    localAPIServer = apiServer
-                    OrbitLog.info(.system,
-                        "本地 HTTP API 已启动 "
-                        + "\(apiServer.usesTLS ? "https" : "http")"
-                        + "://127.0.0.1:\(api.port)")
-                } catch {
-                    OrbitLog.error(.system,
-                        "本地 HTTP API 启动失败：\(error)")
+                localAPIServer = apiServer
+                // ready 门控异步等：就绪才记「已启动」，
+                // 端口被占记失败原因（辅助服务不拖垮
+                // 已建立的隧道）。
+                Task { [weak self] in
+                    do {
+                        try await apiServer.start(port: api.port)
+                        OrbitLog.info(.system,
+                            "本地 HTTP API 已启动 "
+                            + "\(apiServer.usesTLS ? "https" : "http")"
+                            + "://127.0.0.1:\(api.port)")
+                    } catch {
+                        OrbitLog.error(.system,
+                            "本地 HTTP API 启动失败：\(error)")
+                        if self?.localAPIServer === apiServer {
+                            self?.localAPIServer = nil
+                        }
+                    }
                 }
             }
         } else if engine.profile.general["http-api"] != nil {
@@ -727,6 +802,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // 经此通道回拉（旧版无此通道，请求数恒 0）。
             completionHandler?(
                 TrafficStore.encodedSnapshot())
+        case "dns":
+            // 无 App Group 时 DNS 解析记录同样无
+            // 共享存储，经此通道回拉（先排空待
+            // 落盘缓冲，最新记录不漏）。
+            dnsService?.flushResolutionRecordsNow()
+            completionHandler?(
+                DNSResolutionLog.encodedSnapshot())
         default:
             completionHandler?(nil)
         }

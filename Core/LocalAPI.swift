@@ -282,7 +282,8 @@ public enum LocalAPI {
                 return .init(status: 200, json: [
                     "name": group.name,
                     "type": group.kind.rawValue,
-                    "members": group.members,
+                    "members": RuleEngine.assembledMembers(
+                        of: group, profile: profile),
                     "decision": ruleEngine?.resolve(
                         policy: name, depth: 0).name ?? NSNull(),
                 ])
@@ -344,11 +345,13 @@ public enum LocalAPI {
             var groups: [String: Any] = [:]
             let selections = SharedConfig.loadSelections()
             for group in profile.groups {
+                let members = RuleEngine.assembledMembers(
+                    of: group, profile: profile)
                 groups[group.name] = [
                     "type": group.kind.rawValue,
-                    "members": group.members,
+                    "members": members,
                     "selected": selections[group.name]
-                        ?? group.selected ?? group.members.first ?? "",
+                        ?? group.selected ?? members.first ?? "",
                 ] as [String: Any]
             }
             return .init(status: 200, json: groups)
@@ -362,7 +365,9 @@ public enum LocalAPI {
             return .init(status: 200, json: [
                 "group_name": groupName,
                 "policy": selections[groupName] ?? group.selected
-                    ?? group.members.first ?? "",
+                    ?? RuleEngine.assembledMembers(
+                        of: group, profile: profile).first
+                    ?? "",
             ])
         case ("POST", "/v1/policy_groups/select"):
             guard let groupName = body["group_name"] as? String,
@@ -370,7 +375,9 @@ public enum LocalAPI {
                   let group = profile.group(named: groupName),
                   // 手册 select 只能选组内成员（旧实现任意
                   // 节点名都接受，存下引擎永不命中的选择）。
-                  group.members.contains(policy) else {
+                  RuleEngine.assembledMembers(
+                      of: group, profile: profile)
+                      .contains(policy) else {
                 return .init(status: 400,
                              json: ["error": "group_name/policy 无效"])
             }
@@ -389,7 +396,8 @@ public enum LocalAPI {
             var results: [String: Any] = [:]
             for group in profile.groups {
                 var members: [String: Any] = [:]
-                for member in group.members {
+                for member in RuleEngine.assembledMembers(
+                    of: group, profile: profile) {
                     members[member] = latencies[member] ?? NSNull()
                 }
                 results[group.name] = members
@@ -408,7 +416,8 @@ public enum LocalAPI {
             }
             let latencies = LatencyTester.loadLatencies()
             return .init(status: 200, json: [
-                "available": group.members.filter {
+                "available": RuleEngine.assembledMembers(
+                    of: group, profile: profile).filter {
                     latencies[$0] != nil
                 },
             ])

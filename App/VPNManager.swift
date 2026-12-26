@@ -616,7 +616,7 @@ final class VPNManager: ObservableObject {
     }
 
     /// 无 App Group 时经 provider message 回拉隧道
-    /// 日志+流量快照。失败必须留痕（旧版全静默，
+    /// 日志+流量+DNS 记录快照。失败必须留痕（旧版全静默，
     /// 导出只有 App 日志、请求恒 0 无从定位）：
     /// 门控跳过/抛错/超时/空响应都记一行。
     func fetchTunnelSnapshot(force: Bool = false) async {
@@ -659,6 +659,22 @@ final class VPNManager: ObservableObject {
                     + "\(snap.upload) B，下行 "
                     + "\(snap.download) B")
             }
+        }
+        if let data = await providerMessage(
+            session, "dns", force: force),
+           let records = DNSResolutionLog
+            .decodeSnapshot(data) {
+            let added = DNSResolutionLog
+                .ingestRemote(records)
+            if force {
+                OrbitLog.feedback(.connection,
+                    "已回拉隧道 DNS 记录 \(records.count) 条"
+                    + "（新增 \(added) 条，兜底模式）")
+            }
+        } else if force {
+            OrbitLog.feedback(.connection,
+                "隧道 DNS 记录回拉无数据（隧道可能为"
+                + "旧版本或尚无解析记录）")
         }
     }
 

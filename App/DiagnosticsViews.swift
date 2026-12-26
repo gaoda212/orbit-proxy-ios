@@ -218,6 +218,10 @@ struct DiagnosticsView: View {
         heavyInFlight = true
         let profile = state.profile
         Task {
+            // 兜底模式先回拉隧道日志/流量/DNS 记录
+            // （10 秒节流在 VPNManager 内），否则
+            // DNS 记录恒空。
+            await vpn.fetchTunnelSnapshot()
             let loaded = await Task.detached(priority: .utility) {
                 let logs = OrbitLog.loadEntries(limit: 500)
                 let records = DNSResolutionLog.load()

@@ -111,6 +111,14 @@ struct ContentView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication
+                .didReceiveMemoryWarningNotification)) { _ in
+            // 内存警告：释放非当前 Tab 的视图层级
+            // （含各页派生/过滤缓存 @State），
+            // 下次切过去重建；当前页不动不打断操作。
+            visitedSections = [selection ?? .home]
+        }
+        .onReceive(NotificationCenter.default.publisher(
             for: .orbitSelectProxyTab)) { _ in
             selection = .proxy
         }
@@ -281,10 +289,13 @@ struct ContentView: View {
                 ? 1
                 : (1 + 0.10 * (isPressing ? 1 : 0) + 0.55 * stretch)
                     * (1 - squeeze)
+            // 高度钳制 1.23：52×1.23≈64 = 栏体高，
+            // 按下+拉伸+边缘挤压叠满时旧公式达
+            // 1.394（72.5pt）探出栏体上下缘溢出。
             let heightFactor = reduceMotion
                 ? 1
-                : 1 + 0.14 * (isPressing ? 1 : 0) + 0.10 * stretch
-                    + squeeze * 0.7
+                : min(1.23, 1 + 0.14 * (isPressing ? 1 : 0)
+                    + 0.10 * stretch + squeeze * 0.7)
             let width = min(itemWidth * widthFactor, totalWidth)
             let height = itemHeight * heightFactor
             // 横向钳制：拉长后的透镜不溢出栏体两端
@@ -373,9 +384,12 @@ struct ContentView: View {
         }
 
         /// 手指 x → 透镜连续位置；两端橡皮筋阻尼。
+        /// 手势挂在 padding(6) 之后，location 含
+        /// 左侧 6pt 内边距，换算前先减 6 对齐
+        /// 内宽坐标（旧实现透镜恒偏右 6pt）。
         private func position(forX x: CGFloat, step: CGFloat,
                               itemWidth: CGFloat) -> CGFloat {
-            let raw = (x - itemWidth / 2) / step
+            let raw = (x - 6 - itemWidth / 2) / step
             let maxPosition = CGFloat(sections.count - 1)
             if raw < 0 { return max(raw * 0.35, -0.14) }
             if raw > maxPosition {

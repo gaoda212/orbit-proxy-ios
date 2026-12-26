@@ -138,6 +138,30 @@ public enum OutboundModeDecider {
          "HYBRID", "NO-HYBRID"].contains(name.uppercased())
     }
 
+    /// 装配成员备忘（一次判定内多组递归共用，
+    /// 避免每组重复装配/编译 policy-regex-filter）。
+    /// 成员口径必须与引擎选路一致走
+    /// RuleEngine.assembledMembers（include-all-
+    /// proxies / include-other-group / regex
+    /// 过滤）：旧实现读 group.members 原始成员，
+    /// 只靠 include 装配的组在 global 判定里是
+    /// 空组/DIRECT，global 出口与实际选路不一致。
+    final class MembersCache {
+        var map: [String: [String]] = [:]
+    }
+
+    static func assembledMembers(
+        of group: ProxyGroup, profile: Profile,
+        cache: MembersCache) -> [String] {
+        if let cached = cache.map[group.name] {
+            return cached
+        }
+        let members = RuleEngine.assembledMembers(
+            of: group, profile: profile)
+        cache.map[group.name] = members
+        return members
+    }
+
     /// select 组当前生效成员：显式选择 > 配置默认
     /// （selected/首成员）。默认选择解析为 DIRECT/REJECT
     /// 且组内有非 DIRECT/REJECT 成员时，自动改选首个
@@ -163,28 +187,37 @@ public enum OutboundModeDecider {
         group: ProxyGroup, profile: Profile,
         selections: [String: String],
         explicitGroups: Set<String>,
-        proxyNames: Set<String>
+        proxyNames: Set<String>,
+        cache: MembersCache = MembersCache()
     ) -> String {
+        let members = assembledMembers(
+            of: group, profile: profile, cache: cache)
         let stored = selections[group.name]
-        let choice = stored ?? group.selected
-            ?? group.members.first ?? "REJECT"
+        // 存储选择/配置默认已不在装配成员中
+        // （节点被删、regex 过滤掉）时与引擎
+        // resolveGroup 同口径回退首成员，
+        // 不把失效名字当出口。
+        let choice = [stored, group.selected]
+            .compactMap { $0 }
+            .first { members.contains($0) }
+            ?? members.first ?? "REJECT"
         let fromDefault = !explicitGroups.contains(group.name)
             && (stored == nil || choice == group.selected
-                || choice == group.members.first)
+                || choice == members.first)
         guard fromDefault,
               isDirectOrReject(resolvedLeafName(
                   policy: choice, profile: profile,
                   selections: selections,
                   explicitGroups: explicitGroups,
                   visited: [group.name],
-                  proxyNames: proxyNames)),
-              let better = group.members.first(where: {
+                  proxyNames: proxyNames, cache: cache)),
+              let better = members.first(where: {
                   !isDirectOrReject(resolvedLeafName(
                       policy: $0, profile: profile,
                       selections: selections,
                       explicitGroups: explicitGroups,
                       visited: [group.name],
-                      proxyNames: proxyNames))
+                      proxyNames: proxyNames, cache: cache))
               }) else { return choice }
         return better
     }
@@ -213,7 +246,8 @@ public enum OutboundModeDecider {
         selections: [String: String],
         explicitGroups: Set<String>,
         visited: Set<String>,
-        proxyNames: Set<String>
+        proxyNames: Set<String>,
+        cache: MembersCache = MembersCache()
     ) -> String {
         let upper = policy.uppercased()
         if ["DIRECT", "REJECT", "CELLULAR",
@@ -232,22 +266,25 @@ public enum OutboundModeDecider {
                              selections: selections,
                              explicitGroups: explicitGroups,
                              visited: visited,
-                             proxyNames: proxyNames)
+                             proxyNames: proxyNames,
+                             cache: cache)
         }
+        let members = assembledMembers(
+            of: group, profile: profile, cache: cache)
         switch group.kind {
         case .select:
             return leaf(effectiveSelectMember(
                 group: group, profile: profile,
                 selections: selections,
                 explicitGroups: explicitGroups,
-                proxyNames: proxyNames))
+                proxyNames: proxyNames, cache: cache))
         case .subnet:
             let member = group.conditions.first {
                 $0.key.lowercased() == "default"
-            }?.value ?? group.members.first ?? "REJECT"
+            }?.value ?? members.first ?? "REJECT"
             return leaf(member)
         case .urlTest, .fallback, .loadBalance, .smart:
-            for member in group.members {
+            for member in members {
                 let name = leaf(member)
                 if name != "REJECT" { return name }
             }
@@ -265,12 +302,13 @@ public enum OutboundModeDecider {
     ) -> [String: String] {
         var result = selections
         let proxyNames = Set(profile.proxies.map(\.name))
+        let cache = MembersCache()
         for group in profile.groups where group.kind == .select {
             let member = effectiveSelectMember(
                 group: group, profile: profile,
                 selections: selections,
                 explicitGroups: explicitGroups,
-                proxyNames: proxyNames)
+                proxyNames: proxyNames, cache: cache)
             if result[group.name] != member {
                 result[group.name] = member
             }
@@ -312,12 +350,14 @@ public enum OutboundModeDecider {
             seen.insert($0).inserted
         }
         let proxyNames = Set(profile.proxies.map(\.name))
+        let cache = MembersCache()
         for candidate in unique
         where !isDirectOrReject(resolvedLeafName(
             policy: candidate, profile: profile,
             selections: selections,
             explicitGroups: explicitGroups,
-            visited: [], proxyNames: proxyNames)) {
+            visited: [], proxyNames: proxyNames,
+            cache: cache)) {
             return candidate
         }
         return unique.first ?? "DIRECT"

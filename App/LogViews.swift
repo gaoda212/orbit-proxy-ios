@@ -487,6 +487,33 @@ struct LogView: View {
                     }
                     .navigationTitle("导出日志发给开发者")
                     .navigationBarTitleDisplayMode(.inline)
+                    // 底部大分享按钮：分享是这页的唯一
+                    // 目的，此前只在右上工具栏小图标，
+                    // 用户预览完找不到怎么发出去。
+                    .safeAreaInset(edge: .bottom) {
+                        HStack(spacing: OrbitTheme.rowSpacing) {
+                            Button {
+                                UIPasteboard.general.string
+                                    = item.text
+                            } label: {
+                                Label("复制全文",
+                                      systemImage: "doc.on.doc")
+                            }
+                            .orbitSecondaryButton(
+                                height: OrbitButtonMetrics
+                                    .primaryHeight)
+                            ShareLink(item: item.text) {
+                                Label("分享日志",
+                                      systemImage:
+                                        "square.and.arrow.up")
+                            }
+                            .orbitPrimaryButton()
+                        }
+                        .padding(.horizontal,
+                                 OrbitTheme.pageMargin)
+                        .padding(.vertical, 8)
+                        .background(.bar)
+                    }
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button {

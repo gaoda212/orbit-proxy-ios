@@ -1345,9 +1345,10 @@ public final class ScriptEngine: @unchecked Sendable {
                       let policyName = action["policy"],
                       let group = currentProfile()
                           .group(named: groupName),
-                      group.members.contains(policyName)
-                        || currentProfile()
-                            .proxy(named: policyName) != nil
+                      RuleEngine.assembledMembers(
+                          of: group,
+                          profile: currentProfile())
+                          .contains(policyName)
                 else { continue }
                 var selections = SharedConfig.loadSelections()
                 selections[groupName] = policyName
@@ -2761,9 +2762,11 @@ public final class ScriptEngine: @unchecked Sendable {
         var decisions: [String: Any] = [:]
         for group in profile.groups
         where group.kind == .select {
-            groups[group.name] = group.members
+            let members = RuleEngine.assembledMembers(
+                of: group, profile: profile)
+            groups[group.name] = members
             decisions[group.name] = selections[group.name]
-                ?? group.selected ?? group.members.first
+                ?? group.selected ?? members.first
                 ?? NSNull()
         }
         return ["groups": groups, "decisions": decisions]
@@ -2809,8 +2812,10 @@ public final class ScriptEngine: @unchecked Sendable {
             [weak self] groupName, policyName in
             guard let self, let groupName, let policyName,
                   let group = self.currentProfile().group(named: groupName),
-                  group.members.contains(policyName)
-                    || self.currentProfile().proxy(named: policyName) != nil
+                  RuleEngine.assembledMembers(
+                      of: group,
+                      profile: self.currentProfile())
+                      .contains(policyName)
             else { return false }
             var selections = SharedConfig.loadSelections()
             selections[groupName] = policyName
@@ -2860,7 +2865,8 @@ public final class ScriptEngine: @unchecked Sendable {
                 return
             }
             let profile = self.currentProfile()
-            let members = group.members.compactMap {
+            let members = RuleEngine.assembledMembers(
+                of: group, profile: profile).compactMap {
                 profile.proxy(named: $0)
             }
             Task { [weak self] in

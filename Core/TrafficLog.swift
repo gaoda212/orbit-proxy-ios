@@ -785,7 +785,11 @@ public enum TrafficStore {
 
     public static func decodeSnapshot(
         _ data: Data) -> Snapshot? {
-        try? JSONDecoder().decode(Snapshot.self, from: data)
+        // 解码前字节门：记录上限 500 条正常远小于
+        // 4MB，异常大包不整表解码。
+        guard data.count <= 4_000_000 else { return nil }
+        return try? JSONDecoder().decode(
+            Snapshot.self, from: data)
     }
 
     /// 主 App 合并隧道回拉快照（隧道为权威源，整表

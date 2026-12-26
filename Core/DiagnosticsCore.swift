@@ -278,23 +278,41 @@ public struct DNSCacheEntryInfo: Codable, Equatable,
 
 /// DNS 解析记录环形存储（App Group，跨进程可读，
 /// 上限 500 条；Tunnel 记录、App 展示）。
+/// 无 App Group 兜底模式下共享 defaults 两进程
+/// 不互通，记录只进本进程内存环，主 App 经
+/// provider message 回拉合并（与日志/流量同款；
+/// 旧实现无此通道，兜底模式 DNS 记录恒空）。
 public enum DNSResolutionLog {
     public static let capacity = 500
+    /// 快照/落盘解码前字节门：500 条正常约
+    /// 150KB，2MB 已是数量级余量；超限视为
+    /// 损坏/异常数据，不整表解码打爆内存。
+    public static let maxEncodedBytes = 2_000_000
     private static let key = "orbit.dnsResolutionLog.v1"
     private static var defaults: UserDefaults? {
         UserDefaults(suiteName: SharedConstants.appGroup)
     }
+    private static let memoryLock = NSLock()
+    private static var memoryRing: [DNSResolutionRecord] = []
 
     public static func record(_ entry: DNSResolutionRecord) {
         recordBatch([entry])
     }
 
-    /// 整批追加：一次读-改-写（DNSService 后台
-    /// flush 每波至多 64 条，此前逐条全量 JSON
-    /// 读改写 64 次）。
+    /// 整批追加：先入本进程内存环（回拉通道的
+    /// 数据源），再一次读-改-写共享存储
+    /// （DNSService 后台 flush 每波至多 64 条，
+    /// 此前逐条全量 JSON 读改写 64 次）。
     public static func recordBatch(
         _ batch: [DNSResolutionRecord]) {
         guard !batch.isEmpty else { return }
+        memoryLock.lock()
+        memoryRing.append(contentsOf: batch)
+        if memoryRing.count > capacity {
+            memoryRing.removeFirst(
+                memoryRing.count - capacity)
+        }
+        memoryLock.unlock()
         SharedFileCoordinator.withLock {
             var entries = loadLocked()
             entries.append(contentsOf: batch)
@@ -307,26 +325,98 @@ public enum DNSResolutionLog {
         }
     }
 
-    /// 最新在前。
+    /// 最新在前。共享存储与本进程内存环合并去重
+    /// （回拉合并的记录在内存环，容器可用时两处
+    /// 同一份记录只算一次）。
     public static func load(limit: Int = capacity)
         -> [DNSResolutionRecord] {
         // 负数 limit 旧实现 suffix(-1) 直接陷阱崩溃。
-        Array(loadLocked().suffix(
-            min(max(0, limit), capacity)).reversed())
+        let capped = min(max(0, limit), capacity)
+        guard capped > 0 else { return [] }
+        memoryLock.lock()
+        let memory = memoryRing
+        memoryLock.unlock()
+        let merged = mergedRecords(loadLocked() + memory)
+        return Array(merged.suffix(capped).reversed())
     }
 
     public static func clear() {
+        memoryLock.lock()
+        memoryRing.removeAll()
+        memoryLock.unlock()
         SharedFileCoordinator.withLock {
             defaults?.removeObject(forKey: key)
         }
     }
 
+    /// 跨进程快照（无 App Group 兜底通道）：隧道
+    /// 内存环编码回传主 App（最旧在前）。
+    public static func encodedSnapshot() -> Data? {
+        memoryLock.lock()
+        let records = memoryRing
+        memoryLock.unlock()
+        // 内存环为空时回退共享存储（容器可用但
+        // 隧道刚重启、记录都在落盘表里）。
+        let source = records.isEmpty ? loadLocked() : records
+        return try? JSONEncoder().encode(source)
+    }
+
+    /// 解码回拉快照：字节门 + 条数上限，异常
+    /// 数据返回 nil 不整表解码。
+    public static func decodeSnapshot(
+        _ data: Data) -> [DNSResolutionRecord]? {
+        guard data.count <= maxEncodedBytes,
+              let records = try? JSONDecoder().decode(
+                [DNSResolutionRecord].self, from: data)
+        else { return nil }
+        return Array(records.suffix(capacity))
+    }
+
+    /// 主 App 合并隧道回拉记录进内存环（去重、
+    /// 按时间序、上限截断）；返回新增条数。
+    @discardableResult
+    public static func ingestRemote(
+        _ records: [DNSResolutionRecord]) -> Int {
+        memoryLock.lock()
+        defer { memoryLock.unlock() }
+        let before = memoryRing.count
+        let merged = mergedRecords(memoryRing + records)
+        memoryRing = Array(merged.suffix(capacity))
+        return max(0, memoryRing.count - before)
+    }
+
+    private static func dedupeKey(
+        _ record: DNSResolutionRecord) -> String {
+        "\(record.timestamp.timeIntervalSince1970)"
+            + "|\(record.domain)|\(record.queryType)"
+            + "|\(record.source.rawValue)"
+            + "|\(record.elapsedMs)"
+            + "|\(record.answers.joined(separator: ","))"
+            + "|\(record.failureReason ?? "")"
+    }
+
+    /// 去重保序后按时间升序（同刻保持入序）。
+    private static func mergedRecords(
+        _ records: [DNSResolutionRecord])
+        -> [DNSResolutionRecord] {
+        var seen: Set<String> = []
+        let unique = records.filter {
+            seen.insert(dedupeKey($0)).inserted
+        }
+        return unique.enumerated().sorted {
+            $0.element.timestamp != $1.element.timestamp
+                ? $0.element.timestamp < $1.element.timestamp
+                : $0.offset < $1.offset
+        }.map(\.element)
+    }
+
     private static func loadLocked() -> [DNSResolutionRecord] {
         guard let data = defaults?.data(forKey: key),
+              data.count <= maxEncodedBytes,
               let entries = try? JSONDecoder().decode(
                 [DNSResolutionRecord].self, from: data)
         else { return [] }
-        return entries
+        return Array(entries.suffix(capacity))
     }
 
     /// 按来源汇总：次数与平均耗时（诊断页展示）。

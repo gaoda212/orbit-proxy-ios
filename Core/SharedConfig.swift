@@ -282,13 +282,31 @@ public enum SharedConfig {
             "数据 \(key) 类型损坏，已隔离备份到 \(backupKey)")
     }
 
+    /// 解码前字节门上限（各存储正常规模的数倍
+    /// 余量）：快照保存侧 cappedSnapshots 总文本
+    /// ≤8MB，16MB 门不误伤合法数据；配置库多份
+    /// 大配置给 32MB；模块 200 份上限给 16MB。
+    /// 超限视为损坏/异常膨胀，隔离备份后按损坏
+    /// 恢复，不整表 JSON 解码打爆内存（旧实现
+    /// 只限条数，单条文本无限大时条数门无效）。
+    static let maxSnapshotBytes = 16_000_000
+    static let maxProfileLibraryBytes = 32_000_000
+    static let maxModulesBytes = 16_000_000
+
     /// 数组逐元素抢救解码：整表解码失败时逐个元素
     /// 解码，保留完好项、丢弃损坏项，避免一份配置/
     /// 一个模块损坏导致整库丢失。limit 防损坏超大
-    /// 数组打爆内存。
+    /// 数组打爆内存，maxBytes 在解码前先挡字节数。
     static func salvageDecodeArray<T: Decodable>(
-        _ type: T.Type, from data: Data, limit: Int = 10_000
+        _ type: T.Type, from data: Data, limit: Int = 10_000,
+        maxBytes: Int = 32_000_000
     ) -> (values: [T], dropped: Int, topLevelCorrupt: Bool) {
+        guard data.count <= maxBytes else {
+            OrbitLog.error(.system,
+                "数据 \(data.count) 字节超过解码门 "
+                + "\(maxBytes)，拒绝整表解码")
+            return ([], 0, true)
+        }
         if let decoded = try? JSONDecoder().decode(
             [T].self, from: data) {
             return (Array(decoded.prefix(limit)),
@@ -321,6 +339,12 @@ public enum SharedConfig {
         data: Data
     ) -> (library: ProfileLibrary?, dropped: Int,
           corrupt: Bool) {
+        guard data.count <= maxProfileLibraryBytes else {
+            OrbitLog.error(.system,
+                "配置库 \(data.count) 字节超过解码门 "
+                + "\(maxProfileLibraryBytes)，拒绝整表解码")
+            return (nil, 0, true)
+        }
         if var library = try? JSONDecoder().decode(
             ProfileLibrary.self, from: data) {
             library.normalize()
@@ -584,7 +608,8 @@ public enum SharedConfig {
             return ([], result.outcome)
         }
         let salvaged = salvageDecodeArray(
-            InstalledModule.self, from: data, limit: 1_000)
+            InstalledModule.self, from: data, limit: 1_000,
+            maxBytes: maxModulesBytes)
         var modules = Array(salvaged.values.prefix(200))
         var seenIDs = Set<String>()
         for index in modules.indices {
@@ -620,7 +645,8 @@ public enum SharedConfig {
             return ([], result.outcome)
         }
         let salvaged = salvageDecodeArray(
-            ProfileSnapshot.self, from: data, limit: 5_000)
+            ProfileSnapshot.self, from: data, limit: 5_000,
+            maxBytes: maxSnapshotBytes)
         var snapshots = salvaged.values
         var seenIDs = Set<String>()
         for index in snapshots.indices {

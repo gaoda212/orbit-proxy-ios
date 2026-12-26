@@ -1246,6 +1246,7 @@ struct RuleHitCountsView: View {
 
 /// DNS 解析来源汇总（次数/占比/平均耗时）+ 最近记录。
 struct DNSSourceSummaryView: View {
+    @EnvironmentObject var vpn: VPNManager
     @State private var records: [DNSResolutionRecord] = []
     @State private var summaryRows: [DNSSourceSummaryRow] = []
 
@@ -1366,6 +1367,8 @@ struct DNSSourceSummaryView: View {
 
     private func reload() {
         Task {
+            // 兜底模式先回拉隧道 DNS 记录再读。
+            await vpn.fetchTunnelSnapshot()
             let loaded = await Task.detached(priority: .utility) {
                 let records = DNSResolutionLog.load()
                 return (records, DNSSourceSummary.rows(records))

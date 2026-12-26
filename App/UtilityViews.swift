@@ -215,6 +215,8 @@ struct DNSCacheView: View {
 
     @MainActor
     private func refresh() async {
+        // 兜底模式先回拉隧道 DNS 记录再读。
+        await vpn.fetchTunnelSnapshot()
         let loaded = await Task.detached(priority: .utility) {
             DNSResolutionLog.load()
         }.value

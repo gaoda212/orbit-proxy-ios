@@ -213,6 +213,30 @@ final class MTProtoServer: @unchecked Sendable {
             }
         }
         newListener.start(queue: queue)
+        // ready 看门狗：端口被占时 listener 停在
+        // waiting 不进 failed，appliedConfig 已登记
+        // 会让后续 apply 误判「未变化」永不重试。
+        // 3 秒未 ready 则取消并清登记，下次 apply
+        // 重新监听；失败原因日志明示。
+        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillPending = self.generation == gen
+                && self.listener === newListener
+                && newListener.state != .ready
+            if stillPending {
+                self.listener = nil
+                self.appliedConfig = nil
+            }
+            self.lock.unlock()
+            if stillPending {
+                OrbitLog.error(.connection,
+                    "MTProto 监听超时未就绪 "
+                    + "\(config.bindHost):\(config.port)"
+                    + "（端口可能被占用），已取消等待重试")
+                newListener.cancel()
+            }
+        }
     }
 
     /// 停监听并断开全部连接（握手中的与已转发的）。

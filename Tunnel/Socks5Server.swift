@@ -27,7 +27,10 @@ final class Socks5Server: @unchecked Sendable {
 
     init(engine: RuleEngine) { self.engine = engine }
 
-    func startIfEnabled() {
+    /// 启用时等监听 ready 才返回；端口无效/创建
+    /// 失败/未就绪抛错，Provider 据此 finish(error)
+    /// （旧实现静默不监听却报隧道已连接）。
+    func startIfEnabled() async throws {
         let general = engine.profile.general
         guard engine.profile.generalBool("allow-wifi-access")
             || engine.profile.generalBool("allow-hotspot-access")
@@ -36,17 +39,21 @@ final class Socks5Server: @unchecked Sendable {
         guard let port = UInt16(rawPort).flatMap({ $0 > 0 ? $0 : nil })
                 ?? (rawPort.isEmpty ? 6153 : nil),
               let nwPort = NWEndpoint.Port(rawValue: port) else {
-            OrbitLog.error(.connection,
-                "wifi-access-socks5-port 无效：\(rawPort)，SOCKS5 未监听")
-            return
+            throw Upstream.UpstreamError.badNode(
+                "wifi-access-socks5-port 无效：\(rawPort)，"
+                + "SOCKS5 无法监听（已启用 allow-wifi-access，"
+                + "请修正端口或关闭该选项）")
         }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(
             host: "0.0.0.0", port: nwPort)
-        guard let listener = try? NWListener(using: params) else {
-            OrbitLog.error(.connection, "SOCKS5 监听创建失败 :\(port)")
-            return
+        let listener: NWListener
+        do {
+            listener = try NWListener(using: params)
+        } catch {
+            throw Upstream.UpstreamError.connectFailed(
+                "SOCKS5 监听创建失败 :\(port)：\(error)")
         }
         listener.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
@@ -75,8 +82,28 @@ final class Socks5Server: @unchecked Sendable {
             }
             self.handle(client: conn)
         }
-        listener.start(queue: queue)
         self.listener = listener
+        do {
+            try await ListenerReadyGate.startAndWaitReady(
+                listener, queue: queue,
+                label: "SOCKS5 入站 0.0.0.0:\(port) "
+            ) { state in
+                switch state {
+                case .waiting(let e):
+                    OrbitLog.error(.connection,
+                        "SOCKS5 监听等待（端口可能被占用）：\(e)")
+                case .failed(let e):
+                    OrbitLog.error(.connection,
+                        "SOCKS5 监听失败：\(e)")
+                default:
+                    break
+                }
+            }
+        } catch {
+            listener.cancel()
+            self.listener = nil
+            throw error
+        }
         OrbitLog.info(.connection, "SOCKS5 入站已监听 0.0.0.0:\(port)")
     }
 
@@ -267,7 +294,7 @@ final class Socks5Server: @unchecked Sendable {
         let association = UDPAssociation(engine: engine)
         let key = UUID()
         lock.lock(); associations[key] = association; lock.unlock()
-        let relayPort = try association.start(
+        let relayPort = try await association.start(
             clientIP: Self.remoteIP(client))
         // BND.ADDR = 本机地址（0.0.0.0 由客户端以服务器地址替代）。
         var reply = Self.reply(code: 0x00)
@@ -423,7 +450,7 @@ final class UDPAssociation: @unchecked Sendable {
 
     init(engine: RuleEngine) { self.engine = engine }
 
-    func start(clientIP: String?) throws -> UInt16 {
+    func start(clientIP: String?) async throws -> UInt16 {
         self.clientIP = clientIP.map(Self.normalizedIP)
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
@@ -433,16 +460,27 @@ final class UDPAssociation: @unchecked Sendable {
             conn.start(queue: self.queue)
             self.receiveLoop(conn)
         }
-        listener.start(queue: queue)
         self.listener = listener
-        // NWListener UDP 端口在 start 后异步确定；轮询短暂等待。
-        for _ in 0..<50 {
-            if let port = listener.port?.rawValue, port != 0 {
-                return port
-            }
-            Thread.sleep(forTimeInterval: 0.01)
+        // 等 ready 再读端口（旧实现轮询+Thread.sleep
+        // 阻塞调用线程，且 waiting/failed 与未分配
+        // 端口无从区分）。
+        do {
+            try await ListenerReadyGate.startAndWaitReady(
+                listener, queue: queue,
+                label: "SOCKS5 UDP 中继 ")
+        } catch {
+            listener.cancel()
+            self.listener = nil
+            throw error
         }
-        throw Upstream.UpstreamError.badNode("UDP 中继端口分配失败")
+        guard let port = listener.port?.rawValue, port != 0
+        else {
+            listener.cancel()
+            self.listener = nil
+            throw Upstream.UpstreamError.badNode(
+                "UDP 中继端口分配失败")
+        }
+        return port
     }
 
     func cancel() {

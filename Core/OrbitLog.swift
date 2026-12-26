@@ -595,8 +595,11 @@ public enum OrbitLog {
     /// 解码 encodedMemoryEntries 的回传数据；
     /// 损坏返回空表不崩。
     public static func decodeEntries(_ data: Data) -> [Entry] {
-        (try? JSONDecoder().decode([Entry].self, from: data))
-            ?? []
+        // 解码前字节门：回传上限 300 条正常远小于
+        // 2MB，异常大包不整表解码。
+        guard data.count <= 2_000_000 else { return [] }
+        return (try? JSONDecoder().decode(
+            [Entry].self, from: data)) ?? []
     }
 
     public static func clear() {

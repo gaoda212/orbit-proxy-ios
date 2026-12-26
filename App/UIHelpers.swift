@@ -883,6 +883,13 @@ enum NodeRegion {
     private static var flagCache: [String: String] = [:]
     private static let flagCacheLock = NSLock()
 
+    /// 内存警告释放（可再生，下次行渲染重推导）。
+    static func clearCache() {
+        flagCacheLock.lock()
+        flagCache.removeAll()
+        flagCacheLock.unlock()
+    }
+
     /// 节点名对应的国旗 emoji，无可识别地区时 nil。
     static func flag(forName name: String) -> String? {
         flagCacheLock.lock()
@@ -1239,6 +1246,13 @@ enum OrbitPanelIcon {
     /// 结果按原始串缓存（上限保护同 NodeRegion）。
     private static var imageCache: [String: String] = [:]
     private static let imageCacheLock = NSLock()
+
+    /// 内存警告释放（可再生）。
+    static func clearCache() {
+        imageCacheLock.lock()
+        imageCache.removeAll()
+        imageCacheLock.unlock()
+    }
 
     static func systemImage(_ raw: String?) -> String {
         guard let raw else { return fallbackImage }

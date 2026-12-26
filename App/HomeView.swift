@@ -355,22 +355,27 @@ struct HomeView: View {
             if let error = vpn.lastError {
                 errorBanner(error)
             }
-            OrbitAddProfileButton { showAddProfile = true }
+            // 添加/编辑双大按钮（与配置页顶部同一对，
+            // 等宽等高一级直达）：引导态此前编辑只是
+            // 文字链接，已有配置原文的用户找不到。
+            HStack(spacing: OrbitTheme.rowSpacing) {
+                OrbitAddProfileButton { showAddProfile = true }
+                NavigationLink {
+                    ProfileEditView(backTitle: "首页")
+                } label: {
+                    Label("编辑配置",
+                          systemImage: "square.and.pencil")
+                }
+                .orbitSecondaryButton(
+                    height: OrbitButtonMetrics.primaryHeight)
+                .accessibilityHint("打开当前配置的文本编辑器")
+            }
             Button { showSubscriptionImport = true } label: {
                 Label("订阅导入", systemImage: "arrow.down.circle")
             }
             .orbitSecondaryButton()
             Button { showNewNode = true } label: {
                 Text("手动新增一个节点")
-                    .font(.subheadline.weight(.medium))
-            }
-            .frame(minHeight: OrbitButtonMetrics.iconHitSize)
-            // 已有配置原文想改（或示例配置想照着改）：
-            // 编辑入口就在引导页一级，不必先切配置 Tab。
-            NavigationLink {
-                ProfileEditView(backTitle: "首页")
-            } label: {
-                Label("编辑配置", systemImage: "square.and.pencil")
                     .font(.subheadline.weight(.medium))
             }
             .frame(minHeight: OrbitButtonMetrics.iconHitSize)

@@ -492,7 +492,11 @@ final class AppState: ObservableObject {
 
     /// 内存警告释放：快照整表、出口/节点备忘、
     /// 导出文件缓存、Undo 文本、订阅解析备忘、
-    /// 日志读取缓存。全部可再生，下次用时重建。
+    /// 日志读取缓存、流量记录缓存、国旗/图标
+    /// 派生缓存、正则编译缓存、URLCache。
+    /// 非当前 Tab 视图层级（含各页派生/过滤
+    /// 缓存）由 ContentView 同通知释放。
+    /// 全部可再生，下次用时重建。
     func handleMemoryWarning() {
         releaseSnapshotCache()
         resolvedCache.removeAll()
@@ -502,6 +506,11 @@ final class AppState: ObservableObject {
         undoLabel = nil
         RemoteResources.clearParsedCache()
         OrbitLog.trimMemory()
+        TrafficStore.releaseMemory()
+        NodeRegion.clearCache()
+        OrbitPanelIcon.clearCache()
+        RegexSafety.clearCache()
+        URLCache.shared.removeAllCachedResponses()
         log("收到内存警告，已释放快照/缓存（内存 "
             + String(format: "%.1fMB）",
                      MemoryGuard.footprintMB()))
@@ -2293,6 +2302,10 @@ final class AppState: ObservableObject {
             return policy
         }
         var visited = visited; visited.insert(group.name)
+        // 装配成员口径（include-all-proxies 等），
+        // 与引擎选路/global 判定一致。
+        let members = RuleEngine.assembledMembers(
+            of: group, profile: profile)
         switch group.kind {
         case .select:
             let member = OutboundModeDecider
@@ -2307,13 +2320,13 @@ final class AppState: ObservableObject {
                 .min(by: { (latencies[$0.name] ?? .max) < (latencies[$1.name] ?? .max) }) {
                 return best.name
             }
-            return group.members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
+            return members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
         case .fallback:
             let nodes = LatencyTester.expandedNodes(of: group, profile: profile)
             if let first = nodes.first(where: { latencies[$0.name] != nil }) { return first.name }
-            return group.members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
+            return members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
         case .loadBalance:
-            return group.members.first.map {
+            return members.first.map {
                 resolvedNodeName(policy: $0, visited: visited)
             } ?? "DIRECT"
         case .smart:
@@ -2322,11 +2335,11 @@ final class AppState: ObservableObject {
                 .min(by: { (latencies[$0.name] ?? .max) < (latencies[$1.name] ?? .max) }) {
                 return best.name
             }
-            return group.members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
+            return members.first.map { resolvedNodeName(policy: $0, visited: visited) } ?? "DIRECT"
         case .subnet:
             let member = group.conditions.first {
                 $0.key.lowercased() == "default"
-            }?.value ?? group.members.first ?? "DIRECT"
+            }?.value ?? members.first ?? "DIRECT"
             return resolvedNodeName(policy: member, visited: visited)
         }
     }
