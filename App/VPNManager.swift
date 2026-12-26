@@ -47,6 +47,15 @@ final class VPNManager: ObservableObject {
     /// 取消启动，而不是再发起一次启动。
     private var startInFlight = false
     private var observer: NSObjectProtocol?
+    /// 兜底运行中变更通知观察者（见
+    /// SharedConfig.runtimeUpdateRequestedNotification）。
+    private var runtimeUpdateObserver: NSObjectProtocol?
+    /// 下发去抖代次：连点切节点/切模式合并为
+    /// 一次 provider message（400ms 窗口）。
+    private var runtimeUpdateGeneration = 0
+    /// 首页横幅当前是否为「下发失败需重连」提示
+    /// （下发成功时只清自己这条，不清别的错误）。
+    private var showingRuntimeUpdateError = false
     /// Live Activity 速率采样：上次累计流量与采样时刻，
     /// 差分得字节/秒（与首页 LiveRate 同口径的累计源）。
     private var lastTrafficSample: (upload: Int64, download: Int64,
@@ -71,7 +80,69 @@ final class VPNManager: ObservableObject {
                 self.updateStatus(conn.status)
             }
         }
+        // 兜底模式运行中变更：selections/模式变更
+        // 经 provider message 下发隧道热生效；
+        // 容器可用时 SharedConfig 不发此通知。
+        runtimeUpdateObserver = NotificationCenter.default
+            .addObserver(
+                forName: SharedConfig
+                    .runtimeUpdateRequestedNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.scheduleRuntimeUpdatePush()
+                }
+            }
         Task { await load() }
+    }
+
+    /// 去抖下发兜底运行中变更（切策略组/模式）。
+    /// 未连接时不下发：下次连接的启动包已含最新
+    /// 选择，无需提示。
+    private func scheduleRuntimeUpdatePush() {
+        guard usingFallbackMode, isOn else { return }
+        runtimeUpdateGeneration += 1
+        let generation = runtimeUpdateGeneration
+        Task { [weak self] in
+            try? await Task.sleep(
+                nanoseconds: 400_000_000)
+            guard let self,
+                  generation
+                    == self.runtimeUpdateGeneration
+            else { return }
+            await self.pushRuntimeUpdate()
+        }
+    }
+
+    /// 经 provider message 把最新 selections/模式
+    /// 下发运行中的隧道；隧道回 ok 才算热生效，
+    /// 无响应/回错明确提示需断开重连（旧版切了
+    /// 不生效且界面无任何提示）。
+    private func pushRuntimeUpdate() async {
+        guard usingFallbackMode, isOn,
+              let session = manager?.connection
+                as? NETunnelProviderSession,
+              let data = SharedConfig
+                .currentRuntimeUpdate()
+                .providerMessageData() else { return }
+        let response = await providerMessage(
+            session, data: data, label: "runtime-update",
+            force: false)
+        if response == Data("ok".utf8) {
+            OrbitLog.feedback(.connection,
+                "兜底模式：策略组选择/出站模式已下发"
+                + "隧道并热生效（无需重连）")
+            if showingRuntimeUpdateError {
+                showingRuntimeUpdateError = false
+                lastError = nil
+            }
+        } else {
+            showingRuntimeUpdateError = true
+            lastError = "无 App Group 兜底模式：刚才的"
+                + "切换未能下发到运行中的隧道，"
+                + "请断开后重新连接才生效。"
+            OrbitLog.error(.connection, lastError ?? "")
+        }
     }
 
     private func updateStatus(_ newStatus: NEVPNStatus) {
@@ -681,6 +752,15 @@ final class VPNManager: ObservableObject {
     private func providerMessage(
         _ session: NETunnelProviderSession,
         _ message: String, force: Bool) async -> Data? {
+        await providerMessage(
+            session, data: Data(message.utf8),
+            label: message, force: force)
+    }
+
+    private func providerMessage(
+        _ session: NETunnelProviderSession,
+        data messageData: Data, label message: String,
+        force: Bool) async -> Data? {
         await withCheckedContinuation { continuation in
             let lock = NSLock()
             var resumed = false
@@ -695,7 +775,7 @@ final class VPNManager: ObservableObject {
             }
             do {
                 try session.sendProviderMessage(
-                    Data(message.utf8)) { response in
+                    messageData) { response in
                     if response == nil, force {
                         OrbitLog.feedback(.connection,
                             "隧道 \(message) 回拉无响应数据")

@@ -771,7 +771,10 @@ final class LocalProxyServer {
                         url: request.isConnect ? nil : request.target,
                         protocolName: request.isConnect ? "HTTPS" : "HTTP",
                         inboundPort: Int(PacketTunnelProvider.localProxyPort),
-                        sourceIP: "127.0.0.1",
+                        // Wi-Fi 访问的远程客户端用真实
+                        // 源 IP（SRC-IP 规则/日志口径）；
+                        // 本机系统代理流量为 127.0.0.1。
+                        sourceIP: remoteIP ?? "127.0.0.1",
                         sourcePort: Self.clientSourcePort(client))
                         .withCurrentNetwork())
                 let candidates = decision.nodes

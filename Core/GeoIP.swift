@@ -1570,7 +1570,8 @@ public final class GeoIPStore {
     /// 下载到临时文件并返回路径（调用方负责移入缓存或删除）。
     private static func downloadToFile(url: URL) async throws -> URL {
         var request = URLRequest(url: url, timeoutInterval: downloadTimeout)
-        request.setValue("Orbit/0.1", forHTTPHeaderField: "User-Agent")
+        request.setValue(RemoteResources.subscriptionUserAgents[0],
+                         forHTTPHeaderField: "User-Agent")
         request.setValue("application/octet-stream, */*",
                          forHTTPHeaderField: "Accept")
         let config = URLSessionConfiguration.ephemeral

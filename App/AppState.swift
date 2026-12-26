@@ -230,6 +230,12 @@ final class AppState: ObservableObject {
     /// 后台结果覆盖先发生的编辑/删除。暂不可用（未
     /// 首次解锁）时保持 false，persist 不落盘覆盖密文。
     private var snapshotsLoaded = false
+    /// 快照表已裁剪（record 后只留当前配置的
+    /// 快照供界面列表，其余配置的整表已释放）：
+    /// 下次 ensureSnapshotsLoaded 重新全量载入；
+    /// 裁剪态下 persistSnapshots 不落盘，防拿
+    /// 子集覆盖磁盘上的完整快照库。
+    private var snapshotsTrimmed = false
     /// 快照落盘串行队列：JSON 编码（可达 MB 级）移出主线程，
     /// 串行保证多次编辑的写入顺序不乱。
     private let snapshotPersistQueue =
@@ -292,8 +298,13 @@ final class AppState: ObservableObject {
         // 正常。任何路径都不因损坏 JSON/文本闪退。
         // 首次/恢复默认均为无节点起始配置，空状态引导
         // 才能触发（示例占位节点会冒充可用节点）。
-        let libraryResult =
+        // init 重活（解密+JSON 解码整份配置库）
+        // 在 autoreleasepool 内做：中间 Data/
+        // 字符串副本不堆到首帧后才释放，压启动
+        // 内存峰值（真机主 App 曾达 113MB）。
+        let libraryResult = autoreleasepool {
             SharedConfig.loadProfileLibraryWithOutcome()
+        }
         // 快照懒载：只有损坏恢复路径才需要在 init 内
         // 同步读快照；正常启动跳过这份 MB 级解密+解码，
         // 用到时 ensureSnapshotsLoaded() 懒载。
@@ -303,7 +314,9 @@ final class AppState: ObservableObject {
             -> (snapshots: [ProfileSnapshot],
                 outcome: SharedConfigLoadOutcome) {
             if let snapshotsCache { return snapshotsCache }
-            let result = SharedConfig.loadSnapshotsWithOutcome()
+            let result = autoreleasepool {
+                SharedConfig.loadSnapshotsWithOutcome()
+            }
             snapshotsCache = result
             return result
         }
@@ -404,7 +417,9 @@ final class AppState: ObservableObject {
         explicitSelectionGroups = SharedConfig
             .loadExplicitSelectionGroups()
         selections = SharedConfig.loadSelections()
-        let modulesResult = SharedConfig.loadModulesWithOutcome()
+        let modulesResult = autoreleasepool {
+            SharedConfig.loadModulesWithOutcome()
+        }
         modules = modulesResult.modules
         if modulesResult.outcome == .corruptRecovered {
             recoveryNote = (recoveryNote ?? "")
@@ -524,6 +539,7 @@ final class AppState: ObservableObject {
         allSnapshots = []
         snapshots = []
         snapshotsLoaded = false
+        snapshotsTrimmed = false
     }
 
     /// 快照读写入口的同步补齐：未载入时先
@@ -532,12 +548,18 @@ final class AppState: ObservableObject {
     /// 暂不可用时不标记已载入（persist 据此不落盘，
     /// 不覆盖未解锁的完好密文）。
     func ensureSnapshotsLoaded() {
-        guard !snapshotsLoaded else { return }
+        guard !snapshotsLoaded || snapshotsTrimmed
+        else { return }
+        // 先排空落盘队列：record 后裁剪态下立刻
+        // 重载时，刚留的快照可能还没写完盘，
+        // 读旧盘会把新快照读丢并在下次落盘覆盖。
+        snapshotPersistQueue.sync {}
         let result = SharedConfig.loadSnapshotsWithOutcome()
         guard result.outcome != .temporarilyUnavailable
         else { return }
         allSnapshots = result.snapshots
         snapshotsLoaded = true
+        snapshotsTrimmed = false
         reloadSnapshotsForActiveProfile()
     }
 
@@ -556,7 +578,9 @@ final class AppState: ObservableObject {
             return
         }
         storageTemporarilyUnavailable = false
-        let modulesResult = SharedConfig.loadModulesWithOutcome()
+        let modulesResult = autoreleasepool {
+            SharedConfig.loadModulesWithOutcome()
+        }
         if modulesResult.outcome != .temporarilyUnavailable {
             modules = modulesResult.modules
         }
@@ -568,6 +592,7 @@ final class AppState: ObservableObject {
         if snapshotsResult.outcome != .temporarilyUnavailable {
             allSnapshots = snapshotsResult.snapshots
             snapshotsLoaded = true
+            snapshotsTrimmed = false
         }
         if let existing = libraryResult.library,
            let active = existing.active {
@@ -633,6 +658,9 @@ final class AppState: ObservableObject {
         activeProfileID = library.activeID
         profiles = library.profiles
         SharedConfig.saveProfileLibrary(library)
+        // 裁剪态内存里只有旧配置快照：切过去前
+        // 全量重载，新配置的版本快照不缺席。
+        ensureSnapshotsLoaded()
         reloadSnapshotsForActiveProfile()
         profileText = target.text
         log("已切换配置：\(target.name)（运行中的隧道需重启连接生效）")
@@ -1388,7 +1416,17 @@ final class AppState: ObservableObject {
             && SampleProfile.isPlaceholder(text)
     }
 
+    /// reparse 在 autoreleasepool 内执行：整份
+    /// 配置解析/合并的中间副本（文本拼接、规则
+    /// 集展开、订阅节点合并）即时释放，不等
+    /// runloop 排空——编辑高频 reparse 时内存
+    /// 峰值与碎片都压一截。结果赋值给属性后
+    /// 由属性持有，不受 pool 影响。
     private func reparse() {
+        autoreleasepool { reparseBody() }
+    }
+
+    private func reparseBody() {
         isPlaceholderProfile =
             Self.isPlaceholderProfileText(profileText)
         resolvedCache.removeAll()
@@ -2080,6 +2118,15 @@ final class AppState: ObservableObject {
             into: allSnapshots)
         reloadSnapshotsForActiveProfile()
         persistSnapshots()
+        // record 后释放：落盘已把完整快照库交给
+        // 后台队列（persist 内捕获全量副本），
+        // 内存只留当前配置的快照供界面列表，
+        // 其余配置的数百份完整文本不再常驻；
+        // 下次读写快照 ensure 全量重载。
+        if snapshotsLoaded, !snapshotsTrimmed {
+            allSnapshots = snapshots
+            snapshotsTrimmed = true
+        }
     }
 
     /// 导入覆盖前要不要留快照（纯判定，可单测）：
@@ -2099,9 +2146,12 @@ final class AppState: ObservableObject {
     }
 
     private func persistSnapshots() {
-        // 未载入（暂不可用）时内存里不是完整快照库，
-        // 落盘会覆盖完好密文，直接跳过。
-        guard snapshotsLoaded else { return }
+        // 未载入（暂不可用）或已裁剪时内存里不是
+        // 完整快照库，落盘会覆盖完好密文/完整库，
+        // 直接跳过（裁剪前的全量已在 record 时
+        // 交给落盘队列）。
+        guard snapshotsLoaded, !snapshotsTrimmed
+        else { return }
         let all = allSnapshots
         snapshotPersistQueue.async {
             SharedConfig.saveSnapshots(all)

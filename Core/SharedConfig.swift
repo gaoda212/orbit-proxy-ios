@@ -64,8 +64,10 @@ public enum SharedConfig {
     /// 兜底模式受限项（App/Tunnel 两侧日志共用同一份
     /// 说法，避免各写一份互相矛盾）。
     public static let fallbackLimitations =
-        "受限项：运行中改配置/切策略组/切出站模式需断开"
-        + "重连才生效（无共享存储热重载）；隧道日志与"
+        "受限项：运行中改配置文本需断开重连才生效"
+        + "（无共享存储热重载）；切策略组/切出站模式"
+        + "经 provider message 热下发，下发失败时首页"
+        + "会提示需重连；隧道日志与"
         + "流量记录仅内存缓冲、经 provider message "
         + "回拉，隧道进程被杀后未回拉的部分丢失；"
         + "小组件/Live Activity 流量、分享扩展导入、"
@@ -151,6 +153,62 @@ public enum SharedConfig {
             bootstrapOverride = payload
         }
         bootstrapLock.unlock()
+    }
+
+    /// 兜底模式运行中变更通知（进程内
+    /// NotificationCenter，主 App 内）：selections/
+    /// 出站模式/global 目标变更时发出，VPNManager
+    /// 据此经 provider message 下发运行中的隧道
+    /// （无 App Group 时共享存储与 Darwin 通知都
+    /// 送不到新值，旧版只能断开重连且界面不提示，
+    /// 用户切了节点以为生效、实际没切）。
+    public static let runtimeUpdateRequestedNotification =
+        Notification.Name(
+            "com.example.orbit.runtimeUpdateRequested")
+
+    /// 兜底模式下通知主 App 下发运行中变更；
+    /// 容器可用时共享存储 + Darwin 热重载已够，
+    /// 不发（隧道进程内发也无观察者，无害）。
+    static func postRuntimeUpdateIfFallback() {
+        guard !isContainerAvailable else { return }
+        NotificationCenter.default.post(
+            name: runtimeUpdateRequestedNotification,
+            object: nil)
+    }
+
+    /// 组装当前运行中变更包（主 App 侧读自己的
+    /// suite 副本：兜底时 App 的写入在本进程可见，
+    /// 隧道那份是隔离副本，故必须经 provider
+    /// message 送过去）。
+    public static func currentRuntimeUpdate()
+        -> TunnelRuntimeUpdate {
+        TunnelRuntimeUpdate(
+            selections: loadSelections(),
+            explicitSelections: Array(
+                loadExplicitSelectionGroups()).sorted(),
+            outboundMode: outboundMode(),
+            globalPolicy: globalPolicy())
+    }
+
+    /// Tunnel 侧应用运行中变更包到启动包覆盖层
+    /// （后续 loadSelections/outboundMode 等读取
+    /// 与引擎同源）；返回净化后的包供引擎应用。
+    @discardableResult
+    public static func applyRuntimeUpdate(
+        _ update: TunnelRuntimeUpdate
+    ) -> TunnelRuntimeUpdate {
+        let clean = update.sanitized()
+        bootstrapLock.lock()
+        if var payload = bootstrapOverride {
+            payload.selections = clean.selections
+            payload.explicitSelections =
+                clean.explicitSelections
+            payload.outboundMode = clean.outboundMode
+            payload.globalPolicy = clean.globalPolicy
+            bootstrapOverride = payload
+        }
+        bootstrapLock.unlock()
+        return clean
     }
 
     private static let profileKey = "profileText"
@@ -1017,6 +1075,7 @@ public enum SharedConfig {
     public static func saveSelections(_ selections: [String: String]) {
         defaults?.set(selections, forKey: selectionsKey)
         postProfileChangedNotification()
+        postRuntimeUpdateIfFallback()
     }
     public static func loadSelections() -> [String: String] {
         if let payload = activeBootstrapPayload {
@@ -1057,6 +1116,7 @@ public enum SharedConfig {
     ) {
         defaults?.set(Array(groups).sorted(),
                       forKey: explicitSelectionsKey)
+        postRuntimeUpdateIfFallback()
     }
 
     public static func markSelectionExplicit(group: String) {
@@ -1145,12 +1205,14 @@ public enum SharedConfig {
         } else {
             defaults?.removeObject(forKey: globalPolicyKey)
         }
+        postRuntimeUpdateIfFallback()
     }
 
     public static func saveOutboundMode(_ mode: String) {
         let changed = outboundMode() != mode
         defaults?.set(mode, forKey: outboundModeKey)
         if changed {
+            postRuntimeUpdateIfFallback()
             CFNotificationCenterPostNotification(
                 CFNotificationCenterGetDarwinNotifyCenter(),
                 CFNotificationName(
@@ -1525,6 +1587,83 @@ public enum SharedConfig {
 /// 偏好中（设备加密保护），配置文本含节点凭据，
 /// 与共享存储的加密落盘不同，此为兜底通道的
 /// 已知取舍；日志只记字节数、绝不记内容。
+
+/// 兜底模式运行中变更包：主 App 经 provider
+/// message 下发给运行中的隧道（切策略组/切
+/// 出站模式/global 目标热生效，免断开重连）。
+/// 只带选择类小项，配置文本变更仍需重连
+/// （启动包通道）。隧道侧 sanitized() 净化后
+/// 才应用，防异常包撑爆扩展内存。
+public struct TunnelRuntimeUpdate: Codable, Sendable,
+    Equatable {
+    public var selections: [String: String]
+    public var explicitSelections: [String]
+    public var outboundMode: String
+    public var globalPolicy: String?
+
+    public init(selections: [String: String],
+                explicitSelections: [String],
+                outboundMode: String,
+                globalPolicy: String?) {
+        self.selections = selections
+        self.explicitSelections = explicitSelections
+        self.outboundMode = outboundMode
+        self.globalPolicy = globalPolicy
+    }
+
+    /// provider message 前缀（与 logs/traffic/
+    /// dns/reload 等纯文本消息区分）。
+    public static let messagePrefix = "runtime-update:"
+
+    public func providerMessageData() -> Data? {
+        guard let json = try? JSONEncoder().encode(self)
+        else { return nil }
+        return Data(Self.messagePrefix.utf8) + json
+    }
+
+    public static func parse(
+        messageData: Data
+    ) -> TunnelRuntimeUpdate? {
+        let prefix = Data(messagePrefix.utf8)
+        guard messageData.count > prefix.count,
+              messageData.count <= 1_048_576,
+              messageData.prefix(prefix.count) == prefix
+        else { return nil }
+        return try? JSONDecoder().decode(
+            TunnelRuntimeUpdate.self,
+            from: messageData.dropFirst(prefix.count))
+    }
+
+    /// 净化：模式只认三档、条数与单项长度有界、
+    /// 空键值丢弃。纯函数，可单测。
+    public func sanitized() -> TunnelRuntimeUpdate {
+        func clean(_ value: String) -> String? {
+            let trimmed = value.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            return trimmed.isEmpty || trimmed.count > 512
+                ? nil : trimmed
+        }
+        var selections: [String: String] = [:]
+        for (group, member) in self.selections
+            .sorted(by: { $0.key < $1.key })
+            .prefix(2_000) {
+            if let group = clean(group),
+               let member = clean(member) {
+                selections[group] = member
+            }
+        }
+        let explicit = explicitSelections
+            .prefix(2_000).compactMap(clean)
+        let mode = ["rule", "direct", "global-proxy"]
+            .contains(outboundMode) ? outboundMode : "rule"
+        return TunnelRuntimeUpdate(
+            selections: selections,
+            explicitSelections: explicit,
+            outboundMode: mode,
+            globalPolicy: globalPolicy.flatMap(clean))
+    }
+}
+
 public struct TunnelBootstrapPayload: Codable, Sendable {
     public var version: Int = 1
     public var profileText: String

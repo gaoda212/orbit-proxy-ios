@@ -115,13 +115,6 @@ struct HomeView: View {
         vpn.isOn ? OrbitTheme.success : OrbitTheme.accent
     }
 
-    /// Hero 渐变状态色：已连接绿、连接中橙、未连接主题色。
-    private var heroTint: Color {
-        if vpn.status == .connected { return OrbitTheme.success }
-        if isBusy { return OrbitTheme.warning }
-        return OrbitTheme.accent
-    }
-
     var body: some View {
         NavigationStack {
             // 首页只做连接，单列排布（品牌头 → 电源钮 →
@@ -144,47 +137,30 @@ struct HomeView: View {
                         .frame(maxWidth: .infinity)
                 } else {
                 VStack(spacing: OrbitTheme.pageSpacing) {
-                    // Hero 区（学 AsteriskBOX 首页 Hero 背景层 +
-                    // 状态控制区，落地 Apple 语义色低对比渐变）：
-                    // 品牌头/电源钮/当前节点/出站模式收进一层
-                    // 24 圆角渐变背景，状态色随连接状态变化；
-                    // 下方信息卡保持扁平。
+                    // Hero 区只做结构分组（状态 → 电源 →
+                    // 当前节点 → 模式），平涂中性卡底，
+                    // 不做状态渐变装饰：连接状态由状态点、
+                    // 状态文案与电源钮颜色表达，一处一义。
                     VStack(spacing: OrbitTheme.pageSpacing) {
                         statusHeader
                         powerButton
                         connectionInfo
-                        VStack(alignment: .leading, spacing: OrbitTheme.tightSpacing) {
-                            OutboundModeSegmented(
-                                profile: state.profile,
-                                mode: $outboundMode,
-                                selections: state.selections,
-                                explicitGroups:
-                                    state.explicitSelectionGroups)
-                            Text("选流量怎么走：按规则分流、全部走代理，或全部直连。切换立即生效。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
+                        // 模式分段自带文案、副标题已报当前
+                        // 模式，不再加通用说明填充行。
+                        OutboundModeSegmented(
+                            profile: state.profile,
+                            mode: $outboundMode,
+                            selections: state.selections,
+                            explicitGroups:
+                                state.explicitSelectionGroups)
                     }
                     .padding(OrbitTheme.pageMargin)
                     .background {
                         RoundedRectangle(
                             cornerRadius: OrbitTheme.heroRadius,
                             style: .continuous)
-                            .fill(LinearGradient(
-                                colors: [heroTint.opacity(0.20),
-                                         heroTint.opacity(0.06)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing))
+                            .fill(OrbitTheme.cardBackground)
                     }
-                    .overlay {
-                        RoundedRectangle(
-                            cornerRadius: OrbitTheme.heroRadius,
-                            style: .continuous)
-                            .strokeBorder(heroTint.opacity(0.18),
-                                          lineWidth: 1)
-                    }
-                    .animation(.easeInOut(duration: 0.3),
-                               value: vpn.isOn)
                     // 连接失败原因紧跟 Hero 直接显示，
                     // 不埋在页面底部；带「查看日志」直达。
                     if let error = vpn.lastError {
@@ -462,7 +438,7 @@ struct HomeView: View {
                                 OrbitIconBadge(
                                     systemImage:
                                         "point.3.connected.trianglepath.dotted",
-                                    tint: .teal)
+                                    tint: OrbitTheme.accent)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(group.name)
                                         .font(.subheadline.weight(.medium))
@@ -502,9 +478,9 @@ struct HomeView: View {
     private var shortcutRow: some View {
         HStack(spacing: OrbitTheme.statGridSpacing) {
             shortcutButton("添加配置", systemImage: "doc.badge.plus",
-                           tint: .blue) { showAddProfile = true }
+                           tint: OrbitTheme.accent) { showAddProfile = true }
             shortcutButton("新增节点", systemImage: "plus.circle.fill",
-                           tint: .teal) { showNewNode = true }
+                           tint: OrbitTheme.accent) { showNewNode = true }
             // 编辑配置一级直达（此前只有引导态与配置
             // Tab 有入口，有节点后首页找不到编辑）。
             NavigationLink {
@@ -512,13 +488,13 @@ struct HomeView: View {
             } label: {
                 shortcutLabel("编辑配置",
                               systemImage: "square.and.pencil",
-                              tint: .purple)
+                              tint: OrbitTheme.accent)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("编辑配置")
             shortcutButton(state.isTestingLatencies ? "测速中" : "全部测速",
                            systemImage: "speedometer",
-                           tint: .orange) {
+                           tint: OrbitTheme.accent) {
                 Task { await state.testAllNodes() }
             }
             // 日志本直达日志页（不再只切到工具 Tab
@@ -528,7 +504,7 @@ struct HomeView: View {
                         title: "日志本")
             } label: {
                 shortcutLabel("日志本", systemImage: "book.fill",
-                              tint: .indigo)
+                              tint: OrbitTheme.accent)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("日志本")
@@ -548,7 +524,7 @@ struct HomeView: View {
             HStack(spacing: OrbitTheme.rowSpacing) {
                 OrbitIconBadge(
                     systemImage: "arrow.up.arrow.down.circle",
-                    tint: .teal)
+                    tint: OrbitTheme.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("活动连接")
                         .font(.subheadline.weight(.medium))
@@ -834,12 +810,12 @@ private struct HomeStatGridView: View {
             HStack(spacing: OrbitTheme.statGridSpacing) {
                 OrbitStatCard(
                     systemImage: "clock.fill",
-                    tint: .green, title: "运行时长",
+                    tint: OrbitTheme.accent, title: "运行时长",
                     value: connectedDurationText,
                     subtitle: vpn.isOn ? "隧道已开启" : "未连接")
                 OrbitStatCard(
                     systemImage: "bolt.horizontal.circle.fill",
-                    tint: .orange, title: "当前延迟",
+                    tint: OrbitTheme.accent, title: "当前延迟",
                     value: latency.map { "\($0)" } ?? "—",
                     unit: latency == nil ? nil : "ms",
                     subtitle: state.currentNodeName,

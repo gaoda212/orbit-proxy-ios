@@ -668,11 +668,9 @@ final class DNSService {
             != newConfig.alwaysRealIPPatterns {
             changes.append("always-real-ip 已更新")
         }
-        if old.config.hasExplicitDNSSettings
-            != newConfig.hasExplicitDNSSettings {
-            changes.append("NEDNSSettings 虚拟 DNS 开关"
-                + "变化需重启隧道才改系统指向")
-        }
+        // NEDNSSettings 恒虚拟 DNS（1.0.6），
+        // 显式 DNS 键增减不再改变系统指向，
+        // 热重载无需提示重启。
         let next = Self.makeSnapshot(
             engine: engine, profile: profile,
             config: newConfig, previous: old,
@@ -709,9 +707,12 @@ final class DNSService {
                         router: snapshot.primaryRouter)))
     }
 
-    /// 是否应把 NEDNSSettings 指向虚拟 DNS 地址：
-    /// 配置了任一 DNS 相关键时为 true（理由见 PacketTunnelProvider）。
-    var shouldUseVirtualDNSAddress: Bool { config.hasExplicitDNSSettings }
+    /// NEDNSSettings 恒指向虚拟 DNS 地址（1.0.6
+    /// 起不分是否显式配 DNS 键）：查询确定进入
+    /// TUN 由 DNSService 按配置/缺省上游处理，
+    /// 不靠默认路由捕获 8.8.8.8（用户排除路由
+    /// 覆盖它时泄漏/黑洞，见 PacketTunnelProvider）。
+    var shouldUseVirtualDNSAddress: Bool { true }
 
     // MARK: 查询处理
 

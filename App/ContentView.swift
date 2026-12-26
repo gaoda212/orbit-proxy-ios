@@ -24,10 +24,14 @@ struct ContentView: View {
     @EnvironmentObject var vpn: VPNManager
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selection: Section? = .home
-    /// 已访问过的 Tab：未访问的页不构建（五页全建
-    /// 是主 App 启动内存/首帧大头），访问后保留
-    /// 状态不重建。
+    /// 保留视图层级的 Tab：只留当前 + 上一个
+    /// （来回切换不重建、滚动位置不丢），更早的
+    /// 页释放层级与各页派生/过滤缓存 @State，
+    /// 下次切过去重建。五页全保留是主 App 内存
+    /// 大头（真机曾达 113MB）；未访问的页不构建。
     @State private var visitedSections: Set<Section> = [.home]
+    /// 上一个选中的 Tab（visitedSections 的第二名额）。
+    @State private var lastSection: Section = .home
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
     /// 键盘弹出时收起药丸底栏并释放底部预留，
     /// 不遮编辑器/输入框（见 tabView）。
@@ -74,16 +78,10 @@ struct ContentView: View {
             case .settings: return "偏好、证书与数据"
             }
         }
-        /// 侧边栏图标徽标色（与各页分区标题语义色呼应）。
-        var tint: Color {
-            switch self {
-            case .home: return OrbitTheme.accent
-            case .proxy: return .teal
-            case .logs: return .orange
-            case .profile: return .blue
-            case .settings: return .gray
-            }
-        }
+        /// 侧边栏图标徽标色：克制配色下五页共用
+        /// 主题色，靠图标与文案区分，不一人一色
+        /// （失败角标的红色是语义色，保留）。
+        var tint: Color { OrbitTheme.accent }
     }
 
     /// 失败角标数：只订阅 failedCount 的变化（见 body 的
@@ -106,17 +104,21 @@ struct ContentView: View {
         // 首页当前节点卡切 Tab 到策略页（见 HomeView）：
         // 策略页只有 Tab 一份，不再 push 复用。
         .onChange(of: selection) { newValue in
-            if let newValue {
-                visitedSections.insert(newValue)
-            }
+            guard let newValue else { return }
+            // 只留当前 + 上一个：第三个页的层级
+            // 立即释放，不等内存警告。
+            visitedSections = newValue == lastSection
+                ? [newValue] : [newValue, lastSection]
+            lastSection = newValue
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication
                 .didReceiveMemoryWarningNotification)) { _ in
-            // 内存警告：释放非当前 Tab 的视图层级
-            // （含各页派生/过滤缓存 @State），
-            // 下次切过去重建；当前页不动不打断操作。
+            // 内存警告：连上一个 Tab 一并释放，
+            // 只留当前页不打断操作；下次切换时
+            // 当前页自动成为「上一个」保留。
             visitedSections = [selection ?? .home]
+            lastSection = selection ?? .home
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .orbitSelectProxyTab)) { _ in
@@ -256,19 +258,17 @@ struct ContentView: View {
                                      itemWidth: itemWidth))
             }
             .frame(height: itemHeight + 12)
-            // 栏体：半透明磨砂透内容色 + 高光描边
-            // （iOS 26 真玻璃带主题 tint，低版本材质回退）。
+            // 栏体：液态玻璃 + 一道中性发丝描边 +
+            // 轻投影，只表达「悬浮功能层」一件事；
+            // 不再叠高光渐变描边与重 tint（装饰层
+            // 越多，选中透镜越不突出）。
             .liquidGlassCapsule(tint: OrbitTheme.accent,
-                                interactive: true, tintOpacity: 0.16)
+                                interactive: true, tintOpacity: 0.10)
             .overlay {
-                Capsule().stroke(LinearGradient(
-                    colors: [Color.white.opacity(0.45),
-                             OrbitTheme.accent.opacity(0.35),
-                             Color.white.opacity(0.10)],
-                    startPoint: .top, endPoint: .bottom),
-                                 lineWidth: 1)
+                Capsule().strokeBorder(
+                    Color.primary.opacity(0.08), lineWidth: 1)
             }
-            .shadow(color: .black.opacity(0.18), radius: 16, y: 5)
+            .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
             .animation(snapAnimation, value: selection)
         }
 
@@ -309,14 +309,11 @@ struct ContentView: View {
                 .frame(width: width, height: height)
                 .liquidGlassCapsule(tint: OrbitTheme.accent,
                                     interactive: true,
-                                    tintOpacity: isPressing ? 0.34 : 0.22)
+                                    tintOpacity: isPressing ? 0.24 : 0.16)
                 .overlay {
-                    Capsule().stroke(LinearGradient(
-                        colors: [Color.white.opacity(0.65),
-                                 OrbitTheme.accent.opacity(0.45),
-                                 Color.white.opacity(0.12)],
-                        startPoint: .top, endPoint: .bottom),
-                                     lineWidth: 1)
+                    Capsule().strokeBorder(
+                        OrbitTheme.accent.opacity(0.25),
+                        lineWidth: 1)
                 }
                 .offset(x: centerX - width / 2,
                         y: (itemHeight - height) / 2)

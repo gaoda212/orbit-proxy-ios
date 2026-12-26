@@ -973,7 +973,8 @@ public enum ScriptStore {
         url: URL, etag: String?, lastModified: String?
     ) async throws -> DownloadResult {
         var request = URLRequest(url: url, timeoutInterval: downloadTimeout)
-        request.setValue("Orbit/0.1", forHTTPHeaderField: "User-Agent")
+        request.setValue(RemoteResources.subscriptionUserAgents[0],
+                         forHTTPHeaderField: "User-Agent")
         request.setValue("text/javascript, text/plain, */*",
                          forHTTPHeaderField: "Accept")
         if let etag, !etag.isEmpty {

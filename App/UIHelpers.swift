@@ -3,6 +3,19 @@ import UIKit
 
 // MARK: - Orbit 视觉语言（全 App 统一）
 //
+// 方向（先定方向、再排结构）：工具型面板，状态与
+// 真实数据优先，不做氛围装饰。结构顺序恒为
+// 状态 → 主操作 → 当前对象 → 模式/入口 → 数据；
+// 新元素先问归哪一层、带什么真实信息，无信息
+// 不上屏（无占位文案、无装饰渐变/光晕/彩虹图标）。
+// 配色克制：单一主题色 + 语义色（成功/警告/失败、
+// 下行/上行），其余中性灰与系统色；入口图标不
+// 一人一色，模式不一人一色。自检（改 UI 后逐项
+// 过）：深浅色、Dynamic Type 大字号截断、
+// Reduce Motion、VoiceOver 标签、命中区 ≥44、
+// 窄屏（iPhone SE 宽）不溢出、滚动不掉帧
+// （信息层平涂、玻璃只留功能层）。
+//
 // 原则：
 // - 只用系统原生组件与材质：TabView / NavigationStack / List / Form /
 //   toolbar / searchable 在 iOS 26 SDK 下由系统自动套 Liquid Glass；
@@ -37,16 +50,13 @@ enum OrbitTheme {
         OrbitAppearanceStore.shared.preset.color
     }
 
-    /// 出站模式语义色（学 AsteriskBOX 服务模式语义色，
-    /// 落地 Apple 系统色）：规则紫（分流判定）/ 全局蓝
-    /// （VPN 出口）/ 直连青绿（绕过）。首页分段与诊断页
-    /// 模式卡共用，固定不随种子色变化。
+    /// 出站模式色：克制配色下三档共用主题色，
+    /// 模式靠文案与选中态区分，不靠一人一色
+    /// （旧版规则紫/全局蓝/直连青绿与主题色、
+    /// 状态色叠在一起，首页颜色失控）。保留
+    /// 此入口供首页分段与诊断页模式卡同口径。
     static func modeColor(_ mode: OutboundMode) -> Color {
-        switch mode {
-        case .rule: return Color(red: 0.45, green: 0.25, blue: 0.85)
-        case .globalProxy: return Color(red: 0.10, green: 0.32, blue: 0.92)
-        case .direct: return Color(red: 0.05, green: 0.60, blue: 0.55)
-        }
+        accent
     }
     // 与面板一致的语义色：下载 systemBlue / 上传 systemGreen。
     static let download = Color.blue
@@ -553,7 +563,7 @@ struct OrbitStatCard: View {
                     if let badge {
                         Text(badge)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(OrbitTheme.danger)
                             .lineLimit(1)
                     }
                 }
@@ -568,14 +578,15 @@ struct OrbitStatCard: View {
     }
 }
 
-/// 渐变排行条：标签 14 + 右侧数值 13 次级，下方高 10、
-/// 圆角 5 continuous 的轨道（灰 22%）+ 渐变填充，
-/// 填充最小宽 10 保证小占比也看得见。占比钳制纯函数。
+/// 排行条：标签 14 + 右侧数值 13 次级，下方高 10、
+/// 圆角 5 continuous 的轨道（灰 22%）+ 主题色
+/// 平涂填充（数据条不做渐变装饰），填充最小宽
+/// 10 保证小占比也看得见。占比钳制纯函数。
 struct OrbitGradientBar: View {
     let label: String
     let valueText: String
     let ratio: Double
-    var colors: [Color] = [OrbitTheme.accent, .teal]
+    var colors: [Color] = [OrbitTheme.accent]
 
     /// 填充占比钳制到 [0.02, 1]；非有限值回退最小宽。
     static func clampedRatio(_ ratio: Double) -> Double {
@@ -604,9 +615,7 @@ struct OrbitGradientBar: View {
                         .fill(Color.gray.opacity(0.22))
                     RoundedRectangle(cornerRadius: OrbitTheme.barRadius,
                                      style: .continuous)
-                        .fill(LinearGradient(
-                            colors: colors,
-                            startPoint: .leading, endPoint: .trailing))
+                        .fill(colors.first ?? OrbitTheme.accent)
                         .frame(width: max(
                             10, geo.size.width
                                 * Self.clampedRatio(ratio)))

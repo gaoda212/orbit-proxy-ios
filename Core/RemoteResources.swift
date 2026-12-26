@@ -22,6 +22,40 @@ public enum RemoteResources {
     /// 单次下载超时（秒）。
     public static let downloadTimeout: TimeInterval = 15
 
+    /// 订阅/远程资源拉取的客户端标识（User-Agent）
+    /// 重试链：首选 Surge 兼容标识——多数机场面板按
+    /// UA 白名单下发订阅（Surge/Shadowrocket/Clash
+    /// 等），旧版写死 Orbit/0.1 不在白名单内，被回
+    /// 403 或 HTML 错误页，表现为「订阅导入不了」。
+    /// 首选被拒（401/403/404/406）或回内容校验不过
+    /// （如 policy-path 未解析出节点）时依次换下一个
+    /// 标识重试，全部失败才报错并明示原因。
+    public static let subscriptionUserAgents = [
+        "Surge iOS/6.1.0",
+        "Shadowrocket/2.2.0",
+        "clash.meta",
+    ]
+
+    /// 换 UA 重试可能有救的 HTTP 状态（面板按 UA
+    /// 拦截多回这几个）；429 限流重试只会加重、
+    /// 5xx 是服务端问题，均不换标识重试。
+    static func isRetryableHTTPStatus(_ code: Int) -> Bool {
+        [401, 403, 404, 406].contains(code)
+    }
+
+    /// 响应是不是 HTML 错误页（面板拦截未知 UA 时
+    /// 常以 200 回登录/错误页）：是 HTML 且既解析
+    /// 不出节点、也不是 Surge 配置文本才算，防把
+    /// 真含 [Proxy] 的配置误判。
+    static func looksLikeHTMLErrorPage(_ text: String) -> Bool {
+        let head = text.prefix(512).lowercased()
+        guard head.contains("<!doctype html")
+            || head.contains("<html") else { return false }
+        return NodeURI.parseSubscription(text: text).isEmpty
+            && !text.contains("[Proxy]")
+            && !text.contains("[General]")
+    }
+
     // MARK: - 缓存读写
 
     /// 一份缓存资源：原文 + 拉取时间。
@@ -1234,7 +1268,23 @@ public enum RemoteResources {
             }
             let host = url.host ?? "未知主机"
             do {
-                let (data, usage) = try await download(url: url)
+                // 内容校验随下载一起做：面板回 HTML
+                // 错误页/空节点时换 UA 重试（见
+                // subscriptionUserAgents），校验全过
+                // 才覆盖缓存，避免错误页冲掉旧缓存。
+                let (data, usage) = try await download(
+                    url: url, validateText: { text in
+                        if target.isRuleSet,
+                           parseRuleSet(text: text,
+                                        isDomainSet: false)
+                            .isEmpty { return false }
+                        if target.isPolicyPath,
+                           NodeURI.parseSubscription(
+                               text: text).isEmpty {
+                            return false
+                        }
+                        return !text.isEmpty
+                    })
                 guard !data.isEmpty else {
                     errors.append("\(label)下载失败（\(host)）：响应为空")
                     continue
@@ -1246,12 +1296,12 @@ public enum RemoteResources {
                 // 内容校验通过才覆盖缓存，避免错误页/空订阅冲掉可用旧缓存。
                 if target.isRuleSet,
                    parseRuleSet(text: text, isDomainSet: false).isEmpty {
-                    errors.append("\(label)下载失败（\(host)）：未解析出任何规则，保留旧缓存")
+                    errors.append("\(label)下载失败（\(host)）：未解析出任何规则（已换客户端标识重试），保留旧缓存；请确认链接有效")
                     continue
                 }
                 if target.isPolicyPath,
                    NodeURI.parseSubscription(text: text).isEmpty {
-                    errors.append("\(label)下载失败（\(host)）：未解析出任何节点，保留旧缓存")
+                    errors.append("\(label)下载失败（\(host)）：未解析出任何节点（已换客户端标识重试，服务器可能回了错误页或链接已失效），保留旧缓存；请在面板重置订阅链接后重试")
                     continue
                 }
                 if !store(text: text, for: target.urlString,
@@ -1289,10 +1339,18 @@ public enum RemoteResources {
         }
         let host = url.host ?? "未知主机"
         do {
-            let (data, usage) = try await download(url: url)
+            let (data, usage) = try await download(
+                url: url,
+                validateText: { !looksLikeHTMLErrorPage($0) })
             guard !data.isEmpty,
                   let text = String(data: data, encoding: .utf8) else {
                 throw DownloadError.transport("响应为空或不是 UTF-8 文本（\(host)）")
+            }
+            guard !looksLikeHTMLErrorPage(text) else {
+                throw DownloadError.transport(
+                    "服务器回了网页而不是订阅内容（\(host)），"
+                    + "已换客户端标识重试仍如此：链接可能已失效"
+                    + "或被重置，请在面板复制最新订阅链接")
             }
             store(text: text, for: urlString, usage: usage)
             return text
@@ -1314,7 +1372,28 @@ public enum RemoteResources {
 
         var description: String {
             switch self {
-            case .httpStatus(let code): return "HTTP \(code)"
+            case .httpStatus(let code):
+                // 明示可行动原因：只报 HTTP 码用户
+                // 无从下手（真机订阅被拒只看到失败）。
+                switch code {
+                case 401, 403:
+                    return "HTTP \(code) 服务器拒绝访问"
+                        + "（已换客户端标识重试）：订阅链接"
+                        + "可能已失效/被重置，或账号被限制，"
+                        + "请在面板复制最新链接"
+                case 404:
+                    return "HTTP 404 链接不存在"
+                        + "（已换客户端标识重试）：请确认"
+                        + "订阅链接完整、未被重置"
+                case 429:
+                    return "HTTP 429 请求太频繁，"
+                        + "请稍后再刷新"
+                case 500...599:
+                    return "HTTP \(code) 服务器错误，"
+                        + "请稍后再试"
+                default:
+                    return "HTTP \(code)"
+                }
             case .tooLarge: return "响应超过 \(RemoteResources.maxResponseBytes / 1024 / 1024)MB 上限"
             case .transport(let message): return message
             }
@@ -1407,10 +1486,50 @@ public enum RemoteResources {
         }
     }
 
-    private static func download(url: URL) async throws
-        -> (data: Data, usage: SubscriptionUsage?) {
+    /// 按 UA 重试链下载：被面板按标识拦截
+    /// （401/403/404/406）或 validateText 校验
+    /// 不过（如回 HTML 错误页、未解析出节点）时
+    /// 换下一个标识；最后一档的响应/错误原样
+    /// 返回，由调用方明示。取消不重试。
+    private static func download(
+        url: URL,
+        validateText: ((String) -> Bool)? = nil
+    ) async throws -> (data: Data, usage: SubscriptionUsage?) {
+        var lastError: Error?
+        for (index, userAgent)
+            in subscriptionUserAgents.enumerated() {
+            let isLast =
+                index == subscriptionUserAgents.count - 1
+            do {
+                let result = try await downloadOnce(
+                    url: url, userAgent: userAgent)
+                if !isLast, let validateText {
+                    let text = String(
+                        data: result.data, encoding: .utf8)
+                    if text.map(validateText) != true {
+                        continue
+                    }
+                }
+                return result
+            } catch let error as DownloadError {
+                lastError = error
+                if !isLast,
+                   case .httpStatus(let code) = error,
+                   isRetryableHTTPStatus(code) {
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError
+            ?? DownloadError.transport("下载失败")
+    }
+
+    private static func downloadOnce(
+        url: URL, userAgent: String
+    ) async throws -> (data: Data, usage: SubscriptionUsage?) {
         var request = URLRequest(url: url, timeoutInterval: downloadTimeout)
-        request.setValue("Orbit/0.1", forHTTPHeaderField: "User-Agent")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/plain, */*", forHTTPHeaderField: "Accept")
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = downloadTimeout

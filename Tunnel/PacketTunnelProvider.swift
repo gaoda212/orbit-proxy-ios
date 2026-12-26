@@ -463,10 +463,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 + "）")
         }
 
-        // DNS：配置了 DNS 相关键时指向虚拟 DNS 地址由 DNSService 处理；
-        // 否则填 8.8.8.8（查询包仍会被 UDPRelay 按 53 端口拦截转发）。
-        let dnsServers = dnsService.shouldUseVirtualDNSAddress
-            ? [DNSService.virtualDNSAddress] : ["8.8.8.8"]
+        // DNS 恒指向虚拟 DNS 地址由 DNSService
+        // 处理（上游按配置，缺省 8.8.8.8/223.5.5.5
+        // 公共上游）：旧版未配 DNS 键时填 8.8.8.8，
+        // 靠默认路由把查询包送进 TUN 拦截，用户
+        // tun-excluded-routes 覆盖 8.8.8.8 时查询
+        // 绕过隧道泄漏/黑洞且日志无从定位；虚拟
+        // 地址有 /32 includedRoute + 保护地址守卫。
+        let dnsServers = [DNSService.virtualDNSAddress]
         let dns = NEDNSSettings(servers: dnsServers)
         dns.matchDomains = [""]   // 匹配所有域名
         settings.dnsSettings = dns
@@ -783,6 +787,38 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data,
                                    completionHandler: ((Data?) -> Void)? = nil) {
+        // 兜底模式运行中变更（切策略组/模式）：
+        // 主 App 经此通道下发，应用到启动包覆盖层
+        // 与引擎，新连接立即按新选择/模式判定，
+        // 已建立连接不受影响。回 ok 主 App 才确认
+        // 热生效；解码失败回 nil，主 App 提示重连。
+        if let update = TunnelRuntimeUpdate.parse(
+            messageData: messageData) {
+            let clean = SharedConfig.applyRuntimeUpdate(
+                update)
+            if let engine {
+                engine.explicitSelectionGroups =
+                    Set(clean.explicitSelections)
+                var selections = engine.selections
+                selections.merge(clean.selections) {
+                    _, new in new
+                }
+                engine.selections = OutboundModeDecider
+                    .repairedSelections(
+                        profile: engine.profile,
+                        selections: selections,
+                        explicitGroups: engine
+                            .explicitSelectionGroups)
+                engine.outboundMode = clean.outboundMode
+                engine.globalPolicy = clean.globalPolicy
+            }
+            OrbitLog.feedback(.profile,
+                "兜底模式运行中变更已热生效：策略组选择 "
+                + "\(clean.selections.count) 项，模式 "
+                + "\(clean.outboundMode)")
+            completionHandler?(Data("ok".utf8))
+            return
+        }
         // App 可发 "reload" 立即热重载配置（Darwin 通知的兜底通道）。
         // "logs" 回传内存日志环：无 App Group 时没有
         // 共享日志文件，主 App 靠此通道拿到隧道日志
@@ -955,12 +991,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let provider = Unmanaged<PacketTunnelProvider>
                     .fromOpaque(observer).takeUnretainedValue()
                 // 兜底模式读不到主 App 的新模式（只有
-                // 启动包快照），明示需重连不假装切换。
+                // 启动包快照）：主 App 切换走 provider
+                // message 热下发（handleAppMessage），
+                // 此 Darwin 通知只剩脚本/快捷指令等
+                // 无下发通道的来源，明示需重连。
                 if SharedConfig.isFallbackModeActive {
                     OrbitLog.warnOnce(
                         "fallback-outbound", .profile,
-                        "无 App Group 兜底模式：出站模式"
-                        + "切换需断开重连后生效")
+                        "无 App Group 兜底模式：非主 App "
+                        + "界面的出站模式切换无法热下发，"
+                        + "断开重连后生效（主 App 内切换"
+                        + "已自动下发）")
                     return
                 }
                 let mode = SharedConfig.outboundMode()
@@ -1185,8 +1226,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if SharedConfig.isFallbackModeActive {
             OrbitLog.warnOnce(
                 "fallback-reload", .profile,
-                "无 App Group 兜底模式：运行中配置变更"
-                + "无法热重载，断开重连后生效")
+                "无 App Group 兜底模式：运行中配置文本"
+                + "变更无法热重载，断开重连后生效"
+                + "（切策略组/模式已走 provider "
+                + "message 热下发，不受此限）")
             return
         }
         let text = SharedConfig.effectiveProfileText()
