@@ -22,7 +22,8 @@ enum ListenerReadyGate {
         label: String, timeout: TimeInterval = 3,
         onState: ((NWListener.State) -> Void)? = nil
     ) async throws {
-        try await withCheckedThrowingContinuation { cont in
+        try await withCheckedThrowingContinuation {
+            (cont: CheckedContinuation<Void, Error>) in
             let once = OnceContinuation(cont)
             let state = State()
             listener.stateUpdateHandler = { newState in
