@@ -305,15 +305,20 @@ final class LocalProxyServer {
             >= Self.maxConcurrentConnections
         lock.unlock()
         if overLocal {
-            OrbitLog.warn(.memory,
-                "本地代理并发达上限 "
-                + "\(Self.maxConcurrentConnections)，拒绝新连接")
+            let reason = "本地代理并发达上限 "
+                + "\(Self.maxConcurrentConnections)，拒绝新连接"
+            OrbitLog.warn(.memory, reason)
+            MemoryBudget.recordRejectedConnection(
+                ingress: ingress, reason: reason)
             return false
         }
         let (token, reason) = MemoryBudget
             .acquireConnection(ingress: ingress)
         guard let token else {
-            OrbitLog.warn(.memory, reason ?? "内存预算拒绝新连接")
+            let reason = reason ?? "内存预算拒绝新连接"
+            OrbitLog.warn(.memory, reason)
+            MemoryBudget.recordRejectedConnection(
+                ingress: ingress, reason: reason)
             return false
         }
         lock.lock()
@@ -1670,9 +1675,24 @@ final class LocalProxyServer {
         return total
     }
 
+    /// 请求头读取总超时（秒）：慢速/半开客户端
+    /// （连上不发或逐字节滴）此前可无限占用连接
+    /// 名额与内存预算，名额被占满后正常连接全被
+    /// 拒。10 秒足够正常客户端发完整请求头。
+    static let readHeadTimeout: TimeInterval = 10
+
     /// 读到请求头结束（\r\n\r\n），返回头文本与同包多余字节。
     /// 分隔符搜索从上次尾部续扫，不每块重扫全缓冲。
+    /// 总超时 readHeadTimeout：到期 cancel 连接使
+    /// 在途 receive 以错误结束，名额随连接结束释放。
     private func readHead(_ conn: NWConnection) async throws -> (String, Data) {
+        let deadline = Date().addingTimeInterval(
+            Self.readHeadTimeout)
+        let watchdog = DispatchWorkItem { conn.cancel() }
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + Self.readHeadTimeout,
+            execute: watchdog)
+        defer { watchdog.cancel() }
         var buf = Data()
         buf.reserveCapacity(4096)
         let sep = Data("\r\n\r\n".utf8)
@@ -1690,6 +1710,11 @@ final class LocalProxyServer {
             if buf.count > 64 * 1024 {
                 throw Upstream.UpstreamError
                     .handshakeFailed("请求头过大")
+            }
+            if Date() >= deadline {
+                throw Upstream.UpstreamError
+                    .handshakeFailed(
+                        "请求头读取超时（\(Int(Self.readHeadTimeout))s）")
             }
             searchFrom = max(0, buf.count - 3)
             let chunk: Data = try await withCheckedThrowingContinuation { cont in

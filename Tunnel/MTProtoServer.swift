@@ -278,21 +278,27 @@ final class MTProtoServer: @unchecked Sendable {
             >= Self.maxConcurrentConnections
         lock.unlock()
         if overLimit {
+            let reason = "MTProto 并发连接达上限 "
+                + "\(Self.maxConcurrentConnections)，拒绝新连接"
             rateLogger.log(
                 category: "mtproto-over-limit",
                 level: .warn, orbitCategory: .memory,
-                "MTProto 并发连接达上限 "
-                + "\(Self.maxConcurrentConnections)，拒绝新连接")
+                reason)
+            MemoryBudget.recordRejectedConnection(
+                ingress: "MTProto", reason: reason)
             client.cancel()
             return
         }
         let (token, reason) = MemoryBudget
             .acquireConnection(ingress: "MTProto")
         guard let token else {
+            let reason = reason ?? "内存预算拒绝新连接"
             rateLogger.log(
                 category: "mtproto-over-limit",
                 level: .warn, orbitCategory: .memory,
-                reason ?? "内存预算拒绝新连接")
+                reason)
+            MemoryBudget.recordRejectedConnection(
+                ingress: "MTProto", reason: reason)
             client.cancel()
             return
         }

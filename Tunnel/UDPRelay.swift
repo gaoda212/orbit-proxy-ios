@@ -558,8 +558,14 @@ final class UDPRelay {
             }
             let segment: UDPSegment
             do {
+                // 不验 UDP 校验和：TUN 包常带校验和
+                // 卸载（offload）留下的 0/未完成值，
+                // 系统栈本会在网卡侧补算，进 TUN 后
+                // 验算会误杀正常 UDP（QUIC/游戏/DNS）。
+                // 载荷完整性由上层协议（QUIC/TLS/
+                // DNS 事务）自校验，转发层不重复验。
                 segment = try IPPacket.parseUDP(
-                    parsed, verifyChecksum: true)
+                    parsed, verifyChecksum: false)
             } catch {
                 delta.malformedDropped += 1
                 logger.log(category: "malformed",
@@ -1645,7 +1651,11 @@ final class DirectUDPSession: UDPSessionBase {
         self.queue = queue
         // targetPort 非 0 已由 UDPRelay 入口保证；.any 仅作类型兜底。
         let port = Network.NWEndpoint.Port(rawValue: targetPort) ?? .any
-        self.connection = NWConnection(host: Network.NWEndpoint.Host(targetHost),
+        // DIRECT 域名用预解析真实 IP（绕 Fake-IP）；
+        // 无缓存先按域名连并触发预热（下次命中）。
+        let connectHost = Upstream.cachedPreResolvedIP(
+            host: targetHost) ?? targetHost
+        self.connection = NWConnection(host: Network.NWEndpoint.Host(connectHost),
                                        port: port, using: .udp)
         super.init(onPayload: onPayload, onFailure: onFailure)
     }
@@ -2026,7 +2036,10 @@ final class ShadowsocksUDPSession: UDPSessionBase {
                                                      port: targetPort)
         self.queue = queue
         self.logger = logger
-        self.connection = NWConnection(host: Network.NWEndpoint.Host(host),
+        // 节点域名用预解析真实 IP（绕 Fake-IP）。
+        let connectHost = Upstream.cachedPreResolvedIP(
+            host: host) ?? host
+        self.connection = NWConnection(host: Network.NWEndpoint.Host(connectHost),
                                        port: nwPort, using: .udp)
         super.init(onPayload: onPayload, onFailure: onFailure)
     }

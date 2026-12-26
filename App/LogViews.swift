@@ -397,8 +397,13 @@ struct LogView: View {
             .orbitScrollFreeze($liveFrozen)
             .onChange(of: liveFrozen) { frozen in
                 if !frozen {
-                    state.refreshTraffic()
-                    if segment == 1, !logPaused { refreshLogs() }
+                    Task {
+                        await vpn.fetchTunnelSnapshot()
+                        state.refreshTraffic()
+                        if segment == 1, !logPaused {
+                            refreshLogs()
+                        }
+                    }
                 }
             }
             .onChange(of: segment) { _ in
@@ -425,8 +430,15 @@ struct LogView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        state.refreshTraffic()
-                        refreshLogs()
+                        Task {
+                            // 兜底模式先回拉隧道记录
+                            // 再刷新（请求页此前只读
+                            // 本地，隧道记录恒不出现）。
+                            await vpn.fetchTunnelSnapshot(
+                                force: true)
+                            state.refreshTraffic()
+                            refreshLogs()
+                        }
                     } label: {
                         OrbitToolbarIconLabel(
                             systemImage: "arrow.clockwise",
@@ -438,7 +450,15 @@ struct LogView: View {
             }
             .confirmationDialog("清空请求记录与累计流量？", isPresented: $showClearConfirm,
                                 titleVisibility: .visible) {
-                Button("清空记录与累计流量", role: .destructive) { state.clearTraffic() }
+                Button("清空记录与累计流量", role: .destructive) {
+                    Task {
+                        // 清空同步：先清隧道内存份
+                        // （兜底模式），再清本地，
+                        // 防下次回拉复活。
+                        _ = await vpn.clearTunnelTraffic()
+                        state.clearTraffic()
+                    }
+                }
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("将删除全部请求记录，首页累计上行/下行流量一并清零。")
@@ -450,10 +470,18 @@ struct LogView: View {
                         .map(\.raw))
             }
             .onAppear {
+                Task {
+                    await vpn.fetchTunnelSnapshot(
+                        force: true)
+                    state.refreshTraffic()
+                    refreshLogs()
+                }
+            }
+            .refreshable {
+                await vpn.fetchTunnelSnapshot(force: true)
                 state.refreshTraffic()
                 refreshLogs()
             }
-            .refreshable { state.refreshTraffic(); refreshLogs() }
             .task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -461,6 +489,10 @@ struct LogView: View {
                     // 冻结（滚动中）或日志暂停时不刷新，
                     // 列表内容在手指下保持不动。
                     if liveFrozen { continue }
+                    // 请求页轮询回拉（兜底模式 10 秒
+                    // 节流在 fetch 内，容器可用直接
+                    // 跳过），隧道新记录及时出现。
+                    await vpn.fetchTunnelSnapshot()
                     state.refreshTraffic()
                     if segment == 1, !logPaused { refreshLogs() }
                 }
@@ -537,9 +569,14 @@ struct LogView: View {
                                 isPresented: $showLogClearConfirm,
                                 titleVisibility: .visible) {
                 Button("清空日志", role: .destructive) {
-                    OrbitLog.clear()
-                    logEntries = []
-                    logEntriesVersion += 1
+                    Task {
+                        // 清空同步隧道日志（兜底模式），
+                        // 防回拉复活。
+                        _ = await vpn.clearTunnelLogs()
+                        OrbitLog.clear()
+                        logEntries = []
+                        logEntriesVersion += 1
+                    }
                 }
                 Button("取消", role: .cancel) {}
             }

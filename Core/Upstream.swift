@@ -6,6 +6,9 @@ import Foundation
 import Network
 import Security
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// 上游连接建立：直连 TCP / HTTP(S) 代理 CONNECT / SOCKS5 握手 /
 /// Shadowsocks AEAD / Trojan / VLESS / VMess（见 Shadowsocks.swift、
@@ -856,7 +859,329 @@ enum Upstream {
         }
     }
 
+    // MARK: - 节点/DIRECT 域名预解析（绕 Fake-IP）
+
+    /// 预解析缓存：host -> 真实 IP 列表（60 秒）。
+    /// 节点服务器域名与 DIRECT 目标域名建连前先
+    /// 解析成真实 IP 再连：若直接把域名交给
+    /// NWConnection，系统解析可能命中隧道虚拟
+    /// DNS 拿到 Fake-IP（198.18/15），连到假地址
+    /// 必然失败/回环，且表现为「已连接但不通」。
+    /// 预解析结果过滤 Fake-IP 段；系统解析只剩
+    /// 假 IP/为空时直查配置的 dns-server 上游
+    /// （UDP 明文，绕过虚拟 DNS），仍无结果才
+    /// 回退域名直连（不比旧行为差）。
+    private static let preResolveLock = NSLock()
+    private static var preResolveCache:
+        [String: (ips: [String], expiry: Date)] = [:]
+    private static var preResolveInFlight: Set<String> = []
+
+    /// 是否 Fake-IP 段地址（198.18.0.0/15，含
+    /// 默认 198.18/16 与 Ponte 198.19/16）。
+    static func isFakeIPAddress(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4,
+              parts[0] == "198",
+              let second = Int(parts[1]) else {
+            return false
+        }
+        return second == 18 || second == 19
+    }
+
+    /// 同步取缓存的预解析 IP（UDP 会话同步建连
+    /// 用）：无缓存触发后台预热并返回 nil，调用
+    /// 方先按域名连，下次会话即命中缓存 IP。
+    static func cachedPreResolvedIP(host: String) -> String? {
+        let key = host.lowercased()
+        preResolveLock.lock()
+        let hit = preResolveCache[key]
+        preResolveLock.unlock()
+        if let hit, hit.expiry > Date() {
+            return hit.ips.first
+        }
+        prewarmHosts([host])
+        return nil
+    }
+
+    /// 后台预热一批域名（隧道启动时预解析全部
+    /// 节点服务器域名，首连接不等解析；上限 64
+    /// 个唯一域名防大订阅千节点齐发查询）。
+    static func prewarmHosts(_ hosts: [String]) {
+        var seen: Set<String> = []
+        var todo: [String] = []
+        for host in hosts {
+            let key = host.lowercased()
+            guard !key.isEmpty,
+                  !ProxyAddress.isIPLiteral(host),
+                  seen.insert(key).inserted else { continue }
+            todo.append(host)
+            if todo.count >= 64 { break }
+        }
+        for host in todo {
+            let key = host.lowercased()
+            preResolveLock.lock()
+            let fresh = preResolveCache[key]
+                .map { $0.expiry > Date() } ?? false
+            let inFlight = preResolveInFlight.contains(key)
+            if !fresh, !inFlight {
+                preResolveInFlight.insert(key)
+            }
+            preResolveLock.unlock()
+            guard !fresh, !inFlight else { continue }
+            Task.detached(priority: .utility) {
+                _ = await preResolvedAddresses(host: host)
+                preResolveLock.lock()
+                preResolveInFlight.remove(key)
+                preResolveLock.unlock()
+            }
+        }
+    }
+
+    /// 预解析域名为真实 IP 列表（过滤 Fake-IP）；
+    /// 失败返回空（调用方回退域名直连）。
+    static func preResolvedAddresses(
+        host: String
+    ) async -> [String] {
+        let key = host.lowercased()
+        preResolveLock.lock()
+        if let hit = preResolveCache[key],
+           hit.expiry > Date() {
+            preResolveLock.unlock()
+            return hit.ips
+        }
+        preResolveLock.unlock()
+        var ips = await systemResolvedAddresses(host: host)
+            .filter { !isFakeIPAddress($0) }
+        if ips.isEmpty {
+            ips = await directDNSAddresses(host: host)
+                .filter { !isFakeIPAddress($0) }
+            if !ips.isEmpty {
+                OrbitLog.debug(.dns,
+                    "预解析 \(host) 系统解析无真实地址"
+                    + "（可能命中 Fake-IP），直查上游得 "
+                    + ips.joined(separator: ","))
+            }
+        }
+        if !ips.isEmpty {
+            preResolveLock.lock()
+            if preResolveCache.count > 256 {
+                preResolveCache.removeAll()
+            }
+            preResolveCache[key] = (
+                ips, Date().addingTimeInterval(60))
+            preResolveLock.unlock()
+        }
+        return ips
+    }
+
+    /// getaddrinfo 系统解析（阻塞调用放后台 +
+    /// 2.5 秒竞速；扩展进程流量绕隧道，正常拿
+    /// 真实地址）。
+    private static func systemResolvedAddresses(
+        host: String
+    ) async -> [String] {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            let resumeOnce: ([String]) -> Void = { value in
+                lock.lock()
+                let should = !resumed
+                resumed = true
+                lock.unlock()
+                if should {
+                    continuation.resume(returning: value)
+                }
+            }
+            DispatchQueue.global(qos: .utility).async {
+                resumeOnce(Self.getaddrinfoAddresses(
+                    host: host))
+            }
+            DispatchQueue.global(qos: .utility)
+                .asyncAfter(deadline: .now() + 2.5) {
+                    resumeOnce([])
+                }
+        }
+    }
+
+    private static func getaddrinfoAddresses(
+        host: String) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var info: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &info) == 0,
+              let first = info else { return [] }
+        defer { freeaddrinfo(info) }
+        var results: [String] = []
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor, results.count < 8 {
+            defer { cursor = current.pointee.ai_next }
+            guard let raw = current.pointee.ai_addr
+            else { continue }
+            var buffer = [CChar](repeating: 0, count: 64)
+            let text: UnsafePointer<CChar>?
+            if current.pointee.ai_family == AF_INET6 {
+                var address = raw.withMemoryRebound(
+                    to: sockaddr_in6.self, capacity: 1) {
+                    $0.pointee.sin6_addr
+                }
+                text = inet_ntop(AF_INET6, &address,
+                                 &buffer,
+                                 socklen_t(buffer.count))
+            } else if current.pointee.ai_family == AF_INET {
+                var address = raw.withMemoryRebound(
+                    to: sockaddr_in.self, capacity: 1) {
+                    $0.pointee.sin_addr
+                }
+                text = inet_ntop(AF_INET, &address,
+                                 &buffer,
+                                 socklen_t(buffer.count))
+            } else {
+                continue
+            }
+            guard text != nil else { continue }
+            let ip = String(cString: buffer)
+            if !results.contains(ip) { results.append(ip) }
+        }
+        return results
+    }
+
+    /// 直查上游 DNS（绕虚拟 DNS/Fake-IP）：用
+    /// 配置 dns-server 的 IP 端点，缺省 8.8.8.8；
+    /// A 与 AAAA 各查一次（2 秒超时），只在系统
+    /// 解析无真实地址时兜底。
+    private static func directDNSAddresses(
+        host: String
+    ) async -> [String] {
+        let config = DNSConfig.parse(
+            general: keystoreProfileSnapshot().general)
+        var servers = config.servers
+            .filter { ProxyAddress.isIPLiteral($0.host) }
+            .map { ($0.host, $0.port) }
+        if servers.isEmpty {
+            servers = [("8.8.8.8", 53)]
+        }
+        for (server, port) in servers.prefix(2) {
+            var ips: [String] = []
+            for type in [DNSRecordType.a,
+                         DNSRecordType.aaaa] {
+                ips += await directDNSQuery(
+                    host: host, type: type,
+                    server: server, port: port)
+            }
+            if !ips.isEmpty { return ips }
+        }
+        return []
+    }
+
+    private static func directDNSQuery(
+        host: String, type: UInt16,
+        server: String, port: UInt16
+    ) async -> [String] {
+        guard let query = try? DNSPacket.makeQuery(
+            id: UInt16.random(in: 0...UInt16.max),
+            name: host, type: type),
+              let nwPort = NWEndpoint.Port(
+                rawValue: port) else { return [] }
+        let data: Data? = await withCheckedContinuation {
+            continuation in
+            let lock = NSLock()
+            var resumed = false
+            let resumeOnce: (Data?) -> Void = { value in
+                lock.lock()
+                let should = !resumed
+                resumed = true
+                lock.unlock()
+                if should {
+                    continuation.resume(returning: value)
+                }
+            }
+            let conn = NWConnection(
+                host: NWEndpoint.Host(server),
+                port: nwPort, using: .udp)
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    conn.send(
+                        content: query,
+                        completion: .contentProcessed {
+                            _ in
+                            conn.receiveMessage {
+                                data, _, _, _ in
+                                resumeOnce(data)
+                                conn.cancel()
+                            }
+                        })
+                case .failed, .cancelled:
+                    resumeOnce(nil)
+                default:
+                    break
+                }
+            }
+            conn.start(queue: .global(qos: .utility))
+            DispatchQueue.global(qos: .utility)
+                .asyncAfter(deadline: .now() + 2) {
+                    resumeOnce(nil)
+                    conn.cancel()
+                }
+        }
+        guard let data,
+              let message = try? DNSPacket.parse(data)
+        else { return [] }
+        return message.answers.compactMap(\.ipString)
+    }
+
     static func tcpConnect(host: String, port: Int, useTLS: Bool = false,
+                           tlsServerName: String? = nil,
+                           skipCertVerify: Bool = false,
+                           tlsALPN: [String] = [],
+                           clientIdentity: SecIdentity? = nil,
+                           timeout: TimeInterval = connectTimeout,
+                           node: ProxyNode? = nil) async throws -> NWConnection {
+        // 节点/DIRECT 域名预解析绕 Fake-IP（见上）：
+        // 解析出真实 IP 就连 IP，TLS SNI/证书名仍
+        // 用原域名；IP 全失败回退域名直连。
+        let lowered = host.lowercased()
+        if !ProxyAddress.isIPLiteral(host),
+           lowered != "localhost",
+           !lowered.hasSuffix(".local") {
+            let ips = await preResolvedAddresses(host: host)
+            if !ips.isEmpty {
+                var lastError: Error?
+                for ip in ips.prefix(3) {
+                    do {
+                        return try await tcpConnectResolved(
+                            host: ip, port: port,
+                            useTLS: useTLS,
+                            tlsServerName: tlsServerName
+                                ?? (useTLS ? host : nil),
+                            skipCertVerify: skipCertVerify,
+                            tlsALPN: tlsALPN,
+                            clientIdentity: clientIdentity,
+                            timeout: timeout, node: node)
+                    } catch {
+                        if Task.isCancelled {
+                            throw CancellationError()
+                        }
+                        lastError = error
+                    }
+                }
+                OrbitLog.debug(.node,
+                    "预解析 IP 连接 \(host):\(port) 全部"
+                    + "失败（\(String(describing: lastError))），"
+                    + "回退域名直连")
+            }
+        }
+        return try await tcpConnectResolved(
+            host: host, port: port, useTLS: useTLS,
+            tlsServerName: tlsServerName,
+            skipCertVerify: skipCertVerify,
+            tlsALPN: tlsALPN,
+            clientIdentity: clientIdentity,
+            timeout: timeout, node: node)
+    }
+
+    private static func tcpConnectResolved(host: String, port: Int, useTLS: Bool = false,
                            tlsServerName: String? = nil,
                            skipCertVerify: Bool = false,
                            tlsALPN: [String] = [],

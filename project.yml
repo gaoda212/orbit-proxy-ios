@@ -12,8 +12,8 @@ configFiles:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.6"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "1.0.7"
+    CURRENT_PROJECT_VERSION: "8"
   configs:
     # Release 体积/性能设置显式化（此前全靠 XcodeGen/Xcode
     # 默认值）：CI 是 xcodebuild build 后直接 zip .app 成
@@ -120,6 +120,13 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Orbit
+        # 订阅/规则集链接大量为 http://（机场面板常态），
+        # ATS 默认拦截明文会让订阅导入/刷新直接失败；
+        # 链接由用户自填、内容有校验（HTML 错误页/空节点
+        # 不入缓存），故放行任意明文加载（自签自用，
+        # 不上架审核口径）。
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # 120Hz ProMotion：iPhone 上解除系统默认 60Hz
@@ -235,6 +242,10 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+        # 隧道内刷新 http 订阅/规则集同样需要 ATS
+        # 明文例外（理由同主 App）。
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
     # Rust 核心（单一 workspace / 单一静态库 liborbit_rust.a，
     # 见 docs/architecture.md）：Rust 协议库与 tun2socks
     # 内核默认都编入（两开关默认 1，命令行传 0 可关）。

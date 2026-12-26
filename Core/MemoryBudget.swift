@@ -14,10 +14,16 @@ import Foundation
 ///   抓包/body 收集正常；
 /// - elevated (20–30MB)：总连接 ≤80，触发缓存修剪；
 /// - high     (30–40MB)：总连接 ≤40，关抓包、body 收集 ≤1；
-/// - critical (≥40MB)：拒新连接（带原因日志），关抓包、
-///   body 收集 0、清全部可再生缓存。40MB 起拒新连接是
-///   给 50MB 硬上限留的刹车距离：存量连接缓冲排空与
-///   系统回收都需要余量，等到 49MB 再动作来不及。
+/// - critical (≥40MB)：只保留保底名额（8 条，见
+///   maxConnections），关抓包、body 收集 0、清全部
+///   可再生缓存。40MB 起收紧是给 50MB 硬上限留的
+///   刹车距离：存量连接缓冲排空与系统回收都需要
+///   余量，等到 49MB 再动作来不及。保底名额非 0：
+///   旧版 critical 直接拒全部新连接，用户感知为
+///   「已连接但整个网络不通」且无从恢复（存量排空
+///   前新请求全灭）；留 8 条让关键请求（DNS 后首
+///   连接/测速/控制面）仍能进来，内存靠关抓包/清
+///   缓存/存量排空回落。
 ///
 /// UDP 待处理队列、抓包积压、DNS 缓存条数同样按档位
 /// 收紧（见 Tier 各 cap）：这些队列在压力下继续按常态
@@ -56,7 +62,9 @@ public enum MemoryBudget {
             case .normal: return 128
             case .elevated: return 80
             case .high: return 40
-            case .critical: return 0
+            // 保底名额非 0（见类注释）：critical 不是
+            // 全拒，留 8 条关键连接名额。
+            case .critical: return 8
             }
         }
 
@@ -140,6 +148,11 @@ public enum MemoryBudget {
     private static var sampledAt = Date.distantPast
     /// 拒新连接计数（诊断/日志汇总用）。
     private static var rejectedCount = 0
+    /// 拒连失败记录节流：同入口 1 秒至多写一条
+    /// （洪泛拒连逐条写记录会把 200 条记录表刷满、
+    /// 真实请求被挤掉，且落盘 IO 反噬内存压力）。
+    private static var lastRejectionRecordAt:
+        [String: Date] = [:]
 
     /// 采样并更新当前档位（内存监控周期调用）。
     /// 返回 (MB, 档位, 是否升档)。降档不触发动作，
@@ -200,7 +213,9 @@ public enum MemoryBudget {
             let mb = sampledMB
             let reason = tier == .critical
                 ? "内存临界（\(String(format: "%.1f", mb))MB/"
-                    + "\(Int(hardLimitMB))MB），拒绝新连接保护隧道"
+                    + "\(Int(hardLimitMB))MB），保底名额 "
+                    + "\(activeTokens.count)/\(tier.maxConnections) 已满，"
+                    + "拒绝新连接保护隧道"
                     + "（入口 \(ingress)）"
                 : "全局连接预算已满（\(activeTokens.count)/"
                     + "\(tier.maxConnections)，内存档位"
@@ -211,6 +226,39 @@ public enum MemoryBudget {
         let token = UUID()
         activeTokens.insert(token)
         return (token, nil)
+    }
+
+    /// 拒连写一条失败流量记录（请求页可见）：此前
+    /// 拒连只记运行日志，用户在请求页看到的是
+    /// 「没有请求记录」，无从判断是没流量还是被
+    /// 预算拒了。host/port 未知（本地代理/SOCKS5/
+    /// MTProto 准入在握手前）时传占位，原因带入口
+    /// 与档位。同入口 1 秒节流，节流掉的只计数
+    /// （totalRejectedCount）不写记录。
+    public static func recordRejectedConnection(
+        ingress: String, host: String? = nil,
+        port: Int = 0, reason: String
+    ) {
+        lock.lock()
+        let now = Date()
+        if let last = lastRejectionRecordAt[ingress],
+           now.timeIntervalSince(last) < 1 {
+            lock.unlock()
+            return
+        }
+        lastRejectionRecordAt[ingress] = now
+        lock.unlock()
+        TrafficStore.append(TrafficRecord(
+            host: host ?? "(目标未解析)",
+            port: port,
+            rule: "MEMORY-BUDGET",
+            policy: "REJECT",
+            failed: true,
+            ruleType: "MEMORY-BUDGET",
+            rulePolicy: "REJECT",
+            policyChain: ["REJECT"],
+            outboundKind: "local",
+            failureReason: reason))
     }
 
     public static func releaseConnection(_ token: UUID?) {
@@ -274,6 +322,7 @@ public enum MemoryBudget {
         sampledMB = 0
         sampledAt = Date.distantPast
         rejectedCount = 0
+        lastRejectionRecordAt.removeAll()
         lock.unlock()
     }
 }

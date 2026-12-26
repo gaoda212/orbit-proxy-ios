@@ -49,9 +49,12 @@ final class MemoryBudgetTests: XCTestCase {
             XCTAssertLessThanOrEqual(tiers[i].maxBodyCollects,
                                      tiers[i - 1].maxBodyCollects)
         }
-        // 临界档拒新连接、停 body 收集、关抓包：
-        // 给 50MB 硬上限留刹车距离。
+        // 临界档保留保底名额（非 0，1.0.7）：全拒会
+        // 让用户感知整个网络不通；停 body 收集、
+        // 关抓包，给 50MB 硬上限留刹车距离。
         XCTAssertEqual(MemoryBudget.Tier.critical
+            .maxConnections, 8)
+        XCTAssertGreaterThan(MemoryBudget.Tier.critical
             .maxConnections, 0)
         XCTAssertEqual(MemoryBudget.Tier.critical
             .maxBodyCollects, 0)

@@ -61,12 +61,21 @@ final class Socks5Server: @unchecked Sendable {
             let overLimit = self.activeConnections
                 >= Self.maxConcurrentConnections
             self.lock.unlock()
-            if overLimit { conn.cancel(); return }
+            if overLimit {
+                let reason = "SOCKS5 并发达上限 "
+                    + "\(Self.maxConcurrentConnections)，拒绝新连接"
+                OrbitLog.warn(.memory, reason)
+                MemoryBudget.recordRejectedConnection(
+                    ingress: "SOCKS5", reason: reason)
+                conn.cancel(); return
+            }
             let (token, reason) = MemoryBudget
                 .acquireConnection(ingress: "SOCKS5")
             guard let token else {
-                OrbitLog.warn(.memory,
-                    reason ?? "内存预算拒绝新连接")
+                let reason = reason ?? "内存预算拒绝新连接"
+                OrbitLog.warn(.memory, reason)
+                MemoryBudget.recordRejectedConnection(
+                    ingress: "SOCKS5", reason: reason)
                 conn.cancel(); return
             }
             self.lock.lock()

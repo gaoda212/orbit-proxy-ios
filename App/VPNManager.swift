@@ -632,6 +632,11 @@ final class VPNManager: ObservableObject {
         do {
             if isOn {
                 userRequestedStop = true
+                // 断开前回拉（兜底模式）：隧道进程
+                // 停后内存日志/流量/DNS 记录即丢失，
+                // 先 force 回拉一轮再断；回拉失败
+                // 不挡断开（fetch 内部已留痕）。
+                await fetchTunnelSnapshot(force: true)
                 manager?.connection.stopVPNTunnel()
                 OrbitLog.feedback(.connection,
                                   "已请求系统断开隧道")
@@ -641,6 +646,21 @@ final class VPNManager: ObservableObject {
                 lastError = nil
                 startInFlight = true
                 defer { startInFlight = false }
+                // 连接前预拉订阅/规则集（隧道外先
+                // 拉好，防组里无节点连上不通）；失败
+                // 只记日志不挡连接。
+                let prefetchErrors = await SharedConfig
+                    .prefetchRemoteResourcesBeforeConnect()
+                for error in prefetchErrors {
+                    OrbitLog.warn(.profile,
+                        "连接前预拉：\(error)")
+                }
+                guard generation == connectGeneration,
+                      !userRequestedStop else {
+                    OrbitLog.feedback(.connection,
+                        "预拉期间启动已被取消，不再连接")
+                    return
+                }
                 try await installIfNeeded()
                 // 安装等待期间用户又点了断开（或连点
                 // 电源）：代次已变，本次启动作废，
@@ -747,6 +767,44 @@ final class VPNManager: ObservableObject {
                 "隧道 DNS 记录回拉无数据（隧道可能为"
                 + "旧版本或尚无解析记录）")
         }
+    }
+
+    /// 清空同步到隧道（兜底模式）：只清主 App
+    /// 本地记录，隧道内存里还有一份，下次回拉
+    /// 全部复活。先经 provider message 让隧道
+    /// 清空，成功才算同步；容器可用时共享文件
+    /// 本就同一份，直接返回 true。未连接时隧道
+    /// 无记录可清，返回 true。
+    func clearTunnelTraffic() async -> Bool {
+        await clearTunnel(kind: "clear-traffic",
+                          label: "请求记录")
+    }
+
+    func clearTunnelLogs() async -> Bool {
+        await clearTunnel(kind: "clear-logs",
+                          label: "运行日志")
+    }
+
+    private func clearTunnel(kind: String,
+                             label: String) async -> Bool {
+        guard usingFallbackMode else { return true }
+        guard isOn,
+              let session = manager?.connection
+                as? NETunnelProviderSession else {
+            return true
+        }
+        let response = await providerMessage(
+            session, kind, force: true)
+        if response == Data("ok".utf8) {
+            OrbitLog.feedback(.connection,
+                "已同步清空隧道\(label)（兜底模式）")
+            return true
+        }
+        OrbitLog.error(.connection,
+            "同步清空隧道\(label)失败：隧道无响应，"
+            + "下次回拉可能复活旧记录；"
+            + "断开重连后再清空可彻底清除")
+        return false
     }
 
     private func providerMessage(

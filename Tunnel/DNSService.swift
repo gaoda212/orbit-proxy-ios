@@ -92,6 +92,11 @@ final class DNSService {
         var scriptEngine: ScriptEngine?
         var cacheKeyPrefix: String
         var generation: Int
+        /// 节点服务器域名集（小写）：永不发 Fake-IP。
+        /// 节点域名若拿到假 IP，建连连到假地址必然
+        /// 失败/回环；必须真实解析（预解析同理绕
+        /// Fake-IP，见 Upstream.preResolvedAddresses）。
+        var nodeHostnames: Set<String>
     }
     private let stateLock = NSLock()
     private var snapshot: Snapshot
@@ -631,7 +636,14 @@ final class DNSService {
             scriptEngine: scriptEngine,
             cacheKeyPrefix: makeCacheKeyPrefix(
                 config: config),
-            generation: generation)
+            generation: generation,
+            nodeHostnames: Set(profile.proxies
+                .compactMap(\.host)
+                .map { $0.lowercased() }
+                .filter {
+                    !$0.isEmpty
+                        && !ProxyAddress.isIPLiteral($0)
+                }))
     }
 
     /// 配置热重载（不重启隧道）：整组替换快照 +
@@ -1110,10 +1122,13 @@ final class DNSService {
         }
 
         // Fake-IP：仅对非 DIRECT 决策发假 IP（见文件头说明）；
-        // always-real-ip 命中的域名始终真实解析。
+        // always-real-ip 命中的域名始终真实解析；
+        // 节点服务器域名永不发假 IP（建连需真实
+        // 地址，假 IP 会回环/连不上）。
         // always-real-ip 通配匹配只在真要发假 IP 时算
         // （此前每查询都逐 pattern 匹配）。
         if let pool = snap.fakeIPPool, decision.node.kind != ProxyNode.Kind.direct,
+           !snap.nodeHostnames.contains(domain.lowercased()),
            !snap.config.alwaysRealIPPatterns.contains(where: {
                RuleEngine.wildcardMatch(pattern: $0, value: domain)
            }) {

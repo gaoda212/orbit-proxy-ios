@@ -414,9 +414,18 @@ final class Tun2SocksBridge: @unchecked Sendable {
         let (token, reason) = MemoryBudget
             .acquireConnection(ingress: "TUN")
         guard let token else {
+            let reason = reason ?? "内存预算拒绝新连接"
             logger.log(category: "tun-budget-reject",
                        level: .warn, orbitCategory: .memory,
-                       reason ?? "内存预算拒绝新连接")
+                       reason)
+            // 失败记录带真实目标（假 IP 还原域名），
+            // 请求页能看到是哪条连接被预算拒了。
+            MemoryBudget.recordRejectedConnection(
+                ingress: "TUN",
+                host: dnsService.domain(
+                    forFakeIP: dstBytes)
+                    ?? IPAddressFormat.string(dstBytes),
+                port: Int(dstPort), reason: reason)
             abortConnection(conn)
             return
         }

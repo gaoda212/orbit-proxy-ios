@@ -247,6 +247,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // （启动瞬时峰值减半，见 SharedConfig.makeEngine）。
         let engine = SharedConfig.makeEngine(parsed: check)
         self.engine = engine
+        // 节点域名预解析预热（绕 Fake-IP）：首连接
+        // 不等解析、UDP 会话同步建连可命中缓存 IP。
+        Upstream.prewarmHosts(
+            engine.profile.proxies.compactMap(\.host))
         registerInboundRuleHandler(engine: engine)
         // SSID/网络类型监测：subnet 组、[SSID Setting]、
         // $network 共用；取不到 SSID 时优雅降级不阻塞启动。
@@ -838,6 +842,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // 经此通道回拉（旧版无此通道，请求数恒 0）。
             completionHandler?(
                 TrafficStore.encodedSnapshot())
+        case "clear-traffic":
+            // 兜底清空同步：主 App 清空请求记录时
+            // 同步清隧道内存份，防下次回拉复活。
+            TrafficStore.clear()
+            completionHandler?(Data("ok".utf8))
+        case "clear-logs":
+            OrbitLog.clear()
+            completionHandler?(Data("ok".utf8))
         case "dns":
             // 无 App Group 时 DNS 解析记录同样无
             // 共享存储，经此通道回拉（先排空待

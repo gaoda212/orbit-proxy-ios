@@ -56,6 +56,32 @@ public enum RemoteResources {
             && !text.contains("[General]")
     }
 
+    /// 缓存内容校验（防污染）：空/HTML 错误页/
+    /// 按用途解析不出节点或规则的缓存一律视为
+    /// 无效——旧版错误页一旦入缓存，isStale 在
+    /// update-interval 内恒 false，订阅节点恒空
+    /// 且不重拉，用户只能手动刷新。校验不过的
+    /// 缓存不应用、不算新鲜，刷新路径强制重拉。
+    static func isValidCachedContent(
+        _ text: String, isRuleSet: Bool,
+        isPolicyPath: Bool
+    ) -> Bool {
+        if !text.contains(where: { !$0.isWhitespace }) {
+            return false
+        }
+        if looksLikeHTMLErrorPage(text) { return false }
+        if isPolicyPath,
+           NodeURI.parseSubscription(text: text).isEmpty {
+            return false
+        }
+        if isRuleSet,
+           parseRuleSet(text: text,
+                        isDomainSet: false).isEmpty {
+            return false
+        }
+        return true
+    }
+
     // MARK: - 缓存读写
 
     /// 一份缓存资源：原文 + 拉取时间。
@@ -97,6 +123,13 @@ public enum RemoteResources {
         let textURL = dir.appendingPathComponent(key + ".txt")
         guard let data = SharedFileCoordinator.read(textURL),
               let text = String(data: data, encoding: .utf8) else { return nil }
+        // 防污染：空/HTML 错误页缓存视为无缓存
+        // （不应用、isStale 判过期触发重拉），
+        // 不让旧错误页在刷新间隔内一直冒充订阅。
+        guard text.contains(where: { !$0.isWhitespace }),
+              !looksLikeHTMLErrorPage(text) else {
+            return nil
+        }
         // fetchedAt 优先读元数据，缺失/损坏时退回原文文件修改时间。
         var fetchedAt: Date?
         var usage: SubscriptionUsage?
@@ -127,6 +160,13 @@ public enum RemoteResources {
                              fetchedAt: Date = Date(),
                              usage: SubscriptionUsage? = nil,
                              directory: URL? = nil) -> Bool {
+        // 写入闸口防污染：空/HTML 错误页永不入
+        // 缓存（下载校验之外的第二道，含手动
+        // store 调用方）。
+        guard text.contains(where: { !$0.isWhitespace }),
+              !looksLikeHTMLErrorPage(text) else {
+            return false
+        }
         return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return false }
@@ -1254,6 +1294,7 @@ public enum RemoteResources {
                                directory: URL? = nil) async -> [String] {
         var errors: [String] = []
         for target in targets(profile: profile) {
+            if Task.isCancelled { break }
             let label = target.isRuleSet && target.isPolicyPath ? "远程资源"
                 : target.isPolicyPath ? "订阅" : "规则集"
             guard let url = URL(string: target.urlString),
@@ -1264,7 +1305,22 @@ public enum RemoteResources {
             }
             if !force, !isStale(urlString: target.urlString, interval: target.interval,
                                 directory: directory) {
-                continue
+                // 缓存内容校验防污染：新鲜但内容无效
+                // （解析不出节点/规则）仍强制重拉，
+                // 不等 update-interval 到期。
+                if let cached = cachedText(
+                    for: target.urlString,
+                    directory: directory),
+                   isValidCachedContent(
+                    cached, isRuleSet: target.isRuleSet,
+                    isPolicyPath: target.isPolicyPath) {
+                    continue
+                }
+                if cachedText(for: target.urlString,
+                              directory: directory) != nil {
+                    OrbitLog.warn(.profile,
+                        "\(label)缓存内容无效（\(url.host ?? "未知主机")），强制重新拉取")
+                }
             }
             let host = url.host ?? "未知主机"
             do {
@@ -1317,6 +1373,33 @@ public enum RemoteResources {
         return errors
     }
 
+    /// 是否有资源需要拉取（无缓存/过期/缓存
+    /// 内容无效）：连接前预拉先问它，无需拉取
+    /// 时零网络、零等待。
+    public static func needsRefresh(
+        profile: Profile, directory: URL? = nil
+    ) -> Bool {
+        for target in targets(profile: profile) {
+            guard let url = URL(string: target.urlString),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  url.host != nil else { continue }
+            if isStale(urlString: target.urlString,
+                       interval: target.interval,
+                       directory: directory) {
+                return true
+            }
+            guard let cached = cachedText(
+                for: target.urlString,
+                directory: directory),
+                  isValidCachedContent(
+                    cached, isRuleSet: target.isRuleSet,
+                    isPolicyPath: target.isPolicyPath)
+            else { return true }
+        }
+        return false
+    }
+
     /// refresh + 成功后重新 applyCached 到同一引擎（保留 selections / latencies）。
     /// profile 应传原始解析结果；返回错误列表。
     @discardableResult
@@ -1352,7 +1435,16 @@ public enum RemoteResources {
                     + "已换客户端标识重试仍如此：链接可能已失效"
                     + "或被重置，请在面板复制最新订阅链接")
             }
-            store(text: text, for: urlString, usage: usage)
+            // 只缓存校验过的内容：解析得出节点或
+            // 是 Surge 配置文本才入缓存，模块/其它
+            // 文本不污染 policy-path 缓存键。
+            if !NodeURI.parseSubscription(
+                    text: text).isEmpty
+                || text.contains("[Proxy]")
+                || text.contains("[General]") {
+                store(text: text, for: urlString,
+                      usage: usage)
+            }
             return text
         } catch let error as DownloadError {
             throw DownloadError.transport("\(error.description)（\(host)）")

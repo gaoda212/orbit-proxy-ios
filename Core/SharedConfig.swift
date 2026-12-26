@@ -1573,6 +1573,46 @@ public enum SharedConfig {
         errors += await MapLocalStore.refresh(profile: profile, force: true)
         return errors
     }
+
+    /// 连接前预拉订阅/规则集（主 App 在隧道启动
+    /// 前调用）：缓存缺失/过期/内容无效时先在
+    /// 隧道外拉好再连——隧道起来后再拉，下载
+    /// 本身可能经未就绪的节点组回环/失败，组里
+    /// 无节点表现为连上但不通。无需拉取时零
+    /// 网络零等待；总超时封顶，超时/失败不挡
+    /// 连接（旧缓存/隧道内刷新兜底），错误返回
+    /// 调用方记日志明示。
+    public static func prefetchRemoteResourcesBeforeConnect(
+        timeout: TimeInterval = 10
+    ) async -> [String] {
+        let text = effectiveProfileText()
+        guard !text.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty
+        else { return [] }
+        let profile = SurgeParser.parse(text).profile
+        guard RemoteResources.needsRefresh(
+            profile: profile) else { return [] }
+        OrbitLog.feedback(.profile,
+            "连接前预拉订阅/规则集（缓存缺失/过期/无效）…")
+        return await withTaskGroup(
+            of: [String].self
+        ) { group in
+            group.addTask {
+                await RemoteResources.refresh(
+                    profile: profile)
+            }
+            group.addTask {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(
+                        timeout * 1_000_000_000))
+                return ["连接前预拉超时（\(Int(timeout))s），"
+                    + "先按现有缓存连接，隧道内继续刷新"]
+            }
+            let first = await group.next() ?? []
+            group.cancelAll()
+            return first
+        }
+    }
 }
 
 /// 隧道启动包：经 NETunnelProviderProtocol
