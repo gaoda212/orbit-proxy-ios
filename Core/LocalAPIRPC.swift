@@ -124,17 +124,6 @@ public enum LocalAPIRPC {
         return try? JSONDecoder().decode(Response.self, from: data)
     }
 
-    public static func clearMailbox(directory: URL? = nil) {
-        for url in [requestURL(directory: directory),
-                    responseURL(directory: directory)] {
-            if let url {
-                SharedFileCoordinator.withLock {
-                    SharedFileCoordinator.remove(url)
-                }
-            }
-        }
-    }
-
     // MARK: - Darwin 通知门铃
 
     public static func postRequestNotification() {

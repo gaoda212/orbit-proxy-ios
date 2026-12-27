@@ -129,3 +129,19 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.orbit-rust]
 opt-level = 3
+# 同理补齐此前漏在 "s" 下的每包/每块路径：tokio
+# 运行时调度、bytes 缓冲、MITM br/zstd 解码
+# （content-coding 自有层 + brotli-decompressor/
+# ruzstd 解码器）。均为已链接包，只升优化等级、
+# 不新增依赖；体积增量由 fat LTO + dead strip
+# 吸收，隧道常驻内存不受代码体积直接影响。
+[profile.release.package.tokio]
+opt-level = 3
+[profile.release.package.bytes]
+opt-level = 3
+[profile.release.package.orbit-content-coding]
+opt-level = 3
+[profile.release.package.brotli-decompressor]
+opt-level = 3
+[profile.release.package.ruzstd]
+opt-level = 3

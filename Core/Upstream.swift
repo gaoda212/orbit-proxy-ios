@@ -1,6 +1,5 @@
 // 本文件位于 Core/：App 与 Tunnel 共享协议实现（经代理 HTTP 测速
 // 需要在 App 进程内也能经 ss/trojan/vless 等节点建连）。
-// Tunnel/ 下的同名旧文件已在 project.yml 中排除编译，待手动删除，
 // 修改协议实现只改 Core/ 这一份。
 import Foundation
 import Network
@@ -388,22 +387,6 @@ enum Upstream {
         registryLock.lock()
         nodeRegistry = registry
         registryLock.unlock()
-    }
-
-    static func registeredNode(named name: String) -> ProxyNode? {
-        // 内置策略名大小写不敏感（underlying-proxy=cellular
-        // 与 CELLULAR 等价），注册表未初始化时亦可解析。
-        switch name.uppercased() {
-        case "DIRECT": return .direct
-        case "CELLULAR": return .cellular
-        case "CELLULAR-ONLY": return .cellularOnly
-        case "HYBRID": return .hybrid
-        case "NO-HYBRID": return .noHybrid
-        case "REJECT": return .reject
-        default: break
-        }
-        registryLock.lock(); defer { registryLock.unlock() }
-        return nodeRegistry[name]
     }
 
     /// WireGuard/Tailscale accept-incoming 入站 TCP 的
@@ -1775,17 +1758,6 @@ enum Upstream {
         }
     }
 
-    /// 读取 HTTP 响应头（到 \r\n\r\n）。注意：MVP 假设代理不在同一包里附带隧道数据，
-    /// CONNECT 成功后对端通常等待客户端先发数据，实践中成立。
-    static func readHTTPHead(_ conn: NWConnection) async throws -> String {
-        var buf = Data()
-        while buf.range(of: Data("\r\n\r\n".utf8)) == nil {
-            if buf.count > 64 * 1024 { throw UpstreamError.handshakeFailed("响应头过大") }
-            buf += try await receiveExact(conn, 1)
-        }
-        return String(decoding: buf, as: UTF8.self)
-    }
-
     // MARK: - SOCKS5（RFC 1928 / 1929）
 
     static func socks5Handshake(_ stream: any ByteStream,
@@ -1865,7 +1837,6 @@ final class ResumeOnce: @unchecked Sendable {
         return true
     }
 }
-
 
 /// 握手后带残留缓冲的字节流（CONNECT/SOCKS5 握手多读字节不丢）。
 final class BufferedByteStream: ByteStream, @unchecked Sendable {

@@ -147,29 +147,6 @@ public enum BundledData {
         }
     }
 
-    /// manifest.json 的打包副本（与数据同目录），供设置页展示
-    /// 数据版本/来源；未打包返回 nil。
-    public static func manifestURL() -> URL? {
-        let fm = FileManager.default
-        var candidates: [URL] = []
-        if let dir = ProcessInfo.processInfo.environment["ORBIT_DATA_DIR"],
-           !dir.isEmpty {
-            candidates.append(URL(fileURLWithPath: dir)
-                .appendingPathComponent("manifest.json"))
-        }
-        let bundleURL = Bundle.main.bundleURL
-        candidates.append(bundleURL.appendingPathComponent("Data")
-            .appendingPathComponent("manifest.json"))
-        if bundleURL.pathExtension == "appex" {
-            candidates.append(bundleURL
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .appendingPathComponent("Data")
-                .appendingPathComponent("manifest.json"))
-        }
-        return candidates.first { fm.fileExists(atPath: $0.path) }
-    }
-
     // MARK: - 城市信息（DB-IP City Lite，UI/诊断展示）
 
     /// 一条城市级定位结果。字段均可缺（Lite 库覆盖有限），

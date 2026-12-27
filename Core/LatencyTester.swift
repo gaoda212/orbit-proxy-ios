@@ -488,11 +488,6 @@ public enum LatencyTester {
     private static let defaults: UserDefaults? =
         UserDefaults(suiteName: SharedConfig.appGroup)
 
-    /// 全量保存延迟表（覆盖旧值）并更新时间戳。
-    public static func saveLatencies(_ latencies: [String: Int]) {
-        SharedFileCoordinator.withLock { write(latencies) }
-    }
-
     /// 合并一轮测速结果：成功者写入新值；本轮测过但失败的节点删除旧值
     /// （否则 fallback 会把已挂掉的节点误判为存活）。未测的节点保持不变。
     public static func updateLatencies(_ results: [String: Int], testedNames: Set<String>) {

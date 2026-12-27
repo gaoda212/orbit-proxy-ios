@@ -26,6 +26,11 @@ public final class BoundedByteQueue: @unchecked Sendable {
     public let capacityBytes: Int
     private let lock = NSLock()
     private var chunks: [Data] = []
+    /// 队首下标：出队只推进下标（摊销压实），免
+    /// removeFirst 每帧 O(n) 搬移 Data 结构体
+    /// （小帧多块时队列可达数百块）。
+    private var chunkHead = 0
+    private var hasChunks: Bool { chunkHead < chunks.count }
     private var buffered = 0
     private var finished = false
     private var failure: String?
@@ -104,7 +109,7 @@ public final class BoundedByteQueue: @unchecked Sendable {
             try await withCheckedThrowingContinuation {
                 (cont: CheckedContinuation<Data?, Error>) in
                 lock.lock()
-                if !chunks.isEmpty {
+                if hasChunks {
                     let data = popLocked()
                     let wakes = admitProducersLocked()
                     lock.unlock()
@@ -146,7 +151,7 @@ public final class BoundedByteQueue: @unchecked Sendable {
         producers.removeAll()
         var wakes: [(cont: CheckedContinuation<Data?, Error>,
                      data: Data?)] = []
-        if chunks.isEmpty {
+        if !hasChunks {
             wakes = consumers.map { ($0.cont, nil) }
             consumers.removeAll()
         }
@@ -165,7 +170,7 @@ public final class BoundedByteQueue: @unchecked Sendable {
         let waitingProducers = producers
         producers.removeAll()
         var consumerWakes: [CheckedContinuation<Data?, Error>] = []
-        if chunks.isEmpty {
+        if !hasChunks {
             consumerWakes = consumers.map(\.cont)
             consumers.removeAll()
         }
@@ -183,7 +188,7 @@ public final class BoundedByteQueue: @unchecked Sendable {
     private func canAcceptLocked(_ count: Int) -> Bool {
         // 空队列时整块放入（哪怕超上限），否则大帧永远等不到
         // 足够空间而死锁；非空时要求放入后不超上限。
-        chunks.isEmpty || buffered + count <= capacityBytes
+        !hasChunks || buffered + count <= capacityBytes
     }
 
     private func acceptLocked(_ data: Data) {
@@ -194,8 +199,20 @@ public final class BoundedByteQueue: @unchecked Sendable {
     }
 
     private func popLocked() -> Data {
-        let data = chunks.removeFirst()
+        let data = chunks[chunkHead]
+        // 清槽位释放队列对已消费帧的引用（否则压实前
+        // 整批帧数据滞留，违背有界缓冲的内存口径）。
+        chunks[chunkHead] = Data()
+        chunkHead += 1
         buffered -= data.count
+        if chunkHead >= chunks.count {
+            chunks.removeAll(keepingCapacity: true)
+            chunkHead = 0
+        } else if chunkHead >= 64,
+                  chunkHead * 2 >= chunks.count {
+            chunks.removeFirst(chunkHead)
+            chunkHead = 0
+        }
         return data
     }
 
@@ -203,7 +220,7 @@ public final class BoundedByteQueue: @unchecked Sendable {
     private func drainConsumersLocked()
         -> [(cont: CheckedContinuation<Data?, Error>, data: Data?)] {
         var wakes: [(CheckedContinuation<Data?, Error>, Data?)] = []
-        while !consumers.isEmpty, !chunks.isEmpty {
+        while !consumers.isEmpty, hasChunks {
             let consumer = consumers.removeFirst()
             wakes.append((consumer.cont, popLocked()))
         }

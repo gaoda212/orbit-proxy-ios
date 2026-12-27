@@ -181,14 +181,6 @@ public enum MemoryBudget {
         return stale ? sample().tier : tier
     }
 
-    public static func currentFootprintMB() -> Double {
-        lock.lock()
-        let stale = Date().timeIntervalSince(sampledAt) > 5
-        let mb = sampledMB
-        lock.unlock()
-        return stale ? sample().mb : mb
-    }
-
     public static var activeConnectionCount: Int {
         lock.lock(); defer { lock.unlock() }
         return activeTokens.count

@@ -74,28 +74,6 @@ extension View {
         #endif
     }
 
-    /// 圆角矩形液态玻璃（如整行主/次按钮）。低版本回退 ultraThinMaterial。
-    @ViewBuilder
-    func liquidGlassRounded(cornerRadius: CGFloat = OrbitTheme.cardRadius,
-                            tint: Color? = nil,
-                            interactive: Bool = false,
-                            tintOpacity: Double = 0.10) -> some View {
-        #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
-        if #available(iOS 26, *) {
-            glassEffect(liquidGlassValue(tint: tint, interactive: interactive),
-                        in: .rect(cornerRadius: cornerRadius))
-        } else {
-            materialFallback(in: RoundedRectangle(cornerRadius: cornerRadius,
-                                                     style: .continuous),
-                             tint: tint, tintOpacity: tintOpacity)
-        }
-        #else
-        materialFallback(in: RoundedRectangle(cornerRadius: cornerRadius,
-                                               style: .continuous),
-                         tint: tint, tintOpacity: tintOpacity)
-        #endif
-    }
-
     /// 圆形液态玻璃（如首页电源按钮）。
     /// 低版本回退为着色实心圆（tint 较浓，保证白色图标对比度）。
     @ViewBuilder

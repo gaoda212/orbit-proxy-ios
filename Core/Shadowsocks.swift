@@ -1,6 +1,5 @@
 // 本文件位于 Core/：App 与 Tunnel 共享协议实现（经代理 HTTP 测速
 // 需要在 App 进程内也能经 ss/trojan/vless 等节点建连）。
-// Tunnel/ 下的同名旧文件已在 project.yml 中排除编译，待手动删除，
 // 修改协议实现只改 Core/ 这一份。
 import Foundation
 import CryptoKit

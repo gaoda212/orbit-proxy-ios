@@ -646,6 +646,11 @@ public enum TrafficStore {
         label: "com.example.orbit.traffic-store", qos: .utility)
     private static let pendingLock = NSLock()
     private static var pending: [TrafficRecord] = []
+    /// pending 估算字节增量计数（pendingLock 内维护）：
+    /// 此前每条记录入批都 reduce 全批（至多 64 条 ×
+    /// 每条十余字段 utf8 计数）判字节闸，连接洪泛时
+    /// 是记录路径的固定税。淘汰/清空时同步扣减。
+    private static var pendingBytes = 0
     private static var flushScheduled = false
     // 以下只在 queue 上访问。
     private static var cachedRecords: [TrafficRecord]?
@@ -700,22 +705,27 @@ public enum TrafficStore {
         }
         pendingLock.lock()
         pending.append(record)
+        pendingBytes += record.estimatedByteCount
         if pending.count > 64 {
             // 落盘异常阻塞时丢最旧诊断记录，
             // 防待写批无界积压占扩展内存。
-            pending.removeFirst(pending.count - 64)
+            let drop = pending.count - 64
+            pendingBytes -= pending.prefix(drop)
+                .reduce(0) { $0 + $1.estimatedByteCount }
+            pending.removeFirst(drop)
         }
         // 待写批字节闸：带 body/头的记录数十条
         // 即可达 MB 级，条数闸（64）挡不住。
         // 超限淘汰最旧待写（最新永不丢，单条
         // 超限瘦身），总量增量随淘汰一并放弃
         // （与既有丢最旧口径一致）。
-        if pending.reduce(0, {
-            $0 + $1.estimatedByteCount
-        }) > maxPendingBytes {
+        if pendingBytes > maxPendingBytes {
             pending = trimmedToBudget(
                 pending, maxCount: 64,
                 maxBytes: maxPendingBytes)
+            pendingBytes = pending.reduce(0) {
+                $0 + $1.estimatedByteCount
+            }
         }
         let shouldFlushNow = pending.count >= flushBatchSize
         let shouldSchedule = !flushScheduled && !shouldFlushNow
@@ -746,6 +756,7 @@ public enum TrafficStore {
         // 批结构体较大，容量不常驻（突发后释放，
         // 稳态每批重新增长到 flushBatchSize 量级）。
         pending.removeAll()
+        pendingBytes = 0
         pendingLock.unlock()
         guard !batch.isEmpty else { return }
         SharedFileCoordinator.withLock {
@@ -938,6 +949,7 @@ public enum TrafficStore {
     public static func clear() {
         pendingLock.lock()
         pending.removeAll()
+        pendingBytes = 0
         pendingLock.unlock()
         queue.sync {
             cachedRecords = nil

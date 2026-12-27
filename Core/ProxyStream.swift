@@ -1,6 +1,5 @@
 // 本文件位于 Core/：App 与 Tunnel 共享协议实现（经代理 HTTP 测速
 // 需要在 App 进程内也能经 ss/trojan/vless 等节点建连）。
-// Tunnel/ 下的同名旧文件已在 project.yml 中排除编译，待手动删除，
 // 修改协议实现只改 Core/ 这一份。
 import Foundation
 import Network
@@ -339,9 +338,38 @@ enum ProxyAddress {
     static func isIPLiteral(_ host: String) -> Bool {
         var h = host
         if h.hasPrefix("["), h.hasSuffix("]") { h = String(h.dropFirst().dropLast()) }
+        // 快路径：含字母/连字符等必然是域名，不必两次
+        // inet_pton（C 串桥接 + 解析，每连接多次调用）。
+        // IPv4 只含数字与点、IPv6 必含冒号；其余形态
+        // 一律非 IP 字面量。候选形态仍走 inet_pton
+        // 严格校验，语义不变。
+        var hasColon = false
+        var hasHexLetter = false
+        for scalar in h.unicodeScalars {
+            switch scalar {
+            case "0"..."9", ".":
+                continue
+            case ":":
+                hasColon = true
+            case "a"..."f", "A"..."F":
+                // 十六进制字母只可能出现在 IPv6，
+                // 无冒号时仍可能是域名，继续扫描
+                // 由 hasColon 决定是否校验。
+                hasHexLetter = true
+            default:
+                return false
+            }
+        }
         var v4 = in_addr()
         var v6 = in6_addr()
-        return inet_pton(AF_INET, h, &v4) == 1 || inet_pton(AF_INET6, h, &v6) == 1
+        if hasColon {
+            return inet_pton(AF_INET6, h, &v6) == 1
+        }
+        // 无冒号且含 a-f 字母的是域名（如 "abc.def"、
+        // "deadbeef"），inet_pton v4 亦会拒绝；
+        // 直接判否免一次调用。
+        if hasHexLetter { return false }
+        return inet_pton(AF_INET, h, &v4) == 1
     }
 }
 

@@ -1715,8 +1715,13 @@ public final class RuleEngine: @unchecked Sendable {
                            targetHost: lowered,
                            context: context)
         }
-        let policy = matchPolicy(host: lowered, port: port,
-                                 context: context)
+        // 直达 detailed 并标记已小写：经 matchPolicy
+        // 会在 detailed 内对同一串再 lowercased()
+        // 分配一遍（每连接固定税）。
+        let policy = matchedRuleDetailed(
+            host: lowered, port: port, context: context,
+            hostAlreadyLowercased: true).rule?.policy
+            ?? "DIRECT"
         return resolve(policy: policy, depth: 0,
                        targetHost: lowered, context: context)
     }
@@ -1741,11 +1746,13 @@ public final class RuleEngine: @unchecked Sendable {
     /// 线性扫全部规则找序号。
     private func matchedRuleDetailed(
         host: String, port: Int? = nil,
-        context: RuleMatchContext = .none)
+        context: RuleMatchContext = .none,
+        hostAlreadyLowercased: Bool = false)
         -> (rule: Rule?, profileIndex: Int?) {
         lock.lock(); defer { lock.unlock() }
         // host 尾点归一（example.com. 与 example.com 同义）。
-        var h = host.lowercased()
+        var h = hostAlreadyLowercased
+            ? host : host.lowercased()
         while h.hasSuffix(".") { h.removeLast() }
         dnsFailedInEvaluation = false
         // 临时规则优先于 [Rule]（Pipe/Surge CLI rule temp），

@@ -445,20 +445,6 @@ public enum ScriptStore {
             .first?.appendingPathComponent("Scripts", isDirectory: true)
     }
 
-    // MARK: - 异步刷新 / 取源
-
-    /// 配置里引用的全部远程 script-path，去重保序。
-    public static func remoteScriptPaths(profile: Profile) -> [String] {
-        var seen: Set<String> = []
-        var paths: [String] = []
-        for rule in profile.scripts {
-            guard let path = rule.scriptPath, isRemote(path),
-                  seen.insert(path).inserted else { continue }
-            paths.append(path)
-        }
-        return paths
-    }
-
     // MARK: - UI 数据层（远程脚本状态）
 
     /// 同一远程 URL 被多条脚本引用时的合并视图：

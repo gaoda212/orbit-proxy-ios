@@ -4,7 +4,6 @@ import CoreFoundation
 import Darwin
 #endif
 
-
 /// App 与 Tunnel 扩展通过 App Group 共享配置文本与策略组选择。
 ///
 /// 敏感字段（配置文本、配置库、模块、快照、待导入队列、
@@ -356,20 +355,6 @@ public enum SharedConfig {
         let trimmed = policy?.trimmingCharacters(
             in: .whitespaces)
         return (trimmed?.isEmpty == false) ? trimmed : nil
-    }
-
-    /// 组装当前运行中变更小包（旧通道兼容：新版
-    /// App 改下发完整启动包，此包只供旧版隧道/
-    /// 单测；携带 revision 供隧道判过期）。
-    public static func currentRuntimeUpdate()
-        -> TunnelRuntimeUpdate {
-        TunnelRuntimeUpdate(
-            selections: loadSelections(),
-            explicitSelections: Array(
-                loadExplicitSelectionGroups()).sorted(),
-            outboundMode: outboundMode(),
-            globalPolicy: globalPolicy(),
-            revision: currentConfigRevision())
     }
 
     /// Tunnel 侧应用运行中变更小包到启动包覆盖层
@@ -1238,9 +1223,6 @@ public enum SharedConfig {
             return (snapshots, .corruptRecovered)
         }
         return (snapshots, .loaded)
-    }
-    public static func loadSnapshots() -> [ProfileSnapshot] {
-        loadSnapshotsWithOutcome().snapshots
     }
     /// 保存快照：cappedSnapshots 限文本总量后，
     /// 编码字节再封顶 maxSnapshotBytes（与读取

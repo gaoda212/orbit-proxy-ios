@@ -29,10 +29,6 @@ public enum ProfileFileFormat {
         fileExtension(of: fileName) == moduleExtension
     }
 
-    public static func isConvertibleFile(_ fileName: String) -> Bool {
-        convertibleExtensions.contains(fileExtension(of: fileName))
-    }
-
     /// 文件名/显示名 -> 显示名：剥已知扩展名与路径，
     /// 如 "家里.conf" / "a/b.yaml" -> "家里" / "b"。
     public static func baseName(from raw: String) -> String {
