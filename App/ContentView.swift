@@ -312,58 +312,37 @@ struct ContentView: View {
         let failedCount: Int
         @Environment(\.accessibilityReduceMotion)
         private var reduceMotion
-        /// 透镜连续位置（Tab 下标为单位）；nil = 未拖动。
-        @State private var dragPosition: CGFloat?
-        /// 拖动速度归一化 0–1，驱动透镜拉长/拖尾。
-        @State private var stretch: CGFloat = 0
-        /// 移动方向 -1 / 0 / 1，驱动前缘探出。
-        @State private var dragDirection: CGFloat = 0
-        @State private var isPressing = false
-        /// 手势是否进行中：与 dragPosition 分开记。
-        /// 松手后 dragPosition 保留 0.5 秒播吸附
-        /// 动画，快速连点时新拖动若靠 dragPosition
-        /// 判开始会被误判为续拖、不递增 session，
-        /// 旧定时器随后把新拖动的透镜清掉。
-        @State private var isDragging = false
-        /// 本次手势是否已竖向取消（手指明显上/下
-        /// 滑出药丸）：取消后松手不切换、透镜回
-        /// 原选中项。
-        @State private var dragCancelled = false
-        @State private var lastHapticIndex: Int?
-        @State private var dragSession = 0
-        @State private var lastSample: (position: CGFloat, time: Date)?
-        /// 手势是否被系统持有：GestureState 在手势
-        /// 结束或被系统取消（来电/滚动抢占等）时
-        /// 自动复位，DragGesture 却没有 onCancelled
-        /// 回调——靠它检测取消并复位透镜，免得
-        /// isDragging/isPressing 卡住、透镜停在
-        /// 半路且下一次点按被误判为续拖。
-        @GestureState private var gestureActive = false
-
+        /// 滑块重写（2026-12-27 真机反馈滑块卡在两项
+        /// 之间）：透镜位置只由 GestureState 驱动，
+        /// 手势结束/被系统取消时自动复位 nil，透镜
+        /// 必然回到选中项；不再靠 @State + 定时器
+        /// 清位（旧版竞态把透镜留在半路）。
+        private struct DragState: Equatable {
+            var position: CGFloat?
+            var cancelled = false
+        }
+        @GestureState private var drag = DragState()
         private let spacing: CGFloat = 2
         private let itemHeight: CGFloat = 52
         private var sections: [Section] { Section.allCases }
         private var selectedIndex: Int {
             sections.firstIndex(of: selection) ?? 0
         }
+        private var isPressing: Bool { drag.position != nil }
         private var effectivePosition: CGFloat {
-            dragPosition ?? CGFloat(selectedIndex)
+            drag.position ?? CGFloat(selectedIndex)
         }
-        /// 弹性吸附：低阻尼带过冲，像液体回弹。
         private var snapAnimation: Animation {
             reduceMotion
                 ? .easeOut(duration: 0.15)
-                : .spring(response: 0.42, dampingFraction: 0.72)
+                : .spring(response: 0.34, dampingFraction: 0.82)
         }
 
         var body: some View {
             GeometryReader { geo in
                 let count = CGFloat(sections.count)
-                // 内宽扣掉栏体 padding：手势区含 padding
-                // 环（此前 6pt 环是死区，点边缘无反应）。
                 let innerWidth = max(0, geo.size.width - 12)
-                let itemWidth =
-                    (innerWidth - spacing * (count - 1)) / count
+                let itemWidth = max(0, (innerWidth - spacing * (count - 1)) / count)
                 let step = itemWidth + spacing
                 ZStack(alignment: .leading) {
                     lens(itemWidth: itemWidth, step: step,
@@ -376,26 +355,16 @@ struct ContentView: View {
                         }
                     }
                 }
+                // 容器固定内宽/内高并左对齐：透镜 offset
+                // 坐标系恒定，不随透镜形变被居中平移。
+                .frame(width: innerWidth, height: itemHeight,
+                       alignment: .leading)
                 .padding(6)
                 .contentShape(Capsule())
                 .gesture(dragGesture(step: step,
                                      itemWidth: itemWidth))
-                // 手势被系统取消时 onEnded 不触发，
-                // GestureState 复位是唯一信号：此时
-                // isDragging 还为 true 即判定取消，
-                // 透镜回原选中项。正常松手 onEnded
-                // 先把 isDragging 置 false，这里不
-                // 误触发（吸附动画保留）。
-                .onChange(of: gestureActive) { active in
-                    guard !active, isDragging else { return }
-                    resetDragAfterCancel()
-                }
             }
             .frame(height: itemHeight + 12)
-            // 栏体：液态玻璃 + 一道中性发丝描边 +
-            // 轻投影，只表达「悬浮功能层」一件事；
-            // 不再叠高光渐变描边与重 tint（装饰层
-            // 越多，选中透镜越不突出）。
             .liquidGlassCapsule(interactive: true)
             .overlay {
                 Capsule().strokeBorder(
@@ -403,38 +372,24 @@ struct ContentView: View {
             }
             .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
             .animation(snapAnimation, value: selection)
+            .animation(snapAnimation, value: drag.position == nil)
+            .onChange(of: drag.position.map { nearestIndex($0) }) { idx in
+                if idx != nil {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
+            }
         }
 
-        /// 液态透镜：静止 = 一项宽；按下胀高；拖动按速度
-        /// 横向拉长（最高约 1.65 项宽）且中心向前缘探出、
-        /// 后缘拖尾；两端橡皮筋区压扁变高（边缘挤压）。
-        /// 高度最高约 64，略超栏内高 52、探出栏体上下缘。
-        /// iOS 26 真玻璃（LiquidGlass 封装），低版本材质 +
-        /// 主题着色 + 顶部高光描边，形变逻辑同一套。
+        /// 透镜：静止一项宽，按下微胀，中心恒对齐
+        /// effectivePosition 项中心（钳在栏内）。
         private func lens(itemWidth: CGFloat,
                           step: CGFloat,
                           totalWidth: CGFloat) -> some View {
             let pos = effectivePosition
-            let maxPosition = CGFloat(sections.count - 1)
-            let overshoot = max(0, -pos) + max(0, pos - maxPosition)
-            let squeeze = min(overshoot * 1.6, 0.22)
-            let widthFactor = reduceMotion
-                ? 1
-                : (1 + 0.10 * (isPressing ? 1 : 0) + 0.55 * stretch)
-                    * (1 - squeeze)
-            // 高度钳制 1.23：52×1.23≈64 = 栏体高，
-            // 按下+拉伸+边缘挤压叠满时旧公式达
-            // 1.394（72.5pt）探出栏体上下缘溢出。
-            let heightFactor = reduceMotion
-                ? 1
-                : min(1.23, 1 + 0.14 * (isPressing ? 1 : 0)
-                    + 0.10 * stretch + squeeze * 0.7)
-            let width = min(itemWidth * widthFactor, totalWidth)
-            let height = itemHeight * heightFactor
-            // 横向钳制：拉长后的透镜不溢出栏体两端
-            // （此前首/末项拖动透镜探出屏幕边缘）。
+            let width = min(itemWidth * (isPressing && !reduceMotion ? 1.06 : 1),
+                            totalWidth)
+            let height = itemHeight * (isPressing && !reduceMotion ? 1 : 0.94)
             let rawCenterX = pos * step + itemWidth / 2
-                + dragDirection * stretch * step * 0.16
             let centerX = min(max(rawCenterX, width / 2),
                               max(width / 2, totalWidth - width / 2))
             return Capsule()
@@ -448,8 +403,7 @@ struct ContentView: View {
                         OrbitTheme.accent.opacity(0.25),
                         lineWidth: 1)
                 }
-                .offset(x: centerX - width / 2,
-                        y: (itemHeight - height) / 2)
+                .offset(x: centerX - width / 2, y: 0)
                 .allowsHitTesting(false)
         }
 
@@ -529,132 +483,42 @@ struct ContentView: View {
             return raw
         }
 
-        /// 取消复位（竖向滑出取消与系统取消共用）：
-        /// 不切换、透镜弹性回原选中项，0.5 秒后清
-        /// 拖动位置（快速连点时新拖动已开始则不
-        /// 清新透镜，靠 session + isDragging 双判）。
-        private func resetDragAfterCancel() {
-            isDragging = false
-            dragCancelled = false
-            let session = dragSession
-            withAnimation(snapAnimation) {
-                dragPosition = CGFloat(selectedIndex)
-                stretch = 0
-                dragDirection = 0
-                isPressing = false
-            }
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.5) {
-                if dragSession == session,
-                   !isDragging {
-                    dragPosition = nil
-                    lastHapticIndex = nil
-                    lastSample = nil
-                }
-            }
-        }
-
         private func dragGesture(step: CGFloat,
                                  itemWidth: CGFloat)
             -> some Gesture {
             DragGesture(minimumDistance: 0)
-                .updating($gestureActive) { _, state, _ in
-                    state = true
-                }
-                .onChanged { value in
-                    let pos = position(forX: value.location.x,
-                                       step: step,
-                                       itemWidth: itemWidth)
-                    let now = Date()
-                    if !isDragging {
-                        dragSession += 1
-                        isDragging = true
-                        dragCancelled = false
-                        isPressing = true
-                        lastHapticIndex = nearestIndex(pos)
-                        lastSample = (pos, now)
-                        UIImpactFeedbackGenerator(style: .light)
-                            .impactOccurred(intensity: 0.55)
-                        withAnimation(snapAnimation) {
-                            dragPosition = pos
-                        }
-                    } else {
-                        // 竖向拖取消：纵向位移明显超过
-                        // 横向且越过阈值，视为滑出药丸
-                        // 取消本次选择，透镜回原选中项。
-                        if !dragCancelled,
-                           abs(value.translation.height) > 44,
-                           abs(value.translation.height)
-                               > abs(value.translation.width)
-                                   * 1.5 {
-                            dragCancelled = true
-                            withAnimation(snapAnimation) {
-                                dragPosition =
-                                    CGFloat(selectedIndex)
-                                stretch = 0
-                                dragDirection = 0
-                            }
-                        }
-                        if dragCancelled { return }
-                        if let last = lastSample {
-                            let dt = max(now.timeIntervalSince(last.time),
-                                         0.001)
-                            let velocity = (pos - last.position)
-                                / CGFloat(dt)
-                            let target = min(abs(velocity) / 7, 1)
-                            stretch = stretch * 0.55 + target * 0.45
-                            if abs(velocity) > 0.4 {
-                                dragDirection = velocity > 0 ? 1 : -1
-                            }
-                        }
-                        lastSample = (pos, now)
-                        dragPosition = pos
-                        let nearest = nearestIndex(pos)
-                        if nearest != lastHapticIndex {
-                            lastHapticIndex = nearest
-                            UISelectionFeedbackGenerator()
-                                .selectionChanged()
-                        }
-                    }
-                }
-                .onEnded { value in
-                    if dragCancelled {
-                        resetDragAfterCancel()
+                .updating($drag) { value, state, _ in
+                    if state.cancelled { return }
+                    if abs(value.translation.height) > 44,
+                       abs(value.translation.height)
+                           > abs(value.translation.width) * 1.5 {
+                        state.cancelled = true
+                        state.position = nil
                         return
                     }
-                    isDragging = false
-                    let current = dragPosition
-                        ?? CGFloat(selectedIndex)
+                    state.position = position(
+                        forX: value.location.x,
+                        step: step, itemWidth: itemWidth)
+                }
+                .onEnded { value in
+                    if abs(value.translation.height) > 44,
+                       abs(value.translation.height)
+                           > abs(value.translation.width) * 1.5 {
+                        return
+                    }
+                    let finger = position(
+                        forX: value.location.x,
+                        step: step, itemWidth: itemWidth)
                     let predicted = position(
                         forX: value.predictedEndLocation.x,
                         step: step, itemWidth: itemWidth)
-                    let limited = min(max(predicted,
-                                          current - 1.25),
-                                      current + 1.25)
-                    let target = nearestIndex(limited)
-                    let changed = sections[target] != selection
-                    let session = dragSession
+                    let target = nearestIndex(
+                        finger + min(max(predicted - finger, -0.5), 0.5))
+                    if sections[target] != selection {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
                     withAnimation(snapAnimation) {
-                        dragPosition = CGFloat(target)
                         selection = sections[target]
-                        stretch = 0
-                        dragDirection = 0
-                        isPressing = false
-                    }
-                    if changed {
-                        UISelectionFeedbackGenerator()
-                            .selectionChanged()
-                    }
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.5) {
-                        // 快速连点：新拖动已开始时
-                        // 旧定时器不许清新透镜位置。
-                        if dragSession == session,
-                           !isDragging {
-                            dragPosition = nil
-                            lastHapticIndex = nil
-                            lastSample = nil
-                        }
                     }
                 }
         }
