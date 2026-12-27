@@ -483,8 +483,15 @@ public struct CaptureFilterSettings: Equatable, Sendable {
             return cached
         }
         cacheLock.unlock()
-        guard let regex = try? NSRegularExpression(
-            pattern: text, options: [.caseInsensitive])
+        // 嵌套量词灾难回溯防护：捕获 pattern 每
+        // 连接判定一次，(a+)+ 类 pattern 可卡死
+        // 转发线程（ICU 无匹配超时）。本文件被
+        // Widget 单独编入须自包含，检测逻辑与
+        // Core/Rewrite.swift RegexSafety 同口径
+        // 本地实现（见文件尾 orbitHasNestedQuantifier）。
+        guard !orbitHasNestedQuantifier(text),
+              let regex = try? NSRegularExpression(
+                pattern: text, options: [.caseInsensitive])
         else { return nil }
         cacheLock.lock()
         if regexCache.count >= 8 { regexCache.removeAll() }
@@ -1107,3 +1114,86 @@ public enum SharedFileCoordinator {
     }
 }
 
+/// 嵌套量词检测（组内已有量词、组外再加量词，
+/// 如 (a+)+）：与 Core/Rewrite.swift 的
+/// RegexSafety.hasNestedQuantifier 同口径。
+/// 本文件被 Widget target 单独编入、必须自包含，
+/// 故本地复制一份而非引用 Rewrite。
+func orbitHasNestedQuantifier(_ pattern: String) -> Bool {
+    let chars = Array(pattern)
+    var stack: [Bool] = []
+    var i = 0
+    var inClass = false
+    func markQuantifier() {
+        if !stack.isEmpty { stack[stack.count - 1] = true }
+    }
+    func isQuantifierBrace(at start: Int) -> Bool {
+        var j = start + 1
+        var sawDigit = false
+        while j < chars.count, chars[j].isNumber {
+            sawDigit = true; j += 1
+        }
+        guard sawDigit else { return false }
+        if j < chars.count, chars[j] == "," {
+            j += 1
+            while j < chars.count, chars[j].isNumber { j += 1 }
+        }
+        return j < chars.count && chars[j] == "}"
+    }
+    while i < chars.count {
+        let c = chars[i]
+        if c == "\\" { i += 2; continue }
+        if inClass {
+            if c == "]" { inClass = false }
+            i += 1
+            continue
+        }
+        switch c {
+        case "[":
+            inClass = true
+            i += 1
+            if i < chars.count, chars[i] == "^" { i += 1 }
+            if i < chars.count, chars[i] == "]" { i += 1 }
+        case "(":
+            stack.append(false)
+            i += 1
+            if i < chars.count, chars[i] == "?" {
+                i += 1
+                while i < chars.count,
+                      ":!<>PabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+                        .contains(chars[i]) {
+                    if chars[i] == ">" { i += 1; break }
+                    i += 1
+                }
+            }
+        case ")":
+            let innerHadQuantifier = stack.popLast() ?? false
+            i += 1
+            if i < chars.count,
+               chars[i] == "+" || chars[i] == "*"
+                || (chars[i] == "{"
+                    && isQuantifierBrace(at: i)) {
+                if innerHadQuantifier { return true }
+                markQuantifier()
+                i += 1
+                if i < chars.count, chars[i] == "?" { i += 1 }
+            }
+        case "+", "*":
+            markQuantifier()
+            i += 1
+            if i < chars.count, chars[i] == "?" { i += 1 }
+        case "{":
+            if isQuantifierBrace(at: i) {
+                markQuantifier()
+                while i < chars.count, chars[i] != "}" { i += 1 }
+                i += 1
+                if i < chars.count, chars[i] == "?" { i += 1 }
+            } else {
+                i += 1
+            }
+        default:
+            i += 1
+        }
+    }
+    return false
+}

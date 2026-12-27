@@ -314,14 +314,6 @@ enum TrojanVLESS {
         return VLESSUDPSession(base: base, requestHeader: header)
     }
 
-    /// options alpn：逗号分隔，如 "h2,http/1.1"。
-    static func alpnList(_ node: ProxyNode) -> [String] {
-        (node.option("alpn") ?? "")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-    }
-
     /// 解析 UUID 字符串为 16 字节（容忍无连字符形式）。
     static func parseUUID(_ raw: String) -> Data? {
         let hex = raw.replacingOccurrences(of: "-", with: "")

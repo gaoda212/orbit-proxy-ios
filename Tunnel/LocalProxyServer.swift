@@ -123,6 +123,10 @@ final class LocalProxyServer {
     /// 防止连接洪泛把扩展撑爆被系统杀。
     static let maxConcurrentConnections = 128
     private var activeConnections = 0
+    /// stop 后准入关闭：监听回调与 stop 并发时，
+    /// 已取消监听的迟到连接不得在隧道停止后
+    /// 再完成转发（对象每轮新建，start 时清零）。
+    private var stopped = false
     /// 全局内存预算 token（按连接对象登记，结束幂等释放；
     /// cancelled+failed 双回调不重复扣减）。
     private var budgetTokens: [ObjectIdentifier: UUID] = [:]
@@ -183,6 +187,7 @@ final class LocalProxyServer {
     /// 辅助监听，失败只降级记日志不抛错，
     /// 不拖死已就绪的主监听与隧道。
     func start(port: UInt16) async throws {
+        lock.lock(); stopped = false; lock.unlock()
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         // 默认只监听回环；allow-wifi-access 且 wifi 端口与
@@ -319,9 +324,17 @@ final class LocalProxyServer {
     /// 状态回调，结束时幂等释放。
     private func admit(_ conn: NWConnection,
                        ingress: String) -> Bool {
+        // 名额先在锁内预留再申请全局预算：旧实现
+        // 查上限后放锁、申请完才计数，并发队列上
+        // 洪泛连接可同时通过检查超限准入。
         lock.lock()
+        if stopped {
+            lock.unlock()
+            return false
+        }
         let overLocal = activeConnections
             >= Self.maxConcurrentConnections
+        if !overLocal { activeConnections += 1 }
         lock.unlock()
         if overLocal {
             let reason = "本地代理并发达上限 "
@@ -334,6 +347,9 @@ final class LocalProxyServer {
         let (token, reason) = MemoryBudget
             .acquireConnection(ingress: ingress)
         guard let token else {
+            lock.lock()
+            activeConnections = max(0, activeConnections - 1)
+            lock.unlock()
             let reason = reason ?? "内存预算拒绝新连接"
             OrbitLog.warn(.memory, reason)
             MemoryBudget.recordRejectedConnection(
@@ -341,7 +357,13 @@ final class LocalProxyServer {
             return false
         }
         lock.lock()
-        activeConnections += 1
+        if stopped {
+            // 预留期间 stop 已清表：回滚名额与预算，
+            // 不登记、不转发。
+            lock.unlock()
+            MemoryBudget.releaseConnection(token)
+            return false
+        }
         budgetTokens[ObjectIdentifier(conn)] = token
         liveClients[ObjectIdentifier(conn)] = conn
         lock.unlock()
@@ -371,6 +393,7 @@ final class LocalProxyServer {
         listener?.cancel(); listener = nil
         wifiListener?.cancel(); wifiListener = nil
         lock.lock()
+        stopped = true
         let all = Array(relays.values); relays.removeAll()
         let terms = Array(terminators.values); terminators.removeAll()
         // 预算名额随 stop 释放：客户端连接回调在

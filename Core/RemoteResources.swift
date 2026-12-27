@@ -1407,9 +1407,27 @@ public enum RemoteResources {
             }
         }
 
+        // 合并索引：此前每节点对 merged.proxies /
+        // members 线性扫描，万级节点订阅合并是
+        // O(n²) 字符串比较，隧道启动/热重载时
+        // 可卡数十秒。proxyByName 只记首个同名
+        // 节点（与旧 first(where:) 语义一致）。
+        var proxyNames = Set(profile.proxies.map(\.name))
+        var proxyByName: [String: ProxyNode] = [:]
+        for proxy in profile.proxies
+        where proxyByName[proxy.name] == nil {
+            proxyByName[proxy.name] = proxy
+        }
+        func registerMerged(_ node: ProxyNode) {
+            proxyNames.insert(node.name)
+            if proxyByName[node.name] == nil {
+                proxyByName[node.name] = node
+            }
+        }
         var mergedGroups: [ProxyGroup] = []
         for group in profile.groups {
             var members = group.members
+            var memberSet = Set(members)
             if let nodes = nodesForGroup(group) {
                 let dedupe = SubscriptionTransform(
                     options: group.options).dedupe
@@ -1424,28 +1442,30 @@ public enum RemoteResources {
                         name = mapped
                     } else if dedupe, let identity,
                               let first = identityIndex[identity],
-                              merged.proxies.contains(
-                                  where: { $0.name == first }) {
+                              proxyNames.contains(first) {
                         // 异名同身份：复用首个节点，
                         // 本组成员指向其最终名。
                         name = first
                         finalName[mapKey] = name
-                    } else if let existing = merged.proxies.first(where: { $0.name == node.name }),
+                    } else if let existing = proxyByName[node.name],
                               existing == node {
                         name = node.name          // 同名同内容：复用已有节点
                         finalName[mapKey] = name
-                    } else if merged.proxies.contains(where: { $0.name == node.name })
+                    } else if proxyNames.contains(node.name)
                                 || groupNames.contains(node.name)
                                 || node.name == "DIRECT" || node.name == "REJECT" {
                         var n = 2
-                        while merged.proxies.contains(where: { $0.name == "\(node.name) \(n)" })
+                        while proxyNames.contains("\(node.name) \(n)")
                                 || groupNames.contains("\(node.name) \(n)") { n += 1 }
                         name = "\(node.name) \(n)"
-                        merged.proxies.append(renamed(node, to: name))
+                        let renamedNode = renamed(node, to: name)
+                        merged.proxies.append(renamedNode)
+                        registerMerged(renamedNode)
                         finalName[mapKey] = name
                     } else {
                         name = node.name
                         merged.proxies.append(node)
+                        registerMerged(node)
                         finalName[mapKey] = name
                     }
                     // 登记身份（关去重的组也登记，
@@ -1454,12 +1474,14 @@ public enum RemoteResources {
                        identityIndex[identity] == nil {
                         identityIndex[identity] = name
                     }
-                    if !members.contains(name) { members.append(name) }
+                    if memberSet.insert(name).inserted {
+                        members.append(name)
+                    }
                 }
             }
             var selected = group.selected
             if group.kind == .select,
-               selected == nil || !members.contains(selected!) {
+               selected == nil || !memberSet.contains(selected!) {
                 selected = members.first
             }
             mergedGroups.append(ProxyGroup(
@@ -1845,6 +1867,7 @@ public enum RemoteResources {
         private var continuation: CheckedContinuation<Data, Error>?
         private var task: URLSessionDataTask?
         private var cancelRequested = false
+        private var redirectHops = 0
         private let stateLock = NSLock()
 
         init(limit: Int) { self.limit = limit }
@@ -1874,6 +1897,29 @@ public enum RemoteResources {
             self.continuation = nil
             stateLock.unlock()
             continuation?.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            // 与脚本下载同口径：https 不得降级 http
+            // （订阅/规则集内容被明文注入等于节点与
+            // 分流被劫持），最多 5 跳。此前订阅下载
+            // 无重定向委托，系统默认跟随降级。
+            redirectHops += 1
+            let from = response.url ?? task.currentRequest?.url
+            if let from, let to = request.url,
+               let reason = ScriptStore.redirectRejection(
+                   from: from, to: to, hop: redirectHops) {
+                failure = .transport(
+                    "重定向被拒绝（\(reason)）")
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,

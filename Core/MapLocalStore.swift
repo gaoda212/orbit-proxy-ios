@@ -231,6 +231,7 @@ public enum MapLocalStore {
             CheckedContinuation<Data, Error>?
         private var task: URLSessionDataTask?
         private var cancelRequested = false
+        private var redirectHops = 0
         private let stateLock = NSLock()
 
         func start(session: URLSession, request: URLRequest,
@@ -265,6 +266,30 @@ public enum MapLocalStore {
             NSError(domain: "Orbit.MapLocal", code: -2,
                     userInfo: [NSLocalizedDescriptionKey:
                         "响应超过 15 MB 上限"])
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            // https 不得降级 http（Map Local 内容
+            // 直接喂给 App，明文注入即内容劫持），
+            // 最多 5 跳，与脚本/订阅下载同口径。
+            redirectHops += 1
+            let from = response.url ?? task.currentRequest?.url
+            if let from, let to = request.url,
+               let reason = ScriptStore.redirectRejection(
+                   from: from, to: to, hop: redirectHops) {
+                failure = NSError(
+                    domain: "Orbit.MapLocal", code: -3,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "重定向被拒绝（\(reason)）"])
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
         }
 
         func urlSession(

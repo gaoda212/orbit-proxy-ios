@@ -365,7 +365,7 @@ enum RequestDetailActions {
         let har: [String: Any] = [
             "log": [
                 "version": "1.2",
-                "creator": ["name": "Orbit", "version": "1.0.13"],
+                "creator": ["name": "Orbit", "version": "1.0.14"],
                 "entries": entries,
             ] as [String: Any],
         ]

@@ -28,6 +28,9 @@ final class LocalAPIServer {
     private let connLock = NSLock()
     private var activeConnections = 0
     private var countedConns: Set<ObjectIdentifier> = []
+    /// stop 后准入关闭：迟到连接不得在隧道停止
+    /// 后继续分发（脚本求值/改选择等写操作）。
+    private var stopped = false
     /// 活跃连接表（stop 时统一取消）：旧版 stop
     /// 只关监听，已接入连接继续分发（脚本求值/
     /// 改选择等写操作在隧道停止后仍执行）。
@@ -85,6 +88,7 @@ final class LocalAPIServer {
     /// failed 不再假报「已启动」）；失败抛错由
     /// 调用方记日志，辅助服务不拖垮隧道。
     func start(port: UInt16) async throws {
+        connLock.lock(); stopped = false; connLock.unlock()
         let params: NWParameters
         if let tlsIdentity {
             // http-api-tls：TLS 监听回环，证书为本地 CA
@@ -116,17 +120,16 @@ final class LocalAPIServer {
         listener.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
             self.connLock.lock()
-            let over = self.activeConnections
-                >= Self.maxConcurrentConnections
+            let over = self.stopped
+                || self.activeConnections
+                    >= Self.maxConcurrentConnections
             if !over {
                 self.activeConnections += 1
                 self.countedConns.insert(ObjectIdentifier(conn))
+                self.liveConns[ObjectIdentifier(conn)] = conn
             }
             self.connLock.unlock()
             if over { conn.cancel(); return }
-            self.connLock.lock()
-            self.liveConns[ObjectIdentifier(conn)] = conn
-            self.connLock.unlock()
             conn.stateUpdateHandler = { [weak self] state in
                 if case .cancelled = state {
                     self?.connectionEnded(conn)
@@ -164,6 +167,7 @@ final class LocalAPIServer {
         listener?.cancel()
         listener = nil
         connLock.lock()
+        stopped = true
         let live = Array(liveConns.values)
         liveConns.removeAll()
         connLock.unlock()

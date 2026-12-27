@@ -952,6 +952,8 @@ public struct WebDAVClient: Sendable {
         private var buffer = Data()
         private(set) var response: HTTPURLResponse?
         private var tooLarge = false
+        private var redirectHops = 0
+        private var redirectError: String?
         private var continuation:
             CheckedContinuation<Data, Error>?
         private var task: URLSessionDataTask?
@@ -992,6 +994,34 @@ public struct WebDAVClient: Sendable {
         }
 
         func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            // WebDAV 请求带 Basic Authorization：
+            // https 不得降级 http（凭据明文泄漏），
+            // 跨主机重定向剥掉 Authorization（不把
+            // 凭据送给另一主机）；同主机 http->https
+            // 升级与尾斜杠跳转照常跟随。
+            redirectHops += 1
+            let from = response.url ?? task.currentRequest?.url
+            if let from, let to = request.url,
+               let reason = ScriptStore.redirectRejection(
+                   from: from, to: to, hop: redirectHops) {
+                redirectError = reason
+                completionHandler(nil)
+                return
+            }
+            var request = request
+            if request.url?.host != from?.host {
+                request.setValue(
+                    nil, forHTTPHeaderField: "Authorization")
+            }
+            completionHandler(request)
+        }
+
+        func urlSession(
             _ session: URLSession,
             dataTask: URLSessionDataTask,
             didReceive response: URLResponse,
@@ -1021,7 +1051,12 @@ public struct WebDAVClient: Sendable {
         func urlSession(_ session: URLSession,
                         task: URLSessionTask,
                         didCompleteWithError error: Error?) {
-            if tooLarge {
+            if let redirectError {
+                finish(with: .failure(BackupError.http(
+                    status: -1,
+                    message: "重定向被拒绝（\(redirectError)），"
+                        + "请改用 https 地址")))
+            } else if tooLarge {
                 finish(with: .failure(BackupError.http(
                     status: -1,
                     message: "服务器响应超过 "

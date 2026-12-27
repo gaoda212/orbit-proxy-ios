@@ -4018,6 +4018,16 @@ extension JQEvaluator {
                     "正则标志 \(flag) 未支持")
             }
         }
+        // 嵌套量词灾难回溯防护（与 Rewrite 同
+        // 口径）：jq 表达式来自配置/模块，body
+        // 可达 1MB，(a+)+ 类 pattern 可卡死
+        // MITM 线程且 ICU 无匹配超时。
+        guard pattern.count <= 4096,
+              !RegexSafety.hasNestedQuantifier(pattern)
+        else {
+            throw JQEngine.JQError.runtime(
+                "正则过长或含嵌套量词，有灾难回溯风险")
+        }
         do {
             return try NSRegularExpression(pattern: pattern,
                                            options: options)

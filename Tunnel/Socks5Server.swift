@@ -21,6 +21,8 @@ final class Socks5Server: @unchecked Sendable {
     private let lock = NSLock()
     private var activeConnections = 0
     private var budgetTokens: [ObjectIdentifier: UUID] = [:]
+    /// stop 后准入关闭（迟到监听回调不转发）。
+    private var stopped = false
     static let maxConcurrentConnections = 64
     private var relays: [UUID: Relay] = [:]
     private var associations: [UUID: UDPAssociation] = [:]
@@ -38,6 +40,7 @@ final class Socks5Server: @unchecked Sendable {
     /// 失败/未就绪抛错，Provider 据此 finish(error)
     /// （旧实现静默不监听却报隧道已连接）。
     func startIfEnabled() async throws {
+        lock.lock(); stopped = false; lock.unlock()
         let general = engine.profile.general
         guard engine.profile.generalBool("allow-wifi-access")
             || engine.profile.generalBool("allow-hotspot-access")
@@ -64,20 +67,35 @@ final class Socks5Server: @unchecked Sendable {
         }
         listener.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
+            // 名额锁内预留（同 LocalProxy 口径）：
+            // 查上限与计数之间不放锁给并发回调。
             self.lock.lock()
+            if self.stopped {
+                self.lock.unlock()
+                conn.cancel(); return
+            }
             let overLimit = self.activeConnections
                 >= Self.maxConcurrentConnections
+            if !overLimit { self.activeConnections += 1 }
             self.lock.unlock()
             if overLimit { conn.cancel(); return }
             let (token, reason) = MemoryBudget
                 .acquireConnection(ingress: "SOCKS5")
             guard let token else {
+                self.lock.lock()
+                self.activeConnections = max(
+                    0, self.activeConnections - 1)
+                self.lock.unlock()
                 OrbitLog.warn(.memory,
                     reason ?? "内存预算拒绝新连接")
                 conn.cancel(); return
             }
             self.lock.lock()
-            self.activeConnections += 1
+            if self.stopped {
+                self.lock.unlock()
+                MemoryBudget.releaseConnection(token)
+                conn.cancel(); return
+            }
             self.budgetTokens[ObjectIdentifier(conn)] = token
             self.liveClients[ObjectIdentifier(conn)] = conn
             self.lock.unlock()
@@ -130,6 +148,7 @@ final class Socks5Server: @unchecked Sendable {
     func stop() {
         listener?.cancel(); listener = nil
         lock.lock()
+        stopped = true
         let allRelays = Array(relays.values); relays.removeAll()
         let allAssoc = Array(associations.values)
         associations.removeAll()
@@ -460,6 +479,15 @@ final class UDPAssociation: @unchecked Sendable {
         }
     }
     private var sessions: [String: Session] = [:]
+    /// 已接入的客户端 UDP 连接表（lock 保护）：
+    /// 此前不跟踪、无上限——局域网第三方对中继
+    /// 端口开大量 UDP 流即可在扩展内堆积连接，
+    /// 且关联 cancel 后既有连接的 receiveLoop
+    /// 仍继续收包建会话转发。现封顶并在 cancel
+    /// 时统一取消，cancelled 后不再处理数据报。
+    private var liveConns: [ObjectIdentifier: NWConnection] = [:]
+    private var associationCancelled = false
+    private static let maxLiveConns = 256
     /// REJECT/block-quic/不支持等即时失败记录
     /// 去重表（flowKey -> 上次记录时刻，lock
     /// 保护）：不建会话的流逐包重试不逐包落盘。
@@ -478,6 +506,14 @@ final class UDPAssociation: @unchecked Sendable {
         let listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] conn in
             guard let self else { conn.cancel(); return }
+            self.lock.lock()
+            let admitted = !self.associationCancelled
+                && self.liveConns.count < Self.maxLiveConns
+            if admitted {
+                self.liveConns[ObjectIdentifier(conn)] = conn
+            }
+            self.lock.unlock()
+            guard admitted else { conn.cancel(); return }
             conn.start(queue: self.queue)
             self.receiveLoop(conn)
         }
@@ -507,8 +543,12 @@ final class UDPAssociation: @unchecked Sendable {
     func cancel() {
         listener?.cancel(); listener = nil
         lock.lock()
+        associationCancelled = true
         let all = Array(sessions.values); sessions.removeAll()
+        let conns = Array(liveConns.values)
+        liveConns.removeAll()
         lock.unlock()
+        conns.forEach { $0.cancel() }
         all.forEach { teardown($0) }
     }
 
@@ -558,7 +598,14 @@ final class UDPAssociation: @unchecked Sendable {
             if let data, !data.isEmpty {
                 self.handleDatagram(data, from: conn)
             }
-            if error == nil { self.receiveLoop(conn) }
+            if error == nil {
+                self.receiveLoop(conn)
+            } else {
+                self.lock.lock()
+                self.liveConns.removeValue(
+                    forKey: ObjectIdentifier(conn))
+                self.lock.unlock()
+            }
         }
     }
 
@@ -576,6 +623,10 @@ final class UDPAssociation: @unchecked Sendable {
     }
 
     private func handleDatagram(_ data: Data, from conn: NWConnection) {
+        lock.lock()
+        let cancelled = associationCancelled
+        lock.unlock()
+        guard !cancelled else { return }
         // 来源校验：只接受关联 TCP 客户端 IP 的数据报，
         // 防局域网第三方借中继端口转发/注入响应。
         if let clientIP {

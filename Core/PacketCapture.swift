@@ -911,9 +911,15 @@ public final class PacketTap {
             lock.lock()
             if cachedPattern != text {
                 cachedPattern = text
-                cachedRegex = try? NSRegularExpression(
-                    pattern: text,
-                    options: [.caseInsensitive])
+                // 嵌套量词防护（同 Rewrite 口径）：
+                // 抓包 pattern 逐包判定，灾难回溯
+                // 会卡住包泵线程。
+                cachedRegex = RegexSafety
+                    .hasNestedQuantifier(text)
+                    ? nil
+                    : try? NSRegularExpression(
+                        pattern: text,
+                        options: [.caseInsensitive])
             }
             let regex = cachedRegex
             lock.unlock()

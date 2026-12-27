@@ -1479,6 +1479,7 @@ public final class GeoIPStore {
         private var continuation: CheckedContinuation<URL, Error>?
         private var task: URLSessionDownloadTask?
         private var cancelRequested = false
+        private var redirectHops = 0
         private let stateLock = NSLock()
 
         init(limit: Int) { self.limit = Int64(limit) }
@@ -1508,6 +1509,28 @@ public final class GeoIPStore {
             self.continuation = nil
             stateLock.unlock()
             continuation?.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            // https 不得降级 http（GeoIP 库被明文
+            // 注入等于分流判定被劫持），最多 5 跳，
+            // 与脚本/订阅下载同口径。
+            redirectHops += 1
+            let from = response.url ?? task.currentRequest?.url
+            if let from, let to = request.url,
+               let reason = ScriptStore.redirectRejection(
+                   from: from, to: to, hop: redirectHops) {
+                failure = .transport(
+                    "重定向被拒绝（\(reason)）")
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
         }
 
         func urlSession(_ session: URLSession,

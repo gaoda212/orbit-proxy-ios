@@ -29,7 +29,7 @@ struct SettingsView: View {
     private static let cachedVersion: String = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        return "\(version ?? "1.0.13") (\(build ?? "14"))"
+        return "\(version ?? "1.0.14") (\(build ?? "15"))"
     }()
 
     private var appVersion: String { Self.cachedVersion }

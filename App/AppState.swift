@@ -1809,26 +1809,6 @@ final class AppState: ObservableObject {
     /// 是否有任意组正在测速（全页测速按钮禁用判断）。
     var isTestingLatencies: Bool { !testingGroups.isEmpty || isTestingAllNodes }
 
-    /// 测全部 url-test / fallback 组：跨组去重后只测一遍，结果合并保存到共享存储。
-    func testAllGroups() async {
-        let groups = profile.groups.filter {
-            [.urlTest, .fallback, .loadBalance, .smart].contains($0.kind)
-        }
-        guard !groups.isEmpty else { log("没有 url-test / fallback 组，无需测速"); return }
-        guard testingGroups.isEmpty else { return }
-        var seen = Set<String>()
-        let nodes = groups.flatMap { LatencyTester.expandedNodes(of: $0, profile: profile) }
-            .filter { seen.insert($0.name).inserted }
-        // 多组超时不一致时取最大值，避免短超时误杀慢节点。
-        let timeout = TimeInterval(groups.compactMap(\.timeout).max() ?? 5)
-        testingGroups = Set(groups.map(\.name))
-        await performTest(nodes: nodes, timeout: timeout, label: "全部自动组",
-                          testURL: groups.first?.testURL
-                              ?? profile.general["proxy-test-url"]
-                              ?? profile.general["internet-test-url"])
-        testingGroups = []
-    }
-
     /// 测单个策略组的全部成员（select 组也可测，方便手动选优）。
     func testGroup(_ group: ProxyGroup) async {
         guard !testingGroups.contains(group.name) else { return }

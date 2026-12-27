@@ -32,7 +32,7 @@ import Network
 ///   成功后换入并持久化到 App Group 容器；失败保留旧配置。
 ///   拉取走 URLSession（不经规则引擎选节点），在隧道内其
 ///   流量路径由系统决定，见集成说明。
-/// - 连接数有界（128）、握手 10 秒超时、单块转发有界
+/// - 连接数有界（64）、握手 10 秒超时、单块转发有界
 ///   （NWConnectionStream 每块至多 64KB），守扩展内存上限。
 final class MTProtoServer: @unchecked Sendable {
     private let engine: RuleEngine
@@ -273,40 +273,59 @@ final class MTProtoServer: @unchecked Sendable {
                         config: MTProtoServerConfig,
                         generation gen: Int) {
         let id = UUID()
+        // 名额锁内预留 + 代际校验：旧实现查上限
+        // 后放锁、申请预算完才登记，并发队列上
+        // 洪泛可超限；stop/重启后迟到回调还可
+        // 用旧配置完成握手转发。
         lock.lock()
-        let overLimit = activeIDs.count
+        let stale = generation != gen || listener == nil
+        let overLimit = !stale && activeIDs.count
             >= Self.maxConcurrentConnections
+        if !stale && !overLimit {
+            activeIDs.insert(id)
+            pendingClients[id] = client
+        }
         lock.unlock()
+        if stale {
+            client.cancel()
+            return
+        }
         if overLimit {
-            let reason = "MTProto 并发连接达上限 "
-                + "\(Self.maxConcurrentConnections)，拒绝新连接"
             rateLogger.log(
                 category: "mtproto-over-limit",
                 level: .warn, orbitCategory: .memory,
-                reason)
-            MemoryBudget.recordRejectedConnection(
-                ingress: "MTProto", reason: reason)
+                "MTProto 并发连接达上限 "
+                + "\(Self.maxConcurrentConnections)，拒绝新连接")
             client.cancel()
             return
         }
         let (token, reason) = MemoryBudget
             .acquireConnection(ingress: "MTProto")
         guard let token else {
-            let reason = reason ?? "内存预算拒绝新连接"
+            finishOnce(id: id)
             rateLogger.log(
                 category: "mtproto-over-limit",
                 level: .warn, orbitCategory: .memory,
-                reason)
-            MemoryBudget.recordRejectedConnection(
-                ingress: "MTProto", reason: reason)
+                reason ?? "内存预算拒绝新连接")
             client.cancel()
             return
         }
         lock.lock()
-        activeIDs.insert(id)
-        pendingClients[id] = client
-        budgetTokens[id] = token
+        let stillCurrent = generation == gen
+            && listener != nil
+            && activeIDs.contains(id)
+        if stillCurrent {
+            budgetTokens[id] = token
+        }
         lock.unlock()
+        guard stillCurrent else {
+            // 申请预算期间已 stop/重启：回滚预算，
+            // 不启动握手（finishOnce 幂等清登记）。
+            MemoryBudget.releaseConnection(token)
+            finishOnce(id: id)
+            client.cancel()
+            return
+        }
         client.start(queue: queue)
         Task { [weak self] in
             await self?.handle(client: client, id: id,
@@ -765,13 +784,49 @@ extension MTProtoServer {
         lock.unlock()
     }
 
+    /// DC 配置拉取重定向守卫：https 不得降级
+    /// http（DC endpoint 列表被明文注入等于
+    /// Telegram 流量被引向攻击者服务器），
+    /// 最多 5 跳，与订阅/脚本下载同口径。
+    private final class DCRedirectGuard: NSObject,
+        URLSessionTaskDelegate {
+        private(set) var rejected: String?
+        private var hops = 0
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            hops += 1
+            let from = response.url ?? task.currentRequest?.url
+            if let from, let to = request.url,
+               let reason = ScriptStore.redirectRejection(
+                   from: from, to: to, hop: hops) {
+                rejected = reason
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+    }
+
     private func fetchDCConfig(url: URL, ipv6Enabled: Bool) async {
         do {
             var request = URLRequest(url: url)
             request.timeoutInterval = 15
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            let (bytes, response) = try await URLSession.shared
+            let redirectGuard = DCRedirectGuard()
+            let session = URLSession(
+                configuration: .ephemeral,
+                delegate: redirectGuard, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+            let (bytes, response) = try await session
                 .bytes(for: request)
+            if let rejected = redirectGuard.rejected {
+                throw MTProtoError.invalidDCConfig(
+                    "重定向被拒绝（\(rejected)）")
+            }
             if let http = response as? HTTPURLResponse,
                http.statusCode != 200 {
                 throw MTProtoError.invalidDCConfig(
