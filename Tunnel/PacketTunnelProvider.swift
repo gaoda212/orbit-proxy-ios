@@ -121,6 +121,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var reconnectOnly: Int
     }
     private var appliedStartOnly: StartOnlyFingerprints?
+    /// 启动完成状态（startStateLock 保护）：完成回调
+    /// 只回一次且跨线程安全（旧版 finished 裸变量，
+    /// 启动 Task 与网络设置回调并发时可能双回，
+    /// 系统状态机错乱）；abandoned 表示本轮启动已
+    /// 超时/失败/被 stop 取代，迟到的异步阶段
+    /// 不得再拉起包泵/监听（旧版 stop 后迟到的
+    /// 网络设置成功回调仍 pump.start()）。
+    private let startStateLock = NSLock()
+    private var startCompletionFired = false
+    private var startAbandoned = false
+    /// 启动代次：扩展进程被系统复用、stop 后立刻
+    /// 重启时，上一轮的看门狗/迟到回调凭代次识别
+    /// 自己已过期，不误杀/误拉起新一轮启动。
+    private var startGeneration = 0
+
+    /// 原子认领本代启动完成回调：首个调用者返回
+    /// true；过期代次一律 false（其 completion 已由
+    /// 当轮看门狗/stop 回传或随进程回收失效）。
+    private func claimStartCompletion(generation: Int) -> Bool {
+        startStateLock.lock()
+        defer { startStateLock.unlock() }
+        if generation != startGeneration { return false }
+        if startCompletionFired { return false }
+        startCompletionFired = true
+        return true
+    }
+
+    private func isCurrentStart(generation: Int) -> Bool {
+        startStateLock.lock()
+        defer { startStateLock.unlock() }
+        return generation == startGeneration && !startAbandoned
+    }
+
+    private func markStartAbandoned() {
+        startStateLock.lock()
+        startAbandoned = true
+        startStateLock.unlock()
+    }
 
     /// 把一次配置应用排进串行链（链尾任务保留引用，
     /// stop 时不取消已排队项，靠 isEstablished/
@@ -215,12 +253,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
+        startStateLock.lock()
+        startCompletionFired = false
+        startAbandoned = false
+        startGeneration += 1
+        let generation = startGeneration
+        startStateLock.unlock()
         // completion 只回一次：多路径（本地代理启动失败/
-        // 网络设置回调）重复调用会让系统状态机错乱。
-        var finished = false
-        let finish: (Error?) -> Void = { error in
-            guard !finished else { return }
-            finished = true
+        // 网络设置回调/启动看门狗）重复调用会让系统
+        // 状态机错乱，认领走锁防跨线程双回。
+        let finish: (Error?) -> Void = { [weak self] error in
+            if let self,
+               !self.claimStartCompletion(generation: generation) {
+                return
+            }
             if let error {
                 OrbitLog.error(.system,
                     "隧道启动失败回传系统："
@@ -373,6 +419,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // finish(error) 回传系统，不假装已连接。
         // SOCKS5/Wi-Fi 是辅助监听，失败只降级记日志，
         // 不拖死隧道（见 continueStart）。
+        // 启动看门狗（异步阶段 25 秒）：本地代理门控/
+        // 网络设置回调任一永不返回时，旧版 completion
+        // 永不回、系统侧连接恒 connecting 只能等系统
+        // 杀扩展。超时先标记 abandoned 并清理，再回
+        // error，App 侧看门狗横幅能报明确原因；迟到
+        // 的成功回调见 abandoned 只清理不拉起包泵。
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + 25) { [weak self] in
+            guard let self else { return }
+            self.startStateLock.lock()
+            let fired = self.startCompletionFired
+                || generation != self.startGeneration
+            self.startStateLock.unlock()
+            guard !fired else { return }
+            OrbitLog.error(.system,
+                "隧道启动超时（25 秒未完成异步阶段），"
+                + "清理后回传失败")
+            self.markStartAbandoned()
+            self.cleanupAfterStartFailure()
+            finish(NSError(domain: "OrbitTunnel", code: 7,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "隧道启动超时：本地代理或网络设置"
+                    + "25 秒未就绪，请导出日志反馈"]))
+        }
         Task { [weak self] in
             guard let self else {
                 finish(NSError(domain: "OrbitTunnel", code: 3,
@@ -381,7 +451,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             await self.continueStart(
-                engine: engine, server: server, finish: finish)
+                engine: engine, server: server,
+                generation: generation, finish: finish)
         }
     }
 
@@ -393,14 +464,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 不该让主流量陪葬，日志里能定位即可。
     private func continueStart(
         engine: RuleEngine, server: LocalProxyServer,
+        generation: Int,
         finish: @escaping (Error?) -> Void) async {
         do {
             try await server.start(port: Self.localProxyPort)
         } catch {
+            if !isCurrentStart(generation: generation) { return }
             // 启动失败统一清理已启动组件/任务/监听，
             // 不留半启动状态（内存监控、通知观察等）。
             cleanupAfterStartFailure()
             finish(error); return
+        }
+        // 启动已被超时/stop 取代：不再新建组件，
+        // 清理与失败回传已由看门狗/stop 完成。
+        guard isCurrentStart(generation: generation) else {
+            server.stop()
+            return
         }
         let socks5 = Socks5Server(engine: engine)
         socks5Server = socks5
@@ -444,6 +523,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             hasTCPbridge: bridge != nil)
         OrbitLog.flush()
         setTunnelNetworkSettings(settings) { [weak self] error in
+            if self?.isCurrentStart(generation: generation) != true {
+                // 超时/stop 后迟到的回调：只清理，
+                // 不拉起包泵/辅助服务、不再回 completion
+                // （看门狗已回失败，认领锁也会挡住双回）。
+                OrbitLog.warn(.system,
+                    "隧道启动已被取代，迟到的网络设置"
+                    + "回调只清理不建立")
+                self?.cleanupAfterStartFailure()
+                return
+            }
             if let error {
                 OrbitLog.error(.system, "设置隧道网络失败：\(error)")
                 self?.cleanupAfterStartFailure()
@@ -706,6 +795,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 注销通知观察、清 LocalAPI 上下文。stopTunnel
     /// 有自己的完整收尾（含临时规则清理），不共用此路。
     private func cleanupAfterStartFailure() {
+        markStartAbandoned()
         isEstablished = false
         cancelPendingReload()
         cancelTrackedTasks()
@@ -740,6 +830,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
+        markStartAbandoned()
         isEstablished = false
         cancelPendingReload()
         OrbitLog.info(.system, "隧道停止：reason=\(reason.rawValue)")
@@ -1175,9 +1266,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                   let group = engine.profile.group(named: groupName)
             else { return false }
             track(Task {
+                let nodes = LatencyTester.expandedNodes(
+                    of: group, profile: engine.profile)
                 let results = await LatencyTester.testGroup(
-                    group, profile: engine.profile)
-                engine.latencies.merge(results) { _, new in new }
+                    group, profile: engine.profile, nodes: nodes)
+                // 原子合并：旧版 engine.latencies.merge 是
+                // 读整表-合并-写整表，与周期测速并发互覆，
+                // 且 setter 对全表逐条重复记延迟样本。
+                engine.mergeLatencies(
+                    results: results,
+                    testedNames: Set(nodes.map(\.name)))
             })
             return true
         }
@@ -1187,7 +1285,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             else { return false }
             track(Task {
                 let results = await LatencyTester.testNodes([node])
-                engine.latencies.merge(results) { _, new in new }
+                engine.mergeLatencies(
+                    results: results,
+                    testedNames: [node.name])
             })
             return true
         }
@@ -1198,6 +1298,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let scriptEngine = ScriptEngine(profile: engine.profile)
             scriptEngine.ruleEngine = engine
             let semaphore = DispatchSemaphore(value: 0)
+            // 结果盒加锁：超时后 Task 迟到写入与调用方
+            // 读取并发，旧版裸 var 是数据竞争。
+            let resultLock = NSLock()
             var result: [String: Any] = ["error": "脚本求值超时"]
             track(Task {
                 let runResult: ScriptRunResult
@@ -1214,6 +1317,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         scriptName: name ?? "",
                         error: "脚本不存在或未提供 script_text")
                 }
+                resultLock.lock()
                 result = [
                     "script": runResult.scriptName,
                     "logs": runResult.logs,
@@ -1221,9 +1325,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     "error": runResult.error ?? NSNull(),
                     "timedOut": runResult.timedOut,
                 ]
+                resultLock.unlock()
                 semaphore.signal()
             })
             _ = semaphore.wait(timeout: .now() + 15)
+            resultLock.lock()
+            defer { resultLock.unlock() }
             return result
         }
         context.refreshExternalResources = { [weak self] _, _ in

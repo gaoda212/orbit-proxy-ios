@@ -555,6 +555,8 @@ public enum SharedConfig {
     private static let mitmCAKey = "mitmCACertificateDER"
     private static let latencyModeKey = "latencyTestMode"
     private static let onDemandKey = "onDemandEnabled"
+    private static let onDemandSuspendedKey =
+        "onDemandSuspendedByManualStop"
     private static let geoIPStatusKey = "geoIPStatus"
     private static let outboundModeKey = "outboundMode"
     private static let globalPolicyKey = "globalPolicy"
@@ -1713,6 +1715,20 @@ public enum SharedConfig {
     }
     public static func saveOnDemandEnabled(_ enabled: Bool) {
         defaults?.set(enabled, forKey: onDemandKey)
+    }
+
+    /// 手动断开临时暂停 On Demand 的持久标记：
+    /// 暂停只关系统配置开关、期望值不变。旧版只记
+    /// 进程内变量，手动断开后 App 被杀/重启，
+    /// load 时把系统侧的 false 当用户期望写回，
+    /// 按需连接被静默永久关掉。持久标记让重启后
+    /// 能区分「手动暂停」与「用户在系统设置关掉」。
+    public static func onDemandSuspendedByManualStop() -> Bool {
+        defaults?.bool(forKey: onDemandSuspendedKey) ?? false
+    }
+    public static func saveOnDemandSuspendedByManualStop(
+        _ suspended: Bool) {
+        defaults?.set(suspended, forKey: onDemandSuspendedKey)
     }
 
     /// GeoIP 最近状态（换源失败保留旧库等），Tunnel/App 写入、设置页展示。

@@ -63,7 +63,16 @@ private enum ShareImportQueue {
         guard payload.utf8.count <= maxPayloadBytes else {
             return .tooLarge
         }
-        guard let defaults = UserDefaults(suiteName: appGroup) else {
+        // 无 App Group 时 UserDefaults(suiteName:) 仍
+        // 返回对象、写入扩展自己的沙盒，主 App 永远
+        // 读不到——旧版报「已加入队列」假成功。先验
+        // 共享容器真可用（自签证书无共享组时明示）。
+        guard FileManager.default
+                .containerURL(
+                    forSecurityApplicationGroupIdentifier:
+                        appGroup) != nil,
+              let defaults = UserDefaults(suiteName: appGroup)
+        else {
             return .unavailable
         }
         var queue: [PendingImportMirror] = []
@@ -112,8 +121,19 @@ private enum ShareContentClassifier {
                 return ("nodeLinks", url.absoluteString, nil)
             }
             if url.isFileURL {
+                // 先查大小再读：扩展内存预算小，整份
+                // 读入大文件即被系统杀（队列上限 2MB，
+                // 超限文件读了也入不了队）。
+                if let size = try? url.resourceValues(
+                    forKeys: [.fileSizeKey]).fileSize,
+                   size > ShareImportQueue.maxPayloadBytes {
+                    return nil
+                }
                 guard let fileText = try? String(
-                    contentsOf: url, encoding: .utf8) else {
+                    contentsOf: url, encoding: .utf8),
+                      fileText.utf8.count
+                        <= ShareImportQueue.maxPayloadBytes
+                else {
                     return nil
                 }
                 let name = url.lastPathComponent
@@ -422,7 +442,9 @@ final class ShareViewController: UIViewController {
                           forTypeIdentifier: UTType.plainText.identifier) {
                 if let text = item as? String {
                     sharedText = text
-                } else if let data = item as? Data {
+                } else if let data = item as? Data,
+                          data.count
+                            <= ShareImportQueue.maxPayloadBytes {
                     sharedText = String(data: data, encoding: .utf8)
                 }
             } else if sharedText == nil,
@@ -430,7 +452,9 @@ final class ShareViewController: UIViewController {
                           UTType.data.identifier),
                       let item = try? await provider.loadItem(
                           forTypeIdentifier: UTType.data.identifier),
-                      let data = item as? Data {
+                      let data = item as? Data,
+                      data.count
+                        <= ShareImportQueue.maxPayloadBytes {
                 sharedText = String(data: data, encoding: .utf8)
             }
         }
@@ -485,8 +509,9 @@ final class ShareViewController: UIViewController {
             show("内容过大，无法通过分享导入。\n"
                  + "请在 Orbit 内通过文件或链接导入。")
         case .unavailable:
-            show("无法写入共享存储（App Group 未配置）。\n"
-                 + "请检查签名配置后重试。")
+            show("无法写入共享存储（App Group 未配置，"
+                 + "自签证书多半不含共享组）。\n"
+                 + "请改在 Orbit 内通过文件或链接导入。")
         }
     }
 }

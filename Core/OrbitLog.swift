@@ -719,6 +719,13 @@ public enum OrbitLog {
         pattern: "(https?://[^\\s?]+)\\?[^\\s\"']+")
     private static let shareLinkRegex = try? NSRegularExpression(
         pattern: "([a-z][a-z0-9+.-]*://)[^@\\s/]+@")
+    /// 无 @ 的整段 base64 分享链接（旧式 ss://<base64>、
+    /// ssr://<base64>、vmess://<base64>）：整段即凭据
+    /// （方法/密码/主机全在里面），shareLinkRegex 只
+    /// 打码 userinfo@ 形式，此前整段漏进导出日志。
+    private static let legacyShareLinkRegex = try? NSRegularExpression(
+        pattern: "(?i)\\b((?:ss|ssr|vmess)://)"
+            + "[A-Za-z0-9+/=_-]{16,}")
 
     /// 脱敏触发标记（单趟字节扫描收集）：此前每条日志
     /// 做 6+ 次 contains/range 全串扫描判守卫。供单测。
@@ -809,11 +816,15 @@ public enum OrbitLog {
                 in: result, regex: urlQueryRegex,
                 template: "$1?•••")
         }
-        // 分享链接凭据：ss://base64@host -> ss://•••@host
+        // 分享链接凭据：ss://base64@host -> ss://•••@host；
+        // 无 @ 整段 base64（ss/ssr/vmess 旧式）整段打码。
         if triggers.hasSchemeSeparator {
             result = replacePattern(
                 in: result, regex: shareLinkRegex,
                 template: "$1•••@")
+            result = replacePattern(
+                in: result, regex: legacyShareLinkRegex,
+                template: "$1•••")
         }
         return result
     }

@@ -2153,8 +2153,7 @@ private struct WarpImportView: View {
                             url.stopAccessingSecurityScopedResource()
                         }
                     }
-                    return try? String(contentsOf: url,
-                                       encoding: .utf8)
+                    return OrbitBoundedFileRead.text(url: url)
                 }.value
                 if let content {
                     text = content

@@ -126,6 +126,10 @@ final class LocalProxyServer {
     /// 全局内存预算 token（按连接对象登记，结束幂等释放；
     /// cancelled+failed 双回调不重复扣减）。
     private var budgetTokens: [ObjectIdentifier: UUID] = [:]
+    /// 活跃客户端表（stop 时统一取消）：旧版 stop
+    /// 只关监听/Relay/MITM，读头/建连阶段的连接
+    /// 不在两表内，隧道停止后仍可完成转发。
+    private var liveClients: [ObjectIdentifier: NWConnection] = [:]
     /// 高频失败限流日志（连接/脚本失败随请求出现，
     /// 防 OrbitLog 落盘 IO 放大；静态供 static 转发路径共用）。
     private static let rateLogger = RateLimitedLogger()
@@ -339,6 +343,7 @@ final class LocalProxyServer {
         lock.lock()
         activeConnections += 1
         budgetTokens[ObjectIdentifier(conn)] = token
+        liveClients[ObjectIdentifier(conn)] = conn
         lock.unlock()
         conn.stateUpdateHandler = { [weak self] state in
             if case .cancelled = state {
@@ -352,6 +357,7 @@ final class LocalProxyServer {
 
     private func connectionEnded(_ conn: NWConnection) {
         lock.lock()
+        liveClients.removeValue(forKey: ObjectIdentifier(conn))
         let token = budgetTokens
             .removeValue(forKey: ObjectIdentifier(conn))
         if token != nil {
@@ -372,8 +378,11 @@ final class LocalProxyServer {
         // 的新连接。
         let tokens = Array(budgetTokens.values)
         budgetTokens.removeAll()
+        let clients = Array(liveClients.values)
+        liveClients.removeAll()
         activeConnections = 0
         lock.unlock()
+        clients.forEach { $0.cancel() }
         tokens.forEach { MemoryBudget.releaseConnection($0) }
         all.forEach { $0.close() }
         terms.forEach { $0.cancel() }
@@ -418,11 +427,20 @@ final class LocalProxyServer {
                     if let auth = general["wifi-access-http-auth"]?
                         .trimmingCharacters(in: .whitespaces),
                        !auth.isEmpty {
+                        // 精确头值 + 恒定时间比较：旧版整头
+                        // 小写子串匹配，base64 凭据大小写
+                        // 不敏感（密码等效降熵），且任意头
+                        // 值里嵌该子串即可绕过。
                         let expected = "Basic "
                             + Data(auth.utf8).base64EncodedString()
-                        if !head.lowercased().contains(
-                            "proxy-authorization: "
-                            + expected.lowercased()) {
+                        let presented = HTTPHead.parse(
+                            Data(head.utf8))?
+                            .value("Proxy-Authorization")?
+                            .trimmingCharacters(in: .whitespaces)
+                        if presented.map({
+                            !LocalAPIServer.constantTimeEqual(
+                                $0, expected)
+                        }) ?? true {
                             try? await Upstream.send(client, Data(
                                 ("HTTP/1.1 407 Proxy Authentication "
                                  + "Required\r\nProxy-Authenticate: "

@@ -138,41 +138,49 @@ extension OrbitApp {
         }
     }
 
-    /// 深链导入：clash:// / clashmeta:// / flclash://
+    /// 深链导入目标提取（纯函数，可单测）：
+    /// clash:// / clashmeta:// / flclash://
     /// install-config?url=...、pipe://add?subscription=...、
     /// orbit://add?module|profile|subscription=<url>。
-    /// 打开不自动抓取 profile 内容之外的资源；订阅经
-    /// 既有导入审查路径处理。
+    /// 重复 query 键取第一个（旧版
+    /// Dictionary(uniqueKeysWithValues:) 遇重复键
+    /// 直接崩溃，任意网页深链即可触发闪退）。
+    static func deepLinkImportTarget(_ url: URL) -> String? {
+        let components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false)
+        var query: [String: String] = [:]
+        for item in components?.queryItems ?? [] {
+            if query[item.name] == nil, let value = item.value {
+                query[item.name] = value
+            }
+        }
+        guard let target = query["url"] ?? query["subscription"]
+                ?? query["profile"] ?? query["module"],
+              target.hasPrefix("http://")
+                || target.hasPrefix("https://"),
+              target.count <= 2048 else { return nil }
+        return target
+    }
+
+    /// 深链导入：只登记待确认，不自动抓取/切换
+    /// （任意 App/网页都能拉起深链，静默切换配置
+    /// 等于把出口交给链接提供方）。确认框见
+    /// ContentView，确认后经既有导入审查路径处理。
     func handleDeepLink(_ url: URL) {
         // 系统「用 Orbit 打开」的 .conf/.sgmodule 文件
         // （project.yml CFBundleDocumentTypes 声明）：
-        // 读入后按扩展名分流，.conf 新建一份不覆盖当前。
+        // 用户已在系统打开方式里选了 Orbit，属明确
+        // 动作，读入后按扩展名分流，.conf 新建一份
+        // 不覆盖当前。
         if url.isFileURL {
             handleOpenedFile(url)
             return
         }
-        let components = URLComponents(
-            url: url, resolvingAgainstBaseURL: false)
-        let query = Dictionary(
-            uniqueKeysWithValues: (components?.queryItems ?? [])
-                .compactMap { item in
-                    item.value.map { (item.name, $0) }
-                })
-        let target = query["url"] ?? query["subscription"]
-            ?? query["profile"] ?? query["module"]
-        guard let target,
-              target.hasPrefix("http://")
-                || target.hasPrefix("https://"),
-              target.count <= 2048 else { return }
+        guard let target = Self.deepLinkImportTarget(url)
+        else { return }
         Task {
             await state.bootstrapIfNeeded()
-            // 深链无界面承接结果：成功/被导入闸口
-            // 拦截都记运行日志（可导出），不静默。
-            // 统一链接拉取：.conf 托管/整份、订阅、
-            // .sgmodule 自动识别，新建不覆盖当前配置。
-            let result = await state.importProfileURL(
-                urlString: target, mode: .newProfile)
-            OrbitLog.info(.system, "深链链接导入：\(result)")
+            state.requestDeepLinkImport(urlString: target)
         }
     }
 }
@@ -186,9 +194,7 @@ extension OrbitApp {
                 defer {
                     if scoped { url.stopAccessingSecurityScopedResource() }
                 }
-                guard let data = try? Data(contentsOf: url),
-                      data.count <= 16_000_000 else { return nil }
-                return String(data: data, encoding: .utf8)
+                return OrbitBoundedFileRead.text(url: url)
             }.value
             await state.bootstrapIfNeeded()
             let result: String

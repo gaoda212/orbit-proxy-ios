@@ -19,9 +19,19 @@ final class LocalAPIServer {
     /// 在扩展内堆积 Task/缓冲）。API 是低频管理面，
     /// 16 路足够，超限直接拒绝。
     static let maxConcurrentConnections = 16
+    /// 单连接总时限（读头+读体+分发+回写）：旧版
+    /// 无读超时，本机任意进程开 16 条慢速连接
+    /// （slowloris）即可永久占满管理面名额，正常
+    /// API 调用全被拒。脚本求值分发上限 15 秒，
+    /// 30 秒总时限不误伤合法请求。
+    static let connectionTimeout: TimeInterval = 30
     private let connLock = NSLock()
     private var activeConnections = 0
     private var countedConns: Set<ObjectIdentifier> = []
+    /// 活跃连接表（stop 时统一取消）：旧版 stop
+    /// 只关监听，已接入连接继续分发（脚本求值/
+    /// 改选择等写操作在隧道停止后仍执行）。
+    private var liveConns: [ObjectIdentifier: NWConnection] = [:]
 
     init(profile: Profile, ruleEngine: RuleEngine?, key: String?,
          tlsIdentity: sec_identity_t? = nil) {
@@ -114,6 +124,9 @@ final class LocalAPIServer {
             }
             self.connLock.unlock()
             if over { conn.cancel(); return }
+            self.connLock.lock()
+            self.liveConns[ObjectIdentifier(conn)] = conn
+            self.connLock.unlock()
             conn.stateUpdateHandler = { [weak self] state in
                 if case .cancelled = state {
                     self?.connectionEnded(conn)
@@ -150,10 +163,16 @@ final class LocalAPIServer {
     func stop() {
         listener?.cancel()
         listener = nil
+        connLock.lock()
+        let live = Array(liveConns.values)
+        liveConns.removeAll()
+        connLock.unlock()
+        live.forEach { $0.cancel() }
     }
 
     private func connectionEnded(_ conn: NWConnection) {
         connLock.lock()
+        liveConns.removeValue(forKey: ObjectIdentifier(conn))
         if countedConns.remove(ObjectIdentifier(conn)) != nil {
             activeConnections = max(0, activeConnections - 1)
         }
@@ -162,8 +181,17 @@ final class LocalAPIServer {
 
     private func handle(_ conn: NWConnection) {
         conn.start(queue: queue)
+        // 总时限看门狗：到期取消连接，receive/send
+        // 随即报错退出，名额释放（见 connectionTimeout）。
+        let watchdog = DispatchWorkItem { conn.cancel() }
+        queue.asyncAfter(
+            deadline: .now() + Self.connectionTimeout,
+            execute: watchdog)
         Task {
-            defer { conn.cancel() }
+            defer {
+                watchdog.cancel()
+                conn.cancel()
+            }
             var buffer = Data()
             let separator = Data("\r\n\r\n".utf8)
             while buffer.range(of: separator) == nil, buffer.count < 64 * 1024 {

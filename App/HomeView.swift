@@ -400,14 +400,14 @@ struct HomeView: View {
                             url.stopAccessingSecurityScopedResource()
                         }
                     }
-                    return try? String(contentsOf: url, encoding: .utf8)
+                    return OrbitBoundedFileRead.text(url: url)
                 }.value
                 if let text {
                     importMessage = state.importProfileFile(
                         text: text, fileName: url.lastPathComponent,
                         mode: .replaceCurrent)
                 } else {
-                    importMessage = "导入失败：无法以 UTF-8 读取该文件。"
+                    importMessage = "导入失败：无法以 UTF-8 读取该文件（或文件超过 16MB）。"
                 }
             }
         case .failure(let error):

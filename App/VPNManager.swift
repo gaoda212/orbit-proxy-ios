@@ -573,8 +573,30 @@ final class VPNManager: ObservableObject {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelBundleID
             }) {
                 manager = existing
-                onDemandEnabled = existing.isOnDemandEnabled
-                SharedConfig.saveOnDemandEnabled(onDemandEnabled)
+                if !existing.isOnDemandEnabled,
+                   SharedConfig.onDemandEnabled(),
+                   SharedConfig
+                    .onDemandSuspendedByManualStop() {
+                    // 手动断开的临时暂停跨重启恢复：
+                    // 期望值仍为开，只恢复暂停标记，
+                    // 不把系统侧 false 写回期望（旧版
+                    // 重启后按需连接被静默永久关掉）。
+                    onDemandEnabled = true
+                    onDemandSuspendedByManualStop = true
+                    OrbitLog.feedback(.connection,
+                        "按需连接处于手动断开临时暂停，"
+                        + "下次手动连接时恢复")
+                } else {
+                    onDemandEnabled = existing.isOnDemandEnabled
+                    SharedConfig.saveOnDemandEnabled(
+                        onDemandEnabled)
+                    if existing.isOnDemandEnabled {
+                        onDemandSuspendedByManualStop = false
+                        SharedConfig
+                            .saveOnDemandSuspendedByManualStop(
+                                false)
+                    }
+                }
                 updateStatus(existing.connection.status)
                 OrbitLog.feedback(.connection,
                     "已加载系统 VPN 配置：provider="
@@ -972,6 +994,7 @@ final class VPNManager: ObservableObject {
         // 用户显式改开关：手动断开的临时暂停作废，
         // 以新期望值为准立即生效。
         onDemandSuspendedByManualStop = false
+        SharedConfig.saveOnDemandSuspendedByManualStop(false)
         onDemandEnabled = enabled
         SharedConfig.saveOnDemandEnabled(enabled)
         do {
@@ -1113,6 +1136,8 @@ final class VPNManager: ObservableObject {
                 // 被按需规则重新拉起。
                 if onDemandEnabled, let manager {
                     onDemandSuspendedByManualStop = true
+                    SharedConfig
+                        .saveOnDemandSuspendedByManualStop(true)
                     manager.isOnDemandEnabled = false
                     do {
                         try await manager
@@ -1150,6 +1175,9 @@ final class VPNManager: ObservableObject {
                 }
                 // 手动连接恢复被手动断开临时暂停的
                 // On Demand（install 时写回系统）。
+                // 持久暂停标记等 install 保存成功后再清：
+                // 安装失败/进程被杀时重启仍能恢复期望，
+                // 不被系统侧 false 覆盖（见 loadOnce）。
                 onDemandSuspendedByManualStop = false
                 lastError = nil
                 // 预拉订阅/规则集放后台，不阻塞连接：
@@ -1167,6 +1195,8 @@ final class VPNManager: ObservableObject {
                     }
                 }
                 try await installIfNeeded()
+                SharedConfig
+                    .saveOnDemandSuspendedByManualStop(false)
                 // 安装等待期间用户又点了断开（或连点
                 // 电源）：代次已变，本次启动作废，
                 // 不出现「点了断开却连上了」。

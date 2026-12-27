@@ -24,6 +24,13 @@ final class Socks5Server: @unchecked Sendable {
     static let maxConcurrentConnections = 64
     private var relays: [UUID: Relay] = [:]
     private var associations: [UUID: UDPAssociation] = [:]
+    /// 活跃客户端表（stop 时统一取消）：旧版 stop
+    /// 只关监听/Relay/关联，握手阶段的连接不在
+    /// 两表内，隧道停止后仍可完成握手建连转发。
+    private var liveClients: [ObjectIdentifier: NWConnection] = [:]
+    /// 握手+建连总时限：Wi-Fi 入站对局域网开放，
+    /// 无超时时 64 条慢速连接即可占满名额。
+    static let handshakeTimeout: TimeInterval = 15
 
     init(engine: RuleEngine) { self.engine = engine }
 
@@ -61,26 +68,18 @@ final class Socks5Server: @unchecked Sendable {
             let overLimit = self.activeConnections
                 >= Self.maxConcurrentConnections
             self.lock.unlock()
-            if overLimit {
-                let reason = "SOCKS5 并发达上限 "
-                    + "\(Self.maxConcurrentConnections)，拒绝新连接"
-                OrbitLog.warn(.memory, reason)
-                MemoryBudget.recordRejectedConnection(
-                    ingress: "SOCKS5", reason: reason)
-                conn.cancel(); return
-            }
+            if overLimit { conn.cancel(); return }
             let (token, reason) = MemoryBudget
                 .acquireConnection(ingress: "SOCKS5")
             guard let token else {
-                let reason = reason ?? "内存预算拒绝新连接"
-                OrbitLog.warn(.memory, reason)
-                MemoryBudget.recordRejectedConnection(
-                    ingress: "SOCKS5", reason: reason)
+                OrbitLog.warn(.memory,
+                    reason ?? "内存预算拒绝新连接")
                 conn.cancel(); return
             }
             self.lock.lock()
             self.activeConnections += 1
             self.budgetTokens[ObjectIdentifier(conn)] = token
+            self.liveClients[ObjectIdentifier(conn)] = conn
             self.lock.unlock()
             conn.stateUpdateHandler = { [weak self] state in
                 if case .cancelled = state {
@@ -118,6 +117,7 @@ final class Socks5Server: @unchecked Sendable {
 
     private func connectionEnded(_ conn: NWConnection) {
         lock.lock()
+        liveClients.removeValue(forKey: ObjectIdentifier(conn))
         let token = budgetTokens
             .removeValue(forKey: ObjectIdentifier(conn))
         if token != nil {
@@ -135,8 +135,11 @@ final class Socks5Server: @unchecked Sendable {
         associations.removeAll()
         let tokens = Array(budgetTokens.values)
         budgetTokens.removeAll()
+        let clients = Array(liveClients.values)
+        liveClients.removeAll()
         activeConnections = 0
         lock.unlock()
+        clients.forEach { $0.cancel() }
         tokens.forEach { MemoryBudget.releaseConnection($0) }
         allRelays.forEach { $0.close() }
         allAssoc.forEach { $0.cancel() }
@@ -144,7 +147,15 @@ final class Socks5Server: @unchecked Sendable {
 
     private func handle(client: NWConnection) {
         client.start(queue: queue)
+        // 握手看门狗：协商/认证/请求/上游建连任一
+        // 阶段卡住，15 秒取消释放名额；Relay/关联
+        // 建立后取消看门狗，长连接不受影响。
+        let watchdog = DispatchWorkItem { client.cancel() }
+        queue.asyncAfter(
+            deadline: .now() + Self.handshakeTimeout,
+            execute: watchdog)
         Task {
+            defer { watchdog.cancel() }
             let stream = NWConnectionStream(client)
             // 缓冲读：握手各段可能与后续请求/载荷粘包在同一
             // TCP 段到达，readExactly 多读的字节必须保留并
@@ -183,7 +194,8 @@ final class Socks5Server: @unchecked Sendable {
                         bytes: user, encoding: .utf8) ?? "")
                         + ":" + (String(bytes: pass,
                                         encoding: .utf8) ?? "")
-                    guard credential == auth else {
+                    guard LocalAPIServer.constantTimeEqual(
+                        credential, auth) else {
                         try await stream.send(Data([0x01, 0x01]))
                         client.cancel(); return
                     }

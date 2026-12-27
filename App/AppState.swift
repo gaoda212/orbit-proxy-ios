@@ -279,6 +279,13 @@ final class AppState: ObservableObject {
     /// 最近一次删除前的配置文本（Undo 用，Pipe 式多选删除撤销）。
     @Published private(set) var undoText: String?
     @Published private(set) var undoLabel: String?
+    /// 待确认的深链导入链接（clash:// 等外部 App/
+    /// 网页拉起）：深链可由任意 App/网页触发，旧版
+    /// 打开即抓取并切换为当前配置，恶意链接能静默
+    /// 把流量出口换成攻击者节点。现只登记待确认，
+    /// ContentView 弹确认框（只显示主机、不显示
+    /// 带 token 的完整链接），用户点导入才抓取。
+    @Published private(set) var pendingDeepLinkImportURL: String?
     /// 用户明确点选过的 select 组：默认 DIRECT
     /// 修复不碰（见 OutboundModeDecider）。
     private(set) var explicitSelectionGroups: Set<String> = []
@@ -1125,6 +1132,30 @@ final class AppState: ObservableObject {
         } catch {
             return "模块更新失败：\(error.localizedDescription)"
         }
+    }
+
+    /// 登记待确认深链导入（见 pendingDeepLinkImportURL）。
+    func requestDeepLinkImport(urlString: String) {
+        pendingDeepLinkImportURL = urlString
+    }
+
+    func cancelDeepLinkImport() {
+        if pendingDeepLinkImportURL != nil {
+            OrbitLog.info(.system, "深链导入已被用户取消")
+        }
+        pendingDeepLinkImportURL = nil
+    }
+
+    /// 用户确认后才抓取深链配置（新建并切换，
+    /// 与旧深链语义一致，只是多了确认一步）。
+    func confirmDeepLinkImport() async {
+        guard let target = pendingDeepLinkImportURL else { return }
+        pendingDeepLinkImportURL = nil
+        await bootstrapIfNeeded()
+        let result = await importProfileURL(
+            urlString: target, mode: .newProfile)
+        OrbitLog.info(.system, "深链链接导入：\(result)")
+        log(result)
     }
 
     /// 链接拉取配置统一入口（用户只需粘链接，不必分辨

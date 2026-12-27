@@ -173,6 +173,24 @@ struct ContentView: View {
                 keyboardVisible = false
             }
         }
+        // 深链导入确认：外部 App/网页拉起的配置链接
+        // 先确认再抓取（只显示主机，完整链接常带
+        // token 不上屏）。取消即丢弃，不留待导入。
+        .alert("导入外部配置？",
+               isPresented: Binding(
+                get: { state.pendingDeepLinkImportURL != nil },
+                set: { if !$0 { state.cancelDeepLinkImport() } })) {
+            Button("取消", role: .cancel) {
+                state.cancelDeepLinkImport()
+            }
+            Button("导入并切换") {
+                Task { await state.confirmDeepLinkImport() }
+            }
+        } message: {
+            Text("有外部链接想让 Orbit 从 "
+                 + "\(URL(string: state.pendingDeepLinkImportURL ?? "")?.host ?? "未知主机") "
+                 + "拉取配置并切换为当前配置。不是你主动点的就选取消。")
+        }
     }
 
     /// 启动骨架：与首页同版式（页边距/卡圆角/

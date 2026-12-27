@@ -593,7 +593,16 @@ struct BackupSettingsView: View {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
-                let data = try Data(contentsOf: url)
+                // 先有界读再解码：旧版整份读入后才在
+                // decode 里查 20MB 上限，大文件先打爆内存。
+                guard let data = OrbitBoundedFileRead.data(
+                    url: url,
+                    maxBytes: OrbitBackupPackage.maxBytes)
+                else {
+                    message = "导入失败：备份文件超过 "
+                        + "\(OrbitBackupPackage.maxBytes / 1024 / 1024) MB 上限。"
+                    return
+                }
                 pendingRestore = PendingRestore(
                     package: try OrbitBackupPackage.decode(data),
                     source: "本地文件 · \(url.lastPathComponent)")

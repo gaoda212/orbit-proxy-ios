@@ -1632,3 +1632,48 @@ struct OrbitGlassPlusLabel: View {
             .accessibilityHidden(true)
     }
 }
+
+/// 有界文件读取（文件导入统一入口）：先查文件大小、
+/// 再流式读到上限+1 字节判超限，绝不整份读入后
+/// 才查大小——旧版各导入页 String/Data(contentsOf:)
+/// 无上限，选到几百 MB 文件即把主 App 内存打爆
+/// （真机主 App 曾达 113MB）。security-scoped 访问
+/// 由调用方在读取线程内开关，与旧口径一致。
+enum OrbitBoundedFileRead {
+    /// 单份配置/模块/节点文本导入上限（与深链
+    /// 打开文件、节点文本解析的 16MB 口径一致）。
+    static let maxImportTextBytes = 16_000_000
+
+    static func data(url: URL, maxBytes: Int) -> Data? {
+        if let size = try? url.resourceValues(
+            forKeys: [.fileSizeKey]).fileSize,
+           size > maxBytes {
+            return nil
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url)
+        else { return nil }
+        defer { try? handle.close() }
+        var data = Data()
+        while data.count <= maxBytes {
+            let chunk: Data?
+            do {
+                chunk = try handle.read(
+                    upToCount: min(256 * 1024,
+                                   maxBytes + 1 - data.count))
+            } catch {
+                return nil
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            data += chunk
+        }
+        return data.count <= maxBytes ? data : nil
+    }
+
+    static func text(url: URL,
+                     maxBytes: Int = maxImportTextBytes)
+        -> String? {
+        guard let data = data(url: url, maxBytes: maxBytes)
+        else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
