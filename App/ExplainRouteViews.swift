@@ -534,7 +534,7 @@ struct RuleHitCountRowView: View, Equatable {
                         Capsule().fill(
                             Color.secondary.opacity(0.16))
                         Capsule()
-                            .fill(OrbitTheme.accent.gradient)
+                            .fill(OrbitTheme.accent)
                             .frame(width: max(
                                 6, geo.size.width
                                     * CGFloat(row.share)))

@@ -165,6 +165,12 @@ struct HomeView: View {
                             cornerRadius: OrbitTheme.heroRadius,
                             style: .continuous)
                             .fill(OrbitTheme.cardBackground)
+                        RoundedRectangle(
+                            cornerRadius: OrbitTheme.heroRadius,
+                            style: .continuous)
+                            .strokeBorder(
+                                Color.primary.opacity(0.06),
+                                lineWidth: 1)
                     }
                     // 连接失败/需重连/自检警告紧跟 Hero
                     // 直接显示，不埋在页面底部。

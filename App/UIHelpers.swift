@@ -8,7 +8,7 @@ import UIKit
 // 状态 → 主操作 → 当前对象 → 模式/入口 → 数据；
 // 新元素先问归哪一层、带什么真实信息，无信息
 // 不上屏（无占位文案、无装饰渐变/光晕/彩虹图标）。
-// 配色克制：单一主题色 + 语义色（成功/警告/失败、
+// 画布中性浅灰 + 白卡弱边框，配色克制：单一主题色 + 语义色（成功/警告/失败、
 // 下行/上行），其余中性灰与系统色；入口图标不
 // 一人一色，模式不一人一色。自检（改 UI 后逐项
 // 过）：深浅色、Dynamic Type 大字号截断、
@@ -67,11 +67,11 @@ enum OrbitTheme {
 
     /// 圆角分档（continuous）：Hero 24 / 卡 16 /
     /// 内层 12 / 排行条 5；图标徽标 7。
-    static let heroRadius: CGFloat = 24
-    static let cardRadius: CGFloat = 16
+    static let heroRadius: CGFloat = 18
+    static let cardRadius: CGFloat = 18
     static let innerRadius: CGFloat = 12
     static let barRadius: CGFloat = 5
-    static let iconBadgeRadius: CGFloat = 7
+    static let iconBadgeRadius: CGFloat = 8
     /// 扫码取景框圆角（例外 token）：210pt 大框
     /// 非信息卡，cardRadius 16 与框尺寸不成比例、
     /// 观感偏方，故单列 24；全 App 仅 QRImportView
@@ -89,8 +89,13 @@ enum OrbitTheme {
     static let inlineSpacing: CGFloat = 8
     static let rowSpacing: CGFloat = 10
     static let sectionSpacing: CGFloat = 12
-    /// 卡底：中性灰 14%（浅色浅灰、深色深灰，深浅色同口径）。
-    static let cardBackground = Color.gray.opacity(0.14)
+    /// 卡底：白卡（深色中性炭灰），压在浅灰画布上，
+    /// 靠弱边框与留白分层，不靠灰块/渐变/辉光。
+    static let cardBackground =
+        Color(uiColor: .secondarySystemGroupedBackground)
+    /// 画布：浅灰 grouped 底（深色自动中性黑灰）。
+    static let canvasBackground =
+        Color(uiColor: .systemGroupedBackground)
 }
 
 // MARK: - 按钮尺寸规范（全 App 唯一口径，禁止各写各的）
@@ -174,13 +179,13 @@ private struct OrbitFullWidthButton: ViewModifier {
                        : OrbitButtonMetrics.secondaryHeight))
             .foregroundStyle(prominent ? Color.white
                                        : OrbitTheme.accent)
-            .liquidGlassRounded(
-                cornerRadius: OrbitButtonMetrics.cornerRadius,
-                tint: OrbitTheme.accent, interactive: true,
-                tintOpacity: prominent ? 0.85 : 0.12)
-            .contentShape(RoundedRectangle(
-                cornerRadius: OrbitButtonMetrics.cornerRadius,
-                style: .continuous))
+            // 胶囊平涂：主操作单主色填充，次操作浅灰填充；
+            // 整行按钮不再逐个上玻璃/渐变（去 AI 味：
+            // 层级靠填充与字重，不靠材质装饰）。
+            .background(Capsule().fill(prominent
+                ? OrbitTheme.accent
+                : Color.secondary.opacity(0.14)))
+            .contentShape(Capsule())
             .buttonStyle(.plain)
             .opacity(isEnabled ? 1 : 0.45)
     }
@@ -288,17 +293,10 @@ extension View {
     /// 不加氛围渐变——渐变全屏合成费帧且非 Apple 原生语言）。
     /// accent 参数保留兼容既有调用，不再参与渲染。
     func orbitPageBackground(accent: Color = OrbitTheme.accent) -> some View {
+        // 中性浅灰画布恒定：不再有主题色渐变背景
+        // （accent 参数保留兼容既有调用）。
         background {
-            if OrbitAppearanceStore.shared.glassSurface {
-                LinearGradient(
-                    colors: [accent.opacity(0.16),
-                             Color(uiColor: .systemBackground)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .ignoresSafeArea()
-            } else {
-                Color(uiColor: .systemBackground)
-                    .ignoresSafeArea()
-            }
+            OrbitTheme.canvasBackground.ignoresSafeArea()
         }
     }
 
@@ -309,17 +307,7 @@ extension View {
         listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background {
-                if OrbitAppearanceStore.shared.glassSurface {
-                    LinearGradient(
-                        colors: [accent.opacity(0.14),
-                                 Color(uiColor: .systemGroupedBackground)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing)
-                        .ignoresSafeArea()
-                } else {
-                    Color(uiColor: .systemGroupedBackground)
-                        .ignoresSafeArea()
-                }
+                OrbitTheme.canvasBackground.ignoresSafeArea()
             }
     }
 
@@ -346,6 +334,10 @@ extension View {
                     RoundedRectangle(cornerRadius: radius,
                                      style: .continuous)
                         .fill(OrbitTheme.cardBackground)
+                    RoundedRectangle(cornerRadius: radius,
+                                     style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06),
+                                      lineWidth: 1)
                 }
                 if let tint {
                     RoundedRectangle(cornerRadius: radius,
@@ -630,12 +622,12 @@ struct OrbitIconBadge: View {
     var body: some View {
         Image(systemName: systemImage)
             .font(.system(size: size * 0.5, weight: .semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(tint)
             .frame(width: size, height: size)
             .background(
                 RoundedRectangle(cornerRadius: OrbitTheme.iconBadgeRadius,
                                  style: .continuous)
-                    .fill(tint)
+                    .fill(tint.opacity(0.12))
             )
             .accessibilityHidden(true)
     }
@@ -754,7 +746,7 @@ struct OrbitSectionHeader: View {
             if let systemImage {
                 Image(systemName: systemImage)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(tint)
+                    .foregroundStyle(.secondary)
             }
             Text(title)
                 .font(.footnote.weight(.semibold))
@@ -992,7 +984,7 @@ struct NodeRegionBadge: View, Equatable {
                         .font(.system(size: size * 0.44,
                                       weight: .semibold))
                         .foregroundStyle(selected ? OrbitTheme.accent
-                                                  : .teal)
+                                                  : .secondary)
                 } else {
                     Image(systemName: "square.stack.3d.up.fill")
                         .font(.system(size: size * 0.44,

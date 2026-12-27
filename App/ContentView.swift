@@ -244,7 +244,7 @@ struct ContentView: View {
                 .frame(maxWidth: 430, minHeight: 64,
                        maxHeight: 64)
                 .padding(.horizontal, OrbitTheme.pageMargin)
-                .padding(.bottom, 6)
+                .padding(.bottom, -8)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Orbit 正在载入配置")
@@ -252,7 +252,7 @@ struct ContentView: View {
 
     /// 药丸底栏预留高：栏体 64 + 底部悬浮 6 + 上方间隙 6，
     /// 各页底部留白由此统一预留，滚动最后一行不被遮。
-    private static let pillReserveHeight: CGFloat = 76
+    private static let pillReserveHeight: CGFloat = 62
 
     /// iPhone：系统 tab bar 隐藏，自绘悬浮液态玻璃药丸
     /// 底栏叠在底部安全区上方；safeAreaInset 预留等高
@@ -289,7 +289,9 @@ struct ContentView: View {
                     failedCount: failedCount)
                     .frame(maxWidth: 430)
                     .padding(.horizontal, OrbitTheme.pageMargin)
-                    .padding(.bottom, 6)
+                    // 下移探入 Home 指示条区（15 Pro Max
+                    // 上原底边离屏底约 40pt 显悬高）。
+                    .padding(.bottom, -8)
                     .transition(.move(edge: .bottom)
                         .combined(with: .opacity))
             }
@@ -394,13 +396,12 @@ struct ContentView: View {
             // 轻投影，只表达「悬浮功能层」一件事；
             // 不再叠高光渐变描边与重 tint（装饰层
             // 越多，选中透镜越不突出）。
-            .liquidGlassCapsule(tint: OrbitTheme.accent,
-                                interactive: true, tintOpacity: 0.10)
+            .liquidGlassCapsule(interactive: true)
             .overlay {
                 Capsule().strokeBorder(
                     Color.primary.opacity(0.08), lineWidth: 1)
             }
-            .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+            .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
             .animation(snapAnimation, value: selection)
         }
 

@@ -148,7 +148,7 @@ struct AppearanceSettingsView: View {
                                    systemImage: "rectangle.on.rectangle",
                                    tint: appearance.preset.color)
             } footer: {
-                Text("开启后信息卡改为半透明材质、页面背景带低对比渐变；关闭为平涂。默认关闭。")
+                Text("开启后信息卡改为半透明材质；关闭为白卡平涂。默认关闭。")
             }
 
             Section {

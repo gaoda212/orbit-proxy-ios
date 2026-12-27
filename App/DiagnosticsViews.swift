@@ -920,7 +920,7 @@ struct EngineStatusCard: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.secondary.opacity(0.16))
                     Capsule()
-                        .fill(color.gradient)
+                        .fill(color)
                         .frame(width: max(
                             8, geo.size.width
                                 * CGFloat(min(1, megabytes
@@ -1218,7 +1218,7 @@ struct SubscriptionUsageCard: View {
                     .fill(Color.secondary.opacity(0.16))
                 if let fraction = usage.usedFraction, fraction > 0 {
                     Capsule()
-                        .fill(levelColor(usage.usageLevel).gradient)
+                        .fill(levelColor(usage.usageLevel))
                         .frame(width: max(10, geo.size.width
                                            * CGFloat(fraction)))
                 }
