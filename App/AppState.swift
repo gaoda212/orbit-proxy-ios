@@ -350,8 +350,14 @@ final class AppState: ObservableObject {
             await bootstrapTask.value
             return
         }
-        let task = Task { [weak self] in
-            await self?.performBootstrap()
+        // 显式标注 Success=Void：可选链
+        // `await self?.performBootstrap()` 的类型是
+        // Void?，无上下文时 Task 会推断为
+        // Task<Void?, Never>，与 bootstrapTask 的
+        // Task<Void, Never> 不匹配（356 行报错）。
+        let task: Task<Void, Never> = Task { [weak self] in
+            guard let self else { return }
+            await self.performBootstrap()
         }
         bootstrapTask = task
         await task.value
