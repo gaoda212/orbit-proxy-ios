@@ -505,7 +505,7 @@ struct HostEditorListView: View {
             title: "域名映射", section: "Host",
             systemImage: "network", tint: .cyan,
             example: "example.com = 1.2.3.4",
-            footer: "[Host] 值可为固定 IP、别名域名、server:<dns>（支持 https/h3/tls/quic/tcp）或 script:<脚本名>；pattern 支持 * 通配，也可用 DOMAIN-SET:<url> / RULE-SET:<url> 集合前缀（仅域名条目参与）。DNS 改动需重启连接生效。")
+            footer: "[Host] 值可为固定 IP、别名域名、server:<dns>（支持 https/h3/tls/quic/tcp）或 script:<脚本名>；pattern 支持 * 通配，也可用 DOMAIN-SET:<url> / RULE-SET:<url> 集合前缀（仅域名条目参与）。DNS 改动将热下发到运行中的隧道。")
     }
 }
 
@@ -752,7 +752,7 @@ struct GeneralEditorListView: View {
             title: "全部参数（原始行）", section: "General",
             systemImage: "slider.horizontal.3", tint: .gray,
             example: "dns-server = 223.5.5.5, 8.8.8.8",
-            footer: "常用键：loglevel（verbose/notify/info/warning/error）、dns-server、encrypted-dns-server（https/h3/tls/quic/tcp/off）、fake-ip、ipv6、skip-proxy、show-error-page-for-reject。DNS 类改动需重启连接生效。",
+            footer: "常用键：loglevel（verbose/notify/info/warning/error）、dns-server、encrypted-dns-server（https/h3/tls/quic/tcp/off）、fake-ip、ipv6、skip-proxy、show-error-page-for-reject。DNS 类改动将热下发到运行中的隧道。",
             allowToggle: false, allowReorder: false)
     }
 }

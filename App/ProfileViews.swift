@@ -235,7 +235,7 @@ struct ProfileView: View {
                     restoringSnapshot = nil
                 }
             } message: {
-                Text("当前配置将被快照内容覆盖；恢复前会自动留一份新快照，可再恢复回来。运行中的隧道需重启连接生效。")
+                Text("当前配置将被快照内容覆盖；恢复前会自动留一份新快照，可再恢复回来。将热下发到运行中的隧道。")
             }
             .confirmationDialog("删除配置「\(deletingProfile?.name ?? "")」？",
                                 isPresented: Binding(
@@ -585,7 +585,7 @@ struct ProfileView: View {
                 }
             }
         } footer: {
-            Text("点按配置切换，左滑或长按可编辑配置原文、重命名、复制、删除（编辑非当前配置会先切换为当前），托管配置还可更新；点按模块编辑内容，左滑或长按可预览模块重写。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，运行中的隧道需重启连接才生效。快照在此显示最近 3 个，全部在「版本快照」页。添加/编辑配置在配置页顶部双大按钮。")
+            Text("点按配置切换，左滑或长按可编辑配置原文、重命名、复制、删除（编辑非当前配置会先切换为当前），托管配置还可更新；点按模块编辑内容，左滑或长按可预览模块重写。生效配置 = 当前配置 + 已启用模块；切换、开关或恢复快照后，将热下发到运行中的隧道。快照在此显示最近 3 个，全部在「版本快照」页。添加/编辑配置在配置页顶部双大按钮。")
         }
     }
 
@@ -677,7 +677,7 @@ struct ProfileView: View {
 
     /// 直达某份配置的文本编辑器：编辑器只编当前配置，
     /// 非当前配置先切换为当前再 push（切换即生效口径
-    /// 与点按行切换一致，隧道需重启连接才跟随）。
+    /// 与点按行切换一致，热下发到运行中的隧道跟随）。
     private func editProfile(_ profile: StoredProfile) {
         if profile.id != state.activeProfileID {
             state.switchProfile(id: profile.id)
@@ -1623,13 +1623,13 @@ struct ContentEditView: View {
                 title: "DNS Server", section: "DNS Server",
                 systemImage: "server.rack", tint: .teal,
                 example: "ali = https://dns.alidns.com/dns-query",
-                footer: "命名 DNS 服务器：name = 地址或加密 DNS URL，可带 domain-resolver=<名>、skip-cert-verification=true；system/local 为系统解析器。供 [DNS Rule] 与 [General] dns-final 引用；DNS 改动需重启连接生效。")
+                footer: "命名 DNS 服务器：name = 地址或加密 DNS URL，可带 domain-resolver=<名>、skip-cert-verification=true；system/local 为系统解析器。供 [DNS Rule] 与 [General] dns-final 引用；DNS 改动将热下发到运行中的隧道。")
         case "dnsrule":
             SectionEntriesView(
                 title: "DNS Rule", section: "DNS Rule",
                 systemImage: "list.bullet.rectangle", tint: .teal,
                 example: "DOMAIN-SUFFIX,example.com,ali",
-                footer: "有序 DNS 规则：条件,动作[,选项]。条件含 DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/DOMAIN-REGEX/QUERY-TYPE/RULE-SET/DOMAIN-SET/逻辑/FINAL；动作可为 [DNS Server] 名、ROUTE、REJECT、PREDEFINED、EVALUATE 等。顺序即匹配顺序，可开关与排序；DNS 改动需重启连接生效。")
+                footer: "有序 DNS 规则：条件,动作[,选项]。条件含 DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/DOMAIN-REGEX/QUERY-TYPE/RULE-SET/DOMAIN-SET/逻辑/FINAL；动作可为 [DNS Server] 名、ROUTE、REJECT、PREDEFINED、EVALUATE 等。顺序即匹配顺序，可开关与排序；DNS 改动将热下发到运行中的隧道。")
         case "portforwarding":
             SectionEntriesView(
                 title: "Port Forwarding", section: "Port Forwarding",
@@ -1754,7 +1754,7 @@ struct SnapshotListView: View {
             }
             Button("取消", role: .cancel) { restoring = nil }
         } message: {
-            Text("当前配置将被快照内容覆盖；恢复前会自动留一份新快照，可再恢复回来。运行中的隧道需重启连接生效。")
+            Text("当前配置将被快照内容覆盖；恢复前会自动留一份新快照，可再恢复回来。将热下发到运行中的隧道。")
         }
         .alert("提示", isPresented: Binding(
             get: { restoreNote != nil },

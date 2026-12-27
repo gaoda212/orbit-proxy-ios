@@ -397,21 +397,186 @@ public final class RuleEngine: @unchecked Sendable {
     /// 最多留 8 个地址（双栈域名 A 与 AAAA 并存，
     /// 此前单值缓存后查的家族会覆盖先查的，
     /// IP-CIDR6 对只查过 A 的域名恒不命中）。
-    private var _domainIPs: [String: [String]] = [:]
-    public func recordResolvedIP(domain: String, ip: String) {
-        lock.lock()
-        if _domainIPs.count > 512 { _domainIPs.removeAll() }
-        let key = domain.lowercased()
-        var list = _domainIPs[key] ?? []
-        if !list.contains(ip) {
-            list.append(ip)
-            if list.count > 8 {
-                list.removeFirst(list.count - 8)
-            }
-            _domainIPs[key] = list
-        }
-        lock.unlock()
+    /// 条目带 TTL（DNS 答案 TTL 钳 30...3600 秒，
+    /// 未知时 600 秒）：此前无过期，CDN 换 IP 后
+    /// GEOIP 长期按旧地址判定；容量 512 域名，
+    /// 满时淘汰过期+最旧四分之一（此前 >512
+    /// 整表清空，工作集刚过线即命中率悬崖、
+    /// GEOIP 批量退化为未解析跳过）。
+    private struct DomainIPEntry {
+        var ips: [String]
+        var expiresAt: Date
+        var lastUsedAt: Date
     }
+    private var _domainIPs: [String: DomainIPEntry] = [:]
+    static let domainIPCacheCapacity = 512
+    /// IP->域名反查表（TUN 目的为真实 IP 时恢复
+    /// 域名做 DOMAIN 规则匹配，见 DNSService
+    /// .domain(forDestinationIP:)）：键为规范化
+    /// IP 字符串（v6 经字节重格式化，写法差异
+    /// 不影响命中）。同 IP 被多个未过期域名
+    /// 共用（CDN）时记空串歧义标记、反查返回
+    /// nil——宁可不恢复域名，也不把流量误归
+    /// 到另一个域名。容量 2048，TTL 与正向一致。
+    private var _ipDomains: [String: (domain: String,
+                                      expiresAt: Date)] = [:]
+    static let ipDomainCacheCapacity = 2048
+    /// 同步解析失败负缓存（域名 -> 可重试时刻）：
+    /// 此前解析器失败后每条连接/每条 IP 规则都
+    /// 重新同步解析（阻塞决策线程），上游故障时
+    /// 形成解析风暴。30 秒内直接按失败语义返回
+    /// （dnsFailedInEvaluation 照常置位，与真
+    /// 解析失败的求值中止语义一致）。
+    private var _domainResolveFailures: [String: Date] = [:]
+    static let resolveFailureTTL: TimeInterval = 30
+
+    private static func canonicalIP(_ ip: String) -> String? {
+        guard let bytes = IPAddressFormat.bytes(ip) else {
+            return nil
+        }
+        return IPAddressFormat.string(bytes)
+    }
+
+    /// 淘汰正向缓存至容量内（调用方持锁）：先清
+    /// 过期，仍超则按最近使用淘汰最旧四分之一。
+    private func pruneDomainIPCacheLocked(now: Date) {
+        if _domainIPs.count <= Self.domainIPCacheCapacity {
+            return
+        }
+        _domainIPs = _domainIPs.filter {
+            $0.value.expiresAt > now
+        }
+        guard _domainIPs.count > Self.domainIPCacheCapacity
+        else { return }
+        let evict = _domainIPs.count
+            - Self.domainIPCacheCapacity
+            + Self.domainIPCacheCapacity / 4
+        for key in _domainIPs.sorted(by: {
+            $0.value.lastUsedAt < $1.value.lastUsedAt
+        }).prefix(evict).map(\.key) {
+            _domainIPs.removeValue(forKey: key)
+        }
+    }
+
+    private func pruneIPDomainCacheLocked(now: Date) {
+        if _ipDomains.count <= Self.ipDomainCacheCapacity {
+            return
+        }
+        _ipDomains = _ipDomains.filter {
+            $0.value.expiresAt > now
+        }
+        guard _ipDomains.count > Self.ipDomainCacheCapacity
+        else { return }
+        let evict = _ipDomains.count
+            - Self.ipDomainCacheCapacity
+            + Self.ipDomainCacheCapacity / 4
+        for key in _ipDomains.sorted(by: {
+            $0.value.expiresAt < $1.value.expiresAt
+        }).prefix(evict).map(\.key) {
+            _ipDomains.removeValue(forKey: key)
+        }
+    }
+
+    /// 回填一条已解析地址（正向+反向同 TTL）。
+    /// ttl 为 DNS 答案 TTL 秒数，未知传 nil（600 秒）。
+    public func recordResolvedIP(domain: String, ip: String,
+                                 ttl: TimeInterval? = nil) {
+        guard let canonical = Self.canonicalIP(ip) else {
+            return
+        }
+        lock.lock(); defer { lock.unlock() }
+        recordResolvedIPLocked(domain: domain,
+                               canonicalIP: canonical,
+                               ttl: ttl)
+    }
+
+    /// 批量回填（一次 DNS 应答多条 A/AAAA 只加
+    /// 一次锁；预解析/应答回填用）。
+    public func recordResolvedIPs(domain: String,
+                                  ips: [String],
+                                  ttl: TimeInterval? = nil) {
+        let canonical = ips.compactMap(Self.canonicalIP)
+        guard !canonical.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        for ip in canonical {
+            recordResolvedIPLocked(domain: domain,
+                                   canonicalIP: ip, ttl: ttl)
+        }
+    }
+
+    private func recordResolvedIPLocked(
+        domain: String, canonicalIP ip: String,
+        ttl: TimeInterval?
+    ) {
+        let now = Date()
+        let clampedTTL = min(max(ttl ?? 600, 30), 3600)
+        let expiresAt = now.addingTimeInterval(clampedTTL)
+        var key = domain.lowercased()
+        while key.hasSuffix(".") { key.removeLast() }
+        guard !key.isEmpty else { return }
+        var entry = _domainIPs[key]
+            ?? DomainIPEntry(ips: [], expiresAt: expiresAt,
+                             lastUsedAt: now)
+        if entry.expiresAt <= now { entry.ips = [] }
+        if !entry.ips.contains(ip) {
+            entry.ips.append(ip)
+            if entry.ips.count > 8 {
+                entry.ips.removeFirst(entry.ips.count - 8)
+            }
+        }
+        entry.expiresAt = max(entry.expiresAt, expiresAt)
+        entry.lastUsedAt = now
+        _domainIPs[key] = entry
+        pruneDomainIPCacheLocked(now: now)
+        // 反查：同 IP 异域名共用即歧义（空串标记），
+        // 过期后可被新域名重新占用。
+        if let existing = _ipDomains[ip],
+           existing.expiresAt > now,
+           existing.domain != key {
+            _ipDomains[ip] = ("", max(existing.expiresAt,
+                                      expiresAt))
+        } else {
+            _ipDomains[ip] = (key, expiresAt)
+        }
+        pruneIPDomainCacheLocked(now: now)
+        _domainResolveFailures.removeValue(forKey: key)
+    }
+
+    /// 未过期缓存地址（不触发解析）：预解析等待
+    /// 完成后的同步取数、explain 展示用。
+    public func cachedResolvedIPs(domain: String) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        var key = domain.lowercased()
+        while key.hasSuffix(".") { key.removeLast() }
+        guard let entry = _domainIPs[key],
+              entry.expiresAt > Date() else { return [] }
+        return entry.ips
+    }
+
+    /// 凭真实目的 IP 反查域名（TUN 域名恢复）：
+    /// 无映射/已过期/多域名共用歧义时 nil。
+    /// Fake-IP 映射不在此表（FakeIPPool 独立管理）。
+    public func domain(forResolvedIP ip: String) -> String? {
+        guard let canonical = Self.canonicalIP(ip) else {
+            return nil
+        }
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = _ipDomains[canonical],
+              entry.expiresAt > Date(),
+              !entry.domain.isEmpty else { return nil }
+        return entry.domain
+    }
+
+    /// 清空域名解析缓存（DNS flush/上游变更时）：
+    /// 正向、反向、失败负缓存一并清，下次按新
+    /// 上游答案重新填充。
+    public func clearResolvedIPs() {
+        lock.lock(); defer { lock.unlock() }
+        _domainIPs.removeAll()
+        _ipDomains.removeAll()
+        _domainResolveFailures.removeAll()
+    }
+
     /// 决策时 DNS 结果摘要（调用方须持 lock）：
     /// IP 字面量/缓存地址/解析失败/未解析如实标注，
     /// 不为记录额外触发解析（耗电与延迟）。
@@ -419,9 +584,9 @@ public final class RuleEngine: @unchecked Sendable {
         if GeoIPDatabase.isIPAddress(host) {
             return "IP 目标 \(host)"
         }
-        if let ips = _domainIPs[host.lowercased()],
-           !ips.isEmpty {
-            return ips.prefix(4).joined(separator: ", ")
+        if let entry = _domainIPs[host.lowercased()],
+           entry.expiresAt > Date(), !entry.ips.isEmpty {
+            return entry.ips.prefix(4).joined(separator: ", ")
         }
         if dnsFailedInEvaluation {
             return "DNS 解析失败"
@@ -447,31 +612,89 @@ public final class RuleEngine: @unchecked Sendable {
     /// 一次 DNS 解析并回填）。hostLowercased：
     /// matches 路径 host 已归一，免逐条 lowercased
     /// 分配（_domainIPs 键为小写域名）。
+    /// 缓存只有异族地址时（IP-CIDR 只有 AAAA、
+    /// IP-CIDR6 只有 A）同样触发解析补齐本族，
+    /// 结果合并入缓存不覆盖已有家族；GEOIP/
+    /// IP-ASN 任一家族可判定，不为补齐双栈
+    /// 额外解析。
     func resolvedIPs(for host: String, rule: Rule,
                      hostLowercased: Bool = false) -> [String] {
         if isIPLiteral(host) { return [host] }
         if rule.options["no-resolve"] == "true" { return [] }
         let key = hostLowercased ? host : host.lowercased()
-        if let cached = _domainIPs[key],
-           !cached.isEmpty { return cached }
+        let now = Date()
+        var cached: [String] = []
+        if let entry = _domainIPs[key],
+           entry.expiresAt > now, !entry.ips.isEmpty {
+            cached = entry.ips
+            let hasV4 = cached.contains { !$0.contains(":") }
+            let hasV6 = cached.contains { $0.contains(":") }
+            let familySatisfied: Bool
+            switch rule.type {
+            case "IP-CIDR": familySatisfied = hasV4
+            case "IP-CIDR6": familySatisfied = hasV6
+            default: familySatisfied = true
+            }
+            if familySatisfied {
+                _domainIPs[key]?.lastUsedAt = now
+                return cached
+            }
+        }
         // 手册：IP 类规则对域名触发一次 DNS 解析后继续求值。
         // requires-resolve 的 SCRIPT 规则同理在 matches 内处理。
         // 同步解析回调可能阻塞数秒，锁外执行（同 SCRIPT
         // 求值），回锁后再回填缓存/置失败标记。
-        if let resolver = _dnsResolver {
-            let resolved = withEngineLockReleased {
-                resolver(host)
-            }
-            if let ip = resolved {
-                if _domainIPs.count > 512 {
-                    _domainIPs.removeAll()
-                }
-                _domainIPs[key] = [ip]
-                return [ip]
-            }
-            dnsFailedInEvaluation = true
+        // 无解析器注入时（如 App 预览）不置失败标记，
+        // IP 规则按未解析跳过、继续后续规则。
+        guard _dnsResolverMulti != nil || _dnsResolver != nil,
+              !Self.syncIPResolutionSuppressed else {
+            return cached
         }
-        return []
+        if let retryAt = _domainResolveFailures[key],
+           retryAt > now {
+            // 负缓存期内按解析失败语义（见上），
+            // 已有异族缓存仍返回供其它规则判定。
+            if cached.isEmpty {
+                dnsFailedInEvaluation = true
+            }
+            return cached
+        }
+        let multi = _dnsResolverMulti
+        let single = _dnsResolver
+        let resolved = withEngineLockReleased {
+            () -> [String]? in
+            if let multi { return multi(host) }
+            if let single {
+                return single(host).map { [$0] } ?? []
+            }
+            return []
+        }
+        guard let resolved else {
+            // 解析器明确跳过（见 _dnsResolverMulti）：
+            // 不置失败标记、不入负缓存。
+            return cached
+        }
+        let canonical = resolved.compactMap(Self.canonicalIP)
+        guard !canonical.isEmpty else {
+            if _domainResolveFailures.count > 512 {
+                _domainResolveFailures = _domainResolveFailures
+                    .filter { $0.value > now }
+                if _domainResolveFailures.count > 512 {
+                    _domainResolveFailures.removeAll()
+                }
+            }
+            _domainResolveFailures[key] = now.addingTimeInterval(
+                Self.resolveFailureTTL)
+            if cached.isEmpty {
+                dnsFailedInEvaluation = true
+            }
+            return cached
+        }
+        for ip in canonical {
+            recordResolvedIPLocked(domain: key,
+                                   canonicalIP: ip, ttl: nil)
+        }
+        return _domainIPs[key]?.ips ?? canonical
     }
     func resolvedIP(for host: String, rule: Rule,
                     hostLowercased: Bool = false) -> String? {
@@ -487,6 +710,25 @@ public final class RuleEngine: @unchecked Sendable {
         default:
             return ips.first
         }
+    }
+    /// 同步 IP 解析抑制（线程级）：DNSService 做
+    /// DNS 阶段规则决策时抑制——该阶段 IP 规则
+    /// 按未解析跳过是既定语义，且同步解析会与
+    /// 随后真正的上游查询重复一遍。连接阶段
+    /// 决策不抑制，GEOIP/IP 规则触发预解析等待。
+    private static let suppressKey =
+        "orbit.ruleEngine.suppressSyncIPResolution"
+    private static var syncIPResolutionSuppressed: Bool {
+        Thread.current.threadDictionary[suppressKey] != nil
+    }
+    public func withSyncIPResolutionSuppressed<T>(
+        _ body: () -> T
+    ) -> T {
+        let dict = Thread.current.threadDictionary
+        let previous = dict[Self.suppressKey]
+        dict[Self.suppressKey] = true
+        defer { dict[Self.suppressKey] = previous }
+        return body()
     }
     private var _asnDatabase: GeoIPDatabase?
     /// smart 直连 IP 的 ASN 查询覆盖（测试/注入用）：nil 时
@@ -612,6 +854,65 @@ public final class RuleEngine: @unchecked Sendable {
     /// IP 类规则触发的同步 DNS 解析回调（手册：求值暂停在首条
     /// IP 规则处做一次解析）；返回 nil 表示解析失败。
     private var _dnsResolver: ((String) -> String?)?
+    /// 多地址同步解析器（A+AAAA 一并回填，优先于
+    /// 单地址 _dnsResolver）：DNSService 注入，
+    /// 内部以配置上游异步预解析+有界等待实现，
+    /// 见 DNSService.installRuleEngineResolver。
+    /// 返回 nil = 本次跳过解析（引导主机/并发满/
+    /// 等待超时），IP 规则按未解析跳过、不置
+    /// DNS 失败标记；返回空数组 = 解析确已失败，
+    /// 走 dns-failed 语义 + 负缓存。两者不可混：
+    /// 混同会让节点主机连接被误判 DNS 失败中止。
+    private var _dnsResolverMulti: ((String) -> [String]?)?
+    /// 配置是否含需域名预解析的 IP 类规则
+    /// （IP-CIDR/IP-CIDR6/GEOIP/IP-ASN 且无
+    /// no-resolve，含规则集/逻辑子规则内）：
+    /// DNSService 据此决定 Fake-IP 时是否后台
+    /// 预解析回填，避免无此类规则时白查 DNS。
+    /// Profile/ruleSets 变更时重算。
+    private var _needsIPResolution = false
+    public var needsIPResolution: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _needsIPResolution
+    }
+
+    /// 重算 _needsIPResolution（调用方持锁）：
+    /// 沿顶层规则引用遍历规则集（整集 no-resolve
+    /// 的集不计——用户明确不要为它解析），
+    /// 深度/环检测与 matchesRuleSet 同口径。
+    private func recomputeNeedsIPResolutionLocked() {
+        func ruleNeeds(_ rule: Rule, depth: Int,
+                       visiting: Set<String>) -> Bool {
+            if rule.options["no-resolve"] == "true" {
+                return false
+            }
+            switch rule.type {
+            case "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN":
+                return true
+            case "RULE-SET", "DOMAIN-SET":
+                guard depth <= 8,
+                      !visiting.contains(rule.value),
+                      let subs = ruleSetSubrules(
+                        named: rule.value, depth: depth,
+                        visiting: visiting)
+                else { return false }
+                var next = visiting
+                next.insert(rule.value)
+                return subs.contains {
+                    ruleNeeds($0, depth: depth + 1,
+                              visiting: next)
+                }
+            default:
+                return rule.subrules.contains {
+                    ruleNeeds($0, depth: depth,
+                              visiting: visiting)
+                }
+            }
+        }
+        _needsIPResolution = _profile.rules.contains {
+            ruleNeeds($0, depth: 0, visiting: [])
+        }
+    }
     private var didLogMissingASN = false
     /// 无库提示是否已打过：只提示一次，注入/更换库后重置，避免刷屏。
     private var didLogMissingGeoIP = false
@@ -978,7 +1279,11 @@ public final class RuleEngine: @unchecked Sendable {
     }
 
     private static func containsIPRule(_ rule: Rule) -> Bool {
-        rule.type == "IP-CIDR" || rule.type == "IP-CIDR6"
+        // GEOIP/IP-ASN 同样依赖域名解析结果：
+        // 含此类规则时域名决策不走结果缓存
+        // （缓存键不含解析结果，解析前后结果不同）。
+        ["IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN"]
+            .contains(rule.type)
             || rule.subrules.contains(where: containsIPRule)
     }
 
@@ -1044,6 +1349,8 @@ public final class RuleEngine: @unchecked Sendable {
         regexCache.removeAll()
         RegexSafety.clearCache()
         _domainIPs.removeAll()
+        _ipDomains.removeAll()
+        _domainResolveFailures.removeAll()
         scriptResultCache.removeAll()
     }
 
@@ -1069,6 +1376,7 @@ public final class RuleEngine: @unchecked Sendable {
             matchCache.removeAll()
             assembledMembersCache.removeAll()
             scriptResultCache.removeAll()
+            recomputeNeedsIPResolutionLocked()
         }
     }
     /// select 组的当前选择（App 修改后同步到共享配置；Tunnel 启动时读入）。
@@ -1097,6 +1405,7 @@ public final class RuleEngine: @unchecked Sendable {
             _ruleSets = newValue
             ruleSetPreparedCache.removeAll()
             matchCache.removeAll()
+            recomputeNeedsIPResolutionLocked()
         }
     }
     /// 节点延迟（毫秒），key 为节点名；url-test / fallback 据此选优（LatencyTester 填充）。
@@ -1322,6 +1631,14 @@ public final class RuleEngine: @unchecked Sendable {
               _dnsResolver = newValue }
     }
 
+    /// 多地址同步解析器（见 _dnsResolverMulti）。
+    public var dnsResolverMulti: ((String) -> [String]?)? {
+        get { lock.lock(); defer { lock.unlock() }
+              return _dnsResolverMulti }
+        set { lock.lock(); defer { lock.unlock() }
+              _dnsResolverMulti = newValue }
+    }
+
     public init(profile: Profile) {
         self._profile = profile
         Upstream.registerNodes(profile.proxies)
@@ -1337,6 +1654,7 @@ public final class RuleEngine: @unchecked Sendable {
         _selections = OutboundModeDecider.repairedSelections(
             profile: profile, selections: _selections)
         Upstream.registerGroupSelections(_selections)
+        recomputeNeedsIPResolutionLocked()
     }
 
     public func update(profile: Profile) {
@@ -1530,6 +1848,18 @@ public final class RuleEngine: @unchecked Sendable {
         guard let subs = ruleSetSubrules(
             named: name, depth: depth, visiting: visiting)
         else { return nil }
+        // 预备表总量封顶（与规则集总量上限同闸）：
+        // 预备表另有归一化值+域名索引常驻，逐集
+        // 缓存不设总闸时多集叠加可再翻一倍。
+        // 超限整表清空后只留当前集（可再生，
+        // 下次用到的集按需重建），不截断单集
+        // 语义、不影响已装载规则集本身。
+        let preparedTotal = ruleSetPreparedCache.values
+            .reduce(0) { $0 + $1.rules.count }
+        if preparedTotal + subs.count
+            > RemoteResources.maxTotalRuleSetRules {
+            ruleSetPreparedCache.removeAll()
+        }
         let list = Self.buildPreparedList(
             rules: subs, profileIndices: [])
         ruleSetPreparedCache[name] = list
@@ -4768,18 +5098,24 @@ extension RuleEngine {
         if ctx.protocolName == nil {
             ctx.protocolName = transport.uppercased()
         }
-        let h = host.lowercased()
+        var h = host.lowercased()
+        while h.hasSuffix(".") { h.removeLast() }
         let isIP = GeoIPDatabase.isIPAddress(h)
-        let cachedIP = isIP ? h : _domainIPs[h]?.first
-        // 是否需要 DNS：非 IP、未缓存，且配置含需解析的
-        // IP 类规则（无 no-resolve）或 requires-resolve 脚本。
+        let cachedEntry = _domainIPs[h]
+        let cachedIP = isIP ? h
+            : (cachedEntry.flatMap {
+                $0.expiresAt > Date() ? $0.ips.first : nil
+            })
+        // 是否需要 DNS：非 IP、未缓存，且配置含需
+        // 解析的 IP 类规则（含规则集/逻辑子规则内，
+        // _needsIPResolution 预计算）或
+        // requires-resolve 脚本。此前只扫顶层，
+        // GEOIP 在规则集内时误报不需解析。
         let needsDNS = !isIP && cachedIP == nil
-            && _profile.rules.contains { rule in
-                (["IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN"]
-                    .contains(rule.type)
-                    && rule.options["no-resolve"] != "true")
-                || rule.options["requires-resolve"] == "true"
-            }
+            && (_needsIPResolution
+                || _profile.rules.contains {
+                    $0.options["requires-resolve"] == "true"
+                })
         func finish(rule: Rule?, viaTemporary: Bool,
                     node: ProxyNode,
                     path: [String]) -> RouteExplanation {
@@ -4797,7 +5133,9 @@ extension RuleEngine {
                 isIPLiteral: isIP,
                 needsDNSResolution: needsDNS,
                 dnsCacheHit: !isIP && cachedIP != nil,
-                resolvedIP: cachedIP ?? _domainIPs[h]?.first,
+                resolvedIP: cachedIP ?? _domainIPs[h].flatMap {
+                    $0.expiresAt > Date() ? $0.ips.first : nil
+                },
                 dnsFailed: dnsFailedInEvaluation)
         }
         if _profile.isSuspended(ssid: ctx.ssid,

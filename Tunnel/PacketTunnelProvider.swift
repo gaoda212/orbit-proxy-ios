@@ -99,6 +99,96 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let reloadLock = NSLock()
     private var lastReloadAt = Date.distantPast
     private var pendingReload: DispatchWorkItem?
+    /// 配置应用串行链：热下发全量包、Darwin 热重载、
+    /// LocalAPI reload 全部排队串行执行，防并发交错
+    /// 把引擎更新成新旧混合快照（profile/selections
+    /// 分步写入，交错即分叉）。旧包判定在链内做，
+    /// 后到的旧 revision 被拒，不覆盖新包。
+    private let configApplyLock = NSLock()
+    private var configApplyChain: Task<Void, Never>?
+    /// 隧道网络设置已成功提交（finish 前）：启动期
+    /// 不接受热下发/热重载与 continueStart 并发抢
+    /// 组件，App 连上后对账会重推，不丢变更。
+    private var isEstablished = false
+    /// 上次 ack 是否明示仍需重连（重复包 ack 沿用）。
+    private var lastAckNeedsReconnect = false
+    /// 启动期组件指纹基线（网络设置/SOCKS5 监听/
+    /// LocalAPI 监听/只能重连生效项）：热下发时与
+    /// 新配置比对，变了才重提网络设置/重启监听，
+    /// 没变不扰动已建立连接。
+    private struct StartOnlyFingerprints: Equatable {
+        var network: Int
+        var socks: Int
+        var localAPI: Int
+        var reconnectOnly: Int
+    }
+    private var appliedStartOnly: StartOnlyFingerprints?
+
+    /// 把一次配置应用排进串行链（链尾任务保留引用，
+    /// stop 时不取消已排队项，靠 isEstablished/
+    /// engine 守卫在执行时跳过）。
+    private func enqueueConfigApply(
+        _ work: @escaping () async -> Void
+    ) {
+        configApplyLock.lock()
+        let previous = configApplyChain
+        configApplyChain = Task {
+            await previous?.value
+            await work()
+        }
+        configApplyLock.unlock()
+    }
+
+    /// 启动期组件指纹：只取影响网络设置/监听/
+    /// 安装期选项的 general 键与 DEVICE 路由/Ponte
+    /// 段，其余配置变更走引擎热应用不扰动网络层。
+    private static func startOnlyFingerprints(
+        profile: Profile
+    ) -> StartOnlyFingerprints {
+        func fingerprint(_ keys: [String],
+                         extra: [String] = []) -> Int {
+            var hasher = Hasher()
+            for key in keys {
+                hasher.combine(key)
+                hasher.combine(profile.general[key] ?? "")
+            }
+            for value in extra { hasher.combine(value) }
+            return hasher.finalize()
+        }
+        let deviceRoutes = profile.rules
+            .filter {
+                $0.type == "IP-CIDR"
+                    && Ponte.isDevicePolicy($0.policy)
+            }
+            .map(\.value).sorted()
+        let ponte = profile.serverSections["ponte"] ?? [:]
+        let ponteExtra = ponte.keys.sorted().map {
+            "\($0)=\(ponte[$0] ?? "")"
+        } + deviceRoutes
+        return StartOnlyFingerprints(
+            network: fingerprint([
+                "tun-included-routes", "tun-excluded-routes",
+                "ipv6", "ipv6-vif", "skip-proxy",
+                "exclude-simple-hostnames",
+                "compatibility-mode", "fake-ip",
+                "fake-ip-range",
+            ], extra: ponteExtra),
+            socks: fingerprint([
+                "allow-wifi-access", "allow-hotspot-access",
+                "wifi-access-socks5-port",
+            ]),
+            localAPI: fingerprint([
+                "http-api", "external-controller-access",
+                "http-api-tls",
+            ]),
+            reconnectOnly: fingerprint([
+                "tun2socks", "include-all-networks",
+                "include-local-networks", "include-apns",
+                "include-cellular-services",
+                "include-device-communication",
+                "auto-suspend",
+            ]))
+    }
 
     @discardableResult
     private func track(_ task: Task<Void, Never>)
@@ -177,6 +267,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     + "（配置 \(bootstrap.profileText.utf8.count) "
                     + "字节，策略组选择 "
                     + "\(bootstrap.selections.count) 项，"
+                    + "revision \(bootstrap.revision ?? 0)，"
                     + "快照保存于 "
                     + "\(Int(bootstrap.savedAt))）；"
                     + SharedConfig.fallbackLimitations)
@@ -350,6 +441,60 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         self.tcpBridge = bridge
         packetPump = pump
 
+        let settings = makeNetworkSettings(
+            engine: engine, dnsService: dnsService,
+            hasTCPbridge: bridge != nil)
+        OrbitLog.flush()
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            if let error {
+                OrbitLog.error(.system, "设置隧道网络失败：\(error)")
+                self?.cleanupAfterStartFailure()
+            } else {
+                OrbitLog.feedback(.system,
+                    "隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
+                MemoryGuard.logFootprint(context: "隧道连接后")
+                // 启动期组件指纹基线 + 建立标记：此后
+                // 热下发/热重载才进串行链应用。
+                self?.appliedStartOnly =
+                    Self.startOnlyFingerprints(
+                        profile: engine.profile)
+                self?.lastAckNeedsReconnect = false
+                pump.start()
+                // 辅助服务（MTProto/HTTP API/RPC/
+                // MITM CA）等网络设置成功后再起：它们不
+                // 决定隧道能否建立，放在 completion 前
+                // 只会抬高启动内存峰值与超时风险，失败
+                // 也曾被吞在启动路径里无从定位。
+                self?.startAuxiliaryServers(
+                    engine: engine, server: server)
+                self?.startLatencyLoop(engine: engine)
+                // 真实 DNS 自检（异步不挡建立）：日志
+                // 区分 DNS 黑洞与节点不通。
+                if let dnsService = self?.dnsService {
+                    self?.track(Task {
+                        await dnsService.startupSelfCheck()
+                    })
+                }
+                // 引擎已建好，启动包配置文本释放
+                // （与解析后 Profile 双份驻留）。
+                SharedConfig.releaseBootstrapProfileText()
+                // 辅助服务都起完才接受热下发，防与
+                // aux 启动抢 SOCKS5/LocalAPI 监听。
+                self?.isEstablished = true
+            }
+            finish(error)
+        }
+    }
+
+    /// 构建隧道网络设置（启动与热下发共用同一份
+    /// 构建逻辑）：路由/IPv6/DNS/系统代理按当前
+    /// 引擎 profile 生成。热下发时启动期指纹变了
+    /// 就重新 setTunnelNetworkSettings 热提交，
+    /// 不必断开重连（失败才明示需重连）。
+    private func makeNetworkSettings(
+        engine: RuleEngine, dnsService: DNSService,
+        hasTCPbridge: Bool
+    ) -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(
             tunnelRemoteAddress: DNSService.tunnelRemoteAddress)
         settings.mtu = 1500
@@ -471,7 +616,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.ipv6Settings = ipv6
             OrbitLog.info(.system,
                 "IPv6 防泄漏已启用（v6 TCP "
-                + (bridge != nil ? "经 tun2socks 内核转发" : "将被丢弃，应用回退 IPv4")
+                + (hasTCPbridge ? "经 tun2socks 内核转发" : "将被丢弃，应用回退 IPv4")
                 + "）")
         }
 
@@ -542,37 +687,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             + "excludedRoutes=\(ipv4.excludedRoutes?.count ?? 0) "
             + "DNS=\(dnsServers) MTU=1500 "
             + "系统代理=\(settings.proxySettings != nil ? "127.0.0.1:\(Self.localProxyPort)" : "关")")
-        OrbitLog.flush()
-        setTunnelNetworkSettings(settings) { [weak self] error in
-            if let error {
-                OrbitLog.error(.system, "设置隧道网络失败：\(error)")
-                self?.cleanupAfterStartFailure()
-            } else {
-                OrbitLog.feedback(.system,
-                    "隧道已启动，本地代理 127.0.0.1:\(Self.localProxyPort)")
-                MemoryGuard.logFootprint(context: "隧道连接后")
-                pump.start()
-                // 辅助服务（MTProto/HTTP API/RPC/
-                // MITM CA）等网络设置成功后再起：它们不
-                // 决定隧道能否建立，放在 completion 前
-                // 只会抬高启动内存峰值与超时风险，失败
-                // 也曾被吞在启动路径里无从定位。
-                self?.startAuxiliaryServers(
-                    engine: engine, server: server)
-                self?.startLatencyLoop(engine: engine)
-                // 真实 DNS 自检（异步不挡建立）：日志
-                // 区分 DNS 黑洞与节点不通。
-                if let dnsService = self?.dnsService {
-                    self?.track(Task {
-                        await dnsService.startupSelfCheck()
-                    })
-                }
-                // 引擎已建好，启动包配置文本释放
-                // （与解析后 Profile 双份驻留）。
-                SharedConfig.releaseBootstrapProfileText()
-            }
-            finish(error)
-        }
+        return settings
     }
 
     /// 辅助服务启动（隧道已建立后调用）：任一失败
@@ -585,59 +700,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let mtproto = MTProtoServer(engine: engine)
         mtproto.startIfConfigured()
         mtprotoServer = mtproto
-        // 本地 HTTP API（[General] http-api = key@127.0.0.1:port）。
-        // http-api-tls=true 时以 MITM CA 为 127.0.0.1 签发
-        // 的叶子证书做 TLS 监听；identity 签发失败则不
-        // 启动 API（不降级明文冒充 TLS）。
-        if let api = LocalAPIServer.parse(
-            engine.profile.general["http-api"]
-                ?? engine.profile.general[
-                    "external-controller-access"]) {
-            var tlsIdentity: sec_identity_t?
-            var tlsFailed = false
-            if engine.profile.generalBool("http-api-tls") {
-                let caStore = MITMCAStore()
-                caStore.configure(profile: engine.profile,
-                                  mitm: engine.profile.mitm)
-                do {
-                    tlsIdentity = try caStore.leafIdentity(
-                        forHost: "127.0.0.1")
-                } catch {
-                    tlsFailed = true
-                    OrbitLog.error(.system,
-                        "http-api-tls 证书签发失败，本地 API "
-                        + "未启动（不降级明文）：\(error)")
-                }
-            }
-            if !tlsFailed {
-                let apiServer = LocalAPIServer(
-                    profile: engine.profile, ruleEngine: engine,
-                    key: api.key, tlsIdentity: tlsIdentity)
-                localAPIServer = apiServer
-                // ready 门控异步等：就绪才记「已启动」，
-                // 端口被占记失败原因（辅助服务不拖垮
-                // 已建立的隧道）。
-                Task { [weak self] in
-                    do {
-                        try await apiServer.start(port: api.port)
-                        OrbitLog.info(.system,
-                            "本地 HTTP API 已启动 "
-                            + "\(apiServer.usesTLS ? "https" : "http")"
-                            + "://127.0.0.1:\(api.port)")
-                    } catch {
-                        OrbitLog.error(.system,
-                            "本地 HTTP API 启动失败：\(error)")
-                        if self?.localAPIServer === apiServer {
-                            self?.localAPIServer = nil
-                        }
-                    }
-                }
-            }
-        } else if engine.profile.general["http-api"] != nil {
-            OrbitLog.warn(.profile,
-                "http-api 配置无效（需 key@127.0.0.1:port），未启动")
-        }
-
+        startLocalAPIServer(engine: engine)
         startLocalAPIRPC(engine: engine)
     }
 
@@ -645,6 +708,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 注销通知观察、清 LocalAPI 上下文。stopTunnel
     /// 有自己的完整收尾（含临时规则清理），不共用此路。
     private func cleanupAfterStartFailure() {
+        isEstablished = false
         cancelPendingReload()
         cancelTrackedTasks()
         memoryTask?.cancel(); memoryTask = nil
@@ -678,6 +742,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
+        isEstablished = false
         cancelPendingReload()
         OrbitLog.info(.system, "隧道停止：reason=\(reason.rawValue)")
         MemoryGuard.logFootprint(context: "隧道停止")
@@ -799,36 +864,80 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data,
                                    completionHandler: ((Data?) -> Void)? = nil) {
-        // 兜底模式运行中变更（切策略组/模式）：
-        // 主 App 经此通道下发，应用到启动包覆盖层
-        // 与引擎，新连接立即按新选择/模式判定，
-        // 已建立连接不受影响。回 ok 主 App 才确认
-        // 热生效；解码失败回 nil，主 App 提示重连。
+        // 完整启动包热下发（改配置/切节点/切模式）：
+        // 主 App 经此通道下发与启动包同口径的完整
+        // 配置，串行链内按 revision 判定后热应用
+        // 引擎/网络设置/监听，回 ack 主 App 才确认
+        // 热生效并清需重连提示；旧包/冲突包被拒并
+        // 在 ack 里明示，主 App 跳号重发自愈。
+        if messageData.starts(with: Data(
+            TunnelBootstrapPayload.hotMessagePrefix.utf8)) {
+            guard let payload = TunnelBootstrapPayload
+                    .parseHotMessage(messageData) else {
+                let ack = TunnelConfigAck(
+                    revision: 0,
+                    appliedRevision: SharedConfig
+                        .appliedBootstrapRevision,
+                    status: "rejected",
+                    needsReconnect: true,
+                    message: "热下发包损坏或超限")
+                OrbitLog.error(.profile,
+                    "热下发完整启动包解析失败，已拒绝"
+                    + "（保留当前配置继续运行）")
+                completionHandler?(ack.encodedData())
+                return
+            }
+            enqueueConfigApply { [weak self] in
+                guard let self else {
+                    completionHandler?(nil)
+                    return
+                }
+                await self.applyHotBootstrap(
+                    payload, completion: completionHandler)
+            }
+            return
+        }
+        // 运行中变更小包（旧通道兼容）：应用到启动
+        // 包覆盖层与引擎；revision 过期拒绝不应用，
+        // 回 nil 让旧版 App 提示重连。
         if let update = TunnelRuntimeUpdate.parse(
             messageData: messageData) {
-            let clean = SharedConfig.applyRuntimeUpdate(
-                update)
-            if let engine {
-                engine.explicitSelectionGroups =
-                    Set(clean.explicitSelections)
-                var selections = engine.selections
-                selections.merge(clean.selections) {
-                    _, new in new
+            enqueueConfigApply { [weak self] in
+                guard let self else {
+                    completionHandler?(nil)
+                    return
                 }
-                engine.selections = OutboundModeDecider
-                    .repairedSelections(
-                        profile: engine.profile,
-                        selections: selections,
-                        explicitGroups: engine
-                            .explicitSelectionGroups)
-                engine.outboundMode = clean.outboundMode
-                engine.globalPolicy = clean.globalPolicy
+                let result = SharedConfig
+                    .applyRuntimeUpdate(update)
+                guard result.accepted else {
+                    OrbitLog.warn(.profile,
+                        "运行中变更小包 revision "
+                        + "\(update.revision ?? -1) 已过期"
+                        + "（已应用 "
+                        + "\(SharedConfig.appliedBootstrapRevision)），"
+                        + "拒绝应用防旧选择覆盖新选择")
+                    completionHandler?(nil)
+                    return
+                }
+                let clean = result.update
+                if let engine = self.engine {
+                    engine.explicitSelectionGroups =
+                        Set(clean.explicitSelections)
+                    engine.selections = OutboundModeDecider
+                        .repairedSelections(
+                            profile: engine.profile,
+                            selections: clean.selections,
+                            explicitGroups: engine
+                                .explicitSelectionGroups)
+                    engine.outboundMode = clean.outboundMode
+                    engine.globalPolicy = clean.globalPolicy
+                }
+                OrbitLog.feedback(.profile,
+                    "运行中变更小包已热生效：策略组选择 "
+                    + "\(clean.selections.count) 项，模式 "
+                    + "\(clean.outboundMode)")
+                completionHandler?(Data("ok".utf8))
             }
-            OrbitLog.feedback(.profile,
-                "兜底模式运行中变更已热生效：策略组选择 "
-                + "\(clean.selections.count) 项，模式 "
-                + "\(clean.outboundMode)")
-            completionHandler?(Data("ok".utf8))
             return
         }
         // App 可发 "reload" 立即热重载配置（Darwin 通知的兜底通道）。
@@ -838,10 +947,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         switch String(decoding: messageData, as: UTF8.self) {
         case "reload":
             // App 显式要求立即重载：取消待合并的尾随
-            // 重载并同步执行（语义与此前一致）。
+            // 重载，排进串行链执行完再回 ok（与热
+            // 下发不交错）。
             cancelPendingReload()
-            reloadProfile()
-            completionHandler?(Data("ok".utf8))
+            enqueueConfigApply { [weak self] in
+                self?.reloadProfileFromStore()
+                completionHandler?(Data("ok".utf8))
+            }
         case "logs":
             completionHandler?(
                 OrbitLog.encodedMemoryEntries())
@@ -1012,16 +1124,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     .fromOpaque(observer).takeUnretainedValue()
                 // 兜底模式读不到主 App 的新模式（只有
                 // 启动包快照）：主 App 切换走 provider
-                // message 热下发（handleAppMessage），
-                // 此 Darwin 通知只剩脚本/快捷指令等
-                // 无下发通道的来源，明示需重连。
+                // message 全量热下发（handleAppMessage），
+                // 此 Darwin 通知只剩隧道内脚本（引擎已
+                // 同步改）/快捷指令等来源，后者等主 App
+                // 打开对账下发，不在此误读旧快照。
                 if SharedConfig.isFallbackModeActive {
                     OrbitLog.warnOnce(
                         "fallback-outbound", .profile,
-                        "无 App Group 兜底模式：非主 App "
-                        + "界面的出站模式切换无法热下发，"
-                        + "断开重连后生效（主 App 内切换"
-                        + "已自动下发）")
+                        "无 App Group 兜底模式：出站模式"
+                        + "变更等待主 App 全量热下发对齐"
+                        + "（主 App 内切换已自动下发）")
                     return
                 }
                 let mode = SharedConfig.outboundMode()
@@ -1141,6 +1253,65 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return context
     }
 
+    /// 本地 HTTP API 监听启动/重启（辅助服务与
+    /// 热下发共用）：http-api 配置变更时热下发路径
+    /// 停旧监听后调此重起，不必断开重连。
+    private func startLocalAPIServer(engine: RuleEngine) {
+        // 本地 HTTP API（[General] http-api = key@127.0.0.1:port）。
+        // http-api-tls=true 时以 MITM CA 为 127.0.0.1 签发
+        // 的叶子证书做 TLS 监听；identity 签发失败则不
+        // 启动 API（不降级明文冒充 TLS）。
+        if let api = LocalAPIServer.parse(
+            engine.profile.general["http-api"]
+                ?? engine.profile.general[
+                    "external-controller-access"]) {
+            var tlsIdentity: sec_identity_t?
+            var tlsFailed = false
+            if engine.profile.generalBool("http-api-tls") {
+                let caStore = MITMCAStore()
+                caStore.configure(profile: engine.profile,
+                                  mitm: engine.profile.mitm)
+                do {
+                    tlsIdentity = try caStore.leafIdentity(
+                        forHost: "127.0.0.1")
+                } catch {
+                    tlsFailed = true
+                    OrbitLog.error(.system,
+                        "http-api-tls 证书签发失败，本地 API "
+                        + "未启动（不降级明文）：\(error)")
+                }
+            }
+            if !tlsFailed {
+                let apiServer = LocalAPIServer(
+                    profile: engine.profile, ruleEngine: engine,
+                    key: api.key, tlsIdentity: tlsIdentity)
+                localAPIServer = apiServer
+                // ready 门控异步等：就绪才记「已启动」，
+                // 端口被占记失败原因（辅助服务不拖垮
+                // 已建立的隧道）。
+                Task { [weak self] in
+                    do {
+                        try await apiServer.start(port: api.port)
+                        OrbitLog.info(.system,
+                            "本地 HTTP API 已启动 "
+                            + "\(apiServer.usesTLS ? "https" : "http")"
+                            + "://127.0.0.1:\(api.port)")
+                    } catch {
+                        OrbitLog.error(.system,
+                            "本地 HTTP API 启动失败：\(error)")
+                        if self?.localAPIServer === apiServer {
+                            self?.localAPIServer = nil
+                        }
+                    }
+                }
+            }
+        } else if engine.profile.general["http-api"] != nil {
+            OrbitLog.warn(.profile,
+                "http-api 配置无效（需 key@127.0.0.1:port），未启动")
+        }
+
+    }
+
     /// 启动跨进程 RPC：App 经 App Group 邮箱 + Darwin
     /// 通知调用，请求在本进程 dispatch（与回环 HTTP API
     /// / $httpAPI 同一路径）。
@@ -1237,19 +1408,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         reloadLock.unlock()
     }
 
+    /// 热重载入口（Darwin 通知/LocalAPI）：排进
+    /// 配置应用串行链，与热下发全量包不交错。
     private func reloadProfile() {
-        guard let engine else { return }
-        // 无 App Group 兜底：Darwin 通知照常到达，
-        // 但读不到主 App 的新配置/选择，重载只会
-        // 把启动包快照再应用一遍。明示需重连，
-        // 不假装热重载成功（warnOnce 防连发刷屏）。
+        enqueueConfigApply { [weak self] in
+            self?.reloadProfileFromStore()
+        }
+    }
+
+    /// 从共享存储重读生效配置并热应用（串行链内
+    /// 执行）。无 App Group 兜底时读不到主 App 的
+    /// 新配置，变更靠 provider message 全量热下发，
+    /// 此处只明示等待下发，不拿旧启动包快照假装
+    /// 热重载成功（warnOnce 防连发刷屏）。
+    private func reloadProfileFromStore() {
+        guard isEstablished, engine != nil else { return }
         if SharedConfig.isFallbackModeActive {
             OrbitLog.warnOnce(
                 "fallback-reload", .profile,
-                "无 App Group 兜底模式：运行中配置文本"
-                + "变更无法热重载，断开重连后生效"
-                + "（切策略组/模式已走 provider "
-                + "message 热下发，不受此限）")
+                "无 App Group 兜底模式：配置变更等待"
+                + "主 App 经 provider message 全量热"
+                + "下发对齐（主 App 内改配置/切节点/"
+                + "切模式已自动下发）")
             return
         }
         let text = SharedConfig.effectiveProfileText()
@@ -1262,33 +1442,90 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "热重载读到空配置，保留当前引擎不重载")
             return
         }
+        _ = applyEngineProfile(
+            text: text, payload: nil, authoritative: false)
+    }
+
+    /// 把一份生效配置热应用到运行中的引擎及周边
+    /// 组件（Darwin 热重载与全量热下发共用）：
+    /// 节点/策略组/规则/重写/脚本即时生效，已建立
+    /// 连接不受影响；订阅节点/远程规则集合并缓存；
+    /// DNS 快照替换；MTProto/ScriptHook/MITM CA/
+    /// 测速循环/WakeSystem/LocalAPI 上下文同步；
+    /// GeoIP/ASN 按需加载；远程资源过期项后台刷新
+    /// 后在 revision 未变时重新应用（旧刷新不覆盖
+    /// 新配置）。authoritative=true 时选择/模式/
+    /// global/临时规则以启动包为准整表替换（全量
+    /// 热下发），false 时与引擎现值合并（共享存储
+    /// 热重载，保留隧道本地改动）。返回合并后
+    /// profile，引擎不可用时 nil。
+    @discardableResult
+    private func applyEngineProfile(
+        text: String, payload: TunnelBootstrapPayload?,
+        authoritative: Bool
+    ) -> Profile? {
+        guard let engine else { return nil }
         registerInboundRuleHandler(engine: engine)
         let result = SurgeParser.parse(text)
         var merged = RemoteResources.applyCached(
             profile: result.profile, engine: engine)
-        // 备份启动包模式：订阅缓存节点随包合并
-        // （与 makeEngine 同口径），热重载不丢节点。
-        if let nodesByPath = SharedConfig
-                .activeBootstrapPayload?
-                .subscriptionNodesByPath,
-           !nodesByPath.isEmpty {
+        // 订阅缓存节点随包合并（热下发包/备份启动
+        // 包，与 makeEngine 同口径），热应用不丢节点。
+        let nodesByPath = payload?.subscriptionNodesByPath
+            ?? SharedConfig.activeBootstrapPayload?
+                .subscriptionNodesByPath
+        if let nodesByPath, !nodesByPath.isEmpty {
             merged = RemoteResources.merge(
                 profile: merged, withCachedNodes: nodesByPath)
             engine.update(profile: merged)
         }
         Upstream.registerNodes(merged.proxies)
         Upstream.registerGroups(merged.groups)
-        engine.explicitSelectionGroups = SharedConfig
-            .loadExplicitSelectionGroups()
-        var selections = engine.selections
-        selections.merge(SharedConfig.loadSelections()) { _, new in new }
-        engine.selections = OutboundModeDecider
-            .repairedSelections(
-                profile: merged, selections: selections,
-                explicitGroups: engine.explicitSelectionGroups)
-        engine.outboundMode = SharedConfig.outboundMode()
-        engine.globalPolicy = SharedConfig.globalPolicy()
-        engine.applyTemporaryRules(TemporaryRuleStore.load())
+        Upstream.prewarmHosts(
+            merged.proxies.compactMap(\.host))
+        if authoritative, let payload {
+            engine.explicitSelectionGroups = Set(
+                payload.explicitSelections ?? [])
+            var selections: [String: String] = [:]
+            for group in merged.groups
+            where group.kind == .select {
+                if let selected = group.selected {
+                    selections[group.name] = selected
+                }
+            }
+            selections.merge(payload.selections) {
+                _, new in new
+            }
+            engine.selections = OutboundModeDecider
+                .repairedSelections(
+                    profile: merged, selections: selections,
+                    explicitGroups: engine
+                        .explicitSelectionGroups)
+            engine.outboundMode = payload.outboundMode
+            engine.globalPolicy = payload.globalPolicy
+            engine.applyTemporaryRules(
+                payload.temporaryRules.filter {
+                    $0.isActive()
+                })
+        } else {
+            engine.explicitSelectionGroups = SharedConfig
+                .loadExplicitSelectionGroups()
+            var selections = engine.selections
+            selections.merge(SharedConfig.loadSelections()) {
+                _, new in new
+            }
+            engine.selections = OutboundModeDecider
+                .repairedSelections(
+                    profile: merged, selections: selections,
+                    explicitGroups: engine
+                        .explicitSelectionGroups)
+            engine.outboundMode = SharedConfig.outboundMode()
+            engine.globalPolicy = SharedConfig.globalPolicy()
+            engine.applyTemporaryRules(
+                SharedConfig.activeBootstrapPayload?
+                    .temporaryRules.filter { $0.isActive() }
+                    ?? TemporaryRuleStore.load())
+        }
         OrbitLog.applyLoglevel(general: merged.general)
         // [MTProto] 配置热重载：未变不动监听，删除/禁用/
         // 变无效停监听（不让旧 secret 继续服务）。
@@ -1309,8 +1546,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // DNS 热重载（不重启隧道）：上游/Fake-IP/
         // [Host]/[DNS Rule]/always-real-ip 整组快照
         // 替换 + 缓存失效（见 DNSService.reload）。
-        // NEDNSSettings 虚拟 DNS 指向变化仍需重启，
-        // reload 摘要会明示。
         if let dnsService {
             let snapshot = NetworkInfoProvider.shared.current()
             let newDNS = DNSConfig.parse(
@@ -1321,11 +1556,346 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             dnsService.reload(profile: merged,
                               config: newDNS)
         }
+        // WakeSystem cron 与 LocalAPI 上下文按新配置
+        // 同步（此前热重载漏这两处，cron 计划与 RPC
+        // 上下文停留在启动时配置）。
+        WakeSystemScheduler.schedule(profile: merged)
+        LocalAPI.registerTunnelContext(
+            makeLocalAPIContext(engine: engine),
+            engine: engine)
+        applyGeoIPIfNeeded(profile: merged, engine: engine)
+        refreshRemoteResourcesGuarded(
+            parsed: result.profile, nodesByPath: nodesByPath,
+            engine: engine)
         // 按新策略组重启周期测速（无自动组时停旧 loop）。
         startLatencyLoop(engine: engine)
         OrbitLog.info(.profile,
-            "配置已热重载：\(merged.proxies.count) 节点 "
+            "配置已热应用：\(merged.proxies.count) 节点 "
             + "\(merged.groups.count) 组 "
-            + "\(merged.rules.count) 规则")
+            + "\(merged.rules.count) 规则，模式 "
+            + "\(engine.outboundMode)，revision "
+            + "\(SharedConfig.appliedBootstrapRevision)")
+        return merged
     }
+
+    /// GEOIP/IP-ASN 规则出现时按需加载数据库并
+    /// 后台刷新（与 makeEngine 同口径；此前热重载
+    /// 新增 GEOIP 规则时库从不加载，规则恒不命中）。
+    /// 刷新完成时 revision 已变则不注入旧库。
+    private func applyGeoIPIfNeeded(
+        profile: Profile, engine: RuleEngine
+    ) {
+        func contains(_ rules: [Rule], _ type: String) -> Bool {
+            rules.contains {
+                $0.type == type
+                    || contains($0.subrules, type)
+            }
+        }
+        var needsGeoIP = contains(profile.rules, "GEOIP")
+        var needsASN = contains(profile.rules, "IP-ASN")
+        for rules in engine.ruleSets.values
+        where !(needsGeoIP && needsASN) {
+            if !needsGeoIP {
+                needsGeoIP = contains(rules, "GEOIP")
+            }
+            if !needsASN {
+                needsASN = contains(rules, "IP-ASN")
+            }
+        }
+        for rules in profile.rulesetSections.values
+        where !(needsGeoIP && needsASN) {
+            if !needsGeoIP {
+                needsGeoIP = contains(rules, "GEOIP")
+            }
+            if !needsASN {
+                needsASN = contains(rules, "IP-ASN")
+            }
+        }
+        let revisionAtStart = SharedConfig
+            .appliedBootstrapRevision
+        if needsGeoIP {
+            GeoIPStore.shared.applyCached(
+                profile: profile, engine: engine)
+            track(Task { [weak self] in
+                let errors = await GeoIPStore.shared
+                    .refresh(profile: profile)
+                for error in errors {
+                    OrbitLog.warn(.system,
+                        "GeoIP 刷新：\(error)")
+                }
+                guard let self, self.isEstablished,
+                      self.engine === engine,
+                      SharedConfig.appliedBootstrapRevision
+                        == revisionAtStart else { return }
+                GeoIPStore.shared.applyCached(
+                    profile: profile, engine: engine)
+            })
+        }
+        if needsASN {
+            GeoIPStore.asnShared.applyCached(
+                profile: profile, engine: engine)
+            track(Task { [weak self] in
+                let errors = await GeoIPStore.asnShared
+                    .refresh(profile: profile)
+                for error in errors {
+                    OrbitLog.warn(.system,
+                        "ASN 刷新：\(error)")
+                }
+                guard let self, self.isEstablished,
+                      self.engine === engine,
+                      SharedConfig.appliedBootstrapRevision
+                        == revisionAtStart else { return }
+                GeoIPStore.asnShared.applyCached(
+                    profile: profile, engine: engine)
+            })
+        }
+    }
+
+    /// 远程资源（RULE-SET/policy-path）过期/缺失项
+    /// 后台刷新：只写缓存，完成后 revision 与引擎
+    /// 未变才重新合并应用，防旧配置的刷新结果覆盖
+    /// 随后热下发的新配置。Map Local 同理刷新缓存。
+    private func refreshRemoteResourcesGuarded(
+        parsed: Profile,
+        nodesByPath: [String: [ProxyNode]]?,
+        engine: RuleEngine
+    ) {
+        let revisionAtStart = SharedConfig
+            .appliedBootstrapRevision
+        if RemoteResources.needsRefresh(profile: parsed) {
+            track(Task { [weak self] in
+                let errors = await RemoteResources.refresh(
+                    profile: parsed)
+                for error in errors {
+                    OrbitLog.warn(.profile,
+                        "远程资源刷新：\(error)")
+                }
+                guard let self, self.isEstablished,
+                      self.engine === engine,
+                      SharedConfig.appliedBootstrapRevision
+                        == revisionAtStart else {
+                    OrbitLog.info(.profile,
+                        "远程资源刷新完成但配置已更新，"
+                        + "旧结果不覆盖新配置")
+                    return
+                }
+                // 排进串行链重新合并，避免与正在应用
+                // 的热下发交错。
+                self.enqueueConfigApply { [weak self] in
+                    guard let self, self.isEstablished,
+                          self.engine === engine,
+                          SharedConfig
+                            .appliedBootstrapRevision
+                            == revisionAtStart else { return }
+                    var merged = RemoteResources.applyCached(
+                        profile: parsed, engine: engine)
+                    if let nodesByPath,
+                       !nodesByPath.isEmpty {
+                        merged = RemoteResources.merge(
+                            profile: merged,
+                            withCachedNodes: nodesByPath)
+                        engine.update(profile: merged)
+                    }
+                    Upstream.registerNodes(merged.proxies)
+                    Upstream.registerGroups(merged.groups)
+                    self.startLatencyLoop(engine: engine)
+                    OrbitLog.info(.profile,
+                        "远程资源已刷新并热应用："
+                        + "\(merged.proxies.count) 节点 "
+                        + "\(merged.rules.count) 规则")
+                }
+            })
+        }
+        if !MapLocalStore.remoteRules(
+            profile: parsed).isEmpty {
+            track(Task {
+                let errors = await MapLocalStore.refresh(
+                    profile: parsed)
+                for error in errors {
+                    OrbitLog.warn(.profile,
+                        "Map Local 刷新：\(error)")
+                }
+            })
+        }
+    }
+
+    /// 全量热下发应用（串行链内）：revision 判定与
+    /// 三方合并在 SharedConfig.claimHotBootstrap-
+    /// Payload，引擎整表热应用，启动期组件按指纹
+    /// 决定重提网络设置/重启监听，完成后回 ack。
+    /// 只能重连生效的安装期选项变更或网络设置
+    /// 提交失败时 ack 明示 needsReconnect，App
+    /// 首页保留需重连横幅，不假装全热生效。
+    private func applyHotBootstrap(
+        _ payload: TunnelBootstrapPayload,
+        completion: ((Data?) -> Void)?
+    ) async {
+        func ack(_ status: String, revision: Int64,
+                 needsReconnect: Bool,
+                 message: String? = nil) {
+            let value = TunnelConfigAck(
+                revision: revision,
+                appliedRevision: SharedConfig
+                    .appliedBootstrapRevision,
+                status: status,
+                needsReconnect: needsReconnect,
+                message: message)
+            completion?(value.encodedData())
+        }
+        let incomingRevision = payload.revision ?? 0
+        guard isEstablished, let engine else {
+            ack("rejected", revision: incomingRevision,
+                needsReconnect: false,
+                message: "隧道启动中，稍后对账重推")
+            return
+        }
+        guard SharedConfig.isUsableProfileText(
+            payload.profileText) else {
+            OrbitLog.error(.profile,
+                "热下发配置文本为空或不可用，已拒绝"
+                + "（保留当前配置继续运行）")
+            ack("rejected", revision: incomingRevision,
+                needsReconnect: true,
+                message: "配置文本为空或不可用")
+            return
+        }
+        switch SharedConfig.claimHotBootstrapPayload(payload) {
+        case .duplicate(let revision):
+            OrbitLog.info(.profile,
+                "热下发重复包 revision \(revision)，"
+                + "引擎已是这份配置，直接 ack")
+            ack("duplicate", revision: revision,
+                needsReconnect: lastAckNeedsReconnect)
+        case .stale(let applied):
+            OrbitLog.warn(.profile,
+                "热下发旧包 revision \(incomingRevision) "
+                + "被拒（已应用 \(applied)），"
+                + "防旧配置覆盖新配置")
+            ack("stale", revision: incomingRevision,
+                needsReconnect: false)
+        case .conflict(let applied):
+            OrbitLog.warn(.profile,
+                "热下发包 revision \(incomingRevision) "
+                + "与已应用同号但内容不同被拒"
+                + "（已应用 \(applied)），等 App 跳号重发")
+            ack("conflict", revision: incomingRevision,
+                needsReconnect: false)
+        case .applied(let effective):
+            let revision = effective.revision
+                ?? incomingRevision
+            guard let merged = applyEngineProfile(
+                text: effective.profileText,
+                payload: effective, authoritative: true)
+            else {
+                lastAckNeedsReconnect = true
+                ack("applied", revision: revision,
+                    needsReconnect: true,
+                    message: "引擎不可用")
+                return
+            }
+            var needsReconnect = false
+            var reasons: [String] = []
+            let fingerprints = Self.startOnlyFingerprints(
+                profile: merged)
+            // 基线缺失（不应发生，建立时已记录）时
+            // 按全变处理重提/重启，reconnectOnly 以
+            // 当前为准不误报需重连。
+            var baseline = appliedStartOnly
+                ?? StartOnlyFingerprints(
+                    network: 0, socks: 0, localAPI: 0,
+                    reconnectOnly: fingerprints.reconnectOnly)
+            // 网络设置（路由/IPv6/系统代理/Fake-IP 段）
+            // 指纹变了就热重提，不必断开重连。
+            if baseline.network != fingerprints.network {
+                if let dnsService, isEstablished {
+                    let settings = makeNetworkSettings(
+                        engine: engine, dnsService: dnsService,
+                        hasTCPbridge: tcpBridge != nil)
+                    let error = await withCheckedContinuation {
+                        (continuation:
+                            CheckedContinuation<Error?, Never>) in
+                        setTunnelNetworkSettings(settings) {
+                            continuation.resume(
+                                returning: $0)
+                        }
+                    }
+                    if let error {
+                        needsReconnect = true
+                        reasons.append(
+                            "网络设置热提交失败："
+                            + error.localizedDescription)
+                        OrbitLog.error(.system,
+                            "热下发网络设置提交失败，"
+                            + "引擎已应用但路由/代理设置"
+                            + "仍是旧的，需断开重连：\(error)")
+                    } else {
+                        baseline.network =
+                            fingerprints.network
+                        OrbitLog.feedback(.system,
+                            "热下发网络设置已热提交"
+                            + "（路由/DNS/系统代理已更新，"
+                            + "无需重连）")
+                    }
+                } else {
+                    needsReconnect = true
+                    reasons.append("DNS 服务不可用")
+                }
+            }
+            // SOCKS5 Wi-Fi 监听开关/端口变更：重启监听。
+            if baseline.socks != fingerprints.socks {
+                socks5Server?.stop()
+                let socks5 = Socks5Server(engine: engine)
+                socks5Server = socks5
+                do {
+                    try await socks5.startIfEnabled()
+                    baseline.socks = fingerprints.socks
+                } catch {
+                    socks5.stop()
+                    socks5Server = nil
+                    needsReconnect = true
+                    reasons.append(
+                        "SOCKS5 监听重启失败")
+                    OrbitLog.error(.system,
+                        "热下发 SOCKS5 监听重启失败，"
+                        + "已降级关闭，需断开重连恢复："
+                        + "\(error)")
+                }
+            }
+            // LocalAPI 监听配置变更：停旧起新。
+            if baseline.localAPI != fingerprints.localAPI {
+                localAPIServer?.stop()
+                localAPIServer = nil
+                startLocalAPIServer(engine: engine)
+                baseline.localAPI = fingerprints.localAPI
+            }
+            // 安装期选项（tun2socks 开关/include-all-
+            // networks/auto-suspend 等）只能重连生效：
+            // 引擎已应用，ack 明示保留需重连横幅，
+            // 基线不推进（重连前每次 ack 都明示）。
+            if baseline.reconnectOnly
+                != fingerprints.reconnectOnly {
+                needsReconnect = true
+                reasons.append(
+                    "tun2socks/include-all-networks/"
+                    + "auto-suspend 等安装期选项变更")
+            }
+            appliedStartOnly = baseline
+            lastAckNeedsReconnect = needsReconnect
+            SharedConfig.releaseBootstrapProfileText()
+            OrbitLog.feedback(.profile,
+                "完整启动包已热应用 revision \(revision)"
+                + "（\(merged.proxies.count) 节点 "
+                + "\(merged.groups.count) 组，模式 "
+                + "\(effective.outboundMode)）"
+                + (needsReconnect
+                    ? "，但仍需断开重连："
+                        + reasons.joined(separator: "；")
+                    : "，无需断开重连"))
+            ack("applied", revision: revision,
+                needsReconnect: needsReconnect,
+                message: reasons.isEmpty
+                    ? nil : reasons.joined(separator: "；"))
+        }
+    }
+
 }

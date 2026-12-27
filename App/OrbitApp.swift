@@ -95,20 +95,12 @@ struct OrbitApp: App {
                     state.handleMemoryWarning()
                 }
                 .onAppear {
-                    drainPendingImports()
-                    catchUpCron(reason: "launch")
-                    Task { await state.checkManagedProfilesDue() }
+                    scheduleLaunchFollowUps(reason: "launch")
                 }
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
-                        drainPendingImports()
-                        // wake-system 补跑：回前台检查错过
-                        // 的 cron（与启动双触发时由调度器
-                        // 5 秒合并 + lastRun 到期判定去重）。
-                        catchUpCron(reason: "foreground")
-                        Task {
-                            await state.checkManagedProfilesDue()
-                        }
+                        scheduleLaunchFollowUps(
+                            reason: "foreground")
                     }
                 }
         }
@@ -117,6 +109,25 @@ struct OrbitApp: App {
 
 
 extension OrbitApp {
+    /// 启动/回前台后续批：先等两段式启动载入完成
+    /// （骨架期不拿半载入状态导入/跑脚本），再
+    /// 分批做分享导入 → cron 补跑 → 托管配置到期
+    /// 检查（网络），批间留间隔不与首屏揭示抢
+    /// 主线程。双触发（onAppear+scenePhase）由
+    /// 队列清空/cron 合并/托管运行标记各自去重。
+    func scheduleLaunchFollowUps(reason: String) {
+        Task {
+            await state.bootstrapIfNeeded()
+            drainPendingImports()
+            // 等脚本调度 configure 批（揭示后约
+            // 600ms）先完成，补跑才看得到 cron 表。
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            catchUpCron(reason: reason)
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            await state.checkManagedProfilesDue()
+        }
+    }
+
     /// App 启动/回前台补跑错过的 cron 脚本（含
     /// wake-system；通知不保证唤醒挂起的 App，
     /// 这是可靠的补跑时机）。
@@ -154,6 +165,7 @@ extension OrbitApp {
                 || target.hasPrefix("https://"),
               target.count <= 2048 else { return }
         Task {
+            await state.bootstrapIfNeeded()
             // 深链无界面承接结果：成功/被导入闸口
             // 拦截都记运行日志（可导出），不静默。
             // 统一链接拉取：.conf 托管/整份、订阅、
@@ -178,6 +190,7 @@ extension OrbitApp {
                       data.count <= 16_000_000 else { return nil }
                 return String(data: data, encoding: .utf8)
             }.value
+            await state.bootstrapIfNeeded()
             let result: String
             if let text {
                 result = state.importProfileFile(
@@ -199,6 +212,7 @@ extension OrbitApp {
         let items = SharedConfig.drainPendingImports()
         guard !items.isEmpty else { return }
         Task {
+            await state.bootstrapIfNeeded()
             for item in items {
                 let result: String
                 switch item.kind {

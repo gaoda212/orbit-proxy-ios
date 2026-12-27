@@ -17,9 +17,11 @@ final class VPNManager: ObservableObject {
     /// 手动断开时清掉。
     @Published private(set) var lastWarning: String?
     /// 运行中的隧道与当前配置不一致、需断开重连
-    /// 才生效：兜底模式下连接后改了配置（隧道读
-    /// 不到新配置），或切节点/模式下发失败。首页
-    /// 据此出横幅 + 一键重连（见 HomeView）。
+    /// 才完全生效：全量热下发失败/被拒，或隧道
+    /// ack 明示启动期组件未能热应用。改配置/切
+    /// 节点/切模式先经 provider message 下发完整
+    /// 启动包热生效，ack 确认后清此标志；首页据
+    /// 此出横幅 + 一键重连（见 HomeView）。
     @Published private(set) var pendingReconnect = false
     /// 点连接后的启动流程进行中（等 load/安装保存
     /// 系统配置）：此间状态仍是未连接，发布给首页
@@ -85,26 +87,34 @@ final class VPNManager: ObservableObject {
     /// （新一轮启动的成败另行判定）。
     private var expectedDisconnect = false
     private var observer: NSObjectProtocol?
-    /// 兜底运行中变更通知观察者（见
+    /// 运行中变更通知观察者（见
     /// SharedConfig.runtimeUpdateRequestedNotification）。
     private var runtimeUpdateObserver: NSObjectProtocol?
-    /// 下发去抖代次：连点切节点/切模式合并为
+    /// 下发去抖代次：连改配置/连点切节点合并为
     /// 一次 provider message（400ms 窗口）。
     private var runtimeUpdateGeneration = 0
     /// pendingReconnect 的两个来源分开记，任一
-    /// 成立即置位：兜底模式连接后配置文本已变
-    /// （与启动时指纹不一致），或切节点/模式
-    /// provider message 下发失败。下发成功只清
-    /// 后者，不清配置变更那条（下发包不含配置
-    /// 文本，推成功也不代表新配置已生效）。
+    /// 成立即置位：隧道 ack 明示启动期组件未能
+    /// 热应用（pendingForProfileChange），或全量
+    /// 热下发失败/被拒（pendingForPushFailure）。
+    /// ack 确认热应用后两者一并清（下发包含完整
+    /// 配置，不再有「推成功但配置文本没生效」）。
     private var pendingForProfileChange = false
     private var pendingForPushFailure = false
-    /// 启动隧道那一刻生效配置文本的指纹：兜底
-    /// 模式连接后改配置靠与它比对判定需重连；
-    /// 系统按需拉起、App 后打开时无基线，首次
-    /// 检查以当前文本为基线（见
-    /// refreshPendingReconnect）。
-    private var connectedProfileFingerprint: Int?
+    /// 隧道已确认应用的配置 revision + 内容指纹
+    /// （启动包基线或热下发 ack）：与当前 revision/
+    /// 指纹比对判定三份快照是否对齐，不一致即
+    /// 全量下发。系统按需拉起、App 后打开时为
+    /// nil，连上/首页出现时对账下发对齐。
+    private var ackedRevision: Int64?
+    private var ackedFingerprint: Int?
+    /// 全量下发串行化：一次只发一包，期间的新
+    /// 变更排队在 ack 后补发最新包，防两包并发
+    /// ack 乱序把 pending 误清/把 revision 倒退。
+    private var pushInFlight = false
+    private var pushQueued = false
+    /// 上次下发尝试时刻（首页对账重试节流用）。
+    private var lastPushAttemptAt: Date?
     /// Live Activity 速率采样：上次累计流量与采样时刻，
     /// 差分得字节/秒（与首页 LiveRate 同口径的累计源）。
     private var lastTrafficSample: (upload: Int64, download: Int64,
@@ -129,12 +139,12 @@ final class VPNManager: ObservableObject {
                 self.updateStatus(conn.status)
             }
         }
-        // 兜底模式运行中变更：selections/模式变更
-        // 经 provider message 下发隧道热生效；
-        // 容器可用时 SharedConfig 不发此通知，
-        // 容器不对称（主 App 可用、隧道不可用）时
-        // 靠下面 Darwin 通知补触发，下发本身无
-        // 条件尝试（见 scheduleRuntimeUpdatePush）。
+        // 运行中变更：配置/选择/模式/开关任一变更
+        // 经 provider message 下发完整启动包热
+        // 生效并等 ack；无条件尝试，不以兜底模式
+        // 为门控（容器可能不对称，见
+        // scheduleConfigPush）。Darwin 通知另作
+        // 补触发（快捷指令/隧道脚本等来源）。
         runtimeUpdateObserver = NotificationCenter.default
             .addObserver(
                 forName: SharedConfig
@@ -142,7 +152,7 @@ final class VPNManager: ObservableObject {
                 object: nil, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor in
-                    self?.scheduleRuntimeUpdatePush()
+                    self?.scheduleConfigPush()
                 }
             }
         observeConfigChanges()
@@ -158,12 +168,13 @@ final class VPNManager: ObservableObject {
     }
 
     /// 监听配置/模式变更的 Darwin 通知（与隧道
-    /// 同名通知）：SharedConfig 的进程内下发通知
-    /// 只在主 App 容器不可用时发，容器不对称时
-    /// 切节点不会触发下发、隧道读的又是隔离副本，
-    /// 故这里无条件监听补触发。回调是 C 函数指针
-    /// 不能捕获，靠 observer 指针找回 self，
-    /// 再切回 MainActor 处理。
+    /// 同名通知）：补进程内通知覆盖不到的来源
+    /// （快捷指令、隧道内脚本、其它进程写入）。
+    /// 是否真下发由 revision/指纹对账判定，隧道
+    /// 脚本改动不递增 App revision，不会触发下发
+    /// 把脚本改动顶回去。回调是 C 函数指针不能
+    /// 捕获，靠 observer 指针找回 self，再切回
+    /// MainActor 处理。
     private func observeConfigChanges() {
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let observer = Unmanaged.passUnretained(self).toOpaque()
@@ -187,46 +198,68 @@ final class VPNManager: ObservableObject {
             nil, .deliverImmediately)
     }
 
-    /// 配置/模式变更后：兜底模式只查配置指纹判
-    /// 定需重连（切节点下发已由进程内通知触发，
-    /// 且隧道内脚本改模式也会发此 Darwin 通知，
-    /// 此时下发会拿主 App 的旧值把脚本的改动
-    /// 顶回去）；非兜底模式无条件尝试下发，
-    /// 覆盖容器不对称时隧道读不到新选择的情形
-    /// （容器真共享时下发与热重载同值，无害）。
+    /// 配置/模式变更 Darwin 通知后对账：当前
+    /// revision/指纹与隧道已 ack 的不一致才下发
+    /// 全量包。隧道内脚本改选择/模式也会发此
+    /// 通知，但 App revision/指纹未变，对账判定
+    /// 已对齐不下发，不拿主 App 旧值把脚本改动
+    /// 顶回去；快捷指令等外部改动改了存储但没
+    /// 递增 revision 时指纹不一致，跳号后下发。
     private func handleConfigChangeNotification() {
-        if usingFallbackMode {
-            refreshPendingReconnect()
-        } else {
-            scheduleRuntimeUpdatePush()
-        }
+        // 只比 revision 不算指纹：Darwin 通知高频
+        // （切节点/脚本改动都发），指纹要整份合并
+        // 生效文本，在主线程反复算会卡界面。无
+        // revision 递增的外部改动由首页出现/连上
+        // 时的指纹对账兜底（reconcileConfigPush）。
+        guard isOn,
+              ackedRevision != SharedConfig
+                .currentConfigRevision() else { return }
+        scheduleConfigPush()
     }
 
-    /// 兜底模式连接后配置是否已变：生效文本指纹
-    /// 与启动时基线比对，不同即置 pendingReconnect
-    /// （改回原样则清）。首页出现时也会调用，补
-    /// Darwin 通知未送达本进程的情形。非兜底或
-    /// 未连接直接返回（容器共享时隧道热重载，
-    /// 不需要重连提示）。
+    /// 首页出现时对账（补通知未送达、临时规则/
+    /// 覆盖层等无通知入口的变更、按需连接旧快照
+    /// 对齐）：与隧道已 ack 的 revision/指纹不
+    /// 一致即全量热下发，ack 后清需重连横幅。
+    /// 未连接不下发（下次连接启动包含最新配置）。
     func refreshPendingReconnect() {
-        guard usingFallbackMode, isOn else { return }
-        let fingerprint = Self.profileFingerprint()
-        guard let baseline = connectedProfileFingerprint
-        else {
-            // 无基线（按需连接被系统拉起、App 后
-            // 打开）：以当前文本为基线，之后再改
-            // 才提示，不误报启动前就有的差异。
-            connectedProfileFingerprint = fingerprint
+        reconcileConfigPush()
+    }
+
+    /// 对账下发判定：已对齐则清下发失败标志；
+    /// 不一致则去抖下发（失败重试节流 10 秒，
+    /// 防首页反复出现时连发大包；真变更走进程内
+    /// 通知不节流，见 scheduleConfigPush）。
+    private func reconcileConfigPush() {
+        guard isOn else { return }
+        let revision = SharedConfig.currentConfigRevision()
+        let fingerprint = SharedConfig
+            .currentConfigFingerprint()
+        if ackedRevision == revision,
+           ackedFingerprint == fingerprint {
+            if pendingForPushFailure {
+                pendingForPushFailure = false
+                syncPendingReconnect()
+            }
             return
         }
-        let changed = fingerprint != baseline
-        if changed, !pendingForProfileChange {
-            OrbitLog.feedback(.connection,
-                "兜底模式：连接后配置已变更，运行中的"
-                + "隧道仍是旧配置，断开重连后生效")
+        if pendingForPushFailure,
+           let last = lastPushAttemptAt,
+           Date().timeIntervalSince(last) < 10,
+           !pushInFlight {
+            // 刚失败过：等节流窗口或下次真变更再推，
+            // 横幅保持提示需重连/稍后自动重试。
+            return
         }
-        pendingForProfileChange = changed
-        syncPendingReconnect()
+        // 内容变了但 revision 没递增（临时规则等无
+        // 通知入口、外部进程写入）：先跳号再下发，
+        // 否则隧道按同 revision 不同内容判冲突，
+        // 多一轮往返才自愈。
+        if ackedRevision == revision {
+            SharedConfig.advanceConfigRevision(
+                toAtLeast: revision + 1)
+        }
+        scheduleConfigPush()
     }
 
     private func syncPendingReconnect() {
@@ -234,22 +267,9 @@ final class VPNManager: ObservableObject {
             || pendingForPushFailure
     }
 
-    /// 生效配置文本指纹（进程内比对用，Hasher
-    /// 随机种子只影响跨进程，不影响同进程相等性）。
-    private static func profileFingerprint() -> Int {
-        var hasher = Hasher()
-        hasher.combine(SharedConfig.effectiveProfileText())
-        return hasher.finalize()
-    }
-
-    /// 去抖下发运行中变更（切策略组/模式）。
-    /// 不以 usingFallbackMode 为门控：容器可能
-    /// 不对称（主 App 可用、隧道不可用），此时
-    /// 隧道读不到共享存储的新选择，只有
-    /// provider message 送得到；容器真共享时
-    /// 下发与热重载同值，无害。未连接时不下发：
-    /// 下次连接的启动包已含最新选择，无需提示。
-    private func scheduleRuntimeUpdatePush() {
+    /// 去抖下发完整启动包。未连接时不下发：下次
+    /// 连接的启动包已含最新配置，无需提示。
+    private func scheduleConfigPush() {
         guard isOn else { return }
         runtimeUpdateGeneration += 1
         let generation = runtimeUpdateGeneration
@@ -260,42 +280,178 @@ final class VPNManager: ObservableObject {
                   generation
                     == self.runtimeUpdateGeneration
             else { return }
-            await self.pushRuntimeUpdate()
+            await self.pushFullConfig()
         }
     }
 
-    /// 经 provider message 把最新 selections/模式
-    /// 下发运行中的隧道（无条件尝试，理由见
-    /// scheduleRuntimeUpdatePush）；隧道回 ok 才算
-    /// 热生效，无响应/回错置 pendingReconnect，
-    /// 首页横幅提示断开重连（旧版切了不生效且
-    /// 界面无任何提示）。
-    private func pushRuntimeUpdate() async {
-        guard isOn,
-              let session = manager?.connection
-                as? NETunnelProviderSession,
-              let data = SharedConfig
-                .currentRuntimeUpdate()
-                .providerMessageData() else { return }
-        let response = await providerMessage(
-            session, data: data, label: "runtime-update",
-            force: false)
-        if response == Data("ok".utf8) {
-            OrbitLog.feedback(.connection,
-                "策略组选择/出站模式已下发隧道并热生效"
-                + "（无需重连）")
-            // 只清下发失败这一来源：配置文本变更的
-            // pending 不因下发成功而清（下发包不含
-            // 配置文本）。
-            pendingForPushFailure = false
-            syncPendingReconnect()
-        } else {
+    /// 经 provider message 把完整启动包（生效配置
+    /// 文本 + 选择/模式/global/开关/临时规则/订阅
+    /// 节点 + revision）下发运行中的隧道热应用，
+    /// 等 ack 确认。无条件尝试、不以
+    /// usingFallbackMode 门控：容器可能不对称，
+    /// provider message 是唯一必达通道；容器真
+    /// 共享时与 Darwin 热重载同值，隧道按 revision
+    /// 判重复不重复应用。ack applied/duplicate 且
+    /// 内容仍是当前最新时清 pendingReconnect；
+    /// ack 明示 needsReconnect 时保留横幅；无响应/
+    /// 被拒置下发失败横幅。stale/conflict 时跳号
+    /// 到隧道已应用 revision 之上重发自愈。
+    private func pushFullConfig() async {
+        guard isOn else { return }
+        if pushInFlight {
+            pushQueued = true
+            return
+        }
+        // 已对齐不重复发大包（同内容多次保存已由
+        // SharedConfig 哈希守卫挡住，此为第二道）。
+        let revisionAtStart = SharedConfig
+            .currentConfigRevision()
+        let fingerprintAtStart = SharedConfig
+            .currentConfigFingerprint()
+        if ackedRevision == revisionAtStart,
+           ackedFingerprint == fingerprintAtStart {
+            return
+        }
+        guard let session = manager?.connection
+            as? NETunnelProviderSession else { return }
+        pushInFlight = true
+        lastPushAttemptAt = Date()
+        defer {
+            pushInFlight = false
+            if pushQueued {
+                pushQueued = false
+                scheduleConfigPush()
+            }
+        }
+        let effectiveText = SharedConfig
+            .effectiveProfileText()
+        guard !effectiveText.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty,
+              !SampleProfile.isPlaceholder(effectiveText)
+        else {
             pendingForPushFailure = true
             syncPendingReconnect()
             OrbitLog.error(.connection,
-                "刚才的切换未能下发到运行中的隧道，"
+                "当前配置为空或为占位配置，未下发到"
+                + "运行中的隧道（隧道继续跑旧配置），"
+                + "请添加真实配置后重连")
+            return
+        }
+        let payload = TunnelBootstrapPayload.current(
+            profileText: effectiveText,
+            parsedProfile: SurgeParser.parse(
+                effectiveText).profile)
+        guard let message = payload
+            .hotProviderMessageData() else {
+            pendingForPushFailure = true
+            syncPendingReconnect()
+            OrbitLog.error(.connection,
+                "配置过大，完整启动包超过 "
+                + "\(TunnelBootstrapPayload.maxEncodedBytes) "
+                + "字节上限，无法热下发到运行中的隧道："
+                + "请精简配置后断开重连（首页已提示）")
+            return
+        }
+        if message.droppedSubscriptionNodes {
+            OrbitLog.warn(.connection,
+                "热下发启动包超限，已部分裁剪订阅缓存"
+                + "节点（隧道靠缓存/重新拉取补齐）")
+        }
+        let sentRevision = payload.revision
+            ?? revisionAtStart
+        let sentFingerprint = SharedConfig
+            .fingerprint(of: payload)
+        OrbitLog.feedback(.connection,
+            "下发完整启动包到运行中的隧道：revision "
+            + "\(sentRevision)，\(message.data.count) 字节")
+        // 全量应用含解析/合并/DNS/网络设置重提，
+        // 大配置可能数秒，超时给 15 秒（小包旧
+        // 通道 5 秒不够，误判失败出横幅）。
+        let response = await providerMessage(
+            session, data: message.data,
+            label: "config-push", force: false,
+            timeout: 15)
+        guard let ack = TunnelConfigAck.parse(
+            messageData: response) else {
+            // 旧版隧道不识全量包回 nil/无响应：明示
+            // 需重连，不假装热生效。
+            pendingForPushFailure = true
+            syncPendingReconnect()
+            OrbitLog.error(.connection,
+                "完整启动包下发无 ack（隧道无响应或为"
+                + "旧版本），运行中的隧道仍是旧配置，"
                 + "请断开后重新连接才生效"
                 + "（首页已提示一键重连）")
+            return
+        }
+        switch ack.status {
+        case "applied", "duplicate":
+            // 只接受不倒退的 ack：旧包 ack 迟到不
+            // 清新变更的 pending、不回退 revision。
+            if let acked = ackedRevision,
+               ack.appliedRevision < acked {
+                OrbitLog.info(.connection,
+                    "忽略迟到的旧 ack（revision "
+                    + "\(ack.appliedRevision) < 已确认 "
+                    + "\(acked)）")
+                return
+            }
+            ackedRevision = ack.appliedRevision
+            ackedFingerprint = sentFingerprint
+            pendingForProfileChange = ack.needsReconnect
+            // 下发期间又改了配置：当前内容已不是
+            // ack 的这份，排队补发最新包，pending
+            // 以补发 ack 为准。
+            let stillCurrent = SharedConfig
+                .currentConfigRevision() == sentRevision
+                && SharedConfig.currentConfigFingerprint()
+                    == sentFingerprint
+            pendingForPushFailure = !stillCurrent
+                ? pendingForPushFailure : false
+            syncPendingReconnect()
+            if ack.needsReconnect {
+                OrbitLog.warn(.connection,
+                    "配置已热应用到隧道（revision "
+                    + "\(ack.appliedRevision)），但"
+                    + (ack.message ?? "启动期组件变更")
+                    + "，仍需断开重连才完全生效"
+                    + "（首页已提示一键重连）")
+            } else {
+                OrbitLog.feedback(.connection,
+                    "配置已下发隧道并热生效（revision "
+                    + "\(ack.appliedRevision)，无需重连）")
+            }
+            if !stillCurrent { pushQueued = true }
+        case "stale", "conflict":
+            // App revision 计数落后/被重置：跳到
+            // 隧道已应用之上重发当前配置自愈一次；
+            // 跳号后仍冲突则下轮对账再处理，不死循环
+            // （重发包 revision 已大于隧道已应用）。
+            let advanced = SharedConfig
+                .advanceConfigRevision(
+                    toAtLeast: ack.appliedRevision + 1)
+            OrbitLog.warn(.connection,
+                "隧道拒绝热下发包（\(ack.status)，已应用 "
+                + "revision \(ack.appliedRevision)），"
+                + "App revision 跳号到 \(advanced) 后重发")
+            ackedRevision = nil
+            ackedFingerprint = nil
+            pushQueued = true
+        default:
+            pendingForPushFailure = true
+            syncPendingReconnect()
+            OrbitLog.error(.connection,
+                "完整启动包被隧道拒绝（\(ack.status)"
+                + (ack.message.map { "：\($0)" } ?? "")
+                + "），运行中的隧道仍是旧配置，"
+                + "请断开后重新连接才生效"
+                + "（首页已提示一键重连）")
+            // 启动中被拒：连上后对账会重推，不在此
+            // 立即重试防忙等。
+            if status != .connected {
+                pendingForPushFailure = false
+                syncPendingReconnect()
+            }
         }
     }
 
@@ -353,14 +509,23 @@ final class VPNManager: ObservableObject {
             if newStatus == .disconnected
                 || newStatus == .invalid {
                 // 已断开：下次连接的启动包含最新
-                // 配置/选择，需重连提示与指纹基线
-                // 一并作废。
+                // 配置/选择，需重连提示与 ack 基线
+                // 一并作废（按需连接被系统拉起时
+                // acked 为 nil，连上后对账下发）。
                 reachedConnected = false
                 expectedDisconnect = false
                 pendingForProfileChange = false
                 pendingForPushFailure = false
                 syncPendingReconnect()
-                connectedProfileFingerprint = nil
+                ackedRevision = nil
+                ackedFingerprint = nil
+                lastPushAttemptAt = nil
+            }
+            if newStatus == .connected {
+                // 连上即对账：手动连接时 ack 基线已
+                // 与启动包一致不下发；按需连接旧快照、
+                // 连接期间改的配置在此全量热下发对齐。
+                reconcileConfigPush()
             }
             if newStatus == .connected
                 || newStatus == .disconnected {
@@ -502,7 +667,8 @@ final class VPNManager: ObservableObject {
             OrbitLog.feedback(.connection,
                 "兜底启动包：\(bytes) 字节"
                 + "（上限 \(TunnelBootstrapPayload.maxEncodedBytes)），"
-                + "策略组选择 \(payload.selections.count) 项")
+                + "策略组选择 \(payload.selections.count) 项，"
+                + "revision \(payload.revision ?? 0)")
             guard bytes <= TunnelBootstrapPayload
                     .maxEncodedBytes else {
                 throw NSError(domain: "OrbitVPN", code: 6,
@@ -650,7 +816,8 @@ final class VPNManager: ObservableObject {
                     .providerConfigurationKey] = payloadData
             OrbitLog.feedback(.connection,
                 "兜底启动包已写入 VPN 配置："
-                + "\(payloadData.count) 字节")
+                + "\(payloadData.count) 字节，revision "
+                + "\(payload.revision ?? 0)")
         } else if usingFallbackMode {
             throw NSError(domain: "OrbitVPN", code: 6,
                 userInfo: [NSLocalizedDescriptionKey:
@@ -1014,12 +1181,18 @@ final class VPNManager: ObservableObject {
                         userInfo: [NSLocalizedDescriptionKey:
                             "VPN 配置不存在，无法启动隧道"])
                 }
-                // 记启动时配置指纹基线：兜底模式连接
-                // 后改配置靠它判定需重连（install 已
-                // 把这份配置写进启动包，此刻文本与
-                // 隧道将运行的一致）。
-                connectedProfileFingerprint =
-                    Self.profileFingerprint()
+                // 记启动包 ack 基线：install 已把当前
+                // revision 的完整配置写进启动包，隧道
+                // 将以此启动；连接后改配置靠 revision/
+                // 指纹与基线比对判定下发。启动失败时
+                // updateStatus 断开分支会作废基线。
+                ackedRevision = SharedConfig
+                    .currentConfigRevision()
+                ackedFingerprint = SharedConfig
+                    .currentConfigFingerprint()
+                pendingForProfileChange = false
+                pendingForPushFailure = false
+                syncPendingReconnect()
                 try manager.connection.startVPNTunnel()
                 OrbitLog.feedback(.connection,
                     "已请求系统启动隧道，等待连接…")
@@ -1199,14 +1372,14 @@ final class VPNManager: ObservableObject {
                     messageData) { response in
                     if response == nil, force {
                         OrbitLog.feedback(.connection,
-                            "隧道 \(message) 回拉无响应数据")
+                            "隧道 \(message) 无响应数据")
                     }
                     resumeOnce(response)
                 }
             } catch {
                 if force {
                     OrbitLog.error(.connection,
-                        "隧道 \(message) 回拉发送失败："
+                        "隧道 \(message) 发送失败："
                         + error.localizedDescription)
                 }
                 resumeOnce(nil)
@@ -1220,7 +1393,7 @@ final class VPNManager: ObservableObject {
                     guard !alreadyResumed else { return }
                     if force {
                         OrbitLog.error(.connection,
-                            "隧道 \(message) 回拉超时"
+                            "隧道 \(message) 超时"
                             + "（\(Int(timeout)) 秒），"
                             + "隧道进程可能卡死或内存过高")
                     }

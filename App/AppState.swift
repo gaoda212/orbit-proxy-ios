@@ -54,6 +54,17 @@ final class TrafficState: ObservableObject {
                 upload, download, failed]
     }
 
+    /// 内存警告释放记录表本体（500 条含 body 预览
+    /// 是常驻大头）：保留 totals/failedCount 摘要供
+    /// 首页/角标，指纹清零使下次 refreshTraffic
+    /// 必重新发布整表（工具页出现时会刷新）。
+    func releaseRecordsKeepingSummary() {
+        guard !records.isEmpty else { return }
+        records = []
+        recordsFingerprint = [0, 0, 0, 0, 0, 0]
+        recordsVersion += 1
+    }
+
     /// 角标专用：只在失败数变化时发值。
     var failedCountPublisher: AnyPublisher<Int, Never> {
         $failedCount.removeDuplicates().eraseToAnyPublisher()
@@ -113,10 +124,19 @@ final class LiveRateState: ObservableObject {
 /// 本对象只承载低频状态（配置/选择/测速结果等）。
 @MainActor
 final class AppState: ObservableObject {
-    @Published var profileText: String {
+    /// 两段式启动：init 只给占位值（首帧骨架立刻
+    /// 出），配置库解密/模块/全量解析在首帧后的
+    /// bootstrapIfNeeded() 分批做。bootstrap 期间
+    /// profileText/selections 的赋值是载入动作、
+    /// 不是用户编辑，didSet 副作用（重解析/落盘/
+    /// 小组件刷新）一律跳过，载入完成后显式
+    /// reparse() 一次——与旧 init 内赋值不触发
+    /// 观察者同口径，防占位/半载入状态写回磁盘。
+    @Published var profileText: String = SampleProfile.starterText {
         didSet {
             // 同值赋值不重复解析/落盘（编辑器回写、切换同配置等）。
-            guard profileText != oldValue else { return }
+            guard profileText != oldValue,
+                  !isBootstrapping else { return }
             reparse()
             // 数据密钥暂不可用时内存里是占位示例：
             // 编辑只在内存生效，绝不落盘覆盖完好密文。
@@ -149,7 +169,9 @@ final class AppState: ObservableObject {
         didSet {
             // 同值回写（重载/同步路径）不落盘、不刷小组件
             // 时间线（reloadAllTimelines 会唤醒小组件进程）。
-            guard selections != oldValue else { return }
+            // bootstrap 载入赋值同理跳过（见 profileText）。
+            guard selections != oldValue,
+                  !isBootstrapping else { return }
             selectionsVersion += 1
             guard !storageTemporarilyUnavailable else { return }
             SharedConfig.saveSelections(selections)
@@ -250,9 +272,12 @@ final class AppState: ObservableObject {
     /// body 此前每轮对整份配置文本 trimmingCharacters
     /// 拷贝+全串比较，大配置下每 2 秒白付一遍。
     private(set) var isPlaceholderProfile = true
-    /// 上次发布的小组件组快照：reparse 高频（每次编辑/
-    /// 模块开关）时未变化不重复编码+读 defaults 比对。
-    private var lastWidgetGroups: [WidgetGroupSnapshot]?
+    /// 上次发布的小组件组快照指纹：reparse 高频（每次
+    /// 编辑/模块开关）时未变化不重复编码+读 defaults
+    /// 比对。只存哈希不存整表副本（成员名数组与
+    /// profile.groups 重复常驻）；进程内 Hasher 同值
+    /// 同哈希，碰撞至多漏刷一次小组件。
+    private var lastWidgetGroupsFingerprint: Int?
     /// 最近一次删除前的配置文本（Undo 用，Pipe 式多选删除撤销）。
     @Published private(set) var undoText: String?
     @Published private(set) var undoLabel: String?
@@ -264,6 +289,15 @@ final class AppState: ObservableObject {
     /// reparse 只登记，首帧后任务统一 configure
     /// 最新配置。首次黑屏闪退的启动重活之一。
     private var deferSchedulerConfigure = true
+    /// 两段式启动状态：isBootstrapped 为 false 时
+    /// ContentView 只出骨架、不构建真实 Tab 页；
+    /// isBootstrapping 期间 didSet 副作用关闭。
+    @Published private(set) var isBootstrapped = false
+    private var isBootstrapping = false
+    /// 进行中的 bootstrap：骨架 .task、深链、分享
+    /// 导入、cron 补跑并发触发时合并为同一轮，
+    /// 后到者等它完成再继续，不半载入状态操作。
+    private var bootstrapTask: Task<Void, Never>?
     /// cron / generic 脚本调度器（配置变化时同步）。
     let scriptScheduler = ScriptScheduler()
 
@@ -291,7 +325,36 @@ final class AppState: ObservableObject {
         return (SampleProfile.starterText, "空白起始配置")
     }
 
-    init() {
+    /// 轻量 init：全部存储属性已有占位默认值，
+    /// 这里不读盘、不解密、不解析——@StateObject
+    /// 构造不再挡首帧（旧版 init 同步做完配置库
+    /// 解密+模块载入+全量 reparse 才出第一帧，
+    /// 大配置下即黑屏）。重活见 bootstrapIfNeeded。
+    init() {}
+
+    /// 首帧后分批载入（两段式启动第二段）：
+    /// ①配置库解密/解码 ②损坏恢复判定与文本载入
+    /// ③选择/模块/快照隔离 ④全量 reparse 后揭示
+    /// 真实 UI ⑤流量/延迟/脚本调度/网络监控/完整
+    /// 性再分批延后。每批之间 yield，骨架帧与
+    /// 动画不被一整段同步重活堵死。幂等且并发
+    /// 合并：深链/分享导入/cron 等入口先 await 它。
+    func bootstrapIfNeeded() async {
+        if isBootstrapped { return }
+        if let bootstrapTask {
+            await bootstrapTask.value
+            return
+        }
+        let task = Task { [weak self] in
+            await self?.performBootstrap()
+        }
+        bootstrapTask = task
+        await task.value
+    }
+
+    private func performBootstrap() async {
+        guard !isBootstrapped, !isBootstrapping else { return }
+        isBootstrapping = true
         // 配置损坏恢复：区分暂不可用（未首次解锁，
         // 占位启动绝不覆盖）/损坏（隔离备份后用
         // 快照或示例恢复）/为空（首次启动用示例）/
@@ -305,6 +368,7 @@ final class AppState: ObservableObject {
         let libraryResult = autoreleasepool {
             SharedConfig.loadProfileLibraryWithOutcome()
         }
+        await Task.yield()
         // 快照懒载：只有损坏恢复路径才需要在 init 内
         // 同步读快照；正常启动跳过这份 MB 级解密+解码，
         // 用到时 ensureSnapshotsLoaded() 懒载。
@@ -412,6 +476,7 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        await Task.yield()
         profiles = library.profiles
         activeProfileID = library.activeID
         explicitSelectionGroups = SharedConfig
@@ -455,27 +520,37 @@ final class AppState: ObservableObject {
             }
             persistSnapshots()
         }
+        await Task.yield()
+        // 载入赋值到此结束：关掉 bootstrap 抑制，
+        // reparse 内默认选择修复的赋值恢复正常
+        // 落盘/小组件刷新（与旧 init 口径一致）。
+        isBootstrapping = false
         reparse()
         if let recoveryNote, !recoveryNote.isEmpty {
             log(recoveryNote)
         }
-        refreshTraffic()
-        // 首帧优先：延迟表同步读、SSID 监测、完整性校验
-        // （描述文件/代码签名解析+注入库扫描）都不挡首帧，
-        // 延后到首帧后执行。首次启动黑屏卡死/看门狗闪退
-        // 即 init 同步重活叠加所致（v1.0.1 真机日志
-        // Keychain 警告后 11 秒才出启动日志）。
+        // 真实 UI 揭示点：配置/解析已就绪，其余
+        // （流量表/延迟表/脚本调度/SSID 监测/完整
+        // 性校验）都不挡首屏，分批延后到揭示后。
+        isBootstrapped = true
+        bootstrapTask = nil
         Task { [weak self] in
+            // 批⑤a：流量记录表（500 条解码在后台，
+            // 但整表常驻）与延迟表，揭示后才载入。
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard let self else { return }
-            // 脚本调度首帧后才 configure（见
-            // deferSchedulerConfigure）：cron Timer/
-            // 后台刷新提交不挡首帧。
+            self.refreshTraffic()
+            self.refreshLatencies()
+            // 批⑤b：脚本调度 configure（cron Timer/
+            // 后台刷新提交/网络监控，见
+            // deferSchedulerConfigure）+ SSID 监测。
+            try? await Task.sleep(nanoseconds: 300_000_000)
             self.deferSchedulerConfigure = false
             self.scriptScheduler.configure(
                 profile: self.profile)
-            self.refreshLatencies()
             NetworkInfoProvider.shared.startMonitoring()
+            // 批⑤c：完整性校验（描述文件/代码签名
+            // 解析+注入库扫描）放后台线程最后做。
             let integrity = await Task.detached(
                 priority: .utility) {
                 IntegrityGuard.checkpoint(.launch)
@@ -519,6 +594,11 @@ final class AppState: ObservableObject {
         exportFileCache.removeAll()
         undoText = nil
         undoLabel = nil
+        // 校验备忘的整份旧文本、流量记录表本体
+        // 同为可再生常驻，一并释放（摘要保留）。
+        lastValidatedText = nil
+        lastValidatedErrors = []
+        traffic.releaseRecordsKeepingSummary()
         RemoteResources.clearParsedCache()
         OrbitLog.trimMemory()
         TrafficStore.releaseMemory()
@@ -663,7 +743,7 @@ final class AppState: ObservableObject {
         ensureSnapshotsLoaded()
         reloadSnapshotsForActiveProfile()
         profileText = target.text
-        log("已切换配置：\(target.name)（运行中的隧道需重启连接生效）")
+        log("已切换配置：\(target.name)（将热下发到运行中的隧道）")
     }
 
     /// 配置/模块名净化：折叠换行与多余空白、剥零宽/
@@ -972,7 +1052,7 @@ final class AppState: ObservableObject {
         if !probe.warnings.isEmpty {
             message += "\n提示：\n" + probe.warnings.joined(separator: "\n")
         }
-        message += "\n运行中的隧道需重启后生效。"
+        message += "\n将热下发到运行中的隧道。"
         return gate.appendingWarnings(to: message)
     }
 
@@ -992,14 +1072,14 @@ final class AppState: ObservableObject {
         modules[index].enabled = enabled
         SharedConfig.saveModules(modules)
         reparse()
-        log("模块 \(modules[index].name) \(enabled ? "已启用" : "已关闭")（隧道需重启生效）")
+        log("模块 \(modules[index].name) \(enabled ? "已启用" : "已关闭")（将热下发到运行中的隧道）")
     }
 
     func deleteModule(id: String) {
         modules.removeAll { $0.id == id }
         SharedConfig.saveModules(modules)
         reparse()
-        log("模块已删除（隧道需重启生效）")
+        log("模块已删除（将热下发到运行中的隧道）")
     }
 
     /// 订阅更新：重新拉取模块 URL 文本（保留开关与参数）。
@@ -1043,7 +1123,7 @@ final class AppState: ObservableObject {
             reparse()
             log("模块已更新：\(modules[index].name)")
             return gate.appendingWarnings(
-                to: "模块「\(modules[index].name)」已更新（隧道需重启生效）。")
+                to: "模块「\(modules[index].name)」已更新（将热下发到运行中的隧道）。")
         } catch {
             return "模块更新失败：\(error.localizedDescription)"
         }
@@ -1171,7 +1251,7 @@ final class AppState: ObservableObject {
             }
             note += "。Surge 手册未定义签名规范，未做服务端签名校验，"
                 + "已记录 SHA-256 指纹可在配置详情锁定；"
-                + "运行中的隧道需重启生效。"
+                + "将热下发到运行中的隧道。"
             return gate.appendingWarnings(to: note)
         } catch {
             return "托管配置拉取失败：\(error.localizedDescription)"
@@ -1248,7 +1328,7 @@ final class AppState: ObservableObject {
                 if id == activeProfileID { profileText = text }
                 log("托管配置已更新：\(library.profiles[index].name)")
                 return gate.appendingWarnings(to: changed
-                    ? "托管配置已更新（内容指纹已变化，隧道需重启生效）。"
+                    ? "托管配置已更新（内容指纹已变化，将热下发到运行中的隧道）。"
                         + (snapshotTaken
                             ? "更新前已留快照，可在该配置的"
                                 + "版本快照里恢复旧版。"
@@ -1405,7 +1485,7 @@ final class AppState: ObservableObject {
             + "（节点 \(profile.proxies.count)"
             + "，策略组 \(profile.groups.count)"
             + "，规则 \(profile.rules.count)"
-            + "；运行中的隧道需重启连接生效）")
+            + "；将热下发到运行中的隧道）")
     }
 
     /// 占位判定带长度守卫：占位文本是百字节级起始/
@@ -1447,8 +1527,16 @@ final class AppState: ObservableObject {
                 members: $0.members,
                 defaultPolicy: $0.conditions["default"])
         }
-        if widgetGroups != lastWidgetGroups {
-            lastWidgetGroups = widgetGroups
+        var widgetHasher = Hasher()
+        for group in widgetGroups {
+            widgetHasher.combine(group.name)
+            widgetHasher.combine(group.kind)
+            widgetHasher.combine(group.members)
+            widgetHasher.combine(group.defaultPolicy)
+        }
+        let widgetFingerprint = widgetHasher.finalize()
+        if widgetFingerprint != lastWidgetGroupsFingerprint {
+            lastWidgetGroupsFingerprint = widgetFingerprint
             if WidgetSnapshotStore.saveGroups(widgetGroups) {
                 WidgetCenter.shared.reloadAllTimelines()
             }
@@ -1950,8 +2038,16 @@ final class AppState: ObservableObject {
             return message
         }
         // 新文本的错误集 = 旧错误集减去已修复项，供下次编辑备忘。
-        lastValidatedText = newText
-        lastValidatedErrors = remaining
+        // 大配置不常驻整份备忘文本（编辑后旧文本
+        // 会被备忘钉住不释放）：超限只留错误集，
+        // 下次编辑重解析旧文本，功能不变。
+        if newText.utf8.count <= 1_000_000 {
+            lastValidatedText = newText
+            lastValidatedErrors = remaining
+        } else {
+            lastValidatedText = nil
+            lastValidatedErrors = []
+        }
         recordSnapshot(label: action)
         profileText = newText
         log("\(action)（已保存，运行中的隧道热重载）")

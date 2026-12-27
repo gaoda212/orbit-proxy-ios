@@ -64,10 +64,10 @@ public enum SharedConfig {
     /// 兜底模式受限项（App/Tunnel 两侧日志共用同一份
     /// 说法，避免各写一份互相矛盾）。
     public static let fallbackLimitations =
-        "受限项：运行中改配置文本需断开重连才生效"
-        + "（无共享存储热重载）；切策略组/切出站模式"
-        + "经 provider message 热下发，下发失败时首页"
-        + "会提示需重连；隧道日志与"
+        "运行中改配置文本/切策略组/切出站模式经 "
+        + "provider message 下发完整启动包热生效"
+        + "（隧道回 ack 确认，失败或启动期组件变更"
+        + "时首页提示需重连）；受限项：隧道日志与"
         + "流量记录仅内存缓冲、经 provider message "
         + "回拉，隧道进程被杀后未回拉的部分丢失；"
         + "小组件/Live Activity 流量、分享扩展导入、"
@@ -80,6 +80,47 @@ public enum SharedConfig {
     private static let bootstrapLock = NSLock()
     private static var bootstrapOverride:
         TunnelBootstrapPayload?
+    /// 隧道已应用的配置 revision（启动包/热下发包
+    /// 携带，见 configRevision）：旧包（revision 更
+    /// 小）一律拒绝，防迟到/重发的旧快照覆盖新快照。
+    private static var appliedRevision: Int64 = 0
+    /// 已应用包的内容指纹（同 revision 不同内容 =
+    /// revision 计数被重置/回滚，判冲突让 App 跳号
+    /// 重发，不静默当重复包吞掉）。
+    private static var appliedFingerprint: Int?
+    /// 上次 App 下发包的字段基线（未合并隧道本地
+    /// 改动前）：隧道内脚本/LocalAPI 改选择/模式后
+    /// 与基线比对得出本地改动，App 下一包未改同一
+    /// 字段时保留隧道改动、改了同一字段时以 App
+    /// 为准（三方合并，见 claimHotBootstrapPayload）。
+    private struct BootstrapBase {
+        var selections: [String: String]
+        var explicitSelections: Set<String>
+        var outboundMode: String
+        var globalPolicy: String?
+        var featureFlags: [String: Bool]
+    }
+    private static var bootstrapBase: BootstrapBase?
+
+    private static func baseSnapshot(
+        of payload: TunnelBootstrapPayload
+    ) -> BootstrapBase {
+        BootstrapBase(
+            selections: payload.selections,
+            explicitSelections: Set(
+                payload.explicitSelections ?? []),
+            outboundMode: payload.outboundMode,
+            globalPolicy: payload.globalPolicy,
+            featureFlags: payload.featureFlags)
+    }
+
+    /// Tunnel 已应用的配置 revision（App 进程恒 0，
+    /// 只在隧道进程有意义）。
+    public static var appliedBootstrapRevision: Int64 {
+        bootstrapLock.lock()
+        defer { bootstrapLock.unlock() }
+        return appliedRevision
+    }
 
     /// Tunnel 启动时装入 providerConfiguration 里的
     /// 启动包（App 进程一般不调用）。
@@ -88,6 +129,11 @@ public enum SharedConfig {
         bootstrapLock.lock()
         bootstrapOverride = payload
         bootstrapBackupInUse = false
+        appliedRevision = payload?.revision ?? 0
+        appliedFingerprint = payload.map {
+            fingerprint(of: $0)
+        }
+        bootstrapBase = payload.map { baseSnapshot(of: $0) }
         bootstrapLock.unlock()
     }
 
@@ -142,8 +188,10 @@ public enum SharedConfig {
 
     /// 隧道引擎已建好后释放启动包里的配置文本
     /// （可达 MB 级，与解析后的 Profile 双份驻留）：
-    /// 其余小项保留。释放后热重载在兜底模式本就
-    /// 不生效（明示重连）；容器可用但共享为空时
+    /// 其余小项与已应用 revision/指纹保留。运行中
+    /// 改配置靠 provider message 全量热下发新包
+    /// （见 claimHotBootstrapPayload），不依赖这份
+    /// 已释放的文本；容器可用但共享为空时
     /// reloadProfile 见空文本保留当前引擎不重载。
     public static func releaseBootstrapProfileText() {
         bootstrapLock.lock()
@@ -155,31 +203,164 @@ public enum SharedConfig {
         bootstrapLock.unlock()
     }
 
-    /// 兜底模式运行中变更通知（进程内
-    /// NotificationCenter，主 App 内）：selections/
-    /// 出站模式/global 目标变更时发出，VPNManager
-    /// 据此经 provider message 下发运行中的隧道
-    /// （无 App Group 时共享存储与 Darwin 通知都
-    /// 送不到新值，旧版只能断开重连且界面不提示，
-    /// 用户切了节点以为生效、实际没切）。
+    /// 运行中变更通知（进程内 NotificationCenter，
+    /// 主 App 内）：配置文本/模块/覆盖层/selections/
+    /// 出站模式/global/功能开关等任一启动包字段
+    /// 变更时发出，VPNManager 据此经 provider
+    /// message 下发完整启动包给运行中的隧道并等
+    /// ack。无条件发（不只兜底）：容器可能不对称
+    /// （主 App 可用、隧道不可用），此时共享存储与
+    /// Darwin 通知都送不到新值；容器真共享时下发
+    /// 与热重载同值，revision 对齐后隧道判重复包
+    /// 不重复应用。
     public static let runtimeUpdateRequestedNotification =
         Notification.Name(
             "com.example.orbit.runtimeUpdateRequested")
 
-    /// 兜底模式下通知主 App 下发运行中变更；
-    /// 容器可用时共享存储 + Darwin 热重载已够，
-    /// 不发（隧道进程内发也无观察者，无害）。
-    static func postRuntimeUpdateIfFallback() {
-        guard !isContainerAvailable else { return }
+    /// 当前进程是否为扩展（Tunnel/Widget/Share）：
+    /// 配置 revision 只由主 App 进程递增——隧道内
+    /// 脚本/LocalAPI 的改动走本地改动合并（见
+    /// noteTunnelLocalChange），不进 App 的 revision
+    /// 计数，否则两进程各数各的、旧包判定失效。
+    static var isExtensionProcess: Bool {
+        Bundle.main.bundleURL.pathExtension == "appex"
+    }
+
+    // MARK: - 配置 revision（三份快照对齐）
+    //
+    // App 内存（AppState）→ SharedConfig 存储 →
+    // 隧道（启动包覆盖层 + 引擎）三份快照靠同一
+    // revision 对齐：主 App 每次改启动包字段时
+    // revision+1 并持久化在本进程 suite（App 重启
+    // 不回退）；启动包（providerConfiguration）与
+    // 热下发包都携带 revision；隧道只应用更大
+    // revision，同 revision 同内容判重复、同
+    // revision 不同内容判冲突、更小判过期，App
+    // 据 ack 跳号重发。按需连接被系统拉起时隧道
+    // 用的是上次保存的旧 revision 快照，App 打开/
+    // 连上后对账发现 revision 不一致即全量下发。
+
+    private static let configRevisionKey =
+        "orbit.configRevision"
+    private static let revisionLock = NSLock()
+
+    /// 主 App 当前配置 revision（隧道进程读到的是
+    /// 自己 suite 的隔离副本，无意义，勿用）。
+    public static func currentConfigRevision() -> Int64 {
+        revisionLock.lock()
+        defer { revisionLock.unlock() }
+        return (defaults?.object(
+            forKey: configRevisionKey) as? NSNumber)?
+            .int64Value ?? 0
+    }
+
+    /// 配置已变更：revision+1 持久化并通知
+    /// VPNManager 下发。扩展进程不递增不通知
+    /// （隧道本地改动另走合并路径）。
+    @discardableResult
+    static func noteConfigChanged() -> Int64 {
+        guard !isExtensionProcess else {
+            return currentConfigRevision()
+        }
+        revisionLock.lock()
+        let next = ((defaults?.object(
+            forKey: configRevisionKey) as? NSNumber)?
+            .int64Value ?? 0) + 1
+        defaults?.set(NSNumber(value: next),
+                      forKey: configRevisionKey)
+        revisionLock.unlock()
         NotificationCenter.default.post(
             name: runtimeUpdateRequestedNotification,
             object: nil)
+        return next
     }
 
-    /// 组装当前运行中变更包（主 App 侧读自己的
-    /// suite 副本：兜底时 App 的写入在本进程可见，
-    /// 隧道那份是隔离副本，故必须经 provider
-    /// message 送过去）。
+    /// 把 revision 跳到至少 target（隧道 ack 报告
+    /// 已应用更高 revision、或同 revision 内容冲突
+    /// 时，App 跳号后重发当前配置自愈；不发通知，
+    /// 调用方直接重推）。
+    @discardableResult
+    public static func advanceConfigRevision(
+        toAtLeast target: Int64
+    ) -> Int64 {
+        revisionLock.lock()
+        defer { revisionLock.unlock() }
+        let current = (defaults?.object(
+            forKey: configRevisionKey) as? NSNumber)?
+            .int64Value ?? 0
+        guard target > current else { return current }
+        defaults?.set(NSNumber(value: target),
+                      forKey: configRevisionKey)
+        return target
+    }
+
+    /// 启动包字段内容指纹（不含 revision/savedAt/
+    /// 订阅节点）：App 侧判「与上次 ack 是否同
+    /// 内容」、隧道侧判同 revision 是否同内容。
+    /// Hasher 种子每进程随机，只在同进程内比对，
+    /// 绝不跨进程传指纹比对。
+    public static func fingerprint(
+        of payload: TunnelBootstrapPayload
+    ) -> Int {
+        var hasher = Hasher()
+        hasher.combine(payload.profileText)
+        for group in payload.selections.keys.sorted() {
+            hasher.combine(group)
+            hasher.combine(payload.selections[group])
+        }
+        for group in (payload.explicitSelections ?? [])
+            .sorted() {
+            hasher.combine(group)
+        }
+        hasher.combine(payload.outboundMode)
+        hasher.combine(normalizedGlobalPolicy(
+            payload.globalPolicy))
+        hasher.combine(payload.latencyModeRaw)
+        for name in TunnelBootstrapPayload.featureNames {
+            hasher.combine(name)
+            hasher.combine(payload.featureFlags[name] ?? true)
+        }
+        for rule in payload.temporaryRules {
+            hasher.combine(rule.raw)
+            hasher.combine(
+                rule.expiresAt?.timeIntervalSince1970)
+            hasher.combine(rule.clearOnDisconnect)
+        }
+        return hasher.finalize()
+    }
+
+    /// 主 App 当前生效配置指纹（轻量版，不组装
+    /// 订阅节点）：字段口径与 fingerprint(of:) 一致，
+    /// 同进程内可直接比对。
+    public static func currentConfigFingerprint() -> Int {
+        var flags: [String: Bool] = [:]
+        for name in TunnelBootstrapPayload.featureNames {
+            flags[name] = featureEnabled(name)
+        }
+        return fingerprint(of: TunnelBootstrapPayload(
+            profileText: effectiveProfileText(),
+            selections: loadSelections(),
+            outboundMode: outboundMode(),
+            globalPolicy: globalPolicy(),
+            latencyModeRaw: latencyMode().rawValue,
+            featureFlags: flags,
+            temporaryRules: TemporaryRuleStore.load(),
+            explicitSelections: Array(
+                loadExplicitSelectionGroups()).sorted(),
+            savedAt: 0))
+    }
+
+    static func normalizedGlobalPolicy(
+        _ policy: String?
+    ) -> String? {
+        let trimmed = policy?.trimmingCharacters(
+            in: .whitespaces)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    /// 组装当前运行中变更小包（旧通道兼容：新版
+    /// App 改下发完整启动包，此包只供旧版隧道/
+    /// 单测；携带 revision 供隧道判过期）。
     public static func currentRuntimeUpdate()
         -> TunnelRuntimeUpdate {
         TunnelRuntimeUpdate(
@@ -187,28 +368,186 @@ public enum SharedConfig {
             explicitSelections: Array(
                 loadExplicitSelectionGroups()).sorted(),
             outboundMode: outboundMode(),
-            globalPolicy: globalPolicy())
+            globalPolicy: globalPolicy(),
+            revision: currentConfigRevision())
     }
 
-    /// Tunnel 侧应用运行中变更包到启动包覆盖层
+    /// Tunnel 侧应用运行中变更小包到启动包覆盖层
     /// （后续 loadSelections/outboundMode 等读取
-    /// 与引擎同源）；返回净化后的包供引擎应用。
+    /// 与引擎同源）；revision 过期时拒绝（accepted
+    /// =false，引擎不要应用）。返回净化后的包。
     @discardableResult
     public static func applyRuntimeUpdate(
         _ update: TunnelRuntimeUpdate
-    ) -> TunnelRuntimeUpdate {
+    ) -> (update: TunnelRuntimeUpdate, accepted: Bool) {
         let clean = update.sanitized()
         bootstrapLock.lock()
+        defer { bootstrapLock.unlock() }
+        if let revision = clean.revision,
+           revision < appliedRevision {
+            return (clean, false)
+        }
         if var payload = bootstrapOverride {
             payload.selections = clean.selections
             payload.explicitSelections =
                 clean.explicitSelections
             payload.outboundMode = clean.outboundMode
             payload.globalPolicy = clean.globalPolicy
+            if let revision = clean.revision {
+                payload.revision = revision
+                appliedRevision = max(
+                    appliedRevision, revision)
+            }
+            bootstrapOverride = payload
+            // 小包字段即新基线（隧道本地改动已被
+            // App 权威值覆盖，见三方合并注释）。
+            if var base = bootstrapBase {
+                base.selections = clean.selections
+                base.explicitSelections = Set(
+                    clean.explicitSelections)
+                base.outboundMode = clean.outboundMode
+                base.globalPolicy = clean.globalPolicy
+                bootstrapBase = base
+            }
+        }
+        return (clean, true)
+    }
+
+    /// 热下发完整启动包的判定结果（隧道侧）。
+    public enum HotBootstrapOutcome {
+        /// 已装为覆盖层并推进 appliedRevision，
+        /// 关联值是合并隧道本地改动后的生效包，
+        /// 调用方据此热应用引擎。
+        case applied(TunnelBootstrapPayload)
+        /// 同 revision 同内容（重试/重复下发）：
+        /// 引擎已是这份配置，直接 ack 不重复应用。
+        case duplicate(revision: Int64)
+        /// 旧包迟到：已应用更新的 revision，拒绝。
+        case stale(appliedRevision: Int64)
+        /// 同 revision 不同内容（App revision 计数
+        /// 被重置/回滚）：拒绝，App 跳号重发。
+        case conflict(appliedRevision: Int64)
+    }
+
+    /// 隧道侧认领一份热下发完整启动包：净化 →
+    /// revision 判定 → 与隧道本地改动三方合并 →
+    /// 装为覆盖层并推进已应用 revision/指纹/基线。
+    /// 只做状态认领，不碰引擎（引擎热应用由
+    /// PacketTunnelProvider 在串行队列里随后做；
+    /// 认领后引擎应用失败由 ack 的 needsReconnect
+    /// 明示，不回滚 revision，避免重试被判重复）。
+    public static func claimHotBootstrapPayload(
+        _ incomingRaw: TunnelBootstrapPayload
+    ) -> HotBootstrapOutcome {
+        let incoming = incomingRaw.sanitizedForHotApply()
+        let incomingFingerprint = fingerprint(of: incoming)
+        // 容器可用但共享为空（不对称）时覆盖层须
+        // 继续作数据源；先在锁外读 defaults。
+        let sharedEmpty =
+            defaults?.object(forKey: profileKey) == nil
+            && defaults?.object(forKey: profileLibraryKey)
+                == nil
+        bootstrapLock.lock()
+        defer { bootstrapLock.unlock() }
+        let revision = incoming.revision
+            ?? (appliedRevision + 1)
+        if revision < appliedRevision {
+            return .stale(appliedRevision: appliedRevision)
+        }
+        if revision == appliedRevision,
+           bootstrapOverride != nil {
+            return incomingFingerprint == appliedFingerprint
+                ? .duplicate(revision: revision)
+                : .conflict(appliedRevision: appliedRevision)
+        }
+        var effective = incoming
+        effective.revision = revision
+        // 三方合并：base=上次 App 包，effective 现值
+        // =隧道当前生效（含脚本/LocalAPI 本地改动），
+        // incoming=App 新包。App 未改的字段保留隧道
+        // 本地改动，App 改了的字段以 App 为准。
+        if let base = bootstrapBase,
+           let current = bootstrapOverride {
+            var selections = incoming.selections
+            for group in Set(base.selections.keys)
+                .union(current.selections.keys)
+            where current.selections[group]
+                != base.selections[group]
+                && incoming.selections[group]
+                    == base.selections[group] {
+                selections[group] =
+                    current.selections[group]
+            }
+            effective.selections = selections
+            var explicit = Set(
+                incoming.explicitSelections ?? [])
+            let baseExplicit = base.explicitSelections
+            let currentExplicit = Set(
+                current.explicitSelections ?? [])
+            for group in currentExplicit
+                .subtracting(baseExplicit)
+            where !explicit.contains(group) {
+                explicit.insert(group)
+            }
+            for group in baseExplicit
+                .subtracting(currentExplicit)
+            where explicit.contains(group) {
+                explicit.remove(group)
+            }
+            effective.explicitSelections =
+                Array(explicit).sorted()
+            if current.outboundMode != base.outboundMode,
+               incoming.outboundMode == base.outboundMode {
+                effective.outboundMode = current.outboundMode
+            }
+            if normalizedGlobalPolicy(current.globalPolicy)
+                != normalizedGlobalPolicy(base.globalPolicy),
+               normalizedGlobalPolicy(incoming.globalPolicy)
+                == normalizedGlobalPolicy(base.globalPolicy) {
+                effective.globalPolicy = current.globalPolicy
+            }
+            var flags = incoming.featureFlags
+            for name in TunnelBootstrapPayload.featureNames {
+                let baseValue = base.featureFlags[name] ?? true
+                let currentValue =
+                    current.featureFlags[name] ?? true
+                let incomingValue =
+                    incoming.featureFlags[name] ?? true
+                if currentValue != baseValue,
+                   incomingValue == baseValue {
+                    flags[name] = currentValue
+                }
+            }
+            effective.featureFlags = flags
+        }
+        bootstrapOverride = effective
+        if sharedEmpty || !isContainerAvailable {
+            bootstrapBackupInUse = true
+        }
+        appliedRevision = revision
+        // 指纹记 App 原包（未合并本地改动）：同包
+        // 重发判重复，本地改动不影响判定。
+        appliedFingerprint = incomingFingerprint
+        bootstrapBase = baseSnapshot(of: incoming)
+        return .applied(effective)
+    }
+
+    /// 隧道内本地改动（脚本 $surge.setSelectGroup-
+    /// Policy/setOutboundMode、LocalAPI 选择/模式/
+    /// 开关）：同步进启动包覆盖层，使 load* 读取、
+    /// 引擎与覆盖层三处同源；基线不动，App 下一包
+    /// 三方合并时据此保留未被 App 改动的字段。
+    /// 主 App 进程不走此路（改动走 revision 下发）。
+    static func noteTunnelLocalChange(
+        _ mutate: (inout TunnelBootstrapPayload) -> Void
+    ) {
+        guard isExtensionProcess else { return }
+        bootstrapLock.lock()
+        if var payload = bootstrapOverride {
+            mutate(&payload)
             bootstrapOverride = payload
         }
         bootstrapLock.unlock()
-        return clean
     }
 
     private static let profileKey = "profileText"
@@ -232,28 +571,77 @@ public enum SharedConfig {
 
     // MARK: - 敏感数据加密落盘（见文件头说明）
 
+    /// 同内容保存守卫：App 启动载入会把读到的配置
+    /// 原样写回（profileText didSet 等），同内容不
+    /// 递增 revision、不触发全量下发。FNV-1a 哈希
+    /// + 长度存 defaults 比对（跨进程稳定）；哈希
+    /// 碰撞漏判的极小概率由 VPNManager 指纹对账
+    /// 兜底（指纹不一致会跳号下发）。
+    private static func savedDataHash(_ data: Data) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        return "\(hash):\(data.count)"
+    }
+
+    static func isUnchangedSavedData(
+        _ data: Data, forKey key: String
+    ) -> Bool {
+        guard !isExtensionProcess,
+              defaults?.object(forKey: key) != nil
+        else { return false }
+        return defaults?.string(
+            forKey: "orbit.savedHash.\(key)")
+            == savedDataHash(data)
+    }
+
+    static func recordSavedDataHash(
+        _ data: Data, forKey key: String
+    ) {
+        guard !isExtensionProcess else { return }
+        defaults?.set(savedDataHash(data),
+                      forKey: "orbit.savedHash.\(key)")
+    }
+
     /// 加密写入；密钥永久不可用时执行 plaintextFallback
     /// 按旧格式存；暂不可用（未首次解锁）时本次不写、
     /// 保留原数据并记日志。返回是否已落盘。
+    /// 覆盖层（orbit.overrideLayer）在此挂 revision
+    /// 递增：OverrideStore 在本文件外、保存入口只
+    /// 有这一条写路径，覆盖层是生效配置的一部分，
+    /// 改了必须下发隧道（此前改覆盖层隧道无感知）。
     @discardableResult
     static func writeSensitive(
         _ plain: Data, forKey key: String,
         plaintextFallback: () -> Void
     ) -> Bool {
+        let isOverrideLayer = key == "orbit.overrideLayer"
+        if isOverrideLayer,
+           isUnchangedSavedData(plain, forKey: key) {
+            return true
+        }
+        let written: Bool
         switch OrbitSecureStore.seal(plain) {
         case .sealed(let sealed):
             defaults?.set(sealed, forKey: key)
-            return true
+            written = true
         case .plaintextFallback:
             plaintextFallback()
-            return true
+            written = true
         case .deferWrite:
             OrbitLog.warnOnce(
                 "secure-defer-\(key)", .system,
                 "数据密钥暂不可用（设备未首次解锁？），"
                 + "本次未写入 \(key)，保留原数据")
-            return false
+            written = false
         }
+        if written, isOverrideLayer {
+            recordSavedDataHash(plain, forKey: key)
+            noteConfigChanged()
+        }
+        return written
     }
 
     /// 读取敏感 Data 并报告结果（见
@@ -588,8 +976,20 @@ public enum SharedConfig {
     public static func saveProfileText(_ text: String) {
         // 配置文本含节点密码与订阅链接，加密落盘；
         // 旧明文格式为 String，加密后为 Data。
-        writeSensitive(Data(text.utf8), forKey: profileKey) {
+        let data = Data(text.utf8)
+        if isUnchangedSavedData(data, forKey: profileKey) {
+            return
+        }
+        let written = writeSensitive(
+            data, forKey: profileKey) {
             defaults?.set(text, forKey: profileKey)
+        }
+        if written {
+            recordSavedDataHash(data, forKey: profileKey)
+            // 主 App 改配置：revision+1 并通知
+            // VPNManager 全量热下发（扩展进程内
+            // noteConfigChanged 自动跳过）。
+            noteConfigChanged()
         }
         postProfileChangedNotification()
     }
@@ -681,9 +1081,20 @@ public enum SharedConfig {
                 + "大配置文本后重试")
             return false
         }
-        return writeSensitive(data, forKey: profileLibraryKey) {
+        if isUnchangedSavedData(
+            data, forKey: profileLibraryKey) {
+            return true
+        }
+        let written = writeSensitive(
+            data, forKey: profileLibraryKey) {
             defaults?.set(data, forKey: profileLibraryKey)
         }
+        if written {
+            recordSavedDataHash(
+                data, forKey: profileLibraryKey)
+            noteConfigChanged()
+        }
+        return written
     }
     public static func loadProfileLibraryWithOutcome()
         -> (library: ProfileLibrary?,
@@ -742,10 +1153,20 @@ public enum SharedConfig {
                 + "其余 \(capped.count - encoded.kept) 个"
                 + "未保存；请删减大模块后重试")
         }
-        return writeSensitive(
+        if isUnchangedSavedData(
+            encoded.data, forKey: modulesKey) {
+            return true
+        }
+        let written = writeSensitive(
             encoded.data, forKey: modulesKey) {
             defaults?.set(encoded.data, forKey: modulesKey)
         }
+        if written {
+            recordSavedDataHash(
+                encoded.data, forKey: modulesKey)
+            noteConfigChanged()
+        }
+        return written
     }
     public static func loadModulesWithOutcome()
         -> (modules: [InstalledModule],
@@ -1192,9 +1613,14 @@ public enum SharedConfig {
     }
 
     public static func saveSelections(_ selections: [String: String]) {
+        let changed = loadSelections() != selections
         defaults?.set(selections, forKey: selectionsKey)
+        // 隧道内脚本/LocalAPI 改选择：同步覆盖层
+        // （三方合并保留，见 noteTunnelLocalChange）；
+        // 主 App 改选择：revision+1 全量热下发。
+        noteTunnelLocalChange { $0.selections = selections }
         postProfileChangedNotification()
-        postRuntimeUpdateIfFallback()
+        if changed { noteConfigChanged() }
     }
     public static func loadSelections() -> [String: String] {
         if let payload = activeBootstrapPayload {
@@ -1233,9 +1659,13 @@ public enum SharedConfig {
     public static func saveExplicitSelectionGroups(
         _ groups: Set<String>
     ) {
+        let changed = loadExplicitSelectionGroups() != groups
         defaults?.set(Array(groups).sorted(),
                       forKey: explicitSelectionsKey)
-        postRuntimeUpdateIfFallback()
+        noteTunnelLocalChange {
+            $0.explicitSelections = Array(groups).sorted()
+        }
+        if changed { noteConfigChanged() }
     }
 
     public static func markSelectionExplicit(group: String) {
@@ -1269,7 +1699,12 @@ public enum SharedConfig {
             ?? .tcp
     }
     public static func saveLatencyMode(_ mode: LatencyMode) {
+        let changed = latencyMode() != mode
         defaults?.set(mode.rawValue, forKey: latencyModeKey)
+        noteTunnelLocalChange {
+            $0.latencyModeRaw = mode.rawValue
+        }
+        if changed { noteConfigChanged() }
     }
 
     /// 按需连接（On Demand）期望开关；实际规则由 VPNManager 写入系统。
@@ -1319,19 +1754,23 @@ public enum SharedConfig {
         return (value?.isEmpty == false) ? value : nil
     }
     public static func saveGlobalPolicy(_ policy: String?) {
-        if let policy, !policy.isEmpty {
-            defaults?.set(policy, forKey: globalPolicyKey)
+        let normalized = normalizedGlobalPolicy(policy)
+        let changed = globalPolicy() != normalized
+        if let normalized {
+            defaults?.set(normalized, forKey: globalPolicyKey)
         } else {
             defaults?.removeObject(forKey: globalPolicyKey)
         }
-        postRuntimeUpdateIfFallback()
+        noteTunnelLocalChange { $0.globalPolicy = normalized }
+        if changed { noteConfigChanged() }
     }
 
     public static func saveOutboundMode(_ mode: String) {
         let changed = outboundMode() != mode
         defaults?.set(mode, forKey: outboundModeKey)
+        noteTunnelLocalChange { $0.outboundMode = mode }
         if changed {
-            postRuntimeUpdateIfFallback()
+            noteConfigChanged()
             CFNotificationCenterPostNotification(
                 CFNotificationCenterGetDarwinNotifyCenter(),
                 CFNotificationName(
@@ -1377,7 +1816,12 @@ public enum SharedConfig {
 
     public static func saveFeature(_ feature: String,
                                    enabled: Bool) {
+        let changed = featureEnabled(feature) != enabled
         defaults?.set(enabled, forKey: "orbit.feature.\(feature)")
+        noteTunnelLocalChange {
+            $0.featureFlags[feature] = enabled
+        }
+        if changed { noteConfigChanged() }
     }
 
     // MARK: - 待导入队列（ShareExtension 写，主 App 打开时消费）
@@ -1747,27 +2191,33 @@ public enum SharedConfig {
 /// 与共享存储的加密落盘不同，此为兜底通道的
 /// 已知取舍；日志只记字节数、绝不记内容。
 
-/// 兜底模式运行中变更包：主 App 经 provider
-/// message 下发给运行中的隧道（切策略组/切
-/// 出站模式/global 目标热生效，免断开重连）。
-/// 只带选择类小项，配置文本变更仍需重连
-/// （启动包通道）。隧道侧 sanitized() 净化后
-/// 才应用，防异常包撑爆扩展内存。
+/// 运行中变更小包（旧通道兼容）：新版 App 改经
+/// provider message 下发完整启动包
+/// （TunnelBootstrapPayload.hotMessagePrefix），
+/// 配置文本/切节点/切模式一并热生效免重连；此
+/// 小包只供旧版隧道与单测，隧道侧仍接受但按
+/// revision 判过期。sanitized() 净化后才应用，
+/// 防异常包撑爆扩展内存。
 public struct TunnelRuntimeUpdate: Codable, Sendable,
     Equatable {
     public var selections: [String: String]
     public var explicitSelections: [String]
     public var outboundMode: String
     public var globalPolicy: String?
+    /// 配置 revision（旧包无此字段，解码为 nil，
+    /// 隧道不判过期直接应用）。
+    public var revision: Int64? = nil
 
     public init(selections: [String: String],
                 explicitSelections: [String],
                 outboundMode: String,
-                globalPolicy: String?) {
+                globalPolicy: String?,
+                revision: Int64? = nil) {
         self.selections = selections
         self.explicitSelections = explicitSelections
         self.outboundMode = outboundMode
         self.globalPolicy = globalPolicy
+        self.revision = revision
     }
 
     /// provider message 前缀（与 logs/traffic/
@@ -1819,7 +2269,57 @@ public struct TunnelRuntimeUpdate: Codable, Sendable,
             selections: selections,
             explicitSelections: explicit,
             outboundMode: mode,
-            globalPolicy: globalPolicy.flatMap(clean))
+            globalPolicy: globalPolicy.flatMap(clean),
+            revision: revision)
+    }
+}
+
+/// 热下发 ack：隧道应用完整启动包后经 provider
+/// message 回执，主 App 据此清 pendingReconnect
+/// （或明示仍需重连/跳号重发）。status：
+/// applied 已热应用 / duplicate 同包重复 /
+/// stale 旧包被拒 / conflict 同 revision 内容
+/// 冲突 / rejected 包无效被拒。
+public struct TunnelConfigAck: Codable, Sendable,
+    Equatable {
+    public var revision: Int64
+    public var appliedRevision: Int64
+    public var status: String
+    /// 引擎已应用但启动期组件（网络设置/监听）
+    /// 未能热应用，仍需断开重连才完全生效。
+    public var needsReconnect: Bool
+    public var message: String?
+
+    public init(revision: Int64, appliedRevision: Int64,
+                status: String, needsReconnect: Bool,
+                message: String? = nil) {
+        self.revision = revision
+        self.appliedRevision = appliedRevision
+        self.status = status
+        self.needsReconnect = needsReconnect
+        self.message = message
+    }
+
+    public static let messagePrefix = "config-ack:"
+
+    public func encodedData() -> Data? {
+        guard let json = try? JSONEncoder().encode(self)
+        else { return nil }
+        return Data(Self.messagePrefix.utf8) + json
+    }
+
+    public static func parse(
+        messageData: Data?
+    ) -> TunnelConfigAck? {
+        guard let messageData else { return nil }
+        let prefix = Data(messagePrefix.utf8)
+        guard messageData.count > prefix.count,
+              messageData.count <= 65_536,
+              messageData.prefix(prefix.count) == prefix
+        else { return nil }
+        return try? JSONDecoder().decode(
+            TunnelConfigAck.self,
+            from: messageData.dropFirst(prefix.count))
     }
 }
 
@@ -1842,6 +2342,93 @@ public struct TunnelBootstrapPayload: Codable, Sendable {
         [String: [ProxyNode]]? = nil
     /// 保存时刻（Unix 秒）：日志核对快照新旧用。
     public var savedAt: Double
+    /// 配置 revision（主 App 递增，见 SharedConfig
+    /// revision 段）：启动包与热下发包同口径，隧道
+    /// 据此拒旧包。旧版启动包无此字段，解码为 nil
+    /// （隧道按 0 处理，首个热下发包即覆盖）。
+    public var revision: Int64? = nil
+
+    /// provider message 热下发前缀（与 logs/traffic/
+    /// dns/reload 纯文本及 runtime-update 小包区分）。
+    public static let hotMessagePrefix = "config-push:"
+
+    /// 组装热下发消息：编码超上限时先部分裁剪订阅
+    /// 节点（encodedDataWithinLimit），仍超限返回
+    /// nil 由调用方明示需重连/精简配置，不发半包。
+    public func hotProviderMessageData()
+        -> (data: Data, droppedSubscriptionNodes: Bool)? {
+        let encoded = encodedDataWithinLimit()
+        guard !encoded.data.isEmpty,
+              encoded.data.count <= Self.maxEncodedBytes
+        else { return nil }
+        return (Data(Self.hotMessagePrefix.utf8)
+            + encoded.data,
+            encoded.droppedSubscriptionNodes)
+    }
+
+    /// 解析热下发消息；前缀不符/超限/版本不识/
+    /// 损坏返回 nil（隧道回 rejected ack）。
+    public static func parseHotMessage(
+        _ messageData: Data
+    ) -> TunnelBootstrapPayload? {
+        let prefix = Data(hotMessagePrefix.utf8)
+        guard messageData.count > prefix.count,
+              messageData.count
+                <= maxEncodedBytes + prefix.count,
+              messageData.prefix(prefix.count) == prefix,
+              let payload = try? JSONDecoder().decode(
+                  TunnelBootstrapPayload.self,
+                  from: messageData.dropFirst(prefix.count)),
+              payload.version == 1
+        else { return nil }
+        return payload
+    }
+
+    /// 热应用前净化：选择/模式/global 复用小包
+    /// 净化口径；功能开关只认已知四项；测速模式
+    /// 只认 tcp/http；临时规则条数与单条长度有界；
+    /// 订阅节点总数公平截断。配置文本不裁（裁了
+    /// 隧道无从运行，超限已在消息层拦截）。
+    public func sanitizedForHotApply()
+        -> TunnelBootstrapPayload {
+        let small = TunnelRuntimeUpdate(
+            selections: selections,
+            explicitSelections: explicitSelections ?? [],
+            outboundMode: outboundMode,
+            globalPolicy: globalPolicy,
+            revision: revision).sanitized()
+        var clean = self
+        clean.selections = small.selections
+        clean.explicitSelections = small.explicitSelections
+        clean.outboundMode = small.outboundMode
+        clean.globalPolicy = small.globalPolicy
+        clean.latencyModeRaw = ["tcp", "http"]
+            .contains(latencyModeRaw)
+            ? latencyModeRaw : "tcp"
+        var flags: [String: Bool] = [:]
+        for name in Self.featureNames {
+            if let enabled = featureFlags[name] {
+                flags[name] = enabled
+            }
+        }
+        clean.featureFlags = flags
+        clean.temporaryRules = Array(
+            temporaryRules.prefix(500).filter {
+                !$0.raw.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty
+                    && $0.raw.count <= 1_024
+            })
+        if let nodesByPath = subscriptionNodesByPath {
+            let capped = Self.fairlyCappedNodes(
+                nodesByPath, limit: Self.maxSubscriptionNodes)
+            clean.subscriptionNodesByPath =
+                capped.isEmpty ? nil : capped
+        }
+        if !clean.savedAt.isFinite {
+            clean.savedAt = 0
+        }
+        return clean
+    }
 
     /// providerConfiguration 字典键。
     public static let providerConfigurationKey =
@@ -1956,7 +2543,11 @@ public struct TunnelBootstrapPayload: Codable, Sendable {
                 .sorted(),
             subscriptionNodesByPath: nodesByPath.isEmpty
                 ? nil : nodesByPath,
-            savedAt: Date().timeIntervalSince1970)
+            savedAt: Date().timeIntervalSince1970,
+            // revision 只由主 App 计数；扩展进程组装
+            // 时不带（避免隧道 suite 的隔离计数冒充）。
+            revision: SharedConfig.isExtensionProcess
+                ? nil : SharedConfig.currentConfigRevision())
     }
 
     /// 编码且不超上限：带订阅节点超限时部分裁剪

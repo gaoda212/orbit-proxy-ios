@@ -32,6 +32,11 @@ struct ContentView: View {
     @State private var visitedSections: Set<Section> = [.home]
     /// 上一个选中的 Tab（visitedSections 的第二名额）。
     @State private var lastSection: Section = .home
+    /// 上一页闲置释放代次：切 Tab 后 90 秒没再
+    /// 切换就释放上一页层级（快速来回仍保滚动
+    /// 位置，久停一页时基线只留当前页——68MB
+    /// 基线里第二页层级+派生缓存占一份）。
+    @State private var previousReleaseGeneration = 0
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
     /// 键盘弹出时收起药丸底栏并释放底部预留，
     /// 不遮编辑器/输入框（见 tabView）。
@@ -92,11 +97,26 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            if sizeClass == .regular {
+            if !state.isBootstrapped {
+                // 两段式启动第一段：首帧只出真实 UI
+                // 骨架（背景/标题/卡片位/药丸位），
+                // 不构建任何 Tab 页、不读解析结果；
+                // 配置载入+全量解析在骨架帧后分批
+                // 做（AppState.bootstrapIfNeeded），
+                // 完成才揭示真实界面。旧版 AppState
+                // init 同步做完重活才出第一帧，大
+                // 配置下长时间黑屏。
+                launchSkeleton
+            } else if sizeClass == .regular {
                 splitView
             } else {
                 tabView
             }
+        }
+        .task {
+            // 先让骨架帧真正上屏，再开始分批载入。
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            await state.bootstrapIfNeeded()
         }
         .tint(appearance.preset.color)
         .animation(.easeInOut(duration: 0.25), value: appearance.preset)
@@ -110,6 +130,16 @@ struct ContentView: View {
             visitedSections = newValue == lastSection
                 ? [newValue] : [newValue, lastSection]
             lastSection = newValue
+            previousReleaseGeneration += 1
+            let generation = previousReleaseGeneration
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 90) {
+                guard previousReleaseGeneration == generation,
+                      selection == newValue,
+                      visitedSections.count > 1 else { return }
+                visitedSections = [newValue]
+                lastSection = newValue
+            }
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication
@@ -143,6 +173,63 @@ struct ContentView: View {
                 keyboardVisible = false
             }
         }
+    }
+
+    /// 启动骨架：与首页同版式（页边距/卡圆角/
+    /// 药丸位走 OrbitTheme 同一 token），揭示真实
+    /// UI 时不跳版。只用系统语义色+主题色，
+    /// 深浅色自动适配；不读任何配置/解析状态。
+    private var launchSkeleton: some View {
+        ZStack(alignment: .bottom) {
+            Color(.systemBackground).ignoresSafeArea()
+            VStack(alignment: .leading,
+                   spacing: OrbitTheme.pageSpacing) {
+                HStack {
+                    Text("Orbit")
+                        .font(.largeTitle.weight(.bold))
+                    Spacer()
+                    Circle()
+                        .fill(OrbitTheme.cardBackground)
+                        .frame(width: 36, height: 36)
+                }
+                RoundedRectangle(
+                    cornerRadius: OrbitTheme.heroRadius,
+                    style: .continuous)
+                    .fill(OrbitTheme.cardBackground)
+                    .frame(height: 190)
+                    .overlay {
+                        VStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在载入配置…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                ForEach(0..<3, id: \.self) { _ in
+                    RoundedRectangle(
+                        cornerRadius: OrbitTheme.cardRadius,
+                        style: .continuous)
+                        .fill(OrbitTheme.cardBackground)
+                        .frame(height: 64)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, OrbitTheme.pageMargin)
+            .padding(.top, 12)
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .overlay {
+                    Capsule().strokeBorder(
+                        Color.primary.opacity(0.08),
+                        lineWidth: 1)
+                }
+                .frame(maxWidth: 430, minHeight: 64,
+                       maxHeight: 64)
+                .padding(.horizontal, OrbitTheme.pageMargin)
+                .padding(.bottom, 6)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Orbit 正在载入配置")
     }
 
     /// 药丸底栏预留高：栏体 64 + 底部悬浮 6 + 上方间隙 6，

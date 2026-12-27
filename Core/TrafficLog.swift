@@ -237,8 +237,15 @@ public struct TrafficRecord: Codable, Identifiable,
                 httpStatusCode: Int? = nil,
                 httpRequestHeaders: [TrafficHTTPHeader]? = nil,
                 httpResponseHeaders: [TrafficHTTPHeader]? = nil) {
-        self.time = time; self.host = host; self.port = port; self.rule = rule
-        self.policy = policy; self.upload = upload; self.download = download
+        self.time = time
+        // host/rule/policy 此前无界：异常长规则原文
+        // 或主机名可让单条记录无界膨胀（字节预算
+        // 淘汰也救不了单条）。与其它字段同口径封顶。
+        self.host = orbitBoundedString(host, limit: 512)
+        self.port = port
+        self.rule = orbitBoundedString(rule, limit: 1024)
+        self.policy = orbitBoundedString(policy, limit: 256)
+        self.upload = upload; self.download = download
         self.failed = failed
         self.requestBodyPreview = requestBodyPreview.map {
             orbitBoundedString($0, limit: 4096)
@@ -308,6 +315,76 @@ public struct TrafficRecord: Codable, Identifiable,
     public var hasPreciseRuleDetail: Bool {
         ruleType != nil || policyChain != nil
             || outboundKind != nil
+    }
+
+    /// 常驻/落盘字节估算（字符串 UTF-8 + 每字段
+    /// 固定摊销）：TrafficStore 总字节预算判定用。
+    /// Codable 解码绕过 init 封顶，旧/异常记录
+    /// 也按此估算参与淘汰，不冒充精确 JSON 长度。
+    public var estimatedByteCount: Int {
+        var bytes = 256
+        func add(_ value: String?) {
+            if let value { bytes += 32 + value.utf8.count }
+        }
+        add(recordID); add(host); add(rule); add(policy)
+        add(requestBodyPreview); add(responseBodyPreview)
+        add(ruleType); add(ruleValue); add(rulePolicy)
+        add(outboundKind); add(dnsResult)
+        add(failureReason); add(httpMethod); add(httpURL)
+        for name in policyChain ?? [] { add(name) }
+        for header in (httpRequestHeaders ?? [])
+            + (httpResponseHeaders ?? []) {
+            bytes += 48 + header.name.utf8.count
+                + header.value.utf8.count
+        }
+        return bytes
+    }
+
+    /// 单条超预算时逐级瘦身（先 body 预览、再头、
+    /// 再 URL、最后截长串）：保留 host/规则/策略/
+    /// 流量等元数据，不整条丢弃、不自砖。
+    func slimmed(toByteLimit limit: Int) -> TrafficRecord {
+        guard estimatedByteCount > limit else { return self }
+        var copy = self
+        copy.requestBodyPreview = nil
+        copy.responseBodyPreview = nil
+        if copy.estimatedByteCount <= limit { return copy }
+        copy.httpRequestHeaders = nil
+        copy.httpResponseHeaders = nil
+        if copy.estimatedByteCount <= limit { return copy }
+        copy.httpURL = nil
+        copy.policyChain = copy.policyChain.map {
+            Array($0.prefix(4))
+        }
+        if copy.estimatedByteCount <= limit { return copy }
+        // 解码绕过 init 的异常长串在此截断
+        // （host/rule/policy 为 let，重建一条）。
+        var rebuilt = TrafficRecord(
+            time: copy.time,
+            host: orbitBoundedString(copy.host, limit: 253),
+            port: copy.port,
+            rule: orbitBoundedString(copy.rule, limit: 256),
+            policy: orbitBoundedString(copy.policy, limit: 128),
+            upload: copy.upload, download: copy.download,
+            failed: copy.failed,
+            ruleIndex: copy.ruleIndex,
+            ruleTotal: copy.ruleTotal,
+            ruleType: copy.ruleType,
+            ruleValue: copy.ruleValue.map {
+                orbitBoundedString($0, limit: 128) },
+            rulePolicy: copy.rulePolicy,
+            policyChain: copy.policyChain,
+            outboundKind: copy.outboundKind,
+            alwaysCapture: copy.alwaysCapture,
+            dnsResult: copy.dnsResult.map {
+                orbitBoundedString($0, limit: 128) },
+            failureReason: copy.failureReason.map {
+                orbitBoundedString($0, limit: 128) },
+            durationMs: copy.durationMs,
+            httpMethod: copy.httpMethod,
+            httpStatusCode: copy.httpStatusCode)
+        rebuilt.recordID = recordID
+        return rebuilt
     }
 }
 
@@ -485,7 +562,7 @@ public struct CaptureFilterSettings: Equatable, Sendable {
     }
 }
 
-/// 流量日志共享存储：App Group 容器内 JSON 文件（最多保留最近 500 条），
+/// 流量日志共享存储：App Group 容器内 JSON 文件（最多最近 200 条且总字节预算 1MiB，超限淘汰最旧），
 /// 另有累计上下行总量。Tunnel 与 App 共用；跨进程读写经
 /// SharedFileCoordinator（flock + NSFileCoordinator + 原子写）协调，
 /// 追加的「读-改-写」在同一把跨进程锁内完成，避免互相覆盖。
@@ -503,6 +580,47 @@ public struct CaptureFilterSettings: Equatable, Sendable {
 /// 保持读己之写与跨进程最新值。
 public enum TrafficStore {
     private static let maxRecords = 200
+    /// 记录表总字节预算（估算口径见
+    /// TrafficRecord.estimatedByteCount）：此前只有
+    /// 200 条条数上限，带 body 预览/头的记录单条
+    /// 可达百 KB 量级，200 条即数十 MB 的 JSON
+    /// 文件 + 解码常驻 + provider message 快照。
+    /// 现条数与字节双闸，超限淘汰最旧；最新一条
+    /// 永不因预算被丢（单条超限先瘦身，见
+    /// slimmed）。1MiB 约容 200 条元数据记录或
+    /// 数十条带 body 记录，诊断够用。
+    static let maxRecordsBytes = 1024 * 1024
+    /// 待写批字节上限（落盘前内存）：批满条数
+    /// 或字节任一即触发/淘汰最旧待写记录。
+    static let maxPendingBytes = 256 * 1024
+
+    /// 条数+字节双闸裁剪：保留最新，淘汰最旧；
+    /// 单条（最新）超预算时瘦身保留元数据。
+    /// 纯函数，供单测与各落盘/读入路径共用。
+    static func trimmedToBudget(
+        _ records: [TrafficRecord],
+        maxCount: Int = maxRecords,
+        maxBytes: Int = maxRecordsBytes
+    ) -> [TrafficRecord] {
+        guard !records.isEmpty else { return records }
+        var kept: [TrafficRecord] = []
+        kept.reserveCapacity(min(records.count, maxCount))
+        var bytes = 0
+        for record in records.reversed() {
+            if kept.count >= maxCount { break }
+            let cost = record.estimatedByteCount
+            if !kept.isEmpty, bytes + cost > maxBytes {
+                break
+            }
+            // 最新一条超预算：瘦身后保留，不丢弃。
+            let admitted = kept.isEmpty && cost > maxBytes
+                ? record.slimmed(toByteLimit: maxBytes)
+                : record
+            bytes += admitted.estimatedByteCount
+            kept.append(admitted)
+        }
+        return Array(kept.reversed())
+    }
     private static let flushBatchSize = 32
     private static let flushInterval: TimeInterval = 2
 
@@ -580,6 +698,18 @@ public enum TrafficStore {
             // 防待写批无界积压占扩展内存。
             pending.removeFirst(pending.count - 64)
         }
+        // 待写批字节闸：带 body/头的记录数十条
+        // 即可达 MB 级，条数闸（64）挡不住。
+        // 超限淘汰最旧待写（最新永不丢，单条
+        // 超限瘦身），总量增量随淘汰一并放弃
+        // （与既有丢最旧口径一致）。
+        if pending.reduce(0, {
+            $0 + $1.estimatedByteCount
+        }) > maxPendingBytes {
+            pending = trimmedToBudget(
+                pending, maxCount: 64,
+                maxBytes: maxPendingBytes)
+        }
         let shouldFlushNow = pending.count >= flushBatchSize
         let shouldSchedule = !flushScheduled && !shouldFlushNow
         if shouldSchedule { flushScheduled = true }
@@ -625,9 +755,7 @@ public enum TrafficStore {
                     r.responseBodyPreview = nil
                     return r
                 })
-                if all.count > maxRecords {
-                    all.removeFirst(all.count - maxRecords)
-                }
+                all = trimmedToBudget(all)
                 var t = cachedTotals ?? Totals()
                 for record in batch {
                     t.upload = Self.saturatingAdd(
@@ -646,9 +774,7 @@ public enum TrafficStore {
             }
             var all = cachedRecords ?? []
             all.append(contentsOf: batch)
-            if all.count > maxRecords {
-                all.removeFirst(all.count - maxRecords)
-            }
+            all = trimmedToBudget(all)
             var t = cachedTotals ?? Totals()
             for record in batch {
                 // 饱和相加：累计文件损坏/极端值不让
@@ -785,7 +911,7 @@ public enum TrafficStore {
 
     public static func decodeSnapshot(
         _ data: Data) -> Snapshot? {
-        // 解码前字节门：记录上限 500 条正常远小于
+        // 解码前字节门：记录上限 200 条/1MiB 正常远小于
         // 4MB，异常大包不整表解码。
         guard data.count <= 4_000_000 else { return nil }
         return try? JSONDecoder().decode(
@@ -796,8 +922,7 @@ public enum TrafficStore {
     /// 替换；仅无容器时用，容器可用走共享文件）。
     public static func ingestRemoteSnapshot(_ snap: Snapshot) {
         queue.sync {
-            cachedRecords = Array(
-                snap.records.suffix(maxRecords))
+            cachedRecords = trimmedToBudget(snap.records)
             cachedTotals = Totals(upload: snap.upload,
                                   download: snap.download)
         }
@@ -829,9 +954,20 @@ public enum TrafficStore {
     private static let jsonDecoder = JSONDecoder()
 
     private static func loadRecordsLocked() -> [TrafficRecord] {
+        // 读入先查文件大小：旧版/异常大文件不整表
+        // 解码进内存（字节预算 1MiB，JSON 膨胀
+        // 余量取 4 倍；超限视为损坏返回空表，
+        // 下批落盘覆盖，不自砖转发路径）。
+        if let u = recordsURL,
+           let size = (try? FileManager.default
+               .attributesOfItem(atPath: u.path))?[.size]
+               as? Int,
+           size > maxRecordsBytes * 4 {
+            return []
+        }
         guard let u = recordsURL, let data = SharedFileCoordinator.read(u),
               let v = try? jsonDecoder.decode([TrafficRecord].self, from: data) else { return [] }
-        return v
+        return trimmedToBudget(v)
     }
     private static func loadTotalsLocked() -> Totals {
         guard let u = totalsURL, let data = SharedFileCoordinator.read(u),

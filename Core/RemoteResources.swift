@@ -19,6 +19,77 @@ public enum RemoteResources {
     public static let defaultUpdateInterval = 86400
     /// 单个响应大小上限：Tunnel 扩展内存有限，超限直接放弃并保留旧缓存。
     public static let maxResponseBytes = 8 * 1024 * 1024
+    /// 单个规则集子规则条数上限（解析期即截断，
+    /// 不等整表物化后再砍——8MB 短行文本可展开
+    /// 数十万条，解析中间量先把扩展内存打爆）。
+    /// CN-DOMAINS 内置表约 9 万条，此上限留足余量。
+    public static let maxRulesPerSet = 120_000
+    /// 全部规则集合计条数上限：此前只有单响应
+    /// 8MB、总量仅 >6 万条打一条日志，多个大集
+    /// 叠加可常驻数十 MB 顶穿 50MB jetsam 线。
+    /// 超限按配置引用顺序保留靠前规则集，靠后
+    /// 规则集尾部截断（见 cachedRuleSets），不整集
+    /// 丢弃、不中断引擎——FINAL/域名规则照常工作，
+    /// 被截部分只是不命中，日志明示截了哪集多少条。
+    public static let maxTotalRuleSetRules = 160_000
+    /// 全部规则集合计常驻字节上限（估算口径见
+    /// estimatedResidentBytes：每条 128B 结构/索引
+    /// 摊销 + 类型/值/参数字符串字节）。与条数
+    /// 上限双闸：长值规则（URL-REGEX/SCRIPT 等）
+    /// 条数未超也可能字节先爆。
+    public static let maxTotalRuleSetBytes = 24 * 1024 * 1024
+
+    /// 一条子规则的常驻字节估算（含预备表归一化
+    /// 值/域名索引摊销；逻辑子规则递归计入，
+    /// 深度封顶防异常嵌套）。只作封顶判定，
+    /// 不冒充精确 footprint。
+    static func estimatedResidentBytes(
+        _ rule: Rule, depth: Int = 0
+    ) -> Int {
+        var bytes = 128 + rule.type.utf8.count
+            + rule.value.utf8.count + rule.raw.utf8.count
+            + rule.policy.utf8.count
+        for (key, value) in rule.options {
+            bytes += 32 + key.utf8.count + value.utf8.count
+        }
+        if depth < 8 {
+            for sub in rule.subrules {
+                bytes += estimatedResidentBytes(
+                    sub, depth: depth + 1)
+            }
+        }
+        return bytes
+    }
+
+    static func estimatedResidentBytes(
+        _ rules: [Rule]
+    ) -> Int {
+        rules.reduce(0) { $0 + estimatedResidentBytes($1) }
+    }
+
+    /// 按条数+字节双上限保留前缀（规则顺序即
+    /// 优先级，尾部截断语义明确）；返回保留表与
+    /// 丢弃条数。至少保留首条：单条估算超限
+    /// （超长正则等）也不整集清零自砖。
+    static func truncatedToBudget(
+        _ rules: [Rule], maxCount: Int, maxBytes: Int
+    ) -> (rules: [Rule], dropped: Int) {
+        guard maxCount > 0 else {
+            return ([], rules.count)
+        }
+        var bytes = 0
+        var keep = 0
+        for rule in rules {
+            if keep >= maxCount { break }
+            let cost = estimatedResidentBytes(rule)
+            if keep > 0, bytes + cost > maxBytes { break }
+            bytes += cost
+            keep += 1
+        }
+        guard keep < rules.count else { return (rules, 0) }
+        return (compacted(Array(rules.prefix(keep))),
+                rules.count - keep)
+    }
     /// 单次下载超时（秒）。
     public static let downloadTimeout: TimeInterval = 15
 
@@ -167,6 +238,14 @@ public enum RemoteResources {
               !looksLikeHTMLErrorPage(text) else {
             return false
         }
+        // 与下载上限同闸：手动 store 调用方也不得
+        // 把超限文本塞进缓存，读缓存时整份物化。
+        guard text.utf8.count <= maxResponseBytes else {
+            OrbitLog.warn(.profile,
+                "远程资源缓存写入拒绝：文本 \(text.utf8.count) 字节"
+                + "超过 \(maxResponseBytes / 1024 / 1024)MB 上限，保留旧缓存")
+            return false
+        }
         return SharedFileCoordinator.withLock {
         lock.lock(); defer { lock.unlock() }
         guard let dir = resolvedDirectory(directory) else { return false }
@@ -283,6 +362,16 @@ public enum RemoteResources {
     }
 
     public static func parseRuleSet(text: String, isDomainSet: Bool) -> [Rule] {
+        parseRuleSet(text: text, isDomainSet: isDomainSet,
+                     limit: maxRulesPerSet)
+    }
+
+    /// limit 为解析期条数上限（cachedRuleSets 按
+    /// 总量剩余预算传入更小值，靠后大集不必先
+    /// 整表物化再截断）。达限即停扫并日志明示，
+    /// 保留前缀、其余行不命中（不整集作废）。
+    static func parseRuleSet(text: String, isDomainSet: Bool,
+                             limit: Int) -> [Rule] {
         // DOMAIN-SET 纯域名行精确匹配、前导点后缀匹配
         // （手册）；RULE-SET 纯域名行兼容后缀语义。
         var rules: [Rule] = []
@@ -327,6 +416,14 @@ public enum RemoteResources {
         ]
 
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if rules.count >= limit {
+                OrbitLog.warnOnce(
+                    "ruleset-parse-truncated-\(limit)",
+                    .memory,
+                    "规则集解析达条数上限 \(limit)，尾部子规则已截断"
+                    + "（保留前缀、其余不命中）；请拆分或精简规则集")
+                break
+            }
             var line = String(rawLine).trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//")
                 || line.hasPrefix(";") { continue }
@@ -652,11 +749,55 @@ public enum RemoteResources {
         // 重复一份即 MB 级）。LAN 与 SYSTEM 是不同
         // 集，不合并（canonical 只归一大小写与 CN 别名）。
         var builtinShared: [String: [Rule]] = [:]
-        var sharedDuplicateRules = 0
         func canonicalBuiltinKey(_ value: String) -> String {
             let name = value.uppercased()
             return name == "CHINA-DOMAINS"
                 ? "CN-DOMAINS" : name
+        }
+        // 总量预算（条数+估算字节双闸）：按配置
+        // 引用顺序分配，靠前规则集优先完整保留，
+        // 靠后规则集尾部截断；预算耗尽后其余集
+        // 置空集（不命中）而非整表丢弃，FINAL 与
+        // 靠前规则照常工作，不自砖。别名共享集
+        // 只计一次预算（CoW 同缓冲）。
+        var remainingRules = maxTotalRuleSetRules
+        var remainingBytes = maxTotalRuleSetBytes
+        var totalRules = 0
+        var totalBytes = 0
+        var truncatedSets: [String] = []
+        func label(for key: String) -> String {
+            // 日志只带内置名/主机名/文件名，不带
+            // 订阅 URL 全文（可能含 token）。
+            if isBuiltinRuleSetName(key) { return key }
+            if let host = URL(string: key)?.host {
+                return "远程规则集（\(host)）"
+            }
+            return "本地规则集（\((key as NSString).lastPathComponent)）"
+        }
+        func admit(_ rules: [Rule], for key: String) -> [Rule] {
+            guard remainingRules > 0, remainingBytes > 0
+            else {
+                if !rules.isEmpty {
+                    truncatedSets.append(
+                        "\(label(for: key)) 预算耗尽整集未装载"
+                        + "（\(rules.count) 条）")
+                }
+                return []
+            }
+            let capped = truncatedToBudget(
+                rules, maxCount: remainingRules,
+                maxBytes: remainingBytes)
+            if capped.dropped > 0 {
+                truncatedSets.append(
+                    "\(label(for: key)) 截断 \(capped.dropped) 条"
+                    + "（保留 \(capped.rules.count) 条）")
+            }
+            let bytes = estimatedResidentBytes(capped.rules)
+            remainingRules -= capped.rules.count
+            remainingBytes -= bytes
+            totalRules += capped.rules.count
+            totalBytes += bytes
+            return capped.rules
         }
         for reference in references {
           // 每集解析在独立 autoreleasepool 内：整份
@@ -673,40 +814,62 @@ public enum RemoteResources {
             if isBuiltinRuleSetName(rule.value) {
                 let canonical = canonicalBuiltinKey(rule.value)
                 if let shared = builtinShared[canonical] {
+                    // 别名共享：不重复计预算。
                     sets[rule.value] = shared
-                    sharedDuplicateRules += shared.count
                 } else {
                     let rules = builtinRuleSet(
                         named: rule.value) ?? []
-                    builtinShared[canonical] = rules
-                    sets[rule.value] = rules
+                    let admitted = admit(rules, for: rule.value)
+                    builtinShared[canonical] = admitted
+                    sets[rule.value] = admitted
                 }
+                return
+            }
+            // 解析期上限取单集上限与总量剩余较小者，
+            // 靠后大集不先整表物化再截断。
+            let parseLimit = min(maxRulesPerSet,
+                                 max(0, remainingRules))
+            if parseLimit == 0 || remainingBytes <= 0 {
+                // 预算耗尽：不解析、不物化，置空集
+                // 明示（靠前规则与 FINAL 不受影响）。
+                truncatedSets.append(
+                    "\(label(for: rule.value)) 预算耗尽未装载")
+                sets[rule.value] = []
                 return
             }
             // 本地文件集：file://<App Group 相对路径> 或裸文件名
             // （App Group 容器内 RuleSets/ 目录）。
             if let text = localRuleSetText(rule.value) {
-                sets[rule.value] = parseRuleSet(
-                    text: text, isDomainSet: rule.type == "DOMAIN-SET")
+                sets[rule.value] = admit(
+                    parseRuleSet(
+                        text: text,
+                        isDomainSet: rule.type == "DOMAIN-SET",
+                        limit: parseLimit),
+                    for: rule.value)
                 return
             }
             guard let text = cachedText(for: rule.value,
                                         directory: directory)
             else { return }
-            sets[rule.value] = parseRuleSet(text: text,
-                                            isDomainSet: rule.type == "DOMAIN-SET")
+            sets[rule.value] = admit(
+                parseRuleSet(text: text,
+                             isDomainSet: rule.type == "DOMAIN-SET",
+                             limit: parseLimit),
+                for: rule.value)
           }
         }
-        // 展开总量诊断：子规则常驻与条数成正比
-        // （约 150B/条），大集组合是常态水位大户，
-        // 超 6 万条明确日志便于用户/排查定位。
-        // 别名共享的重复计数扣除，按实际常驻条数报。
-        let totalRules = sets.values.reduce(0) { $0 + $1.count }
-            - sharedDuplicateRules
-        if totalRules > 60_000 {
+        if !truncatedSets.isEmpty {
+            OrbitLog.warn(.memory,
+                "规则集总量超限（上限 \(maxTotalRuleSetRules) 条 / "
+                + "\(maxTotalRuleSetBytes / 1_048_576)MB 估算常驻），"
+                + "按引用顺序保留靠前规则集、尾部截断："
+                + truncatedSets.joined(separator: "；")
+                + "。被截子规则不命中，其余规则与 FINAL 照常；"
+                + "请精简规则集或调整引用顺序")
+        } else if totalRules > 60_000 {
             OrbitLog.warn(.memory,
                 "规则集展开共 \(totalRules) 条子规则"
-                + "（常驻约 \(totalRules * 150 / 1_048_576)MB），"
+                + "（估算常驻约 \(totalBytes / 1_048_576)MB），"
                 + "可能抬高隧道常态内存")
         }
         return sets
@@ -836,6 +999,13 @@ public enum RemoteResources {
             }
             rules.append(Rule(type: type, value: normalized, policy: "",
                               raw: ""))
+            if rules.count >= maxRulesPerSet {
+                OrbitLog.warnOnce(
+                    "geosite-parse-truncated", .memory,
+                    "GEOSITE-\(listName) 达单集上限 \(maxRulesPerSet) 条，"
+                    + "尾部已截断（保留前缀）")
+                break
+            }
         }
         return found ? compacted(rules) : nil
     }
@@ -863,6 +1033,13 @@ public enum RemoteResources {
                   seen.insert(domain).inserted else { continue }
             rules.append(Rule(type: "DOMAIN-SUFFIX", value: domain,
                               policy: "", raw: ""))
+            if rules.count >= maxRulesPerSet {
+                OrbitLog.warnOnce(
+                    "china-domains-parse-truncated", .memory,
+                    "CN-DOMAINS 达单集上限 \(maxRulesPerSet) 条，"
+                    + "尾部已截断（保留前缀）")
+                break
+            }
         }
         return compacted(rules)
     }
@@ -1059,7 +1236,34 @@ public enum RemoteResources {
                 .appendingPathComponent(relative),
         ]
         for url in candidates {
-            if let text = try? String(contentsOf: url, encoding: .utf8) {
+            // 本地文件与远程响应同闸：此前整文件
+            // 无上限物化，用户放一个几十 MB 文件
+            // 即在启动装载时打爆扩展。超限只读
+            // 前 maxResponseBytes 并在行边界截断，
+            // 保留前缀规则、不整集作废。
+            guard let handle = try? FileHandle(
+                forReadingFrom: url) else { continue }
+            defer { try? handle.close() }
+            guard let data = try? handle.read(
+                upToCount: maxResponseBytes + 1),
+                  !data.isEmpty else { continue }
+            if data.count > maxResponseBytes {
+                OrbitLog.warnOnce(
+                    "local-ruleset-truncated-\(url.lastPathComponent)",
+                    .memory,
+                    "本地规则集 \(url.lastPathComponent) 超过 "
+                    + "\(maxResponseBytes / 1024 / 1024)MB，"
+                    + "只装载前段（行边界截断）")
+                let head = data.prefix(maxResponseBytes)
+                let cut = head.lastIndex(of: 0x0A)
+                    .map { head[..<$0] } ?? head
+                if let text = String(
+                    data: Data(cut), encoding: .utf8) {
+                    return text
+                }
+                continue
+            }
+            if let text = String(data: data, encoding: .utf8) {
                 return text
             }
         }

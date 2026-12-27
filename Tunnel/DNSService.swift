@@ -311,6 +311,58 @@ final class DNSService {
     /// 不再每条复制一份上游主机名常驻。
     private var lastCachedUpstream: String?
     private(set) var prefetchCount = 0
+    /// GEOIP/IP 规则域名预解析状态（cacheLock 保护）：
+    /// Fake-IP 应答后后台以配置上游查 A+AAAA 回填
+    /// 引擎缓存，连接阶段决策即可判定 GEOIP/
+    /// IP-CIDR/IP-CIDR6（此前 Fake-IP 域名恒无真实
+    /// 地址，IP 类规则在连接阶段恒跳过）。并发
+    /// 上限 8、同域名 60 秒内只预解析一次；同步
+    /// 解析器（连接决策触发）等待进行中预解析的
+    /// 信号量在此登记，有界等待见
+    /// installRuleEngineResolver。
+    private var geoPreResolveInFlight: Set<String> = []
+    private var geoPreResolveLastAt: [String: Date] = [:]
+    private var geoPreResolveWaiters:
+        [String: GeoPreResolveWaiter] = [:]
+
+    /// 预解析完成广播：同域名可有多个连接决策
+    /// 同步等待，信号量只唤醒一个不够，用条件
+    /// 变量 broadcast 全部唤醒；已完成时后到
+    /// 等待者立即返回。
+    final class GeoPreResolveWaiter: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var done = false
+        private var failed = false
+        /// 等待完成返回 (是否完成, 是否确已失败)：
+        /// 超时未完成与解析失败须区分（前者跳过
+        /// IP 规则、后者走 dns-failed 语义）。
+        func wait(timeout: TimeInterval)
+            -> (done: Bool, failed: Bool) {
+            condition.lock()
+            if !done {
+                _ = condition.wait(
+                    until: Date().addingTimeInterval(timeout))
+            }
+            let result = (done, failed)
+            condition.unlock()
+            return result
+        }
+        func signal(failed: Bool = false) {
+            condition.lock()
+            done = true
+            self.failed = failed
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+    static let geoPreResolveMaxConcurrent = 8
+    static let geoPreResolveMinInterval: TimeInterval = 60
+    /// 连接决策同步等待预解析的上限：GEOIP 判定
+    /// 值得等一次上游往返，但不能让上游故障把
+    /// 每条新连接拖到 DNS 总截止（数秒）；超时
+    /// 按未解析跳过 IP 规则、后台预解析完成后
+    /// 后续连接命中缓存。
+    static let geoPreResolveSyncWait: TimeInterval = 0.8
     private let cacheLock = NSLock()
     /// 缓存世代（cacheLock 保护）：flush/热重载递增，
     /// 旧世代在途查询的 storeCache 丢弃。
@@ -657,6 +709,192 @@ final class DNSService {
         for issue in config.issues {
             OrbitLog.warn(.dns, "DNS 配置：\(issue)")
         }
+        installRuleEngineResolver()
+    }
+
+    /// 把多地址同步解析器注入规则引擎：连接阶段
+    /// 决策遇到未缓存域名的 GEOIP/IP 规则时，
+    /// 引擎锁外调用本闭包——启动（或加入）该
+    /// 域名预解析并有界等待，返回已回填地址。
+    /// 此前生产路径无人注入 dnsResolver，IP 类
+    /// 规则对域名只能靠此前恰好查过 DNS 的缓存，
+    /// HTTP 代理域名/Fake-IP 域名恒跳过。
+    /// 引导主机（节点/订阅/DoH 主机）不预解析：
+    /// 它们的决策不应被自家上游查询阻塞/泄漏。
+    private func installRuleEngineResolver() {
+        engine.dnsResolverMulti = { [weak self] domain in
+            // nil = 跳过解析（不置 DNS 失败标记）；
+            // [] = 解析确已失败（dns-failed 语义）。
+            guard let self else { return nil }
+            var key = domain.lowercased()
+            while key.hasSuffix(".") { key.removeLast() }
+            guard !key.isEmpty,
+                  !self.isBootstrapExempt(
+                    domain: key, snap: self.currentSnapshot())
+            else { return nil }
+            let cached = self.engine.cachedResolvedIPs(
+                domain: key)
+            // 双栈齐全直接返回；只有单族时仍预解析
+            // 补齐另一族（IP-CIDR6 对只查过 A 的域名
+            // 此前恒跳过），但受 60 秒限频——无 AAAA
+            // 的域名不逐连接重查。
+            let hasV4 = cached.contains { !$0.contains(":") }
+            let hasV6 = cached.contains { $0.contains(":") }
+            if hasV4 && hasV6 { return cached }
+            guard let waiter = self.beginGeoPreResolve(
+                domain: key, force: cached.isEmpty) else {
+                // 并发已满/限频：不阻塞决策，按未解析
+                // 跳过（有单族缓存时引擎用缓存判定）。
+                return nil
+            }
+            let outcome = waiter.wait(
+                timeout: Self.geoPreResolveSyncWait)
+            let resolved = self.engine.cachedResolvedIPs(
+                domain: key)
+            if !resolved.isEmpty { return resolved }
+            // 确已失败才报失败；等待超时只是还没
+            // 结果，后台预解析完成后后续连接命中。
+            return outcome.done && outcome.failed ? [] : nil
+        }
+    }
+
+    /// 启动一轮域名预解析（A+AAAA 并行查配置
+    /// 上游，结果回填引擎正向+反向缓存）；返回
+    /// 完成信号量（已在进行中则返回同一信号量，
+    /// 同步等待者加入等待）。force=false 时受
+    /// 60 秒限频（Fake-IP 触发）；force=true 为
+    /// 连接决策同步触发，绕过限频但仍受并发
+    /// 上限。并发满返回 nil。
+    @discardableResult
+    private func beginGeoPreResolve(
+        domain: String, force: Bool
+    ) -> GeoPreResolveWaiter? {
+        let now = Date()
+        cacheLock.lock()
+        if let waiter = geoPreResolveWaiters[domain] {
+            cacheLock.unlock()
+            return waiter
+        }
+        if !force,
+           now.timeIntervalSince(
+               geoPreResolveLastAt[domain] ?? .distantPast)
+               < Self.geoPreResolveMinInterval {
+            cacheLock.unlock()
+            return nil
+        }
+        guard geoPreResolveInFlight.count
+                < Self.geoPreResolveMaxConcurrent else {
+            cacheLock.unlock()
+            return nil
+        }
+        let waiter = GeoPreResolveWaiter()
+        geoPreResolveInFlight.insert(domain)
+        geoPreResolveWaiters[domain] = waiter
+        geoPreResolveLastAt[domain] = now
+        if geoPreResolveLastAt.count > 1024 {
+            geoPreResolveLastAt = geoPreResolveLastAt.filter {
+                now.timeIntervalSince($0.value) < 600
+            }
+        }
+        cacheLock.unlock()
+        Task { [weak self] in
+            guard let self else {
+                waiter.signal()
+                return
+            }
+            let answered = await self
+                .performGeoPreResolve(domain: domain)
+            self.cacheLock.lock()
+            self.geoPreResolveInFlight.remove(domain)
+            self.geoPreResolveWaiters.removeValue(
+                forKey: domain)
+            self.cacheLock.unlock()
+            waiter.signal(failed: !answered)
+        }
+        return waiter
+    }
+
+    /// 预解析执行：A 与 AAAA 各查一次配置上游
+    /// （含加密链/降级，与普通查询同路径同隐私
+    /// 口径，不走系统解析器泄漏）。答案回填
+    /// 引擎缓存（带 TTL）；失败静默（连接决策
+    /// 按未解析跳过，负缓存由引擎侧记）。
+    /// 不记 DNS 解析记录、不写响应缓存——这不是
+    /// 客户端查询，客户端随后真查时照常走完整
+    /// 路径（Fake-IP/缓存语义不变）。
+    /// 返回是否至少一族拿到地址答案（NODATA
+    /// 两族皆空同样算失败：域名无地址可用）。
+    private func performGeoPreResolve(
+        domain: String
+    ) async -> Bool {
+        // A/AAAA 并行：串行时同步等待上限内可能
+        // 只拿到 A，IP-CIDR6 仍跳过。
+        let answered = await withTaskGroup(
+            of: Bool.self
+        ) { group in
+            for type in [DNSRecordType.a, DNSRecordType.aaaa] {
+                group.addTask { [weak self] in
+                    guard let self else { return false }
+                    let id = UInt16.random(
+                        in: 1...UInt16.max)
+                    guard let query = try? DNSPacket.makeQuery(
+                        id: id, name: domain, type: type)
+                    else { return false }
+                    do {
+                        let result = try await self
+                            .queryUpstream(
+                                query: query, expectedID: id)
+                        return self.recordAnswers(
+                            domain: domain,
+                            response: result.data)
+                    } catch {
+                        OrbitLog.debug(.dns,
+                            "GEOIP 预解析 \(domain) "
+                            + "\(Self.queryTypeName(type)) "
+                            + "失败：\(error)")
+                        return false
+                    }
+                }
+            }
+            var any = false
+            for await result in group where result {
+                any = true
+            }
+            return any
+        }
+        return answered
+    }
+
+    /// 把应答中的 A/AAAA 答案回填引擎域名缓存
+    /// （正向 GEOIP 判定 + 反向 TUN 域名恢复，
+    /// TTL 取答案最小值）。Fake-IP 应答的假地址
+    /// 不得回填（调用方按 source 排除）。
+    @discardableResult
+    private func recordAnswers(domain: String,
+                               response: Data?) -> Bool {
+        guard let response,
+              let message = try? DNSPacket.parse(response)
+        else { return false }
+        var ips: [String] = []
+        var minTTL: UInt32?
+        for answer in message.answers
+        where (answer.type == DNSRecordType.a
+                && answer.rdata.count == 4)
+            || (answer.type == DNSRecordType.aaaa
+                && answer.rdata.count == 16) {
+            let ip = IPAddressFormat.string(
+                [UInt8](answer.rdata))
+            if !ip.isEmpty, !ips.contains(ip) {
+                ips.append(ip)
+                minTTL = min(minTTL ?? answer.ttl,
+                             answer.ttl)
+            }
+        }
+        guard !ips.isEmpty else { return false }
+        engine.recordResolvedIPs(
+            domain: domain, ips: ips,
+            ttl: minTTL.map { TimeInterval($0) })
+        return true
     }
 
     /// 构建一份快照。previous 非 nil（热重载）时：
@@ -852,6 +1090,16 @@ final class DNSService {
             query: query, message: message, domain: domain,
             question: question, sourceIP: sourceIP,
             sourcePort: sourcePort, inboundPort: inboundPort ?? 53)
+        // 全路径答案回填引擎域名缓存（缓存命中/
+        // [Host]/ROUTE/PREDEFINED/脚本/上游统一
+        // 在此单点）：此前只有普通上游路径回填，
+        // 其余路径查到的真实地址不进 GEOIP 缓存、
+        // TUN 反查也无映射。Fake-IP 应答的假地址
+        // 排除（回填会把假 IP 当真实地址判定）。
+        if outcome.source != .fakeIP {
+            recordAnswers(domain: domain,
+                          response: outcome.response)
+        }
         recordResolution(domain: domain, queryType: question.type,
                          outcome: outcome,
                          queryBytes: query.count,
@@ -1151,12 +1399,19 @@ final class DNSService {
         // （缓存/[Host] 命中不走到这里，不为记录
         // 额外决策）；dnsResult 以实际应答摘要
         // 覆盖，不额外解析。
-        let decision = engine.decisionDetailed(
-            host: domain, port: 53,
-            context: RuleMatchContext(
-                protocolName: "DNS", inboundPort: inboundPort,
-                sourceIP: sourceIP, sourcePort: sourcePort)
-                .withCurrentNetwork())
+        // DNS 阶段决策抑制同步 IP 解析：IP 类规则
+        // 在此按已缓存地址判定、未缓存跳过（既定
+        // 语义），不为 DNS 查询先同步预解析一遍
+        // 再查上游重复一遍；连接阶段决策不抑制。
+        let decision = engine.withSyncIPResolutionSuppressed {
+            engine.decisionDetailed(
+                host: domain, port: 53,
+                context: RuleMatchContext(
+                    protocolName: "DNS",
+                    inboundPort: inboundPort,
+                    sourceIP: sourceIP, sourcePort: sourcePort)
+                    .withCurrentNetwork())
+        }
         if decision.node.kind == .reject, !bootstrapExempt {
             let variant = RejectUpgradeTracker.shared
                 .effectiveVariant(decision.node.rejectVariant,
@@ -1228,6 +1483,16 @@ final class DNSService {
             switch question.type {
             case DNSRecordType.a:
                 let fakeIP = pool.fakeIP(forDomain: domain)
+                // 配置含 GEOIP/IP 类规则时后台预解析
+                // 真实 A+AAAA 回填引擎：连接凭假 IP
+                // 还原域名决策时 IP 规则可判定（同步
+                // 解析器还会加入等待这一轮）。无此类
+                // 规则不查，Fake-IP 不泄漏域名到上游
+                // 的原有取舍不变。
+                if engine.needsIPResolution {
+                    beginGeoPreResolve(domain: domain,
+                                       force: false)
+                }
                 return ResolutionOutcome(
                     try? DNSPacket.makeFakeIPResponse(
                         query: query, fakeIPv4: fakeIP),
@@ -1264,23 +1529,8 @@ final class DNSService {
                            source: result.source,
                            upstream: result.upstream)
             }
-            // A/AAAA 答案全部回填规则引擎域名地址缓存
-            // （双栈并存，IP-CIDR/IP-CIDR6/GEOIP 任一
-            // 地址命中；每域名上限见 RuleEngine）。
-            if let message = try? DNSPacket.parse(result.data) {
-                for answer in message.answers
-                where (answer.type == DNSRecordType.a
-                        && answer.rdata.count == 4)
-                    || (answer.type == DNSRecordType.aaaa
-                        && answer.rdata.count == 16) {
-                    let ip = IPAddressFormat.string(
-                        [UInt8](answer.rdata))
-                    if !ip.isEmpty {
-                        engine.recordResolvedIP(
-                            domain: domain, ip: ip)
-                    }
-                }
-            }
+            // 答案回填引擎缓存统一在 handle 单点
+            // （recordAnswers），此处不重复。
             return ResolutionOutcome(result.data,
                                      source: result.source,
                                      upstream: result.upstream)
@@ -2465,6 +2715,25 @@ final class DNSService {
             ?? ponteFakeIPPool?.domain(forFakeIP: ip)
     }
 
+    /// 凭 TUN 目的 IP 反查域名：先 Fake-IP 池
+    /// （假地址映射），再真实地址反查表（此前
+    /// DNS 应答回填的 A/AAAA，含 IPv6 目的）。
+    /// 真实 IP 无映射/多域名共用歧义时 nil，
+    /// 调用方按 IP 字面量决策（GEOIP/IP-CIDR
+    /// 仍可命中，DOMAIN 规则不命中——不编造）。
+    /// 注：现有 TUN/UDP 调用方只在 isFakeIP 时
+    /// 还原域名；真实 IP 反查接入需调用方改为
+    /// 决策用域名、拨号保留原 IP（见残留说明），
+    /// 本入口先备好且映射已由全路径回填维护。
+    func domain(forDestinationIP ip: [UInt8]) -> String? {
+        if let domain = domain(forFakeIP: ip) {
+            return domain
+        }
+        let text = IPAddressFormat.string(ip)
+        guard !text.isEmpty else { return nil }
+        return engine.domain(forResolvedIP: text)
+    }
+
     /// 该地址是否落在 Fake-IP 网段内（映射可能已被淘汰）。
     func isFakeIP(_ ip: [UInt8]) -> Bool {
         (fakeIPPool?.contains(ip) ?? false)
@@ -2679,7 +2948,12 @@ final class DNSService {
         dnsCache.removeAll()
         prefetchInFlight.removeAll()
         prefetchLastAt.removeAll()
+        geoPreResolveLastAt.removeAll()
         cacheLock.unlock()
+        // 引擎域名/IP 缓存同清：flush 后 GEOIP
+        // 不应继续按旧上游答案判定，TUN 反查
+        // 映射一并失效（下次查询重新回填）。
+        engine.clearResolvedIPs()
     }
 
     /// 缓存统计（LocalAPI /v1/dns 用）。entries 只计
@@ -2748,6 +3022,10 @@ final class DNSService {
                                 queryType: refreshQueryType,
                                 source: result.source,
                                 upstream: result.upstream)
+                // 预取刷新的新地址同步回填引擎缓存，
+                // GEOIP/反查不滞留在旧答案 TTL 内。
+                self.recordAnswers(domain: domain,
+                                   response: result.data)
                 self.cacheLock.lock()
                 self.prefetchCount += 1
                 self.cacheLock.unlock()
@@ -2847,6 +3125,17 @@ final class DNSService {
     }
 
     func invalidate() {
+        // 摘掉引擎同步解析器并唤醒等待者：隧道
+        // 停止后决策不应再触发本服务预解析，
+        // 同步等待者立即按未解析返回不拖满上限。
+        engine.dnsResolverMulti = nil
+        cacheLock.lock()
+        let waiters = Array(geoPreResolveWaiters.values)
+        geoPreResolveWaiters.removeAll()
+        geoPreResolveInFlight.removeAll()
+        geoPreResolveLastAt.removeAll()
+        cacheLock.unlock()
+        for waiter in waiters { waiter.signal() }
         dohSessionsLock.lock()
         let sessions = Array(dohSessions.values)
         dohSessions.removeAll()
