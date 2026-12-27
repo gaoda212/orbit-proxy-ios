@@ -340,8 +340,4 @@ public enum BundledData {
         cityDatabaseCache = nil
         cityLoadAttempted = false
     }
-
-    static func resetCityDatabaseForTesting() {
-        releaseCityDatabase()
-    }
 }

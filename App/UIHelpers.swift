@@ -66,11 +66,10 @@ enum OrbitTheme {
     static let danger = Color(red: 0.88, green: 0.22, blue: 0.24)
 
     /// 圆角分档（continuous）：Hero 24 / 卡 16 /
-    /// 内层 12 / 小 8 / 排行条 5；图标徽标 7。
+    /// 内层 12 / 排行条 5；图标徽标 7。
     static let heroRadius: CGFloat = 24
     static let cardRadius: CGFloat = 16
     static let innerRadius: CGFloat = 12
-    static let smallRadius: CGFloat = 8
     static let barRadius: CGFloat = 5
     static let iconBadgeRadius: CGFloat = 7
     /// 扫码取景框圆角（例外 token）：210pt 大框
@@ -90,17 +89,8 @@ enum OrbitTheme {
     static let inlineSpacing: CGFloat = 8
     static let rowSpacing: CGFloat = 10
     static let sectionSpacing: CGFloat = 12
-    /// 目录行最小高（整行命中，Apple HIG 44）。
-    static let rowHeight: CGFloat = 44
     /// 卡底：中性灰 14%（浅色浅灰、深色深灰，深浅色同口径）。
     static let cardBackground = Color.gray.opacity(0.14)
-
-    /// 字阶（语义样式 + 弱化色拉开层级，不靠堆字号）：
-    /// 页标题 headline / 卡标题 15 semibold / 正文 body /
-    /// 次要说明 subheadline+secondary / 脚注 caption+secondary。
-    static let cardTitleFont = Font.system(size: 15, weight: .semibold)
-    static let captionFont = Font.system(size: 13)
-    static let footnoteFont = Font.system(size: 12)
 }
 
 // MARK: - 按钮尺寸规范（全 App 唯一口径，禁止各写各的）

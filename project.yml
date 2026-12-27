@@ -12,8 +12,8 @@ configFiles:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.11"
-    CURRENT_PROJECT_VERSION: "12"
+    MARKETING_VERSION: "1.0.12"
+    CURRENT_PROJECT_VERSION: "13"
   configs:
     # Release 体积/性能设置显式化（此前全靠 XcodeGen/Xcode
     # 默认值）：CI 是 xcodebuild build 后直接 zip .app 成
@@ -216,18 +216,8 @@ targets:
     type: app-extension
     platform: iOS
     sources:
-      # 协议实现（Upstream/ProxyStream/Shadowsocks/TrojanVLESS）已迁到
-      # Core 供 App/Tunnel 共享；Tunnel/ 下同名旧文件排除编译，
-      # 待手动删除（改协议只改 Core/）。
-      - path: Tunnel
-        excludes:
-          - Upstream.swift
-          - ProxyStream.swift
-          - Shadowsocks.swift
-          - TrojanVLESS.swift
-          - IPPacket.swift
-          - PacketCapture.swift
-          - TLSRelay.swift
+      # 协议实现在 Core 供 App/Tunnel 共享（改协议只改 Core/）。
+      - Tunnel
       - Core
     dependencies:
       - sdk: JavaScriptCore.framework

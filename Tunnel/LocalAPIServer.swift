@@ -1,6 +1,5 @@
 import Foundation
 import Network
-import Security
 
 /// 回环本地 HTTP API 服务（[General] http-api）。
 /// 配置格式：http-api = <key>@<host>:<port> 或 <host>:<port>；

@@ -1,7 +1,5 @@
 import SwiftUI
 import UIKit
-import NetworkExtension
-import UniformTypeIdentifiers
 
 /// 首页只做连接，版式学 Surge Panel Pro 总览：品牌头
 /// （名称 + 状态点/文案 + 次级副标题，右上版本号）→

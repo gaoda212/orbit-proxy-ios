@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 /// 节点编辑表单（参考 sing-box SFI / Hiddify / NekoBox 的动态字段）：
 /// 协议切换时字段随之变化；未覆盖的高级参数在「高级参数」里

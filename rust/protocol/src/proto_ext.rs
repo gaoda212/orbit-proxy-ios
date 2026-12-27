@@ -365,7 +365,6 @@ const B3_CHUNK_START: u32 = 1 << 0;
 const B3_CHUNK_END: u32 = 1 << 1;
 const B3_PARENT: u32 = 1 << 2;
 const B3_ROOT: u32 = 1 << 3;
-const B3_KEYED: u32 = 1 << 4;
 const B3_DERIVE_CTX: u32 = 1 << 5;
 const B3_DERIVE_MAT: u32 = 1 << 6;
 
@@ -565,20 +564,6 @@ pub fn blake3_derive_key(context: &str, key_material: &[u8], out_len: usize) -> 
         ]);
     }
     b3_hash_output(key_material, &ctx_key, B3_DERIVE_MAT).root_bytes(out_len)
-}
-
-#[allow(dead_code)]
-fn blake3_keyed(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
-    let mut key_words = [0u32; 8];
-    for i in 0..8 {
-        key_words[i] = u32::from_le_bytes([
-            key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3],
-        ]);
-    }
-    let bytes = b3_hash_output(input, &key_words, B3_KEYED).root_bytes(32);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    out
 }
 
 // MARK: - gzip（RFC 1952）+ DEFLATE（RFC 1951）

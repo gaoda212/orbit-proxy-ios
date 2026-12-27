@@ -201,11 +201,9 @@ final class AppState: ObservableObject {
     let liveRate = LiveRateState()
     /// 兼容旧调用点的只读转发（非 @Published，本身不触发重绘；
     /// 需要随变化刷新的视图请观察 traffic / liveRate）。
-    var trafficRecords: [TrafficRecord] { traffic.records }
     var totals: (upload: Int64, download: Int64) { traffic.totals }
     var uploadRate: Double { liveRate.uploadRate }
     var downloadRate: Double { liveRate.downloadRate }
-    var trafficHistory: [TrafficSample] { liveRate.history }
     /// 是否正在测全部节点（与按组测速互斥展示）。
     @Published private(set) var isTestingAllNodes = false
     /// 远程资源（规则集/订阅）手动刷新状态。
@@ -2498,15 +2496,4 @@ final class AppState: ObservableObject {
 
     /// 当前预计出口节点的延迟（毫秒），未测为 nil。
     var currentLatency: Int? { latencies[currentNodeName] }
-
-    /// 当前主策略组（第一个 select 组）选中的节点名，首页展示用。
-    var currentPolicyName: String {
-        guard let name = currentGroupName,
-              let group = profile.group(named: name)
-        else { return "DIRECT" }
-        return OutboundModeDecider.effectiveSelectMember(
-            group: group, profile: profile,
-            selections: selections,
-            explicitGroups: explicitSelectionGroups)
-    }
 }

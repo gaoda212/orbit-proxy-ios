@@ -235,7 +235,6 @@ enum DER {
     }
 
     static func utf8String(_ s: String) -> Data { tlv(tag: 0x0C, content: Data(s.utf8)) }
-    static func ia5String(_ s: String) -> Data { tlv(tag: 0x16, content: Data(s.utf8)) }
     static func bmpString(_ s: String) -> Data {
         var bytes = Data()
         for unit in s.utf16 {

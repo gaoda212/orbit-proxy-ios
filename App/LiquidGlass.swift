@@ -111,31 +111,6 @@ extension View {
         #endif
     }
 
-    /// 液态玻璃按钮样式：iOS 26 用 .glass / .glassProminent，
-    /// 低版本回退 .bordered / .borderedProminent。只应套在 Button 上。
-    @ViewBuilder
-    func liquidGlassButtonStyle(prominent: Bool = false) -> some View {
-        #if !ORBIT_DISABLE_LIQUID_GLASS && (ORBIT_LIQUID_GLASS || compiler(>=6.2))
-        if #available(iOS 26, *) {
-            if prominent {
-                buttonStyle(.glassProminent)
-            } else {
-                buttonStyle(.glass)
-            }
-        } else if prominent {
-            buttonStyle(.borderedProminent)
-        } else {
-            buttonStyle(.bordered)
-        }
-        #else
-        if prominent {
-            buttonStyle(.borderedProminent)
-        } else {
-            buttonStyle(.bordered)
-        }
-        #endif
-    }
-
     /// 低版本材质回退：ultraThinMaterial 打底 + 可选着色层 + 细描边。
     /// 这是普通系统材质，不是仿玻璃贴图/渐变。
     private func materialFallback<S: Shape>(in shape: S,
