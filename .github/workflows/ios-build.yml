@@ -31,9 +31,9 @@ jobs:
     name: Rust core tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -56,9 +56,9 @@ jobs:
       RUST_PROTOCOLS_ENABLED: '1'
       PACKAGE_IPA: ${{ (github.ref_type == 'tag' || inputs.package_ipa) && '1' || '0' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Cache bundled data
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             Resources/Data/*.mmdb
@@ -76,7 +76,7 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
       - name: Cache Rust + DerivedData
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -124,7 +124,7 @@ jobs:
           unzip -l build/Orbit.ipa | head -30
       - name: Upload unsigned IPA artifact
         if: (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && env.PACKAGE_IPA == '1'
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: Orbit-unsigned-ipa
           path: |
@@ -133,7 +133,7 @@ jobs:
           retention-days: 14
       - name: Publish GitHub Release with unsigned IPA
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: build/Orbit.ipa
           fail_on_unmatched_files: true
